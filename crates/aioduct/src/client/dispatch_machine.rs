@@ -17,6 +17,7 @@ use super::request_replay::ReplayableRequestHead;
 use super::{AttemptTimeouts, BodyReplayability, DispatchDeadline, HttpEngineCore};
 use crate::error::AioductError;
 use crate::h2c_probe::{H2cProbeAction, H2cProbeKey, H2cProbeToken};
+use crate::mode::{ExecutionMode, SendMode};
 use crate::observer::{
     AttemptDispatchObserver, ConnectionAcquisitionPhase, ConnectionAcquisitionResource,
     PhaseSkipReason, PoolLookupResult, RetryReason,
@@ -26,7 +27,7 @@ use crate::pool::{
     ProtocolHint,
 };
 use crate::proxy::{ProxyDestination, ProxyDispatchRoute, ProxyEstablishmentPlan};
-use crate::response::Response;
+use crate::response::{Response, ResponseBody};
 use crate::runtime::SocketConfig;
 use crate::timeout::FirstByte;
 
@@ -665,9 +666,9 @@ impl<'a, B> DirectConnectMachine<'a, B> {
     clippy::large_enum_variant,
     reason = "Transient return value consumed immediately; avoid boxing Response on the hot path"
 )]
-pub(super) enum PooledSendDecision<B> {
+pub(super) enum PooledSendDecision<B, M: ExecutionMode = SendMode> {
     /// Transport returned a response ready for `finish_response_*`.
-    Response(Response),
+    Response(Response<ResponseBody<M>>),
     /// Return `DispatchOutcome::Retry(request)` to the outer dispatch loop.
     Retry(Request<B>),
     /// Return `DispatchOutcome::RecoverH2(recovery)` to the outer dispatch loop.
@@ -717,15 +718,19 @@ fn claim_dispatch_replay(
 /// handling pool eviction, alias rejection, replay budget claims, recovery deadlines,
 /// and observer retry notifications identically across `Send` and `Local`.
 #[inline]
-pub(super) fn classify_pooled_send_result<B: 'static, O: AttemptDispatchObserver>(
+pub(super) fn classify_pooled_send_result<
+    B: 'static,
+    M: ExecutionMode,
+    O: AttemptDispatchObserver,
+>(
     core: &HttpEngineCore<B>,
     conn: &mut PooledConnection<B>,
-    result: Result<Response, PooledSendError<B>>,
+    result: Result<Response<ResponseBody<M>>, PooledSendError<B>>,
     saved_request: Option<ReplayableRequestHead>,
     budget: &mut StaleReplayBudget,
     ctx: &PooledSendContext<'_>,
     observer: &O,
-) -> Result<PooledSendDecision<B>, AioductError> {
+) -> Result<PooledSendDecision<B, M>, AioductError> {
     match result {
         Ok(mut resp) => {
             if ctx.coalesced && resp.status() == StatusCode::MISDIRECTED_REQUEST {
@@ -744,7 +749,7 @@ pub(super) fn classify_pooled_send_result<B: 'static, O: AttemptDispatchObserver
 
 #[cold]
 #[inline(never)]
-fn classify_pooled_send_error<B: 'static, O: AttemptDispatchObserver>(
+fn classify_pooled_send_error<B: 'static, M: ExecutionMode, O: AttemptDispatchObserver>(
     core: &HttpEngineCore<B>,
     conn: &mut PooledConnection<B>,
     error: PooledSendError<B>,
@@ -752,7 +757,7 @@ fn classify_pooled_send_error<B: 'static, O: AttemptDispatchObserver>(
     budget: &mut StaleReplayBudget,
     ctx: &PooledSendContext<'_>,
     observer: &O,
-) -> Result<PooledSendDecision<B>, AioductError> {
+) -> Result<PooledSendDecision<B, M>, AioductError> {
     match error {
         PooledSendError::Recovered {
             error,
@@ -858,20 +863,20 @@ fn classify_pooled_send_error<B: 'static, O: AttemptDispatchObserver>(
     clippy::large_enum_variant,
     reason = "Transient return value consumed immediately; avoid boxing Response on the hot path"
 )]
-pub(super) enum FreshSendDecision {
-    Response(Response),
+pub(super) enum FreshSendDecision<M: ExecutionMode = SendMode> {
+    Response(Response<ResponseBody<M>>),
     RecoverH2(H2Recovery),
 }
 
 /// Classify the outcome of sending a request on a freshly established connection.
 #[inline]
-pub(super) fn classify_fresh_send_result<B: 'static>(
+pub(super) fn classify_fresh_send_result<B: 'static, M: ExecutionMode>(
     core: &HttpEngineCore<B>,
     pooled: &mut PooledConnection<B>,
-    result: Result<Response, AioductError>,
+    result: Result<Response<ResponseBody<M>>, AioductError>,
     saved_request: Option<ReplayableRequestHead>,
     pending_h1_probe: Option<Box<H2cProbeToken>>,
-) -> Result<FreshSendDecision, AioductError> {
+) -> Result<FreshSendDecision<M>, AioductError> {
     let mut resp = match result {
         Ok(resp) => resp,
         Err(error) => return classify_fresh_send_error(pooled, error, saved_request),
@@ -886,11 +891,11 @@ pub(super) fn classify_fresh_send_result<B: 'static>(
 
 #[cold]
 #[inline(never)]
-fn classify_fresh_send_error<B: 'static>(
+fn classify_fresh_send_error<B: 'static, M: ExecutionMode>(
     pooled: &mut PooledConnection<B>,
     error: AioductError,
     saved_request: Option<ReplayableRequestHead>,
-) -> Result<FreshSendDecision, AioductError> {
+) -> Result<FreshSendDecision<M>, AioductError> {
     if HttpEngineCore::is_h2_refusal(pooled, &error) {
         return Ok(FreshSendDecision::RecoverH2(H2Recovery::new(
             error,

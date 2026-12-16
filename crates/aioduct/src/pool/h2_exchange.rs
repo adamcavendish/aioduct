@@ -12,11 +12,11 @@ use std::time::{Duration, Instant};
 
 use bytes::{Buf, Bytes};
 use http_body::{Body, Frame, SizeHint};
-use http_body_util::BodyExt;
 use parking_lot::Mutex;
 
 use super::connection::ActiveStreamPermit;
 use super::scheduler::MemberLoad;
+use crate::mode::ExecutionMode;
 use crate::response::ResponseBody;
 use crate::runtime::task_group::{H2DriverState, TaskGroup};
 
@@ -515,11 +515,11 @@ impl<B: Body<Data = Bytes>> Body for H2Body<B> {
     }
 }
 
-struct H2Response {
-    inner: Option<(ResponseBody, H2Lease)>,
+pub struct H2Response<M: ExecutionMode> {
+    inner: Option<(ResponseBody<M>, H2Lease)>,
 }
 
-impl H2Response {
+impl<M: ExecutionMode> H2Response<M> {
     fn finish(&mut self, complete: bool) {
         if let Some((body, mut lease)) = self.inner.take() {
             drop(body);
@@ -530,7 +530,7 @@ impl H2Response {
     }
 }
 
-impl Drop for H2Response {
+impl<M: ExecutionMode> Drop for H2Response<M> {
     fn drop(&mut self) {
         // END_STREAM with no remaining DATA or trailers may have arrived
         // since the last body poll.
@@ -540,7 +540,7 @@ impl Drop for H2Response {
     }
 }
 
-impl http_body::Body for H2Response {
+impl<M: ExecutionMode> http_body::Body for H2Response<M> {
     type Data = Bytes;
     type Error = crate::AioductError;
 
@@ -578,22 +578,15 @@ impl http_body::Body for H2Response {
 }
 
 impl H2Lease {
-    pub(crate) fn receive(mut self, body: ResponseBody) -> ResponseBody {
+    pub(crate) fn receive<M: ExecutionMode>(mut self, body: ResponseBody<M>) -> ResponseBody<M> {
         if body.is_end_stream() {
             drop(body);
             self.complete();
-            ResponseBody::from_boxed(
-                http_body_util::Empty::new()
-                    .map_err(|never| match never {})
-                    .boxed_unsync(),
-            )
+            ResponseBody::from_boxed(M::empty_body())
         } else {
-            ResponseBody::from_boxed(
-                H2Response {
-                    inner: Some((body, self)),
-                }
-                .boxed_unsync(),
-            )
+            ResponseBody::from_boxed(M::box_h2_response(H2Response {
+                inner: Some((body, self)),
+            }))
         }
     }
 }

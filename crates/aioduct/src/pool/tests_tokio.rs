@@ -1,11 +1,11 @@
 use super::*;
-use crate::body::RequestBodySend;
+use crate::body::BoxBodySend;
 use crate::runtime::TokioRuntime;
 use crate::runtime::tokio_rt::TokioIo;
 
 /// Helper: perform an HTTP/1.1 handshake over a duplex stream and return
 /// the resulting `PooledConnection`.
-pub(super) async fn make_h1_conn() -> PooledConnection<RequestBodySend> {
+pub(super) async fn make_h1_conn() -> PooledConnection<BoxBodySend> {
     let (client_io, mut server_io) = tokio::io::duplex(1024);
 
     // Spawn a task that reads from the server side so the connection stays
@@ -53,7 +53,7 @@ mod observation;
 
 #[tokio::test]
 async fn checkin_then_checkout_returns_connection() {
-    let pool = ConnectionPool::<RequestBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::new()
         .without_reaper()
         .with_max_idle_per_host(8)
         .with_idle_timeout(Duration::from_secs(30));
@@ -73,7 +73,7 @@ async fn checkin_then_checkout_returns_connection() {
 
 #[tokio::test]
 async fn checkout_with_different_key_returns_none() {
-    let pool = ConnectionPool::<RequestBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::new()
         .without_reaper()
         .with_max_idle_per_host(8)
         .with_idle_timeout(Duration::from_secs(30));
@@ -145,7 +145,7 @@ async fn version_fallback_rechecks_h1_returned_between_lookup_and_admission() {
 #[tokio::test]
 async fn pool_respects_max_idle_per_host() {
     let max_idle = 2;
-    let pool = ConnectionPool::<RequestBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::new()
         .without_reaper()
         .with_max_idle_per_host(max_idle)
         .with_idle_timeout(Duration::from_secs(30));
@@ -168,7 +168,7 @@ async fn pool_respects_max_idle_per_host() {
 
 #[tokio::test]
 async fn checkin_checkout_is_lifo() {
-    let pool = ConnectionPool::<RequestBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::new()
         .without_reaper()
         .with_max_idle_per_host(8)
         .with_idle_timeout(Duration::from_secs(30));
@@ -198,7 +198,7 @@ async fn checkin_checkout_is_lifo() {
 
 #[tokio::test]
 async fn checkout_expired_connection_returns_none() {
-    let pool = ConnectionPool::<RequestBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::new()
         .without_reaper()
         .with_max_idle_per_host(8)
         .with_idle_timeout(Duration::from_millis(50));
@@ -217,7 +217,7 @@ async fn checkout_expired_connection_returns_none() {
 
 #[tokio::test]
 async fn checkout_connection_past_max_lifetime_returns_none() {
-    let pool = ConnectionPool::<RequestBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::new()
         .without_reaper()
         .with_max_idle_per_host(8)
         .with_idle_timeout(Duration::from_secs(30))
@@ -237,7 +237,7 @@ async fn checkout_connection_past_max_lifetime_returns_none() {
 
 #[tokio::test]
 async fn checkin_connection_past_max_lifetime_drops_it() {
-    let pool = ConnectionPool::<RequestBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::new()
         .without_reaper()
         .with_max_idle_per_host(8)
         .with_idle_timeout(Duration::from_secs(30))
@@ -279,7 +279,7 @@ async fn dropping_pool_closes_idle_h1_and_preserves_checked_out_h1() {
 use std::net::IpAddr;
 
 /// Helper: perform an HTTP/2 handshake over a duplex stream.
-pub(super) async fn make_h2_conn() -> PooledConnection<RequestBodySend> {
+pub(super) async fn make_h2_conn() -> PooledConnection<BoxBodySend> {
     let (client_io, server_io) = tokio::io::duplex(65536);
 
     // Spawn server-side h2 connection handler
@@ -401,7 +401,7 @@ fn protocol_hint_debug() {
 
 #[tokio::test]
 async fn checkout_h2_clone_for_multiplex() {
-    let pool = ConnectionPool::<RequestBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::new()
         .without_reaper()
         .with_max_idle_per_host(8)
         .with_idle_timeout(Duration::from_secs(30));
@@ -424,7 +424,7 @@ async fn checkout_h2_clone_for_multiplex() {
 
 #[tokio::test]
 async fn checkout_h2_respects_max_active_streams_per_connection() {
-    let pool = ConnectionPool::<RequestBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::new()
         .without_reaper()
         .with_max_idle_per_host(8)
         .with_idle_timeout(Duration::from_secs(30))
@@ -449,7 +449,7 @@ async fn checkout_h2_respects_max_active_streams_per_connection() {
 
 #[tokio::test]
 async fn checkout_h2_active_stream_limit_is_per_connection() {
-    let pool = ConnectionPool::<RequestBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::new()
         .without_reaper()
         .with_max_idle_per_host(8)
         .with_idle_timeout(Duration::from_secs(30))
@@ -465,7 +465,7 @@ async fn checkout_h2_active_stream_limit_is_per_connection() {
 
 #[tokio::test]
 async fn max_active_streams_per_connection_does_not_change_h1_checkout() {
-    let pool = ConnectionPool::<RequestBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::new()
         .without_reaper()
         .with_max_idle_per_host(8)
         .with_idle_timeout(Duration::from_secs(30))
@@ -483,7 +483,7 @@ async fn max_active_streams_per_connection_does_not_change_h1_checkout() {
 
 #[tokio::test]
 async fn checkout_coalesced_respects_max_active_streams_per_connection() {
-    let pool = ConnectionPool::<RequestBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::new()
         .without_reaper()
         .with_max_idle_per_host(8)
         .with_idle_timeout(Duration::from_secs(30))
@@ -527,7 +527,7 @@ async fn checkout_coalesced_respects_max_active_streams_per_connection() {
 
 #[tokio::test]
 async fn checkout_coalesced_accepts_exact_remote_endpoint() {
-    let pool = ConnectionPool::<RequestBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::new()
         .without_reaper()
         .with_max_idle_per_host(8)
         .with_idle_timeout(Duration::from_secs(30));
@@ -553,7 +553,7 @@ async fn checkout_coalesced_accepts_exact_remote_endpoint() {
 
 #[tokio::test]
 async fn checkout_coalesced_san_not_found() {
-    let pool = ConnectionPool::<RequestBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::new()
         .without_reaper()
         .with_max_idle_per_host(8)
         .with_idle_timeout(Duration::from_secs(30));
@@ -615,7 +615,7 @@ fn pool_key_with_hint_adaptive_debug() {
 
 #[tokio::test]
 async fn pool_clone_shares_state() {
-    let pool = ConnectionPool::<RequestBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::new()
         .without_reaper()
         .with_max_idle_per_host(8)
         .with_idle_timeout(Duration::from_secs(30));
@@ -636,7 +636,7 @@ async fn pool_clone_shares_state() {
 
 #[tokio::test]
 async fn checkin_evicts_oldest_when_at_capacity() {
-    let pool = ConnectionPool::<RequestBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::new()
         .without_reaper()
         .with_max_idle_per_host(1)
         .with_idle_timeout(Duration::from_secs(30));
@@ -669,7 +669,7 @@ async fn checkin_evicts_oldest_when_at_capacity() {
 
 #[tokio::test]
 async fn checkin_populates_san_index() {
-    let pool = ConnectionPool::<RequestBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::new()
         .without_reaper()
         .with_max_idle_per_host(8)
         .with_idle_timeout(Duration::from_secs(30));
@@ -696,7 +696,7 @@ async fn checkin_populates_san_index() {
 
 #[tokio::test]
 async fn checkout_coalesced_multiple_sans_finds_any() {
-    let pool = ConnectionPool::<RequestBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::new()
         .without_reaper()
         .with_max_idle_per_host(8)
         .with_idle_timeout(Duration::from_secs(30));
@@ -745,7 +745,7 @@ async fn checkout_coalesced_multiple_sans_finds_any() {
 #[tokio::test]
 async fn expired_h2_sender_cannot_serve_an_alias_and_leaves_the_index_on_checkout() {
     let timeout = Duration::from_secs(30);
-    let pool = ConnectionPool::<RequestBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::new()
         .without_reaper()
         .with_idle_timeout(timeout);
     let key = key_https("origin.example.com:443");
@@ -773,7 +773,7 @@ async fn expired_h2_sender_cannot_serve_an_alias_and_leaves_the_index_on_checkou
 
 /// Creates an H2 connection and a channel to shut down the server side.
 async fn make_h2_conn_with_shutdown() -> (
-    PooledConnection<RequestBodySend>,
+    PooledConnection<BoxBodySend>,
     tokio::sync::oneshot::Sender<()>,
 ) {
     let (client_io, server_io) = tokio::io::duplex(65536);
@@ -816,7 +816,7 @@ async fn make_h2_conn_with_shutdown() -> (
 
 #[tokio::test]
 async fn checkout_coalesced_removes_not_ready_connection() {
-    let pool = ConnectionPool::<RequestBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::new()
         .without_reaper()
         .with_max_idle_per_host(8)
         .with_idle_timeout(Duration::from_secs(30));
@@ -848,7 +848,7 @@ async fn checkout_coalesced_removes_not_ready_connection() {
 
 #[tokio::test]
 async fn exact_checkout_retires_a_closed_alias_sender() {
-    let pool = ConnectionPool::<RequestBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::new()
         .without_reaper()
         .with_max_idle_per_host(8)
         .with_idle_timeout(Duration::from_secs(30));
@@ -887,7 +887,7 @@ async fn exact_checkout_retires_a_closed_alias_sender() {
 
 #[tokio::test]
 async fn checkout_coalesced_selects_a_healthy_sender_on_another_key() {
-    let pool = ConnectionPool::<RequestBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::new()
         .without_reaper()
         .with_max_idle_per_host(8)
         .with_idle_timeout(Duration::from_secs(30));
@@ -929,7 +929,7 @@ async fn checkout_coalesced_selects_a_healthy_sender_on_another_key() {
 async fn pool_zero_max_idle_always_evicts() {
     // Edge case: max_idle_per_host = 0 means nothing stays pooled
     // (In practice the pool stores at least 1 because pop_front happens before push_back)
-    let pool = ConnectionPool::<RequestBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::new()
         .without_reaper()
         .with_max_idle_per_host(1)
         .with_idle_timeout(Duration::from_secs(30));
@@ -947,7 +947,7 @@ async fn pool_zero_max_idle_always_evicts() {
 
 #[tokio::test]
 async fn max_idle_per_host_zero_drops_on_checkin() {
-    let pool = ConnectionPool::<RequestBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::new()
         .without_reaper()
         .with_max_idle_per_host(0)
         .with_idle_timeout(Duration::from_secs(30));
@@ -972,7 +972,7 @@ async fn checkout_coalesced_san_index_has_entry_but_conn_sans_dont_match() {
     // This tests the scenario where the SAN index is populated via a shared SAN,
     // but the actual connection's SANs don't include the specific target_host
     // we're looking for from a different lookup path.
-    let pool = ConnectionPool::<RequestBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::new()
         .without_reaper()
         .with_max_idle_per_host(8)
         .with_idle_timeout(Duration::from_secs(30));
@@ -1017,7 +1017,7 @@ async fn checkout_coalesced_san_index_has_entry_but_conn_sans_dont_match() {
 async fn checkout_coalesced_last_connection_in_queue_triggers_removal() {
     // When the last connection in a queue is checkout out (non-multiplex path),
     // the queue becomes empty and found_key is set for removal.
-    let pool = ConnectionPool::<RequestBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::new()
         .without_reaper()
         .with_max_idle_per_host(8)
         .with_idle_timeout(Duration::from_secs(30));
@@ -1057,7 +1057,7 @@ async fn ensure_reaper_local_removes_expired() {
     // Actually TokioRuntime implements RuntimePoll, not RuntimeLocal.
     // The local reaper is tested in tests_compio.rs. Let's just verify the
     // send-path reaper cleans the SAN index properly.
-    let pool = ConnectionPool::<RequestBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::new()
         .with_max_idle_per_host(1)
         .with_idle_timeout(Duration::from_millis(50));
     pool.ensure_reaper::<TokioRuntime>();
@@ -1095,7 +1095,7 @@ async fn ensure_reaper_local_removes_expired() {
 
 #[tokio::test]
 async fn checkin_populates_san_index_for_all_sans() {
-    let pool = ConnectionPool::<RequestBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::new()
         .without_reaper()
         .with_max_idle_per_host(8)
         .with_idle_timeout(Duration::from_secs(30));
@@ -1145,7 +1145,7 @@ async fn checkin_populates_san_index_for_all_sans() {
 
 #[tokio::test]
 async fn checkout_skips_not_ready_h1_connection() {
-    let pool = ConnectionPool::<RequestBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::new()
         .without_reaper()
         .with_max_idle_per_host(8)
         .with_idle_timeout(Duration::from_secs(30));
@@ -1189,7 +1189,7 @@ async fn checkout_skips_not_ready_h1_connection() {
 
 #[tokio::test]
 async fn h1_certificate_names_never_enter_the_coalescing_index() {
-    let pool = ConnectionPool::<RequestBodySend>::new().without_reaper();
+    let pool = ConnectionPool::<BoxBodySend>::new().without_reaper();
     let key = key_https("origin.example.com:443");
     let addr = "10.0.0.1:443".parse().unwrap();
     let mut conn = make_h1_conn().await;
@@ -1211,7 +1211,7 @@ async fn h1_certificate_names_never_enter_the_coalescing_index() {
 async fn reaper_loop_runs_multiple_cycles() {
     // Verify the reaper can run multiple cycles and correctly clean up connections
     // added at different times.
-    let pool = ConnectionPool::<RequestBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::new()
         .with_max_idle_per_host(4)
         .with_idle_timeout(Duration::from_millis(30));
     pool.ensure_reaper::<TokioRuntime>();
@@ -1244,7 +1244,7 @@ async fn reaper_loop_runs_multiple_cycles() {
 
 #[tokio::test]
 async fn reaper_cleans_san_index_keys_not_in_idle() {
-    let pool = ConnectionPool::<RequestBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::new()
         .with_max_idle_per_host(4)
         .with_idle_timeout(Duration::from_millis(30));
     pool.ensure_reaper::<TokioRuntime>();
@@ -1278,7 +1278,7 @@ async fn reaper_cleans_san_index_keys_not_in_idle() {
 
 #[tokio::test]
 async fn checkout_tries_multiple_candidates_lifo() {
-    let pool = ConnectionPool::<RequestBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::new()
         .without_reaper()
         .with_max_idle_per_host(8)
         .with_idle_timeout(Duration::from_secs(30));
@@ -1315,7 +1315,7 @@ async fn checkout_tries_multiple_candidates_lifo() {
 
 #[tokio::test]
 async fn evict_removes_all_connections_for_key() {
-    let pool = ConnectionPool::<RequestBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::new()
         .without_reaper()
         .with_max_idle_per_host(8)
         .with_idle_timeout(Duration::from_secs(30));
@@ -1337,7 +1337,7 @@ async fn evict_removes_all_connections_for_key() {
 
 #[tokio::test]
 async fn evict_does_not_affect_other_keys() {
-    let pool = ConnectionPool::<RequestBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::new()
         .without_reaper()
         .with_max_idle_per_host(8)
         .with_idle_timeout(Duration::from_secs(30));
@@ -1363,7 +1363,7 @@ mod max_active_per_host;
 
 #[test]
 fn tokio_discovery_waiter_stats_exclude_expired_tickets_before_their_owner_resumes() {
-    let pool = ConnectionPool::<RequestBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::new()
         .without_reaper()
         .with_tcp_wait(None, 1, 2, ConnectionPool::ensure_reaper::<TokioRuntime>)
         .unwrap();
@@ -1380,7 +1380,7 @@ fn tokio_discovery_waiter_stats_exclude_expired_tickets_before_their_owner_resum
 
 #[tokio::test]
 async fn tokio_discovery_activity_counts_only_unexpired_direct_connections_of_this_origin() {
-    let pool = ConnectionPool::<RequestBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::new()
         .without_reaper()
         .with_idle_timeout(Duration::from_secs(10))
         .with_tcp_wait(None, 1, 2, ConnectionPool::ensure_reaper::<TokioRuntime>)

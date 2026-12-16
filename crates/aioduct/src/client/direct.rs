@@ -39,10 +39,10 @@ pub(super) trait DirectMode<R, C, O>: TcpMode<R, C> {
         engine: &HttpEngine<R, C, O, Self>,
         protocol: DirectOriginProtocol<'_>,
         stream: Self::Stream,
-        candidate: &Candidate<PooledConnection<Self::PoolBody>>,
+        candidate: &Candidate<PooledConnection<Self::BoxBody>>,
         observation: Option<Self::Observation>,
         phases: &mut AcquisitionPhases<'_, Self::Attempt>,
-    ) -> Result<PooledConnection<Self::PoolBody>, AioductError>;
+    ) -> Result<PooledConnection<Self::BoxBody>, AioductError>;
 }
 
 impl<R: RuntimePoll, C: ConnectorSend, O> DirectMode<R, C, O> for SendMode
@@ -60,10 +60,10 @@ where
         engine: &HttpEngine<R, C, O, Self>,
         protocol: DirectOriginProtocol<'_>,
         stream: C::Stream,
-        candidate: &Candidate<PooledConnection<Self::PoolBody>>,
+        candidate: &Candidate<PooledConnection<Self::BoxBody>>,
         observation: Option<Self::Observation>,
         phases: &mut AcquisitionPhases<'_, Self::Attempt>,
-    ) -> Result<PooledConnection<Self::PoolBody>, AioductError> {
+    ) -> Result<PooledConnection<Self::BoxBody>, AioductError> {
         let group = candidate.group();
         match protocol {
             DirectOriginProtocol::Tls {
@@ -110,10 +110,10 @@ where
         engine: &HttpEngine<R, C, O, Self>,
         protocol: DirectOriginProtocol<'_>,
         stream: C::Stream,
-        candidate: &Candidate<PooledConnection<Self::PoolBody>>,
+        candidate: &Candidate<PooledConnection<Self::BoxBody>>,
         observation: Option<Self::Observation>,
         phases: &mut AcquisitionPhases<'_, Self::Attempt>,
-    ) -> Result<PooledConnection<Self::PoolBody>, AioductError> {
+    ) -> Result<PooledConnection<Self::BoxBody>, AioductError> {
         let group = candidate.group();
         match protocol {
             DirectOriginProtocol::Tls {
@@ -177,7 +177,7 @@ impl<R: RuntimeCompletion, C, O, M: ExecutionMode> HttpEngine<R, C, O, M> {
         reuse: bool,
         mut deadline: ConnectionDeadline,
         discover: impl Fn(DispatchDeadline) -> F,
-    ) -> Result<(A, BalancedConnection<M::PoolBody>), AioductError>
+    ) -> Result<(A, BalancedConnection<M::BoxBody>), AioductError>
     where
         M: DirectMode<R, C, O>,
         F: Future<Output = Result<Option<A>, AioductError>>,
@@ -254,12 +254,12 @@ impl<R: RuntimeCompletion, C, O, M: ExecutionMode> HttpEngine<R, C, O, M> {
     pub(super) async fn ordinary_tcp(
         &self,
         route: &DirectRoute<'_, M::Attempt>,
-        dials: &mut DialCandidates<PooledConnection<M::PoolBody>>,
-        active: &mut ActiveReservation<M::PoolBody>,
+        dials: &mut DialCandidates<PooledConnection<M::BoxBody>>,
+        active: &mut ActiveReservation<M::BoxBody>,
         deadline: ConnectionDeadline,
         addrs: &[SocketAddr],
         observation: Option<M::Observation>,
-    ) -> Result<Established<M::PoolBody>, AioductError>
+    ) -> Result<Established<M::BoxBody>, AioductError>
     where
         M: DirectMode<R, C, O>,
     {
@@ -275,12 +275,12 @@ impl<R: RuntimeCompletion, C, O, M: ExecutionMode> HttpEngine<R, C, O, M> {
     async fn setup_tcp(
         &self,
         route: &DirectRoute<'_, M::Attempt>,
-        dials: &mut DialCandidates<PooledConnection<M::PoolBody>>,
-        active: &mut ActiveReservation<M::PoolBody>,
+        dials: &mut DialCandidates<PooledConnection<M::BoxBody>>,
+        active: &mut ActiveReservation<M::BoxBody>,
         deadline: ConnectionDeadline,
         addrs: &[SocketAddr],
         mut observation: Option<M::Observation>,
-    ) -> Result<Setup<M::PoolBody>, AioductError>
+    ) -> Result<Setup<M::BoxBody>, AioductError>
     where
         M: DirectMode<R, C, O>,
     {

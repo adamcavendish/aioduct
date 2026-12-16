@@ -59,12 +59,12 @@ pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 /// Native response returned by host transports.
 #[doc(hidden)]
 pub struct HostResponse {
-    pub(crate) response: http::Response<crate::body::RequestBodySend>,
+    pub(crate) response: http::Response<crate::body::BoxBodySend>,
     pub(crate) worker: Option<::wasmtime_wasi::runtime::AbortOnDropJoinHandle<()>>,
 }
 
 impl HostResponse {
-    pub(crate) fn new(response: http::Response<crate::body::RequestBodySend>) -> Self {
+    pub(crate) fn new(response: http::Response<crate::body::BoxBodySend>) -> Self {
         Self {
             response,
             worker: None,
@@ -105,7 +105,7 @@ pub trait WasiHostTransport: sealed::Sealed + Send + Sync + 'static {
     #[doc(hidden)]
     fn forward_wasi_http(
         &self,
-        request: http::Request<crate::body::RequestBodySend>,
+        request: http::Request<crate::body::BoxBodySend>,
         options: HostForwardOptions,
     ) -> BoxFuture<Result<HostResponse, crate::AioductError>>;
 }
@@ -121,7 +121,7 @@ where
 {
     fn forward_wasi_http(
         &self,
-        request: http::Request<crate::body::RequestBodySend>,
+        request: http::Request<crate::body::BoxBodySend>,
         options: HostForwardOptions,
     ) -> BoxFuture<Result<HostResponse, crate::AioductError>> {
         let transport = self.clone();
@@ -206,7 +206,7 @@ impl CompioHostTransport {
 impl WasiHostTransport for CompioHostTransport {
     fn forward_wasi_http(
         &self,
-        request: http::Request<crate::body::RequestBodySend>,
+        request: http::Request<crate::body::BoxBodySend>,
         options: HostForwardOptions,
     ) -> BoxFuture<Result<HostResponse, crate::AioductError>> {
         let request_sender = match self.requests.lock() {
@@ -345,7 +345,7 @@ where
 
 #[cfg(feature = "compio")]
 fn spawn_send_body_pump(
-    body: crate::body::RequestBodySend,
+    body: crate::body::BoxBodySend,
     sender: BodyFrameSender,
 ) -> ::wasmtime_wasi::runtime::AbortOnDropJoinHandle<()> {
     ::wasmtime_wasi::runtime::spawn(async move {
@@ -354,7 +354,7 @@ fn spawn_send_body_pump(
 }
 
 #[cfg(feature = "compio")]
-async fn pump_send_body(mut body: crate::body::RequestBodySend, mut sender: BodyFrameSender) {
+async fn pump_send_body(mut body: crate::body::BoxBodySend, mut sender: BodyFrameSender) {
     while let Some(frame) = body.frame().await {
         let should_stop = frame.is_err();
         if sender.send(frame).await.is_err() || should_stop {

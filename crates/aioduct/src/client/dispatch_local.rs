@@ -15,28 +15,29 @@ use super::dispatch_machine::{
 };
 use super::h2_peer_settings::H2PeerSettingsRequirement;
 use super::replay::StaleReplayBudget;
-use super::request_replay::{ReplayableRequestHead, replay_request_local};
+use super::request_replay::{ReplayableRequestHead, replay_request};
 use super::{
     AttemptTimeouts, BodyReplayability, DispatchDeadline, FreshConnectionRequired, HttpEngineCore,
     HttpEngineLocal,
 };
-use crate::body::{RequestBodyLocal, observe_request_body_local};
+use crate::body::{BoxBodyLocal, observe_request_body_local};
 use crate::error::AioductError;
+use crate::mode::LocalMode;
 use crate::observer::{
     ConnectionAcquisitionPhase, ConnectionEstablishmentPhase, EstablishmentReceiver,
     LocalAttemptObserver, Observer, PhaseSkipReason,
 };
 use crate::pool::{PooledConnection, ProtocolHint, TcpAdmission};
-use crate::response::Response;
+use crate::response::{Response, ResponseBody};
 use crate::runtime::{ConnectorLocal, RuntimeLocal};
 use crate::timeout::{FirstByte, UploadProgress};
 
 // ── Local path (RuntimeLocal + ConnectorLocal) ────────────────────────────────────
 
 fn observe_request_source(
-    request: Request<RequestBodyLocal>,
+    request: Request<BoxBodyLocal>,
     observer: &Option<LocalAttemptObserver>,
-) -> Request<RequestBodyLocal> {
+) -> Request<BoxBodyLocal> {
     match observer
         .as_ref()
         .filter(|observer| observer.request_body_enabled())
@@ -53,7 +54,7 @@ where
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn execute_single_local(
         &self,
-        mut request: Request<RequestBodyLocal>,
+        mut request: Request<BoxBodyLocal>,
         original_uri: &Uri,
         replay_body: Option<Bytes>,
         timeouts: AttemptTimeouts,
@@ -64,8 +65,8 @@ where
         sign_stale_retries: bool,
         body_replayability: BodyReplayability,
         attempt_observer: Option<LocalAttemptObserver>,
-    ) -> Result<Response, AioductError> {
-        HttpEngineCore::<RequestBodyLocal>::start_observed_attempt(
+    ) -> Result<Response<ResponseBody<LocalMode>>, AioductError> {
+        HttpEngineCore::<BoxBodyLocal>::start_observed_attempt(
             &mut request,
             original_uri,
             &attempt_observer,
@@ -143,9 +144,9 @@ where
         attempt_observer: &Option<LocalAttemptObserver>,
         sign: bool,
         deadline: DispatchDeadline,
-    ) -> Result<Request<RequestBodyLocal>, AioductError> {
-        let mut request = replay_request_local(head, body);
-        HttpEngineCore::<RequestBodyLocal>::start_observed_attempt(
+    ) -> Result<Request<BoxBodyLocal>, AioductError> {
+        let mut request = replay_request::<LocalMode>(head, body);
+        HttpEngineCore::<BoxBodyLocal>::start_observed_attempt(
             &mut request,
             original_uri,
             attempt_observer,
@@ -167,7 +168,7 @@ where
     #[allow(clippy::too_many_arguments)]
     async fn dispatch_request_local(
         &self,
-        mut request: Request<RequestBodyLocal>,
+        mut request: Request<BoxBodyLocal>,
         original_uri: &Uri,
         replay_body: &Option<Bytes>,
         timeouts: AttemptTimeouts,
@@ -179,7 +180,7 @@ where
         body_replayability: BodyReplayability,
         attempt_observer: &Option<LocalAttemptObserver>,
         budget: &mut StaleReplayBudget,
-    ) -> Result<DispatchOutcome<RequestBodyLocal>, AioductError> {
+    ) -> Result<DispatchOutcome<BoxBodyLocal, LocalMode>, AioductError> {
         let fresh_connection_required = request
             .extensions()
             .get::<FreshConnectionRequired>()
@@ -216,7 +217,6 @@ where
         } = plan;
         let authority = destination.authority();
 
-        self.h1_returns.flush::<R>();
         let direct = DirectRoute {
             uri: original_uri,
             destination: &destination,
@@ -545,13 +545,13 @@ where
     }
 
     async fn send_on_connection_with_first_byte_timeout(
-        conn: &mut PooledConnection<RequestBodyLocal>,
-        request: Request<RequestBodyLocal>,
+        conn: &mut PooledConnection<BoxBodyLocal>,
+        request: Request<BoxBodyLocal>,
         original_uri: Uri,
         write_timeout: Option<Duration>,
         first_byte_timeout: Option<&FirstByte>,
         attempt_observer: Option<LocalAttemptObserver>,
-    ) -> Result<Response, AioductError> {
+    ) -> Result<Response<ResponseBody<LocalMode>>, AioductError> {
         if let Some(handoff) = &conn.local_h1_handoff {
             handoff.request_started();
         }
@@ -563,19 +563,23 @@ where
             Some(clock) => clock.prepare(request, |body| Box::pin(body)),
             None => request,
         };
-        let send =
-            HttpEngineCore::send_on_connection(conn, request, original_uri, attempt_observer);
+        let send = HttpEngineCore::send_on_connection::<LocalMode, _>(
+            conn,
+            request,
+            original_uri,
+            attempt_observer,
+        );
         UploadProgress::watch::<R, _, _>(upload, send).await
     }
 
     async fn try_send_on_pooled_connection_with_first_byte_timeout(
-        conn: &mut PooledConnection<RequestBodyLocal>,
-        request: Request<RequestBodyLocal>,
+        conn: &mut PooledConnection<BoxBodyLocal>,
+        request: Request<BoxBodyLocal>,
         original_uri: Uri,
         write_timeout: Option<Duration>,
         first_byte_timeout: Option<&FirstByte>,
         attempt_observer: Option<LocalAttemptObserver>,
-    ) -> Result<Response, PooledSendError<RequestBodyLocal>> {
+    ) -> Result<Response<ResponseBody<LocalMode>>, PooledSendError<BoxBodyLocal>> {
         if let Some(handoff) = &conn.local_h1_handoff {
             handoff.request_started();
         }
@@ -587,7 +591,7 @@ where
             Some(clock) => clock.prepare(request, |body| Box::pin(body)),
             None => request,
         };
-        let send = HttpEngineCore::try_send_on_pooled_connection(
+        let send = HttpEngineCore::try_send_on_pooled_connection::<LocalMode, _>(
             conn,
             request,
             original_uri,

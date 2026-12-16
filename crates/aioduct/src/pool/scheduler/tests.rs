@@ -3,7 +3,7 @@ use std::task::Wake;
 
 use super::*;
 #[cfg(all(feature = "tokio", feature = "rustls"))]
-use crate::body::RequestBodySend;
+use crate::body::BoxBodySend;
 #[cfg(all(feature = "tokio", feature = "rustls"))]
 use crate::pool::{AliasAdmission, ConnectionPool};
 #[cfg(all(feature = "tokio", feature = "rustls"))]
@@ -92,7 +92,7 @@ impl Wake for WakeCount {
 #[tokio::test]
 async fn tokio_rejecting_a_provisional_alias_wakes_the_waiter_at_h1_capacity() {
     let one = NonZeroUsize::new(1);
-    let pool = ConnectionPool::<RequestBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::new()
         .with_max_active_per_host(one)
         .with_max_active_streams_per_connection(one)
         .with_tcp_wait(None, 1, 4, ConnectionPool::ensure_reaper::<TokioRuntime>)

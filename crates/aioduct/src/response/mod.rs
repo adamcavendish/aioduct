@@ -1,8 +1,9 @@
 mod body_transforms;
 mod consume;
-mod response_local;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
+
+pub(crate) use body_transforms::LimitedBody;
 
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -15,16 +16,14 @@ use http::{StatusCode, Uri, Version};
 use http_body_util::BodyExt;
 
 use crate::body::{
-    LocalBodyObserver, LocalObservationHandle, RequestBodyLocal, RequestBodySend, SendBodyObserver,
+    BoxBodyLocal, BoxBodySend, LocalBodyObserver, LocalObservationHandle, SendBodyObserver,
     SendObservationHandle,
 };
 use crate::content_range::ContentRange;
 use crate::error::AioductError;
 use crate::mode::{
     ExecutionMode, LocalMode, SendMode,
-    sealed::{
-        BodyOwner as _, LocalBodyOwner, LocalResponseInner, SendBodyOwner, SendResponseInner,
-    },
+    sealed::{BodyOwner as _, LocalBodyOwner, SendBodyOwner},
 };
 
 struct BufferedBody {
@@ -73,13 +72,14 @@ impl http_body::Body for BufferedBody {
 
 /// Streaming response body carrier parameterized by [`ExecutionMode`].
 ///
+/// Both modes hold either a raw hyper `Incoming` body (zero boxing) or a
+/// type-erased boxed body after transformations:
 /// - `ResponseBody` (default [`SendMode`]) is `Send` and used by poll-based
-///   runtimes (`tokio`, `smol`). It holds either a raw hyper `Incoming` body
-///   (zero boxing) or a type-erased boxed body after transformations.
+///   runtimes (`tokio`, `smol`).
 /// - `ResponseBody<LocalMode>` is `!Send` and used by completion-based
 ///   runtimes (`compio`).
 pub struct ResponseBody<M: ExecutionMode = SendMode> {
-    inner: M::ResponseBodyInner,
+    inner: BodyInner<M::BoxBody>,
     owner: Option<M::BodyOwner>,
 }
 
@@ -111,15 +111,15 @@ impl http_body::Body for IncomingBody {
 }
 
 pin_project_lite::pin_project! {
-    #[project = SendBodyInnerProj]
-    pub(crate) enum SendBodyInner {
+    #[project = BodyInnerProj]
+    enum BodyInner<B> {
         Incoming {
             #[pin]
             body: IncomingBody,
         },
         Boxed {
             #[pin]
-            body: RequestBodySend,
+            body: B,
         },
     }
 }
@@ -131,6 +131,37 @@ impl<M: ExecutionMode> std::fmt::Debug for ResponseBody<M> {
 }
 
 impl<M: ExecutionMode> ResponseBody<M> {
+    pub(crate) fn from_incoming(incoming: hyper::body::Incoming) -> Self {
+        Self {
+            inner: BodyInner::Incoming {
+                body: IncomingBody(incoming),
+            },
+            owner: None,
+        }
+    }
+
+    pub(crate) fn from_boxed(body: M::BoxBody) -> Self {
+        Self {
+            inner: BodyInner::Boxed { body },
+            owner: None,
+        }
+    }
+
+    pub(crate) fn with_owner_storage(body: M::BoxBody, owner: Option<M::BodyOwner>) -> Self {
+        Self {
+            inner: BodyInner::Boxed { body },
+            owner,
+        }
+    }
+
+    pub(crate) fn into_box_parts(self) -> (M::BoxBody, Option<M::BodyOwner>) {
+        let body = match self.inner {
+            BodyInner::Incoming { body } => M::box_send_body(body),
+            BodyInner::Boxed { body } => body,
+        };
+        (body, self.owner)
+    }
+
     pub(crate) fn take_owner_storage(&mut self) -> Option<M::BodyOwner> {
         self.owner.take()
     }
@@ -153,32 +184,13 @@ impl ResponseBody<SendMode> {
         self.owner.as_ref()?.0.channel_receiver()
     }
 
-    pub(crate) fn from_incoming(incoming: hyper::body::Incoming) -> Self {
-        Self {
-            inner: SendResponseInner(SendBodyInner::Incoming {
-                body: IncomingBody(incoming),
-            }),
-            owner: None,
-        }
+    pub(crate) fn with_owner(body: BoxBodySend, owner: Option<SendObservationHandle>) -> Self {
+        Self::with_owner_storage(body, owner.map(SendBodyOwner))
     }
 
-    pub(crate) fn from_boxed(body: RequestBodySend) -> Self {
-        Self::with_owner(body, None)
-    }
-
-    pub(crate) fn with_owner(body: RequestBodySend, owner: Option<SendObservationHandle>) -> Self {
-        Self {
-            inner: SendResponseInner(SendBodyInner::Boxed { body }),
-            owner: owner.map(SendBodyOwner),
-        }
-    }
-
-    pub(crate) fn into_parts(self) -> (RequestBodySend, Option<SendObservationHandle>) {
-        let body = match self.inner.0 {
-            SendBodyInner::Incoming { body } => body.boxed_unsync(),
-            SendBodyInner::Boxed { body } => body,
-        };
-        (body, self.owner.map(|owner| owner.0))
+    pub(crate) fn into_parts(self) -> (BoxBodySend, Option<SendObservationHandle>) {
+        let (body, owner) = self.into_box_parts();
+        (body, owner.map(|owner| owner.0))
     }
 
     pub(crate) fn set_owner(&mut self, owner: SendObservationHandle) {
@@ -192,26 +204,13 @@ impl ResponseBody<LocalMode> {
         self.owner.as_ref()?.0.channel_receiver()
     }
 
-    #[cfg(test)]
-    pub(crate) fn from_inner(inner: RequestBodyLocal) -> Self {
-        Self {
-            inner: LocalResponseInner(inner),
-            owner: None,
-        }
+    pub(crate) fn with_owner(body: BoxBodyLocal, owner: Option<LocalObservationHandle>) -> Self {
+        Self::with_owner_storage(body, owner.map(LocalBodyOwner))
     }
 
-    pub(crate) fn with_local_owner(
-        inner: RequestBodyLocal,
-        owner: Option<LocalObservationHandle>,
-    ) -> Self {
-        Self {
-            inner: LocalResponseInner(inner),
-            owner: owner.map(LocalBodyOwner),
-        }
-    }
-
-    pub(crate) fn into_parts(self) -> (RequestBodyLocal, Option<LocalObservationHandle>) {
-        (self.inner.0, self.owner.map(|owner| owner.0))
+    pub(crate) fn into_parts(self) -> (BoxBodyLocal, Option<LocalObservationHandle>) {
+        let (body, owner) = self.into_box_parts();
+        (body, owner.map(|owner| owner.0))
     }
 
     pub(crate) fn set_owner(&mut self, owner: LocalObservationHandle) {
@@ -262,7 +261,7 @@ impl<M: ExecutionMode> http_body::Body for ResponseBody<M> {
     }
 }
 
-impl http_body::Body for SendBodyInner {
+impl<B: http_body::Body<Data = Bytes, Error = AioductError>> http_body::Body for BodyInner<B> {
     type Data = Bytes;
     type Error = AioductError;
 
@@ -272,8 +271,8 @@ impl http_body::Body for SendBodyInner {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<http_body::Frame<Bytes>, AioductError>>> {
         match self.project() {
-            SendBodyInnerProj::Incoming { body } => body.poll_frame(cx),
-            SendBodyInnerProj::Boxed { body } => body.poll_frame(cx),
+            BodyInnerProj::Incoming { body } => body.poll_frame(cx),
+            BodyInnerProj::Boxed { body } => body.poll_frame(cx),
         }
     }
 
@@ -320,19 +319,8 @@ impl<B> std::fmt::Debug for Response<B> {
     }
 }
 
-impl Response {
-    pub(crate) fn new(inner: http::Response<ResponseBody>, url: Uri) -> Self {
-        Self {
-            inner,
-            pending_upgrade: None,
-            url,
-            remote_addr: None,
-            tls_info: None,
-            fragment: None,
-        }
-    }
-
-    pub(crate) fn from_boxed(inner: http::Response<RequestBodySend>, url: Uri) -> Self {
+impl<M: ExecutionMode> Response<ResponseBody<M>> {
+    pub(crate) fn from_boxed(inner: http::Response<M::BoxBody>, url: Uri) -> Self {
         let (parts, body) = inner.into_parts();
         Self {
             inner: http::Response::from_parts(parts, ResponseBody::from_boxed(body)),
@@ -355,6 +343,17 @@ impl Response {
 // ── Methods available for all body types ─────────────────────────────────────
 
 impl<B> Response<B> {
+    pub(crate) fn new(inner: http::Response<B>, url: Uri) -> Self {
+        Self {
+            inner,
+            pending_upgrade: None,
+            url,
+            remote_addr: None,
+            tls_info: None,
+            fragment: None,
+        }
+    }
+
     pub(crate) fn run_hook_preserving_upgrade(&mut self, hook: impl FnOnce(&mut Self)) {
         // A hook can replace the entire response.
         let pending_upgrade = self.pending_upgrade.take();
@@ -555,25 +554,12 @@ impl<B: http_body::Body<Data = Bytes, Error = AioductError>> Response<B> {
         (parts, body, meta)
     }
 
-    pub(crate) async fn into_drained_body(self) -> Result<Response, AioductError> {
-        let (parts, body, meta) = self.into_meta_parts();
-        body.collect().await?;
-        let empty = http_body_util::Empty::<Bytes>::new()
-            .map_err(|never| match never {})
-            .boxed_unsync();
-        Ok(meta.into_response(parts, ResponseBody::from_boxed(empty)))
-    }
-
-    pub(crate) async fn into_drained_body_local(
+    pub(crate) async fn into_drained_body<M: ExecutionMode>(
         self,
-    ) -> Result<Response<ResponseBody<LocalMode>>, AioductError> {
+    ) -> Result<Response<ResponseBody<M>>, AioductError> {
         let (parts, body, meta) = self.into_meta_parts();
         body.collect().await?;
-        let empty = http_body_util::Empty::<Bytes>::new().map_err(|never| match never {});
-        Ok(meta.into_response(
-            parts,
-            ResponseBody::<LocalMode>::with_local_owner(Box::pin(empty), None),
-        ))
+        Ok(meta.into_response(parts, ResponseBody::from_boxed(M::empty_body())))
     }
 
     async fn collect_buffered_with_limit(
@@ -629,32 +615,16 @@ impl<B: http_body::Body<Data = Bytes, Error = AioductError>> Response<B> {
         }
     }
 
-    pub(crate) async fn into_buffered_with_limit(
+    pub(crate) async fn into_buffered_with_limit<M: ExecutionMode>(
         self,
         max_bytes: usize,
         operation: &str,
-    ) -> Result<(Response, Bytes), AioductError> {
+    ) -> Result<(Response<ResponseBody<M>>, Bytes), AioductError> {
         let (parts, body_bytes, trailers, meta) = self
             .collect_buffered_with_limit(max_bytes, operation)
             .await?;
-        let buffered_body = BufferedBody::new(body_bytes.clone(), trailers).boxed_unsync();
+        let buffered_body = M::box_send_body(BufferedBody::new(body_bytes.clone(), trailers));
         let response = meta.into_response(parts, ResponseBody::from_boxed(buffered_body));
-        Ok((response, body_bytes))
-    }
-
-    pub(crate) async fn into_buffered_with_limit_local(
-        self,
-        max_bytes: usize,
-        operation: &str,
-    ) -> Result<(Response<ResponseBody<LocalMode>>, Bytes), AioductError> {
-        let (parts, body_bytes, trailers, meta) = self
-            .collect_buffered_with_limit(max_bytes, operation)
-            .await?;
-        let buffered_body = BufferedBody::new(body_bytes.clone(), trailers);
-        let response = meta.into_response(
-            parts,
-            ResponseBody::<LocalMode>::with_local_owner(Box::pin(buffered_body), None),
-        );
         Ok((response, body_bytes))
     }
 

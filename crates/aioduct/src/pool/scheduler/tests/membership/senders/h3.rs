@@ -167,7 +167,7 @@ async fn accept(peer: &mut Peer, path: &str) -> H3RequestStream {
 async fn send(mut conn: Connection, path: &str, body: RequestBody) -> Response {
     let uri: http::Uri = format!("https://localhost/{path}").parse().unwrap();
     let request = http::Request::post(&uri)
-        .body(body.into_hyper_body())
+        .body(body.into_box_body::<crate::mode::SendMode>())
         .unwrap();
     let Some(ActiveStreamPermit::H3(lease)) = conn.take_active_stream_permit() else {
         panic!("expected a reserved exchange");

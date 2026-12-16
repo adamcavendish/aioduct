@@ -315,7 +315,7 @@ fn compio_h2_close_disposes_local_bodies_and_io_with_live_sender_clones() {
             unreachable!()
         };
         for _ in 0..16 {
-            let body: crate::body::RequestBodyLocal = Box::pin(PendingBody {
+            let body: crate::body::BoxBodyLocal = Box::pin(PendingBody {
                 _payload: Dropped(bodies_disposed.clone()),
             });
             drop(

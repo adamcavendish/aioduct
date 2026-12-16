@@ -7,9 +7,9 @@ pub(crate) use coalescing::{AliasAdmission, AliasResolution, AliasRoute};
 mod h2_exchange;
 mod tcp_wait;
 use h2_exchange::ExchangeBudget;
-pub(crate) use h2_exchange::H2Body;
 #[cfg(all(feature = "http3", feature = "rustls"))]
 pub(crate) use h2_exchange::H3Lease;
+pub(crate) use h2_exchange::{H2Body, H2Response};
 pub(crate) use tcp_wait::{TcpAdmission, TcpReuse};
 
 // TCP dispatch and exclusive H1 handoff share the same physical records.
@@ -1670,7 +1670,7 @@ mod tests_reaper_lifecycle;
 #[cfg(test)]
 mod tests_sync {
     use super::*;
-    use crate::body::RequestBodySend;
+    use crate::body::BoxBodySend;
 
     fn key(host: &str) -> PoolKey {
         PoolKey::new(
@@ -1681,7 +1681,7 @@ mod tests_sync {
 
     #[test]
     fn checkout_returns_none_on_empty_pool() {
-        let pool = ConnectionPool::<RequestBodySend>::new()
+        let pool = ConnectionPool::<BoxBodySend>::new()
             .without_reaper()
             .with_max_idle_per_host(8)
             .with_idle_timeout(Duration::from_secs(30));
@@ -1692,7 +1692,7 @@ mod tests_sync {
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
     fn checkout_returns_none_on_poisoned_mutex() {
-        let pool = ConnectionPool::<RequestBodySend>::new()
+        let pool = ConnectionPool::<BoxBodySend>::new()
             .without_reaper()
             .with_max_idle_per_host(8)
             .with_idle_timeout(Duration::from_secs(30));
@@ -1718,7 +1718,7 @@ mod tests_sync {
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
     fn checkout_coalesced_returns_none_on_poisoned_mutex() {
-        let pool = ConnectionPool::<RequestBodySend>::new()
+        let pool = ConnectionPool::<BoxBodySend>::new()
             .without_reaper()
             .with_max_idle_per_host(8)
             .with_idle_timeout(Duration::from_secs(30));

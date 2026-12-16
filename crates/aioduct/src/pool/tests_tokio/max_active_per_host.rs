@@ -3,7 +3,7 @@ use super::*;
 #[tokio::test]
 async fn max_active_per_host_blocks_when_at_cap() {
     let max_active = std::num::NonZeroUsize::new(1).unwrap();
-    let pool = ConnectionPool::<RequestBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::new()
         .without_reaper()
         .with_max_idle_per_host(8)
         .with_idle_timeout(Duration::from_secs(30))
@@ -30,7 +30,7 @@ async fn max_active_per_host_blocks_when_at_cap() {
 #[tokio::test]
 async fn checkin_frees_active_slot() {
     let max_active = std::num::NonZeroUsize::new(1).unwrap();
-    let pool = ConnectionPool::<RequestBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::new()
         .without_reaper()
         .with_max_idle_per_host(8)
         .with_idle_timeout(Duration::from_secs(30))
@@ -59,7 +59,7 @@ async fn checkin_frees_active_slot() {
 #[tokio::test]
 async fn drop_frees_active_slot() {
     let max_active = std::num::NonZeroUsize::new(1).unwrap();
-    let pool = ConnectionPool::<RequestBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::new()
         .without_reaper()
         .with_max_idle_per_host(8)
         .with_idle_timeout(Duration::from_secs(30))
@@ -83,7 +83,7 @@ async fn drop_frees_active_slot() {
 
 #[test]
 fn max_active_per_host_none_means_unlimited() {
-    let pool = ConnectionPool::<RequestBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::new()
         .without_reaper()
         .with_max_idle_per_host(8)
         .with_idle_timeout(Duration::from_secs(30));
@@ -96,7 +96,7 @@ fn max_active_per_host_none_means_unlimited() {
 #[test]
 fn max_active_per_host_zero_disables_cap() {
     // Passing 0 to the builder setter results in None (via NonZeroUsize::new(0))
-    let pool = ConnectionPool::<RequestBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::new()
         .without_reaper()
         .with_max_idle_per_host(8)
         .with_idle_timeout(Duration::from_secs(30))
@@ -108,7 +108,7 @@ fn max_active_per_host_zero_disables_cap() {
 #[tokio::test]
 async fn per_host_isolation() {
     let max_active = std::num::NonZeroUsize::new(1).unwrap();
-    let pool = ConnectionPool::<RequestBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::new()
         .without_reaper()
         .with_max_idle_per_host(8)
         .with_idle_timeout(Duration::from_secs(30))

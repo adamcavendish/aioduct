@@ -1,7 +1,7 @@
 use super::*;
-use crate::body::RequestBodySend;
+use crate::body::BoxBodySend;
 
-type Core = HttpEngineCore<RequestBodySend>;
+type Core = HttpEngineCore<BoxBodySend>;
 
 #[test]
 fn is_stale_io_connection_reset() {
@@ -164,7 +164,7 @@ async fn connection_protocol_returns_h1_for_h1_connection() {
         let _ = conn.await;
     });
 
-    let pooled: PooledConnection<RequestBodySend> = PooledConnection::new_h1(sender);
+    let pooled: PooledConnection<BoxBodySend> = PooledConnection::new_h1(sender);
     assert_eq!(pooled.version(), http::Version::HTTP_11,);
 }
 
@@ -204,7 +204,7 @@ async fn connection_protocol_returns_h2_for_h2_connection() {
         let _ = conn.await;
     });
 
-    let pooled: PooledConnection<RequestBodySend> = PooledConnection::new_h2(sender);
+    let pooled: PooledConnection<BoxBodySend> = PooledConnection::new_h2(sender);
     assert_eq!(pooled.version(), http::Version::HTTP_2,);
 }
 
@@ -371,7 +371,7 @@ async fn bytes_sent_uses_content_length_header_for_streaming_body() {
     let stream_body = futures_util::stream::iter(vec![Ok::<_, crate::error::AioductError>(
         hyper::body::Frame::data(bytes::Bytes::from("hello streaming world")),
     )]);
-    let body: RequestBodySend = http_body_util::StreamBody::new(stream_body).boxed_unsync();
+    let body: BoxBodySend = http_body_util::StreamBody::new(stream_body).boxed_unsync();
 
     assert!(
         http_body::Body::size_hint(&body).exact().is_none(),
@@ -385,7 +385,7 @@ async fn bytes_sent_uses_content_length_header_for_streaming_body() {
         .unwrap();
 
     let uri: http::Uri = "http://example.com/upload".parse().unwrap();
-    let _ = Core::send_on_connection(
+    let _ = Core::send_on_connection::<crate::mode::SendMode, _>(
         &mut pooled,
         request,
         uri,
@@ -406,7 +406,7 @@ fn empty_response(status: u16, headers: &[(&str, &str)]) -> Response {
     for (k, v) in headers {
         builder = builder.header(*k, *v);
     }
-    let body: crate::body::RequestBodySend = http_body_util::Empty::new()
+    let body: crate::body::BoxBodySend = http_body_util::Empty::new()
         .map_err(|never| match never {})
         .boxed_unsync();
     let inner = builder

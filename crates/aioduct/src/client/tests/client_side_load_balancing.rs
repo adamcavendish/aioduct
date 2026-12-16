@@ -509,7 +509,7 @@ fn blocking_clones_honor_load_balancing() {
 async fn tokio_withdrawal_before_first_claim_reselects_without_submitting_the_body() {
     use std::sync::{Arc, Mutex};
 
-    use crate::body::RequestBodySend;
+    use crate::body::BoxBodySend;
     use crate::endpoint_discovery::membership::Member;
     use crate::pool::{MemberPublisher, PoolOrigin};
     use crate::{
@@ -522,7 +522,7 @@ async fn tokio_withdrawal_before_first_claim_reselects_without_submitting_the_bo
     #[derive(Clone)]
     struct Replace {
         after_handshake: bool,
-        publisher: Arc<Mutex<Option<MemberPublisher<RequestBodySend>>>>,
+        publisher: Arc<Mutex<Option<MemberPublisher<BoxBodySend>>>>,
         replacement: Member,
     }
 

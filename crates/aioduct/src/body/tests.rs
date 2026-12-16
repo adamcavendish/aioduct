@@ -14,7 +14,7 @@ fn buffered(data: &[u8]) -> RequestBody {
 }
 
 fn streaming() -> RequestBody {
-    let body: RequestBodySend = http_body_util::Empty::new()
+    let body: BoxBodySend = http_body_util::Empty::new()
         .map_err(|never| match never {})
         .boxed_unsync();
     RequestBody::Streaming(body)
@@ -74,7 +74,7 @@ fn delayed_send_upload_completion_keeps_its_original_attempt() {
     let body = http_body_util::Full::new(Bytes::from_static(b"source"))
         .map_err(|never| match never {})
         .boxed_unsync();
-    let mut source = ObservedRequestBodySend::new(body, handle.attempt_observer().unwrap());
+    let mut source = ObservedRequestBody::new(body, handle.attempt_observer().unwrap());
     counter.started(); // A later attempt can begin before this source finishes.
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
     assert!(matches!(
@@ -99,10 +99,10 @@ fn delayed_local_upload_completion_keeps_its_original_attempt() {
     .unwrap();
     let counter = handle.attempt_counter().unwrap();
     counter.started();
-    let body: RequestBodyLocal = Box::pin(
+    let body: BoxBodyLocal = Box::pin(
         http_body_util::Full::new(Bytes::from_static(b"source")).map_err(|never| match never {}),
     );
-    let mut source = ObservedRequestBodyLocal::new(body, handle.attempt_observer().unwrap());
+    let mut source = ObservedRequestBody::new(body, handle.attempt_observer().unwrap());
     counter.started();
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
     assert!(matches!(
@@ -128,8 +128,8 @@ impl SendBodyObserver for SendEndRecorder {
     }
 }
 
-fn observed_send_body(body: RequestBodySend, ends: Arc<Mutex<Vec<BodyEnd>>>) -> ResponseBody {
-    ResponseBody::with_owner(
+fn observed_send_body(body: BoxBodySend, ends: Arc<Mutex<Vec<BodyEnd>>>) -> ResponseBody {
+    ResponseBody::<crate::mode::SendMode>::with_owner(
         body,
         Some(SendObservationHandle::new(Arc::new(SendEndRecorder(ends)))),
     )
@@ -190,7 +190,7 @@ fn observed_local_body(
     body: impl http_body::Body<Data = Bytes, Error = crate::error::AioductError> + 'static,
     ends: Rc<RefCell<Vec<LocalBodyEnd>>>,
 ) -> ResponseBody<LocalMode> {
-    ResponseBody::<LocalMode>::with_local_owner(
+    ResponseBody::<LocalMode>::with_owner(
         Box::pin(body),
         Some(LocalObservationHandle::new(Rc::new(LocalEndRecorder(ends)))),
     )
@@ -346,7 +346,7 @@ fn from_static_bytes() {
 
 #[test]
 fn from_hyper_body_is_streaming() {
-    let hyper_body: RequestBodySend = http_body_util::Empty::new()
+    let hyper_body: BoxBodySend = http_body_util::Empty::new()
         .map_err(|never| match never {})
         .boxed_unsync();
     let body: RequestBody = hyper_body.into();
@@ -369,7 +369,7 @@ fn debug_streaming() {
 
 #[test]
 fn body_stream_debug() {
-    let hyper_body: RequestBodySend = http_body_util::Empty::new()
+    let hyper_body: BoxBodySend = http_body_util::Empty::new()
         .map_err(|never| match never {})
         .boxed_unsync();
     let stream = BodyStream::new(hyper_body);
@@ -379,7 +379,7 @@ fn body_stream_debug() {
 
 #[tokio::test]
 async fn body_stream_empty_returns_none() {
-    let hyper_body: RequestBodySend = http_body_util::Empty::new()
+    let hyper_body: BoxBodySend = http_body_util::Empty::new()
         .map_err(|never| match never {})
         .boxed_unsync();
     let mut stream = BodyStream::new(hyper_body);
@@ -388,7 +388,7 @@ async fn body_stream_empty_returns_none() {
 
 #[tokio::test]
 async fn body_stream_with_data() {
-    let hyper_body: RequestBodySend = http_body_util::Full::new(Bytes::from("hello"))
+    let hyper_body: BoxBodySend = http_body_util::Full::new(Bytes::from("hello"))
         .map_err(|never| match never {})
         .boxed_unsync();
     let mut stream = BodyStream::new(hyper_body);
@@ -399,7 +399,7 @@ async fn body_stream_with_data() {
 
 #[tokio::test]
 async fn body_stream_done_stays_none() {
-    let hyper_body: RequestBodySend = http_body_util::Empty::new()
+    let hyper_body: BoxBodySend = http_body_util::Empty::new()
         .map_err(|never| match never {})
         .boxed_unsync();
     let mut stream = BodyStream::new(hyper_body);
@@ -410,7 +410,7 @@ async fn body_stream_done_stays_none() {
 #[test]
 fn into_local_body_buffered() {
     let body = buffered(b"local_test");
-    let local = body.into_local_body();
+    let local = body.into_box_body::<LocalMode>();
     // Verify it's a valid body by checking size_hint
     use http_body::Body;
     let hint = local.size_hint();
@@ -420,7 +420,7 @@ fn into_local_body_buffered() {
 #[test]
 fn into_local_body_streaming() {
     let body = streaming();
-    let local = body.into_local_body();
+    let local = body.into_box_body::<LocalMode>();
     // Streaming empty body has size 0
     use http_body::Body;
     let hint = local.size_hint();
@@ -452,7 +452,7 @@ async fn body_stream_error_propagates_and_marks_done() {
         }
     }
 
-    let hyper_body: RequestBodySend = ErrorAfterFirst { sent: false }.boxed_unsync();
+    let hyper_body: BoxBodySend = ErrorAfterFirst { sent: false }.boxed_unsync();
     let mut stream = BodyStream::new(hyper_body);
 
     // First call should return the error
@@ -499,7 +499,7 @@ async fn body_stream_skips_non_data_frames() {
         }
     }
 
-    let hyper_body: RequestBodySend = TrailerThenData { state: 0 }.boxed_unsync();
+    let hyper_body: BoxBodySend = TrailerThenData { state: 0 }.boxed_unsync();
     let mut stream = BodyStream::new(hyper_body);
 
     // The trailers frame should be skipped, only data returned
@@ -543,7 +543,7 @@ async fn body_stream_exposes_trailers_after_drain() {
         }
     }
 
-    let body: RequestBodySend = DataThenTrailer { state: 0 }.boxed_unsync();
+    let body: BoxBodySend = DataThenTrailer { state: 0 }.boxed_unsync();
     let mut stream = BodyStream::new(body);
 
     // Trailers are not available until the body is fully drained.
@@ -558,7 +558,7 @@ async fn body_stream_exposes_trailers_after_drain() {
 
 #[tokio::test]
 async fn body_stream_no_trailers_stays_none() {
-    let body: RequestBodySend = http_body_util::Full::new(Bytes::from("no trailers"))
+    let body: BoxBodySend = http_body_util::Full::new(Bytes::from("no trailers"))
         .map_err(|never| match never {})
         .boxed_unsync();
     let mut stream = BodyStream::new(body);
@@ -596,7 +596,7 @@ async fn body_stream_skips_empty_data_frames() {
         }
     }
 
-    let hyper_body: RequestBodySend = EmptyThenData { state: 0 }.boxed_unsync();
+    let hyper_body: BoxBodySend = EmptyThenData { state: 0 }.boxed_unsync();
     let mut stream = BodyStream::new(hyper_body);
 
     // Only the non-empty chunk is yielded.
@@ -612,7 +612,7 @@ async fn body_stream_skips_empty_data_frames() {
 
 #[tokio::test]
 async fn body_stream_without_observer_still_works() {
-    let hyper_body: RequestBodySend = http_body_util::Full::new(Bytes::from("no observer"))
+    let hyper_body: BoxBodySend = http_body_util::Full::new(Bytes::from("no observer"))
         .map_err(|never| match never {})
         .boxed_unsync();
     let mut stream = BodyStream::new(hyper_body);
@@ -649,7 +649,7 @@ async fn body_stream_empty_with_only_trailers() {
         }
     }
 
-    let hyper_body: RequestBodySend = TrailersOnlyBody { sent: false }.boxed_unsync();
+    let hyper_body: BoxBodySend = TrailersOnlyBody { sent: false }.boxed_unsync();
     let mut stream = BodyStream::new(hyper_body);
 
     // No data frames — next() returns None without panicking
@@ -693,7 +693,7 @@ fn body_stream_local_skips_trailers() {
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let local_body =
-            ResponseBody::<LocalMode>::from_inner(Box::pin(TrailerThenData { state: 0 }));
+            ResponseBody::<LocalMode>::from_boxed(Box::pin(TrailerThenData { state: 0 }));
         let mut stream = BodyStream::<LocalMode>::from_response_body(local_body);
 
         // The trailers frame should be skipped, only data returned
@@ -735,7 +735,7 @@ fn body_stream_local_skips_empty_data_frames() {
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let local_body =
-            ResponseBody::<LocalMode>::from_inner(Box::pin(EmptyThenData { state: 0 }));
+            ResponseBody::<LocalMode>::from_boxed(Box::pin(EmptyThenData { state: 0 }));
         let mut stream = BodyStream::<LocalMode>::from_response_body(local_body);
 
         let chunk = stream.next().await.unwrap().unwrap();
@@ -745,45 +745,4 @@ fn body_stream_local_skips_empty_data_frames() {
             "empty data frames must not be yielded as empty chunks"
         );
     });
-}
-
-#[test]
-fn local_observation_handle_from_send_preserves_awaiting_handoff() {
-    let ends = Arc::new(Mutex::new(Vec::new()));
-    let mut send_handle = SendObservationHandle::new(Arc::new(SendEndRecorder(ends.clone())));
-    send_handle.await_handoff();
-
-    let local_handle = LocalObservationHandle::from_send(send_handle);
-    // Complete must be suppressed while awaiting handoff, allowing HandedOff to fire.
-    local_handle.finish(BodyEnd::Complete);
-    assert!(ends.lock().unwrap().is_empty());
-    local_handle.handoff();
-    drop(local_handle);
-    assert_eq!(*ends.lock().unwrap(), vec![BodyEnd::HandedOff]);
-}
-
-#[test]
-fn local_observation_handle_from_send_discard_suppresses_abandonment() {
-    let ends = Arc::new(Mutex::new(Vec::new()));
-    let send_handle = SendObservationHandle::new(Arc::new(SendEndRecorder(ends.clone())));
-    let local_handle = LocalObservationHandle::from_send(send_handle);
-    local_handle.discard();
-    drop(local_handle);
-    assert!(ends.lock().unwrap().is_empty());
-}
-
-#[test]
-fn local_observation_handle_from_send_preserves_already_terminal() {
-    let ends = Arc::new(Mutex::new(Vec::new()));
-    let send_handle = SendObservationHandle::new(Arc::new(SendEndRecorder(ends.clone())));
-    send_handle.finish(BodyEnd::Complete);
-    assert_eq!(*ends.lock().unwrap(), vec![BodyEnd::Complete]);
-
-    let local_handle = LocalObservationHandle::from_send(send_handle);
-    assert!(local_handle.is_terminal());
-    local_handle.finish(BodyEnd::Complete);
-    local_handle.fail(&AioductError::Other("late".into()));
-    local_handle.handoff();
-    drop(local_handle);
-    assert_eq!(*ends.lock().unwrap(), vec![BodyEnd::Complete]);
 }

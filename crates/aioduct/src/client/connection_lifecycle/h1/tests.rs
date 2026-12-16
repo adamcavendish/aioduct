@@ -11,7 +11,7 @@ use futures_channel::mpsc;
 use http_body_util::{BodyExt, Full, StreamBody};
 
 use super::{AfterResponse, H1Return, LocalH1Returns, SendH1Returns};
-use crate::body::{RequestBodyLocal, RequestBodySend};
+use crate::body::{BoxBodyLocal, BoxBodySend};
 use crate::pool::{ConnectionPool, PoolKey, PooledConnection};
 use crate::response::{Response, ResponseBody};
 use crate::runtime::task_group::TaskGroup;
@@ -59,7 +59,7 @@ impl RuntimeLocal for CountingRuntime {
 }
 
 fn non_empty_response(payload: &'static [u8]) -> Response {
-    let body: RequestBodySend = Full::new(Bytes::from_static(payload))
+    let body: BoxBodySend = Full::new(Bytes::from_static(payload))
         .map_err(|never| match never {})
         .boxed_unsync();
     let inner = http::Response::new(ResponseBody::from_boxed(body));
@@ -135,7 +135,7 @@ async fn send_h1_response_finishes_outside_establishing_runtime_when_upload_lags
 
     let (body_tx, body_rx) =
         mpsc::unbounded::<Result<http_body::Frame<Bytes>, crate::AioductError>>();
-    let request_body: RequestBodySend = StreamBody::new(body_rx).boxed_unsync();
+    let request_body: BoxBodySend = StreamBody::new(body_rx).boxed_unsync();
     let request = http::Request::post("/upload")
         .header(http::header::HOST, "example.com")
         .header(http::header::TRANSFER_ENCODING, "chunked")
@@ -143,12 +143,12 @@ async fn send_h1_response_finishes_outside_establishing_runtime_when_upload_lags
         .unwrap();
 
     let raw = sender.send_request(request).await.unwrap();
-    let resp = Response::new(
+    let resp: Response = Response::new(
         raw.map(ResponseBody::from_incoming),
         "http://example.com/upload".parse().unwrap(),
     );
 
-    let pool = ConnectionPool::<RequestBodySend>::new();
+    let pool = ConnectionPool::<BoxBodySend>::new();
     let key = PoolKey::new(http::uri::Scheme::HTTP, "example.com:80".parse().unwrap());
     let exchange = H1Return {
         pool: pool.clone(),
@@ -162,7 +162,7 @@ async fn send_h1_response_finishes_outside_establishing_runtime_when_upload_lags
 
     let returns = SendH1Returns::default();
     let deferred = returns.sender::<TokioRuntime>();
-    let resp = exchange.attach_send_body(resp, Some(deferred), false);
+    let resp = exchange.attach_body(resp, Some(deferred), false);
 
     // Consume the response body on an OS thread with NO Tokio runtime context.
     let bytes = std::thread::spawn(move || smol::block_on(resp.bytes()))
@@ -219,7 +219,7 @@ async fn early_h1_body_drop_closes_task_group_without_checkin() {
         tokio::spawn(task);
     }
 
-    let pool = ConnectionPool::<RequestBodySend>::new();
+    let pool = ConnectionPool::<BoxBodySend>::new();
     let key = PoolKey::new(http::uri::Scheme::HTTP, "example.com:80".parse().unwrap());
     let mut pooled = PooledConnection::new_h1(sender);
     pooled.task_group = Some(group.clone());
@@ -229,7 +229,7 @@ async fn early_h1_body_drop_closes_task_group_without_checkin() {
         after_response: AfterResponse::Reuse(key.clone()),
         connection: pooled,
     };
-    let resp = exchange.attach_send_body(non_empty_response(b"partial"), None, true);
+    let resp = exchange.attach_body(non_empty_response(b"partial"), None, true);
 
     drop(resp);
     assert!(group.is_closing());
@@ -242,7 +242,7 @@ async fn local_h1_returns_reuses_single_worker_across_sequential_responses() {
     LOCAL_TASKS.with(|tasks| tasks.borrow_mut().clear());
 
     let returns = LocalH1Returns::default();
-    let pool = ConnectionPool::<RequestBodyLocal>::new();
+    let pool = ConnectionPool::<BoxBodyLocal>::new();
 
     for _ in 0..3 {
         let (client_io, _server_io) = tokio::io::duplex(4096);
@@ -254,9 +254,15 @@ async fn local_h1_returns_reuses_single_worker_across_sequential_responses() {
             after_response: AfterResponse::Close,
             connection: PooledConnection::new_h1(sender),
         };
-        let resp = returns.attach::<CountingRuntime>(exchange, non_empty_response(b"ok"));
+        let deferred = returns.sender::<CountingRuntime>();
+        let body: BoxBodyLocal =
+            Box::pin(Full::new(Bytes::from_static(b"ok")).map_err(|never| match never {}));
+        let local_resp = Response::new(
+            http::Response::new(ResponseBody::<crate::mode::LocalMode>::from_boxed(body)),
+            "http://example.com/".parse().unwrap(),
+        );
+        let resp = exchange.attach_body(local_resp, Some(deferred), true);
         assert_eq!(resp.bytes().await.unwrap(), Bytes::from_static(b"ok"));
-        returns.flush::<CountingRuntime>();
     }
 
     assert_eq!(
@@ -282,8 +288,8 @@ async fn setup_gated_h1_exchange(
     response_bytes: &'static [u8],
 ) -> (
     Response,
-    H1Return<RequestBodySend>,
-    ConnectionPool<RequestBodySend>,
+    H1Return<BoxBodySend>,
+    ConnectionPool<BoxBodySend>,
     PoolKey,
     TaskGroup,
     mpsc::UnboundedSender<Result<http_body::Frame<Bytes>, crate::AioductError>>,
@@ -320,7 +326,7 @@ async fn setup_gated_h1_exchange(
 
     let (body_tx, body_rx) =
         mpsc::unbounded::<Result<http_body::Frame<Bytes>, crate::AioductError>>();
-    let request_body: RequestBodySend = StreamBody::new(body_rx).boxed_unsync();
+    let request_body: BoxBodySend = StreamBody::new(body_rx).boxed_unsync();
     let request = http::Request::post("/gated")
         .header(http::header::HOST, "example.com")
         .header(http::header::TRANSFER_ENCODING, "chunked")
@@ -333,7 +339,7 @@ async fn setup_gated_h1_exchange(
         "http://example.com/gated".parse().unwrap(),
     );
 
-    let pool = ConnectionPool::<RequestBodySend>::new();
+    let pool = ConnectionPool::<BoxBodySend>::new();
     let key = PoolKey::new(http::uri::Scheme::HTTP, "example.com:80".parse().unwrap());
     let mut pooled = PooledConnection::new_h1(sender);
     pooled.task_group = Some(group.clone());
@@ -359,7 +365,7 @@ async fn send_h1_body_waits_for_driver_ready_before_eof_when_enabled() {
     )
     .await;
 
-    let mut body = exchange.attach_send_body(resp, None, true).into_body();
+    let mut body = exchange.attach_body(resp, None, true).into_body();
     let frame = body.frame().await.unwrap().unwrap();
     assert_eq!(frame.into_data().unwrap(), Bytes::from_static(b"done"));
     assert!(
@@ -405,7 +411,7 @@ async fn send_h1_chunked_body_waits_for_driver_ready_on_eof_none() {
     )
     .await;
 
-    let mut body = exchange.attach_send_body(resp, None, true).into_body();
+    let mut body = exchange.attach_body(resp, None, true).into_body();
     let frame = body.frame().await.unwrap().unwrap();
     assert_eq!(frame.into_data().unwrap(), Bytes::from_static(b"done"));
     assert!(pool.checkout(&key).is_none());
@@ -438,9 +444,7 @@ async fn send_h1_body_drop_after_final_frame_defers_pending_checkin() {
 
     let returns = SendH1Returns::default();
     let deferred = returns.sender::<TokioRuntime>();
-    let mut body = exchange
-        .attach_send_body(resp, Some(deferred), true)
-        .into_body();
+    let mut body = exchange.attach_body(resp, Some(deferred), true).into_body();
     let frame = body.frame().await.unwrap().unwrap();
     assert_eq!(frame.into_data().unwrap(), Bytes::from_static(b"done"));
 
@@ -500,7 +504,7 @@ async fn h1_request_close_closes_without_checkin_even_when_response_says_keep_al
         "AfterResponse::Close must close immediately after response without waiting on upload"
     );
 
-    let resp = exchange.attach_send_body(resp, None, false);
+    let resp = exchange.attach_body(resp, None, false);
     assert_eq!(resp.bytes().await.unwrap(), Bytes::from_static(b"done"));
     assert!(
         client.core.pool.checkout(&key).is_none(),
@@ -539,7 +543,7 @@ async fn h1_response_close_closes_without_checkin_even_when_upload_is_unfinished
         "AfterResponse::Close must close immediately after response without waiting on upload"
     );
 
-    let resp = exchange.attach_send_body(resp, None, false);
+    let resp = exchange.attach_body(resp, None, false);
     assert_eq!(resp.bytes().await.unwrap(), Bytes::from_static(b"done"));
     assert!(
         client.core.pool.checkout(&key).is_none(),
@@ -548,4 +552,101 @@ async fn h1_response_close_closes_without_checkin_even_when_upload_is_unfinished
 
     driver.abort();
     server.abort();
+}
+
+#[tokio::test]
+async fn local_h1_body_waits_for_driver_ready_before_eof_and_checks_in_incoming() {
+    use http_body::Body as _;
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+            let server = tokio::task::spawn_local(async move {
+                let mut io = server_io;
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = [0u8; 4096];
+                let _ = io.read(&mut buf).await.unwrap();
+                io.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\ndone",
+                )
+                .await
+                .unwrap();
+                io.flush().await.unwrap();
+                while let Ok(n) = io.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                }
+            });
+
+            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(client_io))
+                .await
+                .expect("h1 handshake");
+            let group = TaskGroup::default();
+            let tracked = group.track(async move {
+                let _ = conn.await;
+            });
+            let driver = tokio::task::spawn_local(async move {
+                if let Some(task) = tracked {
+                    task.await;
+                }
+            });
+
+            let (body_tx, body_rx) =
+                mpsc::unbounded::<Result<http_body::Frame<Bytes>, crate::AioductError>>();
+            let request_body: BoxBodyLocal = Box::pin(StreamBody::new(body_rx));
+            let request = http::Request::post("/local-gated")
+                .header(http::header::HOST, "example.com")
+                .header(http::header::TRANSFER_ENCODING, "chunked")
+                .body(request_body)
+                .unwrap();
+
+            let raw = sender.send_request(request).await.unwrap();
+            let resp: Response<ResponseBody<crate::mode::LocalMode>> = Response::new(
+                raw.map(ResponseBody::<crate::mode::LocalMode>::from_incoming),
+                "http://example.com/local-gated".parse().unwrap(),
+            );
+
+            let pool = ConnectionPool::<BoxBodyLocal>::new();
+            let key = PoolKey::new(http::uri::Scheme::HTTP, "example.com:80".parse().unwrap());
+            let mut pooled = PooledConnection::new_h1(sender);
+            pooled.task_group = Some(group.clone());
+            let exchange = H1Return {
+                pool: pool.clone(),
+                after_response: AfterResponse::Reuse(key.clone()),
+                connection: pooled,
+            };
+            assert!(!exchange.ready_to_finish());
+
+            let mut body = exchange.attach_body(resp, None, true).into_body();
+            let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+            assert_eq!(first, Bytes::from_static(b"done"));
+            assert!(
+                !body.is_end_stream(),
+                "LocalMode H1Body must defer EOF while awaiting driver readiness"
+            );
+
+            let release = tokio::task::spawn_local(async move {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                body_tx
+                    .unbounded_send(Ok(http_body::Frame::data(Bytes::from_static(b"tail"))))
+                    .unwrap();
+                drop(body_tx);
+            });
+
+            assert!(body.frame().await.is_none());
+            release.await.unwrap();
+            let checked_out = pool.checkout(&key);
+            assert!(
+                checked_out.is_some(),
+                "LocalMode H1 connection must be checked into pool before EOF returns"
+            );
+            assert!(!group.is_closing());
+            drop(checked_out);
+
+            driver.abort();
+            server.abort();
+        })
+        .await;
 }

@@ -4,7 +4,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::pin::pin;
 use std::sync::Arc;
 
-use crate::body::RequestBodySend;
+use crate::body::BoxBodySend;
 use crate::endpoint_discovery::membership::canonical_address;
 use crate::error::AioductError;
 use crate::observer::{
@@ -82,7 +82,7 @@ impl Clone for H3Connection {
 pub(crate) fn connect_h3<R: RuntimePoll>(
     quinn_conn: endpoint::Connection,
     observation: Option<ConnectionObservationOwner>,
-) -> impl std::future::Future<Output = Result<PooledConnection<RequestBodySend>, AioductError>> {
+) -> impl std::future::Future<Output = Result<PooledConnection<BoxBodySend>, AioductError>> {
     connect_h3_with_group::<R>(
         lifecycle::HandshakeGuard::new(quinn_conn),
         observation,
@@ -94,7 +94,7 @@ async fn connect_h3_with_group<R: RuntimePoll>(
     handshake: lifecycle::HandshakeGuard,
     observation: Option<ConnectionObservationOwner>,
     tasks: TaskGroup,
-) -> Result<PooledConnection<RequestBodySend>, AioductError> {
+) -> Result<PooledConnection<BoxBodySend>, AioductError> {
     let lifecycle = Arc::new(lifecycle::Lifecycle::new(
         handshake.connection.driver.clone(),
         tasks,
@@ -209,12 +209,12 @@ pub(crate) struct DialTarget<'a, F> {
 /// already in progress can still win, subject to the final membership check.
 pub(crate) async fn connect_h3_addrs<R: RuntimePoll>(
     endpoints: &Endpoints,
-    dials: DialCandidates<PooledConnection<RequestBodySend>>,
+    dials: DialCandidates<PooledConnection<BoxBodySend>>,
     target: DialTarget<'_, impl Fn() -> bool>,
     retain_peer_chain: bool,
     observation: Option<ConnectionObservationOwner>,
     on_quic_complete: impl FnOnce(),
-) -> Result<Option<PooledConnection<RequestBodySend>>, AioductError> {
+) -> Result<Option<PooledConnection<BoxBodySend>>, AioductError> {
     let route_is_current = target.is_current;
     // A member reservation only authorizes its own address. Ordinary
     // dials still race the complete route.

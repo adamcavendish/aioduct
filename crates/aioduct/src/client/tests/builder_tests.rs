@@ -795,7 +795,7 @@ async fn is_stale_hyper_canceled() {
     if let Err(hyper_err) = result {
         let err = crate::error::AioductError::Hyper(hyper_err);
         assert!(
-            HttpEngineCore::<crate::body::RequestBodySend>::is_stale_connection_error_pub(&err),
+            HttpEngineCore::<crate::body::BoxBodySend>::is_stale_connection_error_pub(&err),
             "canceled/closed hyper error should be stale"
         );
     }

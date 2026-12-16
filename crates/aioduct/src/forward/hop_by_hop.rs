@@ -859,5 +859,82 @@ pub(crate) fn restore_h1_te_trailers(headers: &mut HeaderMap) {
     headers.insert(TE, HeaderValue::from_static("trailers"));
 }
 
+pin_project_lite::pin_project! {
+    pub struct SanitizedForwardResponseBody<B> {
+        #[pin]
+        inner: Option<B>,
+        policy: ResponseBodyPolicy,
+    }
+}
+
+impl<B> SanitizedForwardResponseBody<B> {
+    pub(super) fn new(inner: B, policy: ResponseBodyPolicy) -> Self {
+        Self {
+            inner: Some(inner),
+            policy,
+        }
+    }
+}
+
+impl<B> http_body::Body for SanitizedForwardResponseBody<B>
+where
+    B: http_body::Body<Data = bytes::Bytes, Error = AioductError>,
+{
+    type Data = bytes::Bytes;
+    type Error = AioductError;
+
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        let mut this = self.project();
+        loop {
+            let Some(inner) = this.inner.as_mut().as_pin_mut() else {
+                return std::task::Poll::Ready(None);
+            };
+            match inner.poll_frame(cx) {
+                std::task::Poll::Ready(Some(Ok(frame))) => {
+                    match this.policy.sanitize_frame(frame) {
+                        Ok(Some(frame)) => return std::task::Poll::Ready(Some(Ok(frame))),
+                        Ok(None) => continue,
+                        Err(error) => {
+                            this.inner.set(None);
+                            return std::task::Poll::Ready(Some(Err(error)));
+                        }
+                    }
+                }
+                std::task::Poll::Ready(Some(Err(error))) => {
+                    this.inner.set(None);
+                    return std::task::Poll::Ready(Some(Err(error)));
+                }
+                std::task::Poll::Ready(None) => {
+                    this.inner.set(None);
+                    return match this.policy.finish() {
+                        Ok(()) => std::task::Poll::Ready(None),
+                        Err(error) => std::task::Poll::Ready(Some(Err(error))),
+                    };
+                }
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        let Some(inner) = self.inner.as_ref() else {
+            return true;
+        };
+        self.policy.is_end_stream(inner.is_end_stream())
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        let inner = self
+            .inner
+            .as_ref()
+            .map(http_body::Body::size_hint)
+            .unwrap_or_else(|| http_body::SizeHint::with_exact(0));
+        self.policy.size_hint(inner)
+    }
+}
+
 #[cfg(test)]
 mod tests;

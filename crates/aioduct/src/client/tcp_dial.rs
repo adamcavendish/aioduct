@@ -26,7 +26,7 @@ pub(crate) trait TcpMode<R, C>: ExecutionMode {
     type Stream: crate::runtime::SocketConfig;
     type Observation: ConnectAttemptObserver + EstablishmentReceiver;
 
-    fn spawn_disposal(observe: DialObservation<PooledConnection<Self::PoolBody>>);
+    fn spawn_disposal(observe: DialObservation<PooledConnection<Self::BoxBody>>);
 
     fn connect(
         connector: &C,
@@ -46,7 +46,7 @@ impl<R: RuntimePoll, C: ConnectorSend> TcpMode<R, C> for SendMode {
     type Stream = C::Stream;
     type Observation = ConnectionObservationOwner;
 
-    fn spawn_disposal(observe: DialObservation<PooledConnection<Self::PoolBody>>) {
+    fn spawn_disposal(observe: DialObservation<PooledConnection<Self::BoxBody>>) {
         R::spawn_send(observe.run());
     }
 
@@ -72,7 +72,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone> TcpMode<R, C> for LocalMode {
     type Stream = C::Stream;
     type Observation = LocalConnectionObservationOwner;
 
-    fn spawn_disposal(observe: DialObservation<PooledConnection<Self::PoolBody>>) {
+    fn spawn_disposal(observe: DialObservation<PooledConnection<Self::BoxBody>>) {
         R::spawn_local(observe.run());
     }
 
@@ -99,13 +99,13 @@ impl<R: RuntimeCompletion, C, O, M: ExecutionMode> HttpEngine<R, C, O, M> {
     /// their own connector and must not expose the target URI to the layer.
     pub(super) async fn dial_candidates(
         &self,
-        dials: &DialCandidates<PooledConnection<M::PoolBody>>,
+        dials: &DialCandidates<PooledConnection<M::BoxBody>>,
         addrs: &[SocketAddr],
         direct_uri: Option<&Uri>,
         observation: Option<&M::Observation>,
     ) -> Result<
         (
-            (M::Stream, Candidate<PooledConnection<M::PoolBody>>),
+            (M::Stream, Candidate<PooledConnection<M::BoxBody>>),
             SocketAddr,
         ),
         AioductError,
@@ -140,12 +140,12 @@ impl<R: RuntimeCompletion, C, O, M: ExecutionMode> HttpEngine<R, C, O, M> {
 
     pub(crate) async fn dial_balanced(
         &self,
-        dials: &mut DialCandidates<PooledConnection<M::PoolBody>>,
-        active: &mut ActiveReservation<M::PoolBody>,
+        dials: &mut DialCandidates<PooledConnection<M::BoxBody>>,
+        active: &mut ActiveReservation<M::BoxBody>,
         deadline: ConnectionDeadline,
         uri: &Uri,
         observation: Option<&M::Observation>,
-    ) -> Result<BalancedDial<M::PoolBody, M::Stream>, AioductError>
+    ) -> Result<BalancedDial<M::BoxBody, M::Stream>, AioductError>
     where
         M: TcpMode<R, C>,
     {

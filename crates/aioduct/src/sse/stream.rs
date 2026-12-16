@@ -203,14 +203,14 @@ mod tests {
         assert_eq!(statistics.0.retry_fields_accepted, u64::MAX);
     }
 
-    fn send_body(data: &[u8]) -> crate::body::RequestBodySend {
+    fn send_body(data: &[u8]) -> crate::body::BoxBodySend {
         http_body_util::Full::new(bytes::Bytes::from(data.to_vec()))
             .map_err(|never| match never {})
             .boxed_unsync()
     }
 
     fn local_body(data: &[u8]) -> crate::response::ResponseBody<crate::mode::LocalMode> {
-        crate::response::ResponseBody::<crate::mode::LocalMode>::from_inner(Box::pin(
+        crate::response::ResponseBody::<crate::mode::LocalMode>::from_boxed(Box::pin(
             http_body_util::Full::new(bytes::Bytes::from(data.to_vec()))
                 .map_err(|never| match never {}),
         ))
@@ -322,7 +322,7 @@ mod tests {
             }
         }
 
-        let body: crate::body::RequestBodySend = http_body_util::BodyExt::boxed_unsync(ErrorBody);
+        let body: crate::body::BoxBodySend = http_body_util::BodyExt::boxed_unsync(ErrorBody);
         let mut stream = SseStream::new(body);
         let result = stream.next().await;
         assert!(result.is_some());

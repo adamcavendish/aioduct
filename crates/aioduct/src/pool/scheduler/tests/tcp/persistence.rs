@@ -156,7 +156,7 @@ async fn exchange<R, B, T, E>(
     peer: Peer,
     pool: &ConnectionPool<B>,
     get: impl AsyncFn(&str) -> Result<crate::Response<T>, E>,
-    post: impl AsyncFn(crate::body::RequestBodySend) -> Result<crate::Response<T>, E>,
+    post: impl AsyncFn(crate::body::BoxBodySend) -> Result<crate::Response<T>, E>,
 ) where
     R: RuntimeCompletion,
     B: 'static,

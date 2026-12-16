@@ -121,7 +121,8 @@ where
                     match pending.processing {
                         Some(processing) => {
                             client
-                                .finalize_response_send(
+                                .core
+                                .finalize_response::<R, SendMode>(
                                     pending.response,
                                     *processing,
                                     max_download_bytes,

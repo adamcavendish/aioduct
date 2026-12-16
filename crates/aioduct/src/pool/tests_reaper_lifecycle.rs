@@ -4,7 +4,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll, Wake, Waker};
 
 use super::*;
-use crate::body::{RequestBodyLocal, RequestBodySend};
+use crate::body::{BoxBodyLocal, BoxBodySend};
 use crate::runtime::{RuntimeCompletion, RuntimeLocal};
 
 thread_local! {
@@ -101,7 +101,7 @@ fn assert_reaper_lifecycle<B: 'static>(
 #[test]
 fn send_reaper_releases_pool_while_sleeping() {
     assert_reaper_lifecycle(
-        ConnectionPool::<RequestBodySend>::new(),
+        ConnectionPool::<BoxBodySend>::new(),
         ConnectionPool::ensure_reaper::<TestRuntime>,
         false,
     );
@@ -110,7 +110,7 @@ fn send_reaper_releases_pool_while_sleeping() {
 #[test]
 fn local_reaper_releases_pool_while_sleeping() {
     assert_reaper_lifecycle(
-        ConnectionPool::<RequestBodyLocal>::new(),
+        ConnectionPool::<BoxBodyLocal>::new(),
         ConnectionPool::ensure_reaper_local::<TestRuntime>,
         false,
     );
@@ -119,7 +119,7 @@ fn local_reaper_releases_pool_while_sleeping() {
 #[test]
 fn send_reaper_stops_if_pool_dropped_before_start() {
     assert_reaper_lifecycle(
-        ConnectionPool::<RequestBodySend>::new(),
+        ConnectionPool::<BoxBodySend>::new(),
         ConnectionPool::ensure_reaper::<TestRuntime>,
         true,
     );
@@ -128,7 +128,7 @@ fn send_reaper_stops_if_pool_dropped_before_start() {
 #[test]
 fn local_reaper_stops_if_pool_dropped_before_start() {
     assert_reaper_lifecycle(
-        ConnectionPool::<RequestBodyLocal>::new(),
+        ConnectionPool::<BoxBodyLocal>::new(),
         ConnectionPool::ensure_reaper_local::<TestRuntime>,
         true,
     );
@@ -136,7 +136,7 @@ fn local_reaper_stops_if_pool_dropped_before_start() {
 
 #[test]
 fn zero_idle_timeout_has_no_periodic_idle_timer() {
-    let pool = ConnectionPool::<RequestBodyLocal>::new().with_idle_timeout(Duration::ZERO);
+    let pool = ConnectionPool::<BoxBodyLocal>::new().with_idle_timeout(Duration::ZERO);
     let mut cx = Context::from_waker(Waker::noop());
     assert!(
         pin!(pool.reaper::<TestRuntime>())
@@ -156,7 +156,7 @@ fn zero_idle_timeout_wait_reaper_wakes_on_last_pool_drop() {
     check_wait_reaper_wakes_on_drop(ConnectionPool::new().with_idle_timeout(Duration::ZERO));
 }
 
-fn check_wait_reaper_wakes_on_drop(pool: ConnectionPool<RequestBodySend>) {
+fn check_wait_reaper_wakes_on_drop(pool: ConnectionPool<BoxBodySend>) {
     let start = ConnectionPool::ensure_reaper::<TestRuntime>;
     let pool = pool
         .with_max_active_per_host(Some(NonZeroUsize::MIN))
@@ -178,7 +178,7 @@ fn check_wait_reaper_wakes_on_drop(pool: ConnectionPool<RequestBodySend>) {
     assert_parked_until_drop(pool);
 }
 
-fn assert_parked_until_drop(pool: ConnectionPool<RequestBodySend>) {
+fn assert_parked_until_drop(pool: ConnectionPool<BoxBodySend>) {
     #[derive(Default)]
     struct Notified(AtomicBool);
     impl Wake for Notified {

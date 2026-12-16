@@ -13,9 +13,11 @@ use crate::body::RequestBody;
 use crate::cache::{can_store_request, is_response_cacheable};
 use crate::digest_fields::{self, ContentDigestBody};
 use crate::error::AioductError;
+use crate::mode::{BoxRuntimeBody, ExecutionMode, SendMode};
 use crate::pool::PoolOrigin;
 use crate::redirect::RedirectAction;
-use crate::response::Response;
+use crate::response::{Response, ResponseBody};
+use crate::runtime::RuntimeCompletion;
 
 /// RFC 3230 `Digest` field listed in RFC 9110 Section 15.4 item 5.
 /// Kept distinct from RFC 9530 `Content-Digest`, which automatic digesting
@@ -52,8 +54,8 @@ fn remove_cookie_contribution(headers: &mut HeaderMap, contribution: &HeaderValu
     }
 }
 
-pub(crate) enum CacheLookupOutcome {
-    Fresh(Box<Response>),
+pub(crate) enum CacheLookupOutcome<M: ExecutionMode = SendMode> {
+    Fresh(Box<Response<ResponseBody<M>>>),
     Stale(crate::cache::CachedResponse),
     Miss,
 }
@@ -255,16 +257,16 @@ impl<B> HttpEngineCore<B> {
         }
     }
 
-    pub(super) fn cache_lookup(
+    pub(super) fn cache_lookup<M: ExecutionMode>(
         &self,
         method: &Method,
         uri: &Uri,
         headers: &mut HeaderMap,
-    ) -> (CacheLookupOutcome, Option<std::time::Duration>) {
+    ) -> (CacheLookupOutcome<M>, Option<std::time::Duration>) {
         if let Some(ref cache) = self.cache {
             match cache.lookup(method, uri, headers) {
                 crate::cache::CacheLookup::Fresh(cached) => {
-                    let http_resp = cached.into_http_response();
+                    let http_resp = cached.into_http_response::<M>();
                     (
                         CacheLookupOutcome::Fresh(Box::new(Response::from_boxed(
                             http_resp,
@@ -545,13 +547,13 @@ impl<B> HttpEngineCore<B> {
     /// body; do not strip `Content-Encoding` or `Content-Length` by running
     /// decompression.
     #[inline]
-    pub(super) fn decompress_response_if_needed(
+    pub(super) fn decompress_response_if_needed<M: ExecutionMode>(
         &self,
-        resp: Response,
+        resp: Response<ResponseBody<M>>,
         method: &Method,
         no_decompression: bool,
         max_download_bytes: Option<u64>,
-    ) -> Result<Response, AioductError> {
+    ) -> Result<Response<ResponseBody<M>>, AioductError> {
         if !no_decompression
             && !self.accept_encoding.is_empty()
             && *method != Method::HEAD
@@ -578,14 +580,14 @@ impl<B> HttpEngineCore<B> {
             && is_response_cacheable(status, response_headers)
     }
 
-    pub(super) fn store_cached_response(
+    pub(super) fn store_cached_response<M: ExecutionMode>(
         &self,
         processing: ResponseProcessing,
         status: StatusCode,
         headers: &HeaderMap,
         body_bytes: Bytes,
         fragment: Option<String>,
-    ) -> Response {
+    ) -> Response<ResponseBody<M>> {
         let ResponseProcessing {
             method,
             uri,
@@ -602,10 +604,50 @@ impl<B> HttpEngineCore<B> {
                 &request_headers,
             );
         }
-        let cached_resp = boxed_response_from_bytes(status, headers, body_bytes);
+        let cached_resp = boxed_response_from_bytes::<M>(status, headers, body_bytes);
         let mut response = Response::from_boxed(cached_resp, uri);
         response.set_fragment(fragment);
         response
+    }
+
+    pub(crate) async fn finalize_response<R: RuntimeCompletion, M: BoxRuntimeBody<R>>(
+        &self,
+        resp: Response<ResponseBody<M>>,
+        processing: ResponseProcessing,
+        max_download_bytes: Option<u64>,
+    ) -> Result<(Response<ResponseBody<M>>, bool), AioductError> {
+        let resp = self.decompress_response_if_needed(
+            resp,
+            &processing.method,
+            processing.no_decompression,
+            max_download_bytes,
+        )?;
+        let resp = match processing.read_timeout {
+            Some(read_timeout) => resp.apply_read_timeout::<R>(read_timeout),
+            None => resp,
+        };
+        let resp = match self.bandwidth_limiter.as_ref() {
+            Some(limiter) => resp.apply_bandwidth_limit::<R>(limiter.clone()),
+            None => resp,
+        };
+
+        let status = resp.status();
+        if self.should_cache_response(
+            processing.bypass_cache,
+            &processing.method,
+            &processing.request_headers,
+            status,
+            resp.headers(),
+        ) {
+            let headers = resp.headers().clone();
+            let fragment = resp.fragment().map(str::to_owned);
+            let body_bytes = resp.bytes().await?;
+            let response =
+                self.store_cached_response(processing, status, &headers, body_bytes, fragment);
+            return Ok((response, true));
+        }
+
+        Ok((resp, false))
     }
 }
 

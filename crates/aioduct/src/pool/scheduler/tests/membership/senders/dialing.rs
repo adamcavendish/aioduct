@@ -25,7 +25,7 @@ async fn cold(
     key: &PoolKey,
 ) -> (
     DialCandidates<Connection>,
-    Box<ActiveReservation<RequestBodySend>>,
+    Box<ActiveReservation<BoxBodySend>>,
 ) {
     let TcpAdmission::Dial(dials, active) =
         balanced::<TokioRuntime, _>(pool, key, AddressFamily::Any, true)

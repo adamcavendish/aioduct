@@ -1,6 +1,7 @@
 use super::*;
 use crate::traits::ByteStreamExt;
 use http_body::{Body, Frame};
+use http_body_util::BodyExt;
 use std::{
     collections::VecDeque,
     future::Future,
@@ -160,7 +161,7 @@ fn local_trait_next_preserves_rc_source_trailers_and_cancellation() {
         data(b"local"),
         data(b""),
     ]);
-    let body = crate::response::ResponseBody::<crate::mode::LocalMode>::from_inner(Box::pin(
+    let body = crate::response::ResponseBody::<crate::mode::LocalMode>::from_boxed(Box::pin(
         LocalScript(body, Rc::new(())),
     ));
     let mut stream = BodyStream::<crate::mode::LocalMode>::from_response_body(body);
@@ -213,7 +214,7 @@ fn error_is_moved_unchanged_and_both_native_streams_remain_fused() {
         if local {
             check_error(
                 BodyStream::<crate::mode::LocalMode>::from_response_body(
-                    crate::response::ResponseBody::<crate::mode::LocalMode>::from_inner(Box::pin(
+                    crate::response::ResponseBody::<crate::mode::LocalMode>::from_boxed(Box::pin(
                         LocalScript(body, Rc::new(())),
                     )),
                 ),
@@ -238,7 +239,7 @@ fn local_and_send_streams_merge_trailers_preserve_after_error_and_format_debug()
     let mut local_stream =
         BodyStream::<crate::mode::LocalMode>::from_response_body(crate::response::ResponseBody::<
             crate::mode::LocalMode,
-        >::from_inner(Box::pin(
+        >::from_boxed(Box::pin(
             LocalScript(body, Rc::new(())),
         )));
     assert!(format!("{local_stream:?}").contains("BodyStream"));
@@ -265,7 +266,7 @@ fn local_and_send_streams_merge_trailers_preserve_after_error_and_format_debug()
         ]);
         if is_local {
             let mut stream = BodyStream::<crate::mode::LocalMode>::from_response_body(
-                crate::response::ResponseBody::<crate::mode::LocalMode>::from_inner(Box::pin(
+                crate::response::ResponseBody::<crate::mode::LocalMode>::from_boxed(Box::pin(
                     LocalScript(body, Rc::new(())),
                 )),
             );

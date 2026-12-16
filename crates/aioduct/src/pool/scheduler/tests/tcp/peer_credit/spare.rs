@@ -10,7 +10,7 @@ pub(super) async fn exercise<R, B, T>(
     finish_upload: bool,
     pool: &ConnectionPool<B>,
     get: impl AsyncFn(&str) -> crate::Response<T>,
-    post: impl AsyncFn(crate::body::RequestBodySend) -> crate::Response<T>,
+    post: impl AsyncFn(crate::body::BoxBodySend) -> crate::Response<T>,
 ) where
     R: RuntimeCompletion,
     B: 'static,
@@ -127,7 +127,7 @@ pub(super) async fn claimed_at_lifetime<R, B, T>(
     mut peer: Peer,
     pool: &ConnectionPool<B>,
     get: impl AsyncFn() -> crate::Response<T>,
-    post: impl AsyncFn(crate::body::RequestBodySend, oneshot::Sender<()>) -> crate::Response<T>,
+    post: impl AsyncFn(crate::body::BoxBodySend, oneshot::Sender<()>) -> crate::Response<T>,
 ) where
     R: RuntimeCompletion,
     B: 'static,
@@ -208,7 +208,7 @@ pub(super) async fn drain<R, B, T>(
     cause: Drain,
     pool: &ConnectionPool<B>,
     get: impl AsyncFn(&str) -> crate::Response<T>,
-    post: impl AsyncFn(crate::body::RequestBodySend) -> crate::Response<T>,
+    post: impl AsyncFn(crate::body::BoxBodySend) -> crate::Response<T>,
 ) where
     R: RuntimeCompletion,
     B: 'static,

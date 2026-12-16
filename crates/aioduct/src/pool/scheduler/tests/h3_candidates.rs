@@ -1,5 +1,5 @@
 use super::*;
-use crate::body::{RequestBody, RequestBodySend};
+use crate::body::{BoxBodySend, RequestBody};
 use crate::h3_transport::{ClientEndpoint, Endpoints, connect_h3, send_on_h3};
 use crate::pool::{HttpConnection, PooledConnection, ProtocolHint};
 use crate::runtime::TokioRuntime;
@@ -35,10 +35,10 @@ async fn forward(ingress: UdpSocket, server: SocketAddr) {
     }
 }
 
-async fn get(pooled: &mut PooledConnection<RequestBodySend>, path: &str) -> crate::Response {
+async fn get(pooled: &mut PooledConnection<BoxBodySend>, path: &str) -> crate::Response {
     let uri: http::Uri = format!("https://localhost/{path}").parse().unwrap();
     let request = http::Request::get(&uri)
-        .body(RequestBody::Buffered(Bytes::new()).into_hyper_body())
+        .body(RequestBody::Buffered(Bytes::new()).into_box_body::<crate::mode::SendMode>())
         .unwrap();
     let HttpConnection::H3(sender) = &mut pooled.conn else {
         panic!("expected HTTP/3");

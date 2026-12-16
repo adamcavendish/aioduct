@@ -2,7 +2,7 @@ use super::*;
 use http_body_util::BodyExt;
 
 fn empty_body() -> ResponseBody {
-    ResponseBody::from_boxed(
+    ResponseBody::<SendMode>::from_boxed(
         http_body_util::Full::new(bytes::Bytes::new())
             .map_err(|never| match never {})
             .boxed_unsync(),
@@ -364,7 +364,7 @@ fn links_parsed_from_header() {
 
 #[tokio::test]
 async fn bytes_returns_body() {
-    let body = ResponseBody::from_boxed(
+    let body = ResponseBody::<SendMode>::from_boxed(
         http_body_util::Full::new(bytes::Bytes::from("hello"))
             .map_err(|never| match never {})
             .boxed_unsync(),
@@ -377,7 +377,7 @@ async fn bytes_returns_body() {
 
 #[tokio::test]
 async fn text_returns_string() {
-    let body = ResponseBody::from_boxed(
+    let body = ResponseBody::<SendMode>::from_boxed(
         http_body_util::Full::new(bytes::Bytes::from("world"))
             .map_err(|never| match never {})
             .boxed_unsync(),
@@ -390,11 +390,11 @@ async fn text_returns_string() {
 
 #[test]
 fn from_boxed_constructor() {
-    let boxed_body: RequestBodySend = http_body_util::Full::new(bytes::Bytes::new())
+    let boxed_body: BoxBodySend = http_body_util::Full::new(bytes::Bytes::new())
         .map_err(|never| match never {})
         .boxed_unsync();
     let inner = http::Response::builder().body(boxed_body).unwrap();
-    let resp = Response::from_boxed(inner, "http://example.com".parse().unwrap());
+    let resp: Response = Response::from_boxed(inner, "http://example.com".parse().unwrap());
     assert_eq!(resp.status(), StatusCode::OK);
 }
 
@@ -412,7 +412,7 @@ fn error_for_status_ref_5xx() {
 
 #[test]
 fn is_end_stream_empty_boxed() {
-    let body = ResponseBody::from_boxed(
+    let body = ResponseBody::<SendMode>::from_boxed(
         http_body_util::Empty::new()
             .map_err(|never| match never {})
             .boxed_unsync(),
@@ -422,7 +422,7 @@ fn is_end_stream_empty_boxed() {
 
 #[test]
 fn is_end_stream_non_empty_boxed() {
-    let body = ResponseBody::from_boxed(
+    let body = ResponseBody::<SendMode>::from_boxed(
         http_body_util::Full::new(bytes::Bytes::from("data"))
             .map_err(|never| match never {})
             .boxed_unsync(),
@@ -432,7 +432,7 @@ fn is_end_stream_non_empty_boxed() {
 
 #[test]
 fn size_hint_empty_boxed() {
-    let body = ResponseBody::from_boxed(
+    let body = ResponseBody::<SendMode>::from_boxed(
         http_body_util::Empty::new()
             .map_err(|never| match never {})
             .boxed_unsync(),
@@ -443,7 +443,7 @@ fn size_hint_empty_boxed() {
 
 #[test]
 fn size_hint_full_boxed() {
-    let body = ResponseBody::from_boxed(
+    let body = ResponseBody::<SendMode>::from_boxed(
         http_body_util::Full::new(bytes::Bytes::from("hello"))
             .map_err(|never| match never {})
             .boxed_unsync(),
@@ -467,7 +467,7 @@ fn error_for_status_ref_1xx_is_ok() {
 #[cfg(feature = "json")]
 #[tokio::test]
 async fn json_valid() {
-    let body = ResponseBody::from_boxed(
+    let body = ResponseBody::<SendMode>::from_boxed(
         http_body_util::Full::new(bytes::Bytes::from(r#"{"key":"value"}"#))
             .map_err(|never| match never {})
             .boxed_unsync(),
@@ -482,7 +482,7 @@ async fn json_valid() {
 #[cfg(feature = "json")]
 #[tokio::test]
 async fn json_invalid() {
-    let body = ResponseBody::from_boxed(
+    let body = ResponseBody::<SendMode>::from_boxed(
         http_body_util::Full::new(bytes::Bytes::from("not json"))
             .map_err(|never| match never {})
             .boxed_unsync(),
@@ -496,7 +496,7 @@ async fn json_invalid() {
 #[cfg(feature = "json")]
 #[tokio::test]
 async fn problem_details_matching_content_type() {
-    let body = ResponseBody::from_boxed(
+    let body = ResponseBody::<SendMode>::from_boxed(
         http_body_util::Full::new(bytes::Bytes::from(
             r#"{"type":"about:blank","title":"Not Found","status":404}"#,
         ))
@@ -517,7 +517,7 @@ async fn problem_details_matching_content_type() {
 #[cfg(feature = "json")]
 #[tokio::test]
 async fn problem_details_non_matching_content_type() {
-    let body = ResponseBody::from_boxed(
+    let body = ResponseBody::<SendMode>::from_boxed(
         http_body_util::Full::new(bytes::Bytes::from("{}"))
             .map_err(|never| match never {})
             .boxed_unsync(),
@@ -533,7 +533,7 @@ async fn problem_details_non_matching_content_type() {
 #[cfg(feature = "json")]
 #[tokio::test]
 async fn problem_details_no_content_type() {
-    let body = ResponseBody::from_boxed(
+    let body = ResponseBody::<SendMode>::from_boxed(
         http_body_util::Full::new(bytes::Bytes::from("{}"))
             .map_err(|never| match never {})
             .boxed_unsync(),
@@ -545,7 +545,7 @@ async fn problem_details_no_content_type() {
 
 #[tokio::test]
 async fn text_non_utf8() {
-    let body = ResponseBody::from_boxed(
+    let body = ResponseBody::<SendMode>::from_boxed(
         http_body_util::Full::new(bytes::Bytes::from(vec![0xff, 0xfe, 0x41]))
             .map_err(|never| match never {})
             .boxed_unsync(),
@@ -612,7 +612,7 @@ fn tls_info_initially_none_and_remote_addr_none() {
 #[tokio::test]
 async fn text_with_charset_latin1() {
     // Latin-1 encoded byte 0xe9 is 'e' with acute accent
-    let body = ResponseBody::from_boxed(
+    let body = ResponseBody::<SendMode>::from_boxed(
         http_body_util::Full::new(bytes::Bytes::from(vec![0x63, 0x61, 0x66, 0xe9]))
             .map_err(|never| match never {})
             .boxed_unsync(),
@@ -629,7 +629,7 @@ async fn text_with_charset_latin1() {
 #[cfg(feature = "charset")]
 #[tokio::test]
 async fn text_with_charset_defaults_to_utf8() {
-    let body = ResponseBody::from_boxed(
+    let body = ResponseBody::<SendMode>::from_boxed(
         http_body_util::Full::new(bytes::Bytes::from("hello utf8"))
             .map_err(|never| match never {})
             .boxed_unsync(),
@@ -647,10 +647,10 @@ async fn text_with_charset_defaults_to_utf8() {
 fn into_boxed_from_incoming_variant() {
     // Test the Incoming variant's into_boxed() path
     // We can't easily create a real Incoming, so test via from_boxed path
-    let boxed: RequestBodySend = http_body_util::Full::new(bytes::Bytes::from("test"))
+    let boxed: BoxBodySend = http_body_util::Full::new(bytes::Bytes::from("test"))
         .map_err(|never| match never {})
         .boxed_unsync();
-    let body = ResponseBody::from_boxed(boxed);
+    let body = ResponseBody::<SendMode>::from_boxed(boxed);
     // Verify the body has data
     assert!(!http_body::Body::is_end_stream(&body));
     let hint = http_body::Body::size_hint(&body);
@@ -659,7 +659,7 @@ fn into_boxed_from_incoming_variant() {
 
 #[test]
 fn decompress_passthrough_no_encoding() {
-    let body = ResponseBody::from_boxed(
+    let body = ResponseBody::<SendMode>::from_boxed(
         http_body_util::Full::new(bytes::Bytes::from("raw"))
             .map_err(|never| match never {})
             .boxed_unsync(),
@@ -686,7 +686,7 @@ async fn decompress_skips_206_partial_content_and_preserves_headers() {
     let encoded = encoder.finish().unwrap();
     let slice = bytes::Bytes::copy_from_slice(&encoded[..encoded.len() / 2]);
 
-    let body = ResponseBody::from_boxed(
+    let body = ResponseBody::<SendMode>::from_boxed(
         http_body_util::Full::new(slice.clone())
             .map_err(|never| match never {})
             .boxed_unsync(),
@@ -727,7 +727,7 @@ async fn decompress_skips_206_partial_content_and_preserves_headers() {
 fn decompress_skips_204_and_304_and_preserves_headers() {
     let accept = crate::decompress::AcceptEncoding::default();
     for status in [StatusCode::NO_CONTENT, StatusCode::NOT_MODIFIED] {
-        let body = ResponseBody::from_boxed(
+        let body = ResponseBody::<SendMode>::from_boxed(
             http_body_util::Empty::new()
                 .map_err(|never| match never {})
                 .boxed_unsync(),
@@ -761,7 +761,7 @@ fn decompress_skips_204_and_304_and_preserves_headers() {
 #[test]
 fn apply_read_timeout_wraps_body() {
     use crate::runtime::tokio_rt::TokioRuntime;
-    let body = ResponseBody::from_boxed(
+    let body = ResponseBody::<SendMode>::from_boxed(
         http_body_util::Full::new(bytes::Bytes::from("timeout"))
             .map_err(|never| match never {})
             .boxed_unsync(),
@@ -776,7 +776,7 @@ fn apply_read_timeout_wraps_body() {
 #[test]
 fn apply_bandwidth_limit_wraps_body() {
     use crate::runtime::tokio_rt::TokioRuntime;
-    let body = ResponseBody::from_boxed(
+    let body = ResponseBody::<SendMode>::from_boxed(
         http_body_util::Full::new(bytes::Bytes::from("limited"))
             .map_err(|never| match never {})
             .boxed_unsync(),
@@ -796,14 +796,14 @@ mod local_tests {
     use http_body_util::BodyExt;
 
     fn local_body(data: &[u8]) -> crate::response::ResponseBody<crate::mode::LocalMode> {
-        crate::response::ResponseBody::<crate::mode::LocalMode>::from_inner(Box::pin(
+        crate::response::ResponseBody::<crate::mode::LocalMode>::from_boxed(Box::pin(
             http_body_util::Full::new(bytes::Bytes::from(data.to_vec()))
                 .map_err(|never| match never {}),
         ))
     }
 
     fn empty_local_body() -> crate::response::ResponseBody<crate::mode::LocalMode> {
-        crate::response::ResponseBody::<crate::mode::LocalMode>::from_inner(Box::pin(
+        crate::response::ResponseBody::<crate::mode::LocalMode>::from_boxed(Box::pin(
             http_body_util::Full::new(bytes::Bytes::new()).map_err(|never| match never {}),
         ))
     }
@@ -894,20 +894,67 @@ mod local_tests {
         assert_eq!(resp.content_length(), None);
     }
 
+    #[cfg(feature = "compio")]
     #[test]
-    fn into_local_conversion() {
-        let send_body = ResponseBody::from_boxed(
-            http_body_util::Full::new(bytes::Bytes::from("test"))
-                .map_err(|never| match never {})
-                .boxed_unsync(),
+    fn local_apply_read_timeout() {
+        use std::time::Duration;
+        compio_runtime::Runtime::new().unwrap().block_on(async {
+            let inner = http::Response::builder()
+                .status(200)
+                .body(local_body(b"local-timeout"))
+                .unwrap();
+            let resp = Response::new(inner, "http://example.com/".parse().unwrap())
+                .apply_read_timeout::<crate::runtime::compio_rt::CompioRuntime>(
+                Duration::from_secs(5),
+            );
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(resp.text().await.unwrap(), "local-timeout");
+        });
+    }
+
+    #[cfg(feature = "compio")]
+    #[test]
+    fn local_apply_bandwidth_limit_and_owner_survives_transform() {
+        let body = ResponseBody::<LocalMode>::with_owner(
+            Box::pin(
+                http_body_util::Full::new(bytes::Bytes::from_static(b"owned"))
+                    .map_err(|never| match never {}),
+            ),
+            Some(crate::body::LocalObservationHandle::new_for_test()),
         );
+        let inner = http::Response::builder().status(200).body(body).unwrap();
+        let response = Response::new(inner, "http://example.com/".parse().unwrap())
+            .apply_bandwidth_limit::<crate::runtime::compio_rt::CompioRuntime>(
+            crate::bandwidth::BandwidthLimiter::new(1024),
+        );
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let body = response.into_http_response().into_body();
+        let (_inner, owner) = body.into_parts();
+        assert!(owner.is_some());
+    }
+
+    #[cfg(feature = "gzip")]
+    #[tokio::test]
+    async fn local_decompress_works_without_send_conversion() {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        use std::io::Write;
+
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(b"local gzip payload").unwrap();
+        let compressed = encoder.finish().unwrap();
+
         let inner = http::Response::builder()
-            .status(201)
-            .body(send_body)
+            .status(200)
+            .header(http::header::CONTENT_ENCODING, "gzip")
+            .body(local_body(&compressed))
             .unwrap();
-        let send_resp = Response::new(inner, "http://example.com".parse().unwrap());
-        let local_resp = send_resp.into_local();
-        assert_eq!(local_resp.status(), StatusCode::CREATED);
+        let resp = Response::new(inner, "http://example.com/".parse().unwrap())
+            .decompress(&crate::decompress::AcceptEncoding::default(), None)
+            .unwrap();
+        assert!(!resp.headers().contains_key(http::header::CONTENT_ENCODING));
+        assert_eq!(resp.text().await.unwrap(), "local gzip payload");
     }
 
     #[tokio::test]
@@ -987,5 +1034,52 @@ mod local_tests {
         let dbg = format!("{resp:?}");
         assert!(dbg.contains("Response"));
         assert!(dbg.contains("200"));
+    }
+
+    #[tokio::test]
+    async fn limited_body_clamps_size_hint_without_panicking_and_fuses_after_limit_error() {
+        use bytes::Bytes;
+        use http_body::{Body as _, Frame};
+        use http_body_util::BodyExt;
+
+        // 1. Exact inner size exceeding remaining must clamp cleanly to exact(remaining)
+        //    instead of panicking in SizeHint::set_upper.
+        let inner = http_body_util::Full::new(Bytes::from_static(b"0123456789"))
+            .map_err(|never| match never {});
+        let limited = super::LimitedBody::new(inner, 4);
+        assert_eq!(limited.size_hint().exact(), Some(4));
+
+        // 2. Unbounded inner upper bound must still clamp upper to remaining, and
+        //    exceeding the limit must latch EOF on subsequent polls.
+        let frames: Vec<Result<Frame<Bytes>, crate::error::AioductError>> = vec![
+            Ok(Frame::data(Bytes::from_static(b"ab"))),
+            Ok(Frame::data(Bytes::from_static(b"cdef"))),
+            Ok(Frame::data(Bytes::from_static(b"z"))),
+        ];
+        let mut limited = super::LimitedBody::new(
+            http_body_util::StreamBody::new(futures_util::stream::iter(frames)),
+            4,
+        );
+        assert_eq!(limited.size_hint().lower(), 0);
+        assert_eq!(limited.size_hint().upper(), Some(4));
+
+        let first = limited.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(first, Bytes::from_static(b"ab"));
+        assert_eq!(limited.size_hint().upper(), Some(2));
+
+        let err = limited.frame().await.unwrap().unwrap_err();
+        assert!(matches!(
+            err,
+            crate::error::AioductError::DownloadTooLarge {
+                limit_bytes: 4,
+                actual_bytes: None,
+            }
+        ));
+        assert!(limited.is_end_stream());
+        assert_eq!(limited.size_hint().exact(), Some(0));
+        assert!(
+            limited.frame().await.is_none(),
+            "LimitedBody must stay fused after DownloadTooLarge"
+        );
     }
 }

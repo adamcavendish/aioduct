@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use http::uri::Scheme;
 
 use super::{Acquire, Acquired, Scheduler, WakeCount, poll, take};
-use crate::body::RequestBodySend;
+use crate::body::BoxBodySend;
 use crate::client::AttemptTimeouts;
 use crate::endpoint_discovery::membership::Member;
 use crate::observer::SendAttemptObserver;
@@ -324,7 +324,7 @@ async fn redial_expiry<R: RuntimeCompletion, B: 'static>(pool: &ConnectionPool<B
 
 #[test]
 fn a_live_renewal_keeps_waiters_asleep_but_shortening_wakes_them() {
-    let pool = ConnectionPool::<RequestBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::new()
         .with_max_active_per_host(NonZeroUsize::new(1))
         .with_tcp_wait(None, 1, 2, |_| {})
         .unwrap();
@@ -355,7 +355,7 @@ fn a_live_renewal_keeps_waiters_asleep_but_shortening_wakes_them() {
 
 #[test]
 fn a_ticket_parked_across_an_empty_view_keeps_priority_on_readdition() {
-    let pool = ConnectionPool::<RequestBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::new()
         .with_max_active_per_host(NonZeroUsize::new(1))
         .with_tcp_wait(None, 1, 2, |_| {})
         .unwrap();

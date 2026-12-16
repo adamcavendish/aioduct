@@ -14,7 +14,7 @@ use super::super::proxy_connect::{
     ProxyNegotiationError, ProxyOriginProtocol,
 };
 use crate::address_family::AddressFamily;
-use crate::body::RequestBodySend;
+use crate::body::BoxBodySend;
 use crate::decompress::AcceptEncoding;
 use crate::error::AioductError;
 use crate::h2c_probe::{H2cProbeAction, H2cProbeCache, H2cProbeKey};
@@ -116,7 +116,7 @@ fn action_name(action: &ProxyConnectAction<'_>) -> &'static str {
 #[test]
 fn proxy_connect_machine_is_send_for_send_engine_core() {
     fn assert_send<T: Send>() {}
-    assert_send::<ProxyConnectMachine<'_, RequestBodySend>>();
+    assert_send::<ProxyConnectMachine<'_, BoxBodySend>>();
 }
 
 #[test]

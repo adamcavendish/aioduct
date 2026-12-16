@@ -181,10 +181,13 @@ fn make_redirect_response(status: StatusCode, location: &str) -> crate::response
                 .boxed_unsync(),
         )
         .unwrap();
-    crate::response::Response::from_boxed(http_resp, "http://origin.com/".parse().unwrap())
+    crate::response::Response::<crate::response::ResponseBody>::from_boxed(
+        http_resp,
+        "http://origin.com/".parse().unwrap(),
+    )
 }
 
-fn make_test_core() -> HttpEngineCore<crate::body::RequestBodySend> {
+fn make_test_core() -> HttpEngineCore<crate::body::BoxBodySend> {
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
         .build()
         .unwrap();
@@ -453,8 +456,10 @@ fn process_redirect_unexpected_status_returns_error() {
                 .boxed_unsync(),
         )
         .unwrap();
-    let resp =
-        crate::response::Response::from_boxed(http_resp, "http://origin.com/".parse().unwrap());
+    let resp = crate::response::Response::<crate::response::ResponseBody>::from_boxed(
+        http_resp,
+        "http://origin.com/".parse().unwrap(),
+    );
     let uri: Uri = "http://origin.com/old".parse().unwrap();
     let mut headers = HeaderMap::new();
 
@@ -584,8 +589,10 @@ fn process_redirect_missing_location_returns_error() {
                 .boxed_unsync(),
         )
         .unwrap();
-    let resp =
-        crate::response::Response::from_boxed(http_resp, "http://origin.com/".parse().unwrap());
+    let resp = crate::response::Response::<crate::response::ResponseBody>::from_boxed(
+        http_resp,
+        "http://origin.com/".parse().unwrap(),
+    );
     let uri: Uri = "http://origin.com/old".parse().unwrap();
     let mut headers = HeaderMap::new();
 
@@ -717,8 +724,10 @@ fn post_execute_done_on_non_redirect() {
                 .boxed_unsync(),
         )
         .unwrap();
-    let resp =
-        crate::response::Response::from_boxed(http_resp, "http://example.com/".parse().unwrap());
+    let resp = crate::response::Response::<crate::response::ResponseBody>::from_boxed(
+        http_resp,
+        "http://example.com/".parse().unwrap(),
+    );
     let uri: Uri = "http://example.com/page".parse().unwrap();
     let mut headers = HeaderMap::new();
 
@@ -742,8 +751,10 @@ fn post_execute_done_on_not_modified() {
                 .boxed_unsync(),
         )
         .unwrap();
-    let resp =
-        crate::response::Response::from_boxed(http_resp, "http://example.com/".parse().unwrap());
+    let resp = crate::response::Response::<crate::response::ResponseBody>::from_boxed(
+        http_resp,
+        "http://example.com/".parse().unwrap(),
+    );
     let core = make_test_core();
     let uri: Uri = "http://example.com/page".parse().unwrap();
     let mut headers = HeaderMap::new();
@@ -807,7 +818,7 @@ fn post_execute_stores_cookies_and_learns_hsts() {
                 .boxed_unsync(),
         )
         .unwrap();
-    let resp = crate::response::Response::from_boxed(
+    let resp = crate::response::Response::<crate::response::ResponseBody>::from_boxed(
         http_resp,
         "https://secure.example.com/api".parse().unwrap(),
     );
@@ -868,7 +879,10 @@ fn post_execute_ignores_hsts_over_insecure_http() {
         )
         .unwrap();
     let uri: Uri = "http://insecure.example.com/api".parse().unwrap();
-    let resp = crate::response::Response::from_boxed(http_resp, uri.clone());
+    let resp = crate::response::Response::<crate::response::ResponseBody>::from_boxed(
+        http_resp,
+        uri.clone(),
+    );
     let mut headers = HeaderMap::new();
 
     let action = core
@@ -915,7 +929,7 @@ fn post_execute_invalidates_cache_on_non_safe_method() {
                 .boxed_unsync(),
         )
         .unwrap();
-    let resp = crate::response::Response::from_boxed(
+    let resp = crate::response::Response::<crate::response::ResponseBody>::from_boxed(
         http_resp,
         "http://example.com/data".parse().unwrap(),
     );

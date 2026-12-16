@@ -7,11 +7,11 @@ use http::{Request, request::Parts};
 
 use super::lifecycle::Lifecycle;
 use super::quinn_adapter::{Unsent, WriteProgress};
-use crate::body::RequestBodySend;
+use crate::body::BoxBodySend;
 use h3::error::{ConnectionError, StreamError};
 
 // Keep the channel payload pointer-sized. Allocate the box only on recovery.
-pub(crate) type ReturnRequest = oneshot::Sender<Box<Request<RequestBodySend>>>;
+pub(crate) type ReturnRequest = oneshot::Sender<Box<Request<BoxBodySend>>>;
 
 struct Original {
     head: Parts,
@@ -21,13 +21,13 @@ struct Original {
 }
 
 pub(super) struct OpeningBody {
-    body: Option<RequestBodySend>,
+    body: Option<BoxBodySend>,
     original: Option<Original>,
 }
 
 impl OpeningBody {
     pub(super) fn prepare(
-        request: Request<RequestBodySend>,
+        request: Request<BoxBodySend>,
         return_to: Option<ReturnRequest>,
         lifecycle: &Arc<Lifecycle>,
     ) -> (Request<()>, Self) {
@@ -69,7 +69,7 @@ impl OpeningBody {
             .map(|original| original.progress.clone())
     }
 
-    pub(super) fn into_body(mut self) -> RequestBodySend {
+    pub(super) fn into_body(mut self) -> BoxBodySend {
         self.original = None;
         self.body
             .take()

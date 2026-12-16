@@ -251,7 +251,7 @@ where
 pin_project! {
     /// Body wrapper that enforces a timeout between data chunks.
     ///
-    /// Generic over the inner body type `B` — works with both `RequestBodySend`
+    /// Generic over the inner body type `B` — works with both `BoxBodySend`
     /// (Send path) and `ResponseBody<LocalMode>` (Local path).
     pub(crate) struct ReadTimeoutBody<B, S: crate::runtime::RuntimeCompletion> {
         #[pin]
@@ -442,7 +442,7 @@ mod tests {
         use http_body::Body;
         use http_body_util::BodyExt;
 
-        let inner: crate::body::RequestBodySend = http_body_util::Empty::new()
+        let inner: crate::body::BoxBodySend = http_body_util::Empty::new()
             .map_err(|never| match never {})
             .boxed_unsync();
         let body = ReadTimeoutBody::<_, TokioRuntime>::new(inner, Duration::from_secs(1));
@@ -455,7 +455,7 @@ mod tests {
         use http_body::Body;
         use http_body_util::BodyExt;
 
-        let inner: crate::body::RequestBodySend = http_body_util::Full::new(Bytes::from("hello"))
+        let inner: crate::body::BoxBodySend = http_body_util::Full::new(Bytes::from("hello"))
             .map_err(|never| match never {})
             .boxed_unsync();
         let body = ReadTimeoutBody::<_, TokioRuntime>::new(inner, Duration::from_secs(1));
@@ -468,7 +468,7 @@ mod tests {
         use http_body::Body;
         use http_body_util::BodyExt;
 
-        let inner: crate::body::RequestBodySend = http_body_util::Full::new(Bytes::from("data"))
+        let inner: crate::body::BoxBodySend = http_body_util::Full::new(Bytes::from("data"))
             .map_err(|never| match never {})
             .boxed_unsync();
         let body = ReadTimeoutBody::<_, TokioRuntime>::new(inner, Duration::from_secs(1));
@@ -509,7 +509,7 @@ mod tests {
         }
 
         use http_body_util::BodyExt;
-        let inner: crate::body::RequestBodySend = PendingBody.boxed_unsync();
+        let inner: crate::body::BoxBodySend = PendingBody.boxed_unsync();
         let body = ReadTimeoutBody::<_, TokioRuntime>::new(inner, Duration::from_millis(1));
         let mut boxed = Box::pin(body);
 
@@ -537,10 +537,10 @@ mod tests {
         use http_body::Body;
         use http_body_util::BodyExt;
 
-        let inner: crate::body::RequestBodySend = http_body_util::Full::new(Bytes::from("data"))
+        let inner: crate::body::BoxBodySend = http_body_util::Full::new(Bytes::from("data"))
             .map_err(|never| match never {})
             .boxed_unsync();
-        let resp_body = crate::response::ResponseBody::from_boxed(inner);
+        let resp_body = crate::response::ResponseBody::<crate::mode::SendMode>::from_boxed(inner);
         let body = ReadTimeoutBody::<_, TokioRuntime>::new(resp_body, Duration::from_secs(1));
         let mut boxed = Box::pin(body);
         let waker = std::task::Waker::noop();
@@ -562,7 +562,7 @@ mod tests {
         use http_body_util::BodyExt;
 
         let local_body =
-            crate::response::ResponseBody::<crate::mode::LocalMode>::from_inner(Box::pin(
+            crate::response::ResponseBody::<crate::mode::LocalMode>::from_boxed(Box::pin(
                 http_body_util::Full::new(Bytes::from("local data"))
                     .map_err(|never| match never {}),
             ));
@@ -601,7 +601,7 @@ mod tests {
             }
         }
 
-        let local_body = crate::response::ResponseBody::<crate::mode::LocalMode>::from_inner(
+        let local_body = crate::response::ResponseBody::<crate::mode::LocalMode>::from_boxed(
             Box::pin(PendingLocalBody),
         );
         let body = ReadTimeoutBody::<_, TokioRuntime>::new(local_body, Duration::from_millis(1));
@@ -631,7 +631,7 @@ mod tests {
         use http_body::Body;
         use http_body_util::BodyExt;
 
-        let inner: crate::body::RequestBodySend = http_body_util::Full::new(Bytes::from("data"))
+        let inner: crate::body::BoxBodySend = http_body_util::Full::new(Bytes::from("data"))
             .map_err(|never| match never {})
             .boxed_unsync();
         let body = WriteTimeoutBody::<_, TokioRuntime>::new(inner, Duration::from_secs(1));
@@ -672,7 +672,7 @@ mod tests {
         }
 
         use http_body_util::BodyExt;
-        let inner: crate::body::RequestBodySend = PendingBody.boxed_unsync();
+        let inner: crate::body::BoxBodySend = PendingBody.boxed_unsync();
         let body = WriteTimeoutBody::<_, TokioRuntime>::new(inner, Duration::from_millis(1));
         let mut boxed = Box::pin(body);
 

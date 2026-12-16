@@ -1630,7 +1630,7 @@ fn test_compio_forward_local_client_timeout() {
     });
 }
 
-// ── Cache store in finalize_response_local ────────────────────────────
+// ── Cache store in unified response finalization on LocalMode ──────────
 
 #[test]
 fn test_compio_forward_on_response_replacing_with_observed_response_completes_both_observers() {

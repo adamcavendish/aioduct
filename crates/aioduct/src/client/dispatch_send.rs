@@ -18,13 +18,14 @@ use super::dispatch_machine::{
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use super::replay::ReplayReason;
 use super::replay::StaleReplayBudget;
-use super::request_replay::{ReplayableRequestHead, replay_request_send};
+use super::request_replay::{ReplayableRequestHead, replay_request};
 use super::{
     AttemptTimeouts, BodyReplayability, ConnectionDeadline, DispatchDeadline,
     FreshConnectionRequired, HttpEngineCore, HttpEngineSend,
 };
-use crate::body::RequestBodySend;
+use crate::body::BoxBodySend;
 use crate::error::AioductError;
+use crate::mode::SendMode;
 use crate::observer::{self, EstablishmentReceiver};
 use crate::pool::{PoolKey, PooledConnection, ProtocolHint, TcpAdmission, TcpReuse};
 use crate::response::Response;
@@ -34,9 +35,9 @@ use crate::timeout::{FirstByte, UploadProgress};
 // ── Send path (RuntimePoll + ConnectorSend) ──────────────────────────────────
 
 fn observe_request_source(
-    request: http::Request<RequestBodySend>,
+    request: http::Request<BoxBodySend>,
     observer: Option<&crate::observer::SendAttemptObserver>,
-) -> http::Request<RequestBodySend> {
+) -> http::Request<BoxBodySend> {
     match observer.filter(|observer| observer.request_body_enabled()) {
         Some(observer) => {
             request.map(|body| crate::body::observe_request_body_send(body, observer.clone()))
@@ -53,7 +54,7 @@ where
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn execute_single_with_hint_send(
         &self,
-        mut request: http::Request<RequestBodySend>,
+        mut request: http::Request<BoxBodySend>,
         original_uri: &Uri,
         protocol: ProtocolHint,
         replay_body: Option<Bytes>,
@@ -65,7 +66,7 @@ where
         body_replayability: BodyReplayability,
         attempt_observer: Option<&crate::observer::SendAttemptObserver>,
     ) -> Result<Response, AioductError> {
-        HttpEngineCore::<RequestBodySend>::start_observed_attempt(
+        HttpEngineCore::<BoxBodySend>::start_observed_attempt(
             &mut request,
             original_uri,
             &crate::observer::NoopAttemptStartObserver,
@@ -157,9 +158,9 @@ where
         attempt_observer: Option<&observer::SendAttemptObserver>,
         sign: bool,
         deadline: DispatchDeadline,
-    ) -> Result<http::Request<RequestBodySend>, AioductError> {
-        let mut request = replay_request_send(head, body);
-        HttpEngineCore::<RequestBodySend>::start_observed_attempt(
+    ) -> Result<http::Request<BoxBodySend>, AioductError> {
+        let mut request = replay_request::<SendMode>(head, body);
+        HttpEngineCore::<BoxBodySend>::start_observed_attempt(
             &mut request,
             original_uri,
             &crate::observer::NoopAttemptStartObserver,
@@ -180,7 +181,7 @@ where
 
     fn record_pooled_checkout(
         &self,
-        conn: &PooledConnection<RequestBodySend>,
+        conn: &PooledConnection<BoxBodySend>,
         key: &crate::pool::PoolKey,
         attempt_observer: Option<&observer::SendAttemptObserver>,
     ) -> bool {
@@ -201,7 +202,7 @@ where
     #[allow(clippy::too_many_arguments)]
     async fn dispatch_request(
         &self,
-        mut request: http::Request<RequestBodySend>,
+        mut request: http::Request<BoxBodySend>,
         original_uri: &Uri,
         protocol: ProtocolHint,
         replay_body: &Option<Bytes>,
@@ -213,7 +214,7 @@ where
         body_replayability: BodyReplayability,
         attempt_observer: Option<&crate::observer::SendAttemptObserver>,
         stale_replay_budget: &mut StaleReplayBudget,
-    ) -> Result<DispatchOutcome<RequestBodySend>, AioductError> {
+    ) -> Result<DispatchOutcome<BoxBodySend>, AioductError> {
         let fresh_connection_required = request
             .extensions()
             .get::<FreshConnectionRequired>()
@@ -415,7 +416,7 @@ where
                    bounded: bool,
                    resolved: &mut Option<Result<Vec<std::net::SocketAddr>, AioductError>>,
                    deadline: &mut ConnectionDeadline|
-                   -> Result<Option<TcpAdmission<RequestBodySend>>, AioductError> {
+                   -> Result<Option<TcpAdmission<BoxBodySend>>, AioductError> {
                 #[cfg(feature = "rustls")]
                 // A failed shared QUIC alternative falls back to the exact TCP
                 // origin. Only a bounded H3 route already participates in the
@@ -1290,8 +1291,8 @@ where
 
     async fn send_on_connection_with_first_byte_timeout(
         &self,
-        conn: &mut PooledConnection<RequestBodySend>,
-        request: http::Request<RequestBodySend>,
+        conn: &mut PooledConnection<BoxBodySend>,
+        request: http::Request<BoxBodySend>,
         original_uri: Uri,
         write_timeout: Option<Duration>,
         first_byte_timeout: Option<&FirstByte>,
@@ -1329,12 +1330,12 @@ where
 
     async fn try_send_on_pooled_connection_with_first_byte_timeout(
         &self,
-        conn: &mut PooledConnection<RequestBodySend>,
-        request: http::Request<RequestBodySend>,
+        conn: &mut PooledConnection<BoxBodySend>,
+        request: http::Request<BoxBodySend>,
         original_uri: Uri,
         write_timeout: Option<Duration>,
         first_byte_timeout: Option<&FirstByte>,
-    ) -> Result<Response, PooledSendError<RequestBodySend>> {
+    ) -> Result<Response, PooledSendError<BoxBodySend>> {
         let (request, upload) = UploadProgress::prepare(
             request,
             conn.version(),

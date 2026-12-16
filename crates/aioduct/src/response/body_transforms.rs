@@ -1,16 +1,96 @@
-use futures_util::StreamExt;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+use bytes::Bytes;
 use http::StatusCode;
 use http::header::CONTENT_ENCODING;
-use http_body_util::{BodyExt, BodyStream, StreamBody};
 
-use crate::body::RequestBodySend;
 use crate::decompress::AcceptEncoding;
 use crate::error::AioductError;
 use crate::message_framing::parse_content_length;
+use crate::mode::{BoxRuntimeBody, ExecutionMode};
 
 use super::{Response, ResponseBody};
 
-impl Response {
+pin_project_lite::pin_project! {
+    pub struct LimitedBody<B> {
+        #[pin]
+        inner: B,
+        limit_bytes: u64,
+        remaining: u64,
+        failed: bool,
+    }
+}
+
+impl<B> LimitedBody<B> {
+    pub(super) fn new(inner: B, limit_bytes: u64) -> Self {
+        Self {
+            inner,
+            limit_bytes,
+            remaining: limit_bytes,
+            failed: false,
+        }
+    }
+}
+
+impl<B: http_body::Body<Data = Bytes, Error = AioductError>> http_body::Body for LimitedBody<B> {
+    type Data = Bytes;
+    type Error = AioductError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Bytes>, AioductError>>> {
+        let this = self.project();
+        if *this.failed {
+            return Poll::Ready(None);
+        }
+        match this.inner.poll_frame(cx) {
+            Poll::Ready(Some(Ok(frame))) => {
+                if let Some(data) = frame.data_ref() {
+                    let Some(next) = this.remaining.checked_sub(data.len() as u64) else {
+                        *this.failed = true;
+                        *this.remaining = 0;
+                        return Poll::Ready(Some(Err(AioductError::DownloadTooLarge {
+                            limit_bytes: *this.limit_bytes,
+                            actual_bytes: None,
+                        })));
+                    };
+                    *this.remaining = next;
+                }
+                Poll::Ready(Some(Ok(frame)))
+            }
+            Poll::Ready(Some(Err(error))) => {
+                *this.failed = true;
+                *this.remaining = 0;
+                Poll::Ready(Some(Err(error)))
+            }
+            other => other,
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.failed || self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        if self.failed {
+            return http_body::SizeHint::with_exact(0);
+        }
+        let mut hint = self.inner.size_hint();
+        if hint.lower() >= self.remaining {
+            hint.set_exact(self.remaining);
+        } else {
+            let upper = hint
+                .upper()
+                .map_or(self.remaining, |upper| upper.min(self.remaining));
+            hint.set_upper(upper);
+        }
+        hint
+    }
+}
+
+impl<M: ExecutionMode> Response<ResponseBody<M>> {
     pub(crate) fn decompress(
         self,
         accept: &AcceptEncoding,
@@ -28,7 +108,7 @@ impl Response {
             return Ok(self);
         }
         let (mut parts, body) = self.inner.into_parts();
-        let (mut boxed, owner) = body.into_parts();
+        let (mut boxed, owner) = body.into_box_parts();
         // A decoder can remove Content-Length and emit fewer bytes than it
         // consumed. Check both the advertised and streamed encoded size first.
         if let Some(limit_bytes) = max_download_bytes
@@ -48,53 +128,55 @@ impl Response {
                 .with_url(self.url));
             }
 
-            let mut remaining = limit_bytes;
-            let stream = BodyStream::new(boxed).map(move |frame| {
-                let frame = frame?;
-                if let Some(data) = frame.data_ref() {
-                    remaining = remaining.checked_sub(data.len() as u64).ok_or(
-                        AioductError::DownloadTooLarge {
-                            limit_bytes,
-                            actual_bytes: None,
-                        },
-                    )?;
-                }
-                Ok(frame)
-            });
-            boxed = StreamBody::new(stream).boxed_unsync();
+            boxed = M::box_limited_body(LimitedBody::new(boxed, limit_bytes));
         }
         let accept = accept.with_max_decoded_size(max_download_bytes);
-        let boxed = crate::decompress::maybe_decompress(&mut parts.headers, boxed, &accept);
+        let boxed = crate::decompress::maybe_decompress::<M>(&mut parts.headers, boxed, &accept);
         Ok(Self {
-            inner: http::Response::from_parts(parts, ResponseBody::with_owner(boxed, owner)),
+            inner: http::Response::from_parts(
+                parts,
+                ResponseBody::with_owner_storage(boxed, owner),
+            ),
             ..self
         })
     }
 
-    pub(crate) fn apply_read_timeout<R: crate::runtime::RuntimePoll>(
+    pub(crate) fn apply_read_timeout<R: crate::runtime::RuntimeCompletion>(
         self,
         duration: std::time::Duration,
-    ) -> Self {
+    ) -> Self
+    where
+        M: BoxRuntimeBody<R>,
+    {
         let (parts, body) = self.inner.into_parts();
-        let (boxed, owner) = body.into_parts();
+        let (boxed, owner) = body.into_box_parts();
         let timeout_body = crate::timeout::ReadTimeoutBody::<_, R>::new(boxed, duration);
-        let boxed: RequestBodySend = timeout_body.map_err(|e| e).boxed_unsync();
+        let boxed = M::box_read_timeout(timeout_body);
         Self {
-            inner: http::Response::from_parts(parts, ResponseBody::with_owner(boxed, owner)),
+            inner: http::Response::from_parts(
+                parts,
+                ResponseBody::with_owner_storage(boxed, owner),
+            ),
             ..self
         }
     }
 
-    pub(crate) fn apply_bandwidth_limit<R: crate::runtime::RuntimePoll>(
+    pub(crate) fn apply_bandwidth_limit<R: crate::runtime::RuntimeCompletion>(
         self,
         limiter: crate::bandwidth::BandwidthLimiter,
-    ) -> Self {
+    ) -> Self
+    where
+        M: BoxRuntimeBody<R>,
+    {
         let (parts, body) = self.inner.into_parts();
-        let (boxed, owner) = body.into_parts();
+        let (boxed, owner) = body.into_box_parts();
         let wrapped = crate::bandwidth::BandwidthBody::<_, R>::new(boxed, limiter);
-        let boxed: RequestBodySend = wrapped.boxed_unsync();
+        let boxed = M::box_bandwidth(wrapped);
         Self {
-            inner: http::Response::from_parts(parts, ResponseBody::with_owner(boxed, owner)),
+            inner: http::Response::from_parts(
+                parts,
+                ResponseBody::with_owner_storage(boxed, owner),
+            ),
             ..self
         }
     }

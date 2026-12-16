@@ -1,7 +1,7 @@
 //! One DNS future follows a Send request through fast checkout, FIFO waiting
 //! and dial admission for this route.
 use super::{ConnectionDeadline, HttpEngineCore};
-use crate::body::RequestBodySend;
+use crate::body::BoxBodySend;
 use crate::error::AioductError;
 use crate::observer::SendAttemptObserver;
 use crate::pool::{AliasAdmission, AliasResolution, AliasRoute, TcpAdmission};
@@ -11,14 +11,14 @@ use std::sync::Arc;
 use std::task::Poll;
 
 pub(super) async fn acquire<R: RuntimePoll>(
-    core: &HttpEngineCore<RequestBodySend>,
+    core: &HttpEngineCore<BoxBodySend>,
     route: AliasRoute<'_>,
     bounded: bool,
     deadline: &mut ConnectionDeadline,
     observer: Option<&SendAttemptObserver>,
     lookup: impl Future<Output = Result<Vec<SocketAddr>, AioductError>>,
     resolved: &mut Option<Result<Vec<SocketAddr>, AioductError>>,
-) -> Result<Option<TcpAdmission<RequestBodySend>>, AioductError> {
+) -> Result<Option<TcpAdmission<BoxBodySend>>, AioductError> {
     let pool = &core.pool;
     let mut lookup = std::pin::pin!(lookup);
     let checkout = |addrs: &[SocketAddr]| {
