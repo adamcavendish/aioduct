@@ -18,10 +18,40 @@ pub struct BandwidthLimiter {
     inner: Arc<BandwidthInner>,
 }
 
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct TestClock {
+    now_ns: Arc<AtomicU64>,
+}
+
+#[cfg(test)]
+impl TestClock {
+    pub(crate) fn new() -> Self {
+        Self {
+            now_ns: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    pub(crate) fn now_nanos(&self) -> u64 {
+        self.now_ns.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn advance(&self, duration: Duration) {
+        let delta_ns = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
+        let _ = self
+            .now_ns
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |now| {
+                Some(now.saturating_add(delta_ns))
+            });
+    }
+}
+
 struct BandwidthInner {
     bytes_per_sec: u64,
     tokens: AtomicU64,
     last_refill_ns: AtomicU64,
+    #[cfg(test)]
+    clock: Option<TestClock>,
 }
 
 impl BandwidthLimiter {
@@ -38,8 +68,32 @@ impl BandwidthLimiter {
                 bytes_per_sec,
                 tokens: AtomicU64::new(bytes_per_sec),
                 last_refill_ns: AtomicU64::new(now_ns),
+                #[cfg(test)]
+                clock: None,
             }),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_clock(bytes_per_sec: u64, clock: TestClock) -> Self {
+        assert!(bytes_per_sec > 0, "bytes_per_sec must be greater than 0");
+        let now_ns = clock.now_nanos();
+        Self {
+            inner: Arc::new(BandwidthInner {
+                bytes_per_sec,
+                tokens: AtomicU64::new(bytes_per_sec),
+                last_refill_ns: AtomicU64::new(now_ns),
+                clock: Some(clock),
+            }),
+        }
+    }
+
+    fn now_nanos(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(clock) = &self.inner.clock {
+            return clock.now_nanos();
+        }
+        crate::clock::monotonic_nanos()
     }
 
     /// Try to consume `n` bytes. Returns the number of bytes actually granted
@@ -84,7 +138,7 @@ impl BandwidthLimiter {
 
     fn refill(&self) {
         let inner = &self.inner;
-        let now = crate::clock::monotonic_nanos();
+        let now = self.now_nanos();
         let last = inner.last_refill_ns.load(Ordering::Relaxed);
         let elapsed_ns = now.saturating_sub(last);
         if elapsed_ns == 0 {
@@ -151,7 +205,7 @@ mod tests {
 
     #[test]
     fn new_starts_with_full_bandwidth() {
-        let bw = BandwidthLimiter::new(1);
+        let bw = BandwidthLimiter::with_clock(1, TestClock::new());
         assert_eq!(bw.try_consume(1), 1);
         assert_eq!(bw.try_consume(1), 0);
     }
@@ -164,10 +218,28 @@ mod tests {
 
     #[test]
     fn wait_duration_nonzero_when_exhausted() {
-        let bw = BandwidthLimiter::new(1000);
-        bw.try_consume(1000);
-        let wait = bw.wait_duration(100);
-        assert!(wait > Duration::ZERO);
+        let clock = TestClock::new();
+        let bw = BandwidthLimiter::with_clock(1000, clock.clone());
+        assert_eq!(bw.try_consume(1000), 1000);
+        assert_eq!(bw.wait_duration(100), Duration::from_millis(100));
+        clock.advance(Duration::from_millis(40));
+        assert_eq!(bw.wait_duration(100), Duration::from_millis(60));
+    }
+
+    #[test]
+    fn refill_preserves_sub_byte_remainder_and_caps_at_rate() {
+        let clock = TestClock::new();
+        let bw = BandwidthLimiter::with_clock(100, clock.clone());
+        assert_eq!(bw.try_consume(100), 100);
+
+        clock.advance(Duration::from_millis(5));
+        assert_eq!(bw.try_consume(1), 0);
+
+        clock.advance(Duration::from_millis(5));
+        assert_eq!(bw.try_consume(10), 1);
+
+        clock.advance(Duration::from_secs(2));
+        assert_eq!(bw.try_consume(200), 100);
     }
 
     #[test]
@@ -181,9 +253,9 @@ mod tests {
 
     #[test]
     fn clone_shares_state() {
-        let a = BandwidthLimiter::new(100);
+        let a = BandwidthLimiter::with_clock(100, TestClock::new());
         let b = a.clone();
-        a.try_consume(50);
+        assert_eq!(a.try_consume(50), 50);
         assert_eq!(b.try_consume(50), 50);
         assert_eq!(b.try_consume(1), 0);
     }
@@ -216,15 +288,15 @@ mod tests {
 
     #[test]
     fn partial_consumption() {
-        let bw = BandwidthLimiter::new(100);
+        let bw = BandwidthLimiter::with_clock(100, TestClock::new());
         assert_eq!(bw.try_consume(60), 60);
         assert_eq!(bw.try_consume(60), 40);
     }
 
     #[test]
     fn wait_duration_does_not_overflow_for_large_deficit() {
-        let bw = BandwidthLimiter::new(1);
-        bw.try_consume(1);
+        let bw = BandwidthLimiter::with_clock(1, TestClock::new());
+        assert_eq!(bw.try_consume(1), 1);
         let wait = bw.wait_duration(20_000_000_000);
         assert!(
             wait >= Duration::from_secs(1_000_000),
