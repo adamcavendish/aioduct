@@ -101,7 +101,7 @@ test-features features:
 check-test-matrix features=all_features_ring:
     cargo xtask check-test-matrix --features {{ features }}
 
-# Verify local Markdown links in AGENTS.md, README.md, .duvet/README.md, .agents/, and docs/
+# Verify local Markdown links in user, contributor, and agent documentation
 check-docs-links:
     cargo xtask check-docs-links
 

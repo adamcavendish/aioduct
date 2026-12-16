@@ -5,7 +5,7 @@
 
 ## Standards and guardrails
 
-- Read and follow [docs/rust-coding-standards.md](docs/rust-coding-standards.md)
+- Read and follow the [Rust coding standards](contributing/rust-coding-standards.md)
   before writing, planning, or reviewing Rust changes.
 - Before editing code or reviewing a PR, check
   [.agents/defensive-patterns.md](.agents/defensive-patterns.md) for the change
@@ -41,7 +41,9 @@ crates/aioduct-test-server/   In-process H1/H2/H3/TLS/proxy test peers
 crates/aioduct-test-support/  Shared integration fixtures and contract test macros
 crates/aioduct-cli/           CLI binary
 xtask/                        Workspace verification gates (`cargo xtask ...`)
-docs/                         In-repo engineering standards (`docs/*.md`) and mdBook (`docs/src/`)
+CONTRIBUTING.md               Contributor guide
+contributing/                 Workspace coding standards
+docs/                         mdBook user guide and subsystem contracts (`docs/src/`)
 references/rfc/               Vendored canonical RFC texts
 .duvet/                       Offline RFC traceability configuration and snapshot
 fuzz/                         Standalone nightly cargo-fuzz workspace (fuzz/README.md)
