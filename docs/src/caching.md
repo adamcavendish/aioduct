@@ -22,17 +22,21 @@ commas inside quoted strings. It applies the following response directives.
 | Directive | Behavior |
 |-----------|----------|
 | `max-age=N` | Sets the freshness lifetime to N seconds |
-| `s-maxage=N` | Overrides `max-age` and requires validation once stale |
+| `s-maxage=N` | Overrides `max-age`, permits storing responses to `Authorization` requests, and requires validation once stale |
+| `public` | Permits storing responses to `Authorization` requests (unless `private` or `no-store` is also present) |
 | `no-cache` | Requires validation on every reuse. The cache skips storage without a validator |
 | `no-store`, `private` | Prevent storage |
-| `must-revalidate`, `proxy-revalidate` | Allow fresh hits and prohibit stale fallback |
+| `must-revalidate` | Allows fresh hits, permits storing responses to `Authorization` requests, and prohibits stale fallback |
+| `proxy-revalidate` | Allows fresh hits and prohibits stale fallback |
 
 The cache applies field-qualified `private` and `no-cache` to the entire response.
 On requests, `no-cache` bypasses lookup and `no-store` bypasses both lookup and storage.
 
 Without an explicit age limit, the cache derives the lifetime from `Expires`
-relative to `Date` or receipt time. It takes the larger of the upstream `Age`
-and the apparent age from `Date`, adds time spent in the cache, and replaces
+relative to `Date` or receipt time. Per RFC 9111 §4.2.3, it computes
+`corrected_initial_age` as the larger of the apparent age from `Date` and
+`Age + response_delay` (where `response_delay` is the elapsed time from request
+start to response receipt), adds resident time spent in the cache, and replaces
 `Age` on reuse.
 
 ## Immutable Responses (RFC 8246)
@@ -62,19 +66,28 @@ reaches the caller, including for IP literals and clients without load balancing
 
 ## Conditional Validation
 
+Requests that already carry caller-supplied conditional headers (`If-Match`,
+`If-None-Match`, `If-Modified-Since`, `If-Unmodified-Since`, or `If-Range`)
+bypass cache lookup so origin preconditions are forwarded untouched.
+
 When validation is needed, the client sends `If-None-Match` for a stored
-`ETag` and `If-Modified-Since` for a stored `Last-Modified`. A `304 Not Modified`
-response lets that request reuse the cached body. The stored metadata and
-freshness lifetime remain unchanged, so a later request may validate again.
+`ETag` and `If-Modified-Since` for a stored `Last-Modified` without overwriting
+existing caller headers. A matching `304 Not Modified` response updates the
+stored response headers, refreshes freshness timing and `Age` per RFC 9111
+§4.3.4, and reuses the cached body.
 
 ## Vary and Host
 
-The cache compares every value of each request field named by `Vary` in
-order, including fields listed across multiple `Vary` lines. A response with
-`Vary: *` is never stored. A response with `Vary: Host` is stored and
-reused only when the request supplies Host before connection selection. Explicit
-Host values and Host supplied for automatic message signing can be matched this
-way.
+The cache compares each request field named by `Vary` after RFC 9111 §4.1
+normalization (combining repeated header lines, trimming HTTP OWS, and
+normalizing unquoted comma-list whitespace for `Accept`, `Accept-Encoding`, and
+`Accept-Language`, while distinguishing absent fields from empty values). A
+response with `Vary: *` is never stored or matched. When multiple stored
+variants match, the cache selects the most recent suitable response (preferring
+entries with a valid `Vary` header and the latest `Date`). A response with
+`Vary: Host` is stored and reused only when the request supplies Host before
+connection selection. Explicit Host values and Host supplied for automatic
+message signing can be matched this way.
 
 When Host is absent at cache lookup, its final value is not yet known: HTTP/1
 will add it, while HTTP/2 and HTTP/3 normally omit it. The cache therefore skips
@@ -98,7 +111,21 @@ let cache = HttpCache::with_config(CacheConfig::default());
 
 ## What Gets Cached
 
-Only responses to safe, idempotent methods (`GET`, `HEAD`) with cacheable status codes (200, 301, etc.) are cached. Requests with `Range` bypass the cache, and the cache never stores `206 Partial Content`. Unsafe methods (`POST`, `PUT`, `DELETE`, `PATCH`) invalidate matching cache entries.
+Only responses to safe, understood methods (`GET`, `HEAD`) with final cacheable
+status codes (200, 203, 204, 300, 301, 308, 404, 405, 410, 414, 501) are
+cached. Requests with `Range` or caller-supplied conditional headers bypass the
+cache, and the cache never stores `206 Partial Content`.
+
+Because `HttpCache` enforces RFC 9111 shared-cache rules, responses to requests
+containing `Authorization` are not stored unless the response explicitly allows
+it with `Cache-Control: public`, `must-revalidate`, or a valid `s-maxage` (and
+does not specify `private` or `no-store`).
+
+Unsafe methods (`POST`, `PUT`, `DELETE`, `PATCH`, and unknown methods) always
+write through to the origin. On a non-error (`2xx` or `3xx`) response, the
+cache invalidates the effective request URI along with any same-origin
+`Location` and `Content-Location` URIs; cross-origin URIs and `4xx`/`5xx` error
+responses do not invalidate stored entries.
 
 ## Shared State
 
