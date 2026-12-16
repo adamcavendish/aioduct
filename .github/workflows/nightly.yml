@@ -37,8 +37,11 @@ jobs:
           name: cargo-dist-cache
           path: ~/.cargo/bin/dist
       - id: plan
+        shell: bash
         run: |
-          dist host --steps=create --tag=${{ steps.version.outputs.version }} --output-format=json > plan-dist-manifest.json
+          # cargo-dist selects the CLI by version, but GitHub serves its assets under nightly.
+          dist host --steps=create --tag=${{ steps.version.outputs.version }} --output-format=json |
+            jq -e '.releases[].hosting.github.artifact_download_path |= sub("/[^/]+$"; "/nightly")' > plan-dist-manifest.json
           echo "dist ran successfully"
           cat plan-dist-manifest.json
           echo "manifest=$(jq -c "." plan-dist-manifest.json)" >> "$GITHUB_OUTPUT"
@@ -141,6 +144,16 @@ jobs:
           jq --raw-output ".upload_files[]" dist-manifest.json >> "$GITHUB_OUTPUT"
           echo "EOF" >> "$GITHUB_OUTPUT"
           cp dist-manifest.json "$BUILD_MANIFEST_NAME"
+      - name: Check nightly installer download URLs
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          for installer in target/distrib/aioduct-cli-installer.{sh,ps1}; do
+            if ! grep -Fq '/releases/download/nightly' "$installer" || grep -Fq "/releases/download/$VERSION" "$installer"; then
+              echo "::error::$installer must download assets from the nightly release"
+              exit 1
+            fi
+          done
       - name: "Upload artifacts"
         uses: actions/upload-artifact@v7
         with:
