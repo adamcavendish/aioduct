@@ -374,6 +374,7 @@ struct ReceiveBody {
     stream: Option<H3RecvStream>,
     headers: Option<HeadersFuture>,
     response: Option<futures_channel::oneshot::Sender<Result<http::Response<()>, AioductError>>>,
+    body_length: crate::message_framing::BodyLengthValidator,
     data_done: bool,
     upload: Option<UploadControlGuard>,
     complete: bool,
@@ -388,50 +389,103 @@ type HeadersFuture = Pin<
         dyn Future<
                 Output = (
                     H3RecvStream,
-                    Result<http::Response<()>, h3::error::StreamError>,
+                    Result<(http::Response<()>, Option<u64>), h3::error::StreamError>,
                 ),
             > + Send,
     >,
 >;
 
+fn response_forbids_content(method: &http::Method, status: http::StatusCode) -> bool {
+    *method == http::Method::HEAD
+        || matches!(
+            status,
+            http::StatusCode::NO_CONTENT
+                | http::StatusCode::RESET_CONTENT
+                | http::StatusCode::NOT_MODIFIED
+        )
+}
+
+fn validate_response_head(
+    request_method: &http::Method,
+    head: &mut http::Response<()>,
+) -> Result<Option<u64>, AioductError> {
+    crate::h2_h3_field_policy::H2H3FieldPolicy::new(
+        crate::h2_h3_field_policy::FieldProtocol::Http3,
+        crate::h2_h3_field_policy::FieldDirection::Response,
+    )
+    .validate_headers(head.headers())?;
+    //= references/rfc/rfc9114.txt#section-4.1.2
+    //# A request or response that is defined as having content when it
+    //# contains a Content-Length header field (Section 8.6 of [HTTP]) is
+    //# malformed if the value of the Content-Length header field does not
+    //# equal the sum of the DATA frame lengths received.  A response that is
+    //# defined as never having content, even when a Content-Length is
+    //# present, can have a non-zero Content-Length header field even though
+    //# no content is included in DATA frames.
+    let content_length = crate::message_framing::validate_response_content_length(
+        request_method,
+        head.status(),
+        head.headers_mut(),
+        "HTTP/3 response",
+    )?;
+    if response_forbids_content(request_method, head.status()) {
+        Ok(Some(0))
+    } else {
+        Ok(content_length)
+    }
+}
+
 impl Body for ReceiveBody {
     type Data = Bytes;
     type Error = AioductError;
 
-    fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> FrameResult {
-        if !futures_util::ready!(self.poll_headers(cx)) {
+    fn poll_frame(self: Pin<&mut Self>, cx: &mut Context<'_>) -> FrameResult {
+        let this = self.get_mut();
+        if !futures_util::ready!(this.poll_headers(cx)) {
             return Poll::Ready(None);
         }
-        if !self.data_done {
-            let Some(stream) = self.stream.as_mut() else {
+        if !this.data_done {
+            let Some(stream) = this.stream.as_mut() else {
                 return Poll::Ready(None);
             };
             match stream.poll_recv_data(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Ok(Some(mut buf))) => {
                     let size = buf.remaining();
+                    if let Err(error) = this.body_length.record(size, "HTTP/3 response") {
+                        stream.stop_sending(h3::error::Code::H3_MESSAGE_ERROR);
+                        this.complete = true;
+                        return Poll::Ready(Some(Err(error)));
+                    }
                     return Poll::Ready(Some(Ok(Frame::data(buf.copy_to_bytes(size)))));
                 }
-                Poll::Ready(Ok(None)) => self.data_done = true,
+                Poll::Ready(Ok(None)) => {
+                    if let Err(error) = this.body_length.finish("HTTP/3 response") {
+                        stream.stop_sending(h3::error::Code::H3_MESSAGE_ERROR);
+                        this.complete = true;
+                        return Poll::Ready(Some(Err(error)));
+                    }
+                    this.data_done = true;
+                }
                 Poll::Ready(Err(e)) => {
                     return Poll::Ready(Some(Err(prefer_driver_error(
                         h3_error(H3Operation::ReceiveData, e),
-                        &self.lifecycle,
+                        &this.lifecycle,
                     ))));
                 }
             }
         }
-        let Some(stream) = self.stream.as_mut() else {
+        let Some(stream) = this.stream.as_mut() else {
             return Poll::Ready(None);
         };
         match stream.poll_recv_trailers(cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Ok(None)) => {
-                self.complete = true;
-                if let Some(lease) = &self.lease {
+                this.complete = true;
+                if let Some(lease) = &this.lease {
                     lease.response_finished();
                 }
-                if let Some(upload) = self.upload.as_mut() {
+                if let Some(upload) = this.upload.as_mut() {
                     upload.detach();
                 }
                 Poll::Ready(None)
@@ -441,7 +495,7 @@ impl Body for ReceiveBody {
             )))),
             Poll::Ready(Err(e)) => Poll::Ready(Some(Err(prefer_driver_error(
                 h3_error(H3Operation::ReceiveTrailers, e),
-                &self.lifecycle,
+                &this.lifecycle,
             )))),
         }
     }
@@ -455,6 +509,15 @@ impl ReceiveBody {
         let (stream, response) = futures_util::ready!(headers.as_mut().poll(cx));
         self.headers = None;
         self.stream = Some(stream);
+        let response = match response {
+            Ok((head, expected_body_length)) => {
+                self.body_length = crate::message_framing::BodyLengthValidator::from_expected(
+                    expected_body_length,
+                );
+                Ok(head)
+            }
+            Err(error) => Err(error),
+        };
         let success = response.is_ok();
         if let Some(sender) = self.response.take() {
             let _ = sender.send(response.map_err(|error| {
@@ -489,6 +552,7 @@ pub(super) struct Receiving {
 impl Receiving {
     pub(super) fn new(
         mut stream: H3RecvStream,
+        request_method: http::Method,
         url: http::Uri,
         upload: UploadControlGuard,
         lifecycle: &Arc<super::lifecycle::Lifecycle>,
@@ -500,24 +564,58 @@ impl Receiving {
             lifecycle: lifecycle.clone(),
             stream: None,
             headers: Some(Box::pin(async move {
-                // RFC 9114 §4.1 permits several informational heads before the final one.
+                //= references/rfc/rfc9114.txt#section-4.1
+                //# A response MAY consist of multiple messages when and only when one or
+                //# more interim responses (1xx; see Section 15.2 of [HTTP]) precede a
+                //# final response to the same request.  Interim responses do not contain
+                //# content or trailer sections.
                 let response = loop {
                     match stream.recv_response().await {
-                        Ok(head) if head.status() == http::StatusCode::SWITCHING_PROTOCOLS => {
-                            let code = h3::error::Code::H3_MESSAGE_ERROR;
-                            stream.stop_sending(code);
-                            break Err(h3::error::StreamError::StreamError {
-                                code,
-                                reason: "HTTP/3 does not support 101 Switching Protocols".into(),
-                            });
+                        Ok(mut head) => {
+                            //= references/rfc/rfc9114.txt#section-4.5
+                            //# HTTP/3 does not support the HTTP Upgrade mechanism (Section 7.8 of
+                            //# [HTTP]) or the 101 (Switching Protocols) informational status code
+                            //# (Section 15.2.2 of [HTTP]).
+                            if head.status() == http::StatusCode::SWITCHING_PROTOCOLS {
+                                let code = h3::error::Code::H3_MESSAGE_ERROR;
+                                stream.stop_sending(code);
+                                break Err(h3::error::StreamError::StreamError {
+                                    code,
+                                    reason: "HTTP/3 does not support 101 Switching Protocols"
+                                        .into(),
+                                });
+                            }
+                            //= references/rfc/rfc9114.txt#section-4.1.2
+                            //# Malformed requests or responses that are
+                            //# detected MUST be treated as a stream error of type H3_MESSAGE_ERROR.
+                            //
+                            //= references/rfc/rfc9114.txt#section-4.1.2
+                            //# Clients MUST NOT
+                            //# accept a malformed response.
+                            let expected_body_length =
+                                match validate_response_head(&request_method, &mut head) {
+                                    Ok(expected) => expected,
+                                    Err(error) => {
+                                        let code = h3::error::Code::H3_MESSAGE_ERROR;
+                                        stream.stop_sending(code);
+                                        break Err(h3::error::StreamError::StreamError {
+                                            code,
+                                            reason: error.to_string(),
+                                        });
+                                    }
+                                };
+                            if head.status().is_informational() {
+                                continue;
+                            }
+                            break Ok((head, expected_body_length));
                         }
-                        Ok(head) if head.status().is_informational() => continue,
-                        final_head => break final_head,
+                        Err(error) => break Err(error),
                     }
                 };
                 (stream, response)
             })),
             response: Some(response),
+            body_length: crate::message_framing::BodyLengthValidator::from_expected(None),
             data_done: false,
             upload: Some(upload),
             complete: false,

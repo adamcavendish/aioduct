@@ -212,6 +212,11 @@ impl<B: Buf> quic::Connection<B> for Connection {
         &mut self,
         context: &mut Context<'_>,
     ) -> Poll<Result<Self::BidiStream, ConnectionErrorIncoming>> {
+        //= references/rfc/rfc9114.txt#section-6.1
+        //# Clients MUST treat
+        //# receipt of a server-initiated bidirectional stream as a connection
+        //# error of type H3_STREAM_CREATION_ERROR unless such an extension has
+        //# been negotiated.
         let Some(incoming) = ready!(self.incoming_bidi.poll_next_unpin(context)) else {
             return Poll::Ready(Err(ConnectionErrorIncoming::InternalError(
                 "HTTP/3 bidirectional accept stream ended".to_owned(),
@@ -234,9 +239,9 @@ impl<B: Buf> quic::Connection<B> for Connection {
             )));
         };
         let recv = incoming.map_err(convert_connection_error)?;
-        Poll::Ready(Ok(RecvStream::new(
+        Poll::Ready(Ok(RecvStream::new_incoming_uni(
             recv,
-            false,
+            self.connection.clone(),
             self.connection_owner.clone(),
         )))
     }
@@ -490,10 +495,60 @@ impl<B: Buf> quic::SendStreamUnframed<B> for BidiStream<B> {
     }
 }
 
+#[derive(Debug)]
+struct UnexpectedPushStreamError;
+
+impl std::fmt::Display for UnexpectedPushStreamError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(
+            "HTTP/3 server opened a push stream without a client MAX_PUSH_ID (H3_ID_ERROR)",
+        )
+    }
+}
+
+impl std::error::Error for UnexpectedPushStreamError {}
+
+/// Peeks the leading QUIC variable-length stream type on peer-initiated
+/// unidirectional streams without consuming bytes from `h3`.
+enum UniStreamTypeSniffer {
+    Off,
+    Reading { buf: [u8; 8], len: usize },
+    Done,
+}
+
+impl UniStreamTypeSniffer {
+    fn observe(&mut self, chunk: &[u8]) -> Option<u64> {
+        let Self::Reading { buf, len } = self else {
+            return None;
+        };
+        if chunk.is_empty() {
+            return None;
+        }
+        let first = if *len == 0 { chunk[0] } else { buf[0] };
+        let needed = 1usize << (first >> 6);
+        let take = (needed - *len).min(chunk.len());
+        buf[*len..*len + take].copy_from_slice(&chunk[..take]);
+        *len += take;
+        if *len < needed {
+            return None;
+        }
+        let mut value = u64::from(buf[0] & 0x3f);
+        for &byte in &buf[1..needed] {
+            value = (value << 8) | u64::from(byte);
+        }
+        *self = Self::Done;
+        Some(value)
+    }
+}
+
 pub(crate) struct RecvStream {
     stream: quinn::RecvStream,
     cancel_on_drop: bool,
     closed: bool,
+    uni_type: UniStreamTypeSniffer,
+    // Released as soon as the unidirectional stream type is decoded; declared
+    // before `_connection_owner` so native handles drop before the receipt.
+    connection: Option<quinn::Connection>,
     _connection_owner: ConnectionOwner,
 }
 
@@ -507,6 +562,36 @@ impl RecvStream {
             stream,
             cancel_on_drop,
             closed: false,
+            uni_type: UniStreamTypeSniffer::Off,
+            connection: None,
+            _connection_owner: connection_owner,
+        }
+    }
+
+    fn new_incoming_uni(
+        stream: quinn::RecvStream,
+        connection: quinn::Connection,
+        connection_owner: ConnectionOwner,
+    ) -> Self {
+        //= references/rfc/rfc9114.txt#section-6.2.1
+        //# If the first frame of the control stream is any other frame
+        //# type, this MUST be treated as a connection error of type
+        //# H3_MISSING_SETTINGS.  Only one control stream per peer is permitted;
+        //# receipt of a second stream claiming to be a control stream MUST be
+        //# treated as a connection error of type H3_STREAM_CREATION_ERROR.  The
+        //# sender MUST NOT close the control stream, and the receiver MUST NOT
+        //# request that the sender close the control stream.  If either control
+        //# stream is closed at any point, this MUST be treated as a connection
+        //# error of type H3_CLOSED_CRITICAL_STREAM.
+        Self {
+            stream,
+            cancel_on_drop: false,
+            closed: false,
+            uni_type: UniStreamTypeSniffer::Reading {
+                buf: [0; 8],
+                len: 0,
+            },
+            connection: Some(connection),
             _connection_owner: connection_owner,
         }
     }
@@ -535,12 +620,49 @@ impl quic::RecvStream for RecvStream {
         let read = self.stream.read_chunk(usize::MAX, true);
         let mut read = std::pin::pin!(read);
         match ready!(read.as_mut().poll(context)) {
-            Ok(Some(chunk)) => Poll::Ready(Ok(Some(chunk.bytes))),
+            Ok(Some(chunk)) => {
+                if let Some(stream_type) = self.uni_type.observe(&chunk.bytes) {
+                    let connection = self.connection.take();
+                    //= references/rfc/rfc9114.txt#section-4.6
+                    //# A client MUST treat receipt of a push stream as a connection
+                    //# error of type H3_ID_ERROR when no MAX_PUSH_ID frame has been sent or
+                    //# when the stream references a push ID that is greater than the maximum
+                    //# push ID.
+                    if stream_type == 0x01 {
+                        if let Some(connection) = connection {
+                            connection.close(
+                                quinn_varint(Code::H3_ID_ERROR.value()),
+                                b"unexpected push stream",
+                            );
+                        }
+                        self.closed = true;
+                        return Poll::Ready(Err(StreamErrorIncoming::ConnectionErrorIncoming {
+                            connection_error: ConnectionErrorIncoming::Undefined(Arc::new(
+                                UnexpectedPushStreamError,
+                            )),
+                        }));
+                    }
+                    //= references/rfc/rfc9114.txt#section-6.2
+                    //# Recipients of unknown stream types MUST
+                    //# either abort reading of the stream or discard incoming data without
+                    //# further processing.  If reading is aborted, the recipient SHOULD use
+                    //# the H3_STREAM_CREATION_ERROR error code or a reserved error code
+                    //# (Section 8.1).  The recipient MUST NOT consider unknown stream types
+                    //# to be a connection error of any kind.
+                }
+                Poll::Ready(Ok(Some(chunk.bytes)))
+            }
             Ok(None) => {
+                //= references/rfc/rfc9114.txt#section-6.2
+                //# A receiver MUST tolerate unidirectional streams being
+                //# closed or reset prior to the reception of the unidirectional stream
+                //# header.
+                self.connection = None;
                 self.closed = true;
                 Poll::Ready(Ok(None))
             }
             Err(error) => {
+                self.connection = None;
                 self.closed = true;
                 Poll::Ready(Err(convert_read_error(error)))
             }

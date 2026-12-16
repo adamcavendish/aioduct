@@ -72,7 +72,15 @@ impl Lifecycle {
         // during a snapshot cannot leave siblings running.
         self.tasks.close();
         if connection.close_reason().is_none() {
-            let code = if cause.is_h3_no_error() { 0x100 } else { 0x102 };
+            //= references/rfc/rfc9114.txt#section-5.2
+            //# An endpoint that completes a
+            //# graceful shutdown SHOULD use the H3_NO_ERROR error code when closing
+            //# the connection.
+            let code = if super::request::is_h3_no_error_equivalent(&cause) {
+                0x100
+            } else {
+                0x102
+            };
             connection.close(quinn::VarInt::from_u32(code), b"H3 driver ended");
         }
         self.quinn.remember_close(connection);
@@ -107,7 +115,8 @@ impl DriverOutcome {
     pub(super) fn finish(mut self, cause: h3::error::ConnectionError) {
         let cause = self.lifecycle.terminate(cause, &self.connection);
         if let Some(metrics) = self.metrics.take() {
-            let error = (!cause.is_h3_no_error()).then(|| connection_error(cause));
+            let error = (!super::request::is_h3_no_error_equivalent(&cause))
+                .then(|| connection_error(cause));
             metrics.observe_closed(error);
         }
     }
@@ -127,7 +136,10 @@ impl Drop for DriverOutcome {
                 }
             });
             let cause = self.lifecycle.terminate(cause, &self.connection);
-            metrics.observe_closed((!cause.is_h3_no_error()).then(|| connection_error(cause)));
+            metrics.observe_closed(
+                (!super::request::is_h3_no_error_equivalent(&cause))
+                    .then(|| connection_error(cause)),
+            );
         }
     }
 }

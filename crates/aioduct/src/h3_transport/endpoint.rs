@@ -144,6 +144,12 @@ impl ClientEndpoint {
         addr: SocketAddr,
         name: &str,
     ) -> Result<Connecting, crate::AioductError> {
+        //= references/rfc/rfc9114.txt#section-3.2
+        //# HTTP/3 clients MUST support a mechanism to indicate the
+        //# target host to the server during the TLS handshake.  If the server is
+        //# identified by a domain name ([DNS-TERMS]), clients MUST send the
+        //# Server Name Indication (SNI; [RFC6066]) TLS extension unless an
+        //# alternative mechanism to indicate the target host is used.
         let driver = self.driver.connection();
         let raw = self.runtime.construct(&driver, || {
             self.raw.connect(addr, name).map_err(|error| {

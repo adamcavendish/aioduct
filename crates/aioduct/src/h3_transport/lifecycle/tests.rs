@@ -40,6 +40,7 @@ impl Drop for PendingBody {
 }
 
 mod recovery;
+mod rfc9114;
 mod transport;
 
 async fn pair(

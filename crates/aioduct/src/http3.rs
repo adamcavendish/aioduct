@@ -8,6 +8,11 @@ pub(crate) const MAX_QUIC_VARINT: u64 = (1u64 << 62) - 1;
 /// Minimum initial QUIC UDP payload size in bytes (RFC 9000 Section 14.1).
 pub(crate) const MIN_INITIAL_MTU: u16 = 1200;
 
+/// Minimum peer-initiated concurrent unidirectional QUIC streams required by
+/// HTTP/3 for the control stream and the QPACK encoder/decoder streams
+/// (RFC 9114 Section 6.2).
+pub(crate) const MIN_CONCURRENT_UNI_STREAMS: u32 = 3;
+
 /// Default QUIC keep-alive interval applied when [`Http3Config::keep_alive_interval`] is unset.
 pub(crate) const DEFAULT_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(15);
 
@@ -114,8 +119,22 @@ impl Http3Config {
     }
 
     /// Set the maximum number of peer-initiated concurrent unidirectional QUIC streams.
+    ///
+    /// RFC 9114 Section 6.2 requires allowing at least three unidirectional streams
+    /// for the HTTP/3 control stream and the QPACK encoder/decoder streams.
+    ///
+    /// # Panics
+    /// Panics if `count` is less than 3.
     #[must_use = "an Http3Config does nothing unless passed to HttpEngineBuilder::http3_config"]
     pub fn max_concurrent_uni_streams(mut self, count: u32) -> Self {
+        //= references/rfc/rfc9114.txt#section-6.2
+        //# Therefore, the transport parameters sent by both clients
+        //# and servers MUST allow the peer to create at least three
+        //# unidirectional streams.
+        assert!(
+            count >= MIN_CONCURRENT_UNI_STREAMS,
+            "max_concurrent_uni_streams must be >= {MIN_CONCURRENT_UNI_STREAMS} per RFC 9114 Section 6.2, got {count}"
+        );
         self.max_concurrent_uni_streams = Some(count);
         self
     }
@@ -291,5 +310,23 @@ mod tests {
     #[should_panic(expected = "initial_rtt must be non-zero")]
     fn zero_initial_rtt_panics() {
         let _ = Http3Config::new().initial_rtt(Duration::ZERO);
+    }
+
+    //= references/rfc/rfc9114.txt#section-6.2
+    //= type=test
+    //# Therefore, the transport parameters sent by both clients
+    //# and servers MUST allow the peer to create at least three
+    //# unidirectional streams.
+    #[test]
+    fn min_concurrent_uni_streams_accepts_three() {
+        let config = Http3Config::new().max_concurrent_uni_streams(3);
+        let mut transport = quinn::TransportConfig::default();
+        config.apply(&mut transport).unwrap();
+    }
+
+    #[test]
+    #[should_panic(expected = "max_concurrent_uni_streams must be >= 3")]
+    fn concurrent_uni_streams_below_rfc_minimum_panics() {
+        let _ = Http3Config::new().max_concurrent_uni_streams(2);
     }
 }

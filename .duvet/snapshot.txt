@@ -1426,6 +1426,68 @@ SPECIFICATION: references/rfc/rfc9113.txt
     TEXT[!MAY,implementation,test]:    Section 15.5.20 of [HTTP]).
 
 SPECIFICATION: references/rfc/rfc9114.txt
+  SECTION: [Other Schemes](#section-3.1.2)
+    TEXT[!MUST,implementation,test]:    Prior to making requests for an origin whose scheme is not "https",
+    TEXT[!MUST,implementation,test]:    the client MUST ensure the server is willing to serve that scheme.
+
+  SECTION: [Connection Establishment](#section-3.2)
+    TEXT[!MUST,implementation,test]: HTTP/3 clients MUST support a mechanism to indicate the
+    TEXT[!MUST,implementation,test]:    target host to the server during the TLS handshake.  If the server is
+    TEXT[!MUST,implementation,test]:    identified by a domain name ([DNS-TERMS]), clients MUST send the
+    TEXT[!MUST,implementation,test]:    Server Name Indication (SNI; [RFC6066]) TLS extension unless an
+    TEXT[!MUST,implementation,test]:    alternative mechanism to indicate the target host is used.
+
+  SECTION: [HTTP Message Framing](#section-4.1)
+    TEXT[!MAY,implementation,test]:    A response MAY consist of multiple messages when and only when one or
+    TEXT[!MAY,implementation,test]:    more interim responses (1xx; see Section 15.2 of [HTTP]) precede a
+    TEXT[!MAY,implementation,test]:    final response to the same request.  Interim responses do not contain
+    TEXT[!MAY,implementation,test]:    content or trailer sections.
+    TEXT[!MUST,implementation,test]: After sending a request, a client MUST
+    TEXT[!MUST,implementation,test]:    close the stream for sending.  Unless using the CONNECT method (see
+    TEXT[!MUST,implementation,test]:    Section 4.4), clients MUST NOT make stream closure dependent on
+    TEXT[!MUST,implementation,test]:    receiving a response to their request.
+    TEXT[!MUST,implementation,test]: Clients MUST NOT discard complete responses as a
+    TEXT[!MUST,implementation,test]:    result of having their request terminated abruptly, though clients
+    TEXT[!MUST,implementation,test]:    can always discard responses at their discretion for other reasons.
+    TEXT[!MUST,implementation,test]:    If the server sends a partial or complete response but does not abort
+    TEXT[!MUST,implementation,test]:    reading the request, clients SHOULD continue sending the content of
+    TEXT[!MUST,implementation,test]:    the request and close the stream normally.
+
+  SECTION: [Request Cancellation and Rejection](#section-4.1.1)
+    TEXT[!SHOULD,implementation,test]:    Implementations SHOULD cancel requests by abruptly terminating any
+    TEXT[!SHOULD,implementation,test]:    directions of a stream that are still open.  To do so, an
+    TEXT[!SHOULD,implementation,test]:    implementation resets the sending parts of streams and aborts reading
+    TEXT[!SHOULD,implementation,test]:    on the receiving parts of streams; see Section 2.4 of
+    TEXT[!SHOULD,implementation,test]:    [QUIC-TRANSPORT].
+    TEXT[!MUST,implementation,test]:    Client SHOULD use the error code H3_REQUEST_CANCELLED to cancel
+    TEXT[!MUST,implementation,test]:    requests.  Upon receipt of this error code, a server MAY abruptly
+    TEXT[!MUST,implementation,test]:    terminate the response using the error code H3_REQUEST_REJECTED if no
+    TEXT[!MUST,implementation,test]:    processing was performed.  Clients MUST NOT use the
+    TEXT[!MUST,implementation,test]:    H3_REQUEST_REJECTED error code, except when a server has requested
+    TEXT[!MUST,implementation,test]:    closure of the request stream with this error code.
+    TEXT[!SHOULD,implementation,test]:    If a stream is cancelled after receiving a complete response, the
+    TEXT[!SHOULD,implementation,test]:    client MAY ignore the cancellation and use the response.  However, if
+    TEXT[!SHOULD,implementation,test]:    a stream is cancelled after receiving a partial response, the
+    TEXT[!SHOULD,implementation,test]:    response SHOULD NOT be used.  Only idempotent actions such as GET,
+    TEXT[!SHOULD,implementation,test]:    PUT, or DELETE can be safely retried; a client SHOULD NOT
+    TEXT[!SHOULD,implementation,test]:    automatically retry a request with a non-idempotent method unless it
+    TEXT[!SHOULD,implementation,test]:    has some means to know that the request semantics are idempotent
+    TEXT[!SHOULD,implementation,test]:    independent of the method or some means to detect that the original
+    TEXT[!SHOULD,implementation,test]:    request was never applied.
+
+  SECTION: [Malformed Requests and Responses](#section-4.1.2)
+    TEXT[!MUST,implementation,test]:    A request or response that is defined as having content when it
+    TEXT[!MUST,implementation,test]:    contains a Content-Length header field (Section 8.6 of [HTTP]) is
+    TEXT[!MUST,implementation,test]:    malformed if the value of the Content-Length header field does not
+    TEXT[!MUST,implementation,test]:    equal the sum of the DATA frame lengths received.  A response that is
+    TEXT[!MUST,implementation,test]:    defined as never having content, even when a Content-Length is
+    TEXT[!MUST,implementation,test]:    present, can have a non-zero Content-Length header field even though
+    TEXT[!MUST,implementation,test]:    no content is included in DATA frames.
+    TEXT[!MUST,implementation,test]: Malformed requests or responses that are
+    TEXT[!MUST,implementation,test]:    detected MUST be treated as a stream error of type H3_MESSAGE_ERROR.
+    TEXT[!MUST,implementation,test]: Clients MUST NOT
+    TEXT[!MUST,implementation,test]:    accept a malformed response.
+
   SECTION: [HTTP Fields](#section-4.2)
     TEXT[!MUST,implementation,test]: An endpoint MUST NOT generate
     TEXT[!MUST,implementation,test]:    an HTTP/3 field section containing connection-specific fields; any
@@ -1438,6 +1500,106 @@ SPECIFICATION: references/rfc/rfc9114.txt
     TEXT[!MUST,implementation,test]:    remove connection-specific header fields as discussed in
     TEXT[!MUST,implementation,test]:    Section 7.6.1 of [HTTP], or their messages will be treated by other
     TEXT[!MUST,implementation,test]:    HTTP/3 endpoints as malformed.
+
+  SECTION: [Request Pseudo-Header Fields](#section-4.3.1)
+    TEXT[!MUST,implementation,test]: The authority MUST NOT include the
+    TEXT[!MUST,implementation,test]:       deprecated userinfo subcomponent for URIs of scheme "http" or
+    TEXT[!MUST,implementation,test]:       "https".
+    TEXT[!MUST,implementation,test]:       This pseudo-header field MUST NOT be empty for "http" or "https"
+    TEXT[!MUST,implementation,test]:       URIs; "http" or "https" URIs that do not contain a path component
+    TEXT[!MUST,implementation,test]:       MUST include a value of / (ASCII 0x2f).  An OPTIONS request that
+    TEXT[!MUST,implementation,test]:       does not include a path component includes the value * (ASCII
+    TEXT[!MUST,implementation,test]:       0x2a) for the :path pseudo-header field; see Section 7.1 of
+    TEXT[!MUST,implementation,test]:       [HTTP].
+    TEXT[!MUST,implementation,test]:    If the :scheme pseudo-header field identifies a scheme that has a
+    TEXT[!MUST,implementation,test]:    mandatory authority component (including "http" and "https"), the
+    TEXT[!MUST,implementation,test]:    request MUST contain either an :authority pseudo-header field or a
+    TEXT[!MUST,implementation,test]:    Host header field.  If these fields are present, they MUST NOT be
+    TEXT[!MUST,implementation,test]:    empty.  If both fields are present, they MUST contain the same value.
+
+  SECTION: [HTTP Upgrade](#section-4.5)
+    TEXT[!MUST,implementation,test]:    HTTP/3 does not support the HTTP Upgrade mechanism (Section 7.8 of
+    TEXT[!MUST,implementation,test]:    [HTTP]) or the 101 (Switching Protocols) informational status code
+    TEXT[!MUST,implementation,test]:    (Section 15.2.2 of [HTTP]).
+
+  SECTION: [Server Push](#section-4.6)
+    TEXT[!MUST,implementation,test]: A client MUST treat receipt of a push stream as a connection
+    TEXT[!MUST,implementation,test]:    error of type H3_ID_ERROR when no MAX_PUSH_ID frame has been sent or
+    TEXT[!MUST,implementation,test]:    when the stream references a push ID that is greater than the maximum
+    TEXT[!MUST,implementation,test]:    push ID.
+
+  SECTION: [Connection Shutdown](#section-5.2)
+    TEXT[!MUST,implementation,test]:    Endpoints MUST NOT initiate new requests or promise new pushes on the
+    TEXT[!MUST,implementation,test]:    connection after receipt of a GOAWAY frame from the peer.  Clients
+    TEXT[!MUST,implementation,test]:    MAY establish a new connection to send additional requests.
+    TEXT[!MUST,implementation,test]:    Receiving a GOAWAY containing a larger identifier than previously
+    TEXT[!MUST,implementation,test]:    received MUST be treated as a connection error of type H3_ID_ERROR.
+    TEXT[!SHOULD,implementation,test]: An endpoint that completes a
+    TEXT[!SHOULD,implementation,test]:    graceful shutdown SHOULD use the H3_NO_ERROR error code when closing
+    TEXT[!SHOULD,implementation,test]:    the connection.
+
+  SECTION: [Transport Closure](#section-5.4)
+    TEXT[!MUST,implementation,test]:    If a connection terminates without a GOAWAY frame, clients MUST
+    TEXT[!MUST,implementation,test]:    assume that any request that was sent, whether in whole or in part,
+    TEXT[!MUST,implementation,test]:    might have been processed.
+
+  SECTION: [Bidirectional Streams](#section-6.1)
+    TEXT[!MUST,implementation,test]: Clients MUST treat
+    TEXT[!MUST,implementation,test]:    receipt of a server-initiated bidirectional stream as a connection
+    TEXT[!MUST,implementation,test]:    error of type H3_STREAM_CREATION_ERROR unless such an extension has
+    TEXT[!MUST,implementation,test]:    been negotiated.
+
+  SECTION: [Unidirectional Streams](#section-6.2)
+    TEXT[!MUST,implementation,test]: Therefore, the transport parameters sent by both clients
+    TEXT[!MUST,implementation,test]:    and servers MUST allow the peer to create at least three
+    TEXT[!MUST,implementation,test]:    unidirectional streams.
+    TEXT[!MUST,implementation,test]: Recipients of unknown stream types MUST
+    TEXT[!MUST,implementation,test]:    either abort reading of the stream or discard incoming data without
+    TEXT[!MUST,implementation,test]:    further processing.  If reading is aborted, the recipient SHOULD use
+    TEXT[!MUST,implementation,test]:    the H3_STREAM_CREATION_ERROR error code or a reserved error code
+    TEXT[!MUST,implementation,test]:    (Section 8.1).  The recipient MUST NOT consider unknown stream types
+    TEXT[!MUST,implementation,test]:    to be a connection error of any kind.
+    TEXT[!MUST,implementation,test]: A receiver MUST tolerate unidirectional streams being
+    TEXT[!MUST,implementation,test]:    closed or reset prior to the reception of the unidirectional stream
+    TEXT[!MUST,implementation,test]:    header.
+
+  SECTION: [Control Streams](#section-6.2.1)
+    TEXT[!MUST,implementation,test]: If the first frame of the control stream is any other frame
+    TEXT[!MUST,implementation,test]:    type, this MUST be treated as a connection error of type
+    TEXT[!MUST,implementation,test]:    H3_MISSING_SETTINGS.  Only one control stream per peer is permitted;
+    TEXT[!MUST,implementation,test]:    receipt of a second stream claiming to be a control stream MUST be
+    TEXT[!MUST,implementation,test]:    treated as a connection error of type H3_STREAM_CREATION_ERROR.  The
+    TEXT[!MUST,implementation,test]:    sender MUST NOT close the control stream, and the receiver MUST NOT
+    TEXT[!MUST,implementation,test]:    request that the sender close the control stream.  If either control
+    TEXT[!MUST,implementation,test]:    stream is closed at any point, this MUST be treated as a connection
+    TEXT[!MUST,implementation,test]:    error of type H3_CLOSED_CRITICAL_STREAM.
+
+  SECTION: [SETTINGS](#section-7.2.4)
+    TEXT[!MUST,implementation,test]: If an endpoint receives a second SETTINGS
+    TEXT[!MUST,implementation,test]:    frame on the control stream, the endpoint MUST respond with a
+    TEXT[!MUST,implementation,test]:    connection error of type H3_FRAME_UNEXPECTED.
+
+  SECTION: [Defined SETTINGS Parameters](#section-7.2.4.1)
+    TEXT[!MUST,implementation,test]:    Setting identifiers that were defined in [HTTP/2] where there is no
+    TEXT[!MUST,implementation,test]:    corresponding HTTP/3 setting have also been reserved
+    TEXT[!MUST,implementation,test]:    (Section 11.2.2).  These reserved settings MUST NOT be sent, and
+    TEXT[!MUST,implementation,test]:    their receipt MUST be treated as a connection error of type
+    TEXT[!MUST,implementation,test]:    H3_SETTINGS_ERROR.
+
+  SECTION: [PUSH_PROMISE](#section-7.2.5)
+    TEXT[!MUST,implementation,test]:    If a PUSH_PROMISE frame is received on the control stream, the client
+    TEXT[!MUST,implementation,test]:    MUST respond with a connection error of type H3_FRAME_UNEXPECTED.
+
+  SECTION: [GOAWAY](#section-7.2.6)
+    TEXT[!MUST,implementation,test]:    A client MUST treat receipt of a GOAWAY frame containing a stream ID
+    TEXT[!MUST,implementation,test]:    of any other type as a connection error of type H3_ID_ERROR.
+
+  SECTION: [Error Handling](#section-8)
+    TEXT[!MUST,implementation,test]:    Because new error codes can be defined without negotiation (see
+    TEXT[!MUST,implementation,test]:    Section 9), use of an error code in an unexpected context or receipt
+    TEXT[!MUST,implementation,test]:    of an unknown error code MUST be treated as equivalent to
+    TEXT[!MUST,implementation,test]:    H3_NO_ERROR.  However, closing a stream can have other effects
+    TEXT[!MUST,implementation,test]:    regardless of the error code; for example, see Section 4.1.
 
 SPECIFICATION: references/rfc/rfc9421.txt
   SECTION: [The Signature-Input HTTP Field](#section-4.1)

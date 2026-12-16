@@ -1,0 +1,311 @@
+# Curated RFC 9114 HTTP/3 transport, framing, stream-type, shutdown, and error-handling
+# requirements tracked by Duvet.
+# Connection-specific fields and TE="trailers" (§4.2) are already tracked in
+# rfc9113-http2-fields.toml and are intentionally not duplicated here.
+# References point directly to the vendored canonical RFC text in references/rfc/.
+
+[[spec]]
+target = "references/rfc/rfc9114.txt#section-3.1.2"
+level = "MUST"
+quote = '''
+Prior to making requests for an origin whose scheme is not "https",
+the client MUST ensure the server is willing to serve that scheme.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9114.txt#section-3.2"
+level = "MUST"
+quote = '''
+HTTP/3 clients MUST support a mechanism to indicate the
+target host to the server during the TLS handshake.  If the server is
+identified by a domain name ([DNS-TERMS]), clients MUST send the
+Server Name Indication (SNI; [RFC6066]) TLS extension unless an
+alternative mechanism to indicate the target host is used.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9114.txt#section-4.1"
+level = "MAY"
+quote = '''
+A response MAY consist of multiple messages when and only when one or
+more interim responses (1xx; see Section 15.2 of [HTTP]) precede a
+final response to the same request.  Interim responses do not contain
+content or trailer sections.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9114.txt#section-4.1"
+level = "MUST"
+quote = '''
+After sending a request, a client MUST
+close the stream for sending.  Unless using the CONNECT method (see
+Section 4.4), clients MUST NOT make stream closure dependent on
+receiving a response to their request.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9114.txt#section-4.1"
+level = "MUST"
+quote = '''
+Clients MUST NOT discard complete responses as a
+result of having their request terminated abruptly, though clients
+can always discard responses at their discretion for other reasons.
+If the server sends a partial or complete response but does not abort
+reading the request, clients SHOULD continue sending the content of
+the request and close the stream normally.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9114.txt#section-4.1.1"
+level = "SHOULD"
+quote = '''
+Implementations SHOULD cancel requests by abruptly terminating any
+directions of a stream that are still open.  To do so, an
+implementation resets the sending parts of streams and aborts reading
+on the receiving parts of streams; see Section 2.4 of
+[QUIC-TRANSPORT].
+'''
+
+[[spec]]
+target = "references/rfc/rfc9114.txt#section-4.1.1"
+level = "MUST"
+quote = '''
+Client SHOULD use the error code H3_REQUEST_CANCELLED to cancel
+requests.  Upon receipt of this error code, a server MAY abruptly
+terminate the response using the error code H3_REQUEST_REJECTED if no
+processing was performed.  Clients MUST NOT use the
+H3_REQUEST_REJECTED error code, except when a server has requested
+closure of the request stream with this error code.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9114.txt#section-4.1.1"
+level = "SHOULD"
+quote = '''
+If a stream is cancelled after receiving a complete response, the
+client MAY ignore the cancellation and use the response.  However, if
+a stream is cancelled after receiving a partial response, the
+response SHOULD NOT be used.  Only idempotent actions such as GET,
+PUT, or DELETE can be safely retried; a client SHOULD NOT
+automatically retry a request with a non-idempotent method unless it
+has some means to know that the request semantics are idempotent
+independent of the method or some means to detect that the original
+request was never applied.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9114.txt#section-4.1.2"
+level = "MUST"
+quote = '''
+A request or response that is defined as having content when it
+contains a Content-Length header field (Section 8.6 of [HTTP]) is
+malformed if the value of the Content-Length header field does not
+equal the sum of the DATA frame lengths received.  A response that is
+defined as never having content, even when a Content-Length is
+present, can have a non-zero Content-Length header field even though
+no content is included in DATA frames.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9114.txt#section-4.1.2"
+level = "MUST"
+quote = '''
+Malformed requests or responses that are
+detected MUST be treated as a stream error of type H3_MESSAGE_ERROR.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9114.txt#section-4.1.2"
+level = "MUST"
+quote = '''
+Clients MUST NOT
+accept a malformed response.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9114.txt#section-4.3.1"
+level = "MUST"
+quote = '''
+The authority MUST NOT include the
+deprecated userinfo subcomponent for URIs of scheme "http" or
+"https".
+'''
+
+[[spec]]
+target = "references/rfc/rfc9114.txt#section-4.3.1"
+level = "MUST"
+quote = '''
+This pseudo-header field MUST NOT be empty for "http" or "https"
+URIs; "http" or "https" URIs that do not contain a path component
+MUST include a value of / (ASCII 0x2f).  An OPTIONS request that
+does not include a path component includes the value * (ASCII
+0x2a) for the :path pseudo-header field; see Section 7.1 of
+[HTTP].
+'''
+
+[[spec]]
+target = "references/rfc/rfc9114.txt#section-4.3.1"
+level = "MUST"
+quote = '''
+If the :scheme pseudo-header field identifies a scheme that has a
+mandatory authority component (including "http" and "https"), the
+request MUST contain either an :authority pseudo-header field or a
+Host header field.  If these fields are present, they MUST NOT be
+empty.  If both fields are present, they MUST contain the same value.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9114.txt#section-4.5"
+level = "MUST"
+quote = '''
+HTTP/3 does not support the HTTP Upgrade mechanism (Section 7.8 of
+[HTTP]) or the 101 (Switching Protocols) informational status code
+(Section 15.2.2 of [HTTP]).
+'''
+
+[[spec]]
+target = "references/rfc/rfc9114.txt#section-4.6"
+level = "MUST"
+quote = '''
+A client MUST treat receipt of a push stream as a connection
+error of type H3_ID_ERROR when no MAX_PUSH_ID frame has been sent or
+when the stream references a push ID that is greater than the maximum
+push ID.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9114.txt#section-5.2"
+level = "MUST"
+quote = '''
+Endpoints MUST NOT initiate new requests or promise new pushes on the
+connection after receipt of a GOAWAY frame from the peer.  Clients
+MAY establish a new connection to send additional requests.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9114.txt#section-5.2"
+level = "MUST"
+quote = '''
+Receiving a GOAWAY containing a larger identifier than previously
+received MUST be treated as a connection error of type H3_ID_ERROR.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9114.txt#section-5.2"
+level = "SHOULD"
+quote = '''
+An endpoint that completes a
+graceful shutdown SHOULD use the H3_NO_ERROR error code when closing
+the connection.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9114.txt#section-5.4"
+level = "MUST"
+quote = '''
+If a connection terminates without a GOAWAY frame, clients MUST
+assume that any request that was sent, whether in whole or in part,
+might have been processed.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9114.txt#section-6.1"
+level = "MUST"
+quote = '''
+Clients MUST treat
+receipt of a server-initiated bidirectional stream as a connection
+error of type H3_STREAM_CREATION_ERROR unless such an extension has
+been negotiated.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9114.txt#section-6.2"
+level = "MUST"
+quote = '''
+Therefore, the transport parameters sent by both clients
+and servers MUST allow the peer to create at least three
+unidirectional streams.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9114.txt#section-6.2"
+level = "MUST"
+quote = '''
+Recipients of unknown stream types MUST
+either abort reading of the stream or discard incoming data without
+further processing.  If reading is aborted, the recipient SHOULD use
+the H3_STREAM_CREATION_ERROR error code or a reserved error code
+(Section 8.1).  The recipient MUST NOT consider unknown stream types
+to be a connection error of any kind.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9114.txt#section-6.2"
+level = "MUST"
+quote = '''
+A receiver MUST tolerate unidirectional streams being
+closed or reset prior to the reception of the unidirectional stream
+header.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9114.txt#section-6.2.1"
+level = "MUST"
+quote = '''
+If the first frame of the control stream is any other frame
+type, this MUST be treated as a connection error of type
+H3_MISSING_SETTINGS.  Only one control stream per peer is permitted;
+receipt of a second stream claiming to be a control stream MUST be
+treated as a connection error of type H3_STREAM_CREATION_ERROR.  The
+sender MUST NOT close the control stream, and the receiver MUST NOT
+request that the sender close the control stream.  If either control
+stream is closed at any point, this MUST be treated as a connection
+error of type H3_CLOSED_CRITICAL_STREAM.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9114.txt#section-7.2.4"
+level = "MUST"
+quote = '''
+If an endpoint receives a second SETTINGS
+frame on the control stream, the endpoint MUST respond with a
+connection error of type H3_FRAME_UNEXPECTED.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9114.txt#section-7.2.4.1"
+level = "MUST"
+quote = '''
+Setting identifiers that were defined in [HTTP/2] where there is no
+corresponding HTTP/3 setting have also been reserved
+(Section 11.2.2).  These reserved settings MUST NOT be sent, and
+their receipt MUST be treated as a connection error of type
+H3_SETTINGS_ERROR.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9114.txt#section-7.2.5"
+level = "MUST"
+quote = '''
+If a PUSH_PROMISE frame is received on the control stream, the client
+MUST respond with a connection error of type H3_FRAME_UNEXPECTED.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9114.txt#section-7.2.6"
+level = "MUST"
+quote = '''
+A client MUST treat receipt of a GOAWAY frame containing a stream ID
+of any other type as a connection error of type H3_ID_ERROR.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9114.txt#section-8"
+level = "MUST"
+quote = '''
+Because new error codes can be defined without negotiation (see
+Section 9), use of an error code in an unexpected context or receipt
+of an unknown error code MUST be treated as equivalent to
+H3_NO_ERROR.  However, closing a stream can have other effects
+regardless of the error code; for example, see Section 4.1.
+'''

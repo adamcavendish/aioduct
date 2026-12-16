@@ -45,6 +45,29 @@ impl Admission {
         &self,
         poll: impl FnOnce() -> (Poll<ConnectionError>, bool),
     ) -> Poll<ConnectionError> {
+        //= references/rfc/rfc9114.txt#section-5.2
+        //# Receiving a GOAWAY containing a larger identifier than previously
+        //# received MUST be treated as a connection error of type H3_ID_ERROR.
+        //
+        //= references/rfc/rfc9114.txt#section-7.2.4
+        //# If an endpoint receives a second SETTINGS
+        //# frame on the control stream, the endpoint MUST respond with a
+        //# connection error of type H3_FRAME_UNEXPECTED.
+        //
+        //= references/rfc/rfc9114.txt#section-7.2.4.1
+        //# Setting identifiers that were defined in [HTTP/2] where there is no
+        //# corresponding HTTP/3 setting have also been reserved
+        //# (Section 11.2.2).  These reserved settings MUST NOT be sent, and
+        //# their receipt MUST be treated as a connection error of type
+        //# H3_SETTINGS_ERROR.
+        //
+        //= references/rfc/rfc9114.txt#section-7.2.5
+        //# If a PUSH_PROMISE frame is received on the control stream, the client
+        //# MUST respond with a connection error of type H3_FRAME_UNEXPECTED.
+        //
+        //= references/rfc/rfc9114.txt#section-7.2.6
+        //# A client MUST treat receipt of a GOAWAY frame containing a stream ID
+        //# of any other type as a connection error of type H3_ID_ERROR.
         let mut closed = self.0.closed.lock();
         let (result, goaway) = poll();
         if closed.is_none() {
@@ -75,6 +98,10 @@ impl Opening {
     ) -> Result<Poll<T>, StreamError> {
         let state = &self.admission.0;
         let closed = state.closed.lock();
+        //= references/rfc/rfc9114.txt#section-5.2
+        //# Endpoints MUST NOT initiate new requests or promise new pushes on the
+        //# connection after receipt of a GOAWAY frame from the peer.  Clients
+        //# MAY establish a new connection to send additional requests.
         match &*closed {
             Some(Closed::Goaway) => return Err(StreamError::RemoteClosing),
             Some(Closed::Terminal(cause)) => {
@@ -98,6 +125,11 @@ mod tests {
     use super::*;
     use std::task::Waker;
 
+    //= references/rfc/rfc9114.txt#section-5.2
+    //= type=test
+    //# Endpoints MUST NOT initiate new requests or promise new pushes on the
+    //# connection after receipt of a GOAWAY frame from the peer.  Clients
+    //# MAY establish a new connection to send additional requests.
     #[test]
     fn cancelling_parked_openings_removes_their_goaway_listeners() {
         let admission = Admission::default();
