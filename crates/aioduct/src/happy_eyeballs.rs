@@ -402,7 +402,7 @@ pub(crate) async fn race_candidates<R, M, A, T, Reserve, Dial>(
     addrs: &[M],
     allow_parallel: impl Future<Output = ()>,
     reserve: impl Fn(M) -> Reserve,
-    dial: impl Fn(A, M, usize, AttemptStart) -> ControlFlow<T, Dial>,
+    mut dial: impl FnMut(A, M, usize, AttemptStart) -> ControlFlow<T, Dial>,
 ) -> Result<Option<(T, M)>, AioductError>
 where
     R: RuntimeCompletion,

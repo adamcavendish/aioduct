@@ -3,12 +3,14 @@ use std::sync::Barrier;
 use std::time::Duration;
 
 use futures_util::future::join;
-use quinn::Runtime as _;
+use quinn::{ConnectionError as QuinnConnectionError, Runtime as _, TransportErrorCode};
 
 use super::*;
 use crate::h3_transport::endpoint::SharedEndpoints;
 use crate::h3_transport::test_peer::endpoint;
-use crate::h3_transport::{finish_connect, handshake, quinn_client_config};
+use crate::h3_transport::{
+    finish_connect, handshake, lifecycle, permits_tcp_fallback, quinn_client_config,
+};
 use crate::runtime::{RuntimePoll, TokioRuntime};
 use crate::tls::RustlsConnector;
 
@@ -59,7 +61,7 @@ async fn concurrent_dials<R: RuntimePoll>(inner: Arc<dyn quinn::Runtime>) {
         assert_eq!((peer_a.0, peer_b.0), (b'A', b'B'));
         peer_a.1.close(0x110u32.into(), b"A");
         assert!(matches!(&*a.driver.terminated().await,
-            DriverExit::Finished(Some(quinn::ConnectionError::ApplicationClosed(close)))
+            DriverExit::Finished(Some(QuinnConnectionError::ApplicationClosed(close)))
             if close.error_code == 0x110u32.into() && close.reason.as_ref() == b"A"
         ));
         assert!(b.driver.outcome().is_none());
@@ -200,6 +202,29 @@ fn cancellation_wakes_parked_work_before_a_blocked_driver_destructor_returns() {
     assert!(disposed.as_mut().poll(&mut cx).is_ready());
 }
 
+#[test]
+fn setup_preserves_a_fatal_quic_close_in_either_driver_poll_order() {
+    let driver = Driver::endpoint();
+    driver.record(DriverExit::Io(Arc::new(
+        io::ErrorKind::ConnectionRefused.into(),
+    )));
+    let exit = driver.outcome().unwrap();
+    let crypto = QuinnConnectionError::TransportError(TransportErrorCode::crypto(42).into());
+    for cause in [
+        lifecycle::setup_driver_cause(exit.clone(), Some(crypto.clone())),
+        lifecycle::prefer_quinn_cause(lifecycle::transport_cause(crypto), &driver),
+    ] {
+        let error = lifecycle::connection_error(cause);
+        assert!(!permits_tcp_fallback(&error));
+        assert!(
+            matches!(error.root_cause().downcast_ref::<QuinnConnectionError>(),
+            Some(QuinnConnectionError::TransportError(e)) if e.code == TransportErrorCode::crypto(42))
+        );
+    }
+    let local = lifecycle::setup_driver_cause(exit, Some(QuinnConnectionError::LocallyClosed));
+    assert!(permits_tcp_fallback(&lifecycle::connection_error(local)));
+}
+
 #[tokio::test]
 async fn tokio_h3_ready_crypto_error_survives_concurrent_udp_refusal() {
     aioduct_test_server::tls::install_crypto_provider();
@@ -218,7 +243,7 @@ async fn tokio_h3_ready_crypto_error_survives_concurrent_udp_refusal() {
     .await
     .unwrap();
     assert!(
-        matches!(peer_error, quinn::ConnectionError::ConnectionClosed(c) if (0x100..0x200).contains(&u64::from(c.error_code)))
+        matches!(peer_error, QuinnConnectionError::ConnectionClosed(c) if (0x100..0x200).contains(&u64::from(c.error_code)))
     );
     assert!(connecting.driver.outcome().is_none());
     POLLING.set(&client.driver, || {
@@ -230,7 +255,7 @@ async fn tokio_h3_ready_crypto_error_survives_concurrent_udp_refusal() {
         "retryable TLS failure: {error:?}"
     );
     assert!(matches!(
-        error.root_cause().downcast_ref::<quinn::ConnectionError>(),
-        Some(quinn::ConnectionError::TransportError(e)) if (0x100..0x200).contains(&u64::from(e.code))
+        error.root_cause().downcast_ref::<QuinnConnectionError>(),
+        Some(QuinnConnectionError::TransportError(e)) if (0x100..0x200).contains(&u64::from(e.code))
     ));
 }

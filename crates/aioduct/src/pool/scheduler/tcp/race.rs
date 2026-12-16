@@ -229,6 +229,11 @@ impl<T> DialCandidates<T> {
                 if state.closed
                     || record.io == IoDisposal::Unconfirmed
                     || state.has_physical_capacity(&record.capacity)
+                    || (self.key.h3_endpoint.is_some()
+                        && state
+                            .members
+                            .first_eligible(&self.key, state.now())
+                            .is_none())
                 {
                     return;
                 }
@@ -341,7 +346,11 @@ impl<T> DialCandidates<T> {
                 &self.key,
                 capacity,
                 family,
-                Candidates::Warm { exclude, within },
+                Candidates::Warm {
+                    auto_h1: self.auto_h1.as_deref(),
+                    exclude,
+                    within,
+                },
                 None,
                 now,
             )
@@ -350,8 +359,12 @@ impl<T> DialCandidates<T> {
             return None;
         }
         let assignment = state
-            .try_reuse(&self.key, Some(member), now, effects, None)
-            .ok()?;
+            .try_cached_h1(self.auto_h1.as_deref(), Some(member), now, effects)
+            .or_else(|| {
+                state
+                    .try_reuse(&self.key, Some(member), now, effects, None)
+                    .ok()
+            })?;
         self.claim_current(state, member, assignment, effects)
     }
 
@@ -463,9 +476,11 @@ impl<B> DialCandidates<PooledConnection<B>> {
         let (order, fallback) = if self.dial_protocol == DialProtocol::Http1Only {
             (vec![first], false)
         } else {
+            let candidates =
+                Candidates::for_request(self.reuse_family.is_some(), self.auto_h1.as_deref());
             self.pool
                 .lock_state()
-                .dial_order(&self.key, first, self.reuse_family.is_some(), |_| true)
+                .dial_order(&self.key, first, candidates, |_| true)
         };
         // A singleton without a warm alternative needs no shared clock.
         let track = fallback || order.len() > 1;

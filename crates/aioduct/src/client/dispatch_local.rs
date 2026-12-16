@@ -218,6 +218,7 @@ where
             uri: original_uri,
             destination: &destination,
             probe_key: h2c_probe_key.as_deref(),
+            auto_h1_owner: None,
             observer: attempt_observer.as_ref(),
         };
         let pooled_connection = if balanced {

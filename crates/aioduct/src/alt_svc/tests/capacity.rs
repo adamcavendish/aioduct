@@ -1,3 +1,7 @@
+use futures_util::FutureExt;
+use http::StatusCode;
+use http::uri::Authority;
+
 use super::*;
 
 fn alternatives(protocol: &str, count: u16) -> String {
@@ -14,7 +18,7 @@ fn advertise(cache: &AltSvcCache, origin: &PoolOrigin, field: &str) {
 #[test]
 fn dial_validation_uses_the_first_fresh_service_and_its_effective_authority() {
     let cache = AltSvcCache::new();
-    let authority: http::uri::Authority = "Example.test:443".parse().unwrap();
+    let authority: Authority = "Example.test:443".parse().unwrap();
     let mut key = crate::pool::PoolKey::new(Scheme::HTTPS, authority.clone());
     key.select_h3_endpoint(&authority, None);
     assert!(cache.still_selects(&key, false));
@@ -52,6 +56,35 @@ fn dial_validation_uses_the_first_fresh_service_and_its_effective_authority() {
         &alternatives("h2", 5000),
     );
     assert!(!cache.still_selects(&key, true));
+}
+
+#[test]
+fn rejecting_h3_wakes_dials_and_preserves_unrelated_entries_and_capacity() {
+    let cache = AltSvcCache::new();
+    let authority: Authority = "example.test".parse().unwrap();
+    let mut key = PoolKey::new(Scheme::HTTPS, authority.clone());
+    advertise(
+        &cache,
+        &key.origin,
+        r#"h3=":443", h2=":443", h3="EXAMPLE.test:443", h3=":8443""#,
+    );
+    let changed = cache
+        .current_origin_h3(&key.origin, |_, event| event.listen())
+        .unwrap();
+    cache.observe_h3_response(&key, true, StatusCode::MISDIRECTED_REQUEST);
+    key.select_h3_endpoint(&authority, None);
+    cache.observe_h3_response(&key, false, StatusCode::MISDIRECTED_REQUEST);
+    assert_eq!(cache.origin_h3_port(&key.origin), Some(443));
+    cache.observe_h3_response(&key, true, StatusCode::MISDIRECTED_REQUEST);
+    assert!(changed.now_or_never().is_some());
+    assert_eq!(cache.origin_h3_port(&key.origin), None);
+    assert_eq!(cache.lookup_h3(&key.origin), Some((None, 8443)));
+    let inner = cache.inner.get().unwrap().lock().unwrap();
+    assert_eq!(inner.count, 2);
+    assert_eq!(
+        inner.origins.peek(&key.origin).unwrap().entries[0].protocol,
+        Version::HTTP_2
+    );
 }
 
 #[test]
@@ -139,6 +172,49 @@ fn lookup_returns_expired_capacity_without_moving_the_remaining_services() {
     assert_eq!(cache.lookup_h3(&a), None);
 }
 
+#[cfg(feature = "tokio")]
+#[tokio::test]
+async fn tokio_managed_h3_watch_survives_renewal_and_wakes_on_partial_eviction() {
+    let cache = AltSvcCache::new();
+    let a = https_origin("a.example");
+    advertise(&cache, &a, r#"h3=":443""#);
+    let mut lost = std::pin::pin!(cache.origin_h3_withdrawn::<crate::runtime::TokioRuntime>(&a));
+    assert!(futures_util::poll!(&mut lost).is_pending());
+    advertise(&cache, &a, r#"h3=":443", h3=":8443""#);
+    assert!(futures_util::poll!(&mut lost).is_pending());
+    let evict = async {
+        tokio::task::yield_now().await;
+        advertise(
+            &cache,
+            &https_origin("b.example"),
+            &alternatives("h2", 4999),
+        );
+    };
+    tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(lost, evict) })
+        .await
+        .unwrap();
+    assert_eq!(cache.origin_h3_port(&a), None);
+    assert_eq!(cache.lookup_h3(&a), Some((None, 8443)));
+}
+
+#[test]
+fn managed_lookup_returns_expired_capacity_before_another_origin_is_evicted() {
+    let cache = AltSvcCache::new();
+    let (a, b) = (https_origin("a.example"), https_origin("b.example"));
+    advertise(&cache, &a, r#"h3=":443""#);
+    let mut entries = parse_fresh(&alternatives("h3", 4999)).unwrap();
+    for entry in &mut entries {
+        entry.max_age = Duration::ZERO;
+    }
+    cache.insert(b.clone(), entries);
+    assert_eq!(cache.origin_h3_port(&b), None);
+    advertise(&cache, &https_origin("c.example"), r#"h3=":443""#);
+    assert_eq!(cache.origin_h3_port(&a), Some(443));
+    let state = cache.inner.get().unwrap().lock().unwrap();
+    assert_eq!(state.count, 2);
+    assert!(!state.origins.contains(&b));
+}
+
 #[test]
 fn expiry_frees_the_storage_of_a_mostly_empty_origin() {
     let cache = AltSvcCache::new();
@@ -152,5 +228,5 @@ fn expiry_frees_the_storage_of_a_mostly_empty_origin() {
     assert_eq!(cache.lookup_h3(&a), Some((None, 1)));
     let state = cache.inner.get().unwrap().lock().unwrap();
     assert_eq!(state.count, 1);
-    assert!(state.origins.peek(&a).unwrap().capacity() <= 4);
+    assert!(state.origins.peek(&a).unwrap().entries.capacity() <= 4);
 }

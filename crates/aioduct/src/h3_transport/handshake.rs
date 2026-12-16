@@ -5,6 +5,8 @@ use std::io::{self, ErrorKind};
 use std::sync::Arc;
 
 use futures_util::FutureExt;
+use h3::error::ConnectionError as H3ConnectionError;
+use h3::quic::ConnectionErrorIncoming;
 use quinn::{ConnectionError, TransportErrorCode};
 use rustls::Error as RustlsError;
 
@@ -37,33 +39,57 @@ fn connect_error(error: ConnectionError, exit: Option<Arc<DriverExit>>) -> Aiodu
     // driver cause in that case, and never downgrade a fatal protocol error.
     if let Some(exit) = exit
         && !matches!(*exit, DriverExit::Finished(_))
-        && (matches!(error, ConnectionError::LocallyClosed) || quinn_error(&error))
+        && driver_can_explain(&error)
     {
         return AioductError::Other(Box::new(exit));
     }
     AioductError::Other(Box::new(error))
 }
 
+pub(super) fn driver_can_explain(error: &ConnectionError) -> bool {
+    matches!(error, ConnectionError::LocallyClosed) || quinn_error(error)
+}
+
 pub(super) fn retryable(error: &AioductError) -> bool {
     match error {
         AioductError::Io(error) => udp_error(error),
         AioductError::Other(source) => {
-            if let Some(error) = source.downcast_ref::<ConnectionError>() {
-                return quinn_error(error);
+            // H3 can lose the transport while opening its control streams,
+            // after QUIC connected but before we submitted any request.
+            if let Some(lifecycle::ConnectionFailure(cause)) = source.downcast_ref() {
+                if let H3ConnectionError::Remote(ConnectionErrorIncoming::Undefined(cause)) = cause
+                {
+                    return retryable_transport(cause.as_ref());
+                }
+                return matches!(
+                    cause,
+                    H3ConnectionError::Timeout
+                        | H3ConnectionError::Remote(ConnectionErrorIncoming::Timeout)
+                );
             }
-            let Some(exit) = source.downcast_ref::<Arc<DriverExit>>() else {
-                return false;
-            };
-            let mut exit = exit.as_ref();
-            while let DriverExit::EndpointLost(cause) = exit {
-                exit = cause;
-            }
-            match exit {
-                DriverExit::Finished(Some(error)) => quinn_error(error),
-                DriverExit::Io(error) => udp_error(error),
-                _ => false,
-            }
+            retryable_transport(source.as_ref())
         }
+        _ => false,
+    }
+}
+
+fn retryable_transport(source: &(dyn Error + 'static)) -> bool {
+    if let Some(error) = source.downcast_ref::<ConnectionError>() {
+        return quinn_error(error);
+    }
+    // The handshake boxes an Arc. H3 erases the same Arc to a trait object.
+    let Some(mut exit) = source
+        .downcast_ref::<DriverExit>()
+        .or_else(|| source.downcast_ref::<Arc<DriverExit>>().map(Arc::as_ref))
+    else {
+        return false;
+    };
+    while let DriverExit::EndpointLost(cause) = exit {
+        exit = cause;
+    }
+    match exit {
+        DriverExit::Finished(Some(error)) => quinn_error(error),
+        DriverExit::Io(error) => udp_error(error),
         _ => false,
     }
 }
@@ -138,6 +164,8 @@ mod tests {
             ),
         ] {
             let direct = AioductError::Other(Box::new(reason.clone()));
+            let setup = lifecycle::connection_error(lifecycle::transport_cause(reason.clone()));
+            assert_eq!(retryable(&setup), allowed, "{setup}");
             let driver = Arc::new(DriverExit::Finished(Some(reason)));
             assert_eq!(retryable(&direct), allowed, "{direct}");
             assert_eq!(retryable(&AioductError::Other(Box::new(driver))), allowed);
@@ -199,6 +227,8 @@ mod tests {
             assert_eq!(retryable(&AioductError::Io(io)), allowed);
             let exit = DriverExit::Io(Arc::new(kind.into()));
             let lost = Arc::new(DriverExit::EndpointLost(Arc::new(exit)));
+            let setup = lifecycle::connection_error(lifecycle::quinn_cause(lost.clone()));
+            assert_eq!(retryable(&setup), allowed, "{setup}");
             assert_eq!(retryable(&AioductError::Other(Box::new(lost))), allowed);
         }
         // A custom UDP transport cannot turn a protocol failure into a

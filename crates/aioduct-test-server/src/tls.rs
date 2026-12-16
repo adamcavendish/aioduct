@@ -193,6 +193,7 @@ where
                 Ok(v) => v,
                 Err(_) => continue,
             };
+            stream.set_nodelay(true).unwrap();
             counter2.inc_connections();
             let acceptor = acceptor.clone();
             let handler = handler.clone();

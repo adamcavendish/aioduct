@@ -373,7 +373,7 @@ where
             })?
             .clone();
         match protocol_hint {
-            ProtocolHint::Http1 => {
+            ProtocolHint::AutoHttp1 | ProtocolHint::Http1 => {
                 tls_connector.config_mut().alpn_protocols = vec![b"http/1.1".to_vec()];
             }
             ProtocolHint::Http2 | ProtocolHint::H2c => {

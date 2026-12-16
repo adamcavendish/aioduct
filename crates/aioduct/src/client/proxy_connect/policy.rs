@@ -450,7 +450,7 @@ impl<'a> ProxyOriginProtocol<'a> {
         }
 
         match plan.protocol_hint() {
-            ProtocolHint::Auto | ProtocolHint::Http1 => Ok(Self::Http1),
+            ProtocolHint::Auto | ProtocolHint::AutoHttp1 | ProtocolHint::Http1 => Ok(Self::Http1),
             ProtocolHint::Http2 | ProtocolHint::H2c => Ok(Self::Http2),
             ProtocolHint::AdaptiveH2c | ProtocolHint::Http3 => {
                 Err(AioductError::Unsupported(format!(

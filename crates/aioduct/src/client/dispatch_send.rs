@@ -1,10 +1,13 @@
 #[cfg(feature = "rustls")]
 mod alias;
+#[cfg(all(feature = "http3", feature = "rustls"))]
+mod h3;
 
+use std::pin::pin;
 use std::time::Duration;
 
 use bytes::Bytes;
-use http::Uri;
+use http::{Request, Uri};
 use http_body::Body as _;
 
 use super::connection_lifecycle::{DispatchOutcome, PooledSendError};
@@ -26,7 +29,9 @@ use super::{
 use crate::body::BoxBodySend;
 use crate::error::AioductError;
 #[cfg(all(feature = "http3", feature = "rustls"))]
-use crate::h3_transport::H3Acquisition;
+use crate::h3_transport::{
+    Endpoints, H3Acquisition, H3ReplayEvidence, permits_tcp_fallback, replay_evidence,
+};
 use crate::mode::SendMode;
 use crate::observer::{self, EstablishmentReceiver};
 use crate::pool::{PoolKey, PooledConnection, ProtocolHint, TcpAdmission, TcpReuse};
@@ -37,9 +42,9 @@ use crate::timeout::{FirstByte, UploadProgress};
 // ── Send path (RuntimePoll + ConnectorSend) ──────────────────────────────────
 
 fn observe_request_source(
-    request: http::Request<BoxBodySend>,
+    request: Request<BoxBodySend>,
     observer: Option<&crate::observer::SendAttemptObserver>,
-) -> http::Request<BoxBodySend> {
+) -> Request<BoxBodySend> {
     match observer.filter(|observer| observer.request_body_enabled()) {
         Some(observer) => {
             request.map(|body| crate::body::observe_request_body_send(body, observer.clone()))
@@ -56,7 +61,7 @@ where
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn execute_single_with_hint_send(
         &self,
-        mut request: http::Request<BoxBodySend>,
+        mut request: Request<BoxBodySend>,
         original_uri: &Uri,
         protocol: ProtocolHint,
         replay_body: Option<Bytes>,
@@ -83,7 +88,7 @@ where
         }
 
         let first_byte = first_byte_timeout.map(FirstByte::for_runtime::<R>);
-        let mut timer = std::pin::pin!(async {
+        let mut timer = pin!(async {
             if let Some(clock) = &first_byte {
                 clock.expired::<R>().await;
             }
@@ -91,7 +96,7 @@ where
         let mut budget = StaleReplayBudget::default();
         loop {
             let outcome = {
-                let mut dispatch = std::pin::pin!(self.dispatch_request(
+                let mut dispatch = pin!(self.dispatch_request(
                     request,
                     original_uri,
                     protocol,
@@ -129,7 +134,7 @@ where
                             }
                         },
                     )?;
-                    let mut rebuild = std::pin::pin!(self.rebuild_request_send(
+                    let mut rebuild = pin!(self.rebuild_request_send(
                         head,
                         &replay_body,
                         original_uri,
@@ -157,7 +162,7 @@ where
         attempt_observer: Option<&observer::SendAttemptObserver>,
         sign: bool,
         deadline: DispatchDeadline,
-    ) -> Result<http::Request<BoxBodySend>, AioductError> {
+    ) -> Result<Request<BoxBodySend>, AioductError> {
         let mut request = replay_request::<SendMode>(head, body);
         HttpEngineCore::<BoxBodySend>::start_observed_attempt(
             &mut request,
@@ -201,7 +206,7 @@ where
     #[allow(clippy::too_many_arguments)]
     async fn dispatch_request(
         &self,
-        mut request: http::Request<BoxBodySend>,
+        mut request: Request<BoxBodySend>,
         original_uri: &Uri,
         protocol: ProtocolHint,
         replay_body: &Option<Bytes>,
@@ -269,11 +274,19 @@ where
         let unix_socket: Option<&std::path::PathBuf> = None;
 
         #[cfg(feature = "rustls")]
-        let ordinary_https = is_https && !is_proxied && unix_socket.is_none() && !balanced;
+        let direct_https = is_https && !is_proxied && unix_socket.is_none();
         #[cfg(all(feature = "http3", feature = "rustls"))]
-        let mut h3_alt_svc = if ordinary_https {
+        let mut h3_alt_svc = if !direct_https {
+            None
+        } else if !balanced {
             self.core.alt_svc_cache.lookup_h3(&pool_key.origin)
+        } else if effective_protocol == ProtocolHint::Auto && !self.core.prefer_h3 {
+            self.core
+                .alt_svc_cache
+                .origin_h3_port(&pool_key.origin)
+                .map(|port| (None, port))
         } else {
+            // Required H3 always uses the managed origin, independently of advertisements.
             None
         };
         #[cfg(all(feature = "http3", feature = "rustls"))]
@@ -285,7 +298,7 @@ where
                 .check()?;
         }
         #[cfg(all(feature = "http3", feature = "rustls"))]
-        let h3_dispatch_selected = ordinary_https
+        let h3_dispatch_selected = direct_https
             && self.core.h3_endpoint.is_some()
             && (effective_protocol == ProtocolHint::Http3
                 || (effective_protocol == ProtocolHint::Auto
@@ -323,6 +336,7 @@ where
             uri: original_uri,
             destination: &destination,
             probe_key: h2c_probe_key.as_deref(),
+            auto_h1_owner: auto_h1_owner.as_ref(),
             observer: attempt_observer,
         };
         let pooled_connection = if balanced {
@@ -363,7 +377,8 @@ where
         let alias_tls = self.core.tls.as_ref().filter(|tls| {
             can_use_pooled_connection
                 && self.core.connection_coalescing
-                && ordinary_https
+                && direct_https
+                && !balanced
                 && force_addr.is_none()
                 && (h3_dispatch_selected
                     || matches!(effective_protocol, ProtocolHint::Auto | ProtocolHint::Http2))
@@ -495,12 +510,97 @@ where
             pooled_connection
         };
 
+        #[cfg(all(feature = "http3", feature = "rustls"))]
+        let reroute = |mut request: Request<_>, deadline: ConnectionDeadline| {
+            // No body bytes have been submitted. Keep the original acquisition budget.
+            request.extensions_mut().insert(deadline);
+            Ok(DispatchOutcome::Retry(request))
+        };
         let mut fresh_after_pooled_recovery = false;
         // Keep discovery active until the sender has been published or consumed.
         let mut _activity;
+        #[cfg(all(feature = "http3", feature = "rustls"))]
+        let mut acquired_h3 = None;
         let balanced_fresh = loop {
-            let mut conn = if balanced {
-                let reuse = can_use_pooled_connection && !fresh_after_pooled_recovery;
+            let reuse = can_use_pooled_connection && !fresh_after_pooled_recovery;
+            #[cfg(all(feature = "http3", feature = "rustls"))]
+            if balanced
+                && pool_key.h3_endpoint.is_some()
+                && let Some(endpoint) = &self.core.h3_endpoint
+            {
+                let lookup =
+                    self.discover(original_uri, connection_deadline.acquisition_deadline());
+                _activity = direct.discover(lookup).await?;
+                connection_deadline.check()?;
+                let advertised = h3_alt_svc.is_some();
+                let admission = self
+                    .balanced_admission(&direct, &pool_key, reuse, &mut connection_deadline)
+                    .await;
+                let result = match admission {
+                    // The connect budget also runs while waiting for a QUIC slot.
+                    // Pool limits and discovery errors keep their own semantics.
+                    Err(error @ AioductError::ConnectTimeout) if advertised => Err(error),
+                    Err(error) => return Err(error),
+                    Ok(TcpAdmission::Reuse(conn)) => Ok(Some(H3Acquisition::Reuse(conn))),
+                    Ok(TcpAdmission::Dial(dials, active)) => {
+                        let current = || {
+                            !advertised
+                                || self
+                                    .core
+                                    .alt_svc_cache
+                                    .still_advertises_origin_h3(&pool_key.origin)
+                        };
+                        if !current() {
+                            return reroute(request, connection_deadline);
+                        }
+                        // Accept the grant only after validating the advertised route.
+                        // A later DNS withdrawal can interrupt an active handshake.
+                        connection_deadline.end_pool_wait();
+                        // Take the snapshot after FIFO admission. The scheduler
+                        // rechecks the selected generation and each backup.
+                        let addrs: Vec<_> = _activity
+                            .with_members(|members| members.map(|member| member.address).collect());
+                        let dial = direct.prepare_h3_dial(
+                            &pool_key,
+                            endpoint,
+                            &addrs,
+                            advertised,
+                            connection_deadline,
+                        );
+                        let connect = self.core.dial_h3::<R>(
+                            dial,
+                            dials,
+                            *active,
+                            self.begin_connection_observation(),
+                            current,
+                        );
+                        pin!(connect).await
+                    }
+                };
+                match result {
+                    Ok(Some(H3Acquisition::Reuse(conn))) => pooled_connection = Some(conn),
+                    Ok(Some(H3Acquisition::Fresh(first))) => {
+                        self.core.pool.record_checkout_miss();
+                        acquired_h3 = Some(first);
+                        break None;
+                    }
+                    Ok(None) => return reroute(request, connection_deadline),
+                    Err(error) if advertised && permits_tcp_fallback(&error) => {
+                        connection_deadline.request.check()?;
+                        connection_deadline = timeouts.start_connection_for(recovery);
+                        h3_alt_svc = None;
+                        pool_key.h3_endpoint = None;
+                        continue;
+                    }
+                    Err(error) => {
+                        self.core.pool.record_checkout_miss();
+                        return Err(error);
+                    }
+                }
+            }
+            let mut conn = if let Some(conn) = pooled_connection.take() {
+                conn
+            } else if balanced {
                 let (activity, connection) = self
                     .balanced_tcp(&direct, &pool_key, reuse, connection_deadline, |deadline| {
                         self.discover(original_uri, deadline)
@@ -513,8 +613,6 @@ where
                     }
                     BalancedConnection::Reuse(conn) => conn,
                 }
-            } else if let Some(conn) = pooled_connection.take() {
-                conn
             } else {
                 break None;
             };
@@ -558,6 +656,12 @@ where
                 &attempt_observer,
             )? {
                 PooledSendDecision::Response(resp) => {
+                    #[cfg(all(feature = "http3", feature = "rustls"))]
+                    self.core.alt_svc_cache.observe_h3_response(
+                        &pool_key,
+                        h3_alt_svc.is_some(),
+                        resp.status(),
+                    );
                     if let Some(owner) = auto_h1_owner
                         && conn.key.as_ref() == Some(&owner)
                     {
@@ -586,6 +690,12 @@ where
                     #[cfg(all(feature = "http3", feature = "rustls"))]
                     if clear_h3_alt_svc {
                         h3_alt_svc = None;
+                        if balanced
+                            && effective_protocol == ProtocolHint::Auto
+                            && !self.core.prefer_h3
+                        {
+                            pool_key.h3_endpoint = None;
+                        }
                     }
                     #[cfg(not(all(feature = "http3", feature = "rustls")))]
                     let _ = clear_h3_alt_svc;
@@ -641,7 +751,10 @@ where
         // supported.
         #[cfg(all(feature = "http3", feature = "rustls"))]
         'h3_dispatch: {
-            if ordinary_https && let Some(endpoint) = &self.core.h3_endpoint {
+            if !balanced
+                && direct_https
+                && let Some(endpoint) = &self.core.h3_endpoint
+            {
                 let used_alt_svc = h3_alt_svc.is_some();
                 let opportunistic_h3 = effective_protocol == ProtocolHint::Auto
                     && !self.core.prefer_h3
@@ -656,13 +769,6 @@ where
                 // A DNS/Alt-Svc fallback must drop the QUIC reservation before
                 // the TCP acquisition under its own capacity key.
                 let first_h3_dial = admitted_dial.take();
-                // The body is still unsent. Carry its deadlines into normal
-                // admission on the new route, including for one-shot uploads.
-                let reroute = |mut request: http::Request<_>, deadline: ConnectionDeadline| {
-                    request.extensions_mut().insert(deadline);
-                    Ok(DispatchOutcome::Retry(request))
-                };
-
                 // A recovered request can deliberately bypass its failed alternative.
                 // Otherwise even a direct H3 dial is subject to a first advertisement.
                 let bypass_failed_alternative = alternate && !used_alt_svc;
@@ -752,17 +858,9 @@ where
                         return Err(error);
                     }
                 };
-                let saved_request = body_replayability
-                    .can_reproduce()
-                    .then(|| ReplayableRequestHead::capture(&request));
-
-                let attempt_connection_observation = connection_observation;
-                let establishment = attempt_connection_observation
-                    .as_ref()
-                    .and_then(|owner| owner.establishment_scope());
-                let (dials, mut active_reservation) = match first_h3_dial {
+                let (dials, active_reservation) = match first_h3_dial {
                     Some(first) => first,
-                    None if matches!(endpoint, crate::h3_transport::Endpoints::Shared(_)) => {
+                    None if matches!(endpoint, Endpoints::Shared(_)) => {
                         self.core.pool.shared_h3_dials(&pool_key)
                     }
                     None => {
@@ -776,63 +874,25 @@ where
                             .await?
                     }
                 };
-                let mut quic_acquisition = attempt_observer.and_then(|observer| {
-                    observer.acquisition_scope(observer::ConnectionAcquisitionPhase::QuicConnect)
-                });
-                let h3_connect_fut = crate::h3_transport::connect_h3_addrs::<R>(
+                let dial = direct.prepare_h3_dial(
+                    &pool_key,
                     endpoint,
-                    dials,
-                    &mut active_reservation,
-                    crate::h3_transport::DialTarget {
-                        addrs: &addrs,
-                        server_name: crate::tls::server_name_host(authority.host()),
-                        is_current: || route_is_current(&pool_key),
-                    },
-                    self.core.connection_coalescing
-                        && self
-                            .core
-                            .tls
-                            .as_ref()
-                            .is_some_and(|tls| tls.can_verify_coalesced()),
-                    attempt_connection_observation,
-                    || {
-                        if let Some(acquisition) = &mut quic_acquisition {
-                            acquisition.complete();
-                        }
-                    },
+                    &addrs,
+                    used_alt_svc,
+                    connection_deadline,
                 );
-                let connected = match connection_deadline
-                    .run::<R, _, _>(std::pin::pin!(h3_connect_fut))
-                    .await
-                {
-                    Ok(None) => return reroute(request, connection_deadline),
-                    Ok(Some(connected)) => Ok(connected),
-                    Err(error) => Err(error),
-                };
-                if let Some(acquisition) = &mut quic_acquisition {
-                    acquisition.result(&connected);
-                }
-                if let Some(establishment) = &establishment {
-                    establishment.result(&connected);
-                }
-                let mut pooled = match connected {
-                    Ok(H3Acquisition::Reuse(sender)) => sender,
-                    Ok(H3Acquisition::Fresh(mut pooled)) => {
-                        pooled.alternative_service = used_alt_svc;
-                        self.core
-                            .pool
-                            .attach_active_reservation(&mut pooled, &mut active_reservation);
-                        let (first, notify) = self.core.share_multiplex(
-                            &pool_key,
-                            pooled,
-                            !self.core.no_connection_reuse,
-                        );
-                        R::spawn_send(notify);
-                        if !self.core.no_connection_reuse {
-                            self.core.pool.ensure_reaper::<R>();
-                        }
-                        first
+                let connect = self.core.dial_h3::<R>(
+                    dial,
+                    dials,
+                    active_reservation,
+                    connection_observation,
+                    || route_is_current(&pool_key),
+                );
+                acquired_h3 = match pin!(connect).await {
+                    Ok(Some(H3Acquisition::Fresh(first) | H3Acquisition::Reuse(first))) => {
+                        Some(first)
                     }
+                    Ok(None) => return reroute(request, connection_deadline),
                     Err(error @ (AioductError::Timeout | AioductError::ReadTimeout)) => {
                         return Err(error);
                     }
@@ -845,7 +905,12 @@ where
                         return Err(error);
                     }
                 };
+            }
 
+            if let Some(mut pooled) = acquired_h3 {
+                let saved_request = body_replayability
+                    .can_reproduce()
+                    .then(|| ReplayableRequestHead::capture(&request));
                 let req_method = request.method().clone();
                 let req_body_empty = request.body().is_end_stream();
                 observe_connection_acquired(&pooled, &attempt_observer);
@@ -862,6 +927,11 @@ where
 
                 let (error, original) = match result {
                     Ok(mut resp) => {
+                        self.core.alt_svc_cache.observe_h3_response(
+                            &pool_key,
+                            h3_alt_svc.is_some(),
+                            resp.status(),
+                        );
                         resp.set_remote_addr(pooled.remote_addr);
                         resp.set_tls_info(pooled.tls_info.clone());
                         return Ok(DispatchOutcome::Response(
@@ -878,8 +948,7 @@ where
                     Err(PooledSendError::Recovered { error, request }) => (error, Some(request)),
                     Err(PooledSendError::Failed(error)) => (error, None),
                 };
-                use crate::h3_transport::H3ReplayEvidence;
-                let evidence = crate::h3_transport::replay_evidence(&error);
+                let evidence = replay_evidence(&error);
                 if HttpEngineCore::should_evict_after_send_failure(&pooled, &error) {
                     pooled.retire_multiplex_transport();
                 }
@@ -1296,7 +1365,7 @@ where
     async fn send_on_connection_with_first_byte_timeout(
         &self,
         conn: &mut PooledConnection<BoxBodySend>,
-        request: http::Request<BoxBodySend>,
+        request: Request<BoxBodySend>,
         original_uri: Uri,
         write_timeout: Option<Duration>,
         first_byte_timeout: Option<&FirstByte>,
@@ -1335,7 +1404,7 @@ where
     async fn try_send_on_pooled_connection_with_first_byte_timeout(
         &self,
         conn: &mut PooledConnection<BoxBodySend>,
-        request: http::Request<BoxBodySend>,
+        request: Request<BoxBodySend>,
         original_uri: Uri,
         write_timeout: Option<Duration>,
         first_byte_timeout: Option<&FirstByte>,

@@ -54,7 +54,10 @@ pub(crate) enum ProtocolHint {
     /// No preference — use whatever the connection negotiates.
     #[default]
     Auto,
-    /// Require HTTP/1.1.
+    /// Pin a request on the automatic route to HTTP/1.x. Reuse only
+    /// negotiated H1 senders, and return new ones to the automatic route.
+    AutoHttp1,
+    /// Require the dedicated HTTP/1.1 pool.
     Http1,
     /// Require HTTP/2, using ALPN for TLS and prior knowledge for plaintext.
     Http2,
@@ -279,6 +282,12 @@ impl PoolOrigin {
         Self { scheme, host, port }
     }
 
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    pub(super) fn matches_named_service(&self, host: Option<&str>, port: u16) -> bool {
+        self.port == Some(port)
+            && host.is_none_or(|name| name.eq_ignore_ascii_case(&self.host_str()))
+    }
+
     #[cfg(test)]
     pub(super) fn from_parts(scheme: Scheme, host: &str, port: Option<u16>) -> Self {
         Self {
@@ -454,7 +463,9 @@ impl PoolKey {
         }
         match self.protocol {
             ProtocolHint::Http1 => Some(ProtocolHint::Http1),
-            ProtocolHint::Auto | ProtocolHint::AdaptiveH2c => Some(ProtocolHint::Auto),
+            ProtocolHint::Auto | ProtocolHint::AutoHttp1 | ProtocolHint::AdaptiveH2c => {
+                Some(ProtocolHint::Auto)
+            }
             ProtocolHint::Http2 | ProtocolHint::H2c | ProtocolHint::Http3 => None,
         }
     }
@@ -1125,9 +1136,11 @@ impl<B: 'static> ConnectionPool<B> {
                 let mut effects = Effects::default();
                 {
                     let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    if key.protocol == ProtocolHint::AdaptiveH2c {
+                    if let Some(owner) = key.h1_reuse_protocol()
+                        && owner != key.protocol
+                    {
                         decrement_active(&mut inner, &key);
-                        key.protocol = ProtocolHint::Auto;
+                        key.protocol = owner;
                         *inner.active.entry(key.clone()).or_default() += 1;
                     }
                     inner.physical.attach_h1(id, &key, &mut effects);
@@ -1139,8 +1152,7 @@ impl<B: 'static> ConnectionPool<B> {
         }
     }
 
-    /// Attach the TCP reservation and move adaptive H1 fallback to the Auto
-    /// bucket for both active accounting and subsequent reuse.
+    /// Keep the reservation and request key aligned with the H1 sender owner.
     pub(crate) fn attach_tcp(
         &self,
         key: &mut PoolKey,
@@ -1850,6 +1862,7 @@ mod tests_sync {
 
         for hint in [
             ProtocolHint::Auto,
+            ProtocolHint::AutoHttp1,
             ProtocolHint::Http1,
             ProtocolHint::Http2,
             ProtocolHint::Http3,

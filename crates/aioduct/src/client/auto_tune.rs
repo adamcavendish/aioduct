@@ -13,17 +13,20 @@ pub(super) fn select_protocol<B: Body>(
     explicit_hint: ProtocolHint,
     request: &Request<B>,
 ) -> ProtocolHint {
+    if explicit_hint != ProtocolHint::Auto {
+        return explicit_hint;
+    }
+    // HTTP/1.1 is also the request builder's implicit default. Only an
+    // explicit choice pins that version. Dispatch validates HTTP/3 itself.
+    match request.version() {
+        Version::HTTP_11 if explicit_version.is_none() => {}
+        Version::HTTP_10 | Version::HTTP_11 => return ProtocolHint::AutoHttp1,
+        Version::HTTP_2 => return ProtocolHint::Http2,
+        _ => return explicit_hint,
+    }
     let Some(config) = config else {
         return explicit_hint;
     };
-    if explicit_hint != ProtocolHint::Auto
-        || explicit_version.is_some()
-        // Preserve every non-default finalized version as an explicit
-        // transport choice too.
-        || request.version() != Version::HTTP_11
-    {
-        return explicit_hint;
-    }
 
     if request.method() == http::Method::CONNECT
         || request.headers().contains_key(http::header::UPGRADE)
@@ -165,24 +168,27 @@ mod tests {
             select_protocol(Some(&config), None, ProtocolHint::Http2, &request),
             ProtocolHint::Http2
         );
-        assert_eq!(
-            select_protocol(
-                Some(&config),
-                Some(Version::HTTP_11),
-                ProtocolHint::Auto,
-                &request
-            ),
-            ProtocolHint::Auto
-        );
-
-        let request = Request::builder()
-            .version(Version::HTTP_2)
-            .body(KnownBody(16 * 1024 * 1024))
-            .expect("request builder should accept HTTP/2 version");
-        assert_eq!(
-            select_protocol(Some(&config), None, ProtocolHint::Auto, &request),
-            ProtocolHint::Auto
-        );
+        for policy in [None, Some(&config)] {
+            for (version, hint) in [
+                (Version::HTTP_10, ProtocolHint::AutoHttp1),
+                (Version::HTTP_11, ProtocolHint::AutoHttp1),
+                (Version::HTTP_2, ProtocolHint::Http2),
+                (Version::HTTP_3, ProtocolHint::Auto),
+            ] {
+                let mut req = request.clone();
+                *req.version_mut() = version;
+                assert_eq!(
+                    select_protocol(policy, Some(version), ProtocolHint::Auto, &req),
+                    hint
+                );
+                if version != Version::HTTP_11 {
+                    assert_eq!(
+                        select_protocol(policy, None, ProtocolHint::Auto, &req),
+                        hint
+                    );
+                }
+            }
+        }
     }
 
     #[test]

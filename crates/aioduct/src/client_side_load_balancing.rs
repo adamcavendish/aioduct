@@ -7,8 +7,8 @@ use crate::AioductError;
 ///
 /// Omit the builder option to keep ordinary connection selection. Passing
 /// `ClientSideLoadBalancingConfig::default()` opts in with the defaults below.
-/// Native HTTP/1.1 and HTTP/2 clients discover addresses on demand and balance
-/// requests across direct connections. The physical pool limit still applies
+/// Native clients discover addresses on demand and balance direct HTTP/1.1,
+/// HTTP/2 and enabled HTTP/3 requests. The physical pool limit still applies
 /// to the entire route. Failed refreshes retain previously confirmed addresses
 /// subject to [`max_stale`](Self::max_stale).
 #[derive(Debug, Clone)]

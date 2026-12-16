@@ -1,4 +1,4 @@
-//! Exercise the scheduler below dispatch. Managed HTTP/3 requests remain disabled.
+//! Exercise managed HTTP/3 admission and withdrawal below request dispatch.
 
 mod race;
 
@@ -16,10 +16,12 @@ use http_body_util::StreamBody;
 use super::balance::{balanced_ticket, deadlines, next, poll_across_cutoff, reused, scheduler};
 use super::*;
 use crate::body::RequestBody;
+use crate::client::{AttemptTimeouts, DispatchDeadline};
 use crate::h3_transport::test_peer::{endpoint, endpoint_on};
 use crate::h3_transport::{self, DialTarget, Endpoints, H3Acquisition};
 use crate::pool::scheduler::{AcquireError, SpareDemand};
 use crate::pool::{ActiveStreamPermit, HttpConnection, ProxyRoute};
+use crate::runtime::fake::FakeClock;
 use crate::{Http3Config, PoolLimitKind, ProxyConfig, Response, SseEvent, TokioClient};
 
 fn fresh(result: H3Acquisition) -> Connection {
@@ -139,6 +141,7 @@ impl Service {
                 dials,
                 &mut active,
                 DialTarget {
+                    deadline: Default::default(),
                     addrs: &[self.a.address],
                     server_name: "localhost",
                     is_current: || true,
@@ -208,6 +211,56 @@ async fn until(condition: impl Fn() -> bool) {
     .unwrap();
 }
 
+// Control only the acquisition clock. Tokio continues driving real QUIC I/O.
+fn dial_deadline() -> (DispatchDeadline, impl FnOnce()) {
+    thread_local! {
+        static CLOCK: FakeClock = FakeClock::new();
+    }
+    let limit = Duration::from_secs(1);
+    let timeouts = AttemptTimeouts::with_clock(|| CLOCK.with(FakeClock::now), Some(limit), None);
+    let deadline = timeouts.start_connection().acquisition_deadline();
+    (deadline, move || {
+        CLOCK.with(|clock| clock.advance(limit));
+    })
+}
+
+#[tokio::test]
+async fn tokio_managed_h3_expired_setup_cannot_claim_the_first_exchange() {
+    let service = Service::new(1, 1, 1);
+    let pool = service.pool();
+    let TcpAdmission::Dial(dials, mut active) = next(pool, &service.key).await else {
+        panic!("expected a fresh H3 dial");
+    };
+    // Exercise the pre-publication check without the outer timer. Even a
+    // successful last poll of the control stream must honor the deadline.
+    let (deadline, expire) = dial_deadline();
+    let (result, _peer) = join(
+        h3_transport::connect_h3_addrs::<TokioRuntime>(
+            service.client.core.h3_endpoint.as_ref().unwrap(),
+            dials,
+            &mut active,
+            DialTarget {
+                deadline,
+                addrs: &[service.a.address],
+                server_name: "localhost",
+                is_current: || true,
+            },
+            /* retain_peer_chain */ false,
+            None,
+            expire,
+        ),
+        async { service.peer.accept().await.unwrap().await.unwrap() },
+    )
+    .await;
+    let Err(error) = result else {
+        panic!("expired setup must fail")
+    };
+    assert_eq!(error.remote_addr(), Some(service.a.address));
+    assert!(matches!(error.inner(), Some(AioductError::ConnectTimeout)));
+    drop(active);
+    until(|| pool.snapshot().connections == 0).await;
+}
+
 #[tokio::test]
 async fn tokio_h3_withdrawal_during_route_check_reselects_before_quic() {
     for cap in [0, 1] {
@@ -221,6 +274,7 @@ async fn tokio_h3_withdrawal_during_route_check_reselects_before_quic() {
             dials,
             &mut active,
             DialTarget {
+                deadline: Default::default(),
                 addrs: &[service.a.address],
                 server_name: "localhost",
                 is_current: || {
@@ -252,6 +306,7 @@ async fn tokio_h3_dial_cannot_spend_a_reservation_on_another_address() {
         dials,
         &mut active,
         DialTarget {
+            deadline: Default::default(),
             addrs: &[other],
             server_name: "localhost",
             is_current: || panic!("the route has no authorized address to dial"),
@@ -294,6 +349,7 @@ async fn tokio_h3_reservation_ignores_ipv6_flowinfo_but_requires_the_same_scope_
             dials,
             &mut active,
             DialTarget {
+                deadline: Default::default(),
                 addrs: &[peer.into()],
                 server_name: "service.test",
                 is_current: || {
@@ -311,6 +367,25 @@ async fn tokio_h3_reservation_ignores_ipv6_flowinfo_but_requires_the_same_scope_
         assert_eq!(checked.get(), matches, "{peer:?}");
         assert_eq!(pool.snapshot().connections, 0);
     }
+}
+
+#[tokio::test]
+async fn tokio_managed_h3_generation_change_after_quic_releases_the_slot_before_rerouting() {
+    let service = Service::new(1, 2, 1);
+    let pool = service.pool();
+    let replacement = Member {
+        generation: 2,
+        ..service.a
+    };
+    let (first, _peer) = service
+        .connect(|| {
+            pool.publish_members(&service.key.origin, &[replacement]);
+        })
+        .await;
+    assert!(first.is_none());
+    assert_eq!(pool.snapshot().connections, 0);
+    let next = next(pool, &service.key).await;
+    assert_eq!(address(&next), replacement.address);
 }
 
 #[tokio::test]
@@ -583,6 +658,7 @@ async fn tokio_h3_parked_handshake_wakes_on_removal_or_shortened_cutoff() {
             dials,
             &mut active,
             DialTarget {
+                deadline: Default::default(),
                 addrs: &addresses,
                 server_name: "localhost",
                 is_current: || true,

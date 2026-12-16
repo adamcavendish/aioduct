@@ -6,10 +6,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use aioduct_test_server::h3::bind_tcp_and_udp;
 use bytes::{Buf as _, Bytes};
 use http::Version;
 use http::header::ALT_SVC;
 use http_body_util::{BodyExt as _, Full};
+use tokio::net::{TcpListener, UdpSocket};
 
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
@@ -374,7 +376,7 @@ async fn capped_alt_svc_connect_falls_back_to_the_existing_tcp_connection() {
 async fn request_timeout_during_alt_svc_dns_or_handshake_preserves_the_advertisement() {
     let (quic, _, h3_count) = aioduct_test_server::h3::h3_server().await;
     let (tcp, tcp_count, _) = alt_svc_tcp_server(quic.port(), &[b"http/1.1"]).await;
-    let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let silent_addr = silent.local_addr().unwrap();
     let lookups = Arc::new(AtomicUsize::new(0));
     let calls = lookups.clone();
@@ -442,7 +444,7 @@ async fn request_timeout_during_alt_svc_dns_or_handshake_preserves_the_advertise
 
 #[tokio::test]
 async fn expired_request_after_alt_svc_connect_timeout_does_not_send_its_tcp_fallback() {
-    let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let (addr, tcp, uploads) =
         alt_svc_tcp_server(silent.local_addr().unwrap().port(), &[b"http/1.1"]).await;
     let client = alt_svc_builder()
@@ -504,7 +506,7 @@ async fn expired_request_after_alt_svc_connect_timeout_does_not_send_its_tcp_fal
 }
 
 async fn check_one_shot_fallback(capped: bool) {
-    let held_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let held_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let h3_port = held_udp.local_addr().unwrap().port();
     let (tcp_addr, tcp_counter, uploads) = alt_svc_tcp_server(h3_port, &[b"http/1.1"]).await;
     let h3_attempts = Arc::new(AtomicUsize::new(0));
@@ -1095,7 +1097,7 @@ async fn check_abandoned_version_fallback(position: RetryPosition, abandonment: 
 #[tokio::test]
 async fn explicit_h3_preserves_the_advertised_quic_error() {
     let (direct, _, direct_count) = aioduct_test_server::h3::h3_server().await;
-    let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let (tcp, tcp_count, _) =
         alt_svc_tcp_server(udp.local_addr().unwrap().port(), &[b"http/1.1"]).await;
     let client = alt_svc_builder().build().unwrap();
@@ -1188,7 +1190,7 @@ async fn explicit_h3_dns_failure_leaves_the_warm_tcp_connection_for_automatic_re
 
 #[tokio::test]
 async fn explicit_h3_without_a_quic_endpoint_returns_unsupported_before_dialing() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .build()
@@ -1214,7 +1216,7 @@ async fn explicit_h3_without_a_quic_endpoint_returns_unsupported_before_dialing(
 async fn explicit_h3_respects_the_configured_route_before_dialing() {
     let (quic, _, h3) = aioduct_test_server::h3::h3_server().await;
     let url = format!("https://{quic}/");
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy =
         aioduct::ProxyConfig::http(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
     let via_proxy = alt_svc_builder().proxy(proxy).build().unwrap();
@@ -1487,23 +1489,9 @@ async fn peer_close_codes_reach_the_caller_and_preserve_the_advertisement() {
     }
 }
 
-async fn bind_tcp_and_silent_udp() -> (tokio::net::TcpListener, tokio::net::UdpSocket) {
-    let mut busy = Vec::new();
-    for _ in 0..64 {
-        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = tcp.local_addr().unwrap();
-        match tokio::net::UdpSocket::bind(addr).await {
-            Ok(udp) => return (tcp, udp),
-            Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => busy.push(tcp),
-            Err(err) => panic!("failed to bind silent UDP socket on {addr}: {err}"),
-        }
-    }
-    panic!("failed to bind a matching TCP/UDP loopback port pair after 64 attempts");
-}
-
 #[tokio::test]
 async fn always_h3_connect_failure_does_not_fall_back_to_tcp() {
-    let (tcp_listener, silent_udp) = bind_tcp_and_silent_udp().await;
+    let (tcp_listener, silent_udp) = bind_tcp_and_udp().await;
     let (tcp_addr, _, tcp_counter) = aioduct_test_server::tls::tls_server_on_listener(
         tcp_listener,
         &[b"http/1.1"],

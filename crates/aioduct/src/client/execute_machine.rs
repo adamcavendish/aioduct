@@ -617,7 +617,13 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
     #[inline]
     fn maybe_cache_alt_svc<RB>(&self, uri: &Uri, resp: &Response<RB>) {
         #[cfg(all(feature = "http3", feature = "rustls"))]
-        if self.cache_alt_svc_enabled && self.core.h3_endpoint.is_some() {
+        //= references/rfc/rfc7838.txt#section-6
+        //# An Alt-Svc header field in a 421 (Misdirected Request) response MUST
+        //# be ignored.
+        if self.cache_alt_svc_enabled
+            && self.core.h3_endpoint.is_some()
+            && resp.status() != StatusCode::MISDIRECTED_REQUEST
+        {
             self.core.cache_alt_svc(
                 uri,
                 resp.headers(),

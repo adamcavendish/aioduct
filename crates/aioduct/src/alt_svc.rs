@@ -4,13 +4,19 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+#[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
+use event_listener::Event;
 use http::Version;
 #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
 use lru::LruCache;
 
 use crate::http_field::{directive, is_token, parse_quoted_string_strict, split_unquoted};
 #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
-use crate::pool::PoolOrigin;
+use crate::pool::{PoolKey, PoolOrigin};
+#[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
+use crate::runtime::RuntimeCompletion;
+#[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
+use crate::timeout::race_deadline;
 
 const MAX_ALTERNATIVES: usize = 5000;
 
@@ -105,19 +111,99 @@ impl AltSvcCache {
     }
 
     pub fn insert(&self, origin: PoolOrigin, entries: VecDeque<AltSvcEntry>) {
+        let mut changed = Vec::new();
         if let Ok(mut cache) = self.inner.get_or_init(Mutex::default).lock() {
-            cache.replace(origin, entries);
+            cache.replace(origin, entries, &mut changed);
+        }
+        // Wake pending dials only after releasing the cache lock.
+        for event in changed {
+            event.notify(usize::MAX);
         }
     }
 
     pub fn lookup_h3(&self, origin: &PoolOrigin) -> Option<(Option<String>, u16)> {
-        self.inner.get()?.lock().ok()?.lookup_h3(origin)
+        self.inner
+            .get()?
+            .lock()
+            .ok()?
+            .lookup_h3(origin, |e| Some((e.host.clone(), e.port)))
+    }
+
+    // The selected route belongs to this request. A reused connection
+    // might have been opened directly or for another origin.
+    //= references/rfc/rfc7838.txt#section-6
+    //# Clients receiving 421 (Misdirected Request) from an alternative
+    //# service MUST remove the corresponding entry from its alternative
+    //# service cache (see Section 2.2) for that origin.
+    pub(crate) fn observe_h3_response(
+        &self,
+        key: &PoolKey,
+        advertised: bool,
+        status: http::StatusCode,
+    ) {
+        if status != http::StatusCode::MISDIRECTED_REQUEST
+            || !advertised
+            || key.h3_endpoint.is_none()
+        {
+            return;
+        }
+        let changed = self
+            .inner
+            .get()
+            .and_then(|cache| cache.lock().ok()?.reject_h3(key));
+        if let Some(changed) = changed {
+            changed.notify(usize::MAX);
+        }
+    }
+
+    /// Skip foreign services even when they precede a usable advertisement.
+    pub(crate) fn origin_h3_port(&self, origin: &PoolOrigin) -> Option<u16> {
+        self.inner.get()?.lock().ok()?.lookup_h3(origin, |e| {
+            origin
+                .matches_named_service(e.host.as_deref(), e.port)
+                .then_some(e.port)
+        })
+    }
+
+    fn current_origin_h3<T>(
+        &self,
+        origin: &PoolOrigin,
+        found: impl FnOnce(&AltSvcEntry, &Event) -> T,
+    ) -> Option<T> {
+        let cache = self.inner.get()?.lock().ok()?;
+        let services = cache.origins.peek(origin)?;
+        let now = Instant::now();
+        let entry = services.entries.iter().find(|e| {
+            e.supports_h3()
+                && !e.is_expired(now)
+                && origin.matches_named_service(e.host.as_deref(), e.port)
+        })?;
+        Some(found(entry, &services.changed))
+    }
+
+    pub(crate) fn still_advertises_origin_h3(&self, origin: &PoolOrigin) -> bool {
+        self.current_origin_h3(origin, |_, _| ()).is_some()
+    }
+
+    /// Listen under the same lock as lookup. A refresh can extend the
+    /// lifetime or leave a second matching service after the first expires.
+    pub(crate) async fn origin_h3_withdrawn<R: RuntimeCompletion>(&self, origin: &PoolOrigin) {
+        while let Some((changed, until)) = self.current_origin_h3(origin, |entry, event| {
+            (event.listen(), entry.recorded_at.checked_add(entry.max_age))
+        }) {
+            if let Some(until) = until {
+                let timer = R::sleep(until.saturating_duration_since(Instant::now()));
+                let _ = race_deadline(changed, timer).await;
+            } else {
+                changed.await;
+            }
+        }
     }
 
     #[cfg(all(feature = "http3", feature = "rustls"))]
     /// A direct dial survives an absent advertisement or one naming its current
     /// endpoint. An advertised dial also needs a fresh matching service.
-    pub(crate) fn still_selects(&self, key: &crate::pool::PoolKey, advertised: bool) -> bool {
+    pub(crate) fn still_selects(&self, key: &PoolKey, advertised: bool) -> bool {
         let Some(cache) = self.inner.get().and_then(|cache| cache.lock().ok()) else {
             return !advertised;
         };
@@ -125,8 +211,9 @@ impl AltSvcCache {
         cache
             .origins
             .peek(&key.origin)
-            .and_then(|entries| {
-                entries
+            .and_then(|services| {
+                services
+                    .entries
                     .iter()
                     .find(|e| e.supports_h3() && !e.is_expired(now))
             })
@@ -137,10 +224,16 @@ impl AltSvcCache {
 }
 
 #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
+struct Services {
+    entries: VecDeque<AltSvcEntry>,
+    changed: Event,
+}
+
+#[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
 struct Advertisements {
     // A response publishes its origin's whole list together. put records the
     // write order, and peek_mut preserves that order during reads and expiry.
-    origins: LruCache<PoolOrigin, VecDeque<AltSvcEntry>>,
+    origins: LruCache<PoolOrigin, Services>,
     count: usize,
 }
 
@@ -161,18 +254,39 @@ impl Advertisements {
     //# When an Alt-Svc response header field is received from an origin, its
     //# value invalidates and replaces all cached alternative services for
     //# that origin.
-    fn replace(&mut self, origin: PoolOrigin, entries: VecDeque<AltSvcEntry>) {
+    fn replace(
+        &mut self,
+        origin: PoolOrigin,
+        entries: VecDeque<AltSvcEntry>,
+        changed: &mut Vec<Event>,
+    ) {
         let added = entries.len();
         let previous = if entries.is_empty() {
             self.origins.pop(&origin)
         } else {
-            self.origins.put(origin, entries)
+            self.origins.put(
+                origin,
+                Services {
+                    entries,
+                    changed: Event::new(),
+                },
+            )
         };
-        self.count = self.count - previous.map_or(0, |list| list.len()) + added;
+        self.count += added;
+        if let Some(old) = previous {
+            self.count -= old.entries.len();
+            if old.changed.total_listeners() > 0 {
+                changed.push(old.changed);
+            }
+        }
 
         while self.count > MAX_ALTERNATIVES
             && let Some((_, oldest)) = self.origins.iter_mut().next_back()
         {
+            if oldest.changed.total_listeners() > 0 {
+                changed.push(std::mem::take(&mut oldest.changed));
+            }
+            let oldest = &mut oldest.entries;
             let remove = (self.count - MAX_ALTERNATIVES).min(oldest.len());
             if remove == oldest.len() {
                 self.origins.pop_lru();
@@ -184,8 +298,32 @@ impl Advertisements {
         }
     }
 
-    fn lookup_h3(&mut self, origin: &PoolOrigin) -> Option<(Option<String>, u16)> {
-        let entries = self.origins.peek_mut(origin)?;
+    fn reject_h3(&mut self, key: &PoolKey) -> Option<Event> {
+        let services = self.origins.peek_mut(&key.origin)?;
+        let before = services.entries.len();
+        services.entries.retain(|entry| {
+            !entry.supports_h3() || !key.matches_h3_service(entry.host.as_deref(), entry.port)
+        });
+        let removed = before - services.entries.len();
+        if removed == 0 {
+            return None;
+        }
+        self.count -= removed;
+        let changed = std::mem::take(&mut services.changed);
+        if services.entries.is_empty() {
+            self.origins.pop(&key.origin);
+        } else {
+            shrink_sparse(&mut services.entries);
+        }
+        Some(changed)
+    }
+
+    fn lookup_h3<T>(
+        &mut self,
+        origin: &PoolOrigin,
+        select: impl FnMut(&AltSvcEntry) -> Option<T>,
+    ) -> Option<T> {
+        let entries = &mut self.origins.peek_mut(origin)?.entries;
         let before = entries.len();
         let now = Instant::now();
         entries.retain(|e| !e.is_expired(now));
@@ -197,10 +335,7 @@ impl Advertisements {
             }
             shrink_sparse(entries);
         }
-        entries
-            .iter()
-            .find(|e| e.supports_h3())
-            .map(|e| (e.host.clone(), e.port))
+        entries.iter().filter(|e| e.supports_h3()).find_map(select)
     }
 }
 

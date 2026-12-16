@@ -583,14 +583,19 @@ macro_rules! tls_contract {
             mod tls {
                 use std::time::Duration;
 
+                use aioduct::Certificate;
                 use aioduct::runtime::$runtime;
                 use aioduct::$client as Client;
+                use aioduct_test_server::tls::tls_server_with;
+                use bytes::Bytes;
+                use http::Response;
                 use http::header::{AUTHORIZATION, COOKIE, HeaderValue};
                 use http::{StatusCode, Version};
+                use http_body_util::Full;
 
                 use super::super::super::{
-                    AddressFamily, HstsStore, HttpLandingFixture, RuntimeCompletion,
-                    TlsOriginFixture, TlsVersion, UnknownAlpnPeer, X_TRACE,
+                    AddressFamily, HstsStore, HttpLandingFixture, LoopbackThread,
+                    RuntimeCompletion, TlsOriginFixture, TlsVersion, UnknownAlpnPeer, X_TRACE,
                     assert_downgrade_stripped_sensitive_headers, assert_untrusted_ca_error,
                 };
 
@@ -667,6 +672,40 @@ macro_rules! tls_contract {
                     .unwrap();
 
                     assert_eq!(origin.request_count(), 1);
+                }
+
+                #[test]
+                fn explicit_versions_reuse_compatible_senders_on_a_dual_alpn_origin() {
+                    let (_server, (addr, cert, peer)) = LoopbackThread::spawn(tls_server_with(
+                        &[b"h2", b"http/1.1"],
+                        |req| async move {
+                            Ok(Response::new(Full::new(Bytes::from(format!(
+                                "{:?}",
+                                req.version()
+                            )))))
+                        },
+                    ));
+                    $runtime::block_on(async {
+                        let client = Client::builder()
+                            .add_root_certificates(&[Certificate::from_der(cert.to_vec())])
+                            .resolve("localhost", addr)
+                            .pool_max_connections_per_key(2)
+                            .build()
+                            .unwrap();
+                        let url = format!("https://localhost:{}/", addr.port());
+                        let get = || client.get(&url).unwrap();
+                        for (request, wire) in [
+                            (get(), "HTTP/2.0"),
+                            (get().version(Version::HTTP_11), "HTTP/1.1"),
+                            (get().version(Version::HTTP_2), "HTTP/2.0"),
+                            (get().upgrade(), "HTTP/1.1"),
+                        ] {
+                            let response = request.send().await.unwrap();
+                            assert_eq!(response.text().await.unwrap(), wire);
+                        }
+                    })
+                    .unwrap();
+                    assert_eq!((peer.connections(), peer.requests()), (2, 4));
                 }
 
                 #[test]

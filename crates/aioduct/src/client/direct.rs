@@ -1,4 +1,4 @@
-//! Direct TCP setup for both execution modes. Discovery and a warm handoff
+//! Direct admission and TCP setup for both execution modes. Discovery and a warm handoff
 //! happen before the request body enters a transport. Only protocol I/O depends on
 //! the runtime's Send bounds.
 
@@ -150,7 +150,28 @@ pub(super) struct DirectRoute<'a, A> {
     pub(super) uri: &'a Uri,
     pub(super) destination: &'a ProxyDestination,
     pub(super) probe_key: Option<&'a H2cProbeKey>,
+    pub(super) auto_h1_owner: Option<&'a PoolKey>,
     pub(super) observer: Option<&'a A>,
+}
+
+impl<O: AttemptDiagnostics> DirectRoute<'_, O> {
+    /// DNS has no transport-specific fallback. Complete it before deciding
+    /// whether a QUIC admission or setup failure can switch to TCP.
+    pub(super) async fn discover<A>(
+        &self,
+        lookup: impl Future<Output = Result<Option<A>, AioductError>>,
+    ) -> Result<A, AioductError> {
+        let mut phase = self
+            .observer
+            .and_then(|o| o.acquisition_scope(ConnectionAcquisitionPhase::Dns));
+        let result = lookup.await;
+        if let Some(phase) = &mut phase {
+            phase.result(&result);
+        }
+        result?.ok_or_else(|| {
+            AioductError::Unsupported("missing endpoint discovery for balanced route".into())
+        })
+    }
 }
 
 type Established<B> = (PooledConnection<B>, Option<Box<H2cProbeToken>>);
@@ -167,6 +188,39 @@ enum Setup<B> {
 }
 
 impl<R: RuntimeCompletion, C, O, M: ExecutionMode> HttpEngine<R, C, O, M> {
+    /// Discovery and pool admission use the same origin for TCP and QUIC.
+    /// The route key selects the transport's own physical capacity.
+    pub(super) async fn balanced_admission(
+        &self,
+        route: &DirectRoute<'_, M::Attempt>,
+        key: &PoolKey,
+        reuse: bool,
+        deadline: &mut ConnectionDeadline,
+    ) -> Result<TcpAdmission<M::BoxBody>, AioductError>
+    where
+        M: DirectMode<R, C, O>,
+    {
+        let lookup = TcpReuse::Balanced {
+            family: self.core.address_family,
+            reuse,
+            auto_h1: route.auto_h1_owner.filter(|_| reuse),
+        };
+        observe_pool_lookup_start(reuse, &route.observer);
+        let admitted = self
+            .core
+            .pool
+            .acquire_tcp::<R, _>(key, lookup, deadline, route.observer)
+            .await;
+        observe_pool_lookup_result(
+            reuse,
+            matches!(admitted, Ok(TcpAdmission::Reuse(_))),
+            &route.observer,
+        );
+        let admitted = admitted?;
+        deadline.check()?;
+        Ok(admitted)
+    }
+
     /// One acquisition budget covers discovery, FIFO admission, all TCP
     /// candidates and any re-selection before the first exchange is claimed.
     /// Return the activity guard so refresh stays live through publication.
@@ -182,44 +236,21 @@ impl<R: RuntimeCompletion, C, O, M: ExecutionMode> HttpEngine<R, C, O, M> {
         M: DirectMode<R, C, O>,
         F: Future<Output = Result<Option<A>, AioductError>>,
     {
-        let lookup = TcpReuse::Balanced {
-            family: self.core.address_family,
-            reuse,
-        };
         loop {
-            let activity = {
-                let mut phase = route
-                    .observer
-                    .and_then(|o| o.acquisition_scope(ConnectionAcquisitionPhase::Dns));
-                let result = discover(deadline.acquisition_deadline()).await;
-                if let Some(phase) = &mut phase {
-                    phase.result(&result);
-                }
-                result?.ok_or_else(|| {
-                    AioductError::Unsupported(
-                        "missing endpoint discovery for balanced route".into(),
-                    )
-                })?
-            };
-            observe_pool_lookup_start(reuse, &route.observer);
-            let admitted = self
-                .core
-                .pool
-                .acquire_tcp::<R, _>(key, lookup, &mut deadline, route.observer)
-                .await;
-            observe_pool_lookup_result(
-                reuse,
-                matches!(admitted, Ok(TcpAdmission::Reuse(_))),
-                &route.observer,
-            );
-            let admitted = admitted?;
+            let lookup = discover(deadline.acquisition_deadline());
+            let activity = route.discover(lookup).await?;
             deadline.check()?;
+            let admitted = self
+                .balanced_admission(route, key, reuse, &mut deadline)
+                .await?;
             let (mut dials, mut active) = match admitted {
                 TcpAdmission::Reuse(conn) => {
                     return Ok((activity, BalancedConnection::Reuse(conn)));
                 }
                 TcpAdmission::Dial(dials, active) => (dials, active),
             };
+            // A pre-dial Alt-Svc change can carry a FIFO deadline into TCP.
+            deadline.end_pool_wait();
             let observation = M::observe(self);
             let establishment = observation
                 .as_ref()

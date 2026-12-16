@@ -34,10 +34,57 @@ The supported built-in HTTP/3 setup currently uses Tokio. Enabling `smol` or
 `compio` alone does not configure a Quinn runtime for HTTP/3. Their native
 HTTP/1.1 and HTTP/2 support is validated separately.
 
-[Client-side load balancing](runtime.md#endpoint-discovery-and-client-side-load-balancing)
-currently supports direct HTTP/1.1 and HTTP/2. For managed origins, the client
-skips Alt-Svc upgrades and returns `Unsupported` for explicit HTTP/3 or
-automatic HTTPS with `http3(true)`.
+## Endpoint selection
+
+To balance direct HTTP/3 requests, enable
+[client-side load balancing](runtime.md#endpoint-discovery-and-client-side-load-balancing)
+alongside the HTTP/3 mode you want. The following example enables automatic
+upgrades and requires the 0.3 source tree. The 0.2 releases above do not
+provide `ClientSideLoadBalancingConfig`.
+
+```rust,no_run
+use aioduct::{ClientSideLoadBalancingConfig, TokioClient};
+use aioduct::tls::RustlsConnector;
+
+let client = TokioClient::builder()
+    .tls(RustlsConnector::with_webpki_roots())
+    .alt_svc_h3(true)?
+    .client_side_load_balancing(ClientSideLoadBalancingConfig::default())
+    .build()?;
+```
+
+- For a managed origin, automatic selection considers only fresh `h3`
+  advertisements for the original host and effective port. The client skips
+  foreign entries even when they appear first. Without a matching entry it
+  uses TCP. For example, `https://api.example.com` can upgrade with
+  `h3=":443"` but skips `h3=":8443"` and `h3="alt.example.com:443"`.
+- An explicit HTTP/1.0, HTTP/1.1 or HTTP/2 request uses TCP, including
+  when the client prefers HTTP/3. The `upgrade()` helper selects HTTP/1.1.
+- With `http3(true)` and automatic selection, or an explicit HTTP/3 request,
+  the client uses QUIC at the original HTTPS service even without an
+  advertisement. Failure to establish HTTP/3 returns an error.
+- Discovery supplies the addresses for both TCP and QUIC. The request
+  retains its original authority and TLS identity. Each request can reuse
+  an eligible sender or start a new dial. The pool checks membership again
+  before the first exchange. Removing an address stops new claims while
+  streams already claimed can finish. If DNS replaces every candidate
+  during setup, the unsent request reselects under its original connection,
+  request and first-byte deadlines. The pool stops its wait timer when
+  the client accepts a dial slot. Handshake and socket cleanup time do
+  not count toward a later wait.
+  When its own cancelled dial still occupies the last slot, the request
+  waits for that slot to be released even with zero pool wait. A managed
+  connection serves only its own origin. [Pool limits and endpoint selection](connection_pool.md#endpoint-selection)
+
+Before request submission, an automatic upgrade can fall back to TCP if
+the connect timeout expires in the QUIC queue or during setup. This also
+applies to a QUIC timeout, reset, transport refusal or unreachable peer
+while establishing HTTP/3, including when opening its control streams.
+A DNS or pool wait timeout, TLS alert, certificate failure, version mismatch or
+unrecognized setup error stops the attempt. TCP acquisition gets its own
+connect timeout and keeps the original request and first-byte deadlines.
+[RFC 9114 §3.1](https://www.rfc-editor.org/rfc/rfc9114#section-3.1) ·
+[RFC 7838 §2.4](https://www.rfc-editor.org/rfc/rfc7838#section-2.4)
 
 ## Quinn revision for the 0.3 source tree
 
@@ -104,8 +151,8 @@ Cancelling one opening does not cancel healthy sibling requests.
 
 With a finite connection cap, each candidate owns its endpoint. Normal
 cancellation follows Quinn's closing and draining timers. If a driver stops
-unexpectedly, the affected request retains its driver error. During a QUIC
-handshake, a fatal protocol error already reported by Quinn takes precedence
+unexpectedly, the affected request retains its driver error. During the QUIC
+handshake and HTTP/3 setup, a fatal error reported by Quinn takes precedence
 over a concurrent driver failure. This preserves TLS alerts and version
 mismatches. If the driver failure causes a local close, the original driver
 error explains the failure.
@@ -134,14 +181,15 @@ to clean up one failed connection.
 
 There are two modes for HTTP/3:
 
-### Always-H3 Mode
+### HTTP/3 by default
 
-Force all HTTPS requests through QUIC/HTTP/3:
+Use QUIC for direct HTTPS requests with automatic protocol selection.
+An explicit HTTP/1.x or HTTP/2 version takes precedence, and `upgrade()`
+selects HTTP/1.1. These requests use TCP with or without load balancing.
 
 ```rust,no_run
 use aioduct::TokioClient;
 
-// All HTTPS requests will use HTTP/3
 let client = TokioClient::with_http3()?;
 ```
 
@@ -188,8 +236,10 @@ Requests using automatic protocol selection follow this sequence with
 `.alt_svc_h3(true)` or `with_alt_svc_h3()`.
 
 1. The first request to a new origin goes over TCP (HTTP/1.1 or HTTP/2 via ALPN).
-2. If the response includes an `Alt-Svc` header advertising `h3` (e.g., `Alt-Svc: h3=":443"; ma=86400`), the client caches this.
-3. Subsequent requests to the same origin use QUIC/HTTP/3 instead of TCP.
+2. The client caches an `Alt-Svc` advertisement such as `h3=":443"; ma=86400` unless the response status is 421.
+3. Subsequent requests can use QUIC while an eligible HTTP/3 advertisement
+   remains fresh. For load-balanced origins the service must match the
+   original host and effective port.
 4. The `ma` parameter sets an alternative's lifetime in seconds (default 24 hours).
    The name is case-insensitive. Quoted numbers also accept quoted-pairs,
    so `ma=0`, `ma="0"` and `ma="\0"` expire the alternative immediately.
@@ -198,7 +248,7 @@ Requests using automatic protocol selection follow this sequence with
    at the first successful write of request HEADERS, after QUIC grants stream
    credit. Other fresh alternatives on the same line remain eligible in the
    advertised order.
-5. `Alt-Svc: clear` removes cached entries, reverting to TCP for that origin.
+5. Except on a 421 response, `Alt-Svc: clear` removes cached entries, reverting to TCP for that origin.
 
 An engine and its clones share a cache of up to **5,000 advertised
 alternatives** across all origins. Each recognized service counts once,
@@ -216,10 +266,10 @@ grants a fresh dial, the client checks the current advertisement again.
 This includes an explicit HTTP/3 request that was queued for a direct origin
 dial when the origin first advertised another service. The same check runs
 before each additional QUIC address starts.
-If the selected service has changed, the unsent request uses normal
-admission on the new route. It joins the tail if that route is full and
-keeps its original deadlines. A streaming upload can follow this path
-before any of its body is sent.
+If the selected service changes before the client accepts the dial slot,
+the unsent request uses normal admission on the new route. It joins the tail
+if that route is full and keeps its original pool wait deadline. A streaming
+upload can follow this path before any of its body is sent.
 
 Tokio and smol `SendMode` clients configured with a Unix socket use that socket
 across same-origin redirects, including when HTTP/3 discovery or preference
@@ -227,8 +277,14 @@ is enabled. `unix_socket(...)` is restricted to `SendMode` builders at compile
 time.
 
 An established connection offered to the waiting request can still serve
-it after the advertisement expires. A QUIC handshake started while the
-service was fresh can also finish. RFC 7838 applies the freshness lifetime
+it after the advertisement expires. For an ordinary origin, a QUIC handshake
+started while the service was fresh can also finish. A managed automatic
+upgrade watches the matching advertisement through setup. Expiry, removal
+or eviction of the last matching service wakes even a stalled handshake.
+The unsent request re-enters dispatch under its original connection, request
+and first-byte deadlines. If the new route requires another wait after
+dialing began, the pool times that wait separately.
+RFC 7838 applies the freshness lifetime
 to establishing new connections and permits continued use of existing ones.
 [RFC 7838 §2.2](https://www.rfc-editor.org/rfc/rfc7838#section-2.2)
 
@@ -241,16 +297,20 @@ cached body, only the network response headers update discovery. The stored
 response can still carry an older advertisement.
 [RFC 7838 §3](https://www.rfc-editor.org/rfc/rfc7838#section-3)
 
-The Alt-Svc cache supports alternate hosts and ports. For example, `h3="alt.example.com:8443"` routes QUIC traffic to a different endpoint while keeping the original host for SNI.
+For ordinary origins, the Alt-Svc cache supports alternate hosts and ports. For example, `h3="alt.example.com:8443"` routes QUIC traffic to a different endpoint while keeping the original host for SNI.
 
 Calling `.version(http::Version::HTTP_3)` requires HTTP/3 for that request.
-On an HTTP/3-enabled native client, a direct HTTPS request uses the eligible
-advertised service if one exists. Otherwise it uses QUIC at the origin's
-URI port (443 by default). Certificate validation uses the origin hostname
-in both cases. If DNS or the QUIC handshake fails, the attempt returns its
-error. An automatic request with time remaining can continue over TCP after
-DNS or QUIC setup fails. If its request or first-byte deadline has already
-expired, it returns the corresponding timeout. Each new request can try the
+For an ordinary origin, a direct HTTPS request uses an eligible advertised
+service if one exists. Otherwise it uses QUIC at the origin's URI port
+(443 by default). For a managed origin, required HTTP/3 always uses the
+origin. Certificate validation uses the origin hostname in all cases.
+If DNS or the QUIC handshake fails, the attempt returns its error.
+
+For ordinary origins, an automatic request with time remaining can continue
+over TCP after DNS or QUIC setup fails. Managed origins follow the
+[endpoint selection rules](#endpoint-selection). If the request or first-byte
+deadline has expired, the client returns the corresponding timeout.
+Each new request can try the
 advertised service immediately, subject to the usual pool limits and
 deadlines. If a failed dial still holds the last physical slot during
 disposal, the next request follows its configured pool wait and connect
@@ -269,33 +329,24 @@ address value. Two distinct advertised hostnames that resolve to the same
 UDP socket address keep separate service identities.
 [RFC 9110 §4.3.1](https://www.rfc-editor.org/rfc/rfc9110#section-4.3.1) · [RFC 7838 §2](https://www.rfc-editor.org/rfc/rfc7838#section-2)
 
-The native Send client follows libcurl's handling of **421 Misdirected
-Request** for Alt-Svc discovery. If the first advertised service returns 421
-without an `Alt-Svc` header, it stays first and the next request can use it
-again. A field with only an unparseable port, such as `h3=":bad-port"`,
-also preserves the current advertisement, on both 421 and 200 responses.
-A 421 with a valid advertisement updates the requested HTTPS origin before
-the retry classifier runs. Within a single field line, the client picks the
-first eligible HTTP/3 service in the list. If a response sends A and B on
-separate `Alt-Svc` lines with `h3` on each, the line advertising B replaces
-A, matching libcurl. If the second line advertises B only with an unknown
-protocol such as `h3-29`, A stays eligible. RFC 9110 §5.2 defines repeated
-field lines as a single ordered list, which would give A priority in both
-layouts.
+The client ignores every `Alt-Svc` field on a **421 Misdirected Request**
+response, including `clear`. When an advertised service returns 421, the
+client removes that service for the requested origin before retry
+classification. A late 421 from A leaves a replacement B available. If A
+was the only eligible service, the next automatic request uses TCP.
+[RFC 7838 §6](https://www.rfc-editor.org/rfc/rfc7838#section-6)
+
+For other responses, the client combines repeated field lines in order.
+It selects the first eligible HTTP/3 service and honors `clear` anywhere
+in the list. A field containing only an invalid port such as
+`h3=":bad-port"` leaves the cached list intact.
 [RFC 9110 §5.2](https://www.rfc-editor.org/rfc/rfc9110#section-5.2) · [RFC 7838 §3](https://www.rfc-editor.org/rfc/rfc7838#section-3)
 
-A late `Alt-Svc: clear` from an old service can clear a replacement that
-has already served a request. This origin-wide clearing follows libcurl's
-change after 8.23.0. RFC 7838 §6
-requires ignoring the header on a 421 and removing the alternative that
-returned the response. Aioduct deliberately diverges on both points.
-[libcurl change](https://github.com/curl/curl/commit/890ab61207daee1a4e861195f9feec0137c2bcbe) · [RFC 7838 §6](https://www.rfc-editor.org/rfc/rfc7838#section-6)
-
-When a coalesced connection returns 421, the pool excludes that connection
-for the rejected origin. An eligible retry can use a newly advertised service
-within the existing retry budget and deadline. The forwarding API passes the
-upstream field downstream. Only ordinary client requests update the engine's
-advertisement cache.
+When a coalesced connection returns 421, the pool also excludes that
+connection for the rejected origin. An eligible retry can select a remaining
+service or the origin within the existing retry budget and deadline.
+The forwarding API passes the upstream field downstream without learning
+new advertisements from the response.
 [Retry policy](retry.md#what-gets-retried)
 
 If a peer closes an established HTTP/3 connection, the next request uses the
@@ -307,7 +358,7 @@ An eligible automatic request receiving `H3_VERSION_FALLBACK` can retry
 once over HTTP/1.1. The next independent request can use HTTP/3 again.
 [RFC 9114 §4.1.1](https://www.rfc-editor.org/rfc/rfc9114#section-4.1.1) · [§8.1](https://www.rfc-editor.org/rfc/rfc9114#section-8.1)
 
-With automatic protocol selection, if DNS for the selected service fails while the
+For ordinary origins with automatic selection, if DNS for the service fails while the
 request is waiting for an HTTP/3 stream, the client leaves that queue and
 tries the TCP origin. The same fallback applies when a connection with
 a matching certificate first appears after the request has queued.
@@ -319,7 +370,7 @@ When HTTP/3 is enabled (either mode):
 
 1. **HTTPS requests** selected for HTTP/3 use QUIC. The client opens a QUIC connection, performs the TLS 1.3 handshake, and sends the request via the h3 protocol.
 2. **Plain HTTP** uses TCP for automatic requests. Requiring HTTP/3 for a plain HTTP URI returns `AioductError::Unsupported`.
-3. **Connection pooling** first looks for an exact match on the origin, protocol and route, including any forced address and the selected HTTP/3 endpoint. For cross-origin reuse, the client verifies the peer certificate chain for the target origin and checks that the target resolves to the same IP and UDP port. Direct connections can serve other direct origins. An Alt-Svc connection can serve another origin that selected the same effective service hostname and port. Two different service names that resolve to the same socket address remain distinct. A coalesced 421 excludes only the rejected origin on that QUIC connection. [Connection coalescing](connection_pool.md#connection-coalescing) · [RFC 9114 §3.3](https://www.rfc-editor.org/rfc/rfc9114#section-3.3)
+3. **Connection pooling** first looks for an exact match on the origin, protocol and route, including any forced address and the selected HTTP/3 endpoint. For cross-origin reuse, the client verifies the peer certificate chain for the target origin and checks that the target resolves to the same IP and UDP port. Only unmanaged connections can serve other unmanaged origins. An Alt-Svc connection can serve another origin that selected the same effective service hostname and port. Two different service names that resolve to the same socket address remain distinct. A coalesced 421 excludes that QUIC connection for the rejected origin and removes the selected advertisement for that origin. [Connection coalescing](connection_pool.md#connection-coalescing) · [RFC 9114 §3.3](https://www.rfc-editor.org/rfc/rfc9114#section-3.3)
 
 The default native client uses TCP and negotiates HTTP/1.1 or HTTP/2 via ALPN
 for HTTPS. An explicit HTTP/3 request requires a configured QUIC endpoint.
@@ -500,8 +551,11 @@ HTTP/1.1. In opportunistic Alt-Svc mode, aioduct retries a reproducible
 idempotent request once, using the same transport-recovery budget and total
 deadline. The retry first looks for an HTTP/1.1 connection. It can reuse an
 already-idle HTTP/1.1 connection from automatic negotiation on the same TCP
-route. A fresh TLS dial offers only HTTP/1.1. If the TCP cap is full and the
-only connection is busy or negotiated HTTP/2, the configured wait policy applies.
+route. When balancing across endpoints, the initial dial can still fall
+back to that idle connection if a cold endpoint refuses the connection or
+its TCP handshake stalls. A fresh TLS dial offers only HTTP/1.1. If the TCP
+cap is full and the only connection is busy or negotiated HTTP/2, the
+configured wait policy applies.
 A queued retry waits under the HTTP/1.1 key within the original total deadline.
 An automatic connection returned while the retry waits may be retired to free
 a slot for a new TLS handshake. A forwarded request rebuilt for this retry
@@ -630,7 +684,7 @@ and cannot be repeated after cleanup.
 ## Limitations
 
 - **Experimental** — the h3 ecosystem is pre-1.0.
-- **No fallback** — in always-h3 mode, if the server doesn't support QUIC, the request fails rather than falling back to TCP. Use Alt-Svc mode or the default (non-h3) client for servers where QUIC support is uncertain.
+- **No fallback** — when a request requires HTTP/3, a server without QUIC support causes the request to fail. Use Alt-Svc mode or the default (non-h3) client for servers where QUIC support is uncertain.
 - **QUIC runtime** — the built-in HTTP/3 configuration enables Quinn's Tokio
   driver through the `tokio` feature. Build the client inside a Tokio runtime.
   The Send builder asks Quinn for its configured runtime. With only aioduct's

@@ -42,3 +42,20 @@ When an Alt-Svc response header field is received from an origin, its
 value invalidates and replaces all cached alternative services for
 that origin.
 '''
+
+[[spec]]
+target = "references/rfc/rfc7838.txt#section-6"
+level = "MUST"
+quote = '''
+Clients receiving 421 (Misdirected Request) from an alternative
+service MUST remove the corresponding entry from its alternative
+service cache (see Section 2.2) for that origin.
+'''
+
+[[spec]]
+target = "references/rfc/rfc7838.txt#section-6"
+level = "MUST"
+quote = '''
+An Alt-Svc header field in a 421 (Misdirected Request) response MUST
+be ignored.
+'''

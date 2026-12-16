@@ -161,6 +161,7 @@ impl<T> Acquire<T> {
         state: &mut State<T>,
         capacity: &CapacityKey,
         now: Instant,
+        auto_h1: Option<&PoolKey>,
     ) -> Result<Option<Instant>, AcquireError> {
         if self.ticket.is_none()
             && let Some(family) = self.balance
@@ -169,7 +170,7 @@ impl<T> Acquire<T> {
                 &self.key,
                 capacity,
                 family,
-                Candidates::for_request(self.reuse),
+                Candidates::for_request(self.reuse, auto_h1),
                 None,
                 now,
             )?);

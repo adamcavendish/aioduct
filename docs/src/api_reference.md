@@ -74,7 +74,7 @@ All methods return `Result<RequestBuilder<'_, R, C, O, M>>` — the URL is parse
 | `tcp_keepalive(Duration)` | None     | Enable TCP keepalive with given interval |
 | `local_address(IpAddr)`   | None     | Bind outgoing connections to a local IP  |
 | `address_family(AddressFamily)` | Any | Restrict/prefer IP family (Ipv4Only, Ipv6Only, PreferIpv4, PreferIpv6) for resolved connections |
-| `client_side_load_balancing(config)` | Disabled | [Balance direct HTTP/1.1 and HTTP/2 requests across discovered addresses](runtime.md#endpoint-discovery-and-client-side-load-balancing). Pass `ClientSideLoadBalancingConfig::default()` to opt in. |
+| `client_side_load_balancing(config)` | Disabled | [Balance direct HTTP/1.1, HTTP/2 and HTTP/3 requests across discovered addresses](runtime.md#endpoint-discovery-and-client-side-load-balancing). Pass `ClientSideLoadBalancingConfig::default()` to opt in. |
 | `max_redirects(usize)`  | 10          | Maximum redirect hops (0 = disabled) |
 | `referer(bool)`         | false       | Set `Referer` header on redirects    |
 | `https_only(bool)`      | false       | Reject non-HTTPS URLs                |

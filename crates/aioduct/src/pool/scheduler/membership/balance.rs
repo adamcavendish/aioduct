@@ -10,8 +10,8 @@ use crate::AddressFamily;
 use crate::pool::h2_exchange::ExchangeUnavailable;
 use crate::pool::scheduler::cache::recycle_queue;
 use crate::pool::scheduler::{
-    AcquireError, CacheReturn, CapacityKey, Effects, HttpUse, Limits, MemberLoad, NativeAdmission,
-    Phase, PhysicalId, PhysicalRecord, RequestLoad, State, WaiterId,
+    AcquireError, Assignment, CacheReturn, CapacityKey, Effects, HttpUse, Limits, MemberLoad,
+    NativeAdmission, Phase, PhysicalId, PhysicalRecord, RequestLoad, State, WaiterId,
 };
 use crate::pool::{IdleConnection, PoolKey};
 
@@ -20,15 +20,24 @@ use crate::pool::{IdleConnection, PoolKey};
 pub(in crate::pool::scheduler) enum Candidates<'a> {
     Fresh,
     All,
+    Http1Fallback(&'a PoolKey),
     Warm {
+        auto_h1: Option<&'a PoolKey>,
         exclude: Option<PoolMember>,
         within: Option<&'a HashSet<PoolMember>>,
     },
 }
 
-impl Candidates<'_> {
-    pub(in crate::pool::scheduler) fn for_request(reuse: bool) -> Self {
-        if reuse { Self::All } else { Self::Fresh }
+impl<'a> Candidates<'a> {
+    pub(in crate::pool::scheduler) fn for_request(
+        reuse: bool,
+        auto_h1: Option<&'a PoolKey>,
+    ) -> Self {
+        if reuse {
+            auto_h1.map_or(Self::All, Self::Http1Fallback)
+        } else {
+            Self::Fresh
+        }
     }
 }
 
@@ -167,13 +176,15 @@ impl<T> State<T> {
     /// A balanced ticket can change members on any capacity notification.
     /// Move the exclusive sender into the normal revocable handoff, preserving
     /// its age if the recipient cancels before claim.
-    pub(in crate::pool::scheduler) fn assign_cached_h1(
+    pub(in crate::pool::scheduler) fn try_cached_h1(
         &mut self,
-        key: &PoolKey,
-        member: PoolMember,
+        owner: Option<&PoolKey>,
+        member: Option<PoolMember>,
         now: Instant,
         effects: &mut Effects<T>,
-    ) -> Option<PhysicalId> {
+    ) -> Option<Assignment<T>> {
+        let key = owner?;
+        let member = member?;
         let mut queue = self.cached.get_mut(key)?;
         let mut selected = None;
         for index in (0..queue.len()).rev() {
@@ -211,7 +222,7 @@ impl<T> State<T> {
         record.value = Some(entry.connection);
         record.load = self.members.charge(key, member);
         record.phase = Phase::Assigned;
-        Some(id)
+        Some(Assignment::Reuse(id))
     }
 
     /// The already claimed member leads. Snapshot generations, not just socket
@@ -224,12 +235,13 @@ impl<T> State<T> {
         &mut self,
         key: &PoolKey,
         first: PoolMember,
-        reuse: bool,
+        candidates: Candidates<'_>,
         mut include_backup: impl FnMut(PoolMember) -> bool,
     ) -> (Vec<PoolMember>, bool) {
         let now = self.now();
         let mut order = vec![first];
-        if self.mark_available(key, reuse, None, now).is_err() {
+        let reuse = candidates != Candidates::Fresh;
+        if self.mark_available(key, candidates, None, now).is_err() {
             return (order, false);
         }
         let Some(view) = self.members.view(key) else {
@@ -271,10 +283,11 @@ impl<T> State<T> {
     fn mark_available(
         &mut self,
         key: &PoolKey,
-        reuse: bool,
+        candidates: Candidates<'_>,
         ticket: Option<WaiterId>,
         now: Instant,
     ) -> Result<(), AcquireError> {
+        let reuse = candidates != Candidates::Fresh;
         let native = self.native.as_ref().ok_or(AcquireError::Closed)?;
         let view = self
             .members
@@ -293,7 +306,17 @@ impl<T> State<T> {
                     slot.warm = true;
                 }
             }
-            for entry in self.cached.get(owner).into_iter().flatten() {
+            // An H3 version retry may borrow a cached H1 from Auto. A
+            // multiplexed sender under that same key cannot satisfy it.
+            let auto = match candidates {
+                Candidates::Http1Fallback(auto)
+                | Candidates::Warm {
+                    auto_h1: Some(auto),
+                    ..
+                } => self.cached.get(auto),
+                _ => None,
+            };
+            for entry in self.cached.get(owner).into_iter().chain(auto).flatten() {
                 if let Some(CachedH1::Ready(_, member)) =
                     cached_h1(entry, native, &self.physical, &self.limits, now)
                     && let Some(slot) = view.available(Some(member))
@@ -345,7 +368,7 @@ impl<T> State<T> {
     ) -> Result<PoolMember, AcquireError> {
         let reuse = candidates != Candidates::Fresh;
         let free = self.has_physical_capacity(capacity);
-        self.mark_available(key, reuse, ticket, now)?;
+        self.mark_available(key, candidates, ticket, now)?;
         let h2 = reuse && key.allows_tcp_h2();
         let view = self.members.view(key).ok_or(AcquireError::Withdrawn)?;
         let warm_only = matches!(candidates, Candidates::Warm { .. });
@@ -371,7 +394,9 @@ impl<T> State<T> {
             (h2 && !warm_only && !self.negotiating.is_empty()).then(|| (capacity.clone(), None));
         eligible
             .filter(|(member, slot)| match candidates {
-                Candidates::Warm { exclude, within } => {
+                Candidates::Warm {
+                    exclude, within, ..
+                } => {
                     slot.available.warm
                         && exclude != Some(*member)
                         && within.is_none_or(|allowed| allowed.contains(member))

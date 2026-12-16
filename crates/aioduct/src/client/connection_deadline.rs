@@ -166,7 +166,7 @@ impl DispatchDeadline {
         }
     }
 
-    pub(super) fn check(self) -> Result<(), AioductError> {
+    pub(crate) fn check(self) -> Result<(), AioductError> {
         if self.end.is_some_and(|end| (self.now)() >= end) {
             return Err(self.timeout_error());
         }
@@ -240,6 +240,15 @@ impl ConnectionDeadline {
         (self.now)().checked_add(wait)
     }
 
+    /// A route change before accepting a dial grant continues the same FIFO
+    /// wait. Once accepted, setup and disposal use only the acquisition budget.
+    pub(super) fn end_pool_wait(&mut self) {
+        #[cfg(all(feature = "http3", feature = "rustls"))]
+        {
+            self.pool_wait_end = None;
+        }
+    }
+
     pub(crate) fn acquisition_deadline(self) -> DispatchDeadline {
         let connect = self
             .timeout
@@ -308,6 +317,29 @@ pub(super) enum ProxyStepResult<T, E> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    #[test]
+    fn ending_a_pool_wait_preserves_the_acquisition_and_first_byte_deadlines() {
+        let timeouts =
+            AttemptTimeouts::new(Some(Duration::from_secs(5)), Some(Duration::from_secs(8)));
+        let first_byte = Instant::now() + Duration::from_secs(4);
+        let recovery = timeouts
+            .request_deadline()
+            .with_earlier(Some(first_byte), DeadlineKind::FirstByte);
+        let mut dial = timeouts.start_connection_for(recovery);
+        let started = dial.started;
+        dial.pool_wait_end = Some(Instant::now());
+        dial.end_pool_wait();
+        let admission = dial.admission_deadline(dial.pool_wait_deadline(Duration::from_secs(10)));
+        assert_eq!(admission.end, Some(first_byte));
+        assert!(matches!(
+            admission.timeout_error(),
+            AioductError::ReadTimeout
+        ));
+        assert_eq!(dial.started, started);
+        assert_eq!(dial.timeout, timeouts.connect);
+    }
 
     #[cfg(all(feature = "http3", feature = "rustls"))]
     #[test]

@@ -18,7 +18,9 @@ use self::driver::{Driver, Lookup};
 use super::resolve::check_direct;
 use super::{DispatchDeadline, HttpEngineCore, HttpEngineLocal, HttpEngineSend};
 use crate::body::{BoxBodyLocal, BoxBodySend};
-use crate::endpoint_discovery::membership::{Member, Membership, NextRefresh, RoundId, Schedule};
+#[cfg(any(test, all(feature = "http3", feature = "rustls")))]
+use crate::endpoint_discovery::membership::Member;
+use crate::endpoint_discovery::membership::{Membership, NextRefresh, RoundId, Schedule};
 use crate::pool::{MemberPublisher, PoolKey, PoolOrigin, ProtocolHint};
 use crate::proxy::{ProxyChain, ProxyDispatchRoute, ProxySettings};
 use crate::runtime::executor::Session;
@@ -223,7 +225,7 @@ pub(crate) struct Activity<B, S: AnswerStream>(Arc<Origin<B, S>>);
 impl<B, S: AnswerStream> Activity<B, S> {
     // Admission must recheck freshness and generation under the publication
     // lock. Do not carry a snapshot across a wait for physical capacity.
-    #[allow(dead_code, reason = "used by transport admission")]
+    #[cfg(any(test, all(feature = "http3", feature = "rustls")))]
     pub(super) fn with_members<T>(
         &self,
         select: impl FnOnce(&mut dyn Iterator<Item = &Member>) -> T,

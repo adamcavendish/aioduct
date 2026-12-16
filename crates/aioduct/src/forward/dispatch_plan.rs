@@ -748,7 +748,7 @@ fn header_protocol_for_version(version: http::Version) -> Result<HeaderProtocol,
 fn egress_for_hint(hint: ProtocolHint) -> EgressProtocol {
     match hint {
         ProtocolHint::Auto | ProtocolHint::AdaptiveH2c => EgressProtocol::Negotiated,
-        ProtocolHint::Http1 => EgressProtocol::Http1,
+        ProtocolHint::AutoHttp1 | ProtocolHint::Http1 => EgressProtocol::Http1,
         ProtocolHint::Http2 | ProtocolHint::H2c => EgressProtocol::Http2,
         ProtocolHint::Http3 => EgressProtocol::Http3,
     }

@@ -98,7 +98,10 @@ impl<R, C, O> HttpEngineBuilder<R, C, O, SendMode> {
     }
 
     #[cfg(all(feature = "http3", feature = "rustls"))]
-    /// Enable or disable HTTP/3 for all HTTPS requests.
+    /// Enable or disable HTTP/3 as the default for direct HTTPS requests.
+    ///
+    /// Explicit HTTP/1.x and HTTP/2 requests still use TCP. The `upgrade()`
+    /// helper selects HTTP/1.1.
     pub fn http3(mut self, enable: bool) -> Result<Self, AioductError> {
         if enable {
             self.enable_h3()?;

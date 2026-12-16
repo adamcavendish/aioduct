@@ -71,7 +71,11 @@ async fn balanced<R: RuntimeCompletion, B: 'static>(
     let mut budget = AttemptTimeouts::new(Some(Duration::from_secs(30)), None).start_connection();
     pool.acquire_tcp::<R, SendAttemptObserver>(
         key,
-        TcpReuse::Balanced { family, reuse },
+        TcpReuse::Balanced {
+            family,
+            reuse,
+            auto_h1: None,
+        },
         &mut budget,
         None,
     )

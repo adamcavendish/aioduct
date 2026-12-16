@@ -272,13 +272,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   changes. Before starting a fresh QUIC dial or another address candidate,
   the native Send client checks the current service. An unsent request
   that changes route joins the destination queue with its original deadlines.
-- The native Send client applies an HTTPS 421 response's `Alt-Svc` header
-  before deciding whether to retry. An absent field or one with only invalid
-  ports or unknown protocols preserves the advertised services. A 421 with
-  `clear` clears the origin's current list. Separate `Alt-Svc` lines replace
-  the list in wire order. Alternatives on one line retain their priority. The
-  libcurl behavior and the differences from RFC 7838 §6 and RFC 9110 §5.2
-  are documented in the [HTTP/3 guide](docs/src/http3.md#alt-svc-protocol-upgrade).
+- With client-side load balancing enabled, direct HTTP/3 shares discovered
+  addresses and request counts with TCP. Automatic upgrades require a fresh
+  advertisement for the original host and port. A connect timeout in the
+  QUIC queue or during setup can fall back to TCP before submission.
+  Explicit HTTP/1.x and HTTP/2 requests, including HTTP/1.1 upgrades, take
+  precedence over HTTP/3 preference and discovery.
+- The native Send client ignores all `Alt-Svc` fields on a 421 response and
+  removes the rejected alternative for the requested origin. A late 421
+  leaves other advertised services available. On other responses, repeated
+  fields form one ordered list. See the
+  [HTTP/3 guide](docs/src/http3.md#alt-svc-protocol-upgrade).
 - A configured HTTP/3 stream limit now includes the first request on each
   connection. Cancelling before QUIC stream allocation returns the reservation.
   Opened streams stay charged until connection disposal with the current
@@ -390,9 +394,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a new stream alongside a live response, including with a one-connection
   limit. The retry follows pool queue order and the original request deadline.
 - Native HTTPS requests with `.version(HTTP_3)` select QUIC before pool
-  checkout. They use an eligible Alt-Svc endpoint or the origin's UDP port
-  and preserve DNS and QUIC setup errors. An unsupported HTTP/3 route
-  returns `Error::Unsupported` before dialing.
+  checkout. Managed origins use the origin's UDP port. Ordinary origins
+  can also use an eligible Alt-Svc endpoint. DNS and QUIC setup errors
+  propagate. An unsupported HTTP/3 route returns `Error::Unsupported`
+  before dialing.
 - An eligible Alt-Svc request receiving `H3_VERSION_FALLBACK` retries once
   over HTTP/1.1. The retry can reuse the idle origin connection that advertised
   H3, including at a physical cap of one. A stream reset preserves sibling
