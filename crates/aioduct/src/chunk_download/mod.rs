@@ -23,7 +23,7 @@ use crate::retry::RetryConfig;
 
 pub use validator::Validator;
 
-use validator::{SelectedValidator, extract_validator};
+use validator::{SelectedValidator, extract_validator, trim_ows};
 
 const DEFAULT_CHUNKS: usize = 4;
 const DEFAULT_CONCURRENCY: usize = 4;
@@ -303,6 +303,43 @@ enum HeadProbe {
     FallbackGet,
 }
 
+/// Parse `Accept-Ranges` header fields per RFC 9110 §§5.6.1.2, 5.6.3, 14.1,
+/// and 14.3.
+///
+/// Splits list elements at the byte level and trims only RFC 9110 OWS
+/// (`SP`/`HTAB`) so non-UTF-8 `obs-text` in an extension range unit cannot
+/// hide a `"none"` token on the same header line and non-OWS whitespace (such
+/// as U+00A0) cannot masquerade as OWS.
+//= references/rfc/rfc9110.txt#section-14.1
+//# All range unit names are case-insensitive and ought to be registered
+//# within the "HTTP Range Unit Registry", as defined in Section 16.5.1.
+//
+//= references/rfc/rfc9110.txt#section-14.3
+//# A server that does not support any kind of range request for the
+//# target resource MAY send
+//#
+//# Accept-Ranges: none
+//#
+//# to advise the client not to attempt a range request on the same
+//# request path.  The range unit "none" is reserved for this purpose.
+fn accept_ranges_supports_bytes(headers: &HeaderMap) -> bool {
+    let mut has_bytes = false;
+    for token in headers
+        .get_all(ACCEPT_RANGES)
+        .iter()
+        .flat_map(|v| v.as_bytes().split(|&b| b == b','))
+        .map(trim_ows)
+    {
+        if token.eq_ignore_ascii_case(b"none") {
+            return false;
+        }
+        if token.eq_ignore_ascii_case(b"bytes") {
+            has_bytes = true;
+        }
+    }
+    has_bytes
+}
+
 /// Classify a `HEAD` probe response for parallel chunk downloading.
 ///
 /// Only `200 OK` and `203 Non-Authoritative Information` carry complete
@@ -340,23 +377,7 @@ fn classify_head_probe(
         });
     }
 
-    let mut has_bytes = false;
-    for token in headers
-        .get_all(ACCEPT_RANGES)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(','))
-        .map(str::trim)
-    {
-        if token.eq_ignore_ascii_case("none") {
-            return Ok(HeadProbe::FallbackGet);
-        }
-        if token.eq_ignore_ascii_case("bytes") {
-            has_bytes = true;
-        }
-    }
-
-    if !has_bytes {
+    if !accept_ranges_supports_bytes(headers) {
         return Ok(HeadProbe::FallbackGet);
     }
 
@@ -410,6 +431,9 @@ struct ExpectedChunkRange {
 }
 
 impl ExpectedChunkRange {
+    //= references/rfc/rfc9110.txt#section-14.1.1
+    //# An int-range is invalid if the last-pos value is present and less
+    //# than the first-pos.
     fn new(start: u64, end: u64, total: u64) -> Result<Self, AioductError> {
         if start > end || end >= total {
             return Err(AioductError::Other(
@@ -432,12 +456,24 @@ impl ExpectedChunkRange {
         self.total
     }
 
+    //= references/rfc/rfc9110.txt#section-14.1.2
+    //# In the byte-range syntax, first-pos, last-pos, and suffix-length are
+    //# expressed as decimal number of octets.  Since there is no predefined
+    //# limit to the length of content, recipients MUST anticipate
+    //# potentially large decimal numerals and prevent parsing errors due to
+    //# integer conversion overflows.
     fn len(self) -> u64 {
         // `new` guarantees `start <= end < total <= u64::MAX`, so `end - start + 1`
         // cannot overflow `u64` and is always at least 1.
         (self.end - self.start) + 1
     }
 
+    //= references/rfc/rfc9110.txt#section-14.1.2
+    //# The first-pos value in a bytes int-range gives the offset of the
+    //# first byte in a range.  The last-pos value gives the offset of the
+    //# last byte in the range; that is, the byte positions specified are
+    //# inclusive.  Byte offsets start at zero.
+    //
     //= references/rfc/rfc9110.txt#section-15.3.7.2
     //# A
     //# client that cannot process a "multipart/byteranges" response MUST NOT
@@ -535,6 +571,12 @@ fn parse_single_part_content_range(
     })
 }
 
+//= references/rfc/rfc9110.txt#section-15.3.7
+//# A Content-Length header field present in a 206 response indicates the
+//# number of octets in the content of this message, which is usually not
+//# the complete length of the selected representation.  Each
+//# Content-Range header field includes information about the selected
+//# representation's complete length.
 fn validate_single_part_content_length(
     headers: &HeaderMap,
     expected_len: u64,
@@ -694,10 +736,9 @@ mod tests {
             HeadProbe::Ranged {
                 total_size: 1024,
                 encodings: Vec::new(),
-                validator: SelectedValidator::StrongLastModified {
-                    header: HeaderValue::from_static("Wed, 21 Oct 2015 07:28:00 GMT"),
-                    unix_secs: 1_445_412_480,
-                },
+                validator: SelectedValidator::StrongLastModified(HeaderValue::from_static(
+                    "Wed, 21 Oct 2015 07:28:00 GMT",
+                )),
             }
         );
         assert_eq!(
@@ -764,6 +805,20 @@ mod tests {
         }
     }
 
+    //= references/rfc/rfc9110.txt#section-14.1
+    //= type=test
+    //# All range unit names are case-insensitive and ought to be registered
+    //# within the "HTTP Range Unit Registry", as defined in Section 16.5.1.
+    //
+    //= references/rfc/rfc9110.txt#section-14.3
+    //= type=test
+    //# A server that does not support any kind of range request for the
+    //# target resource MAY send
+    //#
+    //# Accept-Ranges: none
+    //#
+    //# to advise the client not to attempt a range request on the same
+    //# request path.  The range unit "none" is reserved for this purpose.
     #[test]
     fn classify_head_probe_falls_back_when_accept_ranges_missing_or_contains_none() {
         let mut no_ranges = HeaderMap::new();
@@ -815,6 +870,48 @@ mod tests {
                 encodings: Vec::new(),
                 validator: SelectedValidator::StrongEtag(HeaderValue::from_static("\"v1\"")),
             }
+        );
+
+        // RFC 9110 §5.6.1.2 + §5.6.3 + §14.1: OWS (SP/HTAB) and empty list elements
+        // are allowed; case-insensitive BYTES/NONE are recognized.
+        let mut ows_and_empty = HeaderMap::new();
+        ows_and_empty.insert(ACCEPT_RANGES, " , \tBYTES\t , ".parse().unwrap());
+        ows_and_empty.insert(CONTENT_LENGTH, "1024".parse().unwrap());
+        ows_and_empty.insert(ETAG, "\"v1\"".parse().unwrap());
+        assert_eq!(
+            classify_head_probe(StatusCode::OK, &ows_and_empty, Validator::Strong, None).unwrap(),
+            HeadProbe::Ranged {
+                total_size: 1024,
+                encodings: Vec::new(),
+                validator: SelectedValidator::StrongEtag(HeaderValue::from_static("\"v1\"")),
+            }
+        );
+
+        // Non-OWS Unicode whitespace (U+00A0 NBSP = 0xC2 0xA0) must NOT be trimmed as OWS.
+        let mut nbsp_bytes = HeaderMap::new();
+        nbsp_bytes.insert(
+            ACCEPT_RANGES,
+            HeaderValue::from_bytes(b"\xC2\xA0bytes").unwrap(),
+        );
+        nbsp_bytes.insert(CONTENT_LENGTH, "1024".parse().unwrap());
+        nbsp_bytes.insert(ETAG, "\"v1\"".parse().unwrap());
+        assert_eq!(
+            classify_head_probe(StatusCode::OK, &nbsp_bytes, Validator::Strong, None).unwrap(),
+            HeadProbe::FallbackGet
+        );
+
+        // Non-UTF-8 obs-text in another element must NOT hide a `none` token on the same line.
+        let mut obs_with_none = HeaderMap::new();
+        obs_with_none.append(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        obs_with_none.append(
+            ACCEPT_RANGES,
+            HeaderValue::from_bytes(b"custom\xff, NONE").unwrap(),
+        );
+        obs_with_none.insert(CONTENT_LENGTH, "1024".parse().unwrap());
+        obs_with_none.insert(ETAG, "\"v1\"".parse().unwrap());
+        assert_eq!(
+            classify_head_probe(StatusCode::OK, &obs_with_none, Validator::Strong, None).unwrap(),
+            HeadProbe::FallbackGet
         );
     }
 
@@ -872,6 +969,23 @@ mod tests {
         );
     }
 
+    //= references/rfc/rfc9110.txt#section-14.1.1
+    //= type=test
+    //# An int-range is invalid if the last-pos value is present and less
+    //# than the first-pos.
+    //
+    //= references/rfc/rfc9110.txt#section-14.1.2
+    //= type=test
+    //# The first-pos value in a bytes int-range gives the offset of the
+    //# first byte in a range.  The last-pos value gives the offset of the
+    //# last byte in the range; that is, the byte positions specified are
+    //# inclusive.  Byte offsets start at zero.
+    //
+    //= references/rfc/rfc9110.txt#section-15.3.7.2
+    //= type=test
+    //# A
+    //# client that cannot process a "multipart/byteranges" response MUST NOT
+    //# generate a request that asks for multiple ranges.
     #[test]
     fn plan_ranges_supports_chunks_and_chunk_bytes_modes() {
         let ranges = |total, sizing| {
@@ -890,8 +1004,26 @@ mod tests {
             [(0, 3), (4, 7), (8, 9)]
         );
         assert!(ranges(0, PartSizing::Chunks(1)).is_empty());
+
+        // Single-range header formatting and boundary validation (RFC 9110 §§14.1.1, 14.1.2).
+        let first = ExpectedChunkRange::new(0, 499, 1000).unwrap();
+        assert_eq!(first.len(), 500);
+        assert_eq!(
+            first.range_header_value().unwrap(),
+            HeaderValue::from_static("bytes=0-499")
+        );
+        assert!(ExpectedChunkRange::new(5, 4, 10).is_err());
+        assert!(ExpectedChunkRange::new(0, 10, 10).is_err());
+        assert!(ExpectedChunkRange::new(0, 0, 0).is_err());
     }
 
+    //= references/rfc/rfc9110.txt#section-14.1.2
+    //= type=test
+    //# In the byte-range syntax, first-pos, last-pos, and suffix-length are
+    //# expressed as decimal number of octets.  Since there is no predefined
+    //# limit to the length of content, recipients MUST anticipate
+    //# potentially large decimal numerals and prevent parsing errors due to
+    //# integer conversion overflows.
     #[test]
     fn tiny_parts_are_planned_lazily_even_for_large_objects() {
         let mut ranges = plan_ranges(u64::MAX, PartSizing::ChunkBytes(1));
@@ -906,6 +1038,14 @@ mod tests {
     //# A client MUST inspect a 206 response's Content-Type and Content-Range
     //# field(s) to determine what parts are enclosed and whether additional
     //# requests are needed.
+    //
+    //= references/rfc/rfc9110.txt#section-15.3.7
+    //= type=test
+    //# A Content-Length header field present in a 206 response indicates the
+    //# number of octets in the content of this message, which is usually not
+    //# the complete length of the selected representation.  Each
+    //# Content-Range header field includes information about the selected
+    //# representation's complete length.
     #[test]
     fn validate_part_headers_checks_prefix_subrange_total_multipart_validator_and_cl() {
         let range = ExpectedChunkRange::new(4, 7, 12).unwrap();
