@@ -107,6 +107,10 @@ impl OpeningBody {
     }
 
     pub(super) fn terminated(&mut self, cause: &ConnectionError) {
+        //= references/rfc/rfc9114.txt#section-5.4
+        //# If a connection terminates without a GOAWAY frame, clients MUST
+        //# assume that any request that was sent, whether in whole or in part,
+        //# might have been processed.
         if recoverable_close(cause)
             && self
                 .original
@@ -138,7 +142,7 @@ fn recoverable_close(cause: &ConnectionError) -> bool {
         ConnectionError::Remote(ConnectionErrorIncoming::Undefined(e)) => {
             e.is::<quinn::ConnectionError>()
         }
-        _ => cause.is_h3_no_error(),
+        _ => super::request::is_h3_no_error_equivalent(cause),
     }
 }
 

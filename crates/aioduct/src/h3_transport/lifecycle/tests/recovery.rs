@@ -395,6 +395,11 @@ async fn boundaries<R: RuntimePoll>(runtime: Arc<dyn quinn::Runtime>) {
     }
 }
 
+//= references/rfc/rfc9114.txt#section-5.4
+//= type=test
+//# If a connection terminates without a GOAWAY frame, clients MUST
+//# assume that any request that was sent, whether in whole or in part,
+//# might have been processed.
 #[tokio::test]
 async fn tokio_opening_recovery_boundaries() {
     boundaries::<TokioRuntime>(Arc::new(quinn::TokioRuntime)).await;

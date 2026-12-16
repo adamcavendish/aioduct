@@ -69,6 +69,16 @@ struct H3DispatchError {
 impl H3DispatchError {
     fn replay_evidence(&self) -> H3ReplayEvidence {
         use h3::error::{Code, StreamError};
+        //= references/rfc/rfc9114.txt#section-4.1.1
+        //# If a stream is cancelled after receiving a complete response, the
+        //# client MAY ignore the cancellation and use the response.  However, if
+        //# a stream is cancelled after receiving a partial response, the
+        //# response SHOULD NOT be used.  Only idempotent actions such as GET,
+        //# PUT, or DELETE can be safely retried; a client SHOULD NOT
+        //# automatically retry a request with a non-idempotent method unless it
+        //# has some means to know that the request semantics are idempotent
+        //# independent of the method or some means to detect that the original
+        //# request was never applied.
         match &self.source {
             StreamError::RemoteTerminate { code, .. } if *code == Code::H3_REQUEST_REJECTED => {
                 H3ReplayEvidence::ProvenUnprocessed
@@ -91,7 +101,7 @@ impl H3DispatchError {
             return is_recognized_h3_failure(code);
         }
         match &self.source {
-            h3::error::StreamError::ConnectionError(error) => !error.is_h3_no_error(),
+            h3::error::StreamError::ConnectionError(error) => !is_h3_no_error_equivalent(error),
             _ => self.quinn_connection_loss().is_some(),
         }
     }
@@ -137,12 +147,123 @@ impl H3DispatchError {
 fn is_recognized_h3_failure(code: u64) -> bool {
     use h3::error::Code;
 
-    // RFC 9114 §8 gives unknown application codes the semantics of H3_NO_ERROR.
+    //= references/rfc/rfc9114.txt#section-8
+    //# Because new error codes can be defined without negotiation (see
+    //# Section 9), use of an error code in an unexpected context or receipt
+    //# of an unknown error code MUST be treated as equivalent to
+    //# H3_NO_ERROR.  However, closing a stream can have other effects
+    //# regardless of the error code; for example, see Section 4.1.
     // These are the HTTP/3, QPACK and datagram error codes recognized by h3.
     (Code::H3_GENERAL_PROTOCOL_ERROR.value()..=Code::H3_VERSION_FALLBACK.value()).contains(&code)
         || (Code::QPACK_DECOMPRESSION_FAILED.value()..=Code::QPACK_DECODER_STREAM_ERROR.value())
             .contains(&code)
         || code == Code::H3_DATAGRAM_ERROR.value()
+}
+
+pub(super) fn is_h3_no_error_equivalent(cause: &h3::error::ConnectionError) -> bool {
+    use h3::error::{ConnectionError, LocalError};
+    use h3::quic::ConnectionErrorIncoming;
+
+    match cause {
+        ConnectionError::Local {
+            error: LocalError::Application { code, .. },
+        } => !is_recognized_h3_failure(code.value()),
+        ConnectionError::Remote(ConnectionErrorIncoming::ApplicationClose { error_code }) => {
+            !is_recognized_h3_failure(*error_code)
+        }
+        _ => cause.is_h3_no_error(),
+    }
+}
+
+fn validate_h3_request(request: &Request<BoxBodySend>) -> Result<Option<u64>, AioductError> {
+    if request.method() == http::Method::CONNECT {
+        return Err(AioductError::Unsupported(
+            "HTTP/3 CONNECT is not supported".to_owned(),
+        ));
+    }
+
+    //= references/rfc/rfc9114.txt#section-3.1.2
+    //# Prior to making requests for an origin whose scheme is not "https",
+    //# the client MUST ensure the server is willing to serve that scheme.
+    if let Some(scheme) = request.uri().scheme()
+        && !scheme.as_str().eq_ignore_ascii_case("https")
+    {
+        return Err(AioductError::Unsupported(
+            "HTTP/3 requires an HTTPS origin".to_owned(),
+        ));
+    }
+
+    //= references/rfc/rfc9114.txt#section-4.3.1
+    //# This pseudo-header field MUST NOT be empty for "http" or "https"
+    //# URIs; "http" or "https" URIs that do not contain a path component
+    //# MUST include a value of / (ASCII 0x2f).  An OPTIONS request that
+    //# does not include a path component includes the value * (ASCII
+    //# 0x2a) for the :path pseudo-header field; see Section 7.1 of
+    //# [HTTP].
+    if request.uri().path() == "*" && request.method() != http::Method::OPTIONS {
+        return Err(AioductError::InvalidUrl(
+            "HTTP/3 asterisk-form :path is valid only for OPTIONS".to_owned(),
+        ));
+    }
+
+    //= references/rfc/rfc9114.txt#section-4.3.1
+    //# The authority MUST NOT include the
+    //# deprecated userinfo subcomponent for URIs of scheme "http" or
+    //# "https".
+    //
+    //= references/rfc/rfc9114.txt#section-4.3.1
+    //# If the :scheme pseudo-header field identifies a scheme that has a
+    //# mandatory authority component (including "http" and "https"), the
+    //# request MUST contain either an :authority pseudo-header field or a
+    //# Host header field.  If these fields are present, they MUST NOT be
+    //# empty.  If both fields are present, they MUST contain the same value.
+    let mut hosts = request.headers().get_all(http::header::HOST).iter();
+    match (request.uri().authority(), hosts.next()) {
+        (None, None) => {
+            return Err(AioductError::InvalidHeader(
+                "HTTP/3 request requires an authority or Host field".to_owned(),
+            ));
+        }
+        (Some(authority), _) if authority.as_str().contains('@') => {
+            return Err(AioductError::InvalidUrl(
+                "HTTP/3 :authority must not contain userinfo".to_owned(),
+            ));
+        }
+        (_, Some(host)) if host.is_empty() || hosts.next().is_some() => {
+            return Err(AioductError::InvalidHeader(
+                "HTTP/3 Host must be a single nonempty field".to_owned(),
+            ));
+        }
+        (None, Some(host)) if host.as_bytes().contains(&b'@') => {
+            return Err(AioductError::InvalidUrl(
+                "HTTP/3 :authority must not contain userinfo".to_owned(),
+            ));
+        }
+        (Some(authority), Some(host)) if authority.as_str().as_bytes() != host.as_bytes() => {
+            return Err(AioductError::InvalidHeader(
+                "HTTP/3 authority and Host field disagree".to_owned(),
+            ));
+        }
+        _ => {}
+    }
+
+    crate::h2_h3_field_policy::H2H3FieldPolicy::new(
+        crate::h2_h3_field_policy::FieldProtocol::Http3,
+        crate::h2_h3_field_policy::FieldDirection::Request,
+    )
+    .validate_headers(request.headers())?;
+
+    let expected_length =
+        crate::message_framing::parse_content_length(request.headers(), "HTTP/3 request")?;
+    if let Some(expected) = expected_length
+        && let Some(exact) = http_body::Body::size_hint(request.body()).exact()
+        && exact != expected
+    {
+        return Err(AioductError::InvalidHeader(format!(
+            "HTTP/3 request body length {exact} does not match Content-Length {expected}"
+        )));
+    }
+    Ok(expected_length)
 }
 
 impl std::fmt::Display for H3DispatchError {
@@ -247,63 +368,75 @@ pub(crate) fn send_request<R, F: FnOnce() + Send + 'static>(
 where
     R: RuntimePoll,
 {
-    let recovery = request
-        .extensions_mut()
-        .remove::<crate::client::DispatchDeadline>()
-        .unwrap_or_default();
-    let lifecycle = connection.lifecycle.clone();
-    let connection_owner = connection.send_request.clone();
-    let request_streams = connection.request_streams.clone();
-    let retry = request
-        .extensions()
-        .get::<crate::client::RetryDispatch>()
-        .cloned();
-    let (wire, mut upload) =
-        super::request_open::OpeningBody::prepare(request, return_to, &lifecycle);
-    let sender = connection_owner.clone_raw(
-        &request_streams,
-        super::quinn_adapter::RequestContext {
-            lease: lease.clone(),
-            progress: upload.progress(),
-            retry,
-        },
-    );
-    let quinn = lifecycle.quinn.clone();
-    // Register before returning a future. A caller that never polls it must
-    // not keep the body, opener or raw sender alive after terminal cleanup.
-    let opening = lifecycle.requests.opening(async move {
-        let mut sender = sender?;
-        let mut stream = match super::lifecycle::until_quinn_ends(&quinn, sender.send_request(wire))
-            .await
-        {
-            Ok(Ok(stream)) => stream,
-            Ok(Err(error)) => return Err(h3_error(H3Operation::OpenRequest, upload.failed(error))),
-            Err(outcome) => {
-                let cause = super::lifecycle::quinn_cause(outcome);
-                upload.terminated(&cause);
-                return Err(h3_error(
-                    H3Operation::OpenRequest,
-                    h3::error::StreamError::ConnectionError(cause),
+    let prepared = validate_h3_request(&request).map(|expected_length| {
+        let request_method = request.method().clone();
+        let recovery = request
+            .extensions_mut()
+            .remove::<crate::client::DispatchDeadline>()
+            .unwrap_or_default();
+        let lifecycle = connection.lifecycle.clone();
+        let connection_owner = connection.send_request.clone();
+        let request_streams = connection.request_streams.clone();
+        let retry = request
+            .extensions()
+            .get::<crate::client::RetryDispatch>()
+            .cloned();
+        let (wire, mut upload) =
+            super::request_open::OpeningBody::prepare(request, return_to, &lifecycle);
+        let sender = connection_owner.clone_raw(
+            &request_streams,
+            super::quinn_adapter::RequestContext {
+                lease: lease.clone(),
+                progress: upload.progress(),
+                retry,
+            },
+        );
+        let quinn = lifecycle.quinn.clone();
+        // Register before returning a future. A caller that never polls it must
+        // not keep the body, opener or raw sender alive after terminal cleanup.
+        let opening = lifecycle.requests.opening(async move {
+            let mut sender = sender?;
+            let mut stream =
+                match super::lifecycle::until_quinn_ends(&quinn, sender.send_request(wire)).await {
+                    Ok(Ok(stream)) => stream,
+                    Ok(Err(error)) => {
+                        return Err(h3_error(H3Operation::OpenRequest, upload.failed(error)));
+                    }
+                    Err(outcome) => {
+                        let cause = super::lifecycle::quinn_cause(outcome);
+                        upload.terminated(&cause);
+                        return Err(h3_error(
+                            H3Operation::OpenRequest,
+                            h3::error::StreamError::ConnectionError(cause),
+                        ));
+                    }
+                };
+            headers_sent();
+            let Some(request_stream) = request_streams.take(stream.id()) else {
+                stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+                stream.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
+                return Err(AioductError::Other(
+                    "HTTP/3 request stream transport state was unavailable".into(),
                 ));
-            }
-        };
-        headers_sent();
-        let Some(request_stream) = request_streams.take(stream.id()) else {
-            stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
-            stream.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
-            return Err(AioductError::Other(
-                "HTTP/3 request stream transport state was unavailable".into(),
-            ));
-        };
-        Ok((
-            stream,
-            upload.into_body(),
-            request_stream,
-            connection_owner,
-            lease,
-        ))
+            };
+            Ok((
+                stream,
+                upload.into_body(),
+                request_stream,
+                connection_owner,
+                lease,
+            ))
+        });
+        (
+            opening,
+            recovery,
+            lifecycle,
+            request_method,
+            expected_length,
+        )
     });
     async move {
+        let (opening, recovery, lifecycle, request_method, expected_length) = prepared?;
         let super::ownership::Opened {
             value,
             registration: handoff,
@@ -320,6 +453,7 @@ where
         let (result_sender, mut result_receiver) = futures_channel::oneshot::channel();
         let mut receive_response = super::response::Receiving::new(
             recv,
+            request_method,
             url,
             UploadControlGuard::new(control_sender),
             &lifecycle,
@@ -329,6 +463,7 @@ where
         let upload = supervise_upload::<R>(
             send,
             body,
+            expected_length,
             request_stream,
             write_timeout,
             control_receiver,
@@ -436,9 +571,11 @@ pub(super) fn prefer_driver_error(
     error
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn supervise_upload<R: RuntimePoll>(
     mut stream: H3SendStream,
     body: BoxBodySend,
+    expected_length: Option<u64>,
     mut request_stream: super::quinn_adapter::RequestStreamState,
     write_timeout: Option<Duration>,
     control: futures_channel::oneshot::Receiver<UploadControl>,
@@ -455,6 +592,7 @@ async fn supervise_upload<R: RuntimePoll>(
         let mut upload = std::pin::pin!(upload_body::<R, _>(
             &mut stream,
             body,
+            expected_length,
             &write_progress,
             write_timeout,
         ));
@@ -496,13 +634,33 @@ async fn supervise_upload<R: RuntimePoll>(
             return true;
         }
         Err(UploadInterruption::Cancelled) => {
+            //= references/rfc/rfc9114.txt#section-4.1.1
+            //# Implementations SHOULD cancel requests by abruptly terminating any
+            //# directions of a stream that are still open.  To do so, an
+            //# implementation resets the sending parts of streams and aborts reading
+            //# on the receiving parts of streams; see Section 2.4 of
+            //# [QUIC-TRANSPORT].
+            //
+            //= references/rfc/rfc9114.txt#section-4.1.1
+            //# Client SHOULD use the error code H3_REQUEST_CANCELLED to cancel
+            //# requests.  Upon receipt of this error code, a server MAY abruptly
+            //# terminate the response using the error code H3_REQUEST_REJECTED if no
+            //# processing was performed.  Clients MUST NOT use the
+            //# H3_REQUEST_REJECTED error code, except when a server has requested
+            //# closure of the request stream with this error code.
             stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
             return false;
         }
         Err(UploadInterruption::PeerStopped(operation, code)) => {
             stream.stop_stream(code);
-            // RFC 9114 §§4.1, 8: an unknown stop code has H3_NO_ERROR
-            // semantics. The peer can still send a complete response.
+            //= references/rfc/rfc9114.txt#section-4.1
+            //# Clients MUST NOT discard complete responses as a
+            //# result of having their request terminated abruptly, though clients
+            //# can always discard responses at their discretion for other reasons.
+            //# If the server sends a partial or complete response but does not abort
+            //# reading the request, clients SHOULD continue sending the content of
+            //# the request and close the stream normally.
+            // RFC 9114 §8: an unknown stop code has H3_NO_ERROR semantics.
             if is_recognized_h3_failure(code.value()) {
                 Err(h3_error(
                     operation,
@@ -525,6 +683,7 @@ async fn supervise_upload<R: RuntimePoll>(
 async fn upload_body<R, B>(
     stream: &mut H3SendStream,
     body: B,
+    expected_length: Option<u64>,
     write_progress: &super::quinn_adapter::WriteProgress,
     write_timeout: Option<Duration>,
 ) -> Result<(), UploadInterruption>
@@ -533,6 +692,7 @@ where
     B: http_body::Body<Data = Bytes, Error = AioductError>,
 {
     let mut body = std::pin::pin!(body);
+    let mut validator = crate::message_framing::BodyLengthValidator::from_expected(expected_length);
     // TODO(http3-trailers): validate trailer fields, ordering, timeout, and
     // cancellation end to end before sending trailers through upstream h3.
     while let Some(frame) = body.as_mut().frame().await {
@@ -540,6 +700,7 @@ where
         match frame.into_data() {
             Ok(data) => {
                 if !data.is_empty() {
+                    validator.record(data.len(), "HTTP/3 request")?;
                     transport_write::<R, _>(
                         H3Operation::SendData,
                         write_progress,
@@ -561,6 +722,13 @@ where
         yield_once().await;
     }
 
+    validator.finish("HTTP/3 request")?;
+
+    //= references/rfc/rfc9114.txt#section-4.1
+    //# After sending a request, a client MUST
+    //# close the stream for sending.  Unless using the CONNECT method (see
+    //# Section 4.4), clients MUST NOT make stream closure dependent on
+    //# receiving a response to their request.
     transport_write::<R, _>(
         H3Operation::FinishUpload,
         write_progress,
@@ -730,6 +898,17 @@ mod tests {
         }
     }
 
+    //= references/rfc/rfc9114.txt#section-4.1.1
+    //= type=test
+    //# If a stream is cancelled after receiving a complete response, the
+    //# client MAY ignore the cancellation and use the response.  However, if
+    //# a stream is cancelled after receiving a partial response, the
+    //# response SHOULD NOT be used.  Only idempotent actions such as GET,
+    //# PUT, or DELETE can be safely retried; a client SHOULD NOT
+    //# automatically retry a request with a non-idempotent method unless it
+    //# has some means to know that the request semantics are idempotent
+    //# independent of the method or some means to detect that the original
+    //# request was never applied.
     #[test]
     fn request_rejected_is_proven_unprocessed() {
         let error = H3DispatchError {
@@ -845,5 +1024,236 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn empty_request(method: http::Method, uri: &str) -> Request<BoxBodySend> {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .body(
+                crate::body::RequestBody::<crate::mode::SendMode>::Buffered(Bytes::new())
+                    .into_box_body(),
+            )
+            .unwrap()
+    }
+
+    //= references/rfc/rfc9114.txt#section-3.1.2
+    //= type=test
+    //# Prior to making requests for an origin whose scheme is not "https",
+    //# the client MUST ensure the server is willing to serve that scheme.
+    #[test]
+    fn validate_h3_request_rejects_non_https_schemes_and_connect() {
+        for uri in ["http://example.com/", "ftp://example.com/resource"] {
+            let err = validate_h3_request(&empty_request(http::Method::GET, uri)).unwrap_err();
+            assert!(matches!(err, AioductError::Unsupported(_)), "{uri}: {err}");
+        }
+        let err = validate_h3_request(&empty_request(
+            http::Method::CONNECT,
+            "https://example.com:443",
+        ))
+        .unwrap_err();
+        assert!(matches!(err, AioductError::Unsupported(_)), "{err}");
+    }
+
+    //= references/rfc/rfc9114.txt#section-4.3.1
+    //= type=test
+    //# The authority MUST NOT include the
+    //# deprecated userinfo subcomponent for URIs of scheme "http" or
+    //# "https".
+    #[test]
+    fn validate_h3_request_rejects_userinfo_in_authority_or_host() {
+        let err = validate_h3_request(&empty_request(
+            http::Method::GET,
+            "https://alice:secret@example.com/path",
+        ))
+        .unwrap_err();
+        assert!(
+            matches!(err, AioductError::InvalidUrl(ref msg) if msg.contains("userinfo")),
+            "{err}"
+        );
+
+        let mut host_only = empty_request(http::Method::GET, "/path");
+        host_only.headers_mut().insert(
+            http::header::HOST,
+            http::HeaderValue::from_static("alice@example.com"),
+        );
+        let err = validate_h3_request(&host_only).unwrap_err();
+        assert!(
+            matches!(err, AioductError::InvalidUrl(ref msg) if msg.contains("userinfo")),
+            "{err}"
+        );
+    }
+
+    //= references/rfc/rfc9114.txt#section-4.3.1
+    //= type=test
+    //# If the :scheme pseudo-header field identifies a scheme that has a
+    //# mandatory authority component (including "http" and "https"), the
+    //# request MUST contain either an :authority pseudo-header field or a
+    //# Host header field.  If these fields are present, they MUST NOT be
+    //# empty.  If both fields are present, they MUST contain the same value.
+    #[test]
+    fn validate_h3_request_enforces_authority_and_host_consistency() {
+        // Neither authority nor Host -> rejected.
+        let err =
+            validate_h3_request(&empty_request(http::Method::GET, "/no-authority")).unwrap_err();
+        assert!(matches!(err, AioductError::InvalidHeader(_)), "{err}");
+
+        // Empty Host -> rejected.
+        let mut empty_host = empty_request(http::Method::GET, "https://example.com/");
+        empty_host
+            .headers_mut()
+            .insert(http::header::HOST, http::HeaderValue::from_static(""));
+        assert!(matches!(
+            validate_h3_request(&empty_host),
+            Err(AioductError::InvalidHeader(_))
+        ));
+
+        // Duplicate Host -> rejected.
+        let mut dup_host = empty_request(http::Method::GET, "https://example.com/");
+        dup_host.headers_mut().append(
+            http::header::HOST,
+            http::HeaderValue::from_static("example.com"),
+        );
+        dup_host.headers_mut().append(
+            http::header::HOST,
+            http::HeaderValue::from_static("example.com"),
+        );
+        assert!(matches!(
+            validate_h3_request(&dup_host),
+            Err(AioductError::InvalidHeader(_))
+        ));
+
+        // Mismatched authority and Host -> rejected.
+        let mut mismatch = empty_request(http::Method::GET, "https://example.com/");
+        mismatch.headers_mut().insert(
+            http::header::HOST,
+            http::HeaderValue::from_static("other.example"),
+        );
+        assert!(matches!(
+            validate_h3_request(&mismatch),
+            Err(AioductError::InvalidHeader(_))
+        ));
+
+        // Authority alone or matching authority + Host -> accepted.
+        assert_eq!(
+            validate_h3_request(&empty_request(http::Method::GET, "https://example.com/")).unwrap(),
+            None
+        );
+        let mut matched = empty_request(http::Method::GET, "https://example.com/");
+        matched.headers_mut().insert(
+            http::header::HOST,
+            http::HeaderValue::from_static("example.com"),
+        );
+        assert_eq!(validate_h3_request(&matched).unwrap(), None);
+    }
+
+    //= references/rfc/rfc9114.txt#section-4.3.1
+    //= type=test
+    //# This pseudo-header field MUST NOT be empty for "http" or "https"
+    //# URIs; "http" or "https" URIs that do not contain a path component
+    //# MUST include a value of / (ASCII 0x2f).  An OPTIONS request that
+    //# does not include a path component includes the value * (ASCII
+    //# 0x2a) for the :path pseudo-header field; see Section 7.1 of
+    //# [HTTP].
+    #[test]
+    fn validate_h3_request_restricts_asterisk_path_to_options() {
+        let mut get_star = empty_request(http::Method::GET, "*");
+        get_star.headers_mut().insert(
+            http::header::HOST,
+            http::HeaderValue::from_static("example.com"),
+        );
+        assert!(matches!(
+            validate_h3_request(&get_star),
+            Err(AioductError::InvalidUrl(_))
+        ));
+
+        let mut options_star = empty_request(http::Method::OPTIONS, "*");
+        options_star.headers_mut().insert(
+            http::header::HOST,
+            http::HeaderValue::from_static("example.com"),
+        );
+        assert!(validate_h3_request(&options_star).is_ok());
+    }
+
+    #[test]
+    fn validate_h3_request_rejects_mismatched_exact_content_length_and_connection_headers() {
+        let mut bad_cl = Request::builder()
+            .method(http::Method::POST)
+            .uri("https://example.com/upload")
+            .header(http::header::CONTENT_LENGTH, "10")
+            .body(
+                crate::body::RequestBody::<crate::mode::SendMode>::Buffered(Bytes::from_static(
+                    b"short",
+                ))
+                .into_box_body(),
+            )
+            .unwrap();
+        assert!(matches!(
+            validate_h3_request(&bad_cl),
+            Err(AioductError::InvalidHeader(_))
+        ));
+        bad_cl.headers_mut().insert(
+            http::header::CONTENT_LENGTH,
+            http::HeaderValue::from_static("5"),
+        );
+        assert_eq!(validate_h3_request(&bad_cl).unwrap(), Some(5));
+
+        let mut conn_hdr = empty_request(http::Method::GET, "https://example.com/");
+        conn_hdr.headers_mut().insert(
+            http::header::TRANSFER_ENCODING,
+            http::HeaderValue::from_static("chunked"),
+        );
+        assert!(matches!(
+            validate_h3_request(&conn_hdr),
+            Err(AioductError::InvalidHeader(_))
+        ));
+    }
+
+    //= references/rfc/rfc9114.txt#section-8
+    //= type=test
+    //# Because new error codes can be defined without negotiation (see
+    //# Section 9), use of an error code in an unexpected context or receipt
+    //# of an unknown error code MUST be treated as equivalent to
+    //# H3_NO_ERROR.  However, closing a stream can have other effects
+    //# regardless of the error code; for example, see Section 4.1.
+    #[test]
+    fn unknown_and_reserved_connection_close_codes_are_equivalent_to_h3_no_error() {
+        use h3::error::ConnectionError;
+        use h3::quic::ConnectionErrorIncoming;
+
+        for (code, expected) in [
+            (0x100, true),  // H3_NO_ERROR
+            (0x21, true),   // first reserved code (0x1f * 0 + 0x21)
+            (0x40, true),   // second reserved code (0x1f * 1 + 0x21)
+            (0xdead, true), // unknown application error code
+            (0x101, false), // H3_GENERAL_PROTOCOL_ERROR
+            (0x108, false), // H3_ID_ERROR
+            (0x10e, false), // H3_MESSAGE_ERROR
+            (0x110, false), // H3_VERSION_FALLBACK
+            (0x200, false), // QPACK_DECOMPRESSION_FAILED
+            (0x33, false),  // H3_DATAGRAM_ERROR
+        ] {
+            let remote = ConnectionError::Remote(ConnectionErrorIncoming::ApplicationClose {
+                error_code: code,
+            });
+            assert_eq!(
+                is_h3_no_error_equivalent(&remote),
+                expected,
+                "remote code {code:#x}"
+            );
+            let local = ConnectionError::Local {
+                error: h3::error::internal_error::InternalConnectionError::new(
+                    h3::error::Code::from(code),
+                    "test".into(),
+                )
+                .into(),
+            };
+            assert_eq!(
+                is_h3_no_error_equivalent(&local),
+                expected,
+                "local code {code:#x}"
+            );
+        }
+        assert!(!is_h3_no_error_equivalent(&ConnectionError::Timeout));
     }
 }
