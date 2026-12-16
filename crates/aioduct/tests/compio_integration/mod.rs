@@ -1,5 +1,3 @@
-#![cfg(feature = "compio")]
-
 mod forward_local;
 
 use std::convert::Infallible;

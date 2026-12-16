@@ -1,11 +1,11 @@
-use crate::common::{
+use crate::proxy::common::{
     Arc, AtomicBool, AtomicOrdering, AtomicUsize, Bytes, Duration, Full, HttpEngine, Infallible,
     ProxyKeepaliveCountingConnector, Response, SocketAddr, TcpConnector, TcpListener, TokioRuntime,
     assert_connect_for_target_has_auth, captured_connects, connect_proxy,
     connect_proxy_with_capture, connect_target, h1_server, h1_server_with,
 };
 #[cfg(feature = "rustls")]
-use crate::common::{
+use crate::proxy::common::{
     client_config_trusting, negotiated_tls_server, socks4_proxy, socks5_proxy, tls_connect_proxy,
     tls_connect_proxy_with_capture, tls_h2_only_proxy,
 };
@@ -713,25 +713,31 @@ async fn system_proxy_integration() {
     }
 
     let (proxy_addr, mut requests) = rejecting_connect_proxy().await;
-    let status = tokio::task::spawn_blocking(move || {
+    let test_name = format!(
+        "{}::system_proxy_integration",
+        module_path!().split_once("::").map_or("", |(_, rest)| rest)
+    );
+    let output = tokio::task::spawn_blocking(move || {
         let proxy_url = format!("http://{proxy_addr}");
         std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "tokio_cases::system_proxy_integration",
-                "--nocapture",
-            ])
+            .args(["--exact", &test_name, "--nocapture"])
             .env(CHILD, "1")
             .env("HTTP_PROXY", &proxy_url)
             .env("HTTPS_PROXY", &proxy_url)
             .env_remove("NO_PROXY")
             .env_remove("no_proxy")
-            .status()
+            .output()
             .unwrap()
     })
     .await
     .unwrap();
-    assert!(status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains("running 1 test"),
+        "child failed: status={:?}\nstdout={stdout}\nstderr={stderr}",
+        output.status
+    );
     for &(_, target) in CONNECT_TARGETS {
         let request = requests.try_recv().unwrap();
         assert_eq!(request.method, http::Method::CONNECT);
@@ -1463,14 +1469,14 @@ fn credential_resolver_global_env() {
         return;
     }
 
+    let test_name = format!(
+        "{}::credential_resolver_global_env",
+        module_path!().split_once("::").map_or("", |(_, rest)| rest)
+    );
     for case in ["missing", "empty-password", "set"] {
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
         command
-            .args([
-                "--exact",
-                "tokio_cases::credential_resolver_global_env",
-                "--nocapture",
-            ])
+            .args(["--exact", &test_name, "--nocapture"])
             .env(CHILD, case)
             .env_remove("AIODUCT_PROXY_USER")
             .env_remove("AIODUCT_PROXY_PASS");
@@ -1480,7 +1486,14 @@ fn credential_resolver_global_env() {
                 if case == "set" { "pass" } else { "" },
             );
         }
-        assert!(command.status().unwrap().success(), "{case}");
+        let output = command.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("running 1 test"),
+            "{case}: status={:?}\nstdout={stdout}\nstderr={stderr}",
+            output.status
+        );
     }
 }
 

@@ -1,5 +1,3 @@
-#![cfg(feature = "smol")]
-
 #[test]
 fn explicit_h3_without_a_smol_endpoint_returns_unsupported_before_dialing() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

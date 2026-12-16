@@ -11,7 +11,7 @@ use hyper::service::service_fn;
 use hyper::{Request, Response};
 use tokio::net::TcpListener;
 
-use crate::common::valid_forward_request;
+use crate::forwarding::common::valid_forward_request;
 
 // =============================================================================
 // Request Forwarding Tests

@@ -8,7 +8,7 @@ use aioduct_test_server::h1::hello;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-use crate::multi_runtime::LoopbackThread;
+use crate::proxy::multi_runtime::LoopbackThread;
 
 const EXPECTED_PROXY_AUTH: &str = "Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==";
 
@@ -733,7 +733,7 @@ macro_rules! proxy_extended_contract {
                     spawn_socks4_proxy, spawn_socks5_auth_proxy, spawn_socks5_fallback_proxy,
                     spawn_socks5_ip_literal_proxy,
                 };
-                use crate::multi_runtime::{ConnectProxyFixture, Socks5ProxyFixture};
+                use crate::proxy::multi_runtime::{ConnectProxyFixture, Socks5ProxyFixture};
 
                 #[test]
                 fn connect_tunnel_detects_407_and_sends_proxy_auth_http() {
@@ -1637,7 +1637,7 @@ macro_rules! proxy_extended_contract {
                     spawn_tls_h2_origin, spawn_tls_origin_aborting_before_http,
                     spawn_unknown_alpn_origin_probe,
                 };
-                use crate::multi_runtime::{ConnectProxyFixture, Socks5ProxyFixture};
+                use crate::proxy::multi_runtime::{ConnectProxyFixture, Socks5ProxyFixture};
 
                 #[test]
                 fn connect_tunnel_detects_407_and_sends_proxy_auth_https() {

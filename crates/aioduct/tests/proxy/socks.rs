@@ -1,8 +1,8 @@
-use crate::common::{
+use crate::proxy::common::{
     Arc, Duration, HttpEngine, SocketAddr, TcpConnector, TcpListener, TokioRuntime, h1_server,
 };
 #[cfg(feature = "rustls")]
-use crate::common::{AtomicOrdering, AtomicUsize, io, socks5_proxy};
+use crate::proxy::common::{AtomicOrdering, AtomicUsize, io, socks5_proxy};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_socks5_proxy() {

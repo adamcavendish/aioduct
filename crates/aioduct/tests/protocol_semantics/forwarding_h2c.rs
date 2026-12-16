@@ -13,7 +13,7 @@ use aioduct::runtime::tokio_rt::TcpConnector;
 use aioduct_test_server::h1::h1_server_with;
 use aioduct_test_server::h2::h2_server_with;
 
-use crate::common::valid_forward_request;
+use crate::protocol_semantics::common::valid_forward_request;
 
 // =============================================================================
 // Per-Forward h2c and Adaptive h2c Tests

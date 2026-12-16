@@ -1,4 +1,4 @@
-use crate::common::{
+use crate::proxy::common::{
     Bytes, Full, HttpEngine, Infallible, Response, TcpConnector, TokioRuntime, h1_server_with,
 };
 

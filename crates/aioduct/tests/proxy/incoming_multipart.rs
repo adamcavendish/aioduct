@@ -151,7 +151,7 @@ macro_rules! incoming_multipart_contract {
                     FOLLOW_UP_PATH, FuturesIo, ProxyForwardingBroker, bad_gateway, get_follow_up,
                     post_raw_multipart,
                 };
-                use crate::multi_runtime::ConnectProxyFixture;
+                use crate::proxy::multi_runtime::ConnectProxyFixture;
 
                 fn start_broker(
                     upstream: http::Uri,

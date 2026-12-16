@@ -1,5 +1,3 @@
-#![cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
-
 #[cfg(feature = "tokio")]
 mod connection_acquisition;
 mod connection_deadline;

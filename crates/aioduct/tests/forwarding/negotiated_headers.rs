@@ -38,7 +38,7 @@ async fn assert_negotiated_te(alpn: &[&[u8]], expected_version: &str, expected_t
         .unwrap();
 
     let response = client
-        .forward(crate::common::valid_forward_request(request))
+        .forward(crate::forwarding::common::valid_forward_request(request))
         .upstream(
             format!("https://localhost:{}", addr.port())
                 .parse::<http::Uri>()
@@ -84,7 +84,7 @@ async fn forward_auto_invalid_te_is_accepted_when_tls_negotiates_http11() {
         .unwrap();
 
     let response = client
-        .forward(crate::common::valid_forward_request(request))
+        .forward(crate::forwarding::common::valid_forward_request(request))
         .upstream(
             format!("https://localhost:{}", addr.port())
                 .parse::<http::Uri>()
@@ -116,7 +116,7 @@ async fn forward_auto_invalid_te_is_rejected_after_tls_negotiates_http2() {
         .unwrap();
 
     let error = client
-        .forward(crate::common::valid_forward_request(request))
+        .forward(crate::forwarding::common::valid_forward_request(request))
         .upstream(
             format!("https://localhost:{}", addr.port())
                 .parse::<http::Uri>()
@@ -148,7 +148,7 @@ async fn forward_auto_rejects_invalid_header_value_after_tls_negotiates_http2() 
         .unwrap();
 
     let error = client
-        .forward(crate::common::valid_forward_request(request))
+        .forward(crate::forwarding::common::valid_forward_request(request))
         .upstream(
             format!("https://localhost:{}", addr.port())
                 .parse::<http::Uri>()
@@ -213,7 +213,7 @@ async fn forward_signature_covers_te_after_tls_negotiates_http2() {
         .unwrap();
 
     let response = client
-        .forward(crate::common::valid_forward_request(request))
+        .forward(crate::forwarding::common::valid_forward_request(request))
         .upstream(
             format!("https://localhost:{}", addr.port())
                 .parse::<http::Uri>()

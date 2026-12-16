@@ -4,7 +4,7 @@ use aioduct::HttpEngine;
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
 
-use crate::common::{h1_client, h2_client, valid_forward_request};
+use crate::protocol_semantics::common::{h1_client, h2_client, valid_forward_request};
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // HTTP/1.1 Specifics

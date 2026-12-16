@@ -137,7 +137,7 @@ async fn forward_http1_connect_uses_preserved_wire_authority_and_signing_target(
         .unwrap();
 
     let response = client
-        .forward(crate::common::valid_forward_request(request))
+        .forward(crate::forwarding::common::valid_forward_request(request))
         .upstream(
             format!("http://{addr}/proxy/base")
                 .parse::<http::Uri>()
@@ -223,7 +223,7 @@ async fn forward_http2_connect_uses_preserved_wire_authority_and_signing_target(
         .unwrap();
 
     let response = client
-        .forward(crate::common::valid_forward_request(request))
+        .forward(crate::forwarding::common::valid_forward_request(request))
         .upstream(
             format!("http://{addr}/proxy/base")
                 .parse::<http::Uri>()
@@ -306,7 +306,7 @@ async fn forward_http1_server_wide_options_preserves_wire_target() {
             .unwrap();
 
         let response = HttpEngine::<TokioRuntime, TcpConnector>::new()
-            .forward(crate::common::valid_forward_request(request))
+            .forward(crate::forwarding::common::valid_forward_request(request))
             .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
             .on_request(move |parts| {
                 if expect_hook_asterisk {
@@ -369,7 +369,7 @@ async fn forward_explicit_h2c_options_preserves_wire_target_provenance() {
             .unwrap();
 
         let response = client
-            .forward(crate::common::valid_forward_request(request))
+            .forward(crate::forwarding::common::valid_forward_request(request))
             .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
             .h2c()
             .send()
@@ -419,7 +419,7 @@ async fn forward_explicit_h2c_hooks_rewrite_options_target_provenance() {
             .unwrap();
         let hook = hook.clone();
         let response = HttpEngine::<TokioRuntime, TcpConnector>::new()
-            .forward(crate::common::valid_forward_request(request))
+            .forward(crate::forwarding::common::valid_forward_request(request))
             .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
             .h2c()
             .on_request(move |parts| {
@@ -462,7 +462,7 @@ async fn forward_h2c_options_signature_uses_asterisk_semantics() {
         .unwrap();
 
     let response = client
-        .forward(crate::common::valid_forward_request(request))
+        .forward(crate::forwarding::common::valid_forward_request(request))
         .upstream(
             format!("http://{addr}/proxy/base")
                 .parse::<http::Uri>()
@@ -502,7 +502,7 @@ async fn forward_h2c_signature_uses_semantic_origin_request_target() {
         .unwrap();
 
     client
-        .forward(crate::common::valid_forward_request(request))
+        .forward(crate::forwarding::common::valid_forward_request(request))
         .upstream(
             format!("http://{addr}/proxy/base")
                 .parse::<http::Uri>()
@@ -565,7 +565,7 @@ async fn forward_negotiated_https_uses_h1_for_authority_omitted_options() {
         .body(Full::new(Bytes::new()))
         .unwrap();
     let response = client
-        .forward(crate::common::valid_forward_request(request))
+        .forward(crate::forwarding::common::valid_forward_request(request))
         .upstream(
             format!("https://localhost:{}", addr.port())
                 .parse::<http::Uri>()
@@ -615,7 +615,7 @@ async fn forward_negotiated_https_hooks_rewrite_options_target_provenance() {
         .body(Full::new(Bytes::new()))
         .unwrap();
     let response = client
-        .forward(crate::common::valid_forward_request(request))
+        .forward(crate::forwarding::common::valid_forward_request(request))
         .upstream(upstream.clone())
         .send()
         .await
@@ -650,7 +650,7 @@ async fn forward_negotiated_https_hooks_rewrite_options_target_provenance() {
             .unwrap();
         let hook = hook.clone();
         let response = client
-            .forward(crate::common::valid_forward_request(request))
+            .forward(crate::forwarding::common::valid_forward_request(request))
             .upstream(upstream.clone())
             .on_request(move |parts| {
                 assert_eq!(parts.uri.authority().is_some(), hook_sees_authority);
@@ -751,7 +751,7 @@ async fn forward_http3_options_targets_preserve_pseudo_headers() {
         .body(Full::new(Bytes::new()))
         .unwrap();
     let error = client
-        .forward(crate::common::valid_forward_request(asterisk))
+        .forward(crate::forwarding::common::valid_forward_request(asterisk))
         .upstream(
             format!("https://127.0.0.1:{}", addr.port())
                 .parse::<http::Uri>()
@@ -787,7 +787,7 @@ async fn forward_http3_options_targets_preserve_pseudo_headers() {
             .unwrap();
 
         let response = client
-            .forward(crate::common::valid_forward_request(request))
+            .forward(crate::forwarding::common::valid_forward_request(request))
             .upstream(
                 format!("https://127.0.0.1:{}", addr.port())
                     .parse::<http::Uri>()
@@ -829,7 +829,7 @@ async fn forward_http3_authority_free_options_fails_before_signing() {
         .unwrap();
 
     let error = client
-        .forward(crate::common::valid_forward_request(request))
+        .forward(crate::forwarding::common::valid_forward_request(request))
         .upstream(
             format!("https://127.0.0.1:{}/proxy/base", addr.port())
                 .parse::<http::Uri>()
@@ -880,7 +880,7 @@ async fn absolute_targets_preserve_explicit_path_and_query() {
             .body(Full::new(Bytes::new()))
             .unwrap();
         let response = client
-            .forward(crate::common::valid_forward_request(request))
+            .forward(crate::forwarding::common::valid_forward_request(request))
             .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
             .send()
             .await
@@ -904,7 +904,7 @@ async fn ordinary_on_request_method_rewrite_remains_allowed() {
         .unwrap();
 
     let response = HttpEngine::<TokioRuntime, TcpConnector>::new()
-        .forward(crate::common::valid_forward_request(request))
+        .forward(crate::forwarding::common::valid_forward_request(request))
         .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
         .on_request(|parts| parts.method = http::Method::POST)
         .send()
@@ -936,7 +936,7 @@ async fn on_request_rejects_head_and_connect_semantic_class_rewrites_before_io()
             .unwrap();
 
         let error = HttpEngine::<TokioRuntime, TcpConnector>::new()
-            .forward(crate::common::valid_forward_request(request))
+            .forward(crate::forwarding::common::valid_forward_request(request))
             .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
             .on_request(move |parts| parts.method = upstream.clone())
             .send()
@@ -982,7 +982,7 @@ async fn ordinary_connect_hook_can_retarget_with_authority_form() {
         .body(Full::new(Bytes::new()))
         .unwrap();
     let response = client
-        .forward(crate::common::valid_forward_request(request))
+        .forward(crate::forwarding::common::valid_forward_request(request))
         .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
         .on_request(|parts| parts.uri = "retarget.example:8443".parse().unwrap())
         .send()
@@ -1016,7 +1016,7 @@ async fn ordinary_connect_hook_rejects_ambiguous_absolute_target_before_io() {
         .unwrap();
 
     let error = client
-        .forward(crate::common::valid_forward_request(request))
+        .forward(crate::forwarding::common::valid_forward_request(request))
         .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
         .on_request(|parts| parts.uri = "http://retarget.example:8443/".parse().unwrap())
         .send()
@@ -1045,7 +1045,7 @@ async fn ordinary_connect_hook_rejects_portless_authority_before_io() {
         .unwrap();
 
     let error = HttpEngine::<TokioRuntime, TcpConnector>::new()
-        .forward(crate::common::valid_forward_request(request))
+        .forward(crate::forwarding::common::valid_forward_request(request))
         .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
         .on_request(|parts| parts.uri = "retarget.example".parse().unwrap())
         .send()

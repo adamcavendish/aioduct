@@ -80,7 +80,7 @@ async fn forward_request_strips_repeated_connection_options_and_orphan_upgrade()
         .insert(UPGRADE, HeaderValue::from_static("h2c"));
 
     let response = client
-        .forward(crate::common::valid_forward_request(request))
+        .forward(crate::forwarding::common::valid_forward_request(request))
         .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
         .send()
         .await
@@ -107,7 +107,7 @@ async fn forward_request_strips_connection_options_from_non_utf8_values() {
         .insert("x-secret", HeaderValue::from_static("must not leak"));
 
     let response = client
-        .forward(crate::common::valid_forward_request(request))
+        .forward(crate::forwarding::common::valid_forward_request(request))
         .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
         .send()
         .await
@@ -134,7 +134,7 @@ async fn forward_h1_strips_te_trailers() {
         .insert(TE, HeaderValue::from_static("trailers"));
 
     let response = client
-        .forward(crate::common::valid_forward_request(request))
+        .forward(crate::forwarding::common::valid_forward_request(request))
         .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
         .send()
         .await
@@ -160,7 +160,7 @@ async fn forward_h2c_preserves_canonical_te_trailers() {
         .append(TE, HeaderValue::from_static("trailers, TRAILERS"));
 
     let response = client
-        .forward(crate::common::valid_forward_request(request))
+        .forward(crate::forwarding::common::valid_forward_request(request))
         .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
         .h2c()
         .send()
@@ -182,7 +182,7 @@ async fn forward_h2c_rejects_invalid_te_before_io() {
         .insert(TE, HeaderValue::from_static("trailers, gzip"));
 
     let error = client
-        .forward(crate::common::valid_forward_request(request))
+        .forward(crate::forwarding::common::valid_forward_request(request))
         .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
         .h2c()
         .send()
@@ -217,7 +217,7 @@ async fn forward_exact_h3_preserves_te_trailers() {
         .insert(TE, HeaderValue::from_static("trailers"));
 
     let response = client
-        .forward(crate::common::valid_forward_request(request))
+        .forward(crate::forwarding::common::valid_forward_request(request))
         .upstream(
             format!("https://127.0.0.1:{}", addr.port())
                 .parse::<http::Uri>()
@@ -254,7 +254,9 @@ async fn forward_response_sanitizes_upstream_and_hook_connection_options() {
     let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
 
     let response = client
-        .forward(crate::common::valid_forward_request(empty_request()))
+        .forward(crate::forwarding::common::valid_forward_request(
+            empty_request(),
+        ))
         .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
         .on_response(|response| {
             response
@@ -333,7 +335,9 @@ async fn forward_response_strips_connection_options_from_non_utf8_values() {
     let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
 
     let response = client
-        .forward(crate::common::valid_forward_request(empty_request()))
+        .forward(crate::forwarding::common::valid_forward_request(
+            empty_request(),
+        ))
         .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
         .send()
         .await
@@ -366,7 +370,7 @@ async fn rejected_h1_upgrade_response_gets_ordinary_cleanup() {
         .unwrap();
 
     let response = client
-        .forward(crate::common::valid_forward_request(request))
+        .forward(crate::forwarding::common::valid_forward_request(request))
         .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
         .send()
         .await
@@ -407,7 +411,7 @@ async fn forward_h3_preserves_inbound_early_data_and_returns_425() {
         .unwrap();
 
     let response = client
-        .forward(crate::common::valid_forward_request(request))
+        .forward(crate::forwarding::common::valid_forward_request(request))
         .upstream(
             format!("https://127.0.0.1:{}", addr.port())
                 .parse::<http::Uri>()
