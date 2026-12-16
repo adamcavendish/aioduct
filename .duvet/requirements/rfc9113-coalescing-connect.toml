@@ -1,0 +1,168 @@
+# Curated RFC 9113 HTTP/2 connection coalescing and CONNECT, RFC 9110
+# certificate identity, CONNECT framing, and 421 Misdirected Request, and
+# RFC 8441 Extended CONNECT requirements tracked by Duvet.
+# References point directly to the vendored canonical RFC text in references/rfc/.
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-8.5"
+level = "MUST"
+quote = '''
+*  The ":method" pseudo-header field is set to CONNECT.
+
+*  The ":scheme" and ":path" pseudo-header fields MUST be omitted.
+
+*  The ":authority" pseudo-header field contains the host and port to
+   connect to (equivalent to the authority-form of the request-target
+   of CONNECT requests; see Section 3.2.3 of [HTTP/1.1]).
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-8.5"
+level = "MUST"
+quote = '''
+A CONNECT request that does not conform to these restrictions is
+malformed (Section 8.1.1).
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-9.1.1"
+level = "MAY"
+quote = '''
+Connections that are made to an origin server, either directly or
+through a tunnel created using the CONNECT method (Section 8.5), MAY
+be reused for requests with multiple different URI authority
+components.  A connection can be reused as long as the origin server
+is authoritative (Section 10.1).
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-9.1.1"
+level = "MUST"
+quote = '''
+For "https" resources, connection reuse additionally depends on
+having a certificate that is valid for the host in the URI.  The
+certificate presented by the server MUST satisfy any checks that the
+client would perform when forming a new TLS connection for the host
+in the URI.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-9.1.1"
+level = "MAY"
+quote = '''
+A server that does not wish clients to reuse connections can indicate
+that it is not authoritative for a request by sending a 421
+(Misdirected Request) status code in response to the request (see
+Section 15.5.20 of [HTTP]).
+'''
+
+[[spec]]
+target = "references/rfc/rfc9110.txt#section-4.3.4"
+level = "MUST"
+quote = '''
+In general, a client MUST verify the service identity using the
+verification process defined in Section 6 of [RFC6125].  The client
+MUST construct a reference identity from the service's host: if the
+host is a literal IP address (Section 4.3.5), the reference identity
+is an IP-ID, otherwise the host is a name and the reference identity
+is a DNS-ID.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9110.txt#section-4.3.5"
+level = "MUST"
+quote = '''
+A reference identity of type IP-ID matches if the address is
+identical to an iPAddress value of the subjectAltName extension of
+the certificate.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9110.txt#section-9.3.6"
+level = "MUST"
+quote = '''
+CONNECT uses a special form of request target, unique to this method,
+consisting of only the host and port number of the tunnel
+destination, separated by a colon.  There is no default port; a
+client MUST send the port number even if the CONNECT request is based
+on a URI reference that contains an authority component with an
+elided port (Section 4.1).
+'''
+
+[[spec]]
+target = "references/rfc/rfc9110.txt#section-9.3.6"
+level = "MUST"
+quote = '''
+Any 2xx (Successful) response indicates that the sender (and all
+inbound proxies) will switch to tunnel mode immediately after the
+response header section; data received after that header section is
+from the server identified by the request target.  Any response other
+than a successful response indicates that the tunnel has not yet been
+formed.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9110.txt#section-9.3.6"
+level = "MUST"
+quote = '''
+A server MUST NOT send any Transfer-Encoding or Content-Length header
+fields in a 2xx (Successful) response to CONNECT.  A client MUST
+ignore any Content-Length or Transfer-Encoding header fields received
+in a successful response to CONNECT.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9110.txt#section-15.5.20"
+level = "MAY"
+quote = '''
+A client that receives a 421 (Misdirected Request) response MAY retry
+the request, whether or not the request method is idempotent, over a
+different connection, such as a fresh connection specific to the
+target resource's origin, or via an alternative service [ALTSVC].
+'''
+
+[[spec]]
+target = "references/rfc/rfc8441.txt#section-3"
+level = "MUST"
+quote = '''
+The new parameter name is SETTINGS_ENABLE_CONNECT_PROTOCOL.  The
+value of the parameter MUST be 0 or 1.
+'''
+
+[[spec]]
+target = "references/rfc/rfc8441.txt#section-3"
+level = "MAY"
+quote = '''
+Upon receipt of SETTINGS_ENABLE_CONNECT_PROTOCOL with a value of 1, a
+client MAY use the Extended CONNECT as defined in this document when
+creating new streams.
+'''
+
+[[spec]]
+target = "references/rfc/rfc8441.txt#section-3"
+level = "MUST"
+quote = '''
+A sender MUST NOT send a SETTINGS_ENABLE_CONNECT_PROTOCOL parameter
+with the value of 0 after previously sending a value of 1.
+'''
+
+[[spec]]
+target = "references/rfc/rfc8441.txt#section-4"
+level = "MAY"
+quote = '''
+o  A new pseudo-header field :protocol MAY be included on request
+   HEADERS indicating the desired protocol to be spoken on the tunnel
+   created by CONNECT.  The pseudo-header field is single valued and
+   contains a value from the "Hypertext Transfer Protocol (HTTP)
+   Upgrade Token Registry" located at
+   <https://www.iana.org/assignments/http-upgrade-tokens/>
+'''
+
+[[spec]]
+target = "references/rfc/rfc8441.txt#section-4"
+level = "MUST"
+quote = '''
+o  On requests that contain the :protocol pseudo-header field, the
+   :scheme and :path pseudo-header fields of the target URI (see
+   Section 5) MUST also be included.
+'''

@@ -271,7 +271,7 @@ impl<B: 'static> HttpEngineCore<B> {
     ) -> Result<AutomaticHost, AioductError> {
         let automatic_host = prepare_automatic_host(request, full_uri, connection.is_h1())?;
         match &connection.conn {
-            HttpConnection::H1(_) => prepare_h1_request_target(request)?,
+            HttpConnection::H1(_) => prepare_h1_request_target(request, full_uri)?,
             HttpConnection::H2(_) => {
                 prepare_h2_or_h3_request_target(request, full_uri, http::Version::HTTP_2)?
             }
@@ -537,6 +537,12 @@ impl<B: 'static> HttpEngineCore<B> {
 
         Self::start_observed_attempt(&mut request, &url, &attempt_observer);
 
+        let is_connect = request.method() == http::Method::CONNECT;
+        let is_extended_connect =
+            is_connect && request.extensions().get::<hyper::ext::Protocol>().is_some();
+        if is_extended_connect && matches!(&conn.conn, HttpConnection::H2(_)) {
+            ensure_h2_extended_connect_supported(conn).await?;
+        }
         if conn.is_h1() {
             conn.h1_request_close =
                 crate::message_framing::connection_close(request.version(), request.headers());
@@ -593,7 +599,13 @@ impl<B: 'static> HttpEngineCore<B> {
             response.extensions_mut().insert(metadata);
         }
 
+        //= references/rfc/rfc9110.txt#section-9.3.6
+        //# A server MUST NOT send any Transfer-Encoding or Content-Length header
+        //# fields in a 2xx (Successful) response to CONNECT.  A client MUST
+        //# ignore any Content-Length or Transfer-Encoding header fields received
+        //# in a successful response to CONNECT.
         if let Ok(ref resp) = result
+            && !(is_connect && resp.status().is_success())
             && let Some(len) = resp.content_length()
         {
             conn.record_bytes_received(len);
@@ -640,6 +652,14 @@ impl<B: 'static> HttpEngineCore<B> {
             .unwrap_or(0);
 
         Self::start_observed_attempt(&mut request, &url, &attempt_observer);
+        let is_connect = request.method() == http::Method::CONNECT;
+        let is_extended_connect =
+            is_connect && request.extensions().get::<hyper::ext::Protocol>().is_some();
+        if is_extended_connect && matches!(&conn.conn, HttpConnection::H2(_)) {
+            ensure_h2_extended_connect_supported(conn)
+                .await
+                .map_err(PooledSendError::Failed)?;
+        }
         if conn.is_h1() {
             conn.h1_request_close =
                 crate::message_framing::connection_close(request.version(), request.headers());
@@ -739,6 +759,7 @@ impl<B: 'static> HttpEngineCore<B> {
             Response::new(response, url)
         });
         if let Ok(ref response) = response
+            && !(is_connect && response.status().is_success())
             && let Some(len) = response.content_length()
         {
             conn.record_bytes_received(len);
@@ -950,8 +971,127 @@ fn strip_automatic_host<B>(
     }
 }
 
-fn prepare_h1_request_target<B>(request: &mut http::Request<B>) -> Result<(), AioductError> {
-    if request.method() != http::Method::CONNECT && request.uri().scheme().is_some() {
+//= references/rfc/rfc8441.txt#section-3
+//# Upon receipt of SETTINGS_ENABLE_CONNECT_PROTOCOL with a value of 1, a
+//# client MAY use the Extended CONNECT as defined in this document when
+//# creating new streams.
+async fn ensure_h2_extended_connect_supported<B>(
+    conn: &PooledConnection<B>,
+) -> Result<(), AioductError> {
+    let Some(driver) = conn.task_group.as_ref().and_then(|group| group.h2_driver()) else {
+        return Ok(());
+    };
+    match driver.wait_peer_connect_protocol().await {
+        crate::runtime::task_group::PeerConnectProtocolState::Enabled => Ok(()),
+        crate::runtime::task_group::PeerConnectProtocolState::Disabled => {
+            Err(AioductError::Unsupported(
+                "HTTP/2 peer did not advertise SETTINGS_ENABLE_CONNECT_PROTOCOL=1".to_owned(),
+            ))
+        }
+        crate::runtime::task_group::PeerConnectProtocolState::Invalid => {
+            Err(AioductError::Unsupported(
+                "HTTP/2 peer sent an invalid SETTINGS_ENABLE_CONNECT_PROTOCOL value".to_owned(),
+            ))
+        }
+        // Connection closed before an initial SETTINGS frame arrived; let the
+        // subsequent send surface the underlying transport error.
+        crate::runtime::task_group::PeerConnectProtocolState::Pending => Ok(()),
+    }
+}
+
+//= references/rfc/rfc9110.txt#section-9.3.6
+//# CONNECT uses a special form of request target, unique to this method,
+//# consisting of only the host and port number of the tunnel
+//# destination, separated by a colon.  There is no default port; a
+//# client MUST send the port number even if the CONNECT request is based
+//# on a URI reference that contains an authority component with an
+//# elided port (Section 4.1).
+//
+//= references/rfc/rfc9113.txt#section-8.5
+//# A CONNECT request that does not conform to these restrictions is
+//# malformed (Section 8.1.1).
+fn connect_authority_target(request_uri: &Uri, full_uri: &Uri) -> Result<String, AioductError> {
+    if request_uri.scheme().is_none()
+        && let Some(authority) = request_uri.authority()
+    {
+        if request_uri.path_and_query().is_some() {
+            return Err(AioductError::InvalidUrl(
+                "CONNECT authority-form target must not include a path or query".to_owned(),
+            ));
+        }
+        crate::forward::validate_connect_authority(authority)?;
+        return Ok(authority.as_str().to_owned());
+    }
+
+    let (authority, scheme) = if let Some(authority) = request_uri.authority() {
+        (
+            authority,
+            request_uri.scheme().or_else(|| full_uri.scheme()),
+        )
+    } else if let Some(authority) = full_uri.authority() {
+        (authority, full_uri.scheme())
+    } else {
+        return Err(AioductError::InvalidUrl(
+            "CONNECT request is missing authority".to_owned(),
+        ));
+    };
+
+    if authority.as_str().contains('@') {
+        return Err(AioductError::InvalidUrl(
+            "CONNECT authority must not contain userinfo".to_owned(),
+        ));
+    }
+
+    let port = match authority.port_u16() {
+        Some(port) => port,
+        None if authority.as_str() != authority.host() => {
+            return Err(AioductError::InvalidUrl(format!(
+                "invalid port in CONNECT authority `{authority}`"
+            )));
+        }
+        None => match scheme.map(http::uri::Scheme::as_str) {
+            Some(s) if s.eq_ignore_ascii_case("http") => 80,
+            Some(s) if s.eq_ignore_ascii_case("https") => 443,
+            _ => {
+                return Err(AioductError::InvalidUrl(
+                    "CONNECT request target requires an explicit port".to_owned(),
+                ));
+            }
+        },
+    };
+
+    let raw_host = authority.host();
+    let host = raw_host
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(raw_host);
+    if host.contains(':') {
+        Ok(format!("[{host}]:{port}"))
+    } else {
+        Ok(format!("{host}:{port}"))
+    }
+}
+
+fn prepare_h1_request_target<B>(
+    request: &mut http::Request<B>,
+    full_uri: &Uri,
+) -> Result<(), AioductError> {
+    if request.method() == http::Method::CONNECT {
+        if request.extensions().get::<hyper::ext::Protocol>().is_some() {
+            return Err(AioductError::Unsupported(
+                "extended CONNECT requires HTTP/2".to_owned(),
+            ));
+        }
+        let authority = connect_authority_target(request.uri(), full_uri)?;
+        *request.uri_mut() = Uri::builder()
+            .authority(authority.as_str())
+            .build()
+            .map_err(|error| {
+                AioductError::InvalidUrl(format!("invalid CONNECT authority: {error}"))
+            })?;
+        return Ok(());
+    }
+    if request.uri().scheme().is_some() {
         let target = request
             .uri()
             .path_and_query()
@@ -972,25 +1112,64 @@ fn prepare_h2_or_h3_request_target<B>(
     version: http::Version,
 ) -> Result<(), AioductError> {
     if request.method() == http::Method::CONNECT {
-        // Extended CONNECT retains :scheme and :path (RFC 8441 §4).
-        if request.extensions().get::<hyper::ext::Protocol>().is_some() {
-            if version == http::Version::HTTP_2 {
-                crate::forward::validate_h2_authority_and_host(request.uri(), request.headers())?;
+        //= references/rfc/rfc8441.txt#section-4
+        //# o  A new pseudo-header field :protocol MAY be included on request
+        //#    HEADERS indicating the desired protocol to be spoken on the tunnel
+        //#    created by CONNECT.  The pseudo-header field is single valued and
+        //#    contains a value from the "Hypertext Transfer Protocol (HTTP)
+        //#    Upgrade Token Registry" located at
+        //#    <https://www.iana.org/assignments/http-upgrade-tokens/>
+        //
+        //= references/rfc/rfc8441.txt#section-4
+        //# o  On requests that contain the :protocol pseudo-header field, the
+        //#    :scheme and :path pseudo-header fields of the target URI (see
+        //#    Section 5) MUST also be included.
+        if let Some(protocol) = request.extensions().get::<hyper::ext::Protocol>() {
+            if version != http::Version::HTTP_2 {
+                return Err(AioductError::Unsupported(
+                    "HTTP/3 extended CONNECT is not supported".to_owned(),
+                ));
             }
+            if !crate::forward::is_valid_token(protocol.as_str().as_bytes()) {
+                return Err(AioductError::InvalidHeader(
+                    "extended CONNECT :protocol must be a non-empty HTTP token".to_owned(),
+                ));
+            }
+            if request.uri().scheme().is_none()
+                && request.uri().authority().is_none()
+                && request.uri().path().starts_with('/')
+                && full_uri.scheme().is_some()
+                && full_uri.authority().is_some()
+            {
+                let mut parts = full_uri.clone().into_parts();
+                parts.path_and_query = request.uri().path_and_query().cloned();
+                *request.uri_mut() = Uri::from_parts(parts).map_err(|error| {
+                    AioductError::InvalidUrl(format!("invalid extended CONNECT target: {error}"))
+                })?;
+            }
+            if request.uri().scheme().is_none()
+                || request.uri().authority().is_none()
+                || request
+                    .uri()
+                    .path_and_query()
+                    .is_none_or(|pq| !pq.as_str().starts_with('/'))
+            {
+                return Err(AioductError::InvalidUrl(
+                    "extended CONNECT requires :scheme, :authority, and :path".to_owned(),
+                ));
+            }
+            crate::forward::validate_h2_authority_and_host(request.uri(), request.headers())?;
             return Ok(());
         }
-        // HTTP/2 and HTTP/3 CONNECT use authority-form.  Leaving the
-        // user-facing absolute URI in place encodes forbidden :scheme/:path
-        // pseudo-headers, which peers reject with PROTOCOL_ERROR (RFC 9113
-        // §8.5). The origin URI remains available to the caller;
-        // only the wire request target is normalized here.
-        let authority = request
-            .uri()
-            .authority()
-            .or_else(|| full_uri.authority())
-            .ok_or_else(|| {
-                AioductError::InvalidUrl("CONNECT request is missing authority".to_owned())
-            })?;
+        //= references/rfc/rfc9113.txt#section-8.5
+        //# *  The ":method" pseudo-header field is set to CONNECT.
+        //#
+        //# *  The ":scheme" and ":path" pseudo-header fields MUST be omitted.
+        //#
+        //# *  The ":authority" pseudo-header field contains the host and port to
+        //#    connect to (equivalent to the authority-form of the request-target
+        //#    of CONNECT requests; see Section 3.2.3 of [HTTP/1.1]).
+        let authority = connect_authority_target(request.uri(), full_uri)?;
         *request.uri_mut() = Uri::builder()
             .authority(authority.as_str())
             .build()

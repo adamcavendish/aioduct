@@ -394,6 +394,14 @@ fn invalid_protocol_combinations_fail() {
     assert!(finalize(&mut invalid_extension, ProtocolHint::Auto, false).is_err());
 }
 
+//= references/rfc/rfc8441.txt#section-4
+//= type=test
+//# o  A new pseudo-header field :protocol MAY be included on request
+//#    HEADERS indicating the desired protocol to be spoken on the tunnel
+//#    created by CONNECT.  The pseudo-header field is single valued and
+//#    contains a value from the "Hypertext Transfer Protocol (HTTP)
+//#    Upgrade Token Registry" located at
+//#    <https://www.iana.org/assignments/http-upgrade-tokens/>
 #[test]
 fn extended_connect_protocol_must_be_a_non_empty_token() {
     for protocol in ["", "two words", "protocol/1", "one,two"] {
@@ -414,6 +422,73 @@ fn extended_connect_protocol_must_be_a_non_empty_token() {
             "accepted protocol {protocol:?}: {error}"
         );
     }
+}
+
+//= references/rfc/rfc8441.txt#section-4
+//= type=test
+//# o  On requests that contain the :protocol pseudo-header field, the
+//#    :scheme and :path pseudo-header fields of the target URI (see
+//#    Section 5) MUST also be included.
+#[test]
+fn extended_connect_requires_h2_downstream_and_scheme_authority_path() {
+    // HTTP/1.1 downstream cannot carry an RFC 8441 :protocol pseudo-header.
+    let mut h1 = parts(
+        http::Method::CONNECT,
+        "https://example.test/tunnel",
+        http::Version::HTTP_11,
+    );
+    h1.extensions
+        .insert(crate::Protocol::from_static("websocket"));
+    let error = finalize(&mut h1, ProtocolHint::Http2, false).err().unwrap();
+    assert!(
+        matches!(error, AioductError::Unsupported(ref message) if message.contains("HTTP/2 downstream")),
+        "{error:?}"
+    );
+
+    // Authority-form target omits :scheme and :path and must be rejected.
+    let mut authority_only = parts(
+        http::Method::CONNECT,
+        "example.test:443",
+        http::Version::HTTP_2,
+    );
+    authority_only
+        .extensions
+        .insert(crate::Protocol::from_static("websocket"));
+    let error = finalize(&mut authority_only, ProtocolHint::Http2, false)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(error, AioductError::InvalidUrl(ref message) if message.contains(":scheme, :authority, and :path")),
+        "{error:?}"
+    );
+
+    // Origin-form target omits :scheme and :authority and must be rejected.
+    let mut origin_only = parts(http::Method::CONNECT, "/tunnel", http::Version::HTTP_2);
+    origin_only
+        .extensions
+        .insert(crate::Protocol::from_static("websocket"));
+    let error = finalize(&mut origin_only, ProtocolHint::Http2, false)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(error, AioductError::InvalidUrl(ref message) if message.contains(":scheme, :authority, and :path")),
+        "{error:?}"
+    );
+
+    // Empty-path URI (`https://example.test?q=1`) omits a valid :path and must be rejected.
+    let mut empty_path = parts(
+        http::Method::CONNECT,
+        "https://example.test?q=1",
+        http::Version::HTTP_2,
+    );
+    empty_path
+        .extensions
+        .insert(crate::Protocol::from_static("websocket"));
+    let error = InboundRequestTarget::capture(&empty_path).unwrap_err();
+    assert!(
+        matches!(error, AioductError::InvalidUrl(ref message) if message.contains(":scheme, :authority, and :path")),
+        "{error:?}"
+    );
 }
 
 #[test]

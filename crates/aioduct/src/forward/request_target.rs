@@ -132,6 +132,20 @@ impl InboundRequestTarget {
 
         if let (Some(scheme), Some(authority)) = (uri.scheme(), uri.authority()) {
             validate_authority(authority)?;
+            //= references/rfc/rfc8441.txt#section-4
+            //# o  On requests that contain the :protocol pseudo-header field, the
+            //#    :scheme and :path pseudo-header fields of the target URI (see
+            //#    Section 5) MUST also be included.
+            if parts.method == http::Method::CONNECT
+                && parts.extensions.get::<crate::Protocol>().is_some()
+                && uri
+                    .path_and_query()
+                    .is_none_or(|pq| !pq.as_str().starts_with('/'))
+            {
+                return Err(AioductError::InvalidUrl(
+                    "extended CONNECT requires :scheme, :authority, and :path".to_owned(),
+                ));
+            }
             if !uri.path().is_empty() && !uri.path().starts_with('/') {
                 return Err(AioductError::InvalidUrl(
                     "absolute request targets must use an absolute path".to_owned(),
@@ -312,6 +326,9 @@ fn h1_connect_authorities_match(
     Ok(target_port == host_port)
 }
 
+//= references/rfc/rfc9113.txt#section-8.5
+//# A CONNECT request that does not conform to these restrictions is
+//# malformed (Section 8.1.1).
 pub(crate) fn validate_connect_authority(authority: &Authority) -> Result<(), AioductError> {
     if validate_authority(authority)?.is_none() {
         return Err(AioductError::InvalidUrl(

@@ -299,6 +299,17 @@ async fn h2_alias_exchange_counts_on_the_physical_owner() {
     assert_alias_occupancy(&h2_peer(false).await, "/gated", 1).await;
 }
 
+//= references/rfc/rfc9113.txt#section-9.1.1
+//# A server that does not wish clients to reuse connections can indicate
+//# that it is not authoritative for a request by sending a 421
+//# (Misdirected Request) status code in response to the request (see
+//# Section 15.5.20 of [HTTP]).
+//
+//= references/rfc/rfc9110.txt#section-15.5.20
+//# A client that receives a 421 (Misdirected Request) response MAY retry
+//# the request, whether or not the request method is idempotent, over a
+//# different connection, such as a fresh connection specific to the
+//# target resource's origin, or via an alternative service [ALTSVC].
 async fn recovery<R: RuntimePoll, C: ConnectorSend + Default>(peer: &Peer, capped: bool) {
     let builder = peer.builder::<R, C>();
     let builder = if capped {
@@ -363,6 +374,11 @@ async fn smol_h2_recovers_on_a_different_connection() {
     .unwrap();
 }
 
+//= references/rfc/rfc9110.txt#section-15.5.20
+//# A client that receives a 421 (Misdirected Request) response MAY retry
+//# the request, whether or not the request method is idempotent, over a
+//# different connection, such as a fresh connection specific to the
+//# target resource's origin, or via an alternative service [ALTSVC].
 async fn one_shot(peer: &Peer) {
     let client = peer
         .builder::<TokioRuntime, TcpConnector>()

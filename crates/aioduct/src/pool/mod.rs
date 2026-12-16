@@ -292,6 +292,11 @@ impl PoolOrigin {
         self.host.as_cow()
     }
 
+    #[cfg(any(feature = "rustls", test, feature = "__bench"))]
+    pub(super) fn is_ip(&self) -> bool {
+        matches!(self.host, PoolHost::Ip(_))
+    }
+
     fn authority(&self) -> String {
         match &self.host {
             PoolHost::Ip(IpAddr::V6(ip)) => match self.port {

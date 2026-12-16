@@ -23,6 +23,13 @@ pub(crate) async fn do_connect_handshake<S>(
 where
     S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
 {
+    //= references/rfc/rfc9110.txt#section-9.3.6
+    //# CONNECT uses a special form of request target, unique to this method,
+    //# consisting of only the host and port number of the tunnel
+    //# destination, separated by a colon.  There is no default port; a
+    //# client MUST send the port number even if the CONNECT request is based
+    //# on a URI reference that contains an authority component with an
+    //# elided port (Section 4.1).
     let mut connect_msg = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n");
     if let Some(auth_value) = proxy.connect_header(target) {
         connect_msg.push_str(&format!("Proxy-Authorization: {auth_value}\r\n"));
@@ -103,6 +110,19 @@ where
             }
             continue;
         }
+        //= references/rfc/rfc9110.txt#section-9.3.6
+        //# Any 2xx (Successful) response indicates that the sender (and all
+        //# inbound proxies) will switch to tunnel mode immediately after the
+        //# response header section; data received after that header section is
+        //# from the server identified by the request target.  Any response other
+        //# than a successful response indicates that the tunnel has not yet been
+        //# formed.
+        //
+        //= references/rfc/rfc9110.txt#section-9.3.6
+        //# A server MUST NOT send any Transfer-Encoding or Content-Length header
+        //# fields in a 2xx (Successful) response to CONNECT.  A client MUST
+        //# ignore any Content-Length or Transfer-Encoding header fields received
+        //# in a successful response to CONNECT.
         if !(200..=299).contains(&status_code) {
             return Err(AioductError::Other(
                 format!("CONNECT tunnel failed with status {status_code}").into(),

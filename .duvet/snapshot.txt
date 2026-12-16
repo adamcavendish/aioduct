@@ -744,6 +744,27 @@ SPECIFICATION: references/rfc/rfc8305.txt
     TEXT[implementation,test]:    o  Maximum Connection Attempt Delay (Section 5): The maximum time to
     TEXT[implementation,test]:       wait between connection attempts.  Recommended to be 2 seconds.
 
+SPECIFICATION: references/rfc/rfc8441.txt
+  SECTION: [The SETTINGS_ENABLE_CONNECT_PROTOCOL SETTINGS Parameter](#section-3)
+    TEXT[!MUST,implementation,test]:    The new parameter name is SETTINGS_ENABLE_CONNECT_PROTOCOL.  The
+    TEXT[!MUST,implementation,test]:    value of the parameter MUST be 0 or 1.
+    TEXT[!MAY,implementation,test]:    Upon receipt of SETTINGS_ENABLE_CONNECT_PROTOCOL with a value of 1, a
+    TEXT[!MAY,implementation,test]:    client MAY use the Extended CONNECT as defined in this document when
+    TEXT[!MAY,implementation,test]:    creating new streams.
+    TEXT[!MUST,implementation,test]:    A sender MUST NOT send a SETTINGS_ENABLE_CONNECT_PROTOCOL parameter
+    TEXT[!MUST,implementation,test]:    with the value of 0 after previously sending a value of 1.
+
+  SECTION: [The Extended CONNECT Method](#section-4)
+    TEXT[!MAY,implementation,test]:    o  A new pseudo-header field :protocol MAY be included on request
+    TEXT[!MAY,implementation,test]:       HEADERS indicating the desired protocol to be spoken on the tunnel
+    TEXT[!MAY,implementation,test]:       created by CONNECT.  The pseudo-header field is single valued and
+    TEXT[!MAY,implementation,test]:       contains a value from the "Hypertext Transfer Protocol (HTTP)
+    TEXT[!MAY,implementation,test]:       Upgrade Token Registry" located at
+    TEXT[!MAY,implementation,test]:       <https://www.iana.org/assignments/http-upgrade-tokens/>
+    TEXT[!MUST,implementation,test]:    o  On requests that contain the :protocol pseudo-header field, the
+    TEXT[!MUST,implementation,test]:       :scheme and :path pseudo-header fields of the target URI (see
+    TEXT[!MUST,implementation,test]:       Section 5) MUST also be included.
+
 SPECIFICATION: references/rfc/rfc8767.txt
   SECTION: [Standards Action](#section-4)
     TEXT[!MAY,implementation,test]: If the data is
@@ -756,6 +777,19 @@ SPECIFICATION: references/rfc/rfc8767.txt
     TEXT[implementation,test]:    unusable even for stale fallback, as it is not to be cached at all.
 
 SPECIFICATION: references/rfc/rfc9110.txt
+  SECTION: [https Certificate Verification](#section-4.3.4)
+    TEXT[!MUST,implementation,test]:    In general, a client MUST verify the service identity using the
+    TEXT[!MUST,implementation,test]:    verification process defined in Section 6 of [RFC6125].  The client
+    TEXT[!MUST,implementation,test]:    MUST construct a reference identity from the service's host: if the
+    TEXT[!MUST,implementation,test]:    host is a literal IP address (Section 4.3.5), the reference identity
+    TEXT[!MUST,implementation,test]:    is an IP-ID, otherwise the host is a name and the reference identity
+    TEXT[!MUST,implementation,test]:    is a DNS-ID.
+
+  SECTION: [IP-ID Reference Identity](#section-4.3.5)
+    TEXT[!MUST,implementation,test]:    A reference identity of type IP-ID matches if the address is
+    TEXT[!MUST,implementation,test]:    identical to an iPAddress value of the subjectAltName extension of
+    TEXT[!MUST,implementation,test]:    the certificate.
+
   SECTION: [Sender Requirements](#section-5.6.1.1)
     TEXT[!MUST,implementation,test]:    In any production that uses the list construct, a sender MUST NOT
     TEXT[!MUST,implementation,test]:    generate empty list elements.
@@ -854,6 +888,24 @@ SPECIFICATION: references/rfc/rfc9110.txt
     TEXT[!SHOULD,implementation,test]:    program [RFC1952].  A recipient SHOULD consider "x-gzip" to be
     TEXT[!SHOULD,implementation,test]:    equivalent to "gzip".
 
+  SECTION: [CONNECT](#section-9.3.6)
+    TEXT[!MUST,implementation,test]:    CONNECT uses a special form of request target, unique to this method,
+    TEXT[!MUST,implementation,test]:    consisting of only the host and port number of the tunnel
+    TEXT[!MUST,implementation,test]:    destination, separated by a colon.  There is no default port; a
+    TEXT[!MUST,implementation,test]:    client MUST send the port number even if the CONNECT request is based
+    TEXT[!MUST,implementation,test]:    on a URI reference that contains an authority component with an
+    TEXT[!MUST,implementation,test]:    elided port (Section 4.1).
+    TEXT[!MUST,implementation,test]:    Any 2xx (Successful) response indicates that the sender (and all
+    TEXT[!MUST,implementation,test]:    inbound proxies) will switch to tunnel mode immediately after the
+    TEXT[!MUST,implementation,test]:    response header section; data received after that header section is
+    TEXT[!MUST,implementation,test]:    from the server identified by the request target.  Any response other
+    TEXT[!MUST,implementation,test]:    than a successful response indicates that the tunnel has not yet been
+    TEXT[!MUST,implementation,test]:    formed.
+    TEXT[!MUST,implementation,test]:    A server MUST NOT send any Transfer-Encoding or Content-Length header
+    TEXT[!MUST,implementation,test]:    fields in a 2xx (Successful) response to CONNECT.  A client MUST
+    TEXT[!MUST,implementation,test]:    ignore any Content-Length or Transfer-Encoding header fields received
+    TEXT[!MUST,implementation,test]:    in a successful response to CONNECT.
+
   SECTION: [Location](#section-10.2.2)
     TEXT[!MUST,implementation,test]:    If the Location value provided in a 3xx (Redirection) response does
     TEXT[!MUST,implementation,test]:    not have a fragment component, a user agent MUST process the
@@ -949,6 +1001,12 @@ SPECIFICATION: references/rfc/rfc9110.txt
     TEXT[implementation,test]:       |  received a complete representation.  Thus, clients cannot
     TEXT[implementation,test]:       |  depend on receiving a 416 (Range Not Satisfiable) response even
     TEXT[implementation,test]:       |  when it is most appropriate.
+
+  SECTION: [421 Misdirected Request](#section-15.5.20)
+    TEXT[!MAY,implementation,test]:    A client that receives a 421 (Misdirected Request) response MAY retry
+    TEXT[!MAY,implementation,test]:    the request, whether or not the request method is idempotent, over a
+    TEXT[!MAY,implementation,test]:    different connection, such as a fresh connection specific to the
+    TEXT[!MAY,implementation,test]:    target resource's origin, or via an alternative service [ALTSVC].
 
   SECTION: [426 Upgrade Required](#section-15.5.22)
     TEXT[!MUST,implementation,test]:    The 426 (Upgrade Required) status code indicates that the server
@@ -1160,6 +1218,31 @@ SPECIFICATION: references/rfc/rfc9113.txt
     TEXT[!MUST,implementation,test]:       differs from the ":authority" pseudo-header field.
     TEXT[!MUST,implementation,test]:       ":authority" MUST NOT include the deprecated userinfo subcomponent
     TEXT[!MUST,implementation,test]:       for "http" or "https" schemed URIs.
+
+  SECTION: [The CONNECT Method](#section-8.5)
+    TEXT[!MUST,implementation,test]:    *  The ":method" pseudo-header field is set to CONNECT.
+    TEXT[!MUST,implementation,test]:    *  The ":scheme" and ":path" pseudo-header fields MUST be omitted.
+    TEXT[!MUST,implementation,test]:    *  The ":authority" pseudo-header field contains the host and port to
+    TEXT[!MUST,implementation,test]:       connect to (equivalent to the authority-form of the request-target
+    TEXT[!MUST,implementation,test]:       of CONNECT requests; see Section 3.2.3 of [HTTP/1.1]).
+    TEXT[!MUST,implementation,test]:    A CONNECT request that does not conform to these restrictions is
+    TEXT[!MUST,implementation,test]:    malformed (Section 8.1.1).
+
+  SECTION: [Connection Reuse](#section-9.1.1)
+    TEXT[!MAY,implementation,test]:    Connections that are made to an origin server, either directly or
+    TEXT[!MAY,implementation,test]:    through a tunnel created using the CONNECT method (Section 8.5), MAY
+    TEXT[!MAY,implementation,test]:    be reused for requests with multiple different URI authority
+    TEXT[!MAY,implementation,test]:    components.  A connection can be reused as long as the origin server
+    TEXT[!MAY,implementation,test]:    is authoritative (Section 10.1).
+    TEXT[!MUST,implementation,test]:    For "https" resources, connection reuse additionally depends on
+    TEXT[!MUST,implementation,test]:    having a certificate that is valid for the host in the URI.  The
+    TEXT[!MUST,implementation,test]:    certificate presented by the server MUST satisfy any checks that the
+    TEXT[!MUST,implementation,test]:    client would perform when forming a new TLS connection for the host
+    TEXT[!MUST,implementation,test]:    in the URI.
+    TEXT[!MAY,implementation,test]:    A server that does not wish clients to reuse connections can indicate
+    TEXT[!MAY,implementation,test]:    that it is not authoritative for a request by sending a 421
+    TEXT[!MAY,implementation,test]:    (Misdirected Request) status code in response to the request (see
+    TEXT[!MAY,implementation,test]:    Section 15.5.20 of [HTTP]).
 
 SPECIFICATION: references/rfc/rfc9114.txt
   SECTION: [HTTP Fields](#section-4.2)

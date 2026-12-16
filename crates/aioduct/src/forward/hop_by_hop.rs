@@ -330,6 +330,13 @@ impl ResponseHeaderPolicy {
                     .to_owned(),
             ));
         }
+        //= references/rfc/rfc9110.txt#section-9.3.6
+        //# Any 2xx (Successful) response indicates that the sender (and all
+        //# inbound proxies) will switch to tunnel mode immediately after the
+        //# response header section; data received after that header section is
+        //# from the server identified by the request target.  Any response other
+        //# than a successful response indicates that the tunnel has not yet been
+        //# formed.
         if self.request_method == http::Method::CONNECT
             && upstream_status.is_success() != forwarded_status.is_success()
         {

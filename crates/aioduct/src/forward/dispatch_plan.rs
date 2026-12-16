@@ -156,6 +156,13 @@ pub(crate) fn capture_downstream_connect_protocol(
     Ok(protocol)
 }
 
+//= references/rfc/rfc8441.txt#section-4
+//# o  A new pseudo-header field :protocol MAY be included on request
+//#    HEADERS indicating the desired protocol to be spoken on the tunnel
+//#    created by CONNECT.  The pseudo-header field is single valued and
+//#    contains a value from the "Hypertext Transfer Protocol (HTTP)
+//#    Upgrade Token Registry" located at
+//#    <https://www.iana.org/assignments/http-upgrade-tokens/>
 fn normalize_connect_protocol(
     extensions: &mut http::Extensions,
 ) -> Result<Option<String>, AioductError> {
@@ -304,6 +311,22 @@ impl ForwardDispatchPlan {
         if mode == ForwardMode::H1Upgrade && downstream_version != http::Version::HTTP_11 {
             return Err(AioductError::Unsupported(
                 "HTTP/1.1 upgrades require an HTTP/1.1 downstream request".to_owned(),
+            ));
+        }
+        if mode == ForwardMode::ExtendedConnect && downstream_version != http::Version::HTTP_2 {
+            return Err(AioductError::Unsupported(
+                "extended CONNECT forwarding requires an HTTP/2 downstream request".to_owned(),
+            ));
+        }
+        //= references/rfc/rfc8441.txt#section-4
+        //# o  On requests that contain the :protocol pseudo-header field, the
+        //#    :scheme and :path pseudo-header fields of the target URI (see
+        //#    Section 5) MUST also be included.
+        if mode == ForwardMode::ExtendedConnect
+            && !matches!(inbound_target, InboundRequestTarget::Absolute { .. })
+        {
+            return Err(AioductError::InvalidUrl(
+                "forward: extended CONNECT requires :scheme, :authority, and :path".to_owned(),
             ));
         }
 

@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
@@ -26,6 +26,19 @@ struct State {
     observers: HashMap<u64, oneshot::Sender<()>>,
 }
 
+const PEER_SETTINGS_PENDING: u8 = 0;
+const PEER_SETTINGS_CONNECT_DISABLED: u8 = 1;
+const PEER_SETTINGS_CONNECT_ENABLED: u8 = 2;
+const PEER_SETTINGS_CONNECT_INVALID: u8 = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PeerConnectProtocolState {
+    Pending,
+    Disabled,
+    Enabled,
+    Invalid,
+}
+
 /// Hyper's socket task can drop TCP before its dispatcher reports the peer's
 /// terminal error. Allow that dispatcher to finish publishing its result first.
 #[derive(Default)]
@@ -34,6 +47,8 @@ pub(crate) struct H2DriverState {
     // the dispatcher's terminal result is evidence for request recovery.
     draining: AtomicBool,
     admission_changed: event_listener::Event,
+    peer_settings: AtomicU8,
+    peer_settings_changed: event_listener::Event,
     goaway: std::sync::OnceLock<bool>,
     finished: event_listener::Event,
 }
@@ -55,6 +70,58 @@ impl H2DriverState {
         }
     }
 
+    pub(crate) fn record_peer_settings(
+        &self,
+        enable_connect_protocol: Option<bool>,
+        invalid: bool,
+    ) {
+        let _ = self
+            .peer_settings
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                let next = if invalid {
+                    PEER_SETTINGS_CONNECT_INVALID
+                } else {
+                    match (current, enable_connect_protocol) {
+                        (PEER_SETTINGS_CONNECT_INVALID, _) => PEER_SETTINGS_CONNECT_INVALID,
+                        (_, Some(true)) => PEER_SETTINGS_CONNECT_ENABLED,
+                        (PEER_SETTINGS_CONNECT_ENABLED, Some(false)) => {
+                            PEER_SETTINGS_CONNECT_INVALID
+                        }
+                        (PEER_SETTINGS_PENDING, Some(false) | None) => {
+                            PEER_SETTINGS_CONNECT_DISABLED
+                        }
+                        (other, _) => other,
+                    }
+                };
+                Some(next)
+            });
+        self.peer_settings_changed.notify(usize::MAX);
+    }
+
+    pub(crate) fn peer_connect_protocol_state(&self) -> PeerConnectProtocolState {
+        match self.peer_settings.load(Ordering::Acquire) {
+            PEER_SETTINGS_CONNECT_DISABLED => PeerConnectProtocolState::Disabled,
+            PEER_SETTINGS_CONNECT_ENABLED => PeerConnectProtocolState::Enabled,
+            PEER_SETTINGS_CONNECT_INVALID => PeerConnectProtocolState::Invalid,
+            _ => PeerConnectProtocolState::Pending,
+        }
+    }
+
+    pub(crate) async fn wait_peer_connect_protocol(&self) -> PeerConnectProtocolState {
+        loop {
+            let state = self.peer_connect_protocol_state();
+            if state != PeerConnectProtocolState::Pending || self.goaway.get().is_some() {
+                return state;
+            }
+            let listener = self.peer_settings_changed.listen();
+            let state = self.peer_connect_protocol_state();
+            if state != PeerConnectProtocolState::Pending || self.goaway.get().is_some() {
+                return state;
+            }
+            listener.await;
+        }
+    }
+
     pub(crate) fn remote_goaway(&self) -> bool {
         self.goaway.get() == Some(&true)
     }
@@ -71,6 +138,7 @@ impl H2DriverState {
     fn finish(&self, goaway: bool) {
         if self.goaway.set(goaway).is_ok() {
             self.finished.notify(usize::MAX);
+            self.peer_settings_changed.notify(usize::MAX);
         }
     }
 }

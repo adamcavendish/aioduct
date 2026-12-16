@@ -1,5 +1,7 @@
 //! Cross-origin checkout and connection-scoped HTTP 421 exclusions.
 
+#[cfg(any(feature = "rustls", test, feature = "__bench"))]
+use std::borrow::Cow;
 use std::collections::VecDeque;
 #[cfg(feature = "rustls")]
 use std::iter::once;
@@ -72,16 +74,64 @@ pub(crate) struct AliasRoute<'a> {
     pub(crate) excluded: Option<&'a Arc<RejectedAlias>>,
 }
 
+//= references/rfc/rfc9110.txt#section-4.3.5
+//# A reference identity of type IP-ID matches if the address is
+//# identical to an iPAddress value of the subjectAltName extension of
+//# the certificate.
+#[cfg(any(feature = "rustls", test, feature = "__bench"))]
+pub(super) fn san_lookup_name(origin: &PoolOrigin) -> Cow<'_, str> {
+    let host = origin.host_str();
+    if origin.is_ip() {
+        return host;
+    }
+    if let Some(trimmed) = host.strip_suffix('.')
+        && !trimmed.is_empty()
+        && !trimmed.ends_with('.')
+    {
+        return match host {
+            Cow::Borrowed(borrowed) => Cow::Borrowed(&borrowed[..trimmed.len()]),
+            Cow::Owned(mut owned) => {
+                owned.pop();
+                Cow::Owned(owned)
+            }
+        };
+    }
+    host
+}
+
+//= references/rfc/rfc9110.txt#section-4.3.4
+//# In general, a client MUST verify the service identity using the
+//# verification process defined in Section 6 of [RFC6125].  The client
+//# MUST construct a reference identity from the service's host: if the
+//# host is a literal IP address (Section 4.3.5), the reference identity
+//# is an IP-ID, otherwise the host is a name and the reference identity
+//# is a DNS-ID.
+#[cfg(any(feature = "rustls", test, feature = "__bench"))]
+pub(super) fn wildcard_san_suffix<'a>(origin: &PoolOrigin, lookup: &'a str) -> Option<&'a str> {
+    if origin.is_ip() {
+        return None;
+    }
+    let (left, suffix) = lookup.split_once('.')?;
+    if left.is_empty()
+        || left == "*"
+        || suffix.starts_with('.')
+        || suffix.ends_with('.')
+        || !suffix.contains('.')
+    {
+        return None;
+    }
+    Some(suffix)
+}
+
 #[cfg(feature = "rustls")]
 impl PoolKey {
     fn wildcard_name(&self) -> Option<String> {
-        let host = self.origin.host_str();
-        host.split_once('.')
-            .map(|(_, suffix)| format!("*.{suffix}"))
+        let lookup = san_lookup_name(&self.origin);
+        wildcard_san_suffix(&self.origin, &lookup).map(|suffix| format!("*.{suffix}"))
     }
 
     pub(super) fn names(&self) -> impl Iterator<Item = String> {
-        once(self.origin.host_str().into_owned()).chain(self.wildcard_name())
+        once(san_lookup_name(&self.origin).into_owned()).chain(self.wildcard_name())
     }
 }
 
@@ -190,6 +240,11 @@ impl<B: 'static> PoolInner<B> {
 }
 
 impl<B: 'static> ConnectionPool<B> {
+    //= references/rfc/rfc9113.txt#section-9.1.1
+    //# A server that does not wish clients to reuse connections can indicate
+    //# that it is not authoritative for a request by sending a 421
+    //# (Misdirected Request) status code in response to the request (see
+    //# Section 15.5.20 of [HTTP]).
     pub(crate) fn reject_alias(
         &self,
         conn: &PooledConnection<B>,
@@ -219,6 +274,19 @@ impl<B: 'static> ConnectionPool<B> {
             .is_ok_and(|mut inner| inner.has_alias_candidate(route))
     }
 
+    //= references/rfc/rfc9113.txt#section-9.1.1
+    //# Connections that are made to an origin server, either directly or
+    //# through a tunnel created using the CONNECT method (Section 8.5), MAY
+    //# be reused for requests with multiple different URI authority
+    //# components.  A connection can be reused as long as the origin server
+    //# is authoritative (Section 10.1).
+    //
+    //= references/rfc/rfc9113.txt#section-9.1.1
+    //# For "https" resources, connection reuse additionally depends on
+    //# having a certificate that is valid for the host in the URI.  The
+    //# certificate presented by the server MUST satisfy any checks that the
+    //# client would perform when forming a new TLS connection for the host
+    //# in the URI.
     #[cfg(feature = "rustls")]
     pub(crate) fn checkout_verified_alias(
         &self,
@@ -406,6 +474,13 @@ mod tests {
         );
     }
 
+    //= references/rfc/rfc9113.txt#section-9.1.1
+    //= type=test
+    //# For "https" resources, connection reuse additionally depends on
+    //# having a certificate that is valid for the host in the URI.  The
+    //# certificate presented by the server MUST satisfy any checks that the
+    //# client would perform when forming a new TLS connection for the host
+    //# in the URI.
     #[cfg(feature = "rustls")]
     #[tokio::test]
     async fn indexed_san_requires_a_trusted_chain_valid_for_the_target() {
@@ -588,5 +663,121 @@ mod tests {
         assert!(matches!(next.await.unwrap(), Some(TcpAdmission::Dial(..))));
         assert_eq!(Arc::strong_count(&tls), 1);
         notify.abort();
+    }
+
+    //= references/rfc/rfc9113.txt#section-9.1.1
+    //= type=test
+    //# Connections that are made to an origin server, either directly or
+    //# through a tunnel created using the CONNECT method (Section 8.5), MAY
+    //# be reused for requests with multiple different URI authority
+    //# components.  A connection can be reused as long as the origin server
+    //# is authoritative (Section 10.1).
+    //
+    //= references/rfc/rfc9110.txt#section-4.3.4
+    //= type=test
+    //# In general, a client MUST verify the service identity using the
+    //# verification process defined in Section 6 of [RFC6125].  The client
+    //# MUST construct a reference identity from the service's host: if the
+    //# host is a literal IP address (Section 4.3.5), the reference identity
+    //# is an IP-ID, otherwise the host is a name and the reference identity
+    //# is a DNS-ID.
+    //
+    //= references/rfc/rfc9110.txt#section-4.3.5
+    //= type=test
+    //# A reference identity of type IP-ID matches if the address is
+    //# identical to an iPAddress value of the subjectAltName extension of
+    //# the certificate.
+    #[cfg(feature = "rustls")]
+    #[tokio::test]
+    async fn wildcard_ip_trailing_dot_and_route_isolation_for_coalescing() {
+        let cert = aioduct_test_server::tls::generate_self_signed(&[
+            "a.pool.test",
+            "*.sub.pool.test",
+            "127.0.0.1",
+        ]);
+        let tls =
+            crate::tls::RustlsConnector::with_extra_roots(&[crate::tls::Certificate::from_der(
+                cert.cert_der.to_vec(),
+            )]);
+        let pool = ConnectionPool::<BoxBodySend>::new();
+        let addr: SocketAddr = "127.0.0.1:443".parse().unwrap();
+
+        let mut conn = super::super::tests_tokio::make_h2_conn().await;
+        conn.remote_addr = Some(addr);
+        conn.sans = crate::tls::extract_sans_from_der(cert.cert_der.as_ref());
+        conn.peer_chain = Some(Arc::from([cert.cert_der]));
+        pool.checkin(key("a.pool.test"), conn);
+
+        // Wildcard matches a single leftmost label case-insensitively and with trailing dot.
+        for matching in [
+            "one.sub.pool.test",
+            "ONE.SUB.POOL.TEST",
+            "one.sub.pool.test.",
+            "127.0.0.1",
+        ] {
+            assert!(
+                pool.checkout_verified_alias(&key(matching), &[addr], false, None, &tls)
+                    .is_some(),
+                "expected {matching} to coalesce"
+            );
+        }
+
+        // Bare domain, multi-label subdomain, and wrong IP must not coalesce.
+        for rejected in ["sub.pool.test", "deep.one.sub.pool.test", "127.0.0.2"] {
+            assert!(
+                pool.checkout_verified_alias(&key(rejected), &[addr], false, None, &tls)
+                    .is_none(),
+                "expected {rejected} not to coalesce"
+            );
+        }
+
+        // Incompatible scheme (http vs https) or proxy route must never coalesce.
+        let http_key = PoolKey::new(Scheme::HTTP, "one.sub.pool.test".parse().unwrap());
+        assert!(
+            pool.checkout_verified_alias(&http_key, &[addr], false, None, &tls)
+                .is_none()
+        );
+        let proxied_route = ProxyRoute::proxied(
+            crate::proxy::ProxyConfig::http("http://proxy.test:8080")
+                .unwrap()
+                .route_identity(),
+        );
+        let proxied_key = PoolKey::with_hint_and_route(
+            Scheme::HTTPS,
+            "one.sub.pool.test:443".parse().unwrap(),
+            ProtocolHint::Auto,
+            proxied_route,
+        );
+        assert!(
+            pool.checkout_verified_alias(&proxied_key, &[addr], false, None, &tls)
+                .is_none()
+        );
+
+        // IP literals must never generate DNS wildcard lookups even against a synthetic SAN.
+        let ip_pool = ConnectionPool::<BoxBodySend>::new();
+        let mut ip_conn = super::super::tests_tokio::make_h2_conn().await;
+        ip_conn.remote_addr = Some(addr);
+        ip_conn.sans = Arc::from(["*.0.0.1".to_owned()]);
+        ip_pool.checkin(key("a.pool.test"), ip_conn);
+        assert!(
+            ip_pool
+                .checkout_coalesced("127.0.0.1", addr, &ProxyRoute::DIRECT)
+                .is_none(),
+            "IPv4 literal must never match a DNS wildcard SAN"
+        );
+        assert!(
+            wildcard_san_suffix(
+                &PoolOrigin::from_parts(Scheme::HTTPS, "127.0.0.1", Some(443)),
+                "127.0.0.1",
+            )
+            .is_none()
+        );
+        assert!(
+            wildcard_san_suffix(
+                &PoolOrigin::from_parts(Scheme::HTTPS, "example.com", Some(443)),
+                "example.com",
+            )
+            .is_none()
+        );
     }
 }

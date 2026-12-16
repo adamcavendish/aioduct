@@ -16,6 +16,13 @@ pub(crate) struct ProxyEndpoint {
 }
 
 impl ProxyEndpoint {
+    //= references/rfc/rfc9110.txt#section-9.3.6
+    //# CONNECT uses a special form of request target, unique to this method,
+    //# consisting of only the host and port number of the tunnel
+    //# destination, separated by a colon.  There is no default port; a
+    //# client MUST send the port number even if the CONNECT request is based
+    //# on a URI reference that contains an authority component with an
+    //# elided port (Section 4.1).
     fn new(authority: Authority, port: u16) -> Self {
         let raw_host = authority.host();
         let host = raw_host
@@ -244,6 +251,14 @@ mod tests {
         }
     }
 
+    //= references/rfc/rfc9110.txt#section-9.3.6
+    //= type=test
+    //# CONNECT uses a special form of request target, unique to this method,
+    //# consisting of only the host and port number of the tunnel
+    //# destination, separated by a colon.  There is no default port; a
+    //# client MUST send the port number even if the CONNECT request is based
+    //# on a URI reference that contains an authority component with an
+    //# elided port (Section 4.1).
     #[test]
     fn materializes_default_ports_and_ipv6_connect_targets() {
         let destination = destination("https://[2001:db8::1]/path");

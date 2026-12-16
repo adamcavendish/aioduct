@@ -183,6 +183,14 @@ mod tokio_tests {
         );
     }
 
+    //= references/rfc/rfc9110.txt#section-9.3.6
+    //= type=test
+    //# Any 2xx (Successful) response indicates that the sender (and all
+    //# inbound proxies) will switch to tunnel mode immediately after the
+    //# response header section; data received after that header section is
+    //# from the server identified by the request target.  Any response other
+    //# than a successful response indicates that the tunnel has not yet been
+    //# formed.
     #[tokio::test]
     async fn do_connect_handshake_rejects_non_2xx_boundaries() {
         for status in [300, 407, 500] {
@@ -195,6 +203,14 @@ mod tokio_tests {
         }
     }
 
+    //= references/rfc/rfc9110.txt#section-9.3.6
+    //= type=test
+    //# Any 2xx (Successful) response indicates that the sender (and all
+    //# inbound proxies) will switch to tunnel mode immediately after the
+    //# response header section; data received after that header section is
+    //# from the server identified by the request target.  Any response other
+    //# than a successful response indicates that the tunnel has not yet been
+    //# formed.
     #[tokio::test]
     async fn do_connect_handshake_leaves_first_tunnel_byte_unread() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -219,6 +235,42 @@ mod tokio_tests {
         inner.read_exact(&mut tunnel_byte).await.unwrap();
 
         assert_eq!(tunnel_byte, *b"X");
+    }
+
+    //= references/rfc/rfc9110.txt#section-9.3.6
+    //= type=test
+    //# A server MUST NOT send any Transfer-Encoding or Content-Length header
+    //# fields in a 2xx (Successful) response to CONNECT.  A client MUST
+    //# ignore any Content-Length or Transfer-Encoding header fields received
+    //# in a successful response to CONNECT.
+    #[tokio::test]
+    async fn do_connect_handshake_ignores_content_length_and_transfer_encoding_on_2xx() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        for framing_header in [
+            "Content-Length: 100\r\n",
+            "Transfer-Encoding: chunked\r\n",
+            "Content-Length: 42\r\nTransfer-Encoding: chunked\r\n",
+        ] {
+            let (client_io, mut server_io) = tokio::io::duplex(8192);
+            let response =
+                format!("HTTP/1.1 200 Connection Established\r\n{framing_header}\r\nTUNNEL");
+            tokio::spawn(async move {
+                let mut request = [0u8; 4096];
+                let _ = server_io.read(&mut request).await.unwrap();
+                server_io.write_all(response.as_bytes()).await.unwrap();
+            });
+
+            let proxy = crate::proxy::ProxyConfig::http("http://proxy:8080").unwrap();
+            let stream = crate::runtime::tokio_rt::TokioIo::new(client_io);
+            let stream = do_connect_handshake(stream, &proxy, "target.example.com:443")
+                .await
+                .unwrap();
+            let mut inner = stream.into_inner();
+            let mut tunnel_bytes = [0u8; 6];
+            inner.read_exact(&mut tunnel_bytes).await.unwrap();
+            assert_eq!(&tunnel_bytes, b"TUNNEL");
+        }
     }
 
     #[tokio::test]

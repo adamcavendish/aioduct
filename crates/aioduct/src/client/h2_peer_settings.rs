@@ -114,7 +114,7 @@ pub(super) fn observe_h2_frames<S>(
         H2PeerIo {
             stream,
             settings,
-            frames: GoAwayDetector::default(),
+            frames: PeerFrameObserver::default(),
             max_frame_size,
             driver: Some(driver),
         },
@@ -128,7 +128,7 @@ pub(super) fn observe_h2_frames<S>(
 pub(super) struct H2PeerIo<S> {
     stream: S,
     settings: Option<(SettingsFrameDetector, oneshot::Sender<bool>)>,
-    frames: GoAwayDetector,
+    frames: PeerFrameObserver,
     max_frame_size: usize,
     driver: Option<Arc<H2DriverState>>,
 }
@@ -170,10 +170,26 @@ impl<S: Read + Unpin> Read for H2PeerIo<S> {
         {
             let _ = sender.send(confirmed);
         }
-        if this.frames.observe(bytes, this.max_frame_size)
-            && let Some(driver) = this.driver.take()
-        {
-            driver.stop_admission();
+        if let Some(driver) = &this.driver {
+            let mut goaway = false;
+            this.frames
+                .observe(bytes, this.max_frame_size, |event| match event {
+                    PeerFrameEvent::Settings {
+                        enable_connect_protocol,
+                        invalid,
+                    } => {
+                        driver.record_peer_settings(enable_connect_protocol, invalid);
+                        if invalid {
+                            driver.stop_admission();
+                        }
+                    }
+                    PeerFrameEvent::GoAway => {
+                        goaway = true;
+                    }
+                });
+            if goaway && let Some(driver) = this.driver.take() {
+                driver.stop_admission();
+            }
         }
         // SAFETY: source.filled() reports exactly the initialized bytes the
         // inner reader supplied at the current position of this cursor.
@@ -182,18 +198,41 @@ impl<S: Read + Unpin> Read for H2PeerIo<S> {
     }
 }
 
-/// RFC 9113 sections 4.1 and 6.8. Only retain the nine-byte header, skip
-/// payloads by length and signal once the complete GOAWAY has arrived.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PeerFrameEvent {
+    Settings {
+        enable_connect_protocol: Option<bool>,
+        invalid: bool,
+    },
+    GoAway,
+}
+
+/// RFC 9113 sections 4.1, 6.5, and 6.8 plus RFC 8441 section 3.
+///
+/// Retains only the nine-byte header and a six-byte setting scratch buffer to
+/// observe server SETTINGS frames (`SETTINGS_ENABLE_CONNECT_PROTOCOL`) and
+/// connection-level GOAWAY frames across the lifetime of the HTTP/2 connection.
 #[derive(Default)]
-struct GoAwayDetector {
+struct PeerFrameObserver {
     header: [u8; FRAME_HEADER_LEN],
     header_len: usize,
     remaining: usize,
     goaway: bool,
+    settings: bool,
+    setting: [u8; SETTING_LEN],
+    setting_len: usize,
+    frame_enable_connect: Option<bool>,
+    frame_invalid_connect: bool,
+    enable_connect_seen_one: bool,
 }
 
-impl GoAwayDetector {
-    fn observe(&mut self, mut bytes: &[u8], max_frame_size: usize) -> bool {
+impl PeerFrameObserver {
+    fn observe(
+        &mut self,
+        mut bytes: &[u8],
+        max_frame_size: usize,
+        mut on_event: impl FnMut(PeerFrameEvent),
+    ) {
         while !bytes.is_empty() {
             if self.remaining == 0 {
                 let copied = bytes.len().min(FRAME_HEADER_LEN - self.header_len);
@@ -201,23 +240,98 @@ impl GoAwayDetector {
                     .copy_from_slice(&bytes[..copied]);
                 self.header_len += copied;
                 if self.header_len < FRAME_HEADER_LEN {
-                    return false;
+                    return;
                 }
                 bytes = &bytes[copied..];
                 self.header_len = 0;
                 self.remaining = frame_length(&self.header);
-                self.goaway = self.header[3] == GOAWAY_FRAME_TYPE
+                let frame_type = self.header[3];
+                let flags = self.header[4];
+                let id = stream_id(&self.header);
+                self.goaway = frame_type == GOAWAY_FRAME_TYPE
                     && (8..=max_frame_size).contains(&self.remaining)
-                    && stream_id(&self.header) == 0;
+                    && id == 0;
+                self.settings = frame_type == SETTINGS_FRAME_TYPE
+                    && (flags & SETTINGS_ACK_FLAG) == 0
+                    && id == 0
+                    && self.remaining <= max_frame_size
+                    && self.remaining.is_multiple_of(SETTING_LEN);
+                self.setting_len = 0;
+                self.frame_enable_connect = None;
+                self.frame_invalid_connect = false;
+                if self.settings && self.remaining == 0 {
+                    on_event(PeerFrameEvent::Settings {
+                        enable_connect_protocol: None,
+                        invalid: false,
+                    });
+                    self.settings = false;
+                }
+                continue;
             }
+
             let consumed = bytes.len().min(self.remaining);
+            if self.settings {
+                for &byte in &bytes[..consumed] {
+                    self.setting[self.setting_len] = byte;
+                    self.setting_len += 1;
+                    if self.setting_len == SETTING_LEN {
+                        self.observe_setting();
+                        self.setting_len = 0;
+                    }
+                }
+            }
             self.remaining -= consumed;
             bytes = &bytes[consumed..];
-            if self.goaway && self.remaining == 0 {
-                return true;
+            if self.remaining == 0 {
+                if self.settings {
+                    on_event(PeerFrameEvent::Settings {
+                        enable_connect_protocol: self.frame_enable_connect,
+                        invalid: self.frame_invalid_connect,
+                    });
+                    self.settings = false;
+                }
+                if self.goaway {
+                    on_event(PeerFrameEvent::GoAway);
+                    self.goaway = false;
+                }
             }
         }
-        false
+    }
+
+    //= references/rfc/rfc8441.txt#section-3
+    //# The new parameter name is SETTINGS_ENABLE_CONNECT_PROTOCOL.  The
+    //# value of the parameter MUST be 0 or 1.
+    //
+    //= references/rfc/rfc8441.txt#section-3
+    //# A sender MUST NOT send a SETTINGS_ENABLE_CONNECT_PROTOCOL parameter
+    //# with the value of 0 after previously sending a value of 1.
+    fn observe_setting(&mut self) {
+        let identifier = u16::from_be_bytes([self.setting[0], self.setting[1]]);
+        if identifier != SETTINGS_ENABLE_CONNECT_PROTOCOL {
+            return;
+        }
+        let value = u32::from_be_bytes([
+            self.setting[2],
+            self.setting[3],
+            self.setting[4],
+            self.setting[5],
+        ]);
+        match value {
+            0 => {
+                if self.enable_connect_seen_one {
+                    self.frame_invalid_connect = true;
+                } else {
+                    self.frame_enable_connect = Some(false);
+                }
+            }
+            1 => {
+                self.enable_connect_seen_one = true;
+                self.frame_enable_connect = Some(true);
+            }
+            _ => {
+                self.frame_invalid_connect = true;
+            }
+        }
     }
 }
 
@@ -366,10 +480,13 @@ impl SettingsFrameDetector {
             SETTINGS_MAX_FRAME_SIZE => (crate::http2::Http2Config::MIN_MAX_FRAME_SIZE
                 ..=crate::http2::Http2Config::MAX_MAX_FRAME_SIZE)
                 .contains(&value),
-            // RFC 8441 Section 3 restricts ENABLE_CONNECT_PROTOCOL to 0 or 1
-            // and forbids reverting to 0 after 1 has been observed. The
-            // initial frame can contain duplicate settings, so retain this
-            // connection-level state while processing every occurrence.
+            //= references/rfc/rfc8441.txt#section-3
+            //# The new parameter name is SETTINGS_ENABLE_CONNECT_PROTOCOL.  The
+            //# value of the parameter MUST be 0 or 1.
+            //
+            //= references/rfc/rfc8441.txt#section-3
+            //# A sender MUST NOT send a SETTINGS_ENABLE_CONNECT_PROTOCOL parameter
+            //# with the value of 0 after previously sending a value of 1.
             SETTINGS_ENABLE_CONNECT_PROTOCOL => match value {
                 0 => !self.enable_connect_protocol,
                 1 => {
@@ -397,15 +514,16 @@ mod tests {
     use hyper::rt::{Read, ReadBuf, ReadBufCursor};
 
     use super::{
-        GoAwayDetector, H2PeerSettingsRequirement, SettingsFrameDetector, observe_h2_frames,
+        H2PeerSettingsRequirement, PeerFrameEvent, PeerFrameObserver, SettingsFrameDetector,
+        observe_h2_frames,
     };
-    use crate::runtime::task_group::H2DriverState;
+    use crate::runtime::task_group::{H2DriverState, PeerConnectProtocolState};
 
     const GOAWAY: [u8; 17] = [0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
 
     #[test]
     fn goaway_requires_a_complete_connection_frame() {
-        let mut frames = GoAwayDetector::default();
+        let mut frames = PeerFrameObserver::default();
         // A DATA payload can contain what looks exactly like a GOAWAY.
         let data = [0, 0, 17, 0, 0, 0, 0, 0, 1];
         let mut stream_scoped = GOAWAY;
@@ -416,10 +534,84 @@ mod tests {
         padded[5] = 0x80; // The reserved bit does not form part of the stream ID.
         for frame in [&data[..], &GOAWAY, &stream_scoped, &short, &padded] {
             for byte in frame {
-                assert!(!frames.observe(std::slice::from_ref(byte), 16_384));
+                let mut seen_goaway = false;
+                frames.observe(std::slice::from_ref(byte), 16_384, |event| {
+                    if event == PeerFrameEvent::GoAway {
+                        seen_goaway = true;
+                    }
+                });
+                assert!(!seen_goaway);
             }
         }
-        assert!(frames.observe(&[42], 16_384));
+        let mut seen_goaway = false;
+        frames.observe(&[42], 16_384, |event| {
+            if event == PeerFrameEvent::GoAway {
+                seen_goaway = true;
+            }
+        });
+        assert!(seen_goaway);
+    }
+
+    //= references/rfc/rfc8441.txt#section-3
+    //= type=test
+    //# A sender MUST NOT send a SETTINGS_ENABLE_CONNECT_PROTOCOL parameter
+    //# with the value of 0 after previously sending a value of 1.
+    #[test]
+    fn peer_frame_observer_tracks_enable_connect_protocol_across_settings_frames() {
+        let driver = H2DriverState::default();
+        assert_eq!(
+            driver.peer_connect_protocol_state(),
+            PeerConnectProtocolState::Pending
+        );
+
+        let mut observer = PeerFrameObserver::default();
+        let empty = settings_frame(&[]);
+        observer.observe(&empty, 16_384, |event| {
+            if let PeerFrameEvent::Settings {
+                enable_connect_protocol,
+                invalid,
+            } = event
+            {
+                driver.record_peer_settings(enable_connect_protocol, invalid);
+            }
+        });
+        assert_eq!(
+            driver.peer_connect_protocol_state(),
+            PeerConnectProtocolState::Disabled
+        );
+
+        let enabled = settings_frame(&[(0x08, 1)]);
+        for byte in &enabled {
+            observer.observe(std::slice::from_ref(byte), 16_384, |event| {
+                if let PeerFrameEvent::Settings {
+                    enable_connect_protocol,
+                    invalid,
+                } = event
+                {
+                    driver.record_peer_settings(enable_connect_protocol, invalid);
+                }
+            });
+        }
+        assert_eq!(
+            driver.peer_connect_protocol_state(),
+            PeerConnectProtocolState::Enabled
+        );
+
+        // RFC 8441 §3: a subsequent SETTINGS reverting 1 -> 0 is invalid.
+        let reverted = settings_frame(&[(0x08, 0)]);
+        observer.observe(&reverted, 16_384, |event| {
+            if let PeerFrameEvent::Settings {
+                enable_connect_protocol,
+                invalid,
+            } = event
+            {
+                driver.record_peer_settings(enable_connect_protocol, invalid);
+            }
+        });
+        assert_eq!(
+            driver.peer_connect_protocol_state(),
+            PeerConnectProtocolState::Invalid
+        );
     }
 
     #[test]
@@ -576,6 +768,10 @@ mod tests {
     //# allowed frame size (2^24-1 or 16,777,215 octets), inclusive.
     //# Values outside this range MUST be treated as a connection error
     //# (Section 5.4.1) of type PROTOCOL_ERROR.
+    //= references/rfc/rfc8441.txt#section-3
+    //= type=test
+    //# The new parameter name is SETTINGS_ENABLE_CONNECT_PROTOCOL.  The
+    //# value of the parameter MUST be 0 or 1.
     #[test]
     fn validates_every_constrained_server_setting() {
         for invalid in [
@@ -611,6 +807,10 @@ mod tests {
         );
     }
 
+    //= references/rfc/rfc8441.txt#section-3
+    //= type=test
+    //# A sender MUST NOT send a SETTINGS_ENABLE_CONNECT_PROTOCOL parameter
+    //# with the value of 0 after previously sending a value of 1.
     #[test]
     fn duplicate_settings_are_processed_in_wire_order() {
         assert_eq!(

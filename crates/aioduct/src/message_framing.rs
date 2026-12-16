@@ -172,6 +172,12 @@ pub(crate) fn validate_response_content_length(
     //#     line that concludes the header fields.  A client MUST ignore any
     //#     Content-Length or Transfer-Encoding header fields received in
     //#     such a message.
+    //
+    //= references/rfc/rfc9110.txt#section-9.3.6
+    //# A server MUST NOT send any Transfer-Encoding or Content-Length header
+    //# fields in a 2xx (Successful) response to CONNECT.  A client MUST
+    //# ignore any Content-Length or Transfer-Encoding header fields received
+    //# in a successful response to CONNECT.
     if *request_method == http::Method::CONNECT && status.is_success() {
         headers.remove(CONTENT_LENGTH);
         headers.remove(TRANSFER_ENCODING);
