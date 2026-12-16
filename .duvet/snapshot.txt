@@ -101,6 +101,28 @@ SPECIFICATION: references/rfc/rfc1928.txt
     TEXT[implementation,test]:    request was either a BIND or a CONNECT, the client may now start
     TEXT[implementation,test]:    passing data.
 
+SPECIFICATION: references/rfc/rfc2046.txt
+  SECTION: [Common Syntax](#section-5.1.1)
+    TEXT[!MUST,implementation,test]:    The boundary delimiter MUST occur at the beginning of a line, i.e.,
+    TEXT[!MUST,implementation,test]:    following a CRLF, and the initial CRLF is considered to be attached
+    TEXT[!MUST,implementation,test]:    to the boundary delimiter line rather than part of the preceding
+    TEXT[!MUST,implementation,test]:    part.
+    TEXT[implementation,test]:    The boundary delimiter line following the last body part is a
+    TEXT[implementation,test]:    distinguished delimiter that indicates that no further body parts
+    TEXT[implementation,test]:    will follow.  Such a delimiter line is identical to the previous
+    TEXT[implementation,test]:    delimiter lines, with the addition of two more hyphens after the
+    TEXT[implementation,test]:    boundary parameter value.
+    TEXT[implementation,test]:    The only mandatory global parameter for the "multipart" media type is
+    TEXT[implementation,test]:    the boundary parameter, which consists of 1 to 70 characters from a
+    TEXT[implementation,test]:    set of characters known to be very robust through mail gateways, and
+    TEXT[implementation,test]:    NOT ending with white space.
+    TEXT[!MUST,implementation,test]:      transport-padding := *LWSP-char
+    TEXT[!MUST,implementation,test]:                           ; Composers MUST NOT generate
+    TEXT[!MUST,implementation,test]:                           ; non-zero length transport
+    TEXT[!MUST,implementation,test]:                           ; padding, but receivers MUST
+    TEXT[!MUST,implementation,test]:                           ; be able to handle padding
+    TEXT[!MUST,implementation,test]:                           ; added by message transports.
+
 SPECIFICATION: references/rfc/rfc2181.txt
   SECTION: [TTLs of RRs in an RRSet](#section-5.2)
     TEXT[!MUST,implementation,test]:    Consequently the use of differing TTLs in an RRSet is hereby
@@ -472,6 +494,49 @@ SPECIFICATION: references/rfc/rfc7239.txt
     TEXT[implementation,test]:    Note that an HTTP list allows white spaces to occur between the
     TEXT[implementation,test]:    identifiers, and the list may be split over multiple header fields.
 
+SPECIFICATION: references/rfc/rfc7578.txt
+  SECTION: ["Boundary" Parameter of multipart/form-data](#section-4.1)
+    TEXT[!MUST,implementation,test]:    As with other multipart types, the parts are delimited with a
+    TEXT[!MUST,implementation,test]:    boundary delimiter, constructed using CRLF, "--", and the value of
+    TEXT[!MUST,implementation,test]:    the "boundary" parameter.  The boundary is supplied as a "boundary"
+    TEXT[!MUST,implementation,test]:    parameter to the multipart/form-data type.  As noted in Section 5.1
+    TEXT[!MUST,implementation,test]:    of [RFC2046], the boundary delimiter MUST NOT appear inside any of
+    TEXT[!MUST,implementation,test]:    the encapsulated parts, and it is often necessary to enclose the
+    TEXT[!MUST,implementation,test]:    "boundary" parameter values in quotes in the Content-Type header
+    TEXT[!MUST,implementation,test]:    field.
+
+  SECTION: [Content-Disposition Header Field for Each Part](#section-4.2)
+    TEXT[!MUST,implementation,test]:    Each part MUST contain a Content-Disposition header field [RFC2183]
+    TEXT[!MUST,implementation,test]:    where the disposition type is "form-data".  The Content-Disposition
+    TEXT[!MUST,implementation,test]:    header field MUST also contain an additional parameter of "name"; the
+    TEXT[!MUST,implementation,test]:    value of the "name" parameter is the original field name from the
+    TEXT[!MUST,implementation,test]:    form (possibly encoded; see Section 5.1).
+    TEXT[!SHOULD,implementation,test]:    For form data that represents the content of a file, a name for the
+    TEXT[!SHOULD,implementation,test]:    file SHOULD be supplied as well, by using a "filename" parameter of
+    TEXT[!SHOULD,implementation,test]:    the Content-Disposition header field.
+    TEXT[!MUST,implementation,test]:    NOTE: The encoding method described in [RFC5987], which would add a
+    TEXT[!MUST,implementation,test]:    "filename*" parameter to the Content-Disposition header field, MUST
+    TEXT[!MUST,implementation,test]:    NOT be used.
+
+  SECTION: [Multiple Files for One Form Field](#section-4.3)
+    TEXT[!MUST,implementation,test]:    To match widely deployed implementations, multiple files MUST be sent
+    TEXT[!MUST,implementation,test]:    by supplying each file in a separate part but all with the same
+    TEXT[!MUST,implementation,test]:    "name" parameter.
+
+  SECTION: [Content-Type Header Field for Each Part](#section-4.4)
+    TEXT[!MAY,implementation,test]:    Each part MAY have an (optional) "Content-Type" header field, which
+    TEXT[!MAY,implementation,test]:    defaults to "text/plain".  If the contents of a file are to be sent,
+    TEXT[!MAY,implementation,test]:    the file data SHOULD be labeled with an appropriate media type, if
+    TEXT[!MAY,implementation,test]:    known, or "application/octet-stream".
+
+  SECTION: [Content-Transfer-Encoding Deprecated](#section-4.7)
+    TEXT[!SHOULD,implementation,test]:    Senders SHOULD NOT generate any parts with a Content-Transfer-
+    TEXT[!SHOULD,implementation,test]:    Encoding header field.
+
+  SECTION: [Ordered Fields and Duplicated Field Names](#section-5.2)
+    TEXT[!MUST,implementation,test]: Form parts with identical field names MUST NOT be
+    TEXT[!MUST,implementation,test]:    coalesced.
+
 SPECIFICATION: references/rfc/rfc7616.txt
   SECTION: [The WWW-Authenticate Response Header Field](#section-3.3)
     TEXT[!SHOULD,implementation,test]:       A string of data, specified by the server, that SHOULD be returned
@@ -626,6 +691,17 @@ SPECIFICATION: references/rfc/rfc8767.txt
     TEXT[implementation,test]:    unusable even for stale fallback, as it is not to be cached at all.
 
 SPECIFICATION: references/rfc/rfc9110.txt
+  SECTION: [Sender Requirements](#section-5.6.1.1)
+    TEXT[!MUST,implementation,test]:    In any production that uses the list construct, a sender MUST NOT
+    TEXT[!MUST,implementation,test]:    generate empty list elements.
+
+  SECTION: [Recipient Requirements](#section-5.6.1.2)
+    TEXT[!MUST,implementation,test]:    Empty elements do not contribute to the count of elements present.  A
+    TEXT[!MUST,implementation,test]:    recipient MUST parse and ignore a reasonable number of empty list
+    TEXT[!MUST,implementation,test]:    elements: enough to handle common mistakes by senders that merge
+    TEXT[!MUST,implementation,test]:    values, but not so much that they could be used as a denial-of-
+    TEXT[!MUST,implementation,test]:    service mechanism.
+
   SECTION: [Date/Time Formats](#section-5.6.7)
     TEXT[!MUST,implementation,test]:    A recipient that parses a timestamp value in an HTTP field MUST
     TEXT[!MUST,implementation,test]:    accept all three HTTP-date formats.
@@ -683,6 +759,36 @@ SPECIFICATION: references/rfc/rfc9110.txt
     TEXT[!MUST,implementation,test]:    the Connection header field (Section 7.6.1) to inform intermediaries
     TEXT[!MUST,implementation,test]:    not to forward this field.
 
+  SECTION: [Content-Encoding](#section-8.4)
+    TEXT[!MUST,implementation,test]:    If one or more encodings have been applied to a representation, the
+    TEXT[!MUST,implementation,test]:    sender that applied the encodings MUST generate a Content-Encoding
+    TEXT[!MUST,implementation,test]:    header field that lists the content codings in the order in which
+    TEXT[!MUST,implementation,test]:    they were applied.
+    TEXT[!SHOULD,implementation,test]: Note that the coding named "identity" is reserved
+    TEXT[!SHOULD,implementation,test]:    for its special role in Accept-Encoding and thus SHOULD NOT be
+    TEXT[!SHOULD,implementation,test]:    included.
+    TEXT[implementation,test]:    Unlike Transfer-Encoding (Section 6.1 of [HTTP/1.1]), the codings
+    TEXT[implementation,test]:    listed in Content-Encoding are a characteristic of the
+    TEXT[implementation,test]:    representation; the representation is defined in terms of the coded
+    TEXT[implementation,test]:    form, and all other metadata about the representation is about the
+    TEXT[implementation,test]:    coded form unless otherwise noted in the metadata definition.
+
+  SECTION: [Content Codings](#section-8.4.1)
+    TEXT[implementation,test]:    All content codings are case-insensitive and ought to be registered
+    TEXT[implementation,test]:    within the "HTTP Content Coding Registry", as described in
+    TEXT[implementation,test]:    Section 16.6
+
+  SECTION: [Deflate Coding](#section-8.4.1.2)
+    TEXT[implementation,test]:    The "deflate" coding is a "zlib" data format [RFC1950] containing a
+    TEXT[implementation,test]:    "deflate" compressed data stream [RFC1951] that uses a combination of
+    TEXT[implementation,test]:    the Lempel-Ziv (LZ77) compression algorithm and Huffman coding.
+
+  SECTION: [Gzip Coding](#section-8.4.1.3)
+    TEXT[!SHOULD,implementation,test]:    The "gzip" coding is an LZ77 coding with a 32-bit Cyclic Redundancy
+    TEXT[!SHOULD,implementation,test]:    Check (CRC) that is commonly produced by the gzip file compression
+    TEXT[!SHOULD,implementation,test]:    program [RFC1952].  A recipient SHOULD consider "x-gzip" to be
+    TEXT[!SHOULD,implementation,test]:    equivalent to "gzip".
+
   SECTION: [Location](#section-10.2.2)
     TEXT[!MUST,implementation,test]:    If the Location value provided in a 3xx (Redirection) response does
     TEXT[!MUST,implementation,test]:    not have a fragment component, a user agent MUST process the
@@ -697,6 +803,12 @@ SPECIFICATION: references/rfc/rfc9110.txt
     TEXT[implementation,test]:    A delay-seconds value is a non-negative decimal integer, representing
     TEXT[implementation,test]:    time in seconds.
     TEXT[implementation,test]:      delay-seconds  = 1*DIGIT
+
+  SECTION: [Accept-Encoding](#section-12.5.3)
+    TEXT[implementation,test]:    When sent by a user agent in a request, Accept-Encoding indicates the
+    TEXT[implementation,test]:    content codings acceptable in a response.
+    TEXT[implementation,test]:    An "identity" token is used as a synonym for "no encoding" in order
+    TEXT[implementation,test]:    to communicate when no encoding is preferred.
 
   SECTION: [Content-Range](#section-14.4)
     TEXT[!MUST,implementation,test]:    If a 206 (Partial Content) response contains a Content-Range header

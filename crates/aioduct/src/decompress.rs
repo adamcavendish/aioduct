@@ -56,6 +56,13 @@ impl AcceptEncoding {
     }
 
     pub fn header_value(&self) -> Option<HeaderValue> {
+        //= references/rfc/rfc9110.txt#section-12.5.3
+        //# When sent by a user agent in a request, Accept-Encoding indicates the
+        //# content codings acceptable in a response.
+        //
+        //= references/rfc/rfc9110.txt#section-5.6.1.1
+        //# In any production that uses the list construct, a sender MUST NOT
+        //# generate empty list elements.
         #[allow(unused_mut)]
         let mut parts: Vec<&str> = Vec::new();
 
@@ -132,15 +139,40 @@ pub(crate) fn set_accept_encoding(headers: &mut HeaderMap, accept: &AcceptEncodi
 /// Parse and normalize all `Content-Encoding` header values in application order.
 ///
 /// Combines multiple `Content-Encoding` header lines and comma-separated lists per
-/// RFC 9110 §5.3 and §8.4, trims whitespace, lowercases tokens, canonicalizes
-/// `"x-gzip"` to `"gzip"` (RFC 9110 §8.4.1.3), and drops empty entries and
-/// `"identity"`.
+/// RFC 9110 §5.3 and §8.4, trims HTTP OWS (`SP` / `HTAB`), lowercases tokens,
+/// canonicalizes `"x-gzip"` to `"gzip"` (RFC 9110 §8.4.1.3), and drops empty
+/// entries and `"identity"`.
 pub(crate) fn parse_content_encodings(headers: &HeaderMap) -> Vec<String> {
     let mut encodings = Vec::new();
     for value in headers.get_all(CONTENT_ENCODING) {
         let raw = String::from_utf8_lossy(value.as_bytes());
-        for token in raw.split(',').map(str::trim) {
+        for token in raw.split(',').map(|s| s.trim_matches([' ', '\t'])) {
+            //= references/rfc/rfc9110.txt#section-5.6.1.2
+            //# Empty elements do not contribute to the count of elements present.  A
+            //# recipient MUST parse and ignore a reasonable number of empty list
+            //# elements: enough to handle common mistakes by senders that merge
+            //# values, but not so much that they could be used as a denial-of-
+            //# service mechanism.
+            //
+            //= references/rfc/rfc9110.txt#section-8.4
+            //# Note that the coding named "identity" is reserved
+            //# for its special role in Accept-Encoding and thus SHOULD NOT be
+            //# included.
+            //
+            //= references/rfc/rfc9110.txt#section-12.5.3
+            //# An "identity" token is used as a synonym for "no encoding" in order
+            //# to communicate when no encoding is preferred.
             if !token.is_empty() && !token.eq_ignore_ascii_case("identity") {
+                //= references/rfc/rfc9110.txt#section-8.4.1
+                //# All content codings are case-insensitive and ought to be registered
+                //# within the "HTTP Content Coding Registry", as described in
+                //# Section 16.6
+                //
+                //= references/rfc/rfc9110.txt#section-8.4.1.3
+                //# The "gzip" coding is an LZ77 coding with a 32-bit Cyclic Redundancy
+                //# Check (CRC) that is commonly produced by the gzip file compression
+                //# program [RFC1952].  A recipient SHOULD consider "x-gzip" to be
+                //# equivalent to "gzip".
                 let normalized = if token.eq_ignore_ascii_case("x-gzip") {
                     "gzip".to_owned()
                 } else {
@@ -460,6 +492,10 @@ mod imp {
 
         #[cfg(feature = "deflate")]
         fn new_deflate(max_decoded_size: Option<u64>) -> Self {
+            //= references/rfc/rfc9110.txt#section-8.4.1.2
+            //# The "deflate" coding is a "zlib" data format [RFC1950] containing a
+            //# "deflate" compressed data stream [RFC1951] that uses a combination of
+            //# the Lempel-Ziv (LZ77) compression algorithm and Huffman coding.
             StreamDecoder::Deflate(flate2::write::ZlibDecoder::new(BoundedBuf::new(
                 max_decoded_size,
             )))
@@ -486,6 +522,7 @@ mod imp {
     pub struct DecompressBody<B> {
         body: B,
         decoder: Option<StreamDecoder>,
+        pending_trailers: Option<hyper::body::Frame<Bytes>>,
         finished: bool,
         has_data: bool,
     }
@@ -499,50 +536,68 @@ mod imp {
         type Error = AioductError;
 
         fn poll_frame(
-            mut self: Pin<&mut Self>,
+            self: Pin<&mut Self>,
             cx: &mut Context<'_>,
         ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, AioductError>>> {
-            if self.finished {
+            let this = self.get_mut();
+            if let Some(trailers) = this.pending_trailers.take() {
+                return Poll::Ready(Some(Ok(trailers)));
+            }
+            if this.finished {
                 return Poll::Ready(None);
             }
 
             loop {
-                match Pin::new(&mut self.body).poll_frame(cx) {
-                    Poll::Ready(Some(Ok(frame))) => {
-                        match frame.into_data() {
-                            Ok(data) => {
-                                if self.decoder.is_some() {
-                                    self.has_data = true;
-                                    // SAFETY: we just checked is_some() above and nothing
-                                    // removes the decoder between the check and this line.
-                                    #[allow(clippy::unwrap_used)]
-                                    let decoder = self.decoder.as_mut().unwrap();
-                                    if let Err(e) = decoder.write_chunk(&data) {
-                                        self.finished = true;
-                                        return Poll::Ready(Some(Err(e)));
-                                    }
-                                    let output = decoder.take_output();
-                                    if output.is_empty() {
-                                        continue;
-                                    }
-                                    return Poll::Ready(Some(Ok(hyper::body::Frame::data(
-                                        Bytes::from(output),
-                                    ))));
-                                } else {
-                                    return Poll::Ready(Some(Ok(hyper::body::Frame::data(data))));
+                match Pin::new(&mut this.body).poll_frame(cx) {
+                    Poll::Ready(Some(Ok(frame))) => match frame.into_data() {
+                        Ok(data) => {
+                            if let Some(decoder) = this.decoder.as_mut() {
+                                if data.is_empty() {
+                                    continue;
+                                }
+                                this.has_data = true;
+                                if let Err(e) = decoder.write_chunk(&data) {
+                                    this.finished = true;
+                                    return Poll::Ready(Some(Err(e)));
+                                }
+                                let output = decoder.take_output();
+                                if output.is_empty() {
+                                    continue;
+                                }
+                                return Poll::Ready(Some(Ok(hyper::body::Frame::data(
+                                    Bytes::from(output),
+                                ))));
+                            } else {
+                                return Poll::Ready(Some(Ok(hyper::body::Frame::data(data))));
+                            }
+                        }
+                        Err(trailers) => {
+                            if let Some(decoder) = this.decoder.take() {
+                                this.finished = true;
+                                if this.has_data {
+                                    return match decoder.finish() {
+                                        Ok(remaining) if !remaining.is_empty() => {
+                                            this.pending_trailers = Some(trailers);
+                                            Poll::Ready(Some(Ok(hyper::body::Frame::data(
+                                                Bytes::from(remaining),
+                                            ))))
+                                        }
+                                        Ok(_) => Poll::Ready(Some(Ok(trailers))),
+                                        Err(e) => Poll::Ready(Some(Err(e))),
+                                    };
                                 }
                             }
-                            Err(frame) => return Poll::Ready(Some(Ok(frame))),
+                            return Poll::Ready(Some(Ok(trailers)));
                         }
-                    }
+                    },
                     Poll::Ready(Some(Err(e))) => {
-                        self.finished = true;
+                        this.finished = true;
                         return Poll::Ready(Some(Err(e)));
                     }
                     Poll::Ready(None) => {
-                        self.finished = true;
-                        if let Some(decoder) = self.decoder.take() {
-                            if !self.has_data {
+                        this.finished = true;
+                        if let Some(decoder) = this.decoder.take() {
+                            if !this.has_data {
                                 return Poll::Ready(None);
                             }
                             return match decoder.finish() {
@@ -608,6 +663,11 @@ mod imp {
         let mut current_body = body;
         let mut decoded_count = 0;
 
+        //= references/rfc/rfc9110.txt#section-8.4
+        //# If one or more encodings have been applied to a representation, the
+        //# sender that applied the encodings MUST generate a Content-Encoding
+        //# header field that lists the content codings in the order in which
+        //# they were applied.
         for encoding in encodings.iter().rev() {
             match make_decoder(encoding, accept) {
                 Some(Ok(decoder)) => {
@@ -615,17 +675,23 @@ mod imp {
                     let decompress = DecompressBody {
                         body: current_body,
                         decoder: Some(decoder),
+                        pending_trailers: None,
                         finished: false,
                         has_data: false,
                     };
                     current_body = M::box_decompress_body(decompress);
                 }
-                Some(Err(_)) => return current_body,
-                None => break,
+                Some(Err(_)) | None => break,
             }
         }
 
         if decoded_count > 0 {
+            //= references/rfc/rfc9110.txt#section-8.4
+            //# Unlike Transfer-Encoding (Section 6.1 of [HTTP/1.1]), the codings
+            //# listed in Content-Encoding are a characteristic of the
+            //# representation; the representation is defined in terms of the coded
+            //# form, and all other metadata about the representation is about the
+            //# coded form unless otherwise noted in the metadata definition.
             headers.remove(CONTENT_LENGTH);
             if decoded_count >= encodings.len() {
                 headers.remove(CONTENT_ENCODING);
@@ -648,6 +714,11 @@ mod imp {
         const DECODE_CHUNK_SIZE: usize = 16 * 1024;
 
         let mut owned: Option<Vec<u8>> = None;
+        //= references/rfc/rfc9110.txt#section-8.4
+        //# If one or more encodings have been applied to a representation, the
+        //# sender that applied the encodings MUST generate a Content-Encoding
+        //# header field that lists the content codings in the order in which
+        //# they were applied.
         for encoding in encodings.iter().rev() {
             let input = owned.as_deref().unwrap_or(data);
             if input.is_empty() {
@@ -707,6 +778,17 @@ use imp::decompress_impl;
     feature = "zstd"
 ))]
 use imp::decompress_slice_impl;
+
+#[cfg(feature = "__fuzz")]
+#[doc(hidden)]
+#[allow(missing_docs)]
+pub(crate) mod fuzz_harness {
+    use http::HeaderMap;
+
+    pub fn parse_content_encodings(headers: &HeaderMap) -> Vec<String> {
+        super::parse_content_encodings(headers)
+    }
+}
 
 #[cfg(test)]
 mod tests;

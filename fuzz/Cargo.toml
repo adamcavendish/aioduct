@@ -155,3 +155,17 @@ path = "fuzz_targets/fuzz_dns_exchange_lookup.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "parse_multipart"
+path = "fuzz_targets/parse_multipart.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse_http_field"
+path = "fuzz_targets/parse_http_field.rs"
+test = false
+doc = false
+bench = false

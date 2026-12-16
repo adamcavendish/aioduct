@@ -1,0 +1,124 @@
+# Curated RFC 7578 (multipart/form-data) and RFC 2046 §5.1.1 (multipart common
+# syntax) requirements tracked by Duvet.
+# References point directly to the vendored canonical RFC texts in references/rfc/.
+
+[[spec]]
+target = "references/rfc/rfc7578.txt#section-4.1"
+level = "MUST"
+quote = '''
+As with other multipart types, the parts are delimited with a
+boundary delimiter, constructed using CRLF, "--", and the value of
+the "boundary" parameter.  The boundary is supplied as a "boundary"
+parameter to the multipart/form-data type.  As noted in Section 5.1
+of [RFC2046], the boundary delimiter MUST NOT appear inside any of
+the encapsulated parts, and it is often necessary to enclose the
+"boundary" parameter values in quotes in the Content-Type header
+field.
+'''
+
+[[spec]]
+target = "references/rfc/rfc7578.txt#section-4.2"
+level = "MUST"
+quote = '''
+Each part MUST contain a Content-Disposition header field [RFC2183]
+where the disposition type is "form-data".  The Content-Disposition
+header field MUST also contain an additional parameter of "name"; the
+value of the "name" parameter is the original field name from the
+form (possibly encoded; see Section 5.1).
+'''
+
+[[spec]]
+target = "references/rfc/rfc7578.txt#section-4.2"
+level = "SHOULD"
+quote = '''
+For form data that represents the content of a file, a name for the
+file SHOULD be supplied as well, by using a "filename" parameter of
+the Content-Disposition header field.
+'''
+
+[[spec]]
+target = "references/rfc/rfc7578.txt#section-4.2"
+level = "MUST"
+quote = '''
+NOTE: The encoding method described in [RFC5987], which would add a
+"filename*" parameter to the Content-Disposition header field, MUST
+NOT be used.
+'''
+
+[[spec]]
+target = "references/rfc/rfc7578.txt#section-4.3"
+level = "MUST"
+quote = '''
+To match widely deployed implementations, multiple files MUST be sent
+by supplying each file in a separate part but all with the same
+"name" parameter.
+'''
+
+[[spec]]
+target = "references/rfc/rfc7578.txt#section-4.4"
+level = "MAY"
+quote = '''
+Each part MAY have an (optional) "Content-Type" header field, which
+defaults to "text/plain".  If the contents of a file are to be sent,
+the file data SHOULD be labeled with an appropriate media type, if
+known, or "application/octet-stream".
+'''
+
+[[spec]]
+target = "references/rfc/rfc7578.txt#section-4.7"
+level = "SHOULD"
+quote = '''
+Senders SHOULD NOT generate any parts with a Content-Transfer-
+Encoding header field.
+'''
+
+[[spec]]
+target = "references/rfc/rfc7578.txt#section-5.2"
+level = "MUST"
+quote = '''
+Form parts with identical field names MUST NOT be
+coalesced.
+'''
+
+# Normative RFC 2046 boundary parameter syntax (1-70 bchars, not ending with space).
+[[spec]]
+target = "references/rfc/rfc2046.txt#section-5.1.1"
+quote = '''
+The only mandatory global parameter for the "multipart" media type is
+the boundary parameter, which consists of 1 to 70 characters from a
+set of characters known to be very robust through mail gateways, and
+NOT ending with white space.
+'''
+
+[[spec]]
+target = "references/rfc/rfc2046.txt#section-5.1.1"
+level = "MUST"
+quote = '''
+The boundary delimiter MUST occur at the beginning of a line, i.e.,
+following a CRLF, and the initial CRLF is considered to be attached
+to the boundary delimiter line rather than part of the preceding
+part.
+'''
+
+# Normative closing boundary delimiter syntax (`--boundary--`).
+[[spec]]
+target = "references/rfc/rfc2046.txt#section-5.1.1"
+quote = '''
+The boundary delimiter line following the last body part is a
+distinguished delimiter that indicates that no further body parts
+will follow.  Such a delimiter line is identical to the previous
+delimiter lines, with the addition of two more hyphens after the
+boundary parameter value.
+'''
+
+[[spec]]
+target = "references/rfc/rfc2046.txt#section-5.1.1"
+level = "MUST"
+quote = '''
+transport-padding := *LWSP-char
+                     ; Composers MUST NOT generate
+                     ; non-zero length transport
+                     ; padding, but receivers MUST
+                     ; be able to handle padding
+                     ; added by message transports.
+'''
