@@ -36,6 +36,12 @@ impl AddressFamily {
     /// family matching and canonicalized to IPv4 under [`AddressFamily::Ipv4Only`].
     /// Order within each family is preserved.
     pub(crate) fn apply(self, addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+        //= references/rfc/rfc8305.txt#section-2
+        //# Note that this document assumes that the preference policy for the
+        //# host destination address favors IPv6 over IPv4.  IPv6 has many
+        //# desirable properties designed to be improvements over IPv4 [RFC8200].
+        //# If the host is configured to have a different preference, the
+        //# recommendations in this document can be easily adapted.
         match self {
             AddressFamily::Any => addrs,
             AddressFamily::Ipv4Only => addrs
@@ -151,12 +157,15 @@ mod tests {
     // End-to-end ordering: `apply` then the Happy Eyeballs `interleave_addrs`.
     // This guards the real connect ordering, not just the resolver output —
     // `interleave_addrs` leads with the first address's family, so a `Prefer*`
-    // preference survives interleaving.
-    // End-to-end ordering: `apply` then the Happy Eyeballs `interleave_addrs`.
-    // This guards the real connect ordering, not just the resolver output —
-    // `interleave_addrs` leads with the first address's family, so a `Prefer*`
     // preference survives interleaving. Gated to non-wasm targets because the
     // `happy_eyeballs` module is native-only.
+    //= references/rfc/rfc8305.txt#section-2
+    //= type=test
+    //# Note that this document assumes that the preference policy for the
+    //# host destination address favors IPv6 over IPv4.  IPv6 has many
+    //# desirable properties designed to be improvements over IPv4 [RFC8200].
+    //# If the host is configured to have a different preference, the
+    //# recommendations in this document can be easily adapted.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn prefer_ipv4_survives_interleave() {
@@ -175,5 +184,26 @@ mod tests {
         let ordered = AddressFamily::PreferIpv6.apply(resolved);
         let interleaved = crate::happy_eyeballs::interleave_addrs(&ordered);
         assert_eq!(interleaved, vec![v6(1), v4(1), v6(2), v4(2)]);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn prefer_family_with_ipv4_mapped_ipv6_survives_interleave() {
+        let mapped1: SocketAddr = "[::ffff:192.0.2.1]:443".parse().unwrap();
+        let mapped2: SocketAddr = "[::ffff:192.0.2.2]:443".parse().unwrap();
+        let native1: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+        let native2: SocketAddr = "[2001:db8::2]:443".parse().unwrap();
+
+        let prefer_v4 = AddressFamily::PreferIpv4.apply(vec![native1, native2, mapped1, mapped2]);
+        assert_eq!(
+            crate::happy_eyeballs::interleave_addrs(&prefer_v4),
+            vec![mapped1, native1, mapped2, native2]
+        );
+
+        let prefer_v6 = AddressFamily::PreferIpv6.apply(vec![mapped1, mapped2, native1, native2]);
+        assert_eq!(
+            crate::happy_eyeballs::interleave_addrs(&prefer_v6),
+            vec![native1, mapped1, native2, mapped2]
+        );
     }
 }

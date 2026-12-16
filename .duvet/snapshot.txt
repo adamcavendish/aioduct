@@ -614,6 +614,71 @@ SPECIFICATION: references/rfc/rfc8288.txt
     TEXT[implementation,test]:    Link: <https://example.org/>; rel="start"
     TEXT[implementation,test]:    Link: <https://example.org/index>; rel="index"
 
+SPECIFICATION: references/rfc/rfc8305.txt
+  SECTION: [Overview](#section-2)
+    TEXT[implementation,test]:    Note that this document assumes that the preference policy for the
+    TEXT[implementation,test]:    host destination address favors IPv6 over IPv4.  IPv6 has many
+    TEXT[implementation,test]:    desirable properties designed to be improvements over IPv4 [RFC8200].
+    TEXT[implementation,test]:    If the host is configured to have a different preference, the
+    TEXT[implementation,test]:    recommendations in this document can be easily adapted.
+
+  SECTION: [Sorting Addresses](#section-4)
+    TEXT[implementation,test]: It is important that the ordered list involve all
+    TEXT[implementation,test]:    addresses from both families that have been received by this point,
+    TEXT[implementation,test]:    as this allows the client to get the racing effect of Happy Eyeballs
+    TEXT[implementation,test]:    for the entire list, not just the first IPv4 and first IPv6
+    TEXT[implementation,test]:    addresses.
+    TEXT[!SHOULD,implementation,test]:    Next, the client SHOULD modify the ordered list to interleave address
+    TEXT[!SHOULD,implementation,test]:    families.  Whichever address family is first in the list should be
+    TEXT[!SHOULD,implementation,test]:    followed by an address of the other address family; that is, if the
+    TEXT[!SHOULD,implementation,test]:    first address in the sorted list is IPv6, then the first IPv4 address
+    TEXT[!SHOULD,implementation,test]:    should be moved up in the list to be second in the list.
+
+  SECTION: [Connection Attempts](#section-5)
+    TEXT[!SHOULD,implementation,test]: In order
+    TEXT[!SHOULD,implementation,test]:    to avoid unreasonable network load, connection attempts SHOULD NOT be
+    TEXT[!SHOULD,implementation,test]:    made simultaneously.  Instead, one connection attempt to a single
+    TEXT[!SHOULD,implementation,test]:    address is started first, followed by the others in the list, one at
+    TEXT[!SHOULD,implementation,test]:    a time.  Starting a new connection attempt does not affect previous
+    TEXT[!SHOULD,implementation,test]:    attempts, as multiple connection attempts may occur in parallel.
+    TEXT[!SHOULD,implementation,test]:    Once one of the connection attempts succeeds (generally when the TCP
+    TEXT[!SHOULD,implementation,test]:    handshake completes), all other connections attempts that have not
+    TEXT[!SHOULD,implementation,test]:    yet succeeded SHOULD be canceled.
+    TEXT[!SHOULD,implementation,test]: Any address that was not yet
+    TEXT[!SHOULD,implementation,test]:    attempted as a connection SHOULD be ignored.
+    TEXT[implementation,test]:    A simple implementation can have a fixed delay for how long to wait
+    TEXT[implementation,test]:    before starting the next connection attempt.  This delay is referred
+    TEXT[implementation,test]:    to as the "Connection Attempt Delay".  One recommended value for a
+    TEXT[implementation,test]:    default delay is 250 milliseconds.
+    TEXT[!MUST,implementation,test]:    The Connection Attempt Delay MUST have a lower bound, especially if
+    TEXT[!MUST,implementation,test]:    it is computed using historical data.  More specifically, a
+    TEXT[!MUST,implementation,test]:    subsequent connection MUST NOT be started within 10 milliseconds of
+    TEXT[!MUST,implementation,test]:    the previous attempt.
+    TEXT[!SHOULD,implementation,test]: The Connection Attempt
+    TEXT[!SHOULD,implementation,test]:    Delay SHOULD have an upper bound, referred to as the "Maximum
+    TEXT[!SHOULD,implementation,test]:    Connection Attempt Delay".  The current recommended value is 2
+    TEXT[!SHOULD,implementation,test]:    seconds.
+
+  SECTION: [DNS Answer Changes during Happy Eyeballs Connection Setup](#section-6)
+    TEXT[!SHOULD,implementation,test]: If the removed address had not yet
+    TEXT[!SHOULD,implementation,test]:    had a connection attempt started, it SHOULD be removed from the list
+    TEXT[!SHOULD,implementation,test]:    of addresses to try.
+
+  SECTION: [Summary of Configurable Values](#section-8)
+    TEXT[implementation,test]:    o  First Address Family Count (Section 4): The number of addresses
+    TEXT[implementation,test]:       belonging to the first address family (such as IPv6) that should
+    TEXT[implementation,test]:       be attempted before attempting another address family.
+    TEXT[implementation,test]:       Recommended to be 1; 2 may be used to more aggressively favor a
+    TEXT[implementation,test]:       particular address family.
+    TEXT[implementation,test]:    o  Connection Attempt Delay (Section 5): The time to wait between
+    TEXT[implementation,test]:       connection attempts in the absence of RTT data.  Recommended to be
+    TEXT[implementation,test]:       250 milliseconds.
+    TEXT[!MUST,implementation,test]:    o  Minimum Connection Attempt Delay (Section 5): The minimum time to
+    TEXT[!MUST,implementation,test]:       wait between connection attempts.  Recommended to be 100
+    TEXT[!MUST,implementation,test]:       milliseconds.  MUST NOT be less than 10 milliseconds.
+    TEXT[implementation,test]:    o  Maximum Connection Attempt Delay (Section 5): The maximum time to
+    TEXT[implementation,test]:       wait between connection attempts.  Recommended to be 2 seconds.
+
 SPECIFICATION: references/rfc/rfc8767.txt
   SECTION: [Standards Action](#section-4)
     TEXT[!MAY,implementation,test]: If the data is

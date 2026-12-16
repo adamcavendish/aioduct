@@ -1,0 +1,134 @@
+# Curated RFC 8305 Happy Eyeballs Version 2 client requirements tracked by Duvet.
+# References point directly to the vendored canonical RFC text in references/rfc/.
+
+[[spec]]
+target = "references/rfc/rfc8305.txt#section-2"
+quote = '''
+Note that this document assumes that the preference policy for the
+host destination address favors IPv6 over IPv4.  IPv6 has many
+desirable properties designed to be improvements over IPv4 [RFC8200].
+If the host is configured to have a different preference, the
+recommendations in this document can be easily adapted.
+'''
+
+[[spec]]
+target = "references/rfc/rfc8305.txt#section-4"
+quote = '''
+It is important that the ordered list involve all
+addresses from both families that have been received by this point,
+as this allows the client to get the racing effect of Happy Eyeballs
+for the entire list, not just the first IPv4 and first IPv6
+addresses.
+'''
+
+[[spec]]
+target = "references/rfc/rfc8305.txt#section-4"
+level = "SHOULD"
+quote = '''
+Next, the client SHOULD modify the ordered list to interleave address
+families.  Whichever address family is first in the list should be
+followed by an address of the other address family; that is, if the
+first address in the sorted list is IPv6, then the first IPv4 address
+should be moved up in the list to be second in the list.
+'''
+
+[[spec]]
+target = "references/rfc/rfc8305.txt#section-5"
+level = "SHOULD"
+quote = '''
+In order
+to avoid unreasonable network load, connection attempts SHOULD NOT be
+made simultaneously.  Instead, one connection attempt to a single
+address is started first, followed by the others in the list, one at
+a time.  Starting a new connection attempt does not affect previous
+attempts, as multiple connection attempts may occur in parallel.
+'''
+
+[[spec]]
+target = "references/rfc/rfc8305.txt#section-5"
+level = "SHOULD"
+quote = '''
+Once one of the connection attempts succeeds (generally when the TCP
+handshake completes), all other connections attempts that have not
+yet succeeded SHOULD be canceled.
+'''
+
+[[spec]]
+target = "references/rfc/rfc8305.txt#section-5"
+level = "SHOULD"
+quote = '''
+Any address that was not yet
+attempted as a connection SHOULD be ignored.
+'''
+
+[[spec]]
+target = "references/rfc/rfc8305.txt#section-5"
+quote = '''
+A simple implementation can have a fixed delay for how long to wait
+before starting the next connection attempt.  This delay is referred
+to as the "Connection Attempt Delay".  One recommended value for a
+default delay is 250 milliseconds.
+'''
+
+[[spec]]
+target = "references/rfc/rfc8305.txt#section-5"
+level = "MUST"
+quote = '''
+The Connection Attempt Delay MUST have a lower bound, especially if
+it is computed using historical data.  More specifically, a
+subsequent connection MUST NOT be started within 10 milliseconds of
+the previous attempt.
+'''
+
+[[spec]]
+target = "references/rfc/rfc8305.txt#section-5"
+level = "SHOULD"
+quote = '''
+The Connection Attempt
+Delay SHOULD have an upper bound, referred to as the "Maximum
+Connection Attempt Delay".  The current recommended value is 2
+seconds.
+'''
+
+[[spec]]
+target = "references/rfc/rfc8305.txt#section-6"
+level = "SHOULD"
+quote = '''
+If the removed address had not yet
+had a connection attempt started, it SHOULD be removed from the list
+of addresses to try.
+'''
+
+[[spec]]
+target = "references/rfc/rfc8305.txt#section-8"
+quote = '''
+   o  First Address Family Count (Section 4): The number of addresses
+      belonging to the first address family (such as IPv6) that should
+      be attempted before attempting another address family.
+      Recommended to be 1; 2 may be used to more aggressively favor a
+      particular address family.
+'''
+
+[[spec]]
+target = "references/rfc/rfc8305.txt#section-8"
+quote = '''
+   o  Connection Attempt Delay (Section 5): The time to wait between
+      connection attempts in the absence of RTT data.  Recommended to be
+      250 milliseconds.
+'''
+
+[[spec]]
+target = "references/rfc/rfc8305.txt#section-8"
+level = "MUST"
+quote = '''
+   o  Minimum Connection Attempt Delay (Section 5): The minimum time to
+      wait between connection attempts.  Recommended to be 100
+      milliseconds.  MUST NOT be less than 10 milliseconds.
+'''
+
+[[spec]]
+target = "references/rfc/rfc8305.txt#section-8"
+quote = '''
+   o  Maximum Connection Attempt Delay (Section 5): The maximum time to
+      wait between connection attempts.  Recommended to be 2 seconds.
+'''
