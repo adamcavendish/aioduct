@@ -3,6 +3,9 @@ use std::sync::Arc;
 use http::header::HeaderMap;
 use http::{Method, StatusCode, Uri};
 
+use crate::error::AioductError;
+use crate::mode::{ExecutionMode, sealed::PreparedMessageSignatureToken};
+
 use super::component::{MessageSignatureComponentKind, MessageSignatureComponentTarget};
 use super::headers;
 use super::{
@@ -10,7 +13,6 @@ use super::{
     MessageSignatureError, MessageSignatureHeaders, MessageSignatureLocalAsyncSigner,
     MessageSignatureSigner,
 };
-use crate::error::AioductError;
 
 #[derive(Clone)]
 pub(crate) struct AutomaticMessageSignature {
@@ -181,6 +183,12 @@ impl AutomaticMessageSignature {
 }
 
 impl PreparedAutomaticMessageSignature {
+    pub(crate) async fn sign_for_mode<M: ExecutionMode>(
+        self,
+    ) -> Result<MessageSignatureHeaders, AioductError> {
+        M::sign_message_signature(PreparedMessageSignatureToken(self)).await
+    }
+
     pub(crate) async fn sign_send(self) -> Result<MessageSignatureHeaders, AioductError> {
         let signature = match self.signer {
             AutomaticMessageSignatureSigner::Sync(signer) => signer.sign(self.base.as_bytes())?,

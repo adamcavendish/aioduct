@@ -677,6 +677,12 @@ pub(crate) mod sealed {
     #[repr(transparent)]
     pub struct PendingUpgradeToken(pub(crate) crate::upgrade::PendingUpgrade);
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[repr(transparent)]
+    pub struct PreparedMessageSignatureToken(
+        pub(crate) crate::message_signatures::PreparedAutomaticMessageSignature,
+    );
+
     #[allow(async_fn_in_trait)]
     pub trait Sealed: Copy + 'static {
         type BoxBody: http_body::Body<Data = Bytes, Error = AioductError> + Unpin + 'static;
@@ -752,6 +758,24 @@ pub(crate) mod sealed {
         ) -> Self::BoxBody
         where
             Self: super::ExecutionMode;
+
+        #[cfg(not(target_arch = "wasm32"))]
+        fn run_forward_request_hook(
+            hook: Self::ForwardRequestHook,
+            parts: &mut http::request::Parts,
+        );
+
+        #[cfg(not(target_arch = "wasm32"))]
+        fn run_forward_response_hook(
+            hook: Self::ForwardResponseHook,
+            response: &mut crate::response::Response<crate::response::ResponseBody<Self>>,
+        ) where
+            Self: super::ExecutionMode;
+
+        #[cfg(not(target_arch = "wasm32"))]
+        async fn sign_message_signature(
+            prepared: PreparedMessageSignatureToken,
+        ) -> Result<crate::message_signatures::MessageSignatureHeaders, AioductError>;
 
         #[cfg(not(target_arch = "wasm32"))]
         fn lift_send_resolve(future: crate::runtime::SendResolveFuture) -> Self::ResolveFuture;
@@ -878,6 +902,31 @@ pub(crate) mod sealed {
             body: crate::forward::SanitizedForwardResponseBody<crate::response::ResponseBody<Self>>,
         ) -> Self::BoxBody {
             Box::pin(body)
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        #[inline]
+        fn run_forward_request_hook(
+            hook: Self::ForwardRequestHook,
+            parts: &mut http::request::Parts,
+        ) {
+            hook(parts);
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        #[inline]
+        fn run_forward_response_hook(
+            hook: Self::ForwardResponseHook,
+            response: &mut crate::response::Response<crate::response::ResponseBody<Self>>,
+        ) {
+            response.run_hook_preserving_upgrade(hook);
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        async fn sign_message_signature(
+            prepared: PreparedMessageSignatureToken,
+        ) -> Result<crate::message_signatures::MessageSignatureHeaders, AioductError> {
+            prepared.0.sign_send().await
         }
 
         #[cfg(not(target_arch = "wasm32"))]
@@ -1025,6 +1074,31 @@ pub(crate) mod sealed {
             body: crate::forward::SanitizedForwardResponseBody<crate::response::ResponseBody<Self>>,
         ) -> Self::BoxBody {
             Box::pin(body)
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        #[inline]
+        fn run_forward_request_hook(
+            hook: Self::ForwardRequestHook,
+            parts: &mut http::request::Parts,
+        ) {
+            hook(parts);
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        #[inline]
+        fn run_forward_response_hook(
+            hook: Self::ForwardResponseHook,
+            response: &mut crate::response::Response<crate::response::ResponseBody<Self>>,
+        ) {
+            response.run_hook_preserving_upgrade(hook);
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        async fn sign_message_signature(
+            prepared: PreparedMessageSignatureToken,
+        ) -> Result<crate::message_signatures::MessageSignatureHeaders, AioductError> {
+            prepared.0.sign_local().await
         }
 
         #[cfg(not(target_arch = "wasm32"))]
