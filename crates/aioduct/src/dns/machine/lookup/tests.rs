@@ -2671,3 +2671,121 @@ fn failover_config_builders_and_empty_source_edge_cases() {
         EndpointDiscoveryErrorKind::Permanent
     );
 }
+
+#[test]
+fn doh_age_header_reduces_positive_and_negative_cache_lifetimes() {
+    use crate::dns::config::NameServerProtocol;
+
+    let doh_server = NameServer::new(
+        "1.1.1.1:443".parse().unwrap(),
+        NameServerProtocol::DoH {
+            endpoint_url: "https://cloudflare-dns.com/dns-query".to_owned(),
+        },
+    );
+    let mut env = TestEnv::new(true)
+        .with_servers(vec![doh_server])
+        .with_cache_config(
+            DnsCacheConfig::default()
+                .with_max_entries(16)
+                .with_max_positive_ttl(Duration::from_secs(600))
+                .with_max_negative_ttl(Duration::from_secs(600))
+                .with_stale_grace(Duration::ZERO),
+        );
+
+    // 1. Positive A record (TTL=120) with Age=100 -> valid_until = t0 + 20s.
+    let mut q1 = endpoint_query("aged-pos.test.");
+    q1.address_family = AddressFamily::Ipv4Only;
+    let (mut m1, actions) = env.start_endpoints(q1.clone());
+    let sent1 = take_single_query(actions);
+    assert_eq!(sent1.message.header.id, 0);
+    let pkt1 = encode_reply(
+        &sent1.message,
+        Rcode::NoError,
+        false,
+        vec![a_rr("aged-pos.test.", 120, "192.0.2.10")],
+        Vec::new(),
+    );
+    m1.handle_event(
+        LookupEvent::ExchangeDohResponse {
+            id: sent1.id,
+            from: sent1.server.addr,
+            packet: &pkt1,
+            age_secs: 100,
+            now: env.now,
+        },
+        &mut env.cache,
+        &mut env.tracker,
+        &mut env.rng,
+    );
+    let ans1 = expect_single_answer_and_finish(drain_actions(&mut m1));
+    let expected_expiry = env.now + Duration::from_secs(20);
+    assert_eq!(ans1.valid_until, Some(expected_expiry));
+
+    // At t0 + 19s, cache hit returns the same valid_until without issuing a query.
+    env.now += Duration::from_secs(19);
+    let (_, cached_actions) = env.start_endpoints(q1.clone());
+    let ans1_cached = expect_single_answer_and_finish(cached_actions);
+    assert_eq!(ans1_cached.valid_until, Some(expected_expiry));
+
+    // At t0 + 21s, entry has expired and a new wire query is emitted.
+    env.now += Duration::from_secs(2);
+    let (_, miss_actions) = env.start_endpoints(q1);
+    let _ = take_single_query(miss_actions);
+
+    // 2. Positive A record (TTL=60) with Age=90 (Age >= TTL) returns address without caching.
+    let mut q2 = endpoint_query("aged-expired.test.");
+    q2.address_family = AddressFamily::Ipv4Only;
+    let (mut m2, actions) = env.start_endpoints(q2.clone());
+    let sent2 = take_single_query(actions);
+    let pkt2 = encode_reply(
+        &sent2.message,
+        Rcode::NoError,
+        false,
+        vec![a_rr("aged-expired.test.", 60, "192.0.2.11")],
+        Vec::new(),
+    );
+    m2.handle_event(
+        LookupEvent::ExchangeDohResponse {
+            id: sent2.id,
+            from: sent2.server.addr,
+            packet: &pkt2,
+            age_secs: 90,
+            now: env.now,
+        },
+        &mut env.cache,
+        &mut env.tracker,
+        &mut env.rng,
+    );
+    let ans2 = expect_single_answer_and_finish(drain_actions(&mut m2));
+    assert_eq!(ans2.valid_until, Some(env.now));
+    let (_, q2_again) = env.start_endpoints(q2);
+    let _ = take_single_query(q2_again);
+
+    // 3. Negative NXDOMAIN with enclosing SOA(ttl=180, min=100) and Age=40 -> valid_until = now + 60s.
+    let mut q3 = endpoint_query("aged-neg.test.");
+    q3.address_family = AddressFamily::Ipv4Only;
+    let (mut m3, actions) = env.start_endpoints(q3);
+    let sent3 = take_single_query(actions);
+    let pkt3 = encode_reply(
+        &sent3.message,
+        Rcode::NxDomain,
+        false,
+        Vec::new(),
+        vec![soa_rr("test.", 180, 100)],
+    );
+    m3.handle_event(
+        LookupEvent::ExchangeDohResponse {
+            id: sent3.id,
+            from: sent3.server.addr,
+            packet: &pkt3,
+            age_secs: 40,
+            now: env.now,
+        },
+        &mut env.cache,
+        &mut env.tracker,
+        &mut env.rng,
+    );
+    let ans3 = expect_single_answer_and_finish(drain_actions(&mut m3));
+    assert!(matches!(ans3.outcome, EndpointOutcome::NxDomain));
+    assert_eq!(ans3.valid_until, Some(env.now + Duration::from_secs(60)));
+}

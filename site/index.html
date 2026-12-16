@@ -157,19 +157,24 @@ println!(<em>"{}"</em>, response.status());</code></pre>
                     <h3>DNS</h3>
                     <div class="feature-group">
                         <label class="feature-checkbox">
-                            <input type="checkbox" name="feature" value="hickory-dns">
-                            <span class="feature-name">hickory-dns</span>
-                            <span class="feature-desc">Custom DNS resolver (requires Tokio)</span>
+                            <input type="checkbox" name="feature" value="dns">
+                            <span class="feature-name">dns</span>
+                            <span class="feature-desc">Built-in Sans-IO DNS resolver (all runtimes)</span>
                         </label>
                         <label class="feature-checkbox">
                             <input type="checkbox" name="feature" value="doh">
                             <span class="feature-name">doh</span>
-                            <span class="feature-desc">DNS-over-HTTPS</span>
+                            <span class="feature-desc">DNS-over-HTTPS (all runtimes, rustls)</span>
                         </label>
                         <label class="feature-checkbox">
                             <input type="checkbox" name="feature" value="dot">
                             <span class="feature-name">dot</span>
-                            <span class="feature-desc">DNS-over-TLS</span>
+                            <span class="feature-desc">DNS-over-TLS (all runtimes, rustls)</span>
+                        </label>
+                        <label class="feature-checkbox">
+                            <input type="checkbox" name="feature" value="hickory-dns">
+                            <span class="feature-name">hickory-dns</span>
+                            <span class="feature-desc">Hickory DNS resolver (requires Tokio)</span>
                         </label>
                     </div>
 

@@ -46,11 +46,35 @@ test("a homepage runtime replaces manual runtime selections and preserves other 
     assert.deepEqual(resolveFeatures(selected).features, new Set(["smol", "json", "blocking", "wasmtime"]));
 });
 
-test("Tokio follows Hickory dependencies without sticking to other runtimes", () => {
+test("DoT and DoH imply native dns and rustls without requiring Tokio", () => {
     const selected = new Set(["compio", "dot"]);
-    assert.deepEqual(resolveFeatures(selected).features, new Set(["compio", "dot", "hickory-dns", "tokio"]));
+    assert.deepEqual(
+        resolveFeatures(selected).features,
+        new Set(["compio", "dot", "dns", "rustls", "rustls-ring"]),
+    );
     setFeature(selected, "dot", false);
     assert.deepEqual(resolveFeatures(selected).features, new Set(["compio"]));
+
+    const dohSelected = new Set(["smol", "doh"]);
+    assert.deepEqual(
+        resolveFeatures(dohSelected).features,
+        new Set(["smol", "doh", "dns", "rustls", "rustls-ring"]),
+    );
+    setFeature(dohSelected, "rustls", false);
+    assert.deepEqual(resolveFeatures(dohSelected).features, new Set(["smol"]));
+
+    const bothSelected = new Set(["tokio", "dot", "doh"]);
+    assert.deepEqual(
+        resolveFeatures(bothSelected).features,
+        new Set(["tokio", "dot", "doh", "dns", "rustls", "rustls-ring"]),
+    );
+    setFeature(bothSelected, "dns", false);
+    assert.deepEqual(resolveFeatures(bothSelected).features, new Set(["tokio"]));
+
+    const hickory = new Set(["compio", "hickory-dns"]);
+    assert.deepEqual(resolveFeatures(hickory).features, new Set(["compio", "hickory-dns", "tokio"]));
+    setFeature(hickory, "hickory-dns", false);
+    assert.deepEqual(resolveFeatures(hickory).features, new Set(["compio"]));
 });
 
 test("the example follows runtime edits and ignores unrelated changes", () => {

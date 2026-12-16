@@ -1,0 +1,138 @@
+# Curated DNS-over-TLS (RFC 7858) and DNS-over-HTTPS (RFC 8484) protocol,
+# framing, caching, and privacy requirements tracked by Duvet.
+# References point directly to vendored canonical RFC texts in references/rfc/.
+
+[[spec]]
+target = "references/rfc/rfc7858.txt#section-3.1"
+level = "MUST"
+quote = '''
+By default, a DNS client desiring privacy from DNS over TLS from a
+particular server MUST establish a TCP connection to port 853 on the
+server, unless it has mutual agreement with its server to use a port
+other than port 853 for DNS over TLS.  Such another port MUST NOT be
+port 53 but MAY be from the "first-come, first-served" port range.
+'''
+
+[[spec]]
+target = "references/rfc/rfc7858.txt#section-3.1"
+level = "MUST"
+quote = '''
+The first data exchange on this TCP
+connection MUST be the client and server initiating a TLS handshake
+using the procedure described in [RFC5246].
+'''
+
+[[spec]]
+target = "references/rfc/rfc7858.txt#section-3.1"
+level = "MUST"
+quote = '''
+DNS clients MUST NOT send and DNS servers MUST NOT
+respond to cleartext DNS messages on any port used for DNS over TLS
+(including, for example, after a failed TLS handshake).
+'''
+
+[[spec]]
+target = "references/rfc/rfc7858.txt#section-3.3"
+level = "MUST"
+quote = '''
+All messages (requests and responses) in the established TLS session
+MUST use the two-octet length field described in Section 4.2.2 of
+[RFC1035].  For reasons of efficiency, DNS clients and servers SHOULD
+pass the two-octet length field, and the message described by that
+length field, to the TCP layer at the same time (e.g., in a single
+"write" system call) to make it more likely that all the data will be
+transmitted in a single TCP segment ([RFC7766], Section 8).
+'''
+
+[[spec]]
+target = "references/rfc/rfc7858.txt#section-3.3"
+level = "MUST"
+quote = '''
+Since pipelined responses can arrive out of order, clients MUST match
+responses to outstanding queries on the same TLS connection using the
+Message ID.  If the response contains a Question Section, the client
+MUST match the QNAME, QCLASS, and QTYPE fields.
+'''
+
+[[spec]]
+target = "references/rfc/rfc8484.txt#section-3"
+level = "MUST"
+quote = '''
+A DoH client MUST NOT use a different URI simply because it was
+discovered outside of the client's configuration (such as through
+HTTP/2 server push) or because a server offers an unsolicited
+response that appears to be a valid answer to a DNS query.
+'''
+
+[[spec]]
+target = "references/rfc/rfc8484.txt#section-4.1"
+quote = '''
+When using the POST method, the DNS query is included as the message
+body of the HTTP request, and the Content-Type request header field
+indicates the media type of the message.
+'''
+
+[[spec]]
+target = "references/rfc/rfc8484.txt#section-4.1"
+level = "SHOULD"
+quote = '''
+The DoH client SHOULD include an HTTP Accept request header field to
+indicate what type of content can be understood in response.
+'''
+
+[[spec]]
+target = "references/rfc/rfc8484.txt#section-4.1"
+level = "SHOULD"
+quote = '''
+In order to maximize HTTP cache friendliness, DoH clients using media
+formats that include the ID field from the DNS message header, such
+as "application/dns-message", SHOULD use a DNS ID of 0 in every DNS
+request.
+'''
+
+[[spec]]
+target = "references/rfc/rfc8484.txt#section-5"
+level = "MUST"
+quote = '''
+This protocol MUST be used with the https URI scheme [RFC7230].
+'''
+
+[[spec]]
+target = "references/rfc/rfc8484.txt#section-5.1"
+level = "MUST"
+quote = '''
+DoH clients MUST account for the Age response header field's value
+[RFC7234] when calculating the DNS TTL of a response.
+'''
+
+[[spec]]
+target = "references/rfc/rfc8484.txt#section-5.4"
+level = "MUST"
+quote = '''
+In order to maximize interoperability, DoH clients and DoH servers
+MUST support the "application/dns-message" media type.
+'''
+
+[[spec]]
+target = "references/rfc/rfc8484.txt#section-6"
+quote = '''
+This media type
+restricts the maximum size of the DNS message to 65535 bytes.
+'''
+
+[[spec]]
+target = "references/rfc/rfc8484.txt#section-6"
+level = "MUST"
+quote = '''
+When using the POST method, the data payload for this media type MUST
+NOT be encoded and is used directly as the HTTP message body.
+'''
+
+[[spec]]
+target = "references/rfc/rfc8484.txt#section-8.2"
+level = "SHOULD"
+quote = '''
+HTTP cookies SHOULD
+NOT be accepted by DOH clients unless they are explicitly required by
+a use case.
+'''

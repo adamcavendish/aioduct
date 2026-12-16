@@ -9,7 +9,13 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "doh")]
+mod doh;
+#[cfg(feature = "dot")]
+mod dot;
 mod engine;
+#[cfg(any(feature = "dot", feature = "doh"))]
+pub(crate) mod tls;
 mod transport;
 
 use std::any::TypeId;

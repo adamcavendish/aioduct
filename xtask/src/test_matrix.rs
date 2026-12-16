@@ -67,6 +67,8 @@ pub(crate) enum Capability {
     Blocking,
     Http3,
     Dns,
+    Dot,
+    Doh,
     HickoryDns,
     Json,
     Gzip,
@@ -85,6 +87,8 @@ impl Capability {
             Self::Blocking => "blocking",
             Self::Http3 => "http3",
             Self::Dns => "dns",
+            Self::Dot => "dot",
+            Self::Doh => "doh",
             Self::HickoryDns => "hickory_dns",
             Self::Json => "json",
             Self::Gzip => "gzip",
@@ -103,6 +107,8 @@ impl Capability {
             "blocking" => Some(Self::Blocking),
             "http3" => Some(Self::Http3),
             "dns" => Some(Self::Dns),
+            "dot" => Some(Self::Dot),
+            "doh" => Some(Self::Doh),
             "hickory_dns" => Some(Self::HickoryDns),
             "json" => Some(Self::Json),
             "gzip" => Some(Self::Gzip),
@@ -122,6 +128,8 @@ impl Capability {
             Self::Blocking => &["blocking"],
             Self::Http3 => &["http3", "rustls"],
             Self::Dns => &["dns"],
+            Self::Dot => &["dot"],
+            Self::Doh => &["doh"],
             Self::HickoryDns => &["hickory-dns"],
             Self::Json => &["json"],
             Self::Gzip => &["gzip"],
@@ -483,7 +491,8 @@ pub(crate) fn resolve_features(csv: &str) -> BTreeSet<String> {
         .collect();
 
     if features.contains("doh") || features.contains("dot") {
-        features.insert("hickory-dns".to_owned());
+        features.insert("dns".to_owned());
+        features.insert("rustls".to_owned());
     }
     if features.contains("hickory-dns") {
         features.insert("tokio".to_owned());
@@ -694,6 +703,22 @@ fn verify_matrix(
             if has_dns_suite && index.count_for(&dns_suite_key, *runtime, Capability::Dns) == 0 {
                 violations.push(format!(
                     "{dns_suite_key}: no runnable `contract::{runtime}::dns::*` tests discovered while `dns` is enabled"
+                ));
+            }
+            if Capability::Dot.is_enabled(&config.features)
+                && has_dns_suite
+                && index.count_for(&dns_suite_key, *runtime, Capability::Dot) == 0
+            {
+                violations.push(format!(
+                    "{dns_suite_key}: no runnable `contract::{runtime}::dot::*` tests discovered while `dot` is enabled"
+                ));
+            }
+            if Capability::Doh.is_enabled(&config.features)
+                && has_dns_suite
+                && index.count_for(&dns_suite_key, *runtime, Capability::Doh) == 0
+            {
+                violations.push(format!(
+                    "{dns_suite_key}: no runnable `contract::{runtime}::doh::*` tests discovered while `doh` is enabled"
                 ));
             }
         }
@@ -1207,11 +1232,47 @@ mod tests {
     }
 
     #[test]
+    fn catches_missing_dot_and_doh_suite_contract_tests() {
+        let mut config = all_runtimes_config();
+        config.features.insert("dns".to_owned());
+        config.features.insert("dot".to_owned());
+        config.features.insert("doh".to_owned());
+
+        let mut dns_only_suite = valid_full_list();
+        dns_only_suite.rust_suites.insert(
+            "aioduct::dns".to_owned(),
+            suite(&[
+                ("multi_runtime::contract::tokio::dns::resolve", false),
+                ("multi_runtime::contract::smol::dns::resolve", false),
+                ("multi_runtime::contract::compio::dns::resolve", false),
+            ]),
+        );
+        let violations = verify_matrix(&dns_only_suite, &config).unwrap_err();
+        for runtime in ["tokio", "smol", "compio"] {
+            assert!(
+                violations.iter().any(|msg| msg.contains("aioduct::dns:")
+                    && msg.contains(&format!("contract::{runtime}::dot::*"))),
+                "missing dot violation for `{runtime}` in {violations:?}"
+            );
+            assert!(
+                violations.iter().any(|msg| msg.contains("aioduct::dns:")
+                    && msg.contains(&format!("contract::{runtime}::doh::*"))),
+                "missing doh violation for `{runtime}` in {violations:?}"
+            );
+        }
+    }
+
+    #[test]
     fn resolves_aioduct_feature_implications() {
-        let features = resolve_features("doh,rustls-native-roots");
-        assert!(features.contains("hickory-dns"));
-        assert!(features.contains("tokio"));
+        let features = resolve_features("doh,dot");
+        assert!(features.contains("dns"));
         assert!(features.contains("rustls"));
+        assert!(!features.contains("hickory-dns"));
+        assert!(!features.contains("tokio"));
+
+        let hickory = resolve_features("hickory-dns,rustls-native-roots");
+        assert!(hickory.contains("tokio"));
+        assert!(hickory.contains("rustls"));
 
         let dns_only = resolve_features("dns");
         assert!(dns_only.contains("dns"));

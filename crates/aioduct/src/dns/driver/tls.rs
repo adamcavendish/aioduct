@@ -1,0 +1,452 @@
+//! Internal protocol-specific TLS configuration and handshake helpers for
+//! DNS-over-TLS (RFC 7858) and DNS-over-HTTPS (RFC 8484).
+//!
+//! Strictly `pub(crate)` / `pub(super)`: callers supply [`RustlsConnector`] on
+//! [`DnsResolver::with_tls`](crate::dns::DnsResolver::with_tls), and this module
+//! lazily derives ALPN-isolated `rustls::ClientConfig`s (`dot` for DoT;
+//! `h2`/`http/1.1` for DoH) while keeping plain UDP/TCP lookups free of TLS
+//! initialization cost.
+
+#![forbid(unsafe_code)]
+
+use std::io;
+use std::net::SocketAddr;
+use std::sync::{Arc, OnceLock};
+
+use super::transport::DnsTransport;
+use crate::dns::machine::exchange::ExchangeTransportError;
+use crate::tls::{RustlsConnector, TlsStream};
+
+#[cfg(feature = "dot")]
+pub(super) const DOT_ALPN: &[u8] = b"dot";
+#[cfg(feature = "doh")]
+pub(super) const H2_ALPN: &[u8] = b"h2";
+#[cfg(feature = "doh")]
+pub(super) const HTTP11_ALPN: &[u8] = b"http/1.1";
+
+/// Negotiated HTTP protocol version for a DNS-over-HTTPS TLS session.
+#[cfg(feature = "doh")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DohHttpVersion {
+    /// HTTP/1.1 over TLS (negotiated via `http/1.1` ALPN or no ALPN).
+    Http1,
+    /// HTTP/2 over TLS (negotiated via `h2` ALPN, RFC 8484 §5.2).
+    Http2,
+}
+
+/// Internal per-resolver TLS state deriving isolated `rustls::ClientConfig`s
+/// for DoT and DoH from an optional caller-supplied [`RustlsConnector`].
+pub(crate) struct DnsTlsConfig {
+    base: Option<Arc<rustls::ClientConfig>>,
+    #[cfg(feature = "dot")]
+    dot_config: OnceLock<Arc<rustls::ClientConfig>>,
+    #[cfg(feature = "doh")]
+    doh_config: OnceLock<Arc<rustls::ClientConfig>>,
+}
+
+impl DnsTlsConfig {
+    /// Lazily construct default WebPKI TLS configs only if an encrypted DNS
+    /// query is actually executed.
+    pub(crate) const fn default_lazy() -> Self {
+        Self {
+            base: None,
+            #[cfg(feature = "dot")]
+            dot_config: OnceLock::new(),
+            #[cfg(feature = "doh")]
+            doh_config: OnceLock::new(),
+        }
+    }
+
+    /// Derive protocol-specific DNS TLS configs from `connector`.
+    pub(crate) fn from_connector(connector: &RustlsConnector) -> Self {
+        Self {
+            base: Some(Arc::clone(connector.config())),
+            #[cfg(feature = "dot")]
+            dot_config: OnceLock::new(),
+            #[cfg(feature = "doh")]
+            doh_config: OnceLock::new(),
+        }
+    }
+
+    fn base_client_config(&self) -> Arc<rustls::ClientConfig> {
+        match &self.base {
+            Some(cfg) => Arc::clone(cfg),
+            None => Arc::clone(RustlsConnector::with_webpki_roots().config()),
+        }
+    }
+
+    /// Return the DoT-isolated `rustls::ClientConfig` advertising ONLY the
+    /// `dot` ALPN token (never HTTP ALPNs), with cross-protocol session
+    /// resumption and TLS 1.3 early data disabled and `check_selected_alpn`
+    /// enforced.
+    #[cfg(feature = "dot")]
+    pub(crate) fn dot_client_config(&self) -> Arc<rustls::ClientConfig> {
+        Arc::clone(self.dot_config.get_or_init(|| {
+            let base = self.base_client_config();
+            isolate_dns_client_config(&base, vec![DOT_ALPN.to_vec()])
+        }))
+    }
+
+    /// Return the DoH-isolated `rustls::ClientConfig` advertising HTTP ALPN
+    /// tokens (`h2`, `http/1.1` per RFC 8484 §5.2, or the caller's deduplicated
+    /// HTTP ALPN subset), stripping any non-HTTP ALPN tokens, with
+    /// cross-protocol session resumption and TLS 1.3 early data disabled and
+    /// `check_selected_alpn` enforced.
+    #[cfg(feature = "doh")]
+    pub(crate) fn doh_client_config(&self) -> Arc<rustls::ClientConfig> {
+        Arc::clone(self.doh_config.get_or_init(|| {
+            let base = self.base_client_config();
+            let mut http_alpns: Vec<Vec<u8>> = Vec::new();
+            for proto in &base.alpn_protocols {
+                if matches!(proto.as_slice(), H2_ALPN | HTTP11_ALPN) && !http_alpns.contains(proto)
+                {
+                    http_alpns.push(proto.clone());
+                }
+            }
+            let alpns = if http_alpns.is_empty() {
+                vec![H2_ALPN.to_vec(), HTTP11_ALPN.to_vec()]
+            } else {
+                http_alpns
+            };
+            isolate_dns_client_config(&base, alpns)
+        }))
+    }
+}
+
+fn isolate_dns_client_config(
+    base: &rustls::ClientConfig,
+    alpn_protocols: Vec<Vec<u8>>,
+) -> Arc<rustls::ClientConfig> {
+    let mut cfg = base.clone();
+    cfg.alpn_protocols = alpn_protocols;
+    cfg.check_selected_alpn = true;
+    cfg.enable_early_data = false;
+    // Isolate encrypted DNS from origin / cross-protocol TLS resumption stores
+    // (`ClientSessionMemoryCache` keys tickets solely by `ServerName`, ignoring
+    // port and ALPN — RFC 8484 §8.2).
+    cfg.resumption = rustls::client::Resumption::disabled();
+    Arc::new(cfg)
+}
+
+fn has_rustls_error_source(err: &io::Error) -> bool {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = err
+        .get_ref()
+        .map(|inner| inner as &(dyn std::error::Error + 'static));
+    while let Some(source) = cur {
+        if source.is::<rustls::Error>() {
+            return true;
+        }
+        cur = source.source();
+    }
+    false
+}
+
+/// Classify a TLS handshake `io::Error`, distinguishing genuine TLS/certificate/
+/// ALPN/SNI errors (`Tls`, permanent) from transient TCP peer drops or socket
+/// resets during handshake (`UnexpectedEof` / `Io`, transient).
+fn map_tls_handshake_error(err: io::Error) -> ExchangeTransportError {
+    if has_rustls_error_source(&err)
+        || matches!(
+            err.kind(),
+            io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput
+        )
+    {
+        ExchangeTransportError::Tls {
+            message: err.to_string(),
+        }
+    } else if err.kind() == io::ErrorKind::UnexpectedEof {
+        ExchangeTransportError::UnexpectedEof
+    } else {
+        ExchangeTransportError::Io {
+            message: err.to_string(),
+        }
+    }
+}
+
+/// Establish a TCP connection to `server_addr` on transport `T` and immediately
+/// complete a verified TLS handshake for `server_name` using `client_config`.
+///
+/// Never falls back to cleartext on failure.
+pub(super) async fn connect_dns_tls<T: DnsTransport>(
+    server_addr: SocketAddr,
+    server_name: &str,
+    client_config: Arc<rustls::ClientConfig>,
+) -> Result<TlsStream<T::TcpStream>, ExchangeTransportError> {
+    let tcp_stream =
+        T::tcp_connect(server_addr)
+            .await
+            .map_err(|err| ExchangeTransportError::Connect {
+                message: err.to_string(),
+            })?;
+
+    //= references/rfc/rfc7858.txt#section-3.1
+    //# The first data exchange on this TCP
+    //# connection MUST be the client and server initiating a TLS handshake
+    //# using the procedure described in [RFC5246].
+    //= references/rfc/rfc7858.txt#section-3.1
+    //# DNS clients MUST NOT send and DNS servers MUST NOT
+    //# respond to cleartext DNS messages on any port used for DNS over TLS
+    //# (including, for example, after a failed TLS handshake).
+    RustlsConnector::connect_with_config(client_config, server_name.to_owned(), tcp_stream)
+        .await
+        .map_err(map_tls_handshake_error)
+}
+
+/// Verify the ALPN protocol negotiated on a DoT TLS session.
+///
+/// Accepts `Some(b"dot")` or `None` (for servers that do not echo ALPN), and
+/// rejects any non-`dot` protocol token.
+#[cfg(feature = "dot")]
+pub(super) fn verify_dot_alpn(alpn: Option<&[u8]>) -> Result<(), ExchangeTransportError> {
+    match alpn {
+        None | Some(DOT_ALPN) => Ok(()),
+        Some(other) => Err(ExchangeTransportError::Tls {
+            message: format!(
+                "unexpected ALPN protocol `{}` negotiated for DNS-over-TLS",
+                String::from_utf8_lossy(other)
+            ),
+        }),
+    }
+}
+
+/// Verify the ALPN protocol negotiated on a DoH TLS session and select the
+/// matching HTTP protocol version (`h2` -> HTTP/2, `http/1.1` or absent ->
+/// HTTP/1.1; any other token is rejected).
+#[cfg(feature = "doh")]
+pub(super) fn verify_doh_alpn(
+    alpn: Option<&[u8]>,
+) -> Result<DohHttpVersion, ExchangeTransportError> {
+    match alpn {
+        Some(H2_ALPN) => Ok(DohHttpVersion::Http2),
+        None | Some(HTTP11_ALPN) => Ok(DohHttpVersion::Http1),
+        Some(other) => Err(ExchangeTransportError::Tls {
+            message: format!(
+                "unexpected ALPN protocol `{}` negotiated for DNS-over-HTTPS",
+                String::from_utf8_lossy(other)
+            ),
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(feature = "dot")]
+    #[test]
+    fn dot_client_config_sets_only_dot_alpn_and_strips_http_alpns() {
+        let default_tls = DnsTlsConfig::default_lazy();
+        let dot_default = default_tls.dot_client_config();
+        assert_eq!(dot_default.alpn_protocols, vec![b"dot".to_vec()]);
+        // Cached `OnceLock` returns the same `Arc`.
+        assert!(Arc::ptr_eq(&dot_default, &default_tls.dot_client_config()));
+
+        let mut connector = RustlsConnector::with_webpki_roots();
+        connector.config_mut().alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        connector.config_mut().enable_early_data = true;
+        connector.config_mut().check_selected_alpn = false;
+        let custom_tls = DnsTlsConfig::from_connector(&connector);
+        let dot_cfg = custom_tls.dot_client_config();
+        assert_eq!(dot_cfg.alpn_protocols, vec![b"dot".to_vec()]);
+        assert!(dot_cfg.check_selected_alpn);
+        assert!(!dot_cfg.enable_early_data);
+        assert_eq!(
+            format!("{:?}", dot_cfg.resumption),
+            format!("{:?}", rustls::client::Resumption::disabled())
+        );
+    }
+
+    #[cfg(feature = "doh")]
+    #[test]
+    fn doh_client_config_defaults_to_h2_http11_preserves_http_subset_and_strips_non_http() {
+        let default_tls = DnsTlsConfig::default_lazy();
+        let doh_default = default_tls.doh_client_config();
+        assert_eq!(
+            doh_default.alpn_protocols,
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+        );
+        assert!(doh_default.check_selected_alpn);
+        assert!(!doh_default.enable_early_data);
+        assert!(Arc::ptr_eq(&doh_default, &default_tls.doh_client_config()));
+
+        // Caller's HTTP/1.1-only subset is preserved while non-HTTP tokens are stripped,
+        // early data is disabled, check_selected_alpn is enforced, and resumption is isolated.
+        let mut h1_only = RustlsConnector::with_webpki_roots();
+        h1_only.config_mut().alpn_protocols =
+            vec![b"dot".to_vec(), b"http/1.1".to_vec(), b"http/1.1".to_vec()];
+        h1_only.config_mut().enable_early_data = true;
+        h1_only.config_mut().check_selected_alpn = false;
+        let custom_h1 = DnsTlsConfig::from_connector(&h1_only);
+        let doh_h1 = custom_h1.doh_client_config();
+        assert_eq!(doh_h1.alpn_protocols, vec![b"http/1.1".to_vec()]);
+        assert!(doh_h1.check_selected_alpn);
+        assert!(!doh_h1.enable_early_data);
+        assert_eq!(
+            format!("{:?}", doh_h1.resumption),
+            format!("{:?}", rustls::client::Resumption::disabled())
+        );
+
+        // Duplicate HTTP ALPNs are deduplicated preserving order.
+        let mut dup_http = RustlsConnector::with_webpki_roots();
+        dup_http.config_mut().alpn_protocols = vec![
+            b"h2".to_vec(),
+            b"dot".to_vec(),
+            b"h2".to_vec(),
+            b"http/1.1".to_vec(),
+            b"http/1.1".to_vec(),
+        ];
+        let custom_dup = DnsTlsConfig::from_connector(&dup_http);
+        assert_eq!(
+            custom_dup.doh_client_config().alpn_protocols,
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+        );
+
+        // If caller configured only non-HTTP ALPNs, fall back to standard DoH ALPNs.
+        let mut non_http = RustlsConnector::with_webpki_roots();
+        non_http.config_mut().alpn_protocols = vec![b"dot".to_vec()];
+        let custom_fallback = DnsTlsConfig::from_connector(&non_http);
+        assert_eq!(
+            custom_fallback.doh_client_config().alpn_protocols,
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+        );
+    }
+
+    #[cfg(feature = "dot")]
+    #[test]
+    fn verify_dot_alpn_accepts_dot_or_none_and_rejects_other() {
+        assert!(verify_dot_alpn(None).is_ok());
+        assert!(verify_dot_alpn(Some(b"dot")).is_ok());
+        let err = verify_dot_alpn(Some(b"h2")).unwrap_err();
+        assert!(matches!(
+            err,
+            ExchangeTransportError::Tls { ref message } if message.contains("h2")
+        ));
+    }
+
+    #[cfg(feature = "doh")]
+    #[test]
+    fn verify_doh_alpn_selects_http2_or_http1_and_rejects_other() {
+        assert_eq!(verify_doh_alpn(Some(b"h2")).unwrap(), DohHttpVersion::Http2);
+        assert_eq!(
+            verify_doh_alpn(Some(b"http/1.1")).unwrap(),
+            DohHttpVersion::Http1
+        );
+        assert_eq!(verify_doh_alpn(None).unwrap(), DohHttpVersion::Http1);
+        let err = verify_doh_alpn(Some(b"dot")).unwrap_err();
+        assert!(matches!(
+            err,
+            ExchangeTransportError::Tls { ref message } if message.contains("dot")
+        ));
+    }
+
+    #[test]
+    fn connect_dns_tls_maps_tcp_connect_failure_to_connect_error() {
+        use super::super::transport::AsyncIoTransport;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let tls = DnsTlsConfig::default_lazy();
+        #[cfg(feature = "dot")]
+        let cfg = tls.dot_client_config();
+        #[cfg(all(not(feature = "dot"), feature = "doh"))]
+        let cfg = tls.doh_client_config();
+
+        let err = match smol::block_on(connect_dns_tls::<AsyncIoTransport>(
+            closed_addr,
+            "dns.example.test",
+            cfg,
+        )) {
+            Ok(_) => panic!("expected TCP connect failure against closed port"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, ExchangeTransportError::Connect { .. }));
+    }
+
+    #[test]
+    fn map_tls_handshake_error_separates_transient_transport_drops_from_tls_failures() {
+        use super::super::transport::AsyncIoTransport;
+
+        // Raw EOF / socket reset without a rustls::Error source -> transient.
+        assert!(matches!(
+            map_tls_handshake_error(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "TLS handshake: peer closed connection"
+            )),
+            ExchangeTransportError::UnexpectedEof
+        ));
+        assert!(matches!(
+            map_tls_handshake_error(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "connection reset by peer"
+            )),
+            ExchangeTransportError::Io { .. }
+        ));
+
+        // Genuine rustls errors and InvalidData / InvalidInput -> permanent Tls.
+        assert!(matches!(
+            map_tls_handshake_error(io::Error::new(
+                io::ErrorKind::InvalidData,
+                rustls::Error::NoApplicationProtocol
+            )),
+            ExchangeTransportError::Tls { .. }
+        ));
+        assert!(matches!(
+            map_tls_handshake_error(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                rustls::Error::NoApplicationProtocol
+            )),
+            ExchangeTransportError::Tls { .. }
+        ));
+        assert!(matches!(
+            map_tls_handshake_error(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid DNS server name"
+            )),
+            ExchangeTransportError::Tls { .. }
+        ));
+
+        // Live loopback peer that accepts TCP and drops immediately before ServerHello -> UnexpectedEof.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peer = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                match listener.accept() {
+                    Ok((_sock, _)) => return,
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        if std::time::Instant::now() >= deadline {
+                            return;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                    Err(_) => return,
+                }
+            }
+        });
+        let tls = DnsTlsConfig::default_lazy();
+        #[cfg(feature = "dot")]
+        let cfg = tls.dot_client_config();
+        #[cfg(all(not(feature = "dot"), feature = "doh"))]
+        let cfg = tls.doh_client_config();
+
+        let live_err = match smol::block_on(connect_dns_tls::<AsyncIoTransport>(
+            addr,
+            "dns.example.test",
+            cfg,
+        )) {
+            Ok(_) => panic!("expected EOF when peer drops during TLS handshake"),
+            Err(err) => err,
+        };
+        peer.join().unwrap();
+        assert!(
+            matches!(
+                live_err,
+                ExchangeTransportError::UnexpectedEof | ExchangeTransportError::Io { .. }
+            ),
+            "expected transient EOF/Io on abrupt peer close during TLS handshake, got {live_err:?}"
+        );
+    }
+}

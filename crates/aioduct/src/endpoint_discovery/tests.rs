@@ -82,3 +82,60 @@ fn no_eligible_endpoints_is_not_a_retryable_discovery_failure() {
         assert!(!is_retryable_error(&error));
     }
 }
+
+#[test]
+fn encrypted_dns_transport_errors_classify_tls_permanent_and_http_by_status() {
+    let server = "127.0.0.1:853".parse().unwrap();
+    for (transport_err, expected, retry) in [
+        (
+            ExchangeTransportError::Tls {
+                message: "certificate verify failed".to_owned(),
+            },
+            EndpointDiscoveryErrorKind::Permanent,
+            false,
+        ),
+        (
+            ExchangeTransportError::Http {
+                status: Some(503),
+                message: "service unavailable".to_owned(),
+            },
+            EndpointDiscoveryErrorKind::Transient,
+            true,
+        ),
+        (
+            ExchangeTransportError::Http {
+                status: Some(429),
+                message: "too many requests".to_owned(),
+            },
+            EndpointDiscoveryErrorKind::Transient,
+            true,
+        ),
+        (
+            ExchangeTransportError::Http {
+                status: Some(400),
+                message: "bad request".to_owned(),
+            },
+            EndpointDiscoveryErrorKind::Permanent,
+            false,
+        ),
+        (
+            ExchangeTransportError::Http {
+                status: None,
+                message: "wrong content-type".to_owned(),
+            },
+            EndpointDiscoveryErrorKind::Permanent,
+            false,
+        ),
+    ] {
+        let source = AioductError::Other(Box::new(ExchangeError::AllServersFailed {
+            last_server: server,
+            last_failure: ServerFailureKind::Transport(transport_err),
+        }));
+        let error = discovery(source);
+        assert!(
+            matches!(error.inner(), Some(AioductError::EndpointDiscovery { kind, .. }) if *kind == expected),
+            "unexpected classification for {error:?}"
+        );
+        assert_eq!(is_retryable_error(&error), retry);
+    }
+}

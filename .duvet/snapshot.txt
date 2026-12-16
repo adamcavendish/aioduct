@@ -638,6 +638,33 @@ SPECIFICATION: references/rfc/rfc7838.txt
     TEXT[implementation,test]:    value invalidates and replaces all cached alternative services for
     TEXT[implementation,test]:    that origin.
 
+SPECIFICATION: references/rfc/rfc7858.txt
+  SECTION: [Session Initiation](#section-3.1)
+    TEXT[!MUST,implementation,test]:    By default, a DNS client desiring privacy from DNS over TLS from a
+    TEXT[!MUST,implementation,test]:    particular server MUST establish a TCP connection to port 853 on the
+    TEXT[!MUST,implementation,test]:    server, unless it has mutual agreement with its server to use a port
+    TEXT[!MUST,implementation,test]:    other than port 853 for DNS over TLS.  Such another port MUST NOT be
+    TEXT[!MUST,implementation,test]:    port 53 but MAY be from the "first-come, first-served" port range.
+    TEXT[!MUST,implementation,test]: The first data exchange on this TCP
+    TEXT[!MUST,implementation,test]:    connection MUST be the client and server initiating a TLS handshake
+    TEXT[!MUST,implementation,test]:    using the procedure described in [RFC5246].
+    TEXT[!MUST,implementation,test]: DNS clients MUST NOT send and DNS servers MUST NOT
+    TEXT[!MUST,implementation,test]:    respond to cleartext DNS messages on any port used for DNS over TLS
+    TEXT[!MUST,implementation,test]:    (including, for example, after a failed TLS handshake).
+
+  SECTION: [Transmitting and Receiving Messages](#section-3.3)
+    TEXT[!MUST,implementation,test]:    All messages (requests and responses) in the established TLS session
+    TEXT[!MUST,implementation,test]:    MUST use the two-octet length field described in Section 4.2.2 of
+    TEXT[!MUST,implementation,test]:    [RFC1035].  For reasons of efficiency, DNS clients and servers SHOULD
+    TEXT[!MUST,implementation,test]:    pass the two-octet length field, and the message described by that
+    TEXT[!MUST,implementation,test]:    length field, to the TCP layer at the same time (e.g., in a single
+    TEXT[!MUST,implementation,test]:    "write" system call) to make it more likely that all the data will be
+    TEXT[!MUST,implementation,test]:    transmitted in a single TCP segment ([RFC7766], Section 8).
+    TEXT[!MUST,implementation,test]:    Since pipelined responses can arrive out of order, clients MUST match
+    TEXT[!MUST,implementation,test]:    responses to outstanding queries on the same TLS connection using the
+    TEXT[!MUST,implementation,test]:    Message ID.  If the response contains a Question Section, the client
+    TEXT[!MUST,implementation,test]:    MUST match the QNAME, QCLASS, and QTYPE fields.
+
 SPECIFICATION: references/rfc/rfc8288.txt
   SECTION: [Target Attributes](#section-2.2)
     TEXT[!MUST,implementation,test]:    The names of target attributes SHOULD conform to the token rule, but
@@ -764,6 +791,46 @@ SPECIFICATION: references/rfc/rfc8441.txt
     TEXT[!MUST,implementation,test]:    o  On requests that contain the :protocol pseudo-header field, the
     TEXT[!MUST,implementation,test]:       :scheme and :path pseudo-header fields of the target URI (see
     TEXT[!MUST,implementation,test]:       Section 5) MUST also be included.
+
+SPECIFICATION: references/rfc/rfc8484.txt
+  SECTION: [Selection of DoH Server](#section-3)
+    TEXT[!MUST,implementation,test]:    A DoH client MUST NOT use a different URI simply because it was
+    TEXT[!MUST,implementation,test]:    discovered outside of the client's configuration (such as through
+    TEXT[!MUST,implementation,test]:    HTTP/2 server push) or because a server offers an unsolicited
+    TEXT[!MUST,implementation,test]:    response that appears to be a valid answer to a DNS query.
+
+  SECTION: [The HTTP Request](#section-4.1)
+    TEXT[implementation,test]:    When using the POST method, the DNS query is included as the message
+    TEXT[implementation,test]:    body of the HTTP request, and the Content-Type request header field
+    TEXT[implementation,test]:    indicates the media type of the message.
+    TEXT[!SHOULD,implementation,test]:    The DoH client SHOULD include an HTTP Accept request header field to
+    TEXT[!SHOULD,implementation,test]:    indicate what type of content can be understood in response.
+    TEXT[!SHOULD,implementation,test]:    In order to maximize HTTP cache friendliness, DoH clients using media
+    TEXT[!SHOULD,implementation,test]:    formats that include the ID field from the DNS message header, such
+    TEXT[!SHOULD,implementation,test]:    as "application/dns-message", SHOULD use a DNS ID of 0 in every DNS
+    TEXT[!SHOULD,implementation,test]:    request.
+
+  SECTION: [HTTP Integration](#section-5)
+    TEXT[!MUST,implementation,test]:    This protocol MUST be used with the https URI scheme [RFC7230].
+
+  SECTION: [Cache Interaction](#section-5.1)
+    TEXT[!MUST,implementation,test]:    DoH clients MUST account for the Age response header field's value
+    TEXT[!MUST,implementation,test]:    [RFC7234] when calculating the DNS TTL of a response.
+
+  SECTION: [Content Negotiation](#section-5.4)
+    TEXT[!MUST,implementation,test]:    In order to maximize interoperability, DoH clients and DoH servers
+    TEXT[!MUST,implementation,test]:    MUST support the "application/dns-message" media type.
+
+  SECTION: [Definition of the "application/dns-message" Media Type](#section-6)
+    TEXT[implementation,test]: This media type
+    TEXT[implementation,test]:    restricts the maximum size of the DNS message to 65535 bytes.
+    TEXT[!MUST,implementation,test]:    When using the POST method, the data payload for this media type MUST
+    TEXT[!MUST,implementation,test]:    NOT be encoded and is used directly as the HTTP message body.
+
+  SECTION: [In the Server](#section-8.2)
+    TEXT[!SHOULD,implementation,test]: HTTP cookies SHOULD
+    TEXT[!SHOULD,implementation,test]:    NOT be accepted by DOH clients unless they are explicitly required by
+    TEXT[!SHOULD,implementation,test]:    a use case.
 
 SPECIFICATION: references/rfc/rfc8767.txt
   SECTION: [Standards Action](#section-4)

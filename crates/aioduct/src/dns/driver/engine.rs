@@ -22,6 +22,12 @@ use parking_lot::Mutex;
 use pin_project_lite::pin_project;
 
 use super::GetrandomDnsRng;
+#[cfg(feature = "doh")]
+use super::doh::exchange_doh;
+#[cfg(feature = "dot")]
+use super::dot::exchange_dot;
+#[cfg(any(feature = "dot", feature = "doh"))]
+use super::tls::DnsTlsConfig;
 use super::transport::{DnsTransport, UDP_RECV_BUF_LEN};
 use crate::AioductError;
 use crate::dns::config::NameServer;
@@ -302,6 +308,8 @@ enum ExchangeStep<T: DnsTransport> {
         transport: QueryTransport,
         packet: Vec<u8>,
         deadline: Instant,
+        #[cfg(any(feature = "dot", feature = "doh"))]
+        tls: Arc<DnsTlsConfig>,
     },
     /// Continue receiving on the same connected ephemeral UDP socket and owned
     /// buffer after [`LookupMachine`] silently ignored a spoofed or malformed
@@ -324,10 +332,18 @@ enum ExchangeStepOutcome<T: DnsTransport> {
         len: usize,
         deadline: Instant,
     },
-    TcpPacket {
+    StreamPacket {
+        id: ExchangeId,
+        from: SocketAddr,
+        transport: QueryTransportKind,
+        packet: Vec<u8>,
+    },
+    #[cfg(feature = "doh")]
+    DohPacket {
         id: ExchangeId,
         from: SocketAddr,
         packet: Vec<u8>,
+        age_secs: u32,
     },
     Timeout {
         id: ExchangeId,
@@ -358,18 +374,41 @@ async fn run_exchange_step<T: DnsTransport>(step: ExchangeStep<T>) -> ExchangeSt
             transport,
             packet,
             deadline,
+            #[cfg(any(feature = "dot", feature = "doh"))]
+            tls,
         } => match transport {
             QueryTransport::Udp => run_udp_start::<T>(id, server.addr, packet, deadline).await,
             QueryTransport::Tcp => run_tcp_exchange::<T>(id, server.addr, packet, deadline).await,
-            QueryTransport::DoT { .. }
-            | QueryTransport::DoH { .. }
-            | QueryTransport::DoQ { .. }
-            | QueryTransport::Mdns => ExchangeStepOutcome::TransportError {
+            #[cfg(feature = "dot")]
+            QueryTransport::DoT { tls_server_name } => {
+                run_dot_exchange::<T>(id, server.addr, tls_server_name, packet, deadline, tls).await
+            }
+            #[cfg(not(feature = "dot"))]
+            QueryTransport::DoT { .. } => ExchangeStepOutcome::TransportError {
                 id,
                 server: server.addr,
-                transport: transport.kind(),
+                transport: QueryTransportKind::DoT,
                 error: ExchangeTransportError::Unsupported,
             },
+            #[cfg(feature = "doh")]
+            QueryTransport::DoH { endpoint_url } => {
+                run_doh_exchange::<T>(id, server.addr, endpoint_url, packet, deadline, tls).await
+            }
+            #[cfg(not(feature = "doh"))]
+            QueryTransport::DoH { .. } => ExchangeStepOutcome::TransportError {
+                id,
+                server: server.addr,
+                transport: QueryTransportKind::DoH,
+                error: ExchangeTransportError::Unsupported,
+            },
+            QueryTransport::DoQ { .. } | QueryTransport::Mdns => {
+                ExchangeStepOutcome::TransportError {
+                    id,
+                    server: server.addr,
+                    transport: transport.kind(),
+                    error: ExchangeTransportError::Unsupported,
+                }
+            }
         },
         ExchangeStep::ContinueUdp {
             id,
@@ -428,7 +467,7 @@ async fn recv_udp_resilient<T: DnsTransport>(
 /// avoiding platform-specific divergence where Unix silently routes `0.0.0.0`
 /// to loopback while Windows returns `WSAEADDRNOTAVAIL`.
 fn validate_server_target(server_addr: SocketAddr) -> Result<(), ExchangeTransportError> {
-    if server_addr.port() == 0 || server_addr.ip().is_unspecified() {
+    if server_addr.port() == 0 || server_addr.ip().to_canonical().is_unspecified() {
         return Err(ExchangeTransportError::Connect {
             message: format!("invalid DNS name server target `{server_addr}`"),
         });
@@ -564,15 +603,102 @@ async fn run_tcp_exchange<T: DnsTransport>(
     };
 
     match race_until_deadline::<T, _>(deadline, T::tcp_exchange(server_addr, framed)).await {
-        Some(Ok(response)) => ExchangeStepOutcome::TcpPacket {
+        Some(Ok(response)) => ExchangeStepOutcome::StreamPacket {
             id,
             from: server_addr,
+            transport: QueryTransportKind::Tcp,
             packet: response,
         },
         Some(Err(error)) => ExchangeStepOutcome::TransportError {
             id,
             server: server_addr,
             transport: QueryTransportKind::Tcp,
+            error,
+        },
+        None => ExchangeStepOutcome::Timeout { id },
+    }
+}
+
+#[cfg(feature = "dot")]
+async fn run_dot_exchange<T: DnsTransport>(
+    id: ExchangeId,
+    server_addr: SocketAddr,
+    tls_server_name: String,
+    packet: Vec<u8>,
+    deadline: Instant,
+    tls: Arc<DnsTlsConfig>,
+) -> ExchangeStepOutcome<T> {
+    if Instant::now() >= deadline {
+        return ExchangeStepOutcome::Timeout { id };
+    }
+    if let Err(error) = validate_server_target(server_addr) {
+        return ExchangeStepOutcome::TransportError {
+            id,
+            server: server_addr,
+            transport: QueryTransportKind::DoT,
+            error,
+        };
+    }
+
+    match race_until_deadline::<T, _>(
+        deadline,
+        exchange_dot::<T>(server_addr, &tls_server_name, &packet, &tls),
+    )
+    .await
+    {
+        Some(Ok(response)) => ExchangeStepOutcome::StreamPacket {
+            id,
+            from: server_addr,
+            transport: QueryTransportKind::DoT,
+            packet: response,
+        },
+        Some(Err(error)) => ExchangeStepOutcome::TransportError {
+            id,
+            server: server_addr,
+            transport: QueryTransportKind::DoT,
+            error,
+        },
+        None => ExchangeStepOutcome::Timeout { id },
+    }
+}
+
+#[cfg(feature = "doh")]
+async fn run_doh_exchange<T: DnsTransport>(
+    id: ExchangeId,
+    server_addr: SocketAddr,
+    endpoint_url: String,
+    packet: Vec<u8>,
+    deadline: Instant,
+    tls: Arc<DnsTlsConfig>,
+) -> ExchangeStepOutcome<T> {
+    if Instant::now() >= deadline {
+        return ExchangeStepOutcome::Timeout { id };
+    }
+    if let Err(error) = validate_server_target(server_addr) {
+        return ExchangeStepOutcome::TransportError {
+            id,
+            server: server_addr,
+            transport: QueryTransportKind::DoH,
+            error,
+        };
+    }
+
+    match race_until_deadline::<T, _>(
+        deadline,
+        exchange_doh::<T>(server_addr, &endpoint_url, &packet, &tls),
+    )
+    .await
+    {
+        Some(Ok(reply)) => ExchangeStepOutcome::DohPacket {
+            id,
+            from: server_addr,
+            packet: reply.packet,
+            age_secs: reply.age_secs,
+        },
+        Some(Err(error)) => ExchangeStepOutcome::TransportError {
+            id,
+            server: server_addr,
+            transport: QueryTransportKind::DoH,
             error,
         },
         None => ExchangeStepOutcome::Timeout { id },
@@ -676,6 +802,8 @@ async fn drive_lookup_machine_with_rng<T: DnsTransport>(
                             transport,
                             packet,
                             deadline,
+                            #[cfg(any(feature = "dot", feature = "doh"))]
+                            tls: Arc::clone(&state.tls),
                         })),
                     });
                 }
@@ -822,15 +950,43 @@ async fn drive_lookup_machine_with_rng<T: DnsTransport>(
                 }
                 continue;
             }
-            DriverWake::Exchange(ExchangeStepOutcome::TcpPacket { id, from, packet }) => {
+            DriverWake::Exchange(ExchangeStepOutcome::StreamPacket {
+                id,
+                from,
+                transport,
+                packet,
+            }) => {
                 consecutive_udp_continues = 0;
                 state.with_shared_state(|cache, tracker| {
                     machine.handle_event(
                         LookupEvent::ExchangeResponse {
                             id,
                             from,
-                            transport: QueryTransportKind::Tcp,
+                            transport,
                             packet: &packet,
+                            now: event_now,
+                        },
+                        cache,
+                        tracker,
+                        &mut rng,
+                    );
+                });
+            }
+            #[cfg(feature = "doh")]
+            DriverWake::Exchange(ExchangeStepOutcome::DohPacket {
+                id,
+                from,
+                packet,
+                age_secs,
+            }) => {
+                consecutive_udp_continues = 0;
+                state.with_shared_state(|cache, tracker| {
+                    machine.handle_event(
+                        LookupEvent::ExchangeDohResponse {
+                            id,
+                            from,
+                            packet: &packet,
+                            age_secs,
                             now: event_now,
                         },
                         cache,
@@ -914,6 +1070,8 @@ mod tests {
             cache: SharedDnsCache::new(DnsCacheConfig::default().with_max_entries(0)),
             tracker: SharedServerTracker::new(),
             machine_config: LookupMachineConfig::default(),
+            #[cfg(any(feature = "dot", feature = "doh"))]
+            tls: Arc::new(DnsTlsConfig::default_lazy()),
         })
     }
 
@@ -989,8 +1147,10 @@ mod tests {
             NameServer::udp("0.0.0.0:53".parse().unwrap()),
             NameServer::udp("127.0.0.1:0".parse().unwrap()),
             NameServer::udp("[::]:53".parse().unwrap()),
+            NameServer::udp("[::ffff:0.0.0.0]:53".parse().unwrap()),
             NameServer::tcp("0.0.0.0:53".parse().unwrap()),
             NameServer::tcp("127.0.0.1:0".parse().unwrap()),
+            NameServer::tcp("[::ffff:0.0.0.0]:53".parse().unwrap()),
         ] {
             let config = DnsConfig::from_name_servers([server])
                 .with_lookup_order([LookupSource::Dns])
@@ -1007,6 +1167,8 @@ mod tests {
                 cache: SharedDnsCache::new(DnsCacheConfig::default().with_max_entries(0)),
                 tracker: SharedServerTracker::new(),
                 machine_config: LookupMachineConfig::default(),
+                #[cfg(any(feature = "dot", feature = "doh"))]
+                tls: Arc::new(DnsTlsConfig::default_lazy()),
             });
 
             let res = smol::block_on(drive_lookup_machine::<AsyncIoTransport>(
@@ -1053,6 +1215,8 @@ mod tests {
             cache: SharedDnsCache::new(DnsCacheConfig::default().with_max_entries(0)),
             tracker: SharedServerTracker::new(),
             machine_config: LookupMachineConfig::default(),
+            #[cfg(any(feature = "dot", feature = "doh"))]
+            tls: Arc::new(DnsTlsConfig::default_lazy()),
         });
 
         // First query draws 1x u16 TXID + 1x u64 0x20 word (2 calls), then
@@ -1138,6 +1302,8 @@ mod tests {
             cache: SharedDnsCache::new(DnsCacheConfig::default().with_max_entries(0)),
             tracker: SharedServerTracker::new(),
             machine_config: LookupMachineConfig::default(),
+            #[cfg(any(feature = "dot", feature = "doh"))]
+            tls: Arc::new(DnsTlsConfig::default_lazy()),
         });
 
         let started = Instant::now();
@@ -1238,6 +1404,10 @@ mod tests {
     impl DnsTransport for ScriptedTransport {
         type UdpSocket = ScriptedUdpSocket;
         type Sleep = ScriptedSleep;
+        #[cfg(any(feature = "dot", feature = "doh"))]
+        type TcpStream = super::super::transport::AsyncIoTcpStream;
+        #[cfg(feature = "doh")]
+        type H2Exec = super::super::transport::SendInlineExecutor;
 
         fn sleep(duration: Duration) -> Self::Sleep {
             match SCRIPTED_CFG.with(std::cell::Cell::get).sleep {
@@ -1325,6 +1495,11 @@ mod tests {
         ) -> Result<Vec<u8>, ExchangeTransportError> {
             std::future::pending().await
         }
+
+        #[cfg(any(feature = "dot", feature = "doh"))]
+        async fn tcp_connect(_server: SocketAddr) -> io::Result<Self::TcpStream> {
+            std::future::pending().await
+        }
     }
 
     fn sample_exchange_id() -> ExchangeId {
@@ -1398,10 +1573,12 @@ mod tests {
         let id = sample_exchange_id();
         let server = NameServer::udp("127.0.0.1:5353".parse().unwrap());
         let deadline = Instant::now() + Duration::from_secs(2);
-        let transports = [
+        let transports = vec![
+            #[cfg(not(feature = "dot"))]
             QueryTransport::DoT {
                 tls_server_name: "dns.example".to_owned(),
             },
+            #[cfg(not(feature = "doh"))]
             QueryTransport::DoH {
                 endpoint_url: "https://dns.example/dns-query".to_owned(),
             },
@@ -1419,6 +1596,8 @@ mod tests {
                     transport,
                     packet: vec![0u8; 12],
                     deadline,
+                    #[cfg(any(feature = "dot", feature = "doh"))]
+                    tls: Arc::new(DnsTlsConfig::default_lazy()),
                 })
                 .await;
                 assert!(
@@ -1432,6 +1611,107 @@ mod tests {
                     ),
                     "expected Unsupported for {expected_kind:?}"
                 );
+            }
+        });
+    }
+
+    #[cfg(any(feature = "dot", feature = "doh"))]
+    #[test]
+    fn encrypted_dns_step_guards_past_deadline_invalid_target_and_connect_timeout() {
+        let id = sample_exchange_id();
+        let addr: SocketAddr = "127.0.0.1:8853".parse().unwrap();
+        let invalid: SocketAddr = "0.0.0.0:8853".parse().unwrap();
+        let past = Instant::now() - Duration::from_millis(5);
+        let future = Instant::now() + Duration::from_secs(2);
+        let tls = Arc::new(DnsTlsConfig::default_lazy());
+
+        smol::block_on(async {
+            #[cfg(feature = "dot")]
+            {
+                assert!(matches!(
+                    run_dot_exchange::<ScriptedTransport>(
+                        id,
+                        addr,
+                        "dns.example".to_owned(),
+                        vec![0u8; 12],
+                        past,
+                        Arc::clone(&tls),
+                    )
+                    .await,
+                    ExchangeStepOutcome::Timeout { .. }
+                ));
+                assert!(matches!(
+                    run_dot_exchange::<ScriptedTransport>(
+                        id,
+                        invalid,
+                        "dns.example".to_owned(),
+                        vec![0u8; 12],
+                        future,
+                        Arc::clone(&tls),
+                    )
+                    .await,
+                    ExchangeStepOutcome::TransportError {
+                        transport: QueryTransportKind::DoT,
+                        error: ExchangeTransportError::Connect { .. },
+                        ..
+                    }
+                ));
+                assert!(matches!(
+                    run_dot_exchange::<ScriptedTransport>(
+                        id,
+                        addr,
+                        "dns.example".to_owned(),
+                        vec![0u8; 12],
+                        Instant::now() + Duration::from_millis(15),
+                        Arc::clone(&tls),
+                    )
+                    .await,
+                    ExchangeStepOutcome::Timeout { .. }
+                ));
+            }
+
+            #[cfg(feature = "doh")]
+            {
+                assert!(matches!(
+                    run_doh_exchange::<ScriptedTransport>(
+                        id,
+                        addr,
+                        "https://dns.example/dns-query".to_owned(),
+                        vec![0u8; 12],
+                        past,
+                        Arc::clone(&tls),
+                    )
+                    .await,
+                    ExchangeStepOutcome::Timeout { .. }
+                ));
+                assert!(matches!(
+                    run_doh_exchange::<ScriptedTransport>(
+                        id,
+                        invalid,
+                        "https://dns.example/dns-query".to_owned(),
+                        vec![0u8; 12],
+                        future,
+                        Arc::clone(&tls),
+                    )
+                    .await,
+                    ExchangeStepOutcome::TransportError {
+                        transport: QueryTransportKind::DoH,
+                        error: ExchangeTransportError::Connect { .. },
+                        ..
+                    }
+                ));
+                assert!(matches!(
+                    run_doh_exchange::<ScriptedTransport>(
+                        id,
+                        addr,
+                        "https://dns.example/dns-query".to_owned(),
+                        vec![0u8; 12],
+                        Instant::now() + Duration::from_millis(15),
+                        Arc::clone(&tls),
+                    )
+                    .await,
+                    ExchangeStepOutcome::Timeout { .. }
+                ));
             }
         });
     }

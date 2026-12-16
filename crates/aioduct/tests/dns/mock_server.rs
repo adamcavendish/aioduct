@@ -23,6 +23,10 @@ pub(crate) const RCODE_BADVERS: u16 = 16;
 pub(crate) enum TransportKind {
     Udp,
     Tcp,
+    #[cfg(feature = "dot")]
+    Dot,
+    #[cfg(feature = "doh")]
+    Doh,
 }
 
 #[derive(Clone, Debug)]
@@ -76,7 +80,7 @@ impl ReplyGate {
         let _ = self.tx.send_replace(true);
     }
 
-    async fn wait(&self) {
+    pub(crate) async fn wait(&self) {
         let mut rx = self.tx.subscribe();
         let _ = rx.wait_for(|open| *open).await;
     }
@@ -228,7 +232,7 @@ impl MockReply {
         self
     }
 
-    fn encode(
+    pub(crate) fn encode(
         &self,
         query: &ParsedQuery,
         txid_override: Option<u16>,
@@ -541,7 +545,11 @@ fn flip_first_ascii_alpha(raw: &str) -> String {
         .collect()
 }
 
-fn parse_query(packet: &[u8], transport: TransportKind, peer: SocketAddr) -> Option<ParsedQuery> {
+pub(crate) fn parse_query(
+    packet: &[u8],
+    transport: TransportKind,
+    peer: SocketAddr,
+) -> Option<ParsedQuery> {
     if packet.len() < 12 {
         return None;
     }

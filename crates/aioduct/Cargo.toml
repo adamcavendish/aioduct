@@ -22,11 +22,11 @@ rustls-aws-lc-rs = ["rustls?/aws-lc-rs", "quinn?/rustls-aws-lc-rs"]
 rustls-native-roots = ["rustls", "dep:rustls-native-certs"]
 # Runtime-agnostic Sans-IO DNS resolver (UDP + TCP; works across tokio, smol, compio)
 dns = ["dep:getrandom"]
+# Runtime-agnostic Sans-IO DNS-over-HTTPS (RFC 8484) and DNS-over-TLS (RFC 7858)
+doh = ["dns", "rustls"]
+dot = ["dns", "rustls"]
 # Note: hickory-dns implies tokio (hickory-resolver requires tokio)
 hickory-dns = ["dep:hickory-resolver", "tokio"]
-# DoH/DoT: encrypted DNS via hickory-resolver's HTTPS/TLS transport
-doh = ["hickory-dns", "hickory-resolver/https-ring", "hickory-resolver/webpki-roots"]
-dot = ["hickory-dns", "hickory-resolver/tls-ring", "hickory-resolver/webpki-roots"]
 blocking = []
 tokio = ["dep:blocking", "dep:scoped-tls", "dep:tokio", "quinn?/runtime-tokio"]
 smol = ["dep:blocking", "dep:scoped-tls", "dep:smol", "dep:futures-io"]

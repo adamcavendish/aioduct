@@ -1,8 +1,18 @@
 #[cfg(all(
     any(feature = "tokio", feature = "smol", feature = "compio"),
+    any(feature = "dot", feature = "doh")
+))]
+mod encrypted;
+#[cfg(all(
+    any(feature = "tokio", feature = "smol", feature = "compio"),
     feature = "dns"
 ))]
 mod mock_server;
+#[cfg(all(
+    any(feature = "tokio", feature = "smol", feature = "compio"),
+    any(feature = "dot", feature = "doh")
+))]
+mod mock_tls_server;
 #[cfg(all(
     any(feature = "tokio", feature = "smol", feature = "compio"),
     feature = "dns"

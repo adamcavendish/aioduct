@@ -34,7 +34,11 @@ impl EndpointDiscoveryErrorKind {
                                 ServerFailureKind::Transport(
                                     ExchangeTransportError::Connect { .. }
                                     | ExchangeTransportError::Io { .. }
-                                    | ExchangeTransportError::UnexpectedEof,
+                                    | ExchangeTransportError::UnexpectedEof
+                                    | ExchangeTransportError::Http {
+                                        status: Some(429 | 500..=599),
+                                        ..
+                                    },
                                 ) => Self::Transient,
                                 _ => Self::Permanent,
                             }

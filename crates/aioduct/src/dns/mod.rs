@@ -1,7 +1,8 @@
 //! Runtime-agnostic Sans-IO DNS resolver and configuration types.
 //!
 //! Available on native targets when the `dns` Cargo feature is enabled. The
-//! resolver executes UDP and TCP queries natively on `tokio`, `smol`,
+//! resolver executes UDP, TCP, and (with the `dot` / `doh` features)
+//! DNS-over-TLS and DNS-over-HTTPS queries natively on `tokio`, `smol`,
 //! `compio`, and blocking clients without pulling in Tokio when another
 //! runtime is selected.
 

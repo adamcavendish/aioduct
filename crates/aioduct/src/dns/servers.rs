@@ -456,7 +456,12 @@ mod tests {
         let udp_trusted = NameServer::udp(addr).with_trust_negative_responses(true);
         let udp_untrusted = NameServer::udp(addr).with_trust_negative_responses(false);
         let tcp = NameServer::tcp(addr);
-        let dot = NameServer::dot(addr, "one.one.one.one".to_owned());
+        let dot = NameServer::new(
+            addr,
+            NameServerProtocol::DoT {
+                tls_server_name: "one.one.one.one".to_owned(),
+            },
+        );
 
         let mut tracker = ServerTracker::new();
         tracker.record_failure(&udp_trusted, t0);

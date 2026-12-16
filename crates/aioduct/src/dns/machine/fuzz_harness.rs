@@ -451,7 +451,13 @@ pub fn check_raw_exchange_and_lookup(data: &[u8]) -> Result<(), String> {
 
                         let expected_valid = decode_message(payload, WireMode::Unicast)
                             .ok()
-                            .is_some_and(|msg| response_matches_for_mode(&query, &msg, use_0x20));
+                            .is_some_and(|msg| {
+                                response_matches_for_mode(
+                                    &query,
+                                    &msg,
+                                    enforce_0x20_for_transport(use_0x20, &transport),
+                                )
+                            });
 
                         let res = machine.handle_event(
                             ExchangeEvent::Response {
@@ -846,7 +852,7 @@ pub fn check_structured_exchange(input: StructuredExchangeInput) -> Result<(), S
                         decode_message(&packet, WireMode::Unicast).map_err(|err| {
                             format!("ExchangeMachine emitted invalid wire query: {err}")
                         })?;
-                    verify_outbound_query(&decoded_query, &qname, qtype, &cfg)?;
+                    verify_outbound_query(&decoded_query, &transport, &qname, qtype, &cfg)?;
 
                     let edns0_used = decoded_query.edns.is_some();
                     let (edns0_retried, tcp_fallback_used) = if next_is_same_attempt_retry {
@@ -1027,7 +1033,11 @@ pub fn check_structured_exchange(input: StructuredExchangeInput) -> Result<(), S
                         if !*forged_ip
                             && !*wrong_transport
                             && let Ok(msg) = decode_message(wire, WireMode::Unicast)
-                            && response_matches_for_mode(&cur.query, &msg, cfg.use_0x20)
+                            && response_matches_for_mode(
+                                &cur.query,
+                                &msg,
+                                enforce_0x20_for_transport(cfg.use_0x20, &cur.transport),
+                            )
                         {
                             let eff_rcode = msg.rcode();
                             let is_edns_retry = cur.edns0_used
@@ -1114,7 +1124,8 @@ pub fn check_structured_exchange(input: StructuredExchangeInput) -> Result<(), S
                         || *tamper_qclass
                         || *qr_false
                         || *tamper_opcode
-                        || (cfg.use_0x20 && case_actually_flipped);
+                        || (enforce_0x20_for_transport(cfg.use_0x20, &cur.transport)
+                            && case_actually_flipped);
 
                     let decoded_for_check = decode_message(&wire, WireMode::Unicast).ok();
                     let is_untrusted_negative_candidate = !peer_mismatch
@@ -1187,7 +1198,7 @@ pub fn check_structured_exchange(input: StructuredExchangeInput) -> Result<(), S
                                             response_matches_for_mode(
                                                 q,
                                                 &resp.message,
-                                                cfg.use_0x20,
+                                                enforce_0x20_for_transport(cfg.use_0x20, tr),
                                             ) && resp.used_tcp == (*tr == QueryTransport::Tcp)
                                                 && resp.edns0_used == *edns
                                         },
@@ -1286,8 +1297,11 @@ pub fn check_structured_exchange(input: StructuredExchangeInput) -> Result<(), S
                                 && fallback_negative_query
                                     .as_ref()
                                     .is_some_and(|(q, tr, edns)| {
-                                        response_matches_for_mode(q, &resp.message, cfg.use_0x20)
-                                            && resp.used_tcp == (*tr == QueryTransport::Tcp)
+                                        response_matches_for_mode(
+                                            q,
+                                            &resp.message,
+                                            enforce_0x20_for_transport(cfg.use_0x20, tr),
+                                        ) && resp.used_tcp == (*tr == QueryTransport::Tcp)
                                             && resp.edns0_used == *edns
                                     });
                             if !valid_fallback {
@@ -2203,12 +2217,19 @@ fn verify_permutation(order: &[usize], len: usize) -> Result<(), String> {
 
 fn verify_outbound_query(
     query: &Message,
+    transport: &QueryTransport,
     expected_name: &Name,
     expected_qtype: RecordType,
     cfg: &ExchangeConfig,
 ) -> Result<(), String> {
     if query.header.qr {
         return Err("outbound query had QR=1".to_owned());
+    }
+    if matches!(transport, QueryTransport::DoH { .. }) && query.header.id != 0 {
+        return Err(format!(
+            "outbound DoH query had non-zero ID {} (RFC 8484 §4.1)",
+            query.header.id
+        ));
     }
     if !query.header.rd {
         return Err("outbound query missing RD=1".to_owned());
@@ -2226,8 +2247,9 @@ fn verify_outbound_query(
     if !q.qname.eq_ignore_ascii_case(expected_name) {
         return Err("outbound query QNAME mismatch".to_owned());
     }
-    if !cfg.use_0x20 && !q.qname.eq_exact_case(expected_name) {
-        return Err("outbound query altered case despite use_0x20=false".to_owned());
+    if !enforce_0x20_for_transport(cfg.use_0x20, transport) && !q.qname.eq_exact_case(expected_name)
+    {
+        return Err("outbound query altered case despite 0x20 disabled for transport".to_owned());
     }
     if q.qtype != expected_qtype || q.qclass != DnsClass::In {
         return Err("outbound query QTYPE/QCLASS mismatch".to_owned());
@@ -2263,13 +2285,13 @@ fn verify_completed_exchange_response(
     }
 
     let matches_active = active.is_some_and(|(q, tr, edns)| {
-        response_matches_for_mode(q, &resp.message, use_0x20)
+        response_matches_for_mode(q, &resp.message, enforce_0x20_for_transport(use_0x20, tr))
             && resp.used_tcp == (*tr == QueryTransport::Tcp)
             && resp.edns0_used == edns
     });
     let matches_fallback = !resp.server.trust_negative_responses
         && fallback.is_some_and(|(q, tr, edns)| {
-            response_matches_for_mode(q, &resp.message, use_0x20)
+            response_matches_for_mode(q, &resp.message, enforce_0x20_for_transport(use_0x20, tr))
                 && resp.used_tcp == (*tr == QueryTransport::Tcp)
                 && resp.edns0_used == edns
         });
@@ -2278,6 +2300,10 @@ fn verify_completed_exchange_response(
         return Err("accepted ExchangeResponse did not match active or fallback query".to_owned());
     }
     Ok(())
+}
+
+fn enforce_0x20_for_transport(use_0x20: bool, transport: &QueryTransport) -> bool {
+    use_0x20 && !matches!(transport, QueryTransport::DoH { .. })
 }
 
 fn response_matches_for_mode(query: &Message, response: &Message, enforce_0x20: bool) -> bool {
@@ -3084,7 +3110,7 @@ fn other_transport(kind: QueryTransportKind) -> QueryTransportKind {
 }
 
 fn transport_error_from_u8(kind: u8) -> ExchangeTransportError {
-    match kind % 5 {
+    match kind % 7 {
         0 => ExchangeTransportError::Connect {
             message: "refused".to_owned(),
         },
@@ -3094,6 +3120,13 @@ fn transport_error_from_u8(kind: u8) -> ExchangeTransportError {
         2 => ExchangeTransportError::UnexpectedEof,
         3 => ExchangeTransportError::Framing {
             message: "zero length".to_owned(),
+        },
+        4 => ExchangeTransportError::Tls {
+            message: "certificate verify failed".to_owned(),
+        },
+        5 => ExchangeTransportError::Http {
+            status: Some(503),
+            message: "upstream unavailable".to_owned(),
         },
         _ => ExchangeTransportError::Unsupported,
     }
@@ -3160,4 +3193,59 @@ fn derive_seed(data: &[u8], salt: u64) -> u64 {
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
     hash
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn structured_exchange_doh_accepts_case_variant_qname_when_use_0x20_enabled() {
+        let input = StructuredExchangeInput {
+            rng_seed: 0x00D0_4020,
+            qname: "www.example.com.".to_owned(),
+            qtype: 1, // A
+            servers: vec![FuzzServerSpec {
+                addr: SocketAddr::from((Ipv4Addr::new(1, 1, 1, 1), 443)),
+                protocol: FuzzServerProtocol::DoH,
+                trust_negative_responses: true,
+                initial_health: FuzzServerHealth::Fresh,
+            }],
+            attempts: 1,
+            timeout_ms: 500,
+            rotate: false,
+            edns0: true,
+            use_vc: false,
+            trust_ad: false,
+            use_0x20: true,
+            dnssec_ok: false,
+            edns_udp_payload_size: 1232,
+            overall_deadline_ms: Some(2000),
+            steps: vec![FuzzExchangeStep {
+                advance_ms: 10,
+                kind: FuzzExchangeStepKind::CraftedResponse {
+                    rcode: FuzzRcode::NoError,
+                    tc: false,
+                    ad: false,
+                    with_edns: true,
+                    answer: FuzzExchangeAnswer::MatchingA(Ipv4Addr::new(93, 184, 216, 34)),
+                    with_enclosing_soa: false,
+                    txid_xor: 0,
+                    flip_0x20_case: true,
+                    tamper_qname: false,
+                    tamper_qtype: false,
+                    tamper_qclass: false,
+                    qr_false: false,
+                    tamper_opcode: false,
+                    forged_ip: false,
+                    forged_port: false,
+                    wrong_transport: false,
+                    compress: false,
+                },
+            }],
+        };
+
+        check_structured_exchange(input)
+            .expect("DoH structured exchange should accept case-variant QNAME when use_0x20=true");
+    }
 }

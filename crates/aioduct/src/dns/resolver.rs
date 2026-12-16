@@ -9,6 +9,8 @@ use std::time::Instant;
 
 use super::cache::{DnsCache, DnsCacheConfig, SharedDnsCache};
 use super::config::{DnsConfig, SystemConfigSnapshot, UnhandledOsPolicy};
+#[cfg(any(feature = "dot", feature = "doh"))]
+use super::driver::tls::DnsTlsConfig;
 use super::machine::lookup::LookupMachineConfig;
 use super::servers::{ServerTracker, SharedServerTracker};
 use super::system_conf::reloader::SystemConfig;
@@ -24,6 +26,8 @@ pub(crate) struct DnsResolverState {
     pub(crate) cache: SharedDnsCache,
     pub(crate) tracker: SharedServerTracker,
     pub(crate) machine_config: LookupMachineConfig,
+    #[cfg(any(feature = "dot", feature = "doh"))]
+    pub(crate) tls: Arc<DnsTlsConfig>,
 }
 
 impl DnsResolverState {
@@ -40,8 +44,9 @@ impl DnsResolverState {
 }
 
 /// Runtime-agnostic Sans-IO DNS stub resolver supporting UDP, automatic TCP
-/// fallback, positive/negative caching, split-DNS routing, and streaming
-/// endpoint discovery.
+/// fallback, optional DNS-over-TLS (`dot`) and DNS-over-HTTPS (`doh`),
+/// positive/negative caching, split-DNS routing, and streaming endpoint
+/// discovery.
 ///
 /// `DnsResolver` holds no runtime handles or open sockets and is always
 /// `Clone + Send + Sync + 'static`. The same resolver instance can be used on
@@ -97,7 +102,54 @@ impl DnsResolver {
             cache,
             tracker,
             machine_config: LookupMachineConfig::default(),
+            #[cfg(any(feature = "dot", feature = "doh"))]
+            tls: Arc::new(DnsTlsConfig::default_lazy()),
         });
+        Self { state }
+    }
+
+    /// Configure the TLS connector used for encrypted DNS transports
+    /// (DNS-over-TLS and DNS-over-HTTPS).
+    ///
+    /// Requires the `dot` or `doh` feature. By default, encrypted DNS queries
+    /// use standard WebPKI root certificates independently of any origin HTTP
+    /// client TLS settings. Protocol-specific ALPN values (`dot` for DoT;
+    /// `h2`/`http/1.1` for DoH) are derived automatically from `connector`.
+    ///
+    /// Works identically on both [`DnsResolver::from_config`] and
+    /// [`DnsResolver::from_system`]. Always resets the DNS cache and
+    /// server-health tracker (and allocates isolated state if this resolver was
+    /// previously cloned) so cached answers and failure penalties never leak
+    /// across TLS trust configurations.
+    #[cfg(any(feature = "dot", feature = "doh"))]
+    #[must_use = "returns the modified DnsResolver without mutating in place"]
+    pub fn with_tls(self, connector: crate::tls::RustlsConnector) -> Self {
+        let tls = Arc::new(DnsTlsConfig::from_connector(&connector));
+        let state = match Arc::try_unwrap(self.state) {
+            Ok(mut owned) => {
+                owned.cache.clear();
+                owned.tracker = SharedServerTracker::new();
+                owned.tls = tls;
+                Arc::new(owned)
+            }
+            Err(shared) => {
+                let cache_max_entries = shared
+                    .system_config
+                    .current()
+                    .snapshot
+                    .config
+                    .cache_max_entries;
+                Arc::new(DnsResolverState {
+                    system_config: shared.system_config.clone(),
+                    cache: SharedDnsCache::new(
+                        DnsCacheConfig::default().with_max_entries(cache_max_entries),
+                    ),
+                    tracker: SharedServerTracker::new(),
+                    machine_config: shared.machine_config.clone(),
+                    tls,
+                })
+            }
+        };
         Self { state }
     }
 }
@@ -141,6 +193,72 @@ mod tests {
         let debug = format!("{cloned:?}");
         assert!(debug.contains("DnsResolver"));
         assert!(debug.contains("192.0.2.1:53"));
+    }
+
+    #[cfg(any(feature = "dot", feature = "doh"))]
+    #[test]
+    fn with_tls_resets_cache_and_tracker_on_both_unique_and_cloned_paths() {
+        use std::time::Instant;
+
+        use crate::dns::cache::{CacheEntryMeta, CacheKey, CacheScope, PositiveEntryInput};
+        use crate::dns::wire::{DnsClass, Name, Rdata, Record, RecordType};
+
+        let server = NameServer::udp(SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 53)));
+        let now = Instant::now();
+        let name = Name::from_ascii("cached.example.test.").unwrap();
+        let key = CacheKey::new(name.clone(), RecordType::A, CacheScope::Global);
+        let input = PositiveEntryInput {
+            records: vec![Record::new(
+                name,
+                DnsClass::In,
+                60,
+                Rdata::A(Ipv4Addr::new(192, 0, 2, 10)),
+            )],
+            chain_min_ttl: None,
+            meta: CacheEntryMeta {
+                responder: server.addr,
+                trust_negative_responses: true,
+                authenticated_data: false,
+            },
+        };
+        let is_backed_off = |resolver: &DnsResolver| {
+            resolver
+                .state
+                .tracker
+                .with_tracker(|tracker| tracker.is_backed_off(&server, now))
+        };
+
+        // 1. Cloned path: isolates new resolver with empty cache & clean tracker,
+        //    leaving original resolver's cache & tracker untouched.
+        let base = DnsResolver::from_config(DnsConfig::from_name_servers([server.clone()]));
+        base.state
+            .cache
+            .insert_positive(key.clone(), input.clone(), now);
+        base.state.tracker.record_failure(&server, now);
+        assert_eq!(base.state.cache.len(), 1);
+        assert!(is_backed_off(&base));
+
+        let cloned_with_tls = base
+            .clone()
+            .with_tls(crate::tls::RustlsConnector::with_webpki_roots());
+        assert!(!Arc::ptr_eq(&base.state, &cloned_with_tls.state));
+        assert_eq!(cloned_with_tls.state.cache.len(), 0);
+        assert!(!is_backed_off(&cloned_with_tls));
+        // Original retains prior cache & tracker state.
+        assert_eq!(base.state.cache.len(), 1);
+        assert!(is_backed_off(&base));
+
+        // 2. Unique Arc path: also resets prior cache entries & tracker penalties.
+        let unique = DnsResolver::from_config(DnsConfig::from_name_servers([server.clone()]));
+        unique.state.cache.insert_positive(key, input, now);
+        unique.state.tracker.record_failure(&server, now);
+        assert_eq!(unique.state.cache.len(), 1);
+        assert!(is_backed_off(&unique));
+
+        let updated = unique.with_tls(crate::tls::RustlsConnector::with_webpki_roots());
+        assert_eq!(updated.state.cache.len(), 0);
+        assert!(!is_backed_off(&updated));
+        assert!(format!("{updated:?}").contains("192.0.2.1:53"));
     }
 
     #[test]
