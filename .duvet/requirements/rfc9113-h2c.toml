@@ -1,0 +1,55 @@
+# Curated RFC 9113 HTTP/2 cleartext (h2c) prior-knowledge discovery,
+# Upgrade deprecation, and endpoint-scoped caching requirements tracked by Duvet.
+# References point directly to the vendored canonical RFC text in references/rfc/.
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-3"
+quote = '''
+HTTP/2 uses the "http" and "https" URI schemes defined in Section 4.2
+of [HTTP], with the same default port numbers as HTTP/1.1 [HTTP/1.1].
+These URIs do not include any indication about what HTTP versions an
+upstream server (the immediate peer to which the client wishes to
+establish a connection) supports.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-3"
+quote = '''
+The means by which support for HTTP/2 is determined is different for
+"http" and "https" URIs.  Discovery for "https" URIs is described in
+Section 3.2.  HTTP/2 support for "http" URIs can only be discovered
+by out-of-band means and requires prior knowledge of the support as
+described in Section 3.3.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-3.1"
+quote = '''
+*  The "h2c" string was previously used as a token for use in the
+   HTTP Upgrade mechanism's Upgrade header field (Section 7.8 of
+   [HTTP]).  This usage was never widely deployed and is deprecated
+   by this document.  The same applies to the HTTP2-Settings header
+   field, which was used with the upgrade to "h2c".
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-3.3"
+level = "MUST"
+quote = '''
+A client that knows that a server supports HTTP/2 can establish a TCP
+connection and send the connection preface (Section 3.4) followed by
+HTTP/2 frames.  Servers can identify these connections by the
+presence of the connection preface.  This only affects the
+establishment of HTTP/2 connections over cleartext TCP; HTTP/2
+connections over TLS MUST use protocol negotiation in TLS [TLS-ALPN].
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-3.3"
+quote = '''
+Without additional information, prior support for HTTP/2 is not a
+strong signal that a given server will support HTTP/2 for future
+connections.  For example, it is possible for server configurations
+to change, for configurations to differ between instances in
+clustered servers, or for network conditions to change.
+'''

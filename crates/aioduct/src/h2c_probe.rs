@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -8,11 +8,46 @@ use http::uri::{Authority, Scheme};
 use crate::pool::ProxyRoute;
 
 const DEFAULT_PROBE_TTL: Duration = Duration::from_secs(300);
+const EXPIRED_EVICTION_THRESHOLD: usize = 64;
+const MAX_CACHE_ENTRIES: usize = 1024;
 
 #[derive(Clone, Copy)]
 enum H2cCapability {
     SupportsH2c,
     H1Only,
+}
+
+impl H2cCapability {
+    const fn rank(capability: Option<Self>) -> u8 {
+        match capability {
+            None => 0,
+            Some(Self::H1Only) => 1,
+            Some(Self::SupportsH2c) => 2,
+        }
+    }
+}
+
+fn normalize_scheme(scheme: Scheme) -> Scheme {
+    match scheme.as_str() {
+        value if value.eq_ignore_ascii_case("http") => Scheme::HTTP,
+        value if value.eq_ignore_ascii_case("https") => Scheme::HTTPS,
+        value if value.bytes().any(|byte| byte.is_ascii_uppercase()) => {
+            value.to_ascii_lowercase().parse().unwrap_or(scheme)
+        }
+        _ => scheme,
+    }
+}
+
+fn normalize_host(host: &str) -> String {
+    let literal = host
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(host);
+    match literal.parse::<IpAddr>() {
+        Ok(IpAddr::V4(v4)) => v4.to_string(),
+        Ok(IpAddr::V6(v6)) => format!("[{v6}]"),
+        Err(_) => host.to_ascii_lowercase(),
+    }
 }
 
 struct H2cEndpointState {
@@ -38,27 +73,45 @@ struct H2cProbeCacheState {
 pub(crate) struct H2cProbeKey {
     scheme: Scheme,
     host: String,
-    port: u16,
+    port: Option<u16>,
     proxy_route: ProxyRoute,
     forced_addr: Option<SocketAddr>,
 }
 
 impl H2cProbeKey {
+    //= references/rfc/rfc9113.txt#section-3
+    //# HTTP/2 uses the "http" and "https" URI schemes defined in Section 4.2
+    //# of [HTTP], with the same default port numbers as HTTP/1.1 [HTTP/1.1].
+    //# These URIs do not include any indication about what HTTP versions an
+    //# upstream server (the immediate peer to which the client wishes to
+    //# establish a connection) supports.
     pub(crate) fn new(
         scheme: Scheme,
         authority: Authority,
         proxy_route: ProxyRoute,
         forced_addr: Option<SocketAddr>,
     ) -> Self {
+        let scheme = normalize_scheme(scheme);
+        let port = authority.port_u16().or_else(|| {
+            if scheme == Scheme::HTTP {
+                Some(80)
+            } else if scheme == Scheme::HTTPS {
+                Some(443)
+            } else {
+                None
+            }
+        });
         Self {
-            port: authority
-                .port_u16()
-                .unwrap_or(if scheme == Scheme::HTTP { 80 } else { 443 }),
             scheme,
-            host: authority.host().to_ascii_lowercase(),
+            host: normalize_host(authority.host()),
+            port,
             proxy_route,
             forced_addr,
         }
+    }
+
+    fn is_cleartext_http(&self) -> bool {
+        self.scheme == Scheme::HTTP
     }
 
     pub(crate) fn endpoint(&self, remote_addr: SocketAddr) -> H2cEndpointKey {
@@ -93,6 +146,12 @@ impl H2cProbeKey {
 /// DNS and proxy endpoints behind one authority can have different protocol
 /// capabilities during deployments. Keeping every locally known address in the
 /// path prevents observations from one tunneled endpoint overwriting another.
+//= references/rfc/rfc9113.txt#section-3.3
+//# Without additional information, prior support for HTTP/2 is not a
+//# strong signal that a given server will support HTTP/2 for future
+//# connections.  For example, it is possible for server configurations
+//# to change, for configurations to differ between instances in
+//# clustered servers, or for network conditions to change.
 #[derive(Clone, Debug, Hash, Eq, PartialEq)]
 pub(crate) struct H2cEndpointKey {
     route: H2cProbeKey,
@@ -133,6 +192,17 @@ pub(crate) struct H2cProbeToken {
     phase: ProbePhase,
 }
 
+impl H2cProbeToken {
+    fn detached(key: H2cEndpointKey) -> Self {
+        Self {
+            key,
+            generation: 0,
+            cache: Weak::new(),
+            phase: ProbePhase::Finished,
+        }
+    }
+}
+
 impl Drop for H2cProbeToken {
     fn drop(&mut self) {
         if matches!(self.phase, ProbePhase::Finished) {
@@ -148,6 +218,12 @@ impl Drop for H2cProbeToken {
     }
 }
 
+//= references/rfc/rfc9113.txt#section-3.1
+//# *  The "h2c" string was previously used as a token for use in the
+//#    HTTP Upgrade mechanism's Upgrade header field (Section 7.8 of
+//#    [HTTP]).  This usage was never widely deployed and is deprecated
+//#    by this document.  The same applies to the HTTP2-Settings header
+//#    field, which was used with the upgrade to "h2c".
 pub(crate) enum H2cProbeAction {
     UseH1,
     Probe(Box<H2cProbeToken>),
@@ -189,6 +265,9 @@ impl H2cProbeCache {
     /// Returns `Some(true)` if h2c is known, `Some(false)` if h1-only, `None` if unknown/expired.
     #[cfg(test)]
     pub(crate) fn lookup_endpoint(&self, key: &H2cEndpointKey) -> Option<bool> {
+        if !key.route.is_cleartext_http() {
+            return None;
+        }
         let Ok(state) = self.inner.lock() else {
             return None;
         };
@@ -205,6 +284,9 @@ impl H2cProbeCache {
     /// in flight or confirmed. A failed redial, newer probe or H2 success
     /// invalidates the shortcut, even when DNS returns the same address.
     pub(crate) fn can_follow_h1(&self, endpoint: &H2cEndpointKey) -> bool {
+        if !endpoint.route.is_cleartext_http() {
+            return false;
+        }
         let Ok(state) = self.inner.lock() else {
             return false;
         };
@@ -219,14 +301,26 @@ impl H2cProbeCache {
         })
     }
 
+    //= references/rfc/rfc9113.txt#section-3
+    //# The means by which support for HTTP/2 is determined is different for
+    //# "http" and "https" URIs.  Discovery for "https" URIs is described in
+    //# Section 3.2.  HTTP/2 support for "http" URIs can only be discovered
+    //# by out-of-band means and requires prior knowledge of the support as
+    //# described in Section 3.3.
+    //
+    //= references/rfc/rfc9113.txt#section-3.3
+    //# A client that knows that a server supports HTTP/2 can establish a TCP
+    //# connection and send the connection preface (Section 3.4) followed by
+    //# HTTP/2 frames.  Servers can identify these connections by the
+    //# presence of the connection preface.  This only affects the
+    //# establishment of HTTP/2 connections over cleartext TCP; HTTP/2
+    //# connections over TLS MUST use protocol negotiation in TLS [TLS-ALPN].
     pub(crate) fn begin_endpoint_probe(&self, key: H2cEndpointKey) -> H2cProbeAction {
+        if !key.route.is_cleartext_http() {
+            return H2cProbeAction::Probe(Box::new(H2cProbeToken::detached(key)));
+        }
         let Ok(mut state) = self.inner.lock() else {
-            return H2cProbeAction::Probe(Box::new(H2cProbeToken {
-                key,
-                generation: 0,
-                cache: Weak::new(),
-                phase: ProbePhase::Finished,
-            }));
+            return H2cProbeAction::Probe(Box::new(H2cProbeToken::detached(key)));
         };
         if state.endpoints.get(&key).is_some_and(|entry| {
             entry.active_probes == 0
@@ -236,7 +330,7 @@ impl H2cProbeCache {
             return H2cProbeAction::UseH1;
         }
 
-        Self::evict_expired(&mut state, self.ttl);
+        Self::evict_for_insert(&mut state, &key, self.ttl);
         let active_generation = state
             .endpoints
             .get(&key)
@@ -276,6 +370,9 @@ impl H2cProbeCache {
     }
 
     pub(crate) fn reject_h2c_endpoint(&self, token: &mut H2cProbeToken) {
+        if matches!(token.phase, ProbePhase::Finished) {
+            return;
+        }
         let Ok(mut state) = self.inner.lock() else {
             return;
         };
@@ -293,6 +390,9 @@ impl H2cProbeCache {
     }
 
     fn complete_probe(&self, mut token: H2cProbeToken, capability: Option<H2cCapability>) {
+        if matches!(token.phase, ProbePhase::Finished) {
+            return;
+        }
         if let Ok(mut state) = self.inner.lock() {
             Self::publish_observation(&mut state, &token, capability, self.ttl);
             Self::finish_probe(&mut state, &token);
@@ -313,9 +413,8 @@ impl H2cProbeCache {
             return;
         }
         if token.generation == entry.generation
-            && matches!(entry.capability, Some(H2cCapability::SupportsH2c))
             && entry.observed_at.elapsed() < ttl
-            && !matches!(capability, Some(H2cCapability::SupportsH2c))
+            && H2cCapability::rank(capability) < H2cCapability::rank(entry.capability)
         {
             return;
         }
@@ -325,24 +424,55 @@ impl H2cProbeCache {
     }
 
     fn finish_probe(state: &mut H2cProbeCacheState, token: &H2cProbeToken) {
-        let Some(entry) = state.endpoints.get_mut(&token.key) else {
-            return;
+        let should_remove = {
+            let Some(entry) = state.endpoints.get_mut(&token.key) else {
+                return;
+            };
+            if matches!(token.phase, ProbePhase::FallingBack) {
+                debug_assert!(entry.active_fallbacks > 0);
+                entry.active_fallbacks = entry.active_fallbacks.saturating_sub(1);
+            }
+            debug_assert!(entry.active_probes > 0);
+            entry.active_probes = entry.active_probes.saturating_sub(1);
+            entry.active_probes == 0 && entry.capability.is_none()
         };
-        if matches!(token.phase, ProbePhase::FallingBack) {
-            debug_assert!(entry.active_fallbacks > 0);
-            entry.active_fallbacks = entry.active_fallbacks.saturating_sub(1);
+        if should_remove {
+            state.endpoints.remove(&token.key);
         }
-        debug_assert!(entry.active_probes > 0);
-        entry.active_probes = entry.active_probes.saturating_sub(1);
     }
 
-    fn evict_expired(state: &mut H2cProbeCacheState, ttl: Duration) {
-        if state.endpoints.len() <= 64 {
+    fn evict_for_insert(state: &mut H2cProbeCacheState, key: &H2cEndpointKey, ttl: Duration) {
+        if state.endpoints.len() > EXPIRED_EVICTION_THRESHOLD {
+            state
+                .endpoints
+                .retain(|_, entry| entry.active_probes > 0 || entry.observed_at.elapsed() < ttl);
+        }
+        if state.endpoints.len() < MAX_CACHE_ENTRIES || state.endpoints.contains_key(key) {
             return;
         }
-        state
+        let excess = state.endpoints.len() - MAX_CACHE_ENTRIES + 1;
+        if excess == 1 {
+            if let Some(oldest_key) = state
+                .endpoints
+                .iter()
+                .filter(|(_, entry)| entry.active_probes == 0)
+                .min_by_key(|(_, entry)| entry.observed_at)
+                .map(|(entry_key, _)| entry_key.clone())
+            {
+                state.endpoints.remove(&oldest_key);
+            }
+            return;
+        }
+        let mut inactive: Vec<(Instant, H2cEndpointKey)> = state
             .endpoints
-            .retain(|_, entry| entry.active_probes > 0 || entry.observed_at.elapsed() < ttl);
+            .iter()
+            .filter(|(_, entry)| entry.active_probes == 0)
+            .map(|(entry_key, entry)| (entry.observed_at, entry_key.clone()))
+            .collect();
+        inactive.sort_unstable_by_key(|(observed_at, _)| *observed_at);
+        for (_, entry_key) in inactive.into_iter().take(excess) {
+            state.endpoints.remove(&entry_key);
+        }
     }
 }
 
@@ -654,6 +784,13 @@ mod tests {
         assert_eq!(cache.lookup_endpoint(&h1), Some(false));
     }
 
+    //= references/rfc/rfc9113.txt#section-3
+    //= type=test
+    //# HTTP/2 uses the "http" and "https" URI schemes defined in Section 4.2
+    //# of [HTTP], with the same default port numbers as HTTP/1.1 [HTTP/1.1].
+    //# These URIs do not include any indication about what HTTP versions an
+    //# upstream server (the immediate peer to which the client wishes to
+    //# establish a connection) supports.
     #[test]
     fn scheme_and_default_port_are_part_of_probe_identity() {
         let cache = H2cProbeCache::new();
@@ -685,6 +822,13 @@ mod tests {
         assert_eq!(cache.lookup_endpoint(&https.endpoint(remote_addr)), None);
     }
 
+    //= references/rfc/rfc9113.txt#section-3.3
+    //= type=test
+    //# Without additional information, prior support for HTTP/2 is not a
+    //# strong signal that a given server will support HTTP/2 for future
+    //# connections.  For example, it is possible for server configurations
+    //# to change, for configurations to differ between instances in
+    //# clustered servers, or for network conditions to change.
     #[test]
     fn selected_endpoints_do_not_overwrite_each_other() {
         let cache = H2cProbeCache::new();
@@ -780,5 +924,257 @@ mod tests {
         cache.confirm_h1_endpoint(newer);
 
         assert_eq!(cache.lookup_endpoint(&key), Some(false));
+    }
+
+    #[test]
+    fn scheme_host_ipv6_and_port_normalize_canonically() {
+        let cache = H2cProbeCache::new();
+        let remote_v4: SocketAddr = "127.0.0.1:80".parse().unwrap();
+        let remote_v6: SocketAddr = "[::1]:80".parse().unwrap();
+
+        let upper_scheme: Scheme = "HTTP".parse().unwrap();
+        let upper_key = H2cProbeKey::new(
+            upper_scheme,
+            authority("EXAMPLE.COM:"),
+            ProxyRoute::DIRECT,
+            None,
+        );
+        let canonical_key = direct_key("example.com:80");
+        let trailing_dot_key = direct_key("example.com.:80");
+        assert_eq!(upper_key, canonical_key);
+        assert_ne!(canonical_key, trailing_dot_key);
+
+        record_h2c(&cache, upper_key.endpoint(remote_v4));
+        assert_eq!(
+            cache.lookup_endpoint(&canonical_key.endpoint(remote_v4)),
+            Some(true)
+        );
+        assert_eq!(
+            cache.lookup_endpoint(&trailing_dot_key.endpoint(remote_v4)),
+            None
+        );
+
+        let compressed_v6 = direct_key("[::1]");
+        let expanded_v6 = direct_key("[0:0:0:0:0:0:0:1]:80");
+        let padded_v6 = direct_key("[0000::0001]");
+        assert_eq!(compressed_v6, expanded_v6);
+        assert_eq!(compressed_v6, padded_v6);
+        record_h1(&cache, expanded_v6.endpoint(remote_v6));
+        assert_eq!(
+            cache.lookup_endpoint(&compressed_v6.endpoint(remote_v6)),
+            Some(false)
+        );
+
+        let upper_hex_v6 = direct_key("[2001:DB8::1]:8080");
+        let expanded_hex_v6 = direct_key("[2001:0db8:0:0:0:0:0:1]:8080");
+        assert_eq!(upper_hex_v6, expanded_hex_v6);
+
+        let custom_scheme: Scheme = "WS".parse().unwrap();
+        let custom_no_port = H2cProbeKey::new(
+            custom_scheme.clone(),
+            authority("example.com"),
+            ProxyRoute::DIRECT,
+            None,
+        );
+        let custom_443 = H2cProbeKey::new(
+            custom_scheme,
+            authority("example.com:443"),
+            ProxyRoute::DIRECT,
+            None,
+        );
+        assert_ne!(custom_no_port, custom_443);
+
+        let gen1 = canonical_key.endpoint(remote_v4).for_generation(Some(1));
+        let gen2 = canonical_key.endpoint(remote_v4).for_generation(Some(2));
+        record_h1(&cache, gen1.clone());
+        assert_eq!(cache.lookup_endpoint(&gen1), Some(false));
+        assert_eq!(cache.lookup_endpoint(&gen2), None);
+    }
+
+    //= references/rfc/rfc9113.txt#section-3
+    //= type=test
+    //# The means by which support for HTTP/2 is determined is different for
+    //# "http" and "https" URIs.  Discovery for "https" URIs is described in
+    //# Section 3.2.  HTTP/2 support for "http" URIs can only be discovered
+    //# by out-of-band means and requires prior knowledge of the support as
+    //# described in Section 3.3.
+    //
+    //= references/rfc/rfc9113.txt#section-3.3
+    //= type=test
+    //# A client that knows that a server supports HTTP/2 can establish a TCP
+    //# connection and send the connection preface (Section 3.4) followed by
+    //# HTTP/2 frames.  Servers can identify these connections by the
+    //# presence of the connection preface.  This only affects the
+    //# establishment of HTTP/2 connections over cleartext TCP; HTTP/2
+    //# connections over TLS MUST use protocol negotiation in TLS [TLS-ALPN].
+    #[test]
+    fn https_endpoints_never_record_cleartext_h2c_probe_state() {
+        let cache = H2cProbeCache::new();
+        let remote_addr: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        for scheme in [Scheme::HTTPS, "HTTPS".parse().unwrap()] {
+            let endpoint = H2cProbeKey::new(
+                scheme,
+                authority("secure.example:443"),
+                ProxyRoute::DIRECT,
+                None,
+            )
+            .endpoint(remote_addr);
+
+            let mut h1_token = begin_probe(&cache, endpoint.clone());
+            cache.reject_h2c_endpoint(&mut h1_token);
+            assert!(!cache.can_follow_h1(&endpoint));
+            cache.confirm_h1_endpoint(h1_token);
+            assert_eq!(cache.lookup_endpoint(&endpoint), None);
+            assert!(!cache.can_follow_h1(&endpoint));
+
+            let h2_token = begin_probe(&cache, endpoint.clone());
+            cache.confirm_h2c_endpoint(h2_token);
+            assert_eq!(cache.lookup_endpoint(&endpoint), None);
+        }
+        assert!(cache.inner.lock().unwrap().endpoints.is_empty());
+    }
+
+    //= references/rfc/rfc9113.txt#section-3.1
+    //= type=test
+    //# *  The "h2c" string was previously used as a token for use in the
+    //#    HTTP Upgrade mechanism's Upgrade header field (Section 7.8 of
+    //#    [HTTP]).  This usage was never widely deployed and is deprecated
+    //#    by this document.  The same applies to the HTTP2-Settings header
+    //#    field, which was used with the upgrade to "h2c".
+    #[test]
+    fn probe_actions_only_select_prior_knowledge_probe_or_h1_fallback() {
+        let cache = H2cProbeCache::new();
+        let key = direct_endpoint("prior-knowledge.example:80", "127.0.0.1:80");
+
+        let token = match cache.begin_endpoint_probe(key.clone()) {
+            H2cProbeAction::Probe(token) => *token,
+            H2cProbeAction::UseH1 => panic!("unknown http endpoint must probe via prior knowledge"),
+        };
+        cache.confirm_h2c_endpoint(token);
+
+        // Even after prior H2c confirmation, a new connection probes directly
+        // via HTTP/2 prior knowledge (never HTTP/1.1 Upgrade: h2c) so config
+        // changes to H1-only are still observed.
+        let mut reprobe = match cache.begin_endpoint_probe(key.clone()) {
+            H2cProbeAction::Probe(token) => *token,
+            H2cProbeAction::UseH1 => panic!("confirmed h2c endpoint must not skip to UseH1"),
+        };
+        cache.reject_h2c_endpoint(&mut reprobe);
+        cache.confirm_h1_endpoint(reprobe);
+
+        assert!(matches!(
+            cache.begin_endpoint_probe(key),
+            H2cProbeAction::UseH1
+        ));
+    }
+
+    #[test]
+    fn concurrent_same_generation_rejection_preserves_confirmed_h1_only() {
+        let cache = H2cProbeCache::new();
+        let key = direct_endpoint("concurrent-h1.example:80", "127.0.0.1:80");
+
+        let mut first = begin_probe(&cache, key.clone());
+        let mut second = begin_probe(&cache, key.clone());
+        cache.reject_h2c_endpoint(&mut first);
+        cache.confirm_h1_endpoint(first);
+        assert_eq!(cache.lookup_endpoint(&key), Some(false));
+        assert!(cache.can_follow_h1(&key));
+
+        // A second concurrent probe rejecting H2c and cancelling before H1
+        // completes must not erase the first probe's confirmed H1Only result.
+        cache.reject_h2c_endpoint(&mut second);
+        drop(second);
+        assert_eq!(cache.lookup_endpoint(&key), Some(false));
+        assert!(cache.can_follow_h1(&key));
+        assert!(matches!(
+            cache.begin_endpoint_probe(key.clone()),
+            H2cProbeAction::UseH1
+        ));
+
+        // Conversely, within one overlapping generation, a confirmed H2c result
+        // still wins over an earlier confirmed H1Only result.
+        let key2 = direct_endpoint("concurrent-h2-wins.example:80", "127.0.0.2:80");
+        let mut h1_probe = begin_probe(&cache, key2.clone());
+        let h2_probe = begin_probe(&cache, key2.clone());
+        cache.reject_h2c_endpoint(&mut h1_probe);
+        cache.confirm_h1_endpoint(h1_probe);
+        assert_eq!(cache.lookup_endpoint(&key2), Some(false));
+        cache.confirm_h2c_endpoint(h2_probe);
+        assert_eq!(cache.lookup_endpoint(&key2), Some(true));
+        assert!(!cache.can_follow_h1(&key2));
+    }
+
+    #[test]
+    fn dropped_unconfirmed_probe_does_not_leak_empty_cache_entry() {
+        let cache = H2cProbeCache::new();
+        let key = direct_endpoint("cancelled.example:80", "127.0.0.1:80");
+
+        let token = begin_probe(&cache, key.clone());
+        drop(token);
+        assert!(cache.inner.lock().unwrap().endpoints.is_empty());
+
+        let mut rejected = begin_probe(&cache, key.clone());
+        cache.reject_h2c_endpoint(&mut rejected);
+        drop(rejected);
+        assert!(cache.inner.lock().unwrap().endpoints.is_empty());
+
+        record_h2c(&cache, key.clone());
+        let mut invalidated = begin_probe(&cache, key.clone());
+        cache.reject_h2c_endpoint(&mut invalidated);
+        drop(invalidated);
+        assert_eq!(cache.lookup_endpoint(&key), None);
+        assert!(cache.inner.lock().unwrap().endpoints.is_empty());
+    }
+
+    #[test]
+    fn unexpired_cache_evicts_oldest_inactive_entries_without_evicting_active_probes() {
+        let cache = H2cProbeCache::with_ttl(Duration::from_secs(300));
+        let active_key = direct_endpoint("active.example:80", "127.0.0.1:80");
+        let active_token = begin_probe(&cache, active_key.clone());
+
+        let now = Instant::now();
+        let oldest_inactive = direct_endpoint("inactive-0.example:80", "127.0.0.2:80");
+        let newest_inactive = direct_endpoint(
+            &format!("inactive-{}.example:80", MAX_CACHE_ENTRIES - 2),
+            "127.0.0.2:80",
+        );
+        {
+            let mut state = cache.inner.lock().unwrap();
+            // Backdate the active entry so it has the oldest timestamp of all;
+            // capacity eviction must still keep it alive while active_probes > 0.
+            state.endpoints.get_mut(&active_key).unwrap().observed_at =
+                now - Duration::from_secs(100);
+            for i in 0..(MAX_CACHE_ENTRIES - 1) {
+                let key = direct_endpoint(&format!("inactive-{i}.example:80"), "127.0.0.2:80");
+                state.endpoints.insert(
+                    key,
+                    H2cEndpointState {
+                        generation: (i + 2) as u64,
+                        active_generation: (i + 2) as u64,
+                        capability: Some(H2cCapability::SupportsH2c),
+                        observed_at: now - Duration::from_millis((MAX_CACHE_ENTRIES - i) as u64),
+                        active_probes: 0,
+                        active_fallbacks: 0,
+                    },
+                );
+            }
+            state.next_generation = (MAX_CACHE_ENTRIES + 2) as u64;
+            assert_eq!(state.endpoints.len(), MAX_CACHE_ENTRIES);
+        }
+
+        let extra_key = direct_endpoint("extra.example:80", "127.0.0.3:80");
+        record_h2c(&cache, extra_key.clone());
+
+        {
+            let state = cache.inner.lock().unwrap();
+            assert_eq!(state.endpoints.len(), MAX_CACHE_ENTRIES);
+            assert!(state.endpoints.contains_key(&active_key));
+            assert!(!state.endpoints.contains_key(&oldest_inactive));
+            assert!(state.endpoints.contains_key(&newest_inactive));
+            assert!(state.endpoints.contains_key(&extra_key));
+        }
+
+        cache.confirm_h2c_endpoint(active_token);
+        assert_eq!(cache.lookup_endpoint(&active_key), Some(true));
     }
 }

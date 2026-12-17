@@ -336,6 +336,7 @@ async fn local_cancellation_terminates_both_stream_directions_with_h3_request_ca
     };
 
     let (headers_seen, seen_rx) = oneshot::channel();
+    let (send_headers_tx, send_headers_rx) = oneshot::channel();
     let (codes_tx, codes_rx) = oneshot::channel();
     let server = tokio::spawn(async move {
         let mut control = peer.open_uni().await.unwrap();
@@ -343,7 +344,9 @@ async fn local_cancellation_terminates_both_stream_directions_with_h3_request_ca
         let (mut send, mut recv) = peer.accept_bi().await.unwrap();
         assert!(recv.read_chunk(4096, true).await.unwrap().is_some());
         headers_seen.send(()).unwrap();
-        // Send partial response headers so the receive direction stays open.
+        // Wait until the client confirms `sending` is still pending before
+        // sending the response HEADERS frame (without FIN so receive stays open).
+        send_headers_rx.await.unwrap();
         send.write_all(&[1, 3, 0, 0, 0xd9]).await.unwrap();
         let recv_reset = loop {
             match recv.read_chunk(4096, true).await {
@@ -376,6 +379,7 @@ async fn local_cancellation_terminates_both_stream_directions_with_h3_request_ca
     }))
     .await
     .unwrap();
+    send_headers_tx.send(()).unwrap();
     // Wait for response headers, then drop the incomplete response before EOF.
     let resp = within::<TokioRuntime, _>(sending).await.unwrap();
     drop(resp);
@@ -590,6 +594,7 @@ async fn content_length_mismatch_and_bodyless_responses_enforced() {
     };
 
     let (stop_tx, mut stop_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (done_tx, done_rx) = oneshot::channel::<()>();
     let server = tokio::spawn(async move {
         let mut h3 = h3::server::Connection::<_, Bytes>::new(h3_quinn::Connection::new(peer))
             .await
@@ -760,6 +765,8 @@ async fn content_length_mismatch_and_bodyless_responses_enforced() {
             saw_reset,
             "short streaming upload must reset instead of finishing cleanly"
         );
+        let _ = done_rx.await;
+        drop(h3);
     });
 
     // 1. Exact
@@ -896,6 +903,7 @@ async fn content_length_mismatch_and_bodyless_responses_enforced() {
         matches!(err, AioductError::InvalidHeader(ref m) if m.contains("Content-Length is 10")),
         "{err:?}"
     );
+    let _ = done_tx.send(());
     within::<TokioRuntime, _>(server).await.unwrap();
 }
 
