@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -2877,4 +2877,169 @@ fn tcp_many_to_one_incast_swift_and_dctcp_bound_queue_and_tail_latency_vs_cubic(
     );
     // Keep completion_ns meaningfully observed.
     assert!(cubic.completion_ns > 0 && dctcp.completion_ns > 0 && swift.completion_ns > 0);
+}
+
+#[test]
+fn tcp_ephemeral_port_spread_visits_full_slice_and_flips_parity() {
+    let net = SimNetwork::new(LinkProfile::default());
+    let dev = net.attach_port(
+        MacAddr::new([0x02, 0, 0, 0, 0, 91]),
+        Arc::new(AtomicWaker::new()),
+    );
+    let mut cfg = NetConfig::new(Ipv4Addr::new(10, 60, 0, 1), 24, Ipv4Addr::new(10, 60, 0, 1));
+    cfg.ephemeral_ports = 40_000..=40_063;
+    cfg.tcp = cfg.tcp.with_ephemeral_port_spread(7, 19);
+    let mut stack = NetStack::new(dev, cfg).unwrap();
+
+    let remote = SocketAddrV4::new(Ipv4Addr::new(10, 60, 0, 2), 8443);
+    let mut allocated = Vec::new();
+    let mut held = Vec::new();
+    for _ in 0..64 {
+        let fut = stack.connect_tcp(remote, None).unwrap();
+        allocated.push(fut.local_addr().unwrap().port());
+        held.push(fut);
+    }
+    assert_eq!(allocated[0], 40_007);
+    let unique: HashSet<u16> = allocated.iter().copied().collect();
+    assert_eq!(
+        unique.len(),
+        64,
+        "coprime stride must visit every port in slice exactly once"
+    );
+    // Every consecutive allocation must flip LSB parity when stride is odd and no wrap occurs.
+    let flips = allocated
+        .windows(2)
+        .filter(|w| (w[0] & 1) != (w[1] & 1))
+        .count();
+    assert!(
+        flips >= 60,
+        "odd coprime stride must flip port parity (flips={flips})"
+    );
+    // Slice is now full.
+    assert!(matches!(
+        stack.connect_tcp(remote, None),
+        Err(AioductDpdkNetError::EphemeralPortsExhausted)
+    ));
+}
+
+#[test]
+fn tcp_conn_and_worker_stats_track_rtt_bytes_retransmits_and_ecn() {
+    let (net, mut client_stack, mut server_stack, _ip_c, ip_s) = build_pair(
+        LinkProfile::default()
+            .with_latency_ns(1_000_000) // 2 ms RTT
+            .with_bandwidth_bps(40_000_000)
+            .with_ecn_mark_threshold_bytes(2 * 1024)
+            .with_loss_ppm(20_000)
+            .with_seed(0x57a7_5001),
+        |c| {
+            c.tcp.ecn_mode = EcnMode::Rfc3168;
+        },
+        |c| {
+            c.tcp.ecn_mode = EcnMode::Rfc3168;
+        },
+    );
+    let listener = server_stack.listen_tcp(Some(8199)).unwrap();
+    let mut connect_fut = client_stack
+        .connect_tcp(SocketAddrV4::new(ip_s, 8199), None)
+        .unwrap();
+    let mut now_ns = 0u64;
+    let (mut c_stream, mut s_stream, _) = handshake_pair(
+        &net,
+        &mut client_stack,
+        &mut server_stack,
+        &listener,
+        &mut connect_fut,
+        &mut now_ns,
+        (500_000, 400),
+    );
+
+    let payload: Vec<u8> = (0..64 * 1024u32).map(|i| (i & 0xff) as u8).collect();
+    let got = transfer_bytes(
+        &net,
+        (&mut client_stack, &mut server_stack),
+        (&mut c_stream, &mut s_stream),
+        &payload,
+        &mut now_ns,
+        (500_000, 8000),
+    );
+    assert_eq!(got, payload);
+    // Advance past delayed-ACK timeout so the final tail-segment ACK reaches the client.
+    for _ in 0..120 {
+        now_ns += 500_000;
+        net.advance(now_ns);
+        client_stack.poll_once(now_ns);
+        server_stack.poll_once(now_ns);
+    }
+
+    let c_stats = c_stream.stats();
+    let s_stats = s_stream.stats();
+    assert!(
+        c_stats.srtt_ns >= 1_500_000,
+        "client SRTT should reflect >=2ms RTT: {c_stats:?}"
+    );
+    assert!(c_stats.min_rtt_ns > 0 && c_stats.min_rtt_ns <= c_stats.srtt_ns);
+    assert_eq!(c_stats.tx_bytes, payload.len() as u64);
+    assert_eq!(s_stats.rx_bytes, payload.len() as u64);
+    assert!(
+        c_stats.retransmits > 0,
+        "2% loss must increment retransmit counter"
+    );
+    assert!(
+        c_stats.ecn_ce_events > 0,
+        "ECN threshold must increment ECN CE counter"
+    );
+    assert!(c_stats.cwnd_bytes >= 1448);
+    assert_eq!(
+        c_stats.in_flight_bytes, 0,
+        "all bytes should be acknowledged after settle"
+    );
+
+    let agg = client_stack.tcp_worker_stats();
+    assert_eq!(agg.active_connections, 1);
+    assert_eq!(agg.rtt_sampled_connections, 1);
+    assert_eq!(agg.min_srtt_ns, c_stats.srtt_ns);
+    assert_eq!(agg.avg_srtt_ns, c_stats.srtt_ns);
+    assert_eq!(agg.max_srtt_ns, c_stats.srtt_ns);
+    assert_eq!(agg.total_tx_bytes, payload.len() as u64);
+    assert_eq!(agg.total_retransmits, c_stats.retransmits);
+    assert_eq!(agg.total_ecn_ce_events, c_stats.ecn_ce_events);
+
+    // Stop polling the network/server (simulating a path blackhole) and push fresh data to
+    // verify `in_flight_bytes` and `rto_timeouts`, then shut down and confirm `worker_stats()`
+    // counters remain strictly monotonic.
+    let mut noop_cx = Context::from_waker(Waker::noop());
+    let _ = Pin::new(&mut c_stream).poll_write(&mut noop_cx, &[0xAB; 2048]);
+    now_ns += 500_000;
+    client_stack.poll_once(now_ns);
+    assert!(
+        c_stream.stats().in_flight_bytes > 0,
+        "unacked payload must appear in in_flight_bytes"
+    );
+
+    for _ in 0..1000 {
+        now_ns += 1_000_000;
+        client_stack.poll_once(now_ns);
+        if c_stream.stats().rto_timeouts > 0 {
+            break;
+        }
+    }
+    let after_rto = c_stream.stats();
+    assert!(
+        after_rto.rto_timeouts > 0,
+        "blackholed segment must increment rto_timeouts: {after_rto:?}"
+    );
+    let agg_before_close = client_stack.tcp_worker_stats();
+    assert!(agg_before_close.total_rto_timeouts >= after_rto.rto_timeouts);
+
+    client_stack.shutdown_tcp();
+    let agg_after_close = client_stack.tcp_worker_stats();
+    assert_eq!(agg_after_close.active_connections, 0);
+    assert_eq!(agg_after_close.rtt_sampled_connections, 0);
+    assert_eq!(agg_after_close.min_srtt_ns, 0);
+    assert_eq!(agg_after_close.avg_srtt_ns, 0);
+    assert_eq!(agg_after_close.max_srtt_ns, 0);
+    assert!(agg_after_close.total_tx_bytes >= agg_before_close.total_tx_bytes);
+    assert!(agg_after_close.total_retransmits >= agg_before_close.total_retransmits);
+    assert!(agg_after_close.total_ecn_ce_events >= agg_before_close.total_ecn_ce_events);
+    assert!(agg_after_close.total_rto_timeouts >= agg_before_close.total_rto_timeouts);
 }

@@ -176,9 +176,12 @@ impl RetransmitQueue {
         self.rto_ns
     }
 
-    #[cfg(test)]
     pub(crate) fn srtt_ns(&self) -> Option<u64> {
         self.srtt_ns
+    }
+
+    pub(crate) fn min_rtt_ns(&self) -> Option<u64> {
+        (self.min_rtt_ns != u64::MAX).then_some(self.min_rtt_ns)
     }
 
     #[cfg(test)]

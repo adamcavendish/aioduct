@@ -1,6 +1,7 @@
 use std::io;
 use std::net::Ipv4Addr;
 
+use aioduct::AioductError;
 use thiserror::Error;
 
 /// Structured errors returned by `aioduct-dpdk`.
@@ -53,6 +54,9 @@ pub enum AioductDpdkError {
     /// Worker thread shut down before fulfilling a control request.
     #[error("DPDK worker thread has stopped")]
     WorkerStopped,
+    /// Underlying `aioduct` HTTP engine construction or request setup failed.
+    #[error("HTTP engine error: {0}")]
+    HttpEngine(#[from] AioductError),
 }
 
 impl From<aioduct_dpdk_net::AioductDpdkNetError> for AioductDpdkError {
@@ -98,7 +102,9 @@ impl AioductDpdkError {
             Self::PortInUse { .. } => io::Error::new(io::ErrorKind::AddrInUse, self),
             Self::EphemeralPortsExhausted => io::Error::new(io::ErrorKind::AddrNotAvailable, self),
             Self::MalformedPacket(_) => io::Error::new(io::ErrorKind::InvalidData, self),
-            Self::Ffi { .. } | Self::AlreadyInitialized => io::Error::other(self),
+            Self::Ffi { .. } | Self::AlreadyInitialized | Self::HttpEngine(_) => {
+                io::Error::other(self)
+            }
         }
     }
 }

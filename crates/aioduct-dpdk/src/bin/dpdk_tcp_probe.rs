@@ -29,10 +29,12 @@ use aioduct::{ConnectorSend, Http2Config, HttpEngine};
 use aioduct_dpdk::{
     AioductDpdkError, DpdkEalConfig, DpdkPort, DpdkPortConfig, DpdkRuntime, DpdkTcpStream,
     DpdkWorker, HybridTcpConnector, Ipv4Cidr, MemoryMode, OffloadOverrides, PollMode,
-    PortOwnershipMode, pin_current_thread, read_linux_proc_arp, split_port_range,
+    PortOwnershipMode, balanced_port_spread_for_dst, pin_current_thread, read_linux_proc_arp,
+    split_port_range,
 };
 use aioduct_dpdk_net::{
-    ArpTable, MacAddr, NetConfig, OffloadCaps, PacketDevice, RxPacket, TxPacket,
+    ArpTable, Cubic, DctcpConfig, EcnMode, MacAddr, NetConfig, OffloadCaps, PacketDevice, RxPacket,
+    SwiftConfig, TcpConfig, TxPacket,
 };
 use bytes::Bytes;
 use http::header::{self, HeaderName, HeaderValue};
@@ -73,6 +75,25 @@ impl Proto {
             Self::Ws => "ws",
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CcChoice {
+    Cubic,
+    Dctcp,
+    Swift,
+}
+
+fn apply_tcp_cc_and_ecn(mut tcp: TcpConfig, cc: CcChoice, ecn: Option<EcnMode>) -> TcpConfig {
+    tcp = match cc {
+        CcChoice::Cubic => tcp.with_cc_factory(Cubic::factory()),
+        CcChoice::Dctcp => tcp.with_dctcp(DctcpConfig::default()),
+        CcChoice::Swift => tcp.with_swift(SwiftConfig::default()),
+    };
+    if let Some(mode) = ecn {
+        tcp.ecn_mode = mode;
+    }
+    tcp
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -588,6 +609,9 @@ struct Args {
     busy_poll: bool,
     server_expected_reqs: Option<u64>,
     impairment: ImpairmentConfig,
+    cc: CcChoice,
+    ecn: Option<EcnMode>,
+    port_spread: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -596,7 +620,8 @@ fn parse_args() -> Result<Args, String> {
         return Err(
             "usage: dpdk-tcp-probe <server|client|kernel-server|kernel-client> \
              [--proto http1|https1|http2|ws] [--mode vf|bifurcated] [--huge|--no-huge] \
-             [--workers N] [--local-ip IP] ..."
+             [--workers N] [--local-ip IP] [--cc cubic|dctcp|swift] \
+             [--ecn disabled|rfc3168|dctcp] [--no-port-spread] ..."
                 .into(),
         );
     }
@@ -657,6 +682,9 @@ fn parse_args() -> Result<Args, String> {
             reorder_bps: 0,
             seed: 0xA10D_0C70_5EED_0001,
         },
+        cc: CcChoice::Cubic,
+        ecn: None,
+        port_spread: true,
     };
 
     let mut i = 1usize;
@@ -838,6 +866,29 @@ fn parse_args() -> Result<Args, String> {
                     .parse()
                     .map_err(|e| format!("bad inject-seed: {e}"))?;
             }
+            "--cc" => {
+                args.cc = match next(&mut i)?.as_str() {
+                    "cubic" => CcChoice::Cubic,
+                    "dctcp" => CcChoice::Dctcp,
+                    "swift" => CcChoice::Swift,
+                    other => {
+                        return Err(format!("expected --cc cubic|dctcp|swift, got `{other}`"));
+                    }
+                };
+            }
+            "--ecn" => {
+                args.ecn = Some(match next(&mut i)?.as_str() {
+                    "disabled" => EcnMode::Disabled,
+                    "rfc3168" => EcnMode::Rfc3168,
+                    "dctcp" => EcnMode::Dctcp,
+                    other => {
+                        return Err(format!(
+                            "expected --ecn disabled|rfc3168|dctcp, got `{other}`"
+                        ));
+                    }
+                });
+            }
+            "--no-port-spread" => args.port_spread = false,
             other => return Err(format!("unknown argument: {other}")),
         }
         i += 1;
@@ -1388,6 +1439,7 @@ fn run_server(args: Args) -> Result<(), String> {
     for w in 0..args.workers {
         let q = w as u16;
         let mut net_cfg = NetConfig::new(args.local_ip, args.prefix_len, args.gateway);
+        net_cfg.tcp = apply_tcp_cc_and_ecn(net_cfg.tcp, args.cc, args.ecn);
         net_cfg.static_neighbors = neighbors.clone();
         net_cfg.rx_ring_capacity = 8192;
         net_cfg.tx_ring_capacity = 8192;
@@ -1980,7 +2032,13 @@ fn run_client(args: Args) -> Result<(), String> {
 
     for (w, slice) in slices.into_iter().enumerate() {
         let q = w as u16;
+        let target_port = args.base_port + q;
         let mut net_cfg = NetConfig::new(args.local_ip, args.prefix_len, args.gateway);
+        net_cfg.tcp = apply_tcp_cc_and_ecn(net_cfg.tcp, args.cc, args.ecn);
+        if args.port_spread {
+            let (offset, stride) = balanced_port_spread_for_dst(slice.clone(), w, target_port);
+            net_cfg.tcp = net_cfg.tcp.with_ephemeral_port_spread(offset, stride);
+        }
         net_cfg.ephemeral_ports = slice;
         net_cfg.static_neighbors = neighbors.clone();
         net_cfg.rx_ring_capacity = 8192;
@@ -2001,7 +2059,6 @@ fn run_client(args: Args) -> Result<(), String> {
         let worker_handle = worker.handle();
         let tls_clone = client_tls.clone();
         let ready = ready_tx.clone();
-        let target_port = args.base_port + q;
         let reqs = args.requests_per_worker;
         let streams = args.streams_per_worker;
         let proto = args.proto;

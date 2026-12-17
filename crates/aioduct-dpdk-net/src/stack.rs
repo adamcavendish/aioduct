@@ -15,7 +15,8 @@ use crate::device::{MacAddr, OffloadCaps, PacketDevice, RxPacket, TxPacket};
 use crate::error::AioductDpdkNetError;
 use crate::tcp::tcb::{MAX_SAFE_TSO_PAYLOAD, OutboundTcpSegment, recycle_tcp_payload_buf};
 use crate::tcp::{
-    DpdkTcpConnect, DpdkTcpListener, TcpConfig, TcpPortEvent, TcpState, TcpTable, TcpTuple,
+    DpdkTcpConnect, DpdkTcpListener, TcpConfig, TcpConnStats, TcpPortEvent, TcpState, TcpTable,
+    TcpTuple, TcpWorkerStats,
 };
 use crate::udp::{
     DpdkUdpSocket, UdpPortEvent, UdpPortTable, UdpPortTableConfig, UdpRxDatagram, UdpTxDatagram,
@@ -501,6 +502,18 @@ impl<D: PacketDevice> NetStack<D> {
     #[must_use]
     pub fn tcp_state(&self, tuple: TcpTuple) -> Option<TcpState> {
         self.tcp.connection_state(tuple)
+    }
+
+    /// Return lock-free health and traffic statistics for an active TCP connection `tuple`.
+    #[must_use]
+    pub fn tcp_conn_stats(&self, tuple: TcpTuple) -> Option<TcpConnStats> {
+        self.tcp.conn_stats(tuple)
+    }
+
+    /// Return aggregated TCP health and traffic statistics across all active connections.
+    #[must_use]
+    pub fn tcp_worker_stats(&self) -> TcpWorkerStats {
+        self.tcp.worker_stats()
     }
 
     /// Return the aggregate TCP out-of-order reassembly bytes currently buffered on this stack.

@@ -1,9 +1,11 @@
 //! End-to-end integration tests for `DpdkWorker`, `DpdkTcpConnector`, and `HybridTcpConnector`.
 
+use std::collections::{HashSet, VecDeque};
 use std::convert::Infallible;
 use std::future::{Future, poll_fn};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
+use std::ops::RangeInclusive;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -16,13 +18,15 @@ use aioduct::runtime::tokio_rt::{TcpConnector as TokioTcpConnector, TokioRuntime
 use aioduct::runtime::{CompioRuntime, SmolRuntime};
 use aioduct::tls::{Certificate, RustlsConnector, TlsVersion};
 use aioduct::{
-    ClientSideLoadBalancingConfig, ConnectorSend, Http3Config, HttpEngine, LocalMode, NoopObserver,
-    RuntimeCompletion, TokioClient, TransportLifetime,
+    ClientSideLoadBalancingConfig, ConnectorSend, EndpointPlan, EndpointQuery, Http3Config,
+    HttpClient, HttpEngine, LocalMode, NoopObserver, RequestBuilderExt, Resolve, ResolvePlan,
+    ResolveRequest, RuntimeCompletion, StaticResolver, TokioClient, TransportLifetime,
 };
 use aioduct_dpdk::{
-    AioductDpdkError, DpdkH3ServerEndpoint, DpdkTcpConnector, DpdkTcpListener, DpdkTcpStream,
-    DpdkWorker, FlowHook, HybridH3SocketFactory, HybridTcpConnector, Ipv4Cidr, NoopFlowHook,
-    PollMode,
+    AioductDpdkError, DpdkClient, DpdkClientBuilder, DpdkH3ServerEndpoint, DpdkTcpConnector,
+    DpdkTcpListener, DpdkTcpStream, DpdkWorker, EcmpRehashConfig, FlowHook, HybridH3SocketFactory,
+    HybridTcpConnector, Ipv4Cidr, NoopFlowHook, PollMode, TokioDpdkClient, balanced_port_spread,
+    lacp_xor_fold_port, split_port_range,
 };
 use aioduct_dpdk_net::{
     LinkProfile, MacAddr, NetConfig, OffloadCaps, PacketDevice, RxPacket, SimNetwork,
@@ -1486,4 +1490,737 @@ async fn dpdk_tcp_happy_eyeballs_races_blackhole_and_cancels_loser_cleanly() {
     server_worker.shutdown();
     client_hook.assert_balanced();
     server_hook.assert_balanced();
+}
+
+/// Wrapper device injecting a controllable wall-clock delay on transmitted frames so tests can
+/// deterministically simulate a congested ECMP path on one shard without modifying `SimNetwork`.
+struct ControlledDelayDevice {
+    inner: SimPacketDevice,
+    delay_ms: Arc<AtomicUsize>,
+    pending: VecDeque<(Instant, TxPacket)>,
+}
+
+impl ControlledDelayDevice {
+    fn new(inner: SimPacketDevice, delay_ms: Arc<AtomicUsize>) -> Self {
+        Self {
+            inner,
+            delay_ms,
+            pending: VecDeque::new(),
+        }
+    }
+
+    fn flush_due(&mut self) {
+        let now = Instant::now();
+        let mut ready = Vec::new();
+        while self
+            .pending
+            .front()
+            .is_some_and(|(deadline, _)| *deadline <= now)
+        {
+            if let Some((_, pkt)) = self.pending.pop_front() {
+                ready.push(pkt);
+            }
+        }
+        if !ready.is_empty() {
+            let _ = self.inner.tx_burst(&mut ready);
+        }
+    }
+}
+
+impl PacketDevice for ControlledDelayDevice {
+    fn mac_addr(&self) -> MacAddr {
+        self.inner.mac_addr()
+    }
+
+    fn mtu(&self) -> u16 {
+        self.inner.mtu()
+    }
+
+    fn offloads(&self) -> OffloadCaps {
+        self.inner.offloads()
+    }
+
+    fn rx_burst(&mut self, out: &mut Vec<RxPacket>, max: usize) -> usize {
+        self.flush_due();
+        self.inner.rx_burst(out, max)
+    }
+
+    fn tx_burst(&mut self, packets: &mut Vec<TxPacket>) -> usize {
+        self.flush_due();
+        let delay = self.delay_ms.load(Ordering::Relaxed);
+        if delay == 0 && self.pending.is_empty() {
+            return self.inner.tx_burst(packets);
+        }
+        let deadline = Instant::now() + Duration::from_millis(delay as u64);
+        let count = packets.len();
+        for pkt in packets.drain(..) {
+            self.pending.push_back((deadline, pkt));
+        }
+        self.flush_due();
+        count
+    }
+}
+
+/// Swappable `Resolve` backed by `StaticResolver` for dynamic service-discovery rolling-drain tests.
+#[derive(Clone)]
+struct SwappableResolver {
+    inner: Arc<Mutex<Arc<StaticResolver>>>,
+}
+
+impl SwappableResolver {
+    fn new(host: &str, addrs: Vec<SocketAddr>) -> Self {
+        let mut resolver = StaticResolver::new(None);
+        resolver.add(host.to_owned(), addrs);
+        Self {
+            inner: Arc::new(Mutex::new(Arc::new(resolver))),
+        }
+    }
+
+    fn set(&self, host: &str, addrs: Vec<SocketAddr>) {
+        let mut resolver = StaticResolver::new(None);
+        resolver.add(host.to_owned(), addrs);
+        *self.inner.lock() = Arc::new(resolver);
+    }
+}
+
+impl Resolve for SwappableResolver {
+    fn resolve(&self, request: ResolveRequest) -> ResolvePlan {
+        let current = Arc::clone(&self.inner.lock());
+        current.resolve(request)
+    }
+
+    fn resolve_endpoints(&self, query: EndpointQuery) -> EndpointPlan {
+        let current = Arc::clone(&self.inner.lock());
+        current.resolve_endpoints(query)
+    }
+}
+
+fn spawn_spread_client_workers(
+    sim: &SimNetwork,
+    name_prefix: &str,
+    port_range: RangeInclusive<u16>,
+    count: usize,
+    base_octet: u8,
+    shard0_delay_ms: Option<Arc<AtomicUsize>>,
+) -> (Vec<DpdkWorker>, Vec<Arc<TrackingFlowHook>>) {
+    let slices = split_port_range(port_range, count).unwrap();
+    let mut workers = Vec::with_capacity(count);
+    let mut hooks = Vec::with_capacity(count);
+    for (idx, slice) in slices.into_iter().enumerate() {
+        let octet = base_octet + idx as u8;
+        let ip = Ipv4Addr::new(10, 78, 0, octet);
+        let mac = MacAddr([0x02, 0x78, 0x00, 0x00, 0x00, octet]);
+        let (offset, stride) = balanced_port_spread(slice.clone(), idx);
+        let mut cfg = NetConfig::new(ip, 24, ip);
+        cfg.ephemeral_ports = slice;
+        cfg.tcp = cfg.tcp.with_ephemeral_port_spread(offset, stride);
+        let hook = Arc::new(TrackingFlowHook::default());
+        let base_dev = sim.attach_port(mac, Arc::new(AtomicWaker::new()));
+        let worker = if idx == 0
+            && let Some(delay) = shard0_delay_ms.as_ref()
+        {
+            let delayed_dev = ControlledDelayDevice::new(base_dev, Arc::clone(delay));
+            DpdkWorker::spawn(
+                format!("{name_prefix}-q{idx}"),
+                delayed_dev,
+                cfg,
+                Arc::clone(&hook) as Arc<dyn FlowHook>,
+                fast_adaptive(),
+                None,
+            )
+            .unwrap()
+        } else {
+            DpdkWorker::spawn(
+                format!("{name_prefix}-q{idx}"),
+                base_dev,
+                cfg,
+                Arc::clone(&hook) as Arc<dyn FlowHook>,
+                fast_adaptive(),
+                None,
+            )
+            .unwrap()
+        };
+        workers.push(worker);
+        hooks.push(hook);
+    }
+    (workers, hooks)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dpdk_client_multi_shard_balances_requests_spreads_ports_and_falls_back_to_kernel() {
+    let sim = SimNetwork::new(LinkProfile::default().with_offloads(tso_offloads()));
+    let server_hook = Arc::new(TrackingFlowHook::default());
+    let server_dev = sim.attach_port(SERVER_MAC, Arc::new(AtomicWaker::new()));
+    let server_worker = DpdkWorker::spawn(
+        "dpdk-client-srv".to_owned(),
+        server_dev,
+        NetConfig::new(SERVER_IP, 24, SERVER_IP),
+        Arc::clone(&server_hook) as Arc<dyn FlowHook>,
+        fast_adaptive(),
+        None,
+    )
+    .unwrap();
+    let listener = server_worker.handle().listen_tcp(Some(8090)).unwrap();
+    let server_task = spawn_dpdk_h1_echo_server(listener);
+
+    let (kernel_addr, kernel_counter) = aioduct_test_server::h1::h1_server_with(|_req| async {
+        Ok::<_, Infallible>(
+            Response::builder()
+                .status(StatusCode::OK)
+                .header("x-path", "kernel")
+                .body(Full::new(Bytes::from_static(b"kernel-fallback")))
+                .unwrap(),
+        )
+    })
+    .await;
+
+    let shard_count = 4usize;
+    let (workers, client_hooks) =
+        spawn_spread_client_workers(&sim, "dpdk-client", 61056..=61567, shard_count, 20, None);
+
+    // Invalid `EcmpRehashConfig` must fail fast during builder validation instead of coercing.
+    let invalid_res: Result<TokioDpdkClient, _> = DpdkClientBuilder::from_handles(
+        workers.iter().map(DpdkWorker::handle).collect(),
+        TokioTcpConnector,
+    )
+    .ecmp_rehash(EcmpRehashConfig::default().with_srtt_threshold(f64::NAN, 1))
+    .build();
+    assert!(matches!(
+        invalid_res,
+        Err(AioductDpdkError::InvalidConfig(_))
+    ));
+
+    let client: TokioDpdkClient = DpdkClientBuilder::from_workers(workers, TokioTcpConnector)
+        .dpdk_cidrs(vec![
+            Ipv4Cidr::new(Ipv4Addr::new(10, 78, 0, 0), 24).unwrap(),
+        ])
+        .configure_engine(|b| b.timeout(Duration::from_secs(10)))
+        .build()
+        .unwrap();
+    assert_eq!(client.shard_count(), shard_count);
+
+    // 1. Concurrent requests through `HttpClient` trait fan out across all 4 shards.
+    let mut handles = Vec::new();
+    for i in 0..8usize {
+        let cli = client.clone();
+        handles.push(tokio::spawn(async move {
+            let payload = Bytes::from(vec![(i as u8).wrapping_add(0x40); 32 * 1024]);
+            let req = HttpClient::post(&cli, &format!("http://{SERVER_IP}:8090/s{i}")).unwrap();
+            let shard_idx = req.shard_index();
+            let resp = req.body(payload.clone()).send().await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(resp.bytes().await.unwrap(), payload);
+            shard_idx
+        }));
+    }
+    let mut used_shards = HashSet::new();
+    for handle in handles {
+        used_shards.insert(handle.await.unwrap());
+    }
+    assert_eq!(
+        used_shards.len(),
+        shard_count,
+        "all 4 shards must serve traffic under concurrent load"
+    );
+
+    // 2. `checkout()` RAII lease provides full native `HttpEngine` API + accurate in-flight count.
+    {
+        let lease = client.checkout().unwrap();
+        let idx = lease.shard_index();
+        assert_eq!(client.shard(idx).unwrap().in_flight(), 1);
+        let resp = lease
+            .post(&format!("http://{SERVER_IP}:8090/lease"))
+            .unwrap()
+            .body(Bytes::from_static(b"leased-body"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.bytes().await.unwrap(),
+            Bytes::from_static(b"leased-body")
+        );
+    }
+
+    // 3. Non-DPDK destination seamlessly falls back to OS kernel TCP on the same `DpdkClient`.
+    let k_resp = client
+        .get(&format!("http://{kernel_addr}/fallback"))
+        .unwrap()
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(k_resp.status(), StatusCode::OK);
+    assert_eq!(
+        k_resp.bytes().await.unwrap(),
+        Bytes::from_static(b"kernel-fallback")
+    );
+    assert_eq!(kernel_counter.requests(), 1);
+
+    let stats = client.stats();
+    assert_eq!(stats.total_in_flight, 0);
+    assert!(stats.total_dpdk_connects >= shard_count);
+    assert_eq!(stats.total_kernel_connects, 1);
+
+    // Verify LACP/ECMP XOR-folded parity across the 4 shards' first bound TCP ports is balanced 2+2.
+    let mut folded_even = 0usize;
+    for hook in &client_hooks {
+        let port = hook.tcp_conns_bound.lock()[0].local_port;
+        if (lacp_xor_fold_port(port) & 1) == 0 {
+            folded_even += 1;
+        }
+    }
+    assert_eq!(
+        folded_even, 2,
+        "4 shards must split 2+2 across XOR-folded LACP parity"
+    );
+
+    let client_for_shutdown = client.clone();
+    tokio::task::spawn_blocking(move || client_for_shutdown.shutdown())
+        .await
+        .unwrap();
+    assert!(matches!(
+        client.checkout(),
+        Err(AioductDpdkError::WorkerStopped)
+    ));
+    assert!(
+        client
+            .get(&format!("http://{SERVER_IP}:8090/after"))
+            .is_err()
+    );
+    drop(client);
+    server_task.abort();
+    tokio::task::spawn_blocking(move || server_worker.shutdown())
+        .await
+        .unwrap();
+    for hook in &client_hooks {
+        hook.assert_balanced();
+    }
+    server_hook.assert_balanced();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dpdk_client_ecmp_rehash_escapes_slow_shard_and_rotates_source_port_gracefully() {
+    let sim = SimNetwork::new(LinkProfile::default().with_offloads(tso_offloads()));
+    let server_hook = Arc::new(TrackingFlowHook::default());
+    let server_dev = sim.attach_port(SERVER_MAC, Arc::new(AtomicWaker::new()));
+    let server_worker = DpdkWorker::spawn(
+        "dpdk-rehash-srv".to_owned(),
+        server_dev,
+        NetConfig::new(SERVER_IP, 24, SERVER_IP),
+        Arc::clone(&server_hook) as Arc<dyn FlowHook>,
+        fast_adaptive(),
+        None,
+    )
+    .unwrap();
+    let listener = server_worker.handle().listen_tcp(Some(8091)).unwrap();
+    let server_task = spawn_dpdk_h1_echo_server(listener);
+
+    // Use 2 shards (1 delayed, 1 healthy) to directly exercise peer-median SRTT detection.
+    let shard0_delay_ms = Arc::new(AtomicUsize::new(20));
+    let (workers, client_hooks) = spawn_spread_client_workers(
+        &sim,
+        "dpdk-rehash",
+        61600..=61855,
+        2,
+        30,
+        Some(Arc::clone(&shard0_delay_ms)),
+    );
+
+    let rehash_cfg = EcmpRehashConfig::default()
+        .with_srtt_threshold(2.0, 5_000_000) // >= 5 ms & > 2x peer median
+        .with_consecutive_degraded_checks(2)
+        .with_eval_interval(Duration::from_secs(60)) // driven explicitly via evaluate_health()
+        .with_cooldown(Duration::from_millis(50));
+
+    let client: TokioDpdkClient = DpdkClientBuilder::from_workers(workers, TokioTcpConnector)
+        .dpdk_cidrs(vec![
+            Ipv4Cidr::new(Ipv4Addr::new(10, 78, 0, 0), 24).unwrap(),
+        ])
+        .ecmp_rehash(rehash_cfg)
+        .configure_engine(|b| b.timeout(Duration::from_secs(10)))
+        .build()
+        .unwrap();
+
+    // Warm one keep-alive connection on every shard so both shards publish live SRTT samples.
+    for idx in 0..2usize {
+        let lease = client.checkout_shard(idx).unwrap();
+        let resp = lease
+            .post(&format!("http://{SERVER_IP}:8091/warm-{idx}"))
+            .unwrap()
+            .body(Bytes::from(vec![0x33u8; 8 * 1024]))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let _ = resp.bytes().await.unwrap();
+    }
+
+    // Wait briefly for both workers to publish their periodic TCP health snapshots.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let st = client.stats();
+        if st
+            .shards
+            .iter()
+            .all(|s| s.tcp_stats.rtt_sampled_connections > 0)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for shard RTT snapshots"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let first_port_s0 = client_hooks[0].tcp_conns_bound.lock()[0].local_port;
+    let before = client.stats();
+    assert_eq!(before.shards[0].generation, 0);
+    assert!(
+        before.shards[0].tcp_stats.avg_srtt_ns >= 10_000_000,
+        "delayed shard 0 must report inflated SRTT: {:?}",
+        before.shards[0].tcp_stats
+    );
+
+    // Hold a reference to shard 0's pre-rotation engine (simulating an in-flight request)
+    // while health evaluation triggers graceful ECMP re-hashing on check #2.
+    let pre_rehash_lease = client.checkout_shard(0).unwrap();
+    assert_eq!(
+        client.evaluate_health(),
+        0,
+        "first degraded check must not rotate prematurely"
+    );
+    assert_eq!(
+        client.evaluate_health(),
+        1,
+        "second consecutive degraded check must rotate shard 0"
+    );
+    let s0_snap = client.shard(0).unwrap().stats();
+    assert_eq!(s0_snap.rehash_count, 1);
+    assert_eq!(s0_snap.generation, 1);
+    assert_eq!(client.shard(1).unwrap().stats().rehash_count, 0);
+
+    // The in-flight lease on the pre-rotation engine still finishes cleanly with zero errors.
+    let old_resp = pre_rehash_lease
+        .post(&format!("http://{SERVER_IP}:8091/drain"))
+        .unwrap()
+        .body(Bytes::from_static(b"in-flight-ok"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(old_resp.status(), StatusCode::OK);
+    assert_eq!(
+        old_resp.bytes().await.unwrap(),
+        Bytes::from_static(b"in-flight-ok")
+    );
+    drop(pre_rehash_lease);
+
+    // Clear the simulated ECMP congestion on the new path and send a new request through shard 0:
+    // the rotated engine MUST dial a fresh connection on a parity-flipped source port.
+    shard0_delay_ms.store(0, Ordering::Relaxed);
+    let post_lease = client.checkout_shard(0).unwrap();
+    let new_resp = post_lease
+        .post(&format!("http://{SERVER_IP}:8091/escaped"))
+        .unwrap()
+        .body(Bytes::from_static(b"escaped-ok"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(new_resp.status(), StatusCode::OK);
+    assert_eq!(
+        new_resp.bytes().await.unwrap(),
+        Bytes::from_static(b"escaped-ok")
+    );
+    drop(post_lease);
+
+    let bound_s0: Vec<u16> = client_hooks[0]
+        .tcp_conns_bound
+        .lock()
+        .iter()
+        .map(|t| t.local_port)
+        .collect();
+    assert!(
+        bound_s0.len() >= 2,
+        "rotated shard 0 must establish a new connection: {bound_s0:?}"
+    );
+    let second_port_s0 = bound_s0[1];
+    assert_ne!(first_port_s0, second_port_s0);
+    assert_ne!(
+        first_port_s0 & 1,
+        second_port_s0 & 1,
+        "ECMP re-hash reconnect must flip source-port parity ({first_port_s0} -> {second_port_s0})"
+    );
+
+    // Explicit `trigger_rehash` bypasses cooldown, increments generation/rehash_count, and opens
+    // yet another parity-flipped connection on the next request.
+    client.trigger_rehash(0).unwrap();
+    let s0_after_manual = client.shard(0).unwrap().stats();
+    assert_eq!(s0_after_manual.rehash_count, 2);
+    assert_eq!(s0_after_manual.generation, 2);
+    let third_resp = client
+        .checkout_shard(0)
+        .unwrap()
+        .get(&format!("http://{SERVER_IP}:8091/manual"))
+        .unwrap()
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(third_resp.status(), StatusCode::OK);
+    let _ = third_resp.bytes().await.unwrap();
+    let third_port_s0 = client_hooks[0].tcp_conns_bound.lock()[2].local_port;
+    assert_ne!(second_port_s0 & 1, third_port_s0 & 1);
+
+    // Externally stopped workers supplied via `from_handles` are avoided by `checkout()` and
+    // rejected cleanly by `checkout_shard()` / `checkout()` once all workers have stopped.
+    let (mut ext_workers, ext_hooks) =
+        spawn_spread_client_workers(&sim, "dpdk-ext", 61856..=61983, 2, 36, None);
+    let ext_handles = ext_workers.iter().map(DpdkWorker::handle).collect();
+    let ext_client: TokioDpdkClient =
+        DpdkClientBuilder::from_handles(ext_handles, TokioTcpConnector)
+            .dpdk_cidrs(vec![
+                Ipv4Cidr::new(Ipv4Addr::new(10, 78, 0, 0), 24).unwrap(),
+            ])
+            .build()
+            .unwrap();
+    let w1 = ext_workers.pop().unwrap();
+    let w0 = ext_workers.pop().unwrap();
+    tokio::task::spawn_blocking(move || w0.shutdown())
+        .await
+        .unwrap();
+    assert!(matches!(
+        ext_client.checkout_shard(0),
+        Err(AioductDpdkError::WorkerStopped)
+    ));
+    for _ in 0..4 {
+        let lease = ext_client.checkout().unwrap();
+        assert_eq!(
+            lease.shard_index(),
+            1,
+            "checkout() must steer around externally stopped shard 0"
+        );
+    }
+    tokio::task::spawn_blocking(move || w1.shutdown())
+        .await
+        .unwrap();
+    assert!(matches!(
+        ext_client.checkout(),
+        Err(AioductDpdkError::WorkerStopped)
+    ));
+    drop(ext_client);
+    for hook in &ext_hooks {
+        hook.assert_balanced();
+    }
+
+    let client_for_shutdown = client.clone();
+    tokio::task::spawn_blocking(move || client_for_shutdown.shutdown())
+        .await
+        .unwrap();
+    drop(client);
+    server_task.abort();
+    tokio::task::spawn_blocking(move || server_worker.shutdown())
+        .await
+        .unwrap();
+    for hook in &client_hooks {
+        hook.assert_balanced();
+    }
+    server_hook.assert_balanced();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dpdk_client_integrates_with_dynamic_discovery_rolling_drain_and_smol_runtime() {
+    let sim = SimNetwork::new(LinkProfile::default().with_offloads(tso_offloads()));
+    let pod_a_ip = Ipv4Addr::new(10, 78, 0, 50);
+    let pod_b_ip = Ipv4Addr::new(10, 78, 0, 51);
+    let pod_a_mac = MacAddr([0x02, 0x78, 0x00, 0x00, 0x00, 0x50]);
+    let pod_b_mac = MacAddr([0x02, 0x78, 0x00, 0x00, 0x00, 0x51]);
+
+    let hook_a = Arc::new(TrackingFlowHook::default());
+    let hook_b = Arc::new(TrackingFlowHook::default());
+    let worker_a = DpdkWorker::spawn(
+        "dpdk-pod-a".to_owned(),
+        sim.attach_port(pod_a_mac, Arc::new(AtomicWaker::new())),
+        NetConfig::new(pod_a_ip, 24, pod_a_ip),
+        Arc::clone(&hook_a) as Arc<dyn FlowHook>,
+        fast_adaptive(),
+        None,
+    )
+    .unwrap();
+    let worker_b = DpdkWorker::spawn(
+        "dpdk-pod-b".to_owned(),
+        sim.attach_port(pod_b_mac, Arc::new(AtomicWaker::new())),
+        NetConfig::new(pod_b_ip, 24, pod_b_ip),
+        Arc::clone(&hook_b) as Arc<dyn FlowHook>,
+        fast_adaptive(),
+        None,
+    )
+    .unwrap();
+
+    let hits_a = Arc::new(AtomicUsize::new(0));
+    let hits_b = Arc::new(AtomicUsize::new(0));
+    let spawn_tagged_server =
+        |listener: DpdkTcpListener, tag: &'static str, counter: Arc<AtomicUsize>| {
+            tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _peer)) = listener.accept().await else {
+                        break;
+                    };
+                    let counter = Arc::clone(&counter);
+                    tokio::spawn(async move {
+                        let _ = hyper::server::conn::http1::Builder::new()
+                            .serve_connection(
+                                stream,
+                                service_fn(move |_req: Request<hyper::body::Incoming>| {
+                                    let counter = Arc::clone(&counter);
+                                    async move {
+                                        counter.fetch_add(1, Ordering::Relaxed);
+                                        Ok::<_, Infallible>(
+                                            Response::builder()
+                                                .status(StatusCode::OK)
+                                                .body(Full::new(Bytes::from_static(tag.as_bytes())))
+                                                .unwrap(),
+                                        )
+                                    }
+                                }),
+                            )
+                            .await;
+                    });
+                }
+            })
+        };
+    let task_a = spawn_tagged_server(
+        worker_a.handle().listen_tcp(Some(8092)).unwrap(),
+        "pod-a",
+        Arc::clone(&hits_a),
+    );
+    let task_b = spawn_tagged_server(
+        worker_b.handle().listen_tcp(Some(8092)).unwrap(),
+        "pod-b",
+        Arc::clone(&hits_b),
+    );
+
+    let resolver = SwappableResolver::new(
+        "svc.dpdk.local",
+        vec![SocketAddr::V4(SocketAddrV4::new(pod_a_ip, 8092))],
+    );
+
+    let (workers, client_hooks) =
+        spawn_spread_client_workers(&sim, "dpdk-disc", 62000..=62255, 2, 60, None);
+
+    let resolver_for_shards = resolver.clone();
+    let lb_cfg = ClientSideLoadBalancingConfig::default()
+        .refresh_interval(Duration::from_millis(25))
+        .min_refresh_interval(Duration::from_millis(10));
+    let client: TokioDpdkClient = DpdkClientBuilder::from_workers(workers, TokioTcpConnector)
+        .dpdk_cidrs(vec![
+            Ipv4Cidr::new(Ipv4Addr::new(10, 78, 0, 0), 24).unwrap(),
+        ])
+        .configure_engine(move |b| {
+            b.resolver(resolver_for_shards.clone())
+                .client_side_load_balancing(lb_cfg.clone())
+                .timeout(Duration::from_secs(5))
+        })
+        .build()
+        .unwrap();
+
+    // Initially the service resolves exclusively to Pod A.
+    for _ in 0..4 {
+        let resp = client
+            .get("http://svc.dpdk.local:8092/")
+            .unwrap()
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.bytes().await.unwrap(), Bytes::from_static(b"pod-a"));
+    }
+    assert_eq!(hits_a.load(Ordering::Relaxed), 4);
+    assert_eq!(hits_b.load(Ordering::Relaxed), 0);
+
+    // Rolling update: swap DNS membership exclusively to Pod B and wait past refresh interval.
+    resolver.set(
+        "svc.dpdk.local",
+        vec![SocketAddr::V4(SocketAddrV4::new(pod_b_ip, 8092))],
+    );
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let mut saw_pod_b = 0usize;
+    for _ in 0..6 {
+        let resp = client
+            .get("http://svc.dpdk.local:8092/")
+            .unwrap()
+            .send()
+            .await
+            .unwrap();
+        if resp.bytes().await.unwrap() == Bytes::from_static(b"pod-b") {
+            saw_pod_b += 1;
+        }
+    }
+    assert!(
+        saw_pod_b >= 4,
+        "rolling DNS update must shift traffic onto Pod B (saw_pod_b={saw_pod_b})"
+    );
+
+    // Also prove `DpdkClient<SmolRuntime, SmolTcpConnector>` works on a plain OS thread with
+    // zero ambient Tokio runtime context, sharing the same DPDK server peer.
+    let smol_hook = Arc::new(TrackingFlowHook::default());
+    let smol_ip = Ipv4Addr::new(10, 78, 0, 65);
+    let smol_mac = MacAddr([0x02, 0x78, 0x00, 0x00, 0x00, 0x65]);
+    let smol_worker = DpdkWorker::spawn(
+        "dpdk-smol-client".to_owned(),
+        sim.attach_port(smol_mac, Arc::new(AtomicWaker::new())),
+        NetConfig::new(smol_ip, 24, smol_ip),
+        Arc::clone(&smol_hook) as Arc<dyn FlowHook>,
+        fast_adaptive(),
+        None,
+    )
+    .unwrap();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        assert!(
+            tokio::runtime::Handle::try_current().is_err(),
+            "Smol DpdkClient test must run without ambient Tokio runtime"
+        );
+        let smol_client: DpdkClient<SmolRuntime, SmolTcpConnector> =
+            DpdkClientBuilder::from_workers(vec![smol_worker], SmolTcpConnector)
+                .dpdk_cidrs(vec![
+                    Ipv4Cidr::new(Ipv4Addr::new(10, 78, 0, 0), 24).unwrap(),
+                ])
+                .configure_engine(|b| b.timeout(Duration::from_secs(5)))
+                .build()
+                .unwrap();
+        let client_for_async = smol_client.clone();
+        SmolRuntime::block_on(async move {
+            let resp = client_for_async
+                .get(&format!("http://{pod_b_ip}:8092/smol"))
+                .unwrap()
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(resp.bytes().await.unwrap(), Bytes::from_static(b"pod-b"));
+        })
+        .unwrap();
+        smol_client.shutdown();
+        let _ = done_tx.send(());
+    });
+    done_rx.await.unwrap();
+    smol_hook.assert_balanced();
+
+    let client_for_shutdown = client.clone();
+    tokio::task::spawn_blocking(move || client_for_shutdown.shutdown())
+        .await
+        .unwrap();
+    drop(client);
+    task_a.abort();
+    task_b.abort();
+    tokio::task::spawn_blocking(move || {
+        worker_a.shutdown();
+        worker_b.shutdown();
+    })
+    .await
+    .unwrap();
+    for hook in &client_hooks {
+        hook.assert_balanced();
+    }
+    hook_a.assert_balanced();
+    hook_b.assert_balanced();
 }

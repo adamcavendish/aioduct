@@ -10,7 +10,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use aioduct::{ConnectorLocal, ConnectorSend, SocketConfig, TransportLifetime};
-use aioduct_dpdk_net::DpdkTcpStream;
+use aioduct_dpdk_net::{DpdkTcpStream, TcpConnStats};
 use hyper::rt::{Read, ReadBufCursor, Write};
 
 use crate::config::Ipv4Cidr;
@@ -61,6 +61,15 @@ impl DpdkTcpTransport {
     #[must_use]
     pub fn peer_addr(&self) -> SocketAddrV4 {
         self.id.tuple.remote
+    }
+
+    /// Return lock-free RTT, throughput, retransmit, and ECN statistics for this connection.
+    #[must_use]
+    pub fn stats(&self) -> TcpConnStats {
+        self.stream
+            .as_ref()
+            .map(DpdkTcpStream::stats)
+            .unwrap_or_default()
     }
 }
 

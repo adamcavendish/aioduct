@@ -39,7 +39,7 @@ pub use stack::{NetConfig, NetStack, PollStats};
 pub use tcp::{
     AcceptFuture, CcFactory, CongestionControl, Cubic, Dctcp, DctcpConfig, DpdkTcpConnect,
     DpdkTcpListener, DpdkTcpStream, EcnAckFeedback, EcnMode, SeqNum, Swift, SwiftConfig, TcpConfig,
-    TcpPortEvent, TcpState, TcpTable, TcpTuple,
+    TcpConnStats, TcpPortEvent, TcpState, TcpTable, TcpTuple, TcpWorkerStats,
 };
 pub use udp::{
     BoundedRing, DpdkUdpSocket, UdpPortEvent, UdpPortTable, UdpPortTableConfig, UdpRxDatagram,
