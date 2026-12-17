@@ -25,7 +25,7 @@ use crate::observer::{
 };
 use crate::pool::{
     ActiveReservation, BalancedDial, Candidate, DialCandidates, PoolKey, PooledConnection,
-    TcpAdmission, TcpFailover, TcpReuse,
+    RecoveryPeers, TcpAdmission, TcpFailover, TcpReuse,
 };
 use crate::proxy::ProxyDestination;
 use crate::runtime::{
@@ -189,6 +189,7 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
         reuse: bool,
         deadline: &mut ConnectionDeadline,
         failover: Option<&mut TcpFailover>,
+        peers: &RecoveryPeers,
     ) -> Result<TcpAdmission<M::BoxBody>, AioductError>
     where
         M: DirectMode<R, C, O>,
@@ -200,6 +201,7 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
             _ => family,
         };
         let lookup = TcpReuse::Balanced {
+            recovery_peers: peers.clone(),
             failover,
             family,
             reuse,
@@ -230,6 +232,7 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
         key: &PoolKey,
         reuse: bool,
         mut deadline: ConnectionDeadline,
+        peers: &RecoveryPeers,
         discover: impl Fn(DispatchDeadline) -> F,
     ) -> Result<(A, BalancedConnection<M::BoxBody>), AioductError>
     where
@@ -242,7 +245,7 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
             let activity = route.discover(lookup).await?;
             deadline.check()?;
             let admitted = self
-                .balanced_admission(route, key, reuse, &mut deadline, Some(&mut failover))
+                .balanced_admission(route, key, reuse, &mut deadline, Some(&mut failover), peers)
                 .await?;
             let (mut dials, mut active) = match admitted {
                 TcpAdmission::Reuse(conn) => {

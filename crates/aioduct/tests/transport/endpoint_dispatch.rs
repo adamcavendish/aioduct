@@ -10,6 +10,7 @@ use aioduct_test_server::{
     ConnectionCounter,
     h1::h1_server,
     h2::{h2_server, h2_server_with},
+    peer_runtime as peers,
 };
 use bytes::Bytes;
 use futures_util::{StreamExt, stream};
@@ -19,6 +20,12 @@ use smol::channel;
 
 #[cfg(all(feature = "tokio", feature = "http3", feature = "rustls"))]
 mod h3;
+#[cfg(all(
+    feature = "http3",
+    feature = "rustls",
+    any(feature = "tokio", feature = "smol")
+))]
+mod h3_rejection;
 #[cfg(feature = "tokio")]
 mod recovery;
 
@@ -161,18 +168,6 @@ async fn streaming_peer() -> Peer {
     }
 }
 
-// Keep the loopback peers alive independently of the client executor.
-fn peers() -> &'static tokio::runtime::Runtime {
-    static PEERS: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
-    PEERS.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .unwrap()
-    })
-}
-
 macro_rules! dispatch_contract {
     ($name:ident, $runtime:ident, $client:ident, $module:ident, $mode:ident, $connector:ident) => {
         mod $name {
@@ -204,11 +199,15 @@ macro_rules! dispatch_contract {
 
             mod core {
                 use aioduct::runtime::$runtime;
-                use aioduct::$client;
+                use aioduct::{AddressFamily, $client};
+                use aioduct_test_server::h1::echo;
+                use aioduct_test_server::h2::{h2_server_on_listener, h2_server_with};
                 use aioduct_test_support::tcp_race::{DialScript, FirstDial};
                 use bytes::Bytes;
-                use http::Request;
+                use h2::{Error as H2Error, Reason};
+                use http::{Request, Response};
                 use http_body_util::Full;
+                use tokio::net::TcpListener;
 
                 use super::{RacingClient, RacingConnector, SocketAddr};
                 use super::super::super::{
@@ -244,6 +243,46 @@ macro_rules! dispatch_contract {
                             "AcquisitionComplete(Dns)", "PoolLookup(Hit)",
                         ]);
                     }).unwrap();
+                }
+
+                #[test]
+                fn h2_refusal_prefers_another_member_on_fresh_and_reused_connections() {
+                    let server = peers();
+                    for warm in [false, true] {
+                        // Force the original address to win on family preference alone.
+                        let (a, first) = server.block_on(async {
+                            let listener = TcpListener::bind("[::1]:0").await.unwrap();
+                            h2_server_on_listener(listener, |req| async move {
+                                if req.uri().path() == "/refuse" {
+                                    Err(H2Error::from(Reason::REFUSED_STREAM))
+                                } else {
+                                    Ok(Response::new(Full::new(Bytes::new())))
+                                }
+                            }).await
+                        });
+                        let (b, second) = server.block_on(h2_server_with(echo));
+                        $runtime::block_on(async {
+                            let client = $client::builder()
+                                .resolve_to_addrs("jobs.test", &[a, b])
+                                .client_side_load_balancing(Default::default())
+                                .address_family(AddressFamily::PreferIpv6)
+                                .timeout(Duration::from_secs(5))
+                                .build().unwrap();
+                            if warm {
+                                let response = client.get("http://jobs.test/warm").unwrap()
+                                    .h2c_prior_knowledge().send().await.unwrap();
+                                assert_eq!(response.remote_addr(), Some(a));
+                                response.bytes().await.unwrap();
+                            }
+                            let response = client.post("http://jobs.test/refuse").unwrap()
+                                .h2c_prior_knowledge().body("payload").send().await.unwrap();
+                            assert_eq!(response.remote_addr(), Some(b));
+                            assert!(response.text().await.unwrap().ends_with("body=payload"));
+                            assert_eq!(first.requests(), usize::from(warm) + 1);
+                            assert_eq!(second.requests(), 1);
+                            assert_eq!(client.pool_stats().checkout_hits, usize::from(warm) as u64);
+                        }).unwrap();
+                    }
                 }
 
                 #[test]

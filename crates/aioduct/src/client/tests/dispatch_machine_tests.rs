@@ -1621,6 +1621,7 @@ fn classify_fresh_send_result_covers_probe_confirmation_goaway_and_fatal_h2_evic
         Ok(make_test_response(StatusCode::OK)),
         None,
         Some(token_ok),
+        &mut Default::default(),
     )
     .expect("fresh Ok")
     {
@@ -1649,6 +1650,7 @@ fn classify_fresh_send_result_covers_probe_confirmation_goaway_and_fatal_h2_evic
         Err(AioductError::Timeout),
         None,
         Some(token_err),
+        &mut Default::default(),
     )
     .err()
     .expect("fresh Err");
@@ -1670,6 +1672,7 @@ fn classify_fresh_send_result_covers_probe_confirmation_goaway_and_fatal_h2_evic
         Err(goaway_err),
         Some(saved_get),
         None,
+        &mut Default::default(),
     )
     .expect("fresh H2 GOAWAY recovers")
     {
@@ -1701,10 +1704,16 @@ fn classify_fresh_send_result_covers_probe_confirmation_goaway_and_fatal_h2_evic
     let (mut h2_fatal, _notify_fatal) = core.share_multiplex(&key_fatal, h2_fatal, true);
     drop(h2_driver_fatal);
     let fatal_err = make_closed_h2_error(&mut h2_fatal);
-    let err =
-        classify_fresh_send_result::<_, SendMode>(&core, &mut h2_fatal, Err(fatal_err), None, None)
-            .err()
-            .expect("fatal non-GOAWAY fresh H2 error propagates");
+    let err = classify_fresh_send_result::<_, SendMode>(
+        &core,
+        &mut h2_fatal,
+        Err(fatal_err),
+        None,
+        None,
+        &mut Default::default(),
+    )
+    .err()
+    .expect("fatal non-GOAWAY fresh H2 error propagates");
     assert!(matches!(err, AioductError::Hyper(_)));
     assert!(
         core.pool.checkout(&key_fatal).is_none(),
@@ -1823,6 +1832,7 @@ async fn classify_pooled_and_fresh_h2_refused_stream_recovers_without_retiring_c
         Err(err2),
         Some(saved_post2),
         None,
+        &mut Default::default(),
     )
     .expect("fresh REFUSED_STREAM recovers")
     {

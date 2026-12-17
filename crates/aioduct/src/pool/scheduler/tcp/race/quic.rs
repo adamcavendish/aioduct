@@ -12,7 +12,7 @@ use std::task::Poll;
 use super::Failure;
 use super::{
     Acquired, ActiveReservation, BalancedDial, Candidates, CapacityKey, Change, DialCandidates,
-    PoolMember, PooledConnection, Winner,
+    DialOutcome, PoolMember, PooledConnection, Winner,
 };
 use crate::AioductError;
 use crate::client::DispatchDeadline;
@@ -28,9 +28,6 @@ impl<B: Send + 'static> DialCandidates<PooledConnection<B>> {
     /// Withdrawal, expiry or losing the last stream credit lets cold backups
     /// join the race without imposing a TCP SYN timeout on QUIC.
     async fn wait_for_warm_loss<R: RuntimePoll>(&self, within: &HashSet<PoolMember>) {
-        let Some(balance) = self.reuse_balance().as_deref().cloned() else {
-            return;
-        };
         let capacity = CapacityKey::from(&self.key);
         let warm = Candidates::Warm {
             auto_h1: None,
@@ -44,6 +41,9 @@ impl<B: Send + 'static> DialCandidates<PooledConnection<B>> {
                 if state.closed {
                     return;
                 }
+                let Some(balance) = self.reuse_balance() else {
+                    return;
+                };
                 let Ok(member) =
                     state.select_member(&self.key, &capacity, &balance, warm, None, now)
                 else {
@@ -92,6 +92,7 @@ impl<B: Send + 'static> DialCandidates<PooledConnection<B>> {
                 &self.key,
                 first,
                 Candidates::for_request(reuse, None),
+                self.balance.as_mut().map(|balance| &*balance.get_mut()),
                 |member| {
                     if !allowed.contains(&member.address) {
                         return false;
@@ -190,8 +191,16 @@ impl<B: Send + 'static> DialCandidates<PooledConnection<B>> {
                                 Attempt::Connected(Winner::Fresh(connection, candidate, None))
                             }
                             Err((failure, error)) => {
-                                if !control.in_local_setup() {
-                                    dials.quic_failed(id, failure);
+                                if !control.in_local_setup()
+                                    && dials.charge_quic_failure(id, failure)
+                                    && !eligible.is_empty()
+                                    && let Some(mut balance) = dials.reuse_balance()
+                                    && balance.recovery_peers.recovering_quic()
+                                {
+                                    // During replay, newly returned credit cannot undo a
+                                    // failed handshake. Ordinary acquisitions can still
+                                    // take a concurrent sender at the physical cap.
+                                    balance.tried.record(member, DialOutcome::Failed);
                                 }
                                 if !eligible.is_empty()
                                     && let Some(sender) = dials.warm(member, within)

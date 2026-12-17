@@ -1,4 +1,5 @@
 use std::convert::Infallible;
+use std::error::Error;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -6,6 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use http_body_util::Full;
+use hyper::body::{Body, Incoming};
 use hyper::service::service_fn;
 use hyper::{Request, Response};
 use tokio::net::TcpListener;
@@ -19,14 +21,28 @@ pub async fn h2_server() -> (SocketAddr, ConnectionCounter) {
 
 pub async fn h2_server_with<F, Fut, B>(handler: F) -> (SocketAddr, ConnectionCounter)
 where
-    F: Fn(Request<hyper::body::Incoming>) -> Fut + Send + Clone + 'static,
+    F: Fn(Request<Incoming>) -> Fut + Send + Clone + 'static,
     Fut: Future<Output = Result<Response<B>, Infallible>> + Send + 'static,
-    B: hyper::body::Body<Data = Bytes, Error = Infallible> + Send + 'static,
+    B: Body<Data = Bytes, Error = Infallible> + Send + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    h2_server_on_listener(listener, handler).await
+}
+
+/// Serve HTTP/2 on the selected loopback address, propagating handler
+/// errors as stream resets so tests can exercise remote refusals.
+pub async fn h2_server_on_listener<F, Fut, B, E>(
+    listener: TcpListener,
+    handler: F,
+) -> (SocketAddr, ConnectionCounter)
+where
+    F: Fn(Request<Incoming>) -> Fut + Send + Clone + 'static,
+    Fut: Future<Output = Result<Response<B>, E>> + Send + 'static,
+    B: Body<Data = Bytes, Error = Infallible> + Send + 'static,
+    E: Into<Box<dyn Error + Send + Sync>> + Send + 'static,
 {
     let counter = ConnectionCounter::new();
     let counter2 = counter.clone();
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
 
     tokio::spawn(async move {

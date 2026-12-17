@@ -254,9 +254,14 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> HttpEngineLocal<R,
             let mut conn = if balanced {
                 let reuse = can_use_pooled_connection && !fresh_after_pooled_recovery;
                 let (activity, connection) = self
-                    .balanced_tcp(&direct, &pool_key, reuse, connection_deadline, |deadline| {
-                        self.discover(original_uri, deadline)
-                    })
+                    .balanced_tcp(
+                        &direct,
+                        &pool_key,
+                        reuse,
+                        connection_deadline,
+                        &budget.peers,
+                        |deadline| self.discover(original_uri, deadline),
+                    )
                     .await?;
                 _activity = activity;
                 match connection {
@@ -516,6 +521,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> HttpEngineLocal<R,
             result,
             saved_request,
             pending_h1_probe,
+            &mut budget.peers,
         )? {
             FreshSendDecision::Response(resp) => Ok(DispatchOutcome::Response(
                 self.finish_response_local(pool_key, pooled, resp, &req_method, req_body_empty)

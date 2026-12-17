@@ -137,6 +137,11 @@ impl Capability {
         }
     }
 
+    // The native HTTP/3 driver requires RuntimePoll. Compio is LocalMode.
+    fn supports(self, runtime: Runtime) -> bool {
+        !matches!((self, runtime), (Self::Http3, Runtime::Compio))
+    }
+
     fn is_enabled(self, features: &BTreeSet<String>) -> bool {
         self.required_features()
             .iter()
@@ -642,6 +647,13 @@ fn verify_matrix(
                         ));
                         continue;
                     }
+                    if !path.capability.supports(path.runtime) {
+                        violations.push(format!(
+                            "{logical_suite_key}: contract test `{scoped_test_name}` targets an unsupported runtime for `{}`",
+                            path.capability
+                        ));
+                        continue;
+                    }
                     index.insert(&logical_suite_key, path);
                 }
                 Err(error) => {
@@ -659,6 +671,9 @@ fn verify_matrix(
                 .collect();
             let group_label = format_group_label(suite, scope, *capability);
             for runtime in &enabled_runtimes {
+                if !capability.supports(*runtime) {
+                    continue;
+                }
                 let present = by_runtime.get(runtime);
                 let missing: Vec<&str> = union
                     .iter()
@@ -816,6 +831,9 @@ fn verify_against_baseline(
     for key @ (suite, scope, capability) in all_keys {
         let group_label = format_group_label(suite, scope, *capability);
         for runtime in &target_runtimes {
+            if !capability.supports(*runtime) {
+                continue;
+            }
             compared_groups += 1;
             let expected = baseline
                 .groups
@@ -1009,6 +1027,31 @@ mod tests {
             summary.runtimes,
             vec![Runtime::Tokio, Runtime::Smol, Runtime::Compio]
         );
+    }
+
+    #[test]
+    fn http3_requires_each_enabled_poll_runtime_and_rejects_compio() {
+        let mut config = all_runtimes_config();
+        config.features.insert("http3".to_owned());
+        let mut list = valid_full_list();
+        let key = "aioduct::transport".to_owned();
+        let add = |list: &mut NextestList, runtime: &str| {
+            list.rust_suites.get_mut(&key).unwrap().testcases.insert(
+                format!("contract::{runtime}::http3::rejection"),
+                testcase(false),
+            );
+        };
+        add(&mut list, "tokio");
+        let missing = verify_matrix(&list, &config).unwrap_err();
+        assert_eq!(missing.len(), 1, "{missing:?}");
+        assert!(missing[0].contains("runtime `smol` is missing scenarios"));
+
+        add(&mut list, "smol");
+        verify_matrix(&list, &config).unwrap();
+        add(&mut list, "compio");
+        let unsupported = verify_matrix(&list, &config).unwrap_err();
+        assert_eq!(unsupported.len(), 1, "{unsupported:?}");
+        assert!(unsupported[0].contains("contract::compio::http3::rejection"));
     }
 
     #[test]

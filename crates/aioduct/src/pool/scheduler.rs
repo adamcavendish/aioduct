@@ -35,8 +35,8 @@ pub(super) use cache::AliasCheckout;
 pub(super) use cache::{CacheCheckout, CacheMetadata, CachePolicy, CheckinResult, SpareDemand};
 pub(super) use membership::Recovery;
 pub(in crate::pool) use membership::{Balance, PoolMember};
-use membership::{Candidates, Eligibility, Failure, FailureSource, TcpOutcome};
-pub(crate) use membership::{MemberPublisher, TriedMembers};
+use membership::{Candidates, DialOutcome, Eligibility, Failure, FailureSource};
+pub(crate) use membership::{MemberPublisher, RecoveryPeers, TriedMembers};
 pub(super) use tcp::H1Offer;
 pub(crate) use tcp::{BalancedDial, DialCandidates};
 
@@ -1342,20 +1342,26 @@ impl<T> State<T> {
         let key = waiter.key.clone();
         let member = waiter.member;
         let balance = waiter.balance.clone();
-        // Reconsider a family fallback before taking even same-member
-        // credit. Both families may have become ready since the last poll.
-        let fallback = balance
+        // A stream on an untried peer or the preferred family can become
+        // available after the dial was reserved but before its claim.
+        let previous = balance
             .as_ref()
             .zip(member)
-            .is_some_and(|(filter, selected)| {
-                self.members.is_fallback_dial(&key, selected, filter, now)
-            });
+            .is_some_and(|(filter, selected)| filter.recovery_peers.contains(&key, selected));
+        let fallback = previous
+            || balance
+                .as_ref()
+                .zip(member)
+                .is_some_and(|(filter, selected)| {
+                    self.members.is_fallback_dial(&key, selected, filter, now)
+                });
         let warm = |state: &mut Self, effects: &mut Effects<T>| {
+            let balance = balance.as_ref()?;
             let target = state
                 .select_member(
                     &key,
                     capacity,
-                    balance.as_ref()?,
+                    balance,
                     Candidates::Warm {
                         auto_h1: None,
                         exclude: None,
@@ -1365,6 +1371,11 @@ impl<T> State<T> {
                     now,
                 )
                 .ok()?;
+            // A dial already owns a slot. Preserve its recovery preference
+            // when a stream on a previously tried peer becomes available.
+            if !previous && balance.recovery_peers.contains(&key, target) {
+                return None;
+            }
             let offer = state
                 .try_reuse(&key, Some(target), now, effects, Some(id))
                 .ok()?;

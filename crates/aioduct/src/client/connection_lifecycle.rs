@@ -1318,5 +1318,5 @@ fn remote_h2_error(err: &AioductError) -> Option<&h2::Error> {
 #[cfg(test)]
 mod tests;
 
-#[cfg(all(test, feature = "tokio"))]
+#[cfg(test)]
 mod recovery_tests;

@@ -20,7 +20,7 @@ use crate::h2c_probe::{H2cProbeAction, H2cProbeKey, H2cProbeToken};
 use crate::mode::{ExecutionMode, SendMode};
 use crate::pool::{
     ActiveReservation, Candidate, DialCandidates, HttpConnection, PoolKey, PooledConnection,
-    ProtocolHint,
+    ProtocolHint, RecoveryPeers,
 };
 use crate::proxy::{ProxyDestination, ProxyDispatchRoute, ProxyEstablishmentPlan};
 use crate::response::{Response, ResponseBody};
@@ -660,7 +660,8 @@ pub(super) fn classify_pooled_send_result<B: 'static, M: ExecutionMode>(
             resp.set_tls_info(conn.tls_info.clone());
             Ok(PooledSendDecision::Response(resp))
         }
-        Err(error) => classify_pooled_send_error(core, conn, error, saved_request, budget, ctx),
+        Err(error) => classify_pooled_send_error(core, conn, error, saved_request, budget, ctx)
+            .inspect(|_| budget.peers.record(conn)),
     }
 }
 
@@ -791,10 +792,14 @@ pub(super) fn classify_fresh_send_result<B: 'static, M: ExecutionMode>(
     result: Result<Response<ResponseBody<M>>, AioductError>,
     saved_request: Option<ReplayableRequestHead>,
     pending_h1_probe: Option<Box<H2cProbeToken>>,
+    peers: &mut RecoveryPeers,
 ) -> Result<FreshSendDecision<M>, AioductError> {
     let mut resp = match result {
         Ok(resp) => resp,
-        Err(error) => return classify_fresh_send_error(pooled, error, saved_request),
+        Err(error) => {
+            return classify_fresh_send_error(pooled, error, saved_request)
+                .inspect(|_| peers.record(pooled));
+        }
     };
     if let Some(token) = pending_h1_probe {
         core.h2c_probe_cache.confirm_h1_endpoint(*token);

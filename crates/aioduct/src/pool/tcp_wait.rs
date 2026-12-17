@@ -16,8 +16,8 @@ use http::uri::Scheme;
 
 use super::h2_exchange::ExchangeUnavailable;
 use super::scheduler::{
-    AcquireError, Acquired, Balance, Effects, NativeAdmission, PoolMember, Recovery, SpareDemand,
-    TriedMembers,
+    AcquireError, Acquired, Balance, Effects, NativeAdmission, PoolMember, Recovery, RecoveryPeers,
+    SpareDemand, TriedMembers,
 };
 use super::{
     ActiveReservation, ActiveStreamPermit, ConnectionPool, DialCandidates, PoolKey,
@@ -57,6 +57,7 @@ pub(crate) enum TcpReuse<'a> {
     Http1Fallback(&'a PoolKey),
     Balanced {
         failover: Option<&'a mut TcpFailover>,
+        recovery_peers: RecoveryPeers,
         family: AddressFamily,
         reuse: bool,
         auto_h1: Option<&'a PoolKey>,
@@ -254,6 +255,7 @@ impl<B: 'static> ConnectionPool<B> {
         let (member, balance, reuse, auto_h1) = match &mut lookup {
             TcpReuse::Balanced {
                 failover: previous,
+                recovery_peers,
                 family,
                 reuse,
                 auto_h1,
@@ -266,6 +268,7 @@ impl<B: 'static> ConnectionPool<B> {
                 (
                     None,
                     Some(Balance {
+                        recovery_peers: mem::take(recovery_peers),
                         family: *family,
                         tried,
                     }),

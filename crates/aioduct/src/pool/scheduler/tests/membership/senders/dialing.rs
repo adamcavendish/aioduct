@@ -11,7 +11,7 @@ use super::*;
 use crate::client::ConnectionDeadline;
 use crate::happy_eyeballs::HAPPY_EYEBALLS_DELAY;
 use crate::observer::ConnectionObservationOwner;
-use crate::pool::scheduler::{DialObservation, TcpOutcome, TriedMembers};
+use crate::pool::scheduler::{DialObservation, DialOutcome, TriedMembers};
 use crate::pool::{ActiveReservation, BalancedDial, DialCandidates, TcpFailover};
 use crate::runtime::transport::connect_send;
 use crate::runtime::{ConnectorSend, SocketConfig};
@@ -310,6 +310,7 @@ async fn tokio_version_fallback_recovers_the_same_auto_h1_after_a_cold_failure_o
         yield_now().await;
         pool.checkin(auto.clone(), warm);
         let lookup = TcpReuse::Balanced {
+            recovery_peers: Default::default(),
             failover: None,
             family: AddressFamily::PreferIpv6,
             reuse: true,
@@ -1063,11 +1064,12 @@ async fn tokio_handshake_failover_keeps_tried_generations_out_of_fifo_and_warm_r
     let first = establish(&pool, &key, a, make_h2_conn().await).await;
     let second = establish(&pool, &key, b, make_h2_conn().await).await;
     let mut failover = TcpFailover::default();
-    failover.tried.record((&a).into(), TcpOutcome::Failed);
+    failover.tried.record((&a).into(), DialOutcome::Failed);
     let mut budget = deadline();
     let mut next = pin!(pool.acquire_tcp::<TokioRuntime>(
         &key,
         TcpReuse::Balanced {
+            recovery_peers: Default::default(),
             failover: Some(&mut failover),
             family: AddressFamily::Any,
             reuse: true,
@@ -1110,6 +1112,7 @@ async fn tokio_handshake_failover_accepts_a_new_generation_but_preserves_dial_sp
         .acquire_tcp::<TokioRuntime>(
             &key,
             TcpReuse::Balanced {
+                recovery_peers: Default::default(),
                 failover: Some(&mut failover),
                 family: AddressFamily::Any,
                 reuse: false,
@@ -1145,6 +1148,7 @@ async fn reselect(
     pool.acquire_tcp::<TokioRuntime>(
         key,
         TcpReuse::Balanced {
+            recovery_peers: Default::default(),
             failover: Some(failover),
             family: AddressFamily::Any,
             reuse: true,
@@ -1163,7 +1167,7 @@ async fn tokio_handshake_failover_exhausts_a_redial_dropped_by_another_candidate
     let (a, b) = (member(1, 1), member(2, 2));
     pool.publish_members(&key.origin, &[a]);
     let mut failover = TcpFailover::default();
-    failover.tried.record((&a).into(), TcpOutcome::Cancelled);
+    failover.tried.record((&a).into(), DialOutcome::Cancelled);
     let TcpAdmission::Dial(mut dials, mut active) =
         reselect(&pool, &key, &mut failover).await.unwrap()
     else {
@@ -1208,7 +1212,7 @@ async fn tokio_handshake_failover_consumes_the_last_dial_even_on_withdrawal() {
         let a = member(1, 1);
         pool.publish_members(&key.origin, &[a]);
         let mut failover = TcpFailover::default();
-        failover.tried.record((&a).into(), TcpOutcome::Cancelled);
+        failover.tried.record((&a).into(), DialOutcome::Cancelled);
         let admission = reselect(&pool, &key, &mut failover).await.unwrap();
         let TcpAdmission::Dial(mut dials, mut active) = admission else {
             panic!("expected redial")
@@ -1251,8 +1255,8 @@ async fn tokio_handshake_failover_consumes_the_last_dial_even_on_withdrawal() {
 fn only_one_more_dial_is_allowed_after_a_cancelled_tcp_attempt() {
     let a = (&member(1, 1)).into();
     let mut tried = TriedMembers::default();
-    tried.record(a, TcpOutcome::Cancelled);
+    tried.record(a, DialOutcome::Cancelled);
     assert!(tried.allows(a));
-    tried.record(a, TcpOutcome::Cancelled);
+    tried.record(a, DialOutcome::Cancelled);
     assert!(!tried.allows(a));
 }

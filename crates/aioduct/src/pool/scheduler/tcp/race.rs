@@ -31,8 +31,8 @@ use crate::happy_eyeballs::{
 use crate::observer::{ConnectAttemptObserver, TransportKind};
 use crate::pool::scheduler::{
     AcquireError, Acquired, Assignment, Balance, Candidate, Candidates, CapacityKey,
-    DialObservation, Effects, Failure, FailureSource, IoDisposal, PhysicalId, PoolMember, State,
-    TcpOutcome, TriedMembers,
+    DialObservation, DialOutcome, Effects, Failure, FailureSource, IoDisposal, PhysicalId,
+    PoolMember, State, TriedMembers,
 };
 use crate::pool::{ActiveReservation, PoolKey, PooledConnection};
 use crate::runtime::RuntimeCompletion;
@@ -152,7 +152,7 @@ impl<B> DialCandidates<PooledConnection<B>> {
     }
 
     #[cfg(all(feature = "http3", feature = "rustls"))]
-    fn quic_failed(&self, id: PhysicalId, failure: HandshakeFailure) {
+    fn charge_quic_failure(&self, id: PhysicalId, failure: HandshakeFailure) -> bool {
         // With a physical cap, each connection owns an exclusive UDP socket.
         // Otherwise one receive error can reach every dial on a shared socket.
         let charge = match failure {
@@ -163,12 +163,13 @@ impl<B> DialCandidates<PooledConnection<B>> {
         if charge {
             self.failed(id, Failure::Transport);
         }
+        charge
     }
 
     #[cfg(all(feature = "http3", feature = "rustls"))]
     pub(crate) fn quic_setup_failed(&self, id: PhysicalId, error: &AioductError) {
         if self.member.is_some() {
-            self.quic_failed(id, handshake_failure(error));
+            self.charge_quic_failure(id, handshake_failure(error));
         }
     }
 
@@ -497,7 +498,7 @@ impl<T> DialCandidates<T> {
         }
     }
 
-    fn record_outcome(&self, member: PoolMember, outcome: TcpOutcome) {
+    fn record_outcome(&self, member: PoolMember, outcome: DialOutcome) {
         if let Some(balance) = &self.balance {
             balance.lock().tried.record(member, outcome);
         }
@@ -630,7 +631,7 @@ impl<T, Report: Fn(PoolMember, PhysicalId, io::ErrorKind)> Drop for Running<'_, 
         });
         if let Some(control) = self.control {
             if let Some(kind) = failure {
-                self.dials.record_outcome(self.member, TcpOutcome::Failed);
+                self.dials.record_outcome(self.member, DialOutcome::Failed);
                 // The supervisor has only published the socket kind. A
                 // polled error below retains the complete original source.
                 let error = AioductError::Io(kind.into()).with_remote_addr(self.member.address);
@@ -638,7 +639,7 @@ impl<T, Report: Fn(PoolMember, PhysicalId, io::ErrorKind)> Drop for Running<'_, 
             } else if control.was_invoked() {
                 if self.won.get().is_some() {
                     self.dials
-                        .record_outcome(self.member, TcpOutcome::Cancelled);
+                        .record_outcome(self.member, DialOutcome::Cancelled);
                 } else {
                     // Another candidate can trigger a reroute before this
                     // dial gets to observe its own withdrawal.
@@ -732,11 +733,13 @@ impl<B> DialCandidates<PooledConnection<B>> {
         } else {
             let candidates = Candidates::for_request(self.reuse, self.auto_h1.as_deref());
             let balance = self.balance.as_mut().map(Mutex::get_mut);
-            self.pool
-                .lock_state()
-                .dial_order(&self.key, first, candidates, |member| {
-                    balance.as_ref().is_none_or(|b| b.allows(member))
-                })
+            self.pool.lock_state().dial_order(
+                &self.key,
+                first,
+                candidates,
+                balance.as_deref(),
+                |_| true,
+            )
         };
         let connect_end = budget.connect_end();
         let track = fallback || order.len() > 1 || connect_end.is_some();
@@ -848,7 +851,7 @@ impl<B> DialCandidates<PooledConnection<B>> {
                             dials.record_failed_setup(member, id, R::now());
                             return Attempt::RetryableFailure(error.with_remote_addr(addr));
                         }
-                        dials.record_outcome(member, TcpOutcome::Failed);
+                        dials.record_outcome(member, DialOutcome::Failed);
                         if let Some(sender) = dials.warm(member, None) {
                             Winner::Warm(sender)
                         } else {

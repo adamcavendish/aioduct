@@ -9,6 +9,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 
+use http::Version;
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use http::uri::Scheme;
 
@@ -17,6 +18,7 @@ use super::{
 };
 use crate::AddressFamily;
 use crate::endpoint_discovery::membership::Member;
+use crate::observer::TransportKind;
 use crate::pool::{
     ConnectionPool, PoolInner, PoolKey, PoolOrigin, PooledConnection, ProtocolHint, ProxyRoute,
     RetiredIdle,
@@ -50,7 +52,7 @@ impl From<&Member> for PoolMember {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum TcpOutcome {
+pub(super) enum DialOutcome {
     Cancelled,
     Failed,
 }
@@ -58,11 +60,11 @@ pub(super) enum TcpOutcome {
 /// One direct acquisition, including any FIFO tickets it needs after a
 /// handshake failure. The first failure or cancelled dial allocates the history.
 #[derive(Clone, Default)]
-pub(crate) struct TriedMembers(Option<Arc<TcpHistory>>);
+pub(crate) struct TriedMembers(Option<Arc<DialHistory>>);
 
 #[derive(Clone, Default)]
-struct TcpHistory {
-    outcomes: HashMap<PoolMember, TcpOutcome>,
+struct DialHistory {
+    outcomes: HashMap<PoolMember, DialOutcome>,
     last_handoff: Option<Instant>,
 }
 
@@ -71,7 +73,7 @@ impl TriedMembers {
         self.0
             .as_ref()
             .and_then(|history| history.outcomes.get(&member))
-            != Some(&TcpOutcome::Failed)
+            != Some(&DialOutcome::Failed)
     }
 
     pub(super) fn last_handoff(&self) -> Option<Instant> {
@@ -80,7 +82,7 @@ impl TriedMembers {
 
     pub(super) fn setup_failed(&mut self, member: PoolMember, handoff: Instant) {
         let history = Arc::make_mut(self.0.get_or_insert_default());
-        history.outcomes.insert(member, TcpOutcome::Failed);
+        history.outcomes.insert(member, DialOutcome::Failed);
         history.last_handoff = Some(handoff);
     }
 
@@ -90,25 +92,68 @@ impl TriedMembers {
         if self
             .0
             .as_ref()
-            .is_some_and(|history| history.outcomes.get(&member) == Some(&TcpOutcome::Cancelled))
+            .is_some_and(|history| history.outcomes.get(&member) == Some(&DialOutcome::Cancelled))
         {
-            self.record(member, TcpOutcome::Failed);
+            self.record(member, DialOutcome::Failed);
         }
     }
 
     // Only a cancelled loser gets a second dial. Any second outcome
     // exhausts that generation for this acquisition.
-    pub(super) fn record(&mut self, member: PoolMember, outcome: TcpOutcome) {
+    pub(super) fn record(&mut self, member: PoolMember, outcome: DialOutcome) {
         Arc::make_mut(self.0.get_or_insert_default())
             .outcomes
             .entry(member)
-            .and_modify(|attempt| *attempt = TcpOutcome::Failed)
+            .and_modify(|attempt| *attempt = DialOutcome::Failed)
             .or_insert(outcome);
+    }
+}
+
+/// Soft preferences for one direct dispatch. The dispatch fixes the origin,
+/// but an advertised QUIC route can give way to TCP. The replay owner, FIFO
+/// ticket and dial race share a snapshot only after a managed send fails.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RecoveryPeers(Option<Arc<[(PoolMember, TransportKind)]>>);
+
+impl RecoveryPeers {
+    pub(crate) fn record<B>(&mut self, conn: &PooledConnection<B>) {
+        let Some(member) = conn.member else { return };
+        let transport = if conn.version() == Version::HTTP_3 {
+            TransportKind::Quic
+        } else {
+            TransportKind::Tcp
+        };
+        let previous = self.0.as_deref().unwrap_or_default();
+        let peer = (member, transport);
+        if !previous.contains(&peer) {
+            self.0 = Some(previous.iter().copied().chain([peer]).collect());
+        }
+    }
+
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    pub(super) fn recovering_quic(&self) -> bool {
+        self.0.as_ref().is_some_and(|peers| {
+            peers
+                .iter()
+                .any(|(_, transport)| *transport == TransportKind::Quic)
+        })
+    }
+
+    pub(super) fn contains(&self, key: &PoolKey, member: PoolMember) -> bool {
+        self.0.as_ref().is_some_and(|peers| {
+            let transport = if key.h3_endpoint.is_some() {
+                TransportKind::Quic
+            } else {
+                TransportKind::Tcp
+            };
+            peers.contains(&(member, transport))
+        })
     }
 }
 
 #[derive(Clone)]
 pub(in crate::pool) struct Balance {
+    pub(in crate::pool) recovery_peers: RecoveryPeers,
     pub(in crate::pool) family: AddressFamily,
     pub(in crate::pool) tried: TriedMembers,
 }

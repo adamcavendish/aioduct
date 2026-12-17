@@ -15,7 +15,7 @@ use super::{Acquire, Acquired, Scheduler, WakeCount, poll, take};
 use crate::body::{BoxBodyLocal, BoxBodySend};
 use crate::client::AttemptTimeouts;
 use crate::endpoint_discovery::membership::Member;
-use crate::pool::{ConnectionPool, PoolKey, ProtocolHint, TcpAdmission, TcpReuse};
+use crate::pool::{ConnectionPool, PoolKey, ProtocolHint, RecoveryPeers, TcpAdmission, TcpReuse};
 use crate::runtime::RuntimeCompletion;
 use crate::runtime::fake::{FakeLocalRuntime, FakeRuntime};
 use crate::timeout::race_deadline;
@@ -69,11 +69,22 @@ async fn balanced<R: RuntimeCompletion, B: 'static>(
     family: AddressFamily,
     reuse: bool,
 ) -> Result<TcpAdmission<B>, AioductError> {
+    balanced_with_peers::<R, _>(pool, key, family, reuse, RecoveryPeers::default()).await
+}
+
+async fn balanced_with_peers<R: RuntimeCompletion, B: 'static>(
+    pool: &ConnectionPool<B>,
+    key: &PoolKey,
+    family: AddressFamily,
+    reuse: bool,
+    recovery_peers: RecoveryPeers,
+) -> Result<TcpAdmission<B>, AioductError> {
     let mut budget =
         AttemptTimeouts::for_runtime::<R>(Some(Duration::from_secs(30)), None).start_connection();
     pool.acquire_tcp::<R>(
         key,
         TcpReuse::Balanced {
+            recovery_peers,
             failover: None,
             family,
             reuse,
@@ -431,6 +442,8 @@ fn a_ticket_parked_across_an_empty_view_keeps_priority_on_readdition() {
     };
     assert_eq!(claimed.member, Some((&new).into()));
 }
+
+mod recovery;
 
 mod contract {
     macro_rules! runtime_cases {

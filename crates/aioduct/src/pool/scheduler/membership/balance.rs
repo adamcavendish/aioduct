@@ -41,12 +41,10 @@ impl<'a> Candidates<'a> {
     }
 }
 
-/// A blocked member cannot use a newly freed physical slot. Expansions
-/// and fallback dials yield to existing credit before comparing load.
+/// A blocked member cannot use a newly freed physical slot.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum Admission {
     Ready,
-    DialAfterReuse,
     AtCapacity,
     Blocked,
 }
@@ -281,6 +279,7 @@ impl<T> State<T> {
         key: &PoolKey,
         first: PoolMember,
         candidates: Candidates<'_>,
+        balance: Option<&Balance>,
         mut include_backup: impl FnMut(PoolMember) -> bool,
     ) -> (Vec<PoolMember>, bool) {
         let now = self.now();
@@ -298,6 +297,7 @@ impl<T> State<T> {
             if member.address == first.address
                 || !permit.valid(now)
                 || permit.eligibility(key, now) != Eligibility::Ready
+                || balance.is_some_and(|b| !b.allows(member))
                 || !include_backup(member)
             {
                 continue;
@@ -321,10 +321,15 @@ impl<T> State<T> {
             }
             order.push(member);
         }
-        // Prefer cold backups within each family before expanding a sender.
+        // QUIC keeps warm senders as backups in case they lose credit.
+        // Prefer an untried peer even if it was warm at snapshot time.
         order[1..].sort_unstable_by_key(|member| {
             let permit = &view.permits[member];
-            (permit.slot.available.warm, permit.position)
+            (
+                balance.is_some_and(|b| b.recovery_peers.contains(key, *member)),
+                permit.slot.available.warm,
+                permit.position,
+            )
         });
         (order, warm)
     }
@@ -492,19 +497,21 @@ impl<T> State<T> {
                     Admission::Blocked
                 } else if !warm && !free {
                     Admission::AtCapacity
-                } else if !warm
-                    && warm_count != 0
-                    && (slot.available.full > 0 || (fallback && has_preferred))
-                {
-                    // With no preferred addresses the remaining family competes
-                    // normally, including cold members with zero load.
-                    Admission::DialAfterReuse
                 } else {
                     Admission::Ready
                 };
+                // Among equally preferred peers, expansions and family
+                // fallbacks yield to existing credit before comparing load.
+                let dial_after_reuse = !warm
+                    && warm_count != 0
+                    && (slot.available.full > 0 || (fallback && has_preferred));
                 let load = slot.load.as_ref().map_or(0, MemberLoad::outstanding);
                 (
+                    // Only compare peers which can serve this ticket. A live
+                    // stream on a previous peer beats a blocked alternative.
                     admission,
+                    balance.recovery_peers.contains(key, *member),
+                    dial_after_reuse,
                     fallback,
                     load,
                     prefer_warm && !warm && load == 0,

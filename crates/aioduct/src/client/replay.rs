@@ -8,6 +8,7 @@ use http::{HeaderMap, Method, Uri};
 use http_body::Body;
 
 use super::request_replay::ReplayableRequestHead;
+use crate::pool::RecoveryPeers;
 
 /// Whether the bytes in a request body can be reproduced for another dispatch.
 ///
@@ -567,6 +568,7 @@ pub(crate) struct RequestReplayPolicy {
 /// shared budget keeps all of them subject to the same one-replay invariant.
 #[derive(Debug, Default)]
 pub(crate) struct StaleReplayBudget {
+    pub(super) peers: RecoveryPeers,
     reason: Option<ReplayReason>,
     h2_request_returned: bool,
 }

@@ -1,0 +1,112 @@
+//! The QUIC driver is available on the two poll-based runtimes.
+use std::net::UdpSocket;
+use std::time::Duration;
+
+use aioduct::runtime::{ConnectorSend, RuntimePoll};
+use aioduct::tls::RustlsConnector;
+use aioduct::{AddressFamily, Certificate, Http3Config, HttpEngine};
+use aioduct_test_server::h3::{h3_server_on_socket, h3_server_streaming_on_socket};
+use bytes::Bytes;
+use h3::error::Code;
+use http::{Response, StatusCode};
+
+use super::peers;
+
+mod contract {
+    macro_rules! rejection {
+        ($name:ident, $runtime:ident, $module:ident) => {
+            mod $name {
+                mod http3 {
+                    use aioduct::runtime::{$module, $runtime};
+
+                    #[test]
+                    fn rejection_prefers_another_member() {
+                        super::super::super::check_rejection::<$runtime, $module::TcpConnector>();
+                    }
+                }
+            }
+        };
+    }
+
+    #[cfg(feature = "tokio")]
+    rejection!(tokio, TokioRuntime, tokio_rt);
+    #[cfg(feature = "smol")]
+    rejection!(smol, SmolRuntime, smol_rt);
+}
+
+fn check_rejection<R: RuntimePoll, C: ConnectorSend + Default>() {
+    let server = peers();
+    for warm in [false, true] {
+        let (a, cert_a, first, b, cert_b, second) = server.block_on(async {
+            let (a, cert_a, first) = h3_server_streaming_on_socket(
+                UdpSocket::bind("127.0.0.1:0").unwrap(),
+                |req, mut stream| async move {
+                    if req.uri().path() == "/refuse" {
+                        stream.stop_sending(Code::H3_REQUEST_REJECTED);
+                        stream.stop_stream(Code::H3_REQUEST_REJECTED);
+                    } else {
+                        stream.send_response(Response::new(())).await.unwrap();
+                        stream
+                            .send_data(Bytes::from_static(b"sibling"))
+                            .await
+                            .unwrap();
+                        stream.finish().await.unwrap();
+                    }
+                },
+            )
+            .await;
+            let (b, cert_b, second) =
+                h3_server_on_socket(UdpSocket::bind("[::1]:0").unwrap(), |_, body| {
+                    (StatusCode::OK, body)
+                })
+                .await;
+            (a, cert_a, first, b, cert_b, second)
+        });
+        R::block_on(async {
+            let client = HttpEngine::<R, C>::builder()
+                .tls(RustlsConnector::with_extra_roots(&[
+                    Certificate::from_der(cert_a.to_vec()),
+                    Certificate::from_der(cert_b.to_vec()),
+                ]))
+                .http3(true)
+                .unwrap()
+                .http3_config(Http3Config::new().initial_rtt(Duration::from_millis(25)))
+                .resolve_to_addrs("localhost", &[a, b])
+                .client_side_load_balancing(Default::default())
+                .address_family(AddressFamily::PreferIpv4)
+                .timeout(Duration::from_secs(5))
+                .build()
+                .unwrap();
+            let base = format!("https://localhost:{}", a.port());
+            let sibling = if warm {
+                let response = client
+                    .get(&format!("{base}/warm"))
+                    .unwrap()
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.remote_addr(), Some(a));
+                Some(response)
+            } else {
+                None
+            };
+            let response = client
+                .post(&format!("{base}/refuse"))
+                .unwrap()
+                .body("payload")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.remote_addr(), Some(b));
+            assert_eq!(response.text().await.unwrap(), "payload");
+            assert_eq!(first.requests(), usize::from(warm) + 1);
+            assert_eq!(second.requests(), 1);
+            assert_eq!(first.connections(), 1);
+            if let Some(sibling) = sibling {
+                assert_eq!(sibling.text().await.unwrap(), "sibling");
+            }
+            assert_eq!(client.pool_stats().checkout_hits, usize::from(warm) as u64);
+        })
+        .unwrap();
+    }
+}

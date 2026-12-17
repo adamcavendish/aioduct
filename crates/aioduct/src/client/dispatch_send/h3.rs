@@ -4,7 +4,11 @@
 use std::net::SocketAddr;
 use std::pin::pin;
 
-use super::{ConnectionDeadline, DirectRoute, HttpEngineCore};
+use http::Request;
+
+use super::{
+    ConnectionDeadline, DirectRoute, DispatchOutcome, FreshConnectionRequired, HttpEngineCore,
+};
 use crate::AioductError;
 use crate::body::BoxBodySend;
 use crate::h3_transport::{self, DialTarget, Endpoints, H3Acquisition};
@@ -13,6 +17,20 @@ use crate::pool::{ActiveReservation, DialCandidates, PoolKey, PooledConnection};
 use crate::runtime::RuntimePoll;
 use crate::timeout::race_deadline;
 use crate::tls::server_name_host;
+
+/// A withdrawn route returns the unsent request to dispatch. Keep both the
+/// acquisition deadline and any requirement to replace a failed sender.
+pub(super) fn reroute<B>(
+    mut request: Request<B>,
+    deadline: ConnectionDeadline,
+    fresh_after_pooled_recovery: bool,
+) -> DispatchOutcome<B> {
+    request.extensions_mut().insert(deadline);
+    if fresh_after_pooled_recovery {
+        request.extensions_mut().insert(FreshConnectionRequired);
+    }
+    DispatchOutcome::Retry(request)
+}
 
 pub(super) struct Dial<'a> {
     key: &'a PoolKey,
@@ -122,5 +140,39 @@ impl HttpEngineCore<BoxBodySend> {
             self.pool.ensure_reaper::<R>();
         }
         Ok(Some(H3Acquisition::Fresh(first)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::client::AttemptTimeouts;
+
+    #[test]
+    fn route_loss_preserves_fresh_admission_and_the_original_connect_deadline() {
+        let deadline = AttemptTimeouts::new(Some(Duration::from_secs(1)), None).start_connection();
+        for (forwarded, recovered) in [(false, false), (false, true), (true, false)] {
+            let mut request = Request::new(());
+            if forwarded {
+                request.extensions_mut().insert(FreshConnectionRequired);
+            }
+            let DispatchOutcome::Retry(request) = reroute(request, deadline, recovered) else {
+                panic!("route withdrawal must return the unsent request");
+            };
+            assert_eq!(
+                request
+                    .extensions()
+                    .get::<FreshConnectionRequired>()
+                    .is_some(),
+                forwarded || recovered
+            );
+            let resumed = request.extensions().get::<ConnectionDeadline>().unwrap();
+            assert_eq!(
+                resumed.acquisition_deadline().connect_end(),
+                deadline.acquisition_deadline().connect_end()
+            );
+        }
     }
 }

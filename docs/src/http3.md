@@ -560,7 +560,11 @@ can still be delivered.
 
 An explicit `H3_REQUEST_REJECTED` on the request stream permits one new
 attempt when the opening still owns the original request or the body can be
-reproduced. The new stream can use the same eligible connection. A consumed
+reproduced. With client-side load balancing, [transport recovery](request_dispatch.md#endpoint-selection-during-transport-recovery)
+prefers a different eligible address. The new stream can still use the
+same eligible connection if no alternative is available. If a QUIC
+handshake fails during this recovery, the race skips that address
+generation even if another stream there becomes available. A consumed
 one-shot body makes the refusal terminal.
 [RFC 9114 §4.1.1](https://www.rfc-editor.org/rfc/rfc9114#section-4.1.1) · [RFC 9114 §5.2](https://www.rfc-editor.org/rfc/rfc9114#section-5.2)
 
