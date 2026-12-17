@@ -22,6 +22,8 @@ pub(crate) struct FuzzTargetReport {
     pub(crate) corpus_bytes: Option<u64>,
     pub(crate) used_dictionary: bool,
     pub(crate) crash_artifacts: Vec<String>,
+    #[serde(default)]
+    pub(crate) minimized_artifacts: Vec<String>,
     pub(crate) error_excerpt: Option<String>,
 }
 
@@ -189,12 +191,17 @@ pub(crate) fn render_summary_markdown(
             _ => "-".to_owned(),
         };
         let dict = if report.used_dictionary { "yes" } else { "-" };
-        let artifacts = if report.crash_artifacts.is_empty() {
+        let all_artifacts: Vec<&str> = report
+            .minimized_artifacts
+            .iter()
+            .chain(report.crash_artifacts.iter())
+            .map(String::as_str)
+            .collect();
+        let artifacts = if all_artifacts.is_empty() {
             "-".to_owned()
         } else {
-            report
-                .crash_artifacts
-                .iter()
+            all_artifacts
+                .into_iter()
                 .map(|name| format!("`{name}`"))
                 .collect::<Vec<_>>()
                 .join(", ")
@@ -220,6 +227,16 @@ pub(crate) fn render_summary_markdown(
         md.push_str("\n### Failures\n");
         for fail in failures {
             md.push_str(&format!("\n#### `{}`\n\n", fail.target));
+            if !fail.minimized_artifacts.is_empty() {
+                md.push_str(&format!(
+                    "Minimized artifacts: {}\n\n",
+                    fail.minimized_artifacts
+                        .iter()
+                        .map(|name| format!("`{name}`"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
             if !fail.crash_artifacts.is_empty() {
                 md.push_str(&format!(
                     "Artifacts: {}\n\n",
@@ -263,9 +280,19 @@ pub(crate) fn render_issue_markdown(
 
     for fail in &failures {
         md.push_str(&format!("### `{}`\n\n", fail.target));
+        if !fail.minimized_artifacts.is_empty() {
+            md.push_str(&format!(
+                "- Minimized reproducers (`tmin`): {}\n",
+                fail.minimized_artifacts
+                    .iter()
+                    .map(|name| format!("`{name}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
         if !fail.crash_artifacts.is_empty() {
             md.push_str(&format!(
-                "- Crash artifacts: {}\n",
+                "- Raw crash artifacts: {}\n",
                 fail.crash_artifacts
                     .iter()
                     .map(|name| format!("`{name}`"))
@@ -273,13 +300,19 @@ pub(crate) fn render_issue_markdown(
                     .join(", ")
             ));
         }
+        let replay_name = fail
+            .minimized_artifacts
+            .first()
+            .or_else(|| fail.crash_artifacts.first())
+            .map(String::as_str)
+            .unwrap_or("<artifact-file>");
         md.push_str(&format!(
             "- Local seed check: `just fuzz-check {}`\n",
             fail.target
         ));
         md.push_str(&format!(
-            "- Local replay (after downloading artifact): `cargo +nightly fuzz run --fuzz-dir fuzz {} <artifact-path>`\n",
-            fail.target
+            "- Local replay (after downloading artifact): `cargo +nightly fuzz run --fuzz-dir fuzz {} fuzz/artifacts/{}/{}`\n",
+            fail.target, fail.target, replay_name
         ));
         if let Some(excerpt) = &fail.error_excerpt {
             md.push_str("\n```text\n");
@@ -373,6 +406,7 @@ Test unit written to fuzz/artifacts/parse_digest_auth/crash-abc
                 corpus_bytes: Some(24_576),
                 used_dictionary: true,
                 crash_artifacts: Vec::new(),
+                minimized_artifacts: Vec::new(),
                 error_excerpt: None,
             },
             FuzzTargetReport {
@@ -390,6 +424,7 @@ Test unit written to fuzz/artifacts/parse_digest_auth/crash-abc
                 corpus_bytes: Some(40_960),
                 used_dictionary: false,
                 crash_artifacts: vec!["crash-abc".to_owned()],
+                minimized_artifacts: vec!["minimized-from-abc".to_owned()],
                 error_excerpt: Some(excerpt),
             },
         ];
@@ -411,6 +446,7 @@ Test unit written to fuzz/artifacts/parse_digest_auth/crash-abc
         .unwrap();
         assert!(issue.contains("1 of 2 fuzz targets failed"));
         assert!(issue.contains("just fuzz-check parse_digest_auth"));
+        assert!(issue.contains("`minimized-from-abc`"));
         assert!(issue.contains("`crash-abc`"));
 
         // Passing-only reports produce no issue body.

@@ -32,6 +32,14 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-benchmark-main-
 
+      - name: Restore fuzz coverage HTML report
+        uses: actions/cache/restore@v6
+        with:
+          path: fuzz-coverage/html
+          key: ${{ runner.os }}-fuzz-coverage-html-main-${{ github.run_id }}
+          restore-keys: |
+            ${{ runner.os }}-fuzz-coverage-html-main-
+
       # --- Build mdBook docs ---
       - uses: taiki-e/install-action@just
       - uses: taiki-e/install-action@mdbook
@@ -54,6 +62,10 @@ jobs:
           fi
           # mdBook docs at /docs/
           cp -r docs/book _site/docs
+          # Weekly LLVM fuzz coverage HTML at /dev/fuzz-coverage/ (when cached)
+          if [ -f fuzz-coverage/html/index.html ]; then
+            cp -r fuzz-coverage/html _site/dev/fuzz-coverage
+          fi
 
       - uses: actions/upload-pages-artifact@v5
         with:

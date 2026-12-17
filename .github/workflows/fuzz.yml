@@ -48,6 +48,7 @@ on:
       - "crates/aioduct-dpdk-net/**"
   schedule:
     - cron: "0 3 * * *"
+    - cron: "0 4 * * 0"
   workflow_dispatch:
     inputs:
       max_total_time:
@@ -65,6 +66,11 @@ on:
         required: false
         default: "4"
         type: string
+      run_coverage:
+        description: "Generate merged LLVM HTML fuzz coverage report instead of running fuzz shards"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -113,7 +119,10 @@ jobs:
 
   fuzz:
     name: Fuzz (shard ${{ matrix.shard }})
-    if: github.event_name != 'pull_request'
+    if: >-
+      github.event_name != 'pull_request' &&
+      github.event.schedule != '0 4 * * 0' &&
+      inputs.run_coverage != true
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -188,7 +197,11 @@ jobs:
   fuzz-report:
     name: Fuzz summary
     needs: [fuzz]
-    if: always() && github.event_name != 'pull_request'
+    if: >-
+      always() &&
+      github.event_name != 'pull_request' &&
+      github.event.schedule != '0 4 * * 0' &&
+      inputs.run_coverage != true
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -225,3 +238,96 @@ jobs:
           cargo xtask fuzz publish-issue \
             --repo "${FUZZ_REPO}" \
             --body-file fuzz-reports/issue-body.md
+
+  fuzz-coverage:
+    name: Fuzz coverage (HTML)
+    if: github.event.schedule == '0 4 * * 0' || inputs.run_coverage == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_FUZZ_VERSION: "0.13.2"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            fuzz -> target
+          key: fuzz-coverage-nightly
+      - name: Cache cargo-fuzz binary
+        id: cargo-fuzz-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cargo/bin/cargo-fuzz
+          key: cargo-fuzz-${{ runner.os }}-${{ env.CARGO_FUZZ_VERSION }}
+      - name: Install pinned cargo-fuzz
+        if: steps.cargo-fuzz-cache.outputs.cache-hit != 'true'
+        run: cargo install --locked --version "${CARGO_FUZZ_VERSION}" cargo-fuzz
+      - name: Restore shard 0 corpus
+        uses: actions/cache/restore@v6
+        with:
+          path: fuzz/corpus
+          key: ${{ runner.os }}-fuzz-corpus-v1-shard-0-${{ github.run_id }}
+          restore-keys: |
+            ${{ runner.os }}-fuzz-corpus-v1-shard-0-
+      - name: Restore shard 1 corpus
+        uses: actions/cache/restore@v6
+        with:
+          path: fuzz/corpus
+          key: ${{ runner.os }}-fuzz-corpus-v1-shard-1-${{ github.run_id }}
+          restore-keys: |
+            ${{ runner.os }}-fuzz-corpus-v1-shard-1-
+      - name: Restore shard 2 corpus
+        uses: actions/cache/restore@v6
+        with:
+          path: fuzz/corpus
+          key: ${{ runner.os }}-fuzz-corpus-v1-shard-2-${{ github.run_id }}
+          restore-keys: |
+            ${{ runner.os }}-fuzz-corpus-v1-shard-2-
+      - name: Restore shard 3 corpus
+        uses: actions/cache/restore@v6
+        with:
+          path: fuzz/corpus
+          key: ${{ runner.os }}-fuzz-corpus-v1-shard-3-${{ github.run_id }}
+          restore-keys: |
+            ${{ runner.os }}-fuzz-corpus-v1-shard-3-
+      - name: Restore shard 4 corpus
+        uses: actions/cache/restore@v6
+        with:
+          path: fuzz/corpus
+          key: ${{ runner.os }}-fuzz-corpus-v1-shard-4-${{ github.run_id }}
+          restore-keys: |
+            ${{ runner.os }}-fuzz-corpus-v1-shard-4-
+      - name: Restore shard 5 corpus
+        uses: actions/cache/restore@v6
+        with:
+          path: fuzz/corpus
+          key: ${{ runner.os }}-fuzz-corpus-v1-shard-5-${{ github.run_id }}
+          restore-keys: |
+            ${{ runner.os }}-fuzz-corpus-v1-shard-5-
+      - name: Generate merged LLVM fuzz coverage report
+        env:
+          FUZZ_TARGETS: ${{ inputs.targets || '' }}
+        run: |
+          cargo xtask fuzz coverage \
+            --corpus-root fuzz/corpus \
+            --output-dir fuzz-coverage \
+            --summary-md "${GITHUB_STEP_SUMMARY}" \
+            --targets "${FUZZ_TARGETS}"
+      - name: Save fuzz coverage HTML cache for Pages
+        if: hashFiles('fuzz-coverage/html/index.html') != ''
+        uses: actions/cache/save@v6
+        with:
+          path: fuzz-coverage/html
+          key: ${{ runner.os }}-fuzz-coverage-html-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Upload fuzz coverage HTML artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-coverage-html
+          path: fuzz-coverage/html
+          retention-days: 30
+          if-no-files-found: warn
