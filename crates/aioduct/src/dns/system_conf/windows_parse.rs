@@ -88,7 +88,7 @@ pub(crate) fn extract_windows_name_servers(adapters: &[WindowsAdapterDns]) -> Ve
         }
         let adapter_min_metric = adapter.effective_min_metric();
         for (server_idx, &ip) in adapter.dns_servers.iter().enumerate() {
-            if ip.is_unspecified() || is_deprecated_site_local_ipv6(ip) {
+            if ip.to_canonical().is_unspecified() || is_deprecated_site_local_ipv6(ip) {
                 continue;
             }
             let family_metric = match ip {
@@ -112,8 +112,9 @@ pub(crate) fn extract_windows_name_servers(adapters: &[WindowsAdapterDns]) -> Ve
 
     let mut servers = Vec::new();
     for (_, ip) in ranked {
-        let ns = NameServer::udp(SocketAddr::new(ip, DEFAULT_DNS_PORT));
-        if !servers.contains(&ns) {
+        if let Ok(ns) = NameServer::udp(SocketAddr::new(ip, DEFAULT_DNS_PORT))
+            && !servers.contains(&ns)
+        {
             servers.push(ns);
         }
     }
@@ -294,10 +295,10 @@ mod tests {
         assert_eq!(
             servers,
             vec![
-                NameServer::udp("10.0.0.2:53".parse().unwrap()),
-                NameServer::udp("10.10.0.53:53".parse().unwrap()),
-                NameServer::udp("192.168.1.1:53".parse().unwrap()),
-                NameServer::udp("[2001:4860:4860::8888]:53".parse().unwrap()),
+                NameServer::udp("10.0.0.2:53".parse().unwrap()).unwrap(),
+                NameServer::udp("10.10.0.53:53".parse().unwrap()).unwrap(),
+                NameServer::udp("192.168.1.1:53".parse().unwrap()).unwrap(),
+                NameServer::udp("[2001:4860:4860::8888]:53".parse().unwrap()).unwrap(),
             ]
         );
     }
@@ -394,9 +395,9 @@ mod tests {
         assert_eq!(
             extract_windows_name_servers(&adapters),
             vec![
-                NameServer::udp("10.10.0.53:53".parse().unwrap()),
-                NameServer::udp("10.20.0.53:53".parse().unwrap()),
-                NameServer::udp("192.168.1.1:53".parse().unwrap()),
+                NameServer::udp("10.10.0.53:53".parse().unwrap()).unwrap(),
+                NameServer::udp("10.20.0.53:53".parse().unwrap()).unwrap(),
+                NameServer::udp("192.168.1.1:53".parse().unwrap()).unwrap(),
             ]
         );
         assert_eq!(

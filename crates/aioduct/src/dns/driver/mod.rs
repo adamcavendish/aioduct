@@ -21,7 +21,7 @@ mod transport;
 use std::any::TypeId;
 use std::sync::Arc;
 
-use crate::dns::machine::exchange::DnsRng;
+use crate::dns::machine::exchange::{DnsRng, DnsRngError};
 use crate::dns::resolver::DnsResolverState;
 use crate::endpoint_discovery::types::{EndpointQuery, ResolveRequest};
 use crate::mode::sealed::{
@@ -31,50 +31,89 @@ use crate::runtime::{
     EndpointAnswers, LocalEndpointAnswers, LocalResolveFuture, RuntimeCompletion, SendResolveFuture,
 };
 
+/// Entropy batch buffer size in bytes for [`GetrandomDnsRng`].
+const ENTROPY_BUF_LEN: usize = 128;
+
+/// Minimum buffered entropy kept available before entering a locked synchronous
+/// state-machine step.
+///
+/// Two concurrent queries (`AAAA` + `A`) on a maximum-length 253-octet hostname
+/// consume at most `2 * (2 + 32) = 68` bytes, so keeping `>= 72` bytes buffered
+/// guarantees zero `getrandom::fill` syscalls while holding `cache` + `tracker`
+/// mutexes during normal steps.
+const MIN_PREFILL_BYTES: usize = 72;
+
 /// Cryptographic [`DnsRng`] backed by OS entropy via `getrandom::fill` for DNS
 /// transaction IDs and DNS 0x20 QNAME case bits (RFC 5452 §9.1 / §9.2).
 ///
-/// Batches OS entropy into a 40-byte stack buffer (one syscall covers a 16-bit
-/// TXID plus up to 256 bits of 0x20 entropy). If `getrandom::fill` ever returns
-/// an error, the failure is recorded so the driver fails closed before sending
-/// any query on the wire — never falling back to predictable non-cryptographic
-/// PRNG output and never panicking.
+/// Batches OS entropy into a 128-byte stack buffer refilled outside resolver
+/// mutexes via [`Self::prefill`]. If `getrandom::fill` ever returns an error,
+/// [`DnsRngError`] propagates directly so the lookup fails closed with zero
+/// wire traffic — never falling back to predictable non-cryptographic output
+/// and never panicking.
 pub(crate) struct GetrandomDnsRng {
-    buf: [u8; 40],
+    buf: [u8; ENTROPY_BUF_LEN],
     offset: usize,
-    error: Option<getrandom::Error>,
+    pending_error: Option<DnsRngError>,
+    #[cfg(test)]
+    injected_error: Option<getrandom::Error>,
     #[cfg(test)]
     fail_after_draws: Option<(usize, getrandom::Error)>,
+    #[cfg(test)]
+    fail_after_refills: Option<(usize, getrandom::Error)>,
+    #[cfg(test)]
+    os_refills: usize,
 }
 
 impl GetrandomDnsRng {
     /// Construct a fresh cryptographic DNS RNG.
     pub(crate) const fn new() -> Self {
         Self {
-            buf: [0u8; 40],
-            offset: 40,
-            error: None,
+            buf: [0u8; ENTROPY_BUF_LEN],
+            offset: ENTROPY_BUF_LEN,
+            pending_error: None,
+            #[cfg(test)]
+            injected_error: None,
             #[cfg(test)]
             fail_after_draws: None,
+            #[cfg(test)]
+            fail_after_refills: None,
+            #[cfg(test)]
+            os_refills: 0,
         }
     }
 
-    /// Take any OS entropy error observed since the last check.
+    fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.offset)
+    }
+
+    /// Ensure at least [`MIN_PREFILL_BYTES`] bytes of OS entropy are buffered
+    /// before entering a locked synchronous state-machine step.
     ///
-    /// Callers MUST check this before transmitting any [`LookupAction::SendQuery`]
-    /// packet so a lookup fails closed instead of sending predictable TXIDs or
-    /// 0x20 case bits.
-    pub(super) fn take_error(&mut self) -> Option<getrandom::Error> {
-        self.error.take()
+    /// Any `getrandom::fill` error is recorded in `pending_error` (emptying the
+    /// buffer) and returned only if the step actually draws entropy, so
+    /// entropy-free paths (IP literals, `/etc/hosts`, cache hits, DoH `id = 0`,
+    /// and final responses) succeed while entropy-consuming paths fail closed
+    /// immediately with zero in-lock `getrandom` syscalls.
+    pub(super) fn prefill(&mut self) {
+        if self.remaining() >= MIN_PREFILL_BYTES && self.pending_error.is_none() {
+            return;
+        }
+        if let Err(err) = self.refill() {
+            self.pending_error = Some(err);
+        }
     }
 
     #[cfg(test)]
     pub(super) const fn with_error(error: getrandom::Error) -> Self {
         Self {
-            buf: [0u8; 40],
-            offset: 40,
-            error: Some(error),
+            buf: [0u8; ENTROPY_BUF_LEN],
+            offset: ENTROPY_BUF_LEN,
+            pending_error: None,
+            injected_error: Some(error),
             fail_after_draws: None,
+            fail_after_refills: None,
+            os_refills: 0,
         }
     }
 
@@ -84,53 +123,90 @@ impl GetrandomDnsRng {
         error: getrandom::Error,
     ) -> Self {
         Self {
-            buf: [0u8; 40],
-            offset: 40,
-            error: None,
+            buf: [0u8; ENTROPY_BUF_LEN],
+            offset: ENTROPY_BUF_LEN,
+            pending_error: None,
+            injected_error: None,
             fail_after_draws: Some((successful_calls, error)),
+            fail_after_refills: None,
+            os_refills: 0,
         }
     }
 
-    fn fill_bytes(&mut self, dst: &mut [u8]) {
-        if self.error.is_some() {
-            return;
+    #[cfg(test)]
+    pub(super) const fn failing_after_refills(
+        successful_refills: usize,
+        error: getrandom::Error,
+    ) -> Self {
+        Self {
+            buf: [0u8; ENTROPY_BUF_LEN],
+            offset: ENTROPY_BUF_LEN,
+            pending_error: None,
+            injected_error: None,
+            fail_after_draws: None,
+            fail_after_refills: Some((successful_refills, error)),
+            os_refills: 0,
+        }
+    }
+
+    fn refill(&mut self) -> Result<(), DnsRngError> {
+        #[cfg(test)]
+        if let Some(err) = self.injected_error {
+            self.offset = self.buf.len();
+            return Err(DnsRngError::new(err.to_string()));
+        }
+        #[cfg(test)]
+        if let Some((remaining_refills, err)) = &mut self.fail_after_refills {
+            if *remaining_refills == 0 {
+                self.offset = self.buf.len();
+                return Err(DnsRngError::new(err.to_string()));
+            }
+            *remaining_refills -= 1;
+        }
+        if let Err(err) = getrandom::fill(&mut self.buf) {
+            self.offset = self.buf.len();
+            return Err(DnsRngError::new(err.to_string()));
+        }
+        self.offset = 0;
+        self.pending_error = None;
+        #[cfg(test)]
+        {
+            self.os_refills += 1;
+        }
+        Ok(())
+    }
+
+    fn fill_array<const N: usize>(&mut self) -> Result<[u8; N], DnsRngError> {
+        const { assert!(N <= ENTROPY_BUF_LEN) };
+        if let Some(err) = self.pending_error.clone() {
+            return Err(err);
         }
         #[cfg(test)]
         if let Some((remaining, err)) = &mut self.fail_after_draws {
             if *remaining == 0 {
-                self.error = Some(*err);
-                return;
+                return Err(DnsRngError::new(err.to_string()));
             }
             *remaining -= 1;
         }
-        if self.offset.saturating_add(dst.len()) > self.buf.len() {
-            match getrandom::fill(&mut self.buf) {
-                Ok(()) => self.offset = 0,
-                Err(err) => {
-                    self.error = Some(err);
-                    return;
-                }
-            }
+        if self.offset.saturating_add(N) > self.buf.len() {
+            self.refill()?;
         }
-        let end = self.offset + dst.len();
-        if let Some(src) = self.buf.get(self.offset..end) {
-            dst.copy_from_slice(src);
-            self.offset = end;
+        let mut out = [0u8; N];
+        for (dst, src) in out.iter_mut().zip(self.buf.iter().skip(self.offset)) {
+            *dst = *src;
         }
+        self.offset += N;
+        Ok(out)
     }
 }
 
 impl DnsRng for GetrandomDnsRng {
-    fn next_u16(&mut self) -> u16 {
-        let mut bytes = [0u8; 2];
-        self.fill_bytes(&mut bytes);
-        u16::from_ne_bytes(bytes)
+    fn next_u16(&mut self) -> Result<u16, DnsRngError> {
+        Ok(u16::from_ne_bytes(self.fill_array::<2>()?))
     }
 
-    fn next_u64(&mut self) -> u64 {
-        let mut bytes = [0u8; 8];
-        self.fill_bytes(&mut bytes);
-        u64::from_ne_bytes(bytes)
+    fn next_u64(&mut self) -> Result<u64, DnsRngError> {
+        Ok(u64::from_ne_bytes(self.fill_array::<8>()?))
     }
 }
 
@@ -288,20 +364,66 @@ mod tests {
         let mut txids = std::collections::HashSet::new();
         let mut words = std::collections::HashSet::new();
         for _ in 0..32 {
-            txids.insert(rng.next_u16());
-            words.insert(rng.next_u64());
+            txids.insert(rng.next_u16().unwrap());
+            words.insert(rng.next_u64().unwrap());
         }
-        assert!(rng.take_error().is_none());
         assert!(txids.len() > 20);
         assert_eq!(words.len(), 32);
+        assert!(rng.os_refills >= 2);
     }
 
     #[test]
-    fn getrandom_dns_rng_records_error_and_stops_emitting_entropy() {
+    fn getrandom_dns_rng_prefill_covers_dual_stack_max_step_without_in_step_refill() {
+        let mut rng = GetrandomDnsRng::new();
+        assert_eq!(rng.os_refills, 0);
+
+        rng.prefill();
+        assert!(rng.pending_error.is_none());
+        assert_eq!(rng.os_refills, 1);
+
+        // Two worst-case queries (AAAA + A, 253-octet names) draw 2 * (2 + 32) = 68 bytes.
+        for _ in 0..2 {
+            let _ = rng.next_u16().unwrap();
+            for _ in 0..4 {
+                let _ = rng.next_u64().unwrap();
+            }
+        }
+        assert_eq!(
+            rng.os_refills, 1,
+            "prefilled entropy must cover a dual-stack step with zero in-step getrandom syscalls"
+        );
+        assert_eq!(rng.remaining(), ENTROPY_BUF_LEN - 68);
+
+        // Remaining (60) < MIN_PREFILL_BYTES (72), so next prefill tops up outside locks.
+        rng.prefill();
+        assert!(rng.pending_error.is_none());
+        assert_eq!(rng.os_refills, 2);
+        assert_eq!(rng.remaining(), ENTROPY_BUF_LEN);
+
+        // Calling prefill again when >= 72 bytes remain is a no-op.
+        rng.prefill();
+        assert_eq!(rng.os_refills, 2);
+    }
+
+    #[test]
+    fn getrandom_dns_rng_defers_prefill_error_and_recovers_on_successful_refill() {
         let mut rng = GetrandomDnsRng::with_error(getrandom::Error::UNSUPPORTED);
-        assert_eq!(rng.next_u16(), 0);
-        assert_eq!(rng.next_u64(), 0);
-        assert_eq!(rng.take_error(), Some(getrandom::Error::UNSUPPORTED));
-        assert!(rng.take_error().is_none());
+        rng.prefill();
+        assert!(rng.pending_error.is_some());
+        assert_eq!(rng.remaining(), 0);
+        assert!(rng.next_u16().is_err());
+        assert!(rng.next_u64().is_err());
+        assert_eq!(rng.os_refills, 0);
+
+        // Direct draw without prefill also fails closed.
+        let mut direct = GetrandomDnsRng::with_error(getrandom::Error::UNSUPPORTED);
+        assert!(direct.next_u16().is_err());
+
+        // Subsequent successful prefill clears `pending_error`.
+        rng.injected_error = None;
+        rng.prefill();
+        assert!(rng.pending_error.is_none());
+        assert_eq!(rng.os_refills, 1);
+        assert!(rng.next_u16().is_ok());
     }
 }

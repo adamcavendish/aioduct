@@ -421,7 +421,7 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     /// use aioduct::dns::{DnsConfig, NameServer};
     /// use aioduct::TokioClient;
     ///
-    /// let dns = DnsConfig::from_name_servers([NameServer::udp("1.1.1.1:53".parse().unwrap())]);
+    /// let dns = DnsConfig::from_name_servers([NameServer::udp("1.1.1.1:53".parse().unwrap())?]);
     /// let client = TokioClient::builder().dns(dns).build()?;
     /// # let _ = client;
     /// # Ok(())

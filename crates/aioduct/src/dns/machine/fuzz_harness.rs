@@ -333,11 +333,13 @@ pub fn check_raw_exchange_and_lookup(data: &[u8]) -> Result<(), String> {
     let s1 = NameServer::udp(SocketAddr::new(
         IpAddr::V4(Ipv4Addr::new(192, 0, 2, 53)),
         53,
-    ));
+    ))
+    .map_err(|err| format!("static fuzz UDP server failed: {err}"))?;
     let s2 = NameServer::tcp(SocketAddr::new(
         IpAddr::V4(Ipv4Addr::new(198, 51, 100, 53)),
         53,
-    ));
+    ))
+    .map_err(|err| format!("static fuzz TCP server failed: {err}"))?;
 
     // 1. Raw UDP + TCP exchange fuzzing (with and without 0x20/EDNS0).
     for (use_0x20, use_vc) in [(true, false), (false, true)] {
@@ -547,7 +549,6 @@ pub fn check_raw_exchange_and_lookup(data: &[u8]) -> Result<(), String> {
         snapshot: Arc::new(SystemConfigSnapshot {
             config: dns_config,
             hosts,
-            unhandled_policy: Default::default(),
         }),
         view: EndpointView::new(),
         generation: 1,
@@ -1410,7 +1411,6 @@ pub fn check_structured_lookup(input: StructuredLookupInput) -> Result<(), Strin
         snapshot: Arc::new(SystemConfigSnapshot {
             config: dns_config.clone(),
             hosts,
-            unhandled_policy: Default::default(),
         }),
         view: view.clone(),
         generation: 1,
@@ -2237,9 +2237,10 @@ fn verify_outbound_query(
     if query.header.qr {
         return Err("outbound query had QR=1".to_owned());
     }
-    if matches!(transport, QueryTransport::DoH { .. }) && query.header.id != 0 {
+    if transport.uses_zero_message_id() && query.header.id != 0 {
         return Err(format!(
-            "outbound DoH query had non-zero ID {} (RFC 8484 §4.1)",
+            "outbound {:?} query had non-zero ID {} (RFC 8484 §4.1 / RFC 9250 §4.2.1)",
+            transport.kind(),
             query.header.id
         ));
     }
@@ -2315,7 +2316,7 @@ fn verify_completed_exchange_response(
 }
 
 fn enforce_0x20_for_transport(use_0x20: bool, transport: &QueryTransport) -> bool {
-    use_0x20 && !matches!(transport, QueryTransport::DoH { .. })
+    use_0x20 && !transport.uses_zero_message_id()
 }
 
 fn response_matches_for_mode(query: &Message, response: &Message, enforce_0x20: bool) -> bool {

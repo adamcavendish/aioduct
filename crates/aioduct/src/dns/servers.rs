@@ -389,7 +389,7 @@ mod tests {
     use super::*;
 
     fn udp_server(addr: &str) -> NameServer {
-        NameServer::udp(addr.parse().unwrap())
+        NameServer::udp(addr.parse().unwrap()).unwrap()
     }
 
     #[test]
@@ -453,9 +453,13 @@ mod tests {
     fn server_key_distinguishes_protocols_and_ignores_trust_negative_flag() {
         let t0 = Instant::now();
         let addr: SocketAddr = "1.1.1.1:53".parse().unwrap();
-        let udp_trusted = NameServer::udp(addr).with_trust_negative_responses(true);
-        let udp_untrusted = NameServer::udp(addr).with_trust_negative_responses(false);
-        let tcp = NameServer::tcp(addr);
+        let udp_trusted = NameServer::udp(addr)
+            .unwrap()
+            .with_trust_negative_responses(true);
+        let udp_untrusted = NameServer::udp(addr)
+            .unwrap()
+            .with_trust_negative_responses(false);
+        let tcp = NameServer::tcp(addr).unwrap();
         let dot = NameServer::new(
             addr,
             NameServerProtocol::DoT {

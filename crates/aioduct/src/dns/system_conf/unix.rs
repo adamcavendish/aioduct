@@ -4,7 +4,6 @@
 #![forbid(unsafe_code)]
 
 use std::fs;
-use std::io;
 use std::path::Path;
 
 use super::{
@@ -58,24 +57,16 @@ fn load_unix_from_paths(
     let resolv_bytes = fs::read(resolv_path)?;
     let resolv_text = String::from_utf8_lossy(&resolv_bytes);
 
-    let (hosts, hosts_note) = read_hosts_file_optional(hosts_path);
+    let hosts = read_hosts_file_optional(hosts_path);
 
-    let (nss_text, nss_note) = match fs::read(nsswitch_path) {
-        Ok(bytes) => (Some(String::from_utf8_lossy(&bytes).into_owned()), None),
-        // BSDs (OpenBSD/FreeBSD) and minimal containers commonly omit nsswitch.conf.
-        Err(err) if err.kind() == io::ErrorKind::NotFound => (None, None),
-        Err(err) => (
-            None,
-            Some(format!("failed to read {}: {err}", nsswitch_path.display())),
-        ),
-    };
+    // BSDs (OpenBSD/FreeBSD) and minimal containers commonly omit nsswitch.conf.
+    let nss_text = fs::read(nsswitch_path)
+        .ok()
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
 
-    let mut snapshot = assemble_unix_snapshot(&resolv_text, hosts, nss_text.as_deref());
-    if let Some(note) = hosts_note {
-        snapshot.unhandled_policy.notes.push(note);
-    }
-    if let Some(note) = nss_note {
-        snapshot.unhandled_policy.notes.push(note);
-    }
-    Ok(snapshot)
+    Ok(assemble_unix_snapshot(
+        &resolv_text,
+        hosts,
+        nss_text.as_deref(),
+    ))
 }

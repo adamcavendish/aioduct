@@ -34,6 +34,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`is_download_too_large()`) and
   `AioductError::ValidatorMismatch { expected, actual }`
   (`is_validator_mismatch()`).
+- Add `DnsConfig::with_name_servers(...)` to replace primary upstream DNS
+  servers while preserving OS hosts, search domains, split-DNS routes, and
+  lookup options.
 - Add runtime-agnostic `dns` Cargo feature (without implying `tokio`),
   exposing `aioduct::dns::{DnsResolver, DnsConfig, NameServer, DomainRoute, LookupSource}`
   (plus crate-root `DnsResolver` / `DnsConfig` re-exports) and
@@ -48,6 +51,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `DnsResolver::with_tls(RustlsConnector)`.
 
 ### Changed
+- **Breaking** Change `NameServer::udp(addr)` and `NameServer::tcp(addr)` to
+  return `Result<Self, AioductError>`, eagerly rejecting port `0` and canonical
+  unspecified IP addresses (`0.0.0.0`, `::`, `::ffff:0.0.0.0`) with
+  `AioductError::InvalidUrl` to match `NameServer::dot` and `NameServer::doh`.
+- Rotate `EndpointView` and isolate topology generation in
+  `DnsResolver::with_tls(...)` so upgrading a resolver with custom TLS trust
+  roots never shares an endpoint discovery view with the pre-TLS resolver.
+- Make static `DnsResolver::from_config(...)` lookups lock-free, stamp
+  `DnsResolver::from_system()` reload intervals at reload completion time on
+  the caller's runtime clock while preserving single-flight protection across
+  timeouts, share the default WebPKI root store across default encrypted DNS
+  resolvers, and remove unused OS policy probes.
+- Pre-fill OS cryptographic DNS entropy outside shared cache/tracker locks so
+  OS entropy failures surface as typed permanent DNS errors without holding
+  resolver locks or breaking entropy-free lookups (IP literals, hosts, cache
+  hits, and DoH), align DoQ query framing to message ID `0` per RFC 9250
+  §4.2.1, and document the `async-io` socket fallback for custom/wrapper
+  `RuntimeCompletion` runtimes.
 - Tightened internal DNS compilation boundaries so disabling `dns` (including
   WASI/wasm32 and runtime-only native builds) compiles zero DNS implementation
   code, cached pre-validated DoT SNI and DoH endpoint/URI components inside

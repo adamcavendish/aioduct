@@ -683,10 +683,6 @@ async fn run_doh_exchange<T: DnsTransport>(
 
 // ── Unified driver loop ──────────────────────────────────────────────────────
 
-fn rng_failure_error(err: getrandom::Error) -> AioductError {
-    io::Error::other(format!("DNS cryptographic RNG failed: {err}")).into()
-}
-
 async fn finish_error(
     is_endpoints: bool,
     err: AioductError,
@@ -726,7 +722,8 @@ async fn drive_lookup_machine_with_rng<T: DnsTransport>(
 
     let current = match overall_deadline {
         Some(end) => {
-            match race_until_deadline::<T, _>(end, state.system_config.reload_if_needed(now)).await
+            match race_until_deadline::<T, _>(end, state.system_config.reload_if_needed(T::now))
+                .await
             {
                 Some(current) => current,
                 None => {
@@ -735,7 +732,7 @@ async fn drive_lookup_machine_with_rng<T: DnsTransport>(
                 }
             }
         }
-        None => state.system_config.reload_if_needed(now).await,
+        None => state.system_config.reload_if_needed(T::now).await,
     };
 
     let mut machine = match mode {
@@ -747,13 +744,17 @@ async fn drive_lookup_machine_with_rng<T: DnsTransport>(
         }
     };
 
+    // Refill OS entropy OUTSIDE `state.with_shared_state` so `getrandom::fill`
+    // syscalls never execute while holding the shared `cache` + `tracker` locks.
+    // Any OS entropy error is deferred inside `rng` and only surfaced if this
+    // step actually draws entropy, so IP literals, `/etc/hosts`, cache hits,
+    // and DoH (`id = 0`) still succeed cleanly.
+    rng.prefill();
+
     let start_now = T::now();
     state.with_shared_state(|cache, tracker| {
         machine.start(cache, tracker, &mut rng, start_now);
     });
-    if let Some(err) = rng.take_error() {
-        return finish_error(is_endpoints, rng_failure_error(err), &mut answer_sink).await;
-    }
 
     let mut in_flight = Vec::new();
     let mut overall_timer = overall_deadline.map(|end| Box::pin(SleepUntil::<T>::new(end)));
@@ -855,6 +856,9 @@ async fn drive_lookup_machine_with_rng<T: DnsTransport>(
         .await;
 
         let event_now = T::now();
+        if matches!(wake, DriverWake::Exchange(_)) {
+            rng.prefill();
+        }
         match wake {
             DriverWake::OverallDeadline => {
                 consecutive_udp_continues = 0;
@@ -893,12 +897,6 @@ async fn drive_lookup_machine_with_rng<T: DnsTransport>(
                         &mut rng,
                     );
                 });
-
-                if let Some(err) = rng.take_error() {
-                    in_flight.clear();
-                    return finish_error(is_endpoints, rng_failure_error(err), &mut answer_sink)
-                        .await;
-                }
 
                 //= references/rfc/rfc5452.txt#section-9.1
                 //# A mismatch and the response MUST be considered invalid.
@@ -1005,11 +1003,6 @@ async fn drive_lookup_machine_with_rng<T: DnsTransport>(
                 });
             }
         }
-
-        if let Some(err) = rng.take_error() {
-            in_flight.clear();
-            return finish_error(is_endpoints, rng_failure_error(err), &mut answer_sink).await;
-        }
     }
 }
 
@@ -1021,17 +1014,17 @@ mod tests {
     use futures_util::StreamExt;
 
     use super::*;
-    use crate::AddressFamily;
     use crate::dns::cache::{DnsCacheConfig, SharedDnsCache};
-    use crate::dns::config::{DnsConfig, LookupSource, SystemConfigSnapshot, UnhandledOsPolicy};
+    use crate::dns::config::{DnsConfig, LookupSource, NameServerProtocol, SystemConfigSnapshot};
     use crate::dns::driver::transport::TestAsyncIoTransport;
     use crate::dns::machine::lookup::LookupMachineConfig;
     use crate::dns::servers::SharedServerTracker;
     use crate::dns::system_conf::reloader::SystemConfig;
     use crate::endpoint_discovery::types::EndpointSelection;
+    use crate::{AddressFamily, EndpointDiscoveryErrorKind};
 
     fn test_state(server_addr: SocketAddr) -> Arc<DnsResolverState> {
-        let config = DnsConfig::from_name_servers([NameServer::udp(server_addr)])
+        let config = DnsConfig::from_name_servers([NameServer::udp(server_addr).unwrap()])
             .with_lookup_order([LookupSource::Dns])
             .with_timeout(Duration::from_secs(2))
             .with_attempts(1)
@@ -1039,7 +1032,6 @@ mod tests {
         let snapshot = SystemConfigSnapshot {
             config,
             hosts: Default::default(),
-            unhandled_policy: UnhandledOsPolicy::default(),
         };
         Arc::new(DnsResolverState {
             system_config: SystemConfig::from_snapshot(snapshot),
@@ -1049,6 +1041,19 @@ mod tests {
             #[cfg(any(feature = "dot", feature = "doh"))]
             tls: Arc::new(DnsTlsConfig::default_lazy()),
         })
+    }
+
+    fn assert_rng_permanent_dns_error(err: &AioductError) {
+        assert!(
+            err.to_string().contains("DNS cryptographic RNG failed"),
+            "expected DNS cryptographic RNG error, got {err:?}"
+        );
+        assert!(err.is_dns(), "RNG error must satisfy is_dns(): {err:?}");
+        assert_eq!(
+            EndpointDiscoveryErrorKind::classify(err),
+            EndpointDiscoveryErrorKind::Permanent,
+            "RNG error must classify as Permanent (never Transient): {err:?}"
+        );
     }
 
     #[test]
@@ -1068,10 +1073,8 @@ mod tests {
             GetrandomDnsRng::with_error(getrandom::Error::UNSUPPORTED),
         ));
         match res {
-            LookupResult::Addresses(Err(AioductError::Io(err))) => {
-                assert!(err.to_string().contains("DNS cryptographic RNG failed"));
-            }
-            other => panic!("expected RNG Io failure, got {other:?}"),
+            LookupResult::Addresses(Err(err)) => assert_rng_permanent_dns_error(&err),
+            other => panic!("expected RNG failure, got {other:?}"),
         }
 
         // Endpoint discovery also emits the RNG error and sends zero wire traffic.
@@ -1101,10 +1104,8 @@ mod tests {
         smol::block_on(async {
             let item = stream.next().await.unwrap();
             match item {
-                Err(AioductError::Io(err)) => {
-                    assert!(err.to_string().contains("DNS cryptographic RNG failed"));
-                }
-                other => panic!("expected RNG Io failure from stream, got {other:?}"),
+                Err(err) => assert_rng_permanent_dns_error(&err),
+                other => panic!("expected RNG failure from stream, got {other:?}"),
             }
             assert!(stream.next().await.is_none());
         });
@@ -1119,14 +1120,23 @@ mod tests {
 
     #[test]
     fn invalid_server_targets_fail_deterministically_without_connecting() {
+        // Defense-in-depth guard in the driver even if an internal caller
+        // bypasses `NameServer::udp` / `NameServer::tcp` validation via
+        // `NameServer::new`.
         for server in [
-            NameServer::udp("0.0.0.0:53".parse().unwrap()),
-            NameServer::udp("127.0.0.1:0".parse().unwrap()),
-            NameServer::udp("[::]:53".parse().unwrap()),
-            NameServer::udp("[::ffff:0.0.0.0]:53".parse().unwrap()),
-            NameServer::tcp("0.0.0.0:53".parse().unwrap()),
-            NameServer::tcp("127.0.0.1:0".parse().unwrap()),
-            NameServer::tcp("[::ffff:0.0.0.0]:53".parse().unwrap()),
+            NameServer::new("0.0.0.0:53".parse().unwrap(), NameServerProtocol::Udp),
+            NameServer::new("127.0.0.1:0".parse().unwrap(), NameServerProtocol::Udp),
+            NameServer::new("[::]:53".parse().unwrap(), NameServerProtocol::Udp),
+            NameServer::new(
+                "[::ffff:0.0.0.0]:53".parse().unwrap(),
+                NameServerProtocol::Udp,
+            ),
+            NameServer::new("0.0.0.0:53".parse().unwrap(), NameServerProtocol::Tcp),
+            NameServer::new("127.0.0.1:0".parse().unwrap(), NameServerProtocol::Tcp),
+            NameServer::new(
+                "[::ffff:0.0.0.0]:53".parse().unwrap(),
+                NameServerProtocol::Tcp,
+            ),
         ] {
             let config = DnsConfig::from_name_servers([server])
                 .with_lookup_order([LookupSource::Dns])
@@ -1136,7 +1146,6 @@ mod tests {
             let snapshot = SystemConfigSnapshot {
                 config,
                 hosts: Default::default(),
-                unhandled_policy: UnhandledOsPolicy::default(),
             };
             let state = Arc::new(DnsResolverState {
                 system_config: SystemConfig::from_snapshot(snapshot),
@@ -1174,8 +1183,8 @@ mod tests {
         secondary.set_nonblocking(true).unwrap();
 
         let config = DnsConfig::from_name_servers([
-            NameServer::udp(primary.local_addr().unwrap()),
-            NameServer::udp(secondary.local_addr().unwrap()),
+            NameServer::udp(primary.local_addr().unwrap()).unwrap(),
+            NameServer::udp(secondary.local_addr().unwrap()).unwrap(),
         ])
         .with_lookup_order([LookupSource::Dns])
         .with_timeout(Duration::from_millis(200))
@@ -1184,7 +1193,6 @@ mod tests {
         let snapshot = SystemConfigSnapshot {
             config,
             hosts: Default::default(),
-            unhandled_policy: UnhandledOsPolicy::default(),
         };
         let state = Arc::new(DnsResolverState {
             system_config: SystemConfig::from_snapshot(snapshot),
@@ -1207,10 +1215,8 @@ mod tests {
             GetrandomDnsRng::failing_after_calls(2, getrandom::Error::UNSUPPORTED),
         ));
         match res {
-            LookupResult::Addresses(Err(AioductError::Io(err))) => {
-                assert!(err.to_string().contains("DNS cryptographic RNG failed"));
-            }
-            other => panic!("expected mid-lookup RNG Io failure, got {other:?}"),
+            LookupResult::Addresses(Err(err)) => assert_rng_permanent_dns_error(&err),
+            other => panic!("expected mid-lookup RNG failure, got {other:?}"),
         }
 
         let mut buf = [0u8; 512];
@@ -1261,8 +1267,8 @@ mod tests {
         });
 
         let config = DnsConfig::from_name_servers([
-            NameServer::udp(closed_addr),
-            NameServer::udp(secondary_addr),
+            NameServer::udp(closed_addr).unwrap(),
+            NameServer::udp(secondary_addr).unwrap(),
         ])
         .with_lookup_order([LookupSource::Dns])
         .with_timeout(Duration::from_secs(5))
@@ -1271,7 +1277,6 @@ mod tests {
         let snapshot = SystemConfigSnapshot {
             config,
             hosts: Default::default(),
-            unhandled_policy: UnhandledOsPolicy::default(),
         };
         let state = Arc::new(DnsResolverState {
             system_config: SystemConfig::from_snapshot(snapshot),
@@ -1580,7 +1585,7 @@ mod tests {
     #[test]
     fn unsupported_transports_return_unsupported_transport_error() {
         let id = sample_exchange_id();
-        let server = NameServer::udp("127.0.0.1:5353".parse().unwrap());
+        let server = NameServer::udp("127.0.0.1:5353".parse().unwrap()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);
         let transports = vec![
             #[cfg(not(feature = "dot"))]
@@ -2031,14 +2036,481 @@ mod tests {
             GetrandomDnsRng::failing_after_calls(2, getrandom::Error::UNSUPPORTED),
         ));
         responder.join().unwrap();
-        assert!(
-            matches!(
-                res,
-                LookupResult::Addresses(Err(AioductError::Io(ref err)))
-                    if err.to_string().contains("DNS cryptographic RNG failed")
-            ),
-            "expected RNG failure on TC=1 TCP fallback, got {res:?}"
-        );
+        match res {
+            LookupResult::Addresses(Err(err)) => assert_rng_permanent_dns_error(&err),
+            other => panic!("expected RNG failure on TC=1 TCP fallback, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fake_runtime_rng_failure_fails_closed_immediately_with_zero_packets_and_permanent_kind() {
+        FakeRuntime::enter(|rt| {
+            let start = FakeRuntime::now();
+            // `ScriptedConnectMode::Hang` would park forever if any UDP connect
+            // were attempted; immediate return at `start` proves zero packets
+            // and zero socket attempts occurred.
+            with_scripted_cfg(
+                ScriptedConfig {
+                    sleep: ScriptedSleepMode::FakeClock,
+                    connect: ScriptedConnectMode::Hang,
+                    send: ScriptedSendMode::Hang,
+                },
+                || {
+                    let state = test_state("192.0.2.53:53".parse().unwrap());
+
+                    // 1. Ordinary resolve fails immediately at `start` (zero virtual time elapsed).
+                    let resolve_res =
+                        rt.block_on(drive_lookup_machine_with_rng::<ScriptedTransport>(
+                            Arc::clone(&state),
+                            DriverMode::Resolve(
+                                ResolveRequest::new("fake-rng-fail.test.", 443)
+                                    .with_address_family(AddressFamily::Any),
+                            ),
+                            None,
+                            GetrandomDnsRng::with_error(getrandom::Error::UNSUPPORTED),
+                        ));
+                    match resolve_res {
+                        LookupResult::Addresses(Err(err)) => assert_rng_permanent_dns_error(&err),
+                        other => panic!("expected immediate RNG error, got {other:?}"),
+                    }
+                    assert_eq!(FakeRuntime::now(), start);
+                    assert_eq!(rt.pending_timers(), 0);
+
+                    // 2. Mid-step dual-stack failure (after AAAA draws 2 calls, A fails)
+                    //    strips unsent AAAA query and fails closed immediately with zero packets.
+                    let dual_res = rt.block_on(drive_lookup_machine_with_rng::<ScriptedTransport>(
+                        Arc::clone(&state),
+                        DriverMode::Resolve(
+                            ResolveRequest::new("fake-rng-dual.test.", 443)
+                                .with_address_family(AddressFamily::Any),
+                        ),
+                        None,
+                        GetrandomDnsRng::failing_after_calls(2, getrandom::Error::UNSUPPORTED),
+                    ));
+                    match dual_res {
+                        LookupResult::Addresses(Err(err)) => assert_rng_permanent_dns_error(&err),
+                        other => panic!("expected dual-stack mid-step RNG error, got {other:?}"),
+                    }
+                    assert_eq!(FakeRuntime::now(), start);
+                    assert_eq!(rt.pending_timers(), 0);
+
+                    // 3. Streaming endpoint discovery emits Permanent DNS error and terminates.
+                    let output = Arc::new(Mutex::new(VecDeque::new()));
+                    let sink = InlineSink {
+                        output: Arc::clone(&output),
+                    };
+                    let query = EndpointQuery {
+                        host: "fake-rng-ep.test.".to_owned(),
+                        port: 443,
+                        address_family: AddressFamily::Any,
+                        selection: EndpointSelection::Initial,
+                        deadline: Some(start + Duration::from_secs(5)),
+                    };
+                    let mut stream = InlineStream {
+                        output,
+                        producer: Some(Box::pin(async move {
+                            let _ = drive_lookup_machine_with_rng::<ScriptedTransport>(
+                                state,
+                                DriverMode::Endpoints(query),
+                                Some(sink),
+                                GetrandomDnsRng::with_error(getrandom::Error::UNSUPPORTED),
+                            )
+                            .await;
+                        })),
+                    };
+                    rt.block_on(async {
+                        let first = stream.next().await.expect("expected error item");
+                        match first {
+                            Err(err) => assert_rng_permanent_dns_error(&err),
+                            other => {
+                                panic!("expected RNG error from endpoint stream, got {other:?}")
+                            }
+                        }
+                        assert!(stream.next().await.is_none());
+                    });
+                    assert_eq!(FakeRuntime::now(), start);
+                    assert_eq!(rt.pending_timers(), 0);
+                },
+            );
+        });
+    }
+
+    #[test]
+    fn fake_runtime_deferred_prefill_error_preserves_zero_entropy_paths_and_aborts_post_wake_followups()
+     {
+        use std::net::{Ipv4Addr, Ipv6Addr};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::dns::cache::{CacheEntryMeta, CacheKey, CacheScope, PositiveEntryInput};
+        use crate::dns::hosts::HostsTable;
+        use crate::dns::wire::{DnsClass, Name, Rdata, Record, RecordType};
+
+        #[derive(Clone, Copy)]
+        enum MockReplyKind {
+            Answer,
+            Truncated,
+        }
+
+        struct MockTransportState {
+            reply_kind: MockReplyKind,
+            udp_sends: AtomicUsize,
+            tcp_exchanges: AtomicUsize,
+            #[cfg(feature = "doh")]
+            tcp_connects: AtomicUsize,
+        }
+
+        std::thread_local! {
+            static MOCK_TRANSPORT: std::cell::RefCell<Option<Arc<MockTransportState>>> =
+                const { std::cell::RefCell::new(None) };
+        }
+
+        struct MockUdpSocket {
+            pending_reply: Mutex<Option<Vec<u8>>>,
+        }
+
+        struct MockReplyTransport;
+
+        fn build_mock_udp_reply(req: &[u8], kind: MockReplyKind) -> Vec<u8> {
+            let mut pos = 12;
+            while pos < req.len() && req[pos] != 0 {
+                pos += 1 + usize::from(req[pos]);
+            }
+            let qend = pos + 1 + 4;
+            let qtype = u16::from_be_bytes([req[pos + 1], req[pos + 2]]);
+            let mut reply = Vec::with_capacity(qend + 32);
+            reply.extend_from_slice(&req[..2]); // TXID
+            match kind {
+                MockReplyKind::Truncated => {
+                    reply.extend_from_slice(&0x8380u16.to_be_bytes()); // QR=1, TC=1, RD=1, RA=1
+                    reply.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
+                    reply.extend_from_slice(&0u16.to_be_bytes()); // ANCOUNT=0
+                    reply.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT=0
+                    reply.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT=0
+                    reply.extend_from_slice(&req[12..qend]);
+                }
+                MockReplyKind::Answer => {
+                    reply.extend_from_slice(&0x8180u16.to_be_bytes()); // QR=1, RD=1, RA=1
+                    reply.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
+                    reply.extend_from_slice(&1u16.to_be_bytes()); // ANCOUNT=1
+                    reply.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT=0
+                    reply.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT=0
+                    reply.extend_from_slice(&req[12..qend]);
+                    reply.extend_from_slice(&[0xC0, 0x0C]); // Name pointer -> QNAME
+                    reply.extend_from_slice(&qtype.to_be_bytes());
+                    reply.extend_from_slice(&1u16.to_be_bytes()); // IN
+                    reply.extend_from_slice(&60u32.to_be_bytes()); // TTL=60
+                    if qtype == 28 {
+                        let ip = Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 7);
+                        reply.extend_from_slice(&16u16.to_be_bytes());
+                        reply.extend_from_slice(&ip.octets());
+                    } else {
+                        let ip = Ipv4Addr::new(192, 0, 2, 77);
+                        reply.extend_from_slice(&4u16.to_be_bytes());
+                        reply.extend_from_slice(&ip.octets());
+                    }
+                }
+            }
+            reply
+        }
+
+        impl DnsTransport for MockReplyTransport {
+            type UdpSocket = MockUdpSocket;
+            type Sleep = FakeSleep;
+            #[cfg(any(feature = "dot", feature = "doh"))]
+            type TcpStream = super::super::transport::AsyncIoTcpStream;
+            #[cfg(feature = "doh")]
+            type H2Exec = super::super::transport::SendInlineExecutor;
+
+            fn now() -> Instant {
+                FakeRuntime::now()
+            }
+
+            fn sleep_until(deadline: Instant) -> Self::Sleep {
+                FakeRuntime::sleep_until(deadline)
+            }
+
+            async fn udp_connect(_server: SocketAddr) -> io::Result<Self::UdpSocket> {
+                Ok(MockUdpSocket {
+                    pending_reply: Mutex::new(None),
+                })
+            }
+
+            async fn udp_send(
+                sock: &Self::UdpSocket,
+                packet: Vec<u8>,
+            ) -> (io::Result<usize>, Vec<u8>) {
+                let kind = MOCK_TRANSPORT.with(|cell| {
+                    let st = cell.borrow().as_ref().cloned().unwrap();
+                    st.udp_sends.fetch_add(1, Ordering::SeqCst);
+                    st.reply_kind
+                });
+                let reply = build_mock_udp_reply(&packet, kind);
+                *sock.pending_reply.lock() = Some(reply);
+                let len = packet.len();
+                (Ok(len), packet)
+            }
+
+            async fn udp_recv(
+                sock: &Self::UdpSocket,
+                mut buf: Vec<u8>,
+            ) -> (io::Result<usize>, Vec<u8>) {
+                let reply = sock.pending_reply.lock().take().unwrap();
+                buf.clear();
+                buf.extend_from_slice(&reply);
+                (Ok(reply.len()), buf)
+            }
+
+            async fn tcp_exchange(
+                _server: SocketAddr,
+                _query: FramedDnsQuery,
+            ) -> Result<Vec<u8>, ExchangeTransportError> {
+                MOCK_TRANSPORT.with(|cell| {
+                    let st = cell.borrow().as_ref().cloned().unwrap();
+                    st.tcp_exchanges.fetch_add(1, Ordering::SeqCst);
+                });
+                Err(ExchangeTransportError::Connect {
+                    message: "mock tcp connect refused".to_owned(),
+                })
+            }
+
+            #[cfg(any(feature = "dot", feature = "doh"))]
+            async fn tcp_connect(_server: SocketAddr) -> io::Result<Self::TcpStream> {
+                #[cfg(feature = "doh")]
+                MOCK_TRANSPORT.with(|cell| {
+                    if let Some(st) = cell.borrow().as_ref() {
+                        st.tcp_connects.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
+                Err(io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    "mock tls tcp connect refused",
+                ))
+            }
+        }
+
+        let with_mock = |reply_kind: MockReplyKind, f: &dyn Fn(&Arc<MockTransportState>)| {
+            let st = Arc::new(MockTransportState {
+                reply_kind,
+                udp_sends: AtomicUsize::new(0),
+                tcp_exchanges: AtomicUsize::new(0),
+                #[cfg(feature = "doh")]
+                tcp_connects: AtomicUsize::new(0),
+            });
+            struct Clear;
+            impl Drop for Clear {
+                fn drop(&mut self) {
+                    MOCK_TRANSPORT.with(|cell| *cell.borrow_mut() = None);
+                }
+            }
+            MOCK_TRANSPORT.with(|cell| *cell.borrow_mut() = Some(Arc::clone(&st)));
+            let _clear = Clear;
+            f(&st);
+        };
+
+        FakeRuntime::enter(|rt| {
+            let start = FakeRuntime::now();
+            let server = NameServer::udp("192.0.2.53:53".parse().unwrap()).unwrap();
+            let hosts = HostsTable::parse("192.0.2.42 hosts-hit.test\n");
+            let config = DnsConfig::from_name_servers([server.clone()])
+                .with_lookup_order([LookupSource::Files, LookupSource::Dns])
+                .with_timeout(Duration::from_secs(2))
+                .with_attempts(1)
+                .with_cache_max_entries(16);
+            let snapshot = SystemConfigSnapshot { config, hosts };
+            let state = Arc::new(DnsResolverState {
+                system_config: SystemConfig::from_snapshot(snapshot),
+                cache: SharedDnsCache::new(DnsCacheConfig::default().with_max_entries(16)),
+                tracker: SharedServerTracker::new(),
+                machine_config: LookupMachineConfig::default(),
+                #[cfg(any(feature = "dot", feature = "doh"))]
+                tls: Arc::new(DnsTlsConfig::default_lazy()),
+            });
+            let cached_name = Name::from_ascii("cached-hit.test.").unwrap();
+            state.cache.insert_positive(
+                CacheKey::new(cached_name.clone(), RecordType::A, CacheScope::Global),
+                PositiveEntryInput {
+                    records: vec![Record::new(
+                        cached_name,
+                        DnsClass::In,
+                        60,
+                        Rdata::A(Ipv4Addr::new(192, 0, 2, 99)),
+                    )],
+                    chain_min_ttl: None,
+                    meta: CacheEntryMeta {
+                        responder: server.addr,
+                        trust_negative_responses: true,
+                        authenticated_data: false,
+                    },
+                },
+                start,
+            );
+
+            // (a) Entropy-free lookups succeed even when `prefill()` fails.
+            with_mock(MockReplyKind::Answer, &|st| {
+                // 1. IP literal.
+                let ip_res = rt.block_on(drive_lookup_machine_with_rng::<MockReplyTransport>(
+                    Arc::clone(&state),
+                    DriverMode::Resolve(ResolveRequest::new("192.0.2.1", 443)),
+                    None,
+                    GetrandomDnsRng::with_error(getrandom::Error::UNSUPPORTED),
+                ));
+                assert_eq!(
+                    match ip_res {
+                        LookupResult::Addresses(Ok(addrs)) => addrs,
+                        other => panic!("expected IP literal success, got {other:?}"),
+                    },
+                    vec!["192.0.2.1:443".parse::<SocketAddr>().unwrap()]
+                );
+
+                // 2. `/etc/hosts` hit.
+                let hosts_res = rt.block_on(drive_lookup_machine_with_rng::<MockReplyTransport>(
+                    Arc::clone(&state),
+                    DriverMode::Resolve(
+                        ResolveRequest::new("hosts-hit.test", 443)
+                            .with_address_family(AddressFamily::Ipv4Only),
+                    ),
+                    None,
+                    GetrandomDnsRng::with_error(getrandom::Error::UNSUPPORTED),
+                ));
+                assert_eq!(
+                    match hosts_res {
+                        LookupResult::Addresses(Ok(addrs)) => addrs,
+                        other => panic!("expected hosts hit success, got {other:?}"),
+                    },
+                    vec!["192.0.2.42:443".parse::<SocketAddr>().unwrap()]
+                );
+
+                // 3. DNS cache hit.
+                let cache_res = rt.block_on(drive_lookup_machine_with_rng::<MockReplyTransport>(
+                    Arc::clone(&state),
+                    DriverMode::Resolve(
+                        ResolveRequest::new("cached-hit.test.", 443)
+                            .with_address_family(AddressFamily::Ipv4Only),
+                    ),
+                    None,
+                    GetrandomDnsRng::with_error(getrandom::Error::UNSUPPORTED),
+                ));
+                assert_eq!(
+                    match cache_res {
+                        LookupResult::Addresses(Ok(addrs)) => addrs,
+                        other => panic!("expected cache hit success, got {other:?}"),
+                    },
+                    vec!["192.0.2.99:443".parse::<SocketAddr>().unwrap()]
+                );
+                assert_eq!(st.udp_sends.load(Ordering::SeqCst), 0);
+
+                // 4. DoH (`id = 0`) builds & dispatches query without RNG even when prefill fails.
+                #[cfg(feature = "doh")]
+                {
+                    let doh_server = NameServer::doh(
+                        "192.0.2.53:443".parse().unwrap(),
+                        "https://dns.example.test/dns-query",
+                    )
+                    .unwrap();
+                    let doh_config = DnsConfig::from_name_servers([doh_server])
+                        .with_lookup_order([LookupSource::Dns])
+                        .with_timeout(Duration::from_secs(2))
+                        .with_attempts(1)
+                        .with_cache_max_entries(0);
+                    let doh_state = Arc::new(DnsResolverState {
+                        system_config: SystemConfig::from_snapshot(SystemConfigSnapshot {
+                            config: doh_config,
+                            hosts: Default::default(),
+                        }),
+                        cache: SharedDnsCache::new(DnsCacheConfig::default().with_max_entries(0)),
+                        tracker: SharedServerTracker::new(),
+                        machine_config: LookupMachineConfig::default(),
+                        tls: Arc::new(DnsTlsConfig::default_lazy()),
+                    });
+                    let doh_res = rt.block_on(drive_lookup_machine_with_rng::<MockReplyTransport>(
+                        doh_state,
+                        DriverMode::Resolve(
+                            ResolveRequest::new("doh-zero-id.test.", 443)
+                                .with_address_family(AddressFamily::Ipv4Only),
+                        ),
+                        None,
+                        GetrandomDnsRng::with_error(getrandom::Error::UNSUPPORTED),
+                    ));
+                    assert_eq!(st.tcp_connects.load(Ordering::SeqCst), 1);
+                    match doh_res {
+                        LookupResult::Addresses(Err(err)) => {
+                            assert!(
+                                !err.to_string().contains("DNS cryptographic RNG failed"),
+                                "DoH (id = 0) must not fail on RNG error: {err:?}"
+                            );
+                        }
+                        other => panic!("expected mock DoH connect error, got {other:?}"),
+                    }
+                }
+            });
+
+            // 200 ASCII letters (4 labels x 50 letters + `.test.`), so dual-stack
+            // `AAAA` + `A` draws `2 * (2 + 32) = 68` bytes in `start`, leaving
+            // `128 - 68 = 60 < MIN_PREFILL_BYTES (72)` and forcing a refill on the
+            // very next `DriverWake::Exchange(_)`.
+            let long_host = format!(
+                "{}.{}.{}.{}.test.",
+                "a".repeat(50),
+                "b".repeat(50),
+                "c".repeat(50),
+                "d".repeat(50)
+            );
+            let uncached_state = test_state("192.0.2.53:53".parse().unwrap());
+
+            // (b) Final valid UDP responses arriving on `DriverWake::Exchange(_)`
+            //     succeed even when post-wake `prefill()` fails right before wake.
+            with_mock(MockReplyKind::Answer, &|st| {
+                let res = rt.block_on(drive_lookup_machine_with_rng::<MockReplyTransport>(
+                    Arc::clone(&uncached_state),
+                    DriverMode::Resolve(
+                        ResolveRequest::new(&long_host, 443)
+                            .with_address_family(AddressFamily::Any),
+                    ),
+                    None,
+                    GetrandomDnsRng::failing_after_refills(1, getrandom::Error::UNSUPPORTED),
+                ));
+                let addrs = match res {
+                    LookupResult::Addresses(Ok(addrs)) => addrs,
+                    other => panic!("expected final answers to survive prefill error: {other:?}"),
+                };
+                assert_eq!(addrs.len(), 2);
+                assert!(addrs.contains(&"[2001:db8::7]:443".parse::<SocketAddr>().unwrap()));
+                assert!(addrs.contains(&"192.0.2.77:443".parse::<SocketAddr>().unwrap()));
+                assert_eq!(st.udp_sends.load(Ordering::SeqCst), 2);
+                assert_eq!(st.tcp_exchanges.load(Ordering::SeqCst), 0);
+            });
+
+            // (c) Post-wake follow-up needing RNG (TC=1 -> TCP fallback) fails
+            //     closed immediately after post-wake `prefill()` records
+            //     `pending_error`, with zero TCP attempts and Permanent kind.
+            with_mock(MockReplyKind::Truncated, &|st| {
+                let res = rt.block_on(drive_lookup_machine_with_rng::<MockReplyTransport>(
+                    Arc::clone(&uncached_state),
+                    DriverMode::Resolve(
+                        ResolveRequest::new(&long_host, 443)
+                            .with_address_family(AddressFamily::Any),
+                    ),
+                    None,
+                    GetrandomDnsRng::failing_after_refills(1, getrandom::Error::UNSUPPORTED),
+                ));
+                match res {
+                    LookupResult::Addresses(Err(err)) => assert_rng_permanent_dns_error(&err),
+                    other => panic!("expected post-wake TC=1 RNG failure, got {other:?}"),
+                }
+                assert_eq!(
+                    st.udp_sends.load(Ordering::SeqCst),
+                    1,
+                    "abort_fatal must cancel the unpolled sibling exchange before it hits the wire"
+                );
+                assert_eq!(
+                    st.tcp_exchanges.load(Ordering::SeqCst),
+                    0,
+                    "failed post-wake prefill must abort before sending any TCP fallback query"
+                );
+            });
+            assert_eq!(FakeRuntime::now(), start);
+            assert_eq!(rt.pending_timers(), 0);
+        });
     }
 
     #[cfg(feature = "tokio")]
@@ -2075,15 +2547,15 @@ mod tests {
         // 3. Full DNS driver loop (resolve + endpoints) times out cleanly on a
         //    silent socket under paused Tokio time without spinning on wall clock.
         let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let config = DnsConfig::from_name_servers([NameServer::udp(silent.local_addr().unwrap())])
-            .with_lookup_order([LookupSource::Dns])
-            .with_timeout(Duration::from_secs(30))
-            .with_attempts(1)
-            .with_cache_max_entries(0);
+        let config =
+            DnsConfig::from_name_servers([NameServer::udp(silent.local_addr().unwrap()).unwrap()])
+                .with_lookup_order([LookupSource::Dns])
+                .with_timeout(Duration::from_secs(30))
+                .with_attempts(1)
+                .with_cache_max_entries(0);
         let snapshot = SystemConfigSnapshot {
             config,
             hosts: Default::default(),
-            unhandled_policy: UnhandledOsPolicy::default(),
         };
         let state = Arc::new(DnsResolverState {
             system_config: SystemConfig::from_snapshot(snapshot),

@@ -776,6 +776,31 @@ impl LookupMachine {
         self.actions.push_back(LookupAction::Finish(result));
     }
 
+    fn abort_fatal(&mut self, err: AioductError) {
+        // Strip any unsent queries queued earlier in the same synchronous step
+        // (for example `AAAA` queued just before `A` hit an RNG failure) so
+        // zero wire packets are transmitted on fail-closed errors.
+        self.actions
+            .retain(|action| !matches!(action, LookupAction::SendQuery { .. }));
+
+        if let MachinePhase::Running(running) = &mut self.phase
+            && let Some(candidate) = &mut running.current_candidate
+        {
+            let mut active_ids = Vec::new();
+            for task in &mut candidate.tasks {
+                if let Some(id) = task.cancel_active() {
+                    active_ids.push(id);
+                }
+            }
+            active_ids.sort_unstable();
+            for id in active_ids {
+                self.actions.push_back(LookupAction::CancelExchange { id });
+            }
+        }
+
+        self.finish_err(err);
+    }
+
     fn expire_deadline(&mut self) {
         let is_endpoints = self.mode.is_endpoints();
         let any_delivered = if let MachinePhase::Running(running) = &mut self.phase {
@@ -871,6 +896,9 @@ impl LookupMachine {
             FamilyProgress::Settled(settlement) => {
                 self.record_settlement(slot, settlement);
                 self.advance_candidates(cache, tracker, rng, now);
+            }
+            FamilyProgress::Fatal(err) => {
+                self.abort_fatal(err);
             }
         }
     }
@@ -989,6 +1017,10 @@ impl LookupMachine {
                     }
                     FamilyProgress::Settled(settlement) => {
                         self.record_settlement(slot, settlement);
+                    }
+                    FamilyProgress::Fatal(err) => {
+                        self.abort_fatal(err);
+                        return;
                     }
                 }
             }

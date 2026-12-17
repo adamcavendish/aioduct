@@ -11,7 +11,7 @@ use system_configuration::core_foundation::base::{CFType, TCFType};
 use system_configuration::core_foundation::dictionary::CFDictionary;
 use system_configuration::core_foundation::number::CFNumber;
 use system_configuration::core_foundation::string::CFString;
-use system_configuration::dynamic_store::{SCDynamicStore, SCDynamicStoreBuilder};
+use system_configuration::dynamic_store::SCDynamicStoreBuilder;
 
 use super::macos_resolver::{
     ParsedScDynamicStoreDns, RawScDynamicStoreDns, parse_macos_resolver_file,
@@ -20,28 +20,24 @@ use super::macos_resolver::{
 use super::resolv_conf::parse_resolv_conf;
 use super::{ReloadOutcome, ReloadStamp, read_hosts_file_optional};
 use crate::AioductError;
-use crate::dns::config::{DnsConfig, DomainRoute, SystemConfigSnapshot, UnhandledOsPolicy};
+use crate::dns::config::{DnsConfig, DomainRoute, SystemConfigSnapshot};
 
 const GLOBAL_DNS_KEY: &str = "State:/Network/Global/DNS";
-const SERVICE_DNS_PATTERN: &str = "State:/Network/Service/.*/DNS";
 const RESOLVER_DIR_PATH: &str = "/etc/resolver";
 const RESOLV_CONF_PATH: &str = "/etc/resolv.conf";
 const HOSTS_PATH: &str = "/etc/hosts";
 
 pub(super) fn load_system_conf() -> Result<SystemConfigSnapshot, AioductError> {
     let mut config = DnsConfig::default();
-    let mut unhandled_policy = UnhandledOsPolicy::default();
 
     if let Some(sc_dns) = read_sc_dynamic_store_dns() {
         config.name_servers = sc_dns.name_servers;
         config.search = sc_dns.search;
-        unhandled_policy.macos_scoped_resolvers_detected = sc_dns.scoped_resolvers_detected;
     }
 
     config.domain_routes = load_macos_resolver_dir(Path::new(RESOLVER_DIR_PATH));
 
     if config.name_servers.is_empty() {
-        unhandled_policy.macos_resolv_conf_fallback = true;
         match fs::read(RESOLV_CONF_PATH) {
             Ok(bytes) => {
                 let text = String::from_utf8_lossy(&bytes);
@@ -55,24 +51,13 @@ pub(super) fn load_system_conf() -> Result<SystemConfigSnapshot, AioductError> {
             Err(err) if config.domain_routes.is_empty() => {
                 return Err(AioductError::Io(err));
             }
-            Err(err) => {
-                unhandled_policy
-                    .notes
-                    .push(format!("failed to read {RESOLV_CONF_PATH}: {err}"));
-            }
+            Err(_) => {}
         }
     }
 
-    let (hosts, hosts_note) = read_hosts_file_optional(Path::new(HOSTS_PATH));
-    if let Some(note) = hosts_note {
-        unhandled_policy.notes.push(note);
-    }
+    let hosts = read_hosts_file_optional(Path::new(HOSTS_PATH));
 
-    Ok(SystemConfigSnapshot {
-        config,
-        hosts,
-        unhandled_policy,
-    })
+    Ok(SystemConfigSnapshot { config, hosts })
 }
 
 pub(super) fn reload_system_conf_if_changed(
@@ -87,53 +72,17 @@ pub(super) fn reload_system_conf_if_changed(
 
 fn read_sc_dynamic_store_dns() -> Option<ParsedScDynamicStoreDns> {
     let store = SCDynamicStoreBuilder::new("aioduct-dns").build()?;
-    let service_scoped_resolvers_detected = detect_scoped_service_resolvers(&store);
-
-    let Some(global_plist) = store.get(GLOBAL_DNS_KEY) else {
-        return Some(ParsedScDynamicStoreDns {
-            scoped_resolvers_detected: service_scoped_resolvers_detected,
-            ..ParsedScDynamicStoreDns::default()
-        });
-    };
-
-    let Some(dict) = global_plist.downcast_into::<CFDictionary>() else {
-        return Some(ParsedScDynamicStoreDns {
-            scoped_resolvers_detected: service_scoped_resolvers_detected,
-            ..ParsedScDynamicStoreDns::default()
-        });
-    };
+    let global_plist = store.get(GLOBAL_DNS_KEY)?;
+    let dict = global_plist.downcast_into::<CFDictionary>()?;
 
     let raw = RawScDynamicStoreDns {
         server_addresses: cf_dict_string_array(&dict, "ServerAddresses"),
         server_port: cf_dict_port(&dict, "ServerPort"),
         search_domains: cf_dict_string_array(&dict, "SearchDomains"),
         domain_name: cf_dict_string(&dict, "DomainName"),
-        global_supplemental_domains: cf_dict_string_array(&dict, "SupplementalMatchDomains"),
-        service_scoped_resolvers_detected,
     };
 
     Some(parse_sc_dynamic_store_dns(&raw))
-}
-
-fn detect_scoped_service_resolvers(store: &SCDynamicStore) -> bool {
-    let Some(keys) = store.get_keys(SERVICE_DNS_PATTERN) else {
-        return false;
-    };
-    for key in keys.iter() {
-        let Some(plist) = store.get((*key).clone()) else {
-            continue;
-        };
-        let Some(dict) = plist.downcast_into::<CFDictionary>() else {
-            continue;
-        };
-        if cf_dict_string_array(&dict, "SupplementalMatchDomains")
-            .into_iter()
-            .any(|entry| !entry.trim().is_empty())
-        {
-            return true;
-        }
-    }
-    false
 }
 
 fn cf_dict_value(dict: &CFDictionary, key: &str) -> Option<CFType> {
@@ -257,12 +206,12 @@ mod tests {
         assert_eq!(routes[0].domain, "a.internal");
         assert_eq!(
             routes[0].name_servers,
-            vec![NameServer::udp("10.0.0.1:8600".parse().unwrap())]
+            vec![NameServer::udp("10.0.0.1:8600".parse().unwrap()).unwrap()]
         );
         assert_eq!(routes[1].domain, "z.internal");
         assert_eq!(
             routes[1].name_servers,
-            vec![NameServer::udp("10.0.0.2:53".parse().unwrap())]
+            vec![NameServer::udp("10.0.0.2:53".parse().unwrap()).unwrap()]
         );
     }
 

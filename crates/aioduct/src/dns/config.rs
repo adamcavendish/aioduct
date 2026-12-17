@@ -126,6 +126,18 @@ pub struct NameServer {
     pub(crate) trust_negative_responses: bool,
 }
 
+/// Validate that an upstream name server address has a non-zero port and a
+/// concrete (non-unspecified) IP address (rejecting `0.0.0.0`, `::`, and
+/// IPv4-mapped `::ffff:0.0.0.0`).
+fn validate_nameserver_addr(addr: SocketAddr, transport: &str) -> Result<(), AioductError> {
+    if addr.port() == 0 || addr.ip().to_canonical().is_unspecified() {
+        return Err(AioductError::InvalidUrl(format!(
+            "invalid {transport} name server address `{addr}`"
+        )));
+    }
+    Ok(())
+}
+
 impl NameServer {
     /// Create a name server entry with the given address and protocol.
     pub(crate) fn new(addr: SocketAddr, protocol: NameServerProtocol) -> Self {
@@ -138,13 +150,27 @@ impl NameServer {
 
     /// Create a standard UDP upstream name server entry (RFC 1035 §4.2.1),
     /// with automatic TCP fallback on truncated responses (`TC=1`).
-    pub fn udp(addr: SocketAddr) -> Self {
-        Self::new(addr, NameServerProtocol::Udp)
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AioductError::InvalidUrl`] if `addr` has port `0` or an
+    /// unspecified IP address (including `0.0.0.0`, `::`, and
+    /// `::ffff:0.0.0.0`).
+    pub fn udp(addr: SocketAddr) -> Result<Self, AioductError> {
+        validate_nameserver_addr(addr, "UDP")?;
+        Ok(Self::new(addr, NameServerProtocol::Udp))
     }
 
     /// Create a TCP upstream name server entry (RFC 1035 §4.2.2, RFC 7766).
-    pub fn tcp(addr: SocketAddr) -> Self {
-        Self::new(addr, NameServerProtocol::Tcp)
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AioductError::InvalidUrl`] if `addr` has port `0` or an
+    /// unspecified IP address (including `0.0.0.0`, `::`, and
+    /// `::ffff:0.0.0.0`).
+    pub fn tcp(addr: SocketAddr) -> Result<Self, AioductError> {
+        validate_nameserver_addr(addr, "TCP")?;
+        Ok(Self::new(addr, NameServerProtocol::Tcp))
     }
 
     /// Create a DNS-over-TLS upstream name server entry (RFC 7858).
@@ -168,11 +194,7 @@ impl NameServer {
         //# server, unless it has mutual agreement with its server to use a port
         //# other than port 853 for DNS over TLS.  Such another port MUST NOT be
         //# port 53 but MAY be from the "first-come, first-served" port range.
-        if addr.port() == 0 || addr.ip().to_canonical().is_unspecified() {
-            return Err(AioductError::InvalidUrl(format!(
-                "invalid DoT name server address `{addr}`"
-            )));
-        }
+        validate_nameserver_addr(addr, "DoT")?;
         if addr.port() == DEFAULT_DNS_PORT {
             return Err(AioductError::InvalidUrl(
                 "DNS-over-TLS must not use port 53 (RFC 7858 §3.1)".to_owned(),
@@ -196,11 +218,7 @@ impl NameServer {
     /// userinfo or fragments (RFC 8484 §5).
     #[cfg(feature = "doh")]
     pub fn doh(addr: SocketAddr, endpoint_url: impl AsRef<str>) -> Result<Self, AioductError> {
-        if addr.port() == 0 || addr.ip().to_canonical().is_unspecified() {
-            return Err(AioductError::InvalidUrl(format!(
-                "invalid DoH name server address `{addr}`"
-            )));
-        }
+        validate_nameserver_addr(addr, "DoH")?;
         let endpoint = Arc::new(parse_doh_endpoint_url(endpoint_url.as_ref())?);
         Ok(Self::new(addr, NameServerProtocol::DoH { endpoint }))
     }
@@ -428,53 +446,6 @@ impl Default for LookupOptions {
     }
 }
 
-/// Structured record of OS-level DNS policies observed while loading system
-/// configuration that a standalone stub resolver does not natively execute.
-///
-/// Callers can inspect this record to decide whether to warn or fall back to
-/// [`crate::SystemResolver`].
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub(crate) struct UnhandledOsPolicy {
-    /// Non-standard Linux `/etc/nsswitch.conf` `hosts:` modules (for example
-    /// `mdns4_minimal`, `myhostname`, `nis`, or custom modules).
-    pub(crate) nss_unknown_modules: Vec<String>,
-    /// Whether `/etc/nsswitch.conf` configures the `resolve` (`systemd-resolved`)
-    /// NSS module.
-    pub(crate) systemd_resolved_nss: bool,
-    /// Whether `/etc/resolv.conf` points to `systemd-resolved`'s local stub
-    /// listener (`127.0.0.53`), which handles per-link split-DNS transparently
-    /// over standard DNS.
-    pub(crate) systemd_resolved_stub: bool,
-    /// Whether Windows Name Resolution Policy Table (NRPT) rules were detected.
-    pub(crate) windows_nrpt_detected: bool,
-    /// Whether macOS scoped or supplemental DNS resolvers were detected in
-    /// `SCDynamicStore` beyond global DNS and `/etc/resolver/*`.
-    pub(crate) macos_scoped_resolvers_detected: bool,
-    /// Whether macOS `SCDynamicStore` returned no global name servers and the
-    /// loader fell back to `/etc/resolv.conf`.
-    pub(crate) macos_resolv_conf_fallback: bool,
-    /// Additional diagnostic notes (for example non-standard NSS action rules).
-    pub(crate) notes: Vec<String>,
-}
-
-impl UnhandledOsPolicy {
-    /// Returns `true` if any detected OS DNS policy cannot be fully honored by
-    /// a standalone stub resolver.
-    ///
-    /// When `systemd-resolved` is listed in `/etc/nsswitch.conf` and
-    /// `/etc/resolv.conf` points to its stub listener (`127.0.0.53`), queries to
-    /// `127.0.0.53` automatically inherit per-link split-DNS and encrypted
-    /// upstream policies, so `systemd_resolved_nss` alone is considered handled.
-    pub(crate) fn has_unhandled_policy(&self) -> bool {
-        !self.nss_unknown_modules.is_empty()
-            || (self.systemd_resolved_nss && !self.systemd_resolved_stub)
-            || self.windows_nrpt_detected
-            || self.macos_scoped_resolvers_detected
-            || self.macos_resolv_conf_fallback
-            || !self.notes.is_empty()
-    }
-}
-
 /// Deterministic fingerprint of DNS upstream topology (`name_servers` and
 /// `domain_routes`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -545,6 +516,34 @@ impl DnsConfig {
             name_servers: servers.into_iter().collect(),
             ..Self::default()
         }
+    }
+
+    /// Replace the primary upstream name servers while preserving all other
+    /// settings (such as OS hosts, search domains, split-DNS routes, and lookup
+    /// options).
+    ///
+    /// Useful for overriding upstream servers on a [`DnsConfig::from_system`]
+    /// snapshot while keeping local hosts entries and split-DNS routes.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # #[cfg(all(feature = "dns", not(target_arch = "wasm32")))]
+    /// # fn main() -> Result<(), aioduct::AioductError> {
+    /// use aioduct::dns::{DnsConfig, NameServer};
+    ///
+    /// let config = DnsConfig::from_system()?
+    ///     .with_name_servers([NameServer::udp("1.1.1.1:53".parse().unwrap())?]);
+    /// # let _ = config;
+    /// # Ok(())
+    /// # }
+    /// # #[cfg(not(all(feature = "dns", not(target_arch = "wasm32"))))]
+    /// # fn main() {}
+    /// ```
+    #[must_use = "returns the modified DnsConfig without mutating in place"]
+    pub fn with_name_servers(mut self, name_servers: impl IntoIterator<Item = NameServer>) -> Self {
+        self.name_servers = name_servers.into_iter().collect();
+        self
     }
 
     /// Set the ordered list of search domain suffixes applied to unqualified
@@ -814,16 +813,13 @@ impl DnsConfig {
     }
 }
 
-/// Complete point-in-time snapshot of OS DNS configuration, hosts entries, and
-/// detected unhandled policies.
+/// Complete point-in-time snapshot of OS DNS configuration and hosts entries.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SystemConfigSnapshot {
     /// Upstream DNS configuration and lookup options.
     pub(crate) config: DnsConfig,
     /// Parsed local hosts table (`/etc/hosts` or Windows `hosts`).
     pub(crate) hosts: HostsTable,
-    /// Structured record of OS DNS policies not natively executed by the stub.
-    pub(crate) unhandled_policy: UnhandledOsPolicy,
 }
 
 impl SystemConfigSnapshot {
@@ -843,7 +839,7 @@ impl SystemConfigSnapshot {
 /// its topology generation and [`EndpointView`].
 #[derive(Clone, Debug)]
 pub(crate) struct CurrentSystemConfig {
-    /// Active parsed system DNS configuration, hosts table, and OS policy notes.
+    /// Active parsed system DNS configuration and hosts table.
     pub(crate) snapshot: Arc<SystemConfigSnapshot>,
     /// Stable view identity rotated whenever upstream `name_servers` or
     /// `domain_routes` change across a reload.
@@ -1308,7 +1304,7 @@ mod tests {
     use super::*;
 
     fn ns_udp(addr: &str) -> NameServer {
-        NameServer::udp(addr.parse().unwrap())
+        NameServer::udp(addr.parse().unwrap()).unwrap()
     }
 
     #[test]
@@ -1331,12 +1327,13 @@ mod tests {
 
     #[test]
     fn name_server_constructors_and_protocols() {
-        let udp =
-            NameServer::udp("1.1.1.1:53".parse().unwrap()).with_trust_negative_responses(false);
+        let udp = NameServer::udp("1.1.1.1:53".parse().unwrap())
+            .unwrap()
+            .with_trust_negative_responses(false);
         assert_eq!(udp.protocol, NameServerProtocol::Udp);
         assert!(!udp.trust_negative_responses);
 
-        let tcp = NameServer::tcp("8.8.8.8:53".parse().unwrap());
+        let tcp = NameServer::tcp("8.8.8.8:53".parse().unwrap()).unwrap();
         assert_eq!(tcp.protocol, NameServerProtocol::Tcp);
         assert!(tcp.trust_negative_responses);
 
@@ -1547,23 +1544,45 @@ mod tests {
     }
 
     #[test]
-    fn unhandled_os_policy_treats_systemd_resolved_stub_as_handled() {
-        let mut policy = UnhandledOsPolicy::default();
-        assert!(!policy.has_unhandled_policy());
+    fn name_server_udp_and_tcp_eagerly_reject_port_zero_and_unspecified_ips() {
+        for bad_addr in [
+            "127.0.0.1:0",
+            "[::1]:0",
+            "0.0.0.0:53",
+            "[::]:53",
+            "[::ffff:0.0.0.0]:53",
+            "0.0.0.0:0",
+            "[::]:0",
+            "[::ffff:0.0.0.0]:0",
+        ] {
+            let parsed: SocketAddr = bad_addr.parse().unwrap();
+            assert!(
+                matches!(NameServer::udp(parsed), Err(AioductError::InvalidUrl(_))),
+                "expected InvalidUrl for UDP addr {bad_addr}"
+            );
+            assert!(
+                matches!(NameServer::tcp(parsed), Err(AioductError::InvalidUrl(_))),
+                "expected InvalidUrl for TCP addr {bad_addr}"
+            );
+        }
 
-        policy.systemd_resolved_nss = true;
-        assert!(policy.has_unhandled_policy());
-
-        policy.systemd_resolved_stub = true;
-        assert!(!policy.has_unhandled_policy());
-
-        policy.nss_unknown_modules.push("mdns4_minimal".to_owned());
-        assert!(policy.has_unhandled_policy());
+        // Valid IPv4, IPv6, and non-unspecified IPv4-mapped IPv6 succeed.
+        for good_addr in [
+            "127.0.0.1:53",
+            "[::1]:5353",
+            "[::ffff:192.0.2.1]:53",
+            "1.1.1.1:53",
+        ] {
+            let parsed: SocketAddr = good_addr.parse().unwrap();
+            assert_eq!(NameServer::udp(parsed).unwrap().addr(), parsed);
+            assert_eq!(NameServer::tcp(parsed).unwrap().addr(), parsed);
+        }
     }
 
     #[test]
     fn public_config_builders_accessors_and_route_validation() {
         let udp = NameServer::udp(SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 53)))
+            .unwrap()
             .with_trust_negative_responses(false);
         assert_eq!(
             udp.addr(),
@@ -1577,7 +1596,7 @@ mod tests {
         assert_eq!(udp.tls_server_name(), None);
         assert_eq!(udp.doh_endpoint_url(), None);
 
-        let tcp = NameServer::tcp(SocketAddr::from((Ipv4Addr::new(192, 0, 2, 2), 5353)));
+        let tcp = NameServer::tcp(SocketAddr::from((Ipv4Addr::new(192, 0, 2, 2), 5353))).unwrap();
         assert_eq!(
             tcp.addr(),
             SocketAddr::from((Ipv4Addr::new(192, 0, 2, 2), 5353))
@@ -1650,6 +1669,25 @@ mod tests {
             &[LookupSource::Dns, LookupSource::Files]
         );
         assert_eq!(config.cache_max_entries(), 256);
+
+        // `with_name_servers` replaces primary upstream servers while preserving
+        // hosts, search domains, split-DNS routes, cache capacity, and options.
+        let replacement = NameServer::udp("9.9.9.9:53".parse().unwrap()).unwrap();
+        let overridden = config.clone().with_name_servers([replacement.clone()]);
+        assert_eq!(overridden.name_servers(), &[replacement]);
+        assert_eq!(overridden.search(), config.search());
+        assert_eq!(overridden.domain_routes(), config.domain_routes());
+        assert_eq!(overridden.ndots(), config.ndots());
+        assert_eq!(overridden.timeout(), config.timeout());
+        assert_eq!(overridden.attempts(), config.attempts());
+        assert_eq!(overridden.rotate(), config.rotate());
+        assert_eq!(overridden.edns0(), config.edns0());
+        assert_eq!(overridden.use_vc(), config.use_vc());
+        assert_eq!(overridden.trust_ad(), config.trust_ad());
+        assert_eq!(overridden.no_aaaa(), config.no_aaaa());
+        assert_eq!(overridden.lookup_order(), config.lookup_order());
+        assert_eq!(overridden.cache_max_entries(), config.cache_max_entries());
+        assert!(overridden.hosts.lookup("demo.local", 80).is_some());
 
         // Builder clamping parity with effective resolver bounds.
         let clamped_low = DnsConfig::default()

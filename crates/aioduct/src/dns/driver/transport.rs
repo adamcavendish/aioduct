@@ -1069,7 +1069,7 @@ mod tests {
             // fallback in `AsyncIoTransport<FakeRuntime>` would fail immediately.
             rt.advance(Duration::from_secs(60));
 
-            let config = DnsConfig::from_name_servers([NameServer::udp(server_addr)])
+            let config = DnsConfig::from_name_servers([NameServer::udp(server_addr).unwrap()])
                 .with_lookup_order([LookupSource::Dns])
                 .with_timeout(Duration::from_secs(5))
                 .with_attempts(1)

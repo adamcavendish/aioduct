@@ -80,6 +80,7 @@ impl TestEnv {
         let mut snapshot = SystemConfigSnapshot::default();
         snapshot.config.name_servers = vec![
             NameServer::udp("192.0.2.53:53".parse().unwrap())
+                .unwrap()
                 .with_trust_negative_responses(trust_negatives),
         ];
         snapshot.config.options.attempts = 1;
@@ -921,7 +922,9 @@ fn endpoint_selection_pinned_and_refresh_handle_view_rotation_and_family_interse
     ));
 
     // Rotate topology -> EndpointView changes!
-    env.rotate_topology(vec![NameServer::udp("198.51.100.53:53".parse().unwrap())]);
+    env.rotate_topology(vec![
+        NameServer::udp("198.51.100.53:53".parse().unwrap()).unwrap(),
+    ]);
 
     // Pinned against old view fails immediately with zero packets.
     let mut pinned_old = endpoint_query("infer");
@@ -957,10 +960,12 @@ fn endpoint_resolution_does_not_promote_untrusted_negatives_even_when_cached() {
     // (a) Untrusted primary returns NXDOMAIN/NODATA while trusted secondary times out:
     //     fallback untrusted negative yields Failed and MUST NOT be cached, so a
     //     subsequent lookup succeeds once the trusted server recovers.
-    let untrusted =
-        NameServer::udp("192.0.2.53:53".parse().unwrap()).with_trust_negative_responses(false);
-    let trusted =
-        NameServer::udp("198.51.100.53:53".parse().unwrap()).with_trust_negative_responses(true);
+    let untrusted = NameServer::udp("192.0.2.53:53".parse().unwrap())
+        .unwrap()
+        .with_trust_negative_responses(false);
+    let trusted = NameServer::udp("198.51.100.53:53".parse().unwrap())
+        .unwrap()
+        .with_trust_negative_responses(true);
 
     for rcode in [Rcode::NxDomain, Rcode::NoError] {
         let mut env = TestEnv::new(true)
@@ -1916,8 +1921,8 @@ fn parallel_queries_preserve_family_errors_and_reject_invalid_names_and_no_aaaa_
 
 #[test]
 fn split_dns_routes_select_servers_timeout_cache_scope_and_cname_crossings() {
-    let vpn_server = NameServer::udp("10.53.0.1:53".parse().unwrap());
-    let global_server = NameServer::udp("192.0.2.53:53".parse().unwrap());
+    let vpn_server = NameServer::udp("10.53.0.1:53".parse().unwrap()).unwrap();
+    let global_server = NameServer::udp("192.0.2.53:53".parse().unwrap()).unwrap();
     let mut env = TestEnv::new(true)
         .with_servers(vec![global_server.clone()])
         .with_cache_config(DnsCacheConfig::default().with_max_entries(32))
@@ -2092,7 +2097,9 @@ fn cache_hits_expiry_generation_sync_and_rfc8767_serve_stale() {
     assert!(matches!(ans.outcome, EndpointOutcome::Failed(_)));
 
     // Topology generation change clears BOTH DnsCache and ServerTracker on `start`.
-    env.rotate_topology(vec![NameServer::udp("198.51.100.53:53".parse().unwrap())]);
+    env.rotate_topology(vec![
+        NameServer::udp("198.51.100.53:53".parse().unwrap()).unwrap(),
+    ]);
     assert!(!env.cache.is_empty());
     assert!(!env.tracker.is_empty());
     let (_m, actions) = env.start_resolve(
@@ -2624,8 +2631,8 @@ fn failover_config_builders_and_empty_source_edge_cases() {
     assert!(format!("{cfg:?}").contains("LookupMachineConfig"));
 
     let mut env = TestEnv::new(true).with_servers(vec![
-        NameServer::udp("192.0.2.53:53".parse().unwrap()),
-        NameServer::udp("198.51.100.53:53".parse().unwrap()),
+        NameServer::udp("192.0.2.53:53".parse().unwrap()).unwrap(),
+        NameServer::udp("198.51.100.53:53".parse().unwrap()).unwrap(),
     ]);
     env.machine_config = cfg;
 
@@ -2813,4 +2820,89 @@ fn doh_age_header_reduces_positive_and_negative_cache_lifetimes() {
     let ans3 = expect_single_answer_and_finish(drain_actions(&mut m3));
     assert!(matches!(ans3.outcome, EndpointOutcome::NxDomain));
     assert_eq!(ans3.valid_until, Some(env.now + Duration::from_secs(60)));
+}
+
+#[test]
+fn rng_failure_aborts_dual_stack_lookup_without_emitting_queries_or_serving_stale() {
+    use crate::dns::machine::exchange::DnsRngError;
+
+    struct LimitedRng {
+        remaining: usize,
+        inner: SeededDnsRng,
+    }
+
+    impl DnsRng for LimitedRng {
+        fn next_u16(&mut self) -> Result<u16, DnsRngError> {
+            if self.remaining == 0 {
+                return Err(DnsRngError::new("csprng unavailable"));
+            }
+            self.remaining -= 1;
+            self.inner.next_u16()
+        }
+
+        fn next_u64(&mut self) -> Result<u64, DnsRngError> {
+            if self.remaining == 0 {
+                return Err(DnsRngError::new("csprng unavailable"));
+            }
+            self.remaining -= 1;
+            self.inner.next_u64()
+        }
+    }
+
+    let mut env = TestEnv::new(true)
+        .with_search(&["search.test"])
+        .with_cache_config(
+            DnsCacheConfig::default()
+                .with_max_entries(16)
+                .with_stale_grace(Duration::from_secs(300)),
+        );
+
+    // Pre-populate stale A record to prove serve-stale never masks RNG failure.
+    let stale_name = name("dual-rng.test.");
+    env.cache.insert_positive(
+        CacheKey::new(stale_name.clone(), RecordType::A, CacheScope::Global),
+        PositiveEntryInput {
+            records: vec![a_rr("dual-rng.test.", 10, "192.0.2.99")],
+            chain_min_ttl: None,
+            meta: CacheEntryMeta {
+                responder: "192.0.2.53:53".parse().unwrap(),
+                trust_negative_responses: true,
+                authenticated_data: false,
+            },
+        },
+        env.now,
+    );
+    env.now += Duration::from_secs(20);
+
+    // Allow AAAA (1x u16 + 1x u64 = 2 draws) to build, then fail on A.
+    // LookupMachine must strip the unsent AAAA SendQuery and finish fatally.
+    let mut rng = LimitedRng {
+        remaining: 2,
+        inner: SeededDnsRng::new(99),
+    };
+    let mut m = LookupMachine::new_resolve(
+        ResolveRequest::new("dual-rng.test.", 443).with_address_family(AddressFamily::Any),
+        env.current(),
+        env.machine_config.clone(),
+    );
+    m.start(&mut env.cache, &mut env.tracker, &mut rng, env.now);
+    let actions = drain_actions(&mut m);
+    assert!(
+        !actions
+            .iter()
+            .any(|action| matches!(action, LookupAction::SendQuery { .. })),
+        "unsent sibling query must be stripped when second family hits RNG error: {actions:?}"
+    );
+    let err = actions
+        .into_iter()
+        .find_map(|action| match action {
+            LookupAction::Finish(LookupResult::Addresses(Err(err))) => Some(err),
+            _ => None,
+        })
+        .expect("expected fatal RNG error");
+    assert!(err.is_dns());
+    assert_eq!(
+        EndpointDiscoveryErrorKind::classify(&err),
+        EndpointDiscoveryErrorKind::Permanent
+    );
 }

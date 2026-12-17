@@ -5,30 +5,11 @@
 
 use crate::dns::config::{LookupSource, push_unique};
 
-/// Parsed NSS `[STATUS=ACTION]` clause inside a `hosts:` line.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct NssAction {
-    /// Whether the status match is negated (`!STATUS=ACTION`).
-    pub(crate) negated: bool,
-    /// Lowercase status keyword (`success`, `notfound`, `unavail`, `tryagain`).
-    pub(crate) status: String,
-    /// Lowercase action keyword (`return`, `continue`, `merge`).
-    pub(crate) action: String,
-}
-
 /// Parsed `hosts:` configuration extracted from `/etc/nsswitch.conf`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ParsedNsswitchHosts {
     /// Ordered lookup sources extracted from `files`, `dns`, and `resolve`.
     pub(crate) lookup_order: Vec<LookupSource>,
-    /// Whether the `resolve` (`systemd-resolved`) NSS module is configured.
-    pub(crate) systemd_resolved: bool,
-    /// Non-standard NSS modules encountered (for example `mdns4_minimal`,
-    /// `myhostname`, `nis`, or custom modules).
-    pub(crate) unknown_modules: Vec<String>,
-    /// Diagnostic notes for non-default `[STATUS=ACTION]` rules attached to
-    /// `files` or `dns`.
-    pub(crate) unhandled_action_notes: Vec<String>,
 }
 
 /// Parses the first `hosts:` database line in `/etc/nsswitch.conf`.
@@ -37,72 +18,16 @@ pub(crate) struct ParsedNsswitchHosts {
 pub(crate) fn parse_nsswitch_hosts(input: &str) -> Option<ParsedNsswitchHosts> {
     let hosts_value = find_hosts_value(input)?;
     let mut result = ParsedNsswitchHosts::default();
-    let mut last_module: Option<LastModule> = None;
 
-    for token in tokenize_nss_value(&hosts_value) {
-        match token {
-            NssToken::Module(name) => {
-                let lower = name.to_ascii_lowercase();
-                match lower.as_str() {
-                    "files" => {
-                        push_unique(&mut result.lookup_order, LookupSource::Files);
-                        last_module = Some(LastModule::Files);
-                    }
-                    "dns" => {
-                        push_unique(&mut result.lookup_order, LookupSource::Dns);
-                        last_module = Some(LastModule::Dns);
-                    }
-                    "resolve" => {
-                        result.systemd_resolved = true;
-                        push_unique(&mut result.lookup_order, LookupSource::Dns);
-                        last_module = Some(LastModule::Resolve);
-                    }
-                    _ => {
-                        if !result.unknown_modules.contains(&lower) {
-                            result.unknown_modules.push(lower);
-                        }
-                        last_module = Some(LastModule::Other);
-                    }
-                }
-            }
-            NssToken::Actions(actions) => {
-                if let Some(module @ (LastModule::Files | LastModule::Dns)) = last_module {
-                    for action in actions {
-                        if is_non_default_action(&action) {
-                            let mod_name = match module {
-                                LastModule::Files => "files",
-                                LastModule::Dns => "dns",
-                                _ => continue,
-                            };
-                            let prefix = if action.negated { "!" } else { "" };
-                            let note = format!(
-                                "nsswitch `{mod_name}` action [{prefix}{}={}]",
-                                action.status, action.action
-                            );
-                            if !result.unhandled_action_notes.contains(&note) {
-                                result.unhandled_action_notes.push(note);
-                            }
-                        }
-                    }
-                }
-            }
+    for module in tokenize_nss_modules(&hosts_value) {
+        if module.eq_ignore_ascii_case("files") {
+            push_unique(&mut result.lookup_order, LookupSource::Files);
+        } else if module.eq_ignore_ascii_case("dns") || module.eq_ignore_ascii_case("resolve") {
+            push_unique(&mut result.lookup_order, LookupSource::Dns);
         }
     }
 
     Some(result)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LastModule {
-    Files,
-    Dns,
-    Resolve,
-    Other,
-}
-
-enum NssToken<'a> {
-    Module(&'a str),
-    Actions(Vec<NssAction>),
 }
 
 /// Finds the first `hosts:` entry, joining backslash-continued physical lines.
@@ -148,11 +73,12 @@ fn extract_hosts_line(line: &str) -> Option<&str> {
     }
 }
 
-/// Tokenizes the right-hand side of a `hosts:` entry into modules and `[...]`
-/// action lists, tolerating whitespace inside brackets and unclosed brackets.
-fn tokenize_nss_value(input: &str) -> Vec<NssToken<'_>> {
+/// Extracts module names from the right-hand side of a `hosts:` entry while
+/// skipping `[...]` action lists (tolerating whitespace inside brackets and
+/// unclosed brackets without panicking).
+fn tokenize_nss_modules(input: &str) -> Vec<&str> {
     let bytes = input.as_bytes();
-    let mut tokens = Vec::new();
+    let mut modules = Vec::new();
     let mut idx = 0;
 
     while idx < bytes.len() {
@@ -169,8 +95,6 @@ fn tokenize_nss_value(input: &str) -> Vec<NssToken<'_>> {
                 // Unclosed bracket: ignore malformed tail without panicking.
                 break;
             };
-            let inner = &input[start..start + rel_end];
-            tokens.push(NssToken::Actions(parse_action_group(inner)));
             idx = start + rel_end + 1;
         } else {
             let start = idx;
@@ -179,79 +103,12 @@ fn tokenize_nss_value(input: &str) -> Vec<NssToken<'_>> {
             }
             let word = &input[start..idx];
             if !word.is_empty() {
-                tokens.push(NssToken::Module(word));
+                modules.push(word);
             }
         }
     }
 
-    tokens
-}
-
-/// Parses the contents of a `[...]` NSS action group (handling both
-/// `[NOTFOUND=return]` and spaced `[NOTFOUND = return UNAVAIL = continue]`).
-fn parse_action_group(inner: &str) -> Vec<NssAction> {
-    let mut actions = Vec::new();
-    // Normalize whitespace around `=` so `NOTFOUND = return` parses identically
-    // to `NOTFOUND=return`.
-    let mut pieces = Vec::new();
-    let mut iter = inner.split_ascii_whitespace().peekable();
-    while let Some(part) = iter.next() {
-        if part == "=" {
-            if let Some(prev) = pieces.last_mut() {
-                let prev: &mut String = prev;
-                prev.push('=');
-                if let Some(next_part) = iter.next() {
-                    prev.push_str(next_part);
-                }
-            }
-        } else if part.ends_with('=') {
-            let mut combined = part.to_owned();
-            if let Some(next_part) = iter.next() {
-                combined.push_str(next_part);
-            }
-            pieces.push(combined);
-        } else if part.starts_with('=') {
-            if let Some(prev) = pieces.last_mut() {
-                prev.push_str(part);
-            }
-        } else {
-            pieces.push(part.to_owned());
-        }
-    }
-
-    for piece in pieces {
-        let Some((raw_status, raw_action)) = piece.split_once('=') else {
-            continue;
-        };
-        let (negated, status_str) = match raw_status.strip_prefix('!') {
-            Some(rest) => (true, rest),
-            None => (false, raw_status),
-        };
-        if status_str.is_empty() || raw_action.is_empty() {
-            continue;
-        }
-        actions.push(NssAction {
-            negated,
-            status: status_str.to_ascii_lowercase(),
-            action: raw_action.to_ascii_lowercase(),
-        });
-    }
-
-    actions
-}
-
-/// Returns `true` when an NSS action alters standard `files`/`dns` fallthrough
-/// semantics (default in `nsswitch.conf(5)` is `SUCCESS=return`, everything
-/// else `continue`).
-fn is_non_default_action(action: &NssAction) -> bool {
-    !matches!(
-        (
-            action.negated,
-            action.status.as_str(),
-            action.action.as_str(),
-        ),
-        (false, "success", "return") | (false, "notfound" | "unavail" | "tryagain", "continue")
-    )
+    modules
 }
 
 #[cfg(test)]
@@ -272,9 +129,6 @@ hosts:  files dns
             standard.lookup_order,
             vec![LookupSource::Files, LookupSource::Dns]
         );
-        assert!(!standard.systemd_resolved);
-        assert!(standard.unknown_modules.is_empty());
-        assert!(standard.unhandled_action_notes.is_empty());
 
         let reversed = parse_nsswitch_hosts("hosts: dns files").unwrap();
         assert_eq!(
@@ -284,7 +138,7 @@ hosts:  files dns
     }
 
     #[test]
-    fn parses_ubuntu_and_fedora_systemd_resolved_and_unknown_modules() {
+    fn parses_ubuntu_and_fedora_systemd_resolved_and_ignores_unknown_modules() {
         let ubuntu = parse_nsswitch_hosts(
             "hosts: files mdns4_minimal [NOTFOUND=return] resolve [!UNAVAIL=return] dns myhostname",
         )
@@ -293,22 +147,17 @@ hosts:  files dns
             ubuntu.lookup_order,
             vec![LookupSource::Files, LookupSource::Dns]
         );
-        assert!(ubuntu.systemd_resolved);
-        assert_eq!(
-            ubuntu.unknown_modules,
-            vec!["mdns4_minimal".to_owned(), "myhostname".to_owned()]
-        );
-        assert!(ubuntu.unhandled_action_notes.is_empty());
 
         let clean_resolved =
             parse_nsswitch_hosts("hosts: files resolve [!UNAVAIL=return] dns").unwrap();
-        assert!(clean_resolved.systemd_resolved);
-        assert!(clean_resolved.unknown_modules.is_empty());
-        assert!(clean_resolved.unhandled_action_notes.is_empty());
+        assert_eq!(
+            clean_resolved.lookup_order,
+            vec![LookupSource::Files, LookupSource::Dns]
+        );
     }
 
     #[test]
-    fn records_non_default_actions_on_files_and_supports_spaced_brackets_and_continuations() {
+    fn supports_spaced_brackets_and_backslash_continuations() {
         let input = "\
 hosts: files [NOTFOUND = return] \\
        dns nis custom_mod
@@ -318,14 +167,6 @@ hosts: files [NOTFOUND = return] \\
             parsed.lookup_order,
             vec![LookupSource::Files, LookupSource::Dns]
         );
-        assert_eq!(
-            parsed.unknown_modules,
-            vec!["nis".to_owned(), "custom_mod".to_owned()]
-        );
-        assert_eq!(
-            parsed.unhandled_action_notes,
-            vec!["nsswitch `files` action [notfound=return]".to_owned()]
-        );
     }
 
     #[test]
@@ -334,11 +175,10 @@ hosts: files [NOTFOUND = return] \\
 
         let malformed = parse_nsswitch_hosts("hosts: files [NOTFOUND=return").unwrap();
         assert_eq!(malformed.lookup_order, vec![LookupSource::Files]);
-        assert!(malformed.unknown_modules.is_empty());
     }
 
     #[test]
-    fn default_actions_do_not_produce_unhandled_notes_and_first_hosts_line_wins() {
+    fn first_hosts_line_wins_and_resolve_maps_to_dns() {
         let input = "\
 hosts: files [SUCCESS=return NOTFOUND=continue UNAVAIL=continue] dns
 hosts: dns files
@@ -348,13 +188,11 @@ hosts: dns files
             parsed.lookup_order,
             vec![LookupSource::Files, LookupSource::Dns]
         );
-        assert!(parsed.unhandled_action_notes.is_empty());
 
         let resolve_first = parse_nsswitch_hosts("hosts: resolve [!UNAVAIL=return] files").unwrap();
         assert_eq!(
             resolve_first.lookup_order,
             vec![LookupSource::Dns, LookupSource::Files]
         );
-        assert!(resolve_first.systemd_resolved);
     }
 }

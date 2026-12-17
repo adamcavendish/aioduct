@@ -243,7 +243,7 @@ fn split_dns_scope_isolation_and_route_canonicalization() {
 
     let route = DomainRoute {
         domain: "corp.internal".to_owned(),
-        name_servers: vec![NameServer::udp(addr("10.0.0.53:53"))],
+        name_servers: vec![NameServer::udp(addr("10.0.0.53:53")).unwrap()],
         search_order: Some(10),
         timeout: None,
     };
