@@ -5,9 +5,9 @@ use std::time::Duration;
 use http::{Method, Uri, Version};
 
 use super::{
-    AttemptEvent, CleanupState, Instant, Interest, Observer, RequestFinish, RequestFinishReason,
-    RequestInfo, RequestObservation, RequestStart, ResponseDisposition, ResponseHeaders,
-    ResponseInfo, RetryReason, original_data,
+    AttemptEvent, Instant, Interest, Observer, RequestFinish, RequestFinishReason, RequestInfo,
+    RequestObservation, RequestStart, ResponseDisposition, ResponseHeaders, ResponseInfo,
+    RetryReason, original_data,
 };
 use crate::body::{BodyEnd, BodyObserver, ObservationHandle};
 use crate::error::AioductError;
@@ -28,174 +28,6 @@ pub(crate) struct RequestObservationHandle {
 pub(crate) struct RequestAttemptCounter {
     total: Arc<AtomicU64>,
     interest: Interest,
-}
-
-pub(crate) trait AttemptExecutionObserver {
-    fn response_disposition(
-        &self,
-        attempt: u64,
-        response: ResponseInfo,
-        disposition: ResponseDisposition,
-    );
-
-    fn failed(&self, attempt: u64, error: &AioductError);
-
-    fn stop_cleanup(&self, attempt: u64);
-}
-
-pub(crate) trait AttemptDispatchObserver {
-    fn transport_retry(&self, error: &AioductError, reason: RetryReason<'_>);
-
-    fn acquisition_enabled(&self) -> bool;
-
-    fn acquisition_started(&self, phase: super::ConnectionAcquisitionPhase);
-
-    fn acquisition_completed(&self, phase: super::ConnectionAcquisitionPhase);
-
-    fn acquisition_skipped(
-        &self,
-        phase: super::ConnectionAcquisitionPhase,
-        reason: super::PhaseSkipReason,
-    );
-
-    fn pool_lookup(&self, result: super::PoolLookupResult);
-
-    fn acquisition_acquired(
-        &self,
-        resource: super::ConnectionAcquisitionResource,
-        connection: super::ConnectionAssociation,
-        version: Version,
-    );
-}
-
-impl<T: AttemptDispatchObserver + ?Sized> AttemptDispatchObserver for &T {
-    #[inline]
-    fn transport_retry(&self, error: &AioductError, reason: RetryReason<'_>) {
-        (**self).transport_retry(error, reason);
-    }
-
-    #[inline]
-    fn acquisition_enabled(&self) -> bool {
-        (**self).acquisition_enabled()
-    }
-
-    #[inline]
-    fn acquisition_started(&self, phase: super::ConnectionAcquisitionPhase) {
-        (**self).acquisition_started(phase);
-    }
-
-    #[inline]
-    fn acquisition_completed(&self, phase: super::ConnectionAcquisitionPhase) {
-        (**self).acquisition_completed(phase);
-    }
-
-    #[inline]
-    fn acquisition_skipped(
-        &self,
-        phase: super::ConnectionAcquisitionPhase,
-        reason: super::PhaseSkipReason,
-    ) {
-        (**self).acquisition_skipped(phase, reason);
-    }
-
-    #[inline]
-    fn pool_lookup(&self, result: super::PoolLookupResult) {
-        (**self).pool_lookup(result);
-    }
-
-    #[inline]
-    fn acquisition_acquired(
-        &self,
-        resource: super::ConnectionAcquisitionResource,
-        connection: super::ConnectionAssociation,
-        version: Version,
-    ) {
-        (**self).acquisition_acquired(resource, connection, version);
-    }
-}
-
-impl<T: AttemptDispatchObserver> AttemptDispatchObserver for Option<T> {
-    #[inline]
-    fn transport_retry(&self, error: &AioductError, reason: RetryReason<'_>) {
-        if let Some(observer) = self {
-            observer.transport_retry(error, reason);
-        }
-    }
-
-    #[inline]
-    fn acquisition_enabled(&self) -> bool {
-        self.as_ref()
-            .is_some_and(AttemptDispatchObserver::acquisition_enabled)
-    }
-
-    #[inline]
-    fn acquisition_started(&self, phase: super::ConnectionAcquisitionPhase) {
-        if let Some(observer) = self {
-            observer.acquisition_started(phase);
-        }
-    }
-
-    #[inline]
-    fn acquisition_completed(&self, phase: super::ConnectionAcquisitionPhase) {
-        if let Some(observer) = self {
-            observer.acquisition_completed(phase);
-        }
-    }
-
-    #[inline]
-    fn acquisition_skipped(
-        &self,
-        phase: super::ConnectionAcquisitionPhase,
-        reason: super::PhaseSkipReason,
-    ) {
-        if let Some(observer) = self {
-            observer.acquisition_skipped(phase, reason);
-        }
-    }
-
-    #[inline]
-    fn pool_lookup(&self, result: super::PoolLookupResult) {
-        if let Some(observer) = self {
-            observer.pool_lookup(result);
-        }
-    }
-
-    #[inline]
-    fn acquisition_acquired(
-        &self,
-        resource: super::ConnectionAcquisitionResource,
-        connection: super::ConnectionAssociation,
-        version: Version,
-    ) {
-        if let Some(observer) = self {
-            observer.acquisition_acquired(resource, connection, version);
-        }
-    }
-}
-
-impl<T: AttemptExecutionObserver> AttemptExecutionObserver for Option<&T> {
-    fn response_disposition(
-        &self,
-        attempt: u64,
-        response: ResponseInfo,
-        disposition: ResponseDisposition,
-    ) {
-        if let Some(observer) = self {
-            observer.response_disposition(attempt, response, disposition);
-        }
-    }
-
-    fn failed(&self, attempt: u64, error: &AioductError) {
-        if let Some(observer) = self {
-            observer.failed(attempt, error);
-        }
-    }
-
-    fn stop_cleanup(&self, attempt: u64) {
-        if let Some(observer) = self {
-            observer.stop_cleanup(attempt);
-        }
-    }
 }
 
 impl RequestAttemptCounter {
@@ -533,12 +365,6 @@ impl AttemptObserver {
         })
     }
 
-    fn stop_cleanup(&self, attempt: u64) {
-        if let Some(cleanup) = self.cleanup(attempt) {
-            cleanup.finish(CleanupState::Stopped, None);
-        }
-    }
-
     pub(crate) fn request_body_enabled(&self) -> bool {
         self.0.interest.contains(Interest::REQUEST_BODY)
     }
@@ -706,71 +532,6 @@ impl AttemptObserver {
                 },
             );
         }
-    }
-}
-
-impl AttemptExecutionObserver for AttemptObserver {
-    fn response_disposition(
-        &self,
-        attempt: u64,
-        response: ResponseInfo,
-        disposition: ResponseDisposition,
-    ) {
-        Self::response_disposition(self, attempt, response, disposition);
-    }
-
-    fn failed(&self, attempt: u64, error: &AioductError) {
-        Self::failed(self, attempt, error);
-    }
-
-    fn stop_cleanup(&self, attempt: u64) {
-        Self::stop_cleanup(self, attempt);
-    }
-}
-
-impl AttemptDispatchObserver for AttemptObserver {
-    #[inline]
-    fn transport_retry(&self, error: &AioductError, reason: RetryReason<'_>) {
-        Self::transport_retry(self, error, reason);
-    }
-
-    #[inline]
-    fn acquisition_enabled(&self) -> bool {
-        Self::acquisition_enabled(self)
-    }
-
-    #[inline]
-    fn acquisition_started(&self, phase: super::ConnectionAcquisitionPhase) {
-        Self::acquisition_started(self, phase);
-    }
-
-    #[inline]
-    fn acquisition_completed(&self, phase: super::ConnectionAcquisitionPhase) {
-        Self::acquisition_completed(self, phase);
-    }
-
-    #[inline]
-    fn acquisition_skipped(
-        &self,
-        phase: super::ConnectionAcquisitionPhase,
-        reason: super::PhaseSkipReason,
-    ) {
-        Self::acquisition_skipped(self, phase, reason);
-    }
-
-    #[inline]
-    fn pool_lookup(&self, result: super::PoolLookupResult) {
-        Self::pool_lookup(self, result);
-    }
-
-    #[inline]
-    fn acquisition_acquired(
-        &self,
-        resource: super::ConnectionAcquisitionResource,
-        connection: super::ConnectionAssociation,
-        version: Version,
-    ) {
-        Self::acquisition_acquired(self, resource, connection, version);
     }
 }
 

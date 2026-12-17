@@ -2,11 +2,80 @@ use http::Uri;
 
 use crate::error::AioductError;
 use crate::mode::{ExecutionMode, SendMode};
+use crate::observer::{
+    AttemptObserver, ConnectionAcquisitionPhase, ConnectionAcquisitionResource, PhaseSkipReason,
+    PoolLookupResult, RetryReason,
+};
 use crate::pool::{HttpConnection, PoolKey, PooledConnection};
 use crate::response::{Response, ResponseBody};
 
 use super::replay::ReplayReason;
 use super::request_replay::ReplayableRequestHead;
+
+/// Emit `PoolLookup` skip/start observation events before checking the connection pool.
+#[inline]
+pub(super) fn observe_pool_lookup_start(
+    can_use_pooled_connection: bool,
+    observer: Option<&AttemptObserver>,
+) {
+    let Some(observer) = observer.filter(|observer| observer.acquisition_enabled()) else {
+        return;
+    };
+    if !can_use_pooled_connection {
+        observer.acquisition_skipped(
+            ConnectionAcquisitionPhase::PoolLookup,
+            PhaseSkipReason::BypassedByConfiguration,
+        );
+    } else {
+        observer.acquisition_started(ConnectionAcquisitionPhase::PoolLookup);
+    }
+}
+
+/// Emit `PoolLookup` completion and hit/miss result after checking the connection pool.
+#[inline]
+pub(super) fn observe_pool_lookup_result(
+    can_use_pooled_connection: bool,
+    hit: bool,
+    observer: Option<&AttemptObserver>,
+) {
+    if can_use_pooled_connection
+        && let Some(observer) = observer.filter(|observer| observer.acquisition_enabled())
+    {
+        observer.acquisition_completed(ConnectionAcquisitionPhase::PoolLookup);
+        observer.pool_lookup(if hit {
+            PoolLookupResult::Hit
+        } else {
+            PoolLookupResult::Miss
+        });
+    }
+}
+
+/// Emit `ConnectionAcquired` before sending a request on a checked-out or fresh connection.
+#[inline]
+pub(super) fn observe_connection_acquired<B>(
+    conn: &PooledConnection<B>,
+    observer: Option<&AttemptObserver>,
+) {
+    if let Some(observer) = observer.filter(|observer| observer.acquisition_enabled()) {
+        observer.acquisition_acquired(
+            if conn.is_h2_or_h3() {
+                ConnectionAcquisitionResource::Stream
+            } else {
+                ConnectionAcquisitionResource::Connection
+            },
+            conn.metrics.association(),
+            conn.version(),
+        );
+    }
+}
+
+/// Emit `RetryReason::StaleConnection` before rebuilding a request for stale-connection replay.
+#[inline]
+pub(super) fn observe_stale_retry(error: &AioductError, observer: Option<&AttemptObserver>) {
+    if let Some(observer) = observer {
+        observer.transport_retry(error, RetryReason::StaleConnection);
+    }
+}
 
 #[allow(
     clippy::large_enum_variant,

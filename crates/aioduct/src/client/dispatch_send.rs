@@ -10,13 +10,15 @@ use bytes::Bytes;
 use http::{Request, Uri};
 use http_body::Body as _;
 
-use super::connection_lifecycle::{DispatchOutcome, PooledSendError};
+use super::connection_lifecycle::{
+    DispatchOutcome, PooledSendError, observe_connection_acquired, observe_pool_lookup_result,
+    observe_pool_lookup_start, observe_stale_retry,
+};
 use super::direct::{BalancedConnection, DirectRoute};
 use super::dispatch_machine::{
     AdaptiveProxyPlan, DispatchMode, DispatchRouteInput, DispatchRoutePlan, FreshSendDecision,
     PooledSendContext, PooledSendDecision, ProxyPlan, capture_fresh_replay_head,
-    classify_fresh_send_result, classify_pooled_send_result, observe_connection_acquired,
-    observe_pool_lookup_result, observe_pool_lookup_start,
+    classify_fresh_send_result, classify_pooled_send_result,
 };
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use super::replay::ReplayReason;
@@ -330,7 +332,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
         let pooled_connection = if balanced {
             None
         } else {
-            observe_pool_lookup_start(can_use_pooled_connection, &attempt_observer);
+            observe_pool_lookup_start(can_use_pooled_connection, attempt_observer);
             let pooled_connection = can_use_pooled_connection
                 .then(|| {
                     #[cfg(all(feature = "http3", feature = "rustls"))]
@@ -343,7 +345,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
             observe_pool_lookup_result(
                 can_use_pooled_connection,
                 pooled_connection.is_some(),
-                &attempt_observer,
+                attempt_observer,
             );
             pooled_connection
         };
@@ -609,7 +611,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
             let saved_request = can_stale_retry.then(|| ReplayableRequestHead::capture(&request));
             let req_method = request.method().clone();
             let req_body_empty = request.body().is_end_stream();
-            observe_connection_acquired(&conn, &attempt_observer);
+            observe_connection_acquired(&conn, attempt_observer);
             #[cfg(all(feature = "http3", feature = "rustls"))]
             if conn.is_h3() {
                 recovery.guard_h3_opening(&mut request);
@@ -641,7 +643,6 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                 saved_request,
                 stale_replay_budget,
                 &ctx,
-                &attempt_observer,
             )? {
                 PooledSendDecision::Response(resp) => {
                     #[cfg(all(feature = "http3", feature = "rustls"))]
@@ -694,7 +695,9 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                     saved_request,
                     recovery: next_recovery,
                     return_as_retry,
+                    stale_error,
                 } => {
+                    observe_stale_retry(&stale_error, attempt_observer);
                     recovery = next_recovery;
                     request = self
                         .rebuild_request_send(
@@ -901,7 +904,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                     .then(|| ReplayableRequestHead::capture(&request));
                 let req_method = request.method().clone();
                 let req_body_empty = request.body().is_end_stream();
-                observe_connection_acquired(&pooled, &attempt_observer);
+                observe_connection_acquired(&pooled, attempt_observer);
                 recovery.guard_h3_opening(&mut request);
                 let result = self
                     .try_send_on_pooled_connection_with_first_byte_timeout(
@@ -1011,7 +1014,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
             let saved_request = can_stale_retry.then(|| ReplayableRequestHead::capture(&request));
             let req_method = request.method().clone();
             let req_body_empty = request.body().is_end_stream();
-            observe_connection_acquired(&conn, &attempt_observer);
+            observe_connection_acquired(&conn, attempt_observer);
             recovery.check()?;
             let result = self
                 .try_send_on_pooled_connection_with_first_byte_timeout(
@@ -1039,7 +1042,6 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                 saved_request,
                 stale_replay_budget,
                 &ctx,
-                &attempt_observer,
             )? {
                 PooledSendDecision::Response(resp) => {
                     return Ok(DispatchOutcome::Response(
@@ -1069,8 +1071,10 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                 PooledSendDecision::RebuildAndRetry {
                     saved_request,
                     recovery: next_recovery,
+                    stale_error,
                     ..
                 } => {
+                    observe_stale_retry(&stale_error, attempt_observer);
                     recovery = next_recovery;
                     request = self
                         .rebuild_request_send(
@@ -1322,7 +1326,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
 
         let req_method = request.method().clone();
         let req_body_empty = request.body().is_end_stream();
-        observe_connection_acquired(&pooled, &attempt_observer);
+        observe_connection_acquired(&pooled, attempt_observer);
         recovery.check()?;
         let saved_request =
             capture_fresh_replay_head(&pooled, &request, stale_replay_budget, replay_policy);

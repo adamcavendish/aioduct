@@ -1,9 +1,9 @@
 //! Synchronous Sans-IO control plane shared by `dispatch_send` and `dispatch_local`.
 //!
 //! Unifies dispatch route/protocol/pool-key planning, direct TCP + adaptive h2c
-//! connection establishment state transitions, TCP socket option application,
-//! and pooled/fresh send recovery decisions without forcing `Send`-only H3 or
-//! connection-coalescing paths into `Local`.
+//! connection establishment state transitions, and pooled/fresh send recovery
+//! decisions without forcing `Send`-only H3 or connection-coalescing paths into
+//! `Local`.
 
 use std::net::SocketAddr;
 
@@ -18,17 +18,12 @@ use super::{AttemptTimeouts, BodyReplayability, DispatchDeadline, HttpEngineCore
 use crate::error::AioductError;
 use crate::h2c_probe::{H2cProbeAction, H2cProbeKey, H2cProbeToken};
 use crate::mode::{ExecutionMode, SendMode};
-use crate::observer::{
-    AttemptDispatchObserver, ConnectionAcquisitionPhase, ConnectionAcquisitionResource,
-    PhaseSkipReason, PoolLookupResult, RetryReason,
-};
 use crate::pool::{
     ActiveReservation, Candidate, DialCandidates, HttpConnection, PoolKey, PooledConnection,
     ProtocolHint,
 };
 use crate::proxy::{ProxyDestination, ProxyDispatchRoute, ProxyEstablishmentPlan};
 use crate::response::{Response, ResponseBody};
-use crate::runtime::SocketConfig;
 use crate::timeout::FirstByte;
 
 /// Dispatch mode distinguishing `Send` vs `Local` transport capabilities.
@@ -277,75 +272,6 @@ fn validate_http3_support<B>(
     } else {
         Ok(())
     }
-}
-
-/// Emit `PoolLookup` skip/start observation events before checking the connection pool.
-#[inline]
-pub(super) fn observe_pool_lookup_start<O: AttemptDispatchObserver>(
-    can_use_pooled_connection: bool,
-    observer: &O,
-) {
-    if !observer.acquisition_enabled() {
-        return;
-    }
-    if !can_use_pooled_connection {
-        observer.acquisition_skipped(
-            ConnectionAcquisitionPhase::PoolLookup,
-            PhaseSkipReason::BypassedByConfiguration,
-        );
-    } else {
-        observer.acquisition_started(ConnectionAcquisitionPhase::PoolLookup);
-    }
-}
-
-/// Emit `PoolLookup` completion and hit/miss result after checking the connection pool.
-#[inline]
-pub(super) fn observe_pool_lookup_result<O: AttemptDispatchObserver>(
-    can_use_pooled_connection: bool,
-    hit: bool,
-    observer: &O,
-) {
-    if can_use_pooled_connection && observer.acquisition_enabled() {
-        observer.acquisition_completed(ConnectionAcquisitionPhase::PoolLookup);
-        observer.pool_lookup(if hit {
-            PoolLookupResult::Hit
-        } else {
-            PoolLookupResult::Miss
-        });
-    }
-}
-
-/// Emit `ConnectionAcquired` before sending a request on a checked-out or fresh connection.
-#[inline]
-pub(super) fn observe_connection_acquired<B, O: AttemptDispatchObserver>(
-    conn: &PooledConnection<B>,
-    observer: &O,
-) {
-    if observer.acquisition_enabled() {
-        observer.acquisition_acquired(
-            if conn.is_h2_or_h3() {
-                ConnectionAcquisitionResource::Stream
-            } else {
-                ConnectionAcquisitionResource::Connection
-            },
-            conn.metrics.association(),
-            conn.version(),
-        );
-    }
-}
-
-/// Apply configured TCP socket options (interface binding, keepalive, fast open)
-/// to a newly dialed direct TCP stream, attaching `remote_addr` on failure.
-pub(super) fn configure_tcp_socket<B, S>(
-    core: &HttpEngineCore<B>,
-    stream: &S,
-    remote_addr: SocketAddr,
-) -> Result<(), AioductError>
-where
-    S: SocketConfig,
-{
-    super::proxy_connect::configure_proxy_socket(core, stream)
-        .map_err(|error| error.with_remote_addr(remote_addr))
 }
 
 /// Select the effective direct-dial protocol against the pool's dial state and
@@ -669,10 +595,14 @@ pub(super) enum PooledSendDecision<B, M: ExecutionMode = SendMode> {
         clear_h3_alt_svc: bool,
     },
     /// Rebuild `saved_request` and either continue fresh or return `DispatchOutcome::Retry`.
+    ///
+    /// Callers must emit `RetryReason::StaleConnection` with `stale_error` before
+    /// rebuilding and retrying the request.
     RebuildAndRetry {
         saved_request: Box<ReplayableRequestHead>,
         recovery: DispatchDeadline,
         return_as_retry: bool,
+        stale_error: AioductError,
     },
 }
 
@@ -704,21 +634,16 @@ fn claim_dispatch_replay(
 }
 
 /// Classify the outcome of `try_send_on_pooled_connection_with_first_byte_timeout`,
-/// handling pool eviction, alias rejection, replay budget claims, recovery deadlines,
-/// and observer retry notifications identically across `Send` and `Local`.
+/// handling pool eviction, alias rejection, replay budget claims, and recovery
+/// deadlines identically across `Send` and `Local`.
 #[inline]
-pub(super) fn classify_pooled_send_result<
-    B: 'static,
-    M: ExecutionMode,
-    O: AttemptDispatchObserver,
->(
+pub(super) fn classify_pooled_send_result<B: 'static, M: ExecutionMode>(
     core: &HttpEngineCore<B>,
     conn: &mut PooledConnection<B>,
     result: Result<Response<ResponseBody<M>>, PooledSendError<B>>,
     saved_request: Option<ReplayableRequestHead>,
     budget: &mut StaleReplayBudget,
     ctx: &PooledSendContext<'_>,
-    observer: &O,
 ) -> Result<PooledSendDecision<B, M>, AioductError> {
     match result {
         Ok(mut resp) => {
@@ -735,28 +660,28 @@ pub(super) fn classify_pooled_send_result<
             resp.set_tls_info(conn.tls_info.clone());
             Ok(PooledSendDecision::Response(resp))
         }
-        Err(error) => {
-            classify_pooled_send_error(core, conn, error, saved_request, budget, ctx, observer)
-        }
+        Err(error) => classify_pooled_send_error(core, conn, error, saved_request, budget, ctx),
     }
 }
 
 #[cold]
 #[inline(never)]
-fn classify_pooled_send_error<B: 'static, M: ExecutionMode, O: AttemptDispatchObserver>(
+fn classify_pooled_send_error<B: 'static, M: ExecutionMode>(
     core: &HttpEngineCore<B>,
     conn: &mut PooledConnection<B>,
     error: PooledSendError<B>,
     saved_request: Option<ReplayableRequestHead>,
     budget: &mut StaleReplayBudget,
     ctx: &PooledSendContext<'_>,
-    observer: &O,
 ) -> Result<PooledSendDecision<B, M>, AioductError> {
-    match error {
-        PooledSendError::Recovered {
-            error,
-            request: recovered,
-        } if budget.claim_returned(ctx.replay_policy, conn.version()) => {
+    match (error, saved_request) {
+        (
+            PooledSendError::Recovered {
+                error,
+                request: recovered,
+            },
+            _,
+        ) if budget.claim_returned(ctx.replay_policy, conn.version()) => {
             let recovery = ctx.timeouts.recovery_deadline(ctx.first_byte_timeout);
             #[cfg(all(feature = "http3", feature = "rustls"))]
             let clear_h3_alt_svc = if conn.is_h3() {
@@ -786,25 +711,24 @@ fn classify_pooled_send_error<B: 'static, M: ExecutionMode, O: AttemptDispatchOb
                 clear_h3_alt_svc,
             })
         }
-        PooledSendError::Failed(error) if HttpEngineCore::is_h2_refusal(conn, &error) => {
+        (PooledSendError::Failed(error), saved_request)
+            if HttpEngineCore::is_h2_refusal(conn, &error) =>
+        {
             Ok(PooledSendDecision::RecoverH2(H2Recovery::new(
                 error,
                 saved_request,
                 ReplayReason::ProvenUnprocessed,
             )?))
         }
-        PooledSendError::Failed(error)
-            if saved_request.is_some()
-                && HttpEngineCore::<B>::stale_replay_reason(conn, &error).is_some_and(
-                    |reason| {
-                        claim_dispatch_replay(
-                            budget,
-                            ctx.replay_policy,
-                            reason,
-                            ctx.allow_h3_version_fallback,
-                        )
-                    },
-                ) =>
+        (PooledSendError::Failed(error), Some(saved_request))
+            if HttpEngineCore::<B>::stale_replay_reason(conn, &error).is_some_and(|reason| {
+                claim_dispatch_replay(
+                    budget,
+                    ctx.replay_policy,
+                    reason,
+                    ctx.allow_h3_version_fallback,
+                )
+            }) =>
         {
             if HttpEngineCore::<B>::should_evict_after_send_failure(conn, &error) {
                 conn.retire_multiplex_transport();
@@ -820,10 +744,6 @@ fn classify_pooled_send_error<B: 'static, M: ExecutionMode, O: AttemptDispatchOb
             #[cfg(not(feature = "tracing"))]
             let _ = ctx.host;
             core.pool.record_stale_reuse_retry();
-            observer.transport_retry(&error, RetryReason::StaleConnection);
-            let Some(saved_request) = saved_request else {
-                return Err(error);
-            };
             #[cfg(all(feature = "http3", feature = "rustls"))]
             let return_as_retry = conn.is_h3()
                 && matches!(
@@ -840,9 +760,10 @@ fn classify_pooled_send_error<B: 'static, M: ExecutionMode, O: AttemptDispatchOb
                 saved_request: Box::new(saved_request),
                 recovery,
                 return_as_retry,
+                stale_error: error,
             })
         }
-        error => {
+        (error, _) => {
             let error = error.into_error();
             if HttpEngineCore::<B>::should_evict_after_send_failure(conn, &error) {
                 conn.retire_multiplex_transport();

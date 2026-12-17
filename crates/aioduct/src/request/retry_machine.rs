@@ -1,32 +1,20 @@
-use std::future::Future;
-use std::ops::ControlFlow;
-use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use http::{Method, StatusCode};
-use http_body::Body;
 
 use crate::body::RequestBody;
 use crate::client::{
-    AttemptTimeouts, BodyReplayability, FinalizedRequestState, HttpEngineCore, PendingResponse,
-    ReplayReason, RequestReplayPolicy, ResponseProcessing,
+    AttemptTimeouts, BodyReplayability, FinalizedRequestState, PendingResponse, ReplayReason,
+    RequestReplayPolicy,
 };
 use crate::error::AioductError;
-use crate::mode::{BoxRuntimeBody, ExecutionMode};
-use crate::observer::{
-    AttemptObserver, CleanupState, RequestAttemptCounter, ResponseDisposition, RetryReason,
-};
+use crate::mode::ExecutionMode;
 use crate::pool::RejectedAlias;
-use crate::response::{Response, ResponseBody};
 use crate::retry::{
     RetryConfig, RetryDecision, is_idempotent, is_retryable_error, is_retryable_status,
     parse_retry_after,
 };
-use crate::runtime::RuntimeCompletion;
-use crate::runtime::time::DeadlineSleep;
-use crate::timeout::Timeout;
 
 /// Resolved per-request timeout and Content-Digest settings after applying
 /// client defaults and explicit per-request overrides.
@@ -112,27 +100,8 @@ pub(super) struct RetryMachine<M: ExecutionMode> {
 }
 
 impl<M: ExecutionMode> RetryMachine<M> {
-    pub(super) fn for_runtime<R: RuntimeCompletion>(
-        method: &Method,
-        body: Option<RequestBody<M>>,
-        config: RetryConfig,
-        connect_timeout: Option<Duration>,
-        timeout: Option<Duration>,
-        first_attempt: u32,
-    ) -> Self {
-        Self::with_clock(
-            R::now,
-            method,
-            body,
-            config,
-            connect_timeout,
-            timeout,
-            first_attempt,
-        )
-    }
-
     #[cfg(test)]
-    pub(super) fn new(
+    fn new(
         method: &Method,
         body: Option<RequestBody<M>>,
         config: RetryConfig,
@@ -151,7 +120,7 @@ impl<M: ExecutionMode> RetryMachine<M> {
         )
     }
 
-    fn with_clock(
+    pub(super) fn with_clock(
         now: fn() -> Instant,
         method: &Method,
         body: Option<RequestBody<M>>,
@@ -392,164 +361,19 @@ struct AttemptSnapshot {
     recovered_421: bool,
 }
 
-pub(super) fn with_optional_timeout<R: RuntimeCompletion, F>(
-    future: F,
-    deadline: Option<Instant>,
-    timeout: Option<Duration>,
-) -> Timeout<F, DeadlineSleep<R>> {
-    match timeout {
-        Some(duration) => Timeout::WithTimeout {
-            future,
-            sleep: DeadlineSleep::<R>::new(deadline, duration),
-        },
-        None => Timeout::NoTimeout { future },
-    }
-}
-
-pub(super) async fn sleep_backoff<R: RuntimeCompletion>(
-    backoff: RetryBackoff,
-    attempt_observer: Option<&AttemptObserver>,
-) -> Result<(), AioductError> {
-    match backoff {
-        RetryBackoff::None => Ok(()),
-        RetryBackoff::Sleep(delay) => {
-            let guard = attempt_observer.and_then(|observer| observer.backoff(delay));
-            DeadlineSleep::<R>::new(R::now().checked_add(delay), delay).await;
-            if let Some(guard) = guard {
-                guard.complete();
-            }
-            Ok(())
-        }
-        RetryBackoff::DeadlineExceeded {
-            delay,
-            remaining,
-            end,
-        } => {
-            let _guard = attempt_observer.and_then(|observer| observer.backoff(delay));
-            DeadlineSleep::<R>::new(end, remaining).await;
-            Err(AioductError::Timeout)
-        }
-    }
-}
-
-pub(super) fn handle_retry_outcome<M: ExecutionMode>(
-    outcome: RetryStepOutcome<M>,
-    counter: Option<&RequestAttemptCounter>,
-    attempt_observer: Option<&AttemptObserver>,
-) -> ControlFlow<Result<PendingResponse<M>, AioductError>> {
-    let current_attempt = counter.map_or(0, RequestAttemptCounter::current);
-    match outcome {
-        RetryStepOutcome::ReturnResponse(resp) => ControlFlow::Break(Ok(resp)),
-        RetryStepOutcome::RetryResponse {
-            mut response,
-            coalesced_421,
-        } => {
-            if let Some(observer) = attempt_observer {
-                observer.response_disposition(
-                    current_attempt,
-                    response.info(),
-                    ResponseDisposition::Retry,
-                );
-                observer.retry_scheduled(
-                    current_attempt,
-                    current_attempt.saturating_add(1),
-                    RetryReason::ResponseStatus(response.status()),
-                );
-            }
-            let cleanup = attempt_observer.and_then(|observer| observer.cleanup(current_attempt));
-            if coalesced_421 {
-                let (result, bytes) = discard_ready_frames(&mut response.response);
-                if let Some(cleanup) = cleanup {
-                    let state = match &result {
-                        Ok(true) => CleanupState::Drained,
-                        Ok(false) => CleanupState::Stopped,
-                        Err(error) => CleanupState::Failed { error },
-                    };
-                    cleanup.finish(state, Some(bytes));
-                }
-            } else if let Some(cleanup) = cleanup {
-                cleanup.finish(CleanupState::Stopped, None);
-            }
-            drop(response);
-            ControlFlow::Continue(())
-        }
-        RetryStepOutcome::RetryError(error) => {
-            if let Some(observer) = attempt_observer {
-                observer.failed(current_attempt, &error);
-                observer.retry_scheduled(
-                    current_attempt,
-                    current_attempt.saturating_add(1),
-                    RetryReason::Error { error: &error },
-                );
-            }
-            ControlFlow::Continue(())
-        }
-        RetryStepOutcome::ReturnError(error) => {
-            if let Some(observer) = attempt_observer {
-                observer.failed(current_attempt, &error);
-            }
-            ControlFlow::Break(Err(error))
-        }
-    }
-}
-
-pub(super) fn finalize_pending_response<'a, R: RuntimeCompletion, M: BoxRuntimeBody<R>>(
-    core: &'a HttpEngineCore<M::BoxBody>,
-    response: Response<ResponseBody<M>>,
-    processing: ResponseProcessing,
-    processing_deadline: Option<Instant>,
-    processing_timeout: Option<Duration>,
-    max_download_bytes: Option<u64>,
-) -> impl Future<Output = Result<(Response<ResponseBody<M>>, bool), AioductError>> + 'a {
-    with_optional_timeout::<R, _>(
-        core.finalize_response::<R, M>(response, processing, max_download_bytes),
-        processing_deadline,
-        processing_timeout,
-    )
-}
-
-// Consume only immediately available wire frames when discarding a coalesced
-// 421. Reaching EOF preserves reuse of the healthy multiplexed connection.
-// A streaming error response must neither delay recovery nor monopolize a poll.
-fn discard_ready_frames<M: ExecutionMode>(
-    response: &mut Response<ResponseBody<M>>,
-) -> (Result<bool, AioductError>, u64) {
-    let body = response.body_mut();
-    let mut bytes: u64 = 0;
-    let mut cx = Context::from_waker(Waker::noop());
-    for _ in 0..16 {
-        match Pin::new(&mut *body).poll_frame(&mut cx) {
-            Poll::Ready(Some(Ok(frame))) => {
-                if let Some(data) = frame.data_ref() {
-                    bytes = bytes.saturating_add(data.len() as u64);
-                }
-            }
-            Poll::Ready(None) => return (Ok(true), bytes),
-            Poll::Ready(Some(Err(error))) => return (Err(error), bytes),
-            Poll::Pending => return (Ok(false), bytes),
-        }
-    }
-    (Ok(body.is_end_stream()), bytes)
-}
-
 #[cfg(test)]
-mod tests {
-    use std::collections::VecDeque;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
+pub(super) mod tests {
     use bytes::Bytes;
     use http::header::{HeaderMap, HeaderValue, RETRY_AFTER};
     use http::{Uri, Version};
-    use http_body::Frame;
 
     use crate::body::StreamingBody;
     use crate::client::{FinalizedCacheState, FinalizedRequestSnapshot};
     use crate::mode::{LocalMode, SendMode};
-    use crate::observer::{
-        AttemptEvent, BackoffState, Interest, NoopConnectionObservation, Observer, RequestInfo,
-        RequestObservation, RequestObservationHandle, ResponseSource,
-    };
+    use crate::observer::ResponseSource;
+    use crate::response::{Response, ResponseBody};
     use crate::retry::{RetryBudget, RetryOutcome};
+    use crate::runtime::RuntimeCompletion;
     use crate::runtime::fake::FakeRuntime;
 
     use super::*;
@@ -585,7 +409,7 @@ mod tests {
             .record_finalized(method, replayability, Some(snapshot));
     }
 
-    fn pending_response<M: ExecutionMode>(
+    pub(in super::super) fn pending_response<M: ExecutionMode>(
         status: StatusCode,
         retry_after: Option<&'static str>,
         rejected_alias: Option<Arc<RejectedAlias>>,
@@ -593,7 +417,7 @@ mod tests {
         pending_response_with_body(status, retry_after, rejected_alias, M::empty_body())
     }
 
-    fn pending_response_with_body<M: ExecutionMode>(
+    pub(in super::super) fn pending_response_with_body<M: ExecutionMode>(
         status: StatusCode,
         retry_after: Option<&'static str>,
         rejected_alias: Option<Arc<RejectedAlias>>,
@@ -611,173 +435,6 @@ mod tests {
             Response::new(raw, Uri::from_static("https://example.com/resource")),
             ResponseSource::Transport,
         )
-    }
-
-    type BodyPollStep = Poll<Option<Result<Frame<Bytes>, AioductError>>>;
-
-    struct ScriptedBody {
-        steps: VecDeque<BodyPollStep>,
-        end_stream: bool,
-        polls: Option<Arc<AtomicUsize>>,
-    }
-
-    impl ScriptedBody {
-        fn new(steps: impl IntoIterator<Item = BodyPollStep>, end_stream: bool) -> Self {
-            Self {
-                steps: steps.into_iter().collect(),
-                end_stream,
-                polls: None,
-            }
-        }
-
-        fn with_poll_counter(mut self, polls: Arc<AtomicUsize>) -> Self {
-            self.polls = Some(polls);
-            self
-        }
-    }
-
-    impl Body for ScriptedBody {
-        type Data = Bytes;
-        type Error = AioductError;
-
-        fn poll_frame(
-            mut self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
-        ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-            if let Some(polls) = &self.polls {
-                polls.fetch_add(1, Ordering::Relaxed);
-            }
-            self.steps.pop_front().unwrap_or(Poll::Ready(None))
-        }
-
-        fn is_end_stream(&self) -> bool {
-            self.end_stream
-        }
-    }
-
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    enum RecordedAttemptEvent {
-        Backoff {
-            delay: Duration,
-            state: &'static str,
-        },
-        ResponseDisposition(u64, StatusCode, &'static str),
-        RetryScheduledStatus(u64, u64, StatusCode),
-        RetryScheduledError(u64, u64),
-        CleanupStarted(u64),
-        Cleanup(u64, &'static str, Option<u64>),
-        Failed(u64),
-    }
-
-    struct AttemptRecorder {
-        events: Arc<Mutex<Vec<RecordedAttemptEvent>>>,
-    }
-
-    struct AttemptObservation(Arc<Mutex<Vec<RecordedAttemptEvent>>>);
-
-    impl Observer for AttemptRecorder {
-        type Context = ();
-        type Observation = AttemptObservation;
-        type ConnectionObservation = NoopConnectionObservation;
-
-        fn begin_connection(&self) -> (Interest, Self::ConnectionObservation) {
-            (Interest::EMPTY, NoopConnectionObservation)
-        }
-
-        fn begin(&self, _: RequestInfo<'_>, _: Option<()>) -> (Interest, Self::Observation) {
-            (Interest::ATTEMPT, AttemptObservation(self.events.clone()))
-        }
-    }
-
-    impl RequestObservation for AttemptObservation {
-        fn on_attempt(&self, event: &AttemptEvent<'_>) {
-            let recorded = match event {
-                AttemptEvent::Backoff { delay, state, .. } => RecordedAttemptEvent::Backoff {
-                    delay: *delay,
-                    state: match state {
-                        BackoffState::Started => "started",
-                        BackoffState::Completed => "completed",
-                        BackoffState::Cancelled => "cancelled",
-                    },
-                },
-                AttemptEvent::ResponseDisposition {
-                    attempt,
-                    response,
-                    disposition,
-                    ..
-                } => RecordedAttemptEvent::ResponseDisposition(
-                    *attempt,
-                    response.status,
-                    match disposition {
-                        ResponseDisposition::Retry => "retry",
-                        ResponseDisposition::Redirect => "redirect",
-                        ResponseDisposition::AuthenticationReplay => "auth-replay",
-                        ResponseDisposition::CacheRevalidation => "cache-revalidation",
-                        ResponseDisposition::StaleIfError => "stale-if-error",
-                    },
-                ),
-                AttemptEvent::RetryScheduled {
-                    attempt,
-                    next_attempt,
-                    reason,
-                    ..
-                } => match reason {
-                    RetryReason::ResponseStatus(status) => {
-                        RecordedAttemptEvent::RetryScheduledStatus(*attempt, *next_attempt, *status)
-                    }
-                    RetryReason::Error { .. } => {
-                        RecordedAttemptEvent::RetryScheduledError(*attempt, *next_attempt)
-                    }
-                    _ => panic!("unexpected retry reason: {reason:?}"),
-                },
-                AttemptEvent::CleanupStarted { attempt, .. } => {
-                    RecordedAttemptEvent::CleanupStarted(*attempt)
-                }
-                AttemptEvent::Cleanup {
-                    attempt,
-                    state,
-                    bytes,
-                    ..
-                } => RecordedAttemptEvent::Cleanup(
-                    *attempt,
-                    match state {
-                        CleanupState::Drained => "drained",
-                        CleanupState::Stopped => "stopped",
-                        CleanupState::Failed { .. } => "failed",
-                    },
-                    *bytes,
-                ),
-                AttemptEvent::Failed { attempt, .. } => RecordedAttemptEvent::Failed(*attempt),
-                _ => return,
-            };
-            self.0.lock().unwrap().push(recorded);
-        }
-    }
-
-    fn test_observation_handle() -> (
-        RequestObservationHandle,
-        Arc<Mutex<Vec<RecordedAttemptEvent>>>,
-    ) {
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let recorder = AttemptRecorder {
-            events: events.clone(),
-        };
-        let uri = Uri::from_static("https://example.com/resource");
-        let handle = RequestObservationHandle::new(
-            &recorder,
-            RequestInfo {
-                method: &Method::GET,
-                initial_uri: &uri,
-            },
-            None,
-        )
-        .unwrap();
-        (handle, events)
-    }
-
-    fn poll_once<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
-        let mut cx = Context::from_waker(Waker::noop());
-        future.poll(&mut cx)
     }
 
     #[test]
@@ -1488,211 +1145,14 @@ mod tests {
     }
 
     #[test]
-    fn discard_ready_frames_handles_eof_trailers_errors_pending_and_poll_cap() {
-        // Multi-frame data + trailer frame reaching EOF -> Ok(true), sum of data bytes.
-        let mut trailers = HeaderMap::new();
-        trailers.insert("x-trailer", HeaderValue::from_static("1"));
-        let body = ScriptedBody::new(
-            [
-                Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(b"abc"))))),
-                Poll::Ready(Some(Ok(Frame::trailers(trailers)))),
-                Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(b"defg"))))),
-                Poll::Ready(None),
-            ],
-            false,
-        );
-        let mut pending = pending_response_with_body::<SendMode>(
-            StatusCode::MISDIRECTED_REQUEST,
-            None,
-            None,
-            Box::pin(body),
-        );
-        let (result, bytes) = discard_ready_frames(&mut pending.response);
-        assert!(result.unwrap());
-        assert_eq!(bytes, 7);
-
-        // Error after partial data -> Err(_), bytes read so far.
-        let body = ScriptedBody::new(
-            [
-                Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(b"hi"))))),
-                Poll::Ready(Some(Err(AioductError::ReadTimeout))),
-            ],
-            false,
-        );
-        let mut pending = pending_response_with_body::<SendMode>(
-            StatusCode::MISDIRECTED_REQUEST,
-            None,
-            None,
-            Box::pin(body),
-        );
-        let (result, bytes) = discard_ready_frames(&mut pending.response);
-        assert!(matches!(result, Err(AioductError::ReadTimeout)));
-        assert_eq!(bytes, 2);
-
-        // Poll::Pending -> Ok(false), bytes read so far.
-        let body = ScriptedBody::new(
-            [
-                Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(b"xy"))))),
-                Poll::Pending,
-            ],
-            false,
-        );
-        let mut pending = pending_response_with_body::<SendMode>(
-            StatusCode::MISDIRECTED_REQUEST,
-            None,
-            None,
-            Box::pin(body),
-        );
-        let (result, bytes) = discard_ready_frames(&mut pending.response);
-        assert!(!result.unwrap());
-        assert_eq!(bytes, 2);
-
-        // 16-frame cap respects is_end_stream() == false and true.
-        for end_stream in [false, true] {
-            let frames =
-                (0..20).map(|_| Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(b"a"))))));
-            let mut pending = pending_response_with_body::<SendMode>(
-                StatusCode::MISDIRECTED_REQUEST,
-                None,
-                None,
-                Box::pin(ScriptedBody::new(frames, end_stream)),
-            );
-            let (result, bytes) = discard_ready_frames(&mut pending.response);
-            assert_eq!(result.unwrap(), end_stream);
-            assert_eq!(bytes, 16);
-        }
-    }
-
-    #[test]
-    fn sleep_backoff_observes_completion_cancellation_and_deadline_exceeded() {
-        FakeRuntime::enter(|rt| {
-            let (handle, events) = test_observation_handle();
-            let observer = handle.attempt_observer().unwrap();
-
-            let t0 = FakeRuntime::now();
-            {
-                let mut fut = std::pin::pin!(sleep_backoff::<FakeRuntime>(
-                    RetryBackoff::None,
-                    Some(&observer),
-                ));
-                assert!(matches!(poll_once(fut.as_mut()), Poll::Ready(Ok(()))));
-            }
-            assert!(events.lock().unwrap().is_empty());
-            assert_eq!(FakeRuntime::now(), t0);
-            assert_eq!(rt.pending_timers(), 0);
-
-            // Sleep completes normally -> Started + Completed at exact virtual deadline.
-            {
-                let mut fut = std::pin::pin!(sleep_backoff::<FakeRuntime>(
-                    RetryBackoff::Sleep(Duration::from_millis(30)),
-                    Some(&observer),
-                ));
-                assert!(matches!(poll_once(fut.as_mut()), Poll::Pending));
-                assert_eq!(rt.pending_timers(), 1);
-                rt.advance(Duration::from_millis(29));
-                assert!(matches!(poll_once(fut.as_mut()), Poll::Pending));
-                rt.advance(Duration::from_millis(1));
-                assert!(matches!(poll_once(fut.as_mut()), Poll::Ready(Ok(()))));
-            }
-            assert_eq!(
-                *events.lock().unwrap(),
-                vec![
-                    RecordedAttemptEvent::Backoff {
-                        delay: Duration::from_millis(30),
-                        state: "started",
-                    },
-                    RecordedAttemptEvent::Backoff {
-                        delay: Duration::from_millis(30),
-                        state: "completed",
-                    },
-                ]
-            );
-            assert_eq!(FakeRuntime::now(), t0 + Duration::from_millis(30));
-            assert_eq!(rt.pending_timers(), 0);
-            events.lock().unwrap().clear();
-
-            // Dropped mid-sleep -> Started + Cancelled, timer cleaned up.
-            {
-                let mut fut = std::pin::pin!(sleep_backoff::<FakeRuntime>(
-                    RetryBackoff::Sleep(Duration::from_millis(45)),
-                    Some(&observer),
-                ));
-                assert!(matches!(poll_once(fut.as_mut()), Poll::Pending));
-                assert_eq!(rt.pending_timers(), 1);
-            }
-            assert_eq!(
-                *events.lock().unwrap(),
-                vec![
-                    RecordedAttemptEvent::Backoff {
-                        delay: Duration::from_millis(45),
-                        state: "started",
-                    },
-                    RecordedAttemptEvent::Backoff {
-                        delay: Duration::from_millis(45),
-                        state: "cancelled",
-                    },
-                ]
-            );
-            assert_eq!(rt.pending_timers(), 0);
-            events.lock().unwrap().clear();
-
-            // DeadlineExceeded observes `delay`, sleeps until absolute `end`, drops
-            // guard as Cancelled, and returns Timeout.
-            let t_deadline_start = FakeRuntime::now();
-            let deadline_end = t_deadline_start + Duration::from_millis(12);
-            {
-                let mut fut = std::pin::pin!(sleep_backoff::<FakeRuntime>(
-                    RetryBackoff::DeadlineExceeded {
-                        delay: Duration::from_secs(10),
-                        remaining: Duration::from_millis(12),
-                        end: Some(deadline_end),
-                    },
-                    Some(&observer),
-                ));
-                assert!(matches!(poll_once(fut.as_mut()), Poll::Pending));
-                assert_eq!(rt.pending_timers(), 1);
-                rt.advance(Duration::from_millis(12));
-                assert!(matches!(
-                    poll_once(fut.as_mut()),
-                    Poll::Ready(Err(AioductError::Timeout))
-                ));
-            }
-            assert_eq!(
-                *events.lock().unwrap(),
-                vec![
-                    RecordedAttemptEvent::Backoff {
-                        delay: Duration::from_secs(10),
-                        state: "started",
-                    },
-                    RecordedAttemptEvent::Backoff {
-                        delay: Duration::from_secs(10),
-                        state: "cancelled",
-                    },
-                ]
-            );
-            assert_eq!(FakeRuntime::now(), deadline_end);
-            assert_eq!(rt.pending_timers(), 0);
-
-            // No observer still sleeps for the requested virtual duration.
-            let t_unobserved = FakeRuntime::now();
-            rt.block_on(sleep_backoff::<FakeRuntime>(
-                RetryBackoff::Sleep(Duration::from_millis(1)),
-                None,
-            ))
-            .unwrap();
-            assert_eq!(FakeRuntime::now(), t_unobserved + Duration::from_millis(1));
-            assert_eq!(rt.pending_timers(), 0);
-        });
-    }
-
-    #[test]
-    fn for_runtime_tracks_virtual_clock_across_recovery_backoff_and_attempt_timeout() {
+    fn with_clock_tracks_virtual_clock_across_recovery_backoff() {
         FakeRuntime::enter(|rt| {
             let start = FakeRuntime::now();
             let config = RetryConfig::default()
                 .max_retries(2)
                 .initial_backoff(Duration::from_secs(5));
-            let mut machine = RetryMachine::<SendMode>::for_runtime::<FakeRuntime>(
+            let mut machine = RetryMachine::<SendMode>::with_clock(
+                FakeRuntime::now,
                 &Method::POST,
                 None,
                 config,
@@ -1735,283 +1195,6 @@ mod tests {
                     end: Some(start + Duration::from_secs(10)),
                 }
             );
-            let err = rt
-                .block_on(sleep_backoff::<FakeRuntime>(backoff, None))
-                .unwrap_err();
-            assert!(matches!(err, AioductError::Timeout));
-            assert_eq!(FakeRuntime::now(), start + Duration::from_secs(10));
-
-            // `with_optional_timeout` honors absolute virtual deadlines on `FakeRuntime`.
-            let t1 = FakeRuntime::now();
-            let end = t1 + Duration::from_secs(3);
-            let timed_out = rt.block_on(with_optional_timeout::<FakeRuntime, _>(
-                std::future::pending::<Result<(), AioductError>>(),
-                Some(end),
-                Some(Duration::from_secs(3)),
-            ));
-            assert!(matches!(timed_out, Err(AioductError::Timeout)));
-            assert_eq!(FakeRuntime::now(), end);
-            assert_eq!(rt.pending_timers(), 0);
         });
-    }
-
-    #[test]
-    fn handle_retry_outcome_emits_expected_observer_and_cleanup_events() {
-        let (handle, events) = test_observation_handle();
-        let observer = handle.attempt_observer().unwrap();
-        let counter = handle.attempt_counter().unwrap();
-        assert_eq!(counter.started(), 1);
-
-        // ReturnResponse: no attempt events.
-        let flow = handle_retry_outcome(
-            RetryStepOutcome::ReturnResponse(pending_response::<SendMode>(
-                StatusCode::OK,
-                None,
-                None,
-            )),
-            Some(&counter),
-            Some(&observer),
-        );
-        assert!(matches!(flow, ControlFlow::Break(Ok(_))));
-        assert!(events.lock().unwrap().is_empty());
-
-        // Non-421 RetryResponse: disposition -> retry_scheduled -> cleanup Stopped (None bytes).
-        let flow = handle_retry_outcome(
-            RetryStepOutcome::RetryResponse {
-                response: pending_response::<SendMode>(StatusCode::SERVICE_UNAVAILABLE, None, None),
-                coalesced_421: false,
-            },
-            Some(&counter),
-            Some(&observer),
-        );
-        assert!(matches!(flow, ControlFlow::Continue(())));
-        assert_eq!(
-            *events.lock().unwrap(),
-            vec![
-                RecordedAttemptEvent::ResponseDisposition(
-                    1,
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "retry",
-                ),
-                RecordedAttemptEvent::RetryScheduledStatus(1, 2, StatusCode::SERVICE_UNAVAILABLE),
-                RecordedAttemptEvent::CleanupStarted(1),
-                RecordedAttemptEvent::Cleanup(1, "stopped", None),
-            ]
-        );
-        events.lock().unwrap().clear();
-
-        // Coalesced 421 RetryResponse: Drained, Stopped, Failed with Some(bytes).
-        let drained = pending_response_with_body::<SendMode>(
-            StatusCode::MISDIRECTED_REQUEST,
-            None,
-            None,
-            Box::pin(ScriptedBody::new(
-                [
-                    Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(b"1234"))))),
-                    Poll::Ready(None),
-                ],
-                false,
-            )),
-        );
-        assert!(matches!(
-            handle_retry_outcome(
-                RetryStepOutcome::RetryResponse {
-                    response: drained,
-                    coalesced_421: true,
-                },
-                Some(&counter),
-                Some(&observer),
-            ),
-            ControlFlow::Continue(())
-        ));
-        assert_eq!(
-            events.lock().unwrap().last(),
-            Some(&RecordedAttemptEvent::Cleanup(1, "drained", Some(4)))
-        );
-        events.lock().unwrap().clear();
-
-        let pending_body = pending_response_with_body::<SendMode>(
-            StatusCode::MISDIRECTED_REQUEST,
-            None,
-            None,
-            Box::pin(ScriptedBody::new([Poll::Pending], false)),
-        );
-        assert!(matches!(
-            handle_retry_outcome(
-                RetryStepOutcome::RetryResponse {
-                    response: pending_body,
-                    coalesced_421: true,
-                },
-                Some(&counter),
-                Some(&observer),
-            ),
-            ControlFlow::Continue(())
-        ));
-        assert_eq!(
-            events.lock().unwrap().last(),
-            Some(&RecordedAttemptEvent::Cleanup(1, "stopped", Some(0)))
-        );
-        events.lock().unwrap().clear();
-
-        let failed_body = pending_response_with_body::<SendMode>(
-            StatusCode::MISDIRECTED_REQUEST,
-            None,
-            None,
-            Box::pin(ScriptedBody::new(
-                [Poll::Ready(Some(Err(AioductError::ReadTimeout)))],
-                false,
-            )),
-        );
-        assert!(matches!(
-            handle_retry_outcome(
-                RetryStepOutcome::RetryResponse {
-                    response: failed_body,
-                    coalesced_421: true,
-                },
-                Some(&counter),
-                Some(&observer),
-            ),
-            ControlFlow::Continue(())
-        ));
-        assert_eq!(
-            events.lock().unwrap().last(),
-            Some(&RecordedAttemptEvent::Cleanup(1, "failed", Some(0)))
-        );
-        events.lock().unwrap().clear();
-
-        // RetryError: failed + retry_scheduled.
-        assert!(matches!(
-            handle_retry_outcome::<SendMode>(
-                RetryStepOutcome::RetryError(AioductError::Timeout),
-                Some(&counter),
-                Some(&observer),
-            ),
-            ControlFlow::Continue(())
-        ));
-        assert_eq!(
-            *events.lock().unwrap(),
-            vec![
-                RecordedAttemptEvent::Failed(1),
-                RecordedAttemptEvent::RetryScheduledError(1, 2),
-            ]
-        );
-        events.lock().unwrap().clear();
-
-        // ReturnError with an active attempt emits failed only (no retry_scheduled).
-        assert_eq!(counter.started(), 2);
-        assert!(matches!(
-            handle_retry_outcome::<SendMode>(
-                RetryStepOutcome::ReturnError(AioductError::Timeout),
-                Some(&counter),
-                Some(&observer),
-            ),
-            ControlFlow::Break(Err(AioductError::Timeout))
-        ));
-        assert_eq!(
-            *events.lock().unwrap(),
-            vec![RecordedAttemptEvent::Failed(2)]
-        );
-        events.lock().unwrap().clear();
-
-        // ReturnError with None counter maps to attempt 0 (suppressed by observer).
-        assert!(matches!(
-            handle_retry_outcome::<SendMode>(
-                RetryStepOutcome::ReturnError(AioductError::Timeout),
-                None,
-                Some(&observer),
-            ),
-            ControlFlow::Break(Err(AioductError::Timeout))
-        ));
-        assert!(events.lock().unwrap().is_empty());
-
-        // LocalMode parity on RetryResponse and RetryError with the unified AttemptObserver.
-        let (local_handle, local_events) = test_observation_handle();
-        let local_observer = local_handle.attempt_observer().unwrap();
-        let local_counter = local_handle.attempt_counter().unwrap();
-        assert_eq!(local_counter.started(), 1);
-        assert!(matches!(
-            handle_retry_outcome(
-                RetryStepOutcome::RetryResponse {
-                    response: pending_response::<LocalMode>(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        None,
-                        None,
-                    ),
-                    coalesced_421: false,
-                },
-                Some(&local_counter),
-                Some(&local_observer),
-            ),
-            ControlFlow::Continue(())
-        ));
-        assert_eq!(
-            *local_events.lock().unwrap(),
-            vec![
-                RecordedAttemptEvent::ResponseDisposition(
-                    1,
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "retry",
-                ),
-                RecordedAttemptEvent::RetryScheduledStatus(1, 2, StatusCode::SERVICE_UNAVAILABLE),
-                RecordedAttemptEvent::CleanupStarted(1),
-                RecordedAttemptEvent::Cleanup(1, "stopped", None),
-            ]
-        );
-        local_events.lock().unwrap().clear();
-
-        assert_eq!(local_counter.started(), 2);
-        assert!(matches!(
-            handle_retry_outcome::<LocalMode>(
-                RetryStepOutcome::RetryError(AioductError::Timeout),
-                Some(&local_counter),
-                Some(&local_observer),
-            ),
-            ControlFlow::Continue(())
-        ));
-        assert_eq!(
-            *local_events.lock().unwrap(),
-            vec![
-                RecordedAttemptEvent::Failed(2),
-                RecordedAttemptEvent::RetryScheduledError(2, 3),
-            ]
-        );
-
-        // None observer still drains ready frames on coalesced 421 and returns expected flow.
-        let polls = Arc::new(AtomicUsize::new(0));
-        let unobserved_421 = pending_response_with_body::<SendMode>(
-            StatusCode::MISDIRECTED_REQUEST,
-            None,
-            None,
-            Box::pin(
-                ScriptedBody::new(
-                    [
-                        Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(b"ok"))))),
-                        Poll::Ready(None),
-                    ],
-                    false,
-                )
-                .with_poll_counter(polls.clone()),
-            ),
-        );
-        assert!(matches!(
-            handle_retry_outcome::<SendMode>(
-                RetryStepOutcome::RetryResponse {
-                    response: unobserved_421,
-                    coalesced_421: true,
-                },
-                None,
-                None,
-            ),
-            ControlFlow::Continue(())
-        ));
-        assert_eq!(polls.load(Ordering::Relaxed), 2);
-        assert!(matches!(
-            handle_retry_outcome::<SendMode>(
-                RetryStepOutcome::ReturnError(AioductError::Timeout),
-                None,
-                None,
-            ),
-            ControlFlow::Break(Err(AioductError::Timeout))
-        ));
     }
 }

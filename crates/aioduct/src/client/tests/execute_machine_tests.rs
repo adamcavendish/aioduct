@@ -1,4 +1,3 @@
-use std::cell::RefCell;
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -17,7 +16,8 @@ use http_body::Body;
 use http_body_util::{BodyExt, Full};
 
 use super::super::execute_machine::{
-    ExecuteAction, ExecuteEvent, ExecuteInput, ExecuteMachine, ExecuteMode, PreparedBody,
+    ExecuteAction, ExecuteEvent, ExecuteInput, ExecuteMachine, ExecuteMode, FinishObservation,
+    PreparedBody,
 };
 use super::super::replay::{AppliedCookieHeader, FinalizedRequestState, RetryDispatch};
 use super::super::{
@@ -37,51 +37,11 @@ use crate::message_signatures::{
     AutomaticMessageSignature, MessageSignatureComponent, MessageSignatureConfig,
     MessageSignatureSigner,
 };
-use crate::observer::{
-    AttemptExecutionObserver, RequestAttemptCounter, ResponseDisposition, ResponseInfo,
-    ResponseSource,
-};
+use crate::observer::{ResponseDisposition, ResponseSource};
 use crate::pool::{ConnectionPool, ProtocolHint, RejectedAlias};
 use crate::redirect::RedirectPolicy;
 use crate::response::Response;
 use crate::retry::RetryBudget;
-
-#[derive(Debug, Default)]
-struct RecordingObserver {
-    events: RefCell<Vec<String>>,
-}
-
-impl RecordingObserver {
-    fn events(&self) -> Vec<String> {
-        self.events.borrow().clone()
-    }
-}
-
-impl AttemptExecutionObserver for RecordingObserver {
-    fn response_disposition(
-        &self,
-        attempt: u64,
-        response: ResponseInfo,
-        disposition: ResponseDisposition,
-    ) {
-        self.events.borrow_mut().push(format!(
-            "disposition:{attempt}:{}:{disposition:?}",
-            response.status.as_u16()
-        ));
-    }
-
-    fn failed(&self, attempt: u64, error: &AioductError) {
-        self.events
-            .borrow_mut()
-            .push(format!("failed:{attempt}:{error}"));
-    }
-
-    fn stop_cleanup(&self, attempt: u64) {
-        self.events
-            .borrow_mut()
-            .push(format!("stop_cleanup:{attempt}"));
-    }
-}
 
 fn empty_core() -> HttpEngineCore<()> {
     HttpEngineCore {
@@ -156,8 +116,6 @@ fn base_input<'a>(method: Method, uri: &str) -> ExecuteInput<'a> {
         automatic_content_digest: false,
         original_fragment: None,
         finalized_request: None,
-        counter: None,
-        observer_extension: None,
     }
 }
 
@@ -184,15 +142,17 @@ fn execute_machine_is_send_for_send_engine_core() {
 fn execute_machine_rejects_cleartext_when_https_only() {
     let mut core = empty_core();
     core.https_only = true;
-    let observer = RecordingObserver::default();
     let mut machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
         &core,
         base_input(Method::GET, "http://example.com/secret"),
         ExecuteMode::Local,
     );
 
-    match machine.step(ExecuteEvent::Start, &observer) {
-        ExecuteAction::Finish(Err(AioductError::HttpsOnly(scheme))) => {
+    match machine.step(ExecuteEvent::Start) {
+        ExecuteAction::Finish {
+            result: Err(AioductError::HttpsOnly(scheme)),
+            observation: None,
+        } => {
             assert_eq!(scheme, "http");
         }
         other => panic!(
@@ -221,12 +181,14 @@ fn execute_machine_fresh_cache_hit_short_circuits_without_dispatch() {
 
     let mut input = base_input(Method::GET, "http://example.com/item");
     input.original_fragment = Some("frag".to_owned());
-    let observer = RecordingObserver::default();
     let mut machine =
         ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input, ExecuteMode::Local);
 
-    match machine.step(ExecuteEvent::Start, &observer) {
-        ExecuteAction::Finish(Ok(pending)) => {
+    match machine.step(ExecuteEvent::Start) {
+        ExecuteAction::Finish {
+            result: Ok(pending),
+            observation: None,
+        } => {
             assert_eq!(pending.source, ResponseSource::CacheHit);
             assert_eq!(pending.response.fragment(), Some("frag"));
             assert!(pending.processing.is_none());
@@ -240,7 +202,6 @@ fn execute_machine_redirect_drains_updates_force_addr_and_enforces_limit() {
     let mut core = empty_core();
     core.redirect_policy = RedirectPolicy::limited(2);
     core.client_side_load_balancing = true;
-    let observer = RecordingObserver::default();
 
     let pinned: SocketAddr = "127.0.0.1:8080".parse().unwrap();
     let mut input = base_input(Method::GET, "http://origin.example/start");
@@ -254,7 +215,7 @@ fn execute_machine_redirect_drains_updates_force_addr_and_enforces_limit() {
         ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input, ExecuteMode::Local);
 
     // Hop 1: initial dispatch keeps force_addr and Authorization.
-    let dispatch1 = match machine.step(ExecuteEvent::Start, &observer) {
+    let dispatch1 = match machine.step(ExecuteEvent::Start) {
         ExecuteAction::Dispatch(dispatch) => dispatch,
         other => panic!("expected Dispatch, got {}", action_name(&other)),
     };
@@ -267,12 +228,15 @@ fn execute_machine_redirect_drains_updates_force_addr_and_enforces_limit() {
         &[(LOCATION.as_str(), "/hop2")],
         b"redirect-1",
     );
-    match machine.step(ExecuteEvent::Dispatched(Ok(resp1)), &observer) {
-        ExecuteAction::DiscardBody(action) => assert!(action.deadline.is_none()),
+    match machine.step(ExecuteEvent::Dispatched(Ok(resp1))) {
+        ExecuteAction::DiscardBody(action) => {
+            assert!(action.deadline.is_none());
+            assert!(matches!(action.disposition, ResponseDisposition::Redirect));
+        }
         other => panic!("expected DiscardBody, got {}", action_name(&other)),
     }
 
-    let dispatch2 = match machine.step(ExecuteEvent::BodyDiscarded(Ok(10)), &observer) {
+    let dispatch2 = match machine.step(ExecuteEvent::BodyDiscarded(Ok(10))) {
         ExecuteAction::Dispatch(dispatch) => dispatch,
         other => panic!("expected second Dispatch, got {}", action_name(&other)),
     };
@@ -290,11 +254,12 @@ fn execute_machine_redirect_drains_updates_force_addr_and_enforces_limit() {
         b"redirect-2",
     );
     assert!(matches!(
-        machine.step(ExecuteEvent::Dispatched(Ok(resp2)), &observer),
-        ExecuteAction::DiscardBody(_)
+        machine.step(ExecuteEvent::Dispatched(Ok(resp2))),
+        ExecuteAction::DiscardBody(action)
+            if matches!(action.disposition, ResponseDisposition::Redirect)
     ));
 
-    let dispatch3 = match machine.step(ExecuteEvent::BodyDiscarded(Ok(10)), &observer) {
+    let dispatch3 = match machine.step(ExecuteEvent::BodyDiscarded(Ok(10))) {
         ExecuteAction::Dispatch(dispatch) => dispatch,
         other => panic!("expected third Dispatch, got {}", action_name(&other)),
     };
@@ -312,28 +277,23 @@ fn execute_machine_redirect_drains_updates_force_addr_and_enforces_limit() {
         b"redirect-3",
     );
     assert!(matches!(
-        machine.step(ExecuteEvent::Dispatched(Ok(resp3)), &observer),
-        ExecuteAction::DiscardBody(_)
+        machine.step(ExecuteEvent::Dispatched(Ok(resp3))),
+        ExecuteAction::DiscardBody(action)
+            if matches!(action.disposition, ResponseDisposition::Redirect)
     ));
-    match machine.step(ExecuteEvent::BodyDiscarded(Ok(10)), &observer) {
-        ExecuteAction::Finish(Err(AioductError::TooManyRedirects(limit))) => {
+    match machine.step(ExecuteEvent::BodyDiscarded(Ok(10))) {
+        ExecuteAction::Finish {
+            result: Err(AioductError::TooManyRedirects(limit)),
+            observation: None,
+        } => {
             assert_eq!(limit, 2);
         }
         other => panic!("expected TooManyRedirects(2), got {}", action_name(&other)),
     }
-
-    assert_eq!(
-        observer.events(),
-        vec![
-            "disposition:0:302:Redirect",
-            "disposition:0:302:Redirect",
-            "disposition:0:302:Redirect",
-        ]
-    );
 }
 
 #[test]
-fn execute_machine_304_revalidation_emits_disposition_and_stops_cleanup() {
+fn execute_machine_304_revalidation_reports_cache_revalidated_observation() {
     let mut core = empty_core();
     let cache = HttpCache::new();
     let uri: Uri = "http://example.com/resource".parse().unwrap();
@@ -350,14 +310,13 @@ fn execute_machine_304_revalidation_emits_disposition_and_stops_cleanup() {
     );
     core.cache = Some(cache);
 
-    let observer = RecordingObserver::default();
     let mut machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
         &core,
         base_input(Method::GET, "http://example.com/resource"),
         ExecuteMode::Local,
     );
 
-    let dispatch = match machine.step(ExecuteEvent::Start, &observer) {
+    let dispatch = match machine.step(ExecuteEvent::Start) {
         ExecuteAction::Dispatch(dispatch) => dispatch,
         other => panic!("expected Dispatch, got {}", action_name(&other)),
     };
@@ -371,21 +330,24 @@ fn execute_machine_304_revalidation_emits_disposition_and_stops_cleanup() {
     );
 
     let not_modified = make_response(StatusCode::NOT_MODIFIED, &[], b"");
-    match machine.step(ExecuteEvent::Dispatched(Ok(not_modified)), &observer) {
-        ExecuteAction::Finish(Ok(pending)) => {
+    match machine.step(ExecuteEvent::Dispatched(Ok(not_modified))) {
+        ExecuteAction::Finish {
+            result: Ok(pending),
+            observation,
+        } => {
             assert_eq!(pending.source, ResponseSource::CacheRevalidated);
             assert_eq!(pending.response.status(), StatusCode::OK);
+            assert!(matches!(
+                observation,
+                Some(FinishObservation::CacheRevalidated { superseded })
+                    if superseded.status() == StatusCode::NOT_MODIFIED
+            ));
         }
         other => panic!(
             "expected CacheRevalidated finish, got {}",
             action_name(&other)
         ),
     }
-
-    assert_eq!(
-        observer.events(),
-        vec!["disposition:0:304:CacheRevalidation", "stop_cleanup:0"]
-    );
 }
 
 #[test]
@@ -407,14 +369,13 @@ fn execute_machine_304_revalidation_merges_headers_and_freshens_cache_entry() {
     );
     core.cache = Some(cache);
 
-    let observer = RecordingObserver::default();
     let mut machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
         &core,
         base_input(Method::GET, "http://example.com/freshen-machine"),
         ExecuteMode::Send,
     );
     assert!(matches!(
-        machine.step(ExecuteEvent::Start, &observer),
+        machine.step(ExecuteEvent::Start),
         ExecuteAction::Dispatch(_)
     ));
 
@@ -428,8 +389,11 @@ fn execute_machine_304_revalidation_merges_headers_and_freshens_cache_entry() {
         ],
         b"",
     );
-    match machine.step(ExecuteEvent::Dispatched(Ok(not_modified)), &observer) {
-        ExecuteAction::Finish(Ok(pending)) => {
+    match machine.step(ExecuteEvent::Dispatched(Ok(not_modified))) {
+        ExecuteAction::Finish {
+            result: Ok(pending),
+            ..
+        } => {
             assert_eq!(pending.source, ResponseSource::CacheRevalidated);
             assert_eq!(pending.response.status(), StatusCode::OK);
             assert_eq!(pending.response.headers()["x-version"], "2");
@@ -447,8 +411,11 @@ fn execute_machine_304_revalidation_merges_headers_and_freshens_cache_entry() {
         base_input(Method::GET, "http://example.com/freshen-machine"),
         ExecuteMode::Send,
     );
-    match next_machine.step(ExecuteEvent::Start, &observer) {
-        ExecuteAction::Finish(Ok(pending)) => {
+    match next_machine.step(ExecuteEvent::Start) {
+        ExecuteAction::Finish {
+            result: Ok(pending),
+            ..
+        } => {
             assert_eq!(pending.source, ResponseSource::CacheHit);
             assert_eq!(pending.response.status(), StatusCode::OK);
             assert_eq!(pending.response.headers()["x-version"], "2");
@@ -482,25 +449,29 @@ fn execute_machine_stale_if_error_serves_cached_on_5xx_after_draining() {
     );
     core.cache = Some(cache);
 
-    let observer = RecordingObserver::default();
     let mut machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
         &core,
         base_input(Method::GET, "http://example.com/sie"),
         ExecuteMode::Local,
     );
     assert!(matches!(
-        machine.step(ExecuteEvent::Start, &observer),
+        machine.step(ExecuteEvent::Start),
         ExecuteAction::Dispatch(_)
     ));
 
     let server_err = make_response(StatusCode::SERVICE_UNAVAILABLE, &[], b"oops");
     assert!(matches!(
-        machine.step(ExecuteEvent::Dispatched(Ok(server_err)), &observer),
-        ExecuteAction::DiscardBody(action) if action.deadline.is_none()
+        machine.step(ExecuteEvent::Dispatched(Ok(server_err))),
+        ExecuteAction::DiscardBody(action)
+            if action.deadline.is_none()
+                && matches!(action.disposition, ResponseDisposition::StaleIfError)
     ));
 
-    match machine.step(ExecuteEvent::BodyDiscarded(Ok(4)), &observer) {
-        ExecuteAction::Finish(Ok(pending)) => {
+    match machine.step(ExecuteEvent::BodyDiscarded(Ok(4))) {
+        ExecuteAction::Finish {
+            result: Ok(pending),
+            observation: None,
+        } => {
             assert_eq!(pending.source, ResponseSource::CacheStaleIfError);
             assert_eq!(pending.response.status(), StatusCode::OK);
         }
@@ -509,7 +480,6 @@ fn execute_machine_stale_if_error_serves_cached_on_5xx_after_draining() {
             action_name(&other)
         ),
     }
-    assert_eq!(observer.events(), vec!["disposition:0:503:StaleIfError"]);
 }
 
 #[test]
@@ -538,68 +508,73 @@ fn execute_machine_stale_if_error_on_error_respects_policy_and_timeout() {
 
     // 1. Transport I/O error -> falls back to CacheStaleIfError.
     let core = make_cached_core();
-    let observer = RecordingObserver::default();
     let mut machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
         &core,
         base_input(Method::GET, "http://example.com/sie-err"),
         ExecuteMode::Local,
     );
     assert!(matches!(
-        machine.step(ExecuteEvent::Start, &observer),
+        machine.step(ExecuteEvent::Start),
         ExecuteAction::Dispatch(_)
     ));
     let io_err = AioductError::Io(std::io::Error::new(
         std::io::ErrorKind::ConnectionReset,
         "reset",
     ));
-    match machine.step(ExecuteEvent::Dispatched(Err(io_err)), &observer) {
-        ExecuteAction::Finish(Ok(pending)) => {
+    match machine.step(ExecuteEvent::Dispatched(Err(io_err))) {
+        ExecuteAction::Finish {
+            result: Ok(pending),
+            observation,
+        } => {
             assert_eq!(pending.source, ResponseSource::CacheStaleIfError);
+            assert!(matches!(
+                observation,
+                Some(FinishObservation::RecoveredAfterError(err))
+                    if matches!(*err, AioductError::Io(_))
+            ));
         }
         other => panic!("expected CacheStaleIfError, got {}", action_name(&other)),
     }
-    assert_eq!(observer.events().len(), 1);
-    assert!(observer.events()[0].starts_with("failed:0:"));
 
     // 2. Policy rejection (Unsupported) -> must NOT be masked by stale-if-error.
     let core = make_cached_core();
-    let observer = RecordingObserver::default();
     let mut machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
         &core,
         base_input(Method::GET, "http://example.com/sie-err"),
         ExecuteMode::Local,
     );
     assert!(matches!(
-        machine.step(ExecuteEvent::Start, &observer),
+        machine.step(ExecuteEvent::Start),
         ExecuteAction::Dispatch(_)
     ));
-    match machine.step(
-        ExecuteEvent::Dispatched(Err(AioductError::Unsupported("policy".into()))),
-        &observer,
-    ) {
-        ExecuteAction::Finish(Err(AioductError::Unsupported(msg))) => assert_eq!(msg, "policy"),
+    match machine.step(ExecuteEvent::Dispatched(Err(AioductError::Unsupported(
+        "policy".into(),
+    )))) {
+        ExecuteAction::Finish {
+            result: Err(AioductError::Unsupported(msg)),
+            observation: Some(FinishObservation::AttemptFailed),
+        } => assert_eq!(msg, "policy"),
         other => panic!("expected Unsupported error, got {}", action_name(&other)),
     }
 
     // 2b. Context-wrapped policy rejection (Unsupported) -> must NOT be masked by stale-if-error.
     let core = make_cached_core();
-    let observer = RecordingObserver::default();
     let mut machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
         &core,
         base_input(Method::GET, "http://example.com/sie-err"),
         ExecuteMode::Local,
     );
     assert!(matches!(
-        machine.step(ExecuteEvent::Start, &observer),
+        machine.step(ExecuteEvent::Start),
         ExecuteAction::Dispatch(_)
     ));
     let wrapped_unsupported = AioductError::Unsupported("policy".into())
         .with_url("http://example.com/sie-err".parse().unwrap());
-    match machine.step(
-        ExecuteEvent::Dispatched(Err(wrapped_unsupported)),
-        &observer,
-    ) {
-        ExecuteAction::Finish(Err(err)) => {
+    match machine.step(ExecuteEvent::Dispatched(Err(wrapped_unsupported))) {
+        ExecuteAction::Finish {
+            result: Err(err),
+            observation: Some(FinishObservation::AttemptFailed),
+        } => {
             assert!(matches!(err.inner(), Some(AioductError::Unsupported(msg)) if msg == "policy"));
         }
         other => panic!(
@@ -610,20 +585,19 @@ fn execute_machine_stale_if_error_on_error_respects_policy_and_timeout() {
 
     // 3. Overall request timeout -> must NOT be masked by stale-if-error.
     let core = make_cached_core();
-    let observer = RecordingObserver::default();
     let mut input = base_input(Method::GET, "http://example.com/sie-err");
     input.timeouts = AttemptTimeouts::new(None, Some(Duration::ZERO));
     let mut machine =
         ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input, ExecuteMode::Local);
     assert!(matches!(
-        machine.step(ExecuteEvent::Start, &observer),
+        machine.step(ExecuteEvent::Start),
         ExecuteAction::Dispatch(_)
     ));
-    match machine.step(
-        ExecuteEvent::Dispatched(Err(AioductError::Timeout)),
-        &observer,
-    ) {
-        ExecuteAction::Finish(Err(AioductError::Timeout)) => {}
+    match machine.step(ExecuteEvent::Dispatched(Err(AioductError::Timeout))) {
+        ExecuteAction::Finish {
+            result: Err(AioductError::Timeout),
+            observation: Some(FinishObservation::AttemptFailed),
+        } => {}
         other => panic!("expected Timeout error, got {}", action_name(&other)),
     }
 }
@@ -645,12 +619,11 @@ fn execute_machine_digest_challenge_drains_commits_permit_and_preserves_force_ad
     input.force_addr = Some(pinned);
     input.finalized_request = Some(&finalized);
 
-    let observer = RecordingObserver::default();
     let mut machine =
         ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input, ExecuteMode::Local);
 
     assert!(matches!(
-        machine.step(ExecuteEvent::Start, &observer),
+        machine.step(ExecuteEvent::Start),
         ExecuteAction::Dispatch(_)
     ));
 
@@ -662,15 +635,21 @@ fn execute_machine_digest_challenge_drains_commits_permit_and_preserves_force_ad
         )],
         b"auth required",
     );
-    match machine.step(ExecuteEvent::Dispatched(Ok(challenge)), &observer) {
-        ExecuteAction::DiscardBody(action) => assert!(action.deadline.is_some()),
+    match machine.step(ExecuteEvent::Dispatched(Ok(challenge))) {
+        ExecuteAction::DiscardBody(action) => {
+            assert!(action.deadline.is_some());
+            assert!(matches!(
+                action.disposition,
+                ResponseDisposition::AuthenticationReplay
+            ));
+        }
         other => panic!("expected DiscardBody, got {}", action_name(&other)),
     }
 
     // While draining, the retry attempt is not committed yet.
     assert_eq!(finalized.lock().unwrap().retry_attempt(), 0);
 
-    let retry_dispatch = match machine.step(ExecuteEvent::BodyDiscarded(Ok(13)), &observer) {
+    let retry_dispatch = match machine.step(ExecuteEvent::BodyDiscarded(Ok(13))) {
         ExecuteAction::Dispatch(dispatch) => dispatch,
         other => panic!(
             "expected Digest retry Dispatch, got {}",
@@ -688,17 +667,16 @@ fn execute_machine_digest_challenge_drains_commits_permit_and_preserves_force_ad
     assert!(auth.starts_with("Digest "));
 
     let ok = make_response(StatusCode::OK, &[], b"welcome");
-    match machine.step(ExecuteEvent::Dispatched(Ok(ok)), &observer) {
-        ExecuteAction::Finish(Ok(pending)) => {
+    match machine.step(ExecuteEvent::Dispatched(Ok(ok))) {
+        ExecuteAction::Finish {
+            result: Ok(pending),
+            observation: None,
+        } => {
             assert_eq!(pending.source, ResponseSource::Transport);
             assert_eq!(pending.response.status(), StatusCode::OK);
         }
         other => panic!("expected Finish(Ok), got {}", action_name(&other)),
     }
-    assert_eq!(
-        observer.events(),
-        vec!["disposition:0:401:AuthenticationReplay"]
-    );
 }
 
 #[test]
@@ -716,12 +694,11 @@ fn execute_machine_dropping_during_digest_drain_refunds_retry_permit() {
     let mut input = base_input(Method::GET, "http://example.com/protected");
     input.finalized_request = Some(&finalized);
 
-    let observer = RecordingObserver::default();
     {
         let mut machine =
             ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input, ExecuteMode::Local);
         assert!(matches!(
-            machine.step(ExecuteEvent::Start, &observer),
+            machine.step(ExecuteEvent::Start),
             ExecuteAction::Dispatch(_)
         ));
         let challenge = make_response(
@@ -733,7 +710,7 @@ fn execute_machine_dropping_during_digest_drain_refunds_retry_permit() {
             b"auth required",
         );
         assert!(matches!(
-            machine.step(ExecuteEvent::Dispatched(Ok(challenge)), &observer),
+            machine.step(ExecuteEvent::Dispatched(Ok(challenge))),
             ExecuteAction::DiscardBody(_)
         ));
         // Budget token is currently withdrawn by the permit.
@@ -774,11 +751,10 @@ fn execute_machine_signing_inserts_headers_before_dispatch() {
     let mut input = base_input(Method::GET, "http://example.com/signed");
     input.finalized_request = Some(&finalized);
 
-    let observer = RecordingObserver::default();
     let mut machine =
         ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input, ExecuteMode::Local);
 
-    let signature = match machine.step(ExecuteEvent::Start, &observer) {
+    let signature = match machine.step(ExecuteEvent::Start) {
         ExecuteAction::SignRequest(action) => {
             assert!(action.deadline.is_none());
             action.signature
@@ -792,7 +768,7 @@ fn execute_machine_signing_inserts_headers_before_dispatch() {
         .now_or_never()
         .expect("sync signer completes immediately")
         .unwrap();
-    let dispatch = match machine.step(ExecuteEvent::Signed(Ok(signed_headers)), &observer) {
+    let dispatch = match machine.step(ExecuteEvent::Signed(Ok(signed_headers))) {
         ExecuteAction::Dispatch(dispatch) => dispatch,
         other => panic!(
             "expected Dispatch after signing, got {}",
@@ -814,18 +790,14 @@ fn execute_machine_send_mode_attaches_rejected_alias_and_refunds_unsubmitted_ret
         1,
         Some(budget.clone()),
     ));
-    let counter = RequestAttemptCounter::default();
-    let observer = RecordingObserver::default();
-
     // First pass captures a finalized snapshot.
     {
         let mut input = base_input(Method::GET, "https://example.com/alias");
         input.finalized_request = Some(&finalized);
-        input.counter = Some(&counter);
         let mut machine =
             ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input, ExecuteMode::Send);
         assert!(matches!(
-            machine.step(ExecuteEvent::Start, &observer),
+            machine.step(ExecuteEvent::Start),
             ExecuteAction::Dispatch(_)
         ));
     }
@@ -845,10 +817,9 @@ fn execute_machine_send_mode_attaches_rejected_alias_and_refunds_unsubmitted_ret
     {
         let mut input = base_input(Method::GET, "https://example.com/alias");
         input.finalized_request = Some(&finalized);
-        input.counter = Some(&counter);
         let mut machine =
             ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input, ExecuteMode::Send);
-        let dispatch = match machine.step(ExecuteEvent::Start, &observer) {
+        let dispatch = match machine.step(ExecuteEvent::Start) {
             ExecuteAction::Dispatch(dispatch) => dispatch,
             other => panic!("expected Dispatch, got {}", action_name(&other)),
         };
@@ -899,17 +870,16 @@ fn execute_machine_digest_retry_with_signing_and_permit_rollback_on_sign_drop_an
     ));
     let mut input = base_input(Method::GET, "http://example.com/signed-digest");
     input.finalized_request = Some(&finalized);
-    let observer = RecordingObserver::default();
     let mut machine =
         ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input, ExecuteMode::Local);
 
-    let sig1 = match machine.step(ExecuteEvent::Start, &observer) {
+    let sig1 = match machine.step(ExecuteEvent::Start) {
         ExecuteAction::SignRequest(action) => action.signature,
         other => panic!("expected SignRequest, got {}", action_name(&other)),
     };
     let signed1 = sig1.sign_local().now_or_never().unwrap().unwrap();
     assert!(matches!(
-        machine.step(ExecuteEvent::Signed(Ok(signed1)), &observer),
+        machine.step(ExecuteEvent::Signed(Ok(signed1))),
         ExecuteAction::Dispatch(_)
     ));
 
@@ -922,11 +892,11 @@ fn execute_machine_digest_retry_with_signing_and_permit_rollback_on_sign_drop_an
         b"auth",
     );
     assert!(matches!(
-        machine.step(ExecuteEvent::Dispatched(Ok(challenge)), &observer),
+        machine.step(ExecuteEvent::Dispatched(Ok(challenge))),
         ExecuteAction::DiscardBody(action) if action.deadline.is_some()
     ));
 
-    let sig2 = match machine.step(ExecuteEvent::BodyDiscarded(Ok(4)), &observer) {
+    let sig2 = match machine.step(ExecuteEvent::BodyDiscarded(Ok(4))) {
         ExecuteAction::SignRequest(action) => {
             assert!(action.deadline.is_some());
             action.signature
@@ -937,7 +907,7 @@ fn execute_machine_digest_retry_with_signing_and_permit_rollback_on_sign_drop_an
     assert_eq!(finalized.lock().unwrap().retry_attempt(), 0);
 
     let signed2 = sig2.sign_local().now_or_never().unwrap().unwrap();
-    let retry_dispatch = match machine.step(ExecuteEvent::Signed(Ok(signed2)), &observer) {
+    let retry_dispatch = match machine.step(ExecuteEvent::Signed(Ok(signed2))) {
         ExecuteAction::Dispatch(dispatch) => dispatch,
         other => panic!("expected Digest Dispatch, got {}", action_name(&other)),
     };
@@ -947,8 +917,8 @@ fn execute_machine_digest_retry_with_signing_and_permit_rollback_on_sign_drop_an
 
     let ok = make_response(StatusCode::OK, &[], b"ok");
     assert!(matches!(
-        machine.step(ExecuteEvent::Dispatched(Ok(ok)), &observer),
-        ExecuteAction::Finish(Ok(_))
+        machine.step(ExecuteEvent::Dispatched(Ok(ok))),
+        ExecuteAction::Finish { result: Ok(_), .. }
     ));
 
     // 2. Dropping the machine during SigningDigestRetry refunds RetryEligibilityPermit.
@@ -965,13 +935,13 @@ fn execute_machine_digest_retry_with_signing_and_permit_rollback_on_sign_drop_an
     {
         let mut machine =
             ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input, ExecuteMode::Local);
-        let sig1 = match machine.step(ExecuteEvent::Start, &observer) {
+        let sig1 = match machine.step(ExecuteEvent::Start) {
             ExecuteAction::SignRequest(action) => action.signature,
             other => panic!("expected SignRequest, got {}", action_name(&other)),
         };
         let signed1 = sig1.sign_local().now_or_never().unwrap().unwrap();
         assert!(matches!(
-            machine.step(ExecuteEvent::Signed(Ok(signed1)), &observer),
+            machine.step(ExecuteEvent::Signed(Ok(signed1))),
             ExecuteAction::Dispatch(_)
         ));
         let challenge = make_response(
@@ -983,11 +953,11 @@ fn execute_machine_digest_retry_with_signing_and_permit_rollback_on_sign_drop_an
             b"auth",
         );
         assert!(matches!(
-            machine.step(ExecuteEvent::Dispatched(Ok(challenge)), &observer),
+            machine.step(ExecuteEvent::Dispatched(Ok(challenge))),
             ExecuteAction::DiscardBody(_)
         ));
         assert!(matches!(
-            machine.step(ExecuteEvent::BodyDiscarded(Ok(4)), &observer),
+            machine.step(ExecuteEvent::BodyDiscarded(Ok(4))),
             ExecuteAction::SignRequest(_)
         ));
         assert!(!budget.try_withdraw());
@@ -1008,13 +978,13 @@ fn execute_machine_digest_retry_with_signing_and_permit_rollback_on_sign_drop_an
     input.finalized_request = Some(&finalized);
     let mut machine =
         ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input, ExecuteMode::Local);
-    let sig1 = match machine.step(ExecuteEvent::Start, &observer) {
+    let sig1 = match machine.step(ExecuteEvent::Start) {
         ExecuteAction::SignRequest(action) => action.signature,
         other => panic!("expected SignRequest, got {}", action_name(&other)),
     };
     let signed1 = sig1.sign_local().now_or_never().unwrap().unwrap();
     assert!(matches!(
-        machine.step(ExecuteEvent::Signed(Ok(signed1)), &observer),
+        machine.step(ExecuteEvent::Signed(Ok(signed1))),
         ExecuteAction::Dispatch(_)
     ));
     let challenge = make_response(
@@ -1026,16 +996,19 @@ fn execute_machine_digest_retry_with_signing_and_permit_rollback_on_sign_drop_an
         b"auth",
     );
     assert!(matches!(
-        machine.step(ExecuteEvent::Dispatched(Ok(challenge)), &observer),
+        machine.step(ExecuteEvent::Dispatched(Ok(challenge))),
         ExecuteAction::DiscardBody(_)
     ));
     assert!(matches!(
-        machine.step(ExecuteEvent::BodyDiscarded(Ok(4)), &observer),
+        machine.step(ExecuteEvent::BodyDiscarded(Ok(4))),
         ExecuteAction::SignRequest(_)
     ));
     assert!(matches!(
-        machine.step(ExecuteEvent::Signed(Err(AioductError::Timeout)), &observer),
-        ExecuteAction::Finish(Err(AioductError::Timeout))
+        machine.step(ExecuteEvent::Signed(Err(AioductError::Timeout))),
+        ExecuteAction::Finish {
+            result: Err(AioductError::Timeout),
+            ..
+        }
     ));
     assert_eq!(finalized.lock().unwrap().retry_attempt(), 0);
     assert!(budget.try_withdraw());
@@ -1043,8 +1016,6 @@ fn execute_machine_digest_retry_with_signing_and_permit_rollback_on_sign_drop_an
 
 #[test]
 fn execute_machine_error_transitions_for_signing_digest_drain_dispatch_and_recovery_deadline() {
-    let observer = RecordingObserver::default();
-
     // 1. SigningInitial -> Finished(Err).
     let mut core = empty_core();
     let config = MessageSignatureConfig::new("sig1")
@@ -1060,12 +1031,15 @@ fn execute_machine_error_transitions_for_signing_digest_drain_dispatch_and_recov
         ExecuteMode::Local,
     );
     assert!(matches!(
-        machine.step(ExecuteEvent::Start, &observer),
+        machine.step(ExecuteEvent::Start),
         ExecuteAction::SignRequest(_)
     ));
     assert!(matches!(
-        machine.step(ExecuteEvent::Signed(Err(AioductError::Timeout)), &observer),
-        ExecuteAction::Finish(Err(AioductError::Timeout))
+        machine.step(ExecuteEvent::Signed(Err(AioductError::Timeout))),
+        ExecuteAction::Finish {
+            result: Err(AioductError::Timeout),
+            ..
+        }
     ));
 
     // 2. DrainingDigestChallenge -> Finished(Err) on BodyDiscarded(Err) + permit refund.
@@ -1083,7 +1057,7 @@ fn execute_machine_error_transitions_for_signing_digest_drain_dispatch_and_recov
     let mut machine =
         ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input, ExecuteMode::Local);
     assert!(matches!(
-        machine.step(ExecuteEvent::Start, &observer),
+        machine.step(ExecuteEvent::Start),
         ExecuteAction::Dispatch(_)
     ));
     let challenge = make_response(
@@ -1095,15 +1069,15 @@ fn execute_machine_error_transitions_for_signing_digest_drain_dispatch_and_recov
         b"auth",
     );
     assert!(matches!(
-        machine.step(ExecuteEvent::Dispatched(Ok(challenge)), &observer),
+        machine.step(ExecuteEvent::Dispatched(Ok(challenge))),
         ExecuteAction::DiscardBody(_)
     ));
     assert!(matches!(
-        machine.step(
-            ExecuteEvent::BodyDiscarded(Err(AioductError::ReadTimeout)),
-            &observer,
-        ),
-        ExecuteAction::Finish(Err(AioductError::ReadTimeout))
+        machine.step(ExecuteEvent::BodyDiscarded(Err(AioductError::ReadTimeout))),
+        ExecuteAction::Finish {
+            result: Err(AioductError::ReadTimeout),
+            ..
+        }
     ));
     assert_eq!(finalized.lock().unwrap().retry_attempt(), 0);
     assert!(budget.try_withdraw());
@@ -1120,7 +1094,7 @@ fn execute_machine_error_transitions_for_signing_digest_drain_dispatch_and_recov
     let mut machine =
         ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input, ExecuteMode::Local);
     assert!(matches!(
-        machine.step(ExecuteEvent::Start, &observer),
+        machine.step(ExecuteEvent::Start),
         ExecuteAction::Dispatch(_)
     ));
     let challenge = make_response(
@@ -1132,19 +1106,19 @@ fn execute_machine_error_transitions_for_signing_digest_drain_dispatch_and_recov
         b"auth",
     );
     assert!(matches!(
-        machine.step(ExecuteEvent::Dispatched(Ok(challenge)), &observer),
+        machine.step(ExecuteEvent::Dispatched(Ok(challenge))),
         ExecuteAction::DiscardBody(_)
     ));
     assert!(matches!(
-        machine.step(ExecuteEvent::BodyDiscarded(Ok(4)), &observer),
+        machine.step(ExecuteEvent::BodyDiscarded(Ok(4))),
         ExecuteAction::Dispatch(_)
     ));
     assert!(matches!(
-        machine.step(
-            ExecuteEvent::Dispatched(Err(AioductError::Timeout)),
-            &observer,
-        ),
-        ExecuteAction::Finish(Err(AioductError::Timeout))
+        machine.step(ExecuteEvent::Dispatched(Err(AioductError::Timeout))),
+        ExecuteAction::Finish {
+            result: Err(AioductError::Timeout),
+            ..
+        }
     ));
 
     // 4. Send-mode Init fails immediately when recovery_deadline is already expired.
@@ -1161,7 +1135,7 @@ fn execute_machine_error_transitions_for_signing_digest_drain_dispatch_and_recov
         let mut machine =
             ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input, ExecuteMode::Send);
         assert!(matches!(
-            machine.step(ExecuteEvent::Start, &observer),
+            machine.step(ExecuteEvent::Start),
             ExecuteAction::Dispatch(_)
         ));
     }
@@ -1178,8 +1152,11 @@ fn execute_machine_error_transitions_for_signing_digest_drain_dispatch_and_recov
     let mut machine =
         ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input, ExecuteMode::Send);
     assert!(matches!(
-        machine.step(ExecuteEvent::Start, &observer),
-        ExecuteAction::Finish(Err(AioductError::Timeout))
+        machine.step(ExecuteEvent::Start),
+        ExecuteAction::Finish {
+            result: Err(AioductError::Timeout),
+            ..
+        }
     ));
 }
 
@@ -1193,7 +1170,6 @@ fn execute_machine_replayed_hop_redirect_clears_replay_snapshot_and_updates_fina
         2,
         None,
     ));
-    let observer = RecordingObserver::default();
 
     // First attempt records a replay snapshot for /v1.
     {
@@ -1202,7 +1178,7 @@ fn execute_machine_replayed_hop_redirect_clears_replay_snapshot_and_updates_fina
         let mut machine =
             ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input, ExecuteMode::Local);
         assert!(matches!(
-            machine.step(ExecuteEvent::Start, &observer),
+            machine.step(ExecuteEvent::Start),
             ExecuteAction::Dispatch(_)
         ));
     }
@@ -1221,7 +1197,7 @@ fn execute_machine_replayed_hop_redirect_clears_replay_snapshot_and_updates_fina
     let mut machine =
         ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input, ExecuteMode::Local);
     assert!(matches!(
-        machine.step(ExecuteEvent::Start, &observer),
+        machine.step(ExecuteEvent::Start),
         ExecuteAction::Dispatch(_)
     ));
     assert_eq!(machine.current_uri().to_string(), "http://example.com/v1");
@@ -1232,11 +1208,11 @@ fn execute_machine_replayed_hop_redirect_clears_replay_snapshot_and_updates_fina
         b"moved",
     );
     assert!(matches!(
-        machine.step(ExecuteEvent::Dispatched(Ok(redirect)), &observer),
+        machine.step(ExecuteEvent::Dispatched(Ok(redirect))),
         ExecuteAction::DiscardBody(_)
     ));
 
-    let hop2 = match machine.step(ExecuteEvent::BodyDiscarded(Ok(5)), &observer) {
+    let hop2 = match machine.step(ExecuteEvent::BodyDiscarded(Ok(5))) {
         ExecuteAction::Dispatch(dispatch) => dispatch,
         other => panic!("expected hop2 Dispatch, got {}", action_name(&other)),
     };
@@ -1256,24 +1232,26 @@ fn execute_machine_replayed_hop_redirect_clears_replay_snapshot_and_updates_fina
 #[test]
 fn execute_machine_step_after_finish_returns_invalid_transition_error() {
     let core = empty_core();
-    let observer = RecordingObserver::default();
     let mut machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
         &core,
         base_input(Method::GET, "http://example.com/once"),
         ExecuteMode::Local,
     );
     assert!(matches!(
-        machine.step(ExecuteEvent::Start, &observer),
+        machine.step(ExecuteEvent::Start),
         ExecuteAction::Dispatch(_)
     ));
     let ok = make_response(StatusCode::OK, &[], b"done");
     assert!(matches!(
-        machine.step(ExecuteEvent::Dispatched(Ok(ok)), &observer),
-        ExecuteAction::Finish(Ok(_))
+        machine.step(ExecuteEvent::Dispatched(Ok(ok))),
+        ExecuteAction::Finish { result: Ok(_), .. }
     ));
     assert!(matches!(
-        machine.step(ExecuteEvent::Start, &observer),
-        ExecuteAction::Finish(Err(AioductError::Other(_)))
+        machine.step(ExecuteEvent::Start),
+        ExecuteAction::Finish {
+            result: Err(AioductError::Other(_)),
+            ..
+        }
     ));
 }
 
@@ -1287,7 +1265,6 @@ fn execute_machine_terminal_error_releases_retry_token_immediately_in_step() {
         1,
         Some(budget.clone()),
     ));
-    let observer = RecordingObserver::default();
 
     {
         let mut input = base_input(Method::GET, "https://example.com/expired-token");
@@ -1295,7 +1272,7 @@ fn execute_machine_terminal_error_releases_retry_token_immediately_in_step() {
         let mut machine =
             ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input, ExecuteMode::Send);
         assert!(matches!(
-            machine.step(ExecuteEvent::Start, &observer),
+            machine.step(ExecuteEvent::Start),
             ExecuteAction::Dispatch(_)
         ));
     }
@@ -1315,8 +1292,11 @@ fn execute_machine_terminal_error_releases_retry_token_immediately_in_step() {
     let mut machine =
         ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input, ExecuteMode::Send);
     assert!(matches!(
-        machine.step(ExecuteEvent::Start, &observer),
-        ExecuteAction::Finish(Err(AioductError::Timeout))
+        machine.step(ExecuteEvent::Start),
+        ExecuteAction::Finish {
+            result: Err(AioductError::Timeout),
+            ..
+        }
     ));
 
     // Even before `machine` is dropped, `Finish(Err)` releases `CoalescedRetryToken`
@@ -1354,23 +1334,26 @@ fn execute_machine_stale_if_error_honors_staleness_window_boundaries() {
 
     // 1a. 503 response drains body and falls back to CacheStaleIfError.
     let core = make_within_window_core();
-    let observer = RecordingObserver::default();
     let mut machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
         &core,
         base_input(Method::GET, "http://example.com/sie-window"),
         ExecuteMode::Local,
     );
     assert!(matches!(
-        machine.step(ExecuteEvent::Start, &observer),
+        machine.step(ExecuteEvent::Start),
         ExecuteAction::Dispatch(_)
     ));
     let err_503 = make_response(StatusCode::SERVICE_UNAVAILABLE, &[], b"unavailable");
     assert!(matches!(
-        machine.step(ExecuteEvent::Dispatched(Ok(err_503)), &observer),
-        ExecuteAction::DiscardBody(_)
+        machine.step(ExecuteEvent::Dispatched(Ok(err_503))),
+        ExecuteAction::DiscardBody(action)
+            if matches!(action.disposition, ResponseDisposition::StaleIfError)
     ));
-    match machine.step(ExecuteEvent::BodyDiscarded(Ok(11)), &observer) {
-        ExecuteAction::Finish(Ok(pending)) => {
+    match machine.step(ExecuteEvent::BodyDiscarded(Ok(11))) {
+        ExecuteAction::Finish {
+            result: Ok(pending),
+            observation: None,
+        } => {
             assert_eq!(pending.source, ResponseSource::CacheStaleIfError);
         }
         other => panic!(
@@ -1378,26 +1361,27 @@ fn execute_machine_stale_if_error_honors_staleness_window_boundaries() {
             action_name(&other)
         ),
     }
-    assert_eq!(observer.events(), vec!["disposition:0:503:StaleIfError"]);
 
     // 1b. Transport I/O error falls back to CacheStaleIfError.
     let core = make_within_window_core();
-    let observer = RecordingObserver::default();
     let mut machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
         &core,
         base_input(Method::GET, "http://example.com/sie-window"),
         ExecuteMode::Local,
     );
     assert!(matches!(
-        machine.step(ExecuteEvent::Start, &observer),
+        machine.step(ExecuteEvent::Start),
         ExecuteAction::Dispatch(_)
     ));
     let io_err = AioductError::Io(std::io::Error::new(
         std::io::ErrorKind::ConnectionReset,
         "reset",
     ));
-    match machine.step(ExecuteEvent::Dispatched(Err(io_err)), &observer) {
-        ExecuteAction::Finish(Ok(pending)) => {
+    match machine.step(ExecuteEvent::Dispatched(Err(io_err))) {
+        ExecuteAction::Finish {
+            result: Ok(pending),
+            ..
+        } => {
             assert_eq!(pending.source, ResponseSource::CacheStaleIfError);
         }
         other => panic!(
@@ -1429,21 +1413,23 @@ fn execute_machine_stale_if_error_honors_staleness_window_boundaries() {
         core
     };
 
-    // 2a. 503 returns Transport response directly with no DiscardBody and no StaleIfError event.
+    // 2a. 503 returns Transport response directly with no DiscardBody and no finish observation.
     let core = make_expired_window_core();
-    let observer = RecordingObserver::default();
     let mut machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
         &core,
         base_input(Method::GET, "http://example.com/sie-window"),
         ExecuteMode::Local,
     );
     assert!(matches!(
-        machine.step(ExecuteEvent::Start, &observer),
+        machine.step(ExecuteEvent::Start),
         ExecuteAction::Dispatch(_)
     ));
     let err_503 = make_response(StatusCode::SERVICE_UNAVAILABLE, &[], b"unavailable");
-    match machine.step(ExecuteEvent::Dispatched(Ok(err_503)), &observer) {
-        ExecuteAction::Finish(Ok(pending)) => {
+    match machine.step(ExecuteEvent::Dispatched(Ok(err_503))) {
+        ExecuteAction::Finish {
+            result: Ok(pending),
+            observation: None,
+        } => {
             assert_eq!(pending.source, ResponseSource::Transport);
             assert_eq!(pending.response.status(), StatusCode::SERVICE_UNAVAILABLE);
         }
@@ -1452,18 +1438,16 @@ fn execute_machine_stale_if_error_honors_staleness_window_boundaries() {
             action_name(&other)
         ),
     }
-    assert!(observer.events().is_empty());
 
     // 2b. Transport I/O error propagates as Finish(Err).
     let core = make_expired_window_core();
-    let observer = RecordingObserver::default();
     let mut machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
         &core,
         base_input(Method::GET, "http://example.com/sie-window"),
         ExecuteMode::Local,
     );
     assert!(matches!(
-        machine.step(ExecuteEvent::Start, &observer),
+        machine.step(ExecuteEvent::Start),
         ExecuteAction::Dispatch(_)
     ));
     let io_err = AioductError::Io(std::io::Error::new(
@@ -1471,8 +1455,11 @@ fn execute_machine_stale_if_error_honors_staleness_window_boundaries() {
         "reset",
     ));
     assert!(matches!(
-        machine.step(ExecuteEvent::Dispatched(Err(io_err)), &observer),
-        ExecuteAction::Finish(Err(AioductError::Io(_)))
+        machine.step(ExecuteEvent::Dispatched(Err(io_err))),
+        ExecuteAction::Finish {
+            result: Err(AioductError::Io(_)),
+            ..
+        }
     ));
 }
 
@@ -1588,7 +1575,6 @@ fn execute_machine_stale_cache_validators_do_not_leak_across_redirect() {
     );
     core.cache = Some(cache);
 
-    let observer = RecordingObserver::default();
     let mut machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
         &core,
         base_input(Method::GET, "http://example.com/old"),
@@ -1596,7 +1582,7 @@ fn execute_machine_stale_cache_validators_do_not_leak_across_redirect() {
     );
 
     // Hop 0 sends conditional If-None-Match generated by the cache.
-    let hop0 = match machine.step(ExecuteEvent::Start, &observer) {
+    let hop0 = match machine.step(ExecuteEvent::Start) {
         ExecuteAction::Dispatch(dispatch) => dispatch,
         other => panic!("expected hop0 Dispatch, got {}", action_name(&other)),
     };
@@ -1609,10 +1595,10 @@ fn execute_machine_stale_cache_validators_do_not_leak_across_redirect() {
         b"moved",
     );
     assert!(matches!(
-        machine.step(ExecuteEvent::Dispatched(Ok(redirect)), &observer),
+        machine.step(ExecuteEvent::Dispatched(Ok(redirect))),
         ExecuteAction::DiscardBody(_)
     ));
-    let hop1 = match machine.step(ExecuteEvent::BodyDiscarded(Ok(5)), &observer) {
+    let hop1 = match machine.step(ExecuteEvent::BodyDiscarded(Ok(5))) {
         ExecuteAction::Dispatch(dispatch) => dispatch,
         other => panic!("expected hop1 Dispatch, got {}", action_name(&other)),
     };
@@ -1632,12 +1618,11 @@ fn execute_machine_digest_retry_does_not_leak_content_digest_across_303_redirect
     input.body = Some(RequestBody::Buffered(Bytes::from_static(b"payload")));
     input.automatic_content_digest = true;
 
-    let observer = RecordingObserver::default();
     let mut machine =
         ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input, ExecuteMode::Local);
 
     // Hop 0 POST carries automatic Content-Digest.
-    let hop0 = match machine.step(ExecuteEvent::Start, &observer) {
+    let hop0 = match machine.step(ExecuteEvent::Start) {
         ExecuteAction::Dispatch(dispatch) => dispatch,
         other => panic!("expected hop0 Dispatch, got {}", action_name(&other)),
     };
@@ -1653,10 +1638,10 @@ fn execute_machine_digest_retry_does_not_leak_content_digest_across_303_redirect
         b"auth required",
     );
     assert!(matches!(
-        machine.step(ExecuteEvent::Dispatched(Ok(challenge)), &observer),
+        machine.step(ExecuteEvent::Dispatched(Ok(challenge))),
         ExecuteAction::DiscardBody(_)
     ));
-    let retry_dispatch = match machine.step(ExecuteEvent::BodyDiscarded(Ok(13)), &observer) {
+    let retry_dispatch = match machine.step(ExecuteEvent::BodyDiscarded(Ok(13))) {
         ExecuteAction::Dispatch(dispatch) => dispatch,
         other => panic!(
             "expected Digest retry Dispatch, got {}",
@@ -1678,10 +1663,10 @@ fn execute_machine_digest_retry_does_not_leak_content_digest_across_303_redirect
         b"see other",
     );
     assert!(matches!(
-        machine.step(ExecuteEvent::Dispatched(Ok(see_other)), &observer),
+        machine.step(ExecuteEvent::Dispatched(Ok(see_other))),
         ExecuteAction::DiscardBody(_)
     ));
-    let hop1 = match machine.step(ExecuteEvent::BodyDiscarded(Ok(9)), &observer) {
+    let hop1 = match machine.step(ExecuteEvent::BodyDiscarded(Ok(9))) {
         ExecuteAction::Dispatch(dispatch) => dispatch,
         other => panic!("expected hop1 Dispatch, got {}", action_name(&other)),
     };
@@ -1703,7 +1688,6 @@ fn execute_machine_replay_preserves_all_cookie_header_values_in_cache_request_he
         1,
         None,
     ));
-    let observer = RecordingObserver::default();
 
     // Attempt 0 records a FinalizedRequestSnapshot with multiple Cookie header values.
     let mut headers = HeaderMap::new();
@@ -1716,7 +1700,7 @@ fn execute_machine_replay_preserves_all_cookie_header_values_in_cache_request_he
     let mut machine =
         ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input, ExecuteMode::Local);
     assert!(matches!(
-        machine.step(ExecuteEvent::Start, &observer),
+        machine.step(ExecuteEvent::Start),
         ExecuteAction::Dispatch(_)
     ));
 
@@ -1726,7 +1710,7 @@ fn execute_machine_replay_preserves_all_cookie_header_values_in_cache_request_he
     replay_input.finalized_request = Some(&finalized);
     let mut replay_machine =
         ExecuteMachine::<_, crate::mode::SendMode>::new(&core, replay_input, ExecuteMode::Local);
-    let dispatch = match replay_machine.step(ExecuteEvent::Start, &observer) {
+    let dispatch = match replay_machine.step(ExecuteEvent::Start) {
         ExecuteAction::Dispatch(dispatch) => dispatch,
         other => panic!("expected replay Dispatch, got {}", action_name(&other)),
     };
@@ -1740,8 +1724,11 @@ fn execute_machine_replay_preserves_all_cookie_header_values_in_cache_request_he
     assert_eq!(wire_cookies, vec!["a=1", "b=2"]);
 
     let ok = make_response(StatusCode::OK, &[], b"ok");
-    let pending = match replay_machine.step(ExecuteEvent::Dispatched(Ok(ok)), &observer) {
-        ExecuteAction::Finish(Ok(pending)) => pending,
+    let pending = match replay_machine.step(ExecuteEvent::Dispatched(Ok(ok))) {
+        ExecuteAction::Finish {
+            result: Ok(pending),
+            ..
+        } => pending,
         other => panic!("expected Finish(Ok), got {}", action_name(&other)),
     };
     let processing = pending.processing.expect("transport response processing");
@@ -1804,7 +1791,6 @@ fn prepared_body_implements_body_with_exact_end_stream_size_hint_and_poll_frame(
 #[test]
 fn execute_machine_streaming_body_is_one_shot_and_rejects_automatic_content_digest() {
     let core = empty_core();
-    let observer = RecordingObserver::default();
     let finalized = Mutex::new(FinalizedRequestState::new(
         Method::POST,
         BodyReplayability::OneShot,
@@ -1820,7 +1806,7 @@ fn execute_machine_streaming_body_is_one_shot_and_rejects_automatic_content_dige
 
     let mut machine =
         ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input, ExecuteMode::Local);
-    let dispatch = match machine.step(ExecuteEvent::Start, &observer) {
+    let dispatch = match machine.step(ExecuteEvent::Start) {
         ExecuteAction::Dispatch(dispatch) => dispatch,
         other => panic!("expected Dispatch, got {}", action_name(&other)),
     };
@@ -1840,8 +1826,11 @@ fn execute_machine_streaming_body_is_one_shot_and_rejects_automatic_content_dige
     let mut machine =
         ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input, ExecuteMode::Local);
     assert!(matches!(
-        machine.step(ExecuteEvent::Start, &observer),
-        ExecuteAction::Finish(Err(AioductError::Unsupported(_)))
+        machine.step(ExecuteEvent::Start),
+        ExecuteAction::Finish {
+            result: Err(AioductError::Unsupported(_)),
+            ..
+        }
     ));
 }
 
@@ -1862,14 +1851,13 @@ fn execute_machine_replay_refreshes_cookie_jar_and_digest_nonce_count() {
         2,
         None,
     ));
-    let observer = RecordingObserver::default();
 
     // Attempt 0: sends sid=old, receives 401 Digest challenge, retries with nc=00000001.
     let mut input = base_input(Method::GET, "http://example.com/account");
     input.finalized_request = Some(&finalized);
     let mut machine =
         ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input, ExecuteMode::Local);
-    let hop0 = match machine.step(ExecuteEvent::Start, &observer) {
+    let hop0 = match machine.step(ExecuteEvent::Start) {
         ExecuteAction::Dispatch(dispatch) => dispatch,
         other => panic!("expected hop0 Dispatch, got {}", action_name(&other)),
     };
@@ -1884,10 +1872,10 @@ fn execute_machine_replay_refreshes_cookie_jar_and_digest_nonce_count() {
         b"challenge",
     );
     assert!(matches!(
-        machine.step(ExecuteEvent::Dispatched(Ok(challenge)), &observer),
+        machine.step(ExecuteEvent::Dispatched(Ok(challenge))),
         ExecuteAction::DiscardBody(_)
     ));
-    let auth_retry = match machine.step(ExecuteEvent::BodyDiscarded(Ok(9)), &observer) {
+    let auth_retry = match machine.step(ExecuteEvent::BodyDiscarded(Ok(9))) {
         ExecuteAction::Dispatch(dispatch) => dispatch,
         other => panic!(
             "expected Digest retry Dispatch, got {}",
@@ -1924,7 +1912,7 @@ fn execute_machine_replay_refreshes_cookie_jar_and_digest_nonce_count() {
     replay_input.finalized_request = Some(&finalized);
     let mut replay_machine =
         ExecuteMachine::<_, crate::mode::SendMode>::new(&core, replay_input, ExecuteMode::Local);
-    let replay_dispatch = match replay_machine.step(ExecuteEvent::Start, &observer) {
+    let replay_dispatch = match replay_machine.step(ExecuteEvent::Start) {
         ExecuteAction::Dispatch(dispatch) => dispatch,
         other => panic!("expected replay Dispatch, got {}", action_name(&other)),
     };
@@ -1953,8 +1941,11 @@ fn execute_machine_replay_refreshes_cookie_jar_and_digest_nonce_count() {
     );
 
     let ok = make_response(StatusCode::OK, &[], b"ok");
-    let pending = match replay_machine.step(ExecuteEvent::Dispatched(Ok(ok)), &observer) {
-        ExecuteAction::Finish(Ok(pending)) => pending,
+    let pending = match replay_machine.step(ExecuteEvent::Dispatched(Ok(ok))) {
+        ExecuteAction::Finish {
+            result: Ok(pending),
+            ..
+        } => pending,
         other => panic!("expected Finish(Ok), got {}", action_name(&other)),
     };
     let processing = pending.processing.expect("transport processing");
@@ -1963,8 +1954,6 @@ fn execute_machine_replay_refreshes_cookie_jar_and_digest_nonce_count() {
 
 #[test]
 fn execute_machine_digest_expired_deadline_and_guard_fallthroughs() {
-    let observer = RecordingObserver::default();
-
     // 1. Expired deadline before Digest drain -> Finish(Err(Timeout)) immediately, refunding permit.
     let mut core = empty_core();
     core.digest_auth = Some(DigestAuth::new("alice".into(), random_password()));
@@ -1981,7 +1970,7 @@ fn execute_machine_digest_expired_deadline_and_guard_fallthroughs() {
     let mut machine =
         ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input, ExecuteMode::Local);
     assert!(matches!(
-        machine.step(ExecuteEvent::Start, &observer),
+        machine.step(ExecuteEvent::Start),
         ExecuteAction::Dispatch(_)
     ));
     let challenge = make_response(
@@ -1993,8 +1982,11 @@ fn execute_machine_digest_expired_deadline_and_guard_fallthroughs() {
         b"auth",
     );
     assert!(matches!(
-        machine.step(ExecuteEvent::Dispatched(Ok(challenge)), &observer),
-        ExecuteAction::Finish(Err(AioductError::Timeout))
+        machine.step(ExecuteEvent::Dispatched(Ok(challenge))),
+        ExecuteAction::Finish {
+            result: Err(AioductError::Timeout),
+            ..
+        }
     ));
     assert!(budget.try_withdraw());
 
@@ -2007,7 +1999,7 @@ fn execute_machine_digest_expired_deadline_and_guard_fallthroughs() {
         ExecuteMode::Local,
     );
     assert!(matches!(
-        machine.step(ExecuteEvent::Start, &observer),
+        machine.step(ExecuteEvent::Start),
         ExecuteAction::Dispatch(_)
     ));
     let basic_401 = make_response(
@@ -2015,8 +2007,11 @@ fn execute_machine_digest_expired_deadline_and_guard_fallthroughs() {
         &[("www-authenticate", "Basic realm=\"api\"")],
         b"basic",
     );
-    match machine.step(ExecuteEvent::Dispatched(Ok(basic_401)), &observer) {
-        ExecuteAction::Finish(Ok(pending)) => {
+    match machine.step(ExecuteEvent::Dispatched(Ok(basic_401))) {
+        ExecuteAction::Finish {
+            result: Ok(pending),
+            ..
+        } => {
             assert_eq!(pending.response.status(), StatusCode::UNAUTHORIZED);
         }
         other => panic!("expected Finish(Ok 401), got {}", action_name(&other)),
@@ -2034,7 +2029,7 @@ fn execute_machine_digest_expired_deadline_and_guard_fallthroughs() {
     let mut machine =
         ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input, ExecuteMode::Local);
     assert!(matches!(
-        machine.step(ExecuteEvent::Start, &observer),
+        machine.step(ExecuteEvent::Start),
         ExecuteAction::Dispatch(_)
     ));
     let challenge = make_response(
@@ -2045,8 +2040,11 @@ fn execute_machine_digest_expired_deadline_and_guard_fallthroughs() {
         )],
         b"auth",
     );
-    match machine.step(ExecuteEvent::Dispatched(Ok(challenge)), &observer) {
-        ExecuteAction::Finish(Ok(pending)) => {
+    match machine.step(ExecuteEvent::Dispatched(Ok(challenge))) {
+        ExecuteAction::Finish {
+            result: Ok(pending),
+            ..
+        } => {
             assert_eq!(pending.response.status(), StatusCode::UNAUTHORIZED);
         }
         other => panic!("expected Finish(Ok 401), got {}", action_name(&other)),
@@ -2059,7 +2057,7 @@ fn execute_machine_digest_expired_deadline_and_guard_fallthroughs() {
     let mut machine =
         ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input, ExecuteMode::Local);
     assert!(matches!(
-        machine.step(ExecuteEvent::Start, &observer),
+        machine.step(ExecuteEvent::Start),
         ExecuteAction::Dispatch(_)
     ));
     let challenge = make_response(
@@ -2070,8 +2068,11 @@ fn execute_machine_digest_expired_deadline_and_guard_fallthroughs() {
         )],
         b"auth",
     );
-    match machine.step(ExecuteEvent::Dispatched(Ok(challenge)), &observer) {
-        ExecuteAction::Finish(Ok(pending)) => {
+    match machine.step(ExecuteEvent::Dispatched(Ok(challenge))) {
+        ExecuteAction::Finish {
+            result: Ok(pending),
+            ..
+        } => {
             assert_eq!(pending.response.status(), StatusCode::UNAUTHORIZED);
         }
         other => panic!("expected Finish(Ok 401), got {}", action_name(&other)),
@@ -2080,8 +2081,6 @@ fn execute_machine_digest_expired_deadline_and_guard_fallthroughs() {
 
 #[test]
 fn execute_machine_signing_prepare_error_send_deadline_symmetry_redirect_error_and_handoff() {
-    let observer = RecordingObserver::default();
-
     // 1. Signing prepare error (missing required header component) -> Finish(Err).
     let mut core = empty_core();
     let config =
@@ -2100,8 +2099,11 @@ fn execute_machine_signing_prepare_error_send_deadline_symmetry_redirect_error_a
         ExecuteMode::Local,
     );
     assert!(matches!(
-        machine.step(ExecuteEvent::Start, &observer),
-        ExecuteAction::Finish(Err(AioductError::MessageSignature(_)))
+        machine.step(ExecuteEvent::Start),
+        ExecuteAction::Finish {
+            result: Err(AioductError::MessageSignature(_)),
+            ..
+        }
     ));
 
     // 2. Send-mode normal initial signing emits deadline: None (symmetric with Local),
@@ -2124,7 +2126,7 @@ fn execute_machine_signing_prepare_error_send_deadline_symmetry_redirect_error_a
     input.finalized_request = Some(&finalized);
     let mut machine =
         ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input, ExecuteMode::Send);
-    let sig = match machine.step(ExecuteEvent::Start, &observer) {
+    let sig = match machine.step(ExecuteEvent::Start) {
         ExecuteAction::SignRequest(action) => {
             assert!(
                 action.deadline.is_none(),
@@ -2136,7 +2138,7 @@ fn execute_machine_signing_prepare_error_send_deadline_symmetry_redirect_error_a
     };
     let signed = sig.sign_local().now_or_never().unwrap();
     assert!(matches!(
-        machine.step(ExecuteEvent::Signed(signed), &observer),
+        machine.step(ExecuteEvent::Signed(signed)),
         ExecuteAction::Dispatch(_)
     ));
 
@@ -2153,7 +2155,7 @@ fn execute_machine_signing_prepare_error_send_deadline_symmetry_redirect_error_a
     let mut recovery_machine =
         ExecuteMachine::<_, crate::mode::SendMode>::new(&core, recovery_input, ExecuteMode::Send);
     assert!(matches!(
-        recovery_machine.step(ExecuteEvent::Start, &observer),
+        recovery_machine.step(ExecuteEvent::Start),
         ExecuteAction::SignRequest(action) if action.deadline.is_some()
     ));
 
@@ -2166,7 +2168,7 @@ fn execute_machine_signing_prepare_error_send_deadline_symmetry_redirect_error_a
         ExecuteMode::Local,
     );
     assert!(matches!(
-        machine.step(ExecuteEvent::Start, &observer),
+        machine.step(ExecuteEvent::Start),
         ExecuteAction::Dispatch(_)
     ));
     let downgrade = make_response(
@@ -2175,8 +2177,11 @@ fn execute_machine_signing_prepare_error_send_deadline_symmetry_redirect_error_a
         b"downgrade",
     );
     assert!(matches!(
-        machine.step(ExecuteEvent::Dispatched(Ok(downgrade)), &observer),
-        ExecuteAction::Finish(Err(AioductError::HttpsOnly(_)))
+        machine.step(ExecuteEvent::Dispatched(Ok(downgrade))),
+        ExecuteAction::Finish {
+            result: Err(AioductError::HttpsOnly(_)),
+            ..
+        }
     ));
 
     // 4. awaiting_handoff is true for 101 Switching Protocols and CONNECT 200 OK, false for GET 200 OK.
@@ -2192,12 +2197,15 @@ fn execute_machine_signing_prepare_error_send_deadline_symmetry_redirect_error_a
             ExecuteMode::Local,
         );
         assert!(matches!(
-            machine.step(ExecuteEvent::Start, &observer),
+            machine.step(ExecuteEvent::Start),
             ExecuteAction::Dispatch(_)
         ));
         let resp = make_response(status, &[], b"");
-        match machine.step(ExecuteEvent::Dispatched(Ok(resp)), &observer) {
-            ExecuteAction::Finish(Ok(pending)) => {
+        match machine.step(ExecuteEvent::Dispatched(Ok(resp))) {
+            ExecuteAction::Finish {
+                result: Ok(pending),
+                ..
+            } => {
                 assert_eq!(pending.awaiting_handoff, expected_handoff);
             }
             other => panic!("expected Finish(Ok), got {}", action_name(&other)),
@@ -2206,7 +2214,7 @@ fn execute_machine_signing_prepare_error_send_deadline_symmetry_redirect_error_a
 }
 
 #[test]
-fn request_flow_decompress_head_skip_store_cached_response_and_none_observer() {
+fn request_flow_decompress_head_skip_and_store_cached_response() {
     let mut core = empty_core();
 
     // 1. decompress_response_if_needed skips HEAD and no_decompression=true, preserving headers.
@@ -2290,54 +2298,6 @@ fn request_flow_decompress_head_skip_store_cached_response_and_none_observer() {
         cache.lookup(&Method::GET, &uri, &HeaderMap::new()),
         CacheLookup::Fresh(_)
     ));
-
-    // 3. Option<&RecordingObserver>::None covers AttemptExecutionObserver None arms
-    //    (response_disposition, stop_cleanup, failed).
-    let none_observer: Option<&RecordingObserver> = None;
-    let stale_uri: Uri = "http://example.com/none-obs".parse().unwrap();
-    let mut stale_headers = HeaderMap::new();
-    stale_headers.insert(CACHE_CONTROL, HeaderValue::from_static("max-age=0"));
-    stale_headers.insert(ETAG, HeaderValue::from_static("\"v1\""));
-    cache.store(
-        &Method::GET,
-        &stale_uri,
-        StatusCode::OK,
-        &stale_headers,
-        &Bytes::from_static(b"stale"),
-        &HeaderMap::new(),
-    );
-
-    let mut machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
-        &core,
-        base_input(Method::GET, "http://example.com/none-obs"),
-        ExecuteMode::Local,
-    );
-    assert!(matches!(
-        machine.step(ExecuteEvent::Start, &none_observer),
-        ExecuteAction::Dispatch(_)
-    ));
-    let not_modified = make_response(StatusCode::NOT_MODIFIED, &[], b"");
-    assert!(matches!(
-        machine.step(ExecuteEvent::Dispatched(Ok(not_modified)), &none_observer),
-        ExecuteAction::Finish(Ok(pending)) if pending.source == ResponseSource::CacheRevalidated
-    ));
-
-    let mut fail_machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
-        &core,
-        base_input(Method::GET, "http://example.com/none-obs-err"),
-        ExecuteMode::Local,
-    );
-    assert!(matches!(
-        fail_machine.step(ExecuteEvent::Start, &none_observer),
-        ExecuteAction::Dispatch(_)
-    ));
-    assert!(matches!(
-        fail_machine.step(
-            ExecuteEvent::Dispatched(Err(AioductError::Timeout)),
-            &none_observer
-        ),
-        ExecuteAction::Finish(Err(AioductError::Timeout))
-    ));
 }
 
 #[test]
@@ -2357,7 +2317,6 @@ fn execute_machine_bypass_cache_strips_hop_by_hop_headers_and_preserves_explicit
     );
     core.cache = Some(cache);
 
-    let observer = RecordingObserver::default();
     let mut headers = HeaderMap::new();
     headers.insert(TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
     headers.insert(CONTENT_LENGTH, HeaderValue::from_static("42"));
@@ -2368,7 +2327,7 @@ fn execute_machine_bypass_cache_strips_hop_by_hop_headers_and_preserves_explicit
 
     let mut machine =
         ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input, ExecuteMode::Local);
-    let dispatch = match machine.step(ExecuteEvent::Start, &observer) {
+    let dispatch = match machine.step(ExecuteEvent::Start) {
         ExecuteAction::Dispatch(dispatch) => dispatch,
         other => panic!(
             "expected Dispatch when bypass_cache=true, got {}",
@@ -2390,7 +2349,6 @@ fn execute_machine_coalesced_retry_dispatch_is_cleared_across_redirect() {
         1,
         Some(budget),
     ));
-    let observer = RecordingObserver::default();
 
     // Attempt 0 records a finalized snapshot.
     let mut input0 = base_input(Method::GET, "https://example.com/hop0");
@@ -2398,7 +2356,7 @@ fn execute_machine_coalesced_retry_dispatch_is_cleared_across_redirect() {
     let mut machine0 =
         ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input0, ExecuteMode::Send);
     assert!(matches!(
-        machine0.step(ExecuteEvent::Start, &observer),
+        machine0.step(ExecuteEvent::Start),
         ExecuteAction::Dispatch(_)
     ));
 
@@ -2415,7 +2373,7 @@ fn execute_machine_coalesced_retry_dispatch_is_cleared_across_redirect() {
     input1.finalized_request = Some(&finalized);
     let mut machine1 =
         ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input1, ExecuteMode::Send);
-    let hop0 = match machine1.step(ExecuteEvent::Start, &observer) {
+    let hop0 = match machine1.step(ExecuteEvent::Start) {
         ExecuteAction::Dispatch(dispatch) => dispatch,
         other => panic!("expected coalesced Dispatch, got {}", action_name(&other)),
     };
@@ -2428,10 +2386,10 @@ fn execute_machine_coalesced_retry_dispatch_is_cleared_across_redirect() {
         b"moved",
     );
     assert!(matches!(
-        machine1.step(ExecuteEvent::Dispatched(Ok(redirect)), &observer),
+        machine1.step(ExecuteEvent::Dispatched(Ok(redirect))),
         ExecuteAction::DiscardBody(_)
     ));
-    let hop1 = match machine1.step(ExecuteEvent::BodyDiscarded(Ok(5)), &observer) {
+    let hop1 = match machine1.step(ExecuteEvent::BodyDiscarded(Ok(5))) {
         ExecuteAction::Dispatch(dispatch) => dispatch,
         other => panic!("expected hop1 Dispatch, got {}", action_name(&other)),
     };
@@ -2448,14 +2406,13 @@ fn execute_machine_unauthorizable_digest_challenge_returns_401_directly() {
     // Control characters in username make `HeaderValue::from_str` fail inside
     // `can_authorize_prepared` even after `prepare_challenge` parses the challenge.
     core.digest_auth = Some(DigestAuth::new("alice\r\n".into(), random_password()));
-    let observer = RecordingObserver::default();
     let mut machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
         &core,
         base_input(Method::GET, "http://example.com/unauthorizable-digest"),
         ExecuteMode::Local,
     );
     assert!(matches!(
-        machine.step(ExecuteEvent::Start, &observer),
+        machine.step(ExecuteEvent::Start),
         ExecuteAction::Dispatch(_)
     ));
     let challenge = make_response(
@@ -2466,8 +2423,11 @@ fn execute_machine_unauthorizable_digest_challenge_returns_401_directly() {
         )],
         b"unauthorizable",
     );
-    match machine.step(ExecuteEvent::Dispatched(Ok(challenge)), &observer) {
-        ExecuteAction::Finish(Ok(pending)) => {
+    match machine.step(ExecuteEvent::Dispatched(Ok(challenge))) {
+        ExecuteAction::Finish {
+            result: Ok(pending),
+            ..
+        } => {
             assert_eq!(pending.response.status(), StatusCode::UNAUTHORIZED);
         }
         other => panic!("expected Finish(Ok 401), got {}", action_name(&other)),
@@ -2494,15 +2454,13 @@ fn execute_machine_deferred_defaults_apply_and_materialize_on_redirect() {
     core.default_headers_with_accept_encoding = with_ae;
     core.default_headers_has_framing = has_framing;
 
-    let observer = RecordingObserver::default();
-
     // 1. Fresh POST with empty caller headers: deferred defaults populate wire
     //    headers, include Accept-Encoding, and still strip framing headers.
     let mut input = base_input(Method::POST, "http://origin.example/submit");
     input.body = Some(RequestBody::from("payload"));
     let mut machine =
         ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input, ExecuteMode::Local);
-    let hop0 = match machine.step(ExecuteEvent::Start, &observer) {
+    let hop0 = match machine.step(ExecuteEvent::Start) {
         ExecuteAction::Dispatch(dispatch) => dispatch,
         other => panic!("expected hop0 Dispatch, got {}", action_name(&other)),
     };
@@ -2530,10 +2488,10 @@ fn execute_machine_deferred_defaults_apply_and_materialize_on_redirect() {
         b"moved",
     );
     assert!(matches!(
-        machine.step(ExecuteEvent::Dispatched(Ok(redirect)), &observer),
+        machine.step(ExecuteEvent::Dispatched(Ok(redirect))),
         ExecuteAction::DiscardBody(_)
     ));
-    let hop1 = match machine.step(ExecuteEvent::BodyDiscarded(Ok(5)), &observer) {
+    let hop1 = match machine.step(ExecuteEvent::BodyDiscarded(Ok(5))) {
         ExecuteAction::Dispatch(dispatch) => dispatch,
         other => panic!("expected hop1 Dispatch, got {}", action_name(&other)),
     };
@@ -2551,7 +2509,7 @@ fn execute_machine_deferred_defaults_apply_and_materialize_on_redirect() {
     no_decomp_input.no_decompression = true;
     let mut machine =
         ExecuteMachine::<_, crate::mode::SendMode>::new(&core, no_decomp_input, ExecuteMode::Local);
-    let dispatch = match machine.step(ExecuteEvent::Start, &observer) {
+    let dispatch = match machine.step(ExecuteEvent::Start) {
         ExecuteAction::Dispatch(dispatch) => dispatch,
         other => panic!("expected Dispatch, got {}", action_name(&other)),
     };
@@ -2591,7 +2549,6 @@ fn execute_machine_moves_custom_headers_when_redirects_disabled_and_skips_unused
     core.default_headers_with_accept_encoding = with_ae;
     core.default_headers_has_framing = has_framing;
 
-    let observer = RecordingObserver::default();
     let mut input = base_input(Method::GET, "http://origin.example/item");
     input.headers.insert(
         HeaderName::from_static("x-custom"),
@@ -2603,7 +2560,7 @@ fn execute_machine_moves_custom_headers_when_redirects_disabled_and_skips_unused
 
     let mut machine =
         ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input, ExecuteMode::Local);
-    let dispatch = match machine.step(ExecuteEvent::Start, &observer) {
+    let dispatch = match machine.step(ExecuteEvent::Start) {
         ExecuteAction::Dispatch(dispatch) => dispatch,
         other => panic!("expected Dispatch, got {}", action_name(&other)),
     };
@@ -2615,8 +2572,11 @@ fn execute_machine_moves_custom_headers_when_redirects_disabled_and_skips_unused
     assert!(!dispatch.request.headers().contains_key(CONTENT_LENGTH));
 
     let ok = make_response(StatusCode::OK, &[], b"plain");
-    let pending = match machine.step(ExecuteEvent::Dispatched(Ok(ok)), &observer) {
-        ExecuteAction::Finish(Ok(pending)) => pending,
+    let pending = match machine.step(ExecuteEvent::Dispatched(Ok(ok))) {
+        ExecuteAction::Finish {
+            result: Ok(pending),
+            ..
+        } => pending,
         other => panic!("expected Finish(Ok), got {}", action_name(&other)),
     };
     assert!(
@@ -2627,8 +2587,6 @@ fn execute_machine_moves_custom_headers_when_redirects_disabled_and_skips_unused
 
 #[test]
 fn execute_machine_emits_response_processing_only_when_needed() {
-    let observer = RecordingObserver::default();
-
     // 1. Read timeout requires ResponseProcessing.
     let core = empty_core();
     let mut input = base_input(Method::GET, "http://origin.example/rt");
@@ -2636,14 +2594,18 @@ fn execute_machine_emits_response_processing_only_when_needed() {
     let mut machine =
         ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input, ExecuteMode::Local);
     assert!(matches!(
-        machine.step(ExecuteEvent::Start, &observer),
+        machine.step(ExecuteEvent::Start),
         ExecuteAction::Dispatch(_)
     ));
-    let pending = match machine.step(
-        ExecuteEvent::Dispatched(Ok(make_response(StatusCode::OK, &[], b"ok"))),
-        &observer,
-    ) {
-        ExecuteAction::Finish(Ok(pending)) => pending,
+    let pending = match machine.step(ExecuteEvent::Dispatched(Ok(make_response(
+        StatusCode::OK,
+        &[],
+        b"ok",
+    )))) {
+        ExecuteAction::Finish {
+            result: Ok(pending),
+            ..
+        } => pending,
         other => panic!("expected Finish(Ok), got {}", action_name(&other)),
     };
     assert!(pending.processing.is_some());
@@ -2657,14 +2619,18 @@ fn execute_machine_emits_response_processing_only_when_needed() {
         ExecuteMode::Local,
     );
     assert!(matches!(
-        machine.step(ExecuteEvent::Start, &observer),
+        machine.step(ExecuteEvent::Start),
         ExecuteAction::Dispatch(_)
     ));
-    let pending = match machine.step(
-        ExecuteEvent::Dispatched(Ok(make_response(StatusCode::OK, &[], b"ok"))),
-        &observer,
-    ) {
-        ExecuteAction::Finish(Ok(pending)) => pending,
+    let pending = match machine.step(ExecuteEvent::Dispatched(Ok(make_response(
+        StatusCode::OK,
+        &[],
+        b"ok",
+    )))) {
+        ExecuteAction::Finish {
+            result: Ok(pending),
+            ..
+        } => pending,
         other => panic!("expected Finish(Ok), got {}", action_name(&other)),
     };
     assert!(pending.processing.is_some());
@@ -2678,14 +2644,18 @@ fn execute_machine_emits_response_processing_only_when_needed() {
         ExecuteMode::Local,
     );
     assert!(matches!(
-        machine.step(ExecuteEvent::Start, &observer),
+        machine.step(ExecuteEvent::Start),
         ExecuteAction::Dispatch(_)
     ));
-    let pending = match machine.step(
-        ExecuteEvent::Dispatched(Ok(make_response(StatusCode::OK, &[], b"ok"))),
-        &observer,
-    ) {
-        ExecuteAction::Finish(Ok(pending)) => pending,
+    let pending = match machine.step(ExecuteEvent::Dispatched(Ok(make_response(
+        StatusCode::OK,
+        &[],
+        b"ok",
+    )))) {
+        ExecuteAction::Finish {
+            result: Ok(pending),
+            ..
+        } => pending,
         other => panic!("expected Finish(Ok), got {}", action_name(&other)),
     };
     assert!(pending.processing.is_some());
@@ -2698,14 +2668,18 @@ fn execute_machine_emits_response_processing_only_when_needed() {
         ExecuteMode::Local,
     );
     assert!(matches!(
-        machine.step(ExecuteEvent::Start, &observer),
+        machine.step(ExecuteEvent::Start),
         ExecuteAction::Dispatch(_)
     ));
-    let pending = match machine.step(
-        ExecuteEvent::Dispatched(Ok(make_response(StatusCode::OK, &[], b"ok"))),
-        &observer,
-    ) {
-        ExecuteAction::Finish(Ok(pending)) => pending,
+    let pending = match machine.step(ExecuteEvent::Dispatched(Ok(make_response(
+        StatusCode::OK,
+        &[],
+        b"ok",
+    )))) {
+        ExecuteAction::Finish {
+            result: Ok(pending),
+            ..
+        } => pending,
         other => panic!("expected Finish(Ok), got {}", action_name(&other)),
     };
     assert!(pending.processing.is_none());
@@ -2721,12 +2695,15 @@ fn execute_machine_emits_response_processing_only_when_needed() {
             ExecuteMode::Local,
         );
         assert!(matches!(
-            machine.step(ExecuteEvent::Start, &observer),
+            machine.step(ExecuteEvent::Start),
             ExecuteAction::Dispatch(_)
         ));
         let gz_resp = make_response(StatusCode::OK, &[(CONTENT_ENCODING.as_str(), "gzip")], b"x");
-        let pending = match machine.step(ExecuteEvent::Dispatched(Ok(gz_resp)), &observer) {
-            ExecuteAction::Finish(Ok(pending)) => pending,
+        let pending = match machine.step(ExecuteEvent::Dispatched(Ok(gz_resp))) {
+            ExecuteAction::Finish {
+                result: Ok(pending),
+                ..
+            } => pending,
             other => panic!("expected Finish(Ok), got {}", action_name(&other)),
         };
         assert!(pending.processing.is_some());
@@ -2737,12 +2714,15 @@ fn execute_machine_emits_response_processing_only_when_needed() {
             ExecuteMode::Local,
         );
         assert!(matches!(
-            head_machine.step(ExecuteEvent::Start, &observer),
+            head_machine.step(ExecuteEvent::Start),
             ExecuteAction::Dispatch(_)
         ));
         let gz_head = make_response(StatusCode::OK, &[(CONTENT_ENCODING.as_str(), "gzip")], b"");
-        let pending = match head_machine.step(ExecuteEvent::Dispatched(Ok(gz_head)), &observer) {
-            ExecuteAction::Finish(Ok(pending)) => pending,
+        let pending = match head_machine.step(ExecuteEvent::Dispatched(Ok(gz_head))) {
+            ExecuteAction::Finish {
+                result: Ok(pending),
+                ..
+            } => pending,
             other => panic!("expected Finish(Ok), got {}", action_name(&other)),
         };
         assert!(pending.processing.is_none());
@@ -2755,13 +2735,15 @@ fn execute_machine_emits_response_processing_only_when_needed() {
             ExecuteMode::Local,
         );
         assert!(matches!(
-            no_decomp_machine.step(ExecuteEvent::Start, &observer),
+            no_decomp_machine.step(ExecuteEvent::Start),
             ExecuteAction::Dispatch(_)
         ));
         let gz_resp = make_response(StatusCode::OK, &[(CONTENT_ENCODING.as_str(), "gzip")], b"x");
-        let pending = match no_decomp_machine.step(ExecuteEvent::Dispatched(Ok(gz_resp)), &observer)
-        {
-            ExecuteAction::Finish(Ok(pending)) => pending,
+        let pending = match no_decomp_machine.step(ExecuteEvent::Dispatched(Ok(gz_resp))) {
+            ExecuteAction::Finish {
+                result: Ok(pending),
+                ..
+            } => pending,
             other => panic!("expected Finish(Ok), got {}", action_name(&other)),
         };
         assert!(pending.processing.is_none());
@@ -2784,7 +2766,7 @@ fn action_name(action: &ExecuteAction) -> &'static str {
         ExecuteAction::SignRequest(_) => "SignRequest",
         ExecuteAction::Dispatch(_) => "Dispatch",
         ExecuteAction::DiscardBody(_) => "DiscardBody",
-        ExecuteAction::Finish(Ok(_)) => "Finish(Ok)",
-        ExecuteAction::Finish(Err(_)) => "Finish(Err)",
+        ExecuteAction::Finish { result: Ok(_), .. } => "Finish(Ok)",
+        ExecuteAction::Finish { result: Err(_), .. } => "Finish(Err)",
     }
 }

@@ -969,6 +969,5 @@ impl Observer for NoopObserver {
 mod continuation;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use continuation::{
-    AcquisitionPhases, AttemptDispatchObserver, AttemptExecutionObserver, AttemptObserver,
-    RequestAttemptCounter, RequestObservationHandle,
+    AcquisitionPhases, AttemptObserver, RequestAttemptCounter, RequestObservationHandle,
 };

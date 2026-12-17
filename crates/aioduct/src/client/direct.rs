@@ -8,13 +8,14 @@ use std::pin::pin;
 use http::Uri;
 use http::uri::Scheme;
 
+use super::connection_lifecycle::{observe_pool_lookup_result, observe_pool_lookup_start};
 use super::dispatch_machine::{
     DirectConnectAction, DirectConnectEvent, DirectConnectMachine, DirectDialTarget,
-    DirectOriginProtocol, configure_tcp_socket, finalize_direct_connection,
-    observe_pool_lookup_result, observe_pool_lookup_start, select_direct_protocol,
+    DirectOriginProtocol, finalize_direct_connection, select_direct_protocol,
 };
+use super::proxy_connect::configure_proxy_socket;
 use super::tcp_dial::TcpMode;
-use super::{ConnectionDeadline, DispatchDeadline, HttpEngine};
+use super::{ConnectionDeadline, DispatchDeadline, HttpEngine, HttpEngineCore};
 use crate::AioductError;
 use crate::h2c_probe::{H2cProbeKey, H2cProbeToken};
 use crate::mode::{ExecutionMode, LocalMode, SendMode};
@@ -27,7 +28,22 @@ use crate::pool::{
     TcpAdmission, TcpFailover, TcpReuse,
 };
 use crate::proxy::ProxyDestination;
-use crate::runtime::{ConnectorLocal, ConnectorSend, RuntimeCompletion, RuntimeLocal, RuntimePoll};
+use crate::runtime::{
+    ConnectorLocal, ConnectorSend, RuntimeCompletion, RuntimeLocal, RuntimePoll, SocketConfig,
+};
+
+/// Apply configured TCP socket options (interface binding, keepalive, fast open)
+/// to a newly dialed direct TCP stream, attaching `remote_addr` on failure.
+fn configure_tcp_socket<B, S>(
+    core: &HttpEngineCore<B>,
+    stream: &S,
+    remote_addr: SocketAddr,
+) -> Result<(), AioductError>
+where
+    S: SocketConfig,
+{
+    configure_proxy_socket(core, stream).map_err(|error| error.with_remote_addr(remote_addr))
+}
 
 pub(super) trait DirectMode<R, C, O>: TcpMode<R, C> {
     async fn establish(
@@ -189,7 +205,7 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
             reuse,
             auto_h1: route.auto_h1_owner.filter(|_| reuse),
         };
-        observe_pool_lookup_start(reuse, &route.observer);
+        observe_pool_lookup_start(reuse, route.observer);
         let admitted = self
             .core
             .pool
@@ -198,7 +214,7 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
         observe_pool_lookup_result(
             reuse,
             matches!(admitted, Ok(TcpAdmission::Reuse(_))),
-            &route.observer,
+            route.observer,
         );
         let admitted = admitted?;
         deadline.check()?;
@@ -457,5 +473,182 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
             establishment.result(&result);
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::collections::HashSet;
+    use std::io;
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use http::HeaderMap;
+
+    use crate::address_family::AddressFamily;
+    use crate::decompress::AcceptEncoding;
+    use crate::h2c_probe::H2cProbeCache;
+    use crate::pool::ConnectionPool;
+    use crate::redirect::RedirectPolicy;
+    use crate::runtime::SocketConfig;
+
+    use super::{HttpEngineCore, configure_tcp_socket};
+
+    type KeepaliveCall = (Duration, Option<Duration>, Option<u32>);
+
+    #[derive(Default)]
+    struct MockSocketConfig {
+        keepalive_calls: RefCell<Vec<KeepaliveCall>>,
+        fast_open_calls: RefCell<usize>,
+        fail_keepalive: bool,
+        fail_fast_open: bool,
+        #[cfg(target_os = "linux")]
+        bind_device_calls: RefCell<Vec<String>>,
+        #[cfg(target_os = "linux")]
+        fail_bind_device: bool,
+    }
+
+    impl SocketConfig for MockSocketConfig {
+        fn set_keepalive(
+            &self,
+            time: Duration,
+            interval: Option<Duration>,
+            retries: Option<u32>,
+        ) -> io::Result<()> {
+            self.keepalive_calls
+                .borrow_mut()
+                .push((time, interval, retries));
+            if self.fail_keepalive {
+                return Err(io::Error::other("keepalive failed"));
+            }
+            Ok(())
+        }
+
+        #[cfg(target_os = "linux")]
+        fn bind_device(&self, interface: &str) -> io::Result<()> {
+            self.bind_device_calls
+                .borrow_mut()
+                .push(interface.to_owned());
+            if self.fail_bind_device {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "bind_device failed",
+                ));
+            }
+            Ok(())
+        }
+
+        fn set_fast_open(&self) -> io::Result<()> {
+            *self.fast_open_calls.borrow_mut() += 1;
+            if self.fail_fast_open {
+                return Err(io::Error::other("tfo unsupported"));
+            }
+            Ok(())
+        }
+    }
+
+    fn empty_core() -> HttpEngineCore<()> {
+        HttpEngineCore {
+            pool: ConnectionPool::new(),
+            base_url: None,
+            address_family: AddressFamily::default(),
+            redirect_policy: RedirectPolicy::default(),
+            timeout: None,
+            connect_timeout: None,
+            read_timeout: None,
+            write_timeout: None,
+            tcp_keepalive: None,
+            tcp_keepalive_interval: None,
+            tcp_keepalive_retries: None,
+            local_address: None,
+            #[cfg(target_os = "linux")]
+            interface: None,
+            #[cfg(unix)]
+            unix_socket: None,
+            https_only: false,
+            referer: false,
+            no_connection_reuse: false,
+            tcp_fast_open: false,
+            accept_encoding: AcceptEncoding::default(),
+            accept_encoding_header: None,
+            default_headers: Arc::new(HeaderMap::new()),
+            default_headers_with_accept_encoding: Arc::new(HeaderMap::new()),
+            default_headers_has_framing: false,
+            retry: None,
+            cookie_jar: None,
+            proxy: None,
+            proxy_chain: None,
+            client_side_load_balancing: false,
+            resolver: None,
+            auto_tune: None,
+            http2: None,
+            netrc: None,
+            rate_limiter: None,
+            bandwidth_limiter: None,
+            digest_auth: None,
+            message_signature: None,
+            automatic_content_digest: false,
+            cache: None,
+            hsts: None,
+            h2c_probe_cache: H2cProbeCache::new(),
+            connection_coalescing: false,
+            sensitive_headers: HashSet::new(),
+            #[cfg(feature = "rustls")]
+            tls: None,
+            #[cfg(all(feature = "http3", feature = "rustls"))]
+            h3_endpoint: None,
+            #[cfg(all(feature = "http3", feature = "rustls"))]
+            prefer_h3: false,
+            #[cfg(all(feature = "http3", feature = "rustls"))]
+            alt_svc_cache: crate::alt_svc::AltSvcCache::new(),
+        }
+    }
+
+    #[test]
+    fn configure_tcp_socket_forwards_options_ignores_tfo_and_attaches_remote_addr() {
+        let mut core = empty_core();
+        let remote: SocketAddr = "192.0.2.50:443".parse().unwrap();
+        core.tcp_keepalive = Some(Duration::from_secs(30));
+        core.tcp_keepalive_interval = Some(Duration::from_secs(10));
+        core.tcp_keepalive_retries = Some(3);
+        core.tcp_fast_open = true;
+
+        let ok_sock = MockSocketConfig {
+            fail_fast_open: true,
+            ..Default::default()
+        };
+        configure_tcp_socket(&core, &ok_sock, remote).expect("TFO failure is ignored");
+        assert_eq!(
+            ok_sock.keepalive_calls.borrow().as_slice(),
+            &[(
+                Duration::from_secs(30),
+                Some(Duration::from_secs(10)),
+                Some(3)
+            )]
+        );
+        assert_eq!(*ok_sock.fast_open_calls.borrow(), 1);
+
+        let bad_keepalive = MockSocketConfig {
+            fail_keepalive: true,
+            ..Default::default()
+        };
+        let err = configure_tcp_socket(&core, &bad_keepalive, remote)
+            .expect_err("keepalive failure must propagate");
+        assert_eq!(err.remote_addr(), Some(remote));
+
+        #[cfg(target_os = "linux")]
+        {
+            core.interface = Some("eth0".to_owned());
+            let bad_bind = MockSocketConfig {
+                fail_bind_device: true,
+                ..Default::default()
+            };
+            let err = configure_tcp_socket(&core, &bad_bind, remote)
+                .expect_err("bind_device failure must propagate");
+            assert_eq!(err.remote_addr(), Some(remote));
+            assert_eq!(bad_bind.bind_device_calls.borrow().as_slice(), &["eth0"]);
+        }
     }
 }
