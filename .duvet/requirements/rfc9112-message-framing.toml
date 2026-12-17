@@ -3,6 +3,42 @@
 # References point directly to the vendored canonical RFC text in references/rfc/.
 
 [[spec]]
+target = "references/rfc/rfc9112.txt#section-2.2"
+level = "MUST"
+quote = '''
+A sender MUST NOT generate a bare CR (a CR character not immediately
+followed by LF) within any protocol elements other than the content.
+A recipient of such a bare CR MUST consider that element to be
+invalid or replace each bare CR with SP before processing the element
+or forwarding the message.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9112.txt#section-2.2"
+level = "MUST"
+quote = '''
+A recipient that receives whitespace between the start-line and the
+first header field MUST either reject the message as invalid or
+consume each whitespace-preceded line without further processing of
+it (i.e., ignore the entire line, along with any subsequent lines
+preceded by whitespace, until a properly formed header field is
+received or the header section is terminated).
+'''
+
+# Normative response status-line syntax (first line of a response message;
+# clients MUST NOT skip leading empty lines before the status-line).
+[[spec]]
+target = "references/rfc/rfc9112.txt#section-4"
+quote = '''
+The first line of a response message is the status-line, consisting
+of the protocol version, a space (SP), the status code, and another
+space and ending with an OPTIONAL textual phrase describing the
+status code.
+
+  status-line = HTTP-version SP status-code SP [ reason-phrase ]
+'''
+
+[[spec]]
 target = "references/rfc/rfc9112.txt#section-6.1"
 level = "MUST"
 quote = '''

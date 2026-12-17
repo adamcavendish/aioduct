@@ -1688,6 +1688,19 @@ SPECIFICATION: references/rfc/rfc9111.txt
     TEXT[!MUST,implementation,test]:    the Expires header field.
 
 SPECIFICATION: references/rfc/rfc9112.txt
+  SECTION: [Message Parsing](#section-2.2)
+    TEXT[!MUST,implementation,test]:    A sender MUST NOT generate a bare CR (a CR character not immediately
+    TEXT[!MUST,implementation,test]:    followed by LF) within any protocol elements other than the content.
+    TEXT[!MUST,implementation,test]:    A recipient of such a bare CR MUST consider that element to be
+    TEXT[!MUST,implementation,test]:    invalid or replace each bare CR with SP before processing the element
+    TEXT[!MUST,implementation,test]:    or forwarding the message.
+    TEXT[!MUST,implementation,test]:    A recipient that receives whitespace between the start-line and the
+    TEXT[!MUST,implementation,test]:    first header field MUST either reject the message as invalid or
+    TEXT[!MUST,implementation,test]:    consume each whitespace-preceded line without further processing of
+    TEXT[!MUST,implementation,test]:    it (i.e., ignore the entire line, along with any subsequent lines
+    TEXT[!MUST,implementation,test]:    preceded by whitespace, until a properly formed header field is
+    TEXT[!MUST,implementation,test]:    received or the header section is terminated).
+
   SECTION: [Request Target](#section-3.2)
     TEXT[!MUST,implementation,test]:    A client MUST send a Host header field (Section 7.2 of [HTTP]) in all
     TEXT[!MUST,implementation,test]:    HTTP/1.1 request messages.  If the target URI includes an authority
@@ -1731,6 +1744,13 @@ SPECIFICATION: references/rfc/rfc9112.txt
     TEXT[!MUST,implementation,test]:    component, then the last proxy on the request chain MUST send a
     TEXT[!MUST,implementation,test]:    request-target of "*" when it forwards the request to the indicated
     TEXT[!MUST,implementation,test]:    origin server.
+
+  SECTION: [Status Line](#section-4)
+    TEXT[implementation,test]:    The first line of a response message is the status-line, consisting
+    TEXT[implementation,test]:    of the protocol version, a space (SP), the status code, and another
+    TEXT[implementation,test]:    space and ending with an OPTIONAL textual phrase describing the
+    TEXT[implementation,test]:    status code.
+    TEXT[implementation,test]:      status-line = HTTP-version SP status-code SP [ reason-phrase ]
 
   SECTION: [Transfer-Encoding](#section-6.1)
     TEXT[!MUST,implementation,test]:    A server or client that receives an HTTP/1.0 message containing a
