@@ -106,9 +106,10 @@ async fn handoff<R: RuntimeCompletion, B: 'static>(
             assert_eq!(pool.snapshot().reusable_connections, 1);
         }
         AfterAssignment::Timeout => {
-            // Leave B assigned without polling it, then let its deadline elapse.
-            // A new arrival or B's own poll must release the same sender once.
-            R::sleep(Duration::from_millis(160)).await;
+            // Leave B assigned without polling it, then bring its deadline due.
+            // The reaper or B's own poll must release the same sender once.
+            make_waiters_due(&physical);
+            until::<R>(|| physical.0.lock().unwrap().waiters.is_empty()).await;
             let error = b.await.unwrap_err();
             assert!(matches!(
                 error.inner().unwrap_or(&error),
@@ -175,7 +176,7 @@ async fn disposal<R: RuntimeCompletion, B: 'static>(
     assert!(request(long).await.is_err());
     let (socket, lifetime) = failed.await.unwrap();
     let physical = pool.inner.lock().unwrap().physical.clone();
-    let short = Duration::from_millis(250);
+    let short = Duration::from_millis(60);
     let started = std::time::Instant::now();
     let mut expired = Box::pin(request(short));
     assert!(poll(&mut expired).is_pending());
@@ -274,11 +275,7 @@ macro_rules! client_fifo {
                     let client = crate::client::$client::<$rt, TcpConnector>::builder()
                         .pool_max_connections_per_key(1)
                         .pool_max_idle_connections_per_key(usize::from(retain_idle))
-                        .pool_connection_wait_timeout(if mode == AfterAssignment::Timeout {
-                            Duration::from_millis(100)
-                        } else {
-                            Duration::from_secs(2)
-                        })
+                        .pool_connection_wait_timeout(Duration::from_secs(2))
                         .pool_max_waiters(if mode == AfterAssignment::NoWaiters {
                             0
                         } else {
@@ -476,7 +473,7 @@ macro_rules! client_fifo {
                         .$build()
                         .unwrap();
                     let a = client.$get(&format!("{origin}/a")).unwrap().send().await.unwrap();
-                    let short = Duration::from_millis(100);
+                    let short = Duration::from_millis(35);
                     let mut expired = Box::pin(async {
                         if forwarded {
                             let incoming = http::Request::post("/expired")
@@ -491,7 +488,7 @@ macro_rules! client_fifo {
                     assert!(poll(&mut expired).is_pending());
                     assert_eq!(client.pool_stats().waiters, 1);
                     // The caller keeps this future but does not poll it again until after handoff.
-                    $rt::sleep(short + Duration::from_millis(25)).await;
+                    $rt::sleep(short + Duration::from_millis(15)).await;
                     let mut next = Box::pin(client.$get(&format!("{origin}/next")).unwrap().send());
                     assert!(
                         poll(&mut next).is_pending(),
@@ -565,7 +562,7 @@ async fn reaper_expires_an_assigned_h1_while_its_waiter_is_parked() {
     let (addr, server) = peer(&["a"]);
     let client = crate::TokioClient::builder()
         .pool_max_connections_per_key(1)
-        .pool_idle_timeout(Duration::from_millis(100))
+        .pool_idle_timeout(Duration::from_secs(60))
         .pool_connection_wait_timeout(Duration::from_secs(5))
         .build()
         .unwrap();
@@ -595,6 +592,7 @@ async fn reaper_expires_an_assigned_h1_while_its_waiter_is_parked() {
     )
     .await
     .unwrap();
+    expire_idle_now(&client.core.pool);
     // No checkout or waiter poll drives eviction. The peer observes EOF and
     // disposal hands the still-pending ticket a replacement dialing slot.
     tokio::task::spawn_blocking(move || server.join().unwrap())

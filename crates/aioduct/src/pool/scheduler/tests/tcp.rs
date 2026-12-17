@@ -1,6 +1,6 @@
 //! Exercise admission and receipt retention through the public client.
 
-use super::{charged, hyper};
+use super::{Scheduler, charged, hyper};
 use crate::pool::ConnectionPool;
 use crate::runtime::{ConnectorLocal, ConnectorSend, RuntimeCompletion, TransportLifetime};
 use futures_channel::oneshot;
@@ -90,9 +90,108 @@ fn finish((socket, lifetime): Cleanup, listener: &TcpListener) {
 }
 
 async fn until<R: RuntimeCompletion>(ready: impl Fn() -> bool) {
+    let mut yields = 0u8;
     while !ready() {
-        R::sleep(Duration::from_millis(1)).await;
+        if yields < 4 {
+            yields += 1;
+            let mut yielded = false;
+            std::future::poll_fn(|cx| {
+                if yielded {
+                    std::task::Poll::Ready(())
+                } else {
+                    yielded = true;
+                    cx.waker().wake_by_ref();
+                    std::task::Poll::Pending
+                }
+            })
+            .await;
+        } else {
+            R::sleep(Duration::from_millis(1)).await;
+        }
     }
+}
+
+fn wake_reaper<T>(physical: &Scheduler<T>, effects: &mut super::Effects<T>) {
+    #[cfg(feature = "rustls")]
+    physical.wake_reaper(effects);
+    #[cfg(not(feature = "rustls"))]
+    {
+        let state = physical.0.lock().unwrap_or_else(|e| e.into_inner());
+        effects.extend_notify(state.deadline_changed.iter().cloned());
+    }
+}
+
+/// Bring every queued waiter's deadline forward to `now` and wake the real
+/// reaper so tests exercise reaper-driven `PoolWaitTimeout` without sleeping.
+pub(super) fn make_waiters_due<T>(physical: &Scheduler<T>) {
+    {
+        let mut state = physical.0.lock().unwrap();
+        assert_eq!(state.waiter_deadlines.len(), state.waiters.len());
+        let now = std::time::Instant::now();
+        for (deadline, id) in std::mem::take(&mut state.waiter_deadlines) {
+            let waiter = state.waiters.get_mut(&id).unwrap();
+            assert_eq!(waiter.deadline, Some(deadline));
+            waiter.deadline = Some(now);
+            state.waiter_deadlines.insert((now, id));
+        }
+    }
+    let mut effects = super::Effects::default();
+    wake_reaper(physical, &mut effects);
+    effects.run();
+}
+
+/// Backdate physical and cached creation timestamps past `pool_max_lifetime`
+/// and wake the real reaper so lifetime eviction runs immediately.
+pub(super) fn expire_lifetime_now<B: 'static>(pool: &ConnectionPool<B>) {
+    let mut effects = super::Effects::default();
+    {
+        let mut inner = pool.inner.lock().unwrap();
+        let now = inner.now();
+        let lifetime = inner
+            .max_lifetime
+            .expect("expire_lifetime_now requires pool_max_lifetime");
+        let past = now - lifetime - Duration::from_secs(1);
+        {
+            let mut state = inner.physical.0.lock().unwrap();
+            for record in state.physical.values_mut() {
+                record.created = past;
+            }
+            for queue in state.cached.values_mut() {
+                for entry in queue.iter_mut() {
+                    entry.connection.created_at = past;
+                }
+            }
+        }
+        inner.next_expiry = Some(now);
+        wake_reaper(&inner.physical, &mut effects);
+    }
+    effects.run();
+}
+
+/// Backdate H1 physical/cached `idle_since` timestamps past `pool_idle_timeout`
+/// and wake the real reaper so idle eviction runs immediately.
+#[cfg(feature = "tokio")]
+pub(super) fn expire_idle_now<B: 'static>(pool: &ConnectionPool<B>) {
+    let mut effects = super::Effects::default();
+    {
+        let mut inner = pool.inner.lock().unwrap();
+        let now = inner.now();
+        let past = now - inner.idle_timeout - Duration::from_secs(1);
+        {
+            let mut state = inner.physical.0.lock().unwrap();
+            for record in state.physical.values_mut() {
+                record.idle_since = past;
+            }
+            for queue in state.cached.values_mut() {
+                for entry in queue.iter_mut() {
+                    entry.idle_since = past;
+                }
+            }
+        }
+        inner.next_expiry = Some(now);
+        wake_reaper(&inner.physical, &mut effects);
+    }
+    effects.run();
 }
 
 async fn exercise<R: RuntimeCompletion, B: 'static>(

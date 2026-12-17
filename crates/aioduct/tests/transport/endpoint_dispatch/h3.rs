@@ -17,7 +17,7 @@ use quinn::TransportConfig;
 use tokio::net::UdpSocket;
 use tokio::sync::Notify;
 use tokio::task::yield_now;
-use tokio::time::{sleep, timeout};
+use tokio::time::timeout;
 use tokio::{join, select};
 
 use super::{answers, pending_answers, policy};
@@ -55,12 +55,14 @@ async fn tokio_managed_h3_discovery_timeout_does_not_restart_the_connect_budget(
         .unwrap();
     // Only the first acquisition fits. Restarting discovery on TCP would
     // run into the overall request timeout instead of the connect timeout.
+    tokio::time::pause();
     let error = get()
         .connect_timeout(Duration::from_millis(400))
         .timeout(Duration::from_millis(600))
         .send()
         .await
         .unwrap_err();
+    tokio::time::resume();
     assert!(
         matches!(
             error.inner().unwrap_or(&error),
@@ -94,7 +96,7 @@ async fn replace_handshake(wait: Duration) {
         )]))
         .http3(true)
         .unwrap()
-        .http3_config(Http3Config::new().initial_rtt(Duration::from_millis(25)))
+        .http3_config(Http3Config::new().initial_rtt(Duration::from_millis(10)))
         .pool_max_connections_per_key(1)
         .pool_connection_wait_timeout(wait)
         .connect_timeout(Duration::from_secs(5))
@@ -130,7 +132,9 @@ async fn replace_handshake(wait: Duration) {
             }
         }
         if !wait.is_zero() {
-            sleep(wait).await;
+            tokio::time::pause();
+            tokio::time::advance(wait).await;
+            tokio::time::resume();
         }
         assert_eq!(client.pool_stats().connections, 1);
         updates.replace(&[b]).await;
@@ -157,7 +161,7 @@ async fn drain(cap: usize) {
     let held = release.clone();
     let mut transport = TransportConfig::default();
     transport.max_concurrent_bidi_streams(1u32.into());
-    transport.initial_rtt(Duration::from_millis(25));
+    transport.initial_rtt(Duration::from_millis(10));
     let (a, cert_a, first) =
         h3_server_streaming_with_transport(Arc::new(transport), move |request, mut stream, _| {
             let held = held.clone();
@@ -197,7 +201,7 @@ async fn drain(cap: usize) {
         ]))
         .http3(true)
         .unwrap()
-        .http3_config(Http3Config::new().initial_rtt(Duration::from_millis(25)))
+        .http3_config(Http3Config::new().initial_rtt(Duration::from_millis(10)))
         .pool_max_connections_per_key(cap)
         .pool_connection_wait_timeout(Duration::from_secs(4))
         .build()

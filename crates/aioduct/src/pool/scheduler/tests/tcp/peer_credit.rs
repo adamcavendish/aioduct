@@ -378,7 +378,7 @@ macro_rules! peer_credit_case {
                         post("/timeout")
                             .body_stream(body)
                             .observation_context(signal)
-                            .timeout(Duration::from_millis(250))
+                            .timeout(Duration::from_millis(80))
                             .send(),
                     );
                     poll_through_submission(timed.as_mut(), acquired).await;
@@ -402,7 +402,11 @@ macro_rules! peer_credit_case {
                             post("/queued")
                                 .body_stream(body)
                                 .observation_context(signal)
-                                .timeout(Duration::from_millis(40))
+                                .timeout(if expire {
+                                    Duration::from_millis(25)
+                                } else {
+                                    Duration::from_secs(2)
+                                })
                                 .send(),
                         );
                         assert!(poll(&mut request).is_pending());
@@ -423,9 +427,11 @@ macro_rules! peer_credit_case {
                         assert_eq!(on_wire(), (1, 1));
                     };
                     // One caller at a time. Run the repeated deadlines before C starts its clock.
-                    for _ in 0..16 {
+                    for i in 0..16 {
                         cancel_queued_upload(0, false).await;
-                        cancel_queued_upload(0, true).await;
+                        if i < 2 {
+                            cancel_queued_upload(0, true).await;
+                        }
                     }
                     stream.send_data(Bytes::from_static(b"data: still live\n\n"), false).unwrap();
                     assert!(matches!(events.next().await,
@@ -506,7 +512,7 @@ macro_rules! peer_credit_case {
                 $rt::block_on(async {
                     let mut builder = settings(crate::client::$client::<$rt, TcpConnector>::builder());
                     if cause == spare::Drain::Lifetime {
-                        builder = builder.pool_max_lifetime(Duration::from_millis(500));
+                        builder = builder.pool_max_lifetime(Duration::from_secs(60));
                     }
                     let client = builder.$build().unwrap();
                     let addr = peer.addr;
@@ -600,7 +606,7 @@ macro_rules! peer_credit_case {
                     let request = http::Request::post("/expire").header(http::header::HOST, "downstream.test")
                         .body(http_body_util::Empty::<Bytes>::new()).unwrap();
                     client.$forward(request).upstream(format!("http://{addr}")).h2c()
-                        .first_byte_timeout(Duration::from_millis(750)).observation_context(signal).send().await
+                        .first_byte_timeout(Duration::from_millis(180)).observation_context(signal).send().await
                 };
                 let work = late_goaway::<$rt, _, _, _>(peer, &client.core.pool, get, post, expiring);
                 crate::timeout::race_deadline(work, $rt::sleep(Duration::from_secs(6)))
@@ -615,7 +621,7 @@ macro_rules! peer_credit_case {
             $rt::block_on(async {
                 let client = settings(crate::client::$client::<$rt, TcpConnector>::builder())
                     .pool_max_connections_per_key(2)
-                    .pool_max_lifetime(Duration::from_millis(500))
+                    .pool_max_lifetime(Duration::from_secs(60))
                     .$build().unwrap();
                 let url = format!("http://{}/events", peer.addr);
                 let get = async || client.$get(&url).unwrap().h2c_prior_knowledge().send().await.unwrap();

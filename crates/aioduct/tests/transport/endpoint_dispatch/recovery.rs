@@ -15,7 +15,7 @@ use aioduct_test_server::h2::h2_server;
 use futures_util::{future::join_all, stream};
 use tokio::select;
 use tokio::sync::mpsc;
-use tokio::time::{advance, sleep};
+use tokio::time::advance;
 
 use super::policy;
 
@@ -125,7 +125,9 @@ async fn tokio_ten_requests_share_one_recovery_while_dns_keeps_returning_servfai
     // Both addresses refused two attempts. Only the one that entered
     // cooldown first becomes available, now backed by a real H2 peer.
     available.set(first).unwrap();
-    sleep(Duration::from_millis(260)).await;
+    tokio::time::pause();
+    advance(Duration::from_millis(260)).await;
+    tokio::time::resume();
     let responses = join_all((0..10).map(|_| get())).await;
     for response in responses {
         let response = response.unwrap();

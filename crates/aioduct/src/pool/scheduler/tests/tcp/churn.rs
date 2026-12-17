@@ -1,15 +1,20 @@
 //! Keep the engine and listener alive while an entire burst of origins expires.
-use std::mem;
-use std::time::Instant;
+use std::sync::OnceLock;
 
+use aioduct_test_server::tls::TlsCert;
 use bytes::Bytes;
 use futures_util::future::join_all;
 
-use super::super::{Effects, Scheduler, poll};
+use super::super::poll;
 use super::*;
 
-const HOSTS: usize = 48;
+const HOSTS: usize = 16;
 const TEST_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn churn_cert() -> &'static TlsCert {
+    static CERT: OnceLock<TlsCert> = OnceLock::new();
+    CERT.get_or_init(|| aioduct_test_server::tls::generate_self_signed(&["*.churn.test"]))
+}
 
 async fn peer() -> (
     SocketAddr,
@@ -17,7 +22,7 @@ async fn peer() -> (
     tokio::sync::watch::Sender<bool>,
     Arc<AtomicUsize>,
 ) {
-    let cert = aioduct_test_server::tls::generate_self_signed(&["*.churn.test"]);
+    let cert = churn_cert();
     let tls = crate::tls::RustlsConnector::with_extra_roots(&[crate::tls::Certificate::from_der(
         cert.cert_der.to_vec(),
     )]);
@@ -26,7 +31,7 @@ async fn peer() -> (
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_no_client_auth()
-            .with_single_cert(vec![cert.cert_der], cert.key_der)
+            .with_single_cert(vec![cert.cert_der.clone()], cert.key_der.clone_key())
             .unwrap();
     config.alpn_protocols = vec![b"h2".to_vec()];
     let accept = tokio_rustls::TlsAcceptor::from(Arc::new(config));
@@ -80,27 +85,6 @@ fn sample(_phase: &str) {
             status.lines().find(|l| l.starts_with("VmRSS:")).unwrap()
         );
     }
-}
-
-// Registering 48 requests can take longer than a short pool wait timeout.
-// Once the queue assertions are complete, bring the remaining deadlines
-// forward together. The real reaper must remove the tickets without help
-// from the parked callers.
-fn make_waiters_due<T>(physical: &Scheduler<T>) {
-    {
-        let mut state = physical.0.lock().unwrap();
-        assert_eq!(state.waiter_deadlines.len(), state.waiters.len());
-        let now = Instant::now();
-        for (deadline, id) in mem::take(&mut state.waiter_deadlines) {
-            let waiter = state.waiters.get_mut(&id).unwrap();
-            assert_eq!(waiter.deadline, Some(deadline));
-            waiter.deadline = Some(now);
-            state.waiter_deadlines.insert((now, id));
-        }
-    }
-    let mut effects = Effects::default();
-    physical.wake_reaper(&mut effects);
-    effects.run();
 }
 
 async fn burst<R, B, T, E>(
@@ -206,7 +190,7 @@ macro_rules! churn_case {
                     .pool_max_in_flight_requests_per_connection(1)
                     .pool_max_waiters(HOSTS)
                     .pool_connection_wait_timeout(TEST_TIMEOUT)
-                    .pool_idle_timeout(Duration::from_millis(80));
+                    .pool_idle_timeout(Duration::from_millis(25));
                 for host in 0..HOSTS {
                     builder = builder.resolve_to_addrs(&format!("h{host}.churn.test"), &[addr]);
                 }

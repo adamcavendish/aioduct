@@ -44,14 +44,19 @@ async fn slow_first_candidate(limit: usize) {
         let (len, client_addr) = first.recv_from(&mut packet).await.unwrap();
         let mut sink = [0; 2048];
         if limit == 1 {
+            tokio::time::pause();
+            let result =
+                tokio::time::timeout(Duration::from_millis(500), second.recv(&mut sink)).await;
+            tokio::time::resume();
             assert!(
-                tokio::time::timeout(Duration::from_millis(500), second.recv(&mut sink))
-                    .await
-                    .is_err(),
+                result.is_err(),
                 "a second QUIC candidate started while the only slot was occupied"
             );
         } else {
             // Keep A's handshake pending until B actually starts.
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_millis(260)).await;
+            tokio::time::resume();
             let (_, second_client) = second.recv_from(&mut sink).await.unwrap();
             let stats = client.pool_stats();
             assert_eq!((stats.connections, stats.in_flight_requests), (2, 0));
@@ -159,11 +164,18 @@ async fn uncapped_second_candidate_can_win() {
     assert!(futures_util::poll!(&mut request).is_pending());
     let stats = client.pool_stats();
     assert_eq!((stats.connections, stats.in_flight_requests), (1, 0));
+    let mut packet = [0; 2048];
+    tokio::select! {
+        size = first.recv(&mut packet) => assert!(size.unwrap() > 0),
+        result = &mut request => panic!("expected first candidate packet before completion: {result:?}"),
+    }
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_millis(260)).await;
+    tokio::time::resume();
     let response = tokio::time::timeout(Duration::from_secs(5), request)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(response.version(), http::Version::HTTP_3);
-    assert!(first.try_recv(&mut [0; 2048]).is_ok());
     assert_eq!(counter.requests(), 1);
 }

@@ -1,12 +1,18 @@
 use std::io::ErrorKind;
 use std::net::UdpSocket;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use aioduct_test_server::tls::TlsCert;
 use bytes::Bytes;
 
 use super::driver::DriverExit;
 use crate::AioductError;
+
+fn localhost_cert() -> &'static TlsCert {
+    static CERT: OnceLock<TlsCert> = OnceLock::new();
+    CERT.get_or_init(|| aioduct_test_server::tls::generate_self_signed(&["localhost"]))
+}
 
 pub(crate) fn udp_endpoint_loss() -> AioductError {
     let exit = DriverExit::Io(Arc::new(ErrorKind::HostUnreachable.into()));
@@ -43,7 +49,7 @@ pub(crate) fn endpoint_on(
     bidi_credit: u32,
     idle_timeout: Option<std::time::Duration>,
 ) -> super::endpoint::ClientEndpoint {
-    let cert = aioduct_test_server::tls::generate_self_signed(&["localhost"]);
+    let cert = localhost_cert();
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert.cert_der.clone()).unwrap();
     let provider = crate::tls::crypto_provider();
@@ -51,14 +57,14 @@ pub(crate) fn endpoint_on(
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_no_client_auth()
-        .with_single_cert(vec![cert.cert_der], cert.key_der)
+        .with_single_cert(vec![cert.cert_der.clone()], cert.key_der.clone_key())
         .unwrap();
     server_tls.alpn_protocols = vec![b"h3".to_vec()];
     let mut server = quinn::ServerConfig::with_crypto(Arc::new(
         quinn::crypto::rustls::QuicServerConfig::try_from(server_tls).unwrap(),
     ));
     let mut transport = quinn::TransportConfig::default();
-    transport.initial_rtt(Duration::from_millis(25));
+    transport.initial_rtt(Duration::from_millis(10));
     if let Some(timeout) = idle_timeout {
         transport.max_idle_timeout(Some(timeout.try_into().unwrap()));
     }
@@ -84,7 +90,7 @@ pub(crate) fn endpoint_on(
         quinn::crypto::rustls::QuicClientConfig::try_from(client_tls).unwrap(),
     ));
     let mut client_transport = quinn::TransportConfig::default();
-    client_transport.initial_rtt(Duration::from_millis(25));
+    client_transport.initial_rtt(Duration::from_millis(10));
     client_config.transport_config(Arc::new(client_transport));
     endpoint.set_default_client_config(client_config);
     endpoint

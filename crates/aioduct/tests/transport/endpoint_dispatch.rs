@@ -162,12 +162,15 @@ async fn streaming_peer() -> Peer {
 }
 
 // Keep the loopback peers alive independently of the client executor.
-fn peers() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .enable_all()
-        .build()
-        .unwrap()
+fn peers() -> &'static tokio::runtime::Runtime {
+    static PEERS: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+    PEERS.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap()
+    })
 }
 
 macro_rules! dispatch_contract {
@@ -250,7 +253,7 @@ macro_rules! dispatch_contract {
                         let client = $client::builder()
                             .resolver(resolver)
                             .client_side_load_balancing(Default::default())
-                            .connect_timeout(Duration::from_millis(100))
+                            .connect_timeout(Duration::from_millis(30))
                             .timeout(Duration::from_secs(2))
                             .build().unwrap();
                         let error = client.get("http://jobs.test/").unwrap()
@@ -640,7 +643,7 @@ macro_rules! dispatch_contract {
                             .client_side_load_balancing(Default::default())
                             .build().unwrap();
                         let get = || client.get("https://localhost/").unwrap();
-                        let short = Duration::from_millis(80);
+                        let short = Duration::from_millis(40);
                         for _ in 0..2 {
                             let error = get().timeout(short).connect_timeout(Duration::from_secs(2))
                                 .send().await.unwrap_err();
@@ -682,7 +685,7 @@ macro_rules! dispatch_contract {
                         updates.replace(&[a, b]).await;
                         let release = async {
                             accepted.await.unwrap();
-                            $runtime::sleep(Duration::from_millis(320)).await;
+                            $runtime::sleep(Duration::from_millis(280)).await;
                             resume.send(()).unwrap();
                         };
                         let (addr, ()) = futures_util::join!(get(), release);

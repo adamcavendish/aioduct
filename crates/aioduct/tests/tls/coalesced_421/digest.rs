@@ -182,7 +182,7 @@ async fn digest_signer_error_releases_eligibility_for_the_configured_retry() {
 
 #[tokio::test]
 async fn digest_signer_obeys_the_original_421_deadline_on_every_poll() {
-    for signer_already_started in [false, true] {
+    let run = async |signer_already_started: bool| {
         let issued = Arc::new(Notify::new());
         let wire = Arc::default();
         let peer = challenge_after_421(issued.clone(), Arc::clone(&wire)).await;
@@ -214,7 +214,8 @@ async fn digest_signer_obeys_the_original_421_deadline_on_every_poll() {
             .build()
             .unwrap();
         get(&peer, &client, A, "/warm").await;
-        let timeout = Duration::from_millis(450);
+        let timeout = Duration::from_millis(180);
+        let deadline = tokio::time::Instant::now() + timeout;
         let mut send = Box::pin(
             client
                 .get(&peer.url(B, "/digest"))
@@ -231,7 +232,7 @@ async fn digest_signer_obeys_the_original_421_deadline_on_every_poll() {
             () = checkpoint.notified() => {},
             result = &mut send => panic!("request ended before Digest checkpoint: {result:?}"),
         }
-        tokio::time::sleep(timeout).await;
+        tokio::time::sleep_until(deadline + Duration::from_millis(15)).await;
         resume.notify_one();
         let error = send.await.unwrap_err();
         assert!(matches!(
@@ -243,5 +244,6 @@ async fn digest_signer_obeys_the_original_421_deadline_on_every_poll() {
             if signer_already_started { 3 } else { 2 }
         );
         assert_eq!(*wire.lock().unwrap(), [(1, None), (2, None)]);
-    }
+    };
+    tokio::join!(run(false), run(true));
 }

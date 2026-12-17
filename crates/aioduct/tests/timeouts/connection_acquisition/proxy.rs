@@ -10,7 +10,7 @@ async fn https_proxy_tls_handshake_uses_the_connection_deadline() {
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .proxy(ProxyConfig::https(&format!("https://{proxy_addr}")).unwrap())
-        .connect_timeout(Duration::from_millis(80))
+        .connect_timeout(Duration::from_millis(50))
         .timeout(Duration::from_secs(1))
         .build()
         .unwrap();
@@ -37,7 +37,7 @@ async fn completed_https_proxy_phases_survive_connection_deadline_cancellation()
         .tls(connector)
         .proxy(ProxyConfig::https(&format!("https://localhost:{}", proxy_addr.port())).unwrap())
         .observer(observer.clone())
-        .connect_timeout(Duration::from_millis(300))
+        .connect_timeout(Duration::from_millis(120))
         .timeout(Duration::from_secs(2))
         .build()
         .unwrap();
@@ -72,7 +72,7 @@ async fn proxied_origin_tls_handshake_uses_the_connection_deadline() {
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .proxy(ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
-        .connect_timeout(Duration::from_millis(80))
+        .connect_timeout(Duration::from_millis(50))
         .timeout(Duration::from_secs(1))
         .build()
         .unwrap();

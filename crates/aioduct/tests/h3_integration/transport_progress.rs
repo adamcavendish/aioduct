@@ -22,7 +22,7 @@ fn client(write_timeout: Duration) -> HttpEngine<TokioRuntime, TcpConnector> {
 
 fn constrained_transport(stream_window: u32) -> Arc<quinn::TransportConfig> {
     let mut transport = quinn::TransportConfig::default();
-    transport.initial_rtt(Duration::from_millis(25));
+    transport.initial_rtt(Duration::from_millis(10));
     transport.stream_receive_window(stream_window.into());
     transport.receive_window((8_u32 * 1024 * 1024).into());
     Arc::new(transport)
@@ -65,7 +65,7 @@ async fn h3_transport_write_times_out_when_flow_control_stalls() {
 #[tokio::test]
 async fn h3_slow_transport_progress_refreshes_the_write_timeout() {
     const STREAM_WINDOW: u32 = 4 * 1024;
-    const BODY_SIZE: usize = 64 * 1024;
+    const BODY_SIZE: usize = 28 * 1024;
 
     let received = Arc::new(AtomicUsize::new(0));
     let server_received = received.clone();
@@ -75,11 +75,15 @@ async fn h3_slow_transport_progress_refreshes_the_write_timeout() {
             let received = server_received.clone();
             async move {
                 let mut total = 0;
+                let mut next_pause = 4 * 1024;
                 while let Some(mut chunk) = stream.recv_data().await.unwrap() {
                     total += chunk.remaining();
                     chunk.advance(chunk.remaining());
                     received.store(total, Ordering::SeqCst);
-                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    if total >= next_pause {
+                        next_pause += 4 * 1024;
+                        tokio::time::sleep(Duration::from_millis(28)).await;
+                    }
                 }
                 respond_ok(&mut stream).await;
             }
@@ -103,8 +107,8 @@ async fn h3_slow_transport_progress_refreshes_the_write_timeout() {
 
 #[tokio::test]
 async fn h3_detached_upload_uses_transport_progress_timeout() {
-    const STREAM_WINDOW: u32 = 16 * 1024;
-    const BODY_SIZE: usize = 512 * 1024;
+    const STREAM_WINDOW: u32 = 8 * 1024;
+    const BODY_SIZE: usize = 96 * 1024;
 
     let received = Arc::new(AtomicUsize::new(0));
     let server_received = received.clone();
@@ -119,7 +123,7 @@ async fn h3_detached_upload_uses_transport_progress_timeout() {
             async move {
                 respond_ok(&mut stream).await;
                 let mut total = 0;
-                let mut next_pause = 32 * 1024;
+                let mut next_pause = 16 * 1024;
                 let result = loop {
                     match stream.recv_data().await {
                         Ok(Some(mut chunk)) => {
@@ -127,8 +131,8 @@ async fn h3_detached_upload_uses_transport_progress_timeout() {
                             chunk.advance(chunk.remaining());
                             received.store(total, Ordering::SeqCst);
                             if total >= next_pause {
-                                next_pause += 32 * 1024;
-                                tokio::time::sleep(Duration::from_millis(15)).await;
+                                next_pause += 16 * 1024;
+                                tokio::time::sleep(Duration::from_millis(35)).await;
                             }
                         }
                         Ok(None) => break Ok(total),

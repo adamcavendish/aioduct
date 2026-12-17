@@ -70,13 +70,14 @@ fn client_settings<R, C, M: crate::ExecutionMode>(
         .pool_max_waiters(if wait.is_zero() { 0 } else { 2 })
 }
 
-async fn exercise<B, T>(
+async fn exercise<R, B, T>(
     pool: &ConnectionPool<B>,
     counter: &ConnectionCounter,
     wait: Duration,
     hint: ProtocolHint,
     request: impl AsyncFn(&str) -> Result<crate::Response<T>, crate::AioductError>,
 ) where
+    R: RuntimeCompletion,
     B: 'static,
     T: http_body::Body<Data = Bytes, Error = crate::AioductError>,
 {
@@ -103,6 +104,10 @@ async fn exercise<B, T>(
         };
         result
     } else {
+        assert!(poll(&mut blocked).is_pending());
+        assert_eq!(physical.0.lock().unwrap().waiters.len(), 1);
+        make_waiters_due(&physical);
+        until::<R>(|| physical.0.lock().unwrap().waiters.is_empty()).await;
         blocked.await
     };
     let error = result.expect_err("unread A occupies the only exchange");
@@ -284,7 +289,7 @@ macro_rules! test_routes {
                 .unwrap();
             let (addr, counter) = server.block_on(aioduct_test_server::h2::h2_server_with(respond));
             $rt::block_on(async {
-                for wait in [Duration::from_millis(500), Duration::ZERO] {
+                for wait in [Duration::from_secs(2), Duration::ZERO] {
                     let client = client_settings(
                         crate::client::$client::<$rt, TcpConnector>::builder(),
                         1,
@@ -293,7 +298,7 @@ macro_rules! test_routes {
                     .$build()
                     .unwrap();
                     let before = counter.connections();
-                    exercise(
+                    exercise::<$rt, _, _>(
                         &client.core.pool,
                         &counter,
                         wait,
@@ -387,7 +392,7 @@ macro_rules! test_routes {
             let (addr, cert, counter) =
                 server.block_on(aioduct_test_server::tls::tls_h2_server_with(respond));
             $rt::block_on(async {
-                for wait in [Duration::from_millis(500), Duration::ZERO] {
+                for wait in [Duration::from_secs(2), Duration::ZERO] {
                     let client = client_settings(
                         crate::client::$client::<$rt, TcpConnector>::builder(),
                         1,
@@ -403,7 +408,7 @@ macro_rules! test_routes {
                         .parse()
                         .unwrap();
                     let before = counter.connections();
-                    exercise(
+                    exercise::<$rt, _, _>(
                         &client.core.pool,
                         &counter,
                         wait,
@@ -759,6 +764,12 @@ async fn h2_wait_policy_is_independent_of_the_physical_cap() {
             let error = if wait.is_some_and(|duration| !duration.is_zero()) {
                 assert!(poll(&mut blocked).is_pending());
                 assert_eq!(client.pool_stats().waiters, 1);
+                let physical = client.core.pool.inner.lock().unwrap().physical.clone();
+                make_waiters_due(&physical);
+                until::<crate::runtime::TokioRuntime>(|| {
+                    physical.0.lock().unwrap().waiters.is_empty()
+                })
+                .await;
                 blocked.await.unwrap_err()
             } else {
                 futures_util::FutureExt::now_or_never(blocked)

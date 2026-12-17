@@ -44,11 +44,14 @@ fn check(version: Version, upload: Upload, send: impl FnOnce(String) -> AioductE
         >()
         .await
     };
-    let server = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .enable_all()
-        .build()
-        .unwrap();
+    static SERVER: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+    let server = SERVER.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap()
+    });
     let (addr, counter) = if version == Version::HTTP_2 {
         server.block_on(h2::h2_server_with(hold))
     } else {
@@ -77,12 +80,20 @@ macro_rules! cases {
                 check(version, upload, move |url| {
                     $runtime::block_on(async {
                         let client = $client::new();
+                        let (timeout, write_timeout) = match upload {
+                            Upload::Complete => {
+                                (Duration::from_millis(120), Duration::from_millis(40))
+                            }
+                            Upload::StalledPeer | Upload::StalledSource => {
+                                (Duration::from_millis(500), Duration::from_millis(45))
+                            }
+                        };
                         let request = client
                             .post(&url)
                             .unwrap()
                             .body_stream(body(upload))
-                            .timeout(Duration::from_millis(300))
-                            .write_timeout(Duration::from_millis(75));
+                            .timeout(timeout)
+                            .write_timeout(write_timeout);
                         let request = if version == Version::HTTP_2 {
                             request.h2c_prior_knowledge()
                         } else {

@@ -5,7 +5,7 @@ use std::io::ErrorKind;
 use std::net::Ipv6Addr;
 use std::pin::pin;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use aioduct::body::StreamingBody;
 use aioduct::tls::RustlsConnector;
@@ -30,7 +30,7 @@ use quinn::{ConnectionError, TransportConfig};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::Notify;
 use tokio::task::yield_now;
-use tokio::time::{sleep, timeout};
+use tokio::time::timeout;
 use tokio::{join, select, spawn};
 
 use super::loopback_quic_config;
@@ -125,14 +125,22 @@ async fn tokio_managed_h3_races_a_silent_preferred_address_before_submitting_onc
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
-    let response = client
-        .post("https://localhost/")
-        .unwrap()
-        .body("once")
-        .send()
-        .await
-        .unwrap();
-    assert!(sink.try_recv(&mut [0; 2048]).unwrap() > 0);
+    let mut send = pin!(
+        client
+            .post("https://localhost/")
+            .unwrap()
+            .body("once")
+            .send()
+    );
+    let mut packet = [0; 2048];
+    select! {
+        result = &mut send => panic!("POST skipped silent preferred address: {result:?}"),
+        size = sink.recv(&mut packet) => assert!(size.unwrap() > 0),
+    }
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_millis(260)).await;
+    tokio::time::resume();
+    let response = send.await.unwrap();
     assert_eq!(response.remote_addr(), Some(a));
     assert_eq!(response.text().await.unwrap(), "once");
     assert_eq!(peer.requests(), 1);
@@ -346,13 +354,16 @@ async fn tokio_managed_h3_connect_timeout_falls_back_on_the_tcp_key_only_for_aut
         .bytes()
         .await
         .unwrap();
-    let error = client
-        .get(&url)
-        .unwrap()
-        .version(Version::HTTP_3)
-        .send()
-        .await
-        .unwrap_err();
+    let mut packet = [0; 2048];
+    let mut first = pin!(client.get(&url).unwrap().version(Version::HTTP_3).send());
+    select! {
+        result = &mut first => panic!("explicit H3 finished before sending packet: {result:?}"),
+        size = sink.recv(&mut packet) => assert!(size.unwrap() > 0),
+    }
+    tokio::time::pause();
+    tokio::time::advance(connect_timeout + Duration::from_millis(10)).await;
+    let error = first.await.unwrap_err();
+    tokio::time::resume();
     assert!(
         matches!(
             error.inner().unwrap_or(&error),
@@ -369,23 +380,18 @@ async fn tokio_managed_h3_connect_timeout_falls_back_on_the_tcp_key_only_for_aut
     })
     .await
     .unwrap();
-    // Discard all datagrams from the completed explicit attempt.
-    let mut packet = [0; 2048];
-    assert!(
-        timeout(Duration::from_secs(2), sink.recv(&mut packet))
-            .await
-            .unwrap()
-            .unwrap()
-            > 0
-    );
+    // Discard any remaining datagrams from the completed explicit attempt.
     while sink.try_recv(&mut packet).is_ok() {}
-    let started = Instant::now();
+    let started = tokio::time::Instant::now();
     let mut send = pin!(client.post(&url).unwrap().body("once").send());
     select! {
         result = &mut send => panic!("POST skipped the QUIC attempt: {result:?}"),
         packet = sink.recv(&mut packet) => assert!(packet.unwrap() > 0),
     }
     assert_eq!(peer.requests(), 1);
+    tokio::time::pause();
+    tokio::time::advance(connect_timeout + Duration::from_millis(10)).await;
+    tokio::time::resume();
     let response = send.await.unwrap();
     assert!(started.elapsed() >= connect_timeout);
     assert_eq!(response.version(), Version::HTTP_2);
@@ -419,14 +425,23 @@ async fn tokio_managed_h3_recovery_publishes_one_sender_before_waking_followers(
         .build()
         .unwrap();
     let url = format!("https://localhost:{}/", addr.port());
+    let mut packet = [0; 2048];
     for _ in 0..2 {
-        let error = client
-            .get(&url)
-            .unwrap()
-            .connect_timeout(Duration::from_millis(150))
-            .send()
-            .await
-            .unwrap_err();
+        let mut get = pin!(
+            client
+                .get(&url)
+                .unwrap()
+                .connect_timeout(Duration::from_millis(150))
+                .send()
+        );
+        select! {
+            result = &mut get => panic!("H3 attempt finished before UDP send: {result:?}"),
+            size = socket.recv(&mut packet) => assert!(size.unwrap() > 0),
+        }
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_millis(160)).await;
+        let error = get.await.unwrap_err();
+        tokio::time::resume();
         assert!(
             matches!(
                 error.inner().unwrap_or(&error),
@@ -439,7 +454,9 @@ async fn tokio_managed_h3_recovery_publishes_one_sender_before_waking_followers(
     assert_isolated(&error);
 
     // Start the real QUIC peer only after both timed-out handshakes.
-    sleep(Duration::from_millis(260)).await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_millis(260)).await;
+    tokio::time::resume();
     while socket.try_recv(&mut [0; 2048]).is_ok() {}
     let (_, _, peer) = h3_server_on_socket(socket.into_std().unwrap(), |_, _| {
         (StatusCode::OK, Bytes::from_static(b"recovered"))
@@ -455,13 +472,13 @@ async fn tokio_managed_h3_recovery_publishes_one_sender_before_waking_followers(
 
 #[tokio::test]
 async fn tokio_managed_h3_setup_timeout_before_control_stream_falls_back_once() {
-    for cap in [0, 1] {
+    let run = async |cap: usize| {
         let (listener, udp) = bind_tcp_and_udp().await;
         let mut transport = TransportConfig::default();
         // QUIC can finish the handshake but H3 cannot open its control stream.
         transport
             .max_concurrent_uni_streams(0u32.into())
-            .initial_rtt(Duration::from_millis(25));
+            .initial_rtt(Duration::from_millis(10));
         let (addr, cert, quic) = h3_server_streaming_on_socket_with_transport(
             udp.into_std().unwrap(),
             |_, _, _| async { panic!("submitted a request without the H3 control stream") },
@@ -482,7 +499,7 @@ async fn tokio_managed_h3_setup_timeout_before_control_stream_falls_back_once() 
             .http3_config(
                 loopback_quic_config()
                     .keep_alive_interval(None)
-                    .max_idle_timeout(Some(Duration::from_millis(450))),
+                    .max_idle_timeout(Some(Duration::from_millis(180))),
             )
             .connect_timeout(Duration::from_secs(3))
             .resolve("localhost", addr)
@@ -529,7 +546,8 @@ async fn tokio_managed_h3_setup_timeout_before_control_stream_falls_back_once() 
             "{error:?}"
         );
         assert_eq!((tcp.requests(), quic.requests()), (2, 0));
-    }
+    };
+    tokio::join!(run(0), run(1));
 }
 
 #[tokio::test]
@@ -571,12 +589,14 @@ async fn tokio_managed_h3_only_auto_connect_timeout_can_leave_the_queue_for_tcp(
     let held = get().send().await.unwrap();
     assert_eq!(held.version(), Version::HTTP_3);
     let short = Duration::from_millis(300);
+    tokio::time::pause();
     let error = get()
         .version(Version::HTTP_3)
         .connect_timeout(short)
         .send()
         .await
         .unwrap_err();
+    tokio::time::resume();
     assert!(
         matches!(
             error.inner().unwrap_or(&error),
@@ -584,11 +604,13 @@ async fn tokio_managed_h3_only_auto_connect_timeout_can_leave_the_queue_for_tcp(
         ),
         "{error:?}"
     );
+    tokio::time::pause();
     let error = get()
         .connect_timeout(Duration::from_secs(3))
         .send()
         .await
         .unwrap_err();
+    tokio::time::resume();
     assert!(
         matches!(
             error.inner().unwrap_or(&error),
@@ -608,6 +630,9 @@ async fn tokio_managed_h3_only_auto_connect_timeout_can_leave_the_queue_for_tcp(
     );
     assert!(poll!(post.as_mut()).is_pending());
     assert_eq!(client.pool_stats().waiters, 1);
+    tokio::time::pause();
+    tokio::time::advance(short + Duration::from_millis(5)).await;
+    tokio::time::resume();
     let response = post.await.unwrap();
     assert_eq!(response.version(), Version::HTTP_2);
     assert_eq!(response.text().await.unwrap(), "once");
@@ -797,6 +822,10 @@ async fn tokio_managed_h3_route_loss_wakes_a_silent_handshake() {
         if let Some(clear) = clear {
             release.notify_one();
             assert_eq!(clear.await.unwrap(), "clear");
+        } else {
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_millis(2050)).await;
+            tokio::time::resume();
         }
         let response = post.await.unwrap().unwrap();
         assert_eq!(response.version(), Version::HTTP_2);

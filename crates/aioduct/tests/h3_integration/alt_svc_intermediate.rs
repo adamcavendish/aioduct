@@ -402,8 +402,12 @@ async fn h3_advertisement_age_counts_only_time_after_the_first_headers_write() {
         let (conn_tx, mut conn_rx) = tokio::sync::mpsc::unbounded_channel();
         let finish = Arc::new(tokio::sync::Notify::new());
         let unblock = finish.clone();
+        let redirect_arrived = Arc::new(tokio::sync::Notify::new());
+        let arrived = redirect_arrived.clone();
+        let release_redirect = Arc::new(tokio::sync::Notify::new());
+        let release = release_redirect.clone();
         let mut transport = quinn::TransportConfig::default();
-        transport.initial_rtt(Duration::from_millis(25));
+        transport.initial_rtt(Duration::from_millis(10));
         transport.max_concurrent_bidi_streams(1u32.into());
         let delay = Duration::from_millis(1250);
         let (edge, edge_root, incoming) = h3_server_streaming_with_transport(
@@ -411,6 +415,8 @@ async fn h3_advertisement_age_counts_only_time_after_the_first_headers_write() {
             move |req, mut stream, conn| {
                 let conn_tx = conn_tx.clone();
                 let finish = finish.clone();
+                let redirect_arrived = redirect_arrived.clone();
+                let release_redirect = release_redirect.clone();
                 async move {
                     if req.uri().path() == "/hold" {
                         conn_tx.send(conn).unwrap();
@@ -419,7 +425,8 @@ async fn h3_advertisement_age_counts_only_time_after_the_first_headers_write() {
                     } else {
                         assert_eq!(req.uri().path(), "/redirect");
                         if !before_headers {
-                            tokio::time::sleep(delay).await;
+                            redirect_arrived.notify_one();
+                            release_redirect.notified().await;
                         }
                         stream
                             .send_response(
@@ -472,10 +479,22 @@ async fn h3_advertisement_age_counts_only_time_after_the_first_headers_write() {
         let mut request = Box::pin(get("/redirect"));
         assert!(futures_util::poll!(&mut request).is_pending());
         if before_headers {
+            tokio::time::pause();
             assert!(tokio::time::timeout(delay, &mut request).await.is_err());
+            tokio::time::resume();
             assert_eq!(incoming.requests(), 1);
         }
         peer.set_max_concurrent_bi_streams(2u32.into());
+        if !before_headers {
+            tokio::select! {
+                () = arrived.notified() => {}
+                result = &mut request => panic!("redirect finished before server gate: {result:?}"),
+            }
+            tokio::time::pause();
+            tokio::time::advance(delay).await;
+            tokio::time::resume();
+            release.notify_one();
+        }
         let result = request.await.unwrap();
         let expected = if before_headers {
             Version::HTTP_3

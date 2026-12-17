@@ -880,7 +880,7 @@ macro_rules! dns_contract_suite {
 
                         // 2. Deadline expires after A arrives -> clean EOF with no error.
                         let mut q = endpoint_query("partial.test.");
-                        q.deadline = Some(Instant::now() + Duration::from_millis(400));
+                        q.deadline = Some(Instant::now() + Duration::from_millis(120));
                         let mut stream = resolver.resolve_endpoints(q).drive::<$runtime>();
                         let first = stream.next().await.unwrap().unwrap();
                         assert_eq!(first.families, EndpointFamilies::Ipv4);
@@ -954,8 +954,8 @@ macro_rules! dns_contract_suite {
                             .dns(cfg)
                             .client_side_load_balancing(
                                 ClientSideLoadBalancingConfig::default()
-                                    .min_refresh_interval(Duration::from_millis(50))
-                                    .refresh_interval(Duration::from_millis(50))
+                                    .min_refresh_interval(Duration::from_millis(25))
+                                    .refresh_interval(Duration::from_millis(25))
                                     .max_stale(Duration::from_secs(5)),
                             )
                             .timeout(Duration::from_secs(5))
@@ -984,8 +984,8 @@ macro_rules! dns_contract_suite {
                         // Wait past `min_refresh_interval` so the TTL=0 entry triggers at least
                         // one full live refresh round (A + AAAA) before flipping `lb_phase`.
                         let mut lb_queries_after_refresh = lb_queries_initial;
-                        for attempt in 0..30 {
-                            $runtime::sleep(Duration::from_millis(40)).await;
+                        for attempt in 0..80 {
+                            $runtime::sleep(Duration::from_millis(10)).await;
                             let resp = lb_client
                                 .get(&format!("http://lb.dns.test:{origin_port}/lb/refresh/{attempt}"))
                                 .unwrap()
@@ -994,12 +994,18 @@ macro_rules! dns_contract_suite {
                                 .unwrap();
                             assert_eq!(resp.status(), StatusCode::OK);
                             assert_eq!(resp.text().await.unwrap(), "hello aioduct");
-                            lb_queries_after_refresh = dns
+                            let lb_queries: Vec<_> = dns
                                 .queries()
                                 .into_iter()
                                 .filter(|q| q.qname_lower == "lb.dns.test.")
-                                .count();
-                            if lb_queries_after_refresh >= lb_queries_initial + 2 {
+                                .collect();
+                            lb_queries_after_refresh = lb_queries.len();
+                            let a_count = lb_queries.iter().filter(|q| q.qtype == TYPE_A).count();
+                            let aaaa_count =
+                                lb_queries.iter().filter(|q| q.qtype == TYPE_AAAA).count();
+                            if lb_queries_after_refresh >= lb_queries_initial + 2
+                                && a_count == aaaa_count
+                            {
                                 break;
                             }
                         }
@@ -1010,7 +1016,7 @@ macro_rules! dns_contract_suite {
                         );
 
                         // Flip DNS to corroborated NXDOMAIN on both families. If a background
-                        // 50ms refresh round is mid-flight across the flip, Membership treats
+                        // 25ms refresh round is mid-flight across the flip, Membership treats
                         // the split A/AAAA evidence as conflicting NXDOMAIN and schedules one
                         // whole-scope retry in 1000..2000ms before the next unsplit round
                         // confirms `ConfirmedEmpty`. Bound by a 4s monotonic deadline (< 5s
@@ -1020,7 +1026,7 @@ macro_rules! dns_contract_suite {
                         let mut attempt = 0usize;
                         let mut withdrawn = false;
                         while Instant::now() < withdraw_deadline {
-                            $runtime::sleep(Duration::from_millis(40)).await;
+                            $runtime::sleep(Duration::from_millis(10)).await;
                             let outcome = lb_client
                                 .get(&format!("http://lb.dns.test:{origin_port}/lb/withdraw/{attempt}"))
                                 .unwrap()
@@ -1437,7 +1443,7 @@ macro_rules! dns_contract_suite {
 
                         let direct_err = stalling
                             .resolve_endpoints(unbounded_q.clone())
-                            .with_deadline(Some(Instant::now() + Duration::from_millis(100)))
+                            .with_deadline(Some(Instant::now() + Duration::from_millis(60)))
                             .drive::<$runtime>()
                             .next()
                             .await
@@ -1448,7 +1454,7 @@ macro_rules! dns_contract_suite {
                         let delegated = StaticResolver::new(Some(Arc::new(stalling.clone())));
                         let delegate_err = delegated
                             .resolve_endpoints(unbounded_q.clone())
-                            .with_deadline(Some(Instant::now() + Duration::from_millis(100)))
+                            .with_deadline(Some(Instant::now() + Duration::from_millis(60)))
                             .drive::<$runtime>()
                             .next()
                             .await
@@ -1465,7 +1471,7 @@ macro_rules! dns_contract_suite {
                         let started = Instant::now();
                         let fb_ans = fallback_plan
                             .resolve_endpoints(unbounded_q)
-                            .with_deadline(Some(Instant::now() + Duration::from_millis(400)))
+                            .with_deadline(Some(Instant::now() + Duration::from_millis(160)))
                             .drive::<$runtime>()
                             .next()
                             .await
@@ -1680,7 +1686,7 @@ mod blocking_dns {
                 let err = client
                     .get(&format!("http://timeout.blocking.test:{origin_port}/fail"))
                     .unwrap()
-                    .timeout(Duration::from_millis(200))
+                    .timeout(Duration::from_millis(80))
                     .send()
                     .unwrap_err();
                 assert!(

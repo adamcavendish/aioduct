@@ -26,7 +26,7 @@ mod transport_progress;
 // Abandoned handshakes drain for multiple probe timeouts. Use a loopback
 // RTT while still waiting for the real driver and socket disposal signals.
 fn loopback_quic_config() -> aioduct::Http3Config {
-    aioduct::Http3Config::new().initial_rtt(Duration::from_millis(25))
+    aioduct::Http3Config::new().initial_rtt(Duration::from_millis(10))
 }
 
 #[tokio::test]

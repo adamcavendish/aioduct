@@ -20,6 +20,7 @@ pub async fn h1_rst_on_reuse() -> (SocketAddr, ConnectionCounter) {
                 Ok(v) => v,
                 Err(_) => continue,
             };
+            let _ = stream.set_nodelay(true);
             let n = counter2.inc_connections();
             counter2.inc_requests();
 
@@ -68,6 +69,7 @@ pub async fn h1_fin_on_reuse() -> (SocketAddr, ConnectionCounter) {
                 Ok(v) => v,
                 Err(_) => continue,
             };
+            let _ = stream.set_nodelay(true);
             let n = counter2.inc_connections();
             counter2.inc_requests();
 
@@ -113,6 +115,7 @@ pub async fn h1_rst_every_n(n: usize) -> (SocketAddr, ConnectionCounter) {
                 Ok(v) => v,
                 Err(_) => continue,
             };
+            let _ = stream.set_nodelay(true);
             counter2.inc_connections();
             let counter3 = counter2.clone();
             let max_serve = n;

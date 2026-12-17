@@ -81,7 +81,7 @@ macro_rules! streaming_case {
                     let (addr, resume, server) = streaming_peer();
                     let client = crate::client::$client::<$runtime, TcpConnector>::builder()
                         .pool_max_connections_per_key(1)
-                        .pool_idle_timeout(Duration::from_millis(40))
+                        .pool_idle_timeout(Duration::from_millis(20))
                         .read_timeout(Duration::from_secs(3))
                         .$build().unwrap();
                     let pool = &client.core.pool;
@@ -90,7 +90,7 @@ macro_rules! streaming_case {
                     let mut events = response.into_sse_stream();
                     assert!(matches!(events.next().await, Some(Ok(crate::sse::SseEvent::Message(m))) if m.data == "a"));
                     assert!(super::super::poll(&mut events.next()).is_pending());
-                    $runtime::sleep(Duration::from_millis(120)).await;
+                    $runtime::sleep(Duration::from_millis(45)).await;
                     assert_eq!(pool.snapshot().in_flight_requests, 1, "live SSE lost its H1 lease at the idle timeout");
                     assert_eq!(pool.snapshot().reusable_connections, 0);
                     let physical = pool.inner.lock().unwrap().physical.clone();
@@ -124,7 +124,7 @@ macro_rules! streaming_case {
                     let (addr, server) = hyper::peer(&[b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nx"]);
                     let client = crate::client::$client::<$runtime, TcpConnector>::builder()
                         .pool_max_connections_per_key(1)
-                        .read_timeout(Duration::from_millis(100))
+                        .read_timeout(Duration::from_millis(35))
                         .$build().unwrap();
                     let url = format!("http://{addr}/");
                     let response = client.$get(&url).unwrap().send().await.unwrap();

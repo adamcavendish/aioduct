@@ -128,6 +128,12 @@ enum FallbackScope {
     Connection,
 }
 
+fn loopback_transport() -> Arc<quinn::TransportConfig> {
+    let mut transport = quinn::TransportConfig::default();
+    transport.initial_rtt(Duration::from_millis(10));
+    Arc::new(transport)
+}
+
 async fn version_fallback_h3_server(
     scope: FallbackScope,
 ) -> (
@@ -138,7 +144,7 @@ async fn version_fallback_h3_server(
     let release = Arc::new(tokio::sync::Notify::new());
     let finish_event = release.clone();
     let (addr, _, counter) = aioduct_test_server::h3::h3_server_streaming_with_transport(
-        Arc::new(quinn::TransportConfig::default()),
+        loopback_transport(),
         move |request, mut stream, connection| {
             let finish_event = finish_event.clone();
             async move {
@@ -195,7 +201,7 @@ async fn version_fallback_h3_server(
 
 async fn closing_h3_server(code: u32) -> (SocketAddr, aioduct_test_server::ConnectionCounter) {
     let (addr, _, counter) = aioduct_test_server::h3::h3_server_streaming_with_transport(
-        Arc::new(quinn::TransportConfig::default()),
+        loopback_transport(),
         move |request, mut stream, connection| async move {
             if request.uri().path() == "/close" {
                 if request.method() == http::Method::POST {
@@ -245,9 +251,8 @@ async fn check_late_h3_close(restore_first: bool, warm: bool, physical_limit: us
     .await;
     let arrived = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
-    let (first_addr, _, first) = aioduct_test_server::h3::h3_server_streaming_with_transport(
-        Arc::new(quinn::TransportConfig::default()),
-        {
+    let (first_addr, _, first) =
+        aioduct_test_server::h3::h3_server_streaming_with_transport(loopback_transport(), {
             let arrived = arrived.clone();
             let release = release.clone();
             move |request, mut stream, connection| {
@@ -276,9 +281,8 @@ async fn check_late_h3_close(restore_first: bool, warm: bool, physical_limit: us
                     stream.finish().await.unwrap();
                 }
             }
-        },
-    )
-    .await;
+        })
+        .await;
     first_port.set(first_addr.port()).unwrap();
     let (origin, tcp, _) = alt_svc_tcp_server(first_addr.port(), &[b"http/1.1"]).await;
     let client = alt_svc_builder()
@@ -423,8 +427,10 @@ async fn request_timeout_during_alt_svc_dns_or_handshake_preserves_the_advertise
             }
         }
         // Resume after both clocks expire. Only the request budget expired first.
-        tokio::time::sleep(connect).await;
+        tokio::time::pause();
+        tokio::time::advance(connect).await;
         let error = get.await.unwrap_err();
+        tokio::time::resume();
         assert!(
             matches!(
                 error.inner().unwrap_or(&error),
@@ -470,8 +476,10 @@ async fn expired_request_after_alt_svc_connect_timeout_does_not_send_its_tcp_fal
         size = silent.recv(&mut packet) => assert!(size.unwrap() > 0),
         result = &mut post => panic!("POST finished before QUIC sent a packet: {result:?}"),
     }
-    tokio::time::sleep(total).await;
+    tokio::time::pause();
+    tokio::time::advance(total).await;
     let error = post.await.unwrap_err();
+    tokio::time::resume();
     assert!(
         matches!(
             error.inner().unwrap_or(&error),
@@ -481,13 +489,16 @@ async fn expired_request_after_alt_svc_connect_timeout_does_not_send_its_tcp_fal
     );
 
     // The next request tries the still-advertised silent peer with its own budget.
-    let next = client
-        .get(&url)
-        .unwrap()
-        .timeout(total)
-        .send()
-        .await
-        .unwrap_err();
+    while silent.try_recv(&mut packet).is_ok() {}
+    let mut next_fut = Box::pin(client.get(&url).unwrap().timeout(total).send());
+    tokio::select! {
+        size = silent.recv(&mut packet) => assert!(size.unwrap() > 0),
+        result = &mut next_fut => panic!("GET finished before QUIC sent a packet: {result:?}"),
+    }
+    tokio::time::pause();
+    tokio::time::advance(total).await;
+    let next = next_fut.await.unwrap_err();
+    tokio::time::resume();
     assert!(
         matches!(
             next.inner().unwrap_or(&next),
@@ -534,13 +545,16 @@ async fn check_one_shot_fallback(capped: bool) {
     seed_alt_svc(&client, &url).await;
     let body = aioduct::body::StreamingBody::new(Full::new(Bytes::from_static(b"one-shot upload")));
 
-    let response = client
-        .post(&url)
-        .unwrap()
-        .body_stream(body)
-        .send()
-        .await
-        .unwrap();
+    let mut post = Box::pin(client.post(&url).unwrap().body_stream(body).send());
+    let mut packet = [0; 1500];
+    tokio::select! {
+        size = held_udp.recv(&mut packet) => assert!(size.unwrap() > 0),
+        result = &mut post => panic!("POST finished before QUIC sent a packet: {result:?}"),
+    }
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_millis(160)).await;
+    tokio::time::resume();
+    let response = post.await.unwrap();
     assert_eq!(response.version(), http::Version::HTTP_11);
     assert_eq!(response.text().await.unwrap(), "tcp");
 
@@ -1060,8 +1074,16 @@ async fn check_abandoned_version_fallback(position: RetryPosition, abandonment: 
     let expired = if abandonment == Abandonment::Expire {
         // The H3 send ended on 0x110. The rebuilt request starts its next
         // first-byte wait at the H1 send, so its ticket still has time left.
-        tokio::time::sleep(first_byte).await;
+        tokio::time::pause();
+        tokio::time::advance(first_byte).await;
         assert_eq!(client.pool_stats().waiters, 2);
+        tokio::time::advance(Duration::from_millis(410)).await;
+        if position == RetryPosition::Queued {
+            while client.pool_stats().waiters != 1 {
+                tokio::task::yield_now().await;
+            }
+        }
+        tokio::time::resume();
         Some(first)
     } else {
         drop(first);
@@ -1112,7 +1134,16 @@ async fn explicit_h3_preserves_the_advertised_quic_error() {
     assert_eq!(seed.text().await.unwrap(), "tcp");
 
     let explicit = || client.get(&url).unwrap().version(Version::HTTP_3);
-    let error = explicit().send().await.unwrap_err();
+    let mut packet = [0; 1500];
+    let mut first = Box::pin(explicit().send());
+    tokio::select! {
+        size = udp.recv(&mut packet) => assert!(size.unwrap() > 0),
+        result = &mut first => panic!("explicit H3 finished before UDP send: {result:?}"),
+    }
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_millis(160)).await;
+    let error = first.await.unwrap_err();
+    tokio::time::resume();
     assert!(
         matches!(
             error.inner().unwrap_or(&error),
@@ -1120,11 +1151,18 @@ async fn explicit_h3_preserves_the_advertised_quic_error() {
         ),
         "{error:?}"
     );
-    let mut packet = [0; 1500];
-    assert!(udp.try_recv(&mut packet).unwrap() > 0);
     assert_eq!((direct_count.connections(), tcp_count.requests()), (0, 1));
 
-    let next = explicit().send().await.unwrap_err();
+    while udp.try_recv(&mut packet).is_ok() {}
+    let mut second = Box::pin(explicit().send());
+    tokio::select! {
+        size = udp.recv(&mut packet) => assert!(size.unwrap() > 0),
+        result = &mut second => panic!("second explicit H3 finished before UDP send: {result:?}"),
+    }
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_millis(160)).await;
+    let next = second.await.unwrap_err();
+    tokio::time::resume();
     assert!(
         matches!(
             next.inner().unwrap_or(&next),

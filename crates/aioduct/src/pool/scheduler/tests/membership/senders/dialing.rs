@@ -1,7 +1,7 @@
 use std::future::{poll_fn, ready};
-use std::net::TcpListener;
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::sync::Mutex;
+use std::task::{Context, Poll};
 
 use tokio::sync::{Notify, mpsc};
 use tokio::task::yield_now;
@@ -13,12 +13,12 @@ use crate::happy_eyeballs::HAPPY_EYEBALLS_DELAY;
 use crate::observer::ConnectionObservationOwner;
 use crate::pool::scheduler::{DialObservation, TcpOutcome, TriedMembers};
 use crate::pool::{ActiveReservation, BalancedDial, DialCandidates, TcpFailover};
-use crate::runtime::ConnectorSend;
-use crate::runtime::tokio_rt::TcpConnector;
 use crate::runtime::transport::connect_send;
+use crate::runtime::{ConnectorSend, SocketConfig};
 
 fn deadline() -> ConnectionDeadline {
-    AttemptTimeouts::new(Some(Duration::from_secs(5)), None).start_connection()
+    AttemptTimeouts::for_runtime::<TokioRuntime>(Some(Duration::from_secs(5)), None)
+        .start_connection()
 }
 
 fn observe(observation: DialObservation<Connection>) {
@@ -52,6 +52,57 @@ fn tokio_balanced_dial_future_is_send() {
     assert_send(client.dial_balanced(&mut dials, &mut active, deadline(), &uri, None));
 }
 
+/// In-memory stream holding `TransportLifetime` until dropped so `Controlled`
+/// exercises the real transport supervisor without OS loopback sockets.
+struct DummyStream(Option<TransportLifetime>);
+
+impl Drop for DummyStream {
+    fn drop(&mut self) {
+        if let Some(lifetime) = self.0.take() {
+            lifetime.finish(Ok(()));
+        }
+    }
+}
+
+impl hyper::rt::Read for DummyStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _buf: hyper::rt::ReadBufCursor<'_>,
+    ) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl hyper::rt::Write for DummyStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl SocketConfig for DummyStream {
+    fn set_keepalive(
+        &self,
+        _time: Duration,
+        _interval: Option<Duration>,
+        _retries: Option<u32>,
+    ) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Drive the real transport supervisor. A blocked operation deliberately
 /// holds its receipt after cancellation until the test permits disposal.
 #[derive(Clone)]
@@ -59,23 +110,18 @@ struct Controlled {
     started: mpsc::UnboundedSender<SocketAddr>,
     proceed: Arc<Notify>,
     winner: SocketAddr,
-    listener: SocketAddr,
     cancelled: Arc<Notify>,
     dispose: Arc<Notify>,
 }
 
 impl Controlled {
-    fn new(
-        winner: SocketAddr,
-        server: &TcpListener,
-    ) -> (Self, mpsc::UnboundedReceiver<SocketAddr>) {
+    fn new(winner: SocketAddr) -> (Self, mpsc::UnboundedReceiver<SocketAddr>) {
         let (started, rx) = mpsc::unbounded_channel();
         (
             Self {
                 started,
                 proceed: Arc::default(),
                 winner,
-                listener: server.local_addr().unwrap(),
                 cancelled: Arc::default(),
                 dispose: Arc::default(),
             },
@@ -85,7 +131,7 @@ impl Controlled {
 }
 
 impl ConnectorSend for Controlled {
-    type Stream = <TcpConnector as ConnectorSend>::Stream;
+    type Stream = DummyStream;
 
     async fn connect(
         &self,
@@ -94,8 +140,17 @@ impl ConnectorSend for Controlled {
     ) -> io::Result<Self::Stream> {
         self.started.send(addr).unwrap();
         if addr == self.winner {
-            self.proceed.notified().await;
-            TcpConnector.connect(self.listener, lifetime).await
+            let result =
+                crate::timeout::race_deadline(self.proceed.notified(), lifetime.close_requested())
+                    .await;
+            if result.is_some() {
+                Ok(DummyStream(Some(lifetime)))
+            } else {
+                self.cancelled.notify_one();
+                self.dispose.notified().await;
+                lifetime.finish(Ok(()));
+                Err(io::ErrorKind::Interrupted.into())
+            }
         } else {
             lifetime.close_requested().await;
             self.cancelled.notify_one();
@@ -106,7 +161,7 @@ impl ConnectorSend for Controlled {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn tokio_withdrawal_or_a_tcp_winner_releases_only_the_losing_negotiation() {
     for withdraw in [true, false] {
         let pool = pool(2, 1, 2);
@@ -116,8 +171,7 @@ async fn tokio_withdrawal_or_a_tcp_winner_releases_only_the_losing_negotiation()
         let (mut dials, mut active) = cold(&pool, &key).await;
         pool.publish_members(&key.origin, &[a, b]);
         let winner = if withdraw { a } else { b };
-        let server = TcpListener::bind("127.0.0.1:0").unwrap();
-        let (connector, mut rx) = Controlled::new(winner.address, &server);
+        let (connector, mut rx) = Controlled::new(winner.address);
         let failures = Mutex::new(Vec::new());
         let physical = pool.inner.lock().unwrap().physical.clone();
         let race = dials.race::<TokioRuntime, _, _>(
@@ -181,10 +235,9 @@ async fn warm_fallback(
     fail: bool,
 ) -> Box<Connection> {
     assert_eq!(dials.member_address(), Some(c.address));
-    let server = TcpListener::bind("127.0.0.1:0").unwrap();
-    let (connector, mut rx) = Controlled::new(a.address, &server);
+    let (connector, mut rx) = Controlled::new(a.address);
     let failures = Mutex::new(Vec::new());
-    let start = Instant::now();
+    let start = TokioRuntime::now();
     let result = dials
         .race::<TokioRuntime, _, _>(
             active,
@@ -212,7 +265,7 @@ async fn warm_fallback(
     let kind = if fail {
         io::ErrorKind::ConnectionRefused
     } else {
-        assert!(start.elapsed() >= HAPPY_EYEBALLS_DELAY);
+        assert!(TokioRuntime::now().saturating_duration_since(start) >= HAPPY_EYEBALLS_DELAY);
         assert_eq!(rx.try_recv().unwrap(), c.address);
         connector.dispose.notify_one();
         io::ErrorKind::TimedOut
@@ -222,7 +275,7 @@ async fn warm_fallback(
     sender
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn tokio_warm_fallback_claims_a_sender_only_on_fast_failure_or_stalled_tcp() {
     for fail in [true, false] {
         let pool = pool(2, 1, 2);
@@ -239,7 +292,7 @@ async fn tokio_warm_fallback_claims_a_sender_only_on_fast_failure_or_stalled_tcp
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn tokio_version_fallback_recovers_the_same_auto_h1_after_a_cold_failure_or_stall() {
     for fail in [true, false] {
         let pool = pool(2, 1, 2);
@@ -276,7 +329,7 @@ async fn tokio_version_fallback_recovers_the_same_auto_h1_after_a_cold_failure_o
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn tokio_middleware_before_and_after_tcp_cannot_consume_the_syn_interval() {
     let pool = pool(2, 1, 2);
     let key = key();
@@ -284,8 +337,7 @@ async fn tokio_middleware_before_and_after_tcp_cannot_consume_the_syn_interval()
     pool.publish_members(&key.origin, &[a, c]);
     let _warm = establish(&pool, &key, a, make_h2_conn().await).await;
     let (mut dials, mut active) = cold(&pool, &key).await;
-    let server = TcpListener::bind("127.0.0.1:0").unwrap();
-    let (connector, mut rx) = Controlled::new(c.address, &server);
+    let (connector, mut rx) = Controlled::new(c.address);
     connector.proceed.notify_one();
     let result = dials
         .race::<TokioRuntime, _, _>(
@@ -340,7 +392,7 @@ async fn tokio_withdrawal_at_supervisor_start_releases_capacity_before_rerouting
     assert_eq!(next.member_generation(), Some(replacement.generation));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn tokio_stale_pre_invocation_ticket_skips_to_the_next_generation_safe_candidate() {
     let pool = pool(2, 1, 2);
     let key = key();
@@ -349,8 +401,7 @@ async fn tokio_stale_pre_invocation_ticket_skips_to_the_next_generation_safe_can
     let (mut dials, mut active) = cold(&pool, &key).await;
     pool.publish_members(&key.origin, &[a, b, c]);
     let retained = Mutex::new(None);
-    let server = TcpListener::bind("127.0.0.1:0").unwrap();
-    let (connector, mut rx) = Controlled::new(c.address, &server);
+    let (connector, mut rx) = Controlled::new(c.address);
     connector.proceed.notify_one();
     let mut race = Box::pin(dials.race::<TokioRuntime, _, _>(
         &mut active,
@@ -372,12 +423,12 @@ async fn tokio_stale_pre_invocation_ticket_skips_to_the_next_generation_safe_can
     ));
     assert!(poll(&mut race).is_pending());
     let replacement = member(2, 4);
-    let until = Instant::now() + Duration::from_millis(30);
+    let until = TokioRuntime::now() + Duration::from_millis(30);
     pool.member_publisher(&key.origin)
         .publish([(&a, Some(until)), (&replacement, None), (&c, None)].into_iter())
         .run();
     assert!(matches!(race.await.unwrap(),BalancedDial::Connected(_,_,addr) if addr == c.address));
-    assert!(Instant::now() >= until);
+    assert!(TokioRuntime::now() >= until);
     assert!(retained.lock().unwrap().take().unwrap().start().is_err());
     assert_eq!(rx.try_recv().unwrap(), c.address);
     assert!(rx.try_recv().is_err());
@@ -463,7 +514,7 @@ async fn tokio_only_transport_failures_can_switch_addresses() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn tokio_only_a_connect_timeout_charges_a_pending_syn_before_warm_fallback() {
     for request_first in [true, false] {
         let pool = pool(2, 1, 2);
@@ -474,14 +525,13 @@ async fn tokio_only_a_connect_timeout_charges_a_pending_syn_before_warm_fallback
         let (mut dials, mut active) = cold(&pool, &key).await;
         let short = Duration::from_millis(50);
         let budget = if request_first {
-            AttemptTimeouts::new(Some(Duration::from_secs(2)), Some(short))
+            AttemptTimeouts::for_runtime::<TokioRuntime>(Some(Duration::from_secs(2)), Some(short))
         } else {
-            AttemptTimeouts::new(Some(short), None)
+            AttemptTimeouts::for_runtime::<TokioRuntime>(Some(short), None)
         }
         .start_connection();
         let failures = Mutex::new(Vec::new());
-        let server = TcpListener::bind("127.0.0.1:0").unwrap();
-        let (connector, _rx) = Controlled::new(a.address, &server);
+        let (connector, _rx) = Controlled::new(a.address);
         let result = dials
             .race::<TokioRuntime, _, _>(
                 &mut active,
@@ -524,8 +574,7 @@ async fn tokio_a_fast_failure_waits_for_disposal_before_reusing_the_only_physica
     pool.publish_members(&key.origin, &[a]);
     let (mut dials, mut active) = cold(&pool, &key).await;
     pool.publish_members(&key.origin, &[a, b]);
-    let server = TcpListener::bind("127.0.0.1:0").unwrap();
-    let (connector, mut rx) = Controlled::new(b.address, &server);
+    let (connector, mut rx) = Controlled::new(b.address);
     connector.proceed.notify_one();
     let retained = Mutex::new(None);
     let mut race = Box::pin(dials.race::<TokioRuntime, _, _>(
@@ -605,7 +654,7 @@ async fn tokio_fast_failure_can_claim_idle_h1_but_fresh_requests_never_do() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn tokio_returning_a_sender_wakes_an_alternate_at_the_physical_cap() {
     for (h2, other_first) in [(false, false), (true, false), (false, true), (true, true)] {
         let pool = pool(2, 2, 1);
@@ -627,8 +676,7 @@ async fn tokio_returning_a_sender_wakes_an_alternate_at_the_physical_cap() {
             // A cold alternate waiting for capacity cannot hide a later sender.
             pool.publish_members(&key.origin, &[a, member(3, 3), b]);
         }
-        let server = TcpListener::bind("127.0.0.1:0").unwrap();
-        let (connector, mut rx) = Controlled::new(b.address, &server);
+        let (connector, mut rx) = Controlled::new(b.address);
         let mut race = Box::pin(dials.race::<TokioRuntime, _, _>(
             &mut active,
             deadline(),
@@ -823,13 +871,15 @@ async fn tokio_withdrawal_rechecks_warm_capacity_before_another_cold_dial() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn tokio_request_deadline_wakes_a_dial_waiting_on_middleware() {
     let pool = pool(1, 1, 1);
     let key = key();
     pool.publish_members(&key.origin, &[member(1, 1)]);
     let (mut dials, mut active) = cold(&pool, &key).await;
-    let budget = AttemptTimeouts::new(None, Some(Duration::from_millis(50))).start_connection();
+    let budget =
+        AttemptTimeouts::for_runtime::<TokioRuntime>(None, Some(Duration::from_millis(50)))
+            .start_connection();
     let race = dials.race::<TokioRuntime, (), _>(
         &mut active,
         budget,
@@ -1106,7 +1156,7 @@ async fn reselect(
     .await
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn tokio_handshake_failover_exhausts_a_redial_dropped_by_another_candidates_withdrawal() {
     let pool = pool(3, 1, 1);
     let key = key();
@@ -1120,8 +1170,7 @@ async fn tokio_handshake_failover_exhausts_a_redial_dropped_by_another_candidate
         panic!("expected redial")
     };
     pool.publish_members(&key.origin, &[a, b]);
-    let server = TcpListener::bind("127.0.0.1:0").unwrap();
-    let (connector, mut started) = Controlled::new(b.address, &server);
+    let (connector, mut started) = Controlled::new(b.address);
     let outcome = dials
         .race::<TokioRuntime, _, _>(
             &mut active,

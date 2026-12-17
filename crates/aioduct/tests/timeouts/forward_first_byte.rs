@@ -10,7 +10,7 @@ use http_body_util::{BodyExt as _, StreamBody, combinators::UnsyncBoxBody};
 use tokio::sync::Notify;
 
 type Upload = Request<UnsyncBoxBody<Bytes, Infallible>>;
-const FIRST_BYTE: Duration = Duration::from_millis(100);
+const FIRST_BYTE: Duration = Duration::from_millis(50);
 const OVERALL: Duration = Duration::from_secs(2);
 
 struct UploadGate {
@@ -36,7 +36,7 @@ impl UploadGate {
                 () = self.peer_eof.notified() => {}
                 () = R::sleep(OVERALL) => panic!("peer did not receive upload EOF"),
             }
-            R::sleep(FIRST_BYTE).await;
+            R::sleep(FIRST_BYTE + Duration::from_millis(10)).await;
             let std::task::Poll::Ready(result) = futures_util::poll!(&mut post) else {
                 panic!("parked caller received a new header budget after upload EOF")
             };
@@ -46,7 +46,7 @@ impl UploadGate {
             // the caller when it consumes EOF.
             tokio::select! {
                 result = &mut post => panic!("POST timed out during upload: {result:?}"),
-                () = R::sleep(FIRST_BYTE * 2) => {}
+                () = R::sleep(FIRST_BYTE + Duration::from_millis(30)) => {}
             }
             self.release.send(()).unwrap();
             post.await.unwrap_err()
@@ -59,7 +59,7 @@ impl UploadGate {
 }
 
 async fn check_timeout(h2: bool, run: impl AsyncFn(String, Upload, UploadGate)) {
-    for park_caller in [false, true] {
+    let one = async |park_caller: bool| {
         let received = Arc::new(Notify::new());
         let handler = {
             let received = received.clone();
@@ -101,7 +101,8 @@ async fn check_timeout(h2: bool, run: impl AsyncFn(String, Upload, UploadGate)) 
                 .unwrap();
         }
         assert_eq!(counter.requests(), 1);
-    }
+    };
+    tokio::join!(one(false), one(true));
 }
 
 async fn check_send<R: RuntimePoll, C: ConnectorSend + Default>(h2: bool) {
@@ -126,18 +127,20 @@ async fn check_send<R: RuntimePoll, C: ConnectorSend + Default>(h2: bool) {
 #[tokio::test]
 async fn tokio_first_byte_timeout_after_upload() {
     use aioduct::runtime::tokio_rt::{TcpConnector, TokioRuntime};
-    for h2 in [false, true] {
-        check_send::<TokioRuntime, TcpConnector>(h2).await;
-    }
+    tokio::join!(
+        check_send::<TokioRuntime, TcpConnector>(false),
+        check_send::<TokioRuntime, TcpConnector>(true),
+    );
 }
 
 #[cfg(feature = "smol")]
 #[tokio::test]
 async fn smol_first_byte_timeout_after_upload() {
     use aioduct::runtime::smol_rt::{SmolRuntime, TcpConnector};
-    for h2 in [false, true] {
-        check_send::<SmolRuntime, TcpConnector>(h2).await;
-    }
+    tokio::join!(
+        check_send::<SmolRuntime, TcpConnector>(false),
+        check_send::<SmolRuntime, TcpConnector>(true),
+    );
 }
 
 #[cfg(feature = "compio")]
