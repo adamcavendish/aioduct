@@ -10,9 +10,10 @@
 #[cfg(not(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring")))]
 compile_error!("dpdk-tcp-probe requires either the `rustls-aws-lc-rs` or `rustls-ring` feature");
 
-use std::convert::Infallible;
+use std::collections::VecDeque;
+use std::convert::{Infallible, identity};
 use std::fs::File;
-use std::future::Future;
+use std::future::{Future, poll_fn};
 use std::io::{self, BufReader};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
@@ -22,20 +23,25 @@ use std::sync::{Arc, mpsc};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use aioduct::HttpEngine;
+use aioduct::body::StreamingBody;
 use aioduct::runtime::tokio_rt::{TcpConnector as TokioTcpConnector, TokioRuntime};
+use aioduct::{ConnectorSend, Http2Config, HttpEngine};
 use aioduct_dpdk::{
     AioductDpdkError, DpdkEalConfig, DpdkPort, DpdkPortConfig, DpdkRuntime, DpdkTcpStream,
     DpdkWorker, HybridTcpConnector, Ipv4Cidr, MemoryMode, OffloadOverrides, PollMode,
     PortOwnershipMode, pin_current_thread, read_linux_proc_arp, split_port_range,
 };
-use aioduct_dpdk_net::{ArpTable, MacAddr, NetConfig};
+use aioduct_dpdk_net::{
+    ArpTable, MacAddr, NetConfig, OffloadCaps, PacketDevice, RxPacket, TxPacket,
+};
 use bytes::Bytes;
+use http::header::{self, HeaderName, HeaderValue};
 use http::{Request, Response, StatusCode};
 use http_body::{Body, Frame, SizeHint};
 use http_body_util::{BodyExt as _, Full};
 use hyper::rt::{Read as HyperRead, ReadBuf as HyperReadBuf, ReadBufCursor, Write as HyperWrite};
 use hyper::service::service_fn;
+use hyper::upgrade;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf as TokioReadBuf};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -43,6 +49,7 @@ enum Role {
     Server,
     Client,
     KernelServer,
+    KernelClient,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -50,6 +57,7 @@ enum Proto {
     Http1,
     Https1,
     Http2,
+    Ws,
 }
 
 impl Proto {
@@ -62,7 +70,295 @@ impl Proto {
             Self::Http1 => "http1",
             Self::Https1 => "https1",
             Self::Http2 => "http2",
+            Self::Ws => "ws",
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ImpairmentConfig {
+    loss_bps: u16,
+    reorder_bps: u16,
+    seed: u64,
+}
+
+impl ImpairmentConfig {
+    fn is_enabled(self) -> bool {
+        self.loss_bps > 0 || self.reorder_bps > 0
+    }
+}
+
+#[derive(Default)]
+struct ImpairmentCounters {
+    rx_seen: AtomicU64,
+    rx_dropped: AtomicU64,
+    rx_reordered: AtomicU64,
+    tx_seen: AtomicU64,
+    tx_dropped: AtomicU64,
+    tx_reordered: AtomicU64,
+}
+
+impl ImpairmentCounters {
+    fn log(&self) {
+        eprintln!(
+            "IMPAIRMENT_STATS rx_seen={} rx_dropped={} rx_reordered={} \
+             tx_seen={} tx_dropped={} tx_reordered={}",
+            self.rx_seen.load(Ordering::Relaxed),
+            self.rx_dropped.load(Ordering::Relaxed),
+            self.rx_reordered.load(Ordering::Relaxed),
+            self.tx_seen.load(Ordering::Relaxed),
+            self.tx_dropped.load(Ordering::Relaxed),
+            self.tx_reordered.load(Ordering::Relaxed),
+        );
+    }
+}
+
+struct XorShift64 {
+    state: u64,
+}
+
+impl XorShift64 {
+    fn new(seed: u64) -> Self {
+        Self {
+            state: if seed == 0 {
+                0xA10D_0C70_5EED_0001
+            } else {
+                seed
+            },
+        }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.state = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn roll_bps(&mut self) -> u16 {
+        (self.next_u64() % 10_000) as u16
+    }
+}
+
+struct DelayedItem<T> {
+    pkt: T,
+    remaining_pkts: usize,
+    deadline: Instant,
+}
+
+/// Deterministic software packet-loss and reordering wrapper around a [`PacketDevice`].
+///
+/// Strictly opt-in (constructed only when `--inject-loss-bps > 0 || --inject-reorder-bps > 0`)
+/// so normal benchmarks run directly on `DpdkQueueDevice` with zero wrapper overhead.
+struct ImpairedDevice<D> {
+    inner: D,
+    cfg: ImpairmentConfig,
+    prng: XorShift64,
+    counters: Arc<ImpairmentCounters>,
+    rx_scratch: Vec<RxPacket>,
+    ready_rx: VecDeque<RxPacket>,
+    delayed_rx: VecDeque<DelayedItem<RxPacket>>,
+    delayed_tx: VecDeque<DelayedItem<TxPacket>>,
+    pending_tx: Vec<TxPacket>,
+}
+
+#[derive(Clone, Copy)]
+enum ImpairmentAction {
+    Pass,
+    Drop,
+    Reorder,
+}
+
+impl<D: PacketDevice> ImpairedDevice<D> {
+    const MAX_DELAYED_PKTS: usize = 64;
+    const MAX_PENDING_TX: usize = 256;
+    const REORDER_DELAY_PKTS: usize = 4;
+    const REORDER_DEADLINE: Duration = Duration::from_millis(3);
+
+    fn new(inner: D, cfg: ImpairmentConfig, seed: u64, counters: Arc<ImpairmentCounters>) -> Self {
+        Self {
+            inner,
+            cfg,
+            prng: XorShift64::new(seed),
+            counters,
+            rx_scratch: Vec::with_capacity(Self::MAX_DELAYED_PKTS),
+            ready_rx: VecDeque::with_capacity(Self::MAX_DELAYED_PKTS),
+            delayed_rx: VecDeque::with_capacity(Self::MAX_DELAYED_PKTS),
+            delayed_tx: VecDeque::with_capacity(Self::MAX_DELAYED_PKTS),
+            pending_tx: Vec::with_capacity(Self::MAX_DELAYED_PKTS),
+        }
+    }
+
+    fn classify_packet(
+        prng: &mut XorShift64,
+        cfg: ImpairmentConfig,
+        delayed_len: usize,
+    ) -> ImpairmentAction {
+        let roll = prng.roll_bps();
+        if roll < cfg.loss_bps {
+            ImpairmentAction::Drop
+        } else if roll < cfg.loss_bps.saturating_add(cfg.reorder_bps)
+            && delayed_len < Self::MAX_DELAYED_PKTS
+        {
+            ImpairmentAction::Reorder
+        } else {
+            ImpairmentAction::Pass
+        }
+    }
+
+    fn enqueue_delayed<T>(queue: &mut VecDeque<DelayedItem<T>>, pkt: T, now: Instant) {
+        queue.push_back(DelayedItem {
+            pkt,
+            remaining_pkts: Self::REORDER_DELAY_PKTS,
+            deadline: now + Self::REORDER_DEADLINE,
+        });
+    }
+
+    fn tick_delayed<T>(queue: &mut VecDeque<DelayedItem<T>>) {
+        for item in queue {
+            item.remaining_pkts = item.remaining_pkts.saturating_sub(1);
+        }
+    }
+
+    fn drain_due<T>(
+        queue: &mut VecDeque<DelayedItem<T>>,
+        now: Instant,
+        limit: usize,
+        out: &mut Vec<T>,
+    ) {
+        let before = out.len();
+        while out.len() - before < limit {
+            let Some(front) = queue.front() else {
+                break;
+            };
+            if front.remaining_pkts == 0 || now >= front.deadline {
+                if let Some(item) = queue.pop_front() {
+                    out.push(item.pkt);
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn drain_ready_rx(&mut self, limit: usize, out: &mut Vec<RxPacket>) {
+        let before = out.len();
+        while out.len() - before < limit {
+            let Some(pkt) = self.ready_rx.pop_front() else {
+                break;
+            };
+            out.push(pkt);
+        }
+    }
+
+    fn flush_due_tx(&mut self, now: Instant) {
+        if !self.pending_tx.is_empty() {
+            let _ = self.inner.tx_burst(&mut self.pending_tx);
+        }
+        let room = Self::MAX_PENDING_TX.saturating_sub(self.pending_tx.len());
+        let before = self.pending_tx.len();
+        Self::drain_due(&mut self.delayed_tx, now, room, &mut self.pending_tx);
+        if self.pending_tx.len() > before {
+            let _ = self.inner.tx_burst(&mut self.pending_tx);
+        }
+    }
+}
+
+impl<D: PacketDevice> PacketDevice for ImpairedDevice<D> {
+    fn mac_addr(&self) -> MacAddr {
+        self.inner.mac_addr()
+    }
+
+    fn mtu(&self) -> u16 {
+        self.inner.mtu()
+    }
+
+    fn offloads(&self) -> OffloadCaps {
+        self.inner.offloads()
+    }
+
+    fn receives_arp(&self) -> bool {
+        self.inner.receives_arp()
+    }
+
+    fn rx_burst(&mut self, out: &mut Vec<RxPacket>, max: usize) -> usize {
+        let now = Instant::now();
+        // Flush any expired delayed TX frames on every worker tick so tail packets never stall.
+        self.flush_due_tx(now);
+
+        let before = out.len();
+        self.drain_ready_rx(max, out);
+        let room = max.saturating_sub(out.len() - before);
+        Self::drain_due(&mut self.delayed_rx, now, room, out);
+        let remaining = max.saturating_sub(out.len() - before);
+        if remaining == 0 {
+            return out.len() - before;
+        }
+
+        self.rx_scratch.clear();
+        let _ = self.inner.rx_burst(&mut self.rx_scratch, remaining);
+        for pkt in self.rx_scratch.drain(..) {
+            self.counters.rx_seen.fetch_add(1, Ordering::Relaxed);
+            match Self::classify_packet(&mut self.prng, self.cfg, self.delayed_rx.len()) {
+                ImpairmentAction::Drop => {
+                    self.counters.rx_dropped.fetch_add(1, Ordering::Relaxed);
+                    self.inner.recycle_rx_buf(pkt.data);
+                }
+                ImpairmentAction::Reorder => {
+                    self.counters.rx_reordered.fetch_add(1, Ordering::Relaxed);
+                    Self::enqueue_delayed(&mut self.delayed_rx, pkt, now);
+                }
+                ImpairmentAction::Pass => {
+                    if self.ready_rx.is_empty() && out.len() - before < max {
+                        out.push(pkt);
+                    } else {
+                        self.ready_rx.push_back(pkt);
+                    }
+                    Self::tick_delayed(&mut self.delayed_rx);
+                    let room = max.saturating_sub(out.len() - before);
+                    Self::drain_due(&mut self.delayed_rx, now, room, out);
+                }
+            }
+        }
+        let room = max.saturating_sub(out.len() - before);
+        Self::drain_due(&mut self.delayed_rx, now, room, out);
+        out.len() - before
+    }
+
+    fn tx_burst(&mut self, frames: &mut Vec<TxPacket>) -> usize {
+        let now = Instant::now();
+        self.flush_due_tx(now);
+        let room = Self::MAX_PENDING_TX.saturating_sub(self.pending_tx.len());
+        let accept = frames.len().min(room);
+        for pkt in frames.drain(..accept) {
+            self.counters.tx_seen.fetch_add(1, Ordering::Relaxed);
+            match Self::classify_packet(&mut self.prng, self.cfg, self.delayed_tx.len()) {
+                ImpairmentAction::Drop => {
+                    self.counters.tx_dropped.fetch_add(1, Ordering::Relaxed);
+                    drop(pkt);
+                }
+                ImpairmentAction::Reorder => {
+                    self.counters.tx_reordered.fetch_add(1, Ordering::Relaxed);
+                    Self::enqueue_delayed(&mut self.delayed_tx, pkt, now);
+                }
+                ImpairmentAction::Pass => {
+                    self.pending_tx.push(pkt);
+                    Self::tick_delayed(&mut self.delayed_tx);
+                }
+            }
+        }
+        self.flush_due_tx(now);
+        accept
+    }
+
+    fn alloc_tx_buf(&mut self, min_cap: usize) -> Vec<u8> {
+        self.inner.alloc_tx_buf(min_cap)
+    }
+
+    fn recycle_rx_buf(&mut self, buf: Vec<u8>) {
+        self.inner.recycle_rx_buf(buf);
     }
 }
 
@@ -133,18 +429,30 @@ fn verify_pattern(mut chunk: &[u8], mut offset: u64, expected: &[u8]) -> bool {
 }
 
 /// Safe adapter bridging [`DpdkTcpStream`] (`hyper::rt::{Read, Write}`) to `tokio::io`.
-struct TokioIoAdapter(DpdkTcpStream);
+struct TokioIoAdapter {
+    inner: DpdkTcpStream,
+    scratch: Vec<u8>,
+}
+
+impl TokioIoAdapter {
+    fn new(inner: DpdkTcpStream) -> Self {
+        Self {
+            inner,
+            scratch: vec![0u8; 64 * 1024],
+        }
+    }
+}
 
 impl AsyncRead for TokioIoAdapter {
     fn poll_read(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut TokioReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let mut scratch = [0u8; 32 * 1024];
-        let cap = buf.remaining().min(scratch.len());
-        let mut hbuf = HyperReadBuf::new(&mut scratch[..cap]);
-        match Pin::new(&mut self.0).poll_read(cx, hbuf.unfilled()) {
+        let this = self.get_mut();
+        let cap = buf.remaining().min(this.scratch.len());
+        let mut hbuf = HyperReadBuf::new(&mut this.scratch[..cap]);
+        match Pin::new(&mut this.inner).poll_read(cx, hbuf.unfilled()) {
             Poll::Ready(Ok(())) => {
                 buf.put_slice(hbuf.filled());
                 Poll::Ready(Ok(()))
@@ -157,35 +465,47 @@ impl AsyncRead for TokioIoAdapter {
 
 impl AsyncWrite for TokioIoAdapter {
     fn poll_write(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.0).poll_write(cx, buf)
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_flush(cx)
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_shutdown(cx)
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
     }
 }
 
 /// Safe adapter bridging `tokio::io` (e.g., `tokio_rustls::server::TlsStream`) to `hyper::rt`.
-struct HyperIoAdapter<T>(T);
+struct HyperIoAdapter<T> {
+    inner: T,
+    scratch: Vec<u8>,
+}
+
+impl<T> HyperIoAdapter<T> {
+    fn new(inner: T) -> Self {
+        Self {
+            inner,
+            scratch: vec![0u8; 64 * 1024],
+        }
+    }
+}
 
 impl<T: AsyncRead + Unpin> HyperRead for HyperIoAdapter<T> {
     fn poll_read(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         mut buf: ReadBufCursor<'_>,
     ) -> Poll<io::Result<()>> {
-        let mut scratch = [0u8; 32 * 1024];
-        let cap = buf.remaining().min(scratch.len());
-        let mut tbuf = TokioReadBuf::new(&mut scratch[..cap]);
-        match Pin::new(&mut self.0).poll_read(cx, &mut tbuf) {
+        let this = self.get_mut();
+        let cap = buf.remaining().min(this.scratch.len());
+        let mut tbuf = TokioReadBuf::new(&mut this.scratch[..cap]);
+        match Pin::new(&mut this.inner).poll_read(cx, &mut tbuf) {
             Poll::Ready(Ok(())) => {
                 buf.put_slice(tbuf.filled());
                 Poll::Ready(Ok(()))
@@ -198,19 +518,19 @@ impl<T: AsyncRead + Unpin> HyperRead for HyperIoAdapter<T> {
 
 impl<T: AsyncWrite + Unpin> HyperWrite for HyperIoAdapter<T> {
     fn poll_write(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.0).poll_write(cx, buf)
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_flush(cx)
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_shutdown(cx)
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
     }
 }
 
@@ -267,14 +587,16 @@ struct Args {
     disable_hw_tso: bool,
     busy_poll: bool,
     server_expected_reqs: Option<u64>,
+    impairment: ImpairmentConfig,
 }
 
 fn parse_args() -> Result<Args, String> {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     if raw.is_empty() {
         return Err(
-            "usage: dpdk-tcp-probe <server|client|kernel-server> [--proto http1|https1|http2] \
-             [--mode vf|bifurcated] [--huge|--no-huge] [--workers N] [--local-ip IP] ..."
+            "usage: dpdk-tcp-probe <server|client|kernel-server|kernel-client> \
+             [--proto http1|https1|http2|ws] [--mode vf|bifurcated] [--huge|--no-huge] \
+             [--workers N] [--local-ip IP] ..."
                 .into(),
         );
     }
@@ -282,9 +604,10 @@ fn parse_args() -> Result<Args, String> {
         "server" => Role::Server,
         "client" => Role::Client,
         "kernel-server" => Role::KernelServer,
+        "kernel-client" => Role::KernelClient,
         other => {
             return Err(format!(
-                "expected role `server`, `client`, or `kernel-server`, got `{other}`"
+                "expected role `server`, `client`, `kernel-server`, or `kernel-client`, got `{other}`"
             ));
         }
     };
@@ -329,6 +652,11 @@ fn parse_args() -> Result<Args, String> {
         disable_hw_tso: false,
         busy_poll: true,
         server_expected_reqs: None,
+        impairment: ImpairmentConfig {
+            loss_bps: 0,
+            reorder_bps: 0,
+            seed: 0xA10D_0C70_5EED_0001,
+        },
     };
 
     let mut i = 1usize;
@@ -347,6 +675,7 @@ fn parse_args() -> Result<Args, String> {
                     "http1" | "h1" => Proto::Http1,
                     "https1" | "https" => Proto::Https1,
                     "http2" | "h2" => Proto::Http2,
+                    "ws" | "websocket" => Proto::Ws,
                     _ => return Err(format!("unknown --proto {v}")),
                 };
             }
@@ -486,6 +815,29 @@ fn parse_args() -> Result<Args, String> {
                         .map_err(|e| format!("bad expected-reqs: {e}"))?,
                 );
             }
+            "--inject-loss-bps" => {
+                let v: u16 = next(&mut i)?
+                    .parse()
+                    .map_err(|e| format!("bad inject-loss-bps: {e}"))?;
+                if v > 10_000 {
+                    return Err("inject-loss-bps must be <= 10000".into());
+                }
+                args.impairment.loss_bps = v;
+            }
+            "--inject-reorder-bps" => {
+                let v: u16 = next(&mut i)?
+                    .parse()
+                    .map_err(|e| format!("bad inject-reorder-bps: {e}"))?;
+                if v > 10_000 {
+                    return Err("inject-reorder-bps must be <= 10000".into());
+                }
+                args.impairment.reorder_bps = v;
+            }
+            "--inject-seed" => {
+                args.impairment.seed = next(&mut i)?
+                    .parse()
+                    .map_err(|e| format!("bad inject-seed: {e}"))?;
+            }
             other => return Err(format!("unknown argument: {other}")),
         }
         i += 1;
@@ -594,7 +946,7 @@ fn make_server_tls(args: &Args) -> Result<Option<tokio_rustls::TlsAcceptor>, Str
     tls.alpn_protocols = match args.proto {
         Proto::Http2 => vec![b"h2".to_vec(), b"http/1.1".to_vec()],
         Proto::Https1 => vec![b"http/1.1".to_vec()],
-        Proto::Http1 => Vec::new(),
+        Proto::Http1 | Proto::Ws => Vec::new(),
     };
     Ok(Some(tokio_rustls::TlsAcceptor::from(Arc::new(tls))))
 }
@@ -618,7 +970,7 @@ fn make_client_tls(args: &Args) -> Result<Option<aioduct::tls::RustlsConnector>,
     cfg.alpn_protocols = match args.proto {
         Proto::Http2 => vec![b"h2".to_vec(), b"http/1.1".to_vec()],
         Proto::Https1 => vec![b"http/1.1".to_vec()],
-        Proto::Http1 => Vec::new(),
+        Proto::Http1 | Proto::Ws => Vec::new(),
     };
     Ok(Some(aioduct::tls::RustlsConnector::new(Arc::new(cfg))))
 }
@@ -712,14 +1064,159 @@ fn collect_neighbors(args: &Args) -> Result<Vec<(Ipv4Addr, MacAddr)>, String> {
     Ok(neighbors)
 }
 
-async fn handle_upload(
+async fn hyper_read_chunk<T: HyperRead + Unpin>(
+    io: &mut T,
+    scratch: &mut [u8],
+) -> io::Result<usize> {
+    poll_fn(|cx| {
+        let mut rbuf = HyperReadBuf::new(scratch);
+        match Pin::new(&mut *io).poll_read(cx, rbuf.unfilled()) {
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(rbuf.filled().len())),
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Pending => Poll::Pending,
+        }
+    })
+    .await
+}
+
+async fn hyper_read_exact<T: HyperRead + Unpin>(
+    io: &mut T,
+    len: usize,
+    scratch: &mut [u8],
+    out: &mut Vec<u8>,
+) -> io::Result<()> {
+    out.clear();
+    out.reserve(len);
+    while out.len() < len {
+        let want = (len - out.len()).min(scratch.len());
+        let n = hyper_read_chunk(io, &mut scratch[..want]).await?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "unexpected EOF during WebSocket read",
+            ));
+        }
+        out.extend_from_slice(&scratch[..n]);
+    }
+    Ok(())
+}
+
+async fn hyper_read_to_eof<T: HyperRead + Unpin>(io: &mut T) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut scratch = vec![0u8; 4096];
+    loop {
+        let n = hyper_read_chunk(io, &mut scratch).await?;
+        if n == 0 {
+            return Ok(out);
+        }
+        out.extend_from_slice(&scratch[..n]);
+    }
+}
+
+async fn hyper_write_all<T: HyperWrite + Unpin>(io: &mut T, mut data: &[u8]) -> io::Result<()> {
+    while !data.is_empty() {
+        let n = poll_fn(|cx| Pin::new(&mut *io).poll_write(cx, data)).await?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "write zero on upgraded stream",
+            ));
+        }
+        data = &data[n..];
+    }
+    poll_fn(|cx| Pin::new(&mut *io).poll_flush(cx)).await
+}
+
+async fn hyper_shutdown<T: HyperWrite + Unpin>(io: &mut T) -> io::Result<()> {
+    poll_fn(|cx| Pin::new(&mut *io).poll_shutdown(cx)).await
+}
+
+fn record_served_request(served_reqs: &AtomicU64, expected_total: Option<u64>, done: &AtomicBool) {
+    let count = served_reqs.fetch_add(1, Ordering::Relaxed) + 1;
+    if let Some(exp) = expected_total
+        && count >= exp
+    {
+        done.store(true, Ordering::Release);
+    }
+}
+
+async fn handle_request(
     req: Request<hyper::body::Incoming>,
     expected_pattern: Bytes,
     verify: bool,
     served_reqs: Arc<AtomicU64>,
     expected_total: Option<u64>,
     done: Arc<AtomicBool>,
+    path_tag: &'static str,
 ) -> Result<Response<Full<Bytes>>, Infallible> {
+    if req.uri().path() == "/ping" {
+        record_served_request(&served_reqs, expected_total, &done);
+        let resp = Response::builder()
+            .status(StatusCode::OK)
+            .header("x-path", path_tag)
+            .body(Full::new(Bytes::from_static(b"kernel-ok")))
+            .unwrap_or_else(|_| Response::new(Full::new(Bytes::from_static(b"kernel-ok"))));
+        return Ok(resp);
+    }
+
+    let is_ws_upgrade = req
+        .headers()
+        .get(header::UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+    if is_ws_upgrade {
+        let ws_bytes = req
+            .headers()
+            .get("x-ws-bytes")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(1024 * 1024);
+        tokio::spawn(async move {
+            let Ok(mut upgraded) = upgrade::on(req).await else {
+                return;
+            };
+            let mut offset = 0u64;
+            let mut ok = true;
+            let mut scratch = vec![0u8; 64 * 1024];
+            while offset < ws_bytes {
+                let want = ((ws_bytes - offset) as usize).min(scratch.len());
+                let Ok(n) = hyper_read_chunk(&mut upgraded, &mut scratch[..want]).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let data = &scratch[..n];
+                if verify && !verify_pattern(data, offset, &expected_pattern) {
+                    ok = false;
+                }
+                if hyper_write_all(&mut upgraded, data).await.is_err() {
+                    return;
+                }
+                offset += n as u64;
+            }
+            let Ok(tail) = hyper_read_to_eof(&mut upgraded).await else {
+                return;
+            };
+            let trailer: &[u8] = if ok && tail.is_empty() {
+                b"dpdk-ws-bye"
+            } else {
+                b"dpdk-ws-err"
+            };
+            let _ = hyper_write_all(&mut upgraded, trailer).await;
+            let _ = hyper_shutdown(&mut upgraded).await;
+            record_served_request(&served_reqs, expected_total, &done);
+        });
+        let resp = Response::builder()
+            .status(StatusCode::SWITCHING_PROTOCOLS)
+            .header(header::CONNECTION, "Upgrade")
+            .header(header::UPGRADE, "websocket")
+            .header("x-path", path_tag)
+            .body(Full::new(Bytes::new()))
+            .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())));
+        return Ok(resp);
+    }
+
     let mut body = req.into_body();
     let mut received = 0u64;
     let mut ok = true;
@@ -746,25 +1243,66 @@ async fn handle_upload(
         StatusCode::BAD_REQUEST
     };
     let summary = format!("ok={ok} bytes={received}");
-    let count = served_reqs.fetch_add(1, Ordering::Relaxed) + 1;
-    if let Some(exp) = expected_total
-        && count >= exp
-    {
-        done.store(true, Ordering::Release);
-    }
+    record_served_request(&served_reqs, expected_total, &done);
     let resp = Response::builder()
         .status(status)
-        .header("x-path", "dpdk-tcp")
+        .header("x-path", path_tag)
         .body(Full::new(Bytes::from(summary)))
         .unwrap_or_else(|_| Response::new(Full::new(Bytes::from_static(b"err"))));
     Ok(resp)
 }
 
-async fn serve_kernel_http1_loop(
-    listener: tokio::net::TcpListener,
-    done: Arc<AtomicBool>,
-    served: Option<(Arc<AtomicU64>, u64)>,
-) {
+struct DpdkWorkerSpec<'a> {
+    name: String,
+    port: &'a Arc<DpdkPort>,
+    queue_id: u16,
+    net_cfg: NetConfig,
+    poll_mode: PollMode,
+    pmd_core: Option<usize>,
+    impairment: ImpairmentConfig,
+    impair_counters: &'a Arc<ImpairmentCounters>,
+}
+
+fn spawn_dpdk_worker(spec: DpdkWorkerSpec<'_>) -> Result<DpdkWorker, String> {
+    let flow_hook = spec.port.flow_hook(spec.queue_id, spec.net_cfg.local_ip);
+    let q_dev = spec
+        .port
+        .queue_device(spec.queue_id)
+        .map_err(|e| e.to_string())?;
+    if spec.impairment.is_enabled() {
+        let seed = spec
+            .impairment
+            .seed
+            .wrapping_add((u64::from(spec.queue_id) + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let wrapped = ImpairedDevice::new(
+            q_dev,
+            spec.impairment,
+            seed,
+            Arc::clone(spec.impair_counters),
+        );
+        DpdkWorker::spawn(
+            spec.name,
+            wrapped,
+            spec.net_cfg,
+            flow_hook,
+            spec.poll_mode,
+            spec.pmd_core,
+        )
+        .map_err(|e| e.to_string())
+    } else {
+        DpdkWorker::spawn(
+            spec.name,
+            q_dev,
+            spec.net_cfg,
+            flow_hook,
+            spec.poll_mode,
+            spec.pmd_core,
+        )
+        .map_err(|e| e.to_string())
+    }
+}
+
+async fn serve_kernel_http1_loop(listener: tokio::net::TcpListener, done: Arc<AtomicBool>) {
     loop {
         if done.load(Ordering::Acquire) {
             break;
@@ -774,31 +1312,17 @@ async fn serve_kernel_http1_loop(
             continue;
         };
         let _ = stream.set_nodelay(true);
-        let served_c = served.clone();
-        let done_c = Arc::clone(&done);
         tokio::spawn(async move {
-            let svc = service_fn(move |_req: Request<hyper::body::Incoming>| {
-                let served_inner = served_c.clone();
-                let done_inner = Arc::clone(&done_c);
-                async move {
-                    if let Some((counter, expected)) = served_inner {
-                        let c = counter.fetch_add(1, Ordering::Relaxed) + 1;
-                        if c >= expected {
-                            done_inner.store(true, Ordering::Release);
-                        }
-                    }
-                    let resp = Response::builder()
-                        .status(StatusCode::OK)
-                        .header("x-path", "kernel-tcp")
-                        .body(Full::new(Bytes::from_static(b"kernel-ok")))
-                        .unwrap_or_else(|_| {
-                            Response::new(Full::new(Bytes::from_static(b"kernel-ok")))
-                        });
-                    Ok::<_, Infallible>(resp)
-                }
+            let svc = service_fn(move |_req: Request<hyper::body::Incoming>| async move {
+                let resp = Response::builder()
+                    .status(StatusCode::OK)
+                    .header("x-path", "kernel-tcp")
+                    .body(Full::new(Bytes::from_static(b"kernel-ok")))
+                    .unwrap_or_else(|_| Response::new(Full::new(Bytes::from_static(b"kernel-ok"))));
+                Ok::<_, Infallible>(resp)
             });
             let _ = hyper::server::conn::http1::Builder::new()
-                .serve_connection(HyperIoAdapter(stream), svc)
+                .serve_connection(HyperIoAdapter::new(stream), svc)
                 .await;
         });
     }
@@ -827,7 +1351,7 @@ fn spawn_kernel_fallback_server(
                 let Ok(listener) = tokio::net::TcpListener::from_std(std_listener) else {
                     return;
                 };
-                serve_kernel_http1_loop(listener, done, None).await;
+                serve_kernel_http1_loop(listener, done).await;
             });
         })
         .map_err(|e| format!("spawn kernel fallback thread: {e}"))
@@ -846,6 +1370,7 @@ fn run_server(args: Args) -> Result<(), String> {
     let done = Arc::new(AtomicBool::new(false));
     let served_reqs = Arc::new(AtomicU64::new(0));
     let expected_pattern = build_pattern_chunk(args.chunk_kb * 1024);
+    let impair_counters = Arc::new(ImpairmentCounters::default());
 
     let kernel_thread = if let Some(kport) = args.kernel_fallback_port {
         Some(spawn_kernel_fallback_server(
@@ -862,23 +1387,22 @@ fn run_server(args: Args) -> Result<(), String> {
 
     for w in 0..args.workers {
         let q = w as u16;
-        let q_dev = port.queue_device(q).map_err(|e| e.to_string())?;
         let mut net_cfg = NetConfig::new(args.local_ip, args.prefix_len, args.gateway);
         net_cfg.static_neighbors = neighbors.clone();
         net_cfg.rx_ring_capacity = 8192;
         net_cfg.tx_ring_capacity = 8192;
-        let flow_hook = port.flow_hook(q, args.local_ip);
         let pmd_core = args.worker_cores.get(w * 2).copied();
         let app_core = args.worker_cores.get(w * 2 + 1).copied();
-        let worker = DpdkWorker::spawn(
-            format!("dpdk-tcp-srv-pmd-{w}"),
-            q_dev,
+        let worker = spawn_dpdk_worker(DpdkWorkerSpec {
+            name: format!("dpdk-tcp-srv-pmd-{w}"),
+            port: &port,
+            queue_id: q,
             net_cfg,
-            flow_hook,
             poll_mode,
             pmd_core,
-        )
-        .map_err(|e| e.to_string())?;
+            impairment: args.impairment,
+            impair_counters: &impair_counters,
+        })?;
 
         let listen_port = args.base_port + q;
         let listener = worker
@@ -923,45 +1447,25 @@ fn run_server(args: Args) -> Result<(), String> {
                         let pat = pat_clone.clone();
                         tokio::spawn(async move {
                             let svc = service_fn(move |req| {
-                                handle_upload(
+                                handle_request(
                                     req,
                                     pat.clone(),
                                     verify,
                                     Arc::clone(&served),
                                     expected,
                                     Arc::clone(&done_req),
+                                    "dpdk-tcp",
                                 )
                             });
-                            match (proto, tls_opt) {
-                                (Proto::Http1, _) => {
-                                    let _ = hyper::server::conn::http1::Builder::new()
-                                        .serve_connection(stream, svc)
-                                        .await;
-                                }
-                                (Proto::Https1, Some(acceptor)) => {
-                                    if let Ok(tls_stream) =
-                                        acceptor.accept(TokioIoAdapter(stream)).await
-                                    {
-                                        let _ = hyper::server::conn::http1::Builder::new()
-                                            .serve_connection(HyperIoAdapter(tls_stream), svc)
-                                            .await;
-                                    }
-                                }
-                                (Proto::Http2, Some(acceptor)) => {
-                                    if let Ok(tls_stream) =
-                                        acceptor.accept(TokioIoAdapter(stream)).await
-                                    {
-                                        let _ = hyper::server::conn::http2::Builder::new(
-                                            TokioHyperExecutor,
-                                        )
-                                        .initial_stream_window_size(16 * 1024 * 1024)
-                                        .initial_connection_window_size(32 * 1024 * 1024)
-                                        .serve_connection(HyperIoAdapter(tls_stream), svc)
-                                        .await;
-                                    }
-                                }
-                                _ => {}
-                            }
+                            serve_hyper_connection(
+                                proto,
+                                tls_opt,
+                                stream,
+                                identity,
+                                TokioIoAdapter::new,
+                                svc,
+                            )
+                            .await;
                         });
                     }
                 });
@@ -1003,6 +1507,9 @@ fn run_server(args: Args) -> Result<(), String> {
         let _ = kt.join();
     }
 
+    if args.impairment.is_enabled() {
+        impair_counters.log();
+    }
     if let Ok(stats) = port.stats() {
         eprintln!(
             "SERVER_STATS served={} rx_pkts={} tx_pkts={} rx_bytes={} tx_bytes={} \
@@ -1023,29 +1530,104 @@ fn run_server(args: Args) -> Result<(), String> {
 }
 
 fn run_kernel_server(args: Args) -> Result<(), String> {
-    let std_listener =
-        std::net::TcpListener::bind(SocketAddr::from((args.local_ip, args.base_port)))
-            .map_err(|e| format!("bind kernel TCP {}:{}: {e}", args.local_ip, args.base_port))?;
-    std_listener
-        .set_nonblocking(true)
-        .map_err(|e| format!("kernel nonblocking: {e}"))?;
-    let rt = tokio::runtime::Builder::new_current_thread()
+    let tls_acceptor = make_server_tls(&args)?;
+    let expected_pattern = build_pattern_chunk(args.chunk_kb * 1024);
+    let served = Arc::new(AtomicU64::new(0));
+    let done = Arc::new(AtomicBool::new(false));
+    let expected = args.server_expected_reqs;
+
+    let mut std_listeners = Vec::with_capacity(args.workers);
+    for w in 0..args.workers {
+        let port = args.base_port + w as u16;
+        let std_listener = std::net::TcpListener::bind(SocketAddr::from((args.local_ip, port)))
+            .map_err(|e| format!("bind kernel TCP {}:{port}: {e}", args.local_ip))?;
+        std_listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("kernel nonblocking: {e}"))?;
+        std_listeners.push(std_listener);
+    }
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(args.workers.clamp(1, 8))
         .enable_all()
         .build()
         .map_err(|e| format!("tokio rt: {e}"))?;
-    let served = Arc::new(AtomicU64::new(0));
-    let done = Arc::new(AtomicBool::new(false));
-    let expected = args.server_expected_reqs.unwrap_or(1);
 
     rt.block_on(async {
-        let listener = tokio::net::TcpListener::from_std(std_listener)
-            .map_err(|e| format!("tokio listener: {e}"))?;
+        let mut join_set = Vec::with_capacity(std_listeners.len());
+        for std_listener in std_listeners {
+            let listener = tokio::net::TcpListener::from_std(std_listener)
+                .map_err(|e| format!("tokio listener: {e}"))?;
+            let tls_clone = tls_acceptor.clone();
+            let proto = args.proto;
+            let served_c = Arc::clone(&served);
+            let done_c = Arc::clone(&done);
+            let pat = expected_pattern.clone();
+            let verify = args.verify;
+            join_set.push(tokio::spawn(async move {
+                loop {
+                    if done_c.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let accept_res =
+                        tokio::time::timeout(Duration::from_millis(200), listener.accept()).await;
+                    let Ok(Ok((stream, _))) = accept_res else {
+                        continue;
+                    };
+                    let _ = stream.set_nodelay(true);
+                    let tls_opt = tls_clone.clone();
+                    let served_inner = Arc::clone(&served_c);
+                    let done_inner = Arc::clone(&done_c);
+                    let pat_inner = pat.clone();
+                    tokio::spawn(async move {
+                        let svc = service_fn(move |req| {
+                            handle_request(
+                                req,
+                                pat_inner.clone(),
+                                verify,
+                                Arc::clone(&served_inner),
+                                expected,
+                                Arc::clone(&done_inner),
+                                "kernel-tcp",
+                            )
+                        });
+                        serve_hyper_connection(
+                            proto,
+                            tls_opt,
+                            stream,
+                            HyperIoAdapter::new,
+                            identity,
+                            svc,
+                        )
+                        .await;
+                    });
+                }
+            }));
+        }
+
         eprintln!(
-            "KERNEL_READY ip={} port={} expected_reqs={expected}",
-            args.local_ip, args.base_port
+            "KERNEL_READY proto={} ip={} base_port={} workers={} expected_reqs={:?}",
+            args.proto.as_str(),
+            args.local_ip,
+            args.base_port,
+            args.workers,
+            expected
         );
-        serve_kernel_http1_loop(listener, done, Some((Arc::clone(&served), expected))).await;
-        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        if expected.is_some() {
+            while !done.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        } else {
+            loop {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }
+        }
+        done.store(true, Ordering::Release);
+        for task in join_set {
+            let _ = task.await;
+        }
         Ok::<(), String>(())
     })?;
     eprintln!(
@@ -1064,8 +1646,54 @@ struct WorkerRunResult {
     kernel_connects: usize,
 }
 
-async fn send_upload_stream<K>(
-    client: &aioduct::HttpEngine<TokioRuntime, HybridTcpConnector<K>>,
+async fn serve_hyper_connection<Raw, I, T, S>(
+    proto: Proto,
+    tls_opt: Option<tokio_rustls::TlsAcceptor>,
+    raw_io: Raw,
+    into_hyper: impl FnOnce(Raw) -> I,
+    into_tls: impl FnOnce(Raw) -> T,
+    svc: S,
+) where
+    I: HyperRead + HyperWrite + Unpin + Send + 'static,
+    T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    S: hyper::service::HttpService<hyper::body::Incoming, ResBody = Full<Bytes>> + 'static,
+    S::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    S::Future: Send + 'static,
+{
+    match (proto, tls_opt) {
+        (Proto::Http1, _) => {
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(into_hyper(raw_io), svc)
+                .await;
+        }
+        (Proto::Ws, _) => {
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(into_hyper(raw_io), svc)
+                .with_upgrades()
+                .await;
+        }
+        (Proto::Https1, Some(acceptor)) => {
+            if let Ok(tls_stream) = acceptor.accept(into_tls(raw_io)).await {
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(HyperIoAdapter::new(tls_stream), svc)
+                    .await;
+            }
+        }
+        (Proto::Http2, Some(acceptor)) => {
+            if let Ok(tls_stream) = acceptor.accept(into_tls(raw_io)).await {
+                let _ = hyper::server::conn::http2::Builder::new(TokioHyperExecutor)
+                    .initial_stream_window_size(16 * 1024 * 1024)
+                    .initial_connection_window_size(32 * 1024 * 1024)
+                    .serve_connection(HyperIoAdapter::new(tls_stream), svc)
+                    .await;
+            }
+        }
+        _ => {}
+    }
+}
+
+async fn send_upload_stream<C>(
+    client: &HttpEngine<TokioRuntime, C>,
     url: &str,
     pattern: &Bytes,
     total_bytes_per_req: u64,
@@ -1073,13 +1701,11 @@ async fn send_upload_stream<K>(
     label: &str,
 ) -> Result<u64, String>
 where
-    K: aioduct::runtime::ConnectorSend + Clone + 'static,
+    C: ConnectorSend + Clone + 'static,
 {
     let mut sent = 0u64;
     for r in 0..reqs {
-        let body = PatternBody::new(total_bytes_per_req, pattern.clone())
-            .map_err(|never| match never {})
-            .boxed_unsync();
+        let body = StreamingBody::new(PatternBody::new(total_bytes_per_req, pattern.clone()));
         let resp = client
             .post(url)
             .map_err(|e| format!("req build {label}r{r}: {e}"))?
@@ -1090,13 +1716,95 @@ where
         if resp.status() != StatusCode::OK {
             return Err(format!("{label} req {r} bad status {}", resp.status()));
         }
-        let _ = resp
+        let body_bytes = resp
             .bytes()
             .await
             .map_err(|e| format!("resp body {label}r{r}: {e}"))?;
+        let expected_body = format!("ok=true bytes={total_bytes_per_req}");
+        if body_bytes.as_ref() != expected_body.as_bytes() {
+            return Err(format!(
+                "{label} req {r} unexpected server summary: {:?}",
+                String::from_utf8_lossy(&body_bytes)
+            ));
+        }
         sent += total_bytes_per_req;
     }
     Ok(sent)
+}
+
+async fn send_ws_echo<C>(
+    client: &HttpEngine<TokioRuntime, C>,
+    spec: &ClientWorkload<'_>,
+) -> Result<u64, String>
+where
+    C: ConnectorSend + Clone + 'static,
+{
+    let pattern = spec.pattern.as_ref();
+    let total_bytes_per_req = spec.total_bytes_per_req;
+    let label = spec.label;
+    let mut total_echoed = 0u64;
+    let mut scratch = vec![0u8; 64 * 1024];
+    let mut recv_buf = Vec::with_capacity(64 * 1024);
+    for r in 0..spec.reqs {
+        let ws_len_val = HeaderValue::from_str(&total_bytes_per_req.to_string())
+            .map_err(|e| format!("ws len header: {e}"))?;
+        let resp = client
+            .get(spec.url)
+            .map_err(|e| format!("ws build {label}r{r}: {e}"))?
+            .header(
+                HeaderName::from_static("connection"),
+                HeaderValue::from_static("Upgrade"),
+            )
+            .header(
+                HeaderName::from_static("upgrade"),
+                HeaderValue::from_static("websocket"),
+            )
+            .header(HeaderName::from_static("x-ws-bytes"), ws_len_val)
+            .send()
+            .await
+            .map_err(|e| format!("ws send {label}r{r}: {e}"))?;
+        if resp.status() != StatusCode::SWITCHING_PROTOCOLS {
+            return Err(format!("{label} ws {r} bad status {}", resp.status()));
+        }
+        let mut upgraded = resp
+            .upgrade()
+            .await
+            .map_err(|e| format!("ws upgrade {label}r{r}: {e}"))?;
+        let mut offset = 0u64;
+        while offset < total_bytes_per_req {
+            let take = ((total_bytes_per_req - offset) as usize)
+                .min(64 * 1024)
+                .min(pattern.len());
+            let pos = (offset as usize) % pattern.len();
+            let slice_len = take.min(pattern.len() - pos);
+            let tx_slice = &pattern[pos..pos + slice_len];
+            hyper_write_all(&mut upgraded, tx_slice)
+                .await
+                .map_err(|e| format!("ws write {label}r{r} at {offset}: {e}"))?;
+            hyper_read_exact(&mut upgraded, slice_len, &mut scratch, &mut recv_buf)
+                .await
+                .map_err(|e| format!("ws read {label}r{r} at {offset}: {e}"))?;
+            if spec.verify && recv_buf.as_slice() != tx_slice {
+                return Err(format!("ws echo mismatch {label}r{r} at offset {offset}"));
+            }
+            offset += slice_len as u64;
+        }
+        // Half-close write side (`SHUT_WR`) and verify server drains EOF and returns trailer.
+        hyper_shutdown(&mut upgraded)
+            .await
+            .map_err(|e| format!("ws shutdown {label}r{r}: {e}"))?;
+        let trailer = hyper_read_to_eof(&mut upgraded)
+            .await
+            .map_err(|e| format!("ws trailer {label}r{r}: {e}"))?;
+        if trailer.as_slice() != b"dpdk-ws-bye" {
+            return Err(format!(
+                "{label} ws {r} unexpected half-close trailer: {:?}",
+                String::from_utf8_lossy(&trailer)
+            ));
+        }
+        total_echoed += total_bytes_per_req;
+    }
+    Ok(total_echoed)
 }
 
 fn parse_http_url_socket_addr(url: &str) -> Option<SocketAddr> {
@@ -1105,6 +1813,132 @@ fn parse_http_url_socket_addr(url: &str) -> Option<SocketAddr> {
         .or_else(|| url.strip_prefix("https://"))?;
     let authority = rest.split('/').next()?;
     authority.parse::<SocketAddr>().ok()
+}
+
+fn build_probe_client<C>(
+    connector: C,
+    tls: Option<aioduct::tls::RustlsConnector>,
+    proto: Proto,
+    label: &str,
+) -> Result<HttpEngine<TokioRuntime, C>, String>
+where
+    C: ConnectorSend + Clone + 'static,
+{
+    let mut builder = HttpEngine::<TokioRuntime, _>::builder_with_connector(connector)
+        .timeout(Duration::from_secs(120));
+    if let Some(tls) = tls {
+        builder = builder.tls(tls);
+    }
+    if proto == Proto::Http2 {
+        builder = builder.http2(
+            Http2Config::new()
+                .initial_stream_window_size(16 * 1024 * 1024)
+                .initial_connection_window_size(32 * 1024 * 1024),
+        );
+    }
+    builder
+        .build()
+        .map_err(|e| format!("build {label} client: {e}"))
+}
+
+struct ClientWorkload<'a> {
+    proto: Proto,
+    url: &'a str,
+    pattern: &'a Bytes,
+    total_bytes_per_req: u64,
+    reqs: usize,
+    streams: usize,
+    verify: bool,
+    label: &'a str,
+}
+
+async fn run_client_workload<C>(
+    client: &HttpEngine<TokioRuntime, C>,
+    spec: &ClientWorkload<'_>,
+) -> Result<u64, String>
+where
+    C: ConnectorSend + Clone + 'static,
+{
+    if spec.proto == Proto::Ws {
+        return send_ws_echo(client, spec).await;
+    }
+    if spec.proto == Proto::Http2 && spec.streams > 1 {
+        let mut join_set = Vec::with_capacity(spec.streams);
+        for s in 0..spec.streams {
+            let c = client.clone();
+            let u = spec.url.to_owned();
+            let p = spec.pattern.clone();
+            let stream_label = format!("{}s{s}", spec.label);
+            let total_bytes = spec.total_bytes_per_req;
+            let reqs = spec.reqs;
+            join_set.push(tokio::spawn(async move {
+                send_upload_stream(&c, &u, &p, total_bytes, reqs, &stream_label).await
+            }));
+        }
+        let mut total = 0u64;
+        for task in join_set {
+            total += task.await.map_err(|e| format!("join stream task: {e}"))??;
+        }
+        return Ok(total);
+    }
+    send_upload_stream(
+        client,
+        spec.url,
+        spec.pattern,
+        spec.total_bytes_per_req,
+        spec.reqs,
+        spec.label,
+    )
+    .await
+}
+
+fn print_client_summary(
+    summary_tag: &str,
+    proto: Proto,
+    workers: usize,
+    wall: Duration,
+    results: &[WorkerRunResult],
+) {
+    let total_bytes: u64 = results.iter().map(|r| r.bytes).sum();
+    let agg_gbps = (total_bytes as f64 * 8.0) / (wall.as_secs_f64() * 1e9);
+    let sum_gbps: f64 = results
+        .iter()
+        .map(|r| (r.bytes as f64 * 8.0) / (r.elapsed.as_secs_f64() * 1e9))
+        .sum();
+    let min_finish = results
+        .iter()
+        .map(|r| r.finish_offset)
+        .min()
+        .unwrap_or(Duration::ZERO);
+    let max_finish = results
+        .iter()
+        .map(|r| r.finish_offset)
+        .max()
+        .unwrap_or(Duration::ZERO);
+    let skew_ms = max_finish.saturating_sub(min_finish).as_secs_f64() * 1e3;
+
+    for r in results {
+        let w_gbps = (r.bytes as f64 * 8.0) / (r.elapsed.as_secs_f64() * 1e9);
+        eprintln!(
+            "WORKER_{} bytes={} elapsed_ms={:.1} gbps={:.2} dpdk_connects={} kernel_connects={}",
+            r.worker_id,
+            r.bytes,
+            r.elapsed.as_secs_f64() * 1e3,
+            w_gbps,
+            r.dpdk_connects,
+            r.kernel_connects
+        );
+    }
+    eprintln!(
+        "{summary_tag} proto={} workers={} total_mb={} wall_ms={:.1} agg_gbps={:.2} sum_gbps={:.2} finish_skew_ms={:.2}",
+        proto.as_str(),
+        workers,
+        total_bytes / (1024 * 1024),
+        wall.as_secs_f64() * 1e3,
+        agg_gbps,
+        sum_gbps,
+        skew_ms
+    );
 }
 
 fn run_client(args: Args) -> Result<(), String> {
@@ -1141,28 +1975,28 @@ fn run_client(args: Args) -> Result<(), String> {
     let (ready_tx, ready_rx) = mpsc::channel::<tokio::sync::oneshot::Sender<()>>();
     let mut workers = Vec::with_capacity(args.workers);
     let mut handles = Vec::with_capacity(args.workers);
+    let impair_counters = Arc::new(ImpairmentCounters::default());
     let base_instant = Instant::now();
 
     for (w, slice) in slices.into_iter().enumerate() {
         let q = w as u16;
-        let q_dev = port.queue_device(q).map_err(|e| e.to_string())?;
         let mut net_cfg = NetConfig::new(args.local_ip, args.prefix_len, args.gateway);
         net_cfg.ephemeral_ports = slice;
         net_cfg.static_neighbors = neighbors.clone();
         net_cfg.rx_ring_capacity = 8192;
         net_cfg.tx_ring_capacity = 8192;
-        let flow_hook = port.flow_hook(q, args.local_ip);
         let pmd_core = args.worker_cores.get(w * 2).copied();
         let app_core = args.worker_cores.get(w * 2 + 1).copied();
-        let worker = DpdkWorker::spawn(
-            format!("dpdk-tcp-cli-pmd-{w}"),
-            q_dev,
+        let worker = spawn_dpdk_worker(DpdkWorkerSpec {
+            name: format!("dpdk-tcp-cli-pmd-{w}"),
+            port: &port,
+            queue_id: q,
             net_cfg,
-            flow_hook,
             poll_mode,
             pmd_core,
-        )
-        .map_err(|e| e.to_string())?;
+            impairment: args.impairment,
+            impair_counters: &impair_counters,
+        })?;
 
         let worker_handle = worker.handle();
         let tls_clone = client_tls.clone();
@@ -1171,6 +2005,7 @@ fn run_client(args: Args) -> Result<(), String> {
         let reqs = args.requests_per_worker;
         let streams = args.streams_per_worker;
         let proto = args.proto;
+        let verify = args.verify;
         let pat_clone = pattern_chunk.clone();
         let hybrid_url = if w == 0 {
             args.hybrid_kernel_url.clone()
@@ -1208,28 +2043,21 @@ fn run_client(args: Args) -> Result<(), String> {
                             vec![dpdk_cidr],
                         )
                     };
-                    let mut builder = HttpEngine::<TokioRuntime, _>::builder_with_connector(
+                    let client = build_probe_client(
                         connector.clone(),
-                    )
-                    .timeout(Duration::from_secs(120));
-                    if let Some(tls) = tls_clone {
-                        builder = builder.tls(tls);
-                    }
-                    if proto == Proto::Http2 {
-                        builder = builder.http2(
-                            aioduct::Http2Config::new()
-                                .initial_stream_window_size(16 * 1024 * 1024)
-                                .initial_connection_window_size(32 * 1024 * 1024),
-                        );
-                    }
-                    let client = builder
-                        .build()
-                        .map_err(|e| format!("build client {w}: {e}"))?;
+                        tls_clone,
+                        proto,
+                        &format!("dpdk w{w}"),
+                    )?;
 
-                    let url = format!("{scheme}://{peer_ip}:{target_port}/upload");
+                    let url = if proto == Proto::Ws {
+                        format!("{scheme}://{peer_ip}:{target_port}/ws")
+                    } else {
+                        format!("{scheme}://{peer_ip}:{target_port}/upload")
+                    };
 
                     // Optional warmup + same-client kernel fallback outside the timed interval.
-                    if warmup_bytes > 0 {
+                    if warmup_bytes > 0 && proto != Proto::Ws {
                         let _ = send_upload_stream(
                             &client,
                             &url,
@@ -1287,42 +2115,21 @@ fn run_client(args: Args) -> Result<(), String> {
                         .map_err(|_| "another worker failed during warmup".to_owned())?;
 
                     let start = Instant::now();
-                    let mut bytes_sent = 0u64;
-
-                    if proto == Proto::Http2 && streams > 1 {
-                        let mut join_set = Vec::with_capacity(streams);
-                        for s in 0..streams {
-                            let c = client.clone();
-                            let u = url.clone();
-                            let p = pat_clone.clone();
-                            join_set.push(tokio::spawn(async move {
-                                send_upload_stream(
-                                    &c,
-                                    &u,
-                                    &p,
-                                    total_bytes_per_req,
-                                    reqs,
-                                    &format!("w{w}s{s}"),
-                                )
-                                .await
-                            }));
-                        }
-                        for task in join_set {
-                            bytes_sent += task
-                                .await
-                                .map_err(|e| format!("join stream task: {e}"))??;
-                        }
-                    } else {
-                        bytes_sent += send_upload_stream(
-                            &client,
-                            &url,
-                            &pat_clone,
+                    let label = format!("w{w}");
+                    let bytes_sent = run_client_workload(
+                        &client,
+                        &ClientWorkload {
+                            proto,
+                            url: &url,
+                            pattern: &pat_clone,
                             total_bytes_per_req,
                             reqs,
-                            &format!("w{w}"),
-                        )
-                        .await?;
-                    }
+                            streams,
+                            verify,
+                            label: &label,
+                        },
+                    )
+                    .await?;
 
                     let elapsed = start.elapsed();
                     let finish_offset = base_instant.elapsed();
@@ -1366,47 +2173,11 @@ fn run_client(args: Args) -> Result<(), String> {
         w.shutdown();
     }
 
-    let total_bytes: u64 = results.iter().map(|r| r.bytes).sum();
-    let agg_gbps = (total_bytes as f64 * 8.0) / (wall.as_secs_f64() * 1e9);
-    let sum_gbps: f64 = results
-        .iter()
-        .map(|r| (r.bytes as f64 * 8.0) / (r.elapsed.as_secs_f64() * 1e9))
-        .sum();
-    let min_finish = results
-        .iter()
-        .map(|r| r.finish_offset)
-        .min()
-        .unwrap_or(Duration::ZERO);
-    let max_finish = results
-        .iter()
-        .map(|r| r.finish_offset)
-        .max()
-        .unwrap_or(Duration::ZERO);
-    let skew_ms = max_finish.saturating_sub(min_finish).as_secs_f64() * 1e3;
+    print_client_summary("CLIENT_SUMMARY", args.proto, args.workers, wall, &results);
 
-    for r in &results {
-        let w_gbps = (r.bytes as f64 * 8.0) / (r.elapsed.as_secs_f64() * 1e9);
-        eprintln!(
-            "WORKER_{} bytes={} elapsed_ms={:.1} gbps={:.2} dpdk_connects={} kernel_connects={}",
-            r.worker_id,
-            r.bytes,
-            r.elapsed.as_secs_f64() * 1e3,
-            w_gbps,
-            r.dpdk_connects,
-            r.kernel_connects
-        );
+    if args.impairment.is_enabled() {
+        impair_counters.log();
     }
-    eprintln!(
-        "CLIENT_SUMMARY proto={} workers={} total_mb={} wall_ms={:.1} agg_gbps={:.2} sum_gbps={:.2} finish_skew_ms={:.2}",
-        args.proto.as_str(),
-        args.workers,
-        total_bytes / (1024 * 1024),
-        wall.as_secs_f64() * 1e3,
-        agg_gbps,
-        sum_gbps,
-        skew_ms
-    );
-
     if let Ok(stats) = port.stats() {
         eprintln!(
             "CLIENT_STATS rx_pkts={} tx_pkts={} rx_bytes={} tx_bytes={} \
@@ -1425,11 +2196,151 @@ fn run_client(args: Args) -> Result<(), String> {
     Ok(())
 }
 
+fn run_kernel_client(args: Args) -> Result<(), String> {
+    if args.streams_per_worker > 1 && args.proto != Proto::Http2 {
+        return Err("--streams > 1 is only supported with --proto http2".to_owned());
+    }
+    let peer_ip = args
+        .peer_ip
+        .ok_or_else(|| "kernel-client role requires --peer-ip".to_owned())?;
+    let client_tls = make_client_tls(&args)?;
+    let total_bytes_per_req = args.size_mb * 1024 * 1024;
+    let warmup_bytes = args.warmup_mb * 1024 * 1024;
+    let pattern_chunk = build_pattern_chunk(args.chunk_kb * 1024);
+    let scheme = if args.proto.uses_tls() {
+        "https"
+    } else {
+        "http"
+    };
+
+    let (ready_tx, ready_rx) = mpsc::channel::<tokio::sync::oneshot::Sender<()>>();
+    let mut handles = Vec::with_capacity(args.workers);
+    let base_instant = Instant::now();
+
+    for w in 0..args.workers {
+        let tls_clone = client_tls.clone();
+        let ready = ready_tx.clone();
+        let target_port = args.base_port + w as u16;
+        let reqs = args.requests_per_worker;
+        let streams = args.streams_per_worker;
+        let proto = args.proto;
+        let verify = args.verify;
+        let pat_clone = pattern_chunk.clone();
+        let app_core = args.worker_cores.get(w).copied();
+
+        let handle = std::thread::Builder::new()
+            .name(format!("kernel-tcp-cli-app-{w}"))
+            .spawn(move || -> Result<WorkerRunResult, String> {
+                if let Some(cpu) = app_core {
+                    pin_current_thread(cpu);
+                }
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| format!("tokio rt: {e}"))?;
+                rt.block_on(async move {
+                    let client = build_probe_client(
+                        TokioTcpConnector,
+                        tls_clone,
+                        proto,
+                        &format!("kernel w{w}"),
+                    )?;
+
+                    let url = if proto == Proto::Ws {
+                        format!("{scheme}://{peer_ip}:{target_port}/ws")
+                    } else {
+                        format!("{scheme}://{peer_ip}:{target_port}/upload")
+                    };
+
+                    if warmup_bytes > 0 && proto != Proto::Ws {
+                        let _ = send_upload_stream(
+                            &client,
+                            &url,
+                            &pat_clone,
+                            warmup_bytes,
+                            1,
+                            &format!("kwarmup-w{w}"),
+                        )
+                        .await?;
+                    }
+
+                    let (go_tx, go_rx) = tokio::sync::oneshot::channel();
+                    ready
+                        .send(go_tx)
+                        .map_err(|_| "kernel client startup cancelled".to_owned())?;
+                    drop(ready);
+                    go_rx
+                        .await
+                        .map_err(|_| "another kernel worker failed during warmup".to_owned())?;
+
+                    let start = Instant::now();
+                    let label = format!("kw{w}");
+                    let bytes_sent = run_client_workload(
+                        &client,
+                        &ClientWorkload {
+                            proto,
+                            url: &url,
+                            pattern: &pat_clone,
+                            total_bytes_per_req,
+                            reqs,
+                            streams,
+                            verify,
+                            label: &label,
+                        },
+                    )
+                    .await?;
+
+                    let elapsed = start.elapsed();
+                    let finish_offset = base_instant.elapsed();
+                    Ok(WorkerRunResult {
+                        worker_id: w,
+                        bytes: bytes_sent,
+                        elapsed,
+                        finish_offset,
+                        dpdk_connects: 0,
+                        kernel_connects: 1,
+                    })
+                })
+            })
+            .map_err(|e| format!("spawn kernel client app thread {w}: {e}"))?;
+        handles.push(handle);
+    }
+    drop(ready_tx);
+
+    let starters: Vec<_> = ready_rx.into_iter().collect();
+    let wall_start = Instant::now();
+    if starters.len() == args.workers {
+        for tx in starters {
+            let _ = tx.send(());
+        }
+    } else {
+        drop(starters);
+    }
+
+    let mut results = Vec::with_capacity(args.workers);
+    for h in handles {
+        let res = h
+            .join()
+            .map_err(|_| "kernel client app thread panicked".to_owned())??;
+        results.push(res);
+    }
+    let wall = wall_start.elapsed();
+    print_client_summary(
+        "KERNEL_CLIENT_SUMMARY",
+        args.proto,
+        args.workers,
+        wall,
+        &results,
+    );
+    Ok(())
+}
+
 fn main() {
     let res = parse_args().and_then(|args| match args.role {
         Role::Server => run_server(args),
         Role::Client => run_client(args),
         Role::KernelServer => run_kernel_server(args),
+        Role::KernelClient => run_kernel_client(args),
     });
     if let Err(err) = res {
         eprintln!("dpdk-tcp-probe error: {err}");

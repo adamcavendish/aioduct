@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 
+use crate::tcp::ring::ByteRing;
 use crate::tcp::seq::SeqNum;
 
 /// Default initial RTO per RFC 6298 §2.1 (1 second).
@@ -87,7 +88,7 @@ pub(crate) struct RetransmitQueue {
     pub(crate) snd_nxt: SeqNum,
     /// Unacknowledged payload bytes starting at `payload_base`.
     payload_base: SeqNum,
-    payload: VecDeque<u8>,
+    payload: ByteRing,
     segments: VecDeque<SentSegment>,
 
     // RFC 6298 RTT/RTO state.
@@ -140,7 +141,7 @@ impl RetransmitQueue {
             snd_una: iss,
             snd_nxt: iss,
             payload_base: iss,
-            payload: VecDeque::new(),
+            payload: ByteRing::new(usize::MAX),
             segments: VecDeque::new(),
             srtt_ns: None,
             rttvar_ns: 0,
@@ -346,7 +347,8 @@ impl RetransmitQueue {
         if self.payload.is_empty() {
             self.payload_base = self.snd_nxt;
         }
-        self.payload.extend(data);
+        let written = self.payload.write(data);
+        debug_assert_eq!(written, data.len());
 
         if data.is_empty() && is_fin {
             let seq = self.snd_nxt;
@@ -603,7 +605,7 @@ impl RetransmitQueue {
                     .payload_base
                     .distance_to(ack)
                     .min(self.payload.len() as u32);
-                self.payload.drain(..drop_bytes as usize);
+                self.payload.advance(drop_bytes as usize);
                 self.payload_base = self.payload_base.wrapping_add(drop_bytes);
                 outcome.newly_acked_payload = drop_bytes;
             } else {
