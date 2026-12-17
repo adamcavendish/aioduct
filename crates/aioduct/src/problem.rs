@@ -3,7 +3,12 @@ use std::fmt;
 
 use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
 
-#[cfg(any(test, feature = "__fuzz", not(target_arch = "wasm32")))]
+#[cfg(any(
+    test,
+    feature = "__fuzz",
+    feature = "wasi-p2",
+    not(target_arch = "wasm32")
+))]
 use crate::http_field::{is_token, parse_quoted_string_strict};
 
 /// RFC 9457 Problem Details for HTTP APIs.
@@ -28,7 +33,12 @@ pub struct ProblemDetails {
 /// Returns `true` when `content_type` identifies the `application/problem+json`
 /// media type (case-insensitive) with strictly valid RFC 9110 §8.3.1 / §5.6.6
 /// `;`-delimited parameters and surrounding HTTP OWS (`SP` / `HTAB`).
-#[cfg(any(test, feature = "__fuzz", not(target_arch = "wasm32")))]
+#[cfg(any(
+    test,
+    feature = "__fuzz",
+    feature = "wasi-p2",
+    not(target_arch = "wasm32")
+))]
 pub(crate) fn is_problem_json_content_type(content_type: &str) -> bool {
     let trimmed = content_type.trim_matches([' ', '\t']);
     let (essence_raw, mut rest) = match trimmed.find(';') {
