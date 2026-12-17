@@ -114,6 +114,11 @@ that future during the call, associates it with the endpoint or candidate
 and then submits it to the configured executor. Two concurrent dials to the
 same peer receive distinct driver receipts. On a fatal UDP error, the
 receipt retains the original I/O error before Quinn wakes stream waiters.
+If the endpoint stops, Quinn can report a local `INTERNAL_ERROR` before the
+HTTP/3 task observes the driver exit. Aioduct preserves the typed driver
+cause only when the endpoint-loss receipt and the pinned Quinn revision's
+local shutdown signal agree. Peer close frames and unrelated transport
+errors retain their own causes.
 Quinn upgrades must pass the constructor, concurrent-dial, driver-loss and
 socket-disposal regression tests. The public runtime trait leaves the
 timing of driver submission unspecified.
