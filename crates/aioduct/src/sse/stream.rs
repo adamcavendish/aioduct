@@ -195,6 +195,10 @@ mod tests {
         let mut cx = Context::from_waker(std::task::Waker::noop());
         assert!(matches!(
             core.poll_next(&mut cx, &mut statistics),
+            Poll::Ready(Some(Ok(SseEvent::Retry(7))))
+        ));
+        assert!(matches!(
+            core.poll_next(&mut cx, &mut statistics),
             Poll::Ready(Some(Ok(SseEvent::Message(_))))
         ));
         assert_eq!(statistics.0.messages_delivered, u64::MAX);
