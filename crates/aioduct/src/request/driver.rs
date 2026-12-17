@@ -5,8 +5,7 @@ use crate::client::{AttemptTimeouts, PendingResponse};
 use crate::error::AioductError;
 use crate::mode::{LocalMode, SendMode};
 use crate::observer::{
-    LocalAttemptObserver, LocalRequestObservationHandle, Observer, RequestAttemptCounter,
-    RequestInfo, SendAttemptObserver, SendRequestObservationHandle,
+    AttemptObserver, Observer, RequestAttemptCounter, RequestInfo, RequestObservationHandle,
 };
 use crate::response::{Response, ResponseBody};
 use crate::retry::RetryConfig;
@@ -20,13 +19,7 @@ use super::retry_machine::{
 
 // ── SendMode (RuntimePoll + ConnectorSend) ───────────────────────────────────
 
-impl<'a, R: RuntimePoll, C: ConnectorSend, O> RequestBuilder<'a, R, C, O, SendMode>
-where
-    O: Observer + Send + Sync,
-    O::Context: Send,
-    O::Observation: Send + Sync,
-    O::ConnectionObservation: Send + Sync,
-{
+impl<'a, R: RuntimePoll, C: ConnectorSend, O: Observer> RequestBuilder<'a, R, C, O, SendMode> {
     pub(crate) fn send_send_inner(self) -> impl Future<Output = Result<Response, AioductError>> {
         // Return the dispatch future directly so an outer async block does
         // not retain another builder-sized slot in every request future.
@@ -48,7 +41,7 @@ where
         let mut observation = if self.observation_disabled {
             None
         } else {
-            SendRequestObservationHandle::new(
+            RequestObservationHandle::new(
                 &*client.observer,
                 RequestInfo {
                     method: &self.method,
@@ -110,7 +103,7 @@ where
                             }
                             // A completed HTTP body may still carry an independent
                             // SSE receiver through the buffered replay conversion.
-                            observation.attach_to_send_response(&mut response, awaiting_handoff);
+                            observation.attach_to_response(&mut response, awaiting_handoff);
                         }
                         Ok(response)
                     }
@@ -128,7 +121,7 @@ where
     async fn send_once(
         self,
         counter: Option<RequestAttemptCounter>,
-        attempt_observer: Option<SendAttemptObserver>,
+        attempt_observer: Option<AttemptObserver>,
     ) -> Result<PendingResponse, AioductError> {
         let options = self.effective_options();
         let timeouts = AttemptTimeouts::for_runtime::<R>(options.connect_timeout, options.timeout);
@@ -171,7 +164,7 @@ where
         self,
         config: RetryConfig,
         counter: Option<RequestAttemptCounter>,
-        attempt_observer: Option<SendAttemptObserver>,
+        attempt_observer: Option<AttemptObserver>,
         mut part_attempt: Option<&mut u32>,
     ) -> Result<PendingResponse, AioductError> {
         let options = self.effective_options();
@@ -186,7 +179,7 @@ where
         );
 
         loop {
-            sleep_backoff::<R, _>(machine.next_backoff(), attempt_observer.as_ref()).await?;
+            sleep_backoff::<R>(machine.next_backoff(), attempt_observer.as_ref()).await?;
             let RetryAttempt {
                 body,
                 attempt_timeout,
@@ -256,7 +249,7 @@ impl<'a, R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer>
         let mut observation = if self.observation_disabled {
             None
         } else {
-            LocalRequestObservationHandle::new(
+            RequestObservationHandle::new(
                 &*client.observer,
                 RequestInfo {
                     method: &self.method,
@@ -315,7 +308,7 @@ impl<'a, R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer>
                             }
                             // A completed HTTP body may still carry an independent
                             // SSE receiver through the buffered replay conversion.
-                            observation.attach_to_local_response(&mut response, awaiting_handoff);
+                            observation.attach_to_response(&mut response, awaiting_handoff);
                         }
                         Ok(response)
                     }
@@ -333,7 +326,7 @@ impl<'a, R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer>
     async fn send_once(
         self,
         counter: Option<RequestAttemptCounter>,
-        attempt_observer: Option<LocalAttemptObserver>,
+        attempt_observer: Option<AttemptObserver>,
     ) -> Result<PendingResponse<LocalMode>, AioductError> {
         let options = self.effective_options();
         let timeouts = AttemptTimeouts::for_runtime::<R>(options.connect_timeout, options.timeout);
@@ -376,7 +369,7 @@ impl<'a, R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer>
         self,
         config: RetryConfig,
         counter: Option<RequestAttemptCounter>,
-        attempt_observer: Option<LocalAttemptObserver>,
+        attempt_observer: Option<AttemptObserver>,
         mut part_attempt: Option<&mut u32>,
     ) -> Result<PendingResponse<LocalMode>, AioductError> {
         let options = self.effective_options();
@@ -391,7 +384,7 @@ impl<'a, R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer>
         );
 
         loop {
-            sleep_backoff::<R, _>(machine.next_backoff(), attempt_observer.as_ref()).await?;
+            sleep_backoff::<R>(machine.next_backoff(), attempt_observer.as_ref()).await?;
             let RetryAttempt {
                 body,
                 attempt_timeout,

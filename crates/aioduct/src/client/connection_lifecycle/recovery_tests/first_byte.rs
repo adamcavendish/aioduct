@@ -218,7 +218,7 @@ async fn local_exact_h1_recovery_keeps_the_first_byte_deadline() {
     let (resolver, started, release) = stalled_origin_dns(listener.local_addr().unwrap());
     tokio::task::spawn_blocking(move || {
         compio_runtime::Runtime::new().unwrap().block_on(async {
-            let (pooled, observer) = h1_closed_after_checkout().await;
+            let (pooled, observer, _drivers_guard) = h1_closed_after_checkout_local().await;
             let engine = crate::CompioClient::builder()
                 .observer(observer)
                 .resolver(resolver)

@@ -6,9 +6,10 @@ use bytes::BytesMut;
 use http_body::Body;
 
 use crate::error::AioductError;
-use crate::mode::{ExecutionMode, SendMode, sealed::SseSink};
+use crate::mode::{ExecutionMode, SendMode};
 use crate::response::ResponseBody;
 
+use super::observation::SseContinuation;
 use super::{SseDecoder, SseEvent};
 
 // Shared parsing/reading state; no public Observer type or lifecycle guard.
@@ -29,13 +30,16 @@ impl<B: Body<Data = bytes::Bytes, Error = AioductError> + Unpin> SseCore<B> {
         }
     }
 
-    fn poll_next<S: SseSink>(
+    fn poll_next(
         &mut self,
         cx: &mut Context<'_>,
-        sink: &mut S,
+        continuation: &mut Option<Box<SseContinuation>>,
     ) -> Poll<Option<Result<SseEvent, AioductError>>> {
         loop {
-            let event = if let Some(statistics) = sink.statistics() {
+            let event = if let Some(statistics) = continuation
+                .as_mut()
+                .and_then(|continuation| continuation.statistics())
+            {
                 let event = self.decoder.decode_observed(&mut self.buf, statistics);
                 statistics.buffered_input_bytes = self.buf.len();
                 if matches!(&event, Some(Ok(SseEvent::Message(_)))) {
@@ -46,25 +50,33 @@ impl<B: Body<Data = bytes::Bytes, Error = AioductError> + Unpin> SseCore<B> {
                 self.decoder.decode(&mut self.buf)
             };
             if let Some(event) = event {
-                if let Err(error) = &event {
-                    sink.error(error);
+                if let Err(error) = &event
+                    && let Some(continuation) = continuation.as_deref()
+                {
+                    continuation.error(error);
                 }
                 return Poll::Ready(Some(event));
             }
             if self.done {
-                sink.end();
+                SseContinuation::end(continuation);
                 return Poll::Ready(None);
             }
             match std::task::ready!(Pin::new(&mut self.body).poll_frame(cx)) {
                 Some(Ok(frame)) => {
                     // A reliable last-frame fact belongs to HTTP/body, before
                     // SSE parsing/returning buffered messages.
-                    if sink.observes_body() && self.body.is_end_stream() {
-                        sink.body_complete();
+                    if let Some(continuation) = continuation.as_deref_mut()
+                        && continuation.observes_body()
+                        && self.body.is_end_stream()
+                    {
+                        continuation.body_complete();
                     }
                     if let Ok(data) = frame.into_data() {
                         self.buf.extend_from_slice(&data);
-                        if let Some(statistics) = sink.statistics() {
+                        if let Some(statistics) = continuation
+                            .as_mut()
+                            .and_then(|continuation| continuation.statistics())
+                        {
                             statistics.buffered_input_bytes = self.buf.len();
                             statistics.peak_buffered_input_bytes =
                                 statistics.peak_buffered_input_bytes.max(self.buf.len());
@@ -72,12 +84,16 @@ impl<B: Body<Data = bytes::Bytes, Error = AioductError> + Unpin> SseCore<B> {
                     }
                 }
                 Some(Err(error)) => {
-                    sink.body_error(&error);
-                    sink.error(&error);
+                    if let Some(continuation) = continuation.as_deref_mut() {
+                        continuation.body_error(&error);
+                        continuation.error(&error);
+                    }
                     return Poll::Ready(Some(Err(error)));
                 }
                 None => {
-                    sink.body_complete();
+                    if let Some(continuation) = continuation.as_deref_mut() {
+                        continuation.body_complete();
+                    }
                     self.done = true;
                 }
             }
@@ -96,7 +112,7 @@ impl<B: Body<Data = bytes::Bytes, Error = AioductError> + Unpin> SseCore<B> {
 /// Obtained via [`Response::into_sse_stream()`](crate::response::Response::into_sse_stream).
 pub struct SseStream<M: ExecutionMode = SendMode> {
     core: SseCore<ResponseBody<M>>,
-    continuation: M::SseContinuation,
+    continuation: Option<Box<SseContinuation>>,
 }
 
 /// Future returned by [`SseStream::next`], normally consumed with `.await`.
@@ -137,10 +153,7 @@ impl<M: ExecutionMode> std::fmt::Debug for SseStream<M> {
 
 impl<M: ExecutionMode> SseStream<M> {
     pub(crate) fn from_response_body(mut body: ResponseBody<M>) -> Self {
-        let continuation = body
-            .take_owner_storage()
-            .map(M::sse_continuation_from_owner)
-            .unwrap_or_default();
+        let continuation = body.take_owner().and_then(SseContinuation::from_owner);
         Self {
             core: SseCore::new(body),
             continuation,
@@ -179,31 +192,28 @@ mod tests {
 
     #[test]
     fn selected_statistics_saturate_without_changing_protocol_output() {
-        struct Statistics(SseStatisticsSnapshot);
-        impl SseSink for Statistics {
-            fn statistics(&mut self) -> Option<&mut SseStatisticsSnapshot> {
-                Some(&mut self.0)
-            }
-        }
-        let mut statistics = Statistics(SseStatisticsSnapshot {
-            messages_delivered: u64::MAX,
-            comment_lines_parsed: u64::MAX,
-            retry_fields_accepted: u64::MAX,
-            ..Default::default()
-        });
+        let mut continuation = Some(SseContinuation::with_statistics_for_test(
+            SseStatisticsSnapshot {
+                messages_delivered: u64::MAX,
+                comment_lines_parsed: u64::MAX,
+                retry_fields_accepted: u64::MAX,
+                ..Default::default()
+            },
+        ));
         let mut core = SseCore::new(send_body(b":comment\nretry: 7\ndata: delivered\n\n"));
         let mut cx = Context::from_waker(std::task::Waker::noop());
         assert!(matches!(
-            core.poll_next(&mut cx, &mut statistics),
+            core.poll_next(&mut cx, &mut continuation),
             Poll::Ready(Some(Ok(SseEvent::Retry(7))))
         ));
         assert!(matches!(
-            core.poll_next(&mut cx, &mut statistics),
+            core.poll_next(&mut cx, &mut continuation),
             Poll::Ready(Some(Ok(SseEvent::Message(_))))
         ));
-        assert_eq!(statistics.0.messages_delivered, u64::MAX);
-        assert_eq!(statistics.0.comment_lines_parsed, u64::MAX);
-        assert_eq!(statistics.0.retry_fields_accepted, u64::MAX);
+        let stats = continuation.as_mut().unwrap().statistics().unwrap();
+        assert_eq!(stats.messages_delivered, u64::MAX);
+        assert_eq!(stats.comment_lines_parsed, u64::MAX);
+        assert_eq!(stats.retry_fields_accepted, u64::MAX);
     }
 
     fn send_body(data: &[u8]) -> crate::body::BoxBodySend {

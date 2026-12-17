@@ -1,4 +1,5 @@
 use super::*;
+use crate::body::BoxBodySend;
 use http_body_util::BodyExt;
 
 fn empty_body() -> ResponseBody {
@@ -979,12 +980,19 @@ mod local_tests {
     #[cfg(feature = "compio")]
     #[test]
     fn local_apply_bandwidth_limit_and_owner_survives_transform() {
-        let body = ResponseBody::<LocalMode>::with_owner(
+        struct NoopObserver;
+        impl crate::body::BodyObserver for NoopObserver {
+            fn on_body_end(&self, _end: crate::body::BodyEnd) {}
+        }
+
+        let body = ResponseBody::<crate::mode::LocalMode>::with_owner(
             Box::pin(
                 http_body_util::Full::new(bytes::Bytes::from_static(b"owned"))
                     .map_err(|never| match never {}),
             ),
-            Some(crate::body::LocalObservationHandle::new_for_test()),
+            Some(crate::body::ObservationHandle::new(std::sync::Arc::new(
+                NoopObserver,
+            ))),
         );
         let inner = http::Response::builder().status(200).body(body).unwrap();
         let response = Response::new(inner, "http://example.com/".parse().unwrap())

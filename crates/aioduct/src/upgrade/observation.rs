@@ -1,8 +1,8 @@
-use std::{rc::Rc, sync::Arc};
+use std::sync::Arc;
 
 use crate::{
     AioductError,
-    body::{LocalBodyObserver, SendBodyObserver},
+    body::BodyObserver,
     observer::{
         ChannelDetachReason, ChannelHandoffInfo, ChannelHandoffMode, ChannelIoEvent,
         ChannelIoOperation, ConnectionAssociation, Instant, Interest, ResponseChannelHandoffEvent,
@@ -127,53 +127,19 @@ impl HandoffMetadata {
     }
 }
 
-pub(crate) trait Receiver: Clone {
-    fn interest(&self) -> Interest;
-    fn handoff(&self, event: &ResponseChannelHandoffEvent<'_>);
-    fn io(&self, event: &ChannelIoEvent<'_>);
-}
-
-impl Receiver for Arc<dyn SendBodyObserver> {
-    fn interest(&self) -> Interest {
-        self.sse_interest()
-    }
-
-    fn handoff(&self, event: &ResponseChannelHandoffEvent<'_>) {
-        self.on_response_channel_handoff(event);
-    }
-
-    fn io(&self, event: &ChannelIoEvent<'_>) {
-        self.on_channel_io(event);
-    }
-}
-
-impl Receiver for Rc<dyn LocalBodyObserver> {
-    fn interest(&self) -> Interest {
-        self.sse_interest()
-    }
-
-    fn handoff(&self, event: &ResponseChannelHandoffEvent<'_>) {
-        self.on_response_channel_handoff(event);
-    }
-
-    fn io(&self, event: &ChannelIoEvent<'_>) {
-        self.on_channel_io(event);
-    }
-}
-
 /// A started handoff has its own cancellation responsibility, not a channel guard.
-pub(super) struct Handoff<R: Receiver> {
-    receiver: R,
+pub(super) struct Handoff {
+    receiver: Arc<dyn BodyObserver>,
     metadata: HandoffMetadata,
     waiting: bool,
 }
 
-impl<R: Receiver> Handoff<R> {
+impl Handoff {
     pub(super) fn resolved(&mut self) {
         self.waiting = false;
     }
 
-    pub(super) fn start(receiver: R, metadata: HandoffMetadata) -> Self {
+    pub(super) fn start(receiver: Arc<dyn BodyObserver>, metadata: HandoffMetadata) -> Self {
         let mut handoff = Self {
             receiver,
             metadata,
@@ -181,15 +147,15 @@ impl<R: Receiver> Handoff<R> {
         };
         if handoff
             .receiver
-            .interest()
+            .sse_interest()
             .contains(Interest::RESPONSE_CHANNEL_HANDOFF)
         {
-            handoff
-                .receiver
-                .handoff(&ResponseChannelHandoffEvent::ChannelHandoffStarted {
+            handoff.receiver.on_response_channel_handoff(
+                &ResponseChannelHandoffEvent::ChannelHandoffStarted {
                     info: handoff.metadata.info(),
                     at: Instant::now(),
-                });
+                },
+            );
         }
         handoff.waiting = true;
         handoff
@@ -199,59 +165,62 @@ impl<R: Receiver> Handoff<R> {
         self.waiting = false;
         if self
             .receiver
-            .interest()
+            .sse_interest()
             .contains(Interest::RESPONSE_CHANNEL_HANDOFF)
         {
-            self.receiver
-                .handoff(&ResponseChannelHandoffEvent::ChannelHandoffFailed {
+            self.receiver.on_response_channel_handoff(
+                &ResponseChannelHandoffEvent::ChannelHandoffFailed {
                     info: self.metadata.info(),
                     error,
                     at: Instant::now(),
-                });
+                },
+            );
         }
     }
 
-    pub(super) fn succeeded(mut self) -> Option<Box<Channel<R>>> {
+    pub(super) fn succeeded(mut self) -> Option<Box<Channel>> {
         self.waiting = false;
         if self
             .receiver
-            .interest()
+            .sse_interest()
             .contains(Interest::RESPONSE_CHANNEL_HANDOFF)
             && let Some(connection) = self.metadata.connection
         {
-            self.receiver
-                .handoff(&ResponseChannelHandoffEvent::ResponseChannelHandoff {
+            self.receiver.on_response_channel_handoff(
+                &ResponseChannelHandoffEvent::ResponseChannelHandoff {
                     info: self.metadata.info(),
                     connection,
                     at: Instant::now(),
-                });
+                },
+            );
         }
         self.receiver
-            .interest()
+            .sse_interest()
             .contains(Interest::CHANNEL_LIFECYCLE)
             .then(|| Box::new(Channel::new(&self.receiver)))
     }
 }
 
-impl<R: Receiver> Drop for Handoff<R> {
+impl Drop for Handoff {
     fn drop(&mut self) {
         if std::mem::replace(&mut self.waiting, false)
             && self
                 .receiver
-                .interest()
+                .sse_interest()
                 .contains(Interest::RESPONSE_CHANNEL_HANDOFF)
         {
-            self.receiver
-                .handoff(&ResponseChannelHandoffEvent::ChannelHandoffCancelled {
+            self.receiver.on_response_channel_handoff(
+                &ResponseChannelHandoffEvent::ChannelHandoffCancelled {
                     info: self.metadata.info(),
                     at: Instant::now(),
-                });
+                },
+            );
         }
     }
 }
 
-pub(crate) struct Channel<R: Receiver> {
-    receiver: R,
+pub(super) struct Channel {
+    receiver: Arc<dyn BodyObserver>,
     // Allocated only when byte collection is selected, not on lifecycle-only paths.
     bytes: Option<Box<(u64, u64)>>,
     read_eof: bool,
@@ -259,12 +228,12 @@ pub(crate) struct Channel<R: Receiver> {
     detached: bool,
 }
 
-impl<R: Receiver + Clone> Channel<R> {
-    fn new(receiver: &R) -> Self {
+impl Channel {
+    fn new(receiver: &Arc<dyn BodyObserver>) -> Self {
         Self {
             receiver: receiver.clone(),
             bytes: receiver
-                .interest()
+                .sse_interest()
                 .contains(Interest::CHANNEL_BYTES)
                 .then(|| Box::new((0, 0))),
             read_eof: false,
@@ -274,12 +243,10 @@ impl<R: Receiver + Clone> Channel<R> {
     }
 
     #[cfg(test)]
-    pub(super) fn new_for_test(receiver: &R) -> Self {
+    pub(super) fn new_for_test(receiver: &Arc<dyn BodyObserver>) -> Self {
         Self::new(receiver)
     }
-}
 
-impl<R: Receiver> Channel<R> {
     fn read_bytes(&self) -> Option<u64> {
         self.bytes.as_ref().map(|bytes| bytes.0)
     }
@@ -288,7 +255,7 @@ impl<R: Receiver> Channel<R> {
         self.bytes.as_ref().map(|bytes| bytes.1)
     }
 
-    pub(crate) fn read(&mut self, available: usize, delivered: usize) {
+    pub(super) fn read(&mut self, available: usize, delivered: usize) {
         if self.detached || self.read_eof {
             return;
         }
@@ -297,13 +264,13 @@ impl<R: Receiver> Channel<R> {
         }
         if available != 0 && delivered == 0 {
             self.read_eof = true;
-            self.receiver.io(&ChannelIoEvent::ReadEof {
+            self.receiver.on_channel_io(&ChannelIoEvent::ReadEof {
                 read_bytes_so_far: self.read_bytes(),
             });
         }
     }
 
-    pub(crate) fn written(&mut self, accepted: usize) {
+    pub(super) fn written(&mut self, accepted: usize) {
         if !self.detached
             && !self.write_shutdown
             && let Some(bytes) = &mut self.bytes
@@ -312,15 +279,15 @@ impl<R: Receiver> Channel<R> {
         }
     }
 
-    pub(crate) fn shutdown(&mut self) {
+    pub(super) fn shutdown(&mut self) {
         if !self.detached && !std::mem::replace(&mut self.write_shutdown, true) {
-            self.receiver.io(&ChannelIoEvent::WriteShutdown {
+            self.receiver.on_channel_io(&ChannelIoEvent::WriteShutdown {
                 write_bytes_so_far: self.write_bytes(),
             });
         }
     }
 
-    pub(super) fn error(&self, operation: ChannelIoOperation, error: &AioductError) {
+    fn error(&self, operation: ChannelIoOperation, error: &AioductError) {
         let direction_ended = match operation {
             ChannelIoOperation::Read => self.read_eof,
             ChannelIoOperation::Write
@@ -328,7 +295,7 @@ impl<R: Receiver> Channel<R> {
             | ChannelIoOperation::Shutdown => self.write_shutdown,
         };
         if !self.detached && !direction_ended {
-            self.receiver.io(&ChannelIoEvent::IoError {
+            self.receiver.on_channel_io(&ChannelIoEvent::IoError {
                 operation,
                 error,
                 read_bytes_so_far: self.read_bytes(),
@@ -337,11 +304,11 @@ impl<R: Receiver> Channel<R> {
         }
     }
 
-    pub(crate) fn detach(&mut self, reason: ChannelDetachReason) {
+    pub(super) fn detach(&mut self, reason: ChannelDetachReason) {
         if std::mem::replace(&mut self.detached, true) || (self.read_eof && self.write_shutdown) {
             return;
         }
-        self.receiver.io(&ChannelIoEvent::Detached {
+        self.receiver.on_channel_io(&ChannelIoEvent::Detached {
             reason,
             read_eof: self.read_eof,
             write_shutdown: self.write_shutdown,
@@ -351,18 +318,15 @@ impl<R: Receiver> Channel<R> {
     }
 }
 
-impl<R: Receiver> Drop for Channel<R> {
+impl Drop for Channel {
     fn drop(&mut self) {
         self.detach(ChannelDetachReason::Dropped);
     }
 }
 
-pub(crate) type SendChannel = Channel<Arc<dyn SendBodyObserver>>;
-pub(crate) type LocalChannel = Channel<Rc<dyn LocalBodyObserver>>;
-
 /// Preserve the original io::Error allocation while borrowing it as aioduct::AioductError.
-pub(crate) fn io_error<T, R: Receiver>(
-    channel: &Option<Box<Channel<R>>>,
+pub(super) fn io_error<T>(
+    channel: &Option<Box<Channel>>,
     operation: ChannelIoOperation,
     error: std::io::Error,
 ) -> std::io::Result<T> {

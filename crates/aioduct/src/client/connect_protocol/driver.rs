@@ -8,8 +8,11 @@ use hyper::rt::{Read, Write};
 
 use crate::body::{BoxBodyLocal, BoxBodySend};
 use crate::error::AioductError;
-use crate::observer::transport::{LocalTransportObservation, ObservedIo, SendTransportObservation};
-use crate::observer::{ConnectionObservationOwner, LocalConnectionObservationOwner, Observer};
+use crate::mode::ExecutionMode;
+#[cfg(feature = "rustls")]
+use crate::observer::ConnectionEstablishmentPhase;
+use crate::observer::transport::{ObservedIo, TransportObservation};
+use crate::observer::{ConnectionObservationOwner, Observer};
 use crate::pool::{PooledConnection, ProtocolHint};
 use crate::runtime::executor::{completion_executor, poll_executor};
 use crate::runtime::task_group::TaskGroup;
@@ -20,29 +23,27 @@ use crate::upgrade::LocalH1Handoff;
 
 use super::super::connection_lifecycle::observe_h2_closed;
 use super::super::h2_peer_settings::{H2PeerSettingsRequirement, observe_h2_frames};
-use super::super::{HttpEngineLocal, HttpEngineSend};
+use super::super::{HttpEngine, HttpEngineLocal, HttpEngineSend};
 #[cfg(not(feature = "rustls"))]
 use super::fail_tls_feature_missing;
 #[cfg(feature = "rustls")]
 use super::{
-    NegotiatedTlsProtocol, PeerChainCapture, ProtocolObservation, attach_tls_metadata,
-    fail_establishment, finish_tls_handshake, peer_chain_capture_policy, prepare_tls_connector,
+    NegotiatedTlsProtocol, PeerChainCapture, attach_tls_metadata, fail_establishment,
+    finish_tls_handshake, peer_chain_capture_policy, prepare_tls_connector,
 };
-use super::{attach_local_observation, configure_h2_builder, fail_group_establishment};
+use super::{configure_h2_builder, fail_group_establishment};
 
-// ── SendMode (RuntimePoll + ConnectorSend) ───────────────────────────────────
-
-impl<R: RuntimePoll, C: ConnectorSend, O> HttpEngineSend<R, C, O>
-where
-    O: Observer + Send + Sync + 'static,
-    O::ConnectionObservation: Send + Sync,
-{
+impl<R, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O, M> {
     pub(in crate::client) fn begin_connection_observation(
         &self,
     ) -> Option<ConnectionObservationOwner> {
-        ConnectionObservationOwner::send(&*self.observer)
+        ConnectionObservationOwner::new(&*self.observer)
     }
+}
 
+// ── SendMode (RuntimePoll + ConnectorSend) ───────────────────────────────────
+
+impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
     #[cfg(all(test, feature = "tokio"))]
     pub(in crate::client) async fn connect_plaintext_with_hint<S>(
         &self,
@@ -109,7 +110,7 @@ where
     where
         S: Read + Write + Send + Unpin + 'static,
     {
-        if let Some(transport) = observation.as_ref().and_then(SendTransportObservation::new) {
+        if let Some(transport) = observation.as_ref().and_then(TransportObservation::new) {
             let stream = ObservedIo::new(stream, transport.clone());
             self.handshake_h1(stream, observation, Some(transport), group)
                 .await
@@ -122,7 +123,7 @@ where
         &self,
         stream: S,
         observation: Option<ConnectionObservationOwner>,
-        transport: Option<SendTransportObservation>,
+        transport: Option<TransportObservation>,
         group: TaskGroup,
     ) -> Result<PooledConnection<BoxBodySend>, AioductError>
     where
@@ -293,7 +294,8 @@ where
         F: FnOnce(&TlsStream<S>, Duration),
     {
         if let Some(observation) = observation.as_ref() {
-            observation.emit_tls_phase_started();
+            observation
+                .emit_establishment_phase_started(ConnectionEstablishmentPhase::TlsHandshake);
         }
 
         #[cfg(feature = "tracing")]
@@ -368,16 +370,7 @@ where
 
 // ── LocalMode (RuntimeLocal + ConnectorLocal) ────────────────────────────────
 
-impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O> HttpEngineLocal<R, C, O>
-where
-    O: Observer + 'static,
-{
-    pub(in crate::client) fn begin_connection_observation(
-        &self,
-    ) -> Option<LocalConnectionObservationOwner> {
-        LocalConnectionObservationOwner::local(&*self.observer)
-    }
-
+impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> HttpEngineLocal<R, C, O> {
     #[cfg(all(test, feature = "compio"))]
     pub(in crate::client) async fn connect_plaintext_local_with_hint<S>(
         &self,
@@ -420,16 +413,13 @@ where
     pub(crate) async fn connect_h1_local_with_observation<S>(
         &self,
         stream: S,
-        observation: Option<LocalConnectionObservationOwner>,
+        observation: Option<ConnectionObservationOwner>,
         group: TaskGroup,
     ) -> Result<PooledConnection<BoxBodyLocal>, AioductError>
     where
         S: Read + Write + Unpin + 'static,
     {
-        if let Some(transport) = observation
-            .as_ref()
-            .and_then(LocalTransportObservation::new)
-        {
+        if let Some(transport) = observation.as_ref().and_then(TransportObservation::new) {
             let stream = ObservedIo::new(stream, transport.clone());
             self.handshake_h1_local(stream, observation, Some(transport), group)
                 .await
@@ -442,8 +432,8 @@ where
     async fn handshake_h1_local<S>(
         &self,
         stream: S,
-        observation: Option<LocalConnectionObservationOwner>,
-        transport: Option<LocalTransportObservation>,
+        observation: Option<ConnectionObservationOwner>,
+        transport: Option<TransportObservation>,
         group: TaskGroup,
     ) -> Result<PooledConnection<BoxBodyLocal>, AioductError>
     where
@@ -460,9 +450,9 @@ where
         };
 
         let handoff = LocalH1Handoff::default();
-        let mut pooled = PooledConnection::new_h1_with_observation(sender, None, R::now());
+        let mut pooled = PooledConnection::new_h1_with_observation(sender, observation, R::now());
         pooled.local_h1_handoff = Some(handoff.clone());
-        attach_local_observation(&mut pooled, observation);
+        pooled.observe_established();
         if let Some(transport) = &transport {
             transport.established();
         }
@@ -510,7 +500,7 @@ where
     pub(in crate::client) async fn connect_h2_prior_knowledge_local_with_observation<S>(
         &self,
         stream: S,
-        observation: Option<LocalConnectionObservationOwner>,
+        observation: Option<ConnectionObservationOwner>,
         group: TaskGroup,
     ) -> Result<PooledConnection<BoxBodyLocal>, AioductError>
     where
@@ -528,7 +518,7 @@ where
     pub(in crate::client) async fn handshake_h2_local<S>(
         &self,
         stream: S,
-        observation: Option<LocalConnectionObservationOwner>,
+        observation: Option<ConnectionObservationOwner>,
         settings: H2PeerSettingsRequirement,
         group: TaskGroup,
     ) -> Result<PooledConnection<BoxBodyLocal>, AioductError>
@@ -560,8 +550,8 @@ where
             }
         }
 
-        let mut pooled = PooledConnection::new_h2_with_observation(sender, None, R::now());
-        attach_local_observation(&mut pooled, observation);
+        let mut pooled = PooledConnection::new_h2_with_observation(sender, observation, R::now());
+        pooled.observe_established();
         let metrics = Arc::clone(&pooled.metrics);
         let driver = group.track(async move {
             let error = conn.await.err().map(AioductError::from);
@@ -578,7 +568,7 @@ where
     pub(crate) async fn connect_h2_prior_knowledge_local_confirmed_with_observation<S>(
         &self,
         stream: S,
-        observation: Option<LocalConnectionObservationOwner>,
+        observation: Option<ConnectionObservationOwner>,
         group: TaskGroup,
     ) -> Result<PooledConnection<BoxBodyLocal>, AioductError>
     where
@@ -619,7 +609,7 @@ where
         tcp_stream: S,
         host: &str,
         protocol_hint: ProtocolHint,
-        observation: Option<LocalConnectionObservationOwner>,
+        observation: Option<ConnectionObservationOwner>,
         group: TaskGroup,
         on_tls_complete: F,
     ) -> Result<PooledConnection<BoxBodyLocal>, AioductError>
@@ -628,7 +618,8 @@ where
         F: FnOnce(&TlsStream<S>, Duration),
     {
         if let Some(observation) = observation.as_ref() {
-            observation.emit_tls_phase_started();
+            observation
+                .emit_establishment_phase_started(ConnectionEstablishmentPhase::TlsHandshake);
         }
 
         #[cfg(feature = "tracing")]
@@ -691,7 +682,7 @@ where
         _tcp_stream: S,
         _host: &str,
         _protocol_hint: ProtocolHint,
-        observation: Option<LocalConnectionObservationOwner>,
+        observation: Option<ConnectionObservationOwner>,
         _group: TaskGroup,
         _on_tls_complete: F,
     ) -> Result<PooledConnection<BoxBodyLocal>, AioductError>

@@ -46,10 +46,7 @@ mod sealed {
     where
         R: crate::RuntimePoll,
         C: crate::ConnectorSend,
-        O: crate::observer::Observer + Send + Sync,
-        O::Context: Send,
-        O::Observation: Send + Sync,
-        O::ConnectionObservation: Send + Sync,
+        O: crate::observer::Observer,
     {
     }
 

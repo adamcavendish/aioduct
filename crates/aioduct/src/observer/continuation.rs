@@ -1,31 +1,33 @@
-use super::{
-    AttemptEvent, Instant, Interest, Observer, RequestFinish, RequestFinishReason, RequestInfo,
-    RequestObservation, RequestStart, ResponseDisposition, ResponseHeaders, ResponseInfo,
-    RetryReason, original_data,
-};
-use http::{Method, Uri};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-/// The Send-side request continuation kept by the execution pipeline.
+use http::{Method, Uri, Version};
+
+use super::{
+    AttemptEvent, CleanupState, Instant, Interest, Observer, RequestFinish, RequestFinishReason,
+    RequestInfo, RequestObservation, RequestStart, ResponseDisposition, ResponseHeaders,
+    ResponseInfo, RetryReason, original_data,
+};
+use crate::body::{BodyEnd, BodyObserver, ObservationHandle};
+use crate::error::AioductError;
+use crate::mode::ExecutionMode;
+use crate::response::{Response, ResponseBody};
+
+/// The request continuation kept by the execution pipeline.
 ///
-/// This is deliberately erased before it reaches a response body.  The
+/// This is deliberately erased before it reaches a response body. The
 /// public response type therefore remains independent of the configured
 /// observer and of its associated observation type.
-pub(crate) struct SendRequestObservationHandle {
-    inner: Arc<SendObservationInner>,
-    owner: Option<crate::body::SendObservationHandle>,
+pub(crate) struct RequestObservationHandle {
+    inner: Arc<ObservationInner>,
+    owner: Option<ObservationHandle>,
 }
 
 #[derive(Clone, Default)]
 pub(crate) struct RequestAttemptCounter {
     total: Arc<AtomicU64>,
     interest: Interest,
-}
-
-pub(crate) trait AttemptStartObserver {
-    fn start_time(&self) -> Option<Instant>;
-    fn started(&self, attempt: u64, method: &Method, uri: &Uri, at: Instant);
 }
 
 pub(crate) trait AttemptExecutionObserver {
@@ -36,23 +38,13 @@ pub(crate) trait AttemptExecutionObserver {
         disposition: ResponseDisposition,
     );
 
-    fn failed(&self, attempt: u64, error: &crate::error::AioductError);
+    fn failed(&self, attempt: u64, error: &AioductError);
 
     fn stop_cleanup(&self, attempt: u64);
 }
 
-pub(crate) trait AttemptRetryObserver:
-    AttemptExecutionObserver + AttemptDiagnostics + Sized
-{
-    fn backoff(&self, delay: std::time::Duration) -> Option<AttemptBackoff<'_, Self>>;
-
-    fn retry_scheduled(&self, attempt: u64, next_attempt: u64, reason: RetryReason<'_>);
-
-    fn cleanup(&self, attempt: u64) -> Option<AttemptCleanup<'_, Self>>;
-}
-
 pub(crate) trait AttemptDispatchObserver {
-    fn transport_retry(&self, error: &crate::error::AioductError, reason: RetryReason<'_>);
+    fn transport_retry(&self, error: &AioductError, reason: RetryReason<'_>);
 
     fn acquisition_enabled(&self) -> bool;
 
@@ -72,13 +64,13 @@ pub(crate) trait AttemptDispatchObserver {
         &self,
         resource: super::ConnectionAcquisitionResource,
         connection: super::ConnectionAssociation,
-        version: http::Version,
+        version: Version,
     );
 }
 
 impl<T: AttemptDispatchObserver + ?Sized> AttemptDispatchObserver for &T {
     #[inline]
-    fn transport_retry(&self, error: &crate::error::AioductError, reason: RetryReason<'_>) {
+    fn transport_retry(&self, error: &AioductError, reason: RetryReason<'_>) {
         (**self).transport_retry(error, reason);
     }
 
@@ -116,7 +108,7 @@ impl<T: AttemptDispatchObserver + ?Sized> AttemptDispatchObserver for &T {
         &self,
         resource: super::ConnectionAcquisitionResource,
         connection: super::ConnectionAssociation,
-        version: http::Version,
+        version: Version,
     ) {
         (**self).acquisition_acquired(resource, connection, version);
     }
@@ -124,7 +116,7 @@ impl<T: AttemptDispatchObserver + ?Sized> AttemptDispatchObserver for &T {
 
 impl<T: AttemptDispatchObserver> AttemptDispatchObserver for Option<T> {
     #[inline]
-    fn transport_retry(&self, error: &crate::error::AioductError, reason: RetryReason<'_>) {
+    fn transport_retry(&self, error: &AioductError, reason: RetryReason<'_>) {
         if let Some(observer) = self {
             observer.transport_retry(error, reason);
         }
@@ -173,7 +165,7 @@ impl<T: AttemptDispatchObserver> AttemptDispatchObserver for Option<T> {
         &self,
         resource: super::ConnectionAcquisitionResource,
         connection: super::ConnectionAssociation,
-        version: http::Version,
+        version: Version,
     ) {
         if let Some(observer) = self {
             observer.acquisition_acquired(resource, connection, version);
@@ -193,7 +185,7 @@ impl<T: AttemptExecutionObserver> AttemptExecutionObserver for Option<&T> {
         }
     }
 
-    fn failed(&self, attempt: u64, error: &crate::error::AioductError) {
+    fn failed(&self, attempt: u64, error: &AioductError) {
         if let Some(observer) = self {
             observer.failed(attempt, error);
         }
@@ -204,17 +196,6 @@ impl<T: AttemptExecutionObserver> AttemptExecutionObserver for Option<&T> {
             observer.stop_cleanup(attempt);
         }
     }
-}
-
-#[derive(Clone, Copy, Default)]
-pub(crate) struct NoopAttemptStartObserver;
-
-impl AttemptStartObserver for NoopAttemptStartObserver {
-    fn start_time(&self) -> Option<Instant> {
-        None
-    }
-
-    fn started(&self, _attempt: u64, _method: &Method, _uri: &Uri, _at: Instant) {}
 }
 
 impl RequestAttemptCounter {
@@ -256,8 +237,8 @@ impl RequestAttemptCounter {
     }
 }
 
-struct SendObservationInner {
-    observation: Box<dyn RequestObservation + Send + Sync>,
+struct ObservationInner {
+    observation: Box<dyn RequestObservation>,
     interest: Interest,
     response: Mutex<Option<ResponseInfo>>,
     attempt_count: Option<RequestAttemptCounter>,
@@ -267,28 +248,17 @@ struct SendObservationInner {
 }
 
 #[derive(Clone)]
-pub(crate) struct SendAttemptObserver(Arc<SendObservationInner>);
-
-pub(crate) trait AttemptDiagnostics {
-    fn emit(&self, event: &AttemptEvent<'_>);
-    fn acquisition(&self, event: &super::ConnectionAcquisitionEvent<'_>);
-    fn acquisition_scope(
-        &self,
-        phase: super::ConnectionAcquisitionPhase,
-    ) -> Option<AcquisitionPhaseScope<'_, Self>>
-    where
-        Self: Sized;
-}
+pub(crate) struct AttemptObserver(Arc<ObservationInner>);
 
 /// Sequential establishment phases owned outside a timed child future.
 /// Dropping that child on timeout must not turn a real error into cancellation.
-pub(crate) struct AcquisitionPhases<'a, T: AttemptDiagnostics> {
-    observer: Option<&'a T>,
-    active: Option<AcquisitionPhaseScope<'a, T>>,
+pub(crate) struct AcquisitionPhases<'a> {
+    observer: Option<&'a AttemptObserver>,
+    active: Option<AcquisitionPhaseScope<'a>>,
 }
 
-impl<'a, T: AttemptDiagnostics> AcquisitionPhases<'a, T> {
-    pub(crate) fn new(observer: Option<&'a T>) -> Self {
+impl<'a> AcquisitionPhases<'a> {
+    pub(crate) fn new(observer: Option<&'a AttemptObserver>) -> Self {
         Self {
             observer,
             active: None,
@@ -311,7 +281,7 @@ impl<'a, T: AttemptDiagnostics> AcquisitionPhases<'a, T> {
         }
     }
 
-    pub(crate) fn finish(&mut self, error: Option<&crate::AioductError>) {
+    pub(crate) fn finish(&mut self, error: Option<&AioductError>) {
         if let Some(mut scope) = self.active.take() {
             if let Some(error) = error {
                 scope.failed(error);
@@ -322,19 +292,19 @@ impl<'a, T: AttemptDiagnostics> AcquisitionPhases<'a, T> {
     }
 }
 
-pub(crate) struct AcquisitionPhaseScope<'a, T: AttemptDiagnostics> {
-    observer: &'a T,
+pub(crate) struct AcquisitionPhaseScope<'a> {
+    observer: &'a AttemptObserver,
     phase: super::ConnectionAcquisitionPhase,
     attempt: u64,
     completed: bool,
 }
 
-impl<T: AttemptDiagnostics> AcquisitionPhaseScope<'_, T> {
+impl AcquisitionPhaseScope<'_> {
     pub(crate) fn complete(&mut self) {
         if !self.completed {
             self.completed = true;
             self.observer
-                .acquisition(&super::ConnectionAcquisitionEvent::PhaseCompleted {
+                .emit_acquisition(&super::ConnectionAcquisitionEvent::PhaseCompleted {
                     attempt: self.attempt,
                     phase: self.phase,
                     at: Instant::now(),
@@ -342,18 +312,18 @@ impl<T: AttemptDiagnostics> AcquisitionPhaseScope<'_, T> {
         }
     }
 
-    pub(crate) fn result<U>(&mut self, result: &Result<U, crate::AioductError>) {
+    pub(crate) fn result<U>(&mut self, result: &Result<U, AioductError>) {
         match result {
             Ok(_) => self.complete(),
             Err(error) => self.failed(error),
         }
     }
 
-    pub(crate) fn failed(&mut self, error: &crate::AioductError) {
+    pub(crate) fn failed(&mut self, error: &AioductError) {
         if !self.completed {
             self.completed = true;
             self.observer
-                .acquisition(&super::ConnectionAcquisitionEvent::Failed {
+                .emit_acquisition(&super::ConnectionAcquisitionEvent::Failed {
                     attempt: self.attempt,
                     phase: self.phase,
                     error,
@@ -363,12 +333,12 @@ impl<T: AttemptDiagnostics> AcquisitionPhaseScope<'_, T> {
     }
 }
 
-impl<T: AttemptDiagnostics> Drop for AcquisitionPhaseScope<'_, T> {
+impl Drop for AcquisitionPhaseScope<'_> {
     fn drop(&mut self) {
         if !self.completed {
             self.completed = true;
             self.observer
-                .acquisition(&super::ConnectionAcquisitionEvent::Cancelled {
+                .emit_acquisition(&super::ConnectionAcquisitionEvent::Cancelled {
                     attempt: self.attempt,
                     phase: self.phase,
                     at: Instant::now(),
@@ -377,23 +347,23 @@ impl<T: AttemptDiagnostics> Drop for AcquisitionPhaseScope<'_, T> {
     }
 }
 
-pub(crate) struct AttemptBackoff<'a, T: AttemptDiagnostics> {
-    observer: &'a T,
+pub(crate) struct AttemptBackoff<'a> {
+    observer: &'a AttemptObserver,
     attempt: u64,
-    delay: std::time::Duration,
+    delay: Duration,
     completed: bool,
 }
 
-pub(crate) struct RateLimitAdmission<'a, T: AttemptDiagnostics> {
-    observer: &'a T,
+pub(crate) struct RateLimitAdmission<'a> {
+    observer: &'a AttemptObserver,
     attempt: u64,
     admitted: bool,
 }
 
-impl<T: AttemptDiagnostics> RateLimitAdmission<'_, T> {
+impl RateLimitAdmission<'_> {
     pub(crate) fn admitted(mut self) {
         self.admitted = true;
-        self.observer.emit(&AttemptEvent::RateLimit {
+        self.observer.emit_attempt(&AttemptEvent::RateLimit {
             attempt: self.attempt,
             state: super::RateLimitState::Admitted,
             at: Instant::now(),
@@ -401,11 +371,11 @@ impl<T: AttemptDiagnostics> RateLimitAdmission<'_, T> {
     }
 }
 
-impl<T: AttemptDiagnostics> Drop for RateLimitAdmission<'_, T> {
+impl Drop for RateLimitAdmission<'_> {
     fn drop(&mut self) {
         if !self.admitted {
             self.admitted = true;
-            self.observer.emit(&AttemptEvent::RateLimit {
+            self.observer.emit_attempt(&AttemptEvent::RateLimit {
                 attempt: self.attempt,
                 state: super::RateLimitState::Cancelled,
                 at: Instant::now(),
@@ -414,10 +384,10 @@ impl<T: AttemptDiagnostics> Drop for RateLimitAdmission<'_, T> {
     }
 }
 
-impl<T: AttemptDiagnostics> AttemptBackoff<'_, T> {
+impl AttemptBackoff<'_> {
     pub(crate) fn complete(mut self) {
         self.completed = true;
-        self.observer.emit(&AttemptEvent::Backoff {
+        self.observer.emit_attempt(&AttemptEvent::Backoff {
             attempt: self.attempt,
             delay: self.delay,
             state: super::BackoffState::Completed,
@@ -426,11 +396,11 @@ impl<T: AttemptDiagnostics> AttemptBackoff<'_, T> {
     }
 }
 
-impl<T: AttemptDiagnostics> Drop for AttemptBackoff<'_, T> {
+impl Drop for AttemptBackoff<'_> {
     fn drop(&mut self) {
         if !self.completed {
             self.completed = true;
-            self.observer.emit(&AttemptEvent::Backoff {
+            self.observer.emit_attempt(&AttemptEvent::Backoff {
                 attempt: self.attempt,
                 delay: self.delay,
                 state: super::BackoffState::Cancelled,
@@ -440,16 +410,16 @@ impl<T: AttemptDiagnostics> Drop for AttemptBackoff<'_, T> {
     }
 }
 
-pub(crate) struct AttemptCleanup<'a, T: AttemptDiagnostics> {
-    observer: &'a T,
+pub(crate) struct AttemptCleanup<'a> {
+    observer: &'a AttemptObserver,
     attempt: u64,
     completed: bool,
 }
 
-impl<T: AttemptDiagnostics> AttemptCleanup<'_, T> {
+impl AttemptCleanup<'_> {
     pub(crate) fn finish(mut self, state: super::CleanupState<'_>, bytes: Option<u64>) {
         self.completed = true;
-        self.observer.emit(&AttemptEvent::Cleanup {
+        self.observer.emit_attempt(&AttemptEvent::Cleanup {
             attempt: self.attempt,
             state,
             bytes,
@@ -457,7 +427,7 @@ impl<T: AttemptDiagnostics> AttemptCleanup<'_, T> {
         });
     }
 
-    pub(crate) fn drained(self, result: &Result<u64, crate::error::AioductError>) {
+    pub(crate) fn drained(self, result: &Result<u64, AioductError>) {
         match result {
             Ok(bytes) => self.finish(super::CleanupState::Drained, Some(*bytes)),
             Err(error) => self.finish(super::CleanupState::Failed { error }, None),
@@ -465,11 +435,11 @@ impl<T: AttemptDiagnostics> AttemptCleanup<'_, T> {
     }
 }
 
-impl<T: AttemptDiagnostics> Drop for AttemptCleanup<'_, T> {
+impl Drop for AttemptCleanup<'_> {
     fn drop(&mut self) {
         if !self.completed {
             self.completed = true;
-            self.observer.emit(&AttemptEvent::Cleanup {
+            self.observer.emit_attempt(&AttemptEvent::Cleanup {
                 attempt: self.attempt,
                 state: super::CleanupState::Stopped,
                 bytes: None,
@@ -479,196 +449,96 @@ impl<T: AttemptDiagnostics> Drop for AttemptCleanup<'_, T> {
     }
 }
 
-macro_rules! attempt_diagnostics {
-    ($ty:ty) => {
-        impl AttemptDiagnostics for $ty {
-            fn emit(&self, event: &AttemptEvent<'_>) {
-                self.0.on_attempt(event);
-            }
+impl AttemptObserver {
+    fn emit_attempt(&self, event: &AttemptEvent<'_>) {
+        self.0.on_attempt(event);
+    }
 
-            fn acquisition(&self, event: &super::ConnectionAcquisitionEvent<'_>) {
-                self.0.observation.on_connection_acquisition(event);
-            }
+    fn emit_acquisition(&self, event: &super::ConnectionAcquisitionEvent<'_>) {
+        self.0.observation.on_connection_acquisition(event);
+    }
 
-            fn acquisition_scope(
-                &self,
-                phase: super::ConnectionAcquisitionPhase,
-            ) -> Option<AcquisitionPhaseScope<'_, Self>> {
-                self.acquisition_scope(phase)
-            }
+    pub(crate) fn transport_retry(&self, error: &AioductError, reason: RetryReason<'_>) {
+        if self.0.interest.contains(Interest::ATTEMPT) {
+            let attempt = self.current_attempt();
+            self.failed(attempt, error);
+            self.retry_scheduled(attempt, attempt.saturating_add(1), reason);
         }
+    }
 
-        impl $ty {
-            pub(crate) fn transport_retry(
-                &self,
-                error: &crate::AioductError,
-                reason: RetryReason<'_>,
-            ) {
-                if self.0.interest.contains(Interest::ATTEMPT) {
-                    let attempt = self.current_attempt();
-                    self.failed(attempt, error);
-                    self.retry_scheduled(attempt, attempt.saturating_add(1), reason);
-                }
-            }
-
-            pub(crate) fn rate_limit(&self) -> Option<RateLimitAdmission<'_, Self>> {
-                if !self.0.interest.contains(Interest::ATTEMPT) {
-                    return None;
-                }
-                let attempt = self.current_attempt();
-                self.emit(&AttemptEvent::RateLimit {
-                    attempt,
-                    state: super::RateLimitState::Started,
-                    at: Instant::now(),
-                });
-                Some(RateLimitAdmission {
-                    observer: self,
-                    attempt,
-                    admitted: false,
-                })
-            }
-
-            pub(crate) fn acquisition_scope(
-                &self,
-                phase: super::ConnectionAcquisitionPhase,
-            ) -> Option<AcquisitionPhaseScope<'_, Self>> {
-                if !self.acquisition_enabled() {
-                    return None;
-                }
-                self.acquisition_started(phase);
-                Some(AcquisitionPhaseScope {
-                    observer: self,
-                    phase,
-                    attempt: self.current_attempt(),
-                    completed: false,
-                })
-            }
-
-            pub(crate) fn backoff(
-                &self,
-                delay: std::time::Duration,
-            ) -> Option<AttemptBackoff<'_, Self>> {
-                if !self.0.interest.contains(Interest::ATTEMPT) {
-                    return None;
-                }
-                let attempt = self.current_attempt();
-                self.emit(&AttemptEvent::Backoff {
-                    attempt,
-                    delay,
-                    state: super::BackoffState::Started,
-                    at: Instant::now(),
-                });
-                Some(AttemptBackoff {
-                    observer: self,
-                    attempt,
-                    delay,
-                    completed: false,
-                })
-            }
-
-            pub(crate) fn cleanup(&self, attempt: u64) -> Option<AttemptCleanup<'_, Self>> {
-                if !self.0.interest.contains(Interest::ATTEMPT) {
-                    return None;
-                }
-                self.emit(&AttemptEvent::CleanupStarted {
-                    attempt,
-                    at: Instant::now(),
-                });
-                Some(AttemptCleanup {
-                    observer: self,
-                    attempt,
-                    completed: false,
-                })
-            }
+    pub(crate) fn rate_limit(&self) -> Option<RateLimitAdmission<'_>> {
+        if !self.0.interest.contains(Interest::ATTEMPT) {
+            return None;
         }
+        let attempt = self.current_attempt();
+        self.emit_attempt(&AttemptEvent::RateLimit {
+            attempt,
+            state: super::RateLimitState::Started,
+            at: Instant::now(),
+        });
+        Some(RateLimitAdmission {
+            observer: self,
+            attempt,
+            admitted: false,
+        })
+    }
 
-        impl AttemptExecutionObserver for $ty {
-            fn response_disposition(
-                &self,
-                attempt: u64,
-                response: ResponseInfo,
-                disposition: ResponseDisposition,
-            ) {
-                <$ty>::response_disposition(self, attempt, response, disposition);
-            }
-
-            fn failed(&self, attempt: u64, error: &crate::error::AioductError) {
-                <$ty>::failed(self, attempt, error);
-            }
-
-            fn stop_cleanup(&self, attempt: u64) {
-                if let Some(cleanup) = self.cleanup(attempt) {
-                    cleanup.finish(super::CleanupState::Stopped, None);
-                }
-            }
+    pub(crate) fn acquisition_scope(
+        &self,
+        phase: super::ConnectionAcquisitionPhase,
+    ) -> Option<AcquisitionPhaseScope<'_>> {
+        if !self.acquisition_enabled() {
+            return None;
         }
+        self.acquisition_started(phase);
+        Some(AcquisitionPhaseScope {
+            observer: self,
+            phase,
+            attempt: self.current_attempt(),
+            completed: false,
+        })
+    }
 
-        impl AttemptRetryObserver for $ty {
-            fn backoff(&self, delay: std::time::Duration) -> Option<AttemptBackoff<'_, Self>> {
-                <$ty>::backoff(self, delay)
-            }
-
-            fn retry_scheduled(&self, attempt: u64, next_attempt: u64, reason: RetryReason<'_>) {
-                <$ty>::retry_scheduled(self, attempt, next_attempt, reason);
-            }
-
-            fn cleanup(&self, attempt: u64) -> Option<AttemptCleanup<'_, Self>> {
-                <$ty>::cleanup(self, attempt)
-            }
+    pub(crate) fn backoff(&self, delay: Duration) -> Option<AttemptBackoff<'_>> {
+        if !self.0.interest.contains(Interest::ATTEMPT) {
+            return None;
         }
+        let attempt = self.current_attempt();
+        self.emit_attempt(&AttemptEvent::Backoff {
+            attempt,
+            delay,
+            state: super::BackoffState::Started,
+            at: Instant::now(),
+        });
+        Some(AttemptBackoff {
+            observer: self,
+            attempt,
+            delay,
+            completed: false,
+        })
+    }
 
-        impl AttemptDispatchObserver for $ty {
-            #[inline]
-            fn transport_retry(&self, error: &crate::error::AioductError, reason: RetryReason<'_>) {
-                <$ty>::transport_retry(self, error, reason);
-            }
-
-            #[inline]
-            fn acquisition_enabled(&self) -> bool {
-                <$ty>::acquisition_enabled(self)
-            }
-
-            #[inline]
-            fn acquisition_started(&self, phase: super::ConnectionAcquisitionPhase) {
-                <$ty>::acquisition_started(self, phase);
-            }
-
-            #[inline]
-            fn acquisition_completed(&self, phase: super::ConnectionAcquisitionPhase) {
-                <$ty>::acquisition_completed(self, phase);
-            }
-
-            #[inline]
-            fn acquisition_skipped(
-                &self,
-                phase: super::ConnectionAcquisitionPhase,
-                reason: super::PhaseSkipReason,
-            ) {
-                <$ty>::acquisition_skipped(self, phase, reason);
-            }
-
-            #[inline]
-            fn pool_lookup(&self, result: super::PoolLookupResult) {
-                <$ty>::pool_lookup(self, result);
-            }
-
-            #[inline]
-            fn acquisition_acquired(
-                &self,
-                resource: super::ConnectionAcquisitionResource,
-                connection: super::ConnectionAssociation,
-                version: http::Version,
-            ) {
-                <$ty>::acquisition_acquired(self, resource, connection, version);
-            }
+    pub(crate) fn cleanup(&self, attempt: u64) -> Option<AttemptCleanup<'_>> {
+        if !self.0.interest.contains(Interest::ATTEMPT) {
+            return None;
         }
-    };
-}
+        self.emit_attempt(&AttemptEvent::CleanupStarted {
+            attempt,
+            at: Instant::now(),
+        });
+        Some(AttemptCleanup {
+            observer: self,
+            attempt,
+            completed: false,
+        })
+    }
 
-attempt_diagnostics!(SendAttemptObserver);
-attempt_diagnostics!(LocalAttemptObserver);
+    fn stop_cleanup(&self, attempt: u64) {
+        if let Some(cleanup) = self.cleanup(attempt) {
+            cleanup.finish(CleanupState::Stopped, None);
+        }
+    }
 
-impl SendAttemptObserver {
     pub(crate) fn request_body_enabled(&self) -> bool {
         self.0.interest.contains(Interest::REQUEST_BODY)
     }
@@ -718,7 +588,7 @@ impl SendAttemptObserver {
         });
     }
 
-    pub(crate) fn failed(&self, attempt: u64, error: &crate::error::AioductError) {
+    pub(crate) fn failed(&self, attempt: u64, error: &AioductError) {
         if !self.0.interest.contains(Interest::ATTEMPT)
             || attempt == 0
             || self.0.failed_attempt.fetch_max(attempt, Ordering::Relaxed) >= attempt
@@ -744,7 +614,7 @@ impl SendAttemptObserver {
         }
     }
 
-    pub(crate) fn request_body_failed(&self, attempt: u64, error: &crate::error::AioductError) {
+    pub(crate) fn request_body_failed(&self, attempt: u64, error: &AioductError) {
         if self.0.interest.contains(Interest::REQUEST_BODY) {
             self.0
                 .observation
@@ -823,7 +693,7 @@ impl SendAttemptObserver {
         &self,
         resource: super::ConnectionAcquisitionResource,
         connection: super::ConnectionAssociation,
-        version: http::Version,
+        version: Version,
     ) {
         if self.0.interest.contains(Interest::CONNECTION_ACQUISITION) {
             self.0.observation.on_connection_acquisition(
@@ -839,202 +709,72 @@ impl SendAttemptObserver {
     }
 }
 
-#[derive(Clone)]
-pub(crate) struct LocalAttemptObserver(std::rc::Rc<LocalObservationInner>);
-
-impl AttemptStartObserver for LocalAttemptObserver {
-    fn start_time(&self) -> Option<Instant> {
-        self.0
-            .interest
-            .contains(Interest::ATTEMPT)
-            .then(Instant::now)
-    }
-
-    fn started(&self, attempt: u64, method: &Method, uri: &Uri, at: Instant) {
-        if !self.0.interest.contains(Interest::ATTEMPT) {
-            return;
-        }
-        self.0.on_attempt(&AttemptEvent::Started {
-            attempt,
-            method,
-            uri,
-            at,
-        });
-    }
-}
-
-impl LocalAttemptObserver {
-    pub(crate) fn request_body_enabled(&self) -> bool {
-        self.0.interest.contains(Interest::REQUEST_BODY)
-    }
-
-    pub(crate) fn acquisition_enabled(&self) -> bool {
-        self.0.interest.contains(Interest::CONNECTION_ACQUISITION)
-    }
-
-    pub(crate) fn response_disposition(
+impl AttemptExecutionObserver for AttemptObserver {
+    fn response_disposition(
         &self,
         attempt: u64,
         response: ResponseInfo,
         disposition: ResponseDisposition,
     ) {
-        if !self.0.interest.contains(Interest::ATTEMPT) {
-            return;
-        }
-        self.0.on_attempt(&AttemptEvent::ResponseDisposition {
-            attempt,
-            disposition,
-            response,
-            at: Instant::now(),
-        });
+        Self::response_disposition(self, attempt, response, disposition);
     }
 
-    pub(crate) fn retry_scheduled(&self, attempt: u64, next_attempt: u64, reason: RetryReason<'_>) {
-        if !self.0.interest.contains(Interest::ATTEMPT) {
-            return;
-        }
-        self.0.on_attempt(&AttemptEvent::RetryScheduled {
-            attempt,
-            next_attempt,
-            reason,
-            at: Instant::now(),
-        });
+    fn failed(&self, attempt: u64, error: &AioductError) {
+        Self::failed(self, attempt, error);
     }
 
-    pub(crate) fn failed(&self, attempt: u64, error: &crate::error::AioductError) {
-        if !self.0.interest.contains(Interest::ATTEMPT)
-            || attempt == 0
-            || self.0.failed_attempt.fetch_max(attempt, Ordering::Relaxed) >= attempt
-        {
-            return;
-        }
-        self.0.on_attempt(&AttemptEvent::Failed {
-            attempt,
-            error,
-            at: Instant::now(),
-        });
+    fn stop_cleanup(&self, attempt: u64) {
+        Self::stop_cleanup(self, attempt);
+    }
+}
+
+impl AttemptDispatchObserver for AttemptObserver {
+    #[inline]
+    fn transport_retry(&self, error: &AioductError, reason: RetryReason<'_>) {
+        Self::transport_retry(self, error, reason);
     }
 
-    pub(crate) fn request_body_ended(&self, attempt: u64, bytes: u64) {
-        if self.0.interest.contains(Interest::REQUEST_BODY) {
-            self.0
-                .observation
-                .on_request_body(&super::RequestBodyEvent::Ended {
-                    attempt,
-                    bytes: Some(bytes),
-                    at: Instant::now(),
-                });
-        }
+    #[inline]
+    fn acquisition_enabled(&self) -> bool {
+        Self::acquisition_enabled(self)
     }
 
-    pub(crate) fn request_body_failed(&self, attempt: u64, error: &crate::error::AioductError) {
-        if self.0.interest.contains(Interest::REQUEST_BODY) {
-            self.0
-                .observation
-                .on_request_body(&super::RequestBodyEvent::Failed {
-                    attempt,
-                    error,
-                    at: Instant::now(),
-                });
-        }
+    #[inline]
+    fn acquisition_started(&self, phase: super::ConnectionAcquisitionPhase) {
+        Self::acquisition_started(self, phase);
     }
 
-    pub(crate) fn current_attempt(&self) -> u64 {
-        self.0
-            .attempt_count
-            .as_ref()
-            .map_or(0, RequestAttemptCounter::current)
+    #[inline]
+    fn acquisition_completed(&self, phase: super::ConnectionAcquisitionPhase) {
+        Self::acquisition_completed(self, phase);
     }
 
-    pub(crate) fn observe_headers(&self, response: ResponseInfo) {
-        self.0.observe_headers(response);
-    }
-
-    pub(crate) fn acquisition_started(&self, phase: super::ConnectionAcquisitionPhase) {
-        if self.0.interest.contains(Interest::CONNECTION_ACQUISITION) {
-            self.0.observation.on_connection_acquisition(
-                &super::ConnectionAcquisitionEvent::PhaseStarted {
-                    attempt: self.current_attempt(),
-                    phase,
-                    at: Instant::now(),
-                },
-            );
-        }
-    }
-
-    pub(crate) fn pool_lookup(&self, result: super::PoolLookupResult) {
-        if self.acquisition_enabled() {
-            self.0.observation.on_connection_acquisition(
-                &super::ConnectionAcquisitionEvent::PoolLookup {
-                    attempt: self.current_attempt(),
-                    result,
-                    at: Instant::now(),
-                },
-            );
-        }
-    }
-
-    pub(crate) fn acquisition_completed(&self, phase: super::ConnectionAcquisitionPhase) {
-        if self.0.interest.contains(Interest::CONNECTION_ACQUISITION) {
-            self.0.observation.on_connection_acquisition(
-                &super::ConnectionAcquisitionEvent::PhaseCompleted {
-                    attempt: self.current_attempt(),
-                    phase,
-                    at: Instant::now(),
-                },
-            );
-        }
-    }
-
-    pub(crate) fn acquisition_skipped(
+    #[inline]
+    fn acquisition_skipped(
         &self,
         phase: super::ConnectionAcquisitionPhase,
         reason: super::PhaseSkipReason,
     ) {
-        if self.0.interest.contains(Interest::CONNECTION_ACQUISITION) {
-            self.0.observation.on_connection_acquisition(
-                &super::ConnectionAcquisitionEvent::PhaseSkipped {
-                    attempt: self.current_attempt(),
-                    phase,
-                    reason,
-                },
-            );
-        }
+        Self::acquisition_skipped(self, phase, reason);
     }
 
-    pub(crate) fn acquisition_acquired(
+    #[inline]
+    fn pool_lookup(&self, result: super::PoolLookupResult) {
+        Self::pool_lookup(self, result);
+    }
+
+    #[inline]
+    fn acquisition_acquired(
         &self,
         resource: super::ConnectionAcquisitionResource,
         connection: super::ConnectionAssociation,
-        version: http::Version,
+        version: Version,
     ) {
-        if self.0.interest.contains(Interest::CONNECTION_ACQUISITION) {
-            self.0.observation.on_connection_acquisition(
-                &super::ConnectionAcquisitionEvent::ConnectionAcquired {
-                    attempt: self.current_attempt(),
-                    resource,
-                    connection,
-                    version,
-                    at: Instant::now(),
-                },
-            );
-        }
+        Self::acquisition_acquired(self, resource, connection, version);
     }
 }
 
-impl AttemptStartObserver for Option<LocalAttemptObserver> {
-    fn start_time(&self) -> Option<Instant> {
-        self.as_ref().and_then(AttemptStartObserver::start_time)
-    }
-
-    fn started(&self, attempt: u64, method: &Method, uri: &Uri, at: Instant) {
-        if let Some(observer) = self {
-            observer.started(attempt, method, uri, at);
-        }
-    }
-}
-
-impl SendObservationInner {
+impl ObservationInner {
     fn on_attempt(&self, event: &AttemptEvent<'_>) {
         if self.interest.contains(Interest::ATTEMPT) {
             self.observation.on_attempt(event);
@@ -1086,25 +826,20 @@ impl SendObservationInner {
     }
 
     fn observe_headers(&self, response: ResponseInfo) {
+        *self
+            .response
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(response);
         if self.interest.contains(Interest::RESPONSE_HEADERS) {
-            *self
-                .response
-                .lock()
-                .unwrap_or_else(|error| error.into_inner()) = Some(response);
             self.observation.on_response_headers(&ResponseHeaders {
                 response,
                 at: Instant::now(),
             });
-        } else {
-            *self
-                .response
-                .lock()
-                .unwrap_or_else(|error| error.into_inner()) = Some(response);
         }
     }
 }
 
-impl crate::body::SendBodyObserver for SendObservationInner {
+impl BodyObserver for ObservationInner {
     fn on_response_body(&self, event: &super::ResponseBodyEvent<'_>) {
         if self.interest.contains(Interest::RESPONSE_BODY) {
             self.observation.on_response_body(event);
@@ -1158,7 +893,7 @@ impl crate::body::SendBodyObserver for SendObservationInner {
         }
     }
 
-    fn on_body_error(&self, error: &crate::error::AioductError) {
+    fn on_body_error(&self, error: &AioductError) {
         if !self.has_response() || !self.claim_finish() {
             return;
         }
@@ -1171,23 +906,18 @@ impl crate::body::SendBodyObserver for SendObservationInner {
     }
 }
 
-impl SendRequestObservationHandle {
-    pub(crate) fn new<O>(
+impl RequestObservationHandle {
+    pub(crate) fn new<O: Observer>(
         observer: &O,
         request: RequestInfo<'_>,
         context: Option<O::Context>,
-    ) -> Option<Self>
-    where
-        O: Observer,
-        O::Context: Send,
-        O::Observation: Send + Sync,
-    {
+    ) -> Option<Self> {
         let (interest, observation) = observer.begin(request, context);
         let interest = interest.with_dependencies();
         if interest.is_empty() {
             return None;
         }
-        let inner = Arc::new(SendObservationInner {
+        let inner = Arc::new(ObservationInner {
             observation: Box::new(observation),
             interest,
             response: Mutex::new(None),
@@ -1220,7 +950,7 @@ impl SendRequestObservationHandle {
                     .union(Interest::RESPONSE_CHANNEL_HANDOFF)
                     .union(Interest::CHANNEL_LIFECYCLE),
             )
-            .then(|| crate::body::SendObservationHandle::new(inner.clone()));
+            .then(|| ObservationHandle::new(inner.clone()));
         Some(Self { inner, owner })
     }
 
@@ -1228,27 +958,27 @@ impl SendRequestObservationHandle {
         self.inner.attempt_count.clone()
     }
 
-    pub(crate) fn attempt_observer(&self) -> Option<SendAttemptObserver> {
+    pub(crate) fn attempt_observer(&self) -> Option<AttemptObserver> {
         self.inner
             .interest
             .intersects(
                 Interest::ATTEMPT | Interest::CONNECTION_ACQUISITION | Interest::REQUEST_BODY,
             )
-            .then(|| SendAttemptObserver(self.inner.clone()))
+            .then(|| AttemptObserver(self.inner.clone()))
     }
 
-    pub(crate) fn response_observer(&self) -> SendAttemptObserver {
-        SendAttemptObserver(self.inner.clone())
+    pub(crate) fn response_observer(&self) -> AttemptObserver {
+        AttemptObserver(self.inner.clone())
     }
 
     pub(crate) fn observe_headers(&self, response: ResponseInfo) {
         self.inner.observe_headers(response);
     }
 
-    pub(crate) fn count_original_data(
+    pub(crate) fn count_original_data<M: ExecutionMode>(
         &self,
-        response: crate::response::Response,
-    ) -> crate::response::Response {
+        response: Response<ResponseBody<M>>,
+    ) -> Response<ResponseBody<M>> {
         if !self.inner.interest.contains(Interest::RESPONSE_BODY_BYTES) {
             return response;
         }
@@ -1260,14 +990,14 @@ impl SendRequestObservationHandle {
             .unwrap_or_else(|error| error.into_inner()) = Some(snapshot.clone());
         response.map_body(|body| {
             let (body, owner) = body.into_parts();
-            crate::response::ResponseBody::<crate::mode::SendMode>::with_owner(
-                Box::pin(original_data::OriginalDataBody::new(body, snapshot)),
+            ResponseBody::<M>::with_owner(
+                M::box_original_data(original_data::OriginalDataBody::new(body, snapshot)),
                 owner,
             )
         })
     }
 
-    pub(crate) fn finish_failed(&mut self, error: &crate::error::AioductError) {
+    pub(crate) fn finish_failed(&mut self, error: &AioductError) {
         if self.inner.has_response() {
             if let Some(owner) = self.owner.take() {
                 owner.fail(error);
@@ -1284,7 +1014,7 @@ impl SendRequestObservationHandle {
 
     pub(crate) fn finish_ended(&mut self) {
         if let Some(owner) = &self.owner {
-            owner.finish(crate::body::BodyEnd::Complete);
+            owner.finish(BodyEnd::Complete);
         } else {
             self.inner.finish(RequestFinishReason::Ended);
         }
@@ -1293,308 +1023,26 @@ impl SendRequestObservationHandle {
         }
     }
 
-    pub(crate) fn attach_to_send_response(
+    pub(crate) fn attach_to_response<M: ExecutionMode>(
         &mut self,
-        response: &mut crate::response::Response,
+        response: &mut Response<ResponseBody<M>>,
         awaiting_handoff: bool,
     ) {
         if let Some(mut owner) = self.owner.take() {
             if awaiting_handoff {
                 owner.await_handoff();
             } else if http_body::Body::is_end_stream(response.body_mut()) {
-                owner.finish(crate::body::BodyEnd::Complete);
+                owner.finish(BodyEnd::Complete);
             }
             response.body_mut().set_owner(owner);
         }
     }
 }
 
-impl Drop for SendRequestObservationHandle {
+impl Drop for RequestObservationHandle {
     fn drop(&mut self) {
-        if self.owner.is_some() {
-            if let Some(owner) = &self.owner {
-                owner.discard();
-            }
-            self.inner.finish(RequestFinishReason::ExecutionAbandoned);
-        }
-    }
-}
-
-pub(crate) struct LocalRequestObservationHandle {
-    inner: std::rc::Rc<LocalObservationInner>,
-    owner: Option<crate::body::LocalObservationHandle>,
-}
-
-struct LocalObservationInner {
-    observation: Box<dyn RequestObservation>,
-    interest: Interest,
-    response: std::cell::RefCell<Option<ResponseInfo>>,
-    attempt_count: Option<RequestAttemptCounter>,
-    original_data: std::cell::RefCell<Option<Arc<AtomicU64>>>,
-    finished: std::cell::Cell<bool>,
-    failed_attempt: AtomicU64,
-}
-
-impl LocalObservationInner {
-    fn on_attempt(&self, event: &AttemptEvent<'_>) {
-        if self.interest.contains(Interest::ATTEMPT) {
-            self.observation.on_attempt(event);
-        }
-    }
-
-    fn has_response(&self) -> bool {
-        self.response.borrow().is_some()
-    }
-
-    fn claim_finish(&self) -> bool {
-        !self.finished.replace(true)
-    }
-
-    fn emit_finish(&self, reason: RequestFinishReason<'_>) {
-        if !self.interest.contains(Interest::REQUEST_FINISH) {
-            return;
-        }
-        let response = *self.response.borrow();
-        let original_data_bytes = self
-            .original_data
-            .borrow()
-            .as_ref()
-            .map(|bytes| bytes.load(Ordering::Relaxed));
-        self.observation.on_request_finish(&RequestFinish {
-            reason,
-            response,
-            attempt_count: self
-                .attempt_count
-                .as_ref()
-                .map_or(0, RequestAttemptCounter::value),
-            original_data_bytes,
-            at: Instant::now(),
-        });
-    }
-
-    fn finish(&self, reason: RequestFinishReason<'_>) {
-        if !self.claim_finish() {
-            return;
-        }
-        self.emit_finish(reason);
-    }
-
-    fn observe_headers(&self, response: ResponseInfo) {
-        *self.response.borrow_mut() = Some(response);
-        if self.interest.contains(Interest::RESPONSE_HEADERS) {
-            self.observation.on_response_headers(&ResponseHeaders {
-                response,
-                at: Instant::now(),
-            });
-        }
-    }
-}
-
-impl crate::body::LocalBodyObserver for LocalObservationInner {
-    fn on_response_body(&self, event: &super::ResponseBodyEvent<'_>) {
-        if self.interest.contains(Interest::RESPONSE_BODY) {
-            self.observation.on_response_body(event);
-        }
-    }
-
-    fn on_response_channel_handoff(&self, event: &super::ResponseChannelHandoffEvent<'_>) {
-        self.observation.on_response_channel_handoff(event);
-    }
-
-    fn on_channel_io(&self, event: &super::ChannelIoEvent<'_>) {
-        self.observation.on_channel_io(event);
-    }
-
-    fn sse_interest(&self) -> Interest {
-        self.interest
-    }
-
-    fn on_response_sse(&self, event: super::ResponseSseEvent<'_>) {
-        self.observation.on_response_sse(event);
-    }
-
-    fn on_body_end(&self, end: crate::body::BodyEnd) {
-        if !self.has_response() || !self.claim_finish() {
-            return;
-        }
-        let event = match end {
-            crate::body::BodyEnd::Complete => {
-                super::ResponseBodyEvent::Ended { at: Instant::now() }
-            }
-            crate::body::BodyEnd::Abandoned => {
-                super::ResponseBodyEvent::Abandoned { at: Instant::now() }
-            }
-            crate::body::BodyEnd::HandedOff => {
-                super::ResponseBodyEvent::HandedOff { at: Instant::now() }
-            }
-            crate::body::BodyEnd::Error => return,
-        };
-        self.on_response_body(&event);
-        match end {
-            crate::body::BodyEnd::Complete => self.emit_finish(RequestFinishReason::Ended),
-            crate::body::BodyEnd::Abandoned => {
-                self.emit_finish(RequestFinishReason::ConsumerAbandoned)
-            }
-            crate::body::BodyEnd::HandedOff => self.emit_finish(RequestFinishReason::HandedOff),
-            crate::body::BodyEnd::Error => {
-                unreachable!("body errors must be delivered with their original Error")
-            }
-        }
-    }
-
-    fn on_body_error(&self, error: &crate::error::AioductError) {
-        if !self.has_response() || !self.claim_finish() {
-            return;
-        }
-        let event = super::ResponseBodyEvent::Failed {
-            error,
-            at: Instant::now(),
-        };
-        self.on_response_body(&event);
-        self.emit_finish(RequestFinishReason::Failed { error });
-    }
-}
-
-impl LocalRequestObservationHandle {
-    pub(crate) fn new<O>(
-        observer: &O,
-        request: RequestInfo<'_>,
-        context: Option<O::Context>,
-    ) -> Option<Self>
-    where
-        O: Observer,
-    {
-        let (interest, observation) = observer.begin(request, context);
-        let interest = interest.with_dependencies();
-        if interest.is_empty() {
-            return None;
-        }
-        let inner = std::rc::Rc::new(LocalObservationInner {
-            observation: Box::new(observation),
-            interest,
-            response: std::cell::RefCell::new(None),
-            attempt_count: interest
-                .intersects(
-                    Interest::REQUEST_FINISH
-                        | Interest::ATTEMPT
-                        | Interest::CONNECTION_ACQUISITION
-                        | Interest::REQUEST_BODY
-                        | Interest::RESPONSE_CHANNEL_HANDOFF
-                        | Interest::CHANNEL_LIFECYCLE,
-                )
-                .then(|| RequestAttemptCounter::new(interest)),
-            original_data: std::cell::RefCell::new(None),
-            finished: std::cell::Cell::new(false),
-            failed_attempt: AtomicU64::new(0),
-        });
-        if interest.contains(Interest::REQUEST_START) {
-            inner.observation.on_request_start(&RequestStart {
-                method: request.method,
-                initial_uri: request.initial_uri,
-                at: Instant::now(),
-            });
-        }
-        let owner = interest
-            .intersects(
-                Interest::RESPONSE_BODY
-                    .union(Interest::REQUEST_FINISH)
-                    .union(Interest::SSE_LIFECYCLE)
-                    .union(Interest::RESPONSE_CHANNEL_HANDOFF)
-                    .union(Interest::CHANNEL_LIFECYCLE),
-            )
-            .then(|| crate::body::LocalObservationHandle::new(inner.clone()));
-        Some(Self { inner, owner })
-    }
-
-    pub(crate) fn attempt_counter(&self) -> Option<RequestAttemptCounter> {
-        self.inner.attempt_count.clone()
-    }
-
-    pub(crate) fn attempt_observer(&self) -> Option<LocalAttemptObserver> {
-        self.inner
-            .interest
-            .intersects(
-                Interest::ATTEMPT | Interest::CONNECTION_ACQUISITION | Interest::REQUEST_BODY,
-            )
-            .then(|| LocalAttemptObserver(self.inner.clone()))
-    }
-
-    pub(crate) fn response_observer(&self) -> LocalAttemptObserver {
-        LocalAttemptObserver(self.inner.clone())
-    }
-
-    pub(crate) fn observe_headers(&self, response: ResponseInfo) {
-        self.inner.observe_headers(response);
-    }
-
-    pub(crate) fn count_original_data(
-        &self,
-        response: crate::response::Response<crate::response::ResponseBody<crate::mode::LocalMode>>,
-    ) -> crate::response::Response<crate::response::ResponseBody<crate::mode::LocalMode>> {
-        if !self.inner.interest.contains(Interest::RESPONSE_BODY_BYTES) {
-            return response;
-        }
-        let snapshot = Arc::new(AtomicU64::new(0));
-        *self.inner.original_data.borrow_mut() = Some(snapshot.clone());
-        response.map_body(|body| {
-            let (body, owner) = body.into_parts();
-            crate::response::ResponseBody::<crate::mode::LocalMode>::with_owner(
-                Box::pin(original_data::OriginalDataBody::new(body, snapshot)),
-                owner,
-            )
-        })
-    }
-
-    pub(crate) fn finish_failed(&mut self, error: &crate::error::AioductError) {
-        if self.inner.has_response() {
-            if let Some(owner) = self.owner.take() {
-                owner.fail(error);
-            } else {
-                self.inner.finish(RequestFinishReason::Failed { error });
-            }
-        } else {
-            if let Some(owner) = self.owner.take() {
-                owner.discard();
-            }
-            self.inner.finish(RequestFinishReason::Failed { error });
-        }
-    }
-
-    pub(crate) fn finish_ended(&mut self) {
         if let Some(owner) = &self.owner {
-            owner.finish(crate::body::BodyEnd::Complete);
-        } else {
-            self.inner.finish(RequestFinishReason::Ended);
-        }
-        if !self.inner.interest.contains(Interest::SSE_LIFECYCLE) {
-            self.owner.take();
-        }
-    }
-
-    pub(crate) fn attach_to_local_response(
-        &mut self,
-        response: &mut crate::response::Response<
-            crate::response::ResponseBody<crate::mode::LocalMode>,
-        >,
-        awaiting_handoff: bool,
-    ) {
-        if let Some(mut owner) = self.owner.take() {
-            if awaiting_handoff {
-                owner.await_handoff();
-            } else if http_body::Body::is_end_stream(response.body_mut()) {
-                owner.finish(crate::body::BodyEnd::Complete);
-            }
-            response.body_mut().set_owner(owner);
-        }
-    }
-}
-
-impl Drop for LocalRequestObservationHandle {
-    fn drop(&mut self) {
-        if self.owner.is_some() {
-            if let Some(owner) = &self.owner {
-                owner.discard();
-            }
+            owner.discard();
             self.inner.finish(RequestFinishReason::ExecutionAbandoned);
         }
     }
@@ -1634,42 +1082,30 @@ mod tests {
         }
     }
 
-    macro_rules! late_acquisition {
-        ($name:ident, $handle:ty) => {
-            #[test]
-            fn $name() {
-                let observer = Phases::default();
-                let method = Method::GET;
-                let uri = "http://localhost/".parse().unwrap();
-                let handle = <$handle>::new(
-                    &observer,
-                    RequestInfo {
-                        method: &method,
-                        initial_uri: &uri,
-                    },
-                    None,
-                )
-                .unwrap();
-                let counter = handle.attempt_counter().unwrap();
-                assert_eq!(counter.started(), 1);
-                let attempt = handle.attempt_observer().unwrap();
-                let phase = super::super::ConnectionAcquisitionPhase::TlsHandshake;
-                let mut scope = attempt.acquisition_scope(phase).unwrap();
-                assert_eq!(counter.started(), 2);
-                scope.complete();
-                drop(scope);
-                assert_eq!(*observer.0.lock().unwrap(), vec![(1, phase)]);
-            }
-        };
+    #[test]
+    fn late_acquisition_retains_owning_attempt() {
+        let observer = Phases::default();
+        let method = Method::GET;
+        let uri = "http://localhost/".parse().unwrap();
+        let handle = RequestObservationHandle::new(
+            &observer,
+            RequestInfo {
+                method: &method,
+                initial_uri: &uri,
+            },
+            None,
+        )
+        .unwrap();
+        let counter = handle.attempt_counter().unwrap();
+        assert_eq!(counter.started(), 1);
+        let attempt = handle.attempt_observer().unwrap();
+        let phase = super::super::ConnectionAcquisitionPhase::TlsHandshake;
+        let mut scope = attempt.acquisition_scope(phase).unwrap();
+        assert_eq!(counter.started(), 2);
+        scope.complete();
+        drop(scope);
+        assert_eq!(*observer.0.lock().unwrap(), vec![(1, phase)]);
     }
-    late_acquisition!(
-        send_late_acquisition_retains_owning_attempt,
-        SendRequestObservationHandle
-    );
-    late_acquisition!(
-        local_late_acquisition_retains_owning_attempt,
-        LocalRequestObservationHandle
-    );
 
     #[derive(Debug)]
     struct Marker(Arc<()>);
@@ -1769,12 +1205,11 @@ mod tests {
         }
     }
 
-    #[test]
-    fn send_body_error_borrows_original_source_and_finishes_once() {
-        let (recorder, mut response) = setup::<crate::mode::SendMode>();
+    fn assert_body_error_borrows_original_source_and_finishes_once<M: ExecutionMode>() {
+        let (recorder, mut response) = setup::<M>();
         let method = http::Method::GET;
         let uri = "http://localhost/".parse().unwrap();
-        let mut handle = SendRequestObservationHandle::new(
+        let mut handle = RequestObservationHandle::new(
             &recorder,
             RequestInfo {
                 method: &method,
@@ -1788,7 +1223,7 @@ mod tests {
             version: Some(response.version()),
             source: super::super::ResponseSource::Transport,
         });
-        handle.attach_to_send_response(&mut response, false);
+        handle.attach_to_response(&mut response, false);
         drop(handle);
         let error = poll_error(response.body_mut());
         assert_original(&error, &recorder.source);
@@ -1797,29 +1232,12 @@ mod tests {
     }
 
     #[test]
+    fn send_body_error_borrows_original_source_and_finishes_once() {
+        assert_body_error_borrows_original_source_and_finishes_once::<crate::mode::SendMode>();
+    }
+
+    #[test]
     fn local_body_error_borrows_original_source_and_finishes_once() {
-        let (recorder, mut response) = setup::<crate::mode::LocalMode>();
-        let method = http::Method::GET;
-        let uri = "http://localhost/".parse().unwrap();
-        let mut handle = LocalRequestObservationHandle::new(
-            &recorder,
-            RequestInfo {
-                method: &method,
-                initial_uri: &uri,
-            },
-            None,
-        )
-        .unwrap();
-        handle.observe_headers(ResponseInfo {
-            status: response.status(),
-            version: Some(response.version()),
-            source: super::super::ResponseSource::Transport,
-        });
-        handle.attach_to_local_response(&mut response, false);
-        drop(handle);
-        let error = poll_error(response.body_mut());
-        assert_original(&error, &recorder.source);
-        drop(response);
-        assert_eq!(recorder.errors.load(Ordering::Relaxed), 1);
+        assert_body_error_borrows_original_source_and_finishes_once::<crate::mode::LocalMode>();
     }
 }

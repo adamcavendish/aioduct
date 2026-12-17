@@ -37,8 +37,8 @@ use crate::error::AioductError;
 use crate::message_signatures::{MessageSignatureHeaders, PreparedAutomaticMessageSignature};
 use crate::mode::{BoxRuntimeBody, ExecutionMode, SendMode};
 use crate::observer::{
-    AttemptExecutionObserver, RequestAttemptCounter, ResponseDisposition, ResponseInfo,
-    ResponseSource, SendAttemptObserver,
+    AttemptExecutionObserver, AttemptObserver, RequestAttemptCounter, ResponseDisposition,
+    ResponseInfo, ResponseSource,
 };
 use crate::pool::{ProtocolHint, RejectedAlias};
 use crate::redirect::RedirectPolicy;
@@ -122,10 +122,9 @@ impl<M: ExecutionMode> Body for PreparedBody<M> {
 }
 
 /// Differences explicitly owned by the `Send` vs `Local` engine shells.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ExecuteMode {
-    Send {
-        observer_extension: Option<SendAttemptObserver>,
-    },
+    Send,
     Local,
 }
 
@@ -146,6 +145,7 @@ pub(super) struct ExecuteInput<'a, M: ExecutionMode = SendMode> {
     pub(super) original_fragment: Option<String>,
     pub(super) finalized_request: Option<&'a Mutex<FinalizedRequestState>>,
     pub(super) counter: Option<&'a RequestAttemptCounter>,
+    pub(super) observer_extension: Option<AttemptObserver>,
 }
 
 /// A finalized single-hop dispatch prepared by [`ExecuteMachine`].
@@ -297,7 +297,7 @@ pub(super) struct ExecuteMachine<'a, B, M: ExecutionMode = SendMode> {
     redirects_remaining: Option<usize>,
     #[cfg(all(feature = "http3", feature = "rustls"))]
     cache_alt_svc_enabled: bool,
-    send_observer_extension: Option<SendAttemptObserver>,
+    observer_extension: Option<AttemptObserver>,
     rejected_alias: Option<Arc<RejectedAlias>>,
     retry_token: Option<CoalescedRetryToken>,
     initial_sign_deadline: Option<DispatchDeadline>,
@@ -326,18 +326,18 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
             mut original_fragment,
             finalized_request,
             counter,
+            observer_extension,
         } = input;
 
         let (
             is_send_mode,
-            send_observer_extension,
             mut replay_snapshot,
             retry_token,
             rejected_alias,
             initial_sign_deadline,
             mut initial_error,
         ) = match mode {
-            ExecuteMode::Send { observer_extension } => {
+            ExecuteMode::Send => {
                 let ((replay_snapshot, retry_token), rejected_alias) = finalized_request
                     .map(|state| {
                         let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
@@ -355,7 +355,6 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
                 let deadline_err = recovery_deadline.and_then(|deadline| deadline.check().err());
                 (
                     true,
-                    observer_extension,
                     replay_snapshot,
                     retry_token,
                     rejected_alias,
@@ -370,7 +369,7 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
                         .unwrap_or_else(|error| error.into_inner())
                         .take_pending_replay()
                 });
-                (false, None, replay_snapshot, None, None, None, None)
+                (false, replay_snapshot, None, None, None, None)
             }
         };
 
@@ -472,7 +471,7 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
             redirects_remaining,
             #[cfg(all(feature = "http3", feature = "rustls"))]
             cache_alt_svc_enabled: is_send_mode,
-            send_observer_extension,
+            observer_extension,
             rejected_alias,
             retry_token,
             initial_sign_deadline,
@@ -522,7 +521,7 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
         self.current_body = None;
         self.replay_snapshot = None;
         self.rejected_alias = None;
-        self.send_observer_extension = None;
+        self.observer_extension = None;
     }
 
     fn step_inner<O: AttemptExecutionObserver>(
@@ -919,7 +918,7 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
         if let Some(counter) = self.counter {
             request.extensions_mut().insert(counter.clone());
         }
-        if let Some(observer) = &self.send_observer_extension {
+        if let Some(observer) = &self.observer_extension {
             request.extensions_mut().insert(observer.clone());
         }
         let replay_bytes_for_stale = if matches!(self.core.redirect_policy, RedirectPolicy::None) {
@@ -1154,7 +1153,7 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
             .with_digest_authorization(auth_value, challenge);
         let retry_body = PreparedBody::Buffered(retry.snapshot.body_bytes());
         let mut retry_request = retry.snapshot.to_request(retry_body);
-        if let Some(observer) = &self.send_observer_extension {
+        if let Some(observer) = &self.observer_extension {
             retry_request.extensions_mut().insert(observer.clone());
         }
 

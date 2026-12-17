@@ -111,7 +111,7 @@ pub struct HttpEngineBuilder<R, C, O = crate::observer::NoopObserver, M: Executi
     #[cfg(all(feature = "http3", feature = "rustls"))]
     pub(super) h3_udp_socket_factory: Option<Arc<dyn crate::h3_transport::H3UdpSocketFactory>>,
     pub(super) builder_error: Option<BuilderError>,
-    pub(super) _phantom: PhantomData<(R, C, M::ObserverHandle<()>)>,
+    pub(super) _phantom: PhantomData<(R, C, M::ModeMarker)>,
 }
 
 impl<R, C, M: ExecutionMode> HttpEngineBuilder<R, C, crate::observer::NoopObserver, M> {

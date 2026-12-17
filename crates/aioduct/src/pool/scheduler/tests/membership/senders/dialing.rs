@@ -259,7 +259,7 @@ async fn tokio_version_fallback_recovers_the_same_auto_h1_after_a_cold_failure_o
             auto_h1: Some(&auto),
         };
         let TcpAdmission::Dial(mut dials, mut active) = pool
-            .acquire_tcp::<TokioRuntime, SendAttemptObserver>(&h1, lookup, &mut deadline(), None)
+            .acquire_tcp::<TokioRuntime>(&h1, lookup, &mut deadline(), None)
             .await
             .unwrap()
         else {

@@ -1,8 +1,11 @@
-use super::*;
-use crate::observer::{ConnectionEstablishmentPhase, NoopRequestObservation, RequestInfo};
 use std::sync::{
     Barrier, Mutex,
     atomic::{AtomicUsize, Ordering},
+};
+
+use super::*;
+use crate::observer::{
+    ConnectionAssociation, ConnectionEstablishmentPhase, NoopRequestObservation, RequestInfo,
 };
 
 struct Provider<T>(T, Interest);
@@ -37,26 +40,9 @@ impl ConnectionObservation for EstablishmentRecorder {
 }
 
 #[test]
-fn nested_send_establishment_failures_and_scope_drop_have_one_terminal() {
+fn nested_establishment_failures_and_scope_drop_have_one_terminal() {
     let recorder = EstablishmentRecorder::default();
-    let owner = ConnectionObservationOwner::send(&Provider(
-        recorder.clone(),
-        Interest::CONNECTION_ESTABLISHMENT,
-    ))
-    .unwrap();
-    let scope = owner.establishment_scope().unwrap();
-    let error = AioductError::ConnectTimeout;
-    owner.establishment_failed(&error);
-    owner.establishment_failed(&error);
-    scope.result(&Err::<(), _>(error));
-    drop(scope);
-    assert_eq!(*recorder.0.lock().unwrap(), vec!["failed"]);
-}
-
-#[test]
-fn nested_local_establishment_failures_and_scope_drop_have_one_terminal() {
-    let recorder = EstablishmentRecorder::default();
-    let owner = LocalConnectionObservationOwner::local(&Provider(
+    let owner = ConnectionObservationOwner::new(&Provider(
         recorder.clone(),
         Interest::CONNECTION_ESTABLISHMENT,
     ))
@@ -105,7 +91,7 @@ fn terminal_waits_for_all_64_admitted_callbacks_without_blocking_close() {
         active: Arc::new(AtomicUsize::new(0)),
         terminal: Arc::new(AtomicUsize::new(0)),
     };
-    let owner = ConnectionObservationOwner::send(&Provider(
+    let owner = ConnectionObservationOwner::new(&Provider(
         receiver.clone(),
         Interest::CONNECTION_LIFECYCLE | Interest::CONNECTION_ESTABLISHMENT,
     ))
@@ -138,12 +124,12 @@ fn terminal_waits_for_all_64_admitted_callbacks_without_blocking_close() {
 }
 
 #[derive(Clone)]
-struct ReentrantSend {
+struct ReentrantReceiver {
     owner: Arc<Mutex<Option<ConnectionObservationOwner>>>,
     facts: Arc<Mutex<Vec<&'static str>>>,
 }
 
-impl ConnectionObservation for ReentrantSend {
+impl ConnectionObservation for ReentrantReceiver {
     fn on_connection(&self, event: &ConnectionObservationEvent<'_>) {
         match event {
             ConnectionObservationEvent::Established { .. } => {
@@ -160,11 +146,11 @@ impl ConnectionObservation for ReentrantSend {
 
 #[test]
 fn close_reentry_defers_terminal_until_the_current_callback_returns() {
-    let receiver = ReentrantSend {
+    let receiver = ReentrantReceiver {
         owner: Arc::new(Mutex::new(None)),
         facts: Arc::new(Mutex::new(Vec::new())),
     };
-    let owner = ConnectionObservationOwner::send(&Provider(
+    let owner = ConnectionObservationOwner::new(&Provider(
         receiver.clone(),
         Interest::CONNECTION_LIFECYCLE,
     ))
@@ -183,49 +169,6 @@ fn close_reentry_defers_terminal_until_the_current_callback_returns() {
 }
 
 #[derive(Clone)]
-struct LocalReentry {
-    connection: ConnectionAssociation,
-    facts: Rc<RefCell<Vec<&'static str>>>,
-}
-
-impl ConnectionObservation for LocalReentry {
-    fn on_connection(&self, event: &ConnectionObservationEvent<'_>) {
-        match event {
-            ConnectionObservationEvent::Established { .. } => {
-                self.facts.borrow_mut().push("enter");
-                LocalConnectionObservationOwner::close_registered(self.connection, None);
-                LocalConnectionObservationOwner::unregister(self.connection);
-                self.facts.borrow_mut().push("leave");
-            }
-            ConnectionObservationEvent::Closed { .. } => self.facts.borrow_mut().push("closed"),
-            _ => {}
-        }
-    }
-}
-
-#[test]
-fn local_registry_and_gate_borrows_are_released_before_reentrant_user_code() {
-    let connection = ConnectionAssociation::allocate();
-    let facts = Rc::new(RefCell::new(Vec::new()));
-    let receiver = LocalReentry {
-        connection,
-        facts: facts.clone(),
-    };
-    LocalConnectionObservationOwner::local(&Provider(receiver, Interest::CONNECTION_LIFECYCLE))
-        .unwrap()
-        .register(connection);
-    LocalConnectionObservationOwner::emit_registered(
-        connection,
-        &ConnectionObservationEvent::Established {
-            connection,
-            version: http::Version::HTTP_2,
-            at: Instant::now(),
-        },
-    );
-    assert_eq!(*facts.borrow(), ["enter", "leave", "closed"]);
-}
-
-#[derive(Clone)]
 struct Recorder(Arc<Mutex<Vec<(bool, u64)>>>);
 impl ConnectionObservation for Recorder {
     fn on_connection(&self, event: &ConnectionObservationEvent<'_>) {
@@ -241,7 +184,7 @@ impl ConnectionObservation for Recorder {
 #[test]
 fn eligibility_admission_keeps_revisions_and_does_not_invent_reuse() {
     let records = Arc::new(Mutex::new(Vec::new()));
-    let owner = ConnectionObservationOwner::send(&Provider(
+    let owner = ConnectionObservationOwner::new(&Provider(
         Recorder(records.clone()),
         Interest::CONNECTION_LIFECYCLE,
     ))
@@ -300,7 +243,7 @@ fn deferred_terminal_borrows_the_original_noncloneable_error_and_drops_it_once()
     let source = Box::new(OriginalSource(drops.clone()));
     let address = &*source as *const OriginalSource as usize;
     let source: Box<dyn std::error::Error + Send + Sync> = source;
-    let owner = ConnectionObservationOwner::send(&Provider(
+    let owner = ConnectionObservationOwner::new(&Provider(
         ErrorRecorder(seen.clone()),
         Interest::CONNECTION_LIFECYCLE,
     ))
@@ -315,7 +258,7 @@ fn deferred_terminal_borrows_the_original_noncloneable_error_and_drops_it_once()
 }
 
 struct ReentrantErrorDrop {
-    owner: std::sync::Weak<SendInner>,
+    owner: std::sync::Weak<Inner>,
     drops: Arc<AtomicUsize>,
 }
 
@@ -343,7 +286,7 @@ impl Drop for ReentrantErrorDrop {
 
 #[test]
 fn rejected_terminal_error_is_destroyed_outside_the_admission_lock() {
-    let owner = ConnectionObservationOwner::send(&Provider(
+    let owner = ConnectionObservationOwner::new(&Provider(
         Recorder(Arc::new(Mutex::new(Vec::new()))),
         Interest::CONNECTION_LIFECYCLE,
     ))
@@ -356,50 +299,6 @@ fn rejected_terminal_error_is_destroyed_outside_the_admission_lock() {
             drops: drops.clone(),
         },
     ))));
-    assert_eq!(drops.load(Ordering::SeqCst), 1);
-}
-
-#[derive(Debug)]
-struct ReentrantLocalErrorDrop {
-    connection: ConnectionAssociation,
-    drops: Arc<AtomicUsize>,
-}
-
-impl std::fmt::Display for ReentrantLocalErrorDrop {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("rejected local close")
-    }
-}
-
-impl std::error::Error for ReentrantLocalErrorDrop {}
-impl Drop for ReentrantLocalErrorDrop {
-    fn drop(&mut self) {
-        LocalConnectionObservationOwner::close_registered(self.connection, None);
-        LocalConnectionObservationOwner::unregister(self.connection);
-        self.drops.fetch_add(1, Ordering::SeqCst);
-    }
-}
-
-#[test]
-fn local_error_destruction_can_reenter_and_unregister_its_receiver() {
-    let connection = ConnectionAssociation::allocate();
-    LocalConnectionObservationOwner::local(&Provider(
-        Recorder(Arc::new(Mutex::new(Vec::new()))),
-        Interest::CONNECTION_LIFECYCLE,
-    ))
-    .unwrap()
-    .register(connection);
-    LocalConnectionObservationOwner::close_registered(connection, None);
-    let drops = Arc::new(AtomicUsize::new(0));
-    LocalConnectionObservationOwner::close_registered(
-        connection,
-        Some(AioductError::Io(std::io::Error::other(
-            ReentrantLocalErrorDrop {
-                connection,
-                drops: drops.clone(),
-            },
-        ))),
-    );
     assert_eq!(drops.load(Ordering::SeqCst), 1);
 }
 
@@ -420,30 +319,70 @@ impl ConnectionObservation for PanicReceiver {
 }
 
 #[test]
-fn callback_unwind_releases_send_and_local_admissions() {
+fn callback_unwind_releases_admission() {
     let closed = Arc::new(AtomicUsize::new(0));
     let provider = Provider(
         PanicReceiver(closed.clone()),
         Interest::CONNECTION_LIFECYCLE,
     );
-    let send = ConnectionObservationOwner::send(&provider).unwrap();
-    let admitted = send.reserve_eligibility(true).unwrap();
+    let owner = ConnectionObservationOwner::new(&provider).unwrap();
+    let admitted = owner.reserve_eligibility(true).unwrap();
     assert!(
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| admitted.dispatch())).is_err()
     );
-    send.closed(None);
+    owner.closed(None);
     assert_eq!(closed.load(Ordering::SeqCst), 1);
+}
 
-    let connection = ConnectionAssociation::allocate();
-    LocalConnectionObservationOwner::local(&provider)
-        .unwrap()
-        .register(connection);
-    let admitted =
-        LocalConnectionObservationOwner::reserve_registered_eligibility(connection, true).unwrap();
-    assert!(
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| admitted.dispatch())).is_err()
-    );
-    LocalConnectionObservationOwner::close_registered(connection, None);
-    LocalConnectionObservationOwner::unregister(connection);
-    assert_eq!(closed.load(Ordering::SeqCst), 2);
+#[derive(Clone)]
+struct ReentrantPanicReceiver {
+    owner: Arc<Mutex<Option<ConnectionObservationOwner>>>,
+    closed: Arc<AtomicUsize>,
+    panic_on_close: bool,
+}
+
+impl ConnectionObservation for ReentrantPanicReceiver {
+    fn on_connection(&self, event: &ConnectionObservationEvent<'_>) {
+        match event {
+            ConnectionObservationEvent::PoolEligibilityChanged { .. } => {
+                if let Some(owner) = self.owner.lock().unwrap().as_ref().cloned() {
+                    owner.closed(None);
+                }
+                panic!("user eligibility callback panicked");
+            }
+            ConnectionObservationEvent::Closed { .. } => {
+                self.closed.fetch_add(1, Ordering::SeqCst);
+                if self.panic_on_close {
+                    panic!("user close callback also panicked");
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn deferred_terminal_delivers_and_guards_double_panic_during_unwind() {
+    for panic_on_close in [false, true] {
+        let owner_slot = Arc::new(Mutex::new(None));
+        let closed = Arc::new(AtomicUsize::new(0));
+        let provider = Provider(
+            ReentrantPanicReceiver {
+                owner: owner_slot.clone(),
+                closed: closed.clone(),
+                panic_on_close,
+            },
+            Interest::CONNECTION_LIFECYCLE,
+        );
+        let owner = ConnectionObservationOwner::new(&provider).unwrap();
+        *owner_slot.lock().unwrap() = Some(owner.clone());
+        let admitted = owner.reserve_eligibility(true).unwrap();
+        let payload = catch_unwind(AssertUnwindSafe(|| admitted.dispatch())).unwrap_err();
+        assert_eq!(
+            payload.downcast_ref::<&str>().copied(),
+            Some("user eligibility callback panicked")
+        );
+        assert_eq!(closed.load(Ordering::SeqCst), 1);
+        *owner_slot.lock().unwrap() = None;
+    }
 }

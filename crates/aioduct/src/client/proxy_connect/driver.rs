@@ -3,20 +3,21 @@ use std::net::SocketAddr;
 use crate::body::{BoxBodyLocal, BoxBodySend};
 use crate::error::AioductError;
 use crate::h2c_probe::{H2cProbeKey, H2cProbeToken};
+use crate::mode::ExecutionMode;
 use crate::observer::{
-    AcquisitionPhases, ConnectionAcquisitionPhase, ConnectionEstablishmentPhase,
-    ConnectionObservationOwner, EstablishmentReceiver, LocalAttemptObserver,
-    LocalConnectionObservationOwner, Observer, SendAttemptObserver,
+    AcquisitionPhases, AttemptObserver, ConnectionAcquisitionPhase, ConnectionEstablishmentPhase,
+    ConnectionObservationOwner, Observer,
 };
 use crate::pool::{Candidate, DialCandidates, PooledConnection};
 use crate::proxy::ProxyEstablishmentPlan;
 use crate::runtime::task_group::TaskGroup;
-use crate::runtime::{ConnectorLocal, ConnectorSend, RuntimeLocal, RuntimePoll};
+use crate::runtime::{ConnectorLocal, ConnectorSend, RuntimeCompletion, RuntimeLocal, RuntimePoll};
 
 use super::super::connection_deadline::{ConnectionDeadline, ProxyStepResult};
 use super::super::h2_peer_settings::H2PeerSettingsRequirement;
 use super::super::proxy_stream::{ProxyStreamLocal, ProxyStreamSend};
-use super::super::{HttpEngineLocal, HttpEngineSend};
+use super::super::tcp_dial::TcpMode;
+use super::super::{HttpEngine, HttpEngineLocal, HttpEngineSend};
 use super::{
     ProxyConnectAction, ProxyConnectCandidates, ProxyConnectComplete, ProxyConnectEvent,
     ProxyConnectMachine, ProxyConnectMode, ProxyDialTarget, ProxyNegotiationError,
@@ -54,13 +55,52 @@ fn finish_proxy_connection<B>(
     Ok((connection, complete.probe_token))
 }
 
+impl<R: RuntimeCompletion, C, O, M: ExecutionMode> HttpEngine<R, C, O, M> {
+    async fn connect_first_proxy(
+        &self,
+        dials: &DialCandidates<PooledConnection<M::BoxBody>>,
+        addrs: &[SocketAddr],
+        observation: Option<ConnectionObservationOwner>,
+    ) -> Result<
+        (
+            (M::Stream, Candidate<PooledConnection<M::BoxBody>>),
+            SocketAddr,
+        ),
+        AioductError,
+    >
+    where
+        M: TcpMode<R, C>,
+    {
+        if let Some(observation) = observation.as_ref() {
+            observation.emit_establishment_phase_started(ConnectionEstablishmentPhase::TcpConnect);
+        }
+        let connect = self
+            .dial_candidates(dials, addrs, None, observation.as_ref())
+            .await;
+        let ((stream, candidate), remote_addr) = connect.inspect_err(|error| {
+            if let Some(observation) = observation.as_ref() {
+                observation.establishment_failed(error);
+            }
+        })?;
+        if let Some(observation) = observation.as_ref() {
+            observation
+                .emit_establishment_phase_completed(ConnectionEstablishmentPhase::TcpConnect);
+        }
+
+        if let Err(error) = configure_proxy_socket(&self.core, &stream) {
+            if let Some(observation) = observation.as_ref() {
+                observation.establishment_failed(&error);
+            }
+            return Err(error);
+        }
+
+        Ok(((stream, candidate), remote_addr))
+    }
+}
+
 // ── SendMode (RuntimePoll + ConnectorSend) ───────────────────────────────────
 
-impl<R: RuntimePoll, C: ConnectorSend, O> HttpEngineSend<R, C, O>
-where
-    O: Observer + Send + Sync + 'static,
-    O::ConnectionObservation: Send + Sync,
-{
+impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
     #[allow(clippy::too_many_arguments)]
     pub(in crate::client) async fn connect_via_proxy_plan_adaptive_h2c_send(
         &self,
@@ -69,7 +109,7 @@ where
         h1_plan: &ProxyEstablishmentPlan,
         force_addr: Option<SocketAddr>,
         probe_key: &H2cProbeKey,
-        attempt_observer: Option<&SendAttemptObserver>,
+        attempt_observer: Option<&AttemptObserver>,
         deadline: ConnectionDeadline,
     ) -> Result<(PooledConnection<BoxBodySend>, Option<H2cProbeToken>), AioductError> {
         self.drive_proxy_connect_send(
@@ -92,7 +132,7 @@ where
         plan: &ProxyEstablishmentPlan,
         force_addr: Option<SocketAddr>,
         h2_peer_settings: H2PeerSettingsRequirement,
-        attempt_observer: Option<&SendAttemptObserver>,
+        attempt_observer: Option<&AttemptObserver>,
         deadline: ConnectionDeadline,
     ) -> Result<PooledConnection<BoxBodySend>, AioductError> {
         let (connection, _) = self
@@ -115,7 +155,7 @@ where
         dials: &DialCandidates<PooledConnection<BoxBodySend>>,
         mode: ProxyConnectMode<'_>,
         force_addr: Option<SocketAddr>,
-        attempt_observer: Option<&SendAttemptObserver>,
+        attempt_observer: Option<&AttemptObserver>,
         deadline: ConnectionDeadline,
     ) -> Result<(PooledConnection<BoxBodySend>, Option<H2cProbeToken>), AioductError> {
         let mut machine = ProxyConnectMachine::new(&self.core, mode, tls_missing_error());
@@ -166,7 +206,7 @@ where
                     };
                     let active_dials = redial.as_ref().unwrap_or(dials);
                     let transport = deadline
-                        .run::<R, _, _>(self.connect_first_proxy_send(
+                        .run::<R, _, _>(self.connect_first_proxy(
                             active_dials,
                             addrs,
                             observation.clone(),
@@ -370,44 +410,6 @@ where
         }
     }
 
-    async fn connect_first_proxy_send(
-        &self,
-        dials: &DialCandidates<PooledConnection<BoxBodySend>>,
-        addrs: &[SocketAddr],
-        observation: Option<ConnectionObservationOwner>,
-    ) -> Result<
-        (
-            (C::Stream, Candidate<PooledConnection<BoxBodySend>>),
-            SocketAddr,
-        ),
-        AioductError,
-    > {
-        if let Some(observation) = observation.as_ref() {
-            observation.emit_establishment_phase_started(ConnectionEstablishmentPhase::TcpConnect);
-        }
-        let connect = self
-            .dial_candidates(dials, addrs, None, observation.as_ref())
-            .await;
-        let ((stream, candidate), remote_addr) = connect.inspect_err(|error| {
-            if let Some(observation) = observation.as_ref() {
-                observation.establishment_failed(error);
-            }
-        })?;
-        if let Some(observation) = observation.as_ref() {
-            observation
-                .emit_establishment_phase_completed(ConnectionEstablishmentPhase::TcpConnect);
-        }
-
-        if let Err(error) = configure_proxy_socket(&self.core, &stream) {
-            if let Some(observation) = observation.as_ref() {
-                observation.establishment_failed(&error);
-            }
-            return Err(error);
-        }
-
-        Ok(((stream, candidate), remote_addr))
-    }
-
     async fn connect_proxy_origin_send(
         &self,
         group: TaskGroup,
@@ -415,7 +417,7 @@ where
         protocol: ProxyOriginProtocol<'_>,
         h2_peer_settings: H2PeerSettingsRequirement,
         connection_observation: Option<ConnectionObservationOwner>,
-        acquisition: &mut AcquisitionPhases<'_, SendAttemptObserver>,
+        acquisition: &mut AcquisitionPhases<'_>,
     ) -> Result<PooledConnection<BoxBodySend>, AioductError> {
         match protocol {
             ProxyOriginProtocol::Tls {
@@ -473,10 +475,7 @@ where
 
 // ── LocalMode (RuntimeLocal + ConnectorLocal) ────────────────────────────────
 
-impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O> HttpEngineLocal<R, C, O>
-where
-    O: Observer + 'static,
-{
+impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> HttpEngineLocal<R, C, O> {
     #[allow(clippy::too_many_arguments)]
     pub(in crate::client) async fn connect_via_proxy_plan_adaptive_h2c_local(
         &self,
@@ -485,7 +484,7 @@ where
         h1_plan: &ProxyEstablishmentPlan,
         force_addr: Option<SocketAddr>,
         probe_key: &H2cProbeKey,
-        attempt_observer: Option<&LocalAttemptObserver>,
+        attempt_observer: Option<&AttemptObserver>,
         deadline: ConnectionDeadline,
     ) -> Result<(PooledConnection<BoxBodyLocal>, Option<H2cProbeToken>), AioductError> {
         self.drive_proxy_connect_local(
@@ -508,7 +507,7 @@ where
         plan: &ProxyEstablishmentPlan,
         force_addr: Option<SocketAddr>,
         h2_peer_settings: H2PeerSettingsRequirement,
-        attempt_observer: Option<&LocalAttemptObserver>,
+        attempt_observer: Option<&AttemptObserver>,
         deadline: ConnectionDeadline,
     ) -> Result<PooledConnection<BoxBodyLocal>, AioductError> {
         let (connection, _) = self
@@ -531,13 +530,13 @@ where
         dials: &DialCandidates<PooledConnection<BoxBodyLocal>>,
         mode: ProxyConnectMode<'_>,
         force_addr: Option<SocketAddr>,
-        attempt_observer: Option<&LocalAttemptObserver>,
+        attempt_observer: Option<&AttemptObserver>,
         deadline: ConnectionDeadline,
     ) -> Result<(PooledConnection<BoxBodyLocal>, Option<H2cProbeToken>), AioductError> {
         let mut machine = ProxyConnectMachine::new(&self.core, mode, tls_missing_error());
         let mut event = ProxyConnectEvent::Start;
 
-        let mut current_observation: Option<LocalConnectionObservationOwner> = None;
+        let mut current_observation: Option<ConnectionObservationOwner> = None;
         let mut current_establishment = None;
         let mut acquisition = AcquisitionPhases::new(attempt_observer);
         let mut current_candidate: Option<Candidate<PooledConnection<BoxBodyLocal>>> = None;
@@ -582,7 +581,7 @@ where
                     };
                     let active_dials = redial.as_ref().unwrap_or(dials);
                     let transport = deadline
-                        .run::<R, _, _>(self.connect_first_proxy_local(
+                        .run::<R, _, _>(self.connect_first_proxy(
                             active_dials,
                             addrs,
                             observation.clone(),
@@ -786,52 +785,14 @@ where
         }
     }
 
-    async fn connect_first_proxy_local(
-        &self,
-        dials: &DialCandidates<PooledConnection<BoxBodyLocal>>,
-        addrs: &[SocketAddr],
-        observation: Option<LocalConnectionObservationOwner>,
-    ) -> Result<
-        (
-            (C::Stream, Candidate<PooledConnection<BoxBodyLocal>>),
-            SocketAddr,
-        ),
-        AioductError,
-    > {
-        if let Some(observation) = observation.as_ref() {
-            observation.emit_establishment_phase_started(ConnectionEstablishmentPhase::TcpConnect);
-        }
-        let connect = self
-            .dial_candidates(dials, addrs, None, observation.as_ref())
-            .await;
-        let ((stream, candidate), remote_addr) = connect.inspect_err(|error| {
-            if let Some(observation) = observation.as_ref() {
-                observation.establishment_failed(error);
-            }
-        })?;
-        if let Some(observation) = observation.as_ref() {
-            observation
-                .emit_establishment_phase_completed(ConnectionEstablishmentPhase::TcpConnect);
-        }
-
-        if let Err(error) = configure_proxy_socket(&self.core, &stream) {
-            if let Some(observation) = observation.as_ref() {
-                observation.establishment_failed(&error);
-            }
-            return Err(error);
-        }
-
-        Ok(((stream, candidate), remote_addr))
-    }
-
     async fn connect_proxy_origin_local(
         &self,
         group: TaskGroup,
         stream: ProxyStreamLocal,
         protocol: ProxyOriginProtocol<'_>,
         h2_peer_settings: H2PeerSettingsRequirement,
-        connection_observation: Option<LocalConnectionObservationOwner>,
-        acquisition: &mut AcquisitionPhases<'_, LocalAttemptObserver>,
+        connection_observation: Option<ConnectionObservationOwner>,
+        acquisition: &mut AcquisitionPhases<'_>,
     ) -> Result<PooledConnection<BoxBodyLocal>, AioductError> {
         match protocol {
             ProxyOriginProtocol::Tls {

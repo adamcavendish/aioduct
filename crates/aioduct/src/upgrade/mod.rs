@@ -8,7 +8,7 @@ mod observation;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use crate::mode::{ExecutionMode, SendMode, sealed::ChannelSink as _};
+use crate::mode::{ExecutionMode, SendMode};
 use crate::observer::{ChannelDetachReason, ChannelIoOperation};
 
 trait UpgradeIo: hyper::rt::Read + hyper::rt::Write + Unpin + 'static {}
@@ -59,13 +59,15 @@ pub struct RawUpgraded<M: ExecutionMode = SendMode> {
 pub struct Upgraded<M: ExecutionMode = SendMode> {
     // Drop the underlying I/O and leases before detaching channel observation.
     pub(super) inner: RawUpgraded<M>,
-    pub(super) continuation: M::Channel,
+    continuation: Option<Box<observation::Channel>>,
 }
 
 impl<M: ExecutionMode> Upgraded<M> {
     /// Detach channel observation and continue using the managed I/O handle.
     pub fn into_inner(mut self) -> RawUpgraded<M> {
-        self.continuation.detach(ChannelDetachReason::IntoInner);
+        if let Some(channel) = &mut self.continuation {
+            channel.detach(ChannelDetachReason::IntoInner);
+        }
         self.inner
     }
 }
@@ -168,7 +170,7 @@ impl<M: ExecutionMode> hyper::rt::Read for Upgraded<M> {
         cx: &mut Context<'_>,
         mut buf: hyper::rt::ReadBufCursor<'_>,
     ) -> Poll<std::io::Result<()>> {
-        if !self.continuation.is_active() {
+        if self.continuation.is_none() {
             return Pin::new(&mut self.inner).poll_read(cx, buf);
         }
         let available = buf.remaining();
@@ -188,12 +190,16 @@ impl<M: ExecutionMode> hyper::rt::Read for Upgraded<M> {
                 unsafe {
                     buf.advance(delivered);
                 }
-                self.continuation.read(available, delivered);
+                if let Some(channel) = &mut self.continuation {
+                    channel.read(available, delivered);
+                }
                 Poll::Ready(Ok(()))
             }
-            Poll::Ready(Err(error)) => {
-                Poll::Ready(self.continuation.io_error(ChannelIoOperation::Read, error))
-            }
+            Poll::Ready(Err(error)) => Poll::Ready(observation::io_error(
+                &self.continuation,
+                ChannelIoOperation::Read,
+                error,
+            )),
             Poll::Pending => Poll::Pending,
         }
     }
@@ -207,21 +213,27 @@ impl<M: ExecutionMode> hyper::rt::Write for Upgraded<M> {
     ) -> Poll<std::io::Result<usize>> {
         match Pin::new(&mut self.inner).poll_write(cx, buf) {
             Poll::Ready(Ok(accepted)) => {
-                self.continuation.written(accepted);
+                if let Some(channel) = &mut self.continuation {
+                    channel.written(accepted);
+                }
                 Poll::Ready(Ok(accepted))
             }
-            Poll::Ready(Err(error)) => {
-                Poll::Ready(self.continuation.io_error(ChannelIoOperation::Write, error))
-            }
+            Poll::Ready(Err(error)) => Poll::Ready(observation::io_error(
+                &self.continuation,
+                ChannelIoOperation::Write,
+                error,
+            )),
             Poll::Pending => Poll::Pending,
         }
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         match Pin::new(&mut self.inner).poll_flush(cx) {
-            Poll::Ready(Err(error)) => {
-                Poll::Ready(self.continuation.io_error(ChannelIoOperation::Flush, error))
-            }
+            Poll::Ready(Err(error)) => Poll::Ready(observation::io_error(
+                &self.continuation,
+                ChannelIoOperation::Flush,
+                error,
+            )),
             result => result,
         }
     }
@@ -229,13 +241,16 @@ impl<M: ExecutionMode> hyper::rt::Write for Upgraded<M> {
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         match Pin::new(&mut self.inner).poll_shutdown(cx) {
             Poll::Ready(Ok(())) => {
-                self.continuation.shutdown();
+                if let Some(channel) = &mut self.continuation {
+                    channel.shutdown();
+                }
                 Poll::Ready(Ok(()))
             }
-            Poll::Ready(Err(error)) => Poll::Ready(
-                self.continuation
-                    .io_error(ChannelIoOperation::Shutdown, error),
-            ),
+            Poll::Ready(Err(error)) => Poll::Ready(observation::io_error(
+                &self.continuation,
+                ChannelIoOperation::Shutdown,
+                error,
+            )),
             Poll::Pending => Poll::Pending,
         }
     }
@@ -275,6 +290,4 @@ pub(crate) use driver::{
     LocalBufferedIo, LocalIo, PendingUpgradeSend, SendIo, on_upgrade, on_upgrade_local,
 };
 pub(crate) use local_handoff::{LocalH1Handoff, LocalUpgrade};
-pub(crate) use observation::{
-    HandoffMetadata, HandoffRequest, LocalChannel, SendChannel, io_error as channel_io_error,
-};
+pub(crate) use observation::{HandoffMetadata, HandoffRequest};

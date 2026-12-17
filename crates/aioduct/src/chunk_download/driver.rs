@@ -73,13 +73,7 @@ struct SendTransport<R: RuntimePoll, C: ConnectorSend, O> {
     client: HttpEngineSend<R, C, O>,
 }
 
-impl<R: RuntimePoll, C: ConnectorSend, O> DownloadTransport for SendTransport<R, C, O>
-where
-    O: Observer + Send + Sync,
-    O::Context: Send,
-    O::Observation: Send + Sync,
-    O::ConnectionObservation: Send + Sync,
-{
+impl<R: RuntimePoll, C: ConnectorSend, O: Observer> DownloadTransport for SendTransport<R, C, O> {
     type Body = ResponseBody;
     type Sleep = crate::runtime::time::DeadlineSleep<R>;
     type RequestFut<'a>
@@ -122,13 +116,7 @@ where
     }
 }
 
-impl<R: RuntimePoll, C: ConnectorSend, O> ChunkDownload<R, C, O, SendMode>
-where
-    O: Observer + Send + Sync,
-    O::Context: Send,
-    O::Observation: Send + Sync,
-    O::ConnectionObservation: Send + Sync,
-{
+impl<R: RuntimePoll, C: ConnectorSend, O: Observer> ChunkDownload<R, C, O, SendMode> {
     pub(crate) async fn download_into_send_inner(
         self,
         out: &mut Vec<u8>,
@@ -282,15 +270,10 @@ mod tests_send {
     #[test]
     fn download_and_download_into_futures_are_send_even_for_generic_runtime() {
         fn assert_send<T: Send>(_: T) {}
-        fn assert_generic_send<R: RuntimePoll, C: ConnectorSend, O>(
+        fn assert_generic_send<R: RuntimePoll, C: ConnectorSend, O: Observer>(
             client: HttpEngineSend<R, C, O>,
             buf: &mut Vec<u8>,
-        ) where
-            O: Observer + Send + Sync,
-            O::Context: Send,
-            O::Observation: Send + Sync,
-            O::ConnectionObservation: Send + Sync,
-        {
+        ) {
             assert_send(client.chunk_download("http://example.com/file").download());
             assert_send(
                 client

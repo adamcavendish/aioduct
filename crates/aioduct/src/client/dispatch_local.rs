@@ -24,8 +24,8 @@ use crate::body::{BoxBodyLocal, observe_request_body_local};
 use crate::error::AioductError;
 use crate::mode::LocalMode;
 use crate::observer::{
-    ConnectionAcquisitionPhase, ConnectionEstablishmentPhase, EstablishmentReceiver,
-    LocalAttemptObserver, Observer, PhaseSkipReason,
+    AttemptObserver, ConnectionAcquisitionPhase, ConnectionEstablishmentPhase, Observer,
+    PhaseSkipReason,
 };
 use crate::pool::{PooledConnection, ProtocolHint, TcpAdmission};
 use crate::response::{Response, ResponseBody};
@@ -36,21 +36,15 @@ use crate::timeout::{FirstByte, UploadProgress};
 
 fn observe_request_source(
     request: Request<BoxBodyLocal>,
-    observer: &Option<LocalAttemptObserver>,
+    observer: Option<&AttemptObserver>,
 ) -> Request<BoxBodyLocal> {
-    match observer
-        .as_ref()
-        .filter(|observer| observer.request_body_enabled())
-    {
+    match observer.filter(|observer| observer.request_body_enabled()) {
         Some(observer) => request.map(|body| observe_request_body_local(body, observer.clone())),
         None => request,
     }
 }
 
-impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O> HttpEngineLocal<R, C, O>
-where
-    O: Observer + 'static,
-{
+impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> HttpEngineLocal<R, C, O> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn execute_single_local(
         &self,
@@ -64,18 +58,12 @@ where
         protocol_hint: ProtocolHint,
         sign_stale_retries: bool,
         body_replayability: BodyReplayability,
-        attempt_observer: Option<LocalAttemptObserver>,
+        attempt_observer: Option<&AttemptObserver>,
     ) -> Result<Response<ResponseBody<LocalMode>>, AioductError> {
-        HttpEngineCore::<BoxBodyLocal>::start_observed_attempt(
-            &mut request,
-            original_uri,
-            &attempt_observer,
-        );
-        request = observe_request_source(request, &attempt_observer);
+        HttpEngineCore::<BoxBodyLocal>::start_observed_attempt(&mut request, original_uri);
+        request = observe_request_source(request, attempt_observer);
         if let Some(ref limiter) = self.core.rate_limiter {
-            let admission = attempt_observer
-                .as_ref()
-                .and_then(|observer| observer.rate_limit());
+            let admission = attempt_observer.and_then(|observer| observer.rate_limit());
             limiter.acquire::<R>().await;
             if let Some(admission) = admission {
                 admission.admitted();
@@ -96,7 +84,7 @@ where
                     protocol_hint,
                     sign_stale_retries,
                     body_replayability,
-                    &attempt_observer,
+                    attempt_observer,
                     &mut budget,
                 )
                 .await?;
@@ -115,7 +103,7 @@ where
                 timeouts,
                 first_byte_timeout,
                 |error, reason| {
-                    if let Some(observer) = &attempt_observer {
+                    if let Some(observer) = attempt_observer {
                         observer.transport_retry(error, reason);
                     }
                 },
@@ -125,7 +113,7 @@ where
                     head,
                     &replay_body,
                     original_uri,
-                    &attempt_observer,
+                    attempt_observer,
                     sign_stale_retries,
                     deadline,
                 )
@@ -138,16 +126,12 @@ where
         head: ReplayableRequestHead,
         body: &Option<Bytes>,
         original_uri: &Uri,
-        attempt_observer: &Option<LocalAttemptObserver>,
+        attempt_observer: Option<&AttemptObserver>,
         sign: bool,
         deadline: DispatchDeadline,
     ) -> Result<Request<BoxBodyLocal>, AioductError> {
         let mut request = replay_request::<LocalMode>(head, body);
-        HttpEngineCore::<BoxBodyLocal>::start_observed_attempt(
-            &mut request,
-            original_uri,
-            attempt_observer,
-        );
+        HttpEngineCore::<BoxBodyLocal>::start_observed_attempt(&mut request, original_uri);
         request = observe_request_source(request, attempt_observer);
         if sign
             && let Some(signature) = self
@@ -175,7 +159,7 @@ where
         protocol_hint: ProtocolHint,
         sign_stale_retries: bool,
         body_replayability: BodyReplayability,
-        attempt_observer: &Option<LocalAttemptObserver>,
+        attempt_observer: Option<&AttemptObserver>,
         budget: &mut StaleReplayBudget,
     ) -> Result<DispatchOutcome<BoxBodyLocal, LocalMode>, AioductError> {
         let fresh_connection_required = request
@@ -219,19 +203,19 @@ where
             destination: &destination,
             probe_key: h2c_probe_key.as_deref(),
             auto_h1_owner: None,
-            observer: attempt_observer.as_ref(),
+            observer: attempt_observer,
         };
         let pooled_connection = if balanced {
             None
         } else {
-            observe_pool_lookup_start(can_use_pooled_connection, attempt_observer);
+            observe_pool_lookup_start(can_use_pooled_connection, &attempt_observer);
             let pooled_connection = can_use_pooled_connection
                 .then(|| self.core.pool.checkout(&pool_key))
                 .flatten();
             observe_pool_lookup_result(
                 can_use_pooled_connection,
                 pooled_connection.is_some(),
-                attempt_observer,
+                &attempt_observer,
             );
             pooled_connection
         };
@@ -243,11 +227,11 @@ where
             match self
                 .core
                 .pool
-                .acquire_tcp::<R, _>(
+                .acquire_tcp::<R>(
                     &pool_key,
                     can_use_pooled_connection,
                     &mut connection_deadline,
-                    attempt_observer.as_ref(),
+                    attempt_observer,
                 )
                 .await?
             {
@@ -289,7 +273,7 @@ where
             let saved_request = can_stale_retry.then(|| ReplayableRequestHead::capture(&request));
             let req_method = request.method().clone();
             let req_body_empty = request.body().is_end_stream();
-            observe_connection_acquired(&conn, attempt_observer);
+            observe_connection_acquired(&conn, &attempt_observer);
             recovery.check()?;
             let send_result = Self::try_send_on_pooled_connection_with_first_byte_timeout(
                 &mut conn,
@@ -297,7 +281,6 @@ where
                 original_uri.clone(),
                 write_timeout,
                 first_byte_timeout,
-                attempt_observer.clone(),
             )
             .await;
             let ctx = PooledSendContext {
@@ -317,7 +300,7 @@ where
                 saved_request,
                 budget,
                 &ctx,
-                attempt_observer,
+                &attempt_observer,
             )? {
                 PooledSendDecision::Response(resp) => {
                     return Ok(DispatchOutcome::Response(
@@ -379,10 +362,10 @@ where
                 None if admit_tcp => {
                     self.core
                         .pool
-                        .acquire_fresh_dial::<R, _>(
+                        .acquire_fresh_dial::<R>(
                             &pool_key,
                             &mut connection_deadline,
-                            attempt_observer.as_ref(),
+                            attempt_observer,
                         )
                         .await?
                 }
@@ -408,7 +391,7 @@ where
                                 h1_plan,
                                 force_addr,
                                 probe_key,
-                                attempt_observer.as_ref(),
+                                attempt_observer,
                                 connection_deadline,
                             )
                             .await?;
@@ -421,7 +404,7 @@ where
                                 plan,
                                 force_addr,
                                 H2PeerSettingsRequirement::NotRequired,
-                                attempt_observer.as_ref(),
+                                attempt_observer,
                                 connection_deadline,
                             )
                             .await?;
@@ -437,7 +420,7 @@ where
                     .as_ref()
                     .and_then(|owner| owner.establishment_scope());
                 let addrs = if let Some(addr) = force_addr {
-                    if let Some(observer) = attempt_observer.as_ref() {
+                    if let Some(observer) = attempt_observer {
                         observer.acquisition_skipped(
                             ConnectionAcquisitionPhase::Dns,
                             PhaseSkipReason::BypassedByConfiguration,
@@ -449,7 +432,7 @@ where
                         observation
                             .emit_establishment_phase_started(ConnectionEstablishmentPhase::Dns);
                     }
-                    let mut dns_acquisition = attempt_observer.as_ref().and_then(|observer| {
+                    let mut dns_acquisition = attempt_observer.and_then(|observer| {
                         observer.acquisition_scope(ConnectionAcquisitionPhase::Dns)
                     });
                     let resolved = connection_deadline
@@ -513,7 +496,7 @@ where
 
         let req_method = request.method().clone();
         let req_body_empty = request.body().is_end_stream();
-        observe_connection_acquired(&pooled, attempt_observer);
+        observe_connection_acquired(&pooled, &attempt_observer);
         recovery.check()?;
         let saved_request = capture_fresh_replay_head(&pooled, &request, budget, replay_policy);
         let result = Self::send_on_connection_with_first_byte_timeout(
@@ -522,7 +505,6 @@ where
             original_uri.clone(),
             write_timeout,
             first_byte_timeout,
-            attempt_observer.clone(),
         )
         .await;
         match classify_fresh_send_result(
@@ -548,7 +530,6 @@ where
         original_uri: Uri,
         write_timeout: Option<Duration>,
         first_byte_timeout: Option<&FirstByte>,
-        attempt_observer: Option<LocalAttemptObserver>,
     ) -> Result<Response<ResponseBody<LocalMode>>, AioductError> {
         if let Some(handoff) = &conn.local_h1_handoff {
             handoff.request_started();
@@ -561,12 +542,7 @@ where
             Some(clock) => clock.prepare(request, |body| Box::pin(body)),
             None => request,
         };
-        let send = HttpEngineCore::send_on_connection::<LocalMode, _>(
-            conn,
-            request,
-            original_uri,
-            attempt_observer,
-        );
+        let send = HttpEngineCore::send_on_connection::<LocalMode>(conn, request, original_uri);
         UploadProgress::watch::<R, _, _>(upload, send).await
     }
 
@@ -576,7 +552,6 @@ where
         original_uri: Uri,
         write_timeout: Option<Duration>,
         first_byte_timeout: Option<&FirstByte>,
-        attempt_observer: Option<LocalAttemptObserver>,
     ) -> Result<Response<ResponseBody<LocalMode>>, PooledSendError<BoxBodyLocal>> {
         if let Some(handoff) = &conn.local_h1_handoff {
             handoff.request_started();
@@ -589,12 +564,8 @@ where
             Some(clock) => clock.prepare(request, |body| Box::pin(body)),
             None => request,
         };
-        let send = HttpEngineCore::try_send_on_pooled_connection::<LocalMode, _>(
-            conn,
-            request,
-            original_uri,
-            attempt_observer,
-        );
+        let send =
+            HttpEngineCore::try_send_on_pooled_connection::<LocalMode>(conn, request, original_uri);
         let result = UploadProgress::watch::<R, _, _>(upload, send).await;
         if matches!(result, Err(PooledSendError::Failed(_)))
             && let Some(clock) = first_byte_timeout

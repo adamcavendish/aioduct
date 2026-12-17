@@ -1,5 +1,4 @@
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 use super::*;
 
@@ -167,7 +166,7 @@ fn local_buffered_io_normalizes_empty_slice_and_drains_across_small_reads() {
 
 #[test]
 fn local_channel_propagates_pending_and_errors_and_suppresses_post_end_errors() {
-    use crate::body::{BodyEnd, LocalBodyObserver};
+    use crate::body::{BodyEnd, BodyObserver};
     use crate::observer::{ChannelIoEvent, Interest};
 
     struct ScriptIo {
@@ -219,8 +218,8 @@ fn local_channel_propagates_pending_and_errors_and_suppresses_post_end_errors() 
     }
 
     #[derive(Default)]
-    struct Obs(RefCell<Vec<String>>);
-    impl LocalBodyObserver for Obs {
+    struct Obs(Mutex<Vec<String>>);
+    impl BodyObserver for Obs {
         fn on_body_end(&self, _: BodyEnd) {}
         fn sse_interest(&self) -> Interest {
             Interest::CHANNEL_BYTES
@@ -236,12 +235,12 @@ fn local_channel_propagates_pending_and_errors_and_suppresses_post_end_errors() 
                 }
                 ChannelIoEvent::Detached { .. } => "Detached".to_owned(),
             };
-            self.0.borrow_mut().push(tag);
+            self.0.lock().unwrap().push(tag);
         }
     }
 
-    let obs = Rc::new(Obs::default());
-    let receiver: Rc<dyn LocalBodyObserver> = obs.clone();
+    let obs = Arc::new(Obs::default());
+    let receiver: Arc<dyn BodyObserver> = obs.clone();
     let channel = crate::upgrade::observation::Channel::new_for_test(&receiver);
     let io = ScriptIo {
         read_steps: [
@@ -275,7 +274,7 @@ fn local_channel_propagates_pending_and_errors_and_suppresses_post_end_errors() 
 
     let mut upgraded = Upgraded {
         inner: RawUpgraded::<LocalMode>::new(io, bytes::Bytes::from_static(b"ab")),
-        continuation: LocalChannelSlot(Some(Box::new(channel))),
+        continuation: Some(Box::new(channel)),
     };
     let mut cx = Context::from_waker(std::task::Waker::noop());
     let mut out = [0u8; 8];
@@ -371,7 +370,7 @@ fn local_channel_propagates_pending_and_errors_and_suppresses_post_end_errors() 
 
     let _raw = upgraded.into_inner();
     assert_eq!(
-        *obs.0.borrow(),
+        *obs.0.lock().unwrap(),
         vec![
             "Err(Read)",
             "ReadEof(Some(4))",
@@ -416,31 +415,31 @@ fn local_io_releases_read_buf_allocation_when_drained() {
 
 #[test]
 fn hyper_read_write_with_active_local_channel_suppresses_detached_after_both_ends() {
-    use crate::body::{BodyEnd, LocalBodyObserver};
+    use crate::body::{BodyEnd, BodyObserver};
     use crate::observer::{ChannelIoEvent, Interest};
 
     #[derive(Default)]
-    struct Obs(RefCell<Vec<String>>);
+    struct Obs(Mutex<Vec<String>>);
 
-    impl LocalBodyObserver for Obs {
+    impl BodyObserver for Obs {
         fn on_body_end(&self, _: BodyEnd) {}
         fn sse_interest(&self) -> Interest {
             Interest::CHANNEL_BYTES
         }
         fn on_channel_io(&self, event: &ChannelIoEvent<'_>) {
-            self.0.borrow_mut().push(format!("{event:?}"));
+            self.0.lock().unwrap().push(format!("{event:?}"));
         }
     }
 
-    let obs = Rc::new(Obs::default());
-    let receiver: Rc<dyn LocalBodyObserver> = obs.clone();
+    let obs = Arc::new(Obs::default());
+    let receiver: Arc<dyn BodyObserver> = obs.clone();
     let channel = crate::upgrade::observation::Channel::new_for_test(&receiver);
     let mut upgraded = Upgraded {
         inner: RawUpgraded::<LocalMode>::new(
             MockIo::new(b"ef"),
             bytes::Bytes::from_static(b"abcd"),
         ),
-        continuation: LocalChannelSlot(Some(Box::new(channel))),
+        continuation: Some(Box::new(channel)),
     };
 
     let mut cx = Context::from_waker(std::task::Waker::noop());
@@ -450,7 +449,7 @@ fn hyper_read_write_with_active_local_channel_suppresses_detached_after_both_end
         hyper::rt::Read::poll_read(Pin::new(&mut upgraded), &mut cx, zbuf.unfilled()),
         Poll::Ready(Ok(()))
     ));
-    assert!(obs.0.borrow().is_empty());
+    assert!(obs.0.lock().unwrap().is_empty());
 
     let mut out = [0u8; 8];
     let mut hbuf = hyper::rt::ReadBuf::new(&mut out);
@@ -482,7 +481,7 @@ fn hyper_read_write_with_active_local_channel_suppresses_detached_after_both_end
     ));
 
     let _raw = upgraded.into_inner();
-    let events = obs.0.borrow();
+    let events = obs.0.lock().unwrap();
     assert_eq!(events.len(), 2);
     assert!(events[0].contains("ReadEof") && events[0].contains("Some(6)"));
     assert!(events[1].contains("WriteShutdown") && events[1].contains("Some(2)"));
@@ -493,31 +492,31 @@ fn hyper_read_write_with_active_local_channel_suppresses_detached_after_both_end
 fn tokio_read_buf_partial_init_with_active_channel_is_sound() {
     use std::mem::MaybeUninit;
 
-    use crate::body::{BodyEnd, LocalBodyObserver};
+    use crate::body::{BodyEnd, BodyObserver};
     use crate::observer::{ChannelIoEvent, Interest};
 
     #[derive(Default)]
-    struct Obs(RefCell<Vec<String>>);
+    struct Obs(Mutex<Vec<String>>);
 
-    impl LocalBodyObserver for Obs {
+    impl BodyObserver for Obs {
         fn on_body_end(&self, _: BodyEnd) {}
         fn sse_interest(&self) -> Interest {
             Interest::CHANNEL_BYTES
         }
         fn on_channel_io(&self, event: &ChannelIoEvent<'_>) {
-            self.0.borrow_mut().push(format!("{event:?}"));
+            self.0.lock().unwrap().push(format!("{event:?}"));
         }
     }
 
-    let obs = Rc::new(Obs::default());
-    let receiver: Rc<dyn LocalBodyObserver> = obs.clone();
+    let obs = Arc::new(Obs::default());
+    let receiver: Arc<dyn BodyObserver> = obs.clone();
     let channel = crate::upgrade::observation::Channel::new_for_test(&receiver);
     let mut upgraded = Upgraded {
         inner: RawUpgraded::<LocalMode>::new(
             MockIo::new(b"ef"),
             bytes::Bytes::from_static(b"abcd"),
         ),
-        continuation: LocalChannelSlot(Some(Box::new(channel))),
+        continuation: Some(Box::new(channel)),
     };
 
     let mut cx = Context::from_waker(std::task::Waker::noop());
@@ -528,7 +527,7 @@ fn tokio_read_buf_partial_init_with_active_channel_is_sound() {
         tokio::io::AsyncRead::poll_read(Pin::new(&mut upgraded), &mut cx, &mut empty),
         Poll::Ready(Ok(()))
     ));
-    assert!(obs.0.borrow().is_empty());
+    assert!(obs.0.lock().unwrap().is_empty());
 
     assert!(matches!(
         tokio::io::AsyncRead::poll_read(Pin::new(&mut upgraded), &mut cx, &mut rbuf),
@@ -554,7 +553,7 @@ fn tokio_read_buf_partial_init_with_active_channel_is_sound() {
     ));
 
     let _raw = upgraded.into_inner();
-    let events = obs.0.borrow();
+    let events = obs.0.lock().unwrap();
     assert_eq!(events.len(), 2);
     assert!(events[0].contains("ReadEof") && events[0].contains("Some(6)"));
     assert!(events[1].contains("WriteShutdown") && events[1].contains("Some(0)"));

@@ -162,11 +162,7 @@ use super::HttpEngineCore;
 struct ObservationAttemptStarted;
 
 impl<B: 'static> HttpEngineCore<B> {
-    pub(crate) fn start_observed_attempt(
-        request: &mut http::Request<B>,
-        uri: &http::Uri,
-        local_observer: &impl crate::observer::AttemptStartObserver,
-    ) {
+    pub(crate) fn start_observed_attempt(request: &mut http::Request<B>, uri: &http::Uri) {
         if request.extensions().is_empty()
             || request
                 .extensions()
@@ -185,12 +181,9 @@ impl<B: 'static> HttpEngineCore<B> {
         request.extensions_mut().insert(ObservationAttemptStarted);
         if let Some(observer) = request
             .extensions()
-            .get::<crate::observer::SendAttemptObserver>()
+            .get::<crate::observer::AttemptObserver>()
         {
             observer.started(attempt, request.method(), uri);
-        }
-        if let Some(at) = local_observer.start_time() {
-            local_observer.started(attempt, request.method(), uri, at);
         }
     }
 
@@ -485,14 +478,10 @@ impl<B: 'static> HttpEngineCore<B> {
         Self::is_stale_connection_error(err)
     }
 
-    pub(super) async fn send_on_connection<
-        M: ExecutionMode,
-        A: crate::observer::AttemptStartObserver,
-    >(
+    pub(super) async fn send_on_connection<M: ExecutionMode>(
         conn: &mut PooledConnection<B>,
         mut request: http::Request<B>,
         url: Uri,
-        attempt_observer: A,
     ) -> Result<Response<ResponseBody<M>>, AioductError>
     where
         B: http_body::Body<Data = bytes::Bytes, Error = crate::error::AioductError>,
@@ -500,14 +489,9 @@ impl<B: 'static> HttpEngineCore<B> {
         // Hyper can return even a fresh sender's request intact. Keep that
         // evidence for reserved 421 retries; box only this uncommon path.
         if request.extensions().get::<super::RetryDispatch>().is_some() {
-            return Box::pin(Self::try_send_on_pooled_connection::<M, _>(
-                conn,
-                request,
-                url,
-                attempt_observer,
-            ))
-            .await
-            .map_err(PooledSendError::into_error);
+            return Box::pin(Self::try_send_on_pooled_connection::<M>(conn, request, url))
+                .await
+                .map_err(PooledSendError::into_error);
         }
         Self::finalize_deferred_request_headers(&mut request, conn)?;
         let _ = Self::prepare_request_target_for_connection(&mut request, conn, &url)?;
@@ -535,7 +519,7 @@ impl<B: 'static> HttpEngineCore<B> {
             .unwrap_or(0);
         conn.record_request(body_size);
 
-        Self::start_observed_attempt(&mut request, &url, &attempt_observer);
+        Self::start_observed_attempt(&mut request, &url);
 
         let is_connect = request.method() == http::Method::CONNECT;
         let is_extended_connect =
@@ -619,14 +603,10 @@ impl<B: 'static> HttpEngineCore<B> {
         result
     }
 
-    pub(super) async fn try_send_on_pooled_connection<
-        M: ExecutionMode,
-        A: crate::observer::AttemptStartObserver,
-    >(
+    pub(super) async fn try_send_on_pooled_connection<M: ExecutionMode>(
         conn: &mut PooledConnection<B>,
         mut request: http::Request<B>,
         url: Uri,
-        attempt_observer: A,
     ) -> Result<Response<ResponseBody<M>>, PooledSendError<B>>
     where
         B: http_body::Body<Data = bytes::Bytes, Error = crate::error::AioductError>,
@@ -651,7 +631,7 @@ impl<B: 'static> HttpEngineCore<B> {
             .or_else(|| http_body::Body::size_hint(request.body()).exact())
             .unwrap_or(0);
 
-        Self::start_observed_attempt(&mut request, &url, &attempt_observer);
+        Self::start_observed_attempt(&mut request, &url);
         let is_connect = request.method() == http::Method::CONNECT;
         let is_extended_connect =
             is_connect && request.extensions().get::<hyper::ext::Protocol>().is_some();
@@ -780,13 +760,7 @@ impl HttpEngineCore<crate::body::BoxBodySend> {
         R: crate::runtime::RuntimePoll,
     {
         if !matches!(conn.conn, HttpConnection::H3(_)) {
-            return Self::send_on_connection(
-                conn,
-                request,
-                url,
-                crate::observer::NoopAttemptStartObserver,
-            )
-            .await;
+            return Self::send_on_connection(conn, request, url).await;
         }
         Self::send_h3::<R>(conn, request, url, write_timeout, None).await
     }
@@ -839,11 +813,7 @@ impl HttpEngineCore<crate::body::BoxBodySend> {
             .unwrap_or(0);
         let metrics = conn.metrics.clone();
 
-        Self::start_observed_attempt(
-            &mut request,
-            &url,
-            &crate::observer::NoopAttemptStartObserver,
-        );
+        Self::start_observed_attempt(&mut request, &url);
 
         let lease = match conn.take_active_stream_permit() {
             Some(crate::pool::ActiveStreamPermit::H3(lease)) => Some(lease),
@@ -903,13 +873,7 @@ impl HttpEngineCore<crate::body::BoxBodySend> {
                 },
             };
         }
-        Self::try_send_on_pooled_connection(
-            conn,
-            request,
-            url,
-            crate::observer::NoopAttemptStartObserver,
-        )
-        .await
+        Self::try_send_on_pooled_connection(conn, request, url).await
     }
 }
 

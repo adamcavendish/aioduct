@@ -562,7 +562,6 @@ mod tests {
     #[cfg(feature = "rustls")]
     #[tokio::test]
     async fn queued_alias_survives_certificate_failure_and_preclaim_withdrawal() {
-        use crate::observer::SendAttemptObserver;
         use crate::runtime::TokioRuntime;
         let one = NonZeroUsize::new(1).unwrap();
         let pool = ConnectionPool::<BoxBodySend>::new()
@@ -596,7 +595,7 @@ mod tests {
         };
         let mut older_deadline = crate::client::AttemptTimeouts::default().start_connection();
         let mut younger_deadline = older_deadline;
-        let mut older = Box::pin(pool.acquire_routed::<TokioRuntime, SendAttemptObserver>(
+        let mut older = Box::pin(pool.acquire_routed::<TokioRuntime>(
             &invalid,
             true,
             &mut older_deadline,
@@ -604,7 +603,7 @@ mod tests {
             None,
             admission(&invalid),
         ));
-        let mut younger = Box::pin(pool.acquire_routed::<TokioRuntime, SendAttemptObserver>(
+        let mut younger = Box::pin(pool.acquire_routed::<TokioRuntime>(
             &valid,
             true,
             &mut younger_deadline,
@@ -640,7 +639,7 @@ mod tests {
             assert_eq!(inner.active[&valid], 1);
         }
         let mut next_deadline = crate::client::AttemptTimeouts::default().start_connection();
-        let mut next = Box::pin(pool.acquire_routed::<TokioRuntime, SendAttemptObserver>(
+        let mut next = Box::pin(pool.acquire_routed::<TokioRuntime>(
             &valid,
             true,
             &mut next_deadline,

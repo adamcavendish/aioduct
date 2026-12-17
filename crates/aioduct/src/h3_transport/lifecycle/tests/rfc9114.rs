@@ -1331,7 +1331,7 @@ async fn peer_close_with_reserved_or_unknown_error_code_is_observed_as_clean_clo
     for (code, expect_error) in [(0x21u32, false), (0xdead, false), (0x102, true)] {
         let (_ep, client, peer) = pair(Arc::new(quinn::TokioRuntime), 16).await;
         let recorder = CloseRecorder::default();
-        let observation = ConnectionObservationOwner::send(&Provider(recorder.clone()));
+        let observation = ConnectionObservationOwner::new(&Provider(recorder.clone()));
         let pooled = connect_h3::<TokioRuntime>(client, observation)
             .await
             .unwrap();

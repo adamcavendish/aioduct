@@ -1,7 +1,6 @@
 use std::marker::PhantomData;
 #[cfg(unix)]
 use std::path::PathBuf;
-use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::error::AioductError;
@@ -198,13 +197,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O> HttpEngineBuilder<R, C, O, SendMode> {
     }
 }
 
-impl<R: RuntimePoll, C: ConnectorSend, O> HttpEngineBuilder<R, C, O, SendMode>
-where
-    O: Observer + Send + Sync,
-    O::Context: Send,
-    O::Observation: Send + Sync,
-    O::ConnectionObservation: Send + Sync,
-{
+impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineBuilder<R, C, O, SendMode> {
     pub(crate) fn build_send_inner(
         mut self,
     ) -> Result<HttpEngine<R, C, O, SendMode>, AioductError> {
@@ -460,7 +453,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer>
             discovery,
             h1_returns: Default::default(),
             connector: self.connector,
-            observer: Rc::new(self.observer),
+            observer: Arc::new(self.observer),
             #[cfg(feature = "tower")]
             tower_connector: self.tower_connector,
             _phantom: PhantomData,

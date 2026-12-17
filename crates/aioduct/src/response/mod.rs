@@ -15,16 +15,10 @@ use http::header::{HeaderMap, SET_COOKIE};
 use http::{StatusCode, Uri, Version};
 use http_body_util::BodyExt;
 
-use crate::body::{
-    BoxBodyLocal, BoxBodySend, LocalBodyObserver, LocalObservationHandle, SendBodyObserver,
-    SendObservationHandle,
-};
+use crate::body::{BodyEnd, BodyObserver, ObservationHandle};
 use crate::content_range::ContentRange;
 use crate::error::AioductError;
-use crate::mode::{
-    ExecutionMode, LocalMode, SendMode,
-    sealed::{BodyOwner as _, LocalBodyOwner, SendBodyOwner},
-};
+use crate::mode::{ExecutionMode, SendMode};
 
 struct BufferedBody {
     data: Option<Bytes>,
@@ -80,7 +74,7 @@ impl http_body::Body for BufferedBody {
 ///   runtimes (`compio`).
 pub struct ResponseBody<M: ExecutionMode = SendMode> {
     inner: BodyInner<M::BoxBody>,
-    owner: Option<M::BodyOwner>,
+    owner: Option<ObservationHandle>,
 }
 
 pub(crate) struct IncomingBody(hyper::body::Incoming);
@@ -147,14 +141,14 @@ impl<M: ExecutionMode> ResponseBody<M> {
         }
     }
 
-    pub(crate) fn with_owner_storage(body: M::BoxBody, owner: Option<M::BodyOwner>) -> Self {
+    pub(crate) fn with_owner(body: M::BoxBody, owner: Option<ObservationHandle>) -> Self {
         Self {
             inner: BodyInner::Boxed { body },
             owner,
         }
     }
 
-    pub(crate) fn into_box_parts(self) -> (M::BoxBody, Option<M::BodyOwner>) {
+    pub(crate) fn into_parts(self) -> (M::BoxBody, Option<ObservationHandle>) {
         let body = match self.inner {
             BodyInner::Incoming { body } => M::box_send_body(body),
             BodyInner::Boxed { body } => body,
@@ -162,13 +156,22 @@ impl<M: ExecutionMode> ResponseBody<M> {
         (body, self.owner)
     }
 
-    pub(crate) fn take_owner_storage(&mut self) -> Option<M::BodyOwner> {
+    pub(crate) fn set_owner(&mut self, owner: ObservationHandle) {
+        debug_assert!(self.owner.is_none(), "response body owner was already set");
+        self.owner = Some(owner);
+    }
+
+    pub(crate) fn take_owner(&mut self) -> Option<ObservationHandle> {
         self.owner.take()
+    }
+
+    pub(crate) fn channel_receiver(&self) -> Option<Arc<dyn BodyObserver>> {
+        self.owner.as_ref()?.channel_receiver()
     }
 
     pub(crate) fn finish_handoff(&mut self) {
         if let Some(owner) = self.owner.take() {
-            owner.finish_handoff();
+            owner.handoff();
         }
     }
 
@@ -176,46 +179,6 @@ impl<M: ExecutionMode> ResponseBody<M> {
         if let Some(owner) = &self.owner {
             owner.fail(error);
         }
-    }
-}
-
-impl ResponseBody<SendMode> {
-    pub(crate) fn channel_receiver(&self) -> Option<Arc<dyn SendBodyObserver>> {
-        self.owner.as_ref()?.0.channel_receiver()
-    }
-
-    pub(crate) fn with_owner(body: BoxBodySend, owner: Option<SendObservationHandle>) -> Self {
-        Self::with_owner_storage(body, owner.map(SendBodyOwner))
-    }
-
-    pub(crate) fn into_parts(self) -> (BoxBodySend, Option<SendObservationHandle>) {
-        let (body, owner) = self.into_box_parts();
-        (body, owner.map(|owner| owner.0))
-    }
-
-    pub(crate) fn set_owner(&mut self, owner: SendObservationHandle) {
-        debug_assert!(self.owner.is_none(), "response body owner was already set");
-        self.owner = Some(SendBodyOwner(owner));
-    }
-}
-
-impl ResponseBody<LocalMode> {
-    pub(crate) fn channel_receiver(&self) -> Option<std::rc::Rc<dyn LocalBodyObserver>> {
-        self.owner.as_ref()?.0.channel_receiver()
-    }
-
-    pub(crate) fn with_owner(body: BoxBodyLocal, owner: Option<LocalObservationHandle>) -> Self {
-        Self::with_owner_storage(body, owner.map(LocalBodyOwner))
-    }
-
-    pub(crate) fn into_parts(self) -> (BoxBodyLocal, Option<LocalObservationHandle>) {
-        let (body, owner) = self.into_box_parts();
-        (body, owner.map(|owner| owner.0))
-    }
-
-    pub(crate) fn set_owner(&mut self, owner: LocalObservationHandle) {
-        debug_assert!(self.owner.is_none(), "response body owner was already set");
-        self.owner = Some(LocalBodyOwner(owner));
     }
 }
 
@@ -237,14 +200,14 @@ impl<M: ExecutionMode> http_body::Body for ResponseBody<M> {
             }
             Poll::Ready(None) => {
                 if let Some(owner) = this.owner.as_ref() {
-                    owner.finish_complete();
+                    owner.finish(BodyEnd::Complete);
                 }
             }
             Poll::Ready(Some(Ok(_))) => {
                 if let Some(owner) = this.owner.as_ref()
                     && this.inner.is_end_stream()
                 {
-                    owner.finish_complete();
+                    owner.finish(BodyEnd::Complete);
                 }
             }
             Poll::Pending => {}

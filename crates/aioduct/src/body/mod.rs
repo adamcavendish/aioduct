@@ -14,6 +14,7 @@ mod tests;
 mod next_tests;
 
 use std::pin::Pin;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -21,11 +22,6 @@ use std::sync::{
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
-
-#[cfg(not(target_arch = "wasm32"))]
-use std::cell::Cell;
-#[cfg(not(target_arch = "wasm32"))]
-use std::rc::Rc;
 
 use crate::error::AioductError;
 use crate::mode::{ExecutionMode, LocalMode, SendMode};
@@ -38,6 +34,7 @@ pub use stream::{BodyNext, BodyStream};
 /// This is an internal carrier contract. The public observer maps these facts
 /// to the request-level finish reason; response and stream types do not expose
 /// the observer or its owner.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BodyEnd {
     Complete,
@@ -46,8 +43,9 @@ pub(crate) enum BodyEnd {
     HandedOff,
 }
 
-/// Receives terminal facts for a Send response body continuation.
-pub(crate) trait SendBodyObserver: Send + Sync + 'static {
+/// Receives terminal facts for a response body continuation.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) trait BodyObserver: Send + Sync + 'static {
     fn on_body_end(&self, end: BodyEnd);
 
     fn on_response_body(&self, _event: &crate::observer::ResponseBodyEvent<'_>) {}
@@ -71,18 +69,20 @@ pub(crate) trait SendBodyObserver: Send + Sync + 'static {
     fn on_channel_io(&self, _event: &crate::observer::ChannelIoEvent<'_>) {}
 }
 
-/// Private, linear Send-side continuation owner.
+/// Private, linear continuation owner.
 ///
 /// Callback references may be shared, but terminal responsibility is moved,
 /// never cloned. The owner is only stored inside aioduct carriers.
-pub(crate) struct SendObservationHandle {
-    observer: Arc<dyn SendBodyObserver>,
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct ObservationHandle {
+    observer: Arc<dyn BodyObserver>,
     terminal: AtomicBool,
     awaiting_handoff: bool,
 }
 
-impl SendObservationHandle {
-    pub(crate) fn channel_receiver(&self) -> Option<Arc<dyn SendBodyObserver>> {
+#[cfg(not(target_arch = "wasm32"))]
+impl ObservationHandle {
+    pub(crate) fn channel_receiver(&self) -> Option<Arc<dyn BodyObserver>> {
         self.observer
             .sse_interest()
             .intersects(
@@ -96,13 +96,14 @@ impl SendObservationHandle {
         self.terminal.load(Ordering::Acquire)
     }
 
-    pub(crate) fn sse_receiver(&self) -> Option<Arc<dyn SendBodyObserver>> {
+    pub(crate) fn sse_receiver(&self) -> Option<Arc<dyn BodyObserver>> {
         self.observer
             .sse_interest()
             .contains(crate::observer::Interest::SSE_LIFECYCLE)
             .then(|| self.observer.clone())
     }
-    pub(crate) fn new(observer: Arc<dyn SendBodyObserver>) -> Self {
+
+    pub(crate) fn new(observer: Arc<dyn BodyObserver>) -> Self {
         Self {
             observer,
             terminal: AtomicBool::new(false),
@@ -143,7 +144,8 @@ impl SendObservationHandle {
     }
 }
 
-impl Drop for SendObservationHandle {
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for ObservationHandle {
     fn drop(&mut self) {
         self.finish(BodyEnd::Abandoned);
     }
@@ -332,59 +334,15 @@ impl<M: ExecutionMode> http_body::Body for StreamingBody<M> {
     }
 }
 
-/// Observer hooks for low-frequency request-body byte counting and completion.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) trait RequestBodyObserver {
-    fn current_attempt(&self) -> u64;
-    fn request_body_ended(&self, attempt: u64, bytes: u64);
-    fn request_body_failed(&self, attempt: u64, error: &AioductError);
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl RequestBodyObserver for crate::observer::SendAttemptObserver {
-    #[inline]
-    fn current_attempt(&self) -> u64 {
-        crate::observer::SendAttemptObserver::current_attempt(self)
-    }
-
-    #[inline]
-    fn request_body_ended(&self, attempt: u64, bytes: u64) {
-        crate::observer::SendAttemptObserver::request_body_ended(self, attempt, bytes);
-    }
-
-    #[inline]
-    fn request_body_failed(&self, attempt: u64, error: &AioductError) {
-        crate::observer::SendAttemptObserver::request_body_failed(self, attempt, error);
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl RequestBodyObserver for crate::observer::LocalAttemptObserver {
-    #[inline]
-    fn current_attempt(&self) -> u64 {
-        crate::observer::LocalAttemptObserver::current_attempt(self)
-    }
-
-    #[inline]
-    fn request_body_ended(&self, attempt: u64, bytes: u64) {
-        crate::observer::LocalAttemptObserver::request_body_ended(self, attempt, bytes);
-    }
-
-    #[inline]
-    fn request_body_failed(&self, attempt: u64, error: &AioductError) {
-        crate::observer::LocalAttemptObserver::request_body_failed(self, attempt, error);
-    }
-}
-
 #[cfg(not(target_arch = "wasm32"))]
 pin_project_lite::pin_project! {
     /// Counts source bytes for low-frequency request-body observation across
     /// both `SendMode` and `LocalMode`. Deliberately reports only source end or
     /// source error, never individual frames or `Pending` polls.
-    pub(crate) struct ObservedRequestBody<B, O> {
+    struct ObservedRequestBody<B> {
         #[pin]
         inner: B,
-        observer: O,
+        observer: crate::observer::AttemptObserver,
         attempt: u64,
         bytes: u64,
         ended: bool,
@@ -392,8 +350,8 @@ pin_project_lite::pin_project! {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-impl<B, O: RequestBodyObserver> ObservedRequestBody<B, O> {
-    pub(crate) fn new(inner: B, observer: O) -> Self {
+impl<B> ObservedRequestBody<B> {
+    fn new(inner: B, observer: crate::observer::AttemptObserver) -> Self {
         let attempt = observer.current_attempt();
         Self {
             inner,
@@ -406,10 +364,9 @@ impl<B, O: RequestBodyObserver> ObservedRequestBody<B, O> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-impl<B, O> http_body::Body for ObservedRequestBody<B, O>
+impl<B> http_body::Body for ObservedRequestBody<B>
 where
     B: http_body::Body<Data = Bytes, Error = AioductError>,
-    O: RequestBodyObserver,
 {
     type Data = Bytes;
     type Error = AioductError;
@@ -460,7 +417,7 @@ where
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn observe_request_body_send(
     body: BoxBodySend,
-    observer: crate::observer::SendAttemptObserver,
+    observer: crate::observer::AttemptObserver,
 ) -> BoxBodySend {
     Box::pin(ObservedRequestBody::new(body, observer))
 }
@@ -468,124 +425,9 @@ pub(crate) fn observe_request_body_send(
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn observe_request_body_local(
     body: BoxBodyLocal,
-    observer: crate::observer::LocalAttemptObserver,
+    observer: crate::observer::AttemptObserver,
 ) -> BoxBodyLocal {
     Box::pin(ObservedRequestBody::new(body, observer))
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) type LocalBodyEnd = BodyEnd;
-
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) trait LocalBodyObserver: 'static {
-    fn on_body_end(&self, end: LocalBodyEnd);
-
-    fn on_response_body(&self, _event: &crate::observer::ResponseBodyEvent<'_>) {}
-
-    fn on_body_error(&self, _error: &AioductError) {
-        self.on_body_end(LocalBodyEnd::Error);
-    }
-
-    fn sse_interest(&self) -> crate::observer::Interest {
-        crate::observer::Interest::EMPTY
-    }
-
-    fn on_response_sse(&self, _event: crate::observer::ResponseSseEvent<'_>) {}
-
-    fn on_response_channel_handoff(
-        &self,
-        _event: &crate::observer::ResponseChannelHandoffEvent<'_>,
-    ) {
-    }
-
-    fn on_channel_io(&self, _event: &crate::observer::ChannelIoEvent<'_>) {}
-}
-
-#[cfg(all(test, feature = "compio", not(target_arch = "wasm32")))]
-struct NoopLocalBodyObserver;
-
-#[cfg(all(test, feature = "compio", not(target_arch = "wasm32")))]
-impl LocalBodyObserver for NoopLocalBodyObserver {
-    fn on_body_end(&self, _end: LocalBodyEnd) {}
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) struct LocalObservationHandle {
-    observer: Rc<dyn LocalBodyObserver>,
-    terminal: Cell<bool>,
-    awaiting_handoff: bool,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl LocalObservationHandle {
-    pub(crate) fn channel_receiver(&self) -> Option<Rc<dyn LocalBodyObserver>> {
-        self.observer
-            .sse_interest()
-            .intersects(
-                crate::observer::Interest::RESPONSE_CHANNEL_HANDOFF
-                    | crate::observer::Interest::CHANNEL_LIFECYCLE,
-            )
-            .then(|| self.observer.clone())
-    }
-
-    pub(crate) fn is_terminal(&self) -> bool {
-        self.terminal.get()
-    }
-
-    pub(crate) fn sse_receiver(&self) -> Option<Rc<dyn LocalBodyObserver>> {
-        self.observer
-            .sse_interest()
-            .contains(crate::observer::Interest::SSE_LIFECYCLE)
-            .then(|| self.observer.clone())
-    }
-
-    pub(crate) fn new(observer: Rc<dyn LocalBodyObserver>) -> Self {
-        Self {
-            observer,
-            terminal: Cell::new(false),
-            awaiting_handoff: false,
-        }
-    }
-
-    pub(crate) fn finish(&self, end: LocalBodyEnd) {
-        if end == BodyEnd::Complete && self.awaiting_handoff {
-            return;
-        }
-        if !self.terminal.replace(true) {
-            self.observer.on_body_end(end);
-        }
-    }
-
-    pub(crate) fn handoff(&self) {
-        self.finish(LocalBodyEnd::HandedOff);
-    }
-
-    pub(crate) fn await_handoff(&mut self) {
-        self.awaiting_handoff = true;
-    }
-
-    pub(crate) fn fail(&self, error: &AioductError) {
-        if !self.terminal.replace(true) {
-            self.observer.on_body_error(error);
-        }
-    }
-
-    /// See [`SendObservationHandle::discard`].
-    pub(crate) fn discard(&self) {
-        self.terminal.set(true);
-    }
-
-    #[cfg(all(test, feature = "compio"))]
-    pub(crate) fn new_for_test() -> Self {
-        Self::new(Rc::new(NoopLocalBodyObserver))
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl Drop for LocalObservationHandle {
-    fn drop(&mut self) {
-        self.finish(LocalBodyEnd::Abandoned);
-    }
 }
 
 // ── Request body enum ────────────────────────────────────────────────────────

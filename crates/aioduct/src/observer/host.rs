@@ -5,22 +5,26 @@
 //! connection, negotiated protocol, or wire DATA boundaries, so those facts
 //! are deliberately not synthesized here.
 
+use std::cell::{Cell, RefCell};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::rc::Rc;
+use std::thread;
+
+use http::{Method, StatusCode, Uri};
+
 use super::{
     Instant, Interest, Observer, RequestFinish, RequestFinishReason, RequestInfo,
     RequestObservation, RequestStart, ResponseBodyEvent, ResponseHeaders, ResponseInfo,
     ResponseSource, ResponseSseEvent, SseStatisticsSnapshot,
 };
 use crate::error::AioductError;
-use http::{Method, StatusCode, Uri};
-use std::cell::{Cell, RefCell};
-use std::rc::Rc;
 
 pub(crate) struct HostRequestObservation {
     inner: Rc<HostObservationInner>,
 }
 
 struct HostObservationInner {
-    observation: RefCell<Option<Box<dyn RequestObservation>>>,
+    observation: Box<dyn RequestObservation>,
     interest: Interest,
     response: Cell<Option<ResponseInfo>>,
     attempt_count: Cell<u64>,
@@ -54,7 +58,7 @@ impl HostRequestObservation {
         }
 
         let inner = Rc::new(HostObservationInner {
-            observation: RefCell::new(Some(Box::new(observation))),
+            observation: Box::new(observation),
             interest,
             response: Cell::new(None),
             attempt_count: Cell::new(0),
@@ -68,17 +72,14 @@ impl HostRequestObservation {
                     .then(SseStatisticsSnapshot::default),
             ),
         });
-        let this = Self { inner };
         if interest.contains(Interest::REQUEST_START) {
-            this.with_observation(|observation| {
-                observation.on_request_start(&RequestStart {
-                    method,
-                    initial_uri: uri,
-                    at: Instant::now(),
-                });
+            inner.observation.on_request_start(&RequestStart {
+                method,
+                initial_uri: uri,
+                at: Instant::now(),
             });
         }
-        Some(this)
+        Some(Self { inner })
     }
 
     /// Mark the one host-managed HTTP attempt immediately before invoking the
@@ -101,12 +102,12 @@ impl HostRequestObservation {
         };
         self.inner.response.set(Some(response));
         if self.inner.interest.contains(Interest::RESPONSE_HEADERS) {
-            self.with_observation(|observation| {
-                observation.on_response_headers(&ResponseHeaders {
+            self.inner
+                .observation
+                .on_response_headers(&ResponseHeaders {
                     response,
                     at: Instant::now(),
                 });
-            });
         }
     }
 
@@ -122,39 +123,55 @@ impl HostRequestObservation {
         if self.inner.body_finished.replace(true) {
             return;
         }
+        let emit_finish = !self.inner.finished.replace(true);
         if self.inner.interest.contains(Interest::RESPONSE_BODY) {
-            self.with_observation(|observation| {
-                observation.on_response_body(&ResponseBodyEvent::Ended { at: Instant::now() });
-            });
+            self.inner
+                .observation
+                .on_response_body(&ResponseBodyEvent::Ended { at: Instant::now() });
         }
-        self.finish(RequestFinishReason::Ended);
+        if emit_finish {
+            self.emit_finish(RequestFinishReason::Ended);
+        }
     }
 
     pub(crate) fn body_failed(&self, error: &AioductError) {
         if self.inner.body_finished.replace(true) {
             return;
         }
+        let emit_finish = !self.inner.finished.replace(true);
         if self.inner.interest.contains(Interest::RESPONSE_BODY) {
-            self.with_observation(|observation| {
-                observation.on_response_body(&ResponseBodyEvent::Failed {
+            self.inner
+                .observation
+                .on_response_body(&ResponseBodyEvent::Failed {
                     error,
                     at: Instant::now(),
                 });
-            });
         }
-        self.finish(RequestFinishReason::Failed { error });
+        if emit_finish {
+            self.emit_finish(RequestFinishReason::Failed { error });
+        }
     }
 
     pub(crate) fn body_abandoned(&self) {
         if self.inner.body_finished.replace(true) {
             return;
         }
-        if self.inner.interest.contains(Interest::RESPONSE_BODY) {
-            self.with_observation(|observation| {
-                observation.on_response_body(&ResponseBodyEvent::Abandoned { at: Instant::now() });
-            });
+        let emit_finish = !self.inner.finished.replace(true);
+        let run = || {
+            if self.inner.interest.contains(Interest::RESPONSE_BODY) {
+                self.inner
+                    .observation
+                    .on_response_body(&ResponseBodyEvent::Abandoned { at: Instant::now() });
+            }
+            if emit_finish {
+                self.emit_finish(RequestFinishReason::ConsumerAbandoned);
+            }
+        };
+        if thread::panicking() {
+            let _ = catch_unwind(AssertUnwindSafe(run));
+        } else {
+            run();
         }
-        self.finish(RequestFinishReason::ConsumerAbandoned);
     }
 
     pub(crate) fn sse_started(&self) {
@@ -163,9 +180,9 @@ impl HostRequestObservation {
         {
             return;
         }
-        self.with_observation(|observation| {
-            observation.on_response_sse(ResponseSseEvent::Started);
-        });
+        self.inner
+            .observation
+            .on_response_sse(ResponseSseEvent::Started);
     }
 
     pub(crate) fn sse_error(&self, error: &AioductError) {
@@ -174,19 +191,27 @@ impl HostRequestObservation {
         }
         let statistics = self.statistics_snapshot();
         if self.inner.interest.contains(Interest::SSE_LIFECYCLE) {
-            self.with_observation(|observation| {
-                observation.on_response_sse(ResponseSseEvent::Error {
+            self.inner
+                .observation
+                .on_response_sse(ResponseSseEvent::Error {
                     error,
                     statistics: statistics.as_ref(),
                 });
-            });
         }
     }
 
     pub(crate) fn sse_failed(&self, error: &AioductError) {
-        self.sse_error(error);
-        self.inner.sse_finished.set(true);
+        let emit_sse = self.inner.sse_started.get() && !self.inner.sse_finished.replace(true);
         self.body_failed(error);
+        if emit_sse && self.inner.interest.contains(Interest::SSE_LIFECYCLE) {
+            let statistics = self.statistics_snapshot();
+            self.inner
+                .observation
+                .on_response_sse(ResponseSseEvent::Error {
+                    error,
+                    statistics: statistics.as_ref(),
+                });
+        }
     }
 
     pub(crate) fn sse_event_delivered(&self, event: &crate::sse::SseEvent) {
@@ -209,30 +234,37 @@ impl HostRequestObservation {
         if !self.inner.sse_started.get() || self.inner.sse_finished.replace(true) {
             return;
         }
+        self.body_ended();
         let statistics = self.statistics_snapshot();
         if self.inner.interest.contains(Interest::SSE_LIFECYCLE) {
-            self.with_observation(|observation| {
-                observation.on_response_sse(ResponseSseEvent::Ended {
+            self.inner
+                .observation
+                .on_response_sse(ResponseSseEvent::Ended {
                     statistics: statistics.as_ref(),
                 });
-            });
         }
-        self.body_ended();
     }
 
     pub(crate) fn sse_abandoned(&self) {
         if !self.inner.sse_started.get() || self.inner.sse_finished.replace(true) {
             return;
         }
+        self.body_abandoned();
         let statistics = self.statistics_snapshot();
         if self.inner.interest.contains(Interest::SSE_LIFECYCLE) {
-            self.with_observation(|observation| {
-                observation.on_response_sse(ResponseSseEvent::Abandoned {
-                    statistics: statistics.as_ref(),
-                });
-            });
+            let emit = || {
+                self.inner
+                    .observation
+                    .on_response_sse(ResponseSseEvent::Abandoned {
+                        statistics: statistics.as_ref(),
+                    });
+            };
+            if thread::panicking() {
+                let _ = catch_unwind(AssertUnwindSafe(emit));
+            } else {
+                emit();
+            }
         }
-        self.body_abandoned();
     }
 
     fn statistics_snapshot(&self) -> Option<SseStatisticsSnapshot> {
@@ -243,26 +275,20 @@ impl HostRequestObservation {
         if self.inner.finished.replace(true) {
             return;
         }
-        if self.inner.interest.contains(Interest::REQUEST_FINISH) {
-            let response = self.inner.response.get();
-            self.with_observation(|observation| {
-                observation.on_request_finish(&RequestFinish {
-                    reason,
-                    response,
-                    attempt_count: self.inner.attempt_count.get(),
-                    original_data_bytes: None,
-                    at: Instant::now(),
-                });
-            });
-        }
+        self.emit_finish(reason);
     }
 
-    fn with_observation(&self, callback: impl FnOnce(&dyn RequestObservation)) {
-        let Some(observation) = self.inner.observation.borrow_mut().take() else {
-            return;
-        };
-        callback(observation.as_ref());
-        *self.inner.observation.borrow_mut() = Some(observation);
+    fn emit_finish(&self, reason: RequestFinishReason<'_>) {
+        if self.inner.interest.contains(Interest::REQUEST_FINISH) {
+            let response = self.inner.response.get();
+            self.inner.observation.on_request_finish(&RequestFinish {
+                reason,
+                response,
+                attempt_count: self.inner.attempt_count.get(),
+                original_data_bytes: None,
+                at: Instant::now(),
+            });
+        }
     }
 }
 
@@ -277,10 +303,17 @@ impl Clone for HostRequestObservation {
 impl Drop for HostRequestObservation {
     fn drop(&mut self) {
         if Rc::strong_count(&self.inner) == 1 && !self.inner.finished.get() {
-            if self.inner.response.get().is_some() {
-                self.body_abandoned();
+            let abandon = || {
+                if self.inner.response.get().is_some() {
+                    self.body_abandoned();
+                } else {
+                    self.finish(RequestFinishReason::ExecutionAbandoned);
+                }
+            };
+            if thread::panicking() {
+                let _ = catch_unwind(AssertUnwindSafe(abandon));
             } else {
-                self.finish(RequestFinishReason::ExecutionAbandoned);
+                abandon();
             }
         }
     }
@@ -288,54 +321,63 @@ impl Drop for HostRequestObservation {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use std::cell::Cell;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
+    use super::super::NoopConnectionObservation;
+    use super::*;
+
+    #[derive(Default)]
     struct Records {
-        headers: Cell<u32>,
-        ended: Cell<u32>,
-        body_failed: Cell<u32>,
-        abandoned: Cell<u32>,
-        execution_abandoned: Cell<u32>,
-        attempt_count: Cell<u64>,
-        unknown_version: Cell<bool>,
+        headers: AtomicU32,
+        ended: AtomicU32,
+        body_failed: AtomicU32,
+        abandoned: AtomicU32,
+        execution_abandoned: AtomicU32,
+        attempt_count: AtomicU64,
+        unknown_version: AtomicBool,
     }
 
-    struct TestObservation(Rc<Records>);
-    struct TestObserver(Rc<Records>);
+    struct TestObservation(Arc<Records>);
+    struct TestObserver(Arc<Records>);
 
     impl RequestObservation for TestObservation {
         fn on_response_headers(&self, event: &ResponseHeaders) {
-            self.0.headers.set(self.0.headers.get() + 1);
-            self.0.unknown_version.set(event.response.version.is_none());
+            self.0.headers.fetch_add(1, Ordering::Relaxed);
+            self.0
+                .unknown_version
+                .store(event.response.version.is_none(), Ordering::Relaxed);
         }
 
         fn on_response_body(&self, event: &ResponseBodyEvent<'_>) {
             if matches!(event, ResponseBodyEvent::Failed { .. }) {
-                self.0.body_failed.set(self.0.body_failed.get() + 1);
+                self.0.body_failed.fetch_add(1, Ordering::Relaxed);
             }
         }
 
         fn on_request_finish(&self, event: &RequestFinish<'_>) {
             match event.reason {
-                RequestFinishReason::Ended => self.0.ended.set(self.0.ended.get() + 1),
-                RequestFinishReason::ConsumerAbandoned => {
-                    self.0.abandoned.set(self.0.abandoned.get() + 1)
+                RequestFinishReason::Ended => {
+                    self.0.ended.fetch_add(1, Ordering::Relaxed);
                 }
-                RequestFinishReason::ExecutionAbandoned => self
-                    .0
-                    .execution_abandoned
-                    .set(self.0.execution_abandoned.get() + 1),
+                RequestFinishReason::ConsumerAbandoned => {
+                    self.0.abandoned.fetch_add(1, Ordering::Relaxed);
+                }
+                RequestFinishReason::ExecutionAbandoned => {
+                    self.0.execution_abandoned.fetch_add(1, Ordering::Relaxed);
+                }
                 _ => {}
             }
-            self.0.attempt_count.set(event.attempt_count);
+            self.0
+                .attempt_count
+                .store(event.attempt_count, Ordering::Relaxed);
         }
     }
 
     impl Observer for TestObserver {
         type Context = ();
         type Observation = TestObservation;
-        type ConnectionObservation = super::super::NoopConnectionObservation;
+        type ConnectionObservation = NoopConnectionObservation;
 
         fn begin(
             &self,
@@ -349,21 +391,13 @@ mod tests {
         }
 
         fn begin_connection(&self) -> (Interest, Self::ConnectionObservation) {
-            (Interest::EMPTY, super::super::NoopConnectionObservation)
+            (Interest::EMPTY, NoopConnectionObservation)
         }
     }
 
     #[test]
     fn host_summary_reports_headers_and_unknown_version() {
-        let records = Rc::new(Records {
-            headers: Cell::new(0),
-            ended: Cell::new(0),
-            body_failed: Cell::new(0),
-            abandoned: Cell::new(0),
-            execution_abandoned: Cell::new(0),
-            attempt_count: Cell::new(0),
-            unknown_version: Cell::new(false),
-        });
+        let records = Arc::new(Records::default());
         let provider = TestObserver(records.clone());
         let method = Method::GET;
         let uri: Uri = "https://example.com/".parse().unwrap();
@@ -371,64 +405,40 @@ mod tests {
             .expect("interest is non-empty");
         observation.observe_headers(StatusCode::OK);
         observation.body_ended();
-        assert_eq!(records.headers.get(), 1);
-        assert_eq!(records.ended.get(), 1);
-        assert!(records.unknown_version.get());
+        assert_eq!(records.headers.load(Ordering::Relaxed), 1);
+        assert_eq!(records.ended.load(Ordering::Relaxed), 1);
+        assert!(records.unknown_version.load(Ordering::Relaxed));
     }
 
     #[test]
     fn host_summary_reports_abandonment_without_extra_body_read() {
-        let records = Rc::new(Records {
-            headers: Cell::new(0),
-            ended: Cell::new(0),
-            body_failed: Cell::new(0),
-            abandoned: Cell::new(0),
-            execution_abandoned: Cell::new(0),
-            attempt_count: Cell::new(0),
-            unknown_version: Cell::new(false),
-        });
+        let records = Arc::new(Records::default());
         let provider = TestObserver(records.clone());
         let method = Method::GET;
         let uri: Uri = "https://example.com/".parse().unwrap();
         let observation = HostRequestObservation::begin(&provider, &method, &uri, None).unwrap();
         observation.observe_headers(StatusCode::OK);
         drop(observation);
-        assert_eq!(records.abandoned.get(), 1);
-        assert_eq!(records.ended.get(), 0);
+        assert_eq!(records.abandoned.load(Ordering::Relaxed), 1);
+        assert_eq!(records.ended.load(Ordering::Relaxed), 0);
     }
 
     #[test]
     fn host_drop_before_response_is_execution_abandoned() {
-        let records = Rc::new(Records {
-            headers: Cell::new(0),
-            ended: Cell::new(0),
-            body_failed: Cell::new(0),
-            abandoned: Cell::new(0),
-            execution_abandoned: Cell::new(0),
-            attempt_count: Cell::new(0),
-            unknown_version: Cell::new(false),
-        });
+        let records = Arc::new(Records::default());
         let provider = TestObserver(records.clone());
         let method = Method::GET;
         let uri: Uri = "https://example.com/".parse().unwrap();
         let observation = HostRequestObservation::begin(&provider, &method, &uri, None).unwrap();
         drop(observation);
-        assert_eq!(records.execution_abandoned.get(), 1);
-        assert_eq!(records.abandoned.get(), 0);
-        assert_eq!(records.attempt_count.get(), 0);
+        assert_eq!(records.execution_abandoned.load(Ordering::Relaxed), 1);
+        assert_eq!(records.abandoned.load(Ordering::Relaxed), 0);
+        assert_eq!(records.attempt_count.load(Ordering::Relaxed), 0);
     }
 
     #[test]
     fn host_finish_reports_only_started_attempts() {
-        let records = Rc::new(Records {
-            headers: Cell::new(0),
-            ended: Cell::new(0),
-            body_failed: Cell::new(0),
-            abandoned: Cell::new(0),
-            execution_abandoned: Cell::new(0),
-            attempt_count: Cell::new(0),
-            unknown_version: Cell::new(false),
-        });
+        let records = Arc::new(Records::default());
         let provider = TestObserver(records.clone());
         let method = Method::GET;
         let uri: Uri = "https://example.com/".parse().unwrap();
@@ -436,20 +446,12 @@ mod tests {
         observation.attempt_started();
         observation.observe_headers(StatusCode::OK);
         observation.body_ended();
-        assert_eq!(records.attempt_count.get(), 1);
+        assert_eq!(records.attempt_count.load(Ordering::Relaxed), 1);
     }
 
     #[test]
     fn host_failure_after_headers_closes_body_lifecycle() {
-        let records = Rc::new(Records {
-            headers: Cell::new(0),
-            ended: Cell::new(0),
-            body_failed: Cell::new(0),
-            abandoned: Cell::new(0),
-            execution_abandoned: Cell::new(0),
-            attempt_count: Cell::new(0),
-            unknown_version: Cell::new(false),
-        });
+        let records = Arc::new(Records::default());
         let provider = TestObserver(records.clone());
         let method = Method::GET;
         let uri: Uri = "https://example.com/".parse().unwrap();
@@ -457,21 +459,13 @@ mod tests {
         observation.observe_headers(StatusCode::OK);
         let error = AioductError::Timeout;
         observation.execution_failed(&error);
-        assert_eq!(records.body_failed.get(), 1);
-        assert_eq!(records.abandoned.get(), 0);
+        assert_eq!(records.body_failed.load(Ordering::Relaxed), 1);
+        assert_eq!(records.abandoned.load(Ordering::Relaxed), 0);
     }
 
     #[test]
     fn host_body_terminal_is_reported_once() {
-        let records = Rc::new(Records {
-            headers: Cell::new(0),
-            ended: Cell::new(0),
-            body_failed: Cell::new(0),
-            abandoned: Cell::new(0),
-            execution_abandoned: Cell::new(0),
-            attempt_count: Cell::new(0),
-            unknown_version: Cell::new(false),
-        });
+        let records = Arc::new(Records::default());
         let provider = TestObserver(records.clone());
         let method = Method::GET;
         let uri: Uri = "https://example.com/".parse().unwrap();
@@ -479,7 +473,256 @@ mod tests {
         observation.body_ended();
         observation.body_ended();
         observation.body_abandoned();
-        assert_eq!(records.ended.get(), 1);
-        assert_eq!(records.abandoned.get(), 0);
+        assert_eq!(records.ended.load(Ordering::Relaxed), 1);
+        assert_eq!(records.abandoned.load(Ordering::Relaxed), 0);
+    }
+
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn host_callback_panic_preserves_finish_and_start_panic_skips_execution_abandoned() {
+        struct PanicObservation {
+            panic_on_start: bool,
+            panic_on_headers: bool,
+            records: Arc<Records>,
+        }
+
+        impl RequestObservation for PanicObservation {
+            fn on_request_start(&self, _: &RequestStart<'_>) {
+                if self.panic_on_start {
+                    panic!("start panicked");
+                }
+            }
+
+            fn on_response_headers(&self, _: &ResponseHeaders) {
+                if self.panic_on_headers {
+                    panic!("headers panicked");
+                }
+            }
+
+            fn on_request_finish(&self, event: &RequestFinish<'_>) {
+                match event.reason {
+                    RequestFinishReason::ConsumerAbandoned => {
+                        self.records.abandoned.fetch_add(1, Ordering::Relaxed);
+                    }
+                    RequestFinishReason::ExecutionAbandoned => {
+                        self.records
+                            .execution_abandoned
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        struct PanicObserver {
+            panic_on_start: bool,
+            panic_on_headers: bool,
+            records: Arc<Records>,
+        }
+
+        impl Observer for PanicObserver {
+            type Context = ();
+            type Observation = PanicObservation;
+            type ConnectionObservation = NoopConnectionObservation;
+
+            fn begin(&self, _: RequestInfo<'_>, _: Option<()>) -> (Interest, Self::Observation) {
+                (
+                    Interest::REQUEST_START | Interest::RESPONSE_HEADERS | Interest::REQUEST_FINISH,
+                    PanicObservation {
+                        panic_on_start: self.panic_on_start,
+                        panic_on_headers: self.panic_on_headers,
+                        records: self.records.clone(),
+                    },
+                )
+            }
+
+            fn begin_connection(&self) -> (Interest, Self::ConnectionObservation) {
+                (Interest::EMPTY, NoopConnectionObservation)
+            }
+        }
+
+        let method = Method::GET;
+        let uri: Uri = "https://example.com/".parse().unwrap();
+
+        let start_records = Arc::new(Records::default());
+        let start_observer = PanicObserver {
+            panic_on_start: true,
+            panic_on_headers: false,
+            records: start_records.clone(),
+        };
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| {
+                let _ = HostRequestObservation::begin(&start_observer, &method, &uri, None);
+            }))
+            .is_err()
+        );
+        assert_eq!(start_records.execution_abandoned.load(Ordering::Relaxed), 0);
+
+        let headers_records = Arc::new(Records::default());
+        let headers_observer = PanicObserver {
+            panic_on_start: false,
+            panic_on_headers: true,
+            records: headers_records.clone(),
+        };
+        let observation =
+            HostRequestObservation::begin(&headers_observer, &method, &uri, None).unwrap();
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| {
+                observation.observe_headers(StatusCode::OK);
+            }))
+            .is_err()
+        );
+        drop(observation);
+        assert_eq!(headers_records.abandoned.load(Ordering::Relaxed), 1);
+    }
+
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn host_sse_panic_does_not_emit_spurious_abandonment_and_guards_double_panic() {
+        struct SsePanicObservation {
+            panic_on_headers: bool,
+            panic_on_sse: bool,
+            panic_on_finish: bool,
+            records: Arc<Records>,
+        }
+
+        impl RequestObservation for SsePanicObservation {
+            fn on_response_headers(&self, _: &ResponseHeaders) {
+                if self.panic_on_headers {
+                    panic!("headers panicked");
+                }
+            }
+
+            fn on_response_body(&self, event: &ResponseBodyEvent<'_>) {
+                if matches!(event, ResponseBodyEvent::Failed { .. }) {
+                    self.records.body_failed.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+
+            fn on_response_sse(&self, event: ResponseSseEvent<'_>) {
+                if self.panic_on_sse && !matches!(event, ResponseSseEvent::Started) {
+                    panic!("sse callback panicked");
+                }
+            }
+
+            fn on_request_finish(&self, event: &RequestFinish<'_>) {
+                match event.reason {
+                    RequestFinishReason::Ended => {
+                        self.records.ended.fetch_add(1, Ordering::Relaxed);
+                    }
+                    RequestFinishReason::ConsumerAbandoned => {
+                        self.records.abandoned.fetch_add(1, Ordering::Relaxed);
+                    }
+                    RequestFinishReason::ExecutionAbandoned => {
+                        self.records
+                            .execution_abandoned
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    _ => {}
+                }
+                if self.panic_on_finish {
+                    panic!("finish also panicked");
+                }
+            }
+        }
+
+        struct SsePanicObserver {
+            panic_on_headers: bool,
+            panic_on_sse: bool,
+            panic_on_finish: bool,
+            records: Arc<Records>,
+        }
+
+        impl Observer for SsePanicObserver {
+            type Context = ();
+            type Observation = SsePanicObservation;
+            type ConnectionObservation = NoopConnectionObservation;
+
+            fn begin(&self, _: RequestInfo<'_>, _: Option<()>) -> (Interest, Self::Observation) {
+                (
+                    Interest::RESPONSE_HEADERS
+                        | Interest::RESPONSE_BODY
+                        | Interest::REQUEST_FINISH
+                        | Interest::SSE_LIFECYCLE,
+                    SsePanicObservation {
+                        panic_on_headers: self.panic_on_headers,
+                        panic_on_sse: self.panic_on_sse,
+                        panic_on_finish: self.panic_on_finish,
+                        records: self.records.clone(),
+                    },
+                )
+            }
+
+            fn begin_connection(&self) -> (Interest, Self::ConnectionObservation) {
+                (Interest::EMPTY, NoopConnectionObservation)
+            }
+        }
+
+        let method = Method::GET;
+        let uri: Uri = "https://example.com/events".parse().unwrap();
+
+        // 1. Panic in on_response_sse(Ended) must not emit ConsumerAbandoned on drop.
+        let ended_records = Arc::new(Records::default());
+        let ended_observer = SsePanicObserver {
+            panic_on_headers: false,
+            panic_on_sse: true,
+            panic_on_finish: false,
+            records: ended_records.clone(),
+        };
+        let payload = catch_unwind(AssertUnwindSafe(|| {
+            let obs = HostRequestObservation::begin(&ended_observer, &method, &uri, None).unwrap();
+            obs.observe_headers(StatusCode::OK);
+            obs.sse_started();
+            obs.sse_ended();
+        }))
+        .unwrap_err();
+        assert_eq!(
+            payload.downcast_ref::<&str>().copied(),
+            Some("sse callback panicked")
+        );
+        assert_eq!(ended_records.ended.load(Ordering::Relaxed), 1);
+        assert_eq!(ended_records.abandoned.load(Ordering::Relaxed), 0);
+
+        // 2. Panic in on_response_sse(Error) inside sse_failed must not emit ConsumerAbandoned.
+        let failed_records = Arc::new(Records::default());
+        let failed_observer = SsePanicObserver {
+            panic_on_headers: false,
+            panic_on_sse: true,
+            panic_on_finish: false,
+            records: failed_records.clone(),
+        };
+        let payload = catch_unwind(AssertUnwindSafe(|| {
+            let obs = HostRequestObservation::begin(&failed_observer, &method, &uri, None).unwrap();
+            obs.observe_headers(StatusCode::OK);
+            obs.sse_started();
+            obs.sse_failed(&AioductError::Timeout);
+        }))
+        .unwrap_err();
+        assert_eq!(
+            payload.downcast_ref::<&str>().copied(),
+            Some("sse callback panicked")
+        );
+        assert_eq!(failed_records.body_failed.load(Ordering::Relaxed), 1);
+        assert_eq!(failed_records.abandoned.load(Ordering::Relaxed), 0);
+
+        // 3. Double panic during Drop unwind (observe_headers panics -> Drop finish panics)
+        // must be guarded and preserve the original panic payload instead of aborting.
+        let double_records = Arc::new(Records::default());
+        let double_observer = SsePanicObserver {
+            panic_on_headers: true,
+            panic_on_sse: false,
+            panic_on_finish: true,
+            records: double_records.clone(),
+        };
+        let payload = catch_unwind(AssertUnwindSafe(|| {
+            let obs = HostRequestObservation::begin(&double_observer, &method, &uri, None).unwrap();
+            obs.observe_headers(StatusCode::OK);
+        }))
+        .unwrap_err();
+        assert_eq!(
+            payload.downcast_ref::<&str>().copied(),
+            Some("headers panicked")
+        );
+        assert_eq!(double_records.abandoned.load(Ordering::Relaxed), 1);
     }
 }

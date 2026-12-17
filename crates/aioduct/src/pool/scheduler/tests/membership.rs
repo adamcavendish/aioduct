@@ -15,7 +15,6 @@ use super::{Acquire, Acquired, Scheduler, WakeCount, poll, take};
 use crate::body::BoxBodySend;
 use crate::client::AttemptTimeouts;
 use crate::endpoint_discovery::membership::Member;
-use crate::observer::SendAttemptObserver;
 use crate::pool::{ConnectionPool, PoolKey, ProtocolHint, TcpAdmission, TcpReuse};
 use crate::runtime::RuntimeCompletion;
 use crate::timeout::race_deadline;
@@ -50,7 +49,7 @@ async fn acquire<R: RuntimeCompletion, B: 'static>(
     selected: Member,
 ) -> Result<TcpAdmission<B>, AioductError> {
     let mut budget = AttemptTimeouts::new(Some(Duration::from_secs(30)), None).start_connection();
-    pool.acquire_tcp::<R, SendAttemptObserver>(
+    pool.acquire_tcp::<R>(
         key,
         TcpReuse::Member {
             selected: &selected,
@@ -69,7 +68,7 @@ async fn balanced<R: RuntimeCompletion, B: 'static>(
     reuse: bool,
 ) -> Result<TcpAdmission<B>, AioductError> {
     let mut budget = AttemptTimeouts::new(Some(Duration::from_secs(30)), None).start_connection();
-    pool.acquire_tcp::<R, SendAttemptObserver>(
+    pool.acquire_tcp::<R>(
         key,
         TcpReuse::Balanced {
             family,
@@ -268,7 +267,7 @@ async fn expires_while_queued<R: RuntimeCompletion, B: 'static>(pool: &Connectio
     pool.publish_members(&key.origin, &[a, b]);
     let _held = acquire::<R, _>(pool, &key, a).await.unwrap();
     let mut budget = AttemptTimeouts::default().start_connection();
-    let mut waiting = Box::pin(pool.acquire_tcp::<R, SendAttemptObserver>(
+    let mut waiting = Box::pin(pool.acquire_tcp::<R>(
         &key,
         TcpReuse::Member {
             selected: &a,

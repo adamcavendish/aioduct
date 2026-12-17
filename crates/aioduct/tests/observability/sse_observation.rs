@@ -403,29 +403,28 @@ fn generic_send_sse_reader_runs_on_smol() {
 
 #[cfg(feature = "compio")]
 #[test]
-fn local_sse_accepts_rc_observation_and_generic_non_send_next() {
-    use std::cell::RefCell;
-    use std::rc::Rc;
-    struct Local(Rc<RefCell<Vec<Event>>>);
+fn local_sse_reports_statistics_and_generic_non_send_next() {
+    use std::sync::{Arc, Mutex};
+    struct Local(Arc<Mutex<Vec<Event>>>);
     impl Observer for Local {
-        type Context = Rc<()>;
+        type Context = Arc<()>;
         type Observation = Self;
         type ConnectionObservation = aioduct::NoopConnectionObservation;
         fn begin_connection(&self) -> (Interest, Self::ConnectionObservation) {
             (Interest::EMPTY, aioduct::NoopConnectionObservation)
         }
 
-        fn begin(&self, _: RequestInfo<'_>, _: Option<Rc<()>>) -> (Interest, Self) {
+        fn begin(&self, _: RequestInfo<'_>, _: Option<Arc<()>>) -> (Interest, Self) {
             (Interest::SSE_STATISTICS, Self(self.0.clone()))
         }
     }
 
     impl RequestObservation for Local {
         fn on_response_sse(&self, event: ResponseSseEvent<'_>) {
-            self.0.borrow_mut().push(record(event));
+            self.0.lock().unwrap().push(record(event));
         }
     }
-    let events = Rc::new(RefCell::new(Vec::new()));
+    let events = Arc::new(Mutex::new(Vec::new()));
     let url = server(PAYLOAD);
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let client = aioduct::CompioClient::builder()
@@ -435,15 +434,16 @@ fn local_sse_accepts_rc_observation_and_generic_non_send_next() {
         let stream: aioduct::SseStream<aioduct::LocalMode> = client
             .get(&url)
             .unwrap()
-            .observation_context(Rc::new(()))
+            .observation_context(Arc::new(()))
             .send()
             .await
             .unwrap()
             .into_sse_stream();
         assert_eq!(consume(stream).await.unwrap(), 2);
     });
-    assert_eq!(events.borrow().len(), 2);
-    let Event::Ended(Some(stats)) = events.borrow()[1] else {
+    let events = events.lock().unwrap();
+    assert_eq!(events.len(), 2);
+    let Event::Ended(Some(stats)) = events[1] else {
         panic!("expected statistics");
     };
     assert_eq!(stats.messages_delivered, 2);

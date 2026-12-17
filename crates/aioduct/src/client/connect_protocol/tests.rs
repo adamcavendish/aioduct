@@ -1,43 +1,14 @@
-use std::cell::RefCell;
 use std::future::pending;
-use std::io;
-use std::pin::{Pin, pin};
+use std::pin::pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
-use hyper::client::conn::http1;
-use hyper::rt::{Read, ReadBufCursor, Write};
-
-use crate::body::BoxBodyLocal;
 use crate::observer::{
     ConnectionObservation, ConnectionObservationEvent, Interest, NoopRequestObservation, Observer,
     RequestInfo,
 };
 
 use super::*;
-
-#[derive(Default)]
-struct MockObservation {
-    #[cfg(feature = "rustls")]
-    phases: RefCell<Vec<&'static str>>,
-    failures: RefCell<Vec<String>>,
-}
-
-impl ProtocolObservation for MockObservation {
-    #[cfg(feature = "rustls")]
-    fn emit_tls_phase_started(&self) {
-        self.phases.borrow_mut().push("started");
-    }
-
-    #[cfg(feature = "rustls")]
-    fn emit_tls_phase_completed(&self) {
-        self.phases.borrow_mut().push("completed");
-    }
-
-    fn establishment_failed(&self, error: &AioductError) {
-        self.failures.borrow_mut().push(error.to_string());
-    }
-}
 
 struct RecordingObserver {
     interest: Interest,
@@ -54,6 +25,12 @@ impl RecordingObserver {
             },
             events,
         )
+    }
+
+    fn establishment_owner() -> (ConnectionObservationOwner, Arc<Mutex<Vec<String>>>) {
+        let (observer, events) = Self::new(Interest::CONNECTION_ESTABLISHMENT);
+        let owner = ConnectionObservationOwner::new(&observer).unwrap();
+        (owner, events)
     }
 }
 
@@ -107,45 +84,6 @@ impl Observer for RecordingObserver {
     }
 }
 
-struct PendingIo;
-
-impl Read for PendingIo {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-        _buf: ReadBufCursor<'_>,
-    ) -> Poll<io::Result<()>> {
-        Poll::Pending
-    }
-}
-
-impl Write for PendingIo {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-        _buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Poll::Pending
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Pending
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Pending
-    }
-}
-
-fn make_local_h1_pooled() -> PooledConnection<BoxBodyLocal> {
-    let mut cx = Context::from_waker(Waker::noop());
-    let mut handshake = pin!(http1::handshake::<_, BoxBodyLocal>(PendingIo));
-    let Poll::Ready(Ok((sender, _conn))) = handshake.as_mut().poll(&mut cx) else {
-        panic!("http1 handshake on PendingIo should complete synchronously");
-    };
-    PooledConnection::new_h1(sender)
-}
-
 #[test]
 fn alpn_protocols_for_hint_maps_all_variants() {
     assert_eq!(
@@ -171,16 +109,17 @@ fn alpn_protocols_for_hint_maps_all_variants() {
 
 #[test]
 fn fail_establishment_notifies_observer_and_returns_error() {
-    let obs = MockObservation::default();
+    let (obs, events) = RecordingObserver::establishment_owner();
     let err = fail_establishment(Some(&obs), AioductError::Tls("boom".into()));
     assert!(matches!(err, AioductError::Tls(_)));
-    assert_eq!(obs.failures.borrow().len(), 1);
-    assert!(obs.failures.borrow()[0].contains("boom"));
+    let recorded = events.lock().unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert!(recorded[0].starts_with("failed:") && recorded[0].contains("boom"));
 }
 
 #[test]
 fn fail_establishment_with_none_observer_passes_error_through() {
-    let err = fail_establishment::<MockObservation>(None, AioductError::Tls("boom".into()));
+    let err = fail_establishment(None, AioductError::Tls("boom".into()));
     assert!(matches!(err, AioductError::Tls(_)));
 }
 
@@ -189,7 +128,7 @@ fn fail_group_establishment_drains_group_before_notifying_observer() {
     let mut cx = Context::from_waker(Waker::noop());
     let group = TaskGroup::default();
     let mut tracked = Box::pin(group.track(pending::<()>()).unwrap());
-    let obs = MockObservation::default();
+    let (obs, events) = RecordingObserver::establishment_owner();
 
     let mut fail_fut = pin!(fail_group_establishment(
         &group,
@@ -198,7 +137,7 @@ fn fail_group_establishment_drains_group_before_notifying_observer() {
     ));
     assert!(fail_fut.as_mut().poll(&mut cx).is_pending());
     assert!(
-        obs.failures.borrow().is_empty(),
+        events.lock().unwrap().is_empty(),
         "establishment_failed must not fire until tracked tasks drain"
     );
     // Closing the group cancels tracked tasks on their next poll.
@@ -209,11 +148,12 @@ fn fail_group_establishment_drains_group_before_notifying_observer() {
         panic!("fail_group_establishment should complete once group drains");
     };
     assert!(matches!(err, AioductError::Tls(_)));
-    assert_eq!(obs.failures.borrow().len(), 1);
-    assert!(obs.failures.borrow()[0].contains("handshake failed"));
+    let recorded = events.lock().unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert!(recorded[0].starts_with("failed:") && recorded[0].contains("handshake failed"));
 
     let empty_group = TaskGroup::default();
-    let mut no_obs_fut = pin!(fail_group_establishment::<MockObservation>(
+    let mut no_obs_fut = pin!(fail_group_establishment(
         &empty_group,
         None,
         AioductError::Tls("no observer".into()),
@@ -240,129 +180,83 @@ fn configure_h2_builder_applies_optional_config() {
 }
 
 #[test]
-fn attach_local_observation_emits_established_with_metrics_association() {
-    let (observer, events) = RecordingObserver::new(Interest::CONNECTION_LIFECYCLE);
-    let owner = LocalConnectionObservationOwner::local(&observer).unwrap();
-
-    let mut pooled = make_local_h1_pooled();
-    attach_local_observation(&mut pooled, Some(owner));
-    let association = pooled.metrics.association();
-    {
-        let recorded = events.lock().unwrap();
-        assert_eq!(recorded.len(), 1);
-        assert_eq!(recorded[0], format!("established:{association:?}:HTTP/1.1"));
-    }
-
-    let mut unobserved = make_local_h1_pooled();
-    attach_local_observation(&mut unobserved, None);
-    assert_eq!(events.lock().unwrap().len(), 1);
-
-    // An establishment-only observer receives `Established` and unregisters
-    // so subsequent close events are not delivered.
-    let (est_observer, est_events) = RecordingObserver::new(Interest::CONNECTION_ESTABLISHMENT);
-    let est_owner = LocalConnectionObservationOwner::local(&est_observer).unwrap();
-    let mut est_pooled = make_local_h1_pooled();
-    attach_local_observation(&mut est_pooled, Some(est_owner));
-    let est_association = est_pooled.metrics.association();
-    est_pooled.metrics.observe_closed(None);
-    let est_recorded = est_events.lock().unwrap();
-    assert_eq!(
-        *est_recorded,
-        vec![format!("established:{est_association:?}:HTTP/1.1")]
-    );
-}
-
-#[test]
-fn protocol_observation_delegates_on_send_and_local_owners() {
-    let (send_interested, send_events) = RecordingObserver::new(Interest::CONNECTION_ESTABLISHMENT);
-    let send_owner = ConnectionObservationOwner::send(&send_interested).unwrap();
-    #[cfg(feature = "rustls")]
-    {
-        send_owner.emit_tls_phase_started();
-        send_owner.emit_tls_phase_completed();
-    }
-    ProtocolObservation::establishment_failed(&send_owner, &AioductError::Tls("send".into()));
-    let send_recorded = send_events.lock().unwrap().clone();
-    #[cfg(feature = "rustls")]
-    assert_eq!(
-        send_recorded,
-        vec![
-            "started:TlsHandshake".to_owned(),
-            "completed:TlsHandshake".to_owned(),
-            "failed:TLS error: send".to_owned(),
-        ]
-    );
-    #[cfg(not(feature = "rustls"))]
-    assert_eq!(send_recorded, vec!["failed:TLS error: send".to_owned()]);
-
-    let (local_interested, local_events) =
-        RecordingObserver::new(Interest::CONNECTION_ESTABLISHMENT);
-    let local_owner = LocalConnectionObservationOwner::local(&local_interested).unwrap();
-    #[cfg(feature = "rustls")]
-    {
-        local_owner.emit_tls_phase_started();
-        local_owner.emit_tls_phase_completed();
-    }
-    ProtocolObservation::establishment_failed(&local_owner, &AioductError::Tls("local".into()));
-    let local_recorded = local_events.lock().unwrap().clone();
-    #[cfg(feature = "rustls")]
-    assert_eq!(
-        local_recorded,
-        vec![
-            "started:TlsHandshake".to_owned(),
-            "completed:TlsHandshake".to_owned(),
-            "failed:TLS error: local".to_owned(),
-        ]
-    );
-    #[cfg(not(feature = "rustls"))]
-    assert_eq!(local_recorded, vec!["failed:TLS error: local".to_owned()]);
-
+fn fail_establishment_respects_connection_establishment_interest() {
     let (lifecycle_only, suppressed_events) =
         RecordingObserver::new(Interest::CONNECTION_LIFECYCLE);
-    let send_suppressed = ConnectionObservationOwner::send(&lifecycle_only).unwrap();
-    let local_suppressed = LocalConnectionObservationOwner::local(&lifecycle_only).unwrap();
-    #[cfg(feature = "rustls")]
-    {
-        send_suppressed.emit_tls_phase_started();
-        send_suppressed.emit_tls_phase_completed();
-        local_suppressed.emit_tls_phase_started();
-        local_suppressed.emit_tls_phase_completed();
-    }
-    ProtocolObservation::establishment_failed(
-        &send_suppressed,
-        &AioductError::Tls("suppressed".into()),
-    );
-    ProtocolObservation::establishment_failed(
-        &local_suppressed,
-        &AioductError::Tls("suppressed".into()),
-    );
+    let suppressed = ConnectionObservationOwner::new(&lifecycle_only).unwrap();
+    let _ = fail_establishment(Some(&suppressed), AioductError::Tls("suppressed".into()));
     assert!(suppressed_events.lock().unwrap().is_empty());
 }
 
 #[cfg(not(feature = "rustls"))]
 #[test]
 fn fail_tls_feature_missing_notifies_observer() {
-    let obs = MockObservation::default();
+    let (obs, events) = RecordingObserver::establishment_owner();
     let err = fail_tls_feature_missing(Some(&obs));
     assert!(matches!(err, AioductError::Tls(_)));
-    assert_eq!(obs.failures.borrow().len(), 1);
-    assert!(obs.failures.borrow()[0].contains("rustls"));
+    let recorded = events.lock().unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert!(recorded[0].starts_with("failed:") && recorded[0].contains("rustls"));
 
-    let err = fail_tls_feature_missing::<MockObservation>(None);
+    let err = fail_tls_feature_missing(None);
     assert!(matches!(err, AioductError::Tls(_)));
 }
 
 #[cfg(feature = "rustls")]
 mod tls {
+    use std::io;
+    use std::pin::Pin;
     use std::slice;
 
+    use hyper::client::conn::http1;
+    use hyper::rt::{Read, ReadBufCursor, Write};
     use rcgen::generate_simple_self_signed;
     use rustls::pki_types::{PrivateKeyDer, ServerName};
     use rustls::{ClientConnection, ServerConfig, ServerConnection};
 
+    use crate::body::BoxBodyLocal;
     use crate::tls::crypto_provider;
 
     use super::*;
+
+    struct PendingIo;
+
+    impl Read for PendingIo {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: ReadBufCursor<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl Write for PendingIo {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Pending
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    fn make_local_h1_pooled() -> PooledConnection<BoxBodyLocal> {
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut handshake = pin!(http1::handshake::<_, BoxBodyLocal>(PendingIo));
+        let Poll::Ready(Ok((sender, _conn))) = handshake.as_mut().poll(&mut cx) else {
+            panic!("http1 handshake on PendingIo should complete synchronously");
+        };
+        PooledConnection::new_h1(sender)
+    }
 
     fn in_memory_tls_stream(
         cert: &CertificateDer<'static>,
@@ -489,17 +383,21 @@ mod tls {
 
     #[test]
     fn prepare_tls_connector_reports_missing_and_applies_hint_alpn() {
-        let obs = MockObservation::default();
+        let (obs, events) = RecordingObserver::establishment_owner();
         let Err(err) = prepare_tls_connector(None, ProtocolHint::Auto, Some(&obs)) else {
             panic!("expected missing TLS connector error");
         };
         assert!(matches!(err, AioductError::Tls(_)));
-        assert_eq!(obs.failures.borrow().len(), 1);
-        assert!(obs.failures.borrow()[0].contains("no TLS connector configured"));
+        {
+            let recorded = events.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            assert!(
+                recorded[0].starts_with("failed:")
+                    && recorded[0].contains("no TLS connector configured")
+            );
+        }
 
-        let Err(no_obs_err) =
-            prepare_tls_connector::<MockObservation>(None, ProtocolHint::Auto, None)
-        else {
+        let Err(no_obs_err) = prepare_tls_connector(None, ProtocolHint::Auto, None) else {
             panic!("expected missing TLS connector error");
         };
         assert!(matches!(no_obs_err, AioductError::Tls(_)));
@@ -531,7 +429,7 @@ mod tls {
         // Preparing per-request connectors must never mutate the shared base connector.
         assert_eq!(base.config().alpn_protocols, default_alpn);
         assert_eq!(base.can_verify_coalesced(), default_coalesce);
-        assert_eq!(obs.failures.borrow().len(), 1);
+        assert_eq!(events.lock().unwrap().len(), 1);
     }
 
     #[test]
@@ -573,7 +471,7 @@ mod tls {
             &[b"h2", b"http/1.1"],
             &[b"h2"],
         );
-        let obs = MockObservation::default();
+        let (obs, events) = RecordingObserver::establishment_owner();
         let completed = finish_tls_handshake(
             &h2_stream,
             "localhost",
@@ -595,11 +493,10 @@ mod tls {
             completed.peer_chain.as_deref(),
             Some(slice::from_ref(&cert_der))
         );
-        assert_eq!(*obs.phases.borrow(), vec!["completed"]);
-        assert!(obs.failures.borrow().is_empty());
+        assert_eq!(*events.lock().unwrap(), vec!["completed:TlsHandshake"]);
 
         // 2. H2 + Skip omits peer_chain while still emitting PhaseCompleted.
-        let obs_skip = MockObservation::default();
+        let (obs_skip, events_skip) = RecordingObserver::establishment_owner();
         let skipped = finish_tls_handshake(
             &h2_stream,
             "localhost",
@@ -611,8 +508,7 @@ mod tls {
         .unwrap();
         assert_eq!(skipped.protocol, NegotiatedTlsProtocol::Http2);
         assert!(skipped.peer_chain.is_none());
-        assert_eq!(*obs_skip.phases.borrow(), vec!["completed"]);
-        assert!(obs_skip.failures.borrow().is_empty());
+        assert_eq!(*events_skip.lock().unwrap(), vec!["completed:TlsHandshake"]);
 
         // 3. H1 never captures peer_chain even when PeerChainCapture::ForHttp2 is requested.
         let h1_stream = in_memory_tls_stream(
@@ -621,7 +517,7 @@ mod tls {
             &[b"h2", b"http/1.1"],
             &[b"http/1.1"],
         );
-        let obs_h1 = MockObservation::default();
+        let (obs_h1, events_h1) = RecordingObserver::establishment_owner();
         let completed_h1 = finish_tls_handshake(
             &h1_stream,
             "localhost",
@@ -633,12 +529,12 @@ mod tls {
         .unwrap();
         assert_eq!(completed_h1.protocol, NegotiatedTlsProtocol::Http1);
         assert!(completed_h1.peer_chain.is_none());
-        assert_eq!(*obs_h1.phases.borrow(), vec!["completed"]);
+        assert_eq!(*events_h1.lock().unwrap(), vec!["completed:TlsHandshake"]);
 
         // 4. No ALPN falls back to HTTP/1.1 with no peer_chain.
         let no_alpn_stream =
             in_memory_tls_stream(&cert_der, key_der.clone_key(), &[b"h2", b"http/1.1"], &[]);
-        let obs_none = MockObservation::default();
+        let (obs_none, events_none) = RecordingObserver::establishment_owner();
         let completed_none = finish_tls_handshake(
             &no_alpn_stream,
             "localhost",
@@ -650,12 +546,12 @@ mod tls {
         .unwrap();
         assert_eq!(completed_none.protocol, NegotiatedTlsProtocol::Http1);
         assert!(completed_none.peer_chain.is_none());
-        assert_eq!(*obs_none.phases.borrow(), vec!["completed"]);
+        assert_eq!(*events_none.lock().unwrap(), vec!["completed:TlsHandshake"]);
 
         // 5. Required H2 rejects both HTTP/1.1 and no-ALPN without emitting PhaseCompleted.
         for stream in [&h1_stream, &no_alpn_stream] {
             for hint in [ProtocolHint::Http2, ProtocolHint::H2c] {
-                let obs_fail = MockObservation::default();
+                let (obs_fail, events_fail) = RecordingObserver::establishment_owner();
                 let Err(err) = finish_tls_handshake(
                     stream,
                     "localhost",
@@ -670,15 +566,16 @@ mod tls {
                     err,
                     AioductError::Unsupported(ref msg) if msg.contains("required HTTP/2 ALPN")
                 ));
-                assert!(obs_fail.phases.borrow().is_empty());
-                assert_eq!(obs_fail.failures.borrow().len(), 1);
+                let recorded = events_fail.lock().unwrap();
+                assert_eq!(recorded.len(), 1);
+                assert!(recorded[0].starts_with("failed:"));
             }
         }
 
         // 6. Unknown ALPN fails before PhaseCompleted and notifies establishment_failed.
         let unknown_stream =
             in_memory_tls_stream(&cert_der, key_der, &[b"spdy/3.1"], &[b"spdy/3.1"]);
-        let obs_unknown = MockObservation::default();
+        let (obs_unknown, events_unknown) = RecordingObserver::establishment_owner();
         let Err(err) = finish_tls_handshake(
             &unknown_stream,
             "localhost",
@@ -693,12 +590,13 @@ mod tls {
             err,
             AioductError::Unsupported(ref msg) if msg.contains("`spdy/3.1`")
         ));
-        assert!(obs_unknown.phases.borrow().is_empty());
-        assert_eq!(obs_unknown.failures.borrow().len(), 1);
+        let recorded = events_unknown.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert!(recorded[0].starts_with("failed:"));
 
         // 7. observation = None succeeds and fails cleanly.
         assert!(
-            finish_tls_handshake::<_, MockObservation>(
+            finish_tls_handshake(
                 &h2_stream,
                 "localhost",
                 ProtocolHint::Auto,
@@ -709,7 +607,7 @@ mod tls {
             .is_ok()
         );
         assert!(
-            finish_tls_handshake::<_, MockObservation>(
+            finish_tls_handshake(
                 &unknown_stream,
                 "localhost",
                 ProtocolHint::Auto,

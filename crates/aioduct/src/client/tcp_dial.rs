@@ -12,10 +12,7 @@ use crate::AioductError;
 #[cfg(feature = "tower")]
 use crate::connector::ConnectInfo;
 use crate::mode::{ExecutionMode, LocalMode, SendMode};
-use crate::observer::{
-    ConnectAttemptObserver, ConnectionObservationOwner, EstablishmentReceiver,
-    LocalConnectionObservationOwner, TransportKind,
-};
+use crate::observer::{ConnectionObservationOwner, TransportKind};
 use crate::pool::{
     ActiveReservation, BalancedDial, Candidate, DialCandidates, DialObservation, PooledConnection,
 };
@@ -24,7 +21,6 @@ use crate::runtime::{ConnectorLocal, ConnectorSend, RuntimeCompletion, RuntimeLo
 
 pub(crate) trait TcpMode<R, C>: ExecutionMode {
     type Stream: crate::runtime::SocketConfig;
-    type Observation: ConnectAttemptObserver + EstablishmentReceiver;
 
     fn spawn_disposal(observe: DialObservation<PooledConnection<Self::BoxBody>>);
 
@@ -44,7 +40,6 @@ pub(crate) trait TcpMode<R, C>: ExecutionMode {
 
 impl<R: RuntimePoll, C: ConnectorSend> TcpMode<R, C> for SendMode {
     type Stream = C::Stream;
-    type Observation = ConnectionObservationOwner;
 
     fn spawn_disposal(observe: DialObservation<PooledConnection<Self::BoxBody>>) {
         R::spawn_send(observe.run());
@@ -70,7 +65,6 @@ impl<R: RuntimePoll, C: ConnectorSend> TcpMode<R, C> for SendMode {
 
 impl<R: RuntimeLocal, C: ConnectorLocal + Clone> TcpMode<R, C> for LocalMode {
     type Stream = C::Stream;
-    type Observation = LocalConnectionObservationOwner;
 
     fn spawn_disposal(observe: DialObservation<PooledConnection<Self::BoxBody>>) {
         R::spawn_local(observe.run());
@@ -102,7 +96,7 @@ impl<R: RuntimeCompletion, C, O, M: ExecutionMode> HttpEngine<R, C, O, M> {
         dials: &DialCandidates<PooledConnection<M::BoxBody>>,
         addrs: &[SocketAddr],
         direct_uri: Option<&Uri>,
-        observation: Option<&M::Observation>,
+        observation: Option<&ConnectionObservationOwner>,
     ) -> Result<
         (
             (M::Stream, Candidate<PooledConnection<M::BoxBody>>),
@@ -144,7 +138,7 @@ impl<R: RuntimeCompletion, C, O, M: ExecutionMode> HttpEngine<R, C, O, M> {
         active: &mut ActiveReservation<M::BoxBody>,
         deadline: ConnectionDeadline,
         uri: &Uri,
-        observation: Option<&M::Observation>,
+        observation: Option<&ConnectionObservationOwner>,
     ) -> Result<BalancedDial<M::BoxBody, M::Stream>, AioductError>
     where
         M: TcpMode<R, C>,

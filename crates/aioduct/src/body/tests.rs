@@ -1,13 +1,13 @@
-use super::*;
-use crate::mode::LocalMode;
-use crate::response::ResponseBody;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use http_body::Body;
 use http_body_util::BodyExt;
-use std::cell::RefCell;
-use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+
+use super::*;
+use crate::mode::LocalMode;
+use crate::response::ResponseBody;
 
 fn buffered(data: &[u8]) -> RequestBody {
     RequestBody::Buffered(Bytes::from(data.to_vec()))
@@ -57,7 +57,7 @@ impl crate::observer::RequestObservation for UploadRecorder {
 fn delayed_send_upload_completion_keeps_its_original_attempt() {
     let recorder = UploadRecorder::default();
     let uri = "http://localhost/".parse().unwrap();
-    let handle = crate::observer::SendRequestObservationHandle::new(
+    let handle = crate::observer::RequestObservationHandle::new(
         &recorder,
         crate::observer::RequestInfo {
             method: &http::Method::POST,
@@ -68,10 +68,10 @@ fn delayed_send_upload_completion_keeps_its_original_attempt() {
     .unwrap();
     let counter = handle.attempt_counter().unwrap();
     counter.started();
-    let body = http_body_util::Full::new(Bytes::from_static(b"source"))
-        .map_err(|never| match never {})
-        .boxed_unsync();
-    let mut source = ObservedRequestBody::new(body, handle.attempt_observer().unwrap());
+    let body = box_send_body(
+        http_body_util::Full::new(Bytes::from_static(b"source")).map_err(|never| match never {}),
+    );
+    let mut source = observe_request_body_send(body, handle.attempt_observer().unwrap());
     counter.started(); // A later attempt can begin before this source finishes.
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
     assert!(matches!(
@@ -85,7 +85,7 @@ fn delayed_send_upload_completion_keeps_its_original_attempt() {
 fn delayed_local_upload_completion_keeps_its_original_attempt() {
     let recorder = UploadRecorder::default();
     let uri = "http://localhost/".parse().unwrap();
-    let handle = crate::observer::LocalRequestObservationHandle::new(
+    let handle = crate::observer::RequestObservationHandle::new(
         &recorder,
         crate::observer::RequestInfo {
             method: &http::Method::POST,
@@ -99,7 +99,7 @@ fn delayed_local_upload_completion_keeps_its_original_attempt() {
     let body: BoxBodyLocal = Box::pin(
         http_body_util::Full::new(Bytes::from_static(b"source")).map_err(|never| match never {}),
     );
-    let mut source = ObservedRequestBody::new(body, handle.attempt_observer().unwrap());
+    let mut source = observe_request_body_local(body, handle.attempt_observer().unwrap());
     counter.started();
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
     assert!(matches!(
@@ -109,17 +109,9 @@ fn delayed_local_upload_completion_keeps_its_original_attempt() {
     assert_eq!(*recorder.0.lock().unwrap(), vec![(1, 6)]);
 }
 
-struct LocalEndRecorder(Rc<RefCell<Vec<LocalBodyEnd>>>);
+struct EndRecorder(Arc<Mutex<Vec<BodyEnd>>>);
 
-impl LocalBodyObserver for LocalEndRecorder {
-    fn on_body_end(&self, end: LocalBodyEnd) {
-        self.0.borrow_mut().push(end);
-    }
-}
-
-struct SendEndRecorder(Arc<Mutex<Vec<BodyEnd>>>);
-
-impl SendBodyObserver for SendEndRecorder {
+impl BodyObserver for EndRecorder {
     fn on_body_end(&self, end: BodyEnd) {
         self.0.lock().unwrap().push(end);
     }
@@ -128,7 +120,7 @@ impl SendBodyObserver for SendEndRecorder {
 fn observed_send_body(body: BoxBodySend, ends: Arc<Mutex<Vec<BodyEnd>>>) -> ResponseBody {
     ResponseBody::<crate::mode::SendMode>::with_owner(
         body,
-        Some(SendObservationHandle::new(Arc::new(SendEndRecorder(ends)))),
+        Some(ObservationHandle::new(Arc::new(EndRecorder(ends)))),
     )
 }
 
@@ -181,17 +173,17 @@ fn send_observation_handoff_is_terminal() {
 
 fn observed_local_body(
     body: impl http_body::Body<Data = Bytes, Error = crate::error::AioductError> + 'static,
-    ends: Rc<RefCell<Vec<LocalBodyEnd>>>,
+    ends: Arc<Mutex<Vec<BodyEnd>>>,
 ) -> ResponseBody<LocalMode> {
     ResponseBody::<LocalMode>::with_owner(
         Box::pin(body),
-        Some(LocalObservationHandle::new(Rc::new(LocalEndRecorder(ends)))),
+        Some(ObservationHandle::new(Arc::new(EndRecorder(ends)))),
     )
 }
 
 #[test]
 fn local_observation_finishes_once_on_eof() {
-    let ends = Rc::new(RefCell::new(Vec::new()));
+    let ends = Arc::new(Mutex::new(Vec::new()));
     let mut body = observed_local_body(
         http_body_util::Full::new(Bytes::from_static(b"local")).map_err(|never| match never {}),
         ends.clone(),
@@ -213,7 +205,7 @@ fn local_observation_finishes_once_on_eof() {
     ));
     drop(body);
 
-    assert_eq!(&*ends.borrow(), &[LocalBodyEnd::Complete]);
+    assert_eq!(&*ends.lock().unwrap(), &[BodyEnd::Complete]);
 }
 
 struct LocalErrorBody;
@@ -234,7 +226,7 @@ impl http_body::Body for LocalErrorBody {
 
 #[test]
 fn local_observation_finishes_once_on_error() {
-    let ends = Rc::new(RefCell::new(Vec::new()));
+    let ends = Arc::new(Mutex::new(Vec::new()));
     let mut body = observed_local_body(LocalErrorBody, ends.clone());
     let waker = std::task::Waker::noop();
     let mut cx = std::task::Context::from_waker(waker);
@@ -245,12 +237,12 @@ fn local_observation_finishes_once_on_error() {
     ));
     drop(body);
 
-    assert_eq!(&*ends.borrow(), &[LocalBodyEnd::Error]);
+    assert_eq!(&*ends.lock().unwrap(), &[BodyEnd::Error]);
 }
 
 #[test]
 fn local_observation_reports_abandoned_when_body_is_dropped() {
-    let ends = Rc::new(RefCell::new(Vec::new()));
+    let ends = Arc::new(Mutex::new(Vec::new()));
     let body = observed_local_body(
         http_body_util::Empty::<Bytes>::new().map_err(|never| match never {}),
         ends.clone(),
@@ -258,12 +250,12 @@ fn local_observation_reports_abandoned_when_body_is_dropped() {
     let (_inner, owner) = body.into_parts();
     drop(owner);
 
-    assert_eq!(&*ends.borrow(), &[LocalBodyEnd::Abandoned]);
+    assert_eq!(&*ends.lock().unwrap(), &[BodyEnd::Abandoned]);
 }
 
 #[test]
 fn local_observation_reports_handoff_once() {
-    let ends = Rc::new(RefCell::new(Vec::new()));
+    let ends = Arc::new(Mutex::new(Vec::new()));
     let mut body = observed_local_body(
         http_body_util::Empty::<Bytes>::new().map_err(|never| match never {}),
         ends.clone(),
@@ -272,7 +264,7 @@ fn local_observation_reports_handoff_once() {
     body.finish_handoff();
     drop(body);
 
-    assert_eq!(&*ends.borrow(), &[LocalBodyEnd::HandedOff]);
+    assert_eq!(&*ends.lock().unwrap(), &[BodyEnd::HandedOff]);
 }
 
 #[test]

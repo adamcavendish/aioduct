@@ -1,15 +1,18 @@
-use super::*;
-use crate::traits::ByteStreamExt;
-use http_body::{Body, Frame};
 use std::{
     collections::VecDeque,
     future::Future,
+    rc::Rc,
     sync::{
         Arc, Barrier,
         atomic::{AtomicUsize, Ordering},
     },
     task::{Context, Poll, Waker},
 };
+
+use http_body::{Body, Frame};
+
+use super::*;
+use crate::traits::ByteStreamExt;
 
 enum Step {
     Frame(Frame<Bytes>),
