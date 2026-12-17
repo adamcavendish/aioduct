@@ -2,6 +2,7 @@
 //! the physical limit, idle retention, waiter budget or FIFO.
 
 mod balance;
+mod isolation;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -17,10 +18,13 @@ use super::{
 use crate::endpoint_discovery::membership::Member;
 use crate::pool::{
     ConnectionPool, PoolInner, PoolKey, PoolOrigin, PooledConnection, ProtocolHint, ProxyRoute,
-    RetiredIdle, SanIndex,
+    RetiredIdle,
 };
 pub(super) use balance::Candidates;
 use balance::Slot;
+use isolation::Health;
+pub(in crate::pool) use isolation::Recovery;
+pub(super) use isolation::{Eligibility, Failure, FailureSource};
 
 /// DNS source families can change while the same transport stays eligible.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -51,6 +55,7 @@ struct Permit {
     // can follow that result, even if they were targeting another member.
     h1_followers: Option<(ProtocolHint, WaiterId)>,
     slot: Slot,
+    health: Health,
 }
 
 impl Permit {
@@ -133,6 +138,15 @@ impl PoolMembership {
         member: PoolMember,
         now: Instant,
     ) -> Result<Option<Instant>, AcquireError> {
+        self.setup_window(key, member, now, None)
+    }
+
+    fn permit(
+        &self,
+        key: &PoolKey,
+        member: PoolMember,
+        now: Instant,
+    ) -> Result<&Permit, AcquireError> {
         let permit = self
             .view(key)
             .and_then(|view| view.permits.get(&member))
@@ -140,14 +154,45 @@ impl PoolMembership {
         if !permit.valid(now) {
             return Err(AcquireError::Stale);
         }
+        Ok(permit)
+    }
+
+    // Recovering members admit a waiting ticket but no competing setup or
+    // stream claim. Due members require a fresh physical reservation.
+    fn admission_window(
+        &self,
+        key: &PoolKey,
+        member: PoolMember,
+        now: Instant,
+    ) -> Result<Option<Instant>, AcquireError> {
+        let permit = self.permit(key, member, now)?;
+        if permit.eligibility(key, now) == Eligibility::Cooling {
+            return Err(AcquireError::Isolated);
+        }
         Ok(permit.until)
+    }
+
+    // A withdrawn QUIC dial must free its own slot for a due recovery,
+    // even though a due member cannot join a race as a backup.
+    pub(in crate::pool::scheduler) fn can_redial(&self, key: &PoolKey, now: Instant) -> bool {
+        self.view(key).is_some_and(|view| {
+            view.permits.values().any(|permit| {
+                permit.valid(now)
+                    && matches!(
+                        permit.eligibility(key, now),
+                        Eligibility::Ready | Eligibility::Due(_)
+                    )
+            })
+        })
     }
 
     pub(super) fn first_eligible(&self, key: &PoolKey, now: Instant) -> Option<PoolMember> {
         self.view(key)?
             .permits
             .iter()
-            .filter(|(_, permit)| permit.valid(now))
+            .filter(|(_, permit)| {
+                permit.valid(now) && permit.eligibility(key, now) == Eligibility::Ready
+            })
             .min_by_key(|(_, permit)| permit.position)
             .map(|(member, _)| *member)
     }
@@ -188,14 +233,15 @@ impl<T> Acquire<T> {
         } else {
             selected
         };
-        let window = state.members.claim_window(&self.key, member, now);
+        self.member = Some(member);
+        let window = state.members.admission_window(&self.key, member, now);
         // If the previous member disappeared and schedule could find no
-        // replacement, a remaining nonempty view has expired in full.
-        if self.balance.is_some()
-            && window == Err(AcquireError::Withdrawn)
-            && state.members.view(&self.key).is_some()
+        // replacement, distinguish stale permissions from isolation.
+        if let Some(family) = self.balance
+            && window.is_err()
+            && let Some(view) = state.members.view(&self.key)
         {
-            return Err(AcquireError::Stale);
+            return Err(view.unavailable(family, now));
         }
         window
     }
@@ -214,10 +260,29 @@ impl<T> State<T> {
         let Some(member) = waiter.member else {
             return true;
         };
-        if self.members.claim_window(&waiter.key, member, now).is_ok() {
+        let valid = match &waiter.assignment {
+            Some(assignment) => {
+                self.members
+                    .setup_window(&waiter.key, member, now, Some(assignment.id()))
+            }
+            None => self.members.admission_window(&waiter.key, member, now),
+        };
+        if valid.is_ok() {
             return true;
         }
-        let replacement = self.members.first_eligible(&waiter.key, now);
+        let replacement = self.members.view(&waiter.key).and_then(|view| {
+            view.permits
+                .iter()
+                .filter(|(member, permit)| {
+                    waiter
+                        .balance
+                        .is_none_or(|family| member.compatible(family))
+                        && permit.valid(now)
+                        && permit.eligibility(&waiter.key, now) != Eligibility::Cooling
+                })
+                .min_by_key(|(_, permit)| permit.position)
+                .map(|(member, _)| *member)
+        });
         let waiter = self
             .waiters
             .get_mut(&id)
@@ -280,6 +345,7 @@ impl<B> MemberPublisher<B> {
                     until,
                     h1_followers: None,
                     slot: Slot::default(),
+                    health: Health::default(),
                 },
             );
         }
@@ -342,13 +408,7 @@ impl<B> MemberPublisher<B> {
                     }
                 }
                 if withdrawn {
-                    state.withdraw_members(
-                        origin,
-                        scheduler,
-                        &mut inner.san_index,
-                        &mut retired,
-                        &mut effects,
-                    );
+                    state.drain_members(origin, None, scheduler, &mut retired, &mut effects);
                 }
                 // A ticket may still be parked across an empty view.
                 state.refresh_tickets(
@@ -384,20 +444,27 @@ impl<B> Publication<B> {
 }
 
 impl<B> State<PooledConnection<B>> {
-    fn withdraw_members(
+    // A DNS withdrawal covers both transports. Passive isolation affects
+    // just one transport of one generation. Managed senders never enter
+    // the cross-origin SAN index.
+    fn drain_members(
         &mut self,
         origin: &PoolOrigin,
+        isolated: Option<(PoolMember, &PoolKey)>,
         scheduler: &Scheduler<PooledConnection<B>>,
-        index: &mut SanIndex,
         retired: &mut Vec<RetiredIdle<B>>,
         effects: &mut Effects<PooledConnection<B>>,
     ) {
         let current = self.members.by_origin.get(origin).map(|view| &view.permits);
-        let removed = |member: Option<PoolMember>| {
-            member.is_some_and(|id| !current.is_some_and(|set| set.contains_key(&id)))
+        let removed = |member: Option<PoolMember>, endpoint: Option<&(String, u16)>| {
+            member.is_some_and(|id| match isolated {
+                Some((target, key)) => id == target && endpoint == key.h3_endpoint.as_ref(),
+                None => !current.is_some_and(|set| set.contains_key(&id)),
+            })
         };
-        self.negotiating
-            .retain(|(key, member), _| &key.origin != origin || !removed(*member));
+        self.negotiating.retain(|(key, member), _| {
+            &key.origin != origin || !removed(*member, key.endpoint.as_ref())
+        });
         for (key, queue) in &mut self.cached {
             if &key.origin != origin {
                 continue;
@@ -406,8 +473,8 @@ impl<B> State<PooledConnection<B>> {
                 let Some(entry) = queue.pop_front() else {
                     break;
                 };
-                if removed(entry.connection.member) {
-                    retired.push(entry.retire(key, index, scheduler));
+                if removed(entry.connection.member, key.h3_endpoint.as_ref()) {
+                    retired.push(RetiredIdle::new(entry.connection, scheduler));
                 } else {
                     queue.push_back(entry);
                 }
@@ -418,11 +485,18 @@ impl<B> State<PooledConnection<B>> {
             .physical
             .iter()
             .filter_map(|(&id, record)| {
-                (&record.capacity.origin == origin && removed(record.member)).then_some(id)
+                (&record.capacity.origin == origin
+                    && removed(record.member, record.capacity.endpoint.as_ref()))
+                .then_some(id)
             })
             .collect();
         for id in ids {
-            let record = &self.physical[&id];
+            let Some(record) = self.physical.get_mut(&id) else {
+                continue;
+            };
+            // Even a closing dial can have a pending setup result. Do not
+            // apply it to a later recovery of this same DNS generation.
+            record.withdrawn = true;
             if record.phase == Phase::Attached {
                 // Claimed work keeps its transport. H1 is rejected on return.
                 // Revoke stream offers before scheduling any replacements.

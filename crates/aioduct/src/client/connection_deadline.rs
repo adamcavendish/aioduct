@@ -158,6 +158,12 @@ impl DispatchDeadline {
         self
     }
 
+    /// Only an actual connect budget can implicate a pending dial.
+    pub(crate) fn connect_end(self) -> Option<Instant> {
+        self.end
+            .filter(|_| matches!(self.kind, DeadlineKind::Connect))
+    }
+
     pub(crate) fn timeout_error(self) -> AioductError {
         match self.kind {
             DeadlineKind::Request => AioductError::Timeout,

@@ -163,10 +163,17 @@ impl PendingTcp {
     /// The supervisor can finish cancellation on another thread before the
     /// losing attempt drops. Classify at selection time, not at drop time.
     pub(crate) fn stalled_at(&self, selected: Instant) -> bool {
-        self.0.start.get().is_some_and(|&at| {
-            selected.saturating_duration_since(at) >= HAPPY_EYEBALLS_DELAY
-                && self.0.end.get().is_none_or(|&end| end > selected)
-        })
+        self.pending_at(selected)
+            && self
+                .0
+                .start
+                .get()
+                .is_some_and(|&at| selected.saturating_duration_since(at) >= HAPPY_EYEBALLS_DELAY)
+    }
+
+    pub(crate) fn pending_at(&self, at: Instant) -> bool {
+        self.0.start.get().is_some_and(|start| *start <= at)
+            && self.0.end.get().is_none_or(|&end| end > at)
     }
 }
 

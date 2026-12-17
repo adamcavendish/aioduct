@@ -156,6 +156,7 @@ impl<R: RuntimeCompletion, C, O, M: ExecutionMode> HttpEngine<R, C, O, M> {
                 observation,
                 M::spawn_disposal,
                 |addr, ticket| self.dial_tcp(uri, addr, self.core.local_address, ticket),
+                #[cfg(test)]
                 |_, _, _| {},
             )
             .await

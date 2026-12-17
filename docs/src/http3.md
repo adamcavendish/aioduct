@@ -82,11 +82,22 @@ Before request submission, an automatic upgrade can fall back to TCP if
 the connect timeout expires in the QUIC queue or during setup. This also
 applies to a QUIC timeout, reset, transport refusal or unreachable peer
 while establishing HTTP/3, including when opening its control streams.
+If [passive isolation](connection_pool.md#passive-endpoint-isolation) leaves
+no available QUIC address, a later automatic request can use TCP. A request
+that requires HTTP/3 receives `NoEndpointsReason::AllIsolated` in that case.
 A DNS or pool wait timeout, TLS alert, certificate failure, version mismatch or
-unrecognized setup error stops the attempt. TCP acquisition gets its own
+unrecognized setup error stops the attempt that encountered it. TCP acquisition gets its own
 connect timeout and keeps the original request and first-byte deadlines.
 [RFC 9114 §3.1](https://www.rfc-editor.org/rfc/rfc9114#section-3.1) ·
 [RFC 7838 §2.4](https://www.rfc-editor.org/rfc/rfc7838#section-2.4)
+
+For passive isolation the pool uses local TLS certificate and authentication
+alerts exposed as QUIC crypto errors. These include invalid certificates,
+invalid certificate signatures and a failed Finished check. Quinn can report
+a TLS failure without an alert as a generic protocol violation. Such errors
+and alerts sent by the peer fail the request without isolating the address.
+A receive error on a shared UDP socket can interrupt several handshakes and
+does not count against individual peers.
 
 ## Quinn revision for the 0.3 source tree
 

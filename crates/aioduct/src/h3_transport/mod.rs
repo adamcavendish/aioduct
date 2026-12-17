@@ -7,10 +7,11 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::task::Poll;
 
+use crate::AddressFamily;
 use crate::body::BoxBodySend;
 use crate::client::DispatchDeadline;
 use crate::endpoint_discovery::membership::canonical_address;
-use crate::error::AioductError;
+use crate::error::{AioductError, NoEndpointsReason};
 use crate::observer::{ConnectionObservationOwner, TransportKind};
 use crate::pool::{ActiveReservation, BalancedDial, DialCandidates, PooledConnection};
 use crate::runtime::RuntimePoll;
@@ -25,6 +26,7 @@ pub(crate) use endpoint::ClientEndpoint;
 pub use endpoint::H3UdpSocketFactory;
 use endpoint::SharedEndpoints;
 use handshake::finish_connect;
+pub(crate) use handshake::{HandshakeFailure, classify as handshake_failure, identity_failure};
 
 mod lifecycle;
 mod ownership;
@@ -186,6 +188,26 @@ fn select_quinn_runtime<R: RuntimePoll>() -> Result<Arc<dyn quinn::Runtime>, Aio
 }
 
 impl Endpoints {
+    fn families(&self) -> (bool, bool) {
+        match self {
+            Self::Shared(shared) => (shared.ipv4.is_some(), shared.ipv6.is_some()),
+            Self::Exclusive(config) => (
+                config.local.is_none_or(|ip| ip.is_ipv4()),
+                config.local.is_none_or(|ip| ip.is_ipv6()),
+            ),
+        }
+    }
+
+    // Discovery already applies strict DNS and bind filters. Shared UDP
+    // sockets can impose an additional restriction specific to QUIC.
+    pub(crate) fn admission_family(&self, preference: AddressFamily) -> AddressFamily {
+        match self.families() {
+            (true, false) => AddressFamily::Ipv4Only,
+            (false, true) => AddressFamily::Ipv6Only,
+            _ => preference,
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn new<R: RuntimePoll>(
         tls: Arc<rustls::ClientConfig>,
@@ -249,7 +271,13 @@ pub(crate) enum H3Acquisition {
 /// The race attaches the failed peer to its final handshake error.
 pub(crate) fn permits_tcp_fallback(error: &AioductError) -> bool {
     let error = error.inner().unwrap_or(error);
-    matches!(error, AioductError::ConnectTimeout) || handshake::retryable(error)
+    matches!(
+        error,
+        AioductError::ConnectTimeout
+            | AioductError::NoAvailableEndpoints {
+                reason: NoEndpointsReason::AllIsolated,
+            }
+    ) || handshake::retryable(error)
 }
 
 /// An ordinary Alt-Svc handshake can finish after the advertisement expires.
@@ -315,7 +343,7 @@ pub(crate) async fn connect_h3_addrs<R: RuntimePoll>(
             route_is_current,
             observation.as_ref(),
             connect,
-            handshake::retryable,
+            target.deadline,
         );
         match pin!(race).await {
             Ok(BalancedDial::Connected(handshake, candidate, addr)) => {
@@ -420,7 +448,7 @@ pub(crate) async fn connect_h3_addrs<R: RuntimePoll>(
             observation,
             candidate.group()
         ));
-        let mut setup = pin!(dials.while_current::<R, _>(setup));
+        let mut setup = pin!(dials.while_current::<R, _>(id, target.deadline, setup));
         poll_fn(|cx| {
             if route_lost() {
                 Poll::Ready(None)
@@ -431,7 +459,9 @@ pub(crate) async fn connect_h3_addrs<R: RuntimePoll>(
         .await
     };
     if let Some(result) = result {
-        let mut pooled = result.map_err(|error| error.with_remote_addr(addr))?;
+        let mut pooled = result
+            .inspect_err(|error| dials.setup_failed(id, error))
+            .map_err(|error| error.with_remote_addr(addr))?;
         if route_lost() {
             return Ok(None);
         }
@@ -460,13 +490,7 @@ fn h3_candidate_addrs<'a>(
     endpoints: &Endpoints,
     addrs: &'a [SocketAddr],
 ) -> Result<Cow<'a, [SocketAddr]>, AioductError> {
-    let (ipv4, ipv6) = match endpoints {
-        Endpoints::Shared(shared) => (shared.ipv4.is_some(), shared.ipv6.is_some()),
-        Endpoints::Exclusive(config) => (
-            config.local.is_none_or(|ip| ip.is_ipv4()),
-            config.local.is_none_or(|ip| ip.is_ipv6()),
-        ),
-    };
+    let (ipv4, ipv6) = endpoints.families();
     // Borrow the route when it needs neither filtering nor normalization.
     if !addrs.is_empty()
         && addrs

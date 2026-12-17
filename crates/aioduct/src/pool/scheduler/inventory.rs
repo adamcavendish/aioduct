@@ -71,7 +71,7 @@ impl<B> Scheduler<PooledConnection<B>> {
     ) {
         let mut state = self.lock_state();
         if let Some(record) = state.physical.get(&id)
-            && !state.members.current_member(key, record.member)
+            && (record.withdrawn || !state.members.current_member(key, record.member))
         {
             // Withdrawal between the first claim and sender publication.
             budget.withdraw();
@@ -99,8 +99,9 @@ impl<B> Scheduler<PooledConnection<B>> {
             let row = rows.entry(record.lookup.clone()).or_default();
             row.connections += 1;
             let closing = record.phase == Phase::Closing || record.group.is_closing();
-            let mut draining =
-                closing || !state.members.current_member(&record.lookup, record.member);
+            let mut draining = closing
+                || record.withdrawn
+                || !state.members.current_member(&record.lookup, record.member);
             let eligible = record
                 .member
                 .is_none_or(|id| state.members.claim_window(&record.lookup, id, now).is_ok());

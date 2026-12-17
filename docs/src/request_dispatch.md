@@ -47,6 +47,9 @@ tries the selected cold address alone. A retryable connection failure or
 still-eligible warm connection. The 250 ms threshold ends when TCP connects.
 DNS, pool admission, dialing, TLS, protocol setup and re-selection after
 withdrawal share the original connection deadline.
+[Passive isolation](connection_pool.md#passive-endpoint-isolation) records
+setup failures for later requests. A certificate verification failure ends
+the current attempt immediately, even if a warm sender is available.
 
 For [direct HTTP/3](http3.md#endpoint-selection), each QUIC candidate uses
 its own reservation. A warm sender can take over after a retryable handshake

@@ -58,6 +58,7 @@ impl<T> Scheduler<T> {
         Ok(self.dial_candidates(
             key,
             Some(Reservation {
+                recovery: None,
                 member: None,
                 h1_peer: None,
                 pool: Arc::downgrade(&self.0),
@@ -86,6 +87,7 @@ impl<T> Scheduler<T> {
         first: Option<Reservation<T>>,
     ) -> DialCandidates<T> {
         DialCandidates {
+            recovery: first.as_ref().and_then(|r| r.recovery),
             reuse_family: None,
             auto_h1: None,
             member: first.as_ref().and_then(|r| r.member),
@@ -382,7 +384,8 @@ impl<T> State<T> {
             return H1Offer::Retire(value);
         };
         record.load = None;
-        if !self.members.current_member(key, record.member)
+        if record.withdrawn
+            || !self.members.current_member(key, record.member)
             || record.phase != Phase::Attached
             || !record.capacity.matches(key)
             || record.group.is_closing()
@@ -463,6 +466,7 @@ impl<T> Lease<T> {
 /// candidate is charged separately, while a full cap only postpones the next
 /// candidate and does not stop already running attempts.
 pub(crate) struct DialCandidates<T> {
+    recovery: Option<PhysicalId>,
     member: Option<PoolMember>,
     // A version retry can reclaim a warm Auto H1 during the initial race.
     // Its own reservations and any FIFO ticket still use the HTTP/1.1 key.
@@ -485,6 +489,7 @@ impl<T> DialCandidates<T> {
     pub(crate) fn h1_redial(&self) -> Self {
         Self {
             member: self.member,
+            recovery: self.recovery,
             dial_protocol: DialProtocol::Http1Only,
             ..self.pool.dial_candidates(&self.key, None)
         }
@@ -506,7 +511,7 @@ impl<T> DialCandidates<T> {
                 let until = match self.member {
                     Some(member) => state
                         .members
-                        .claim_window(&self.key, member, now)
+                        .setup_window(&self.key, member, now, self.recovery)
                         .map_err(|_| io::Error::from(io::ErrorKind::AddrNotAvailable))?,
                     None => None,
                 };
@@ -518,6 +523,7 @@ impl<T> DialCandidates<T> {
                     &mut effects,
                 ) {
                     Ok(Reservation {
+                        recovery: self.recovery,
                         member: self.member,
                         h1_peer: None,
                         pool: Arc::downgrade(&self.pool.0),
@@ -554,7 +560,7 @@ impl<T> DialCandidates<T> {
             .await?
             .begin()
             .map_err(|error| match error {
-                AcquireError::Withdrawn | AcquireError::Stale => {
+                AcquireError::Withdrawn | AcquireError::Stale | AcquireError::Isolated => {
                     io::Error::from(io::ErrorKind::AddrNotAvailable)
                 }
                 _ => io::Error::other("connection pool is closed"),
@@ -632,13 +638,19 @@ impl<B> Candidate<PooledConnection<B>> {
             if let Some(member) = record.member
                 && (state
                     .members
-                    .claim_window(&record.lookup, member, now)
+                    .setup_window(&record.lookup, member, now, self.recovery)
                     .is_err()
                     || record.phase != Phase::Dialing
                     || record.group.is_closing()
                     || connection.remote_addr != Some(member.address))
             {
                 return false;
+            }
+            if let Some(member) = record.member {
+                let State {
+                    members, physical, ..
+                } = &mut *state;
+                members.connected(&physical[&id].lookup, member);
             }
             let record = state
                 .physical

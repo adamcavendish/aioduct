@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 
 use aioduct::body::StreamingBody;
 use aioduct::tls::RustlsConnector;
-use aioduct::{AddressFamily, AioductError, Certificate, RetryConfig, TokioClient};
+use aioduct::{
+    AddressFamily, AioductError, Certificate, NoEndpointsReason, RetryConfig, TokioClient,
+};
 use aioduct_test_server::ConnectionCounter;
 use aioduct_test_server::h3::{
     bind_tcp_and_udp, h3_server, h3_server_on_socket, h3_server_streaming,
@@ -17,6 +19,7 @@ use aioduct_test_server::h3::{
 };
 use aioduct_test_server::tls::tls_server_on_listener;
 use bytes::Bytes;
+use futures_util::future::join_all;
 use futures_util::{poll, stream};
 use h3::error::{Code, ConnectionError as H3ConnectionError};
 use http::header::{ALT_SVC, HOST, LOCATION};
@@ -27,10 +30,22 @@ use quinn::{ConnectionError, TransportConfig};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::Notify;
 use tokio::task::yield_now;
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 use tokio::{join, select, spawn};
 
 use super::loopback_quic_config;
+
+fn assert_isolated(error: &AioductError) {
+    assert!(
+        matches!(
+            error.inner().unwrap_or(error),
+            AioductError::NoAvailableEndpoints {
+                reason: NoEndpointsReason::AllIsolated
+            }
+        ),
+        "{error:?}"
+    );
+}
 
 async fn dual_stack_sockets() -> (UdpSocket, UdpSocket) {
     let mut busy = Vec::new();
@@ -284,6 +299,23 @@ async fn tokio_managed_h3_certificate_failure_does_not_retry_over_tcp() {
         "{error:?}"
     );
     assert_eq!((tcp.requests(), quic.requests()), (1, 0));
+    let error = client
+        .get(&url)
+        .unwrap()
+        .version(Version::HTTP_3)
+        .send()
+        .await
+        .unwrap_err();
+    assert_isolated(&error);
+    let response = client
+        .get(&url)
+        .unwrap()
+        .version(Version::HTTP_2)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.version(), Version::HTTP_2);
+    assert_eq!((tcp.requests(), quic.requests()), (2, 0));
 }
 
 #[tokio::test]
@@ -359,6 +391,66 @@ async fn tokio_managed_h3_connect_timeout_falls_back_on_the_tcp_key_only_for_aut
     assert_eq!(response.version(), Version::HTTP_2);
     assert_eq!(response.text().await.unwrap(), "once");
     assert_eq!((peer.connections(), peer.requests()), (1, 2));
+    let error = client
+        .get(&url)
+        .unwrap()
+        .version(Version::HTTP_3)
+        .send()
+        .await
+        .unwrap_err();
+    assert_isolated(&error);
+    let response = client.get(&url).unwrap().send().await.unwrap();
+    assert_eq!(response.version(), Version::HTTP_2);
+    assert_eq!((peer.connections(), peer.requests()), (1, 3));
+}
+
+#[tokio::test]
+async fn tokio_managed_h3_recovery_publishes_one_sender_before_waking_followers() {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    let client = TokioClient::builder()
+        .tls(RustlsConnector::danger_accept_invalid_certs())
+        .client_side_load_balancing(Default::default())
+        .http3(true)
+        .unwrap()
+        .http3_config(loopback_quic_config())
+        .resolve("localhost", addr)
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let url = format!("https://localhost:{}/", addr.port());
+    for _ in 0..2 {
+        let error = client
+            .get(&url)
+            .unwrap()
+            .connect_timeout(Duration::from_millis(150))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error.inner().unwrap_or(&error),
+                AioductError::ConnectTimeout
+            ),
+            "{error:?}"
+        );
+    }
+    let error = client.get(&url).unwrap().send().await.unwrap_err();
+    assert_isolated(&error);
+
+    // Start the real QUIC peer only after both timed-out handshakes.
+    sleep(Duration::from_millis(260)).await;
+    while socket.try_recv(&mut [0; 2048]).is_ok() {}
+    let (_, _, peer) = h3_server_on_socket(socket.into_std().unwrap(), |_, _| {
+        (StatusCode::OK, Bytes::from_static(b"recovered"))
+    })
+    .await;
+    let requests = (0..10).map(|_| client.get(&url).unwrap().send());
+    for result in join_all(requests).await {
+        assert_eq!(result.unwrap().text().await.unwrap(), "recovered");
+    }
+    assert_eq!((peer.connections(), peer.requests()), (1, 10));
+    assert_eq!(client.pool_stats().waiters, 0);
 }
 
 #[tokio::test]

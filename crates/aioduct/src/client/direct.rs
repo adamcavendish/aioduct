@@ -200,8 +200,14 @@ impl<R: RuntimeCompletion, C, O, M: ExecutionMode> HttpEngine<R, C, O, M> {
     where
         M: DirectMode<R, C, O>,
     {
+        let family = self.core.address_family;
+        #[cfg(all(feature = "http3", feature = "rustls"))]
+        let family = match (&key.h3_endpoint, &self.core.h3_endpoint) {
+            (Some(_), Some(endpoint)) => endpoint.admission_family(family),
+            _ => family,
+        };
         let lookup = TcpReuse::Balanced {
-            family: self.core.address_family,
+            family,
             reuse,
             auto_h1: route.auto_h1_owner.filter(|_| reuse),
         };
@@ -405,7 +411,9 @@ impl<R: RuntimeCompletion, C, O, M: ExecutionMode> HttpEngine<R, C, O, M> {
                 );
                 // Pass the pinned handshake by reference. The cancellation race
                 // must not hold another copy of the full TLS/H2 future.
-                let result = attempts.while_current::<R, _>(pin!(handshake)).await;
+                let result = attempts
+                    .while_current::<R, _>(id, deadline.acquisition_deadline(), pin!(handshake))
+                    .await;
                 let Some(result) = result else {
                     drop(candidate);
                     attempts.release_withdrawn(id).await;
@@ -418,6 +426,7 @@ impl<R: RuntimeCompletion, C, O, M: ExecutionMode> HttpEngine<R, C, O, M> {
                             error.with_remote_addr(remote_addr)
                         )));
                         if let DirectConnectAction::Finish(Err(error)) = action {
+                            attempts.setup_failed(id, &error);
                             return Err(error);
                         }
                         // Drop this candidate before reserving its H1 replacement.

@@ -35,7 +35,8 @@ use std::time::{Duration, Instant};
 use http::uri::{Authority, Scheme};
 
 use self::scheduler::{
-    CacheCheckout, CacheMetadata, CachePolicy, CheckinResult, Effects, PoolMember, SpareDemand,
+    CacheCheckout, CacheMetadata, CachePolicy, CheckinResult, Effects, PoolMember, Recovery,
+    SpareDemand,
 };
 use crate::runtime::time::SleepUntil;
 use crate::runtime::{RuntimeCompletion, RuntimePoll};
@@ -844,6 +845,7 @@ pub(crate) struct ActiveReservation<B> {
     inner: Weak<Mutex<PoolInner<B>>>,
     key: Option<PoolKey>,
     negotiation: Option<(PoolKey, PhysicalId, Option<PoolMember>)>,
+    recovery: Option<Box<Recovery>>,
 }
 
 impl<B> ActiveReservation<B> {
@@ -852,6 +854,7 @@ impl<B> ActiveReservation<B> {
             inner,
             key: Some(key),
             negotiation: None,
+            recovery: None,
         }
     }
 
@@ -865,6 +868,20 @@ impl<B> ActiveReservation<B> {
                 })
         });
         self.finish_negotiation(h1_peer);
+        self.finish_recovery(conn.member);
+    }
+
+    fn finish_recovery(&mut self, winner: Option<PoolMember>) {
+        if let Some(recovery) = self.recovery.take()
+            && let Some(pool) = self.inner.upgrade()
+        {
+            let scheduler = pool
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .physical
+                .clone();
+            scheduler.finish_recovery(&recovery, winner);
+        }
     }
 
     fn finish_negotiation(&mut self, h1_peer: Option<SocketAddr>) {
@@ -917,6 +934,7 @@ impl<B> ActiveReservation<B> {
 impl<B> Drop for ActiveReservation<B> {
     fn drop(&mut self) {
         self.finish_negotiation(None);
+        self.finish_recovery(None);
         if let Some(ref key) = self.key
             && let Some(pool_inner) = self.inner.upgrade()
             && let Ok(mut inner) = pool_inner.lock()
