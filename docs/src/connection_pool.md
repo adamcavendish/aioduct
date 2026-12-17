@@ -94,6 +94,38 @@ for capacity on the TCP route.
   results. Managed connections cannot serve another origin or borrow its
   connections.
 
+### Passive endpoint isolation
+
+With client-side load balancing enabled, the pool tracks connection failures
+per origin, address generation and transport. HTTP/1 and HTTP/2 share TCP
+health. QUIC has its own history. Renewing DNS permissions preserves that
+history. Removing an address and adding it again starts with a clean record.
+
+Two consecutive transport failures during connection setup isolate the address.
+Examples include a refused connection, a reset during TLS, a TCP connect
+still pending after 250 ms when another candidate wins, and a connect timeout
+during a dial or handshake. A server identity verification failure isolates
+the address immediately and returns the original error to that request.
+A shorter request or first-byte deadline, cancellation, pool contention,
+GOAWAY and HTTP response status codes do not count as setup failures.
+
+Isolation stops new claims and drains cached connections. Already claimed
+requests can finish. Physical slots remain charged through disposal.
+When every eligible address is cooling down, the pool returns
+`NoAvailableEndpoints` with `NoEndpointsReason::AllIsolated`.
+
+After 250 ms, a request can try a fresh connection. A failed recovery extends
+the next cooldown to 500 ms, then 1 s, 2 s, 4 s and finally 5 s. Successful
+protocol setup and the first claim reset the failure history. Recovery needs
+a current discovery permission and can proceed during a DNS outage within
+[`max_stale`](runtime.md#shared-refresh-lifecycle).
+
+When all addresses are isolated, one request tries the earliest due address.
+Concurrent callers join that attempt within their own deadlines and the
+shared `pool_max_waiters` limit. If the caller making the connection cancels,
+the next eligible waiter can take its place. An explicit zero pool wait
+returns `AllIsolated` immediately while that attempt is in progress.
+
 ### Lifecycle
 
 1. **Checkout**: When a request is made, the pool checks for an existing idle connection to the target pool key. It uses LIFO ordering (most recently returned first) to prefer the freshest connections. Each candidate is checked for readiness and maximum lifetime — if a connection is stale, closed, too old, or saturated by the active stream cap, it's skipped or discarded and the next one is tried.
@@ -198,8 +230,8 @@ admission with spare physical capacity, the error is `PoolLimitKind::Http2Busy`.
 When an assigned sender is withdrawn before claim, the request keeps its
 ticket and original deadline. Cancelling a follower leaves setup running.
 
-HTTP/1 and direct HTTP/3 queue only with a finite physical cap and a positive
-wait. When every physical slot is committed to HTTP/1.1, including any
+Apart from [joining a recovery](#passive-endpoint-isolation), HTTP/1 and
+direct HTTP/3 queue only with a finite physical cap and a positive wait. When every physical slot is committed to HTTP/1.1, including any
 HTTP/1.1-only dials still in progress (such as a redial after a rejected
 h2c probe), automatic HTTPS and adaptive h2c
 requests follow this HTTP/1.1 policy. If no compatible connection is ready

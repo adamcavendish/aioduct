@@ -1,8 +1,17 @@
+use std::io::ErrorKind;
 use std::net::UdpSocket;
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+
+use super::driver::DriverExit;
+use crate::AioductError;
+
+pub(crate) fn udp_endpoint_loss() -> AioductError {
+    let exit = DriverExit::Io(Arc::new(ErrorKind::HostUnreachable.into()));
+    AioductError::Other(Box::new(Arc::new(DriverExit::EndpointLost(Arc::new(exit)))))
+}
 
 pub(crate) fn endpoint(
     runtime: Arc<dyn quinn::Runtime>,

@@ -6,6 +6,7 @@ use std::sync::Arc;
 use futures_channel::oneshot;
 use parking_lot::Mutex;
 
+use crate::error::is_retryable_endpoint_io;
 use crate::happy_eyeballs::AttemptStart;
 
 type Finish = oneshot::Sender<io::Result<()>>;
@@ -26,6 +27,11 @@ pub struct TransportLifetime {
 }
 
 impl TransportLifetime {
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    pub(crate) fn quic_started(&self) {
+        self.control.gate.lock().feedback = DialFeedback::Direct;
+    }
+
     /// Socket creation and bind can yield before connect. Leave the clock
     /// revocable until the native operation is ready to start.
     #[cfg(any(test, feature = "smol", feature = "compio"))]
@@ -71,9 +77,19 @@ struct Gate {
     unused: Option<Invocation>,
     started: AttemptStart,
     preparing: bool,
+    // Layers and UDP socket factories may return transport-shaped errors
+    // without a failed peer attempt.
+    feedback: DialFeedback,
     closing: bool,
     connector: Option<oneshot::Sender<()>>,
     handoff: Option<oneshot::Sender<()>>,
+}
+
+enum DialFeedback {
+    Direct,
+    #[cfg(any(feature = "tower", all(feature = "http3", feature = "rustls")))]
+    LocalSetup,
+    ConnectorFailed(io::ErrorKind),
 }
 
 enum Listener {
@@ -82,6 +98,29 @@ enum Listener {
 }
 
 impl TransportControl {
+    #[cfg(any(feature = "tower", all(feature = "http3", feature = "rustls")))]
+    pub(crate) fn expect_local_setup(&self) {
+        self.gate.lock().feedback = DialFeedback::LocalSetup;
+    }
+
+    pub(crate) fn in_local_setup(&self) -> bool {
+        match self.gate.lock().feedback {
+            DialFeedback::Direct => false,
+            DialFeedback::ConnectorFailed(_) => false,
+            #[cfg(any(feature = "tower", all(feature = "http3", feature = "rustls")))]
+            DialFeedback::LocalSetup => true,
+        }
+    }
+
+    pub(crate) fn tcp_failure(&self, direct: Option<io::ErrorKind>) -> Option<io::ErrorKind> {
+        match self.gate.lock().feedback {
+            DialFeedback::Direct => direct,
+            #[cfg(any(feature = "tower", all(feature = "http3", feature = "rustls")))]
+            DialFeedback::LocalSetup => None,
+            DialFeedback::ConnectorFailed(kind) => Some(kind),
+        }
+    }
+
     fn connector_start(&self) -> AttemptStart {
         let mut gate = self.gate.lock();
         if gate.preparing {
@@ -206,6 +245,7 @@ impl DialTicket {
             gate: Arc::new(Mutex::new(Gate {
                 started: AttemptStart::unobserved(),
                 preparing: false,
+                feedback: DialFeedback::Direct,
                 unused: Some(Invocation {
                     finish,
                     returned: returned_tx,
@@ -302,6 +342,14 @@ fn supervise<S, F: Future<Output = io::Result<S>>>(
                 } else {
                     connect(lifetime).await
                 };
+                if let Err(error) = &result
+                    && is_retryable_endpoint_io(error)
+                {
+                    let mut gate = control.gate.lock();
+                    if !gate.closing {
+                        gate.feedback = DialFeedback::ConnectorFailed(error.kind());
+                    }
+                }
                 let _ = returned.send(());
                 result
             }

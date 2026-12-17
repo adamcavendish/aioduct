@@ -611,3 +611,4 @@ mod balance;
 mod dialing;
 #[cfg(all(feature = "http3", feature = "rustls"))]
 mod h3;
+mod isolation;

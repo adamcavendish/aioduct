@@ -195,7 +195,9 @@ The pool selects an eligible address with the fewest outstanding requests,
 rotating among ties. For example, while one backend streams an SSE response,
 short requests can use a less busy backend. See [pool limits and endpoint
 selection](connection_pool.md#endpoint-selection) for idle retention and
-HTTP/2 expansion.
+HTTP/2 expansion. [Passive isolation](connection_pool.md#passive-endpoint-isolation)
+temporarily skips addresses that fail to connect and allows a later request
+to test recovery without waiting for another DNS answer.
 
 The policy covers every HTTP(S) origin addressed by name. Each request uses
 the scheme, case-insensitive host and effective port of its actual destination

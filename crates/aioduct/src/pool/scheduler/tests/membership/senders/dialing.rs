@@ -460,38 +460,56 @@ async fn tokio_only_transport_failures_can_switch_addresses() {
 }
 
 #[tokio::test]
-async fn tokio_a_shorter_connection_deadline_wins_without_warm_fallback_or_passive_failure() {
-    let pool = pool(2, 1, 2);
-    let key = key();
-    let (a, c) = (member(1, 1), member(3, 3));
-    pool.publish_members(&key.origin, &[a, c]);
-    let _warm = establish(&pool, &key, a, make_h2_conn().await).await;
-    let (mut dials, mut active) = cold(&pool, &key).await;
-    let budget = AttemptTimeouts::new(Some(Duration::from_millis(50)), None).start_connection();
-    let server = TcpListener::bind("127.0.0.1:0").unwrap();
-    let (connector, _rx) = Controlled::new(a.address, &server);
-    let result = dials
-        .race::<TokioRuntime, _, _>(
-            &mut active,
-            budget,
-            None::<&ConnectionObservationOwner>,
-            observe,
-            |addr, ticket| connect_send::<TokioRuntime, _>(&connector, addr, None, ticket),
-            |_, _, _| panic!("caller cancellation is not an endpoint failure"),
-        )
-        .await;
-    assert!(matches!(result, Err(AioductError::ConnectTimeout)));
-    assert_eq!(pool.snapshot().in_flight_requests, 1);
-    assert!(
-        pool.inner
-            .lock()
-            .unwrap()
-            .physical
-            .lock()
-            .negotiating
-            .is_empty()
-    );
-    connector.dispose.notify_one();
+async fn tokio_only_a_connect_timeout_charges_a_pending_syn_before_warm_fallback() {
+    for request_first in [true, false] {
+        let pool = pool(2, 1, 2);
+        let key = key();
+        let (a, c) = (member(1, 1), member(3, 3));
+        pool.publish_members(&key.origin, &[a, c]);
+        let _warm = establish(&pool, &key, a, make_h2_conn().await).await;
+        let (mut dials, mut active) = cold(&pool, &key).await;
+        let short = Duration::from_millis(50);
+        let budget = if request_first {
+            AttemptTimeouts::new(Some(Duration::from_secs(2)), Some(short))
+        } else {
+            AttemptTimeouts::new(Some(short), None)
+        }
+        .start_connection();
+        let failures = Mutex::new(Vec::new());
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (connector, _rx) = Controlled::new(a.address, &server);
+        let result = dials
+            .race::<TokioRuntime, _, _>(
+                &mut active,
+                budget,
+                None::<&ConnectionObservationOwner>,
+                observe,
+                |addr, ticket| connect_send::<TokioRuntime, _>(&connector, addr, None, ticket),
+                |addr, generation, kind| failures.lock().unwrap().push((addr, generation, kind)),
+            )
+            .await;
+        if request_first {
+            assert!(matches!(result, Err(AioductError::Timeout)));
+            assert!(failures.lock().unwrap().is_empty());
+        } else {
+            assert!(matches!(result, Err(AioductError::ConnectTimeout)));
+            assert_eq!(
+                *failures.lock().unwrap(),
+                [(c.address, c.generation, io::ErrorKind::TimedOut)]
+            );
+        }
+        assert_eq!(pool.snapshot().in_flight_requests, 1);
+        assert!(
+            pool.inner
+                .lock()
+                .unwrap()
+                .physical
+                .lock()
+                .negotiating
+                .is_empty()
+        );
+        connector.dispose.notify_one();
+    }
 }
 
 #[tokio::test]

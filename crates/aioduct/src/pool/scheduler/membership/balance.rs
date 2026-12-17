@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasher;
 use std::time::Instant;
 
-use super::{Permit, PoolMember, PoolMembership, View};
+use super::{Eligibility, Permit, PoolMember, PoolMembership, View};
 use crate::AddressFamily;
 use crate::pool::h2_exchange::ExchangeUnavailable;
 use crate::pool::scheduler::cache::recycle_queue;
@@ -66,6 +66,19 @@ pub(super) struct Slot {
 }
 
 impl View {
+    pub(super) fn unavailable(&self, family: AddressFamily, now: Instant) -> AcquireError {
+        let mut unavailable = AcquireError::Stale;
+        for (member, permit) in &self.permits {
+            if permit.valid(now) {
+                if member.compatible(family) {
+                    return AcquireError::Isolated;
+                }
+                unavailable = AcquireError::IncompatibleFamily;
+            }
+        }
+        unavailable
+    }
+
     pub(super) fn renew(
         mut permits: HashMap<PoolMember, Permit>,
         previous: Option<&Self>,
@@ -75,6 +88,7 @@ impl View {
         // and renewals preserve the tie order, cursor and live counters.
         for (member, permit) in &mut permits {
             if let Some(old) = previous.and_then(|view| view.permits.get(member)) {
+                permit.health = old.health;
                 permit.h1_followers = old.h1_followers;
                 permit.slot.load = old.slot.load.clone();
                 permit.slot.rank = old.slot.rank;
@@ -94,11 +108,18 @@ impl View {
 }
 
 impl PoolMember {
+    pub(super) fn compatible(self, family: AddressFamily) -> bool {
+        match family {
+            AddressFamily::Ipv4Only => self.address.is_ipv4(),
+            AddressFamily::Ipv6Only => self.address.is_ipv6(),
+            AddressFamily::Any | AddressFamily::PreferIpv4 | AddressFamily::PreferIpv6 => true,
+        }
+    }
+
     fn is_fallback(self, family: AddressFamily) -> bool {
         match family {
             AddressFamily::PreferIpv4 => self.address.is_ipv6(),
             AddressFamily::PreferIpv6 => self.address.is_ipv4(),
-            // Discovery already intersected strict filters and local bind.
             AddressFamily::Any | AddressFamily::Ipv4Only | AddressFamily::Ipv6Only => false,
         }
     }
@@ -114,9 +135,11 @@ impl PoolMembership {
     ) -> bool {
         member.is_fallback(family)
             && self.view(key).is_some_and(|view| {
-                view.permits
-                    .iter()
-                    .any(|(other, permit)| !other.is_fallback(family) && permit.valid(now))
+                view.permits.iter().any(|(other, permit)| {
+                    !other.is_fallback(family)
+                        && permit.valid(now)
+                        && permit.eligibility(key, now) == Eligibility::Ready
+                })
             })
     }
 
@@ -250,7 +273,11 @@ impl<T> State<T> {
         let mut warm = false;
         let mut scope = (CapacityKey::from(key), None);
         for (&member, permit) in &view.permits {
-            if member.address == first.address || !permit.valid(now) || !include_backup(member) {
+            if member.address == first.address
+                || !permit.valid(now)
+                || permit.eligibility(key, now) != Eligibility::Ready
+                || !include_backup(member)
+            {
                 continue;
             }
             let available = &permit.slot.available;
@@ -372,20 +399,43 @@ impl<T> State<T> {
         let h2 = reuse && key.allows_tcp_h2();
         let view = self.members.view(key).ok_or(AcquireError::Withdrawn)?;
         let warm_only = matches!(candidates, Candidates::Warm { .. });
-        let eligible = view
+        let valid = view
             .permits
             .iter()
-            .filter(|(_, permit)| permit.valid(now))
-            .map(|(&member, permit)| (member, &permit.slot));
+            .filter(|(member, permit)| member.compatible(family) && permit.valid(now));
         let mut warm_count = 0;
         let mut has_preferred = false;
-        for (member, slot) in eligible.clone() {
-            warm_count += usize::from(slot.available.warm);
-            has_preferred |= !member.is_fallback(family);
+        let mut recovering = None;
+        let mut due = None;
+        for (&member, permit) in valid.clone() {
+            match permit.eligibility(key, now) {
+                Eligibility::Ready => {
+                    warm_count += usize::from(permit.slot.available.warm);
+                    has_preferred |= !member.is_fallback(family);
+                }
+                Eligibility::Due(until) if !warm_only => {
+                    let order = (until, permit.position);
+                    if due.is_none_or(|(best, _)| order < best) {
+                        due = Some((order, member));
+                    }
+                }
+                Eligibility::Recovering(_) => recovering = Some(member),
+                Eligibility::Cooling | Eligibility::Due(_) => {}
+            }
         }
         if warm_only && warm_count == 0 {
             return Err(AcquireError::Http2Busy);
         }
+        // Only one expired member competes for a recovery slot at a time.
+        // Followers should take the newly published sender before probing
+        // another member. New arrivals still rotate through due members.
+        let probe = due
+            .filter(|_| recovering.is_none() && (ticket.is_none() || warm_count == 0))
+            .map(|(_, member)| member);
+        let eligible = valid.filter_map(|(&member, permit)| {
+            let ready = permit.eligibility(key, now) == Eligibility::Ready;
+            (ready || Some(member) == probe).then_some((member, &permit.slot))
+        });
         let prefer_warm = self.limits.idle != 0 && warm_count >= self.limits.idle;
         // Only a real assignment advances the cursor. When all resources are
         // busy, keep a valid member for the ticket's expiry timer and rescore
@@ -404,13 +454,13 @@ impl<T> State<T> {
                 _ => true,
             })
             .min_by_key(|(member, slot)| {
-                let warm = slot.available.warm;
+                let warm = Some(*member) != probe && slot.available.warm;
                 let fallback = member.is_fallback(family);
                 // A full H3 connection can be replaced without an H2
                 // expansion slot. It still competes for route capacity.
                 let blocked = h2
                     && !warm
-                    && (slot.available.full >= self.h2_limit.get()
+                    && ((Some(*member) != probe && slot.available.full >= self.h2_limit.get())
                         || negotiation.as_mut().is_some_and(|key| {
                             key.1 = Some(*member);
                             self.negotiating.contains_key(key)
@@ -440,6 +490,7 @@ impl<T> State<T> {
                 )
             })
             .map(|(member, _)| member)
-            .ok_or(AcquireError::Stale)
+            .or(recovering.filter(|_| !warm_only))
+            .ok_or_else(|| view.unavailable(family, now))
     }
 }

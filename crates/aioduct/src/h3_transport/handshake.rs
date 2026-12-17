@@ -8,7 +8,7 @@ use futures_util::FutureExt;
 use h3::error::ConnectionError as H3ConnectionError;
 use h3::quic::ConnectionErrorIncoming;
 use quinn::{ConnectionError, TransportErrorCode};
-use rustls::Error as RustlsError;
+use rustls::{AlertDescription, Error as RustlsError};
 
 use super::driver::DriverExit;
 use super::{endpoint, lifecycle};
@@ -50,9 +50,57 @@ pub(super) fn driver_can_explain(error: &ConnectionError) -> bool {
     matches!(error, ConnectionError::LocallyClosed) || quinn_error(error)
 }
 
+/// RFC 9001 §4.8 maps a TLS alert to CRYPTO_ERROR. Only a locally
+/// generated verification failure identifies a bad server. A peer's
+/// CONNECTION_CLOSE could instead reject the client's credentials.
+pub(crate) fn identity_failure(error: &AioductError) -> bool {
+    let AioductError::Other(source) = error else {
+        return false;
+    };
+    let Some(ConnectionError::TransportError(error)) = source.downcast_ref() else {
+        return false;
+    };
+    let Some(alert) = u64::from(error.code)
+        .checked_sub(0x100)
+        .and_then(|value| u8::try_from(value).ok())
+    else {
+        return false;
+    };
+    matches!(
+        AlertDescription::from(alert),
+        AlertDescription::BadCertificate
+            | AlertDescription::UnsupportedCertificate
+            | AlertDescription::CertificateRevoked
+            | AlertDescription::CertificateExpired
+            | AlertDescription::CertificateUnknown
+            | AlertDescription::UnknownCA
+            | AlertDescription::BadCertificateStatusResponse
+            // rustls maps failed certificate signatures to decrypt_error.
+            | AlertDescription::DecryptError
+            | AlertDescription::AccessDenied
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HandshakeFailure {
+    Fatal,
+    Peer,
+    EndpointLost,
+}
+
+impl From<bool> for HandshakeFailure {
+    fn from(retryable: bool) -> Self {
+        if retryable { Self::Peer } else { Self::Fatal }
+    }
+}
+
 pub(super) fn retryable(error: &AioductError) -> bool {
+    classify(error) != HandshakeFailure::Fatal
+}
+
+pub(crate) fn classify(error: &AioductError) -> HandshakeFailure {
     match error {
-        AioductError::Io(error) => udp_error(error),
+        AioductError::Io(error) => udp_error(error).into(),
         AioductError::Other(source) => {
             // H3 can lose the transport while opening its control streams,
             // after QUIC connected but before we submitted any request.
@@ -65,32 +113,39 @@ pub(super) fn retryable(error: &AioductError) -> bool {
                     cause,
                     H3ConnectionError::Timeout
                         | H3ConnectionError::Remote(ConnectionErrorIncoming::Timeout)
-                );
+                )
+                .into();
             }
             retryable_transport(source.as_ref())
         }
-        _ => false,
+        _ => HandshakeFailure::Fatal,
     }
 }
 
-fn retryable_transport(source: &(dyn Error + 'static)) -> bool {
+fn retryable_transport(source: &(dyn Error + 'static)) -> HandshakeFailure {
     if let Some(error) = source.downcast_ref::<ConnectionError>() {
-        return quinn_error(error);
+        return quinn_error(error).into();
     }
     // The handshake boxes an Arc. H3 erases the same Arc to a trait object.
     let Some(mut exit) = source
         .downcast_ref::<DriverExit>()
         .or_else(|| source.downcast_ref::<Arc<DriverExit>>().map(Arc::as_ref))
     else {
-        return false;
+        return HandshakeFailure::Fatal;
     };
+    let endpoint_lost = matches!(exit, DriverExit::EndpointLost(_));
     while let DriverExit::EndpointLost(cause) = exit {
         exit = cause;
     }
-    match exit {
+    let retryable = match exit {
         DriverExit::Finished(Some(error)) => quinn_error(error),
         DriverExit::Io(error) => udp_error(error),
         _ => false,
+    };
+    if retryable && endpoint_lost {
+        HandshakeFailure::EndpointLost
+    } else {
+        retryable.into()
     }
 }
 
@@ -164,6 +219,9 @@ mod tests {
             ),
         ] {
             let direct = AioductError::Other(Box::new(reason.clone()));
+            let local_cert_error =
+                matches!(&reason, ConnectionError::TransportError(err) if err.code == crypto);
+            assert_eq!(identity_failure(&direct), local_cert_error, "{direct}");
             let setup = lifecycle::connection_error(lifecycle::transport_cause(reason.clone()));
             assert_eq!(retryable(&setup), allowed, "{setup}");
             let driver = Arc::new(DriverExit::Finished(Some(reason)));
@@ -229,7 +287,11 @@ mod tests {
             let lost = Arc::new(DriverExit::EndpointLost(Arc::new(exit)));
             let setup = lifecycle::connection_error(lifecycle::quinn_cause(lost.clone()));
             assert_eq!(retryable(&setup), allowed, "{setup}");
-            assert_eq!(retryable(&AioductError::Other(Box::new(lost))), allowed);
+            let dial = AioductError::Other(Box::new(lost));
+            assert_eq!(retryable(&dial), allowed);
+            for error in [dial, setup] {
+                assert_eq!(classify(&error) == HandshakeFailure::EndpointLost, allowed);
+            }
         }
         // A custom UDP transport cannot turn a protocol failure into a
         // retryable refusal by wrapping it in a socket error.

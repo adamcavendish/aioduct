@@ -552,7 +552,7 @@ async fn tokio_h3_withdrawal_from_attempt_observer_cancels_before_transport_poll
             || true,
             Some(&observer),
             |_, _| async { panic!("withdrawn transport polled") },
-            |_| panic!("unexpected handshake error"),
+            DispatchDeadline::default(),
         )
         .await
         .unwrap();
@@ -735,7 +735,7 @@ async fn tokio_h3_losing_the_warm_alternative_unblocks_a_staggered_cold_backup()
                 assert_eq!(addr, c.address);
                 Ok(())
             },
-            |_| panic!("unexpected handshake error"),
+            DispatchDeadline::default(),
         );
         let mut race = pin!(race);
         // B must stay alone past the stagger while A has spare credit.

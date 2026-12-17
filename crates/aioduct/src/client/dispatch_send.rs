@@ -539,7 +539,7 @@ where
                 let result = match admission {
                     // The connect budget also runs while waiting for a QUIC slot.
                     // Pool limits and discovery errors keep their own semantics.
-                    Err(error @ AioductError::ConnectTimeout) if advertised => Err(error),
+                    Err(error) if advertised && permits_tcp_fallback(&error) => Err(error),
                     Err(error) => return Err(error),
                     Ok(TcpAdmission::Reuse(conn)) => Ok(Some(H3Acquisition::Reuse(conn))),
                     Ok(TcpAdmission::Dial(dials, active)) => {

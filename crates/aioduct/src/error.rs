@@ -789,6 +789,15 @@ pub(crate) fn io_error_contains<E: Error + 'static>(error: &io::Error) -> bool {
     false
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn is_retryable_endpoint_io(error: &std::io::Error) -> bool {
+    #[cfg(feature = "rustls")]
+    if io_error_contains::<rustls::Error>(error) {
+        return false;
+    }
+    is_retryable_endpoint_io_kind(error.kind())
+}
+
 /// Transport failures for which a pre-request attempt may try another endpoint.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn is_retryable_endpoint_io_kind(kind: std::io::ErrorKind) -> bool {

@@ -34,9 +34,10 @@ mod tcp;
 #[cfg(any(feature = "rustls", test, feature = "__bench"))]
 pub(super) use cache::AliasCheckout;
 pub(super) use cache::{CacheCheckout, CacheMetadata, CachePolicy, CheckinResult, SpareDemand};
-use membership::Candidates;
 pub(crate) use membership::MemberPublisher;
 pub(in crate::pool) use membership::PoolMember;
+pub(super) use membership::Recovery;
+use membership::{Candidates, Eligibility, Failure, FailureSource};
 pub(super) use tcp::H1Offer;
 pub(crate) use tcp::{BalancedDial, DialCandidates};
 
@@ -115,6 +116,8 @@ pub(super) enum AcquireError {
     Http2Busy,
     Withdrawn,
     Stale,
+    IncompatibleFamily,
+    Isolated,
     QueueFull,
     Timeout,
     Closed,
@@ -189,6 +192,8 @@ impl Drop for RequestLoad {
 struct PhysicalRecord<T> {
     load: Option<RequestLoad>,
     reclaiming: bool,
+    // Even a late H1 return must drain after its member recovers.
+    withdrawn: bool,
     member: Option<PoolMember>,
     http: HttpUse,
     capacity: CapacityKey,
@@ -594,6 +599,7 @@ impl<T> Scheduler<T> {
             key,
             reuse: true,
             queue: deadline.is_some(),
+            join_recovery: true,
             deadline,
             ticket: None,
             completed: false,
@@ -749,6 +755,7 @@ impl<T> State<T> {
             PhysicalRecord {
                 load: member.and_then(|id| self.members.charge(key, id)),
                 reclaiming: false,
+                withdrawn: false,
                 member,
                 http: if h1_bound {
                     HttpUse::H1Establishing
@@ -800,14 +807,24 @@ impl<T> State<T> {
         if !self.h1_cap_is_terminal(capacity) {
             return;
         }
+        let now = self.now();
         let Self {
-            waiting, waiters, ..
+            waiting,
+            waiters,
+            members,
+            ..
         } = self;
         for ticket in waiting.get(capacity).into_iter().flatten() {
             if let Some(waiter) = waiters.get_mut(ticket)
                 && waiter.reuse
                 && waiter.key.can_negotiate_h1()
                 && waiter.assignment.is_none()
+                && !waiter.member.is_some_and(|member| {
+                    matches!(
+                        members.eligibility(&waiter.key, member, now),
+                        Eligibility::Recovering(_) | Eligibility::Due(_)
+                    )
+                })
                 && let Some(waker) = waiter.waker.take()
             {
                 effects.push_wake(waker);
@@ -954,11 +971,21 @@ impl<T> State<T> {
         reuse: bool,
         ticket: Option<WaiterId>,
     ) -> Result<Assignment<T>, AcquireError> {
+        let recovery = match member.map(|id| self.members.eligibility(key, id, now)) {
+            Some(Eligibility::Recovering(_)) => return Err(AcquireError::Http2Busy),
+            Some(Eligibility::Cooling) => return Err(AcquireError::Isolated),
+            Some(Eligibility::Due(_)) => member,
+            _ => None,
+        };
         let mut negotiation = None;
         if reuse {
-            let full = match self.try_reuse(key, member, now, effects, ticket) {
-                Ok(assignment) => return Ok(assignment),
-                Err(full) => full,
+            let full = if recovery.is_some() {
+                0
+            } else {
+                match self.try_reuse(key, member, now, effects, ticket) {
+                    Ok(assignment) => return Ok(assignment),
+                    Err(full) => full,
+                }
             };
             // Only TCP H2 shares a negotiation. Each QUIC dial owns its candidates.
             if key.allows_tcp_h2() && self.native.is_some() {
@@ -972,6 +999,9 @@ impl<T> State<T> {
         let id = self
             .reserve(key, member, DialProtocol::Negotiate, now, effects)
             .ok_or(AcquireError::Capacity)?;
+        if let Some(member) = recovery {
+            self.members.start_recovery(key, member, id);
+        }
         if let Some(scope) = negotiation {
             self.negotiating.insert(scope, id);
         }
@@ -1089,6 +1119,9 @@ impl<T> State<T> {
         }
         self.withdraw_streams(id, effects);
         if unused_reservation {
+            if let Some(member) = member {
+                self.members.cancel_recovery(&key, member, id);
+            }
             self.clear_negotiation(&key, member, id);
         }
         self.remove_idle(id, &key);
@@ -1406,6 +1439,14 @@ impl<T> State<T> {
                             effects.insert_changed(capacity.clone());
                             continue;
                         }
+                        // A recovery must actually establish a new transport.
+                        // A cached sender cannot serve as proof of recovery.
+                        if member.is_some_and(|member| {
+                            self.members.eligibility(&waiter.key, member, now)
+                                == Eligibility::Recovering(assignment.id())
+                        }) {
+                            continue;
+                        }
                         // A reserved dial has not started I/O. A returned H1 can
                         // satisfy the same ticket even if disposal freed a slot first.
                         let replace_dial = matches!(assignment, Assignment::Dial(_))
@@ -1582,6 +1623,7 @@ pub(super) struct Acquire<T> {
     deadline: Option<Instant>,
     reuse: bool,
     queue: bool,
+    pub(super) join_recovery: bool,
     ticket: Option<WaiterId>,
     completed: bool,
 }
@@ -1666,6 +1708,15 @@ impl<T> Acquire<T> {
             let mut needs_slot = false;
             let window = self.member_window(&mut state, &capacity, now, auto_h1);
             self.member_until = window.ok().flatten();
+            let joining = self.member.is_some_and(|selected| {
+                match state.members.eligibility(&self.key, selected, now) {
+                    Eligibility::Recovering(_) => true,
+                    // A cancelled recovery may still own the last slot until
+                    // its transport confirms disposal. Preserve the FIFO.
+                    Eligibility::Due(_) => self.ticket.is_some(),
+                    Eligibility::Cooling | Eligibility::Ready => false,
+                }
+            });
             if state.closed {
                 Poll::Ready(Err(AcquireError::Closed))
             } else if self.deadline.is_some_and(|deadline| now >= deadline) {
@@ -1710,7 +1761,10 @@ impl<T> Acquire<T> {
                             _ => waiter.h1_peer,
                         };
                         Poll::Ready(Ok(state.claim(&self.pool, assignment, peer)))
-                    } else if waiter.assignment.is_none() && waiter.reuse && at_h1_cap {
+                    } else if waiter.assignment.is_none()
+                        && !joining
+                        && (!self.queue || (waiter.reuse && at_h1_cap))
+                    {
                         state.cancel_waiter(id, false, effects);
                         state.schedule(now, effects);
                         Poll::Ready(Err(AcquireError::Capacity))
@@ -1739,13 +1793,16 @@ impl<T> Acquire<T> {
                 }
                 state.members.advance(&self.key, self.balance, self.member);
                 Poll::Ready(Ok(state.claim(&self.pool, assignment, None)))
+            } else if joining && !self.join_recovery {
+                Poll::Ready(Err(AcquireError::Isolated))
             } else if self.queue
+                && !joining
                 && self.reuse
                 && self.key.can_negotiate_h1()
                 && state.h1_cap_is_terminal(&capacity)
             {
                 Poll::Ready(Err(AcquireError::Capacity))
-            } else if self.queue {
+            } else if self.queue || joining {
                 if state.waiters_full(now, effects) {
                     Poll::Ready(Err(AcquireError::QueueFull))
                 } else {
@@ -1807,7 +1864,12 @@ impl<T> Acquire<T> {
     ) -> Result<Assignment<T>, AcquireError> {
         // An H3 version fallback may reuse the selected member's idle H1
         // on the original automatic route. Dials and FIFO tickets stay H1-only.
-        if let Some(assignment) = state.try_cached_h1(auto_h1, self.member, now, effects) {
+        if auto_h1.is_some()
+            && self
+                .member
+                .is_none_or(|member| state.members.claim_window(&self.key, member, now).is_ok())
+            && let Some(assignment) = state.try_cached_h1(auto_h1, self.member, now, effects)
+        {
             return Ok(assignment);
         }
         state.assign(&self.key, self.member, now, effects, self.reuse, None)
@@ -1835,6 +1897,12 @@ impl<T> State<T> {
         match assignment {
             Assignment::Stream(..) => unreachable!("handled above"),
             Assignment::Dial(_) => Acquired::Dial(Reservation {
+                recovery: self.physical[&id].member.and_then(|member| {
+                    let key = &self.physical[&id].lookup;
+                    (self.members.eligibility(key, member, self.now())
+                        == Eligibility::Recovering(id))
+                    .then_some(id)
+                }),
                 member: self.physical[&id].member,
                 h1_peer,
                 pool: pool.clone(),
@@ -1882,6 +1950,7 @@ impl<T> Drop for Acquire<T> {
 }
 
 pub(super) struct Reservation<T> {
+    pub(super) recovery: Option<PhysicalId>,
     pub(super) member: Option<PoolMember>,
     h1_peer: Option<SocketAddr>,
     pool: Weak<Mutex<State<T>>>,
@@ -1952,7 +2021,9 @@ impl<T> Reservation<T> {
             if let Some(record) = state.physical.get(&self.id)
                 && let Some(member) = record.member
             {
-                state.members.claim_window(&record.lookup, member, now)?;
+                state
+                    .members
+                    .setup_window(&record.lookup, member, now, self.recovery)?;
             }
             let Some(record) = state.physical.get_mut(&self.id) else {
                 return Err(if self.member.is_some() && !state.closed {
@@ -1970,6 +2041,7 @@ impl<T> Reservation<T> {
         };
         self.armed = false;
         Ok(Candidate {
+            recovery: self.recovery,
             completion: Completion {
                 pool: self.pool.clone(),
                 id: self.id,
@@ -1991,6 +2063,7 @@ impl<T> Drop for Reservation<T> {
 }
 
 pub(crate) struct Candidate<T> {
+    recovery: Option<PhysicalId>,
     completion: Completion<T>,
     armed: bool,
 }

@@ -278,6 +278,7 @@ impl SharedEndpoints {
                 return Err(error);
             }
         };
+        lifetime.quic_started();
         let driver = connecting.driver.clone();
         // The observer holds no Quinn handle. Dropping a losing Connecting
         // releases its application reference even if this driver is stalled.
@@ -357,10 +358,10 @@ impl super::ExclusiveConfig {
             .take()
             .ok_or_else(|| io::Error::other("missing HTTP/3 bind receipt"))?;
         let connecting = endpoint.endpoint.connect(addr, server_name);
-        let driver = connecting
-            .as_ref()
-            .ok()
-            .map(|connecting| connecting.driver.clone());
+        let driver = connecting.as_ref().ok().map(|connecting| {
+            lifetime.quic_started();
+            connecting.driver.clone()
+        });
         R::spawn_send(async move {
             if let Some(driver) = &driver {
                 crate::timeout::race_deadline(lifetime.close_requested(), async {

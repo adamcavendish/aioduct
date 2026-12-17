@@ -9,12 +9,15 @@ use std::ops::ControlFlow;
 use std::pin::pin;
 use std::task::Poll;
 
+use super::Failure;
 use super::{
     Acquired, ActiveReservation, BalancedDial, Candidates, CapacityKey, Change, DialCandidates,
     PoolMember, PooledConnection, Winner,
 };
 use crate::AioductError;
+use crate::client::DispatchDeadline;
 use crate::endpoint_discovery::membership::canonical_address;
+use crate::h3_transport::{HandshakeFailure, handshake_failure, identity_failure};
 use crate::happy_eyeballs::{self, Attempt};
 use crate::observer::{ConnectAttemptObserver, TransportKind};
 use crate::runtime::RuntimePoll;
@@ -67,7 +70,7 @@ impl<B: Send + 'static> DialCandidates<PooledConnection<B>> {
         is_current: impl Fn() -> bool,
         observer: Option<&impl ConnectAttemptObserver>,
         connect: impl Fn(DialTicket, SocketAddr) -> Dial,
-        retryable: fn(&AioductError) -> bool,
+        deadline: DispatchDeadline,
     ) -> Result<BalancedDial<B, S>, AioductError> {
         let Some(first) = self.member else {
             return Ok(BalancedDial::Reroute);
@@ -142,6 +145,9 @@ impl<B: Send + 'static> DialCandidates<PooledConnection<B>> {
                             Err(error) => return dials.begin_failure(error, within),
                         };
                         R::spawn_send(observe.run());
+                        let id = candidate.physical_id();
+                        let control = ticket.control().clone();
+                        control.expect_local_setup();
                         let addr = member.address;
                         let attempt = happy_eyeballs::observed(
                             observer,
@@ -156,13 +162,23 @@ impl<B: Send + 'static> DialCandidates<PooledConnection<B>> {
                             return Attempt::Reroute;
                         }
                         let Some(result) = dials
-                            .while_member_current::<R, _>(member, pin!(attempt))
+                            .while_member_current::<R, _>(
+                                member,
+                                id,
+                                Some(&control),
+                                deadline,
+                                pin!(attempt),
+                            )
                             .await
                         else {
                             return dials.withdrawn_outcome(within);
                         };
+                        let result = result.map_err(|error| (handshake_failure(&error), error));
                         match result {
-                            Err(error) if !retryable(&error) => {
+                            Err((HandshakeFailure::Fatal, error)) => {
+                                if identity_failure(&error) {
+                                    dials.failed(id, Failure::Identity);
+                                }
                                 Attempt::Fatal(error.with_remote_addr(addr))
                             }
                             _ if !is_current() => Attempt::Reroute,
@@ -170,7 +186,10 @@ impl<B: Send + 'static> DialCandidates<PooledConnection<B>> {
                             Ok(connection) => {
                                 Attempt::Connected(Winner::Fresh(connection, candidate, None))
                             }
-                            Err(error) => {
+                            Err((failure, error)) => {
+                                if !control.in_local_setup() {
+                                    dials.quic_failed(id, failure);
+                                }
                                 if !eligible.is_empty()
                                     && let Some(sender) = dials.warm(member, within)
                                 {

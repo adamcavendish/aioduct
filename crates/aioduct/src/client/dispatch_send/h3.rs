@@ -119,6 +119,7 @@ impl HttpEngineCore<BoxBodySend> {
         self.pool
             .attach_active_reservation(&mut pooled, &mut active);
         let (first, notify) = self.share_multiplex(dial.key, pooled, !self.no_connection_reuse);
+        active.established(&first);
         R::spawn_send(notify);
         if !self.no_connection_reuse {
             self.pool.ensure_reaper::<R>();

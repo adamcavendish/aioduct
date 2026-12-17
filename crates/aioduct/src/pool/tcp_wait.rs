@@ -15,7 +15,9 @@ use std::time::{Duration, Instant};
 use http::uri::Scheme;
 
 use super::h2_exchange::ExchangeUnavailable;
-use super::scheduler::{AcquireError, Acquired, Effects, NativeAdmission, PoolMember, SpareDemand};
+use super::scheduler::{
+    AcquireError, Acquired, Effects, NativeAdmission, PoolMember, Recovery, SpareDemand,
+};
 use super::{
     ActiveReservation, ActiveStreamPermit, ConnectionPool, DialCandidates, PoolKey,
     PooledConnection, ProtocolHint,
@@ -261,6 +263,7 @@ impl<B: 'static> ConnectionPool<B> {
         let admission = connection.admission_deadline(pool_end);
         let deadline = admission.end;
         let mut acquisition = physical.acquire_tcp(key.clone(), reuse, deadline, queue);
+        acquisition.join_recovery = self.wait_timeout != Some(Duration::ZERO);
         acquisition.member = member;
         acquisition.balance = balance;
         let mut wake_at = None;
@@ -335,6 +338,15 @@ impl<B: 'static> ConnectionPool<B> {
                             *inner.active.entry(key.clone()).or_default() += 1;
                             let mut active =
                                 ActiveReservation::new(Arc::downgrade(&self.inner), key.clone());
+                            if let (Some(id), Some(member)) =
+                                (reservation.recovery, reservation.member)
+                            {
+                                active.recovery = Some(Box::new(Recovery {
+                                    key: key.clone(),
+                                    member,
+                                    id,
+                                }));
+                            }
                             if reuse && key.allows_tcp_h2() {
                                 active.negotiation =
                                     Some((key.clone(), reservation.id, reservation.member));
@@ -450,6 +462,12 @@ impl<B: 'static> ConnectionPool<B> {
                 limit: Some(self.max_waiters),
             },
             AcquireError::Timeout => admission.timeout_error(),
+            AcquireError::IncompatibleFamily => AioductError::NoAvailableEndpoints {
+                reason: NoEndpointsReason::AddressFamilyMismatch,
+            },
+            AcquireError::Isolated => AioductError::NoAvailableEndpoints {
+                reason: NoEndpointsReason::AllIsolated,
+            },
             AcquireError::Stale => AioductError::NoAvailableEndpoints {
                 reason: NoEndpointsReason::MaxStaleExceeded,
             },

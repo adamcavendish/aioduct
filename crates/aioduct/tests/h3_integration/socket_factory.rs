@@ -1,18 +1,23 @@
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use aioduct::tls::RustlsConnector;
+use aioduct::{
+    AddressFamily, AioductError, H3UdpSocketFactory, Http3Config, NoEndpointsReason, TokioClient,
+};
+use aioduct_test_server::h3::h3_server;
 use bytes::Bytes;
+use http::Version;
 use quinn::{AsyncUdpSocket, Runtime as _};
-
-use aioduct::{H3UdpSocketFactory, Http3Config, TokioClient};
 
 struct CountingUdpFactory {
     shared_binds: AtomicUsize,
     exclusive_binds: AtomicUsize,
     ipv4_only: bool,
+    reject_bind: bool,
     exclusive_remotes: Mutex<Vec<SocketAddr>>,
     retain_exclusive_clone: bool,
     retained: Mutex<Vec<Arc<dyn AsyncUdpSocket>>>,
@@ -24,6 +29,7 @@ impl CountingUdpFactory {
             shared_binds: AtomicUsize::new(0),
             exclusive_binds: AtomicUsize::new(0),
             ipv4_only,
+            reject_bind: false,
             exclusive_remotes: Mutex::new(Vec::new()),
             retain_exclusive_clone: false,
             retained: Mutex::new(Vec::new()),
@@ -62,6 +68,9 @@ impl H3UdpSocketFactory for CountingUdpFactory {
     ) -> io::Result<Arc<dyn AsyncUdpSocket>> {
         self.exclusive_binds.fetch_add(1, Ordering::Relaxed);
         self.exclusive_remotes.lock().unwrap().push(remote);
+        if self.reject_bind {
+            return Err(io::ErrorKind::ConnectionRefused.into());
+        }
         let socket = Self::wrap_os_udp(local)?;
         if self.retain_exclusive_clone {
             self.retained.lock().unwrap().push(Arc::clone(&socket));
@@ -78,7 +87,7 @@ async fn custom_udp_socket_factory_shared_mode_serves_requests() {
     })
     .await;
 
-    let factory = Arc::new(CountingUdpFactory::new(true));
+    let factory = Arc::new(CountingUdpFactory::new(/* ipv4_only */ true));
     let client = TokioClient::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
@@ -110,7 +119,7 @@ async fn custom_udp_socket_factory_shared_mode_serves_requests() {
 async fn custom_udp_socket_factory_exclusive_mode_serves_and_disposes() {
     let (addr, _cert, counter) = aioduct_test_server::h3::h3_server().await;
 
-    let factory = Arc::new(CountingUdpFactory::new(true));
+    let factory = Arc::new(CountingUdpFactory::new(/* ipv4_only */ true));
     let client = TokioClient::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
@@ -237,4 +246,105 @@ async fn http3_config_windows_and_idle_timeout_take_effect() {
     assert_eq!(second.bytes().await.unwrap(), payload);
     assert_eq!(counter.requests(), 2);
     assert_eq!(counter.connections(), 2);
+}
+
+#[tokio::test]
+async fn tokio_managed_quic_does_not_isolate_a_peer_for_local_bind_errors() {
+    let factory = Arc::new(CountingUdpFactory {
+        reject_bind: true,
+        ..CountingUdpFactory::new(/* ipv4_only */ true)
+    });
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 443));
+    let client = TokioClient::builder()
+        .tls(RustlsConnector::with_extra_roots(&[]))
+        .http3(true)
+        .unwrap()
+        .pool_max_connections_per_key(4)
+        .client_side_load_balancing(Default::default())
+        .resolve("localhost", addr)
+        .h3_udp_socket_factory(factory.clone())
+        .build()
+        .unwrap();
+    for _ in 0..3 {
+        let error = client
+            .get("https://localhost/")
+            .unwrap()
+            .version(Version::HTTP_3)
+            .send()
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error.inner().unwrap_or(&error), AioductError::Io(e)
+            if e.kind() == io::ErrorKind::ConnectionRefused),
+            "{error:?}"
+        );
+    }
+    assert_eq!(factory.exclusive_binds.load(Ordering::Relaxed), 3);
+}
+
+#[tokio::test]
+async fn tokio_managed_quic_isolation_excludes_unsupported_shared_socket_families() {
+    let (addr, _, peer) = h3_server().await;
+    let other = SocketAddr::from((Ipv6Addr::LOCALHOST, addr.port()));
+    let client = TokioClient::builder()
+        .tls(RustlsConnector::with_extra_roots(&[]))
+        .http3(true)
+        .unwrap()
+        .client_side_load_balancing(Default::default())
+        .address_family(AddressFamily::PreferIpv6)
+        .resolve_to_addrs("localhost", &[other, addr])
+        .h3_udp_socket_factory(Arc::new(CountingUdpFactory::new(/* ipv4_only */ true)))
+        .timeout(Duration::from_secs(3))
+        .build()
+        .unwrap();
+    let get = || {
+        client
+            .get("https://localhost/")
+            .unwrap()
+            .version(Version::HTTP_3)
+            .send()
+    };
+    // The untrusted certificate immediately isolates the only usable address.
+    let error = get().await.unwrap_err();
+    assert_eq!(error.remote_addr(), Some(addr), "{error:?}");
+    let error = get().await.unwrap_err();
+    assert!(
+        matches!(
+            error.inner().unwrap_or(&error),
+            AioductError::NoAvailableEndpoints {
+                reason: NoEndpointsReason::AllIsolated,
+            }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(peer.requests(), 0);
+}
+
+#[tokio::test]
+async fn tokio_managed_quic_reports_no_compatible_socket_family() {
+    let client = TokioClient::builder()
+        .tls(RustlsConnector::with_extra_roots(&[]))
+        .http3(true)
+        .unwrap()
+        .client_side_load_balancing(Default::default())
+        .resolve("localhost", SocketAddr::from((Ipv6Addr::LOCALHOST, 443)))
+        .h3_udp_socket_factory(Arc::new(CountingUdpFactory::new(/* ipv4_only */ true)))
+        .build()
+        .unwrap();
+    let error = client
+        .get("https://localhost/")
+        .unwrap()
+        .version(Version::HTTP_3)
+        .send()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error.inner().unwrap_or(&error),
+            AioductError::NoAvailableEndpoints {
+                reason: NoEndpointsReason::AddressFamilyMismatch,
+            }
+        ),
+        "{error:?}"
+    );
 }

@@ -19,6 +19,8 @@ use smol::channel;
 
 #[cfg(all(feature = "tokio", feature = "http3", feature = "rustls"))]
 mod h3;
+#[cfg(feature = "tokio")]
+mod recovery;
 
 // Acknowledge the publication on the next poll of the answer stream. Tests can
 // change the view at a specific point without sleeping through a refresh period.
@@ -540,10 +542,12 @@ macro_rules! dispatch_contract {
 
             #[cfg(feature = "rustls")]
             mod tls {
-                use super::super::super::{Duration, RuntimeCompletion, answers, peers, policy, tls_gate};
                 use aioduct::runtime::$runtime;
-                use aioduct::$client;
+                use aioduct::{AioductError, NoEndpointsReason, $client};
                 use aioduct_test_server::tls::tls_h2_server;
+                use ::tokio::net::TcpListener;
+
+                use super::super::super::{Duration, RuntimeCompletion, answers, peers, policy, tls_gate};
 
                 #[test]
                 fn untrusted_cold_peer_fails_without_sending_on_the_warm_connection() {
@@ -568,6 +572,45 @@ macro_rules! dispatch_contract {
                         assert_eq!(first.requests(), 1);
                         assert_eq!(second.connections(), 1);
                         assert_eq!(second.requests(), 0);
+                        // The triggering request failed closed. Keep the bad
+                        // generation out of rotation on subsequent requests.
+                        for _ in 0..3 {
+                            let response = get().await.unwrap();
+                            assert_eq!(response.remote_addr(), Some(a));
+                            response.bytes().await.unwrap();
+                        }
+                        assert_eq!(first.requests(), 4);
+                        assert_eq!(second.connections(), 1);
+                    }).unwrap();
+                }
+
+                #[test]
+                fn only_connect_deadlines_isolate_a_stalled_tls_handshake() {
+                    let server = peers();
+                    // A listening socket that never processes ClientHello.
+                    let listener = server.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+                    let addr = listener.local_addr().unwrap();
+                    $runtime::block_on(async {
+                        let client = $client::builder()
+                            .resolve("localhost", addr)
+                            .client_side_load_balancing(Default::default())
+                            .build().unwrap();
+                        let get = || client.get("https://localhost/").unwrap();
+                        let short = Duration::from_millis(80);
+                        for _ in 0..2 {
+                            let error = get().timeout(short).connect_timeout(Duration::from_secs(2))
+                                .send().await.unwrap_err();
+                            assert!(matches!(error.inner().unwrap_or(&error), AioductError::Timeout), "{error:?}");
+                        }
+                        for _ in 0..2 {
+                            let error = get().timeout(Duration::from_secs(2)).connect_timeout(short)
+                                .send().await.unwrap_err();
+                            assert!(matches!(error.inner().unwrap_or(&error), AioductError::ConnectTimeout), "{error:?}");
+                        }
+                        let error = get().timeout(Duration::from_secs(1)).send().await.unwrap_err();
+                        assert!(matches!(error.inner().unwrap_or(&error), AioductError::NoAvailableEndpoints {
+                            reason: NoEndpointsReason::AllIsolated,
+                        }), "{error:?}");
                     }).unwrap();
                 }
 
@@ -648,4 +691,53 @@ mod contract {
     dispatch_contract!(smol, SmolRuntime, SmolClient);
     #[cfg(feature = "compio")]
     dispatch_contract!(compio, CompioRuntime, CompioClient);
+}
+
+#[cfg(all(feature = "rustls", feature = "http3", feature = "smol"))]
+mod smol_quic {
+    use aioduct::runtime::SmolRuntime;
+    use aioduct::tls::RustlsConnector;
+    use aioduct::{AioductError, NoEndpointsReason, SmolClient};
+    use aioduct_test_server::h3::h3_server;
+    use http::Version;
+
+    use super::{Duration, RuntimeCompletion, peers};
+
+    #[test]
+    fn smol_untrusted_quic_server_is_isolated_after_one_handshake() {
+        let server = peers();
+        let (addr, _, peer) = server.block_on(h3_server());
+        SmolRuntime::block_on(async {
+            let client = SmolClient::builder()
+                .tls(RustlsConnector::with_webpki_roots())
+                .http3(true)
+                .unwrap()
+                .resolve("localhost", addr)
+                .client_side_load_balancing(Default::default())
+                .timeout(Duration::from_secs(3))
+                .build()
+                .unwrap();
+            let get = || {
+                client
+                    .get("https://localhost/")
+                    .unwrap()
+                    .version(Version::HTTP_3)
+                    .send()
+            };
+            let error = get().await.unwrap_err();
+            assert_eq!(error.remote_addr(), Some(addr), "{error:?}");
+            let error = get().await.unwrap_err();
+            assert!(
+                matches!(
+                    error.inner().unwrap_or(&error),
+                    AioductError::NoAvailableEndpoints {
+                        reason: NoEndpointsReason::AllIsolated,
+                    }
+                ),
+                "{error:?}"
+            );
+            assert_eq!(peer.requests(), 0);
+        })
+        .unwrap();
+    }
 }

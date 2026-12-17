@@ -360,7 +360,14 @@ impl<B: 'static> Scheduler<PooledConnection<B>> {
 
         // The first exchange may have been claimed before withdrawal.
         // Do not publish its sender to either transport's reuse queue.
-        if multiplexed && !state.members.current_member(&key, connection.member) {
+        if multiplexed
+            && connection.member.is_some()
+            && (!state.members.current_member(&key, connection.member)
+                || connection
+                    .physical_id
+                    .and_then(|id| state.physical.get(&id))
+                    .is_none_or(|record| record.withdrawn))
+        {
             return CheckinResult::Retire(RetiredIdle::new(connection, self));
         }
         if multiplexed

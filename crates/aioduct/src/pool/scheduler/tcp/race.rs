@@ -5,6 +5,7 @@
 mod quic;
 
 use std::collections::HashSet;
+use std::error::Error;
 use std::future::{Future, pending};
 use std::io;
 use std::net::SocketAddr;
@@ -17,19 +18,22 @@ use futures_util::future::{Either, select};
 
 use super::{DialCandidates, DialProtocol};
 use crate::AioductError;
-use crate::client::ConnectionDeadline;
+use crate::client::{ConnectionDeadline, DispatchDeadline};
+use crate::error::is_retryable_endpoint_io;
+#[cfg(all(feature = "http3", feature = "rustls"))]
+use crate::h3_transport::{HandshakeFailure, handshake_failure};
 use crate::happy_eyeballs::{
     self, Admission, Attempt, AttemptStart, HAPPY_EYEBALLS_DELAY, PendingTcp,
 };
 use crate::observer::{ConnectAttemptObserver, TransportKind};
 use crate::pool::scheduler::{
     AcquireError, Acquired, Assignment, Candidate, Candidates, CapacityKey, DialObservation,
-    Effects, IoDisposal, PhysicalId, PoolMember, State,
+    Effects, Failure, FailureSource, IoDisposal, PhysicalId, PoolMember, State,
 };
 use crate::pool::{ActiveReservation, PoolKey, PooledConnection};
 use crate::runtime::RuntimeCompletion;
 use crate::runtime::time::{DeadlineSleep, RaceDeadline, SleepUntil};
-use crate::runtime::transport::DialTicket;
+use crate::runtime::transport::{DialTicket, TransportControl};
 use crate::timeout::race_deadline;
 
 pub(crate) enum BalancedDial<B, S> {
@@ -38,12 +42,58 @@ pub(crate) enum BalancedDial<B, S> {
     Reroute,
 }
 
-fn retryable(error: &io::Error) -> bool {
-    #[cfg(feature = "rustls")]
-    if crate::error::io_error_contains::<rustls::Error>(error) {
-        return false;
+// Only a transport failure during setup counts. A missing TLS backend,
+// ALPN mismatch, local configuration error or h2c fallback is not evidence
+// that a peer is unhealthy.
+fn setup_failure(error: &AioductError) -> Option<Failure> {
+    let mut source: &(dyn Error + 'static) = match error.inner().unwrap_or(error) {
+        AioductError::Io(error) => error,
+        AioductError::Tls(error) => error.as_ref(),
+        AioductError::Hyper(error) => error,
+        _ => return None,
+    };
+    loop {
+        #[cfg(feature = "rustls")]
+        if let Some(error) = source.downcast_ref::<rustls::Error>() {
+            return matches!(
+                error,
+                rustls::Error::InvalidCertificate(_) | rustls::Error::NoCertificatesPresented
+            )
+            .then_some(Failure::Identity);
+        }
+        if let Some(error) = source.downcast_ref::<io::Error>() {
+            if is_retryable_endpoint_io(error) {
+                return Some(Failure::Transport);
+            }
+            source = error.get_ref()?;
+        } else {
+            source = source.source()?;
+        }
     }
-    crate::error::is_retryable_endpoint_io_kind(error.kind())
+}
+
+// The dispatch deadline can drop a blocked handshake without polling it
+// again. Caller cancellation, shorter request budgets and FIFO waits must
+// not be charged to a remote address.
+struct PendingSetup<'a, B> {
+    dials: &'a DialCandidates<PooledConnection<B>>,
+    id: PhysicalId,
+    quic: Option<&'a TransportControl>,
+    end: Option<Instant>,
+}
+
+impl<B> Drop for PendingSetup<'_, B> {
+    fn drop(&mut self) {
+        if self
+            .end
+            .is_some_and(|end| self.dials.pool.lock_state().now() >= end)
+        {
+            if self.quic.is_some_and(TransportControl::in_local_setup) {
+                return;
+            }
+            self.dials.failed(self.id, Failure::Transport);
+        }
+    }
 }
 
 struct Change {
@@ -68,6 +118,85 @@ impl Change {
         } else {
             self.listener.await;
         }
+    }
+}
+
+impl<B> DialCandidates<PooledConnection<B>> {
+    fn failed(&self, id: PhysicalId, cause: Failure) {
+        self.pool.failed(
+            &self.key,
+            FailureSource::Candidate(id),
+            self.recovery,
+            cause,
+        );
+    }
+
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    fn quic_failed(&self, id: PhysicalId, failure: HandshakeFailure) {
+        // With a physical cap, each connection owns an exclusive UDP socket.
+        // Otherwise one receive error can reach every dial on a shared socket.
+        let charge = match failure {
+            HandshakeFailure::Peer => true,
+            HandshakeFailure::EndpointLost => self.pool.lock_state().limits.connections != 0,
+            HandshakeFailure::Fatal => false,
+        };
+        if charge {
+            self.failed(id, Failure::Transport);
+        }
+    }
+
+    pub(crate) fn setup_failed(&self, id: PhysicalId, error: &AioductError) {
+        if self.member.is_none() {
+            return;
+        }
+        #[cfg(all(feature = "http3", feature = "rustls"))]
+        if self.key.h3_endpoint.is_some() {
+            self.quic_failed(id, handshake_failure(error));
+            return;
+        }
+        if let Some(cause) = setup_failure(error) {
+            self.failed(id, cause);
+        }
+    }
+
+    /// Setup belongs to the selected generation. A stalled QUIC, TLS or h2c
+    /// handshake must wake on withdrawal or stale expiry.
+    pub(crate) async fn while_current<R: RuntimeCompletion, F: Future>(
+        &self,
+        id: PhysicalId,
+        deadline: DispatchDeadline,
+        setup: F,
+    ) -> Option<F::Output> {
+        let Some(member) = self.member else {
+            return Some(setup.await);
+        };
+        self.while_member_current::<R, _>(member, id, None, deadline, setup)
+            .await
+    }
+
+    async fn while_member_current<R: RuntimeCompletion, F: Future>(
+        &self,
+        member: PoolMember,
+        id: PhysicalId,
+        quic: Option<&TransportControl>,
+        deadline: DispatchDeadline,
+        setup: F,
+    ) -> Option<F::Output> {
+        // If both wake together, stop before polling a withdrawn transport.
+        // Once setup reports an error, preserve it (including TLS failures).
+        // A success is still subject to the atomic first claim in attach().
+        let mut pending = PendingSetup {
+            dials: self,
+            id,
+            quic,
+            end: deadline.connect_end(),
+        };
+        let result = match select(pin!(self.withdrawn::<R>(member)), pin!(setup)).await {
+            Either::Left(_) => None,
+            Either::Right((result, _)) => Some(result),
+        };
+        pending.end = None;
+        result
     }
 }
 
@@ -176,6 +305,16 @@ impl<T> DialCandidates<T> {
         within: Option<&HashSet<PoolMember>>,
         now: Instant,
     ) -> bool {
+        if self.recovery.is_some()
+            && let Some(first) = self.member
+            && within.is_none_or(|allowed| allowed.contains(&first))
+            && state
+                .members
+                .setup_window(&self.key, first, now, self.recovery)
+                .is_ok()
+        {
+            return true;
+        }
         match within {
             Some(members) => members
                 .iter()
@@ -203,7 +342,11 @@ impl<T> DialCandidates<T> {
         loop {
             let change = {
                 let mut state = self.pool.lock_state();
-                let Ok(until) = state.members.claim_window(&self.key, member, R::now()) else {
+                let Ok(until) =
+                    state
+                        .members
+                        .setup_window(&self.key, member, R::now(), self.recovery)
+                else {
                     return;
                 };
                 if state.closed {
@@ -230,10 +373,7 @@ impl<T> DialCandidates<T> {
                     || record.io == IoDisposal::Unconfirmed
                     || state.has_physical_capacity(&record.capacity)
                     || (self.key.h3_endpoint.is_some()
-                        && state
-                            .members
-                            .first_eligible(&self.key, state.now())
-                            .is_none())
+                        && !state.members.can_redial(&self.key, state.now()))
                 {
                     return;
                 }
@@ -247,33 +387,6 @@ impl<T> DialCandidates<T> {
     pub(crate) fn member_generation(&self) -> Option<u64> {
         self.member.map(|member| member.generation)
     }
-
-    /// Setup belongs to the selected generation. A stalled QUIC, TLS or h2c
-    /// handshake must wake on withdrawal or stale expiry.
-    pub(crate) async fn while_current<R: RuntimeCompletion, F: Future>(
-        &self,
-        setup: F,
-    ) -> Option<F::Output> {
-        let Some(member) = self.member else {
-            return Some(setup.await);
-        };
-        self.while_member_current::<R, _>(member, setup).await
-    }
-
-    async fn while_member_current<R: RuntimeCompletion, F: Future>(
-        &self,
-        member: PoolMember,
-        setup: F,
-    ) -> Option<F::Output> {
-        // If both wake together, stop before polling a withdrawn transport.
-        // Once setup reports an error, preserve it (including TLS failures).
-        // A success is still subject to the atomic first claim in attach().
-        match select(pin!(self.withdrawn::<R>(member)), pin!(setup)).await {
-            Either::Left(_) => None,
-            Either::Right((result, _)) => Some(result),
-        }
-    }
-
     pub(crate) fn member_withdrawn(&self) -> bool {
         self.member.is_some_and(|member| !self.current(member))
     }
@@ -283,7 +396,7 @@ impl<T> DialCandidates<T> {
         !state.closed
             && state
                 .members
-                .claim_window(&self.key, member, state.now())
+                .setup_window(&self.key, member, state.now(), self.recovery)
                 .is_ok()
     }
 
@@ -304,7 +417,9 @@ impl<T> DialCandidates<T> {
         within: Option<&HashSet<PoolMember>>,
     ) -> Attempt<S> {
         match error {
-            AcquireError::Withdrawn | AcquireError::Stale => self.withdrawn_outcome(within),
+            AcquireError::Withdrawn | AcquireError::Stale | AcquireError::Isolated => {
+                self.withdrawn_outcome(within)
+            }
             _ => Attempt::Fatal(io::Error::other("connection pool is closed").into()),
         }
     }
@@ -392,27 +507,33 @@ impl<T> DialCandidates<T> {
 
 /// A negotiation belongs to one candidate until it wins. Releasing it is
 /// independent of the physical charge, which survives until actual disposal.
-struct Running<'a, T, Report: Fn(SocketAddr, u64, io::ErrorKind)> {
+struct Running<'a, T, Report: Fn(PoolMember, PhysicalId, io::ErrorKind)> {
     dials: &'a DialCandidates<T>,
     member: PoolMember,
+    id: PhysicalId,
     negotiation: Option<PhysicalId>,
     tcp: Option<PendingTcp>,
+    control: Option<&'a TransportControl>,
+    connect_end: Option<Instant>,
     won: &'a OnceLock<Instant>,
     report: &'a Report,
 }
 
-impl<T, Report: Fn(SocketAddr, u64, io::ErrorKind)> Drop for Running<'_, T, Report> {
+impl<T, Report: Fn(PoolMember, PhysicalId, io::ErrorKind)> Drop for Running<'_, T, Report> {
     fn drop(&mut self) {
-        if let Some(at) = self.won.get()
-            && let Some(tcp) = &self.tcp
-            && tcp.stalled_at(*at)
+        // A refusal can be waiting at the supervisor or in middleware
+        // when another address wins. Charge it once even if unpolled.
+        let failure = self.control.and_then(|control| control.tcp_failure(None));
+        let stalled = self.tcp.as_ref().is_some_and(|tcp| match self.won.get() {
+            Some(at) => tcp.stalled_at(*at),
+            None => self.connect_end.is_some_and(|end| {
+                tcp.pending_at(end) && self.dials.pool.lock_state().now() >= end
+            }),
+        });
+        if let Some(kind) = failure.or(stalled.then_some(io::ErrorKind::TimedOut))
             && self.dials.current(self.member)
         {
-            (self.report)(
-                self.member.address,
-                self.member.generation,
-                io::ErrorKind::TimedOut,
-            );
+            (self.report)(self.member, self.id, kind);
         }
         if let Some(id) = self.negotiation {
             self.dials
@@ -468,7 +589,7 @@ impl<B> DialCandidates<PooledConnection<B>> {
         observer: Option<&impl ConnectAttemptObserver>,
         spawn: impl Fn(DialObservation<PooledConnection<B>>),
         connect: impl Fn(SocketAddr, DialTicket) -> Dial,
-        report: impl Fn(SocketAddr, u64, io::ErrorKind),
+        #[cfg(test)] report: impl Fn(SocketAddr, u64, io::ErrorKind),
     ) -> Result<BalancedDial<B, S>, AioductError> {
         let Some(first) = self.member else {
             return Ok(BalancedDial::Reroute);
@@ -482,14 +603,20 @@ impl<B> DialCandidates<PooledConnection<B>> {
                 .lock_state()
                 .dial_order(&self.key, first, candidates, |_| true)
         };
-        // A singleton without a warm alternative needs no shared clock.
-        let track = fallback || order.len() > 1;
+        let budget = deadline.acquisition_deadline();
+        let connect_end = budget.connect_end();
+        let track = fallback || order.len() > 1 || connect_end.is_some();
         // An H1 redial leaves the original h2c negotiation on the active
         // request until establishment succeeds or the request drops.
         let negotiate =
             self.dial_protocol != DialProtocol::Http1Only && active.negotiation.take().is_some();
         let won = OnceLock::new();
         let dials = &*self;
+        let report = |_member: PoolMember, id, _kind| {
+            dials.failed(id, Failure::Transport);
+            #[cfg(test)]
+            report(_member.address, _member.generation, _kind);
+        };
         let dial = |resource, member: PoolMember, index, mut started: AttemptStart| {
             let (won, spawn, connect, report) = (&won, &spawn, &connect, &report);
             let Acquired::Dial(reservation) = resource else {
@@ -504,11 +631,15 @@ impl<B> DialCandidates<PooledConnection<B>> {
                     Ok(parts) => parts,
                     Err(error) => return dials.begin_failure(error, None),
                 };
+                let control = ticket.control().clone();
                 let mut running = Running {
                     dials,
                     member,
+                    id,
                     negotiation: negotiate.then_some(id),
                     tcp: track.then(|| started.track_tcp()),
+                    control: Some(&control),
+                    connect_end,
                     won,
                     report,
                 };
@@ -536,10 +667,13 @@ impl<B> DialCandidates<PooledConnection<B>> {
                 let result = race_deadline(attempt, dials.withdrawn::<R>(member))
                     .await
                     .filter(|result| result.is_break() || dials.current(member));
+                running.connect_end = None;
+                running.control = None;
                 let winner = match result {
                     Some(ControlFlow::Break(sender)) => {
                         if dials.current(member) {
-                            report(addr, member.generation, io::ErrorKind::TimedOut);
+                            running.tcp = None;
+                            report(member, id, io::ErrorKind::TimedOut);
                         }
                         Winner::Warm(sender)
                     }
@@ -555,13 +689,17 @@ impl<B> DialCandidates<PooledConnection<B>> {
                         let AioductError::Io(ref source) = error else {
                             return Attempt::Fatal(error);
                         };
-                        if !retryable(source) {
+                        running.tcp = None;
+                        // The outer error governs fallback. A layer can
+                        // wrap a real refusal or reject before invocation.
+                        let retryable = is_retryable_endpoint_io(source);
+                        let failure = control.tcp_failure(retryable.then_some(source.kind()));
+                        if let Some(kind) = failure {
+                            report(member, id, kind);
+                        }
+                        if !retryable {
                             return Attempt::Fatal(error.with_remote_addr(addr));
                         }
-                        // A middleware error can precede supervisor cleanup.
-                        // This candidate already has a definitive outcome.
-                        running.tcp = None;
-                        report(addr, member.generation, source.kind());
                         if let Some(sender) = dials.warm(member, None) {
                             Winner::Warm(sender)
                         } else {
@@ -588,7 +726,6 @@ impl<B> DialCandidates<PooledConnection<B>> {
         );
         // A single timer covers the earliest request, first-byte or connect
         // deadline, even if middleware never wakes the race.
-        let budget = deadline.acquisition_deadline();
         let guarded = budget.before_dispatch(race);
         let result = if let Some(end) = budget.end {
             RaceDeadline::<R, _>::new(end, guarded)

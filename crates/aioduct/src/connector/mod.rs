@@ -68,6 +68,7 @@ impl ConnectInfo {
         local: Option<IpAddr>,
         ticket: DialTicket,
     ) -> Self {
+        ticket.control().expect_local_setup();
         Self {
             uri,
             addr,
