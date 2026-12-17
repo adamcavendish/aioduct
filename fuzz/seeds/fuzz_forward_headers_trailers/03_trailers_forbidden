@@ -1,0 +1,5 @@
+Connection: TE
+TE: trailers
+Trailer: x-checksum, Authorization, Content-Type, x-hop-secret
+X-Checksum: sha256
+Authorization: Bearer secret

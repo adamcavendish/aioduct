@@ -244,14 +244,19 @@ pub(crate) fn strip_cross_origin_headers<'a>(
 
 /// Format a `Referer` header value from `current_uri`, omitting any userinfo
 /// component per RFC 9110 Section 4.2.4 and stripping the path cross-origin.
+///
+/// Returns `None` when `current_uri` lacks an absolute scheme or non-empty
+/// host/port authority.
 pub(crate) fn referer_header_value(current_uri: &Uri, is_same_origin: bool) -> Option<HeaderValue> {
-    let scheme = current_uri.scheme_str().unwrap_or("http");
-    let endpoint = current_uri.authority().map_or("", |authority| {
-        authority
-            .as_str()
-            .rsplit_once('@')
-            .map_or_else(|| authority.as_str(), |(_, host_port)| host_port)
-    });
+    let scheme = current_uri.scheme_str()?;
+    let authority = current_uri.authority()?;
+    let endpoint = authority
+        .as_str()
+        .rsplit_once('@')
+        .map_or_else(|| authority.as_str(), |(_, host_port)| host_port);
+    if endpoint.is_empty() {
+        return None;
+    }
     let value = if is_same_origin {
         format!("{scheme}://{endpoint}{}", current_uri.path())
     } else {
@@ -385,6 +390,38 @@ pub(crate) fn resolve_redirect(
         .parse()
         .map_err(|e| AioductError::InvalidUrl(format!("invalid redirect URL: {e}")))?;
     Ok((uri, effective_fragment))
+}
+
+#[cfg(feature = "__fuzz")]
+#[doc(hidden)]
+pub(crate) mod fuzz_harness {
+    use http::header::{HeaderName, HeaderValue};
+    use http::{HeaderMap, Uri};
+
+    use crate::error::AioductError;
+
+    pub fn same_origin(a: &Uri, b: &Uri) -> bool {
+        super::same_origin(a, b)
+    }
+
+    pub fn strip_cross_origin_headers<'a>(
+        headers: &mut HeaderMap,
+        extra_sensitive: impl IntoIterator<Item = &'a HeaderName>,
+    ) {
+        super::strip_cross_origin_headers(headers, extra_sensitive);
+    }
+
+    pub fn referer_header_value(current_uri: &Uri, is_same_origin: bool) -> Option<HeaderValue> {
+        super::referer_header_value(current_uri, is_same_origin)
+    }
+
+    pub fn resolve_redirect(
+        base: &Uri,
+        location: &str,
+        original_fragment: Option<&str>,
+    ) -> Result<(Uri, Option<String>), AioductError> {
+        super::resolve_redirect(base, location, original_fragment)
+    }
 }
 
 #[cfg(test)]
@@ -660,11 +697,17 @@ mod tests {
             "https://origin.example/search?email=a@b.example"
         );
 
-        // Referer formatting never emits userinfo.
+        // Referer formatting never emits userinfo and returns None for
+        // scheme-less or authority-less URIs.
         let same = referer_header_value(&base_with_userinfo, true).unwrap();
         assert_eq!(same.to_str().unwrap(), "https://origin.example/old");
         let cross = referer_header_value(&base_with_userinfo, false).unwrap();
         assert_eq!(cross.to_str().unwrap(), "https://origin.example");
+        for relative in ["/relative/path", "//admin@evil.example/takeover"] {
+            let uri: Uri = relative.parse().unwrap();
+            assert!(referer_header_value(&uri, true).is_none(), "{relative}");
+            assert!(referer_header_value(&uri, false).is_none(), "{relative}");
+        }
     }
 
     //= references/rfc/rfc3986.txt#section-5.2.2
