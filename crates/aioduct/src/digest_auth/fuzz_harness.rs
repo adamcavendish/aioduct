@@ -298,10 +298,21 @@ fn verify_authorization_header(
     }
 
     // RFC 7616 §3.4: algorithm, qop, nc MUST NOT be quoted; stale MUST NOT be echoed.
-    for forbidden in ["qop=\"", "nc=\"", "algorithm=\"", "stale="] {
-        if text.contains(forbidden) {
+    // Inspect top-level auth-param entries rather than raw substrings so quoted
+    // values (for example `opaque="..., stale=true"`) do not false-positive.
+    for (name, raw_value) in parse_top_level_auth_params(&text["Digest ".len()..])? {
+        if name.eq_ignore_ascii_case("stale") {
             return Err(format!(
-                "emitted Authorization contains forbidden substring {forbidden:?}: {text:?}"
+                "emitted Authorization must not echo `stale` parameter: {text:?}"
+            ));
+        }
+        if (name.eq_ignore_ascii_case("qop")
+            || name.eq_ignore_ascii_case("nc")
+            || name.eq_ignore_ascii_case("algorithm"))
+            && raw_value.starts_with('"')
+        {
+            return Err(format!(
+                "emitted Authorization quoted non-quoted parameter `{name}`: {text:?}"
             ));
         }
     }
@@ -635,4 +646,104 @@ fn assert_prepared_matches(
         ));
     }
     Ok(())
+}
+
+/// Splits the parameter list following `"Digest "` into `(name, raw_value)`
+/// pairs while skipping quoted-string contents (including `\"` / `\\` escapes).
+fn parse_top_level_auth_params(input: &str) -> Result<Vec<(&str, &str)>, String> {
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    let mut params = Vec::new();
+
+    while i < bytes.len() {
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b',') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+
+        let name_start = i;
+        while i < bytes.len() && !matches!(bytes[i], b'=' | b' ' | b'\t' | b',') {
+            i += 1;
+        }
+        let name = &input[name_start..i];
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            return Err(format!(
+                "emitted Authorization has malformed auth-param near `{name}` in {input:?}"
+            ));
+        }
+        i += 1;
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+
+        let val_start = i;
+        if i < bytes.len() && bytes[i] == b'"' {
+            i += 1;
+            let mut closed = false;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'\\' => i = (i + 2).min(bytes.len()),
+                    b'"' => {
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
+                    _ => i += 1,
+                }
+            }
+            if !closed {
+                return Err(format!(
+                    "emitted Authorization has unterminated quoted-string for `{name}` in {input:?}"
+                ));
+            }
+        } else {
+            while i < bytes.len() && !matches!(bytes[i], b',' | b' ' | b'\t') {
+                i += 1;
+            }
+        }
+        let raw_value = &input[val_start..i];
+        params.push((name, raw_value));
+    }
+
+    Ok(params)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_oracle_allows_forbidden_param_names_inside_quoted_opaque() {
+        let challenge = concat!(
+            "Digest realm=\"http-auth@example.org\", ",
+            "qop=\"auth, auth-int\", ",
+            "algorithm=MD5, ",
+            "nonce=\"7ypf/xcCAzFZH4GiTo0v\", ",
+            "opaque=\"FQhe/qaU925kf#nfnzjCev0cipy7QMkPqMe, stale=true, qop=\\\"auth\\\", nc=\\\"00000001\\\", algorithm=\\\"MD5\\\"\""
+        );
+        check_raw_digest_auth(challenge.as_bytes()).expect("quoted opaque content must not fail");
+    }
+
+    #[test]
+    fn top_level_param_parser_still_flags_real_stale_or_quoted_tokens() {
+        let params = parse_top_level_auth_params(
+            "username=\"a\\\"b\", opaque=\"stale=true, qop=\\\"x\\\"\", qop=auth, nc=00000001, algorithm=MD5",
+        )
+        .unwrap();
+        assert_eq!(params.len(), 5);
+        assert_eq!(params[0].0, "username");
+        assert_eq!(params[1].0, "opaque");
+        assert_eq!(params[2], ("qop", "auth"));
+        assert_eq!(params[3], ("nc", "00000001"));
+        assert_eq!(params[4], ("algorithm", "MD5"));
+
+        let quoted_qop = parse_top_level_auth_params("qop=\"auth\", stale=true").unwrap();
+        assert_eq!(quoted_qop[0], ("qop", "\"auth\""));
+        assert_eq!(quoted_qop[1], ("stale", "true"));
+    }
 }
