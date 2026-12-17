@@ -1,22 +1,26 @@
 use std::future::Future;
 use std::ops::ControlFlow;
 use std::pin::Pin;
+use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant};
 
-use crate::client::{AttemptTimeouts, PendingResponse};
+use http_body::Body;
+
+use crate::client::{AttemptTimeouts, HttpEngineCore, PendingResponse, ResponseProcessing};
 use crate::error::AioductError;
-use crate::mode::{LocalMode, SendMode};
+use crate::mode::{BoxRuntimeBody, ExecutionMode, LocalMode, SendMode};
 use crate::observer::{
-    AttemptObserver, Observer, RequestAttemptCounter, RequestInfo, RequestObservationHandle,
+    AttemptObserver, CleanupState, Observer, RequestAttemptCounter, RequestInfo,
+    RequestObservationHandle, ResponseDisposition, RetryReason,
 };
 use crate::response::{Response, ResponseBody};
 use crate::retry::RetryConfig;
-use crate::runtime::{ConnectorLocal, ConnectorSend, RuntimeLocal, RuntimePoll};
+use crate::runtime::time::DeadlineSleep;
+use crate::runtime::{ConnectorLocal, ConnectorSend, RuntimeCompletion, RuntimeLocal, RuntimePoll};
+use crate::timeout::Timeout;
 
 use super::RequestBuilder;
-use super::retry_machine::{
-    RetryAttempt, RetryMachine, finalize_pending_response, handle_retry_outcome, sleep_backoff,
-    with_optional_timeout,
-};
+use super::retry_machine::{RetryAttempt, RetryBackoff, RetryMachine, RetryStepOutcome};
 
 // ── SendMode (RuntimePoll + ConnectorSend) ───────────────────────────────────
 
@@ -172,7 +176,8 @@ impl<'a, R: RuntimePoll, C: ConnectorSend, O: Observer> RequestBuilder<'a, R, C,
     ) -> Result<PendingResponse, AioductError> {
         let options = self.effective_options();
         let first_attempt = part_attempt.as_deref().copied().unwrap_or(0);
-        let mut machine = RetryMachine::<SendMode>::for_runtime::<R>(
+        let mut machine = RetryMachine::<SendMode>::with_clock(
+            R::now,
             &self.method,
             self.body,
             config,
@@ -377,7 +382,8 @@ impl<'a, R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer>
     ) -> Result<PendingResponse<LocalMode>, AioductError> {
         let options = self.effective_options();
         let first_attempt = part_attempt.as_deref().copied().unwrap_or(0);
-        let mut machine = RetryMachine::<LocalMode>::for_runtime::<R>(
+        let mut machine = RetryMachine::<LocalMode>::with_clock(
+            R::now,
             &self.method,
             self.body,
             config,
@@ -428,6 +434,149 @@ impl<'a, R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer>
         }
     }
 }
+
+fn with_optional_timeout<R: RuntimeCompletion, F>(
+    future: F,
+    deadline: Option<Instant>,
+    timeout: Option<Duration>,
+) -> Timeout<F, DeadlineSleep<R>> {
+    match timeout {
+        Some(duration) => Timeout::WithTimeout {
+            future,
+            sleep: DeadlineSleep::<R>::new(deadline, duration),
+        },
+        None => Timeout::NoTimeout { future },
+    }
+}
+
+async fn sleep_backoff<R: RuntimeCompletion>(
+    backoff: RetryBackoff,
+    attempt_observer: Option<&AttemptObserver>,
+) -> Result<(), AioductError> {
+    match backoff {
+        RetryBackoff::None => Ok(()),
+        RetryBackoff::Sleep(delay) => {
+            let guard = attempt_observer.and_then(|observer| observer.backoff(delay));
+            DeadlineSleep::<R>::new(R::now().checked_add(delay), delay).await;
+            if let Some(guard) = guard {
+                guard.complete();
+            }
+            Ok(())
+        }
+        RetryBackoff::DeadlineExceeded {
+            delay,
+            remaining,
+            end,
+        } => {
+            let _guard = attempt_observer.and_then(|observer| observer.backoff(delay));
+            DeadlineSleep::<R>::new(end, remaining).await;
+            Err(AioductError::Timeout)
+        }
+    }
+}
+
+fn handle_retry_outcome<M: ExecutionMode>(
+    outcome: RetryStepOutcome<M>,
+    counter: Option<&RequestAttemptCounter>,
+    attempt_observer: Option<&AttemptObserver>,
+) -> ControlFlow<Result<PendingResponse<M>, AioductError>> {
+    let current_attempt = counter.map_or(0, RequestAttemptCounter::current);
+    match outcome {
+        RetryStepOutcome::ReturnResponse(resp) => ControlFlow::Break(Ok(resp)),
+        RetryStepOutcome::RetryResponse {
+            mut response,
+            coalesced_421,
+        } => {
+            if let Some(observer) = attempt_observer {
+                observer.response_disposition(
+                    current_attempt,
+                    response.info(),
+                    ResponseDisposition::Retry,
+                );
+                observer.retry_scheduled(
+                    current_attempt,
+                    current_attempt.saturating_add(1),
+                    RetryReason::ResponseStatus(response.status()),
+                );
+            }
+            let cleanup = attempt_observer.and_then(|observer| observer.cleanup(current_attempt));
+            if coalesced_421 {
+                let (result, bytes) = discard_ready_frames(&mut response.response);
+                if let Some(cleanup) = cleanup {
+                    let state = match &result {
+                        Ok(true) => CleanupState::Drained,
+                        Ok(false) => CleanupState::Stopped,
+                        Err(error) => CleanupState::Failed { error },
+                    };
+                    cleanup.finish(state, Some(bytes));
+                }
+            } else if let Some(cleanup) = cleanup {
+                cleanup.finish(CleanupState::Stopped, None);
+            }
+            drop(response);
+            ControlFlow::Continue(())
+        }
+        RetryStepOutcome::RetryError(error) => {
+            if let Some(observer) = attempt_observer {
+                observer.failed(current_attempt, &error);
+                observer.retry_scheduled(
+                    current_attempt,
+                    current_attempt.saturating_add(1),
+                    RetryReason::Error { error: &error },
+                );
+            }
+            ControlFlow::Continue(())
+        }
+        RetryStepOutcome::ReturnError(error) => {
+            if let Some(observer) = attempt_observer {
+                observer.failed(current_attempt, &error);
+            }
+            ControlFlow::Break(Err(error))
+        }
+    }
+}
+
+fn finalize_pending_response<'a, R: RuntimeCompletion, M: BoxRuntimeBody<R>>(
+    core: &'a HttpEngineCore<M::BoxBody>,
+    response: Response<ResponseBody<M>>,
+    processing: ResponseProcessing,
+    processing_deadline: Option<Instant>,
+    processing_timeout: Option<Duration>,
+    max_download_bytes: Option<u64>,
+) -> impl Future<Output = Result<(Response<ResponseBody<M>>, bool), AioductError>> + 'a {
+    with_optional_timeout::<R, _>(
+        core.finalize_response::<R, M>(response, processing, max_download_bytes),
+        processing_deadline,
+        processing_timeout,
+    )
+}
+
+// Consume only immediately available wire frames when discarding a coalesced
+// 421. Reaching EOF preserves reuse of the healthy multiplexed connection.
+// A streaming error response must neither delay recovery nor monopolize a poll.
+fn discard_ready_frames<M: ExecutionMode>(
+    response: &mut Response<ResponseBody<M>>,
+) -> (Result<bool, AioductError>, u64) {
+    let body = response.body_mut();
+    let mut bytes: u64 = 0;
+    let mut cx = Context::from_waker(Waker::noop());
+    for _ in 0..16 {
+        match Pin::new(&mut *body).poll_frame(&mut cx) {
+            Poll::Ready(Some(Ok(frame))) => {
+                if let Some(data) = frame.data_ref() {
+                    bytes = bytes.saturating_add(data.len() as u64);
+                }
+            }
+            Poll::Ready(None) => return (Ok(true), bytes),
+            Poll::Ready(Some(Err(error))) => return (Err(error), bytes),
+            Poll::Pending => return (Ok(false), bytes),
+        }
+    }
+    (Ok(body.is_end_stream()), bytes)
+}
+
+#[cfg(test)]
+mod tests;
 
 #[cfg(all(test, feature = "tokio"))]
 mod tests_send;

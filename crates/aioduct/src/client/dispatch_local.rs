@@ -5,13 +5,15 @@ use bytes::Bytes;
 use http::{Request, Uri};
 use http_body::Body as _;
 
-use super::connection_lifecycle::{DispatchOutcome, PooledSendError};
+use super::connection_lifecycle::{
+    DispatchOutcome, PooledSendError, observe_connection_acquired, observe_pool_lookup_result,
+    observe_pool_lookup_start, observe_stale_retry,
+};
 use super::direct::{BalancedConnection, DirectRoute};
 use super::dispatch_machine::{
     AdaptiveProxyPlan, DispatchMode, DispatchRouteInput, DispatchRoutePlan, FreshSendDecision,
     PooledSendContext, PooledSendDecision, ProxyPlan, capture_fresh_replay_head,
-    classify_fresh_send_result, classify_pooled_send_result, observe_connection_acquired,
-    observe_pool_lookup_result, observe_pool_lookup_start,
+    classify_fresh_send_result, classify_pooled_send_result,
 };
 use super::h2_peer_settings::H2PeerSettingsRequirement;
 use super::replay::StaleReplayBudget;
@@ -208,14 +210,14 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> HttpEngineLocal<R,
         let pooled_connection = if balanced {
             None
         } else {
-            observe_pool_lookup_start(can_use_pooled_connection, &attempt_observer);
+            observe_pool_lookup_start(can_use_pooled_connection, attempt_observer);
             let pooled_connection = can_use_pooled_connection
                 .then(|| self.core.pool.checkout(&pool_key))
                 .flatten();
             observe_pool_lookup_result(
                 can_use_pooled_connection,
                 pooled_connection.is_some(),
-                &attempt_observer,
+                attempt_observer,
             );
             pooled_connection
         };
@@ -273,7 +275,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> HttpEngineLocal<R,
             let saved_request = can_stale_retry.then(|| ReplayableRequestHead::capture(&request));
             let req_method = request.method().clone();
             let req_body_empty = request.body().is_end_stream();
-            observe_connection_acquired(&conn, &attempt_observer);
+            observe_connection_acquired(&conn, attempt_observer);
             recovery.check()?;
             let send_result = Self::try_send_on_pooled_connection_with_first_byte_timeout(
                 &mut conn,
@@ -300,7 +302,6 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> HttpEngineLocal<R,
                 saved_request,
                 budget,
                 &ctx,
-                &attempt_observer,
             )? {
                 PooledSendDecision::Response(resp) => {
                     return Ok(DispatchOutcome::Response(
@@ -329,8 +330,10 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> HttpEngineLocal<R,
                 PooledSendDecision::RebuildAndRetry {
                     saved_request,
                     recovery: next_recovery,
+                    stale_error,
                     ..
                 } => {
+                    observe_stale_retry(&stale_error, attempt_observer);
                     recovery = next_recovery;
                     request = self
                         .rebuild_request_local(
@@ -496,7 +499,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> HttpEngineLocal<R,
 
         let req_method = request.method().clone();
         let req_body_empty = request.body().is_end_stream();
-        observe_connection_acquired(&pooled, &attempt_observer);
+        observe_connection_acquired(&pooled, attempt_observer);
         recovery.check()?;
         let saved_request = capture_fresh_replay_head(&pooled, &request, budget, replay_policy);
         let result = Self::send_on_connection_with_first_byte_timeout(

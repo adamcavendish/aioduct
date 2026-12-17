@@ -36,8 +36,8 @@ impl<M: ExecutionMode> Response<ResponseBody<M>> {
 
     /// Drain an intermediate response for connection reuse without retaining
     /// its payload. Observers only need the number of discarded bytes.
-    pub(crate) async fn discard_body(self) -> Result<u64, AioductError> {
-        let mut body = self.into_body();
+    pub(crate) async fn discard_body(&mut self) -> Result<u64, AioductError> {
+        let body = self.inner.body_mut();
         let mut bytes = 0u64;
         while let Some(frame) = body.frame().await {
             if let Some(data) = frame?.data_ref() {
@@ -68,7 +68,7 @@ mod tests {
             })
         });
         let body = crate::body::box_send_body(StreamBody::new(futures_util::stream::iter(frames)));
-        let response: Response = Response::from_boxed(
+        let mut response: Response = Response::from_boxed(
             http::Response::new(body),
             "http://example.com/".parse().unwrap(),
         );

@@ -801,3 +801,240 @@ fn h2_extended_connect_retains_scheme_and_path_and_validates_protocol() {
         Err(AioductError::Unsupported(_))
     ));
 }
+
+mod observer_helpers {
+    use std::any::Any;
+    use std::future::Future;
+    use std::io;
+    use std::pin::Pin;
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll};
+
+    use futures_util::FutureExt;
+    use http::{Method, Uri};
+
+    use crate::body::BoxBodySend;
+    use crate::error::AioductError;
+    use crate::observer::{
+        AttemptEvent, AttemptObserver, ConnectionAcquisitionEvent, Interest,
+        NoopConnectionObservation, Observer, RequestInfo, RequestObservation,
+        RequestObservationHandle,
+    };
+    use crate::pool::{H2Body, PooledConnection};
+
+    use super::{
+        observe_connection_acquired, observe_pool_lookup_result, observe_pool_lookup_start,
+        observe_stale_retry,
+    };
+
+    struct NullIo;
+
+    impl hyper::rt::Read for NullIo {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: hyper::rt::ReadBufCursor<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl hyper::rt::Write for NullIo {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct NoopExecutor;
+
+    impl<F: Future + 'static> hyper::rt::Executor<F> for NoopExecutor {
+        fn execute(&self, _fut: F) {}
+    }
+
+    fn sync_h1_conn() -> (PooledConnection<BoxBodySend>, Box<dyn Any>) {
+        let (sender, driver) = hyper::client::conn::http1::handshake::<_, BoxBodySend>(NullIo)
+            .now_or_never()
+            .expect("http1 handshake resolves immediately")
+            .expect("http1 handshake succeeds");
+        (PooledConnection::new_h1(sender), Box::new(driver))
+    }
+
+    fn sync_h2_conn() -> (PooledConnection<BoxBodySend>, Box<dyn Any>) {
+        let (sender, driver) = hyper::client::conn::http2::handshake::<_, _, H2Body<BoxBodySend>>(
+            NoopExecutor,
+            NullIo,
+        )
+        .now_or_never()
+        .expect("http2 handshake resolves immediately")
+        .expect("http2 handshake succeeds");
+        (PooledConnection::new_h2(sender), Box::new(driver))
+    }
+
+    struct LifecycleRecorder {
+        interest: Interest,
+        events: Arc<Mutex<Vec<String>>>,
+    }
+
+    struct LifecycleObservation(Arc<Mutex<Vec<String>>>);
+
+    impl Observer for LifecycleRecorder {
+        type Context = ();
+        type Observation = LifecycleObservation;
+        type ConnectionObservation = NoopConnectionObservation;
+
+        fn begin_connection(&self) -> (Interest, Self::ConnectionObservation) {
+            (Interest::EMPTY, NoopConnectionObservation)
+        }
+
+        fn begin(&self, _: RequestInfo<'_>, _: Option<()>) -> (Interest, Self::Observation) {
+            (self.interest, LifecycleObservation(self.events.clone()))
+        }
+    }
+
+    impl RequestObservation for LifecycleObservation {
+        fn on_attempt(&self, event: &AttemptEvent<'_>) {
+            let entry = match event {
+                AttemptEvent::Failed { attempt, .. } => format!("failed:{attempt}"),
+                AttemptEvent::RetryScheduled {
+                    attempt,
+                    next_attempt,
+                    reason,
+                    ..
+                } => format!("retry:{attempt}->{next_attempt}:{reason:?}"),
+                _ => return,
+            };
+            self.0.lock().unwrap().push(entry);
+        }
+
+        fn on_connection_acquisition(&self, event: &ConnectionAcquisitionEvent<'_>) {
+            let entry = match event {
+                ConnectionAcquisitionEvent::PhaseStarted { phase, .. } => {
+                    format!("start:{phase:?}")
+                }
+                ConnectionAcquisitionEvent::PhaseCompleted { phase, .. } => {
+                    format!("complete:{phase:?}")
+                }
+                ConnectionAcquisitionEvent::PhaseSkipped { phase, reason, .. } => {
+                    format!("skip:{phase:?}:{reason:?}")
+                }
+                ConnectionAcquisitionEvent::PoolLookup { result, .. } => {
+                    format!("lookup:{result:?}")
+                }
+                ConnectionAcquisitionEvent::ConnectionAcquired {
+                    resource, version, ..
+                } => format!("acquired:{resource:?}:{version:?}"),
+                _ => return,
+            };
+            self.0.lock().unwrap().push(entry);
+        }
+    }
+
+    fn make_attempt_observer(
+        interest: Interest,
+    ) -> (
+        RequestObservationHandle,
+        AttemptObserver,
+        Arc<Mutex<Vec<String>>>,
+    ) {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let recorder = LifecycleRecorder {
+            interest,
+            events: events.clone(),
+        };
+        let uri = Uri::from_static("https://example.com/resource");
+        let handle = RequestObservationHandle::new(
+            &recorder,
+            RequestInfo {
+                method: &Method::GET,
+                initial_uri: &uri,
+            },
+            None,
+        )
+        .expect("interest must create observation handle");
+        let observer = handle
+            .attempt_observer()
+            .expect("interest must create attempt observer");
+        (handle, observer, events)
+    }
+
+    #[test]
+    fn pool_lookup_helpers_emit_expected_events_and_respect_interest() {
+        let (_handle, observer, events) = make_attempt_observer(Interest::CONNECTION_ACQUISITION);
+        observe_pool_lookup_start(false, Some(&observer));
+        observe_pool_lookup_result(false, false, Some(&observer));
+        observe_pool_lookup_start(true, Some(&observer));
+        observe_pool_lookup_result(true, true, Some(&observer));
+        observe_pool_lookup_start(true, Some(&observer));
+        observe_pool_lookup_result(true, false, Some(&observer));
+        observe_pool_lookup_start(true, None);
+        observe_pool_lookup_result(true, true, None);
+
+        let (_disabled_handle, disabled, disabled_events) =
+            make_attempt_observer(Interest::ATTEMPT);
+        observe_pool_lookup_start(false, Some(&disabled));
+        observe_pool_lookup_start(true, Some(&disabled));
+        observe_pool_lookup_result(true, true, Some(&disabled));
+        assert!(disabled_events.lock().unwrap().is_empty());
+
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                "skip:PoolLookup:BypassedByConfiguration",
+                "start:PoolLookup",
+                "complete:PoolLookup",
+                "lookup:Hit",
+                "start:PoolLookup",
+                "complete:PoolLookup",
+                "lookup:Miss",
+            ]
+        );
+    }
+
+    #[test]
+    fn observe_connection_acquired_and_stale_retry_emit_expected_events() {
+        let (h1_conn, _h1_driver) = sync_h1_conn();
+        let (h2_conn, _h2_driver) = sync_h2_conn();
+        let (_handle, observer, events) = make_attempt_observer(Interest::CONNECTION_ACQUISITION);
+        let (_disabled_handle, disabled, disabled_events) =
+            make_attempt_observer(Interest::ATTEMPT);
+        observe_connection_acquired(&h1_conn, Some(&observer));
+        observe_connection_acquired(&h2_conn, Some(&observer));
+        observe_connection_acquired(&h1_conn, Some(&disabled));
+        observe_connection_acquired(&h2_conn, None);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["acquired:Connection:HTTP/1.1", "acquired:Stream:HTTP/2.0"]
+        );
+        assert!(disabled_events.lock().unwrap().is_empty());
+
+        let (attempt_handle, attempt_observer, attempt_events) =
+            make_attempt_observer(Interest::ATTEMPT);
+        let counter = attempt_handle.attempt_counter().unwrap();
+        assert_eq!(counter.started(), 1);
+        let stale_err = AioductError::Io(io::Error::new(io::ErrorKind::ConnectionReset, "stale"));
+        observe_stale_retry(&stale_err, Some(&attempt_observer));
+        observe_stale_retry(&stale_err, None);
+        assert_eq!(
+            *attempt_events.lock().unwrap(),
+            vec!["failed:1", "retry:1->2:StaleConnection"]
+        );
+
+        let (_acq_handle, acq_observer, acq_events) =
+            make_attempt_observer(Interest::CONNECTION_ACQUISITION);
+        observe_stale_retry(&stale_err, Some(&acq_observer));
+        assert!(acq_events.lock().unwrap().is_empty());
+    }
+}

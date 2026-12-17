@@ -1,5 +1,4 @@
 use std::any::Any;
-use std::cell::RefCell;
 use std::collections::HashSet;
 use std::future::Future;
 use std::io;
@@ -20,9 +19,7 @@ use super::super::dispatch_machine::{
     DirectConnectAction, DirectConnectComplete, DirectConnectEvent, DirectConnectMachine,
     DirectDialTarget, DirectOriginProtocol, DispatchMode, DispatchRouteInput, DispatchRoutePlan,
     FreshSendDecision, PooledSendContext, PooledSendDecision, ProxyPlan, capture_fresh_replay_head,
-    classify_fresh_send_result, classify_pooled_send_result, configure_tcp_socket,
-    finalize_direct_connection, observe_connection_acquired, observe_pool_lookup_result,
-    observe_pool_lookup_start,
+    classify_fresh_send_result, classify_pooled_send_result, finalize_direct_connection,
 };
 use super::super::h2_peer_settings::H2PeerSettingsRequirement;
 use super::super::replay::{ReplayReason, RequestReplayPolicy, StaleReplayBudget};
@@ -33,18 +30,15 @@ use crate::body::BoxBodySend;
 use crate::decompress::AcceptEncoding;
 use crate::error::AioductError;
 use crate::h2c_probe::{H2cProbeAction, H2cProbeCache, H2cProbeKey};
-use crate::observer::{
-    AttemptDispatchObserver, ConnectionAcquisitionPhase, ConnectionAcquisitionResource,
-    ConnectionAssociation, PhaseSkipReason, PoolLookupResult, RetryReason,
-};
+use crate::mode::SendMode;
 use crate::pool::{
     ConnectionPool, H2Body, PoolKey, PooledConnection, ProtocolHint, ProxyRoute, RejectedAlias,
 };
 use crate::proxy::{ProxyChain, ProxyConfig};
 use crate::redirect::RedirectPolicy;
 use crate::response::Response;
+use crate::runtime::RuntimeCompletion;
 use crate::runtime::task_group::TaskGroup;
-use crate::runtime::{RuntimeCompletion, SocketConfig};
 use crate::timeout::FirstByte;
 use crate::tls::TlsInfo;
 
@@ -156,7 +150,7 @@ where
 struct SyncTestRuntime;
 
 impl RuntimeCompletion for SyncTestRuntime {
-    type Mode = crate::mode::SendMode;
+    type Mode = SendMode;
     type Sleep = <crate::runtime::resolve_plan::TestRuntime as RuntimeCompletion>::Sleep;
 
     fn now() -> std::time::Instant {
@@ -246,139 +240,6 @@ fn make_closed_h2_error(conn: &mut PooledConnection<BoxBodySend>) -> AioductErro
             .map(AioductError::from)
             .expect("closed H2 sender must return error"),
         _ => panic!("expected H2 connection"),
-    }
-}
-
-type KeepaliveCall = (Duration, Option<Duration>, Option<u32>);
-
-struct MockSocketConfig {
-    keepalive_calls: RefCell<Vec<KeepaliveCall>>,
-    fast_open_calls: RefCell<usize>,
-    fail_keepalive: bool,
-    fail_fast_open: bool,
-    #[cfg(target_os = "linux")]
-    bind_device_calls: RefCell<Vec<String>>,
-    #[cfg(target_os = "linux")]
-    fail_bind_device: bool,
-}
-
-impl Default for MockSocketConfig {
-    fn default() -> Self {
-        Self {
-            keepalive_calls: RefCell::new(Vec::new()),
-            fast_open_calls: RefCell::new(0),
-            fail_keepalive: false,
-            fail_fast_open: false,
-            #[cfg(target_os = "linux")]
-            bind_device_calls: RefCell::new(Vec::new()),
-            #[cfg(target_os = "linux")]
-            fail_bind_device: false,
-        }
-    }
-}
-
-impl SocketConfig for MockSocketConfig {
-    fn set_keepalive(
-        &self,
-        time: Duration,
-        interval: Option<Duration>,
-        retries: Option<u32>,
-    ) -> io::Result<()> {
-        self.keepalive_calls
-            .borrow_mut()
-            .push((time, interval, retries));
-        if self.fail_keepalive {
-            return Err(io::Error::other("keepalive failed"));
-        }
-        Ok(())
-    }
-
-    #[cfg(target_os = "linux")]
-    fn bind_device(&self, interface: &str) -> io::Result<()> {
-        self.bind_device_calls
-            .borrow_mut()
-            .push(interface.to_owned());
-        if self.fail_bind_device {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "bind_device failed",
-            ));
-        }
-        Ok(())
-    }
-
-    fn set_fast_open(&self) -> io::Result<()> {
-        *self.fast_open_calls.borrow_mut() += 1;
-        if self.fail_fast_open {
-            return Err(io::Error::other("tfo unsupported"));
-        }
-        Ok(())
-    }
-}
-
-struct RecordingDispatchObserver {
-    enabled: bool,
-    events: RefCell<Vec<String>>,
-}
-
-impl Default for RecordingDispatchObserver {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            events: RefCell::new(Vec::new()),
-        }
-    }
-}
-
-impl RecordingDispatchObserver {
-    fn disabled() -> Self {
-        Self {
-            enabled: false,
-            events: RefCell::new(Vec::new()),
-        }
-    }
-
-    fn events(&self) -> Vec<String> {
-        self.events.borrow().clone()
-    }
-}
-
-impl AttemptDispatchObserver for RecordingDispatchObserver {
-    fn transport_retry(&self, _error: &AioductError, reason: RetryReason<'_>) {
-        self.events.borrow_mut().push(format!("retry:{reason:?}"));
-    }
-
-    fn acquisition_enabled(&self) -> bool {
-        self.enabled
-    }
-
-    fn acquisition_started(&self, phase: ConnectionAcquisitionPhase) {
-        self.events.borrow_mut().push(format!("start:{phase:?}"));
-    }
-
-    fn acquisition_completed(&self, phase: ConnectionAcquisitionPhase) {
-        self.events.borrow_mut().push(format!("complete:{phase:?}"));
-    }
-
-    fn acquisition_skipped(&self, phase: ConnectionAcquisitionPhase, reason: PhaseSkipReason) {
-        self.events
-            .borrow_mut()
-            .push(format!("skip:{phase:?}:{reason:?}"));
-    }
-
-    fn pool_lookup(&self, result: PoolLookupResult) {
-        self.events.borrow_mut().push(format!("lookup:{result:?}"));
-    }
-
-    fn acquisition_acquired(
-        &self,
-        resource: ConnectionAcquisitionResource,
-        _connection: ConnectionAssociation,
-        version: Version,
-    ) {
-        self.events
-            .borrow_mut()
-            .push(format!("acquired:{resource:?}:{version:?}"));
     }
 }
 
@@ -851,38 +712,6 @@ fn direct_connect_machine_adaptive_h2c_confirm_reject_fallback_and_cached_use_h1
         machine.step(DirectConnectEvent::Dialed(Ok(a4))),
         DirectConnectAction::Finish(Err(AioductError::Other(_)))
     ));
-}
-
-#[test]
-fn dispatch_observer_pool_lookup_helpers_emit_expected_events() {
-    let observer = RecordingDispatchObserver::default();
-    observe_pool_lookup_start(false, &Some(&observer));
-    observe_pool_lookup_result(false, false, &Some(&observer));
-    observe_pool_lookup_start(true, &Some(&observer));
-    observe_pool_lookup_result(true, true, &Some(&observer));
-    observe_pool_lookup_start(true, &Some(&observer));
-    observe_pool_lookup_result(true, false, &Some(&observer));
-    observe_pool_lookup_start(true, &None::<&RecordingDispatchObserver>);
-    observe_pool_lookup_result(true, true, &None::<&RecordingDispatchObserver>);
-
-    let disabled = RecordingDispatchObserver::disabled();
-    observe_pool_lookup_start(false, &Some(&disabled));
-    observe_pool_lookup_start(true, &Some(&disabled));
-    observe_pool_lookup_result(true, true, &Some(&disabled));
-    assert!(disabled.events().is_empty());
-
-    assert_eq!(
-        observer.events(),
-        vec![
-            "skip:PoolLookup:BypassedByConfiguration",
-            "start:PoolLookup",
-            "complete:PoolLookup",
-            "lookup:Hit",
-            "start:PoolLookup",
-            "complete:PoolLookup",
-            "lookup:Miss",
-        ]
-    );
 }
 
 #[test]
@@ -1415,67 +1244,12 @@ fn direct_connect_machine_covers_plaintext_modes_wrong_redial_addr_and_unexpecte
 }
 
 #[test]
-fn dispatch_helpers_cover_observer_acquired_socket_config_finalize_and_fresh_replay_head() {
-    let mut core = empty_core_for::<BoxBodySend>();
+fn dispatch_helpers_cover_finalize_and_fresh_replay_head() {
+    let core = empty_core_for::<BoxBodySend>();
     let remote = addr("192.0.2.50:443");
     let existing = addr("192.0.2.51:443");
-
-    // observe_connection_acquired differentiates H1 Connection vs H2 Stream and honors gating.
     let (mut h1_conn, _h1_driver) = sync_h1_conn();
     let (h2_conn, _h2_exit, _h2_driver) = sync_h2_conn();
-    let observer = RecordingDispatchObserver::default();
-    let disabled = RecordingDispatchObserver::disabled();
-    observe_connection_acquired(&h1_conn, &Some(&observer));
-    observe_connection_acquired(&h2_conn, &Some(&observer));
-    observe_connection_acquired(&h1_conn, &Some(&disabled));
-    observe_connection_acquired(&h2_conn, &None::<&RecordingDispatchObserver>);
-    assert_eq!(
-        observer.events(),
-        vec!["acquired:Connection:HTTP/1.1", "acquired:Stream:HTTP/2.0",]
-    );
-    assert!(disabled.events().is_empty());
-
-    // configure_tcp_socket forwards options, ignores TFO failure, and attaches remote_addr on error.
-    core.tcp_keepalive = Some(Duration::from_secs(30));
-    core.tcp_keepalive_interval = Some(Duration::from_secs(10));
-    core.tcp_keepalive_retries = Some(3);
-    core.tcp_fast_open = true;
-    let ok_sock = MockSocketConfig {
-        fail_fast_open: true,
-        ..Default::default()
-    };
-    configure_tcp_socket(&core, &ok_sock, remote).expect("TFO failure is ignored");
-    assert_eq!(
-        ok_sock.keepalive_calls.borrow().as_slice(),
-        &[(
-            Duration::from_secs(30),
-            Some(Duration::from_secs(10)),
-            Some(3)
-        )]
-    );
-    assert_eq!(*ok_sock.fast_open_calls.borrow(), 1);
-
-    let bad_keepalive = MockSocketConfig {
-        fail_keepalive: true,
-        ..Default::default()
-    };
-    let err = configure_tcp_socket(&core, &bad_keepalive, remote)
-        .expect_err("keepalive failure must propagate");
-    assert_eq!(err.remote_addr(), Some(remote));
-
-    #[cfg(target_os = "linux")]
-    {
-        core.interface = Some("eth0".to_owned());
-        let bad_bind = MockSocketConfig {
-            fail_bind_device: true,
-            ..Default::default()
-        };
-        let err = configure_tcp_socket(&core, &bad_bind, remote)
-            .expect_err("bind_device failure must propagate");
-        assert_eq!(err.remote_addr(), Some(remote));
-        assert_eq!(bad_bind.bind_device_calls.borrow().as_slice(), &["eth0"]);
-        core.interface = None;
-    }
 
     // finalize_direct_connection fills unset remote_addr, preserves existing, and attaches candidate.
     let key = test_pool_key("https://example.com/resource", ProtocolHint::Auto);
@@ -1573,7 +1347,6 @@ fn classify_pooled_send_result_covers_responses_coalesced_421_recovered_and_stal
     let uri: Uri = "https://example.com/resource".parse().unwrap();
     let key = test_pool_key("https://example.com/resource", ProtocolHint::Auto);
     let remote = addr("192.0.2.60:443");
-    let observer = RecordingDispatchObserver::default();
 
     // 1. Ok(200) attaches remote_addr & tls_info without RejectedAlias.
     let (mut h1_conn, _h1_driver) = sync_h1_conn();
@@ -1600,7 +1373,6 @@ fn classify_pooled_send_result_covers_responses_coalesced_421_recovered_and_stal
         None,
         &mut budget,
         &ctx,
-        &Some(&observer),
     )
     .expect("Ok(200)")
     {
@@ -1626,7 +1398,6 @@ fn classify_pooled_send_result_covers_responses_coalesced_421_recovered_and_stal
         None,
         &mut budget,
         &coalesced_ctx,
-        &Some(&observer),
     )
     .expect("coalesced 421")
     {
@@ -1643,7 +1414,6 @@ fn classify_pooled_send_result_covers_responses_coalesced_421_recovered_and_stal
         None,
         &mut budget,
         &coalesced_ctx,
-        &Some(&observer),
     )
     .expect("non-coalesced 421")
     {
@@ -1663,7 +1433,7 @@ fn classify_pooled_send_result_covers_responses_coalesced_421_recovered_and_stal
         ..coalesced_ctx
     };
     let retries_before = core.pool.snapshot().stale_reuse_retries;
-    let decision = classify_pooled_send_result::<_, crate::mode::SendMode, _>(
+    let decision = classify_pooled_send_result::<_, SendMode>(
         &core,
         &mut h1_conn,
         Err(PooledSendError::Recovered {
@@ -1676,7 +1446,6 @@ fn classify_pooled_send_result_covers_responses_coalesced_421_recovered_and_stal
         None,
         &mut budget,
         &oneshot_post_ctx,
-        &Some(&observer),
     )
     .expect("H1 recovered");
     assert!(matches!(
@@ -1693,7 +1462,7 @@ fn classify_pooled_send_result_covers_responses_coalesced_421_recovered_and_stal
     let (mut h2_conn, _h2_exit, _h2_driver) = sync_h2_conn();
     let mut h2_budget = StaleReplayBudget::default();
     let retries_before = core.pool.snapshot().stale_reuse_retries;
-    let decision = classify_pooled_send_result::<_, crate::mode::SendMode, _>(
+    let decision = classify_pooled_send_result::<_, SendMode>(
         &core,
         &mut h2_conn,
         Err(PooledSendError::Recovered {
@@ -1706,13 +1475,12 @@ fn classify_pooled_send_result_covers_responses_coalesced_421_recovered_and_stal
         None,
         &mut h2_budget,
         &coalesced_ctx,
-        &Some(&observer),
     )
     .expect("H2 recovered");
     assert!(matches!(decision, PooledSendDecision::Retry(_)));
     assert_eq!(core.pool.snapshot().stale_reuse_retries, retries_before + 1);
 
-    let err = classify_pooled_send_result::<_, crate::mode::SendMode, _>(
+    let err = classify_pooled_send_result::<_, SendMode>(
         &core,
         &mut h2_conn,
         Err(PooledSendError::Recovered {
@@ -1725,7 +1493,6 @@ fn classify_pooled_send_result_covers_responses_coalesced_421_recovered_and_stal
         None,
         &mut h2_budget,
         &coalesced_ctx,
-        &Some(&observer),
     )
     .err()
     .expect("exhausted H2 budget must fail");
@@ -1739,7 +1506,7 @@ fn classify_pooled_send_result_covers_responses_coalesced_421_recovered_and_stal
     };
     let mut fresh_budget = StaleReplayBudget::default();
     let retries_before = core.pool.snapshot().stale_reuse_retries;
-    let err = classify_pooled_send_result::<_, crate::mode::SendMode, _>(
+    let err = classify_pooled_send_result::<_, SendMode>(
         &core,
         &mut h1_conn,
         Err(PooledSendError::Recovered {
@@ -1752,22 +1519,20 @@ fn classify_pooled_send_result_covers_responses_coalesced_421_recovered_and_stal
         None,
         &mut fresh_budget,
         &expired_ctx,
-        &Some(&observer),
     )
     .err()
     .expect("expired recovery deadline must fail");
     assert!(matches!(err, AioductError::Timeout));
     assert_eq!(core.pool.snapshot().stale_reuse_retries, retries_before);
 
-    // 6. Stale IO failure on H1 + replayable GET emits StaleConnection retry and RebuildAndRetry.
+    // 6. Stale IO failure on H1 + replayable GET returns RebuildAndRetry with the stale error.
     let saved_get = ReplayableRequestHead::capture(&make_send_request(
         Method::GET,
         "https://example.com/resource",
     ));
     let mut stale_budget = StaleReplayBudget::default();
-    let stale_observer = RecordingDispatchObserver::default();
     let retries_before = core.pool.snapshot().stale_reuse_retries;
-    let decision = classify_pooled_send_result::<_, crate::mode::SendMode, _>(
+    let decision = classify_pooled_send_result::<_, SendMode>(
         &core,
         &mut h1_conn,
         Err(PooledSendError::Failed(AioductError::Io(io::Error::new(
@@ -1777,18 +1542,17 @@ fn classify_pooled_send_result_covers_responses_coalesced_421_recovered_and_stal
         Some(saved_get),
         &mut stale_budget,
         &coalesced_ctx,
-        &Some(&stale_observer),
     )
     .expect("stale H1 GET retries");
     assert!(matches!(
         decision,
         PooledSendDecision::RebuildAndRetry {
             return_as_retry: false,
+            stale_error: AioductError::Io(_),
             ..
         }
     ));
     assert_eq!(core.pool.snapshot().stale_reuse_retries, retries_before + 1);
-    assert_eq!(stale_observer.events(), vec!["retry:StaleConnection"]);
 
     // 7. Stale H2 failure on non-idempotent POST is denied and retires the shared H2 transport.
     let post_key = test_pool_key("https://example.com/resource", ProtocolHint::Http2);
@@ -1807,15 +1571,13 @@ fn classify_pooled_send_result_covers_responses_coalesced_421_recovered_and_stal
         "https://example.com/resource",
     ));
     let mut post_budget = StaleReplayBudget::default();
-    let post_observer = RecordingDispatchObserver::default();
-    let err = classify_pooled_send_result::<_, crate::mode::SendMode, _>(
+    let err = classify_pooled_send_result::<_, SendMode>(
         &core,
         &mut h2_goaway_conn,
         Err(PooledSendError::Failed(goaway_err)),
         Some(saved_post),
         &mut post_budget,
         &post_ctx,
-        &Some(&post_observer),
     )
     .err()
     .expect("ambiguous POST retry must be denied");
@@ -1825,7 +1587,6 @@ fn classify_pooled_send_result_covers_responses_coalesced_421_recovered_and_stal
         "denied POST GOAWAY must retire shared H2 transport from pool"
     );
     assert_eq!(post_budget.reason(), None);
-    assert!(post_observer.events().is_empty());
 }
 
 #[test]
@@ -1882,7 +1643,7 @@ fn classify_fresh_send_result_covers_probe_confirmation_goaway_and_fatal_h2_evic
         }
         H2cProbeAction::UseH1 => panic!("expected Probe"),
     };
-    let err = classify_fresh_send_result::<_, crate::mode::SendMode>(
+    let err = classify_fresh_send_result::<_, SendMode>(
         &core,
         &mut h1_conn,
         Err(AioductError::Timeout),
@@ -1903,7 +1664,7 @@ fn classify_fresh_send_result_covers_probe_confirmation_goaway_and_fatal_h2_evic
     let goaway_err = make_closed_h2_error(&mut h2_goaway);
     let saved_get =
         ReplayableRequestHead::capture(&make_send_request(Method::GET, "https://fresh.example/"));
-    let recovery = match classify_fresh_send_result::<_, crate::mode::SendMode>(
+    let recovery = match classify_fresh_send_result::<_, SendMode>(
         &core,
         &mut h2_goaway,
         Err(goaway_err),
@@ -1940,15 +1701,10 @@ fn classify_fresh_send_result_covers_probe_confirmation_goaway_and_fatal_h2_evic
     let (mut h2_fatal, _notify_fatal) = core.share_multiplex(&key_fatal, h2_fatal, true);
     drop(h2_driver_fatal);
     let fatal_err = make_closed_h2_error(&mut h2_fatal);
-    let err = classify_fresh_send_result::<_, crate::mode::SendMode>(
-        &core,
-        &mut h2_fatal,
-        Err(fatal_err),
-        None,
-        None,
-    )
-    .err()
-    .expect("fatal non-GOAWAY fresh H2 error propagates");
+    let err =
+        classify_fresh_send_result::<_, SendMode>(&core, &mut h2_fatal, Err(fatal_err), None, None)
+            .err()
+            .expect("fatal non-GOAWAY fresh H2 error propagates");
     assert!(matches!(err, AioductError::Hyper(_)));
     assert!(
         core.pool.checkout(&key_fatal).is_none(),
@@ -2015,15 +1771,13 @@ async fn classify_pooled_and_fresh_h2_refused_stream_recovers_without_retiring_c
         first_byte_timeout: None,
     };
     let mut budget = StaleReplayBudget::default();
-    let observer = RecordingDispatchObserver::default();
-    let recovery = match classify_pooled_send_result::<_, crate::mode::SendMode, _>(
+    let recovery = match classify_pooled_send_result::<_, SendMode>(
         &core,
         &mut shared_conn,
         Err(PooledSendError::Failed(err1)),
         Some(saved_post),
         &mut budget,
         &ctx,
-        &Some(&observer),
     )
     .expect("pooled REFUSED_STREAM recovers")
     {
@@ -2063,7 +1817,7 @@ async fn classify_pooled_and_fresh_h2_refused_stream_recovers_without_retiring_c
         Method::POST,
         "https://refused.example/submit",
     ));
-    let recovery2 = match classify_fresh_send_result::<_, crate::mode::SendMode>(
+    let recovery2 = match classify_fresh_send_result::<_, SendMode>(
         &core,
         &mut shared_conn,
         Err(err2),

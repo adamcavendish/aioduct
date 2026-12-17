@@ -15,35 +15,11 @@ use rustls::pki_types::CertificateDer;
 use crate::error::AioductError;
 use crate::http2::Http2Config;
 #[cfg(feature = "rustls")]
-use crate::observer::ConnectionEstablishmentPhase;
-use crate::observer::ConnectionObservationOwner;
-#[cfg(feature = "rustls")]
 use crate::pool::PooledConnection;
 #[cfg(any(feature = "rustls", test))]
 use crate::pool::ProtocolHint;
-use crate::runtime::task_group::TaskGroup;
 #[cfg(feature = "rustls")]
 use crate::tls::{AlpnProtocol, RustlsConnector, TlsInfo, TlsStream};
-
-fn fail_establishment(
-    observation: Option<&ConnectionObservationOwner>,
-    error: AioductError,
-) -> AioductError {
-    if let Some(observation) = observation {
-        observation.establishment_failed(&error);
-    }
-    error
-}
-
-async fn fail_group_establishment(
-    group: &TaskGroup,
-    observation: Option<&ConnectionObservationOwner>,
-    error: AioductError,
-) -> AioductError {
-    group.close();
-    group.drained().await;
-    fail_establishment(observation, error)
-}
 
 fn configure_h2_builder<E: Clone>(executor: E, http2: Option<&Http2Config>) -> http2::Builder<E> {
     let mut builder = http2::Builder::new(executor);
@@ -90,15 +66,9 @@ struct CompletedTlsHandshake {
 fn prepare_tls_connector(
     tls: Option<&RustlsConnector>,
     protocol_hint: ProtocolHint,
-    observation: Option<&ConnectionObservationOwner>,
 ) -> Result<RustlsConnector, AioductError> {
     let mut connector = tls
-        .ok_or_else(|| {
-            fail_establishment(
-                observation,
-                AioductError::Tls("no TLS connector configured".into()),
-            )
-        })?
+        .ok_or_else(|| AioductError::Tls("no TLS connector configured".into()))?
         .clone();
     if let Some(alpn_protocols) = alpn_protocols_for_hint(protocol_hint) {
         connector.config_mut().alpn_protocols = alpn_protocols;
@@ -152,13 +122,12 @@ fn finish_tls_handshake<S>(
     protocol_hint: ProtocolHint,
     tls_duration: Duration,
     peer_chain_capture: PeerChainCapture,
-    observation: Option<&ConnectionObservationOwner>,
 ) -> Result<CompletedTlsHandshake, AioductError> {
     #[cfg(not(feature = "tracing"))]
     let _ = host;
 
     let alpn = RustlsConnector::negotiated_http_protocol(tls_stream.tls_connection())
-        .map_err(|protocol| fail_establishment(observation, unsupported_alpn_error(protocol)))?;
+        .map_err(unsupported_alpn_error)?;
 
     #[cfg(feature = "tracing")]
     tracing::trace!(
@@ -167,12 +136,7 @@ fn finish_tls_handshake<S>(
         "tls.handshake.done",
     );
 
-    let protocol = validate_negotiated_alpn(protocol_hint, alpn)
-        .map_err(|error| fail_establishment(observation, error))?;
-
-    if let Some(observation) = observation {
-        observation.emit_establishment_phase_completed(ConnectionEstablishmentPhase::TlsHandshake);
-    }
+    let protocol = validate_negotiated_alpn(protocol_hint, alpn)?;
 
     let tls_info = Arc::new(tls_stream.tls_info());
     let peer_chain = if protocol == NegotiatedTlsProtocol::Http2
@@ -202,11 +166,8 @@ fn attach_tls_metadata<B>(pooled: &mut PooledConnection<B>, completed: Completed
 }
 
 #[cfg(not(feature = "rustls"))]
-fn fail_tls_feature_missing(observation: Option<&ConnectionObservationOwner>) -> AioductError {
-    fail_establishment(
-        observation,
-        AioductError::Tls("HTTPS requires the `rustls` TLS backend feature".into()),
-    )
+fn tls_feature_missing_error() -> AioductError {
+    AioductError::Tls("HTTPS requires the `rustls` TLS backend feature".into())
 }
 
 #[cfg(test)]
