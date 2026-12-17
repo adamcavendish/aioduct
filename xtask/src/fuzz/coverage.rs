@@ -229,21 +229,36 @@ fn resolve_coverage_binary(
     host_triple: &str,
     target: &str,
 ) -> Result<PathBuf, String> {
-    let candidates = [
-        fuzz_dir
-            .join("target")
-            .join(host_triple)
-            .join("coverage")
-            .join(host_triple)
-            .join("release")
-            .join(target),
-        fuzz_dir
-            .join("target")
-            .join("coverage")
-            .join(host_triple)
-            .join("release")
-            .join(target),
-    ];
+    let mut target_roots = Vec::new();
+    if let Some(cargo_target_dir) = std::env::var_os("CARGO_TARGET_DIR")
+        && !cargo_target_dir.is_empty()
+    {
+        target_roots.push(PathBuf::from(cargo_target_dir));
+    }
+    let workspace_root = fuzz_dir
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    target_roots.push(workspace_root.join("target"));
+    target_roots.push(fuzz_dir.join("target"));
+
+    let mut candidates = Vec::new();
+    for root in target_roots {
+        candidates.push(
+            root.join(host_triple)
+                .join("coverage")
+                .join(host_triple)
+                .join("release")
+                .join(target),
+        );
+        candidates.push(
+            root.join("coverage")
+                .join(host_triple)
+                .join("release")
+                .join(target),
+        );
+    }
+
     for candidate in &candidates {
         if candidate.is_file() {
             return Ok(candidate.clone());
@@ -584,5 +599,22 @@ release: 1.98.0-nightly
         assert!(md.contains("## Fuzz Coverage Summary"));
         assert!(md.contains("| `crates/aioduct/src/sse/mod.rs` | 88.0% (88/100) |"));
         assert!(!md.contains("client/mod.rs"));
+    }
+
+    #[test]
+    fn resolves_coverage_binary_from_workspace_root_target_dir() {
+        let guard = TempDirGuard::create("cov-bin-path").unwrap();
+        let fuzz_dir = guard.path().join("fuzz");
+        fs::create_dir_all(&fuzz_dir).unwrap();
+        let bin = guard.path().join(
+            "target/x86_64-unknown-linux-gnu/coverage/x86_64-unknown-linux-gnu/release/parse_sse",
+        );
+        fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        fs::write(&bin, b"elf").unwrap();
+
+        assert_eq!(
+            resolve_coverage_binary(&fuzz_dir, "x86_64-unknown-linux-gnu", "parse_sse").unwrap(),
+            bin
+        );
     }
 }
