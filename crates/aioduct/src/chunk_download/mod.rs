@@ -4,6 +4,8 @@ mod validator;
 
 use std::fmt::{self, Debug, Formatter};
 use std::future::Future;
+use std::marker::PhantomData;
+use std::ops::Deref;
 
 use bytes::Bytes;
 use http::header::{ACCEPT_RANGES, CONTENT_RANGE};
@@ -15,7 +17,7 @@ use crate::content_range::{ContentRange, is_multipart_byteranges};
 use crate::decompress::parse_content_encodings;
 use crate::error::AioductError;
 use crate::message_framing::parse_content_length;
-use crate::mode::{EngineMode, ExecutionMode, SendMode};
+use crate::mode::{ChunkDownloadMode, ExecutionMode, SendMode};
 use crate::observer::NoopObserver;
 use crate::response::Response;
 use crate::retry::RetryConfig;
@@ -53,19 +55,84 @@ pub struct ChunkDownloadResult {
     pub data: Bytes,
 }
 
-/// Parallel range-request downloader parameterized by [`ExecutionMode`].
+/// Supplies an [`HttpEngine`] lease for each request issued by [`ChunkDownload`].
 ///
-/// Created via [`HttpEngine::chunk_download`]. Uses [`SendMode`] by default
-/// (`TokioClient`, `SmolClient`) and [`LocalMode`](crate::LocalMode) on
-/// completion-based runtimes (`CompioClient`).
-#[must_use = "a ChunkDownload does nothing unless you call `.download()` or `.download_into()`"]
-pub struct ChunkDownload<R, C, O = NoopObserver, M: ExecutionMode = SendMode> {
-    client: HttpEngine<R, C, O, M>,
-    url: String,
-    config: DownloadConfig,
+/// Single-engine downloads use [`HttpEngine`] itself as the provider. Sharded or
+/// multi-worker clients can implement this trait to route each probe, byte-range
+/// part, prefix continuation, and body-read retry onto the least-loaded healthy
+/// engine while keeping the checked-out lease alive until the response body
+/// finishes, fails, or is dropped.
+///
+/// All engines supplied by a provider should share uniform decompression
+/// (`Accept-Encoding`) and default retry configuration; the downloader snapshots
+/// those defaults from the first checked-out engine.
+pub trait ChunkEngineProvider<R, C, O = NoopObserver, M: ExecutionMode = SendMode> {
+    /// Lease guard dereferencing to the selected [`HttpEngine`].
+    ///
+    /// Dropped automatically when the response body reaches end-of-stream,
+    /// encounters an error, or is dropped before completion.
+    type Lease: Deref<Target = HttpEngine<R, C, O, M>>;
+
+    /// Check out an [`HttpEngine`] lease for the next probe or range request.
+    fn checkout(&self) -> Result<Self::Lease, AioductError>;
 }
 
-impl<R, C, O, M: ExecutionMode> Debug for ChunkDownload<R, C, O, M> {
+/// Trivial [`ChunkEngineProvider::Lease`] returned when a single [`HttpEngine`]
+/// acts directly as a [`ChunkEngineProvider`].
+#[repr(transparent)]
+pub struct EngineLease<R, C, O = NoopObserver, M: ExecutionMode = SendMode>(HttpEngine<R, C, O, M>);
+
+impl<R, C, O, M: ExecutionMode> Debug for EngineLease<R, C, O, M> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("EngineLease").finish_non_exhaustive()
+    }
+}
+
+impl<R, C, O, M: ExecutionMode> Deref for EngineLease<R, C, O, M> {
+    type Target = HttpEngine<R, C, O, M>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<R, C: Clone, O, M: ExecutionMode> ChunkEngineProvider<R, C, O, M> for HttpEngine<R, C, O, M> {
+    type Lease = EngineLease<R, C, O, M>;
+
+    #[inline]
+    fn checkout(&self) -> Result<Self::Lease, AioductError> {
+        Ok(EngineLease(self.clone()))
+    }
+}
+
+type ChunkDownloadMarker<R, C, O, M> = PhantomData<(
+    fn() -> (R, C, O),
+    <M as crate::mode::sealed::Sealed>::ModeMarker,
+)>;
+
+/// Parallel range-request downloader parameterized by [`ExecutionMode`] and
+/// [`ChunkEngineProvider`].
+///
+/// Created via [`HttpEngine::chunk_download`] for single-engine downloads or
+/// [`ChunkDownload::from_provider`] for sharded/multi-engine providers. Uses
+/// [`SendMode`] by default (`TokioClient`, `SmolClient`) and
+/// [`LocalMode`](crate::LocalMode) on completion-based runtimes (`CompioClient`).
+#[must_use = "a ChunkDownload does nothing unless you call `.download()` or `.download_into()`"]
+pub struct ChunkDownload<
+    R,
+    C,
+    O = NoopObserver,
+    M: ExecutionMode = SendMode,
+    P = HttpEngine<R, C, O, M>,
+> {
+    provider: P,
+    url: String,
+    config: DownloadConfig,
+    _marker: ChunkDownloadMarker<R, C, O, M>,
+}
+
+impl<R, C, O, M: ExecutionMode, P> Debug for ChunkDownload<R, C, O, M, P> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("ChunkDownload")
             .field("url", &self.url)
@@ -82,9 +149,29 @@ impl<R, C, O, M: ExecutionMode> Debug for ChunkDownload<R, C, O, M> {
 impl<R, C, O, M: ExecutionMode> ChunkDownload<R, C, O, M> {
     pub(crate) fn new(client: HttpEngine<R, C, O, M>, url: String) -> Self {
         Self {
-            client,
+            provider: client,
             url,
             config: DownloadConfig::default(),
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<R, C, O, M: ExecutionMode, P> ChunkDownload<R, C, O, M, P> {
+    /// Create a parallel chunk downloader backed by a custom [`ChunkEngineProvider`].
+    ///
+    /// Each probe, range request, prefix continuation, and body-read retry checks
+    /// out a lease from `provider` and retains it until the response body reaches
+    /// end-of-stream, fails, or is dropped.
+    pub fn from_provider(provider: P, url: impl Into<String>) -> Self
+    where
+        P: ChunkEngineProvider<R, C, O, M>,
+    {
+        Self {
+            provider,
+            url: url.into(),
+            config: DownloadConfig::default(),
+            _marker: PhantomData,
         }
     }
 
@@ -201,7 +288,7 @@ impl<R, C, O, M: ExecutionMode> ChunkDownload<R, C, O, M> {
     ///   [`AioductError::Status`] on non-2xx terminal responses.
     pub fn download_into(self, out: &mut Vec<u8>) -> impl Future<Output = Result<u64, AioductError>>
     where
-        M: EngineMode<R, C, O>,
+        M: ChunkDownloadMode<R, C, O, P>,
     {
         M::chunk_download_into(self, out)
     }
@@ -213,7 +300,7 @@ impl<R, C, O, M: ExecutionMode> ChunkDownload<R, C, O, M> {
     /// transferring ownership into [`Bytes`] without an extra copy.
     pub fn download(self) -> impl Future<Output = Result<ChunkDownloadResult, AioductError>>
     where
-        M: EngineMode<R, C, O>,
+        M: ChunkDownloadMode<R, C, O, P>,
     {
         M::chunk_download(self)
     }

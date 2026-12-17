@@ -1,11 +1,15 @@
 use std::future::Future;
+use std::marker::PhantomData;
 use std::pin::Pin;
+use std::sync::OnceLock;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
 use http::header::{IF_RANGE, RANGE};
+use http_body::{Body, Frame, SizeHint};
 
-use crate::client::{HttpEngine, HttpEngineLocal, HttpEngineSend};
+use crate::client::HttpEngine;
 use crate::decompress::AcceptEncoding;
 use crate::error::AioductError;
 use crate::mode::{ExecutionMode, LocalMode, SendMode};
@@ -16,7 +20,83 @@ use crate::retry::RetryConfig;
 use crate::runtime::{ConnectorLocal, ConnectorSend, RuntimeLocal, RuntimePoll};
 
 use super::engine::{DownloadTransport, GetOptions, run_download_into};
-use super::{ChunkDownload, ChunkDownloadResult};
+use super::{ChunkDownload, ChunkDownloadResult, ChunkEngineProvider};
+
+type EngineTypeMarker<R, C, O> = PhantomData<fn() -> (R, C, O)>;
+
+struct ProviderPolicy {
+    accept_encoding: AcceptEncoding,
+    default_retry: Option<RetryConfig>,
+}
+
+#[derive(Default)]
+struct PolicyCache(OnceLock<ProviderPolicy>);
+
+impl PolicyCache {
+    fn record_from_engine<R, C, O, M: ExecutionMode>(&self, engine: &HttpEngine<R, C, O, M>) {
+        let _ = self.0.get_or_init(|| ProviderPolicy {
+            accept_encoding: engine.core.accept_encoding.clone(),
+            default_retry: engine.core.retry.clone(),
+        });
+    }
+
+    fn accept_encoding(&self) -> AcceptEncoding {
+        self.0
+            .get()
+            .map_or_else(AcceptEncoding::default, |p| p.accept_encoding.clone())
+    }
+
+    fn default_retry(&self) -> Option<&RetryConfig> {
+        self.0.get().and_then(|p| p.default_retry.as_ref())
+    }
+}
+
+pin_project_lite::pin_project! {
+    /// Response body wrapper that retains a checked-out [`ChunkEngineProvider::Lease`]
+    /// until the body reaches end-of-stream, encounters an error, or is dropped.
+    pub(super) struct LeasedBody<B, L> {
+        #[pin]
+        body: B,
+        lease: Option<L>,
+    }
+}
+
+impl<B, L> LeasedBody<B, L> {
+    fn new(body: B, lease: L) -> Self {
+        Self {
+            body,
+            lease: Some(lease),
+        }
+    }
+}
+
+impl<B, L> Body for LeasedBody<B, L>
+where
+    B: Body,
+{
+    type Data = B::Data;
+    type Error = B::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.project();
+        let poll = this.body.poll_frame(cx);
+        if matches!(poll, Poll::Ready(None | Some(Err(_)))) {
+            *this.lease = None;
+        }
+        poll
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
+}
 
 fn build_head_request<'a, R, C, O: Observer, M: ExecutionMode>(
     client: &'a HttpEngine<R, C, O, M>,
@@ -67,17 +147,54 @@ fn build_get_request<'a, R, C, O: Observer, M: ExecutionMode>(
 
 // ── SendMode (RuntimePoll + ConnectorSend) ───────────────────────────────────
 
-type SendRequestFut<'a> = Pin<Box<dyn Future<Output = Result<Response, AioductError>> + Send + 'a>>;
+type SendRequestFut<'a, L> = Pin<
+    Box<
+        dyn Future<Output = Result<Response<LeasedBody<ResponseBody, L>>, AioductError>>
+            + Send
+            + 'a,
+    >,
+>;
 
-struct SendTransport<R: RuntimePoll, C: ConnectorSend, O> {
-    client: HttpEngineSend<R, C, O>,
+struct SendTransport<R: RuntimePoll, C: ConnectorSend, O, P> {
+    provider: P,
+    policy: PolicyCache,
+    _marker: EngineTypeMarker<R, C, O>,
 }
 
-impl<R: RuntimePoll, C: ConnectorSend, O: Observer> DownloadTransport for SendTransport<R, C, O> {
-    type Body = ResponseBody;
+impl<R, C, O, P> SendTransport<R, C, O, P>
+where
+    R: RuntimePoll,
+    C: ConnectorSend,
+    O: Observer,
+    P: ChunkEngineProvider<R, C, O, SendMode> + Send + Sync,
+{
+    fn new(provider: P) -> Self {
+        Self {
+            provider,
+            policy: PolicyCache::default(),
+            _marker: PhantomData,
+        }
+    }
+
+    fn checkout(&self) -> Result<P::Lease, AioductError> {
+        let lease = self.provider.checkout()?;
+        self.policy.record_from_engine(&lease);
+        Ok(lease)
+    }
+}
+
+impl<R, C, O, P> DownloadTransport for SendTransport<R, C, O, P>
+where
+    R: RuntimePoll,
+    C: ConnectorSend,
+    O: Observer,
+    P: ChunkEngineProvider<R, C, O, SendMode> + Send + Sync,
+    P::Lease: Send + 'static,
+{
+    type Body = LeasedBody<ResponseBody, P::Lease>;
     type Sleep = crate::runtime::time::DeadlineSleep<R>;
     type RequestFut<'a>
-        = SendRequestFut<'a>
+        = SendRequestFut<'a, P::Lease>
     where
         Self: 'a;
 
@@ -86,7 +203,11 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> DownloadTransport for SendTr
         url: &'a str,
         retry: Option<&'a RetryConfig>,
     ) -> Self::RequestFut<'a> {
-        Box::pin(async move { build_head_request(&self.client, url, retry)?.send().await })
+        Box::pin(async move {
+            let lease = self.checkout()?;
+            let resp = build_head_request(&*lease, url, retry)?.send().await?;
+            Ok(resp.map_body(move |body| LeasedBody::new(body, lease)))
+        })
     }
 
     fn send_get<'a>(
@@ -97,9 +218,11 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> DownloadTransport for SendTr
         attempt: &'a mut u32,
     ) -> Self::RequestFut<'a> {
         Box::pin(async move {
-            build_get_request(&self.client, url, opts, retry)?
+            let lease = self.checkout()?;
+            let resp = build_get_request(&*lease, url, opts, retry)?
                 .send_inner(Some(attempt))
-                .await
+                .await?;
+            Ok(resp.map_body(move |body| LeasedBody::new(body, lease)))
         })
     }
 
@@ -107,23 +230,28 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> DownloadTransport for SendTr
         crate::runtime::time::DeadlineSleep::after(duration)
     }
 
-    fn accept_encoding(&self) -> &AcceptEncoding {
-        &self.client.core.accept_encoding
+    fn accept_encoding(&self) -> AcceptEncoding {
+        self.policy.accept_encoding()
     }
 
-    fn default_retry(&self) -> Option<RetryConfig> {
-        self.client.core.retry.clone()
+    fn default_retry(&self) -> Option<&RetryConfig> {
+        self.policy.default_retry()
     }
 }
 
-impl<R: RuntimePoll, C: ConnectorSend, O: Observer> ChunkDownload<R, C, O, SendMode> {
+impl<R, C, O, P> ChunkDownload<R, C, O, SendMode, P>
+where
+    R: RuntimePoll,
+    C: ConnectorSend,
+    O: Observer,
+    P: ChunkEngineProvider<R, C, O, SendMode> + Send + Sync,
+    P::Lease: Send + 'static,
+{
     pub(crate) async fn download_into_send_inner(
         self,
         out: &mut Vec<u8>,
     ) -> Result<u64, AioductError> {
-        let transport = SendTransport {
-            client: self.client,
-        };
+        let transport = SendTransport::new(self.provider);
         run_download_into(&transport, &self.url, &self.config, out).await
     }
 
@@ -139,20 +267,53 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> ChunkDownload<R, C, O, SendM
 
 // ── LocalMode (RuntimeLocal + ConnectorLocal) ────────────────────────────────
 
-type LocalRequestFut<'a> =
-    Pin<Box<dyn Future<Output = Result<Response<ResponseBody<LocalMode>>, AioductError>> + 'a>>;
+type LocalRequestFut<'a, L> = Pin<
+    Box<
+        dyn Future<Output = Result<Response<LeasedBody<ResponseBody<LocalMode>, L>>, AioductError>>
+            + 'a,
+    >,
+>;
 
-struct LocalTransport<R: RuntimeLocal, C: ConnectorLocal + Clone, O> {
-    client: HttpEngineLocal<R, C, O>,
+struct LocalTransport<R: RuntimeLocal, C: ConnectorLocal + Clone, O, P> {
+    provider: P,
+    policy: PolicyCache,
+    _marker: EngineTypeMarker<R, C, O>,
 }
 
-impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> DownloadTransport
-    for LocalTransport<R, C, O>
+impl<R, C, O, P> LocalTransport<R, C, O, P>
+where
+    R: RuntimeLocal,
+    C: ConnectorLocal + Clone,
+    O: Observer,
+    P: ChunkEngineProvider<R, C, O, LocalMode>,
 {
-    type Body = ResponseBody<LocalMode>;
+    fn new(provider: P) -> Self {
+        Self {
+            provider,
+            policy: PolicyCache::default(),
+            _marker: PhantomData,
+        }
+    }
+
+    fn checkout(&self) -> Result<P::Lease, AioductError> {
+        let lease = self.provider.checkout()?;
+        self.policy.record_from_engine(&lease);
+        Ok(lease)
+    }
+}
+
+impl<R, C, O, P> DownloadTransport for LocalTransport<R, C, O, P>
+where
+    R: RuntimeLocal,
+    C: ConnectorLocal + Clone,
+    O: Observer,
+    P: ChunkEngineProvider<R, C, O, LocalMode>,
+    P::Lease: 'static,
+{
+    type Body = LeasedBody<ResponseBody<LocalMode>, P::Lease>;
     type Sleep = crate::runtime::time::DeadlineSleep<R>;
     type RequestFut<'a>
-        = LocalRequestFut<'a>
+        = LocalRequestFut<'a, P::Lease>
     where
         Self: 'a;
 
@@ -161,7 +322,11 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> DownloadTransport
         url: &'a str,
         retry: Option<&'a RetryConfig>,
     ) -> Self::RequestFut<'a> {
-        Box::pin(async move { build_head_request(&self.client, url, retry)?.send().await })
+        Box::pin(async move {
+            let lease = self.checkout()?;
+            let resp = build_head_request(&*lease, url, retry)?.send().await?;
+            Ok(resp.map_body(move |body| LeasedBody::new(body, lease)))
+        })
     }
 
     fn send_get<'a>(
@@ -172,9 +337,11 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> DownloadTransport
         attempt: &'a mut u32,
     ) -> Self::RequestFut<'a> {
         Box::pin(async move {
-            build_get_request(&self.client, url, opts, retry)?
+            let lease = self.checkout()?;
+            let resp = build_get_request(&*lease, url, opts, retry)?
                 .send_inner(Some(attempt))
-                .await
+                .await?;
+            Ok(resp.map_body(move |body| LeasedBody::new(body, lease)))
         })
     }
 
@@ -182,23 +349,28 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> DownloadTransport
         crate::runtime::time::DeadlineSleep::after(duration)
     }
 
-    fn accept_encoding(&self) -> &AcceptEncoding {
-        &self.client.core.accept_encoding
+    fn accept_encoding(&self) -> AcceptEncoding {
+        self.policy.accept_encoding()
     }
 
-    fn default_retry(&self) -> Option<RetryConfig> {
-        self.client.core.retry.clone()
+    fn default_retry(&self) -> Option<&RetryConfig> {
+        self.policy.default_retry()
     }
 }
 
-impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> ChunkDownload<R, C, O, LocalMode> {
+impl<R, C, O, P> ChunkDownload<R, C, O, LocalMode, P>
+where
+    R: RuntimeLocal,
+    C: ConnectorLocal + Clone,
+    O: Observer,
+    P: ChunkEngineProvider<R, C, O, LocalMode>,
+    P::Lease: 'static,
+{
     pub(crate) async fn download_into_local_inner(
         self,
         out: &mut Vec<u8>,
     ) -> Result<u64, AioductError> {
-        let transport = LocalTransport {
-            client: self.client,
-        };
+        let transport = LocalTransport::new(self.provider);
         run_download_into(&transport, &self.url, &self.config, out).await
     }
 
@@ -214,6 +386,15 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> ChunkDownload<R, C
 
 #[cfg(all(test, feature = "tokio"))]
 mod tests_send {
+    use std::ops::Deref;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll, Waker};
+
+    use http_body_util::Full;
+
+    use crate::client::HttpEngineSend;
+    use crate::observer::NoopObserver;
     use crate::runtime::TokioRuntime;
     use crate::runtime::tokio_rt::TcpConnector;
 
@@ -288,10 +469,127 @@ mod tests_send {
         let mut buf = Vec::new();
         assert_generic_send(client, &mut buf);
     }
+
+    #[test]
+    fn custom_provider_download_futures_are_send_and_leased_body_releases_on_end_and_drop() {
+        struct LeaseGuard {
+            engine: HttpEngineSend<TokioRuntime, TcpConnector>,
+            active: Arc<AtomicUsize>,
+        }
+
+        impl Deref for LeaseGuard {
+            type Target = HttpEngineSend<TokioRuntime, TcpConnector>;
+
+            fn deref(&self) -> &Self::Target {
+                &self.engine
+            }
+        }
+
+        impl Drop for LeaseGuard {
+            fn drop(&mut self) {
+                self.active.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+
+        struct CountingProvider {
+            engine: HttpEngineSend<TokioRuntime, TcpConnector>,
+            active: Arc<AtomicUsize>,
+        }
+
+        impl ChunkEngineProvider<TokioRuntime, TcpConnector, NoopObserver, SendMode> for CountingProvider {
+            type Lease = LeaseGuard;
+
+            fn checkout(&self) -> Result<Self::Lease, AioductError> {
+                self.active.fetch_add(1, Ordering::Relaxed);
+                Ok(LeaseGuard {
+                    engine: self.engine.clone(),
+                    active: Arc::clone(&self.active),
+                })
+            }
+        }
+
+        fn assert_send<T: Send>(_: T) {}
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let provider = CountingProvider {
+            engine: HttpEngineSend::<TokioRuntime, TcpConnector>::new(),
+            active: Arc::clone(&active),
+        };
+        let mut buf = Vec::new();
+        assert_send(ChunkDownload::from_provider(provider, "http://example.com/file").download());
+        let provider2 = CountingProvider {
+            engine: HttpEngineSend::<TokioRuntime, TcpConnector>::new(),
+            active: Arc::clone(&active),
+        };
+        assert_send(
+            ChunkDownload::from_provider(provider2, "http://example.com/file")
+                .download_into(&mut buf),
+        );
+
+        // Verify LeasedBody retains its lease until EOF and also releases on early drop.
+        let engine = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+        active.fetch_add(1, Ordering::Relaxed);
+        let lease = LeaseGuard {
+            engine: engine.clone(),
+            active: Arc::clone(&active),
+        };
+        let mut body = LeasedBody::new(Full::new(Bytes::from_static(b"hello")), lease);
+        assert_eq!(active.load(Ordering::Relaxed), 1);
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        assert!(matches!(
+            Pin::new(&mut body).poll_frame(&mut cx),
+            Poll::Ready(Some(Ok(_)))
+        ));
+        assert_eq!(active.load(Ordering::Relaxed), 1);
+        assert!(matches!(
+            Pin::new(&mut body).poll_frame(&mut cx),
+            Poll::Ready(None)
+        ));
+        assert_eq!(active.load(Ordering::Relaxed), 0);
+
+        active.fetch_add(1, Ordering::Relaxed);
+        let lease2 = LeaseGuard {
+            engine: engine.clone(),
+            active: Arc::clone(&active),
+        };
+        let body2 = LeasedBody::new(Full::new(Bytes::from_static(b"early-drop")), lease2);
+        assert_eq!(active.load(Ordering::Relaxed), 1);
+        drop(body2);
+        assert_eq!(active.load(Ordering::Relaxed), 0);
+
+        // Verify LeasedBody also releases its lease immediately on a body frame error.
+        struct ErrorBody;
+        impl Body for ErrorBody {
+            type Data = Bytes;
+            type Error = AioductError;
+
+            fn poll_frame(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+                Poll::Ready(Some(Err(AioductError::Other("boom".into()))))
+            }
+        }
+
+        active.fetch_add(1, Ordering::Relaxed);
+        let lease3 = LeaseGuard {
+            engine,
+            active: Arc::clone(&active),
+        };
+        let mut body3 = LeasedBody::new(ErrorBody, lease3);
+        assert_eq!(active.load(Ordering::Relaxed), 1);
+        assert!(matches!(
+            Pin::new(&mut body3).poll_frame(&mut cx),
+            Poll::Ready(Some(Err(_)))
+        ));
+        assert_eq!(active.load(Ordering::Relaxed), 0);
+    }
 }
 
 #[cfg(all(test, feature = "compio"))]
 mod tests_local {
+    use crate::client::HttpEngineLocal;
     use crate::runtime::compio_rt::{CompioRuntime, TcpConnector};
 
     use super::super::{PartSizing, Probe, Validator};

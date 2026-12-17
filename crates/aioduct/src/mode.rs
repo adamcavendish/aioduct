@@ -112,6 +112,11 @@ assert_send::<aioduct::ChunkDownload<(), (), aioduct::NoopObserver, aioduct::Loc
 
 ```compile_fail,E0277
 fn assert_send<T: Send>() {}
+assert_send::<aioduct::ChunkDownload<(), (), aioduct::NoopObserver, aioduct::LocalMode, ()>>();
+```
+
+```compile_fail,E0277
+fn assert_send<T: Send>() {}
 assert_send::<aioduct::ForwardBuilder<'static, (), (), (), aioduct::NoopObserver, aioduct::LocalMode>>();
 ```
 
@@ -833,6 +838,74 @@ pub(crate) mod sealed {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    pub trait ChunkDownloadModeSealed<R, C, O, P>: super::ExecutionMode {
+        fn chunk_download_into(
+            download: crate::chunk_download::ChunkDownload<R, C, O, Self, P>,
+            out: &mut Vec<u8>,
+        ) -> impl std::future::Future<Output = Result<u64, AioductError>>;
+
+        fn chunk_download(
+            download: crate::chunk_download::ChunkDownload<R, C, O, Self, P>,
+        ) -> impl std::future::Future<
+            Output = Result<crate::chunk_download::ChunkDownloadResult, AioductError>,
+        >;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    impl<R, C, O, P> ChunkDownloadModeSealed<R, C, O, P> for super::SendMode
+    where
+        R: crate::runtime::RuntimePoll,
+        C: crate::runtime::ConnectorSend,
+        O: crate::observer::Observer,
+        P: crate::chunk_download::ChunkEngineProvider<R, C, O, super::SendMode> + Send + Sync,
+        P::Lease: Send + 'static,
+    {
+        #[inline]
+        fn chunk_download_into(
+            download: crate::chunk_download::ChunkDownload<R, C, O, Self, P>,
+            out: &mut Vec<u8>,
+        ) -> impl std::future::Future<Output = Result<u64, AioductError>> {
+            download.download_into_send_inner(out)
+        }
+
+        #[inline]
+        fn chunk_download(
+            download: crate::chunk_download::ChunkDownload<R, C, O, Self, P>,
+        ) -> impl std::future::Future<
+            Output = Result<crate::chunk_download::ChunkDownloadResult, AioductError>,
+        > {
+            download.download_send_inner()
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    impl<R, C, O, P> ChunkDownloadModeSealed<R, C, O, P> for super::LocalMode
+    where
+        R: crate::runtime::RuntimeLocal,
+        C: crate::runtime::ConnectorLocal + Clone,
+        O: crate::observer::Observer,
+        P: crate::chunk_download::ChunkEngineProvider<R, C, O, super::LocalMode>,
+        P::Lease: 'static,
+    {
+        #[inline]
+        fn chunk_download_into(
+            download: crate::chunk_download::ChunkDownload<R, C, O, Self, P>,
+            out: &mut Vec<u8>,
+        ) -> impl std::future::Future<Output = Result<u64, AioductError>> {
+            download.download_into_local_inner(out)
+        }
+
+        #[inline]
+        fn chunk_download(
+            download: crate::chunk_download::ChunkDownload<R, C, O, Self, P>,
+        ) -> impl std::future::Future<
+            Output = Result<crate::chunk_download::ChunkDownloadResult, AioductError>,
+        > {
+            download.download_local_inner()
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     pub trait EngineModeSealed<R, C, O>: super::ExecutionMode {
         fn build_engine(
             builder: crate::client::HttpEngineBuilder<R, C, O, Self>,
@@ -848,17 +921,6 @@ pub(crate) mod sealed {
         >
         where
             O: crate::observer::Observer;
-
-        fn chunk_download_into(
-            download: crate::chunk_download::ChunkDownload<R, C, O, Self>,
-            out: &mut Vec<u8>,
-        ) -> impl std::future::Future<Output = Result<u64, AioductError>>;
-
-        fn chunk_download(
-            download: crate::chunk_download::ChunkDownload<R, C, O, Self>,
-        ) -> impl std::future::Future<
-            Output = Result<crate::chunk_download::ChunkDownloadResult, AioductError>,
-        >;
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -886,23 +948,6 @@ pub(crate) mod sealed {
         > {
             request.send_send_inner()
         }
-
-        #[inline]
-        fn chunk_download_into(
-            download: crate::chunk_download::ChunkDownload<R, C, O, Self>,
-            out: &mut Vec<u8>,
-        ) -> impl std::future::Future<Output = Result<u64, AioductError>> {
-            download.download_into_send_inner(out)
-        }
-
-        #[inline]
-        fn chunk_download(
-            download: crate::chunk_download::ChunkDownload<R, C, O, Self>,
-        ) -> impl std::future::Future<
-            Output = Result<crate::chunk_download::ChunkDownloadResult, AioductError>,
-        > {
-            download.download_send_inner()
-        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -929,23 +974,6 @@ pub(crate) mod sealed {
             >,
         > {
             request.send_local_inner()
-        }
-
-        #[inline]
-        fn chunk_download_into(
-            download: crate::chunk_download::ChunkDownload<R, C, O, Self>,
-            out: &mut Vec<u8>,
-        ) -> impl std::future::Future<Output = Result<u64, AioductError>> {
-            download.download_into_local_inner(out)
-        }
-
-        #[inline]
-        fn chunk_download(
-            download: crate::chunk_download::ChunkDownload<R, C, O, Self>,
-        ) -> impl std::future::Future<
-            Output = Result<crate::chunk_download::ChunkDownloadResult, AioductError>,
-        > {
-            download.download_local_inner()
         }
     }
 
@@ -1098,6 +1126,47 @@ pub(crate) mod sealed {
 pub(crate) use sealed::BoxRuntimeBody;
 
 /// Sealed capability trait pairing an [`ExecutionMode`] with a compatible
+/// runtime, connector, observer, and [`ChunkEngineProvider`](crate::ChunkEngineProvider)
+/// for executing [`ChunkDownload`](crate::ChunkDownload) transfers.
+///
+/// Implemented only for:
+/// - [`SendMode`] with `R: RuntimePoll`, `C: ConnectorSend`, `O: Observer`,
+///   `P: ChunkEngineProvider<R, C, O, SendMode> + Send + Sync`, and `P::Lease: Send + 'static`
+/// - [`LocalMode`] with `R: RuntimeLocal`, `C: ConnectorLocal + Clone`, `O: Observer`,
+///   `P: ChunkEngineProvider<R, C, O, LocalMode>`, and `P::Lease: 'static`
+#[cfg(not(target_arch = "wasm32"))]
+pub trait ChunkDownloadMode<
+    R,
+    C,
+    O = crate::observer::NoopObserver,
+    P = crate::client::HttpEngine<R, C, O, Self>,
+>: ExecutionMode + sealed::ChunkDownloadModeSealed<R, C, O, P>
+{
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<R, C, O, P> ChunkDownloadMode<R, C, O, P> for SendMode
+where
+    R: crate::runtime::RuntimePoll,
+    C: crate::runtime::ConnectorSend,
+    O: crate::observer::Observer,
+    P: crate::chunk_download::ChunkEngineProvider<R, C, O, SendMode> + Send + Sync,
+    P::Lease: Send + 'static,
+{
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<R, C, O, P> ChunkDownloadMode<R, C, O, P> for LocalMode
+where
+    R: crate::runtime::RuntimeLocal,
+    C: crate::runtime::ConnectorLocal + Clone,
+    O: crate::observer::Observer,
+    P: crate::chunk_download::ChunkEngineProvider<R, C, O, LocalMode>,
+    P::Lease: 'static,
+{
+}
+
+/// Sealed capability trait pairing an [`ExecutionMode`] with a compatible
 /// runtime, connector, and observer for building [`HttpEngine`](crate::HttpEngine),
 /// sending [`RequestBuilder`](crate::RequestBuilder) requests, and executing
 /// [`ChunkDownload`](crate::ChunkDownload) transfers.
@@ -1115,7 +1184,9 @@ pub(crate) use sealed::BoxRuntimeBody;
 /// ```
 #[cfg(not(target_arch = "wasm32"))]
 pub trait EngineMode<R, C, O = crate::observer::NoopObserver>:
-    ExecutionMode + sealed::EngineModeSealed<R, C, O>
+    ExecutionMode
+    + ChunkDownloadMode<R, C, O, crate::client::HttpEngine<R, C, O, Self>>
+    + sealed::EngineModeSealed<R, C, O>
 {
 }
 
