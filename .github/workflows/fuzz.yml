@@ -45,6 +45,7 @@ on:
       - "crates/aioduct/src/proxy/no_proxy.rs"
       - "crates/aioduct/src/socks4.rs"
       - "crates/aioduct/src/socks5.rs"
+      - "crates/aioduct-dpdk-net/src/**"
   schedule:
     - cron: "0 3 * * *"
   workflow_dispatch:
@@ -121,7 +122,9 @@ jobs:
             parse_socks_wire \
             parse_doh_response \
             parse_h3_uni_stream \
-            parse_problem_details
+            parse_problem_details \
+            parse_dpdk_wire \
+            fuzz_dpdk_tcp_state
           do
             echo "::group::fuzz-check $target"
             just fuzz-check "$target"
@@ -176,6 +179,8 @@ jobs:
           - parse_doh_response
           - parse_h3_uni_stream
           - parse_problem_details
+          - parse_dpdk_wire
+          - fuzz_dpdk_tcp_state
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@nightly

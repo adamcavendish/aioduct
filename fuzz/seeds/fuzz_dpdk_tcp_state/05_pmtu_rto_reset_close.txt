@@ -1,0 +1,3 @@
+@pmtu-close
+# PMTU clamping, RTO backoff, RST, and half-close/TIME_WAIT teardown
+pmtu-rto-close-seed-01

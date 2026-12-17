@@ -1,35 +1,12 @@
-/// Pluggable TCP congestion control algorithm interface.
-///
-/// Default implementation is RFC 9438 [`Cubic`]; future RTT-based (Swift) or ECN-based
-/// (DCTCP) controllers plug into the same boundary without altering the TCB state machine.
-pub trait CongestionControl: Send + 'static {
-    /// Current congestion window (`cwnd`) in bytes.
-    fn cwnd(&self) -> u32;
-    /// Current slow-start threshold (`ssthresh`) in bytes.
-    fn ssthresh(&self) -> u32;
-    /// Called when `acked_bytes` of newly acknowledged (un-SACKed + newly SACKed) payload arrive.
-    fn on_ack(&mut self, acked_bytes: u32, rtt_ns: Option<u64>, now_ns: u64);
-    /// Called once per loss recovery epoch (RACK/SACK loss or ECN-CE).
-    fn on_congestion_event(&mut self, now_ns: u64);
-    /// Called on a Retransmission Timeout (RFC 6298 / RFC 9438 §4.8).
-    fn on_rto(&mut self, now_ns: u64);
-    /// Called when RFC 2883 D-SACK proves the last congestion reduction was spurious.
-    fn on_spurious_retransmit(&mut self);
-    /// Called when Path MTU Discovery updates the effective MSS.
-    fn on_mss_change(&mut self, new_mss: u32);
-}
+use std::sync::Arc;
+
+use crate::tcp::cc::{CongestionControl, EcnAckFeedback, initial_cwnd};
+use crate::tcp::table::CcFactory;
 
 /// RFC 9438 CUBIC congestion control parameters.
 const CUBIC_C: f64 = 0.4;
 const CUBIC_BETA: f64 = 0.7;
 const CUBIC_ALPHA: f64 = 3.0 * (1.0 - CUBIC_BETA) / (1.0 + CUBIC_BETA); // ~0.5294
-
-/// RFC 6928 §2 initial congestion window: `min(10 * SMSS, max(2 * SMSS, 14600))`.
-fn initial_cwnd(mss: u32, max_cwnd: u32) -> u32 {
-    mss.saturating_mul(10)
-        .min(14_600u32.max(mss.saturating_mul(2)))
-        .min(max_cwnd)
-}
 
 /// Saved snapshot allowing RFC 2883 D-SACK congestion-window undo.
 #[derive(Clone, Copy, Debug)]
@@ -98,6 +75,12 @@ impl Cubic {
         }
     }
 
+    /// Return a [`CcFactory`] constructing RFC 9438 [`Cubic`] instances.
+    #[must_use]
+    pub fn factory() -> CcFactory {
+        Arc::new(|mss, max_cwnd| Box::new(Self::new(mss, max_cwnd)))
+    }
+
     fn cubic_window_segs(&self, t_sec: f64) -> f64 {
         let dt = t_sec - self.k;
         CUBIC_C * dt * dt * dt + self.w_max
@@ -113,6 +96,38 @@ impl Cubic {
             k: self.k,
             w_est: self.w_est,
         }
+    }
+
+    fn apply_multiplicative_decrease(&mut self, now_ns: u64, min_cwnd_bytes: u32, save_undo: bool) {
+        if save_undo {
+            self.undo = Some(self.snapshot());
+        } else {
+            self.undo = None;
+        }
+        self.had_ack_or_loss = true;
+        self.last_ack_ns = now_ns;
+        let mss_f = f64::from(self.mss);
+        let cwnd_segs = f64::from(self.cwnd) / mss_f;
+
+        // RFC 9438 §4.7 Fast Convergence.
+        if cwnd_segs < self.w_last_max {
+            self.w_last_max = cwnd_segs;
+            self.w_max = cwnd_segs * (1.0 + CUBIC_BETA) / 2.0;
+        } else {
+            self.w_last_max = cwnd_segs;
+            self.w_max = cwnd_segs;
+        }
+
+        // Never inflate cwnd during a congestion event (e.g., loss while cwnd is already 1 SMSS).
+        let cwnd_floor = min_cwnd_bytes.min(self.cwnd);
+        let reduced = ((f64::from(self.cwnd) * CUBIC_BETA) as u32)
+            .max(cwnd_floor)
+            .min(self.max_cwnd);
+        self.ssthresh = reduced.max(self.mss.saturating_mul(2)).min(self.max_cwnd);
+        self.cwnd = reduced;
+        self.w_est = f64::from(reduced) / mss_f;
+        self.cwnd_cnt = 0;
+        self.epoch_start_ns = None;
     }
 }
 
@@ -201,8 +216,8 @@ impl CongestionControl for Cubic {
             (100.0 * cwnd_segs).max(2.0)
         };
         let threshold_bytes = ((cnt_segs * mss_f) as u64)
-            .clamp(u64::from(self.mss).saturating_mul(2), u64::from(u32::MAX))
-            as u32;
+            .max(u64::from(self.mss).saturating_mul(2))
+            .min(u64::from(u32::MAX)) as u32;
 
         self.cwnd_cnt = self.cwnd_cnt.saturating_add(acked_bytes);
         while self.cwnd_cnt >= threshold_bytes && self.cwnd < self.max_cwnd {
@@ -212,29 +227,18 @@ impl CongestionControl for Cubic {
     }
 
     fn on_congestion_event(&mut self, now_ns: u64) {
-        self.undo = Some(self.snapshot());
-        self.had_ack_or_loss = true;
-        self.last_ack_ns = now_ns;
-        let mss_f = f64::from(self.mss);
-        let cwnd_segs = f64::from(self.cwnd) / mss_f;
+        self.apply_multiplicative_decrease(now_ns, self.mss.saturating_mul(2), true);
+    }
 
-        // RFC 9438 §4.7 Fast Convergence.
-        if cwnd_segs < self.w_last_max {
-            self.w_last_max = cwnd_segs;
-            self.w_max = cwnd_segs * (1.0 + CUBIC_BETA) / 2.0;
+    fn on_ecn(&mut self, feedback: EcnAckFeedback) -> bool {
+        if feedback.ece && !feedback.in_recovery {
+            // RFC 9438 §4.6: CUBIC MUST reduce cwnd down to 1 SMSS on persistent ECN-Echo,
+            // and genuine router ECN marks must not be undone by a later D-SACK.
+            self.apply_multiplicative_decrease(feedback.now_ns, self.mss, false);
+            true
         } else {
-            self.w_last_max = cwnd_segs;
-            self.w_max = cwnd_segs;
+            false
         }
-
-        let reduced = ((f64::from(self.cwnd) * CUBIC_BETA) as u32)
-            .max(self.mss.saturating_mul(2))
-            .min(self.max_cwnd);
-        self.ssthresh = reduced;
-        self.cwnd = reduced;
-        self.w_est = f64::from(reduced) / mss_f;
-        self.cwnd_cnt = 0;
-        self.epoch_start_ns = None;
     }
 
     fn on_rto(&mut self, now_ns: u64) {
@@ -249,7 +253,7 @@ impl CongestionControl for Cubic {
         self.w_max = f64::from(reduced) / f64::from(self.mss);
         self.w_last_max = self.w_max;
         self.k = 0.0;
-        self.cwnd = self.mss;
+        self.cwnd = self.mss.min(self.max_cwnd);
         self.w_est = 1.0;
         self.cwnd_cnt = 0;
         self.epoch_start_ns = None;
@@ -274,11 +278,17 @@ impl CongestionControl for Cubic {
         let new_mss = new_mss.max(512);
         let old_mss = self.mss;
         self.mss = new_mss;
+        self.max_cwnd = self.max_cwnd.max(new_mss.saturating_mul(4));
         if !self.had_ack_or_loss {
             self.cwnd = initial_cwnd(new_mss, self.max_cwnd);
         } else if new_mss < old_mss && self.cwnd > new_mss.saturating_mul(2) {
             let segs = self.cwnd / old_mss;
-            self.cwnd = segs.saturating_mul(new_mss).max(new_mss.saturating_mul(2));
+            self.cwnd = segs
+                .saturating_mul(new_mss)
+                .max(new_mss.saturating_mul(2))
+                .min(self.max_cwnd);
+        } else {
+            self.cwnd = self.cwnd.max(new_mss).min(self.max_cwnd);
         }
     }
 }
@@ -307,7 +317,7 @@ mod tests {
         cc.on_spurious_retransmit();
         assert_eq!(cc.cwnd(), before_loss);
 
-        // Congestion avoidance continues growing past 4 MiB without truncation stall!
+        // Congestion avoidance continues growing past 4 MiB without truncation stall.
         cc.on_congestion_event(25_000_000);
         cc.cwnd = 4 * 1024 * 1024;
         cc.ssthresh = 2 * 1024 * 1024;
@@ -345,5 +355,39 @@ mod tests {
             "idle gap must not cause slow-start-rate jump in CA (post_loss={post_loss}, before={before_idle}, after={})",
             cc.cwnd()
         );
+    }
+
+    #[test]
+    fn cubic_on_ecn_reduces_to_one_mss_and_ignores_dsack_undo() {
+        let mut cc = Cubic::new(1460, 16 * 1024 * 1024);
+        let initial = cc.cwnd();
+        for step in 1..=12u64 {
+            assert!(cc.on_ecn(EcnAckFeedback {
+                cum_acked_bytes: 1460,
+                ece: true,
+                window_ended: true,
+                in_recovery: false,
+                rtt_ns: Some(1_000_000),
+                now_ns: step * 10_000_000,
+            }));
+        }
+        // RFC 9438 §4.6: persistent ECE reduces CUBIC cwnd down to 1 SMSS.
+        assert_eq!(cc.cwnd(), 1460);
+        // Genuine ECN reduction must not be undone by a later D-SACK.
+        cc.on_spurious_retransmit();
+        assert_eq!(cc.cwnd(), 1460);
+        assert!(cc.cwnd() < initial);
+
+        // Loss while already at 1 SMSS must never inflate cwnd upward to 2 SMSS.
+        cc.on_congestion_event(200_000_000);
+        assert_eq!(cc.cwnd(), 1460);
+        assert_eq!(cc.ssthresh(), 2920);
+
+        // Extreme MSS values and MSS growth must never panic in clamp/on_ack/on_rto.
+        let mut extreme = Cubic::new(u32::MAX, u32::MAX);
+        extreme.on_congestion_event(1_000_000);
+        extreme.on_ack(1460, Some(1_000_000), 2_000_000);
+        extreme.on_rto(3_000_000);
+        assert_eq!(extreme.cwnd(), u32::MAX);
     }
 }

@@ -12,7 +12,7 @@ use atomic_waker::AtomicWaker;
 use crate::checksum::ipv4_header_checksum;
 use crate::device::OffloadCaps;
 use crate::error::AioductDpdkNetError;
-use crate::tcp::cc::{CongestionControl, Cubic};
+use crate::tcp::cc::{CongestionControl, Cubic, Dctcp, DctcpConfig, Swift, SwiftConfig};
 use crate::tcp::seq::{SeqNum, now_ns_to_ts_ms, ts_lt};
 use crate::tcp::socket::{
     DirtyQueue, DpdkTcpConnect, DpdkTcpListener, ListenerShared, TcpSocketShared,
@@ -20,7 +20,8 @@ use crate::tcp::socket::{
 use crate::tcp::tcb::{OutboundTcpSegment, RxBatchStage, Tcb, TcbStart, TcpState};
 use crate::tcp::timer::TimerWheel;
 use crate::wire::{
-    IP_PROTO_TCP, IPV4_MIN_HDR_LEN, TCP_ACK, TCP_FIN, TCP_RST, TCP_SYN, TcpOptions, TcpSegment,
+    EcnCodepoint, IP_PROTO_TCP, IPV4_MIN_HDR_LEN, TCP_ACK, TCP_FIN, TCP_RST, TCP_SYN, TcpOptions,
+    TcpSegment,
 };
 
 /// Maximum compact `TIME_WAIT` entries retained per worker.
@@ -36,6 +37,20 @@ pub(crate) struct TcpRxOutcome {
     pub(crate) handled: bool,
     /// Index in the TX scratch vector after any prior connection's staged RX batch was flushed.
     pub(crate) emitted_start: usize,
+}
+
+/// Explicit Congestion Notification (ECN) operating mode for TCP connections (RFC 3168 / RFC 8257).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EcnMode {
+    /// Do not negotiate or emit ECN codepoints (default).
+    #[default]
+    Disabled,
+    /// RFC 3168 classic ECN negotiation, `ECT(0)` marking on new data segments, and `ECE`/`CWR` signaling.
+    Rfc3168,
+    /// RFC 8257 Data Center TCP ECN mode: negotiates RFC 3168 ECN, uses RFC 8257 §3.2
+    /// CE-state-transition immediate ACKs on receive, and marks `ECT(0)` on data/SYN/SYN-ACK/RST packets.
+    Dctcp,
 }
 
 /// Configuration for the pure-Rust per-worker TCP engine ([`TcpTable`]).
@@ -64,6 +79,8 @@ pub struct TcpConfig {
     pub listen_backlog: usize,
     /// Maximum payload bytes packed into a single hardware TSO super-segment (default: 32 KiB).
     pub max_tso_payload: usize,
+    /// Explicit Congestion Notification (ECN) operating mode (default: [`EcnMode::Disabled`]).
+    pub ecn_mode: EcnMode,
     /// Optional pluggable congestion-control factory (defaults to RFC 9438 [`Cubic`]).
     pub cc_factory: Option<CcFactory>,
 }
@@ -82,6 +99,7 @@ impl fmt::Debug for TcpConfig {
             .field("max_rto_retries", &self.max_rto_retries)
             .field("listen_backlog", &self.listen_backlog)
             .field("max_tso_payload", &self.max_tso_payload)
+            .field("ecn_mode", &self.ecn_mode)
             .field("cc_factory", &self.cc_factory.is_some())
             .finish()
     }
@@ -101,16 +119,46 @@ impl Default for TcpConfig {
             max_rto_retries: 10,
             listen_backlog: 1024,
             max_tso_payload: 32 * 1024,
+            ecn_mode: EcnMode::Disabled,
             cc_factory: None,
         }
     }
 }
 
 impl TcpConfig {
+    /// Configure the Explicit Congestion Notification (ECN) mode for TCP connections.
+    #[must_use]
+    pub const fn with_ecn_mode(mut self, mode: EcnMode) -> Self {
+        self.ecn_mode = mode;
+        self
+    }
+
     /// Configure a custom per-connection [`CongestionControl`] factory.
     #[must_use]
     pub fn with_cc_factory(mut self, factory: CcFactory) -> Self {
         self.cc_factory = Some(factory);
+        self
+    }
+
+    /// Select RFC 9438 [`Cubic`] congestion control (the default).
+    #[must_use]
+    pub fn with_cubic(mut self) -> Self {
+        self.cc_factory = Some(Cubic::factory());
+        self
+    }
+
+    /// Select RFC 8257 [`Dctcp`] congestion control and enable [`EcnMode::Dctcp`].
+    #[must_use]
+    pub fn with_dctcp(mut self, config: DctcpConfig) -> Self {
+        self.ecn_mode = EcnMode::Dctcp;
+        self.cc_factory = Some(Dctcp::factory(config));
+        self
+    }
+
+    /// Select Swift-style delay-based [`Swift`] congestion control.
+    #[must_use]
+    pub fn with_swift(mut self, config: SwiftConfig) -> Self {
+        self.cc_factory = Some(Swift::factory(config));
         self
     }
 
@@ -485,6 +533,7 @@ impl TcpTable {
     pub(crate) fn on_rx(
         &mut self,
         src_ip: Ipv4Addr,
+        ip_ecn: Option<EcnCodepoint>,
         seg: &TcpSegment<'_>,
         now_ns: u64,
         out: &mut Vec<OutboundTcpSegment>,
@@ -508,7 +557,7 @@ impl TcpTable {
                 .saturating_sub(self.worker_ooo_bytes);
             let mut stage = mem::replace(&mut self.rx_stage, RxBatchStage::empty());
             let schedule_tx = self.mutate_tcb(tuple, now_ns, |tcb| {
-                tcb.on_segment(seg, now_ns, worker_avail, &mut stage, out)
+                tcb.on_segment(seg, ip_ecn, now_ns, worker_avail, &mut stage, out)
             });
             let needs_batch_flush = self
                 .conns
@@ -585,6 +634,7 @@ impl TcpTable {
                         ack: tw.rcv_nxt.0,
                         flags: TCP_ACK,
                         window: 0,
+                        ecn: None,
                         options,
                         payload: Vec::new(),
                         tso_segsz: 0,
@@ -615,6 +665,7 @@ impl TcpTable {
                     ack: 0,
                     flags: TCP_RST,
                     window: 0,
+                    ecn: None,
                     options: TcpOptions::default(),
                     payload: Vec::new(),
                     tso_segsz: 0,
@@ -841,6 +892,11 @@ impl TcpTable {
             .map(|tcb| (tcb.eff_mss, tcb.rtx.snd_una.0))
     }
 
+    #[cfg(test)]
+    pub(crate) fn connection_ecn_enabled(&self, tuple: TcpTuple) -> Option<bool> {
+        self.conns.get(&tuple).map(|tcb| tcb.ecn_enabled())
+    }
+
     /// Shut down all active listeners and connections, waking all pending tasks with `BrokenPipe`.
     pub fn shutdown_all(&mut self) {
         self.shutdown = true;
@@ -1008,6 +1064,7 @@ impl TcpTable {
             ack,
             flags,
             window: 0,
+            ecn: None,
             options: TcpOptions::default(),
             payload: Vec::new(),
             tso_segsz: 0,

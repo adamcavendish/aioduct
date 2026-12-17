@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -11,20 +12,22 @@ use hyper::rt::{Read, ReadBuf, Write};
 use parking_lot::Mutex;
 
 use crate::checksum::ipv4_header_checksum;
-use crate::device::{MacAddr, OffloadCaps, PacketDevice, RxPacket, TxFrameMeta, TxPacket};
+use crate::device::{
+    MacAddr, OffloadCaps, PacketDevice, RxFrameMeta, RxPacket, TxFrameMeta, TxPacket,
+};
 use crate::error::AioductDpdkNetError;
-use crate::sim::{LinkProfile, SimNetwork, SimPacketDevice};
+use crate::sim::{LinkProfile, SimNetwork, SimPacketDevice, SimStats};
 use crate::stack::{NetConfig, NetStack};
 use crate::tcp::rtx::{AckInput, RecordFin, RetransmitQueue};
 use crate::tcp::seq::SeqNum;
 use crate::tcp::{
-    CongestionControl, Cubic, DpdkTcpConnect, DpdkTcpListener, DpdkTcpStream, TcpPortEvent,
-    TcpState, TcpTuple,
+    CongestionControl, Cubic, DctcpConfig, DpdkTcpConnect, DpdkTcpListener, DpdkTcpStream,
+    EcnAckFeedback, EcnMode, SwiftConfig, TcpConfig, TcpPortEvent, TcpState, TcpTuple,
 };
 use crate::wire::{
-    ETHERTYPE_IPV4, EtherFrame, ICMP_CODE_FRAG_NEEDED, ICMP_TYPE_DEST_UNREACH, IP_PROTO_ICMP,
-    IP_PROTO_TCP, Ipv4Packet, TCP_ACK, TCP_FIN, TCP_SYN, TcpFrameParams, TcpOptions, TcpSegment,
-    build_tcp_frame,
+    ETHERTYPE_IPV4, EcnCodepoint, EtherFrame, ICMP_CODE_FRAG_NEEDED, ICMP_TYPE_DEST_UNREACH,
+    IP_PROTO_ICMP, IP_PROTO_TCP, Ipv4Packet, TCP_ACK, TCP_CWR, TCP_ECE, TCP_FIN, TCP_SYN,
+    TcpFrameParams, TcpOptions, TcpSegment, build_tcp_frame,
 };
 
 fn noop_cx() -> Context<'static> {
@@ -1847,4 +1850,1031 @@ fn tcp_rtx_byte_ring_wraps_and_retransmits_exact_slices() {
         is_pure_dupack: false,
     });
     assert!(!rtx.has_unacked());
+}
+
+fn transfer_bytes(
+    net: &SimNetwork,
+    stacks: (
+        &mut NetStack<SimPacketDevice>,
+        &mut NetStack<SimPacketDevice>,
+    ),
+    streams: (&mut DpdkTcpStream, &mut DpdkTcpStream),
+    payload: &[u8],
+    now_ns: &mut u64,
+    (step_ns, max_ticks): (u64, usize),
+) -> Vec<u8> {
+    let (client_stack, server_stack) = stacks;
+    let (c_stream, s_stream) = streams;
+    let mut sent = 0usize;
+    let mut got = Vec::with_capacity(payload.len());
+    for _ in 0..max_ticks {
+        if sent < payload.len()
+            && let Some(n) = poll_stream_write(c_stream, &payload[sent..]).unwrap()
+        {
+            sent += n;
+        }
+        *now_ns += step_ns;
+        step_pair(net, client_stack, server_stack, *now_ns);
+        let _ = poll_stream_read(s_stream, &mut got).unwrap();
+        if got.len() == payload.len() {
+            break;
+        }
+    }
+    got
+}
+
+#[test]
+fn tcp_ecn_rfc3168_negotiates_marks_ect0_and_echoes_ce() {
+    let (net, mut client_stack, mut server_stack, ip_c, ip_s) = build_pair(
+        LinkProfile::default()
+            .with_latency_ns(500_000)
+            .with_bandwidth_bps(50_000_000)
+            .with_ecn_mark_threshold_bytes(4 * 1024),
+        |c| {
+            c.tcp.ecn_mode = EcnMode::Rfc3168;
+            c.tcp.delayed_ack_ns = 5_000_000;
+        },
+        |c| {
+            c.tcp.ecn_mode = EcnMode::Rfc3168;
+            c.tcp.delayed_ack_ns = 5_000_000;
+        },
+    );
+    let listener = server_stack.listen_tcp(Some(8101)).unwrap();
+    let mut connect_fut = client_stack
+        .connect_tcp(SocketAddrV4::new(ip_s, 8101), None)
+        .unwrap();
+    let mut now_ns = 0u64;
+    let (mut c_stream, mut s_stream, _) = handshake_pair(
+        &net,
+        &mut client_stack,
+        &mut server_stack,
+        &listener,
+        &mut connect_fut,
+        &mut now_ns,
+        (500_000, 120),
+    );
+    let c_tuple = TcpTuple {
+        local_port: c_stream.local_addr().port(),
+        remote: SocketAddrV4::new(ip_s, 8101),
+    };
+    let s_tuple = TcpTuple {
+        local_port: 8101,
+        remote: SocketAddrV4::new(ip_c, c_stream.local_addr().port()),
+    };
+    assert_eq!(client_stack.tcp_ecn_enabled(c_tuple), Some(true));
+    assert_eq!(server_stack.tcp_ecn_enabled(s_tuple), Some(true));
+
+    let payload: Vec<u8> = (0..64 * 1024u32)
+        .map(|i| (i.wrapping_mul(17) & 0xff) as u8)
+        .collect();
+    let got = transfer_bytes(
+        &net,
+        (&mut client_stack, &mut server_stack),
+        (&mut c_stream, &mut s_stream),
+        &payload,
+        &mut now_ns,
+        (250_000, 2000),
+    );
+    assert_eq!(got, payload);
+    assert!(
+        net.stats().ecn_ce_marks > 0,
+        "ECN-negotiated data segments must carry ECT(0) and receive CE marks at bottleneck"
+    );
+}
+
+#[test]
+fn tcp_ecn_falls_back_cleanly_with_non_ecn_peer() {
+    let (net, mut client_stack, mut server_stack, ip_c, ip_s) = build_pair(
+        LinkProfile::default()
+            .with_latency_ns(500_000)
+            .with_bandwidth_bps(50_000_000)
+            .with_ecn_mark_threshold_bytes(1),
+        |c| {
+            c.tcp.ecn_mode = EcnMode::Rfc3168;
+        },
+        |c| {
+            c.tcp.ecn_mode = EcnMode::Disabled;
+        },
+    );
+    let listener = server_stack.listen_tcp(Some(8102)).unwrap();
+    let mut connect_fut = client_stack
+        .connect_tcp(SocketAddrV4::new(ip_s, 8102), None)
+        .unwrap();
+    let mut now_ns = 0u64;
+    let (mut c_stream, mut s_stream, _) = handshake_pair(
+        &net,
+        &mut client_stack,
+        &mut server_stack,
+        &listener,
+        &mut connect_fut,
+        &mut now_ns,
+        (500_000, 120),
+    );
+    let c_tuple = TcpTuple {
+        local_port: c_stream.local_addr().port(),
+        remote: SocketAddrV4::new(ip_s, 8102),
+    };
+    let s_tuple = TcpTuple {
+        local_port: 8102,
+        remote: SocketAddrV4::new(ip_c, c_stream.local_addr().port()),
+    };
+    assert_eq!(client_stack.tcp_ecn_enabled(c_tuple), Some(false));
+    assert_eq!(server_stack.tcp_ecn_enabled(s_tuple), Some(false));
+
+    let payload = vec![0x5cu8; 16 * 1024];
+    let got = transfer_bytes(
+        &net,
+        (&mut client_stack, &mut server_stack),
+        (&mut c_stream, &mut s_stream),
+        &payload,
+        &mut now_ns,
+        (250_000, 1000),
+    );
+    assert_eq!(got, payload);
+    assert_eq!(
+        net.stats().ecn_ce_marks,
+        0,
+        "non-ECN fallback must never emit ECT codepoints on the wire"
+    );
+}
+
+#[test]
+fn tcp_ecn_disables_on_faulty_syn_ack_reflecting_ece_and_cwr() {
+    // RFC 3168 §6.1.1.2: a faulty peer echoing BOTH ECE and CWR on SYN-ACK must NOT enable ECN.
+    let net = SimNetwork::new(LinkProfile::default());
+    let mac_client = MacAddr::new([0x02, 0, 0, 0, 0, 11]);
+    let mac_peer = MacAddr::new([0x02, 0, 0, 0, 0, 12]);
+    let ip_client = Ipv4Addr::new(10, 44, 0, 1);
+    let ip_peer = Ipv4Addr::new(10, 44, 0, 2);
+    let dev_client = net.attach_port(mac_client, Arc::new(AtomicWaker::new()));
+    let mut dev_peer = net.attach_port(mac_peer, Arc::new(AtomicWaker::new()));
+    let mut cfg_client = NetConfig::new(ip_client, 24, ip_client);
+    cfg_client.tcp.ecn_mode = EcnMode::Rfc3168;
+    cfg_client.static_neighbors.push((ip_peer, mac_peer));
+    let mut client_stack = NetStack::new(dev_client, cfg_client).unwrap();
+
+    let mut connect_fut = client_stack
+        .connect_tcp(SocketAddrV4::new(ip_peer, 9000), Some(41234))
+        .unwrap();
+    client_stack.poll_once(1_000_000);
+    let mut rx = Vec::new();
+    assert_eq!(dev_peer.rx_burst(&mut rx, 4), 1);
+    let eth = EtherFrame::parse(&rx[0].data).unwrap();
+    let ip = Ipv4Packet::parse(eth.payload, RxFrameMeta::default()).unwrap();
+    let syn = TcpSegment::parse(ip.src, ip.dst, ip.payload, RxFrameMeta::default()).unwrap();
+    assert_eq!(syn.flags, TCP_SYN | TCP_ECE | TCP_CWR);
+
+    let bad_syn_ack = build_tcp_frame(
+        Vec::new(),
+        TcpFrameParams {
+            dst_mac: mac_client,
+            src_mac: mac_peer,
+            vlan_id: None,
+            src_ip: ip_peer,
+            dst_ip: ip_client,
+            src_port: 9000,
+            dst_port: 41234,
+            seq: 50_000,
+            ack: syn.seq.wrapping_add(1),
+            flags: TCP_SYN | TCP_ACK | TCP_ECE | TCP_CWR,
+            window: 32_768,
+            ip_id: 1,
+            ecn: None,
+            dont_fragment: true,
+            options: TcpOptions {
+                mss: Some(1460),
+                ..TcpOptions::default()
+            },
+            tso_segsz: 0,
+        },
+        &[],
+        OffloadCaps::default(),
+    );
+    dev_peer.tx_burst(&mut vec![bad_syn_ack]);
+    client_stack.poll_once(2_000_000);
+    let _stream = poll_connect(&mut connect_fut).unwrap().expect("connected");
+    let tuple = TcpTuple {
+        local_port: 41234,
+        remote: SocketAddrV4::new(ip_peer, 9000),
+    };
+    assert_eq!(
+        client_stack.tcp_ecn_enabled(tuple),
+        Some(false),
+        "SYN-ACK reflecting both ECE and CWR must disable ECN per RFC 3168 §6.1.1.2"
+    );
+}
+
+#[test]
+fn tcp_ecn_rfc3168_flushes_staged_ce_before_cwr_and_echoes_zwp_ce() {
+    // Verifies both RFC 3168 §6.1.3 (staged CE segment is ACKed with ECE=1 before CWR clears
+    // the latch) and RFC 3168 §6.1.6 (CE-marked zero-window probe echoes ECE=1).
+    let net = SimNetwork::new(LinkProfile::default());
+    let mac_srv = MacAddr::new([0x02, 0, 0, 0, 0, 31]);
+    let mac_peer = MacAddr::new([0x02, 0, 0, 0, 0, 32]);
+    let ip_srv = Ipv4Addr::new(10, 46, 0, 1);
+    let ip_peer = Ipv4Addr::new(10, 46, 0, 2);
+
+    let dev_srv = net.attach_port(mac_srv, Arc::new(AtomicWaker::new()));
+    let mut dev_peer = net.attach_port(mac_peer, Arc::new(AtomicWaker::new()));
+    let mut cfg_srv = NetConfig::new(ip_srv, 24, ip_srv);
+    cfg_srv.tcp.ecn_mode = EcnMode::Rfc3168;
+    cfg_srv.tcp.delayed_ack_ns = 40_000_000;
+    cfg_srv.tcp.rx_buffer_bytes = 2048;
+    cfg_srv.static_neighbors.push((ip_peer, mac_peer));
+    let mut srv = NetStack::new(dev_srv, cfg_srv).unwrap();
+    let listener = srv.listen_tcp(Some(8111)).unwrap();
+
+    let send_raw = |dev: &mut SimPacketDevice,
+                    seq: u32,
+                    ack: u32,
+                    flags: u8,
+                    ecn: Option<EcnCodepoint>,
+                    payload: &[u8]| {
+        let frame = build_tcp_frame(
+            Vec::new(),
+            TcpFrameParams {
+                dst_mac: mac_srv,
+                src_mac: mac_peer,
+                vlan_id: None,
+                src_ip: ip_peer,
+                dst_ip: ip_srv,
+                src_port: 42001,
+                dst_port: 8111,
+                seq,
+                ack,
+                flags,
+                window: 65_535,
+                ip_id: 1,
+                ecn,
+                dont_fragment: true,
+                options: TcpOptions {
+                    mss: Some(1460),
+                    ..TcpOptions::default()
+                },
+                tso_segsz: 0,
+            },
+            payload,
+            OffloadCaps::default(),
+        );
+        dev.tx_burst(&mut vec![frame]);
+    };
+
+    send_raw(
+        &mut dev_peer,
+        2000,
+        0,
+        TCP_SYN | TCP_ECE | TCP_CWR,
+        None,
+        &[],
+    );
+    srv.poll_once(1_000_000);
+    let mut rx = Vec::new();
+    assert_eq!(dev_peer.rx_burst(&mut rx, 4), 1);
+    let syn_ack = {
+        let eth = EtherFrame::parse(&rx[0].data).unwrap();
+        let ip = Ipv4Packet::parse(eth.payload, RxFrameMeta::default()).unwrap();
+        TcpSegment::parse(ip.src, ip.dst, ip.payload, RxFrameMeta::default()).unwrap()
+    };
+    let srv_ack = syn_ack.seq.wrapping_add(1);
+    send_raw(&mut dev_peer, 2001, srv_ack, TCP_ACK, None, &[]);
+    srv.poll_once(2_000_000);
+    let _accepted = poll_accept(&listener).unwrap().expect("accepted");
+
+    let read_acks = |dev: &mut SimPacketDevice| -> Vec<(u32, bool)> {
+        let mut pkts = Vec::new();
+        dev.rx_burst(&mut pkts, 8);
+        pkts.iter()
+            .map(|p| {
+                let eth = EtherFrame::parse(&p.data).unwrap();
+                let ip = Ipv4Packet::parse(eth.payload, RxFrameMeta::default()).unwrap();
+                let seg =
+                    TcpSegment::parse(ip.src, ip.dst, ip.payload, RxFrameMeta::default()).unwrap();
+                (seg.ack, (seg.flags & TCP_ECE) != 0)
+            })
+            .collect()
+    };
+
+    // 1. Segment 1 (1024 B, CE=1) is held by delayed ACK; Segment 2 (1024 B, CWR=1, CE=0)
+    //    arrives next. RFC 3168 §6.1.3 requires flushing seg 1 with ECE=1 before clearing latch.
+    send_raw(
+        &mut dev_peer,
+        2001,
+        srv_ack,
+        TCP_ACK,
+        Some(EcnCodepoint::Ce),
+        &[1u8; 1024],
+    );
+    srv.poll_once(3_000_000);
+    assert!(read_acks(&mut dev_peer).is_empty());
+
+    send_raw(
+        &mut dev_peer,
+        3025,
+        srv_ack,
+        TCP_ACK | TCP_CWR,
+        Some(EcnCodepoint::Ect0),
+        &[2u8; 1024],
+    );
+    srv.poll_once(4_000_000);
+    let acks = read_acks(&mut dev_peer);
+    assert_eq!(acks, vec![(3025, true)]);
+
+    // 2. Receive ring is now full (2048 / 2048 B -> RCV.WND == 0) and ecn_ce_echo == false.
+    //    A 1-byte ZWP carrying CE=1 MUST echo ECE=1 in its immediate window-probe ACK.
+    send_raw(
+        &mut dev_peer,
+        4049,
+        srv_ack,
+        TCP_ACK,
+        Some(EcnCodepoint::Ce),
+        &[0x99u8],
+    );
+    srv.poll_once(5_000_000);
+    let zwp_acks = read_acks(&mut dev_peer);
+    assert_eq!(
+        zwp_acks,
+        vec![(4049, true)],
+        "CE-marked zero-window probe must echo ECE=1 per RFC 3168 §6.1.6"
+    );
+}
+
+#[test]
+fn tcp_ecn_single_ce_mark_reduces_cwnd_only_once_per_window() {
+    struct CountingCubic {
+        inner: Cubic,
+        ecn_cuts: Arc<AtomicUsize>,
+    }
+
+    impl CongestionControl for CountingCubic {
+        fn cwnd(&self) -> u32 {
+            self.inner.cwnd()
+        }
+        fn ssthresh(&self) -> u32 {
+            self.inner.ssthresh()
+        }
+        fn on_ack(&mut self, acked_bytes: u32, rtt_ns: Option<u64>, now_ns: u64) {
+            self.inner.on_ack(acked_bytes, rtt_ns, now_ns);
+        }
+        fn on_ecn(&mut self, feedback: EcnAckFeedback) -> bool {
+            let cut = self.inner.on_ecn(feedback);
+            if cut {
+                self.ecn_cuts.fetch_add(1, Ordering::Relaxed);
+            }
+            cut
+        }
+        fn on_congestion_event(&mut self, now_ns: u64) {
+            self.inner.on_congestion_event(now_ns);
+        }
+        fn on_rto(&mut self, now_ns: u64) {
+            self.inner.on_rto(now_ns);
+        }
+        fn on_spurious_retransmit(&mut self) {
+            self.inner.on_spurious_retransmit();
+        }
+        fn on_mss_change(&mut self, new_mss: u32) {
+            self.inner.on_mss_change(new_mss);
+        }
+    }
+
+    let ecn_cuts = Arc::new(AtomicUsize::new(0));
+    let net = SimNetwork::new(LinkProfile::default());
+    let mac_c = MacAddr::new([0x02, 0, 0, 0, 0, 41]);
+    let mac_p = MacAddr::new([0x02, 0, 0, 0, 0, 42]);
+    let ip_c = Ipv4Addr::new(10, 47, 0, 1);
+    let ip_p = Ipv4Addr::new(10, 47, 0, 2);
+
+    let dev_c = net.attach_port(mac_c, Arc::new(AtomicWaker::new()));
+    let mut dev_p = net.attach_port(mac_p, Arc::new(AtomicWaker::new()));
+    let mut cfg_c = NetConfig::new(ip_c, 24, ip_c);
+    cfg_c.tcp.ecn_mode = EcnMode::Rfc3168;
+    let cuts_clone = Arc::clone(&ecn_cuts);
+    cfg_c.tcp.cc_factory = Some(Arc::new(move |mss, max_cwnd| {
+        Box::new(CountingCubic {
+            inner: Cubic::new(mss, max_cwnd),
+            ecn_cuts: Arc::clone(&cuts_clone),
+        })
+    }));
+    cfg_c.static_neighbors.push((ip_p, mac_p));
+    let mut client = NetStack::new(dev_c, cfg_c).unwrap();
+
+    let mut connect_fut = client
+        .connect_tcp(SocketAddrV4::new(ip_p, 8112), None)
+        .unwrap();
+    client.poll_once(1_000_000);
+    let mut rx = Vec::new();
+    assert_eq!(dev_p.rx_burst(&mut rx, 4), 1);
+    let syn = {
+        let eth = EtherFrame::parse(&rx[0].data).unwrap();
+        let ip = Ipv4Packet::parse(eth.payload, RxFrameMeta::default()).unwrap();
+        TcpSegment::parse(ip.src, ip.dst, ip.payload, RxFrameMeta::default()).unwrap()
+    };
+    let c_port = syn.src_port;
+    let send_peer = |dev: &mut SimPacketDevice, seq: u32, ack: u32, flags: u8| {
+        let frame = build_tcp_frame(
+            Vec::new(),
+            TcpFrameParams {
+                dst_mac: mac_c,
+                src_mac: mac_p,
+                vlan_id: None,
+                src_ip: ip_p,
+                dst_ip: ip_c,
+                src_port: 8112,
+                dst_port: c_port,
+                seq,
+                ack,
+                flags,
+                window: 65_535,
+                ip_id: 1,
+                ecn: None,
+                dont_fragment: true,
+                options: TcpOptions {
+                    mss: Some(1460),
+                    ..TcpOptions::default()
+                },
+                tso_segsz: 0,
+            },
+            &[],
+            OffloadCaps::default(),
+        );
+        dev.tx_burst(&mut vec![frame]);
+    };
+
+    // Complete RFC 3168 ECN handshake.
+    send_peer(
+        &mut dev_p,
+        5000,
+        syn.seq.wrapping_add(1),
+        TCP_SYN | TCP_ACK | TCP_ECE,
+    );
+    client.poll_once(2_000_000);
+    let mut c_stream = poll_connect(&mut connect_fut).unwrap().expect("connected");
+    rx.clear();
+    let _ = dev_p.rx_burst(&mut rx, 4); // drain handshake ACK
+
+    // Queue 4 MSS segments into a single initial flight.
+    let flight = vec![0x7au8; 4 * 1448];
+    assert_eq!(
+        poll_stream_write(&mut c_stream, &flight).unwrap(),
+        Some(flight.len())
+    );
+    client.poll_once(3_000_000);
+    rx.clear();
+    let seg_count = dev_p.rx_burst(&mut rx, 16);
+    assert!(seg_count >= 2);
+    let mut seg_ends: Vec<u32> = rx
+        .iter()
+        .map(|p| {
+            let eth = EtherFrame::parse(&p.data).unwrap();
+            let ip = Ipv4Packet::parse(eth.payload, RxFrameMeta::default()).unwrap();
+            let seg =
+                TcpSegment::parse(ip.src, ip.dst, ip.payload, RxFrameMeta::default()).unwrap();
+            seg.seq.wrapping_add(seg.payload.len() as u32)
+        })
+        .collect();
+    seg_ends.sort_by(|&a, &b| {
+        if a == b {
+            std::cmp::Ordering::Equal
+        } else if SeqNum(a).lt(SeqNum(b)) {
+            std::cmp::Ordering::Less
+        } else {
+            std::cmp::Ordering::Greater
+        }
+    });
+    let flight_end = *seg_ends.last().unwrap();
+
+    // Every pre-CWR ACK across the entire flight (including SEG.ACK == flight_end == recover)
+    // carries ECE=1 per RFC 3168 §6.1.3; sender MUST reduce cwnd only ONCE for this window.
+    let mut now_ns = 4_000_000u64;
+    for end_seq in seg_ends {
+        send_peer(&mut dev_p, 5001, end_seq, TCP_ACK | TCP_ECE);
+        client.poll_once(now_ns);
+        now_ns += 500_000;
+    }
+    assert_eq!(
+        ecn_cuts.load(Ordering::Relaxed),
+        1,
+        "pre-CWR ECE=1 ACKs up to and including SEG.ACK == recover must cause exactly one cwnd cut"
+    );
+
+    // Send a new segment (carrying CWR=1) and acknowledge it with ECE=1 -> new window triggers cut #2.
+    assert_eq!(
+        poll_stream_write(&mut c_stream, &[0x8bu8; 1448]).unwrap(),
+        Some(1448)
+    );
+    client.poll_once(now_ns);
+    rx.clear();
+    assert_eq!(dev_p.rx_burst(&mut rx, 8), 1);
+    let cwr_seg = {
+        let eth = EtherFrame::parse(&rx[0].data).unwrap();
+        let ip = Ipv4Packet::parse(eth.payload, RxFrameMeta::default()).unwrap();
+        TcpSegment::parse(ip.src, ip.dst, ip.payload, RxFrameMeta::default()).unwrap()
+    };
+    assert_ne!(
+        cwr_seg.flags & TCP_CWR,
+        0,
+        "post-ECE segment must carry CWR=1"
+    );
+    let post_cwr_end = cwr_seg.seq.wrapping_add(cwr_seg.payload.len() as u32);
+    assert!(SeqNum(post_cwr_end).gt(SeqNum(flight_end)));
+    send_peer(&mut dev_p, 5001, post_cwr_end, TCP_ACK | TCP_ECE);
+    client.poll_once(now_ns + 500_000);
+    assert_eq!(
+        ecn_cuts.load(Ordering::Relaxed),
+        2,
+        "ECE=1 acknowledging post-CWR data (SEG.ACK > recover) must trigger the next window's cut"
+    );
+}
+
+#[test]
+fn tcp_dctcp_receiver_emits_accurate_ece_transitions_with_delayed_ack() {
+    let net = SimNetwork::new(LinkProfile::default());
+    let mac_srv = MacAddr::new([0x02, 0, 0, 0, 0, 21]);
+    let mac_peer = MacAddr::new([0x02, 0, 0, 0, 0, 22]);
+    let ip_srv = Ipv4Addr::new(10, 45, 0, 1);
+    let ip_peer = Ipv4Addr::new(10, 45, 0, 2);
+
+    let dev_srv = net.attach_port(mac_srv, Arc::new(AtomicWaker::new()));
+    let mut dev_peer = net.attach_port(mac_peer, Arc::new(AtomicWaker::new()));
+
+    let mut cfg_srv = NetConfig::new(ip_srv, 24, ip_srv);
+    cfg_srv.tcp.ecn_mode = EcnMode::Dctcp;
+    cfg_srv.tcp.delayed_ack_ns = 40_000_000;
+    cfg_srv.static_neighbors.push((ip_peer, mac_peer));
+    let mut srv = NetStack::new(dev_srv, cfg_srv).unwrap();
+    let listener = srv.listen_tcp(Some(8110)).unwrap();
+
+    let send_raw = |dev: &mut SimPacketDevice,
+                    seq: u32,
+                    ack: u32,
+                    flags: u8,
+                    ecn: Option<EcnCodepoint>,
+                    payload: &[u8]| {
+        let frame = build_tcp_frame(
+            Vec::new(),
+            TcpFrameParams {
+                dst_mac: mac_srv,
+                src_mac: mac_peer,
+                vlan_id: None,
+                src_ip: ip_peer,
+                dst_ip: ip_srv,
+                src_port: 42000,
+                dst_port: 8110,
+                seq,
+                ack,
+                flags,
+                window: 65_535,
+                ip_id: 1,
+                ecn,
+                dont_fragment: true,
+                options: TcpOptions {
+                    mss: Some(1460),
+                    ..TcpOptions::default()
+                },
+                tso_segsz: 0,
+            },
+            payload,
+            OffloadCaps::default(),
+        );
+        dev.tx_burst(&mut vec![frame]);
+    };
+
+    // 1. Complete ECN-negotiated handshake (SYN with ECE+CWR -> SYN-ACK with ECE -> ACK).
+    send_raw(
+        &mut dev_peer,
+        1000,
+        0,
+        TCP_SYN | TCP_ECE | TCP_CWR,
+        Some(EcnCodepoint::Ect0),
+        &[],
+    );
+    srv.poll_once(1_000_000);
+    let mut rx = Vec::new();
+    assert_eq!(dev_peer.rx_burst(&mut rx, 4), 1);
+    let syn_ack = {
+        let eth = EtherFrame::parse(&rx[0].data).unwrap();
+        let ip = Ipv4Packet::parse(eth.payload, RxFrameMeta::default()).unwrap();
+        assert_eq!(ip.ecn, Some(EcnCodepoint::Ect0));
+        TcpSegment::parse(ip.src, ip.dst, ip.payload, RxFrameMeta::default()).unwrap()
+    };
+    assert_eq!(syn_ack.flags, TCP_SYN | TCP_ACK | TCP_ECE);
+    let srv_ack_num = syn_ack.seq.wrapping_add(1);
+    send_raw(&mut dev_peer, 1001, srv_ack_num, TCP_ACK, None, &[]);
+    srv.poll_once(2_000_000);
+    let _accepted = poll_accept(&listener).unwrap().expect("accepted");
+
+    let parse_acks = |dev: &mut SimPacketDevice| -> Vec<(u32, bool)> {
+        let mut pkts = Vec::new();
+        dev.rx_burst(&mut pkts, 8);
+        pkts.iter()
+            .map(|p| {
+                let eth = EtherFrame::parse(&p.data).unwrap();
+                let ip = Ipv4Packet::parse(eth.payload, RxFrameMeta::default()).unwrap();
+                let seg =
+                    TcpSegment::parse(ip.src, ip.dst, ip.payload, RxFrameMeta::default()).unwrap();
+                (seg.ack, (seg.flags & TCP_ECE) != 0)
+            })
+            .collect()
+    };
+
+    // 2. Segment 1 (1000B, ECT(0), CE=0): held by delayed ACK (`DCTCP.CE == false`).
+    send_raw(
+        &mut dev_peer,
+        1001,
+        srv_ack_num,
+        TCP_ACK,
+        Some(EcnCodepoint::Ect0),
+        &[1u8; 1000],
+    );
+    srv.poll_once(3_000_000);
+    assert!(parse_acks(&mut dev_peer).is_empty());
+
+    // 3. Segment 2 (1000B, CE=1): transition false -> true flushes ACK for seg 1 with ECE=0,
+    //    then immediately ACKs seg 2 with ECE=1 (RFC 8257 §3.2).
+    send_raw(
+        &mut dev_peer,
+        2001,
+        srv_ack_num,
+        TCP_ACK,
+        Some(EcnCodepoint::Ce),
+        &[2u8; 1000],
+    );
+    srv.poll_once(4_000_000);
+    assert_eq!(parse_acks(&mut dev_peer), vec![(2001, false), (3001, true)]);
+
+    // 4. Segment 3 (1000B, CE=1): same state (`DCTCP.CE == true`), delayed ACK held.
+    send_raw(
+        &mut dev_peer,
+        3001,
+        srv_ack_num,
+        TCP_ACK | TCP_CWR,
+        Some(EcnCodepoint::Ce),
+        &[3u8; 1000],
+    );
+    srv.poll_once(5_000_000);
+    assert!(parse_acks(&mut dev_peer).is_empty());
+
+    // 5. Segment 4 (1000B, CE=0): transition true -> false flushes ACK for seg 3 with ECE=1,
+    //    then immediately ACKs seg 4 with ECE=0!
+    send_raw(
+        &mut dev_peer,
+        4001,
+        srv_ack_num,
+        TCP_ACK,
+        Some(EcnCodepoint::Ect0),
+        &[4u8; 1000],
+    );
+    srv.poll_once(6_000_000);
+    assert_eq!(parse_acks(&mut dev_peer), vec![(4001, true), (5001, false)]);
+}
+
+#[test]
+fn tcp_sack_rack_tlp_sustains_goodput_under_five_percent_loss_and_reordering() {
+    let profile = LinkProfile::default()
+        .with_latency_ns(500_000) // 1 ms base RTT
+        .with_bandwidth_bps(200_000_000) // 200 Mbps path
+        .with_loss_ppm(50_000) // 5% random packet loss
+        .with_reorder_ppm(150_000) // 15% multi-path reordering
+        .with_seed(0x0505_CAFE_1234_5678);
+    let (net, mut client_stack, mut server_stack, _ip_c, ip_s) = build_pair(
+        profile,
+        |c| {
+            c.tcp.tx_buffer_bytes = 1024 * 1024;
+            c.tcp.rx_buffer_bytes = 1024 * 1024;
+            c.tcp.delayed_ack_ns = 5_000_000;
+        },
+        |c| {
+            c.tcp.tx_buffer_bytes = 1024 * 1024;
+            c.tcp.rx_buffer_bytes = 1024 * 1024;
+            c.tcp.delayed_ack_ns = 5_000_000;
+        },
+    );
+
+    let listener = server_stack.listen_tcp(Some(8120)).unwrap();
+    let mut connect_fut = client_stack
+        .connect_tcp(SocketAddrV4::new(ip_s, 8120), None)
+        .unwrap();
+    let mut now_ns = 0u64;
+    let (mut c_stream, mut s_stream, _) = handshake_pair(
+        &net,
+        &mut client_stack,
+        &mut server_stack,
+        &listener,
+        &mut connect_fut,
+        &mut now_ns,
+        (1_000_000, 4000),
+    );
+
+    let transfer_start_ns = now_ns;
+    net.reset_stats();
+    let payload: Vec<u8> = (0..512 * 1024u32)
+        .map(|i| (i.wrapping_mul(131).wrapping_add(7) & 0xff) as u8)
+        .collect();
+    let mut sent = 0usize;
+    let mut received = Vec::with_capacity(payload.len());
+
+    // Event-driven deterministic stepping up to a 1.5 s simulated budget.
+    let max_sim_ns = transfer_start_ns + 1_500_000_000;
+    while received.len() < payload.len() && now_ns < max_sim_ns {
+        if sent < payload.len()
+            && let Some(n) = poll_stream_write(&mut c_stream, &payload[sent..]).unwrap()
+        {
+            sent += n;
+        }
+        step_pair(&net, &mut client_stack, &mut server_stack, now_ns);
+        let _ = poll_stream_read(&mut s_stream, &mut received).unwrap();
+        if received.len() == payload.len() {
+            break;
+        }
+        if client_stack.has_pending_tcp_tx() || server_stack.has_pending_tcp_tx() {
+            now_ns += 50_000;
+            continue;
+        }
+        let next_ev = [
+            net.next_delivery_ns(),
+            client_stack.next_tcp_timer_deadline_ns(),
+            server_stack.next_tcp_timer_deadline_ns(),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+        now_ns = match next_ev {
+            Some(t) if t > now_ns => t,
+            _ => now_ns + 100_000,
+        };
+    }
+
+    let elapsed_ns = now_ns.saturating_sub(transfer_start_ns);
+    let goodput_mbps = (payload.len() as f64 * 8.0) / (elapsed_ns as f64 / 1_000.0);
+    assert_eq!(
+        received.len(),
+        payload.len(),
+        "512 KiB transfer under 5% loss + 15% reordering stalled after {} ms (got {} / {})",
+        elapsed_ns / 1_000_000,
+        received.len(),
+        payload.len()
+    );
+    assert_eq!(received, payload);
+    assert!(
+        elapsed_ns < 500_000_000,
+        "expected SACK+RACK-TLP goodput without RTO collapse (< 500 ms), took {} ms ({goodput_mbps:.2} Mbps)",
+        elapsed_ns / 1_000_000
+    );
+    assert!(
+        goodput_mbps >= 10.0,
+        "expected >= 10 Mbps goodput under 5% loss + 15% reordering on 1 ms RTT, got {goodput_mbps:.2} Mbps"
+    );
+}
+
+#[derive(Debug)]
+struct IncastRunSummary {
+    stats: SimStats,
+    completion_ns: u64,
+    p99_flow_completion_ns: u64,
+}
+
+fn run_many_to_one_incast(
+    sender_count: usize,
+    bytes_per_sender: usize,
+    profile: LinkProfile,
+    configure_tcp: impl Fn(&mut TcpConfig),
+) -> IncastRunSummary {
+    let net = SimNetwork::new(profile);
+    let rx_mac = MacAddr::new([0x02, 0, 0, 0, 0x01, 0x01]);
+    let rx_ip = Ipv4Addr::new(10, 88, 0, 1);
+
+    let mut rx_cfg = NetConfig::new(rx_ip, 24, rx_ip);
+    rx_cfg.tcp.rx_buffer_bytes = 2 * 1024 * 1024;
+    rx_cfg.tcp.tx_buffer_bytes = 512 * 1024;
+    rx_cfg.tcp.delayed_ack_ns = 100_000;
+    configure_tcp(&mut rx_cfg.tcp);
+
+    let mut senders = Vec::with_capacity(sender_count);
+    let mut sender_ips = Vec::with_capacity(sender_count);
+    for i in 0..sender_count {
+        let mac = MacAddr::new([0x02, 0, 0, 0, 0x02, (i + 1) as u8]);
+        let ip = Ipv4Addr::new(10, 88, 0, (i + 10) as u8);
+        rx_cfg.static_neighbors.push((ip, mac));
+        let mut cfg = NetConfig::new(ip, 24, ip);
+        cfg.static_neighbors.push((rx_ip, rx_mac));
+        cfg.tcp.tx_buffer_bytes = 512 * 1024;
+        cfg.tcp.rx_buffer_bytes = 256 * 1024;
+        cfg.tcp.delayed_ack_ns = 1_000_000;
+        configure_tcp(&mut cfg.tcp);
+        let dev = net.attach_port(mac, Arc::new(AtomicWaker::new()));
+        senders.push(NetStack::new(dev, cfg).unwrap());
+        sender_ips.push(ip);
+    }
+
+    let rx_dev = net.attach_port(rx_mac, Arc::new(AtomicWaker::new()));
+    let mut receiver = NetStack::new(rx_dev, rx_cfg).unwrap();
+    let listener = receiver.listen_tcp(Some(9000)).unwrap();
+
+    // Establish all N connections concurrently.
+    let mut connect_futs: Vec<Option<DpdkTcpConnect>> = senders
+        .iter_mut()
+        .map(|s| Some(s.connect_tcp(SocketAddrV4::new(rx_ip, 9000), None).unwrap()))
+        .collect();
+    let mut client_streams: Vec<Option<DpdkTcpStream>> = (0..sender_count).map(|_| None).collect();
+    let mut server_streams: Vec<DpdkTcpStream> = Vec::with_capacity(sender_count);
+
+    let mut now_ns = 0u64;
+    while client_streams.iter().any(Option::is_none) || server_streams.len() < sender_count {
+        net.advance(now_ns);
+        receiver.poll_once(now_ns);
+        for s in &mut senders {
+            s.poll_once(now_ns);
+        }
+        for i in 0..sender_count {
+            if client_streams[i].is_none()
+                && let Some(fut) = connect_futs[i].as_mut()
+                && let Some(stream) = poll_connect(fut).unwrap()
+            {
+                client_streams[i] = Some(stream);
+                connect_futs[i] = None;
+            }
+        }
+        while let Some((stream, _)) = poll_accept(&listener).unwrap() {
+            server_streams.push(stream);
+        }
+        now_ns += 100_000;
+        assert!(now_ns < 500_000_000, "incast handshake timed out");
+    }
+
+    let mut client_streams: Vec<DpdkTcpStream> =
+        client_streams.into_iter().map(Option::unwrap).collect();
+    // Reset stats after handshake so queue metrics measure the data incast burst exclusively.
+    net.reset_stats();
+    let burst_start_ns = now_ns;
+
+    let payloads: Vec<Vec<u8>> = (0..sender_count)
+        .map(|idx| {
+            (0..bytes_per_sender)
+                .map(|j| ((idx * 37 + j * 13) & 0xff) as u8)
+                .collect()
+        })
+        .collect();
+    let mut sent = vec![0usize; sender_count];
+    let mut rx_bufs: Vec<Vec<u8>> = (0..sender_count)
+        .map(|_| Vec::with_capacity(bytes_per_sender))
+        .collect();
+    let mut flow_done_ns: Vec<Option<u64>> = vec![None; sender_count];
+    let mut sender_by_port = HashMap::new();
+    for (idx, s) in client_streams.iter().enumerate() {
+        sender_by_port.insert((sender_ips[idx], s.local_addr().port()), idx);
+    }
+
+    let max_sim_ns = burst_start_ns + 5_000_000_000;
+    while flow_done_ns.iter().any(Option::is_none) && now_ns < max_sim_ns {
+        for i in 0..sender_count {
+            if sent[i] < bytes_per_sender
+                && let Some(n) =
+                    poll_stream_write(&mut client_streams[i], &payloads[i][sent[i]..]).unwrap()
+            {
+                sent[i] += n;
+            }
+        }
+        net.advance(now_ns);
+        for s in &mut senders {
+            s.poll_once(now_ns);
+        }
+        receiver.poll_once(now_ns);
+
+        for s in &mut server_streams {
+            let key = (*s.peer_addr().ip(), s.peer_addr().port());
+            let idx = sender_by_port[&key];
+            if flow_done_ns[idx].is_none() {
+                let _ = poll_stream_read(s, &mut rx_bufs[idx]).unwrap();
+                if rx_bufs[idx].len() == bytes_per_sender {
+                    flow_done_ns[idx] = Some(now_ns.saturating_sub(burst_start_ns));
+                }
+            }
+        }
+        if flow_done_ns.iter().all(Option::is_some) {
+            break;
+        }
+
+        let has_pending =
+            receiver.has_pending_tcp_tx() || senders.iter().any(NetStack::has_pending_tcp_tx);
+        if has_pending {
+            now_ns += 25_000;
+            continue;
+        }
+        let next_ev = net
+            .next_delivery_ns()
+            .into_iter()
+            .chain(receiver.next_tcp_timer_deadline_ns())
+            .chain(
+                senders
+                    .iter()
+                    .filter_map(NetStack::next_tcp_timer_deadline_ns),
+            )
+            .min();
+        now_ns = match next_ev {
+            Some(t) if t > now_ns => t,
+            _ => now_ns + 50_000,
+        };
+    }
+
+    for i in 0..sender_count {
+        assert_eq!(
+            rx_bufs[i], payloads[i],
+            "sender {i} payload mismatch or incomplete in incast simulation"
+        );
+    }
+
+    let mut done_times: Vec<u64> = flow_done_ns.into_iter().map(Option::unwrap).collect();
+    done_times.sort_unstable();
+    let p99 = *done_times.last().unwrap();
+    IncastRunSummary {
+        stats: net
+            .port_stats(rx_mac)
+            .expect("receiver bottleneck port stats must exist"),
+        completion_ns: now_ns.saturating_sub(burst_start_ns),
+        p99_flow_completion_ns: p99,
+    }
+}
+
+#[test]
+fn tcp_many_to_one_incast_swift_and_dctcp_bound_queue_and_tail_latency_vs_cubic() {
+    // 8 concurrent senders converging onto 1 receiver through a 100 Mbps, 500 us base RTT
+    // bottleneck with a shallow 48 KiB switch buffer (768 KiB total burst).
+    let sender_count = 8;
+    let bytes_per_sender = 96 * 1024;
+
+    let base_profile = LinkProfile::default()
+        .with_latency_ns(250_000) // 500 us RTT
+        .with_bandwidth_bps(100_000_000) // 100 Mbps shared bottleneck
+        .with_max_queue_bytes(48 * 1024); // shallow 48 KiB buffer
+
+    // 1. Baseline: RFC 9438 CUBIC on drop-tail shallow buffer.
+    let cubic = run_many_to_one_incast(sender_count, bytes_per_sender, base_profile, |cfg| {
+        cfg.ecn_mode = EcnMode::Disabled;
+        cfg.cc_factory = Some(Cubic::factory());
+    });
+
+    // 2. RFC 8257 DCTCP with 12 KiB switch ECN CE marking threshold.
+    let dctcp_profile = base_profile.with_ecn_mark_threshold_bytes(12 * 1024);
+    let dctcp = run_many_to_one_incast(sender_count, bytes_per_sender, dctcp_profile, |cfg| {
+        *cfg = cfg.clone().with_dctcp(DctcpConfig::default());
+    });
+
+    // 3. Swift delay-based CC WITHOUT switch ECN/PFC (`ecn_mark_threshold_bytes == 0`).
+    let swift_cfg = SwiftConfig::default()
+        .with_base_target_delay_ns(500_000)
+        .with_flow_scaling(400_000, 0.1, 64.0)
+        .with_aimd(1.0, 0.8, 0.5);
+    let swift = run_many_to_one_incast(sender_count, bytes_per_sender, base_profile, |cfg| {
+        cfg.ecn_mode = EcnMode::Disabled;
+        *cfg = cfg.clone().with_swift(swift_cfg);
+    });
+
+    // DCTCP must trigger switch ECN CE marks and drastically reduce queue depth & drops vs CUBIC.
+    assert!(
+        dctcp.stats.ecn_ce_marks > 0,
+        "DCTCP must receive switch ECN CE marks during incast"
+    );
+    assert!(
+        dctcp.stats.avg_queue_bytes() < cubic.stats.avg_queue_bytes(),
+        "DCTCP avg queue ({}) should be lower than CUBIC ({})",
+        dctcp.stats.avg_queue_bytes(),
+        cubic.stats.avg_queue_bytes()
+    );
+    assert!(
+        dctcp.stats.queue_drops < cubic.stats.queue_drops,
+        "DCTCP queue drops ({}) should be lower than CUBIC ({})",
+        dctcp.stats.queue_drops,
+        cubic.stats.queue_drops
+    );
+
+    // Swift must keep queue occupancy, queueing delay, and drops dramatically lower than CUBIC
+    // without relying on switch ECN at all.
+    assert_eq!(swift.stats.ecn_ce_marks, 0);
+    assert!(
+        swift.stats.avg_queue_bytes() < cubic.stats.avg_queue_bytes(),
+        "Swift avg queue ({}) should be lower than CUBIC ({})",
+        swift.stats.avg_queue_bytes(),
+        cubic.stats.avg_queue_bytes()
+    );
+    assert!(
+        swift.stats.avg_queueing_delay_ns() < cubic.stats.avg_queueing_delay_ns(),
+        "Swift avg queueing delay ({} us) should be lower than CUBIC ({} us)",
+        swift.stats.avg_queueing_delay_ns() / 1_000,
+        cubic.stats.avg_queueing_delay_ns() / 1_000
+    );
+    assert!(
+        swift.stats.queue_drops <= cubic.stats.queue_drops,
+        "Swift queue drops ({}) should not exceed CUBIC ({})",
+        swift.stats.queue_drops,
+        cubic.stats.queue_drops
+    );
+    assert!(
+        dctcp.p99_flow_completion_ns < cubic.p99_flow_completion_ns
+            && swift.p99_flow_completion_ns < cubic.p99_flow_completion_ns,
+        "both DCTCP ({} ms) and Swift ({} ms) should beat CUBIC ({} ms) tail completion under shallow-buffer incast",
+        dctcp.p99_flow_completion_ns / 1_000_000,
+        swift.p99_flow_completion_ns / 1_000_000,
+        cubic.p99_flow_completion_ns / 1_000_000
+    );
+    // Keep completion_ns meaningfully observed.
+    assert!(cubic.completion_ns > 0 && dctcp.completion_ns > 0 && swift.completion_ns > 0);
 }

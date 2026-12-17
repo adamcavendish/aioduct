@@ -503,9 +503,20 @@ impl<D: PacketDevice> NetStack<D> {
         self.tcp.connection_state(tuple)
     }
 
+    /// Return the aggregate TCP out-of-order reassembly bytes currently buffered on this stack.
+    #[must_use]
+    pub fn tcp_worker_ooo_bytes(&self) -> usize {
+        self.tcp.worker_ooo_bytes()
+    }
+
     #[cfg(test)]
     pub(crate) fn tcp_mss_and_una(&self, tuple: TcpTuple) -> Option<(u16, u32)> {
         self.tcp.connection_mss_and_una(tuple)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tcp_ecn_enabled(&self, tuple: TcpTuple) -> Option<bool> {
+        self.tcp.connection_ecn_enabled(tuple)
     }
 
     /// Return the earliest armed TCP timer deadline in nanoseconds, if any.
@@ -678,6 +689,7 @@ impl<D: PacketDevice> NetStack<D> {
                                             stats.tcp_rx_segments += 1;
                                             let rx = self.tcp.on_rx(
                                                 ip.src,
+                                                ip.ecn,
                                                 &tcp_seg,
                                                 now_ns,
                                                 &mut tcp_tx_scratch,
@@ -1088,7 +1100,7 @@ impl<D: PacketDevice> NetStack<D> {
                 src_port: seg.src_port,
                 dst_port: seg.dst_port,
                 ip_id,
-                ecn: None,
+                ecn: seg.ecn,
                 dont_fragment: true,
                 seq: seg.seq,
                 ack: seg.ack,

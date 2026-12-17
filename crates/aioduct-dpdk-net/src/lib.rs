@@ -34,13 +34,15 @@ pub use device::{
     MacAddr, OffloadCaps, PacketDevice, RxFrameMeta, RxPacket, TxFrameMeta, TxPacket,
 };
 pub use error::AioductDpdkNetError;
-pub use sim::{LinkProfile, SimNetwork, SimPacketDevice};
+pub use sim::{LinkProfile, SimNetwork, SimPacketDevice, SimStats};
 pub use stack::{NetConfig, NetStack, PollStats};
 pub use tcp::{
-    AcceptFuture, CcFactory, CongestionControl, Cubic, DpdkTcpConnect, DpdkTcpListener,
-    DpdkTcpStream, SeqNum, TcpConfig, TcpPortEvent, TcpState, TcpTable, TcpTuple,
+    AcceptFuture, CcFactory, CongestionControl, Cubic, Dctcp, DctcpConfig, DpdkTcpConnect,
+    DpdkTcpListener, DpdkTcpStream, EcnAckFeedback, EcnMode, SeqNum, Swift, SwiftConfig, TcpConfig,
+    TcpPortEvent, TcpState, TcpTable, TcpTuple,
 };
 pub use udp::{
     BoundedRing, DpdkUdpSocket, UdpPortEvent, UdpPortTable, UdpPortTableConfig, UdpRxDatagram,
     UdpTxDatagram,
 };
+pub use wire::EcnCodepoint;
