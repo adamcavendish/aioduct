@@ -4,22 +4,44 @@
 //! TLS, connection pooling, and DNS resolution are handled transparently by the
 //! WASI runtime (e.g., wasmtime).
 
-use bytes::{Bytes, BytesMut};
-use http::header::HeaderValue;
-use http::{HeaderMap, Method, StatusCode, Uri};
+#[cfg(feature = "charset")]
+use std::borrow::Cow;
+use std::future::Future;
+use std::pin::Pin;
+use std::rc::Rc;
+use std::task::{Context, Poll};
 use std::time::Duration;
-use std::{
-    future::Future,
-    pin::Pin,
-    rc::Rc,
-    task::{Context, Poll},
-};
+
+use bytes::{Bytes, BytesMut};
+use http::header::{HeaderName, HeaderValue, SET_COOKIE, TE};
+use http::{HeaderMap, Method, StatusCode, Uri};
 
 use crate::client_side_load_balancing::ClientSideLoadBalancingConfig;
 use crate::content_range::ContentRange;
 use crate::error::{AioductError, BuilderError};
+use crate::h2_h3_field_policy::has_only_te_trailers;
+use crate::message_framing;
 use crate::observer::{HostRequestObservation, NoopObserver, Observer};
+use crate::proxy_credential::basic_auth_header_value;
 use crate::sse::{SseDecoder, SseEvent};
+
+/// Maximum payload bytes permitted in a single WASI Preview 2
+/// `wasi:io/streams::OutputStream::blocking-write-and-flush` call.
+const WASI_BLOCKING_WRITE_CHUNK_BYTES: usize = 4096;
+
+/// Header names forbidden in WASI Preview 2 outgoing request fields
+/// (RFC 9110 §7.6.1 hop-by-hop fields, `Host`, and `HTTP2-Settings`).
+const WASI_FORBIDDEN_REQUEST_HEADERS: &[&str] = &[
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "proxy-connection",
+    "transfer-encoding",
+    "upgrade",
+    "host",
+    "http2-settings",
+];
 
 /// HTTP client for WASI Preview 2 environments.
 ///
@@ -31,12 +53,21 @@ pub struct WasiClient<O = NoopObserver> {
 }
 
 /// Builder for configuring a [`WasiClient`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 #[must_use = "call .build() to create the client"]
 pub struct WasiClientBuilder<O = NoopObserver> {
     default_headers: HeaderMap,
     builder_error: Option<BuilderError>,
     observer: O,
+}
+
+impl<O> std::fmt::Debug for WasiClientBuilder<O> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WasiClientBuilder")
+            .field("default_header_count", &self.default_headers.len())
+            .field("has_builder_error", &self.builder_error.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl<O> WasiClientBuilder<O> {
@@ -187,8 +218,8 @@ impl Default for WasiClient<NoopObserver> {
 impl<O> std::fmt::Debug for WasiClient<O> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WasiClient")
-            .field("default_headers", &self.default_headers)
-            .finish()
+            .field("default_header_count", &self.default_headers.len())
+            .finish_non_exhaustive()
     }
 }
 
@@ -310,8 +341,7 @@ impl<'a, O: Observer> WasiRequestBuilder<'a, O> {
     /// Set a JSON request body.
     #[cfg(feature = "json")]
     pub fn json(mut self, value: &impl serde::Serialize) -> Result<Self, AioductError> {
-        let data = serde_json::to_vec(value)
-            .map_err(|e| AioductError::Other(format!("json: {e}").into()))?;
+        let data = serde_json::to_vec(value).map_err(|e| AioductError::Other(Box::new(e)))?;
         self.headers
             .entry(http::header::CONTENT_TYPE)
             .or_insert_with(|| HeaderValue::from_static("application/json"));
@@ -320,14 +350,30 @@ impl<'a, O: Observer> WasiRequestBuilder<'a, O> {
     }
 
     /// Set a bearer authentication token.
+    ///
+    /// If the token is empty, starts or ends with whitespace, or contains
+    /// invalid header or control characters, the builder records an error
+    /// returned by [`send`](Self::send).
     pub fn bearer_auth(mut self, token: &str) -> Self {
+        if token.is_empty()
+            || token.bytes().any(|byte| byte.is_ascii_control())
+            || matches!(token.as_bytes().first(), Some(b' '))
+            || matches!(token.as_bytes().last(), Some(b' '))
+        {
+            BuilderError::set_once(
+                &mut self.builder_error,
+                BuilderError::invalid_header("invalid bearer token header value"),
+            );
+            return self;
+        }
         match HeaderValue::from_str(&format!("Bearer {token}")) {
-            Ok(val) => {
+            Ok(mut val) => {
+                val.set_sensitive(true);
                 self.headers.insert(http::header::AUTHORIZATION, val);
             }
-            Err(e) => BuilderError::set_once(
+            Err(_) => BuilderError::set_once(
                 &mut self.builder_error,
-                BuilderError::invalid_header(format!("invalid bearer token header value: {e}")),
+                BuilderError::invalid_header("invalid bearer token header value"),
             ),
         }
         self
@@ -357,25 +403,30 @@ impl<'a, O: Observer> WasiRequestBuilder<'a, O> {
         self
     }
 
-    /// Set a Basic Authorization header.
+    /// Set a Basic Authorization header (RFC 7617 §2).
     ///
-    /// If the username or password produce an invalid header value, the builder
-    /// records an error returned by [`send`](Self::send).
+    /// Rejects colons in `username` and any RFC 5234 control character
+    /// (`0x00..=0x1F` or `0x7F`) in either `username` or `password` without
+    /// echoing credential bytes. Invalid credentials record an error returned
+    /// by [`send`](Self::send).
     pub fn basic_auth(mut self, username: &str, password: Option<&str>) -> Self {
-        use base64::engine::{Engine, general_purpose::STANDARD};
-        let credentials = match password {
-            Some(pw) => format!("{username}:{pw}"),
-            None => format!("{username}:"),
-        };
-        let encoded = STANDARD.encode(credentials);
-        let Ok(value) = HeaderValue::from_str(&format!("Basic {encoded}")) else {
-            BuilderError::set_once(
-                &mut self.builder_error,
-                BuilderError::invalid_header("invalid basic authorization header value"),
-            );
-            return self;
-        };
-        self.headers.insert(http::header::AUTHORIZATION, value);
+        match basic_auth_header_value(username, password.unwrap_or("")) {
+            Ok(value) => {
+                self.headers.insert(http::header::AUTHORIZATION, value);
+            }
+            Err(AioductError::InvalidHeader(message)) => {
+                BuilderError::set_once(
+                    &mut self.builder_error,
+                    BuilderError::invalid_header(message),
+                );
+            }
+            Err(_) => {
+                BuilderError::set_once(
+                    &mut self.builder_error,
+                    BuilderError::invalid_header("invalid basic authorization header value"),
+                );
+            }
+        }
         self
     }
 
@@ -487,98 +538,66 @@ impl<'a, O: Observer> WasiRequestBuilder<'a, O> {
         observation: &mut Option<HostRequestObservation>,
     ) -> Result<WasiResponse, AioductError> {
         use wasi::http::outgoing_handler;
-        use wasi::http::types::{Fields, OutgoingBody, OutgoingRequest, RequestOptions, Scheme};
+        use wasi::http::types::{Fields, OutgoingBody, OutgoingRequest, RequestOptions};
 
         let _raw_response_requested = self.no_decompression;
+        let prepared = prepare_wasi_request(
+            &self.method,
+            &self.uri,
+            &self.client.default_headers,
+            &self.headers,
+            self.body.as_deref(),
+        )?;
 
         let fields = Fields::new();
-        for (name, value) in &self.client.default_headers {
-            if !self.headers.contains_key(name) {
-                let v = value.to_str().map_err(|e| {
+        for (name, value) in &prepared.headers {
+            fields
+                .append(name.as_str(), value.as_bytes())
+                .map_err(|e| {
                     AioductError::InvalidHeader(format!(
-                        "default header `{}` is not valid WASI HTTP text: {e}",
-                        name.as_str()
-                    ))
-                })?;
-                fields.append(name.as_str(), v.as_bytes()).map_err(|e| {
-                    AioductError::InvalidHeader(format!(
-                        "failed to append default header `{}`: {e:?}",
+                        "failed to append request header `{}`: {e:?}",
                         name.as_str(),
                     ))
                 })?;
-            }
-        }
-        for (name, value) in &self.headers {
-            let v = value.to_str().map_err(|e| {
-                AioductError::InvalidHeader(format!(
-                    "request header `{}` is not valid WASI HTTP text: {e}",
-                    name.as_str()
-                ))
-            })?;
-            fields.append(name.as_str(), v.as_bytes()).map_err(|e| {
-                AioductError::InvalidHeader(format!(
-                    "failed to append request header `{}`: {e:?}",
-                    name.as_str(),
-                ))
-            })?;
         }
 
         let request = OutgoingRequest::new(fields);
 
-        let method = match self.method.as_str() {
-            "GET" => wasi::http::types::Method::Get,
-            "HEAD" => wasi::http::types::Method::Head,
-            "POST" => wasi::http::types::Method::Post,
-            "PUT" => wasi::http::types::Method::Put,
-            "PATCH" => wasi::http::types::Method::Patch,
-            "DELETE" => wasi::http::types::Method::Delete,
-            other => wasi::http::types::Method::Other(other.to_string()),
-        };
+        let method = map_wasi_method(&self.method);
         request
             .set_method(&method)
             .map_err(|()| AioductError::Other("failed to set method".into()))?;
 
-        let scheme = match self.uri.scheme_str() {
-            Some("https") => Some(Scheme::Https),
-            Some("http") => Some(Scheme::Http),
-            Some(other) => Some(Scheme::Other(other.to_string())),
-            None => None,
-        };
-        if let Some(ref s) = scheme {
-            request
-                .set_scheme(Some(s))
-                .map_err(|()| AioductError::Other("failed to set scheme".into()))?;
-        }
-
-        if let Some(authority) = self.uri.authority() {
-            request
-                .set_authority(Some(authority.as_str()))
-                .map_err(|()| AioductError::Other("failed to set authority".into()))?;
-        }
-
-        let path_and_query = self
-            .uri
-            .path_and_query()
-            .map(|pq| pq.as_str().to_string())
-            .unwrap_or_else(|| "/".to_string());
+        let scheme = prepared.scheme.into_wasi();
         request
-            .set_path_with_query(Some(&path_and_query))
-            .map_err(|()| AioductError::Other("failed to set path".into()))?;
+            .set_scheme(Some(&scheme))
+            .map_err(|()| AioductError::InvalidUrl("failed to set request scheme".into()))?;
+
+        request
+            .set_authority(Some(&prepared.authority))
+            .map_err(|()| AioductError::InvalidUrl("failed to set request authority".into()))?;
+
+        request
+            .set_path_with_query(Some(&prepared.path_and_query))
+            .map_err(|()| AioductError::InvalidUrl("failed to set request path".into()))?;
 
         let outgoing_body = request
             .body()
-            .map_err(|_| AioductError::Other("failed to get outgoing body".into()))?;
-        if let Some(body_bytes) = &self.body {
+            .map_err(|()| AioductError::Other("failed to get outgoing body".into()))?;
+        if let Some(body_bytes) = &self.body
+            && !body_bytes.is_empty()
+        {
             let stream = outgoing_body
                 .write()
-                .map_err(|_| AioductError::Other("failed to get body write stream".into()))?;
-            stream
-                .blocking_write_and_flush(body_bytes)
-                .map_err(|e| AioductError::Io(std::io::Error::other(format!("{e:?}"))))?;
+                .map_err(|()| AioductError::Other("failed to get body write stream".into()))?;
+            for chunk in body_write_chunks(body_bytes) {
+                stream
+                    .blocking_write_and_flush(chunk)
+                    .map_err(|e| AioductError::Io(std::io::Error::other(format!("{e:?}"))))?;
+            }
             drop(stream);
         }
-        OutgoingBody::finish(outgoing_body, None)
-            .map_err(|_| AioductError::Other("failed to finish outgoing body".into()))?;
+        OutgoingBody::finish(outgoing_body, None).map_err(map_wasi_http_error)?;
 
         let options = RequestOptions::new();
         if let Some(t) = self.timeout {
@@ -613,15 +632,15 @@ impl<'a, O: Observer> WasiRequestBuilder<'a, O> {
         if let Some(observation) = observation.as_ref() {
             observation.attempt_started();
         }
-        let future_resp = outgoing_handler::handle(request, Some(options))
-            .map_err(|e| AioductError::Other(format!("outgoing-handler: {e:?}").into()))?;
+        let future_resp =
+            outgoing_handler::handle(request, Some(options)).map_err(map_wasi_http_error)?;
 
         let incoming_resp = loop {
             match future_resp.get() {
                 Some(result) => {
                     break result
                         .map_err(|()| AioductError::Other("response already taken".into()))?
-                        .map_err(|e| AioductError::Other(format!("http error: {e:?}").into()))?;
+                        .map_err(map_wasi_http_error)?;
                 }
                 None => {
                     future_resp.subscribe().block();
@@ -630,22 +649,14 @@ impl<'a, O: Observer> WasiRequestBuilder<'a, O> {
         };
 
         let status = StatusCode::from_u16(incoming_resp.status())
-            .map_err(|e| AioductError::Other(format!("invalid status code: {e}").into()))?;
+            .map_err(|e| AioductError::Other(Box::new(e)))?;
 
         if let Some(observation) = observation.as_ref() {
             observation.observe_headers(status);
         }
 
-        let mut headers = HeaderMap::new();
         let resp_headers = incoming_resp.headers();
-        for (name, value) in resp_headers.entries() {
-            if let (Ok(header_name), Ok(header_value)) = (
-                http::header::HeaderName::from_bytes(name.as_bytes()),
-                HeaderValue::from_bytes(&value),
-            ) {
-                headers.append(header_name, header_value);
-            }
-        }
+        let headers = ingest_wasi_response_headers(&self.method, status, resp_headers.entries())?;
 
         let incoming_body = incoming_resp
             .consume()
@@ -667,6 +678,233 @@ impl<'a, O: Observer> WasiRequestBuilder<'a, O> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WasiScheme {
+    Http,
+    Https,
+}
+
+impl WasiScheme {
+    fn into_wasi(self) -> wasi::http::types::Scheme {
+        match self {
+            Self::Http => wasi::http::types::Scheme::Http,
+            Self::Https => wasi::http::types::Scheme::Https,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct PreparedWasiRequest {
+    scheme: WasiScheme,
+    authority: String,
+    path_and_query: String,
+    headers: HeaderMap,
+}
+
+fn is_wasi_forbidden_request_header(name: &HeaderName) -> bool {
+    WASI_FORBIDDEN_REQUEST_HEADERS
+        .iter()
+        .any(|forbidden| name.as_str().eq_ignore_ascii_case(forbidden))
+}
+
+fn map_wasi_method(method: &Method) -> wasi::http::types::Method {
+    match method.as_str() {
+        "GET" => wasi::http::types::Method::Get,
+        "HEAD" => wasi::http::types::Method::Head,
+        "POST" => wasi::http::types::Method::Post,
+        "PUT" => wasi::http::types::Method::Put,
+        "DELETE" => wasi::http::types::Method::Delete,
+        "CONNECT" => wasi::http::types::Method::Connect,
+        "OPTIONS" => wasi::http::types::Method::Options,
+        "TRACE" => wasi::http::types::Method::Trace,
+        "PATCH" => wasi::http::types::Method::Patch,
+        other => wasi::http::types::Method::Other(other.to_owned()),
+    }
+}
+
+fn body_write_chunks(body: &[u8]) -> impl Iterator<Item = &[u8]> {
+    body.chunks(WASI_BLOCKING_WRITE_CHUNK_BYTES)
+}
+
+fn prepare_wasi_request(
+    method: &Method,
+    uri: &Uri,
+    default_headers: &HeaderMap,
+    request_headers: &HeaderMap,
+    body: Option<&[u8]>,
+) -> Result<PreparedWasiRequest, AioductError> {
+    let raw_scheme = uri.scheme_str().ok_or_else(|| {
+        AioductError::InvalidUrl("request URL must include an http or https scheme".into())
+    })?;
+    let scheme = if raw_scheme.eq_ignore_ascii_case("https") {
+        WasiScheme::Https
+    } else if raw_scheme.eq_ignore_ascii_case("http") {
+        WasiScheme::Http
+    } else {
+        return Err(AioductError::InvalidUrl(format!(
+            "request URL scheme must be http or https, got `{raw_scheme}`"
+        )));
+    };
+
+    let authority = uri
+        .authority()
+        .ok_or_else(|| AioductError::InvalidUrl("request URL must include a host".into()))?;
+    // RFC 9110 §4.2.4 / RFC 9113 §8.3.1: never emit userinfo in :authority / Host.
+    if authority.as_str().contains('@') {
+        return Err(AioductError::InvalidUrl(
+            "request authority must not contain userinfo".into(),
+        ));
+    }
+    let raw_host = authority.host();
+    if raw_host.is_empty() {
+        return Err(AioductError::InvalidUrl(
+            "request URL must include a host".into(),
+        ));
+    }
+    let normalized_authority = match authority.port_u16() {
+        Some(port) => format!("{}:{port}", raw_host.to_ascii_lowercase()),
+        None if authority.as_str() == raw_host => raw_host.to_ascii_lowercase(),
+        None => {
+            return Err(AioductError::InvalidUrl(
+                "request URL contains an invalid port".into(),
+            ));
+        }
+    };
+
+    let path_and_query = if *method == Method::OPTIONS
+        && uri.path_and_query().is_some_and(|pq| pq.as_str() == "*")
+    {
+        "*".to_owned()
+    } else {
+        uri.path_and_query()
+            .map_or_else(|| "/".to_owned(), |pq| pq.as_str().to_owned())
+    };
+
+    let mut headers = HeaderMap::with_capacity(default_headers.len() + request_headers.len());
+    for (name, value) in default_headers {
+        if !request_headers.contains_key(name) {
+            headers.append(name.clone(), value.clone());
+        }
+    }
+    for (name, value) in request_headers {
+        headers.append(name.clone(), value.clone());
+    }
+
+    for (name, value) in &headers {
+        if is_wasi_forbidden_request_header(name) {
+            return Err(AioductError::InvalidHeader(format!(
+                "WASI request header `{}` is forbidden",
+                name.as_str()
+            )));
+        }
+        if matches!(value.as_bytes().first(), Some(b' ' | b'\t'))
+            || matches!(value.as_bytes().last(), Some(b' ' | b'\t'))
+        {
+            return Err(AioductError::InvalidHeader(format!(
+                "WASI request header `{}` has leading or trailing whitespace",
+                name.as_str()
+            )));
+        }
+    }
+
+    if headers.contains_key(TE) && !has_only_te_trailers(headers.get_all(TE).iter()) {
+        return Err(AioductError::InvalidHeader(
+            "WASI request TE header may contain only `trailers`".into(),
+        ));
+    }
+
+    if let Some(declared_len) =
+        message_framing::normalize_content_length(&mut headers, "WASI request")?
+    {
+        let expected_len = body.map_or(0, |b| b.len() as u64);
+        if declared_len != expected_len {
+            return Err(AioductError::InvalidHeader(format!(
+                "WASI request Content-Length {declared_len} does not match body length {expected_len}"
+            )));
+        }
+    }
+
+    Ok(PreparedWasiRequest {
+        scheme,
+        authority: normalized_authority,
+        path_and_query,
+        headers,
+    })
+}
+
+fn ingest_wasi_response_headers(
+    request_method: &Method,
+    status: StatusCode,
+    entries: Vec<(String, Vec<u8>)>,
+) -> Result<HeaderMap, AioductError> {
+    let mut headers = HeaderMap::with_capacity(entries.len());
+    for (name, value) in entries {
+        let header_name = HeaderName::from_bytes(name.as_bytes()).map_err(|e| {
+            AioductError::InvalidHeader(format!("invalid WASI response header name: {e}"))
+        })?;
+        let header_value = HeaderValue::from_bytes(&value).map_err(|e| {
+            AioductError::InvalidHeader(format!(
+                "invalid WASI response header `{}` value: {e}",
+                header_name.as_str()
+            ))
+        })?;
+        headers.append(header_name, header_value);
+    }
+    message_framing::validate_response_content_length(
+        request_method,
+        status,
+        &mut headers,
+        "WASI response",
+    )?;
+    Ok(headers)
+}
+
+fn map_wasi_http_error(code: wasi::http::types::ErrorCode) -> AioductError {
+    use wasi::http::types::ErrorCode;
+
+    match code {
+        ErrorCode::ConnectionTimeout => AioductError::ConnectTimeout,
+        ErrorCode::ConnectionReadTimeout => AioductError::ReadTimeout,
+        ErrorCode::ConnectionWriteTimeout => AioductError::WriteTimeout,
+        ErrorCode::HttpResponseTimeout | ErrorCode::DnsTimeout => AioductError::Timeout,
+        ErrorCode::ConnectionRefused => AioductError::Io(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "WASI connection refused",
+        )),
+        ErrorCode::ConnectionTerminated => AioductError::Io(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "WASI connection terminated",
+        )),
+        ErrorCode::HttpResponseIncomplete => AioductError::Io(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "WASI HTTP response incomplete",
+        )),
+        ErrorCode::TlsProtocolError
+        | ErrorCode::TlsCertificateError
+        | ErrorCode::TlsAlertReceived(_) => {
+            AioductError::Tls(format!("WASI TLS error: {code:?}").into())
+        }
+        ErrorCode::HttpRequestUriInvalid | ErrorCode::HttpRequestUriTooLong => {
+            AioductError::InvalidUrl(format!("WASI rejected request URI: {code:?}"))
+        }
+        ErrorCode::HttpResponseBodySize(Some(limit)) => AioductError::DownloadTooLarge {
+            limit_bytes: limit,
+            actual_bytes: None,
+        },
+        ErrorCode::HttpRequestHeaderSectionSize(_)
+        | ErrorCode::HttpRequestHeaderSize(_)
+        | ErrorCode::HttpResponseHeaderSectionSize(_)
+        | ErrorCode::HttpResponseHeaderSize(_)
+        | ErrorCode::HttpRequestTrailerSectionSize(_)
+        | ErrorCode::HttpRequestTrailerSize(_)
+        | ErrorCode::HttpResponseTrailerSectionSize(_)
+        | ErrorCode::HttpResponseTrailerSize(_) => {
+            AioductError::InvalidHeader(format!("WASI HTTP header error: {code:?}"))
+        }
+        other => AioductError::Other(format!("WASI HTTP error: {other:?}").into()),
+    }
+}
+
 /// HTTP response from a WASI-P2 request.
 pub struct WasiResponse {
     status: StatusCode,
@@ -680,9 +918,8 @@ impl std::fmt::Debug for WasiResponse {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WasiResponse")
             .field("status", &self.status)
-            .field("headers", &self.headers)
             .field("url", &self.url)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -707,6 +944,8 @@ enum WasiBody {
         incoming_body: wasi::http::types::IncomingBody,
         stream: wasi::io::streams::InputStream,
     },
+    #[cfg(test)]
+    Buffered(Vec<Bytes>),
     Consumed,
 }
 
@@ -726,6 +965,16 @@ impl WasiResponse {
         &self.url
     }
 
+    /// Returns the parsed `Content-Length` header value, if present and unambiguous.
+    ///
+    /// Follows RFC 9110 §8.6 (`1*DIGIT`) and RFC 9112 §6.3: trims optional
+    /// whitespace (SP/HTAB), accepts identical duplicate or comma-separated
+    /// values, and returns `None` when `Transfer-Encoding` is present or when
+    /// `Content-Length` is missing, malformed, overflowing, or conflicting.
+    pub fn content_length(&self) -> Option<u64> {
+        message_framing::response_content_length(&self.headers)
+    }
+
     /// Parse the `Content-Range` header from the response (RFC 9110 §§14.4,
     /// 15.3.7, 15.5.17).
     ///
@@ -734,6 +983,26 @@ impl WasiResponse {
     /// unsatisfied byte range (`bytes */complete-length`).
     pub fn content_range(&self) -> Option<ContentRange> {
         ContentRange::from_response(self.status, &self.headers)
+    }
+
+    /// Parse all `Link` headers from the response (RFC 8288).
+    pub fn links(&self) -> Vec<crate::link::Link> {
+        crate::link::parse_link_headers(&self.headers)
+    }
+
+    /// Parse all `Set-Cookie` response headers and return the cookies.
+    pub fn cookies(&self) -> Vec<crate::Cookie> {
+        let domain = self.url.host().unwrap_or("");
+        let path = self.url.path();
+        self.headers
+            .get_all(SET_COOKIE)
+            .iter()
+            .filter_map(|val| {
+                val.to_str()
+                    .ok()
+                    .and_then(|s| crate::cookie::parse_set_cookie(s, domain, path))
+            })
+            .collect()
     }
 
     /// Consume the response and return the body bytes.
@@ -765,6 +1034,14 @@ impl WasiResponse {
                     None => Ok(Bytes::from(buf)),
                 }
             }
+            #[cfg(test)]
+            WasiBody::Buffered(chunks) => {
+                let mut buf = BytesMut::new();
+                for chunk in chunks {
+                    buf.extend_from_slice(&chunk);
+                }
+                Ok(buf.freeze())
+            }
             WasiBody::Consumed => Ok(Bytes::new()),
         };
         if let Some(observation) = observation {
@@ -776,17 +1053,69 @@ impl WasiResponse {
         result
     }
 
-    /// Consume the response and return the body as UTF-8 text.
+    /// Consume the response and return the body as text.
+    ///
+    /// When the `charset` feature is enabled, decodes using the `charset`
+    /// parameter from `Content-Type` (RFC 9110 §8.3.1 / §8.3.2), falling back
+    /// to UTF-8. Without `charset`, validates the body as strict UTF-8.
     pub fn text(self) -> Result<String, AioductError> {
-        let b = self.bytes()?;
-        String::from_utf8(b.to_vec()).map_err(|e| AioductError::Other(format!("utf-8: {e}").into()))
+        #[cfg(feature = "charset")]
+        {
+            self.text_with_charset("utf-8")
+        }
+        #[cfg(not(feature = "charset"))]
+        {
+            let b = self.bytes()?;
+            String::from_utf8(Vec::from(b)).map_err(|e| AioductError::Other(Box::new(e)))
+        }
+    }
+
+    /// Consume the response body and decode it using the `charset` parameter
+    /// from `Content-Type` (RFC 9110 §8.3.1 / §8.3.2), falling back to
+    /// `default_encoding`.
+    #[cfg(feature = "charset")]
+    pub fn text_with_charset(self, default_encoding: &str) -> Result<String, AioductError> {
+        let mut content_types = self.headers.get_all(http::header::CONTENT_TYPE).iter();
+        let content_type = match (content_types.next(), content_types.next()) {
+            (Some(value), None) => value.to_str().ok(),
+            _ => None,
+        };
+        let encoding = resolve_text_encoding(content_type, default_encoding);
+        let bytes = self.bytes()?;
+        if encoding == encoding_rs::UTF_8 {
+            return Ok(decode_utf8_bytes(bytes));
+        }
+        let (text, _, _) = encoding.decode(&bytes);
+        Ok(text.into_owned())
     }
 
     /// Deserialize the response body as JSON.
     #[cfg(feature = "json")]
     pub fn json<T: serde::de::DeserializeOwned>(self) -> Result<T, AioductError> {
         let b = self.bytes()?;
-        serde_json::from_slice(&b).map_err(|e| AioductError::Other(format!("json: {e}").into()))
+        serde_json::from_slice(&b).map_err(|e| AioductError::Other(Box::new(e)))
+    }
+
+    /// Consume the response body and deserialize it as RFC 9457 Problem Details.
+    ///
+    /// Checks that a single `Content-Type` header identifies
+    /// `application/problem+json` (RFC 9457 §3, RFC 9110 §8.3.1) before
+    /// attempting to parse. Returns `None` if `Content-Type` is missing,
+    /// duplicated, malformed, or does not match.
+    #[cfg(feature = "json")]
+    pub fn problem_details(self) -> Option<Result<crate::problem::ProblemDetails, AioductError>> {
+        let mut content_types = self.headers.get_all(http::header::CONTENT_TYPE).iter();
+        let is_problem = match (content_types.next(), content_types.next()) {
+            (Some(value), None) => value
+                .to_str()
+                .ok()
+                .is_some_and(crate::problem::is_problem_json_content_type),
+            _ => false,
+        };
+        if !is_problem {
+            return None;
+        }
+        Some(self.json())
     }
 
     /// Convert the response into a streaming byte reader.
@@ -799,12 +1128,24 @@ impl WasiResponse {
             } => WasiBodyStream {
                 stream: Some(stream),
                 incoming_body: Some(incoming_body),
+                #[cfg(test)]
+                buffered: std::collections::VecDeque::new(),
+                done: false,
+                observation,
+            },
+            #[cfg(test)]
+            WasiBody::Buffered(chunks) => WasiBodyStream {
+                stream: None,
+                incoming_body: None,
+                buffered: chunks.into(),
                 done: false,
                 observation,
             },
             WasiBody::Consumed => WasiBodyStream {
                 stream: None,
                 incoming_body: None,
+                #[cfg(test)]
+                buffered: std::collections::VecDeque::new(),
                 done: true,
                 observation,
             },
@@ -836,12 +1177,115 @@ impl WasiResponse {
             Ok(self)
         }
     }
+
+    /// Returns an error reference if the status is 4xx or 5xx, without consuming the response.
+    pub fn error_for_status_ref(&self) -> Result<&Self, AioductError> {
+        let status = self.status;
+        if status.is_client_error() || status.is_server_error() {
+            Err(AioductError::Status(status))
+        } else {
+            Ok(self)
+        }
+    }
+}
+
+#[cfg(feature = "charset")]
+fn extract_media_type_charset(content_type: &str) -> Option<Cow<'_, str>> {
+    use crate::http_field::{is_token, parse_quoted_string_strict};
+
+    let trimmed = content_type.trim_matches([' ', '\t']);
+    let (essence_raw, mut rest) = match trimmed.find(';') {
+        Some(idx) => (&trimmed[..idx], &trimmed[idx..]),
+        None => (trimmed, ""),
+    };
+    let essence = essence_raw.trim_end_matches([' ', '\t']);
+    let (media_type, media_subtype) = essence.split_once('/')?;
+    if !is_token(media_type) || !is_token(media_subtype) {
+        return None;
+    }
+
+    let mut charset: Option<Cow<'_, str>> = None;
+    while !rest.is_empty() {
+        rest = rest.trim_start_matches([' ', '\t']);
+        if rest.is_empty() {
+            break;
+        }
+        rest = rest.strip_prefix(';')?;
+        rest = rest.trim_start_matches([' ', '\t']);
+        if rest.is_empty() || rest.starts_with(';') {
+            continue;
+        }
+
+        let (name, after_eq) = rest.split_once('=')?;
+        if !is_token(name) || after_eq.is_empty() {
+            return None;
+        }
+
+        let value = if after_eq.starts_with('"') {
+            let (unescaped, remaining) = parse_quoted_string_strict(after_eq)?;
+            rest = remaining;
+            Cow::Owned(unescaped)
+        } else {
+            let val_len = after_eq.find([';', ' ', '\t']).unwrap_or(after_eq.len());
+            let token_val = &after_eq[..val_len];
+            if !is_token(token_val) {
+                return None;
+            }
+            rest = &after_eq[val_len..];
+            Cow::Borrowed(token_val)
+        };
+
+        if charset.is_none() && name.eq_ignore_ascii_case("charset") {
+            charset = Some(value);
+        }
+    }
+
+    charset
+}
+
+#[cfg(feature = "charset")]
+fn resolve_text_encoding(
+    content_type: Option<&str>,
+    default_encoding: &str,
+) -> &'static encoding_rs::Encoding {
+    if let Some(ct) = content_type
+        && ct.as_bytes().contains(&b';')
+        && let Some(charset) = extract_media_type_charset(ct)
+        && let Some(encoding) = lookup_encoding(&charset)
+    {
+        return encoding;
+    }
+    lookup_encoding(default_encoding).unwrap_or(encoding_rs::UTF_8)
+}
+
+#[cfg(feature = "charset")]
+fn lookup_encoding(label: &str) -> Option<&'static encoding_rs::Encoding> {
+    if label.eq_ignore_ascii_case("utf-8") || label.eq_ignore_ascii_case("utf8") {
+        return Some(encoding_rs::UTF_8);
+    }
+    encoding_rs::Encoding::for_label(label.as_bytes())
+}
+
+#[cfg(feature = "charset")]
+fn decode_utf8_bytes(bytes: Bytes) -> String {
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF])
+        || bytes.starts_with(&[0xFF, 0xFE])
+        || bytes.starts_with(&[0xFE, 0xFF])
+    {
+        return encoding_rs::UTF_8.decode(&bytes).0.into_owned();
+    }
+    match String::from_utf8(Vec::from(bytes)) {
+        Ok(text) => text,
+        Err(err) => encoding_rs::UTF_8.decode(err.as_bytes()).0.into_owned(),
+    }
 }
 
 /// Byte stream over a WASI-P2 response body.
 pub struct WasiBodyStream {
     stream: Option<wasi::io::streams::InputStream>,
     incoming_body: Option<wasi::http::types::IncomingBody>,
+    #[cfg(test)]
+    buffered: std::collections::VecDeque<Bytes>,
     done: bool,
     observation: Option<HostRequestObservation>,
 }
@@ -928,6 +1372,7 @@ impl WasiSseStream {
                     }
                 }
                 Some(Err(error)) => {
+                    self.done = true;
                     if let Some(observation) = self.observation.take() {
                         observation.sse_failed(&error);
                     }
@@ -1024,6 +1469,13 @@ impl WasiBodyStream {
             return None;
         }
 
+        #[cfg(test)]
+        while let Some(chunk) = self.buffered.pop_front() {
+            if !chunk.is_empty() {
+                return Some(Ok(chunk));
+            }
+        }
+
         let stream = match &self.stream {
             Some(s) => s,
             None => {
@@ -1033,29 +1485,26 @@ impl WasiBodyStream {
             }
         };
 
-        match stream.blocking_read(64 * 1024) {
-            Ok(chunk) => {
-                if chunk.is_empty() {
+        // WASI Preview 2 `wasi:io/streams`: an empty `Ok` read is not EOF;
+        // only `StreamError::Closed` terminates the stream.
+        loop {
+            match stream.blocking_read(64 * 1024) {
+                Ok(chunk) if chunk.is_empty() => continue,
+                Ok(chunk) => return Some(Ok(Bytes::from(chunk))),
+                Err(wasi::io::streams::StreamError::Closed) => {
                     self.done = true;
                     self.finish();
                     self.observation_ended();
-                    None
-                } else {
-                    Some(Ok(Bytes::from(chunk)))
+                    return None;
                 }
-            }
-            Err(wasi::io::streams::StreamError::Closed) => {
-                self.done = true;
-                self.finish();
-                self.observation_ended();
-                None
-            }
-            Err(e) => {
-                self.done = true;
-                self.finish();
-                let error = AioductError::Io(std::io::Error::other(format!("body read: {e:?}")));
-                self.observation_failed(&error);
-                Some(Err(error))
+                Err(e) => {
+                    self.done = true;
+                    self.finish();
+                    let error =
+                        AioductError::Io(std::io::Error::other(format!("body read: {e:?}")));
+                    self.observation_failed(&error);
+                    return Some(Err(error));
+                }
             }
         }
     }
@@ -1312,6 +1761,7 @@ mod tests {
         let mut stream = WasiBodyStream {
             stream: None,
             incoming_body: None,
+            buffered: std::collections::VecDeque::new(),
             done: false,
             observation: None,
         };
@@ -1389,6 +1839,7 @@ mod tests {
         let mut body_stream = WasiBodyStream {
             stream: None,
             incoming_body: None,
+            buffered: std::collections::VecDeque::new(),
             done: true,
             observation: None,
         };
@@ -1405,5 +1856,717 @@ mod tests {
         };
         let sse_next = SseStreamExt::next(&mut sse_stream);
         assert!(format!("{sse_next:?}").contains("WasiSseNext"));
+
+        // Client builder, client, and response Debug impls must not leak credentials or cookies.
+        let secret_builder = WasiClient::builder().default_header(
+            http::header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer default-secret"),
+        );
+        let secret_builder_dbg = format!("{secret_builder:?}");
+        assert!(secret_builder_dbg.contains("WasiClientBuilder"));
+        assert!(!secret_builder_dbg.contains("default-secret"));
+
+        let secret_client = secret_builder.build().unwrap();
+        let secret_client_dbg = format!("{secret_client:?}");
+        assert!(secret_client_dbg.contains("WasiClient"));
+        assert!(!secret_client_dbg.contains("default-secret"));
+
+        let mut resp_headers = HeaderMap::new();
+        resp_headers.insert(SET_COOKIE, HeaderValue::from_static("sid=top-secret"));
+        let resp = WasiResponse {
+            status: StatusCode::OK,
+            headers: resp_headers,
+            body: WasiBody::Consumed,
+            url: "https://example.com/".parse().unwrap(),
+            observation: None,
+        };
+        let resp_dbg = format!("{resp:?}");
+        assert!(resp_dbg.contains("WasiResponse"));
+        assert!(!resp_dbg.contains("top-secret"));
+    }
+
+    fn make_buffered_response(
+        status: StatusCode,
+        headers: HeaderMap,
+        chunks: Vec<Bytes>,
+    ) -> WasiResponse {
+        WasiResponse {
+            status,
+            headers,
+            body: WasiBody::Buffered(chunks),
+            url: "https://example.com/dir/resource".parse().unwrap(),
+            observation: None,
+        }
+    }
+
+    fn runtime_value(bytes: &[u8]) -> String {
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    #[test]
+    fn request_builder_basic_auth_enforces_rfc7617_and_marks_sensitive() {
+        let client = WasiClient::new();
+
+        // RFC 7617 §2 ASCII vector ("Aladdin" / "open sesame") and sensitivity flag.
+        let aladdin_pass = runtime_value(b"open sesame");
+        let aladdin = client
+            .get("https://example.com")
+            .unwrap()
+            .basic_auth("Aladdin", Some(&aladdin_pass));
+        let header = aladdin.headers.get(http::header::AUTHORIZATION).unwrap();
+        assert_eq!(
+            header.to_str().unwrap(),
+            "Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ=="
+        );
+        assert!(header.is_sensitive());
+
+        // RFC 7617 §2.1 UTF-8 vector ("test" / "123£").
+        let utf8_pass = runtime_value(b"123\xC2\xA3");
+        let utf8 = client
+            .get("https://example.com")
+            .unwrap()
+            .basic_auth("test", Some(&utf8_pass));
+        assert_eq!(
+            utf8.headers
+                .get(http::header::AUTHORIZATION)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "Basic dGVzdDoxMjPCow=="
+        );
+
+        // Colon in password is allowed, colon in username is rejected without echoing credentials.
+        let colon_secret = runtime_value(b"a:b:c");
+        let colon_pw = client
+            .get("https://example.com")
+            .unwrap()
+            .basic_auth("alice", Some(&colon_secret));
+        assert!(colon_pw.builder_error.is_none());
+
+        let redacted_secret = runtime_value(b"redacted-fixture");
+        let colon_user_err = client
+            .get("https://example.com")
+            .unwrap()
+            .basic_auth("bad:user", Some(&redacted_secret))
+            .send()
+            .unwrap_err();
+        assert!(matches!(colon_user_err, AioductError::InvalidHeader(_)));
+        assert!(!colon_user_err.to_string().contains("bad:user"));
+        assert!(!colon_user_err.to_string().contains(&redacted_secret));
+
+        // Every RFC 5234 CTL byte (0x00..=0x1F and 0x7F) is rejected in both username and password.
+        let valid_secret = runtime_value(b"valid");
+        for ctl in (0x00u8..=0x1Fu8).chain(std::iter::once(0x7Fu8)) {
+            let bad = String::from_utf8(vec![b'x', ctl, b'y']).unwrap();
+            let user_err = client
+                .get("https://example.com")
+                .unwrap()
+                .basic_auth(&bad, Some(&valid_secret))
+                .send()
+                .unwrap_err();
+            assert!(
+                matches!(user_err, AioductError::InvalidHeader(_)),
+                "expected CTL 0x{ctl:02x} in username to fail"
+            );
+            let pass_err = client
+                .get("https://example.com")
+                .unwrap()
+                .basic_auth("alice", Some(&bad))
+                .send()
+                .unwrap_err();
+            assert!(
+                matches!(pass_err, AioductError::InvalidHeader(_)),
+                "expected CTL 0x{ctl:02x} in password to fail"
+            );
+            assert!(!pass_err.to_string().contains(&bad));
+        }
+    }
+
+    #[test]
+    fn request_builder_bearer_auth_marks_sensitive_and_rejects_invalid_tokens() {
+        let client = WasiClient::new();
+        let token = runtime_value(b"tok_abc.123");
+        let req = client
+            .get("https://example.com")
+            .unwrap()
+            .bearer_auth(&token);
+        let auth = req.headers.get(http::header::AUTHORIZATION).unwrap();
+        assert_eq!(auth.to_str().unwrap(), format!("Bearer {token}"));
+        assert!(auth.is_sensitive());
+
+        for bad in [
+            "",
+            " leading",
+            "trailing ",
+            "has\ttab",
+            "has\r\ncrlf",
+            "has\x00nul",
+            "has\x7fdel",
+        ] {
+            let err = client
+                .get("https://example.com")
+                .unwrap()
+                .bearer_auth(bad)
+                .send()
+                .unwrap_err();
+            assert!(
+                matches!(err, AioductError::InvalidHeader(_)),
+                "expected invalid bearer token {bad:?} to fail"
+            );
+            if !bad.is_empty() {
+                assert!(!err.to_string().contains(bad));
+            }
+        }
+    }
+
+    #[test]
+    fn prepare_wasi_request_validates_and_normalizes_uris() {
+        let empty = HeaderMap::new();
+
+        // Case-insensitive scheme, host lowercasing, and leading-zero port normalization.
+        let uri: Uri = "HTTP://EXAMPLE.COM:0080/a/b?x=1".parse().unwrap();
+        let prep = prepare_wasi_request(&Method::GET, &uri, &empty, &empty, None).unwrap();
+        assert_eq!(prep.scheme, WasiScheme::Http);
+        assert_eq!(prep.authority, "example.com:80");
+        assert_eq!(prep.path_and_query, "/a/b?x=1");
+
+        let https_uri: Uri = "HtTpS://[2001:DB8::1]:8443".parse().unwrap();
+        let prep_https =
+            prepare_wasi_request(&Method::GET, &https_uri, &empty, &empty, None).unwrap();
+        assert_eq!(prep_https.scheme, WasiScheme::Https);
+        assert_eq!(prep_https.authority, "[2001:db8::1]:8443");
+        assert_eq!(prep_https.path_and_query, "/");
+
+        // OPTIONS * preserves asterisk-form request target (RFC 9112 §3.2.4).
+        let options_uri: Uri = "https://example.com".parse().unwrap();
+        let prep_opt =
+            prepare_wasi_request(&Method::OPTIONS, &options_uri, &empty, &empty, None).unwrap();
+        assert_eq!(prep_opt.path_and_query, "/");
+
+        // Missing scheme, non-http(s) scheme, missing host, userinfo, and invalid ports fail.
+        let secret_marker = runtime_value(b"userinfo-marker");
+        let userinfo_uri = format!("https://user:{secret_marker}@example.com/path");
+        for bad in [
+            "/relative/path",
+            "ftp://example.com/file",
+            "ws://example.com/socket",
+            "http:no-authority",
+            userinfo_uri.as_str(),
+            "https://@example.com/path",
+            "http://example.com:99999/path",
+            "http://example.com:/path",
+        ] {
+            let bad_uri: Uri = bad.parse().unwrap();
+            let err =
+                prepare_wasi_request(&Method::GET, &bad_uri, &empty, &empty, None).unwrap_err();
+            assert!(
+                matches!(err, AioductError::InvalidUrl(_)),
+                "expected InvalidUrl for `{bad}`, got {err:?}"
+            );
+            assert!(
+                !err.to_string().contains(&secret_marker),
+                "error leaked userinfo secret: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn map_wasi_method_covers_all_standard_and_custom_methods() {
+        assert!(matches!(
+            map_wasi_method(&Method::GET),
+            wasi::http::types::Method::Get
+        ));
+        assert!(matches!(
+            map_wasi_method(&Method::HEAD),
+            wasi::http::types::Method::Head
+        ));
+        assert!(matches!(
+            map_wasi_method(&Method::POST),
+            wasi::http::types::Method::Post
+        ));
+        assert!(matches!(
+            map_wasi_method(&Method::PUT),
+            wasi::http::types::Method::Put
+        ));
+        assert!(matches!(
+            map_wasi_method(&Method::DELETE),
+            wasi::http::types::Method::Delete
+        ));
+        assert!(matches!(
+            map_wasi_method(&Method::CONNECT),
+            wasi::http::types::Method::Connect
+        ));
+        assert!(matches!(
+            map_wasi_method(&Method::OPTIONS),
+            wasi::http::types::Method::Options
+        ));
+        assert!(matches!(
+            map_wasi_method(&Method::TRACE),
+            wasi::http::types::Method::Trace
+        ));
+        assert!(matches!(
+            map_wasi_method(&Method::PATCH),
+            wasi::http::types::Method::Patch
+        ));
+        let custom = Method::from_bytes(b"PROPFIND").unwrap();
+        assert!(matches!(
+            map_wasi_method(&custom),
+            wasi::http::types::Method::Other(ref s) if s == "PROPFIND"
+        ));
+    }
+
+    #[test]
+    fn prepare_wasi_request_validates_headers_and_content_length() {
+        let uri: Uri = "https://example.com/upload".parse().unwrap();
+        let mut defaults = HeaderMap::new();
+        defaults.insert(http::header::USER_AGENT, HeaderValue::from_static("ua/1"));
+        defaults.insert("x-obs", HeaderValue::from_bytes(b"caf\xe9").unwrap());
+
+        let mut req_headers = HeaderMap::new();
+        req_headers.insert(TE, HeaderValue::from_static("trailers"));
+        req_headers.append(http::header::CONTENT_LENGTH, HeaderValue::from_static("5"));
+        req_headers.append(http::header::CONTENT_LENGTH, HeaderValue::from_static("05"));
+
+        let prep =
+            prepare_wasi_request(&Method::POST, &uri, &defaults, &req_headers, Some(b"hello"))
+                .unwrap();
+        assert_eq!(prep.headers.get(http::header::USER_AGENT).unwrap(), "ua/1");
+        assert_eq!(prep.headers.get("x-obs").unwrap().as_bytes(), b"caf\xe9");
+        assert_eq!(prep.headers.get(http::header::CONTENT_LENGTH).unwrap(), "5");
+        assert_eq!(
+            prep.headers
+                .get_all(http::header::CONTENT_LENGTH)
+                .iter()
+                .count(),
+            1
+        );
+
+        // Forbidden WASI/hop-by-hop headers are rejected.
+        for forbidden in WASI_FORBIDDEN_REQUEST_HEADERS {
+            let mut h = HeaderMap::new();
+            h.insert(
+                HeaderName::from_static(forbidden),
+                HeaderValue::from_static("val"),
+            );
+            let err =
+                prepare_wasi_request(&Method::GET, &uri, &HeaderMap::new(), &h, None).unwrap_err();
+            assert!(
+                matches!(err, AioductError::InvalidHeader(_)),
+                "expected forbidden header `{forbidden}` to fail"
+            );
+        }
+
+        // Non-trailers TE is rejected.
+        let mut bad_te = HeaderMap::new();
+        bad_te.insert(TE, HeaderValue::from_static("gzip"));
+        assert!(matches!(
+            prepare_wasi_request(&Method::GET, &uri, &HeaderMap::new(), &bad_te, None).unwrap_err(),
+            AioductError::InvalidHeader(_)
+        ));
+
+        // Leading/trailing OWS in request header value is rejected.
+        for padded in [" leading", "\tleading", "trailing ", "trailing\t"] {
+            let mut h = HeaderMap::new();
+            h.insert("x-pad", HeaderValue::from_str(padded).unwrap());
+            assert!(matches!(
+                prepare_wasi_request(&Method::GET, &uri, &HeaderMap::new(), &h, None).unwrap_err(),
+                AioductError::InvalidHeader(_)
+            ));
+        }
+
+        // Mismatched or conflicting Content-Length is rejected.
+        let mut wrong_cl = HeaderMap::new();
+        wrong_cl.insert(http::header::CONTENT_LENGTH, HeaderValue::from_static("10"));
+        assert!(matches!(
+            prepare_wasi_request(
+                &Method::POST,
+                &uri,
+                &HeaderMap::new(),
+                &wrong_cl,
+                Some(b"hi")
+            )
+            .unwrap_err(),
+            AioductError::InvalidHeader(_)
+        ));
+
+        let mut conflict_cl = HeaderMap::new();
+        conflict_cl.append(http::header::CONTENT_LENGTH, HeaderValue::from_static("2"));
+        conflict_cl.append(http::header::CONTENT_LENGTH, HeaderValue::from_static("3"));
+        assert!(matches!(
+            prepare_wasi_request(
+                &Method::POST,
+                &uri,
+                &HeaderMap::new(),
+                &conflict_cl,
+                Some(b"hi")
+            )
+            .unwrap_err(),
+            AioductError::InvalidHeader(_)
+        ));
+    }
+
+    #[test]
+    fn body_write_chunks_respects_wasi_4096_byte_limit() {
+        assert_eq!(body_write_chunks(b"").count(), 0);
+        let exact = vec![0xAB; 4096];
+        let exact_chunks: Vec<_> = body_write_chunks(&exact).collect();
+        assert_eq!(exact_chunks.len(), 1);
+        assert_eq!(exact_chunks[0].len(), 4096);
+
+        let large: Vec<u8> = (0..10_000).map(|i| (i % 251) as u8).collect();
+        let chunks: Vec<_> = body_write_chunks(&large).collect();
+        assert_eq!(
+            chunks.iter().map(|c| c.len()).collect::<Vec<_>>(),
+            vec![4096, 4096, 1808]
+        );
+        let reassembled: Vec<u8> = chunks.into_iter().flatten().copied().collect();
+        assert_eq!(reassembled, large);
+    }
+
+    #[test]
+    fn map_wasi_http_error_preserves_structured_error_classes() {
+        use wasi::http::types::{ErrorCode, TlsAlertReceivedPayload};
+
+        assert!(matches!(
+            map_wasi_http_error(ErrorCode::ConnectionTimeout),
+            AioductError::ConnectTimeout
+        ));
+        assert!(matches!(
+            map_wasi_http_error(ErrorCode::ConnectionReadTimeout),
+            AioductError::ReadTimeout
+        ));
+        assert!(matches!(
+            map_wasi_http_error(ErrorCode::ConnectionWriteTimeout),
+            AioductError::WriteTimeout
+        ));
+        assert!(matches!(
+            map_wasi_http_error(ErrorCode::HttpResponseTimeout),
+            AioductError::Timeout
+        ));
+        assert!(matches!(
+            map_wasi_http_error(ErrorCode::DnsTimeout),
+            AioductError::Timeout
+        ));
+        assert!(matches!(
+            map_wasi_http_error(ErrorCode::ConnectionRefused),
+            AioductError::Io(ref e) if e.kind() == std::io::ErrorKind::ConnectionRefused
+        ));
+        assert!(matches!(
+            map_wasi_http_error(ErrorCode::ConnectionTerminated),
+            AioductError::Io(ref e) if e.kind() == std::io::ErrorKind::ConnectionReset
+        ));
+        assert!(matches!(
+            map_wasi_http_error(ErrorCode::HttpResponseIncomplete),
+            AioductError::Io(ref e) if e.kind() == std::io::ErrorKind::UnexpectedEof
+        ));
+        assert!(matches!(
+            map_wasi_http_error(ErrorCode::TlsCertificateError),
+            AioductError::Tls(_)
+        ));
+        assert!(matches!(
+            map_wasi_http_error(ErrorCode::TlsAlertReceived(TlsAlertReceivedPayload {
+                alert_id: Some(42),
+                alert_message: None,
+            })),
+            AioductError::Tls(_)
+        ));
+        assert!(matches!(
+            map_wasi_http_error(ErrorCode::HttpRequestUriInvalid),
+            AioductError::InvalidUrl(_)
+        ));
+        assert!(matches!(
+            map_wasi_http_error(ErrorCode::HttpResponseBodySize(Some(1024))),
+            AioductError::DownloadTooLarge {
+                limit_bytes: 1024,
+                actual_bytes: None
+            }
+        ));
+        assert!(matches!(
+            map_wasi_http_error(ErrorCode::HttpResponseHeaderSectionSize(Some(8192))),
+            AioductError::InvalidHeader(_)
+        ));
+        assert!(matches!(
+            map_wasi_http_error(ErrorCode::HttpProtocolError),
+            AioductError::Other(_)
+        ));
+    }
+
+    #[test]
+    fn ingest_wasi_response_headers_and_content_length_match_rfc9112() {
+        // Malformed header names or values fail explicitly instead of being silently dropped.
+        assert!(matches!(
+            ingest_wasi_response_headers(
+                &Method::GET,
+                StatusCode::OK,
+                vec![("bad header".to_owned(), b"val".to_vec())],
+            )
+            .unwrap_err(),
+            AioductError::InvalidHeader(_)
+        ));
+        assert!(matches!(
+            ingest_wasi_response_headers(
+                &Method::GET,
+                StatusCode::OK,
+                vec![("x-bad".to_owned(), b"line1\r\nline2".to_vec())],
+            )
+            .unwrap_err(),
+            AioductError::InvalidHeader(_)
+        ));
+
+        // Identical duplicate Content-Length is normalized; HEAD and 304 preserve valid Content-Length.
+        let head_headers = ingest_wasi_response_headers(
+            &Method::HEAD,
+            StatusCode::OK,
+            vec![
+                ("content-length".to_owned(), b" 42 , 042 ".to_vec()),
+                ("content-length".to_owned(), b"42".to_vec()),
+            ],
+        )
+        .unwrap();
+        let head_resp = make_buffered_response(StatusCode::OK, head_headers, vec![]);
+        assert_eq!(head_resp.content_length(), Some(42));
+
+        // 204 and 1xx responses reject Content-Length; 205 rejects non-zero Content-Length.
+        for status in [StatusCode::CONTINUE, StatusCode::NO_CONTENT] {
+            assert!(matches!(
+                ingest_wasi_response_headers(
+                    &Method::GET,
+                    status,
+                    vec![("content-length".to_owned(), b"0".to_vec())],
+                )
+                .unwrap_err(),
+                AioductError::InvalidHeader(_)
+            ));
+        }
+        assert!(matches!(
+            ingest_wasi_response_headers(
+                &Method::GET,
+                StatusCode::RESET_CONTENT,
+                vec![("content-length".to_owned(), b"1".to_vec())],
+            )
+            .unwrap_err(),
+            AioductError::InvalidHeader(_)
+        ));
+
+        // CONNECT 2xx ignores and strips both Content-Length and Transfer-Encoding.
+        let connect_headers = ingest_wasi_response_headers(
+            &Method::CONNECT,
+            StatusCode::OK,
+            vec![
+                ("content-length".to_owned(), b"invalid".to_vec()),
+                ("transfer-encoding".to_owned(), b"chunked".to_vec()),
+            ],
+        )
+        .unwrap();
+        assert!(!connect_headers.contains_key(http::header::CONTENT_LENGTH));
+        assert!(!connect_headers.contains_key(http::header::TRANSFER_ENCODING));
+
+        // Conflicting Content-Length fails ingestion.
+        assert!(matches!(
+            ingest_wasi_response_headers(
+                &Method::GET,
+                StatusCode::OK,
+                vec![
+                    ("content-length".to_owned(), b"10".to_vec()),
+                    ("content-length".to_owned(), b"11".to_vec()),
+                ],
+            )
+            .unwrap_err(),
+            AioductError::InvalidHeader(_)
+        ));
+
+        // Transfer-Encoding overrides Content-Length in WasiResponse::content_length().
+        let mut te_cl = HeaderMap::new();
+        te_cl.insert(
+            http::header::TRANSFER_ENCODING,
+            HeaderValue::from_static("chunked"),
+        );
+        te_cl.insert(http::header::CONTENT_LENGTH, HeaderValue::from_static("42"));
+        assert_eq!(
+            make_buffered_response(StatusCode::OK, te_cl, vec![]).content_length(),
+            None
+        );
+    }
+
+    #[cfg(feature = "charset")]
+    #[test]
+    fn wasi_response_text_with_charset_matches_rfc9110_media_type_rules() {
+        // Latin-1 byte 0xE9 decodes to 'é' under iso-8859-1.
+        let latin1_cafe = Bytes::from_static(&[0x63, 0x61, 0x66, 0xE9]);
+
+        for ct in [
+            "text/plain; charset=iso-8859-1",
+            "text/plain; charset=\"iso-8859-1\"",
+            "Text/Plain;\tCHARSET=\"ISO-8859-1\"",
+            " \ttext/plain \t;\t charset=\"iso\\-8859\\-1\" \t ",
+            "text/plain; ; a=\"x;charset=utf-8\"; charset=\"iso-8859-1\";",
+        ] {
+            let mut h = HeaderMap::new();
+            h.insert(CONTENT_TYPE, HeaderValue::from_str(ct).unwrap());
+            let resp = make_buffered_response(StatusCode::OK, h, vec![latin1_cafe.clone()]);
+            assert_eq!(
+                resp.text().unwrap(),
+                "caf\u{e9}",
+                "failed to honor charset from `{ct}`"
+            );
+        }
+
+        // Unknown charset, malformed parameters, and duplicate Content-Type fall back to default_encoding.
+        for bad_ct in [
+            "text/plain; charset=made-up-encoding",
+            "text / plain; charset=utf-8",
+            "text/plain; charset = utf-8",
+            "text/plain; charset=\"unterminated",
+            "text/plain; foo",
+        ] {
+            let mut h = HeaderMap::new();
+            h.insert(CONTENT_TYPE, HeaderValue::from_str(bad_ct).unwrap());
+            let resp = make_buffered_response(StatusCode::OK, h, vec![latin1_cafe.clone()]);
+            assert_eq!(
+                resp.text_with_charset("iso-8859-1").unwrap(),
+                "caf\u{e9}",
+                "failed default_encoding fallback for `{bad_ct}`"
+            );
+        }
+
+        let mut dup_ct = HeaderMap::new();
+        dup_ct.append(
+            CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; charset=utf-8"),
+        );
+        dup_ct.append(
+            CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; charset=utf-8"),
+        );
+        let resp = make_buffered_response(StatusCode::OK, dup_ct, vec![latin1_cafe.clone()]);
+        assert_eq!(resp.text_with_charset("iso-8859-1").unwrap(), "caf\u{e9}");
+
+        // BOM sniffing and lossy UTF-8 decoding match encoding_rs::UTF_8.
+        for raw in [
+            b"\xEF\xBB\xBFhello".as_slice(),
+            b"\xFF\xFEh\x00i\x00",
+            b"\xFE\xFF\x00h\x00i",
+            b"\xF0\x90\x80bad",
+        ] {
+            let expected = encoding_rs::UTF_8.decode(raw).0.into_owned();
+            let resp = make_buffered_response(
+                StatusCode::OK,
+                HeaderMap::new(),
+                vec![Bytes::copy_from_slice(raw)],
+            );
+            assert_eq!(resp.text().unwrap(), expected);
+        }
+    }
+
+    #[cfg(feature = "json")]
+    #[test]
+    fn wasi_response_problem_details_and_json_preserve_rfc9457_semantics() {
+        let body = Bytes::from_static(
+            br#"{"type":"https://example.com/err","title":"Conflict","status":409,"extra":1}"#,
+        );
+
+        // Valid application/problem+json (case-insensitive, valid quoted/escaped params).
+        for ct in [
+            "application/problem+json",
+            "APPLICATION/PROBLEM+JSON; charset=\"utf\\-8\"",
+            " \tapplication/problem+json ; ; lang=\"en;us\"",
+        ] {
+            let mut h = HeaderMap::new();
+            h.insert(CONTENT_TYPE, HeaderValue::from_str(ct).unwrap());
+            let pd = make_buffered_response(StatusCode::CONFLICT, h, vec![body.clone()])
+                .problem_details()
+                .unwrap()
+                .unwrap();
+            assert_eq!(pd.title.as_deref(), Some("Conflict"));
+            assert_eq!(pd.status, Some(409));
+        }
+
+        // Wrong media type, malformed parameters, or duplicate Content-Type return None.
+        for bad_ct in [
+            "application/json",
+            "application/problem+json; charset = utf-8",
+            "application/problem+json, text/plain",
+        ] {
+            let mut h = HeaderMap::new();
+            h.insert(CONTENT_TYPE, HeaderValue::from_str(bad_ct).unwrap());
+            assert!(
+                make_buffered_response(StatusCode::BAD_REQUEST, h, vec![body.clone()])
+                    .problem_details()
+                    .is_none(),
+                "expected None for `{bad_ct}`"
+            );
+        }
+
+        let mut dup = HeaderMap::new();
+        dup.append(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/problem+json"),
+        );
+        dup.append(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+        assert!(
+            make_buffered_response(StatusCode::BAD_REQUEST, dup, vec![body])
+                .problem_details()
+                .is_none()
+        );
+
+        // Non-object JSON body yields Some(Err(...)) with preserved serde_json source error.
+        let mut h = HeaderMap::new();
+        h.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/problem+json"),
+        );
+        let err =
+            make_buffered_response(StatusCode::BAD_REQUEST, h, vec![Bytes::from_static(b"[]")])
+                .problem_details()
+                .unwrap()
+                .unwrap_err();
+        assert!(std::error::Error::source(&err).is_some());
+    }
+
+    #[test]
+    fn wasi_response_links_cookies_error_for_status_ref_and_empty_chunk_skipping() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::LINK,
+            HeaderValue::from_static("<https://example.com/next>; rel=\"next\""),
+        );
+        headers.insert(SET_COOKIE, HeaderValue::from_static("session=abc; Path=/"));
+
+        let ok = make_buffered_response(
+            StatusCode::OK,
+            headers,
+            vec![
+                Bytes::new(),
+                Bytes::from_static(b"part1"),
+                Bytes::new(),
+                Bytes::from_static(b"part2"),
+            ],
+        );
+        assert!(ok.error_for_status_ref().is_ok());
+        let links = ok.links();
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].uri(), "https://example.com/next");
+        let cookies = ok.cookies();
+        assert_eq!(cookies.len(), 1);
+        assert_eq!(cookies[0].name(), "session");
+        assert_eq!(cookies[0].value(), "abc");
+
+        // WasiBodyStream::next() must skip empty chunks rather than prematurely terminating.
+        let mut stream = ok.into_bytes_stream();
+        assert_eq!(
+            stream.next().unwrap().unwrap(),
+            Bytes::from_static(b"part1")
+        );
+        assert_eq!(
+            stream.next().unwrap().unwrap(),
+            Bytes::from_static(b"part2")
+        );
+        assert!(stream.next().is_none());
+
+        let bad = make_buffered_response(StatusCode::NOT_FOUND, HeaderMap::new(), vec![]);
+        assert!(matches!(
+            bad.error_for_status_ref().unwrap_err(),
+            AioductError::Status(StatusCode::NOT_FOUND)
+        ));
     }
 }
