@@ -27,10 +27,10 @@ dns = ["dep:getrandom"]
 doh = ["dns", "rustls"]
 dot = ["dns", "rustls"]
 blocking = []
-tokio = ["dep:blocking", "dep:scoped-tls", "dep:tokio", "quinn?/runtime-tokio"]
-smol = ["dep:blocking", "dep:scoped-tls", "dep:smol", "dep:futures-io", "quinn?/runtime-smol"]
-compio = ["dep:blocking", "dep:scoped-tls", "dep:compio-runtime", "dep:compio-driver", "dep:compio-net", "dep:compio-io", "dep:compio-buf", "dep:futures-io"]
-http3 = ["dep:h3", "dep:httpdate", "dep:scoped-tls", "dep:quinn", "dep:libc", "dep:lru"]
+tokio = ["dep:blocking", "dep:scoped-tls", "dep:socket2", "dep:tokio", "quinn?/runtime-tokio"]
+smol = ["dep:blocking", "dep:scoped-tls", "dep:socket2", "dep:smol", "dep:futures-io", "quinn?/runtime-smol"]
+compio = ["dep:blocking", "dep:scoped-tls", "dep:socket2", "dep:compio-runtime", "dep:compio-driver", "dep:compio-net", "dep:compio-io", "dep:compio-buf", "dep:futures-io"]
+http3 = ["dep:h3", "dep:httpdate", "dep:scoped-tls", "dep:socket2", "dep:quinn", "dep:libc", "dep:lru"]
 gzip = ["dep:flate2"]
 brotli = ["dep:brotli"]
 zstd = ["dep:zstd"]
@@ -106,7 +106,7 @@ futures-util.workspace = true
 getrandom = { workspace = true, optional = true }
 parking_lot.workspace = true
 serde_urlencoded = { workspace = true, optional = true }
-socket2.workspace = true
+socket2 = { workspace = true, optional = true }
 wasmtime = { workspace = true, optional = true }
 wasmtime-wasi = { workspace = true, features = ["p2"], optional = true }
 wasmtime-wasi-http = { workspace = true, features = ["p2"], optional = true }
@@ -138,6 +138,7 @@ aioduct-test-support.workspace = true
 flate2.workspace = true
 futures-io.workspace = true
 futures-util.workspace = true
+socket2.workspace = true
 h3-quinn.workspace = true
 hyper = { workspace = true, features = ["server"] }
 # Explicitly injected endpoints exercise H3 ownership on both test runtimes.

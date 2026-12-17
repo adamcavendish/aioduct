@@ -1,5 +1,6 @@
 use std::future::Future;
 use std::ops::ControlFlow;
+use std::pin::Pin;
 
 use crate::client::{AttemptTimeouts, PendingResponse};
 use crate::error::AioductError;
@@ -63,13 +64,15 @@ impl<'a, R: RuntimePoll, C: ConnectorSend, O: Observer> RequestBuilder<'a, R, C,
         let attempt_observer = observation
             .as_ref()
             .and_then(|observation| observation.attempt_observer());
-        let result = match effective_retry {
+        let dispatch_fut: Pin<
+            Box<dyn Future<Output = Result<PendingResponse, AioductError>> + Send + '_>,
+        > = match effective_retry {
             Some(config) => {
                 Box::pin(self.send_with_retry(config, counter, attempt_observer, part_attempt))
-                    .await
             }
-            None => Box::pin(self.send_once(counter, attempt_observer)).await,
+            None => Box::pin(self.send_once(counter, attempt_observer)),
         };
+        let result = dispatch_fut.await;
 
         // The retry layer has selected the final response. Body processing is
         // deliberately outside it: cache pre-reading must not broaden retry
