@@ -784,20 +784,6 @@ pub(crate) mod sealed {
         fn lift_send_answers(answers: crate::runtime::EndpointAnswers) -> Self::DiscoveryAnswers;
 
         #[cfg(not(target_arch = "wasm32"))]
-        fn resolve_future_by_mode<C>(
-            ctx: C,
-            send: impl FnOnce(C) -> crate::runtime::SendResolveFuture,
-            local: impl FnOnce(C) -> crate::runtime::LocalResolveFuture,
-        ) -> Self::ResolveFuture;
-
-        #[cfg(not(target_arch = "wasm32"))]
-        fn discovery_answers_by_mode<C>(
-            ctx: C,
-            send: impl FnOnce(C) -> crate::runtime::EndpointAnswers,
-            local: impl FnOnce(C) -> crate::runtime::LocalEndpointAnswers,
-        ) -> Self::DiscoveryAnswers;
-
-        #[cfg(not(target_arch = "wasm32"))]
         fn sse_continuation_from_owner(owner: Self::BodyOwner) -> Self::SseContinuation;
 
         #[cfg(not(target_arch = "wasm32"))]
@@ -939,26 +925,6 @@ pub(crate) mod sealed {
         #[inline]
         fn lift_send_answers(answers: crate::runtime::EndpointAnswers) -> Self::DiscoveryAnswers {
             answers
-        }
-
-        #[cfg(not(target_arch = "wasm32"))]
-        #[inline]
-        fn resolve_future_by_mode<C>(
-            ctx: C,
-            send: impl FnOnce(C) -> crate::runtime::SendResolveFuture,
-            _local: impl FnOnce(C) -> crate::runtime::LocalResolveFuture,
-        ) -> Self::ResolveFuture {
-            send(ctx)
-        }
-
-        #[cfg(not(target_arch = "wasm32"))]
-        #[inline]
-        fn discovery_answers_by_mode<C>(
-            ctx: C,
-            send: impl FnOnce(C) -> crate::runtime::EndpointAnswers,
-            _local: impl FnOnce(C) -> crate::runtime::LocalEndpointAnswers,
-        ) -> Self::DiscoveryAnswers {
-            send(ctx)
         }
 
         #[cfg(not(target_arch = "wasm32"))]
@@ -1115,26 +1081,6 @@ pub(crate) mod sealed {
 
         #[cfg(not(target_arch = "wasm32"))]
         #[inline]
-        fn resolve_future_by_mode<C>(
-            ctx: C,
-            _send: impl FnOnce(C) -> crate::runtime::SendResolveFuture,
-            local: impl FnOnce(C) -> crate::runtime::LocalResolveFuture,
-        ) -> Self::ResolveFuture {
-            local(ctx)
-        }
-
-        #[cfg(not(target_arch = "wasm32"))]
-        #[inline]
-        fn discovery_answers_by_mode<C>(
-            ctx: C,
-            _send: impl FnOnce(C) -> crate::runtime::EndpointAnswers,
-            local: impl FnOnce(C) -> crate::runtime::LocalEndpointAnswers,
-        ) -> Self::DiscoveryAnswers {
-            local(ctx)
-        }
-
-        #[cfg(not(target_arch = "wasm32"))]
-        #[inline]
         fn sse_continuation_from_owner(owner: Self::BodyOwner) -> Self::SseContinuation {
             LocalSseSlot(crate::sse::LocalSseContinuation::from_owner(owner.0))
         }
@@ -1266,6 +1212,73 @@ pub(crate) mod sealed {
             Output = Result<crate::chunk_download::ChunkDownloadResult, AioductError>,
         > {
             download.download_local_inner()
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub trait RuntimeResolveDispatch<R: crate::runtime::RuntimeCompletion> {
+        fn call_send(self) -> crate::runtime::SendResolveFuture
+        where
+            R::Sleep: Send;
+        fn call_local(self) -> crate::runtime::LocalResolveFuture;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub trait RuntimeDiscoveryDispatch<R: crate::runtime::RuntimeCompletion> {
+        fn call_send(self) -> crate::runtime::EndpointAnswers
+        where
+            R::Sleep: Send;
+        fn call_local(self) -> crate::runtime::LocalEndpointAnswers;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub trait RuntimeSleepMode<S>: Sealed {
+        fn dispatch_resolve<R, D>(dispatch: D) -> Self::ResolveFuture
+        where
+            R: crate::runtime::RuntimeCompletion<Mode = Self, Sleep = S>,
+            D: RuntimeResolveDispatch<R>;
+
+        fn dispatch_discovery<R, D>(dispatch: D) -> Self::DiscoveryAnswers
+        where
+            R: crate::runtime::RuntimeCompletion<Mode = Self, Sleep = S>,
+            D: RuntimeDiscoveryDispatch<R>;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    impl<S: Send> RuntimeSleepMode<S> for super::SendMode {
+        fn dispatch_resolve<R, D>(dispatch: D) -> Self::ResolveFuture
+        where
+            R: crate::runtime::RuntimeCompletion<Mode = Self, Sleep = S>,
+            D: RuntimeResolveDispatch<R>,
+        {
+            dispatch.call_send()
+        }
+
+        fn dispatch_discovery<R, D>(dispatch: D) -> Self::DiscoveryAnswers
+        where
+            R: crate::runtime::RuntimeCompletion<Mode = Self, Sleep = S>,
+            D: RuntimeDiscoveryDispatch<R>,
+        {
+            dispatch.call_send()
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    impl<S> RuntimeSleepMode<S> for super::LocalMode {
+        fn dispatch_resolve<R, D>(dispatch: D) -> Self::ResolveFuture
+        where
+            R: crate::runtime::RuntimeCompletion<Mode = Self, Sleep = S>,
+            D: RuntimeResolveDispatch<R>,
+        {
+            dispatch.call_local()
+        }
+
+        fn dispatch_discovery<R, D>(dispatch: D) -> Self::DiscoveryAnswers
+        where
+            R: crate::runtime::RuntimeCompletion<Mode = Self, Sleep = S>,
+            D: RuntimeDiscoveryDispatch<R>,
+        {
+            dispatch.call_local()
         }
     }
 

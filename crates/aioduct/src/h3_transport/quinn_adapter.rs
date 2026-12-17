@@ -26,13 +26,13 @@ type StopFuture = Pin<
     Box<dyn Future<Output = Result<Option<VarInt>, quinn::StoppedError>> + Send + Sync + 'static>,
 >;
 
-#[derive(Default)]
 struct Requests {
     entries: Mutex<HashMap<u64, RequestStreamState>>,
     // h3 keeps the transport opener private. Its synchronous SendRequest
     // clone clones our OpenStreams once, under ownership::Sender's lock.
     next_request: parking_lot::Mutex<Option<RequestContext>>,
     admission: Admission,
+    now: fn() -> std::time::Instant,
 }
 
 #[derive(Clone, Default)]
@@ -42,12 +42,26 @@ pub(super) struct RequestContext {
     pub(super) retry: Option<crate::client::RetryDispatch>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(super) struct RequestStreamRegistry {
     state: Arc<Requests>,
 }
 
 impl RequestStreamRegistry {
+    fn with_clock(now: fn() -> std::time::Instant) -> Self {
+        Self {
+            state: Arc::new(Requests {
+                entries: Mutex::new(HashMap::new()),
+                next_request: parking_lot::Mutex::new(None),
+                admission: Admission::default(),
+                now,
+            }),
+        }
+    }
+
+    fn clock(&self) -> fn() -> std::time::Instant {
+        self.state.now
+    }
     #[cfg(all(test, feature = "tokio"))]
     pub(super) fn active(&self) -> usize {
         self.entries().len()
@@ -123,22 +137,37 @@ impl Drop for RequestStreamRegistration {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(super) struct WriteProgress(Arc<RequestWrites>);
 
-#[derive(Default)]
 struct RequestWrites {
     bytes: AtomicU64,
+    now: fn() -> std::time::Instant,
     first_headers: std::sync::OnceLock<std::time::Instant>,
 }
 
 impl WriteProgress {
+    pub(super) fn with_clock(now: fn() -> std::time::Instant) -> Self {
+        Self(Arc::new(RequestWrites {
+            bytes: AtomicU64::new(0),
+            now,
+            first_headers: std::sync::OnceLock::new(),
+        }))
+    }
+
     fn record(&self, written: usize) {
         self.0.bytes.fetch_add(written as u64, Ordering::Release);
     }
 
     pub(super) fn load(&self) -> u64 {
         self.0.bytes.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(test)]
+impl Default for WriteProgress {
+    fn default() -> Self {
+        Self::with_clock(std::time::Instant::now)
     }
 }
 
@@ -180,10 +209,13 @@ pub(crate) struct Connection {
 }
 
 impl Connection {
-    pub(super) fn new(tracked: &super::endpoint::Connection) -> Self {
+    pub(super) fn new(
+        tracked: &super::endpoint::Connection,
+        now: fn() -> std::time::Instant,
+    ) -> Self {
         let connection = (**tracked).clone();
         let connection_owner = tracked.owner.clone();
-        let request_streams = RequestStreamRegistry::default();
+        let request_streams = RequestStreamRegistry::with_clock(now);
         Self {
             admission: request_streams.admission().opening(),
             connection: connection.clone(),
@@ -399,7 +431,10 @@ fn poll_open_bidi<B: Buf>(
         send: SendStream::new_request(
             send,
             request_streams,
-            request.progress.clone().unwrap_or_default(),
+            request
+                .progress
+                .clone()
+                .unwrap_or_else(|| WriteProgress::with_clock(request_streams.clock())),
             request.retry.clone(),
             connection_owner.clone(),
         ),
@@ -738,10 +773,7 @@ fn poll_write(
     if written > 0 {
         if let Some((_, retry)) = first.take() {
             if let Some(progress) = progress {
-                progress
-                    .0
-                    .first_headers
-                    .get_or_init(std::time::Instant::now);
+                progress.0.first_headers.get_or_init(progress.0.now);
             }
             if let Some(retry) = retry {
                 retry.submitted();

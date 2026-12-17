@@ -87,6 +87,23 @@ impl<E> Body for PendingBody<E> {
     }
 }
 
+fn test_transport_clock_now() -> Instant {
+    <crate::runtime::resolve_plan::TestRuntime as crate::RuntimeCompletion>::now()
+}
+
+fn test_transport_apply_response_deadline(
+    body: HyperIncomingBody,
+    deadline: Instant,
+    rejection_observer: Option<RejectionObserver>,
+) -> HyperIncomingBody {
+    DeadlineBody::<_, crate::runtime::resolve_plan::TestRuntime>::new(
+        body,
+        deadline,
+        rejection_observer,
+    )
+    .boxed_unsync()
+}
+
 #[derive(Clone, Copy)]
 struct PendingResponseTransport;
 
@@ -106,6 +123,19 @@ impl WasiHostTransport for PendingResponseTransport {
                     .expect("response should build"),
             ))
         })
+    }
+
+    fn clock_now(&self) -> Instant {
+        test_transport_clock_now()
+    }
+
+    fn apply_response_deadline(
+        &self,
+        body: HyperIncomingBody,
+        deadline: Instant,
+        rejection_observer: Option<RejectionObserver>,
+    ) -> HyperIncomingBody {
+        test_transport_apply_response_deadline(body, deadline, rejection_observer)
     }
 }
 
@@ -132,6 +162,19 @@ impl WasiHostTransport for CollectingTransport {
             ))
         })
     }
+
+    fn clock_now(&self) -> Instant {
+        test_transport_clock_now()
+    }
+
+    fn apply_response_deadline(
+        &self,
+        body: HyperIncomingBody,
+        deadline: Instant,
+        rejection_observer: Option<RejectionObserver>,
+    ) -> HyperIncomingBody {
+        test_transport_apply_response_deadline(body, deadline, rejection_observer)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -146,6 +189,19 @@ impl WasiHostTransport for PanickingTransport {
         _options: HostForwardOptions,
     ) -> BoxFuture<Result<HostResponse, crate::AioductError>> {
         panic!("denied request must not reach transport")
+    }
+
+    fn clock_now(&self) -> Instant {
+        test_transport_clock_now()
+    }
+
+    fn apply_response_deadline(
+        &self,
+        body: HyperIncomingBody,
+        deadline: Instant,
+        rejection_observer: Option<RejectionObserver>,
+    ) -> HyperIncomingBody {
+        test_transport_apply_response_deadline(body, deadline, rejection_observer)
     }
 }
 
@@ -171,6 +227,19 @@ impl WasiHostTransport for TrailerResponseTransport {
                     .expect("response should build"),
             ))
         })
+    }
+
+    fn clock_now(&self) -> Instant {
+        test_transport_clock_now()
+    }
+
+    fn apply_response_deadline(
+        &self,
+        body: HyperIncomingBody,
+        deadline: Instant,
+        rejection_observer: Option<RejectionObserver>,
+    ) -> HyperIncomingBody {
+        test_transport_apply_response_deadline(body, deadline, rejection_observer)
     }
 }
 

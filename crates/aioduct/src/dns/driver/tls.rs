@@ -230,6 +230,7 @@ pub(super) fn verify_doh_alpn(
 
 #[cfg(test)]
 mod tests {
+    use super::super::transport::TestAsyncIoTransport;
     use super::*;
 
     #[cfg(feature = "dot")]
@@ -341,8 +342,6 @@ mod tests {
 
     #[test]
     fn connect_dns_tls_maps_tcp_connect_failure_to_connect_error() {
-        use super::super::transport::AsyncIoTransport;
-
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let closed_addr = listener.local_addr().unwrap();
         drop(listener);
@@ -353,7 +352,7 @@ mod tests {
         #[cfg(all(not(feature = "dot"), feature = "doh"))]
         let cfg = tls.doh_client_config();
 
-        let err = match smol::block_on(connect_dns_tls::<AsyncIoTransport>(
+        let err = match smol::block_on(connect_dns_tls::<TestAsyncIoTransport>(
             closed_addr,
             "dns.example.test",
             cfg,
@@ -366,8 +365,6 @@ mod tests {
 
     #[test]
     fn map_tls_handshake_error_separates_transient_transport_drops_from_tls_failures() {
-        use super::super::transport::AsyncIoTransport;
-
         // Raw EOF / socket reset without a rustls::Error source -> transient.
         assert!(matches!(
             map_tls_handshake_error(io::Error::new(
@@ -432,7 +429,7 @@ mod tests {
         #[cfg(all(not(feature = "dot"), feature = "doh"))]
         let cfg = tls.doh_client_config();
 
-        let live_err = match smol::block_on(connect_dns_tls::<AsyncIoTransport>(
+        let live_err = match smol::block_on(connect_dns_tls::<TestAsyncIoTransport>(
             addr,
             "dns.example.test",
             cfg,

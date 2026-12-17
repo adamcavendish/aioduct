@@ -81,7 +81,7 @@ where
     O::ConnectionObservation: Send + Sync,
 {
     type Body = ResponseBody;
-    type Sleep = R::Sleep;
+    type Sleep = crate::runtime::time::DeadlineSleep<R>;
     type RequestFut<'a>
         = SendRequestFut<'a>
     where
@@ -110,7 +110,7 @@ where
     }
 
     fn sleep(&self, duration: Duration) -> Self::Sleep {
-        R::sleep(duration)
+        crate::runtime::time::DeadlineSleep::after(duration)
     }
 
     fn accept_encoding(&self) -> &AcceptEncoding {
@@ -162,7 +162,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> DownloadTransport
     for LocalTransport<R, C, O>
 {
     type Body = ResponseBody<LocalMode>;
-    type Sleep = R::Sleep;
+    type Sleep = crate::runtime::time::DeadlineSleep<R>;
     type RequestFut<'a>
         = LocalRequestFut<'a>
     where
@@ -191,7 +191,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> DownloadTransport
     }
 
     fn sleep(&self, duration: Duration) -> Self::Sleep {
-        R::sleep(duration)
+        crate::runtime::time::DeadlineSleep::after(duration)
     }
 
     fn accept_encoding(&self) -> &AcceptEncoding {

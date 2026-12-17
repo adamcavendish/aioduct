@@ -239,27 +239,39 @@ pub(crate) enum H2cProbeAction {
 pub(crate) struct H2cProbeCache {
     inner: Arc<Mutex<H2cProbeCacheState>>,
     ttl: Duration,
+    now: fn() -> Instant,
 }
 
 impl H2cProbeCache {
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
-        Self {
-            inner: Arc::new(Mutex::new(H2cProbeCacheState {
-                endpoints: HashMap::new(),
-                next_generation: 1,
-            })),
-            ttl: DEFAULT_PROBE_TTL,
-        }
+        Self::new_with_clock(Instant::now)
     }
 
+    pub(crate) fn new_with_clock(now: fn() -> Instant) -> Self {
+        Self::with_ttl_and_clock(DEFAULT_PROBE_TTL, now)
+    }
+
+    #[cfg(test)]
     pub(crate) fn with_ttl(ttl: Duration) -> Self {
+        Self::with_ttl_and_clock(ttl, Instant::now)
+    }
+
+    pub(crate) fn with_ttl_and_clock(ttl: Duration, now: fn() -> Instant) -> Self {
         Self {
             inner: Arc::new(Mutex::new(H2cProbeCacheState {
                 endpoints: HashMap::new(),
                 next_generation: 1,
             })),
             ttl,
+            now,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_clock(mut self, now: fn() -> Instant) -> Self {
+        self.now = now;
+        self
     }
 
     /// Returns `Some(true)` if h2c is known, `Some(false)` if h1-only, `None` if unknown/expired.
@@ -272,7 +284,7 @@ impl H2cProbeCache {
             return None;
         };
         let entry = state.endpoints.get(key)?;
-        if entry.observed_at.elapsed() >= self.ttl {
+        if (self.now)().saturating_duration_since(entry.observed_at) >= self.ttl {
             return None;
         }
         entry
@@ -290,8 +302,9 @@ impl H2cProbeCache {
         let Ok(state) = self.inner.lock() else {
             return false;
         };
+        let now = (self.now)();
         state.endpoints.get(endpoint).is_some_and(|entry| {
-            entry.observed_at.elapsed() < self.ttl
+            now.saturating_duration_since(entry.observed_at) < self.ttl
                 && entry.generation == entry.active_generation
                 && match entry.capability {
                     Some(H2cCapability::SupportsH2c) => false,
@@ -322,15 +335,16 @@ impl H2cProbeCache {
         let Ok(mut state) = self.inner.lock() else {
             return H2cProbeAction::Probe(Box::new(H2cProbeToken::detached(key)));
         };
+        let now = (self.now)();
         if state.endpoints.get(&key).is_some_and(|entry| {
             entry.active_probes == 0
-                && entry.observed_at.elapsed() < self.ttl
+                && now.saturating_duration_since(entry.observed_at) < self.ttl
                 && matches!(entry.capability, Some(H2cCapability::H1Only))
         }) {
             return H2cProbeAction::UseH1;
         }
 
-        Self::evict_for_insert(&mut state, &key, self.ttl);
+        Self::evict_for_insert(&mut state, &key, self.ttl, now);
         let active_generation = state
             .endpoints
             .get(&key)
@@ -347,7 +361,7 @@ impl H2cProbeCache {
                 generation: 0,
                 active_generation: generation,
                 capability: None,
-                observed_at: Instant::now(),
+                observed_at: now,
                 active_probes: 0,
                 active_fallbacks: 0,
             });
@@ -382,7 +396,7 @@ impl H2cProbeCache {
             token.phase = ProbePhase::FallingBack;
             entry.active_fallbacks += 1;
         }
-        Self::publish_observation(&mut state, token, None, self.ttl);
+        Self::publish_observation(&mut state, token, None, self.ttl, (self.now)());
     }
 
     pub(crate) fn confirm_h1_endpoint(&self, token: H2cProbeToken) {
@@ -394,7 +408,7 @@ impl H2cProbeCache {
             return;
         }
         if let Ok(mut state) = self.inner.lock() {
-            Self::publish_observation(&mut state, &token, capability, self.ttl);
+            Self::publish_observation(&mut state, &token, capability, self.ttl, (self.now)());
             Self::finish_probe(&mut state, &token);
         }
         token.phase = ProbePhase::Finished;
@@ -405,6 +419,7 @@ impl H2cProbeCache {
         token: &H2cProbeToken,
         capability: Option<H2cCapability>,
         ttl: Duration,
+        now: Instant,
     ) {
         let Some(entry) = state.endpoints.get_mut(&token.key) else {
             return;
@@ -413,14 +428,14 @@ impl H2cProbeCache {
             return;
         }
         if token.generation == entry.generation
-            && entry.observed_at.elapsed() < ttl
+            && now.saturating_duration_since(entry.observed_at) < ttl
             && H2cCapability::rank(capability) < H2cCapability::rank(entry.capability)
         {
             return;
         }
         entry.generation = token.generation;
         entry.capability = capability;
-        entry.observed_at = Instant::now();
+        entry.observed_at = now;
     }
 
     fn finish_probe(state: &mut H2cProbeCacheState, token: &H2cProbeToken) {
@@ -441,11 +456,16 @@ impl H2cProbeCache {
         }
     }
 
-    fn evict_for_insert(state: &mut H2cProbeCacheState, key: &H2cEndpointKey, ttl: Duration) {
+    fn evict_for_insert(
+        state: &mut H2cProbeCacheState,
+        key: &H2cEndpointKey,
+        ttl: Duration,
+        now: Instant,
+    ) {
         if state.endpoints.len() > EXPIRED_EVICTION_THRESHOLD {
-            state
-                .endpoints
-                .retain(|_, entry| entry.active_probes > 0 || entry.observed_at.elapsed() < ttl);
+            state.endpoints.retain(|_, entry| {
+                entry.active_probes > 0 || now.saturating_duration_since(entry.observed_at) < ttl
+            });
         }
         if state.endpoints.len() < MAX_CACHE_ENTRIES || state.endpoints.contains_key(key) {
             return;
@@ -479,6 +499,8 @@ impl H2cProbeCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::RuntimeCompletion;
+    use crate::runtime::fake::FakeRuntime;
 
     fn authority(s: &str) -> Authority {
         s.parse().unwrap()
@@ -564,31 +586,53 @@ mod tests {
 
     #[test]
     fn expired_entry_returns_none() {
-        let cache = H2cProbeCache::with_ttl(Duration::from_millis(0));
-        let key = direct_endpoint("expired.example.com:80", "127.0.0.1:80");
-        record_h2c(&cache, key.clone());
-        std::thread::sleep(Duration::from_millis(1));
-        assert_eq!(cache.lookup_endpoint(&key), None);
+        FakeRuntime::enter(|rt| {
+            let cache =
+                H2cProbeCache::with_ttl(Duration::from_millis(50)).with_clock(FakeRuntime::now);
+            let key = direct_endpoint("expired.example.com:80", "127.0.0.1:80");
+            record_h2c(&cache, key.clone());
+            assert_eq!(cache.lookup_endpoint(&key), Some(true));
+            rt.advance(Duration::from_millis(49));
+            assert_eq!(cache.lookup_endpoint(&key), Some(true));
+            rt.advance(Duration::from_millis(1));
+            assert_eq!(cache.lookup_endpoint(&key), None);
+        });
     }
 
     #[test]
     fn expired_h1_only_returns_none() {
-        let cache = H2cProbeCache::with_ttl(Duration::from_millis(0));
-        let key = direct_endpoint("expired.example.com:80", "127.0.0.1:80");
-        record_h1(&cache, key.clone());
-        std::thread::sleep(Duration::from_millis(1));
-        assert_eq!(cache.lookup_endpoint(&key), None);
+        FakeRuntime::enter(|rt| {
+            let cache =
+                H2cProbeCache::with_ttl(Duration::from_millis(50)).with_clock(FakeRuntime::now);
+            let key = direct_endpoint("expired.example.com:80", "127.0.0.1:80");
+            record_h1(&cache, key.clone());
+            assert!(cache.can_follow_h1(&key));
+            assert!(matches!(
+                cache.begin_endpoint_probe(key.clone()),
+                H2cProbeAction::UseH1
+            ));
+            rt.advance(Duration::from_millis(50));
+            assert_eq!(cache.lookup_endpoint(&key), None);
+            assert!(!cache.can_follow_h1(&key));
+            assert!(matches!(
+                cache.begin_endpoint_probe(key),
+                H2cProbeAction::Probe(_)
+            ));
+        });
     }
 
     #[test]
     fn expired_h1_can_be_reprobed_as_h2c() {
-        let cache = H2cProbeCache::with_ttl(Duration::from_millis(50));
-        let key = direct_endpoint("host.com:80", "127.0.0.1:80");
-        record_h1(&cache, key.clone());
-        assert_eq!(cache.lookup_endpoint(&key), Some(false));
-        std::thread::sleep(Duration::from_millis(60));
-        record_h2c(&cache, key.clone());
-        assert_eq!(cache.lookup_endpoint(&key), Some(true));
+        FakeRuntime::enter(|rt| {
+            let cache =
+                H2cProbeCache::with_ttl(Duration::from_millis(50)).with_clock(FakeRuntime::now);
+            let key = direct_endpoint("host.com:80", "127.0.0.1:80");
+            record_h1(&cache, key.clone());
+            assert_eq!(cache.lookup_endpoint(&key), Some(false));
+            rt.advance(Duration::from_millis(60));
+            record_h2c(&cache, key.clone());
+            assert_eq!(cache.lookup_endpoint(&key), Some(true));
+        });
     }
 
     #[test]
@@ -900,17 +944,20 @@ mod tests {
 
     #[test]
     fn overlapping_h1_can_replace_expired_h2_confirmation() {
-        let cache = H2cProbeCache::with_ttl(Duration::from_millis(50));
-        let key = direct_endpoint("expired-race.example:80", "127.0.0.1:80");
+        FakeRuntime::enter(|rt| {
+            let cache =
+                H2cProbeCache::with_ttl(Duration::from_millis(50)).with_clock(FakeRuntime::now);
+            let key = direct_endpoint("expired-race.example:80", "127.0.0.1:80");
 
-        let h2 = begin_probe(&cache, key.clone());
-        let mut h1 = begin_probe(&cache, key.clone());
-        cache.confirm_h2c_endpoint(h2);
-        std::thread::sleep(Duration::from_millis(60));
-        cache.reject_h2c_endpoint(&mut h1);
-        cache.confirm_h1_endpoint(h1);
+            let h2 = begin_probe(&cache, key.clone());
+            let mut h1 = begin_probe(&cache, key.clone());
+            cache.confirm_h2c_endpoint(h2);
+            rt.advance(Duration::from_millis(60));
+            cache.reject_h2c_endpoint(&mut h1);
+            cache.confirm_h1_endpoint(h1);
 
-        assert_eq!(cache.lookup_endpoint(&key), Some(false));
+            assert_eq!(cache.lookup_endpoint(&key), Some(false));
+        });
     }
 
     #[test]

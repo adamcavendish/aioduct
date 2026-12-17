@@ -382,7 +382,7 @@ where
             .get::<crate::client::RetryDispatch>()
             .cloned();
         let (wire, mut upload) =
-            super::request_open::OpeningBody::prepare(request, return_to, &lifecycle);
+            super::request_open::OpeningBody::prepare(request, return_to, &lifecycle, R::now);
         let sender = connection_owner.clone_raw(
             &request_streams,
             super::quinn_adapter::RequestContext {
@@ -483,7 +483,7 @@ where
             // Shutdown may have raced the handoff. The registered receive owner
             // still preserves a response already buffered by the terminal QUIC core.
             let response = (&mut receive_response).await?;
-            return receive_response.finish(response, started);
+            return receive_response.finish(response, started, R::now);
         };
         R::spawn_send(upload);
         drop(handoff);
@@ -533,12 +533,14 @@ where
         })
         .await;
         match progress {
-            RequestProgress::Response(response) => receive_response.finish(response?, started),
+            RequestProgress::Response(response) => {
+                receive_response.finish(response?, started, R::now)
+            }
             RequestProgress::Upload(Ok(())) => {
                 // Keep polling the same response future. Restarting a pending read
                 // can lose the wakeup that delivers the response headers.
                 let response = (&mut receive_response).await?;
-                receive_response.finish(response, started)
+                receive_response.finish(response, started, R::now)
             }
             RequestProgress::Upload(Err(error)) => {
                 drop(receive_response);
@@ -751,7 +753,7 @@ where
     let mut future = std::pin::pin!(future);
     let result = if let Some(duration) = write_timeout {
         let mut observed_progress = write_progress.load();
-        let mut sleep = Box::pin(R::sleep(duration));
+        let mut sleep = Box::pin(crate::runtime::time::DeadlineSleep::<R>::after(duration));
         futures_util::future::poll_fn(|context| {
             if let Poll::Ready(result) = future.as_mut().poll(context) {
                 return Poll::Ready(Ok(result));
@@ -760,7 +762,7 @@ where
             let current_progress = write_progress.load();
             if current_progress != observed_progress {
                 observed_progress = current_progress;
-                sleep = Box::pin(R::sleep(duration));
+                sleep = Box::pin(crate::runtime::time::DeadlineSleep::<R>::after(duration));
             }
             if sleep.as_mut().poll(context).is_ready() {
                 return Poll::Ready(Err(AioductError::WriteTimeout));

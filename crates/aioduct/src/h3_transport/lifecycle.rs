@@ -284,8 +284,10 @@ impl HandshakeGuard {
         }
     }
 
-    pub(super) fn adapter(&self) -> super::quinn_adapter::Connection {
-        super::quinn_adapter::Connection::new(&self.connection)
+    pub(super) fn adapter<R: crate::runtime::RuntimePoll>(
+        &self,
+    ) -> super::quinn_adapter::Connection {
+        super::quinn_adapter::Connection::new(&self.connection, R::now)
     }
 
     pub(super) fn disarm(mut self) {

@@ -157,22 +157,42 @@ impl std::fmt::Debug for RateLimiter {
 mod tests {
     use super::*;
 
+    fn with_virtual_clock(f: impl FnOnce(&dyn Fn(Duration))) {
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::runtime::fake::FakeRuntime::enter(|rt| {
+            let advance = |dur: Duration| {
+                let _ = rt.advance(dur);
+            };
+            f(&advance);
+        });
+
+        #[cfg(target_arch = "wasm32")]
+        crate::clock::with_virtual_clock(|clock| {
+            let advance = |dur: Duration| clock.advance(dur);
+            f(&advance);
+        });
+    }
+
     #[test]
     fn new_starts_with_full_tokens() {
-        let limiter = RateLimiter::new(5, Duration::from_secs(1));
-        for _ in 0..5 {
-            assert!(limiter.try_acquire());
-        }
-        assert!(!limiter.try_acquire());
+        with_virtual_clock(|_| {
+            let limiter = RateLimiter::new(5, Duration::from_secs(1));
+            for _ in 0..5 {
+                assert!(limiter.try_acquire());
+            }
+            assert!(!limiter.try_acquire());
+        });
     }
 
     #[test]
     fn try_acquire_returns_false_when_exhausted() {
-        let limiter = RateLimiter::new(2, Duration::from_secs(1));
-        assert!(limiter.try_acquire());
-        assert!(limiter.try_acquire());
-        assert!(!limiter.try_acquire());
-        assert!(!limiter.try_acquire());
+        with_virtual_clock(|_| {
+            let limiter = RateLimiter::new(2, Duration::from_secs(1));
+            assert!(limiter.try_acquire());
+            assert!(limiter.try_acquire());
+            assert!(!limiter.try_acquire());
+            assert!(!limiter.try_acquire());
+        });
     }
 
     #[test]
@@ -189,32 +209,42 @@ mod tests {
 
     #[test]
     fn wait_duration_nonzero_when_exhausted() {
-        let limiter = RateLimiter::new(10, Duration::from_secs(1));
-        for _ in 0..10 {
-            limiter.try_acquire();
-        }
-        let wait = limiter.wait_duration();
-        assert!(wait > Duration::ZERO);
-        assert_eq!(wait, Duration::from_millis(100));
+        with_virtual_clock(|advance| {
+            let limiter = RateLimiter::new(10, Duration::from_secs(1));
+            for _ in 0..10 {
+                assert!(limiter.try_acquire());
+            }
+            assert_eq!(limiter.wait_duration(), Duration::from_millis(100));
+            advance(Duration::from_millis(99));
+            assert_eq!(limiter.wait_duration(), Duration::from_millis(100));
+            advance(Duration::from_millis(1));
+            assert_eq!(limiter.wait_duration(), Duration::ZERO);
+        });
     }
 
     #[test]
     fn refill_replenishes_after_interval() {
-        let limiter = RateLimiter::new(1, Duration::from_millis(50));
-        assert!(limiter.try_acquire());
-        assert!(!limiter.try_acquire());
-        std::thread::sleep(Duration::from_millis(60));
-        assert!(limiter.try_acquire());
+        with_virtual_clock(|advance| {
+            let limiter = RateLimiter::new(1, Duration::from_millis(50));
+            assert!(limiter.try_acquire());
+            assert!(!limiter.try_acquire());
+            advance(Duration::from_millis(49));
+            assert!(!limiter.try_acquire());
+            advance(Duration::from_millis(1));
+            assert!(limiter.try_acquire());
+        });
     }
 
     #[test]
     fn clone_shares_state() {
-        let a = RateLimiter::new(2, Duration::from_secs(10));
-        let b = a.clone();
-        assert!(a.try_acquire());
-        assert!(b.try_acquire());
-        assert!(!a.try_acquire());
-        assert!(!b.try_acquire());
+        with_virtual_clock(|_| {
+            let a = RateLimiter::new(2, Duration::from_secs(10));
+            let b = a.clone();
+            assert!(a.try_acquire());
+            assert!(b.try_acquire());
+            assert!(!a.try_acquire());
+            assert!(!b.try_acquire());
+        });
     }
 
     #[test]

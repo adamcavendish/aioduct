@@ -34,7 +34,8 @@ impl TransportLifetime {
             let cancelled = {
                 let mut gate = self.control.gate.lock();
                 gate.preparing = true;
-                gate.closing.then(|| std::mem::take(&mut gate.started))
+                gate.closing
+                    .then(|| std::mem::replace(&mut gate.started, AttemptStart::unobserved()))
             };
             drop(cancelled);
         }
@@ -84,9 +85,9 @@ impl TransportControl {
     fn connector_start(&self) -> AttemptStart {
         let mut gate = self.gate.lock();
         if gate.preparing {
-            AttemptStart::default()
+            AttemptStart::unobserved()
         } else {
-            std::mem::take(&mut gate.started)
+            std::mem::replace(&mut gate.started, AttemptStart::unobserved())
         }
     }
 
@@ -96,7 +97,10 @@ impl TransportControl {
         if gate.closing {
             return Err(revoked());
         }
-        Ok(std::mem::take(&mut gate.started))
+        Ok(std::mem::replace(
+            &mut gate.started,
+            AttemptStart::unobserved(),
+        ))
     }
 
     pub(crate) fn close(&self) {
@@ -104,8 +108,8 @@ impl TransportControl {
             let mut gate = self.gate.lock();
             gate.closing = true;
             let unused = gate.unused.take();
-            let cancelled_start =
-                (unused.is_some() || gate.preparing).then(|| std::mem::take(&mut gate.started));
+            let cancelled_start = (unused.is_some() || gate.preparing)
+                .then(|| std::mem::replace(&mut gate.started, AttemptStart::unobserved()));
             (
                 unused,
                 cancelled_start,
@@ -200,7 +204,7 @@ impl DialTicket {
         let (returned_tx, returned) = oneshot::channel();
         let control = TransportControl {
             gate: Arc::new(Mutex::new(Gate {
-                started: AttemptStart::default(),
+                started: AttemptStart::unobserved(),
                 preparing: false,
                 unused: Some(Invocation {
                     finish,

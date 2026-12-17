@@ -28,16 +28,17 @@ aioduct uses feature flags to control runtime, TLS, and serialization dependenci
 | `tower`               | tower-service, tower-layer                  | Stable       | Tower Service/Layer integration                                                                                    |
 | `tracing`             | tracing                                     | Stable       | Transport tracing diagnostics                                                                                      |
 | `precise-timing`      | none                                        | Stable       | Use `std::time::Instant` instead of the default coarse clock for sub-millisecond observer and timeout measurements |
-| `http3`               | [h3](https://crates.io/crates/h3), quinn    | Experimental | HTTP/3 transport; currently requires Tokio, `rustls`, and one rustls provider                                      |
+| `http3`               | [h3](https://crates.io/crates/h3), quinn    | Experimental | HTTP/3 transport; works with `tokio` or `smol`, `rustls`, and one rustls provider                                  |
 
 The native runtimes use the `blocking` crate for ordinary
 [`SystemResolver` lookups](runtime.md#native-dns-resolution). Enable the
 separate `blocking` feature to use a synchronous client.
 
-Native builds use `async-io` for [endpoint discovery deadlines](runtime.md#primary-and-fallback-timing).
+[Endpoint discovery deadlines](runtime.md#primary-and-fallback-timing) run
+directly on the active `RuntimeCompletion` clock and timer.
 [System discovery](runtime.md#system-lookups-during-discovery) uses dedicated
-workers and `scoped-tls` to track the client's limit across resolver calls.
-The timer and system discovery work on any native executor. The built-in
+workers and `scoped-tls` to track the client's limit across resolver calls,
+and works on any native executor. The built-in
 [`dns` resolver](runtime.md#built-in-sans-io-dns-resolver) runs natively on
 Tokio, smol, compio, and blocking clients without pulling in Tokio. Ordinary
 lookups through Tokio's default resolver require a Tokio context.

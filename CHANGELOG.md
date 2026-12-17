@@ -362,6 +362,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `tls_pem_bundle()`, and `wasi_host()`.
 
 ### Fixed
+- Route remaining native runtime clocks and timers through the active
+  `RuntimeCompletion` instead of ambient wall-clock or runtime sniffing:
+  custom-runtime `DnsResolver` lookups use `R::{now, sleep_until}` on
+  `AsyncIoTransport<R>` (with `SmolTransport` and `CompioTransport` delegating
+  to `SmolRuntime` / `CompioRuntime`), Wasmtime host forwarding and
+  `DeadlineBody` deadlines track the host transport's runtime clock across
+  Tokio/smol/compio, HTTP/3 `Endpoints` selects `quinn::TokioRuntime` or
+  `quinn::SmolRuntime` explicitly from `R: RuntimePoll` rather than ambient
+  runtime sniffing, monotonic protocol caches (`H2cProbeCache`, `AltSvcCache` /
+  `RequestTime`, `HstsStore`) follow `R::now`, and remaining timeout/backoff
+  sleeps guard against early wakeups via `DeadlineSleep<R>`.
 - Allow custom `RuntimeLocal` / `LocalMode` engines to establish HTTPS origin
   and HTTPS proxy connections with `rustls` without requiring the `compio`
   feature, and guard native-only modules, re-exports, and

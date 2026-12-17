@@ -1,3 +1,4 @@
+use std::any::TypeId;
 use std::borrow::Cow;
 use std::future::poll_fn;
 use std::io;
@@ -103,7 +104,7 @@ async fn connect_h3_with_group<R: RuntimePoll>(
         tasks,
     ));
     let driver_connection = handshake.connection.clone();
-    let h3_conn = handshake.adapter();
+    let h3_conn = handshake.adapter::<R>();
     let request_streams = h3_conn.request_streams();
     let admission = request_streams.admission().clone();
     let result = lifecycle::until_quinn_ends(&lifecycle.quinn, h3::client::new(h3_conn)).await;
@@ -126,8 +127,8 @@ async fn connect_h3_with_group<R: RuntimePoll>(
     let mut pooled = PooledConnection::new_h3_with_observation(
         H3Connection::new(send_request, request_streams, lifecycle.clone()),
         observation,
-    )
-    .with_created_at(R::now());
+        R::now(),
+    );
     pooled.observe_established();
     let metrics = std::sync::Arc::clone(&pooled.metrics);
     let outcome = lifecycle.driver(metrics, driver_connection);
@@ -169,17 +170,32 @@ pub(crate) struct ExclusiveConfig {
     socket_factory: Option<Arc<dyn H3UdpSocketFactory>>,
 }
 
+fn select_quinn_runtime<R: RuntimePoll>() -> Result<Arc<dyn quinn::Runtime>, AioductError> {
+    let runtime_id = TypeId::of::<R>();
+    #[cfg(feature = "tokio")]
+    if runtime_id == TypeId::of::<crate::runtime::TokioRuntime>() {
+        return Ok(Arc::new(quinn::TokioRuntime));
+    }
+    #[cfg(feature = "smol")]
+    if runtime_id == TypeId::of::<crate::runtime::SmolRuntime>() {
+        return Ok(Arc::new(quinn::SmolRuntime));
+    }
+    let _ = runtime_id;
+    quinn::default_runtime()
+        .ok_or_else(|| std::io::Error::other("no async runtime found for HTTP/3").into())
+}
+
 impl Endpoints {
     #[cfg(test)]
-    pub(crate) fn new(
+    pub(crate) fn new<R: RuntimePoll>(
         tls: Arc<rustls::ClientConfig>,
         local: Option<IpAddr>,
         finite: bool,
     ) -> Result<Self, AioductError> {
-        Self::new_with(tls, local, finite, None, None)
+        Self::new_with::<R>(tls, local, finite, None, None)
     }
 
-    pub(crate) fn new_with(
+    pub(crate) fn new_with<R: RuntimePoll>(
         tls: Arc<rustls::ClientConfig>,
         local: Option<IpAddr>,
         finite: bool,
@@ -188,8 +204,7 @@ impl Endpoints {
     ) -> Result<Self, AioductError> {
         let client = quinn_client_config_with(tls, h3_config)?;
         let local = local.map(|ip| ip.to_canonical());
-        let runtime = quinn::default_runtime()
-            .ok_or_else(|| std::io::Error::other("no async runtime found for HTTP/3"))?;
+        let runtime = select_quinn_runtime::<R>()?;
         if finite {
             Ok(Self::Exclusive(ExclusiveConfig {
                 runtime,
@@ -198,6 +213,15 @@ impl Endpoints {
                 socket_factory,
             }))
         } else {
+            #[cfg(feature = "tokio")]
+            if TypeId::of::<R>() == TypeId::of::<crate::runtime::TokioRuntime>()
+                && tokio::runtime::Handle::try_current().is_err()
+            {
+                return Err(std::io::Error::other(
+                    "HTTP/3 shared endpoint on TokioRuntime must be built inside a Tokio runtime",
+                )
+                .into());
+            }
             Ok(Self::Shared(Arc::new(SharedEndpoints::bind_with_factory(
                 runtime,
                 &client,
@@ -488,7 +512,7 @@ fn ensure_h3_alpn(config: Arc<rustls::ClientConfig>) -> Arc<rustls::ClientConfig
     Arc::new(config)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "tokio"))]
 fn quinn_client_config(
     tls_config: Arc<rustls::ClientConfig>,
 ) -> Result<quinn::ClientConfig, AioductError> {
@@ -591,7 +615,7 @@ mod tests {
     #[tokio::test]
     async fn shared_endpoints_bind_at_build_and_clones_share_both_sockets() {
         let tls = make_rustls_config(&[b"h2"]);
-        let endpoints = Endpoints::new(tls, None, false).unwrap();
+        let endpoints = Endpoints::new::<crate::runtime::TokioRuntime>(tls, None, false).unwrap();
         let Endpoints::Shared(cloned) = endpoints.clone() else {
             unreachable!()
         };
@@ -612,6 +636,108 @@ mod tests {
                     .unwrap();
                 assert_eq!(local.ip(), ip);
                 assert_ne!(local.port(), 0);
+            }
+        }
+    }
+
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn tokio_runtime_selects_quinn_tokio_runtime_outside_tokio() {
+        assert!(
+            tokio::runtime::Handle::try_current().is_err(),
+            "test must run outside any Tokio runtime context"
+        );
+        let runtime = select_quinn_runtime::<crate::runtime::TokioRuntime>().unwrap();
+        assert_eq!(format!("{runtime:?}"), "TokioRuntime");
+
+        let tls = make_rustls_config(&[b"h3"]);
+
+        // Shared endpoints (`finite == false`) eagerly bind Tokio UDP sockets and
+        // spawn Quinn's endpoint driver; outside Tokio this must return a clean
+        // error rather than panicking inside `quinn::TokioRuntime`.
+        let shared_err =
+            match Endpoints::new::<crate::runtime::TokioRuntime>(Arc::clone(&tls), None, false) {
+                Ok(_) => {
+                    panic!("shared TokioRuntime HTTP/3 endpoint must fail cleanly outside Tokio")
+                }
+                Err(err) => err,
+            };
+        assert!(
+            matches!(shared_err, AioductError::Io(_)),
+            "expected Io error outside Tokio runtime, got {shared_err:?}"
+        );
+
+        // Exclusive endpoints (`finite == true`) defer socket/driver creation to
+        // `connect()` and succeed outside Tokio while retaining `quinn::TokioRuntime`.
+        let endpoints = Endpoints::new::<crate::runtime::TokioRuntime>(tls, None, true).unwrap();
+        let Endpoints::Exclusive(config) = endpoints else {
+            unreachable!()
+        };
+        assert_eq!(format!("{:?}", config.runtime), "TokioRuntime");
+    }
+
+    #[cfg(feature = "smol")]
+    #[tokio::test(start_paused = true)]
+    async fn smol_runtime_selects_quinn_smol_runtime_inside_tokio() {
+        assert!(
+            tokio::runtime::Handle::try_current().is_ok(),
+            "test must run inside an active Tokio runtime context"
+        );
+        // Advance paused Tokio clock ahead of wall clock so `quinn::TokioRuntime::now()`
+        // diverges measurably from `quinn::SmolRuntime::now()`.
+        tokio::time::advance(std::time::Duration::from_secs(30)).await;
+        let tokio_now = tokio::time::Instant::now().into_std();
+
+        let runtime = select_quinn_runtime::<crate::runtime::SmolRuntime>().unwrap();
+        assert_eq!(format!("{runtime:?}"), "SmolRuntime");
+        assert!(
+            runtime.now() < tokio_now,
+            "SmolRuntime's quinn::Runtime must not inherit ambient paused Tokio time"
+        );
+
+        let tls = make_rustls_config(&[b"h3"]);
+        let exclusive =
+            Endpoints::new::<crate::runtime::SmolRuntime>(Arc::clone(&tls), None, true).unwrap();
+        let Endpoints::Exclusive(config) = exclusive else {
+            unreachable!()
+        };
+        assert_eq!(format!("{:?}", config.runtime), "SmolRuntime");
+
+        let shared = Endpoints::new::<crate::runtime::SmolRuntime>(tls, None, false).unwrap();
+        let Endpoints::Shared(endpoints) = shared else {
+            unreachable!()
+        };
+        assert!(
+            endpoints.for_addr("127.0.0.1:443".parse().unwrap()).is_ok()
+                || endpoints.for_addr("[::1]:443".parse().unwrap()).is_ok(),
+            "shared SmolRuntime HTTP/3 endpoint must bind cleanly inside a Tokio runtime"
+        );
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn custom_poll_runtime_falls_back_to_ambient_quinn_runtime_inside_tokio() {
+        let runtime = select_quinn_runtime::<crate::runtime::fake::FakeRuntime>().unwrap();
+        assert_eq!(format!("{runtime:?}"), "TokioRuntime");
+    }
+
+    #[test]
+    fn custom_poll_runtime_fallback_outside_tokio() {
+        assert!(
+            tokio::runtime::Handle::try_current().is_err(),
+            "test must run outside any Tokio runtime context"
+        );
+        let result = select_quinn_runtime::<crate::runtime::fake::FakeRuntime>();
+        match quinn::default_runtime() {
+            Some(expected) => {
+                let actual = result.unwrap();
+                assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
+            }
+            None => {
+                assert!(
+                    matches!(result, Err(AioductError::Io(_))),
+                    "expected Io error when no ambient quinn runtime is available"
+                );
             }
         }
     }

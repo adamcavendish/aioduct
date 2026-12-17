@@ -29,7 +29,7 @@ async fn deadline_body_notifies_rejection() {
     let body: HyperIncomingBody = Empty::<Bytes>::new()
         .map_err(|never| match never {})
         .boxed_unsync();
-    let err = DeadlineBody::new(
+    let err = DeadlineBody::<_, crate::runtime::resolve_plan::TestRuntime>::new(
         body,
         Instant::now() - Duration::from_millis(1),
         Some(observer),
@@ -49,7 +49,7 @@ async fn deadline_body_wakes_pending_body() {
     let observer: RejectionObserver = Arc::new(move |reason| {
         observed.lock().expect("observer lock").push(reason);
     });
-    let err = DeadlineBody::new(
+    let err = DeadlineBody::<_, crate::runtime::resolve_plan::TestRuntime>::new(
         pending_incoming_body(),
         Instant::now() + Duration::from_millis(10),
         Some(observer),
@@ -60,6 +60,133 @@ async fn deadline_body_wakes_pending_body() {
     assert!(matches!(err, ErrorCode::HttpResponseTimeout));
     let captured = reasons.lock().expect("observer lock");
     assert_eq!(captured.as_slice(), &[RejectionReason::Deadline]);
+}
+
+#[cfg(feature = "tokio")]
+#[tokio::test(start_paused = true)]
+async fn paused_tokio_deadline_body_tracks_virtual_time() {
+    use crate::runtime::{RuntimeCompletion, TokioRuntime};
+
+    let reasons = Arc::new(Mutex::new(Vec::new()));
+    let observed = reasons.clone();
+    let observer: RejectionObserver = Arc::new(move |reason| {
+        observed.lock().expect("observer lock").push(reason);
+    });
+
+    // Advance virtual time ahead of wall clock so any wall-clock read would diverge.
+    tokio::time::advance(Duration::from_secs(30)).await;
+    let deadline = TokioRuntime::now() + Duration::from_millis(20);
+    let mut body = std::pin::pin!(DeadlineBody::<_, TokioRuntime>::new(
+        pending_incoming_body(),
+        deadline,
+        Some(observer),
+    ));
+
+    let waker = std::task::Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    assert!(body.as_mut().poll_frame(&mut cx).is_pending());
+
+    // Even if real wall time elapses past 20ms, paused virtual time has not
+    // reached the deadline so the body must remain pending without rejecting.
+    std::thread::sleep(Duration::from_millis(30));
+    assert!(body.as_mut().poll_frame(&mut cx).is_pending());
+    assert!(reasons.lock().expect("observer lock").is_empty());
+
+    tokio::time::advance(Duration::from_millis(19)).await;
+    assert!(body.as_mut().poll_frame(&mut cx).is_pending());
+    assert!(reasons.lock().expect("observer lock").is_empty());
+
+    tokio::time::advance(Duration::from_millis(1)).await;
+    let poll = body.as_mut().poll_frame(&mut cx);
+    assert!(matches!(
+        poll,
+        Poll::Ready(Some(Err(ErrorCode::HttpResponseTimeout)))
+    ));
+    let captured = reasons.lock().expect("observer lock");
+    assert_eq!(captured.as_slice(), &[RejectionReason::Deadline]);
+}
+
+#[test]
+fn deadline_body_clears_timer_on_eof_and_inner_error_before_deadline() {
+    use std::collections::VecDeque;
+
+    use crate::runtime::RuntimeCompletion;
+    use crate::runtime::fake::FakeRuntime;
+
+    type ScriptedPoll = Poll<Option<Result<Frame<Bytes>, ErrorCode>>>;
+
+    struct ScriptedBody(VecDeque<ScriptedPoll>);
+
+    impl Body for ScriptedBody {
+        type Data = Bytes;
+        type Error = ErrorCode;
+
+        fn poll_frame(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> ScriptedPoll {
+            self.0.pop_front().unwrap_or(Poll::Ready(None))
+        }
+    }
+
+    FakeRuntime::enter(|rt| {
+        rt.advance(Duration::from_secs(60));
+        let deadline = FakeRuntime::now() + Duration::from_secs(10);
+        let reasons = Arc::new(Mutex::new(Vec::new()));
+        let observed = reasons.clone();
+        let observer: RejectionObserver = Arc::new(move |reason| {
+            observed.lock().expect("observer lock").push(reason);
+        });
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+
+        // Pending -> data frame -> clean EOF before deadline disarms the timer.
+        let inner = ScriptedBody(VecDeque::from([
+            Poll::Pending,
+            Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(b"chunk"))))),
+            Poll::Ready(None),
+        ]));
+        let mut body = std::pin::pin!(DeadlineBody::<_, FakeRuntime>::new(
+            inner,
+            deadline,
+            Some(observer.clone()),
+        ));
+        assert!(!body.as_ref().is_end_stream());
+        assert_eq!(body.as_ref().size_hint().lower(), 0);
+        assert!(body.as_mut().poll_frame(&mut cx).is_pending());
+        assert_eq!(rt.pending_timers(), 1);
+
+        match body.as_mut().poll_frame(&mut cx) {
+            Poll::Ready(Some(Ok(frame))) => {
+                assert_eq!(frame.into_data().ok(), Some(Bytes::from_static(b"chunk")));
+            }
+            other => panic!("expected data frame before deadline, got {other:?}"),
+        }
+        assert_eq!(rt.pending_timers(), 1);
+
+        assert!(matches!(
+            body.as_mut().poll_frame(&mut cx),
+            Poll::Ready(None)
+        ));
+        assert_eq!(rt.pending_timers(), 0);
+        assert!(reasons.lock().expect("observer lock").is_empty());
+
+        // Pending -> inner error before deadline propagates the error and disarms the timer.
+        let failing = ScriptedBody(VecDeque::from([
+            Poll::Pending,
+            Poll::Ready(Some(Err(ErrorCode::ConnectionReadTimeout))),
+        ]));
+        let mut failing_body = std::pin::pin!(DeadlineBody::<_, FakeRuntime>::new(
+            failing,
+            deadline,
+            Some(observer),
+        ));
+        assert!(failing_body.as_mut().poll_frame(&mut cx).is_pending());
+        assert_eq!(rt.pending_timers(), 1);
+
+        assert!(matches!(
+            failing_body.as_mut().poll_frame(&mut cx),
+            Poll::Ready(Some(Err(ErrorCode::ConnectionReadTimeout)))
+        ));
+        assert_eq!(rt.pending_timers(), 0);
+        assert!(reasons.lock().expect("observer lock").is_empty());
+    });
 }
 
 #[tokio::test]

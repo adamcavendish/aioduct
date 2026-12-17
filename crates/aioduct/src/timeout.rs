@@ -251,7 +251,7 @@ where
         Some(duration) => {
             match (Timeout::WithTimeout {
                 future,
-                sleep: R::sleep(duration),
+                sleep: crate::runtime::time::DeadlineSleep::<R>::after(duration),
             })
             .await
             {
@@ -275,7 +275,7 @@ pin_project! {
         inner: B,
         duration: Duration,
         #[pin]
-        sleep: Option<S::Sleep>,
+        sleep: Option<crate::runtime::time::DeadlineSleep<S>>,
     }
 }
 
@@ -310,7 +310,10 @@ where
             }
             Poll::Pending => {
                 if this.sleep.as_ref().get_ref().is_none() {
-                    this.sleep.set(Some(S::sleep(*this.duration)));
+                    this.sleep
+                        .set(Some(crate::runtime::time::DeadlineSleep::<S>::after(
+                            *this.duration,
+                        )));
                 }
                 if let Some(sleep) = this.sleep.as_mut().as_pin_mut()
                     && let Poll::Ready(()) = sleep.poll(cx)
@@ -340,7 +343,7 @@ pin_project! {
         inner: B,
         duration: Duration,
         #[pin]
-        sleep: Option<S::Sleep>,
+        sleep: Option<crate::runtime::time::DeadlineSleep<S>>,
     }
 }
 
@@ -375,7 +378,10 @@ where
             }
             Poll::Pending => {
                 if this.sleep.as_ref().get_ref().is_none() {
-                    this.sleep.set(Some(S::sleep(*this.duration)));
+                    this.sleep
+                        .set(Some(crate::runtime::time::DeadlineSleep::<S>::after(
+                            *this.duration,
+                        )));
                 }
                 if let Some(sleep) = this.sleep.as_mut().as_pin_mut()
                     && let Poll::Ready(()) = sleep.poll(cx)
@@ -394,319 +400,6 @@ where
 
     fn size_hint(&self) -> http_body::SizeHint {
         self.inner.size_hint()
-    }
-}
-
-#[cfg(all(test, feature = "tokio"))]
-mod tests {
-    use super::*;
-    use std::task::{Context, Poll};
-
-    #[tokio::test]
-    async fn no_timeout_passes_through() {
-        let t: Timeout<_, std::future::Ready<()>> = Timeout::NoTimeout {
-            future: async { Ok::<i32, crate::error::AioductError>(42) },
-        };
-        let result = t.await;
-        assert_eq!(result.unwrap(), 42);
-    }
-
-    #[tokio::test]
-    async fn with_timeout_completes_before_deadline() {
-        let t = Timeout::WithTimeout {
-            future: async { Ok::<i32, crate::error::AioductError>(42) },
-            sleep: tokio::time::sleep(Duration::from_secs(10)),
-        };
-        let result = t.await;
-        assert_eq!(result.unwrap(), 42);
-    }
-
-    #[tokio::test]
-    async fn with_timeout_fires_on_slow_future() {
-        let t = Timeout::WithTimeout {
-            future: async {
-                tokio::time::sleep(Duration::from_secs(10)).await;
-                Ok::<i32, crate::error::AioductError>(42)
-            },
-            sleep: tokio::time::sleep(Duration::from_millis(10)),
-        };
-        let result = t.await;
-        assert!(matches!(result, Err(crate::error::AioductError::Timeout)));
-    }
-
-    #[tokio::test]
-    async fn connect_timeout_maps_timeout_classification() {
-        use crate::runtime::tokio_rt::TokioRuntime;
-
-        let result = connect_timeout::<TokioRuntime, _, i32>(
-            async {
-                tokio::time::sleep(Duration::from_secs(10)).await;
-                Ok(42)
-            },
-            Some(Duration::from_millis(1)),
-        )
-        .await;
-
-        assert!(matches!(
-            result,
-            Err(crate::error::AioductError::ConnectTimeout)
-        ));
-    }
-
-    #[tokio::test]
-    async fn read_timeout_body_end_stream() {
-        use crate::runtime::tokio_rt::TokioRuntime;
-        use http_body::Body;
-        use http_body_util::BodyExt;
-
-        let inner: crate::body::BoxBodySend = crate::body::box_send_body(
-            http_body_util::Empty::new().map_err(|never| match never {}),
-        );
-        let body = ReadTimeoutBody::<_, TokioRuntime>::new(inner, Duration::from_secs(1));
-        assert!(body.is_end_stream());
-    }
-
-    #[tokio::test]
-    async fn read_timeout_body_size_hint() {
-        use crate::runtime::tokio_rt::TokioRuntime;
-        use http_body::Body;
-        use http_body_util::BodyExt;
-
-        let inner: crate::body::BoxBodySend = crate::body::box_send_body(
-            http_body_util::Full::new(Bytes::from("hello")).map_err(|never| match never {}),
-        );
-        let body = ReadTimeoutBody::<_, TokioRuntime>::new(inner, Duration::from_secs(1));
-        assert_eq!(body.size_hint().exact(), Some(5));
-    }
-
-    #[tokio::test]
-    async fn read_timeout_body_passes_data() {
-        use crate::runtime::tokio_rt::TokioRuntime;
-        use http_body::Body;
-        use http_body_util::BodyExt;
-
-        let inner: crate::body::BoxBodySend = crate::body::box_send_body(
-            http_body_util::Full::new(Bytes::from("data")).map_err(|never| match never {}),
-        );
-        let body = ReadTimeoutBody::<_, TokioRuntime>::new(inner, Duration::from_secs(1));
-        let mut boxed = Box::pin(body);
-        let waker = std::task::Waker::noop();
-        let mut cx = Context::from_waker(waker);
-        let frame = boxed.as_mut().poll_frame(&mut cx);
-        match frame {
-            Poll::Ready(Some(Ok(f))) => {
-                let data = f.into_data().unwrap();
-                assert_eq!(data, Bytes::from("data"));
-            }
-            other => panic!("expected data frame, got {:?}", other),
-        }
-    }
-
-    #[tokio::test]
-    async fn read_timeout_body_fires_on_pending() {
-        use crate::runtime::tokio_rt::TokioRuntime;
-        use http_body::Body;
-
-        struct PendingBody;
-
-        impl http_body::Body for PendingBody {
-            type Data = Bytes;
-            type Error = crate::error::AioductError;
-
-            fn poll_frame(
-                self: Pin<&mut Self>,
-                _cx: &mut Context<'_>,
-            ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-                Poll::Pending
-            }
-
-            fn is_end_stream(&self) -> bool {
-                false
-            }
-        }
-
-        let inner: crate::body::BoxBodySend = crate::body::box_send_body(PendingBody);
-        let body = ReadTimeoutBody::<_, TokioRuntime>::new(inner, Duration::from_millis(1));
-        let mut boxed = Box::pin(body);
-
-        tokio::time::sleep(Duration::from_millis(10)).await;
-
-        let waker = std::task::Waker::noop();
-        let mut cx = Context::from_waker(waker);
-        let _ = boxed.as_mut().poll_frame(&mut cx);
-
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        let result = boxed.as_mut().poll_frame(&mut cx);
-        assert!(
-            matches!(
-                result,
-                Poll::Ready(Some(Err(crate::error::AioductError::ReadTimeout)))
-            ),
-            "expected ReadTimeout, got {:?}",
-            result
-        );
-    }
-
-    #[tokio::test]
-    async fn read_timeout_with_response_body_send() {
-        use crate::runtime::tokio_rt::TokioRuntime;
-        use http_body::Body;
-        use http_body_util::BodyExt;
-
-        let inner: crate::body::BoxBodySend = crate::body::box_send_body(
-            http_body_util::Full::new(Bytes::from("data")).map_err(|never| match never {}),
-        );
-        let resp_body = crate::response::ResponseBody::<crate::mode::SendMode>::from_boxed(inner);
-        let body = ReadTimeoutBody::<_, TokioRuntime>::new(resp_body, Duration::from_secs(1));
-        let mut boxed = Box::pin(body);
-        let waker = std::task::Waker::noop();
-        let mut cx = Context::from_waker(waker);
-        let frame = boxed.as_mut().poll_frame(&mut cx);
-        match frame {
-            Poll::Ready(Some(Ok(f))) => {
-                let data = f.into_data().unwrap();
-                assert_eq!(data, Bytes::from("data"));
-            }
-            other => panic!("expected data frame, got {:?}", other),
-        }
-    }
-
-    #[tokio::test]
-    async fn read_timeout_with_response_body_local_passes_data() {
-        use crate::runtime::tokio_rt::TokioRuntime;
-        use http_body::Body;
-        use http_body_util::BodyExt;
-
-        let local_body =
-            crate::response::ResponseBody::<crate::mode::LocalMode>::from_boxed(Box::pin(
-                http_body_util::Full::new(Bytes::from("local data"))
-                    .map_err(|never| match never {}),
-            ));
-        let body = ReadTimeoutBody::<_, TokioRuntime>::new(local_body, Duration::from_secs(1));
-        let mut boxed = Box::pin(body);
-        let waker = std::task::Waker::noop();
-        let mut cx = Context::from_waker(waker);
-        let frame = boxed.as_mut().poll_frame(&mut cx);
-        match frame {
-            Poll::Ready(Some(Ok(f))) => {
-                let data = f.into_data().unwrap();
-                assert_eq!(data, Bytes::from("local data"));
-            }
-            other => panic!("expected data frame, got {:?}", other),
-        }
-    }
-
-    #[tokio::test]
-    async fn read_timeout_with_response_body_local_fires_on_pending() {
-        use crate::runtime::tokio_rt::TokioRuntime;
-        use http_body::Body;
-
-        struct PendingLocalBody;
-        impl http_body::Body for PendingLocalBody {
-            type Data = Bytes;
-            type Error = crate::error::AioductError;
-            fn poll_frame(
-                self: Pin<&mut Self>,
-                _cx: &mut Context<'_>,
-            ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-                Poll::Pending
-            }
-
-            fn is_end_stream(&self) -> bool {
-                false
-            }
-        }
-
-        let local_body = crate::response::ResponseBody::<crate::mode::LocalMode>::from_boxed(
-            Box::pin(PendingLocalBody),
-        );
-        let body = ReadTimeoutBody::<_, TokioRuntime>::new(local_body, Duration::from_millis(1));
-        let mut boxed = Box::pin(body);
-
-        tokio::time::sleep(Duration::from_millis(10)).await;
-
-        let waker = std::task::Waker::noop();
-        let mut cx = Context::from_waker(waker);
-        let _ = boxed.as_mut().poll_frame(&mut cx);
-
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        let result = boxed.as_mut().poll_frame(&mut cx);
-        assert!(
-            matches!(
-                result,
-                Poll::Ready(Some(Err(crate::error::AioductError::ReadTimeout)))
-            ),
-            "expected ReadTimeout on local body, got {:?}",
-            result
-        );
-    }
-
-    #[tokio::test]
-    async fn write_timeout_body_passes_data() {
-        use crate::runtime::tokio_rt::TokioRuntime;
-        use http_body::Body;
-        use http_body_util::BodyExt;
-
-        let inner: crate::body::BoxBodySend = crate::body::box_send_body(
-            http_body_util::Full::new(Bytes::from("data")).map_err(|never| match never {}),
-        );
-        let body = WriteTimeoutBody::<_, TokioRuntime>::new(inner, Duration::from_secs(1));
-        let mut boxed = Box::pin(body);
-        let waker = std::task::Waker::noop();
-        let mut cx = Context::from_waker(waker);
-        let frame = boxed.as_mut().poll_frame(&mut cx);
-        match frame {
-            Poll::Ready(Some(Ok(f))) => {
-                let data = f.into_data().unwrap();
-                assert_eq!(data, Bytes::from("data"));
-            }
-            other => panic!("expected data frame, got {:?}", other),
-        }
-    }
-
-    #[tokio::test]
-    async fn write_timeout_body_fires_on_pending() {
-        use crate::runtime::tokio_rt::TokioRuntime;
-        use http_body::Body;
-
-        struct PendingBody;
-
-        impl http_body::Body for PendingBody {
-            type Data = Bytes;
-            type Error = crate::error::AioductError;
-
-            fn poll_frame(
-                self: Pin<&mut Self>,
-                _cx: &mut Context<'_>,
-            ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-                Poll::Pending
-            }
-
-            fn is_end_stream(&self) -> bool {
-                false
-            }
-        }
-
-        let inner: crate::body::BoxBodySend = crate::body::box_send_body(PendingBody);
-        let body = WriteTimeoutBody::<_, TokioRuntime>::new(inner, Duration::from_millis(1));
-        let mut boxed = Box::pin(body);
-
-        tokio::time::sleep(Duration::from_millis(10)).await;
-
-        let waker = std::task::Waker::noop();
-        let mut cx = Context::from_waker(waker);
-        let _ = boxed.as_mut().poll_frame(&mut cx);
-
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        let result = boxed.as_mut().poll_frame(&mut cx);
-        assert!(
-            matches!(
-                result,
-                Poll::Ready(Some(Err(crate::error::AioductError::WriteTimeout)))
-            ),
-            "expected WriteTimeout, got {:?}",
-            result
-        );
     }
 }
 
@@ -746,4 +439,343 @@ where
         deadline,
     }
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use std::task::{Context, Poll};
+
+    use super::*;
+    use crate::runtime::RuntimeCompletion;
+    use crate::runtime::fake::{FakeLocalRuntime, FakeRuntime};
+
+    #[test]
+    fn no_timeout_passes_through() {
+        FakeRuntime::enter(|rt| {
+            let t: Timeout<_, std::future::Ready<()>> = Timeout::NoTimeout {
+                future: async { Ok::<i32, crate::error::AioductError>(42) },
+            };
+            let result = rt.block_on(t);
+            assert_eq!(result.unwrap(), 42);
+        });
+    }
+
+    #[test]
+    fn with_timeout_completes_before_deadline() {
+        FakeRuntime::enter(|rt| {
+            let t = Timeout::WithTimeout {
+                future: async { Ok::<i32, crate::error::AioductError>(42) },
+                sleep: FakeRuntime::sleep(Duration::from_secs(10)),
+            };
+            let result = rt.block_on(t);
+            assert_eq!(result.unwrap(), 42);
+            assert_eq!(rt.pending_timers(), 0);
+        });
+    }
+
+    #[test]
+    fn with_timeout_fires_on_slow_future() {
+        FakeRuntime::enter(|rt| {
+            let start = FakeRuntime::now();
+            let t = Timeout::WithTimeout {
+                future: async {
+                    FakeRuntime::sleep(Duration::from_secs(10)).await;
+                    Ok::<i32, crate::error::AioductError>(42)
+                },
+                sleep: FakeRuntime::sleep(Duration::from_millis(10)),
+            };
+            let result = rt.block_on(t);
+            assert!(matches!(result, Err(crate::error::AioductError::Timeout)));
+            assert_eq!(FakeRuntime::now(), start + Duration::from_millis(10));
+            assert_eq!(rt.pending_timers(), 0);
+        });
+    }
+
+    #[test]
+    fn connect_timeout_maps_timeout_classification() {
+        FakeRuntime::enter(|rt| {
+            let start = FakeRuntime::now();
+            let result = rt.block_on(connect_timeout::<FakeRuntime, _, i32>(
+                async {
+                    FakeRuntime::sleep(Duration::from_secs(10)).await;
+                    Ok(42)
+                },
+                Some(Duration::from_millis(10)),
+            ));
+
+            assert!(matches!(
+                result,
+                Err(crate::error::AioductError::ConnectTimeout)
+            ));
+            assert_eq!(FakeRuntime::now(), start + Duration::from_millis(10));
+            assert_eq!(rt.pending_timers(), 0);
+        });
+    }
+
+    #[test]
+    fn read_timeout_body_end_stream() {
+        use http_body::Body;
+        use http_body_util::BodyExt;
+
+        let inner: crate::body::BoxBodySend = crate::body::box_send_body(
+            http_body_util::Empty::new().map_err(|never| match never {}),
+        );
+        let body = ReadTimeoutBody::<_, FakeRuntime>::new(inner, Duration::from_secs(1));
+        assert!(body.is_end_stream());
+    }
+
+    #[test]
+    fn read_timeout_body_size_hint() {
+        use http_body::Body;
+        use http_body_util::BodyExt;
+
+        let inner: crate::body::BoxBodySend = crate::body::box_send_body(
+            http_body_util::Full::new(Bytes::from("hello")).map_err(|never| match never {}),
+        );
+        let body = ReadTimeoutBody::<_, FakeRuntime>::new(inner, Duration::from_secs(1));
+        assert_eq!(body.size_hint().exact(), Some(5));
+    }
+
+    #[test]
+    fn read_timeout_body_passes_data() {
+        use http_body::Body;
+        use http_body_util::BodyExt;
+
+        let inner: crate::body::BoxBodySend = crate::body::box_send_body(
+            http_body_util::Full::new(Bytes::from("data")).map_err(|never| match never {}),
+        );
+        let body = ReadTimeoutBody::<_, FakeRuntime>::new(inner, Duration::from_secs(1));
+        let mut boxed = Box::pin(body);
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let frame = boxed.as_mut().poll_frame(&mut cx);
+        match frame {
+            Poll::Ready(Some(Ok(f))) => {
+                let data = f.into_data().unwrap();
+                assert_eq!(data, Bytes::from("data"));
+            }
+            other => panic!("expected data frame, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn read_timeout_body_fires_on_pending() {
+        use http_body::Body;
+
+        struct PendingBody;
+
+        impl http_body::Body for PendingBody {
+            type Data = Bytes;
+            type Error = crate::error::AioductError;
+
+            fn poll_frame(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+                Poll::Pending
+            }
+
+            fn is_end_stream(&self) -> bool {
+                false
+            }
+        }
+
+        FakeRuntime::enter(|rt| {
+            let inner: crate::body::BoxBodySend = crate::body::box_send_body(PendingBody);
+            let body = ReadTimeoutBody::<_, FakeRuntime>::new(inner, Duration::from_millis(50));
+            let mut boxed = Box::pin(body);
+
+            // Advancing before the first pending poll does not start the timer early.
+            rt.advance(Duration::from_millis(100));
+
+            let waker = std::task::Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            assert!(boxed.as_mut().poll_frame(&mut cx).is_pending());
+
+            rt.advance(Duration::from_millis(49));
+            assert!(boxed.as_mut().poll_frame(&mut cx).is_pending());
+
+            rt.advance(Duration::from_millis(1));
+            let result = boxed.as_mut().poll_frame(&mut cx);
+            assert!(
+                matches!(
+                    result,
+                    Poll::Ready(Some(Err(crate::error::AioductError::ReadTimeout)))
+                ),
+                "expected ReadTimeout, got {:?}",
+                result
+            );
+            assert_eq!(rt.pending_timers(), 0);
+        });
+    }
+
+    #[test]
+    fn read_timeout_with_response_body_send() {
+        use http_body::Body;
+        use http_body_util::BodyExt;
+
+        let inner: crate::body::BoxBodySend = crate::body::box_send_body(
+            http_body_util::Full::new(Bytes::from("data")).map_err(|never| match never {}),
+        );
+        let resp_body = crate::response::ResponseBody::<crate::mode::SendMode>::from_boxed(inner);
+        let body = ReadTimeoutBody::<_, FakeRuntime>::new(resp_body, Duration::from_secs(1));
+        let mut boxed = Box::pin(body);
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let frame = boxed.as_mut().poll_frame(&mut cx);
+        match frame {
+            Poll::Ready(Some(Ok(f))) => {
+                let data = f.into_data().unwrap();
+                assert_eq!(data, Bytes::from("data"));
+            }
+            other => panic!("expected data frame, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn read_timeout_with_response_body_local_passes_data() {
+        use http_body::Body;
+        use http_body_util::BodyExt;
+
+        let local_body =
+            crate::response::ResponseBody::<crate::mode::LocalMode>::from_boxed(Box::pin(
+                http_body_util::Full::new(Bytes::from("local data"))
+                    .map_err(|never| match never {}),
+            ));
+        let body = ReadTimeoutBody::<_, FakeLocalRuntime>::new(local_body, Duration::from_secs(1));
+        let mut boxed = Box::pin(body);
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let frame = boxed.as_mut().poll_frame(&mut cx);
+        match frame {
+            Poll::Ready(Some(Ok(f))) => {
+                let data = f.into_data().unwrap();
+                assert_eq!(data, Bytes::from("local data"));
+            }
+            other => panic!("expected data frame, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn read_timeout_with_response_body_local_fires_on_pending() {
+        use http_body::Body;
+
+        struct PendingLocalBody;
+        impl http_body::Body for PendingLocalBody {
+            type Data = Bytes;
+            type Error = crate::error::AioductError;
+            fn poll_frame(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+                Poll::Pending
+            }
+
+            fn is_end_stream(&self) -> bool {
+                false
+            }
+        }
+
+        FakeRuntime::enter(|rt| {
+            let local_body = crate::response::ResponseBody::<crate::mode::LocalMode>::from_boxed(
+                Box::pin(PendingLocalBody),
+            );
+            let body =
+                ReadTimeoutBody::<_, FakeLocalRuntime>::new(local_body, Duration::from_millis(50));
+            let mut boxed = Box::pin(body);
+
+            rt.advance(Duration::from_millis(100));
+
+            let waker = std::task::Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            assert!(boxed.as_mut().poll_frame(&mut cx).is_pending());
+
+            rt.advance(Duration::from_millis(49));
+            assert!(boxed.as_mut().poll_frame(&mut cx).is_pending());
+
+            rt.advance(Duration::from_millis(1));
+            let result = boxed.as_mut().poll_frame(&mut cx);
+            assert!(
+                matches!(
+                    result,
+                    Poll::Ready(Some(Err(crate::error::AioductError::ReadTimeout)))
+                ),
+                "expected ReadTimeout on local body, got {:?}",
+                result
+            );
+            assert_eq!(rt.pending_timers(), 0);
+        });
+    }
+
+    #[test]
+    fn write_timeout_body_passes_data() {
+        use http_body::Body;
+        use http_body_util::BodyExt;
+
+        let inner: crate::body::BoxBodySend = crate::body::box_send_body(
+            http_body_util::Full::new(Bytes::from("data")).map_err(|never| match never {}),
+        );
+        let body = WriteTimeoutBody::<_, FakeRuntime>::new(inner, Duration::from_secs(1));
+        let mut boxed = Box::pin(body);
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let frame = boxed.as_mut().poll_frame(&mut cx);
+        match frame {
+            Poll::Ready(Some(Ok(f))) => {
+                let data = f.into_data().unwrap();
+                assert_eq!(data, Bytes::from("data"));
+            }
+            other => panic!("expected data frame, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn write_timeout_body_fires_on_pending() {
+        use http_body::Body;
+
+        struct PendingBody;
+
+        impl http_body::Body for PendingBody {
+            type Data = Bytes;
+            type Error = crate::error::AioductError;
+
+            fn poll_frame(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+                Poll::Pending
+            }
+
+            fn is_end_stream(&self) -> bool {
+                false
+            }
+        }
+
+        FakeRuntime::enter(|rt| {
+            let inner: crate::body::BoxBodySend = crate::body::box_send_body(PendingBody);
+            let body = WriteTimeoutBody::<_, FakeRuntime>::new(inner, Duration::from_millis(50));
+            let mut boxed = Box::pin(body);
+
+            rt.advance(Duration::from_millis(100));
+
+            let waker = std::task::Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            assert!(boxed.as_mut().poll_frame(&mut cx).is_pending());
+
+            rt.advance(Duration::from_millis(49));
+            assert!(boxed.as_mut().poll_frame(&mut cx).is_pending());
+
+            rt.advance(Duration::from_millis(1));
+            let result = boxed.as_mut().poll_frame(&mut cx);
+            assert!(
+                matches!(
+                    result,
+                    Poll::Ready(Some(Err(crate::error::AioductError::WriteTimeout)))
+                ),
+                "expected WriteTimeout, got {:?}",
+                result
+            );
+            assert_eq!(rt.pending_timers(), 0);
+        });
+    }
 }

@@ -326,7 +326,8 @@ async fn tokio_h3_reservation_ignores_ipv6_flowinfo_but_requires_the_same_scope_
     let pool = pool(1, 1, 1);
     let key = h3_key("service.test:443");
     let tls = RustlsConnector::with_webpki_roots();
-    let endpoints = Endpoints::new(tls.config().clone(), None, /* finite */ true).unwrap();
+    let endpoints =
+        Endpoints::new::<TokioRuntime>(tls.config().clone(), None, /* finite */ true).unwrap();
     let ip = "fe80::1".parse().unwrap();
     let reserved = Member {
         address: SocketAddrV6::new(ip, 443, 0, 7).into(),

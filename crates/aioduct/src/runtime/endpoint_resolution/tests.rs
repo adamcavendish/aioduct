@@ -7,9 +7,11 @@ use std::time::Duration;
 
 use futures_channel::mpsc;
 use futures_util::{FutureExt, StreamExt, stream};
+#[cfg(feature = "tokio")]
 use tokio::time;
 
 use super::*;
+use crate::runtime::fake::FakeRuntime;
 use crate::runtime::resolve_plan::TestRuntime;
 use crate::{
     AddressFamily, EndpointPlan, FallbackResolver, Resolve, ResolvePlan, ResolveRequest,
@@ -1058,99 +1060,83 @@ fn nested_pins_only_call_the_original_source_and_keep_the_deadline() {
     assert!(answers.next().now_or_never().unwrap().is_none());
 }
 
-// Lightweight test `Clock` adapter backed by Tokio's paused time for testing
-// `EndpointStream` directly without constructing a full `RuntimeCompletion`.
-#[derive(Clone, Copy)]
-struct PausedClock;
+#[test]
+fn initial_lookup_starts_the_backup_at_half_the_remaining_budget() {
+    FakeRuntime::enter(|rt| {
+        let start = FakeRuntime::now();
+        let end = start + Duration::from_secs(10);
+        let resolver = FallbackResolver::new(
+            source(move |q| {
+                assert_eq!(q.deadline, Some(end));
+                Box::pin(stream::pending())
+            }),
+            source(move |q| {
+                assert_eq!(q.deadline, Some(end));
+                assert_eq!(FakeRuntime::now(), start + Duration::from_secs(6));
+                Box::pin(stream::iter([Ok(v4_answer())]))
+            }),
+        );
+        let mut answers = resolver
+            .resolve_endpoints(EndpointQuery {
+                deadline: Some(end),
+                ..query()
+            })
+            .drive::<FakeRuntime>();
 
-impl Clock for PausedClock {
-    type Mode = crate::mode::SendMode;
-    type Sleep = time::Sleep;
-
-    fn now(self) -> Instant {
-        time::Instant::now().into_std()
-    }
-
-    fn until(self, end: Instant) -> Self::Sleep {
-        time::sleep_until(end.into())
-    }
+        // The first poll has eight seconds left. The head start is four seconds.
+        rt.advance(Duration::from_secs(2));
+        assert!(answers.next().now_or_never().is_none());
+        rt.advance(Duration::from_millis(3999));
+        assert!(answers.next().now_or_never().is_none());
+        let first = rt.block_on(answers.next()).unwrap().unwrap();
+        assert!(first.scope.view.starts_with_fallback());
+        assert!(rt.block_on(answers.next()).is_none());
+    });
 }
 
-#[tokio::test(start_paused = true)]
-async fn initial_lookup_starts_the_backup_at_half_the_remaining_budget() {
-    let start = PausedClock.now();
-    let end = start + Duration::from_secs(10);
-    let resolver = FallbackResolver::new(
-        source(move |q| {
-            assert_eq!(q.deadline, Some(end));
-            Box::pin(stream::pending())
-        }),
-        source(move |q| {
-            assert_eq!(q.deadline, Some(end));
-            assert_eq!(PausedClock.now(), start + Duration::from_secs(6));
-            Box::pin(stream::iter([Ok(v4_answer())]))
-        }),
-    );
-    let mut answers = resolver.resolve_with_clock(
-        EndpointQuery {
-            deadline: Some(end),
+#[test]
+fn expiry_cancels_pending_lookups_and_skips_unstarted_branches() {
+    FakeRuntime::enter(|rt| {
+        let expired = EndpointQuery {
+            deadline: Some(FakeRuntime::now()),
             ..query()
-        },
-        PausedClock,
-    );
+        };
+        let resolver = FallbackResolver::new(
+            source(|_| panic!("expired primary")),
+            source(|_| panic!("expired fallback")),
+        );
+        let mut answers = resolver.resolve_endpoints(expired).drive::<FakeRuntime>();
+        assert!(matches!(
+            rt.block_on(answers.next()),
+            Some(Err(AioductError::Timeout))
+        ));
+        assert!(rt.block_on(answers.next()).is_none());
 
-    // The first poll has eight seconds left. The head start is four seconds.
-    time::advance(Duration::from_secs(2)).await;
-    assert!(answers.next().now_or_never().is_none());
-    time::advance(Duration::from_millis(3999)).await;
-    assert!(answers.next().now_or_never().is_none());
-    let first = answers.next().await.unwrap().unwrap();
-    assert!(first.scope.view.starts_with_fallback());
-    assert!(answers.next().await.is_none());
-}
-
-#[tokio::test(start_paused = true)]
-async fn expiry_cancels_pending_lookups_and_skips_unstarted_branches() {
-    let expired = EndpointQuery {
-        deadline: Some(PausedClock.now()),
-        ..query()
-    };
-    let resolver = FallbackResolver::new(
-        source(|_| panic!("expired primary")),
-        source(|_| panic!("expired fallback")),
-    );
-    let mut answers = resolver.resolve_with_clock(expired, PausedClock);
-    assert!(matches!(
-        answers.next().await,
-        Some(Err(AioductError::Timeout))
-    ));
-    assert!(answers.next().await.is_none());
-
-    let (tx, rx) = mpsc::unbounded();
-    let rx = Mutex::new(Some(rx));
-    let resolver = FallbackResolver::new(
-        source(move |_| Box::pin(rx.lock().unwrap().take().unwrap())),
-        source(|_| Box::pin(stream::pending())),
-    );
-    let end = PausedClock.now() + Duration::from_secs(1);
-    let mut answers = resolver.resolve_with_clock(
-        EndpointQuery {
-            deadline: Some(end),
-            ..adopted()
-        },
-        PausedClock,
-    );
-    assert!(answers.next().now_or_never().is_none());
-    time::advance(Duration::from_millis(999)).await;
-    assert!(answers.next().now_or_never().is_none());
-    assert!(!tx.is_closed());
-    time::advance(Duration::from_millis(1)).await;
-    assert!(matches!(
-        answers.next().now_or_never(),
-        Some(Some(Err(AioductError::Timeout)))
-    ));
-    assert!(tx.is_closed());
-    assert!(answers.next().await.is_none());
+        let (tx, rx) = mpsc::unbounded();
+        let rx = Mutex::new(Some(rx));
+        let resolver = FallbackResolver::new(
+            source(move |_| Box::pin(rx.lock().unwrap().take().unwrap())),
+            source(|_| Box::pin(stream::pending())),
+        );
+        let end = FakeRuntime::now() + Duration::from_secs(1);
+        let mut answers = resolver
+            .resolve_endpoints(EndpointQuery {
+                deadline: Some(end),
+                ..adopted()
+            })
+            .drive::<FakeRuntime>();
+        assert!(answers.next().now_or_never().is_none());
+        rt.advance(Duration::from_millis(999));
+        assert!(answers.next().now_or_never().is_none());
+        assert!(!tx.is_closed());
+        rt.advance(Duration::from_millis(1));
+        assert!(matches!(
+            answers.next().now_or_never(),
+            Some(Some(Err(AioductError::Timeout)))
+        ));
+        assert!(tx.is_closed());
+        assert!(rt.block_on(answers.next()).is_none());
+    });
 }
 
 #[test]
@@ -1237,24 +1223,25 @@ fn dropping_a_refresh_cancels_both_live_branches() {
     assert!(primary.is_closed() && fallback.is_closed());
 }
 
-#[tokio::test(start_paused = true)]
-async fn timeout_after_a_fallback_answer_does_not_turn_success_into_failure() {
-    let resolver = FallbackResolver::new(
-        source(|_| Box::pin(stream::pending())),
-        source(|_| Box::pin(stream::iter([Ok(v4_answer())]))),
-    );
-    let end = PausedClock.now() + Duration::from_secs(1);
-    let mut answers = resolver.resolve_with_clock(
-        EndpointQuery {
-            deadline: Some(end),
-            ..adopted()
-        },
-        PausedClock,
-    );
-    assert!(answers.next().await.unwrap().is_ok());
-    assert!(answers.next().now_or_never().is_none());
-    assert!(answers.next().await.is_none());
-    assert_eq!(PausedClock.now(), end);
+#[test]
+fn timeout_after_a_fallback_answer_does_not_turn_success_into_failure() {
+    FakeRuntime::enter(|rt| {
+        let resolver = FallbackResolver::new(
+            source(|_| Box::pin(stream::pending())),
+            source(|_| Box::pin(stream::iter([Ok(v4_answer())]))),
+        );
+        let end = FakeRuntime::now() + Duration::from_secs(1);
+        let mut answers = resolver
+            .resolve_endpoints(EndpointQuery {
+                deadline: Some(end),
+                ..adopted()
+            })
+            .drive::<FakeRuntime>();
+        assert!(rt.block_on(answers.next()).unwrap().is_ok());
+        assert!(answers.next().now_or_never().is_none());
+        assert!(rt.block_on(answers.next()).is_none());
+        assert_eq!(FakeRuntime::now(), end);
+    });
 }
 
 #[test]
@@ -1654,9 +1641,12 @@ fn initial_single_family_negative_does_not_cancel_fallback_before_other_family()
     });
 }
 
+#[cfg(feature = "tokio")]
 #[tokio::test(start_paused = true)]
 async fn tokio_initial_partial_negative_still_starts_backup_at_half_deadline() {
-    let start = PausedClock.now();
+    use crate::runtime::TokioRuntime;
+
+    let start = TokioRuntime::now();
     let end = start + Duration::from_secs(10);
     let fallback_addr: SocketAddr = "192.0.2.2:80".parse().unwrap();
     let resolver = FallbackResolver::new(
@@ -1667,17 +1657,16 @@ async fn tokio_initial_partial_negative_still_starts_backup_at_half_deadline() {
             Box::pin(stream::iter([Ok(v6_nodata)]).chain(stream::pending()))
         }),
         source(move |_| {
-            assert_eq!(PausedClock.now(), start + Duration::from_secs(5));
+            assert_eq!(TokioRuntime::now(), start + Duration::from_secs(5));
             Box::pin(stream::iter([Ok(complete_endpoints(vec![fallback_addr]))]))
         }),
     );
-    let mut answers = resolver.resolve_with_clock(
-        EndpointQuery {
+    let mut answers = resolver
+        .resolve_endpoints(EndpointQuery {
             deadline: Some(end),
             ..query()
-        },
-        PausedClock,
-    );
+        })
+        .drive::<TokioRuntime>();
     assert!(answers.next().now_or_never().is_none());
     time::advance(Duration::from_millis(4999)).await;
     assert!(answers.next().now_or_never().is_none());
@@ -1763,8 +1752,11 @@ fn initial_lookup_uses_a_complete_fallback_negative_when_primary_fails() {
     assert!(smol::block_on(answers.next()).is_none());
 }
 
+#[cfg(feature = "tokio")]
 #[tokio::test(start_paused = true)]
 async fn tokio_initial_lookup_prefers_primary_negative_in_either_arrival_order() {
+    use crate::runtime::TokioRuntime;
+
     for delay in [0, 7] {
         let resolver = FallbackResolver::new(
             source(move |_| {
@@ -1781,13 +1773,12 @@ async fn tokio_initial_lookup_prefers_primary_negative_in_either_arrival_order()
                 Box::pin(stream::iter([Ok(answer)]))
             }),
         );
-        let mut answers = resolver.resolve_with_clock(
-            EndpointQuery {
-                deadline: Some(PausedClock.now() + Duration::from_secs(10)),
+        let mut answers = resolver
+            .resolve_endpoints(EndpointQuery {
+                deadline: Some(TokioRuntime::now() + Duration::from_secs(10)),
                 ..query()
-            },
-            PausedClock,
-        );
+            })
+            .drive::<TokioRuntime>();
         let answer = answers.next().await.unwrap().unwrap();
         assert!(
             !answer.scope.view.starts_with_fallback(),
@@ -1918,11 +1909,6 @@ fn buffered_incomplete_scope_does_not_drop_subsequent_valid_replacement_scope() 
     assert_eq!(answers[1].families, EndpointFamilies::Ipv6);
     assert!(matches!(&answers[0].outcome, EndpointOutcome::Addresses(addrs) if addrs == &[addr]));
     assert!(matches!(answers[1].outcome, EndpointOutcome::NoData));
-}
-
-#[test]
-fn default_clock_runtime_type_id_matches_clock_type() {
-    assert_eq!(PausedClock.runtime_type_id(), TypeId::of::<PausedClock>());
 }
 
 #[cfg(feature = "tokio")]

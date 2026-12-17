@@ -1,11 +1,13 @@
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 #[cfg(feature = "compio")]
 use std::sync::mpsc as std_mpsc;
 #[cfg(feature = "compio")]
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use ::wasmtime_wasi_http::p2::body::HyperIncomingBody;
 #[cfg(feature = "compio")]
 use bytes::Bytes;
 #[cfg(feature = "compio")]
@@ -15,14 +17,13 @@ use futures_util::{SinkExt, StreamExt};
 use http::Uri;
 #[cfg(feature = "compio")]
 use http_body::{Body, Frame};
-#[cfg(feature = "compio")]
 use http_body_util::BodyExt;
 #[cfg(feature = "compio")]
 use pin_project_lite::pin_project;
 
 #[cfg(feature = "compio")]
 use super::WasiHostError;
-use super::sealed;
+use super::{DeadlineBody, RejectionReason, sealed};
 
 /// Tokio transport builder accepted by
 /// [`crate::wasmtime::WasiHttpHostBuilder::transport_builder`].
@@ -109,6 +110,20 @@ pub trait WasiHostTransport: sealed::Sealed + Send + Sync + 'static {
         request: http::Request<crate::body::BoxBodySend>,
         options: HostForwardOptions,
     ) -> BoxFuture<Result<HostResponse, crate::AioductError>>;
+
+    /// Return the current monotonic instant on this transport's runtime clock.
+    #[doc(hidden)]
+    fn clock_now(&self) -> Instant;
+
+    /// Enforce an absolute host deadline on a response body using this
+    /// transport's runtime clock and timer.
+    #[doc(hidden)]
+    fn apply_response_deadline(
+        &self,
+        body: HyperIncomingBody,
+        deadline: Instant,
+        rejection_observer: Option<Arc<dyn Fn(RejectionReason) + Send + Sync>>,
+    ) -> HyperIncomingBody;
 }
 
 impl<R, C, O> WasiHostTransport for crate::HttpEngine<R, C, O, crate::SendMode>
@@ -149,6 +164,19 @@ where
                 Box::pin(body),
             )))
         })
+    }
+
+    fn clock_now(&self) -> Instant {
+        R::now()
+    }
+
+    fn apply_response_deadline(
+        &self,
+        body: HyperIncomingBody,
+        deadline: Instant,
+        rejection_observer: Option<Arc<dyn Fn(RejectionReason) + Send + Sync>>,
+    ) -> HyperIncomingBody {
+        DeadlineBody::<_, R>::new(body, deadline, rejection_observer).boxed_unsync()
     }
 }
 
@@ -252,6 +280,24 @@ impl WasiHostTransport for CompioHostTransport {
                 }
             }
         })
+    }
+
+    fn clock_now(&self) -> Instant {
+        <crate::runtime::compio_rt::CompioRuntime as crate::RuntimeCompletion>::now()
+    }
+
+    fn apply_response_deadline(
+        &self,
+        body: HyperIncomingBody,
+        deadline: Instant,
+        rejection_observer: Option<Arc<dyn Fn(RejectionReason) + Send + Sync>>,
+    ) -> HyperIncomingBody {
+        DeadlineBody::<_, crate::runtime::compio_rt::CompioRuntime>::new(
+            body,
+            deadline,
+            rejection_observer,
+        )
+        .boxed_unsync()
     }
 }
 

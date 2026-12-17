@@ -217,7 +217,7 @@ pub(crate) struct SharedEndpoints {
 }
 
 impl SharedEndpoints {
-    #[cfg(test)]
+    #[cfg(all(test, feature = "tokio"))]
     pub(super) fn bind(
         runtime: Arc<dyn quinn::Runtime>,
         config: &quinn::ClientConfig,
@@ -464,7 +464,7 @@ pub(super) struct ExclusiveEndpoint {
 impl ExclusiveEndpoint {
     /// The caller has reserved capacity. Bind the family of this destination
     /// directly so IPv4 also works on hosts with IPv6-only wildcard sockets.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "tokio"))]
     pub(super) fn bind(
         runtime: Arc<dyn quinn::Runtime>,
         config: &quinn::ClientConfig,

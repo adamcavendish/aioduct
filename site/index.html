@@ -67,7 +67,7 @@ println!(<em>"{}"</em>, response.status());</code></pre>
             <section class="capabilities" aria-label="Feature guides">
                 <div>
                     <h2><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></svg>Protocols &amp; DNS</h2>
-                    <p>Use <a href="docs/runtime.html#native-dns-resolution">custom DNS</a> with HTTP/1.1 or HTTP/2. Try experimental <a href="docs/http3.html">HTTP/3</a> on Tokio.</p>
+                    <p>Use <a href="docs/runtime.html#native-dns-resolution">custom DNS</a> with HTTP/1.1 or HTTP/2. Try experimental <a href="docs/http3.html">HTTP/3</a> on Tokio or smol.</p>
                 </div>
                 <div>
                     <h2><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 6h5c5 0 5 12 10 12h5M2 18h5c5 0 5-12 10-12h5M19 3l3 3-3 3m0 6 3 3-3 3"/></svg>Connection reuse</h2>
@@ -150,7 +150,7 @@ println!(<em>"{}"</em>, response.status());</code></pre>
                         <label class="feature-checkbox">
                             <input type="checkbox" name="feature" value="http3">
                             <span class="feature-name">http3</span>
-                            <span class="feature-desc">HTTP/3 via QUIC (Tokio and rustls)</span>
+                            <span class="feature-desc">HTTP/3 via QUIC (Tokio or smol, and rustls)</span>
                         </label>
                     </div>
 

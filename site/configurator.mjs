@@ -69,6 +69,20 @@ export function resolveFeatures(selected) {
     return { features, disabled };
 }
 
+export function configWarning(features) {
+    const selected = new Set(features);
+    const hasNative = nativeRuntimes.some(name => selected.has(name));
+    if (!hasNative && !selected.has('wasi-p2')) {
+        return selected.has('wasmtime')
+            ? 'Select Tokio, smol, or compio for the Wasmtime host.'
+            : 'Select a runtime to generate your Cargo.toml.';
+    }
+    if (selected.has('http3') && !selected.has('tokio') && !selected.has('smol')) {
+        return 'The built-in HTTP/3 transport requires Tokio or smol.';
+    }
+    return '';
+}
+
 export function cargoToml(features) {
     const flags = features.map(name => `"${name}"`).join(', ');
     return `[dependencies]\naioduct = { version = "0.2.6", features = [${flags}] }`;

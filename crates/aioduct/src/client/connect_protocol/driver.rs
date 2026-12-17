@@ -137,8 +137,7 @@ where
                 );
             }
         };
-        let mut pooled = PooledConnection::new_h1_with_observation(sender, observation)
-            .with_created_at(R::now());
+        let mut pooled = PooledConnection::new_h1_with_observation(sender, observation, R::now());
         pooled.observe_established();
         if let Some(transport) = &transport {
             transport.established();
@@ -226,8 +225,7 @@ where
             }
         }
 
-        let mut pooled = PooledConnection::new_h2_with_observation(sender, observation)
-            .with_created_at(R::now());
+        let mut pooled = PooledConnection::new_h2_with_observation(sender, observation, R::now());
         pooled.observe_established();
         let metrics = Arc::clone(&pooled.metrics);
         let driver = group.track(async move {
@@ -462,7 +460,7 @@ where
         };
 
         let handoff = LocalH1Handoff::default();
-        let mut pooled = PooledConnection::new_h1(sender).with_created_at(R::now());
+        let mut pooled = PooledConnection::new_h1_with_observation(sender, None, R::now());
         pooled.local_h1_handoff = Some(handoff.clone());
         attach_local_observation(&mut pooled, observation);
         if let Some(transport) = &transport {
@@ -562,7 +560,7 @@ where
             }
         }
 
-        let mut pooled = PooledConnection::new_h2(sender).with_created_at(R::now());
+        let mut pooled = PooledConnection::new_h2_with_observation(sender, None, R::now());
         attach_local_observation(&mut pooled, observation);
         let metrics = Arc::clone(&pooled.metrics);
         let driver = group.track(async move {

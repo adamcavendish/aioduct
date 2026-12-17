@@ -10,7 +10,7 @@ use futures_core::Stream;
 use futures_util::stream;
 use pin_project_lite::pin_project;
 
-use super::endpoint_resolution::{Clock, LimitedStream, RuntimeClock};
+use super::endpoint_resolution::LimitedStream;
 use super::fallback_resolver::FallbackStream;
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
 use super::system_resolver::{Client, ClientScopedStream};
@@ -498,7 +498,7 @@ impl EndpointPlan {
     /// `CompioRuntime`).
     pub fn drive<R: RuntimeCompletion>(self) -> EndpointPlanStream<R> {
         EndpointPlanStream {
-            inner: EndpointStream::new(self.kind, RuntimeClock::new()),
+            inner: EndpointStream::new(self.kind),
         }
     }
 }
@@ -510,7 +510,7 @@ impl EndpointPlan {
 /// when `R::Mode` is [`LocalMode`](crate::mode::LocalMode).
 #[must_use = "streams do nothing unless polled"]
 pub struct EndpointPlanStream<R: RuntimeCompletion> {
-    inner: EndpointStream<RuntimeClock<R>>,
+    inner: EndpointStream<R>,
 }
 
 impl<R: RuntimeCompletion> Stream for EndpointPlanStream<R> {
@@ -521,38 +521,37 @@ impl<R: RuntimeCompletion> Stream for EndpointPlanStream<R> {
     }
 }
 
-pub(super) struct EndpointStream<Cl: Clock> {
-    inner: EndpointStreamInner<Cl>,
+pub(super) struct EndpointStream<R: RuntimeCompletion> {
+    inner: EndpointStreamInner<R>,
 }
 
 // Keep the feature-gated `ClientScoped` branch outside `pin_project!` because
 // `pin-project-lite` does not support `#[cfg]` on individual enum variants.
-enum EndpointStreamInner<Cl: Clock> {
-    Node(Pin<Box<EndpointStreamNode<Cl>>>),
+enum EndpointStreamInner<R: RuntimeCompletion> {
+    Node(Pin<Box<EndpointStreamNode<R>>>),
     #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
-    ClientScoped(Pin<Box<ClientScopedStream<Cl>>>),
+    ClientScoped(Pin<Box<ClientScopedStream<R>>>),
 }
 
 pin_project! {
     #[project = EndpointStreamNodeProj]
-    enum EndpointStreamNode<Cl: Clock> {
+    enum EndpointStreamNode<R: RuntimeCompletion> {
         Stream {
-            answers: <Cl::Mode as Sealed>::DiscoveryAnswers,
+            answers: <R::Mode as Sealed>::DiscoveryAnswers,
         },
         Delegate {
             resolver: Option<Arc<dyn Resolve>>,
             query: Option<EndpointQuery>,
             outer_deadline: Option<Instant>,
-            clock: Cl,
-            inner: Option<EndpointStream<Cl>>,
+            inner: Option<EndpointStream<R>>,
         },
         WithDeadline {
             #[pin]
-            limited: LimitedStream<Cl, EndpointStream<Cl>>,
+            limited: LimitedStream<R, EndpointStream<R>>,
         },
         Fallback {
             #[pin]
-            fallback: FallbackStream<Cl>,
+            fallback: FallbackStream<R>,
         },
     }
 }
@@ -564,9 +563,9 @@ fn narrow_deadline(existing: Option<Instant>, outer: Option<Instant>) -> Option<
     }
 }
 
-impl<Cl: Clock> EndpointStream<Cl> {
-    pub(super) fn new(kind: EndpointPlanKind, clock: Cl) -> Self {
-        Self::new_with_deadline(kind, clock, None)
+impl<R: RuntimeCompletion> EndpointStream<R> {
+    pub(super) fn new(kind: EndpointPlanKind) -> Self {
+        Self::new_with_deadline(kind, None)
     }
 
     /// Builds an endpoint stream while propagating `outer_deadline`, which is
@@ -574,24 +573,19 @@ impl<Cl: Clock> EndpointStream<Cl> {
     /// actively enforcing deadline `d` on this stream.
     pub(super) fn new_with_deadline(
         kind: EndpointPlanKind,
-        clock: Cl,
         outer_deadline: Option<Instant>,
     ) -> Self {
         let inner = match kind {
             EndpointPlanKind::Stream(answers) => {
                 EndpointStreamInner::Node(Box::pin(EndpointStreamNode::Stream {
-                    answers: Cl::Mode::lift_send_answers(answers),
+                    answers: R::Mode::lift_send_answers(answers),
                 }))
             }
             #[cfg(feature = "dns")]
             EndpointPlanKind::SansIo { state, mut query } => {
                 query.deadline = narrow_deadline(query.deadline, outer_deadline);
                 EndpointStreamInner::Node(Box::pin(EndpointStreamNode::Stream {
-                    answers: crate::dns::driver::drive_endpoints::<Cl::Mode>(
-                        clock.runtime_type_id(),
-                        state,
-                        query,
-                    ),
+                    answers: crate::dns::driver::drive_endpoints::<R>(state, query),
                 }))
             }
             EndpointPlanKind::Delegate {
@@ -603,19 +597,17 @@ impl<Cl: Clock> EndpointStream<Cl> {
                     resolver: Some(resolver),
                     query: Some(query),
                     outer_deadline,
-                    clock,
                     inner: None,
                 }))
             }
             EndpointPlanKind::WithDeadline { deadline, inner } => {
                 if outer_deadline.is_some_and(|outer| outer <= deadline) {
-                    return Self::new_with_deadline(*inner, clock, outer_deadline);
+                    return Self::new_with_deadline(*inner, outer_deadline);
                 }
                 EndpointStreamInner::Node(Box::pin(EndpointStreamNode::WithDeadline {
                     limited: LimitedStream::new(
-                        clock,
                         deadline,
-                        Self::new_with_deadline(*inner, clock, Some(deadline)),
+                        Self::new_with_deadline(*inner, Some(deadline)),
                     ),
                 }))
             }
@@ -631,7 +623,6 @@ impl<Cl: Clock> EndpointStream<Cl> {
                     inner,
                     query,
                     outer_deadline,
-                    clock,
                 )))
             }
             EndpointPlanKind::Fallback {
@@ -641,7 +632,7 @@ impl<Cl: Clock> EndpointStream<Cl> {
             } => {
                 query.deadline = narrow_deadline(query.deadline, outer_deadline);
                 EndpointStreamInner::Node(Box::pin(EndpointStreamNode::Fallback {
-                    fallback: FallbackStream::new(primary, fallback, query, outer_deadline, clock),
+                    fallback: FallbackStream::new(primary, fallback, query, outer_deadline),
                 }))
             }
         };
@@ -649,7 +640,7 @@ impl<Cl: Clock> EndpointStream<Cl> {
     }
 }
 
-impl<Cl: Clock> Stream for EndpointStream<Cl> {
+impl<R: RuntimeCompletion> Stream for EndpointStream<R> {
     type Item = Result<EndpointAnswer, AioductError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
@@ -660,7 +651,6 @@ impl<Cl: Clock> Stream for EndpointStream<Cl> {
                     resolver,
                     query,
                     outer_deadline,
-                    clock,
                     inner,
                 } => {
                     if inner.is_none()
@@ -668,7 +658,6 @@ impl<Cl: Clock> Stream for EndpointStream<Cl> {
                     {
                         *inner = Some(Self::new_with_deadline(
                             resolver.resolve_endpoints(query).kind,
-                            *clock,
                             *outer_deadline,
                         ));
                     }

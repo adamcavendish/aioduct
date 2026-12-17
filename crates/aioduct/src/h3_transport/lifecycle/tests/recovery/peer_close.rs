@@ -22,7 +22,7 @@ pub(super) async fn unsent_before_driver<R: RuntimePoll>(
 ) {
     let endpoint = endpoint(runtime, 16, bidi_credit);
     let (client, peer) = connect_pair(&endpoint).await;
-    let adapter = Connection::new(&client);
+    let adapter = Connection::new(&client, R::now);
     let streams = adapter.request_streams();
     let (mut driver, sender) = h3::client::new(adapter).await.unwrap();
     let mut a = sender.clone();

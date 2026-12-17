@@ -926,7 +926,7 @@ async fn candidate_handle_disposal<R: RuntimePoll>(
             assert_eq!(local, ep.for_addr(remote).unwrap().local_addr().unwrap());
         }
         let driver = handshake.connection.driver.clone();
-        let adapter = handshake.adapter();
+        let adapter = handshake.adapter::<R>();
         handshake.disarm();
         let mut opener = Connection::<Bytes>::opener(&adapter);
         let stream =

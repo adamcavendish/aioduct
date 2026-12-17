@@ -405,7 +405,7 @@ mod tests {
     use http::{HeaderMap, HeaderValue, StatusCode};
 
     use super::*;
-    use crate::dns::driver::transport::AsyncIoTransport;
+    use crate::dns::driver::transport::TestAsyncIoTransport;
 
     #[test]
     fn parsed_doh_endpoint_derives_sni_authority_and_h1_h2_uris() {
@@ -721,7 +721,7 @@ mod tests {
     fn exchange_doh_rejects_invalid_url_and_oversized_query_before_connecting() {
         let tls = DnsTlsConfig::default_lazy();
         smol::block_on(async {
-            let err_url = exchange_doh::<AsyncIoTransport>(
+            let err_url = exchange_doh::<TestAsyncIoTransport>(
                 "127.0.0.1:443".parse().unwrap(),
                 "http://insecure.example/dns-query",
                 &[0u8; 12],
@@ -731,7 +731,7 @@ mod tests {
             .unwrap_err();
             assert!(matches!(err_url, ExchangeTransportError::Http { .. }));
 
-            let err_size = exchange_doh::<AsyncIoTransport>(
+            let err_size = exchange_doh::<TestAsyncIoTransport>(
                 "127.0.0.1:443".parse().unwrap(),
                 "https://dns.example.test/dns-query",
                 &vec![0u8; MAX_DOH_RESPONSE_BYTES + 1],
@@ -1049,7 +1049,9 @@ mod tests {
         chunked_with_trailers.extend_from_slice(b"\r\n0\r\nX-Dns-Trailer: ignored\r\n\r\n");
         let (chunked_addr, chunked_peer) = spawn_raw_http_once(chunked_with_trailers);
         let reply = smol::block_on(async {
-            let stream = AsyncIoTransport::tcp_connect(chunked_addr).await.unwrap();
+            let stream = TestAsyncIoTransport::tcp_connect(chunked_addr)
+                .await
+                .unwrap();
             let req = build_doh_request(&ep, DohHttpVersion::Http1, &query_wire).unwrap();
             execute_doh_http1(stream, req).await.unwrap()
         });
@@ -1060,7 +1062,9 @@ mod tests {
         let (garbage_addr, garbage_peer) =
             spawn_raw_http_once(b"NOT-HTTP-GARBAGE\r\n\r\n".to_vec());
         let err = smol::block_on(async {
-            let stream = AsyncIoTransport::tcp_connect(garbage_addr).await.unwrap();
+            let stream = TestAsyncIoTransport::tcp_connect(garbage_addr)
+                .await
+                .unwrap();
             let req = build_doh_request(&ep, DohHttpVersion::Http1, &query_wire).unwrap();
             execute_doh_http1(stream, req).await.unwrap_err()
         });
@@ -1073,7 +1077,7 @@ mod tests {
         // 3. Abrupt EOF mid-headers maps to ExchangeTransportError::UnexpectedEof.
         let (eof_addr, eof_peer) = spawn_raw_http_once(b"HTTP/1.1 200 OK\r\n".to_vec());
         let err = smol::block_on(async {
-            let stream = AsyncIoTransport::tcp_connect(eof_addr).await.unwrap();
+            let stream = TestAsyncIoTransport::tcp_connect(eof_addr).await.unwrap();
             let req = build_doh_request(&ep, DohHttpVersion::Http1, &query_wire).unwrap();
             execute_doh_http1(stream, req).await.unwrap_err()
         });
@@ -1105,7 +1109,9 @@ mod tests {
         huge_header_reply.extend_from_slice(&[0x00, 0x00, 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0]);
         let (huge_hdr_addr, huge_hdr_peer) = spawn_raw_http_once(huge_header_reply);
         let huge_hdr_err = smol::block_on(async {
-            let stream = AsyncIoTransport::tcp_connect(huge_hdr_addr).await.unwrap();
+            let stream = TestAsyncIoTransport::tcp_connect(huge_hdr_addr)
+                .await
+                .unwrap();
             let req = build_doh_request(&ep, DohHttpVersion::Http1, &query_wire).unwrap();
             execute_doh_http1(stream, req).await.unwrap_err()
         });
@@ -1129,7 +1135,7 @@ mod tests {
         tiny_chunks_reply.extend_from_slice(b"0\r\n\r\n");
         let (tiny_addr, tiny_peer) = spawn_raw_http_once(tiny_chunks_reply);
         let tiny_reply = smol::block_on(async {
-            let stream = AsyncIoTransport::tcp_connect(tiny_addr).await.unwrap();
+            let stream = TestAsyncIoTransport::tcp_connect(tiny_addr).await.unwrap();
             let req = build_doh_request(&ep, DohHttpVersion::Http1, &query_wire).unwrap();
             execute_doh_http1(stream, req).await.unwrap()
         });
@@ -1182,7 +1188,9 @@ mod tests {
                     fn() -> super::super::transport::AsyncIoTcpStream,
                 >,
             };
-            let h2_stream = AsyncIoTransport::tcp_connect(h2_reset_addr).await.unwrap();
+            let h2_stream = TestAsyncIoTransport::tcp_connect(h2_reset_addr)
+                .await
+                .unwrap();
             let (mut sender, conn) = hyper::client::conn::http2::Builder::new(exec.clone())
                 .handshake::<_, Full<Bytes>>(h2_stream)
                 .await

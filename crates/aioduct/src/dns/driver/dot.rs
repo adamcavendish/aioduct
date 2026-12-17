@@ -177,7 +177,7 @@ mod tests {
     use std::task::Context;
 
     use super::*;
-    use crate::dns::driver::transport::AsyncIoTransport;
+    use crate::dns::driver::transport::TestAsyncIoTransport;
 
     struct ScriptedHyperStream {
         read_chunks: VecDeque<io::Result<Vec<u8>>>,
@@ -244,7 +244,7 @@ mod tests {
         let tls = DnsTlsConfig::default_lazy();
         smol::block_on(async {
             // Port 53 prohibited by RFC 7858 §3.1.
-            let err_p53 = exchange_dot::<AsyncIoTransport>(
+            let err_p53 = exchange_dot::<TestAsyncIoTransport>(
                 "127.0.0.1:53".parse().unwrap(),
                 "dns.example.test",
                 &[0u8; 12],
@@ -258,7 +258,7 @@ mod tests {
             ));
 
             // Invalid TLS server name fails before opening a socket.
-            let err_sni = exchange_dot::<AsyncIoTransport>(
+            let err_sni = exchange_dot::<TestAsyncIoTransport>(
                 "127.0.0.1:853".parse().unwrap(),
                 "bad/host",
                 &[0u8; 12],
@@ -269,7 +269,7 @@ mod tests {
             assert!(matches!(err_sni, ExchangeTransportError::Tls { .. }));
 
             // Oversized DNS payload (> 65_535) fails framing before opening a socket.
-            let err_frame = exchange_dot::<AsyncIoTransport>(
+            let err_frame = exchange_dot::<TestAsyncIoTransport>(
                 "127.0.0.1:853".parse().unwrap(),
                 "dns.example.test",
                 &vec![0u8; usize::from(u16::MAX) + 1],

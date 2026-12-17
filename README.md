@@ -142,7 +142,7 @@ let resp = client.get("https://httpbin.org/get")?.send().await?;
 | `tower`   | Tower `Service` and `Layer` integration | Stable      |
 | `tracing` | Transport tracing diagnostics         | Stable       |
 | `precise-timing` | Use `std::time::Instant` for sub-millisecond timing | Stable |
-| `http3`   | HTTP/3 via upstream [h3](https://crates.io/crates/h3) and quinn; requires Tokio, `rustls`, and one rustls provider | Experimental |
+| `http3`   | HTTP/3 via upstream [h3](https://crates.io/crates/h3) and quinn; works with `tokio` or `smol`, `rustls`, and one rustls provider | Experimental |
 
 At least one runtime feature must be enabled or compilation will fail. When `rustls` is enabled, choose exactly one of `rustls-ring` or `rustls-aws-lc-rs`. The `native-tls` backend name is reserved for possible future OpenSSL/native TLS support and is not implemented today.
 

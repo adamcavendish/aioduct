@@ -5,7 +5,7 @@ use http::uri::{Authority, Scheme};
 
 use crate::body::{BoxBodySend, StreamingBody};
 use crate::pool::{ConnectionPool, PoolKey, PooledConnection};
-use crate::runtime::TokioRuntime;
+use crate::runtime::{RuntimeCompletion, TokioRuntime};
 
 pub struct BenchPool(ConnectionPool<BoxBodySend>);
 pub struct BenchConn(PooledConnection<BoxBodySend>);
@@ -13,7 +13,7 @@ pub struct BenchKey(PoolKey);
 
 pub fn new_pool(max_idle: usize, timeout: Duration) -> BenchPool {
     BenchPool(
-        ConnectionPool::new()
+        ConnectionPool::new_with_clock(TokioRuntime::now)
             .without_reaper()
             .with_max_idle_per_host(max_idle)
             .with_idle_timeout(timeout),

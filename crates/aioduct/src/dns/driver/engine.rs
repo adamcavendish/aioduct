@@ -1023,7 +1023,7 @@ mod tests {
     use crate::AddressFamily;
     use crate::dns::cache::{DnsCacheConfig, SharedDnsCache};
     use crate::dns::config::{DnsConfig, LookupSource, SystemConfigSnapshot, UnhandledOsPolicy};
-    use crate::dns::driver::transport::AsyncIoTransport;
+    use crate::dns::driver::transport::TestAsyncIoTransport;
     use crate::dns::machine::lookup::LookupMachineConfig;
     use crate::dns::servers::SharedServerTracker;
     use crate::dns::system_conf::reloader::SystemConfig;
@@ -1057,7 +1057,7 @@ mod tests {
         let state = test_state(server.local_addr().unwrap());
 
         // Ordinary resolve fails closed with zero wire traffic.
-        let res = smol::block_on(drive_lookup_machine_with_rng::<AsyncIoTransport>(
+        let res = smol::block_on(drive_lookup_machine_with_rng::<TestAsyncIoTransport>(
             Arc::clone(&state),
             DriverMode::Resolve(
                 ResolveRequest::new("rng-fail.test.", 443)
@@ -1088,7 +1088,7 @@ mod tests {
         let mut stream = InlineStream {
             output,
             producer: Some(Box::pin(async move {
-                let _ = drive_lookup_machine_with_rng::<AsyncIoTransport>(
+                let _ = drive_lookup_machine_with_rng::<TestAsyncIoTransport>(
                     state,
                     DriverMode::Endpoints(query),
                     Some(sink),
@@ -1146,7 +1146,7 @@ mod tests {
                 tls: Arc::new(DnsTlsConfig::default_lazy()),
             });
 
-            let res = smol::block_on(drive_lookup_machine::<AsyncIoTransport>(
+            let res = smol::block_on(drive_lookup_machine::<TestAsyncIoTransport>(
                 state,
                 DriverMode::Resolve(
                     ResolveRequest::new("invalid-target.test.", 443)
@@ -1196,7 +1196,7 @@ mod tests {
 
         // First query draws 1x u16 TXID + 1x u64 0x20 word (2 calls), then
         // `Timeout` failover to `secondary` hits `UNSUPPORTED` before sending.
-        let res = smol::block_on(drive_lookup_machine_with_rng::<AsyncIoTransport>(
+        let res = smol::block_on(drive_lookup_machine_with_rng::<TestAsyncIoTransport>(
             state,
             DriverMode::Resolve(
                 ResolveRequest::new("mid-fail.test.", 443)
@@ -1282,7 +1282,7 @@ mod tests {
         });
 
         let started = Instant::now();
-        let res = smol::block_on(drive_lookup_machine::<AsyncIoTransport>(
+        let res = smol::block_on(drive_lookup_machine::<TestAsyncIoTransport>(
             state,
             DriverMode::Resolve(
                 ResolveRequest::new("fast-failover.test.", 443)
@@ -1598,7 +1598,7 @@ mod tests {
         smol::block_on(async {
             for transport in transports {
                 let expected_kind = transport.kind();
-                let outcome = run_exchange_step::<AsyncIoTransport>(ExchangeStep::Start {
+                let outcome = run_exchange_step::<TestAsyncIoTransport>(ExchangeStep::Start {
                     id,
                     server: server.clone(),
                     transport,
@@ -1736,15 +1736,15 @@ mod tests {
         let id = sample_exchange_id();
         let addr: SocketAddr = "127.0.0.1:5353".parse().unwrap();
 
-        // 1. Past deadlines short-circuit immediately on real AsyncIoTransport too.
+        // 1. Past deadlines short-circuit immediately on real TestAsyncIoTransport too.
         smol::block_on(async {
             let wall_past = Instant::now() - Duration::from_millis(5);
             assert!(matches!(
-                run_udp_start::<AsyncIoTransport>(id, addr, vec![1, 2, 3], wall_past).await,
+                run_udp_start::<TestAsyncIoTransport>(id, addr, vec![1, 2, 3], wall_past).await,
                 ExchangeStepOutcome::Timeout { .. }
             ));
             assert!(matches!(
-                run_tcp_exchange::<AsyncIoTransport>(id, addr, vec![1, 2, 3], wall_past).await,
+                run_tcp_exchange::<TestAsyncIoTransport>(id, addr, vec![1, 2, 3], wall_past).await,
                 ExchangeStepOutcome::Timeout { .. }
             ));
         });
@@ -1932,7 +1932,7 @@ mod tests {
         smol::block_on(async {
             // 1. Already-expired overall deadline on both Resolve and Endpoints.
             let past = Instant::now() - Duration::from_millis(5);
-            let expired_resolve = drive_lookup_machine::<AsyncIoTransport>(
+            let expired_resolve = drive_lookup_machine::<TestAsyncIoTransport>(
                 Arc::clone(&state),
                 DriverMode::Resolve(
                     ResolveRequest::new("expired.test.", 443)
@@ -1947,7 +1947,7 @@ mod tests {
                 LookupResult::Addresses(Err(AioductError::Timeout))
             ));
 
-            let mut expired_stream = drive_endpoints::<AsyncIoTransport>(
+            let mut expired_stream = drive_endpoints::<TestAsyncIoTransport>(
                 Arc::clone(&state),
                 EndpointQuery {
                     host: "expired.test.".to_owned(),
@@ -1965,7 +1965,7 @@ mod tests {
 
             // 2. Overall deadline expiring while a silent server exchange is in flight
             //    triggers `overall_timer` inside `poll_fn` on Endpoints mode.
-            let mut timed_out_stream = drive_endpoints::<AsyncIoTransport>(
+            let mut timed_out_stream = drive_endpoints::<TestAsyncIoTransport>(
                 Arc::clone(&state),
                 EndpointQuery {
                     host: "slow.test.".to_owned(),
@@ -2009,7 +2009,7 @@ mod tests {
         });
 
         let tc_state = test_state(tc_addr);
-        let res = smol::block_on(drive_lookup_machine_with_rng::<AsyncIoTransport>(
+        let res = smol::block_on(drive_lookup_machine_with_rng::<TestAsyncIoTransport>(
             tc_state,
             DriverMode::Resolve(
                 ResolveRequest::new("tc-rng-fail.test.", 443)

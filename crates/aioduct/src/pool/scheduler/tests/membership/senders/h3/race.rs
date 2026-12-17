@@ -378,8 +378,14 @@ async fn tokio_h3_crypto_error_aborts_the_race_with_another_peer_pending() {
         // Use the normal verifier against the self-signed test peer.
         let tls = RustlsConnector::with_webpki_roots();
         let config = Http3Config::new().initial_rtt(Duration::from_millis(25));
-        let endpoints =
-            Endpoints::new_with(tls.config().clone(), None, cap != 0, Some(&config), None).unwrap();
+        let endpoints = Endpoints::new_with::<TokioRuntime>(
+            tls.config().clone(),
+            None,
+            cap != 0,
+            Some(&config),
+            None,
+        )
+        .unwrap();
         let (result, _held) = timeout(
             Duration::from_secs(5),
             join(
@@ -455,7 +461,7 @@ async fn tokio_h3_incompatible_family_releases_the_only_slot_for_a_compatible_me
     };
     pool.publish_members(&key.origin, &[v6, service.a]);
     let tls = RustlsConnector::danger_accept_invalid_certs();
-    let endpoints = Endpoints::new(
+    let endpoints = Endpoints::new::<TokioRuntime>(
         tls.config().clone(),
         Some(Ipv4Addr::LOCALHOST.into()),
         /* finite */ true,
@@ -907,7 +913,8 @@ async fn tokio_h3_cold_failure_cannot_claim_a_replacement_generation() {
 async fn tokio_h3_certificate_failure_never_falls_back_to_a_warm_sender() {
     let (pair, _warm, _peer) = Pair::with_warm_first(2).await;
     let tls = RustlsConnector::with_webpki_roots();
-    let endpoints = Endpoints::new(tls.config().clone(), None, /* finite */ true).unwrap();
+    let endpoints =
+        Endpoints::new::<TokioRuntime>(tls.config().clone(), None, /* finite */ true).unwrap();
     let addresses = [pair.service.a.address, pair.b.address];
     let (result, ()) = timeout(
         Duration::from_secs(5),
@@ -973,7 +980,7 @@ async fn tokio_h3_incompatible_first_family_can_still_claim_the_only_warm_sender
     };
     assert_eq!(dials.member_address(), Some(v6.address));
     let tls = RustlsConnector::danger_accept_invalid_certs();
-    let endpoints = Endpoints::new(
+    let endpoints = Endpoints::new::<TokioRuntime>(
         tls.config().clone(),
         Some(Ipv4Addr::LOCALHOST.into()),
         /* finite */ true,

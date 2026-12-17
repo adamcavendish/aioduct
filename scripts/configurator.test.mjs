@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import {
-    cargoToml, exampleRuntime, resolveFeatures, selectRuntime, setFeature,
+    cargoToml, configWarning, exampleRuntime, resolveFeatures, selectRuntime, setFeature,
 } from "../site/configurator.mjs";
 
 test("the static Cargo snippet matches the checked controls and includes ring", () => {
@@ -92,4 +92,21 @@ test("the example follows runtime edits and ignores unrelated changes", () => {
     features.delete("compio");
     assert.equal(exampleRuntime(features, "compio", "compio"), "tokio");
     assert.equal(exampleRuntime(new Set(["wasi-p2"]), "compio"), undefined);
+});
+
+test("HTTP/3 warning accepts Tokio or smol and warns for unsupported runtimes", () => {
+    assert.equal(configWarning(["tokio", "http3", "rustls", "rustls-ring"]), "");
+    assert.equal(configWarning(["smol", "http3", "rustls", "rustls-ring"]), "");
+    assert.equal(
+        configWarning(["compio", "http3", "rustls", "rustls-ring"]),
+        "The built-in HTTP/3 transport requires Tokio or smol.",
+    );
+    assert.equal(
+        configWarning(["http3", "rustls", "rustls-ring"]),
+        "Select a runtime to generate your Cargo.toml.",
+    );
+    assert.equal(
+        configWarning(["wasmtime"]),
+        "Select Tokio, smol, or compio for the Wasmtime host.",
+    );
 });

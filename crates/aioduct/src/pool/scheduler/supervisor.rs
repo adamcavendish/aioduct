@@ -180,13 +180,16 @@ mod tests {
     }
 
     fn make_pool<T>() -> super::super::Scheduler<T> {
-        super::super::Scheduler::new(super::super::Limits {
-            connections: 1,
-            idle: 1,
-            waiters: 4,
-            idle_timeout: Duration::from_secs(60),
-            lifetime: None,
-        })
+        super::super::Scheduler::new(
+            super::super::Limits {
+                connections: 1,
+                idle: 1,
+                waiters: 4,
+                idle_timeout: Duration::from_secs(60),
+                lifetime: None,
+            },
+            std::time::Instant::now,
+        )
     }
 
     fn dial<T>(pool: &super::super::Scheduler<T>) -> super::super::Candidate<T> {

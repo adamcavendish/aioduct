@@ -30,6 +30,7 @@ impl OpeningBody {
         request: Request<BoxBodySend>,
         return_to: Option<ReturnRequest>,
         lifecycle: &Arc<Lifecycle>,
+        now: fn() -> std::time::Instant,
     ) -> (Request<()>, Self) {
         let (head, body) = request.into_parts();
         let (wire, original) = match return_to {
@@ -48,7 +49,7 @@ impl OpeningBody {
                     Some(Original {
                         head,
                         return_to,
-                        progress: WriteProgress::default(),
+                        progress: WriteProgress::with_clock(now),
                         lifecycle: lifecycle.clone(),
                     }),
                 )

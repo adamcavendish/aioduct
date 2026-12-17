@@ -24,6 +24,19 @@ impl WasiHostTransport for RecordingTransport {
             })
         })
     }
+
+    fn clock_now(&self) -> Instant {
+        test_transport_clock_now()
+    }
+
+    fn apply_response_deadline(
+        &self,
+        body: HyperIncomingBody,
+        deadline: Instant,
+        rejection_observer: Option<RejectionObserver>,
+    ) -> HyperIncomingBody {
+        test_transport_apply_response_deadline(body, deadline, rejection_observer)
+    }
 }
 
 #[tokio::test]
