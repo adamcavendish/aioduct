@@ -45,11 +45,17 @@ eligible TCP candidates can race. With a warm alternative, the client first
 tries the selected cold address alone. A retryable connection failure or
 250 ms of stalled TCP connection establishment can return the request to a
 still-eligible warm connection. The 250 ms threshold ends when TCP connects.
-DNS, pool admission, dialing, TLS, protocol setup and re-selection after
-withdrawal share the original connection deadline.
-[Passive isolation](connection_pool.md#passive-endpoint-isolation) records
-setup failures for later requests. A certificate verification failure ends
-the current attempt immediately, even if a warm sender is available.
+DNS, pool admission, dialing, TLS, protocol setup and endpoint re-selection
+share the original connection deadline.
+
+If the winning TCP connection fails during TLS or protocol setup with a
+recognized transport error such as EOF or reset, the pool can select another
+endpoint before the first request is claimed. It skips failed address
+generations, including TCP refusals from the race. A dial cancelled because
+another address won can run once more. An address that leaves DNS and
+returns has a new generation. Each TLS handshake checks the original
+service name. Certificate errors and ALPN mismatches end the attempt
+immediately, even when another connection is warm.
 
 For [direct HTTP/3](http3.md#endpoint-selection), each QUIC candidate uses
 its own reservation. A warm sender can take over after a retryable handshake
@@ -64,6 +70,11 @@ Forwarding uses the upstream URI for discovery, pool ownership and TLS server
 identity, including with `preserve_host()`. A forwarded one-shot upload still
 selects an endpoint when it requires a fresh connection. If an adaptive h2c
 probe fails, HTTP/1.1 fallback redials the same address and generation.
+The probe rejection alone does not count against the endpoint. A transport
+failure on the new HTTP/1.1 dial, such as a refused connection, can still
+trigger failover before submission. The same applies to a queued request
+that follows another connection's HTTP/1.1 negotiation and must first
+dial that specific endpoint.
 
 ## One-Shot Bodies and Pooling
 

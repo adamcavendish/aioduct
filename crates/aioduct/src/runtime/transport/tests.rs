@@ -28,6 +28,23 @@ fn retained_wait_cannot_hold_a_ready_socket_after_revocation() {
 }
 
 #[test]
+fn cancellation_distinguishes_revocation_from_an_invocation_before_its_first_poll_returns() {
+    let (unused, _receipt) = DialTicket::new();
+    let revoked = unused.control().clone();
+    revoked.close();
+    assert!(unused.start().is_err());
+    assert!(!revoked.was_invoked());
+
+    let (ticket, _receipt) = DialTicket::new();
+    let running = ticket.control().clone();
+    let (lifetime, returned) = ticket.start().unwrap();
+    running.close();
+    assert!(running.was_invoked());
+    lifetime.finish(Ok(()));
+    returned.send(()).unwrap();
+}
+
+#[test]
 fn close_is_sticky_across_cancelled_and_repeated_waits() {
     let (ticket, receipt) = DialTicket::new();
     let control = ticket.control().clone();

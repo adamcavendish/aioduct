@@ -1,6 +1,8 @@
 pub mod mixed_chain;
 pub mod observation;
 pub mod proxy_incoming_multipart;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod tcp_race;
 
 /// Generates a fresh password for a loopback authentication test.
 pub fn random_password() -> String {

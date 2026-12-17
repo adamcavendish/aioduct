@@ -53,7 +53,7 @@ pub(crate) const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
 //#    o  Minimum Connection Attempt Delay (Section 5): The minimum time to
 //#       wait between connection attempts.  Recommended to be 100
 //#       milliseconds.  MUST NOT be less than 10 milliseconds.
-const MIN_ATTEMPT_DELAY: Duration = Duration::from_millis(10);
+pub(crate) const MIN_ATTEMPT_DELAY: Duration = Duration::from_millis(10);
 
 //= references/rfc/rfc8305.txt#section-5
 //# The Connection Attempt
@@ -358,6 +358,7 @@ where
 {
     race_candidates::<R, _, _, _, _, _>(
         addrs,
+        &mut None,
         ready(()),
         |_| async { reserve().await.map(Admission::Ready) },
         |slot, addr, index, started| {
@@ -420,8 +421,11 @@ pub(crate) fn observed<T>(
 /// interleaving and capacity admission. A skipped slot never starts a timer.
 /// After the stagger, a warm alternative may still defer parallel attempts.
 /// Once the first attempt ends, subsequent addresses need no such permission.
+/// Leave the last retryable error with the caller if the winner is later
+/// withdrawn during setup. Return it directly when the race itself fails.
 pub(crate) async fn race_candidates<R, M, A, T, Reserve, Dial>(
     addrs: &[M],
+    failure: &mut Option<AioductError>,
     allow_parallel: impl Future<Output = ()>,
     reserve: impl Fn(M) -> Reserve,
     mut dial: impl FnMut(A, M, usize, AttemptStart) -> ControlFlow<T, Dial>,
@@ -459,14 +463,13 @@ where
     let mut starting = None::<futures_channel::oneshot::Receiver<Instant>>;
     let mut latest_id = None::<usize>;
     let mut attempts = Vec::<(usize, M, std::pin::Pin<Box<Dial>>)>::new();
-    let mut failure = None;
     let mut last_start = None;
     let mut delay = pin!(None::<SleepUntil<R>>);
     let mut admission = pin!(None::<Reserve>);
     let mut allow_parallel = pin!(allow_parallel);
     loop {
         if attempts.is_empty() && next == addrs.len() {
-            return failure.map_or(Ok(None), Err);
+            return failure.take().map_or(Ok(None), Err);
         }
         let event = poll_fn(|cx| {
             let completed = attempts
@@ -551,7 +554,7 @@ where
                     Attempt::Connected(stream) => return Ok(Some((stream, addr))),
                     Attempt::Reroute => return Ok(None),
                     Attempt::Fatal(error) => return Err(error),
-                    Attempt::RetryableFailure(error) => failure = Some(error),
+                    Attempt::RetryableFailure(error) => *failure = Some(error),
                     Attempt::SkipMember => {}
                 }
                 if was_latest && starting.is_none() && admission.is_none() && next < addrs.len() {
@@ -1202,6 +1205,7 @@ mod tests {
         let first_ready = std::cell::Cell::new(false);
         let winner = race_candidates::<crate::runtime::TokioRuntime, _, _, _, _, _>(
             &addrs,
+            &mut None,
             ready(()),
             |addr| {
                 // The first candidate becomes ready during the warm claim.
@@ -1269,8 +1273,10 @@ mod tests {
             ["127.0.0.1:1", "127.0.0.1:2", "[::1]:3"].map(|s| s.parse::<SocketAddr>().unwrap());
         let held = Mutex::new(None);
         let order = Mutex::new(Vec::new());
+        let mut last_error = None;
         let result = race_candidates::<crate::runtime::TokioRuntime, _, _, (), _, _>(
             &addrs,
+            &mut last_error,
             ready(()),
             |addr| {
                 order.lock().unwrap().push(addr);
@@ -2531,6 +2537,7 @@ mod tests {
         let reserved = Arc::new(Mutex::new(Vec::new()));
         let winner = R::block_on(race_candidates::<R, _, _, (), _, _>(
             &addrs,
+            &mut None,
             ready(()),
             |addr| {
                 reserved.lock().unwrap().push(addr);
@@ -2571,6 +2578,7 @@ mod tests {
         let reserved = Arc::new(Mutex::new(Vec::new()));
         let winner = R::block_on(race_candidates::<R, _, _, (), _, _>(
             &addrs,
+            &mut None,
             ready(()),
             |addr| {
                 reserved.lock().unwrap().push(addr);

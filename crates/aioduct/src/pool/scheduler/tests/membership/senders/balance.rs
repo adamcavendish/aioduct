@@ -7,7 +7,7 @@ use tokio::task::yield_now;
 use super::*;
 use crate::error::PoolLimitKind;
 use crate::pool::ActiveStreamPermit;
-use crate::pool::scheduler::{AcquireError, WaiterId};
+use crate::pool::scheduler::{AcquireError, Balance, WaiterId};
 use crate::response::ResponseBody;
 
 pub(super) fn scheduler(pool: &Pool) -> Scheduler<Connection> {
@@ -29,7 +29,10 @@ pub(super) fn balanced_ticket(
         deadline,
         /* queue */ true,
     );
-    request.balance = Some(AddressFamily::Any);
+    request.balance = Some(Balance {
+        family: AddressFamily::Any,
+        tried: Default::default(),
+    });
     request
 }
 

@@ -1,14 +1,19 @@
 use std::convert::Infallible;
 use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::pin;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use http_body_util::Full;
+use http::Method;
+use http_body_util::{BodyExt, Full};
 use hyper::service::service_fn;
 use hyper::{Request, Response};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use tokio::net::TcpListener;
+use tokio::io::{AsyncWriteExt, copy, copy_bidirectional, sink};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::select;
+use tokio::sync::oneshot;
 use tokio_rustls::TlsAcceptor;
 
 use crate::ConnectionCounter;
@@ -100,6 +105,63 @@ pub async fn tls_h1_server(
     (addr, cert_der, counter)
 }
 
+/// Pause a TLS connection at ClientHello. Send on the returned channel
+/// to relay it to the target, or drop the sender to return EOF instead.
+pub async fn tls_gate(
+    target: SocketAddr,
+) -> (SocketAddr, oneshot::Receiver<()>, oneshot::Sender<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (accepted, observed) = oneshot::channel();
+    let (resume, wait) = oneshot::channel();
+    tokio::spawn(async move {
+        let (mut incoming, _) = listener.accept().await.unwrap();
+        incoming.set_nodelay(true).unwrap();
+        // Receiving the beginning of ClientHello proves TCP is established.
+        assert_ne!(incoming.peek(&mut [0u8; 1]).await.unwrap(), 0);
+        accepted.send(()).unwrap();
+        if wait.await.is_ok() {
+            let mut outgoing = TcpStream::connect(target).await.unwrap();
+            outgoing.set_nodelay(true).unwrap();
+            let _ = copy_bidirectional(&mut incoming, &mut outgoing).await;
+        } else {
+            // Send EOF during TLS without resetting a socket with unread data.
+            let _ = incoming.shutdown().await;
+            let _ = copy(&mut incoming, &mut sink()).await;
+        }
+    });
+    (addr, observed, resume)
+}
+
+/// End TLS after ClientHello and an optional action, such as a DNS refresh.
+/// Fail promptly if the request completes without reaching the gate.
+pub async fn with_tls_eof<T>(
+    request: impl Future<Output = T>,
+    accepted: oneshot::Receiver<()>,
+    resume: oneshot::Sender<()>,
+    before_eof: impl Future<Output = ()>,
+) -> T {
+    let mut request = pin!(request);
+    select! {
+        () = async {
+            accepted.await.unwrap();
+            before_eof.await;
+        } => drop(resume),
+        _ = &mut request => panic!("request finished before the TLS gate was released"),
+    }
+    request.await
+}
+
+/// Echo a streaming POST so the caller can verify the entire upload.
+pub async fn tls_h2_post_echo() -> (SocketAddr, CertificateDer<'static>, ConnectionCounter) {
+    tls_h2_server_with(|req| async {
+        assert_eq!(req.method(), Method::POST);
+        let bytes = req.into_body().collect().await.unwrap().to_bytes();
+        Ok(Response::new(Full::new(bytes)))
+    })
+    .await
+}
+
 pub async fn tls_h2_server() -> (SocketAddr, CertificateDer<'static>, ConnectionCounter) {
     tls_h2_server_with(|_req| async {
         Ok::<_, Infallible>(Response::new(Full::new(Bytes::from("hello tls"))))
@@ -130,6 +192,7 @@ where
                 Ok(v) => v,
                 Err(_) => continue,
             };
+            stream.set_nodelay(true).unwrap();
             counter2.inc_connections();
             let acceptor = acceptor.clone();
             let handler = handler.clone();

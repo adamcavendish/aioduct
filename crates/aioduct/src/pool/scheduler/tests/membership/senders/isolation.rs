@@ -9,8 +9,8 @@ use super::balance::{next, reused, scheduler};
 use super::*;
 use crate::PoolLimitKind;
 use crate::observer::ConnectionObservationOwner;
-use crate::pool::BalancedDial;
 use crate::pool::scheduler::{Failure, FailureSource};
+use crate::pool::{BalancedDial, TcpFailover};
 
 fn service(waiters: usize) -> Pool {
     Pool::new_with_clock(TokioRuntime::now)
@@ -40,6 +40,59 @@ async fn isolated(pool: &Pool, key: &PoolKey) {
             reason: NoEndpointsReason::AllIsolated
         })
     ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn tokio_handshake_failover_distinguishes_exhaustion_from_a_cooling_replacement() {
+    let pool = service(0);
+    let key = key();
+    let (a, b) = (member(1, 1), member(2, 2));
+    pool.publish_members(&key.origin, &[a, b]);
+    fail(&pool, &key, b);
+    fail(&pool, &key, b);
+    for withdrawn in [false, true] {
+        if withdrawn {
+            pool.publish_members(&key.origin, &[b]);
+        }
+        let mut failover = TcpFailover::default();
+        failover
+            .tried
+            .setup_failed((&a).into(), TokioRuntime::now());
+        failover.error = Some(Box::new(
+            AioductError::Io(io::ErrorKind::UnexpectedEof.into()).with_remote_addr(a.address),
+        ));
+        let mut deadline =
+            AttemptTimeouts::for_runtime::<TokioRuntime>(None, None).start_connection();
+        let result = pool
+            .acquire_tcp::<TokioRuntime>(
+                &key,
+                TcpReuse::Balanced {
+                    failover: Some(&mut failover),
+                    family: AddressFamily::Any,
+                    reuse: true,
+                    auto_h1: None,
+                },
+                &mut deadline,
+                None,
+            )
+            .await;
+        let Err(error) = result else {
+            panic!("no untried member is ready")
+        };
+        if withdrawn {
+            assert!(matches!(
+                error,
+                AioductError::NoAvailableEndpoints {
+                    reason: NoEndpointsReason::AllIsolated,
+                }
+            ));
+        } else {
+            assert_eq!(error.remote_addr(), Some(a.address));
+            assert!(
+                matches!(error.inner(), Some(AioductError::Io(source)) if source.kind() == io::ErrorKind::UnexpectedEof)
+            );
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -133,6 +186,7 @@ async fn tokio_isolation_h1_followers_join_without_a_physical_limit_and_keep_the
     let mut short = Box::pin(pool.acquire_tcp::<TokioRuntime>(
         &key,
         TcpReuse::Balanced {
+            failover: None,
             family: AddressFamily::Any,
             reuse: true,
             auto_h1: None,
@@ -164,9 +218,10 @@ async fn tokio_isolation_failed_recovery_releases_waiters_and_extends_cooldown()
     let mut follower = Box::pin(isolated(&pool, &key));
     assert!(poll(&mut follower).is_pending());
     let (candidate, _ticket, _observe) = dials.start::<TokioRuntime>().await.unwrap();
-    dials.setup_failed(
+    dials.tcp_setup_failed(
         candidate.physical_id(),
         &AioductError::Io(io::ErrorKind::UnexpectedEof.into()),
+        TokioRuntime::now(),
     );
     follower.await;
     drop((dials, active));
@@ -405,7 +460,7 @@ async fn tokio_quic_endpoint_loss_only_counts_on_an_exclusive_socket() {
                 panic!()
             };
             let (candidate, ticket, observation) = dials.start::<TokioRuntime>().await.unwrap();
-            dials.setup_failed(
+            dials.quic_setup_failed(
                 candidate.physical_id(),
                 &crate::h3_transport::test_peer::udp_endpoint_loss(),
             );

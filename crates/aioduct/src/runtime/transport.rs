@@ -75,6 +75,7 @@ pub(crate) struct TransportControl {
 struct Gate {
     // Taking this sender linearizes invocation against pre-dial revocation.
     unused: Option<Invocation>,
+    invoked: bool,
     started: AttemptStart,
     preparing: bool,
     // Layers and UDP socket factories may return transport-shaped errors
@@ -110,6 +111,10 @@ impl TransportControl {
             #[cfg(any(feature = "tower", all(feature = "http3", feature = "rustls")))]
             DialFeedback::LocalSetup => true,
         }
+    }
+
+    pub(crate) fn was_invoked(&self) -> bool {
+        self.gate.lock().invoked
     }
 
     pub(crate) fn tcp_failure(&self, direct: Option<io::ErrorKind>) -> Option<io::ErrorKind> {
@@ -246,6 +251,7 @@ impl DialTicket {
                 started: AttemptStart::unobserved(),
                 preparing: false,
                 feedback: DialFeedback::Direct,
+                invoked: false,
                 unused: Some(Invocation {
                     finish,
                     returned: returned_tx,
@@ -283,10 +289,9 @@ impl DialTicket {
     pub(crate) fn start(mut self) -> io::Result<(TransportLifetime, oneshot::Sender<()>)> {
         let (invocation, observed) = {
             let mut gate = self.control.gate.lock();
-            (
-                gate.unused.take().ok_or_else(revoked)?,
-                gate.started.is_observed(),
-            )
+            let invocation = gate.unused.take().ok_or_else(revoked)?;
+            gate.invoked = true;
+            (invocation, gate.started.is_observed())
         };
         self.armed = false;
         let lifetime = TransportLifetime {

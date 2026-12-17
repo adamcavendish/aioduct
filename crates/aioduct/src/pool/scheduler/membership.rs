@@ -15,6 +15,7 @@ use http::uri::Scheme;
 use super::{
     Acquire, AcquireError, CapacityKey, Effects, HttpUse, Phase, Scheduler, State, WaiterId,
 };
+use crate::AddressFamily;
 use crate::endpoint_discovery::membership::Member;
 use crate::pool::{
     ConnectionPool, PoolInner, PoolKey, PoolOrigin, PooledConnection, ProtocolHint, ProxyRoute,
@@ -45,6 +46,76 @@ impl From<&Member> for PoolMember {
             address: member.address,
             generation: member.generation,
         }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum TcpOutcome {
+    Cancelled,
+    Failed,
+}
+
+/// One direct acquisition, including any FIFO tickets it needs after a
+/// handshake failure. The first failure or cancelled dial allocates the history.
+#[derive(Clone, Default)]
+pub(crate) struct TriedMembers(Option<Arc<TcpHistory>>);
+
+#[derive(Clone, Default)]
+struct TcpHistory {
+    outcomes: HashMap<PoolMember, TcpOutcome>,
+    last_handoff: Option<Instant>,
+}
+
+impl TriedMembers {
+    pub(super) fn allows(&self, member: PoolMember) -> bool {
+        self.0
+            .as_ref()
+            .and_then(|history| history.outcomes.get(&member))
+            != Some(&TcpOutcome::Failed)
+    }
+
+    pub(super) fn last_handoff(&self) -> Option<Instant> {
+        self.0.as_ref()?.last_handoff
+    }
+
+    pub(super) fn setup_failed(&mut self, member: PoolMember, handoff: Instant) {
+        let history = Arc::make_mut(self.0.get_or_insert_default());
+        history.outcomes.insert(member, TcpOutcome::Failed);
+        history.last_handoff = Some(handoff);
+    }
+
+    // If the second dial is interrupted by a stale cutoff, renewing the
+    // same generation must not grant a third invocation.
+    pub(super) fn consume_redial(&mut self, member: PoolMember) {
+        if self
+            .0
+            .as_ref()
+            .is_some_and(|history| history.outcomes.get(&member) == Some(&TcpOutcome::Cancelled))
+        {
+            self.record(member, TcpOutcome::Failed);
+        }
+    }
+
+    // Only a cancelled loser gets a second dial. Any second outcome
+    // exhausts that generation for this acquisition.
+    pub(super) fn record(&mut self, member: PoolMember, outcome: TcpOutcome) {
+        Arc::make_mut(self.0.get_or_insert_default())
+            .outcomes
+            .entry(member)
+            .and_modify(|attempt| *attempt = TcpOutcome::Failed)
+            .or_insert(outcome);
+    }
+}
+
+#[derive(Clone)]
+pub(in crate::pool) struct Balance {
+    pub(in crate::pool) family: AddressFamily,
+    pub(in crate::pool) tried: TriedMembers,
+}
+
+impl Balance {
+    pub(super) fn allows(&self, member: PoolMember) -> bool {
+        member.compatible(self.family) && self.tried.allows(member)
     }
 }
 
@@ -209,12 +280,12 @@ impl<T> Acquire<T> {
         auto_h1: Option<&PoolKey>,
     ) -> Result<Option<Instant>, AcquireError> {
         if self.ticket.is_none()
-            && let Some(family) = self.balance
+            && let Some(balance) = &self.balance
         {
             self.member = Some(state.select_member(
                 &self.key,
                 capacity,
-                family,
+                balance,
                 Candidates::for_request(self.reuse, auto_h1),
                 None,
                 now,
@@ -237,11 +308,11 @@ impl<T> Acquire<T> {
         let window = state.members.admission_window(&self.key, member, now);
         // If the previous member disappeared and schedule could find no
         // replacement, distinguish stale permissions from isolation.
-        if let Some(family) = self.balance
+        if let Some(balance) = &self.balance
             && window.is_err()
             && let Some(view) = state.members.view(&self.key)
         {
-            return Err(view.unavailable(family, now));
+            return Err(view.unavailable(&self.key, balance, now));
         }
         window
     }
@@ -276,7 +347,8 @@ impl<T> State<T> {
                 .filter(|(member, permit)| {
                     waiter
                         .balance
-                        .is_none_or(|family| member.compatible(family))
+                        .as_ref()
+                        .is_none_or(|balance| balance.allows(**member))
                         && permit.valid(now)
                         && permit.eligibility(&waiter.key, now) != Eligibility::Cooling
                 })

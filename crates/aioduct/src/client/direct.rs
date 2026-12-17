@@ -24,7 +24,7 @@ use crate::observer::{
 };
 use crate::pool::{
     ActiveReservation, BalancedDial, Candidate, DialCandidates, PoolKey, PooledConnection,
-    TcpAdmission, TcpReuse,
+    TcpAdmission, TcpFailover, TcpReuse,
 };
 use crate::proxy::ProxyDestination;
 use crate::runtime::{ConnectorLocal, ConnectorSend, RuntimeCompletion, RuntimeLocal, RuntimePoll};
@@ -172,6 +172,7 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
         key: &PoolKey,
         reuse: bool,
         deadline: &mut ConnectionDeadline,
+        failover: Option<&mut TcpFailover>,
     ) -> Result<TcpAdmission<M::BoxBody>, AioductError>
     where
         M: DirectMode<R, C, O>,
@@ -183,6 +184,7 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
             _ => family,
         };
         let lookup = TcpReuse::Balanced {
+            failover,
             family,
             reuse,
             auto_h1: route.auto_h1_owner.filter(|_| reuse),
@@ -218,12 +220,13 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
         M: DirectMode<R, C, O>,
         F: Future<Output = Result<Option<A>, AioductError>>,
     {
+        let mut failover = TcpFailover::default();
         loop {
             let lookup = discover(deadline.acquisition_deadline());
             let activity = route.discover(lookup).await?;
             deadline.check()?;
             let admitted = self
-                .balanced_admission(route, key, reuse, &mut deadline)
+                .balanced_admission(route, key, reuse, &mut deadline, Some(&mut failover))
                 .await?;
             let (mut dials, mut active) = match admitted {
                 TcpAdmission::Reuse(conn) => {
@@ -255,10 +258,25 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
             if let Some(establishment) = establishment {
                 establishment.result(&result);
             }
-            let connection = match result? {
-                Setup::Reuse(conn) => BalancedConnection::Reuse(conn),
-                Setup::Reroute => continue,
-                Setup::Connected(connected) => BalancedConnection::Fresh(connected, active),
+            let connection = match result {
+                Ok(Setup::Reuse(conn)) => BalancedConnection::Reuse(conn),
+                Ok(Setup::Connected(connected)) => BalancedConnection::Fresh(connected, active),
+                Ok(Setup::Reroute) => {
+                    if let Some(error) = dials.take_prior_failure() {
+                        failover.error = Some(error);
+                    }
+                    failover.tried = dials.take_tried().unwrap_or_default();
+                    continue;
+                }
+                Err(error) => {
+                    drop(active);
+                    if !dials.wait_for_failover::<R>(deadline).await? {
+                        return Err(error);
+                    }
+                    failover.tried = dials.take_tried().unwrap_or_default();
+                    failover.error = Some(Box::new(error));
+                    continue;
+                }
             };
             return Ok((activity, connection));
         }
@@ -317,16 +335,15 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
                 let DirectConnectAction::DialTcp(target) = action else {
                     return Err(AioductError::Other("expected a direct TCP dial".into()));
                 };
-                let mut redial;
-                let (attempts, addresses) = match target {
-                    DirectDialTarget::Initial(addrs) => (&mut *dials, addrs),
+                let addresses = match target {
+                    DirectDialTarget::Initial(addrs) => addrs,
                     DirectDialTarget::H1Redial(ref addr) => {
                         observation = self.begin_connection_observation();
                         fallback_establishment = observation
                             .as_ref()
                             .and_then(ConnectionObservationOwner::establishment_scope);
-                        redial = dials.h1_redial();
-                        (&mut redial, std::slice::from_ref(addr))
+                        dials.prepare_direct_h1_redial();
+                        std::slice::from_ref(addr)
                     }
                 };
                 phases.start(ConnectionAcquisitionPhase::TcpConnect);
@@ -334,9 +351,9 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
                     owner
                         .emit_establishment_phase_started(ConnectionEstablishmentPhase::TcpConnect);
                 }
-                let (stream, candidate, addr) = if attempts.member_generation().is_some() {
+                let (stream, candidate, addr) = if dials.member_generation().is_some() {
                     match self
-                        .dial_balanced(attempts, active, deadline, route.uri, observation.as_ref())
+                        .dial_balanced(dials, active, deadline, route.uri, observation.as_ref())
                         .await?
                     {
                         BalancedDial::Connected(stream, candidate, addr) => {
@@ -349,10 +366,11 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
                     #[cfg(feature = "tracing")]
                     tracing::trace!(addrs = ?addresses, "tcp.connect.start");
                     let ((stream, candidate), addr) = self
-                        .dial_candidates(attempts, addresses, Some(route.uri), observation.as_ref())
+                        .dial_candidates(dials, addresses, Some(route.uri), observation.as_ref())
                         .await?;
                     (stream, candidate, addr)
                 };
+                let handoff = dials.member_generation().map(|_| R::now());
                 phases.complete();
                 if let Some(owner) = &observation {
                     owner.emit_establishment_phase_completed(
@@ -363,7 +381,7 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
                 #[cfg(feature = "tracing")]
                 tracing::trace!(addr = %addr, "tcp.connect.done");
 
-                machine.set_member_generation(attempts.member_generation());
+                machine.set_member_generation(dials.member_generation());
                 let (protocol, remote_addr) =
                     match machine.step(DirectConnectEvent::Dialed(Ok(addr))) {
                         DirectConnectAction::EstablishProtocol {
@@ -387,12 +405,12 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
                 );
                 // Pass the pinned handshake by reference. The cancellation race
                 // must not hold another copy of the full TLS/H2 future.
-                let result = attempts
+                let result = dials
                     .while_current::<R, _>(id, deadline.acquisition_deadline(), pin!(handshake))
                     .await;
                 let Some(result) = result else {
                     drop(candidate);
-                    attempts.release_withdrawn(id).await;
+                    dials.release_withdrawn(id).await;
                     return Ok(Setup::Reroute);
                 };
                 let mut conn = match result {
@@ -402,7 +420,9 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
                             error.with_remote_addr(remote_addr)
                         )));
                         if let DirectConnectAction::Finish(Err(error)) = action {
-                            attempts.setup_failed(id, &error);
+                            if let Some(handoff) = handoff {
+                                dials.tcp_setup_failed(id, &error, handoff);
+                            }
                             return Err(error);
                         }
                         // Drop this candidate before reserving its H1 replacement.
@@ -419,9 +439,9 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
                 let complete = complete?;
                 deadline.check()?;
                 if !finalize_direct_connection(&mut conn, candidate, complete.remote_addr) {
-                    if attempts.member_withdrawn() {
+                    if dials.member_withdrawn() {
                         drop(conn);
-                        attempts.release_withdrawn(id).await;
+                        dials.release_withdrawn(id).await;
                         return Ok(Setup::Reroute);
                     }
                     return Err(
