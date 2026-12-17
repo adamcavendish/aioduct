@@ -773,6 +773,44 @@ async fn tokio_transport_failure_cleans_h3_and_preserves_results() {
     scenarios::<TokioRuntime>(Arc::new(quinn::TokioRuntime)).await;
 }
 
+#[tokio::test]
+async fn endpoint_loss_wins_even_after_quinn_records_dropped_endpoint_driver() {
+    for failure in [Failure::EndpointDrop, Failure::ReadIo] {
+        let runtime = ControlledRuntime::new(Arc::new(quinn::TokioRuntime), usize::MAX);
+        let (_endpoint, connection, _peer) = pair(runtime.clone(), 16).await;
+        // Mirror H3's two ConnectionRef handles (`driver_connection` + adapter)
+        // so Quinn's ConnectionDriver drop does not overwrite the synthetic
+        // endpoint-dropped TransportError with LocallyClosed.
+        let quinn_handle = quinn::Connection::clone(&connection);
+        let driver = connection.driver.clone();
+        failure.trigger(&runtime, &quinn_handle);
+        // Wait until Quinn's ConnectionDriver observes the closed endpoint
+        // channel and records its synthetic INTERNAL_ERROR close reason first.
+        let closed = within::<TokioRuntime, _>(quinn_handle.closed()).await;
+        assert!(
+            matches!(
+                &closed,
+                quinn::ConnectionError::TransportError(error)
+                    if error.code == quinn::TransportErrorCode::INTERNAL_ERROR
+                        && error.frame.is_none()
+                        && error.reason == "endpoint driver future was dropped"
+            ),
+            "unexpected Quinn close reason for {failure:?}: {closed:?}"
+        );
+        let outcome = within::<TokioRuntime, _>(driver.terminated()).await;
+        let setup_cause = super::super::setup_driver_cause(outcome, quinn_handle.close_reason());
+        failure.check(super::super::connection_error_source(&setup_cause));
+        let preferred =
+            super::super::prefer_quinn_cause(super::super::transport_cause(closed), &driver);
+        failure.check(super::super::connection_error_source(&preferred));
+        let connect_err = within::<TokioRuntime, _>(connect_h3::<TokioRuntime>(connection, None))
+            .await
+            .err()
+            .expect("H3 setup must fail after endpoint loss");
+        failure.check(&connect_err);
+    }
+}
+
 async fn dropping_pool_senders_closes_normally<R: RuntimePoll>(inner: Arc<dyn quinn::Runtime>) {
     let runtime = ControlledRuntime::new(inner, usize::MAX);
     let (_endpoint, connection, peer) = pair(runtime.clone(), 16).await;
