@@ -2,36 +2,12 @@
 
 #![forbid(unsafe_code)]
 
-#[cfg(any(
-    all(
-        unix,
-        not(target_os = "macos"),
-        not(target_os = "ios"),
-        not(target_os = "android")
-    ),
-    test,
-    feature = "__fuzz"
-))]
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 use crate::dns::config::{
     DEFAULT_DNS_PORT, LookupOptions, LookupSource, MAX_ATTEMPTS, MAX_NDOTS, MAX_TIMEOUT_SECS,
     NameServer, canonicalize_domain, parse_nameserver_addr,
 };
-
-/// `systemd-resolved` local DNS stub listener address (`stub-resolv.conf`).
-#[cfg(any(
-    all(
-        unix,
-        not(target_os = "macos"),
-        not(target_os = "ios"),
-        not(target_os = "android")
-    ),
-    test,
-    feature = "__fuzz"
-))]
-const SYSTEMD_RESOLVED_STUB_IP: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 53);
 
 /// Parsed representation of `/etc/resolv.conf`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -44,9 +20,6 @@ pub(crate) struct ParsedResolvConf {
     pub(crate) options: LookupOptions,
     /// Explicit lookup order if an OpenBSD `lookup` directive was present.
     pub(crate) explicit_lookup_order: Option<Vec<LookupSource>>,
-    /// Unrecognized tokens encountered in an OpenBSD `lookup` directive (for
-    /// example `yp`).
-    pub(crate) unknown_lookup_sources: Vec<String>,
 }
 
 /// Parses `/etc/resolv.conf` text without line-length truncation.
@@ -75,11 +48,10 @@ pub(crate) fn parse_resolv_conf(input: &str) -> ParsedResolvConf {
             "nameserver" => {
                 if let Some(token) = tokens.next()
                     && let Some(addr) = parse_nameserver_addr(token, DEFAULT_DNS_PORT)
+                    && let Ok(server) = NameServer::udp(addr)
+                    && !parsed.name_servers.contains(&server)
                 {
-                    let server = NameServer::udp(addr);
-                    if !parsed.name_servers.contains(&server) {
-                        parsed.name_servers.push(server);
-                    }
+                    parsed.name_servers.push(server);
                 }
             }
             "domain" => {
@@ -104,28 +76,21 @@ pub(crate) fn parse_resolv_conf(input: &str) -> ParsedResolvConf {
             }
             "lookup" => {
                 let mut order = Vec::new();
-                let mut unknown = Vec::new();
                 for token in tokens {
                     if token.eq_ignore_ascii_case("file") {
                         if !order.contains(&LookupSource::Files) {
                             order.push(LookupSource::Files);
                         }
-                    } else if token.eq_ignore_ascii_case("bind") {
-                        if !order.contains(&LookupSource::Dns) {
-                            order.push(LookupSource::Dns);
-                        }
-                    } else {
-                        let lower = token.to_ascii_lowercase();
-                        if !unknown.contains(&lower) {
-                            unknown.push(lower);
-                        }
+                    } else if token.eq_ignore_ascii_case("bind")
+                        && !order.contains(&LookupSource::Dns)
+                    {
+                        order.push(LookupSource::Dns);
                     }
                 }
                 if !order.is_empty() {
                     parsed.options.lookup_order = order.clone();
                     parsed.explicit_lookup_order = Some(order);
                 }
-                parsed.unknown_lookup_sources = unknown;
             }
             "options" => {
                 for token in tokens {
@@ -179,22 +144,6 @@ pub(super) fn apply_option_token(token: &str, options: &mut LookupOptions) -> Op
     None
 }
 
-/// Returns `true` if `addr` targets `systemd-resolved`'s local stub listener
-/// (`127.0.0.53`).
-#[cfg(any(
-    all(
-        unix,
-        not(target_os = "macos"),
-        not(target_os = "ios"),
-        not(target_os = "android")
-    ),
-    test,
-    feature = "__fuzz"
-))]
-pub(crate) fn is_systemd_resolved_stub_addr(addr: SocketAddr) -> bool {
-    addr.ip() == IpAddr::V4(SYSTEMD_RESOLVED_STUB_IP)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,10 +176,10 @@ options ndots:5 timeout:2 attempts:3 rotate edns0 use-vc trust-ad no-aaaa no-rel
         assert_eq!(
             parsed.name_servers,
             vec![
-                NameServer::udp("10.96.0.10:53".parse().unwrap()),
-                NameServer::udp("[2001:4860:4860::8888]:53".parse().unwrap()),
-                NameServer::udp("[fe80::1]:53".parse().unwrap()),
-                NameServer::udp("[2001:db8::53]:5353".parse().unwrap()),
+                NameServer::udp("10.96.0.10:53".parse().unwrap()).unwrap(),
+                NameServer::udp("[2001:4860:4860::8888]:53".parse().unwrap()).unwrap(),
+                NameServer::udp("[fe80::1]:53".parse().unwrap()).unwrap(),
+                NameServer::udp("[2001:db8::53]:5353".parse().unwrap()).unwrap(),
             ]
         );
         assert_eq!(parsed.options.ndots, 5);
@@ -273,7 +222,7 @@ domain .
     }
 
     #[test]
-    fn parses_openbsd_lookup_directive_and_unknown_tokens() {
+    fn parses_openbsd_lookup_directive_and_ignores_unknown_tokens() {
         let parsed = parse_resolv_conf(
             "\
 lookup bind file yp
@@ -288,7 +237,6 @@ nameserver 1.1.1.1
             parsed.options.lookup_order,
             vec![LookupSource::Dns, LookupSource::Files]
         );
-        assert_eq!(parsed.unknown_lookup_sources, vec!["yp".to_owned()]);
     }
 
     #[test]
@@ -297,6 +245,9 @@ nameserver 1.1.1.1
 nameserver not-an-ip
 nameserver fe80::1%
 nameserver 127.0.0.1:0
+nameserver 0.0.0.0
+nameserver ::
+nameserver ::ffff:0.0.0.0
 nameserver 127.0.0.53
 options ndots:999 timeout:0 attempts:99
 options ndots:-1 timeout:abc attempts:xyz unknown-opt
@@ -305,9 +256,8 @@ options timeout:120
         let parsed = parse_resolv_conf(input);
         assert_eq!(
             parsed.name_servers,
-            vec![NameServer::udp("127.0.0.53:53".parse().unwrap())]
+            vec![NameServer::udp("127.0.0.53:53".parse().unwrap()).unwrap()]
         );
-        assert!(is_systemd_resolved_stub_addr(parsed.name_servers[0].addr));
         assert_eq!(parsed.options.ndots, MAX_NDOTS);
         assert_eq!(
             parsed.options.timeout,

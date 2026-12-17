@@ -38,17 +38,6 @@ impl SystemConfLoader for OsSystemConfLoader {
     }
 }
 
-struct StaticSystemConfLoader;
-
-impl SystemConfLoader for StaticSystemConfLoader {
-    fn reload_if_changed(
-        &self,
-        _prev_stamp: Option<&ReloadStamp>,
-    ) -> Result<ReloadOutcome, AioductError> {
-        Ok(ReloadOutcome::Unchanged)
-    }
-}
-
 struct SystemConfigState {
     snapshot: Arc<SystemConfigSnapshot>,
     view: EndpointView,
@@ -72,7 +61,17 @@ impl SystemConfigState {
             self.last_checked = Some(now);
         }
         match outcome {
-            Ok(ReloadOutcome::Unchanged) | Err(_) => {
+            #[cfg(any(
+                all(
+                    unix,
+                    not(target_os = "macos"),
+                    not(target_os = "ios"),
+                    not(target_os = "android")
+                ),
+                test
+            ))]
+            Ok(ReloadOutcome::Unchanged) => {}
+            Err(_) => {
                 // Preserve prior confirmed configuration on transient reload errors.
             }
             Ok(ReloadOutcome::Updated { snapshot, stamp }) => {
@@ -104,16 +103,27 @@ impl InFlightGuard {
         }
     }
 
+    fn finish_at(
+        &mut self,
+        now: Instant,
+        outcome: Option<Result<ReloadOutcome, AioductError>>,
+    ) -> CurrentSystemConfig {
+        let mut guard = self.state.lock();
+        if let Some(outcome) = outcome {
+            guard.apply_outcome(now, outcome);
+        }
+        guard.reload_in_flight = false;
+        self.active = false;
+        guard.current()
+    }
+
+    #[cfg(test)]
     fn finish(
         mut self,
         now: Instant,
         outcome: Result<ReloadOutcome, AioductError>,
     ) -> CurrentSystemConfig {
-        let mut guard = self.state.lock();
-        guard.apply_outcome(now, outcome);
-        guard.reload_in_flight = false;
-        self.active = false;
-        guard.current()
+        self.finish_at(now, Some(outcome))
     }
 }
 
@@ -126,6 +136,47 @@ impl Drop for InFlightGuard {
     }
 }
 
+/// Transfers a completed off-executor reload and its [`InFlightGuard`] back to
+/// the async caller while preserving single-flight protection on cancellation.
+///
+/// On normal completion, [`Self::finish`] stamps `last_checked` using the
+/// caller's `now_fn()` on the async caller thread. If the async caller was
+/// dropped or timed out while the OS call was blocked, dropping this value on
+/// the worker thread applies the completed outcome at `started_at` (without
+/// calling `now_fn()` off-thread) and clears `reload_in_flight` only once the
+/// OS call has actually exited.
+struct PendingReloadCompletion {
+    guard: InFlightGuard,
+    started_at: Instant,
+    outcome: Option<Result<ReloadOutcome, AioductError>>,
+}
+
+impl PendingReloadCompletion {
+    const fn new(
+        guard: InFlightGuard,
+        started_at: Instant,
+        outcome: Result<ReloadOutcome, AioductError>,
+    ) -> Self {
+        Self {
+            guard,
+            started_at,
+            outcome: Some(outcome),
+        }
+    }
+
+    fn finish(mut self, completed_at: Instant) -> CurrentSystemConfig {
+        self.guard.finish_at(completed_at, self.outcome.take())
+    }
+}
+
+impl Drop for PendingReloadCompletion {
+    fn drop(&mut self) {
+        if let Some(outcome) = self.outcome.take() {
+            let _ = self.guard.finish_at(self.started_at, Some(outcome));
+        }
+    }
+}
+
 enum ReloadAction {
     UseCurrent(CurrentSystemConfig),
     RunReload {
@@ -134,164 +185,21 @@ enum ReloadAction {
     },
 }
 
-/// Shared, lazily reloaded system DNS configuration with automatic
-/// [`EndpointView`] rotation on upstream topology changes.
-#[derive(Clone)]
-pub(crate) struct SystemConfig {
+/// Dynamically reloaded OS DNS configuration state behind a mutex.
+pub(crate) struct DynamicSystemConfig {
     state: Arc<Mutex<SystemConfigState>>,
     loader: Arc<dyn SystemConfLoader>,
     reload_interval: Duration,
-    reloads_enabled: bool,
 }
 
-impl fmt::Debug for SystemConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let current = self.current();
-        f.debug_struct("SystemConfig")
-            .field("generation", &current.generation)
-            .field("reload_interval", &self.reload_interval)
-            .field("snapshot", &current.snapshot)
-            .finish()
-    }
-}
-
-impl SystemConfig {
-    /// Loads the current OS DNS configuration and returns a lazily reloadable
-    /// [`SystemConfig`] whose reload interval anchors on the first runtime-clock
-    /// check.
-    pub(crate) fn from_system() -> Result<Self, AioductError> {
-        let loader: Arc<dyn SystemConfLoader> = Arc::new(OsSystemConfLoader);
-        Self::from_loader_with_initial(loader, None)
-    }
-
-    /// Creates a non-reloading [`SystemConfig`] backed by an explicit snapshot.
-    pub(crate) fn from_snapshot(snapshot: SystemConfigSnapshot) -> Self {
-        Self {
-            state: Arc::new(Mutex::new(SystemConfigState {
-                snapshot: Arc::new(snapshot),
-                view: EndpointView::new(),
-                generation: 0,
-                last_checked: None,
-                stamp: None,
-                reload_in_flight: false,
-            })),
-            loader: Arc::new(StaticSystemConfLoader),
-            reload_interval: DEFAULT_RELOAD_INTERVAL,
-            reloads_enabled: false,
-        }
-    }
-
-    #[cfg(test)]
-    fn from_loader(loader: Arc<dyn SystemConfLoader>, now: Instant) -> Result<Self, AioductError> {
-        Self::from_loader_with_initial(loader, Some(now))
-    }
-
-    fn from_loader_with_initial(
-        loader: Arc<dyn SystemConfLoader>,
-        last_checked: Option<Instant>,
-    ) -> Result<Self, AioductError> {
-        let (snapshot, stamp) = match loader.reload_if_changed(None)? {
-            ReloadOutcome::Updated { snapshot, stamp } => (Arc::from(snapshot), Some(stamp)),
-            ReloadOutcome::Unchanged => (Arc::new(SystemConfigSnapshot::default()), None),
-        };
-        Ok(Self {
-            state: Arc::new(Mutex::new(SystemConfigState {
-                snapshot,
-                view: EndpointView::new(),
-                generation: 0,
-                last_checked,
-                stamp,
-                reload_in_flight: false,
-            })),
-            loader,
-            reload_interval: DEFAULT_RELOAD_INTERVAL,
-            reloads_enabled: true,
-        })
-    }
-
-    /// Overrides the minimum interval between reload checks, clamping values
-    /// below [`MIN_RELOAD_INTERVAL`] (5 seconds) up to [`MIN_RELOAD_INTERVAL`].
-    #[cfg(test)]
-    pub(crate) fn with_reload_interval(mut self, interval: Duration) -> Self {
-        self.reload_interval = interval.max(MIN_RELOAD_INTERVAL);
-        self
-    }
-
-    /// Returns the effective reload interval (always `>= 5s`).
-    #[cfg(test)]
-    pub(crate) fn reload_interval(&self) -> Duration {
-        self.reload_interval
-    }
-
-    /// Returns the currently active configuration snapshot, view, and
-    /// generation without performing any I/O.
-    pub(crate) fn current(&self) -> CurrentSystemConfig {
+impl DynamicSystemConfig {
+    fn current(&self) -> CurrentSystemConfig {
         self.state.lock().current()
-    }
-
-    /// Synchronously reloads OS DNS configuration if `options.no_reload` is
-    /// false, at least `reload_interval` has elapsed since the last check, and
-    /// no other reload is already in flight.
-    ///
-    /// Intended for synchronous/blocking callers and unit tests; async
-    /// executors must call [`Self::reload_if_needed`] instead so filesystem and
-    /// OS calls never block an async worker thread.
-    #[cfg(test)]
-    pub(crate) fn reload_sync_if_needed(&self, now: Instant) -> CurrentSystemConfig {
-        match self.begin_reload(now) {
-            ReloadAction::UseCurrent(current) => current,
-            ReloadAction::RunReload { prev_stamp, guard } => {
-                let outcome = self.loader.reload_if_changed(prev_stamp.as_ref());
-                guard.finish(now, outcome)
-            }
-        }
-    }
-
-    /// Asynchronously reloads OS DNS configuration off-executor if
-    /// `options.no_reload` is false, reloading is enabled, at least
-    /// `reload_interval` has elapsed, and no other reload is already in flight.
-    ///
-    /// Uses `blocking::unblock` when a built-in native runtime feature is
-    /// enabled, and a dedicated worker thread fallback otherwise. The internal
-    /// `parking_lot::Mutex` is never held across `.await` or I/O, and dropping
-    /// the returned future before completion safely clears the in-flight flag.
-    pub(crate) async fn reload_if_needed(&self, now: Instant) -> CurrentSystemConfig {
-        match self.begin_reload(now) {
-            ReloadAction::UseCurrent(current) => current,
-            ReloadAction::RunReload { prev_stamp, guard } => {
-                let loader = Arc::clone(&self.loader);
-                #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
-                {
-                    blocking::unblock(move || {
-                        let outcome = loader.reload_if_changed(prev_stamp.as_ref());
-                        guard.finish(now, outcome)
-                    })
-                    .await
-                }
-                #[cfg(not(any(feature = "tokio", feature = "smol", feature = "compio")))]
-                {
-                    let (tx, rx) = futures_channel::oneshot::channel();
-                    let spawn = std::thread::Builder::new()
-                        .name("aioduct-dns-reload".to_owned())
-                        .spawn(move || {
-                            let outcome = loader.reload_if_changed(prev_stamp.as_ref());
-                            let _ = tx.send(guard.finish(now, outcome));
-                        });
-                    if spawn.is_err() {
-                        return self.current();
-                    }
-                    rx.await.unwrap_or_else(|_| self.current())
-                }
-            }
-        }
     }
 
     fn begin_reload(&self, now: Instant) -> ReloadAction {
         let mut guard = self.state.lock();
-        if !self.reloads_enabled
-            || guard.snapshot.config.options.no_reload
-            || guard.reload_in_flight
-        {
+        if guard.snapshot.config.options.no_reload || guard.reload_in_flight {
             return ReloadAction::UseCurrent(guard.current());
         }
         let Some(last_checked) = guard.last_checked else {
@@ -311,6 +219,247 @@ impl SystemConfig {
         ReloadAction::RunReload {
             prev_stamp,
             guard: InFlightGuard::new(Arc::clone(&self.state)),
+        }
+    }
+}
+
+/// Shared DNS configuration supporting both a completely lock-free static
+/// configuration ([`Self::Static`]) and lazily reloaded OS DNS configuration
+/// with automatic [`EndpointView`] rotation ([`Self::Dynamic`]).
+#[derive(Clone)]
+pub(crate) enum SystemConfig {
+    /// Immutable, explicit DNS configuration (`DnsResolver::from_config`).
+    ///
+    /// Reading [`Self::current`] and awaiting [`Self::reload_if_needed`] are
+    /// completely lock-free.
+    Static(CurrentSystemConfig),
+    /// OS-backed configuration with rate-limited off-executor reloading
+    /// (`DnsResolver::from_system`).
+    Dynamic(Arc<DynamicSystemConfig>),
+}
+
+impl fmt::Debug for SystemConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let current = self.current();
+        let mut dbg = f.debug_struct("SystemConfig");
+        match self {
+            Self::Static(_) => {
+                dbg.field("kind", &"Static");
+            }
+            Self::Dynamic(dynamic) => {
+                dbg.field("kind", &"Dynamic")
+                    .field("reload_interval", &dynamic.reload_interval);
+            }
+        }
+        dbg.field("generation", &current.generation)
+            .field("snapshot", &current.snapshot)
+            .finish()
+    }
+}
+
+impl SystemConfig {
+    /// Loads the current OS DNS configuration and returns a lazily reloadable
+    /// [`SystemConfig`] whose reload interval anchors on the first runtime-clock
+    /// check.
+    pub(crate) fn from_system() -> Result<Self, AioductError> {
+        let loader: Arc<dyn SystemConfLoader> = Arc::new(OsSystemConfLoader);
+        Self::from_loader_with_initial(loader, None)
+    }
+
+    /// Creates a lock-free, non-reloading [`SystemConfig`] backed by an
+    /// explicit snapshot.
+    pub(crate) fn from_snapshot(snapshot: SystemConfigSnapshot) -> Self {
+        Self::Static(CurrentSystemConfig {
+            snapshot: Arc::new(snapshot),
+            view: EndpointView::new(),
+            generation: 0,
+        })
+    }
+
+    /// Forks this configuration onto a fresh [`EndpointView`] and reset
+    /// generation (`0`), isolating future reloads and endpoint discovery views
+    /// from the original configuration (used by `DnsResolver::with_tls`).
+    #[cfg(any(feature = "dot", feature = "doh", test))]
+    pub(crate) fn fork_with_new_view(&self) -> Self {
+        match self {
+            Self::Static(current) => Self::Static(CurrentSystemConfig {
+                snapshot: Arc::clone(&current.snapshot),
+                view: EndpointView::new(),
+                generation: 0,
+            }),
+            Self::Dynamic(dynamic) => {
+                let guard = dynamic.state.lock();
+                let forked = SystemConfigState {
+                    snapshot: Arc::clone(&guard.snapshot),
+                    view: EndpointView::new(),
+                    generation: 0,
+                    last_checked: guard.last_checked,
+                    stamp: guard.stamp.clone(),
+                    reload_in_flight: false,
+                };
+                drop(guard);
+                Self::Dynamic(Arc::new(DynamicSystemConfig {
+                    state: Arc::new(Mutex::new(forked)),
+                    loader: Arc::clone(&dynamic.loader),
+                    reload_interval: dynamic.reload_interval,
+                }))
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn from_loader(loader: Arc<dyn SystemConfLoader>, now: Instant) -> Result<Self, AioductError> {
+        Self::from_loader_with_initial(loader, Some(now))
+    }
+
+    fn from_loader_with_initial(
+        loader: Arc<dyn SystemConfLoader>,
+        last_checked: Option<Instant>,
+    ) -> Result<Self, AioductError> {
+        let (snapshot, stamp) = match loader.reload_if_changed(None)? {
+            ReloadOutcome::Updated { snapshot, stamp } => (Arc::from(snapshot), Some(stamp)),
+            #[cfg(any(
+                all(
+                    unix,
+                    not(target_os = "macos"),
+                    not(target_os = "ios"),
+                    not(target_os = "android")
+                ),
+                test
+            ))]
+            ReloadOutcome::Unchanged => (Arc::new(SystemConfigSnapshot::default()), None),
+        };
+        Ok(Self::Dynamic(Arc::new(DynamicSystemConfig {
+            state: Arc::new(Mutex::new(SystemConfigState {
+                snapshot,
+                view: EndpointView::new(),
+                generation: 0,
+                last_checked,
+                stamp,
+                reload_in_flight: false,
+            })),
+            loader,
+            reload_interval: DEFAULT_RELOAD_INTERVAL,
+        })))
+    }
+
+    /// Overrides the minimum interval between reload checks, clamping values
+    /// below [`MIN_RELOAD_INTERVAL`] (5 seconds) up to [`MIN_RELOAD_INTERVAL`].
+    #[cfg(test)]
+    pub(crate) fn with_reload_interval(self, interval: Duration) -> Self {
+        match self {
+            Self::Static(current) => Self::Static(current),
+            Self::Dynamic(shared) => Self::Dynamic(Arc::new(DynamicSystemConfig {
+                state: Arc::clone(&shared.state),
+                loader: Arc::clone(&shared.loader),
+                reload_interval: interval.max(MIN_RELOAD_INTERVAL),
+            })),
+        }
+    }
+
+    /// Returns the effective reload interval (always `>= 5s`).
+    #[cfg(test)]
+    pub(crate) fn reload_interval(&self) -> Duration {
+        match self {
+            Self::Static(_) => DEFAULT_RELOAD_INTERVAL,
+            Self::Dynamic(dynamic) => dynamic.reload_interval,
+        }
+    }
+
+    /// Returns the currently active configuration snapshot, view, and
+    /// generation without performing any I/O.
+    ///
+    /// Completely lock-free for [`Self::Static`].
+    pub(crate) fn current(&self) -> CurrentSystemConfig {
+        match self {
+            Self::Static(current) => current.clone(),
+            Self::Dynamic(dynamic) => dynamic.current(),
+        }
+    }
+
+    /// Synchronously reloads OS DNS configuration if `options.no_reload` is
+    /// false, at least `reload_interval` has elapsed since the last check, and
+    /// no other reload is already in flight.
+    ///
+    /// Intended for synchronous/blocking callers and unit tests; async
+    /// executors must call [`Self::reload_if_needed`] instead so filesystem and
+    /// OS calls never block an async worker thread.
+    #[cfg(test)]
+    pub(crate) fn reload_sync_if_needed(&self, now: Instant) -> CurrentSystemConfig {
+        let Self::Dynamic(dynamic) = self else {
+            return self.current();
+        };
+        match dynamic.begin_reload(now) {
+            ReloadAction::UseCurrent(current) => current,
+            ReloadAction::RunReload { prev_stamp, guard } => {
+                let outcome = dynamic.loader.reload_if_changed(prev_stamp.as_ref());
+                guard.finish(now, outcome)
+            }
+        }
+    }
+
+    /// Asynchronously reloads OS DNS configuration off-executor if
+    /// `options.no_reload` is false, reloading is enabled, at least
+    /// `reload_interval` has elapsed, and no other reload is already in flight.
+    ///
+    /// Returns immediately with zero locking for [`Self::Static`]. For
+    /// [`Self::Dynamic`], OS/filesystem I/O runs on `blocking::unblock` (or a
+    /// dedicated fallback worker thread) while `now_fn` is called strictly on
+    /// the async caller thread both when checking the interval and at reload
+    /// completion time so `last_checked` reflects completion rather than start
+    /// and thread-local runtime clocks (`FakeRuntime::now`, `TokioRuntime::now`)
+    /// are never touched from background OS threads. [`InFlightGuard`] stays
+    /// owned by the worker closure across cancellation so dropping or timing
+    /// out a future mid-reload keeps `reload_in_flight = true` until the OS
+    /// call actually exits (preventing unbounded thread growth), and
+    /// [`PendingReloadCompletion::drop`] applies the completed outcome at
+    /// `started_at` before clearing `reload_in_flight`.
+    pub(crate) async fn reload_if_needed(
+        &self,
+        now_fn: impl Fn() -> Instant,
+    ) -> CurrentSystemConfig {
+        let Self::Dynamic(dynamic) = self else {
+            return self.current();
+        };
+        let started_at = now_fn();
+        match dynamic.begin_reload(started_at) {
+            ReloadAction::UseCurrent(current) => current,
+            ReloadAction::RunReload { prev_stamp, guard } => {
+                let loader = Arc::clone(&dynamic.loader);
+                #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
+                {
+                    let completion = blocking::unblock(move || {
+                        let outcome = loader.reload_if_changed(prev_stamp.as_ref());
+                        PendingReloadCompletion::new(guard, started_at, outcome)
+                    })
+                    .await;
+                    let completed_at = now_fn();
+                    completion.finish(completed_at)
+                }
+                #[cfg(not(any(feature = "tokio", feature = "smol", feature = "compio")))]
+                {
+                    let (tx, rx) = futures_channel::oneshot::channel();
+                    let spawn = std::thread::Builder::new()
+                        .name("aioduct-dns-reload".to_owned())
+                        .spawn(move || {
+                            let outcome = loader.reload_if_changed(prev_stamp.as_ref());
+                            let _ =
+                                tx.send(PendingReloadCompletion::new(guard, started_at, outcome));
+                        });
+                    if spawn.is_err() {
+                        // Failed spawn drops the closure owning `guard`, clearing
+                        // `reload_in_flight`.
+                        return dynamic.current();
+                    }
+                    match rx.await {
+                        Ok(completion) => {
+                            let completed_at = now_fn();
+                            completion.finish(completed_at)
+                        }
+                        Err(_) => dynamic.current(),
+                    }
+                }
+            }
         }
     }
 }
@@ -361,7 +510,7 @@ mod tests {
 
     fn snapshot_with_ns(addr: &str) -> SystemConfigSnapshot {
         let mut snap = SystemConfigSnapshot::default();
-        snap.config.name_servers = vec![NameServer::udp(addr.parse().unwrap())];
+        snap.config.name_servers = vec![NameServer::udp(addr.parse().unwrap()).unwrap()];
         snap
     }
 
@@ -384,6 +533,9 @@ mod tests {
             .unwrap()
             .with_reload_interval(Duration::from_secs(1));
         assert_eq!(cfg.reload_interval(), MIN_RELOAD_INTERVAL);
+        let dbg = format!("{cfg:?}");
+        assert!(dbg.contains("Dynamic"));
+        assert!(dbg.contains("reload_interval"));
         assert_eq!(loader.call_count(), 1);
 
         let initial = cfg.current();
@@ -402,7 +554,7 @@ mod tests {
         assert_ne!(after.view, initial.view);
         assert_eq!(
             after.snapshot.config.name_servers,
-            vec![NameServer::udp("8.8.8.8:53".parse().unwrap())]
+            vec![NameServer::udp("8.8.8.8:53".parse().unwrap()).unwrap()]
         );
     }
 
@@ -418,7 +570,7 @@ mod tests {
         let mut route_changed = hosts_only.clone();
         route_changed.config.domain_routes.push(DomainRoute {
             domain: "vpn.internal".to_owned(),
-            name_servers: vec![NameServer::udp("10.53.0.1:53".parse().unwrap())],
+            name_servers: vec![NameServer::udp("10.53.0.1:53".parse().unwrap()).unwrap()],
             search_order: Some(10),
             timeout: None,
         });
@@ -469,7 +621,7 @@ mod tests {
         assert_eq!(loader.call_count(), 1);
         assert_eq!(
             after.snapshot.config.name_servers,
-            vec![NameServer::udp("1.1.1.1:53".parse().unwrap())]
+            vec![NameServer::udp("1.1.1.1:53".parse().unwrap()).unwrap()]
         );
 
         // Transient reload errors keep prior snapshot and EndpointView intact.
@@ -513,7 +665,7 @@ mod tests {
                 self.reads.fetch_add(1, Ordering::SeqCst);
                 let resolv_bytes = fs::read(&self.resolv)?;
                 let resolv_text = String::from_utf8_lossy(&resolv_bytes);
-                let (hosts, _) = read_hosts_file_optional(&self.hosts);
+                let hosts = read_hosts_file_optional(&self.hosts);
                 let snapshot = assemble_unix_snapshot(&resolv_text, hosts, None);
                 Ok(ReloadOutcome::Updated {
                     snapshot: Box::new(snapshot),
@@ -555,25 +707,53 @@ mod tests {
         assert_ne!(updated.view, unchanged.view);
         assert_eq!(
             updated.snapshot.config.name_servers,
-            vec![NameServer::udp("8.8.8.8:53".parse().unwrap())]
+            vec![NameServer::udp("8.8.8.8:53".parse().unwrap()).unwrap()]
         );
     }
 
     #[test]
-    fn from_snapshot_is_static_and_formats_debug() {
+    fn from_snapshot_is_lock_free_static_and_formats_debug() {
         let snap = SystemConfigSnapshot {
             config: DnsConfig {
-                name_servers: vec![NameServer::udp("9.9.9.9:53".parse().unwrap())],
+                name_servers: vec![NameServer::udp("9.9.9.9:53".parse().unwrap()).unwrap()],
                 ..DnsConfig::default()
             },
             ..SystemConfigSnapshot::default()
         };
         let t0 = Instant::now();
-        let cfg = SystemConfig::from_snapshot(snap.clone());
+        let cfg =
+            SystemConfig::from_snapshot(snap.clone()).with_reload_interval(Duration::from_secs(1));
+        assert!(matches!(cfg, SystemConfig::Static(_)));
+        assert_eq!(cfg.reload_interval(), DEFAULT_RELOAD_INTERVAL);
+        let initial = cfg.current();
         let after = cfg.reload_sync_if_needed(t0 + Duration::from_secs(60));
         assert_eq!(after.generation, 0);
+        assert_eq!(after.view, initial.view);
         assert_eq!(*after.snapshot, snap);
-        assert!(format!("{cfg:?}").contains("SystemConfig"));
+        assert!(format!("{cfg:?}").contains("Static"));
+
+        // `reload_if_needed` on Static completes immediately on the first poll
+        // without touching any mutex or invoking `now_fn`.
+        let mut fut = std::pin::pin!(cfg.reload_if_needed(|| {
+            panic!("Static reload_if_needed must not invoke clock or reloader")
+        }));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match std::future::Future::poll(fut.as_mut(), &mut cx) {
+            std::task::Poll::Ready(ready) => {
+                assert_eq!(ready.generation, 0);
+                assert_eq!(ready.view, initial.view);
+                assert_eq!(*ready.snapshot, snap);
+            }
+            std::task::Poll::Pending => panic!("Static reload_if_needed must complete immediately"),
+        }
+
+        // `fork_with_new_view` allocates a distinct EndpointView while sharing the snapshot.
+        let forked = cfg.fork_with_new_view();
+        assert!(matches!(forked, SystemConfig::Static(_)));
+        let forked_cur = forked.current();
+        assert_ne!(forked_cur.view, initial.view);
+        assert_eq!(forked_cur.generation, 0);
+        assert!(Arc::ptr_eq(&forked_cur.snapshot, &initial.snapshot));
     }
 
     #[cfg(feature = "tokio")]
@@ -587,12 +767,12 @@ mod tests {
         let cfg = SystemConfig::from_loader(Arc::clone(&loader) as Arc<dyn SystemConfLoader>, t0)
             .unwrap();
         let before = cfg.current();
-        let after = cfg.reload_if_needed(t0 + Duration::from_secs(5)).await;
+        let after = cfg.reload_if_needed(|| t0 + Duration::from_secs(5)).await;
         assert_eq!(after.generation, 1);
         assert_ne!(after.view, before.view);
         assert_eq!(
             after.snapshot.config.name_servers,
-            vec![NameServer::udp("10.0.0.53:53".parse().unwrap())]
+            vec![NameServer::udp("10.0.0.53:53".parse().unwrap()).unwrap()]
         );
     }
 
@@ -609,7 +789,7 @@ mod tests {
                 SystemConfig::from_loader(Arc::clone(&loader) as Arc<dyn SystemConfLoader>, t0)
                     .unwrap();
             let before = cfg.current();
-            let after = cfg.reload_if_needed(t0 + Duration::from_secs(5)).await;
+            let after = cfg.reload_if_needed(|| t0 + Duration::from_secs(5)).await;
             assert_eq!(after.generation, 1);
             assert_ne!(after.view, before.view);
         });
@@ -628,16 +808,19 @@ mod tests {
                 SystemConfig::from_loader(Arc::clone(&loader) as Arc<dyn SystemConfLoader>, t0)
                     .unwrap();
             let before = cfg.current();
-            let after = cfg.reload_if_needed(t0 + Duration::from_secs(5)).await;
+            let after = cfg.reload_if_needed(|| t0 + Duration::from_secs(5)).await;
             assert_eq!(after.generation, 1);
             assert_ne!(after.view, before.view);
         });
     }
 
-    #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
     #[test]
-    fn cancelling_polled_async_reload_future_clears_in_flight_flag() {
+    fn slow_reload_stamps_completion_time_and_dropping_future_clears_in_flight() {
+        use crate::runtime::RuntimeCompletion;
+        use crate::runtime::fake::FakeRuntime;
+
         struct GatedLoader {
+            calls: AtomicUsize,
             started_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
             release_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
         }
@@ -647,6 +830,7 @@ mod tests {
                 &self,
                 prev_stamp: Option<&ReloadStamp>,
             ) -> Result<ReloadOutcome, AioductError> {
+                let call = self.calls.fetch_add(1, Ordering::SeqCst);
                 if prev_stamp.is_none() {
                     return updated(snapshot_with_ns("1.1.1.1:53"));
                 }
@@ -656,55 +840,232 @@ mod tests {
                 if let Some(rx) = self.release_rx.lock().take() {
                     let _ = rx.recv_timeout(Duration::from_secs(5));
                 }
-                updated(snapshot_with_ns("8.8.8.8:53"))
+                if call == 1 {
+                    updated(snapshot_with_ns("8.8.8.8:53"))
+                } else {
+                    updated(snapshot_with_ns("9.9.9.9:53"))
+                }
             }
         }
 
-        let t0 = Instant::now();
-        let (started_tx, started_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let loader: Arc<dyn SystemConfLoader> = Arc::new(GatedLoader {
-            started_tx: Mutex::new(Some(started_tx)),
-            release_rx: Mutex::new(Some(release_rx)),
+        // 1. Slow reload stamps `last_checked` at COMPLETION time on the caller's
+        //    `FakeRuntime` thread (never touching thread-local `FakeRuntime::now`
+        //    on the OS reload worker thread).
+        FakeRuntime::enter(|rt| {
+            let t0 = FakeRuntime::now();
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let loader = Arc::new(GatedLoader {
+                calls: AtomicUsize::new(0),
+                started_tx: Mutex::new(Some(started_tx)),
+                release_rx: Mutex::new(Some(release_rx)),
+            });
+            let cfg =
+                SystemConfig::from_loader(Arc::clone(&loader) as Arc<dyn SystemConfLoader>, t0)
+                    .unwrap();
+            let SystemConfig::Dynamic(ref dynamic) = cfg else {
+                panic!("expected Dynamic SystemConfig");
+            };
+
+            // Advance 5s to start reload at `t0 + 5s`.
+            rt.advance(Duration::from_secs(5));
+            let mut fut = Box::pin(cfg.reload_if_needed(FakeRuntime::now));
+            let waker = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(waker);
+            assert!(matches!(
+                std::future::Future::poll(fut.as_mut(), &mut cx),
+                std::task::Poll::Pending
+            ));
+            assert!(dynamic.state.lock().reload_in_flight);
+
+            // Wait until the OS worker enters the loader, then advance virtual
+            // clock by +3s (to `t0 + 8s`) WHILE the reload is in flight.
+            started_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("blocking reload worker should start");
+            rt.advance(Duration::from_secs(3));
+            let completed_at = FakeRuntime::now();
+            assert_eq!(completed_at, t0 + Duration::from_secs(8));
+
+            // Release the worker and poll `fut` to completion on the FakeRuntime thread.
+            let _ = release_tx.send(());
+            let wall_deadline = Instant::now() + Duration::from_secs(5);
+            let refreshed = loop {
+                if let std::task::Poll::Ready(res) =
+                    std::future::Future::poll(fut.as_mut(), &mut cx)
+                {
+                    break res;
+                }
+                assert!(
+                    Instant::now() < wall_deadline,
+                    "slow reload future never completed"
+                );
+                std::thread::yield_now();
+            };
+
+            assert_eq!(refreshed.generation, 1);
+            assert_eq!(
+                refreshed.snapshot.config.name_servers,
+                vec![NameServer::udp("8.8.8.8:53".parse().unwrap()).unwrap()]
+            );
+            assert!(!dynamic.state.lock().reload_in_flight);
+            assert_eq!(dynamic.state.lock().last_checked, Some(completed_at));
+            assert_eq!(loader.calls.load(Ordering::SeqCst), 2);
+
+            // At `t0 + 10s` (+5s after start, but only +2s after completion),
+            // reload MUST NOT run yet.
+            rt.advance(Duration::from_secs(2));
+            let still_fresh = cfg.reload_sync_if_needed(FakeRuntime::now());
+            assert_eq!(loader.calls.load(Ordering::SeqCst), 2);
+            assert_eq!(still_fresh.generation, 1);
+
+            // At `t0 + 12s` (+4s after completion), still within reload_interval.
+            rt.advance(Duration::from_secs(2));
+            let still_fresh2 = cfg.reload_sync_if_needed(FakeRuntime::now());
+            assert_eq!(loader.calls.load(Ordering::SeqCst), 2);
+            assert_eq!(still_fresh2.generation, 1);
+
+            // At `t0 + 13s` (+5s after completion), next reload fires!
+            rt.advance(Duration::from_secs(1));
+            let next_reload = cfg.reload_sync_if_needed(FakeRuntime::now());
+            assert_eq!(loader.calls.load(Ordering::SeqCst), 3);
+            assert_eq!(next_reload.generation, 2);
+            assert_eq!(
+                next_reload.snapshot.config.name_servers,
+                vec![NameServer::udp("9.9.9.9:53".parse().unwrap()).unwrap()]
+            );
         });
-        let cfg = SystemConfig::from_loader(loader, t0).unwrap();
 
-        // Poll once so `begin_reload` marks `reload_in_flight = true` and queues
-        // the `blocking::unblock` task.
-        let mut fut = Box::pin(cfg.reload_if_needed(t0 + Duration::from_secs(5)));
-        let waker = std::task::Waker::noop();
-        let mut cx = std::task::Context::from_waker(waker);
-        assert!(matches!(
-            std::future::Future::poll(fut.as_mut(), &mut cx),
-            std::task::Poll::Pending
-        ));
-        assert!(cfg.state.lock().reload_in_flight);
+        // 2. Dropping a polled in-flight async reload future while the OS worker
+        //    is still blocked keeps `reload_in_flight = true` (preventing
+        //    unbounded concurrent spawns on timeout), then applies the outcome
+        //    at `started_at` (never calling `FakeRuntime::now()` off-thread) and
+        //    clears `reload_in_flight` once the OS call actually exits.
+        FakeRuntime::enter(|rt| {
+            let t0 = FakeRuntime::now();
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let loader = Arc::new(GatedLoader {
+                calls: AtomicUsize::new(0),
+                started_tx: Mutex::new(Some(started_tx)),
+                release_rx: Mutex::new(Some(release_rx)),
+            });
+            let cfg =
+                SystemConfig::from_loader(Arc::clone(&loader) as Arc<dyn SystemConfLoader>, t0)
+                    .unwrap();
+            let SystemConfig::Dynamic(ref dynamic) = cfg else {
+                panic!("expected Dynamic SystemConfig");
+            };
 
-        // Concurrent caller sees `reload_in_flight` and returns immediately.
-        let concurrent = cfg.reload_sync_if_needed(t0 + Duration::from_secs(5));
-        assert_eq!(concurrent.generation, 0);
+            rt.advance(Duration::from_secs(5));
+            let started_at = FakeRuntime::now();
+            let mut fut = Box::pin(cfg.reload_if_needed(FakeRuntime::now));
+            let waker = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(waker);
+            assert!(matches!(
+                std::future::Future::poll(fut.as_mut(), &mut cx),
+                std::task::Poll::Pending
+            ));
+            assert!(dynamic.state.lock().reload_in_flight);
 
-        // Wait until the blocking worker enters the loader, then cancel the future.
-        started_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("blocking reload worker should start");
-        drop(fut);
+            started_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("blocking reload worker should start");
 
-        // Release the worker and wait for `InFlightGuard` to clear the flag.
-        let _ = release_tx.send(());
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while cfg.state.lock().reload_in_flight {
-            assert!(Instant::now() < deadline, "reload_in_flight never cleared");
-            std::thread::yield_now();
-        }
+            // Drop the timed-out/cancelled future while the OS call is still blocked.
+            drop(fut);
+            assert!(
+                dynamic.state.lock().reload_in_flight,
+                "single-flight flag must stay true while OS worker is still blocked"
+            );
 
-        // Completed background refresh rotated the view and cleared in-flight state.
-        let updated = cfg.current();
-        assert_eq!(updated.generation, 1);
+            // A second concurrent reload call (async or sync) must NOT spawn a
+            // second OS call while the first worker is still blocked.
+            let mut second_fut = Box::pin(cfg.reload_if_needed(FakeRuntime::now));
+            match std::future::Future::poll(second_fut.as_mut(), &mut cx) {
+                std::task::Poll::Ready(current) => assert_eq!(current.generation, 0),
+                std::task::Poll::Pending => {
+                    panic!("concurrent caller must return current snapshot immediately")
+                }
+            }
+            assert_eq!(loader.calls.load(Ordering::SeqCst), 2);
+
+            // Advance virtual clock while still blocked, then unblock worker.
+            rt.advance(Duration::from_secs(2));
+            let _ = release_tx.send(());
+
+            // Wait until the worker drops `PendingReloadCompletion`, applying
+            // the completed reload at `started_at` and clearing `reload_in_flight`.
+            let wall_deadline = Instant::now() + Duration::from_secs(5);
+            while dynamic.state.lock().reload_in_flight {
+                assert!(
+                    Instant::now() < wall_deadline,
+                    "reload_in_flight never cleared after worker exited"
+                );
+                std::thread::yield_now();
+            }
+
+            let applied = cfg.current();
+            assert_eq!(applied.generation, 1);
+            assert_eq!(
+                applied.snapshot.config.name_servers,
+                vec![NameServer::udp("8.8.8.8:53".parse().unwrap()).unwrap()]
+            );
+            assert_eq!(dynamic.state.lock().last_checked, Some(started_at));
+            assert_eq!(loader.calls.load(Ordering::SeqCst), 2);
+
+            // Before `reload_interval` elapses from `started_at`, no new reload runs.
+            let still_fresh = cfg.reload_sync_if_needed(started_at + Duration::from_secs(4));
+            assert_eq!(still_fresh.generation, 1);
+            assert_eq!(loader.calls.load(Ordering::SeqCst), 2);
+
+            // Once `reload_interval` elapses from `started_at`, next reload succeeds.
+            let next = cfg.reload_sync_if_needed(started_at + Duration::from_secs(5));
+            assert_eq!(next.generation, 2);
+            assert_eq!(
+                next.snapshot.config.name_servers,
+                vec![NameServer::udp("9.9.9.9:53".parse().unwrap()).unwrap()]
+            );
+
+            // 3. Dropping an active `InFlightGuard` directly (simulating pre-start
+            //    cancellation, thread-spawn failure, or worker unwind) always clears
+            //    `reload_in_flight`.
+            dynamic.state.lock().reload_in_flight = true;
+            let guard = InFlightGuard::new(Arc::clone(&dynamic.state));
+            drop(guard);
+            assert!(!dynamic.state.lock().reload_in_flight);
+        });
+    }
+
+    #[test]
+    fn fork_with_new_view_isolates_dynamic_view_and_generation() {
+        let t0 = Instant::now();
+        let loader = SequenceLoader::new(vec![
+            updated(snapshot_with_ns("1.1.1.1:53")),
+            updated(snapshot_with_ns("8.8.8.8:53")),
+            updated(snapshot_with_ns("9.9.9.9:53")),
+        ]);
+        let original =
+            SystemConfig::from_loader(Arc::clone(&loader) as Arc<dyn SystemConfLoader>, t0)
+                .unwrap();
+        let reloaded = original.reload_sync_if_needed(t0 + Duration::from_secs(5));
+        assert_eq!(reloaded.generation, 1);
+
+        let forked = original.fork_with_new_view();
+        let forked_cur = forked.current();
+        assert_ne!(forked_cur.view, reloaded.view);
+        assert_eq!(forked_cur.generation, 0);
         assert_eq!(
-            updated.snapshot.config.name_servers,
-            vec![NameServer::udp("8.8.8.8:53".parse().unwrap())]
+            forked_cur.snapshot.config.name_servers,
+            reloaded.snapshot.config.name_servers
         );
+
+        // Reloading `forked` does not mutate `original`'s view or generation.
+        let forked_reloaded = forked.reload_sync_if_needed(t0 + Duration::from_secs(10));
+        assert_eq!(forked_reloaded.generation, 1);
+        assert_ne!(forked_reloaded.view, forked_cur.view);
+        assert_eq!(original.current().view, reloaded.view);
+        assert_eq!(original.current().generation, 1);
     }
 
     #[test]

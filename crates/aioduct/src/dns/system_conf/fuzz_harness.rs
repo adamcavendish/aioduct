@@ -9,7 +9,7 @@ use super::macos_resolver::{
     RawScDynamicStoreDns, parse_macos_resolver_file, parse_sc_dynamic_store_dns, sort_domain_routes,
 };
 use super::nsswitch::parse_nsswitch_hosts;
-use super::resolv_conf::{is_systemd_resolved_stub_addr, parse_resolv_conf};
+use super::resolv_conf::parse_resolv_conf;
 use super::windows_parse::{
     WindowsAdapterDns, build_windows_search_domains, decode_utf16_nul_terminated,
     extract_windows_name_servers, is_deprecated_site_local_ipv6, parse_windows_search_list,
@@ -115,8 +115,8 @@ fn check_raw_text(text: &str, hosts: HostsTable) -> Result<(), String> {
     }
     verify_unique(&resolv.name_servers, "resolv name_servers")?;
     for ns in &resolv.name_servers {
-        if ns.addr.port() == 0 {
-            return Err(format!("resolv parsed port 0 nameserver: {:?}", ns.addr));
+        if ns.addr.port() == 0 || ns.addr.ip().to_canonical().is_unspecified() {
+            return Err(format!("resolv parsed invalid nameserver: {:?}", ns.addr));
         }
     }
     verify_canonical_unique_domains(&resolv.search, "resolv search")?;
@@ -137,27 +137,9 @@ fn check_raw_text(text: &str, hosts: HostsTable) -> Result<(), String> {
             return Err(format!("nss lookup_order too long: {:?}", nss.lookup_order));
         }
         verify_unique(&nss.lookup_order, "nss lookup_order")?;
-        verify_unique(&nss.unknown_modules, "nss unknown_modules")?;
-        verify_unique(&nss.unhandled_action_notes, "nss unhandled_action_notes")?;
-        for module in &nss.unknown_modules {
-            if matches!(module.as_str(), "files" | "dns" | "resolve") {
-                return Err(format!("known nss module leaked into unknown: {module}"));
-            }
-            if module.bytes().any(|b| b.is_ascii_uppercase()) {
-                return Err(format!("nss unknown module not lowercased: {module}"));
-            }
-        }
     }
 
     let snap = assemble_unix_snapshot(text, hosts, Some(text));
-    let expected_stub = snap
-        .config
-        .name_servers
-        .iter()
-        .any(|ns| is_systemd_resolved_stub_addr(ns.addr));
-    if snap.unhandled_policy.systemd_resolved_stub != expected_stub {
-        return Err("assemble_unix_snapshot systemd_resolved_stub mismatch".to_owned());
-    }
     if !snap.topology_matches(&snap) {
         return Err("SystemConfigSnapshot::topology_matches is not reflexive".to_owned());
     }
@@ -171,8 +153,8 @@ fn check_raw_text(text: &str, hosts: HostsTable) -> Result<(), String> {
             verify_canonical_domain(&parsed.route.domain, "macos route domain")?;
             verify_unique(&parsed.route.name_servers, "macos name_servers")?;
             for ns in &parsed.route.name_servers {
-                if ns.addr.port() == 0 {
-                    return Err(format!("macos parsed port 0 nameserver: {:?}", ns.addr));
+                if ns.addr.port() == 0 || ns.addr.ip().to_canonical().is_unspecified() {
+                    return Err(format!("macos parsed invalid nameserver: {:?}", ns.addr));
                 }
                 let expected_proto = if parsed.options.use_vc {
                     NameServerProtocol::Tcp
@@ -355,8 +337,9 @@ fn check_structured_resolv_and_nss(
         SocketAddr::new(IpAddr::V6(input.ipv6_a), DEFAULT_DNS_PORT),
         SocketAddr::new(IpAddr::V6(input.ipv6_b), port),
     ] {
-        let server = NameServer::udp(sock);
-        if !expected_ns.contains(&server) {
+        if let Ok(server) = NameServer::udp(sock)
+            && !expected_ns.contains(&server)
+        {
             expected_ns.push(server);
         }
     }
@@ -447,19 +430,6 @@ fn check_structured_resolv_and_nss(
             parsed_nss.lookup_order, expected_nss_order
         ));
     }
-    if parsed_nss.systemd_resolved != input.nss_has_resolve {
-        return Err("structured nss systemd_resolved mismatch".to_owned());
-    }
-    if input.nss_files_first && input.nss_has_non_default_action {
-        if parsed_nss.unhandled_action_notes.is_empty() {
-            return Err("structured nss missed non-default files action".to_owned());
-        }
-    } else if !parsed_nss.unhandled_action_notes.is_empty() {
-        return Err(format!(
-            "structured nss reported unexpected action notes: {:?}",
-            parsed_nss.unhandled_action_notes
-        ));
-    }
 
     // Verify assemble_unix_snapshot precedence rules.
     let snap = assemble_unix_snapshot(&resolv_text, HostsTable::default(), Some(&nss_text));
@@ -474,20 +444,6 @@ fn check_structured_resolv_and_nss(
         }
     } else if snap.config.options.lookup_order != expected_nss_order {
         return Err("assemble_unix_snapshot did not apply nsswitch lookup_order".to_owned());
-    }
-    if !snap.unhandled_policy.has_unhandled_policy() {
-        return Err("expected unhandled policy from unknown nss module".to_owned());
-    }
-
-    // Clean nsswitch with resolve + stub should have NO unhandled policy when lookup absent.
-    if !input.include_openbsd_lookup {
-        let clean_nss = "hosts: files resolve [!UNAVAIL=return] dns\n";
-        let clean_snap =
-            assemble_unix_snapshot(&resolv_text, HostsTable::default(), Some(clean_nss));
-        let expected_unhandled = !is_systemd_resolved_stub_addr(SocketAddr::new(ns1_ip, 53));
-        if clean_snap.unhandled_policy.has_unhandled_policy() != expected_unhandled {
-            return Err("systemd-resolved stub unhandled_policy invariant violated".to_owned());
-        }
     }
 
     Ok(())
@@ -561,11 +517,6 @@ fn check_structured_macos(
         return Err("macOS resolver top-level timeout did not override options timeout".to_owned());
     }
 
-    let proto = if input.use_vc {
-        NameServerProtocol::Tcp
-    } else {
-        NameServerProtocol::Udp
-    };
     let mut expected_ns = Vec::new();
     for sock in [
         SocketAddr::new(IpAddr::V4(input.ipv4_a), default_port),
@@ -573,8 +524,14 @@ fn check_structured_macos(
         SocketAddr::new(IpAddr::V6(input.ipv6_a), override_port),
         SocketAddr::new(IpAddr::V6(input.ipv6_b), override_port),
     ] {
-        let server = NameServer::new(sock, proto.clone());
-        if !expected_ns.contains(&server) {
+        let server = if input.use_vc {
+            NameServer::tcp(sock)
+        } else {
+            NameServer::udp(sock)
+        };
+        if let Ok(server) = server
+            && !expected_ns.contains(&server)
+        {
             expected_ns.push(server);
         }
     }
@@ -620,13 +577,8 @@ fn check_structured_macos(
         server_port: Some(input.custom_port),
         search_domains: input.search_domains.clone(),
         domain_name: Some(input.single_domain.clone()),
-        global_supplemental_domains: vec!["   ".to_owned()],
-        service_scoped_resolvers_detected: false,
     };
     let parsed_sc = parse_sc_dynamic_store_dns(&raw_sc);
-    if parsed_sc.scoped_resolvers_detected {
-        return Err("blank supplemental domain falsely flagged scoped resolver".to_owned());
-    }
     let expected_sc_port = if input.custom_port == 0 {
         DEFAULT_DNS_PORT
     } else {

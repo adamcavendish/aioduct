@@ -29,15 +29,32 @@ use crate::dns::wire::{
     validate_response_matches_query,
 };
 
+/// Error returned by a [`DnsRng`] implementation when cryptographic entropy
+/// cannot be obtained.
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+#[error("DNS cryptographic RNG failed: {message}")]
+pub(crate) struct DnsRngError {
+    message: String,
+}
+
+impl DnsRngError {
+    /// Construct a new [`DnsRngError`] describing why entropy generation failed.
+    pub(crate) fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+}
+
 /// Randomness source for DNS transaction IDs and DNS 0x20 QNAME case bits.
 ///
 /// Production drivers supply cryptographic entropy; deterministic tests and
 /// Miri runs use [`SeededDnsRng`].
 pub(crate) trait DnsRng {
     /// Generate a 16-bit random value (used for DNS transaction IDs).
-    fn next_u16(&mut self) -> u16;
+    fn next_u16(&mut self) -> Result<u16, DnsRngError>;
     /// Generate a 64-bit random value (used for DNS 0x20 case entropy).
-    fn next_u64(&mut self) -> u64;
+    fn next_u64(&mut self) -> Result<u64, DnsRngError>;
 }
 
 /// Pure-`std` deterministic SplitMix64 PRNG for reproducible tests and Miri
@@ -55,14 +72,8 @@ impl SeededDnsRng {
     pub(crate) const fn new(seed: u64) -> Self {
         Self { state: seed }
     }
-}
 
-impl DnsRng for SeededDnsRng {
-    fn next_u16(&mut self) -> u16 {
-        (self.next_u64() >> 48) as u16
-    }
-
-    fn next_u64(&mut self) -> u64 {
+    fn next_raw_u64(&mut self) -> u64 {
         self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.state;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -71,16 +82,29 @@ impl DnsRng for SeededDnsRng {
     }
 }
 
+impl DnsRng for SeededDnsRng {
+    fn next_u16(&mut self) -> Result<u16, DnsRngError> {
+        Ok((self.next_raw_u64() >> 48) as u16)
+    }
+
+    fn next_u64(&mut self) -> Result<u64, DnsRngError> {
+        Ok(self.next_raw_u64())
+    }
+}
+
 /// Apply DNS 0x20 ASCII case randomization to `name` using fresh bits from
 /// `rng`, preserving exact wire structure and non-alphabetic octets.
-pub(crate) fn randomize_name_case(name: &Name, rng: &mut (impl DnsRng + ?Sized)) -> Name {
+pub(crate) fn randomize_name_case(
+    name: &Name,
+    rng: &mut (impl DnsRng + ?Sized),
+) -> Result<Name, DnsRngError> {
     let alpha_count: usize = name
         .labels()
         .flat_map(|label| label.iter())
         .filter(|byte| byte.is_ascii_alphabetic())
         .count();
     if alpha_count == 0 {
-        return name.clone();
+        return Ok(name.clone());
     }
 
     // A valid DNS wire name has at most 253 label octets (<= 253 ASCII letters),
@@ -88,11 +112,11 @@ pub(crate) fn randomize_name_case(name: &Name, rng: &mut (impl DnsRng + ?Sized))
     let words = alpha_count.div_ceil(64).min(4);
     let mut entropy = [0u8; 32];
     for word_idx in 0..words {
-        let bytes = rng.next_u64().to_le_bytes();
+        let bytes = rng.next_u64()?.to_le_bytes();
         let start = word_idx * 8;
         entropy[start..start + 8].copy_from_slice(&bytes);
     }
-    name.apply_0x20_bits(&entropy[..words * 8])
+    Ok(name.apply_0x20_bits(&entropy[..words * 8]))
 }
 
 /// Configuration for a single-query Sans-IO DNS exchange.
@@ -185,6 +209,14 @@ impl QueryTransport {
     /// (`Tcp`, `DoT`, `DoH`, `DoQ`).
     pub(crate) fn is_stream(&self) -> bool {
         self.kind().is_stream()
+    }
+
+    /// Returns `true` for transports whose outer framing/stream layer provides
+    /// unambiguous query/response correlation with DNS Message ID `0` and
+    /// without DNS 0x20 QNAME case randomization (DoH per RFC 8484 §4.1;
+    /// DoQ per RFC 9250 §4.2.1).
+    pub(crate) const fn uses_zero_message_id(&self) -> bool {
+        matches!(self, Self::DoH { .. } | Self::DoQ { .. })
     }
 
     /// Select the initial [`QueryTransport`] for `server` given `use_vc` and
@@ -317,6 +349,10 @@ pub(crate) enum ExchangeError {
     /// Outbound DNS wire query encoding failed.
     #[error("failed to encode DNS query: {0}")]
     Encode(#[from] WireError),
+    /// Cryptographic entropy required for query transaction IDs or DNS 0x20
+    /// QNAME case bits could not be generated.
+    #[error("{0}")]
+    Entropy(#[from] DnsRngError),
     /// All upstream server attempts failed without a usable response.
     #[error("all upstream DNS servers failed (last server {last_server}: {last_failure})")]
     AllServersFailed {
@@ -632,11 +668,11 @@ impl ExchangeMachine {
         //# responses to outstanding queries on the same TLS connection using the
         //# Message ID.  If the response contains a Question Section, the client
         //# MUST match the QNAME, QCLASS, and QTYPE fields.
-        // Outbound DoH queries intentionally skip 0x20 randomization for HTTP
-        // cache friendliness (RFC 8484 §4.1), so DoH responses only enforce
-        // standard RFC 4343 case-insensitive QNAME matching.
-        let enforce_0x20 =
-            self.config.use_0x20 && !matches!(attempt.transport, QueryTransport::DoH { .. });
+        // Outbound DoH queries skip 0x20 randomization for HTTP cache
+        // friendliness (RFC 8484 §4.1), and DoQ uses stream-level correlation
+        // with Message ID 0 (RFC 9250 §4.2.1); both enforce standard RFC 4343
+        // case-insensitive QNAME matching.
+        let enforce_0x20 = self.config.use_0x20 && !attempt.transport.uses_zero_message_id();
         if let Err(mismatch) = validate_exchange_response(&attempt.query, &response, enforce_0x20) {
             if attempt.transport.is_datagram() {
                 return None;
@@ -840,17 +876,25 @@ impl ExchangeMachine {
             unicast_response: false,
         };
 
-        let (txid, qname) = if matches!(plan.transport, QueryTransport::DoH { .. }) {
+        let (txid, qname) = if plan.transport.uses_zero_message_id() {
             //= references/rfc/rfc8484.txt#section-4.1
             //# In order to maximize HTTP cache friendliness, DoH clients using media
             //# formats that include the ID field from the DNS message header, such
             //# as "application/dns-message", SHOULD use a DNS ID of 0 in every DNS
             //# request.
+            // DoQ likewise mandates Message ID 0 per RFC 9250 §4.2.1 because
+            // QUIC streams unambiguously correlate queries and responses.
             (0, self.name.clone())
         } else {
-            let txid = rng.next_u16();
+            let txid = match rng.next_u16() {
+                Ok(id) => id,
+                Err(err) => return self.finish_err(ExchangeError::Entropy(err)),
+            };
             let qname = if self.config.use_0x20 {
-                randomize_name_case(&self.name, rng)
+                match randomize_name_case(&self.name, rng) {
+                    Ok(name) => name,
+                    Err(err) => return self.finish_err(ExchangeError::Entropy(err)),
+                }
             } else {
                 self.name.clone()
             };
@@ -1010,7 +1054,7 @@ mod tests {
     use crate::dns::wire::{Opcode, Rdata, Record, SoaRecord};
 
     fn ns_udp(addr: &str) -> NameServer {
-        NameServer::udp(addr.parse().unwrap())
+        NameServer::udp(addr.parse().unwrap()).unwrap()
     }
 
     fn example_name() -> Name {
@@ -1104,8 +1148,8 @@ mod tests {
         let mut rng_a = SeededDnsRng::new(0x1234_5678_9ABC_DEF0);
         let mut rng_b = SeededDnsRng::new(0x1234_5678_9ABC_DEF0);
 
-        let randomized_a = randomize_name_case(&original, &mut rng_a);
-        let randomized_b = randomize_name_case(&original, &mut rng_b);
+        let randomized_a = randomize_name_case(&original, &mut rng_a).unwrap();
+        let randomized_b = randomize_name_case(&original, &mut rng_b).unwrap();
 
         // Deterministic for identical seed.
         assert!(randomized_a.eq_exact_case(&randomized_b));
@@ -1118,9 +1162,13 @@ mod tests {
 
         // Root and purely numeric labels produce no change and do not panic.
         let root = Name::root();
-        assert!(randomize_name_case(&root, &mut rng_a).is_root());
+        assert!(randomize_name_case(&root, &mut rng_a).unwrap().is_root());
         let numeric = Name::from_ascii("1.0.0.127.").unwrap();
-        assert!(randomize_name_case(&numeric, &mut rng_a).eq_exact_case(&numeric));
+        assert!(
+            randomize_name_case(&numeric, &mut rng_a)
+                .unwrap()
+                .eq_exact_case(&numeric)
+        );
 
         // Maximum-length multi-label domain (> 64 alpha letters) uses multiple 64-bit words.
         let long_name = Name::from_ascii(&format!(
@@ -1131,7 +1179,7 @@ mod tests {
             "d".repeat(60)
         ))
         .unwrap();
-        let long_rand = randomize_name_case(&long_name, &mut rng_a);
+        let long_rand = randomize_name_case(&long_name, &mut rng_a).unwrap();
         assert!(long_rand.eq_ignore_ascii_case(&long_name));
         assert!(!long_rand.eq_exact_case(&long_name));
     }
@@ -1272,7 +1320,7 @@ mod tests {
         assert!(resp.used_tcp);
 
         // Explicit NameServerProtocol::Tcp also starts on TCP with use_vc=false.
-        let s_tcp = NameServer::tcp("8.8.8.8:53".parse().unwrap());
+        let s_tcp = NameServer::tcp("8.8.8.8:53".parse().unwrap()).unwrap();
         let mut tcp_machine = ExchangeMachine::new(
             example_name(),
             RecordType::A,
@@ -1980,7 +2028,7 @@ mod tests {
     #[test]
     fn stream_transport_malformed_or_mismatched_reply_fails_attempt_and_advances() {
         let t0 = Instant::now();
-        let s1 = NameServer::tcp("1.1.1.1:53".parse().unwrap());
+        let s1 = NameServer::tcp("1.1.1.1:53".parse().unwrap()).unwrap();
         let s2_sni = Arc::new(crate::dns::config::parse_tls_server_name("dns.google").unwrap());
         let s2 = NameServer::new(
             "8.8.8.8:853".parse().unwrap(),
@@ -2689,8 +2737,19 @@ mod tests {
             }
         );
 
-        let doq_reply =
-            build_matching_response(&pkt3, Rcode::NoError, false, Vec::new(), Vec::new(), None);
+        // RFC 9250 §4.2.1: DoQ queries must set Message ID = 0 and preserve QNAME case.
+        let doq_query = decode_message(&pkt3, WireMode::Unicast).unwrap();
+        assert_eq!(doq_query.header.id, 0);
+        assert!(doq_query.questions[0].qname.eq_exact_case(&example_name()));
+
+        // DoQ response with matching ID = 0 succeeds even with case-variant QNAME.
+        let mut doq_msg = decode_message(
+            &build_matching_response(&pkt3, Rcode::NoError, false, Vec::new(), Vec::new(), None),
+            WireMode::Unicast,
+        )
+        .unwrap();
+        doq_msg.questions[0].qname = Name::from_ascii("WWW.EXAMPLE.COM.").unwrap();
+        let doq_reply = encode_message(&doq_msg, WireMode::Unicast).unwrap();
         let resp = expect_complete(
             machine
                 .handle_event(
@@ -2931,7 +2990,7 @@ mod tests {
     #[test]
     fn disabled_0x20_and_disabled_edns0_and_tcp_framing_error_failover() {
         let t0 = Instant::now();
-        let s1 = NameServer::tcp("1.1.1.1:53".parse().unwrap());
+        let s1 = NameServer::tcp("1.1.1.1:53".parse().unwrap()).unwrap();
         let s2 = ns_udp("8.8.8.8:53");
         let mut tracker = ServerTracker::new();
         let mut rng = SeededDnsRng::new(101);
@@ -3878,5 +3937,85 @@ mod tests {
                 }),
             } if last_server == doh.addr
         ));
+    }
+
+    #[test]
+    fn fallible_dns_rng_returns_entropy_error_without_emitting_query() {
+        struct FailingRng {
+            remaining: usize,
+        }
+
+        impl DnsRng for FailingRng {
+            fn next_u16(&mut self) -> Result<u16, DnsRngError> {
+                if self.remaining == 0 {
+                    return Err(DnsRngError::new("entropy exhausted"));
+                }
+                self.remaining -= 1;
+                Ok(0x1234)
+            }
+
+            fn next_u64(&mut self) -> Result<u64, DnsRngError> {
+                if self.remaining == 0 {
+                    return Err(DnsRngError::new("entropy exhausted"));
+                }
+                self.remaining -= 1;
+                Ok(0x0123_4567_89ab_cdef)
+            }
+        }
+
+        let t0 = Instant::now();
+        let mut tracker = ServerTracker::new();
+
+        // Fail immediately on TXID draw (`remaining = 0`).
+        let mut rng_txid_fail = FailingRng { remaining: 0 };
+        let mut m1 = ExchangeMachine::new(
+            example_name(),
+            RecordType::A,
+            DnsClass::In,
+            vec![ns_udp("1.1.1.1:53")],
+            ExchangeConfig::default(),
+            None,
+        );
+        let err1 = expect_complete(m1.start(&mut tracker, &mut rng_txid_fail, t0)).unwrap_err();
+        assert_eq!(
+            err1,
+            ExchangeError::Entropy(DnsRngError::new("entropy exhausted"))
+        );
+        assert!(m1.is_complete());
+
+        // Fail on 0x20 QNAME draw after TXID succeeds (`remaining = 1`).
+        let mut rng_0x20_fail = FailingRng { remaining: 1 };
+        let mut m2 = ExchangeMachine::new(
+            example_name(),
+            RecordType::A,
+            DnsClass::In,
+            vec![ns_udp("1.1.1.1:53")],
+            ExchangeConfig::default(),
+            None,
+        );
+        let err2 = expect_complete(m2.start(&mut tracker, &mut rng_0x20_fail, t0)).unwrap_err();
+        assert_eq!(
+            err2,
+            ExchangeError::Entropy(DnsRngError::new("entropy exhausted"))
+        );
+        assert!(m2.is_complete());
+
+        // DoQ (RFC 9250 §4.2.1) sets ID = 0 and skips 0x20, requiring zero RNG draws.
+        let mut rng_zero = FailingRng { remaining: 0 };
+        let mut m_doq = ExchangeMachine::new(
+            example_name(),
+            RecordType::A,
+            DnsClass::In,
+            vec![NameServer::doq(
+                "9.9.9.9:853".parse().unwrap(),
+                "dns.quad9.net".to_owned(),
+            )],
+            ExchangeConfig::default(),
+            None,
+        );
+        let (_, _, pkt, _) = expect_send(m_doq.start(&mut tracker, &mut rng_zero, t0));
+        let decoded = decode_message(&pkt, WireMode::Unicast).unwrap();
+        assert_eq!(decoded.header.id, 0);
+        assert!(decoded.questions[0].qname.eq_exact_case(&example_name()));
     }
 }

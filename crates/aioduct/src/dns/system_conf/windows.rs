@@ -1,5 +1,5 @@
 //! Windows OS DNS configuration loader using `windows-sys`
-//! (`GetAdaptersAddresses`, registry search lists / NRPT detection, and
+//! (`GetAdaptersAddresses`, registry search lists, and
 //! `%SystemRoot%\System32\drivers\etc\hosts`).
 
 use std::env;
@@ -22,10 +22,7 @@ use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows_sys::Win32::Networking::WinSock::{
     AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6, SOCKET_ADDRESS,
 };
-use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, RRF_RT_REG_SZ, RegCloseKey, RegGetValueW, RegOpenKeyExW,
-    RegQueryInfoKeyW,
-};
+use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
 
 use super::windows_ffi::{
     MAX_LINKED_LIST_NODES, MAX_PWSTR_UNITS, RawSockAddrIn, RawSockAddrIn6, WINSOCK_AF_INET,
@@ -37,7 +34,7 @@ use super::windows_parse::{
 };
 use super::{ReloadOutcome, ReloadStamp, read_hosts_file_optional};
 use crate::AioductError;
-use crate::dns::config::{DnsConfig, SystemConfigSnapshot, UnhandledOsPolicy};
+use crate::dns::config::{DnsConfig, SystemConfigSnapshot};
 
 const INITIAL_ADAPTER_BUF_BYTES: u32 = 16 * 1024;
 const MAX_ADAPTER_BUF_BYTES: u32 = 16 * 1024 * 1024;
@@ -46,9 +43,6 @@ const MAX_REGISTRY_VALUE_BYTES: u32 = 64 * 1024;
 
 const GP_DNS_CLIENT_KEY: &str = r"SOFTWARE\Policies\Microsoft\Windows NT\DNSClient";
 const TCPIP_PARAMS_KEY: &str = r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters";
-const GP_NRPT_KEY: &str = r"SOFTWARE\Policies\Microsoft\Windows NT\DNSClient\DnsPolicyConfig";
-const LOCAL_NRPT_KEY: &str =
-    r"SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPolicyConfig";
 
 pub(super) fn load_system_conf() -> Result<SystemConfigSnapshot, AioductError> {
     let adapters = load_windows_adapters()?;
@@ -70,22 +64,10 @@ pub(super) fn load_system_conf() -> Result<SystemConfigSnapshot, AioductError> {
         ..DnsConfig::default()
     };
 
-    let mut unhandled_policy = UnhandledOsPolicy {
-        windows_nrpt_detected: detect_nrpt_policy(),
-        ..UnhandledOsPolicy::default()
-    };
-
     let hosts_path = windows_hosts_path();
-    let (hosts, hosts_note) = read_hosts_file_optional(&hosts_path);
-    if let Some(note) = hosts_note {
-        unhandled_policy.notes.push(note);
-    }
+    let hosts = read_hosts_file_optional(&hosts_path);
 
-    Ok(SystemConfigSnapshot {
-        config,
-        hosts,
-        unhandled_policy,
-    })
+    Ok(SystemConfigSnapshot { config, hosts })
 }
 
 pub(super) fn reload_system_conf_if_changed(
@@ -351,67 +333,6 @@ fn read_registry_string(subkey: &str, value_name: &str) -> Option<String> {
 
     let units_written = (out_bytes as usize / size_of::<u16>()).min(buf.len());
     Some(decode_utf16_nul_terminated(&buf[..units_written]))
-}
-
-struct RegKeyGuard(HKEY);
-
-impl Drop for RegKeyGuard {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: `self.0` is an open registry key handle returned by
-            // `RegOpenKeyExW` and is closed exactly once on drop.
-            unsafe {
-                let _ = RegCloseKey(self.0);
-            }
-        }
-    }
-}
-
-fn detect_nrpt_policy() -> bool {
-    registry_key_has_subkeys(GP_NRPT_KEY) || registry_key_has_subkeys(LOCAL_NRPT_KEY)
-}
-
-fn registry_key_has_subkeys(subkey: &str) -> bool {
-    let subkey_w = encode_wide_nul(subkey);
-    let mut raw_key: HKEY = ptr::null_mut();
-
-    // SAFETY: `subkey_w` is a NUL-terminated UTF-16 string and `raw_key` points
-    // to valid writable memory receiving the opened handle.
-    let status = unsafe {
-        RegOpenKeyExW(
-            HKEY_LOCAL_MACHINE,
-            subkey_w.as_ptr(),
-            0,
-            KEY_READ,
-            &mut raw_key,
-        )
-    };
-    if status != ERROR_SUCCESS || raw_key.is_null() {
-        return false;
-    }
-    let key = RegKeyGuard(raw_key);
-
-    let mut subkey_count: u32 = 0;
-    // SAFETY: `key.0` is a valid open `HKEY` with `KEY_READ` access, and
-    // `subkey_count` is a valid writable `u32` pointer; all optional output
-    // pointers are null.
-    let status = unsafe {
-        RegQueryInfoKeyW(
-            key.0,
-            ptr::null_mut(),
-            ptr::null_mut(),
-            ptr::null(),
-            &mut subkey_count,
-            ptr::null_mut(),
-            ptr::null_mut(),
-            ptr::null_mut(),
-            ptr::null_mut(),
-            ptr::null_mut(),
-            ptr::null_mut(),
-            ptr::null_mut(),
-        )
-    };
-    status == ERROR_SUCCESS && subkey_count > 0
 }
 
 fn windows_hosts_path() -> PathBuf {

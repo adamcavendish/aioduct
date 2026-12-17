@@ -121,6 +121,14 @@ fn dns_exchange_errors_are_classified_without_parsing_messages() {
             false,
         ),
         (
+            AioductError::Other(Box::new(ExchangeError::Entropy(
+                crate::dns::machine::exchange::DnsRngError::new("unsupported"),
+            ))),
+            Permanent,
+            false,
+            false,
+        ),
+        (
             AioductError::Other(Box::new(std::io::Error::new(
                 ErrorKind::TimedOut,
                 "DNS socket timed out",

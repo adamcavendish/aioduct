@@ -1620,6 +1620,12 @@ mod tests {
                 AioductError::Other(Box::new(ExchangeError::Encode(WireError::EmptyName)));
             assert!(encode_err.is_dns());
 
+            let entropy_err = AioductError::Other(Box::new(ExchangeError::Entropy(
+                crate::dns::machine::exchange::DnsRngError::new("entropy unavailable"),
+            )));
+            assert!(entropy_err.is_dns());
+            assert!(with_url(entropy_err, url.clone()).is_dns());
+
             let wire_err = AioductError::Other(Box::new(WireError::EmptyName));
             assert!(wire_err.is_dns());
             assert!(with_url(wire_err, url.clone()).is_dns());

@@ -57,7 +57,7 @@ fn endpoint_query(host: &str) -> EndpointQuery {
 }
 
 fn dns_config(server: SocketAddr) -> DnsConfig {
-    DnsConfig::from_name_servers([NameServer::udp(server)])
+    DnsConfig::from_name_servers([NameServer::udp(server).unwrap()])
         .with_lookup_order([LookupSource::Dns])
         .with_timeout(Duration::from_secs(2))
         .with_attempts(1)
@@ -127,11 +127,13 @@ macro_rules! dns_contract_suite {
                         _ => MockReply::nxdomain_with_soa("corp.internal.", 30),
                     });
 
-                    let route = DomainRoute::new("corp.internal", [NameServer::udp(corp.addr())])
-                        .unwrap()
-                        .with_search_order(10)
-                        .with_timeout(Duration::from_secs(2));
-                    let config = DnsConfig::from_name_servers([NameServer::udp(global.addr())])
+                    let route =
+                        DomainRoute::new("corp.internal", [NameServer::udp(corp.addr()).unwrap()])
+                            .unwrap()
+                            .with_search_order(10)
+                            .with_timeout(Duration::from_secs(2));
+                    let config =
+                        DnsConfig::from_name_servers([NameServer::udp(global.addr()).unwrap()])
                         .with_domain_route(route)
                         .with_hosts_text("127.0.0.1 local-override.test\n")
                         .with_timeout(Duration::from_secs(2))
@@ -276,7 +278,7 @@ macro_rules! dns_contract_suite {
                             .with_cache_max_entries(0),
                     );
                     let tcp_ns_resolver = DnsResolver::from_config(
-                        DnsConfig::from_name_servers([NameServer::tcp(server.addr())])
+                        DnsConfig::from_name_servers([NameServer::tcp(server.addr()).unwrap()])
                             .with_lookup_order([LookupSource::Dns])
                             .with_timeout(Duration::from_secs(2))
                             .with_attempts(1)
@@ -557,7 +559,9 @@ macro_rules! dns_contract_suite {
 
                     let untrusted = DnsResolver::from_config(
                         DnsConfig::from_name_servers([
-                            NameServer::udp(server.addr()).with_trust_negative_responses(false),
+                            NameServer::udp(server.addr())
+                                .unwrap()
+                                .with_trust_negative_responses(false),
                         ])
                         .with_lookup_order([LookupSource::Dns])
                         .with_timeout(Duration::from_secs(2))
@@ -1109,15 +1113,15 @@ macro_rules! dns_contract_suite {
                         dns_config(split_server.addr()).with_cache_max_entries(0),
                     );
                     let split_tcp_resolver = DnsResolver::from_config(
-                        DnsConfig::from_name_servers([NameServer::tcp(split_server.addr())])
+                        DnsConfig::from_name_servers([NameServer::tcp(split_server.addr()).unwrap()])
                             .with_lookup_order([LookupSource::Dns])
                             .with_timeout(Duration::from_secs(2))
                             .with_attempts(1)
                             .with_cache_max_entries(0),
                     );
                     let failover_cfg = DnsConfig::from_name_servers([
-                        NameServer::tcp(faulty_primary.addr()),
-                        NameServer::tcp(healthy_secondary.addr()),
+                        NameServer::tcp(faulty_primary.addr()).unwrap(),
+                        NameServer::tcp(healthy_secondary.addr()).unwrap(),
                     ])
                     .with_lookup_order([LookupSource::Dns])
                     .with_timeout(Duration::from_secs(2))
@@ -1893,8 +1897,8 @@ mod custom_runtime_async_io {
         let resolver =
             DnsResolver::from_config(dns_config(server.addr()).with_cache_max_entries(0));
         let tcp_failover_cfg = aioduct::dns::DnsConfig::from_name_servers([
-            aioduct::dns::NameServer::tcp(faulty_tcp.addr()),
-            aioduct::dns::NameServer::tcp(healthy_tcp.addr()),
+            aioduct::dns::NameServer::tcp(faulty_tcp.addr()).unwrap(),
+            aioduct::dns::NameServer::tcp(healthy_tcp.addr()).unwrap(),
         ])
         .with_lookup_order([aioduct::dns::LookupSource::Dns])
         .with_timeout(Duration::from_secs(2))

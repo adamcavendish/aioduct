@@ -62,7 +62,9 @@ impl EndpointDiscoveryErrorKind {
                     ) => Self::Transient,
                     _ => Self::Permanent,
                 },
-                ExchangeError::NoNameServers | ExchangeError::Encode(_) => Self::Permanent,
+                ExchangeError::NoNameServers
+                | ExchangeError::Encode(_)
+                | ExchangeError::Entropy(_) => Self::Permanent,
             };
         }
         cause

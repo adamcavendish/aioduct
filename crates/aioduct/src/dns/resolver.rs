@@ -7,7 +7,7 @@ use std::mem;
 use std::sync::Arc;
 
 use super::cache::{DnsCache, DnsCacheConfig, SharedDnsCache};
-use super::config::{DnsConfig, SystemConfigSnapshot, UnhandledOsPolicy};
+use super::config::{DnsConfig, SystemConfigSnapshot};
 #[cfg(any(feature = "dot", feature = "doh"))]
 use super::driver::tls::DnsTlsConfig;
 use super::machine::lookup::LookupMachineConfig;
@@ -51,6 +51,17 @@ impl DnsResolverState {
 /// `Clone + Send + Sync + 'static`. The same resolver instance can be used on
 /// `TokioClient`, `SmolClient`, `CompioClient`, blocking clients, or driven
 /// directly via [`ResolvePlan::drive`] and [`EndpointPlan::drive`].
+///
+/// # Runtime Transport Selection
+///
+/// On built-in runtimes (`TokioRuntime`, `SmolRuntime`, and `CompioRuntime`),
+/// `DnsResolver` uses each runtime's native UDP and TCP sockets directly
+/// (`Send` on `TokioRuntime`/`SmolRuntime`, `!Send` on `CompioRuntime`).
+/// Custom or wrapper [`RuntimeCompletion`](crate::runtime::RuntimeCompletion)
+/// implementations (including newtype wrappers around a built-in runtime) fall
+/// back to an internal `async-io` socket adapter that performs UDP and TCP I/O
+/// via `async-io` while driving all clocks, deadlines, and timers through
+/// `R::now` and `R::sleep_until`.
 #[derive(Clone)]
 pub struct DnsResolver {
     state: Arc<DnsResolverState>,
@@ -83,11 +94,7 @@ impl DnsResolver {
     pub fn from_config(mut config: DnsConfig) -> Self {
         let cache_max_entries = config.cache_max_entries;
         let hosts = mem::take(&mut config.hosts);
-        let snapshot = SystemConfigSnapshot {
-            config,
-            hosts,
-            unhandled_policy: UnhandledOsPolicy::default(),
-        };
+        let snapshot = SystemConfigSnapshot { config, hosts };
         let system_config = SystemConfig::from_snapshot(snapshot);
         Self::from_parts(system_config, cache_max_entries)
     }
@@ -117,16 +124,20 @@ impl DnsResolver {
     ///
     /// Works identically on both [`DnsResolver::from_config`] and
     /// [`DnsResolver::from_system`]. Always resets the DNS cache and
-    /// server-health tracker (and allocates isolated state if this resolver was
-    /// previously cloned) so cached answers and failure penalties never leak
-    /// across TLS trust configurations.
+    /// server-health tracker, rotates [`EndpointView`](crate::EndpointView)
+    /// (and isolates topology generation), and allocates independent state if
+    /// this resolver was previously cloned so cached answers, failure
+    /// penalties, and endpoint discovery views never leak across TLS trust
+    /// configurations.
     #[cfg(any(feature = "dot", feature = "doh"))]
     #[must_use = "returns the modified DnsResolver without mutating in place"]
     pub fn with_tls(self, connector: crate::tls::RustlsConnector) -> Self {
         let tls = Arc::new(DnsTlsConfig::from_connector(&connector));
         let state = match Arc::try_unwrap(self.state) {
             Ok(mut owned) => {
+                owned.system_config = owned.system_config.fork_with_new_view();
                 owned.cache.clear();
+                owned.cache.sync_generation(0);
                 owned.tracker = SharedServerTracker::new();
                 owned.tls = tls;
                 Arc::new(owned)
@@ -139,7 +150,7 @@ impl DnsResolver {
                     .config
                     .cache_max_entries;
                 Arc::new(DnsResolverState {
-                    system_config: shared.system_config.clone(),
+                    system_config: shared.system_config.fork_with_new_view(),
                     cache: SharedDnsCache::new(
                         DnsCacheConfig::default().with_max_entries(cache_max_entries),
                     ),
@@ -185,7 +196,7 @@ mod tests {
 
     #[test]
     fn from_config_debug_and_clone_reflect_configured_servers() {
-        let udp = NameServer::udp(SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 53)));
+        let udp = NameServer::udp(SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 53))).unwrap();
         let config = DnsConfig::from_name_servers([udp]);
         let resolver = DnsResolver::from_config(config);
         let cloned = resolver.clone();
@@ -196,13 +207,13 @@ mod tests {
 
     #[cfg(any(feature = "dot", feature = "doh"))]
     #[test]
-    fn with_tls_resets_cache_and_tracker_on_both_unique_and_cloned_paths() {
+    fn with_tls_resets_cache_tracker_and_rotates_endpoint_view_on_static_and_dynamic() {
         use std::time::Instant;
 
         use crate::dns::cache::{CacheEntryMeta, CacheKey, CacheScope, PositiveEntryInput};
         use crate::dns::wire::{DnsClass, Name, Rdata, Record, RecordType};
 
-        let server = NameServer::udp(SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 53)));
+        let server = NameServer::udp(SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 53))).unwrap();
         let now = Instant::now();
         let name = Name::from_ascii("cached.example.test.").unwrap();
         let key = CacheKey::new(name.clone(), RecordType::A, CacheScope::Global);
@@ -227,9 +238,10 @@ mod tests {
                 .with_tracker(|tracker| tracker.is_backed_off(&server, now))
         };
 
-        // 1. Cloned path: isolates new resolver with empty cache & clean tracker,
-        //    leaving original resolver's cache & tracker untouched.
+        // 1. Cloned Static path: isolates new resolver with empty cache, clean
+        //    tracker, and distinct EndpointView, leaving original untouched.
         let base = DnsResolver::from_config(DnsConfig::from_name_servers([server.clone()]));
+        let base_view = base.state.system_config.current().view;
         base.state
             .cache
             .insert_positive(key.clone(), input.clone(), now);
@@ -243,12 +255,19 @@ mod tests {
         assert!(!Arc::ptr_eq(&base.state, &cloned_with_tls.state));
         assert_eq!(cloned_with_tls.state.cache.len(), 0);
         assert!(!is_backed_off(&cloned_with_tls));
-        // Original retains prior cache & tracker state.
+        assert_ne!(
+            cloned_with_tls.state.system_config.current().view,
+            base_view
+        );
+        assert_eq!(cloned_with_tls.state.system_config.current().generation, 0);
+        // Original retains prior cache, tracker, and EndpointView state.
         assert_eq!(base.state.cache.len(), 1);
         assert!(is_backed_off(&base));
+        assert_eq!(base.state.system_config.current().view, base_view);
 
-        // 2. Unique Arc path: also resets prior cache entries & tracker penalties.
+        // 2. Unique/owned Static Arc path: also resets cache/tracker and rotates EndpointView.
         let unique = DnsResolver::from_config(DnsConfig::from_name_servers([server.clone()]));
+        let unique_view = unique.state.system_config.current().view;
         unique.state.cache.insert_positive(key, input, now);
         unique.state.tracker.record_failure(&server, now);
         assert_eq!(unique.state.cache.len(), 1);
@@ -257,7 +276,39 @@ mod tests {
         let updated = unique.with_tls(crate::tls::RustlsConnector::with_webpki_roots());
         assert_eq!(updated.state.cache.len(), 0);
         assert!(!is_backed_off(&updated));
+        assert_ne!(updated.state.system_config.current().view, unique_view);
+        assert_eq!(updated.state.system_config.current().generation, 0);
         assert!(format!("{updated:?}").contains("192.0.2.1:53"));
+
+        // 3. Dynamic (`from_system`) path: cloned and owned `with_tls` both
+        //    rotate EndpointView and isolate the new resolver's view.
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "windows",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
+        {
+            let sys_base = DnsResolver::from_system().unwrap();
+            let sys_base_view = sys_base.state.system_config.current().view;
+            let sys_cloned = sys_base
+                .clone()
+                .with_tls(crate::tls::RustlsConnector::with_webpki_roots());
+            assert_ne!(sys_cloned.state.system_config.current().view, sys_base_view);
+            assert_eq!(sys_cloned.state.system_config.current().generation, 0);
+            assert_eq!(sys_base.state.system_config.current().view, sys_base_view);
+
+            let sys_owned = sys_base.with_tls(crate::tls::RustlsConnector::with_webpki_roots());
+            assert_ne!(sys_owned.state.system_config.current().view, sys_base_view);
+            assert_ne!(
+                sys_owned.state.system_config.current().view,
+                sys_cloned.state.system_config.current().view
+            );
+            assert_eq!(sys_owned.state.system_config.current().generation, 0);
+        }
     }
 
     #[test]

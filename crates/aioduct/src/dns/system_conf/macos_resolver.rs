@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use super::resolv_conf::apply_option_token;
 use crate::dns::config::{
-    DEFAULT_DNS_PORT, DomainRoute, LookupOptions, MAX_TIMEOUT_SECS, NameServer, NameServerProtocol,
+    DEFAULT_DNS_PORT, DomainRoute, LookupOptions, MAX_TIMEOUT_SECS, NameServer,
     canonicalize_domain, parse_ip_stripping_zone, parse_nameserver_addr,
 };
 
@@ -25,7 +25,7 @@ pub(crate) struct ParsedMacOsResolverFile {
 }
 
 /// Raw string/number values extracted from macOS `SCDynamicStore`
-/// (`State:/Network/Global/DNS` and per-service DNS keys).
+/// (`State:/Network/Global/DNS`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RawScDynamicStoreDns {
     /// Raw IP strings from `ServerAddresses` (may contain `%zone` suffixes).
@@ -36,11 +36,6 @@ pub(crate) struct RawScDynamicStoreDns {
     pub(crate) search_domains: Vec<String>,
     /// Optional primary domain from `DomainName`.
     pub(crate) domain_name: Option<String>,
-    /// Raw domain strings from `SupplementalMatchDomains` on the global key.
-    pub(crate) global_supplemental_domains: Vec<String>,
-    /// Whether any `State:/Network/Service/.*/DNS` key has non-empty
-    /// `SupplementalMatchDomains`.
-    pub(crate) service_scoped_resolvers_detected: bool,
 }
 
 /// Normalized DNS settings parsed from [`RawScDynamicStoreDns`].
@@ -50,12 +45,10 @@ pub(crate) struct ParsedScDynamicStoreDns {
     pub(crate) name_servers: Vec<NameServer>,
     /// Deduplicated canonical search domains.
     pub(crate) search: Vec<String>,
-    /// Whether supplemental or per-service scoped resolvers were detected.
-    pub(crate) scoped_resolvers_detected: bool,
 }
 
-/// Parses and normalizes raw `SCDynamicStore` DNS fields into name servers,
-/// search domains, and scoped-resolver policy detection.
+/// Parses and normalizes raw `SCDynamicStore` DNS fields into name servers and
+/// search domains.
 pub(crate) fn parse_sc_dynamic_store_dns(raw: &RawScDynamicStoreDns) -> ParsedScDynamicStoreDns {
     let port = raw
         .server_port
@@ -64,11 +57,11 @@ pub(crate) fn parse_sc_dynamic_store_dns(raw: &RawScDynamicStoreDns) -> ParsedSc
 
     let mut name_servers = Vec::new();
     for entry in &raw.server_addresses {
-        if let Some(ip) = parse_ip_stripping_zone(entry.trim()) {
-            let server = NameServer::udp(SocketAddr::new(ip, port));
-            if !name_servers.contains(&server) {
-                name_servers.push(server);
-            }
+        if let Some(ip) = parse_ip_stripping_zone(entry.trim())
+            && let Ok(server) = NameServer::udp(SocketAddr::new(ip, port))
+            && !name_servers.contains(&server)
+        {
+            name_servers.push(server);
         }
     }
 
@@ -87,15 +80,9 @@ pub(crate) fn parse_sc_dynamic_store_dns(raw: &RawScDynamicStoreDns) -> ParsedSc
         search.push(domain);
     }
 
-    let global_supplemental = raw
-        .global_supplemental_domains
-        .iter()
-        .any(|entry| !entry.trim().is_empty());
-
     ParsedScDynamicStoreDns {
         name_servers,
         search,
-        scoped_resolvers_detected: raw.service_scoped_resolvers_detected || global_supplemental,
     }
 }
 
@@ -194,17 +181,19 @@ pub(crate) fn parse_macos_resolver_file(
     }
 
     let domain = explicit_domain.or_else(|| canonicalize_domain(filename))?;
-    let protocol = if options.use_vc {
-        NameServerProtocol::Tcp
-    } else {
-        NameServerProtocol::Udp
-    };
 
     let mut name_servers = Vec::with_capacity(raw_servers.len());
     for (ip, override_port) in raw_servers {
         let port = override_port.unwrap_or(default_port);
-        let server = NameServer::new(SocketAddr::new(ip, port), protocol.clone());
-        if !name_servers.contains(&server) {
+        let addr = SocketAddr::new(ip, port);
+        let server = if options.use_vc {
+            NameServer::tcp(addr)
+        } else {
+            NameServer::udp(addr)
+        };
+        if let Ok(server) = server
+            && !name_servers.contains(&server)
+        {
             name_servers.push(server);
         }
     }
@@ -328,12 +317,12 @@ options ndots:2 timeout:9
         assert_eq!(
             parsed.route.name_servers,
             vec![
-                NameServer::udp("10.0.0.10:8600".parse().unwrap()),
-                NameServer::udp("10.0.0.17:55".parse().unwrap()),
-                NameServer::udp("[fe80::1]:8600".parse().unwrap()),
-                NameServer::udp("[fe80::1]:5353".parse().unwrap()),
-                NameServer::udp("[2001:db8::1]:5353".parse().unwrap()),
-                NameServer::udp("[::ffff:192.0.2.1]:8600".parse().unwrap()),
+                NameServer::udp("10.0.0.10:8600".parse().unwrap()).unwrap(),
+                NameServer::udp("10.0.0.17:55".parse().unwrap()).unwrap(),
+                NameServer::udp("[fe80::1]:8600".parse().unwrap()).unwrap(),
+                NameServer::udp("[fe80::1]:5353".parse().unwrap()).unwrap(),
+                NameServer::udp("[2001:db8::1]:5353".parse().unwrap()).unwrap(),
+                NameServer::udp("[::ffff:192.0.2.1]:8600".parse().unwrap()).unwrap(),
             ]
         );
         assert_eq!(
@@ -354,7 +343,7 @@ options usevc timeout:4
         assert_eq!(parsed.route.domain, "internal.corp.example");
         assert_eq!(
             parsed.route.name_servers,
-            vec![NameServer::tcp("10.1.2.3:53".parse().unwrap())]
+            vec![NameServer::tcp("10.1.2.3:53".parse().unwrap()).unwrap()]
         );
         assert_eq!(parsed.route.timeout, Some(Duration::from_secs(4)));
     }
@@ -368,25 +357,25 @@ options usevc timeout:4
         let mut routes = vec![
             DomainRoute {
                 domain: "z.example".to_owned(),
-                name_servers: vec![NameServer::udp("10.0.0.1:53".parse().unwrap())],
+                name_servers: vec![NameServer::udp("10.0.0.1:53".parse().unwrap()).unwrap()],
                 search_order: None,
                 timeout: None,
             },
             DomainRoute {
                 domain: "b.example".to_owned(),
-                name_servers: vec![NameServer::udp("10.0.0.2:53".parse().unwrap())],
+                name_servers: vec![NameServer::udp("10.0.0.2:53".parse().unwrap()).unwrap()],
                 search_order: Some(200),
                 timeout: None,
             },
             DomainRoute {
                 domain: "a.example".to_owned(),
-                name_servers: vec![NameServer::udp("10.0.0.3:53".parse().unwrap())],
+                name_servers: vec![NameServer::udp("10.0.0.3:53".parse().unwrap()).unwrap()],
                 search_order: Some(200),
                 timeout: None,
             },
             DomainRoute {
                 domain: "first.example".to_owned(),
-                name_servers: vec![NameServer::udp("10.0.0.4:53".parse().unwrap())],
+                name_servers: vec![NameServer::udp("10.0.0.4:53".parse().unwrap()).unwrap()],
                 search_order: Some(10),
                 timeout: None,
             },
@@ -413,39 +402,34 @@ options usevc timeout:4
                 "10.0.0.1".to_owned(),
                 "fe80::1%en0".to_owned(),
                 "10.0.0.1".to_owned(),
+                "0.0.0.0".to_owned(),
                 "bad-ip".to_owned(),
             ],
             server_port: Some(5353),
             search_domains: vec![],
             domain_name: Some("Corp.Example.".to_owned()),
-            global_supplemental_domains: vec!["vpn.internal".to_owned()],
-            service_scoped_resolvers_detected: false,
         };
         let parsed = parse_sc_dynamic_store_dns(&raw);
         assert_eq!(
             parsed.name_servers,
             vec![
-                NameServer::udp("10.0.0.1:5353".parse().unwrap()),
-                NameServer::udp("[fe80::1]:5353".parse().unwrap()),
+                NameServer::udp("10.0.0.1:5353".parse().unwrap()).unwrap(),
+                NameServer::udp("[fe80::1]:5353".parse().unwrap()).unwrap(),
             ]
         );
         assert_eq!(parsed.search, vec!["corp.example".to_owned()]);
-        assert!(parsed.scoped_resolvers_detected);
 
         let with_search = RawScDynamicStoreDns {
             server_addresses: vec!["1.1.1.1".to_owned()],
             server_port: Some(0),
             search_domains: vec!["A.Example".to_owned(), "a.example.".to_owned()],
             domain_name: Some("fallback.example".to_owned()),
-            global_supplemental_domains: vec!["  ".to_owned()],
-            service_scoped_resolvers_detected: false,
         };
         let parsed2 = parse_sc_dynamic_store_dns(&with_search);
         assert_eq!(
             parsed2.name_servers,
-            vec![NameServer::udp("1.1.1.1:53".parse().unwrap())]
+            vec![NameServer::udp("1.1.1.1:53".parse().unwrap()).unwrap()]
         );
         assert_eq!(parsed2.search, vec!["a.example".to_owned()]);
-        assert!(!parsed2.scoped_resolvers_detected);
     }
 }

@@ -34,6 +34,20 @@ pub(super) enum DohHttpVersion {
     Http2,
 }
 
+/// Process-wide shared default WebPKI `rustls::ClientConfig` built lazily once
+/// on first encrypted DNS query so multiple
+/// [`DnsResolver`](crate::dns::DnsResolver) instances share one WebPKI root
+/// store instead of rebuilding it per resolver.
+static DEFAULT_BASE_CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+#[cfg(feature = "dot")]
+static DEFAULT_DOT_CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+#[cfg(feature = "doh")]
+static DEFAULT_DOH_CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+
+fn default_base_client_config() -> &'static Arc<rustls::ClientConfig> {
+    DEFAULT_BASE_CONFIG.get_or_init(|| Arc::clone(RustlsConnector::with_webpki_roots().config()))
+}
+
 /// Internal per-resolver TLS state deriving isolated `rustls::ClientConfig`s
 /// for DoT and DoH from an optional caller-supplied [`RustlsConnector`].
 pub(crate) struct DnsTlsConfig {
@@ -45,8 +59,8 @@ pub(crate) struct DnsTlsConfig {
 }
 
 impl DnsTlsConfig {
-    /// Lazily construct default WebPKI TLS configs only if an encrypted DNS
-    /// query is actually executed.
+    /// Lazily reuse the shared process-wide default WebPKI TLS configs only if
+    /// an encrypted DNS query is actually executed.
     pub(crate) const fn default_lazy() -> Self {
         Self {
             base: None,
@@ -68,23 +82,21 @@ impl DnsTlsConfig {
         }
     }
 
-    fn base_client_config(&self) -> Arc<rustls::ClientConfig> {
-        match &self.base {
-            Some(cfg) => Arc::clone(cfg),
-            None => Arc::clone(RustlsConnector::with_webpki_roots().config()),
-        }
-    }
-
     /// Return the DoT-isolated `rustls::ClientConfig` advertising ONLY the
     /// `dot` ALPN token (never HTTP ALPNs), with cross-protocol session
     /// resumption and TLS 1.3 early data disabled and `check_selected_alpn`
     /// enforced.
     #[cfg(feature = "dot")]
     pub(crate) fn dot_client_config(&self) -> Arc<rustls::ClientConfig> {
-        Arc::clone(self.dot_config.get_or_init(|| {
-            let base = self.base_client_config();
-            isolate_dns_client_config(&base, vec![DOT_ALPN.to_vec()])
-        }))
+        match &self.base {
+            None => Arc::clone(DEFAULT_DOT_CONFIG.get_or_init(|| {
+                isolate_dns_client_config(default_base_client_config(), vec![DOT_ALPN.to_vec()])
+            })),
+            Some(base) => Arc::clone(
+                self.dot_config
+                    .get_or_init(|| isolate_dns_client_config(base, vec![DOT_ALPN.to_vec()])),
+            ),
+        }
     }
 
     /// Return the DoH-isolated `rustls::ClientConfig` advertising HTTP ALPN
@@ -94,22 +106,30 @@ impl DnsTlsConfig {
     /// `check_selected_alpn` enforced.
     #[cfg(feature = "doh")]
     pub(crate) fn doh_client_config(&self) -> Arc<rustls::ClientConfig> {
-        Arc::clone(self.doh_config.get_or_init(|| {
-            let base = self.base_client_config();
-            let mut http_alpns: Vec<Vec<u8>> = Vec::new();
-            for proto in &base.alpn_protocols {
-                if matches!(proto.as_slice(), H2_ALPN | HTTP11_ALPN) && !http_alpns.contains(proto)
-                {
-                    http_alpns.push(proto.clone());
+        match &self.base {
+            None => Arc::clone(DEFAULT_DOH_CONFIG.get_or_init(|| {
+                isolate_dns_client_config(
+                    default_base_client_config(),
+                    vec![H2_ALPN.to_vec(), HTTP11_ALPN.to_vec()],
+                )
+            })),
+            Some(base) => Arc::clone(self.doh_config.get_or_init(|| {
+                let mut http_alpns: Vec<Vec<u8>> = Vec::new();
+                for proto in &base.alpn_protocols {
+                    if matches!(proto.as_slice(), H2_ALPN | HTTP11_ALPN)
+                        && !http_alpns.contains(proto)
+                    {
+                        http_alpns.push(proto.clone());
+                    }
                 }
-            }
-            let alpns = if http_alpns.is_empty() {
-                vec![H2_ALPN.to_vec(), HTTP11_ALPN.to_vec()]
-            } else {
-                http_alpns
-            };
-            isolate_dns_client_config(&base, alpns)
-        }))
+                let alpns = if http_alpns.is_empty() {
+                    vec![H2_ALPN.to_vec(), HTTP11_ALPN.to_vec()]
+                } else {
+                    http_alpns
+                };
+                isolate_dns_client_config(base, alpns)
+            })),
+        }
     }
 }
 
@@ -238,10 +258,15 @@ mod tests {
     #[test]
     fn dot_client_config_sets_only_dot_alpn_and_strips_http_alpns() {
         let default_tls = DnsTlsConfig::default_lazy();
+        let other_default_tls = DnsTlsConfig::default_lazy();
         let dot_default = default_tls.dot_client_config();
         assert_eq!(dot_default.alpn_protocols, vec![b"dot".to_vec()]);
-        // Cached `OnceLock` returns the same `Arc`.
+        // Shared process-wide `OnceLock` returns the exact same `Arc` across resolvers.
         assert!(Arc::ptr_eq(&dot_default, &default_tls.dot_client_config()));
+        assert!(Arc::ptr_eq(
+            &dot_default,
+            &other_default_tls.dot_client_config()
+        ));
 
         let mut connector = RustlsConnector::with_webpki_roots();
         connector.config_mut().alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
@@ -262,6 +287,7 @@ mod tests {
     #[test]
     fn doh_client_config_defaults_to_h2_http11_preserves_http_subset_and_strips_non_http() {
         let default_tls = DnsTlsConfig::default_lazy();
+        let other_default_tls = DnsTlsConfig::default_lazy();
         let doh_default = default_tls.doh_client_config();
         assert_eq!(
             doh_default.alpn_protocols,
@@ -270,6 +296,10 @@ mod tests {
         assert!(doh_default.check_selected_alpn);
         assert!(!doh_default.enable_early_data);
         assert!(Arc::ptr_eq(&doh_default, &default_tls.doh_client_config()));
+        assert!(Arc::ptr_eq(
+            &doh_default,
+            &other_default_tls.doh_client_config()
+        ));
 
         // Caller's HTTP/1.1-only subset is preserved while non-HTTP tokens are stripped,
         // early data is disabled, check_selected_alpn is enforced, and resumption is isolated.

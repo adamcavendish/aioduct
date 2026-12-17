@@ -123,14 +123,22 @@ pulling in Tokio:
   discovery stream is dropped.
 - On `TokioRuntime`, `SmolRuntime`, and `CompioRuntime`, `DnsResolver` drives
   each runtime's native UDP and TCP sockets directly (`Send` on poll runtimes,
-  `!Send` on `CompioRuntime`). Custom runtimes use `async-io` sockets.
+  `!Send` on `CompioRuntime`). Custom or wrapper `RuntimeCompletion`
+  implementations (including newtype wrappers around built-in runtimes) fall
+  back to an internal `async-io` socket adapter that performs UDP and TCP I/O
+  via `async-io` while running all clocks, deadlines, and timers on `R::now`
+  and `R::sleep_until`.
+- Use `DnsConfig::from_system()?.with_name_servers(...)` to replace the primary
+  upstream name servers on a system snapshot while keeping local hosts, search
+  domains, split-DNS routes, and options.
 - Enable `dot` (DNS-over-TLS, RFC 7858) or `doh` (DNS-over-HTTPS, RFC 8484)
   with either `rustls-ring` or `rustls-aws-lc-rs` for encrypted DNS on every
   native runtime (`TokioClient`, `SmolClient`, `CompioClient`, and blocking
   clients) without pulling in Tokio. Use `HttpEngineBuilder::dns_over_tls` /
   `dns_over_https` for default WebPKI roots, or construct `NameServer::dot` /
   `NameServer::doh` with `DnsResolver::with_tls(RustlsConnector)` for custom
-  ports, DoH paths, or trust roots. DoT uses ALPN `"dot"` and forbids port 53;
+  ports, DoH paths, or trust roots (calling `with_tls` clears the cache and
+  server tracker and rotates `EndpointView`). DoT uses ALPN `"dot"` and forbids port 53;
   DoH uses `POST` with `application/dns-message` over HTTP/2 (with HTTP/1.1
   fallback) inline with zero detached background tasks, honors HTTP `Age`
   headers on DNS TTLs, ignores cookies, and never falls back to plaintext DNS.

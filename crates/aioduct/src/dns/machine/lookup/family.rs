@@ -57,6 +57,9 @@ pub(super) enum FamilyProgress {
     },
     /// This family reached its terminal outcome for the current candidate.
     Settled(FamilySettlement),
+    /// Unrecoverable resolver-level failure (such as OS CSPRNG failure) that
+    /// must abort the entire lookup immediately with zero further wire traffic.
+    Fatal(AioductError),
 }
 
 /// Shared execution context borrowed while stepping a [`FamilyTask`].
@@ -288,9 +291,8 @@ impl FamilyTask {
                     }
                 }
                 ExchangeAction::Complete(Err(err)) => {
-                    let settlement = self.handle_exchange_error(err, ctx, now);
                     self.settled = true;
-                    return FamilyProgress::Settled(settlement);
+                    return self.handle_exchange_error(err, ctx, now);
                 }
             }
         }
@@ -341,9 +343,8 @@ impl FamilyTask {
                         }
                     }
                     Err(err) => {
-                        let settlement = self.handle_exchange_error(err, ctx, now);
                         self.settled = true;
-                        Some(FamilyProgress::Settled(settlement))
+                        Some(self.handle_exchange_error(err, ctx, now))
                     }
                 }
             }
@@ -652,24 +653,28 @@ impl FamilyTask {
         err: ExchangeError,
         ctx: &mut StepContext<'_, R>,
         now: Instant,
-    ) -> FamilySettlement {
+    ) -> FamilyProgress {
+        if matches!(err, ExchangeError::Entropy(_)) {
+            return FamilyProgress::Fatal(AioductError::Other(Box::new(err)));
+        }
+
         let overall_expired = ctx.deadline.is_some_and(|deadline| now >= deadline);
         if ctx.allow_stale_fallback
             && !overall_expired
             && !ctx.cache.config().stale_grace.is_zero()
             && let Some(addrs) = self.lookup_stale_addresses(ctx, now)
         {
-            return FamilySettlement::Addresses {
+            return FamilyProgress::Settled(FamilySettlement::Addresses {
                 addrs,
                 valid_until: None,
-            };
+            });
         }
 
         let mapped = match err {
             ExchangeError::TimedOut => AioductError::Timeout,
             other => AioductError::Other(Box::new(other)),
         };
-        FamilySettlement::Failed(mapped)
+        FamilyProgress::Settled(FamilySettlement::Failed(mapped))
     }
 
     /// RFC 8767 serve-stale fallback for ordinary address resolution.

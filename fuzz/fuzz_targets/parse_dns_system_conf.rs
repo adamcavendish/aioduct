@@ -125,8 +125,10 @@ fn non_unspecified_ipv4(u: &mut Unstructured<'_>) -> arbitrary::Result<Ipv4Addr>
 
 fn non_special_ipv6(u: &mut Unstructured<'_>) -> arbitrary::Result<Ipv6Addr> {
     let mut segs: [u16; 8] = u.arbitrary()?;
-    // Keep away from :: and fec0::/10 so structured tests can assert retention cleanly.
-    if segs == [0; 8] || (segs[0] & 0xffc0) == 0xfec0 {
+    let addr = Ipv6Addr::from(segs);
+    // Keep away from ::, ::ffff:0.0.0.0, and fec0::/10 so structured tests can
+    // assert retention cleanly.
+    if std::net::IpAddr::V6(addr).to_canonical().is_unspecified() || (segs[0] & 0xffc0) == 0xfec0 {
         segs[0] = 0x2001;
         segs[1] = 0x0db8;
         segs[7] = 1;

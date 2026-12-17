@@ -76,20 +76,6 @@ use std::fs;
         test
     )
 ))]
-use std::io;
-#[cfg(all(
-    not(target_arch = "wasm32"),
-    any(
-        all(
-            any(
-                all(unix, not(target_os = "ios"), not(target_os = "android")),
-                target_os = "windows"
-            ),
-            feature = "dns"
-        ),
-        test
-    )
-))]
 use std::path::Path;
 #[cfg(all(
     not(target_arch = "wasm32"),
@@ -127,15 +113,9 @@ use self::nsswitch::parse_nsswitch_hosts;
     test,
     feature = "__fuzz"
 ))]
-use self::resolv_conf::{is_systemd_resolved_stub_addr, parse_resolv_conf};
+use self::resolv_conf::parse_resolv_conf;
 #[cfg(all(not(target_arch = "wasm32"), any(feature = "dns", test)))]
 use crate::AioductError;
-#[cfg(any(
-    all(not(target_arch = "wasm32"), feature = "dns"),
-    test,
-    feature = "__fuzz"
-))]
-use crate::dns::config::SystemConfigSnapshot;
 #[cfg(any(
     all(
         unix,
@@ -146,7 +126,13 @@ use crate::dns::config::SystemConfigSnapshot;
     test,
     feature = "__fuzz"
 ))]
-use crate::dns::config::{DnsConfig, UnhandledOsPolicy};
+use crate::dns::config::DnsConfig;
+#[cfg(any(
+    all(not(target_arch = "wasm32"), feature = "dns"),
+    test,
+    feature = "__fuzz"
+))]
+use crate::dns::config::SystemConfigSnapshot;
 #[cfg(any(
     all(
         not(target_arch = "wasm32"),
@@ -250,6 +236,15 @@ pub(crate) enum ReloadStamp {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ReloadOutcome {
     /// Watched configuration files were unchanged; caller retains current state.
+    #[cfg(any(
+        all(
+            unix,
+            not(target_os = "macos"),
+            not(target_os = "ios"),
+            not(target_os = "android")
+        ),
+        test
+    ))]
     Unchanged,
     /// Configuration was reloaded with an updated stamp.
     Updated {
@@ -279,35 +274,14 @@ pub(crate) fn assemble_unix_snapshot(
 ) -> SystemConfigSnapshot {
     let parsed_resolv = parse_resolv_conf(resolv_input);
     let mut options = parsed_resolv.options;
-    let mut unhandled_policy = UnhandledOsPolicy::default();
-
-    for unknown in parsed_resolv.unknown_lookup_sources {
-        if !unhandled_policy.nss_unknown_modules.contains(&unknown) {
-            unhandled_policy.nss_unknown_modules.push(unknown);
-        }
-    }
 
     if let Some(nss_text) = nsswitch_input
         && let Some(parsed_nss) = parse_nsswitch_hosts(nss_text)
+        && parsed_resolv.explicit_lookup_order.is_none()
+        && !parsed_nss.lookup_order.is_empty()
     {
-        if parsed_resolv.explicit_lookup_order.is_none() && !parsed_nss.lookup_order.is_empty() {
-            options.lookup_order = parsed_nss.lookup_order;
-        }
-        unhandled_policy.systemd_resolved_nss = parsed_nss.systemd_resolved;
-        for module in parsed_nss.unknown_modules {
-            if !unhandled_policy.nss_unknown_modules.contains(&module) {
-                unhandled_policy.nss_unknown_modules.push(module);
-            }
-        }
-        unhandled_policy
-            .notes
-            .extend(parsed_nss.unhandled_action_notes);
+        options.lookup_order = parsed_nss.lookup_order;
     }
-
-    unhandled_policy.systemd_resolved_stub = parsed_resolv
-        .name_servers
-        .iter()
-        .any(|ns| is_systemd_resolved_stub_addr(ns.addr));
 
     let config = DnsConfig {
         name_servers: parsed_resolv.name_servers,
@@ -317,16 +291,11 @@ pub(crate) fn assemble_unix_snapshot(
         ..DnsConfig::default()
     };
 
-    SystemConfigSnapshot {
-        config,
-        hosts,
-        unhandled_policy,
-    }
+    SystemConfigSnapshot { config, hosts }
 }
 
-/// Reads an optional system `hosts` file. A missing file produces an empty
-/// [`HostsTable`] without a diagnostic note; other I/O errors return an empty
-/// table plus a diagnostic note.
+/// Reads an optional system `hosts` file, returning an empty [`HostsTable`]
+/// when the file is absent or unreadable.
 #[cfg(all(
     not(target_arch = "wasm32"),
     any(
@@ -340,19 +309,15 @@ pub(crate) fn assemble_unix_snapshot(
         test
     )
 ))]
-pub(crate) fn read_hosts_file_optional(path: &Path) -> (HostsTable, Option<String>) {
+pub(crate) fn read_hosts_file_optional(path: &Path) -> HostsTable {
     match fs::read(path) {
-        Ok(bytes) => (HostsTable::parse_lossy(&bytes), None),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => (HostsTable::default(), None),
-        Err(err) => (
-            HostsTable::default(),
-            Some(format!("failed to read {}: {err}", path.display())),
-        ),
+        Ok(bytes) => HostsTable::parse_lossy(&bytes),
+        Err(_) => HostsTable::default(),
     }
 }
 
 /// Loads a one-shot snapshot of the current operating system's DNS
-/// configuration, hosts table, and unhandled-policy indicators.
+/// configuration and hosts table.
 ///
 /// # Errors
 ///
@@ -488,21 +453,23 @@ options ndots:5
         let snap = assemble_unix_snapshot(resolv, hosts, Some(nss));
         assert_eq!(
             snap.config.name_servers,
-            vec![NameServer::udp("127.0.0.53:53".parse().unwrap())]
+            vec![NameServer::udp("127.0.0.53:53".parse().unwrap()).unwrap()]
         );
         assert_eq!(
             snap.config.options.lookup_order,
             vec![LookupSource::Files, LookupSource::Dns]
         );
-        assert!(snap.unhandled_policy.systemd_resolved_nss);
-        assert!(snap.unhandled_policy.systemd_resolved_stub);
-        assert!(!snap.unhandled_policy.has_unhandled_policy());
+        assert!(snap.hosts.lookup("localhost", 80).is_some());
 
-        // Flat resolv.conf bypassing systemd-resolved stub flags unhandled policy.
-        let flat = assemble_unix_snapshot("nameserver 8.8.8.8\n", HostsTable::default(), Some(nss));
-        assert!(flat.unhandled_policy.systemd_resolved_nss);
-        assert!(!flat.unhandled_policy.systemd_resolved_stub);
-        assert!(flat.unhandled_policy.has_unhandled_policy());
+        let dns_first = assemble_unix_snapshot(
+            "nameserver 8.8.8.8\n",
+            HostsTable::default(),
+            Some("hosts: resolve [!UNAVAIL=return] files\n"),
+        );
+        assert_eq!(
+            dns_first.config.options.lookup_order,
+            vec![LookupSource::Dns, LookupSource::Files]
+        );
     }
 
     #[test]
@@ -510,13 +477,12 @@ options ndots:5
         let snap = assemble_unix_snapshot(
             "lookup bind file\nnameserver 1.1.1.1\n",
             HostsTable::default(),
-            None,
+            Some("hosts: files dns\n"),
         );
         assert_eq!(
             snap.config.options.lookup_order,
             vec![LookupSource::Dns, LookupSource::Files]
         );
-        assert!(!snap.unhandled_policy.has_unhandled_policy());
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
