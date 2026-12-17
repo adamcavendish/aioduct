@@ -66,6 +66,8 @@ pub use channel::{
 
 #[cfg(not(target_arch = "wasm32"))]
 mod original_data;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use original_data::OriginalDataBody;
 
 #[cfg(not(feature = "precise-timing"))]
 pub use coarsetime::Instant;
@@ -412,7 +414,27 @@ pub enum ConnectionObservationEvent<'a> {
 }
 
 /// A connection-level observation owned by the pool/connection layer.
-pub trait ConnectionObservation: 'static {
+///
+/// Implementations must be `Send + Sync + 'static` so connection lifecycles
+/// can be observed uniformly across multi-threaded (`SendMode`) and
+/// single-threaded (`LocalMode`) runtimes without thread-local registries.
+///
+/// ```compile_fail,E0277
+/// use std::rc::Rc;
+/// use aioduct::ConnectionObservation;
+///
+/// struct NonSendConn(Rc<()>);
+/// impl ConnectionObservation for NonSendConn {}
+/// ```
+///
+/// ```compile_fail,E0277
+/// use std::cell::Cell;
+/// use aioduct::ConnectionObservation;
+///
+/// struct NonSyncConn(Cell<u64>);
+/// impl ConnectionObservation for NonSyncConn {}
+/// ```
+pub trait ConnectionObservation: Send + Sync + 'static {
     /// Reports one low-frequency physical connection fact.
     fn on_connection(&self, _event: &ConnectionObservationEvent<'_>) {}
 }
@@ -425,19 +447,36 @@ mod host;
 pub(crate) mod transport;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use connection_owner::{
-    ConnectAttemptObserver, ConnectionObservationOwner, EligibilityChange, EstablishmentReceiver,
-    LocalConnectionObservationOwner,
+    ConnectAttemptObserver, ConnectionObservationOwner, EligibilityChange,
 };
 #[cfg(feature = "wasi-p2")]
 pub(crate) use host::HostRequestObservation;
 
 /// A request-level observation created by [`Observer::begin`].
 ///
+/// Implementations must be `Send + Sync + 'static` so observation handles are
+/// shared uniformly across `SendMode`, `LocalMode`, and `wasi-p2` runtimes.
 /// Callback methods are synchronous and receive `&self`. Exporters, queues,
 /// locking, and fan-out remain the observer implementation's responsibility.
 /// Aioduct releases its internal locks before calling these methods. Panics
 /// propagate normally; callbacks should be short and non-blocking.
-pub trait RequestObservation: 'static {
+///
+/// ```compile_fail,E0277
+/// use std::rc::Rc;
+/// use aioduct::RequestObservation;
+///
+/// struct NonSendReq(Rc<()>);
+/// impl RequestObservation for NonSendReq {}
+/// ```
+///
+/// ```compile_fail,E0277
+/// use std::cell::Cell;
+/// use aioduct::RequestObservation;
+///
+/// struct NonSyncReq(Cell<u64>);
+/// impl RequestObservation for NonSyncReq {}
+/// ```
+pub trait RequestObservation: Send + Sync + 'static {
     /// Reports the logical request start when `Interest::REQUEST_START` is set.
     fn on_request_start(&self, _event: &RequestStart<'_>) {}
 
@@ -779,9 +818,90 @@ pub enum ResponseBodyEvent<'a> {
 /// The client/engine selects this type with a default [`NoopObserver`]. The
 /// associated context and observation types stay attached to the observer;
 /// they do not become additional public response or stream type parameters.
-pub trait Observer: 'static {
+///
+/// Implementations must be `Send + Sync + 'static` (with `Context: Send + 'static`)
+/// so observation handles are shared uniformly across `SendMode`, `LocalMode`,
+/// and `wasi-p2` runtimes.
+///
+/// Non-`Send`, non-`Sync`, or non-`Send`-context implementations are rejected at
+/// compile time, while `Send + !Sync` contexts (such as [`std::cell::Cell`]) are
+/// accepted because contexts are moved once into [`Observer::begin`]:
+///
+/// ```compile_fail,E0277
+/// use std::rc::Rc;
+/// use aioduct::{Interest, NoopConnectionObservation, NoopRequestObservation, Observer, RequestInfo};
+///
+/// struct NonSendObserver(Rc<()>);
+/// impl Observer for NonSendObserver {
+///     type Context = ();
+///     type Observation = NoopRequestObservation;
+///     type ConnectionObservation = NoopConnectionObservation;
+///     fn begin(&self, _: RequestInfo<'_>, _: Option<()>) -> (Interest, Self::Observation) {
+///         (Interest::EMPTY, NoopRequestObservation)
+///     }
+///     fn begin_connection(&self) -> (Interest, Self::ConnectionObservation) {
+///         (Interest::EMPTY, NoopConnectionObservation)
+///     }
+/// }
+/// ```
+///
+/// ```compile_fail,E0277
+/// use std::cell::Cell;
+/// use aioduct::{Interest, NoopConnectionObservation, NoopRequestObservation, Observer, RequestInfo};
+///
+/// struct NonSyncObserver(Cell<u64>);
+/// impl Observer for NonSyncObserver {
+///     type Context = ();
+///     type Observation = NoopRequestObservation;
+///     type ConnectionObservation = NoopConnectionObservation;
+///     fn begin(&self, _: RequestInfo<'_>, _: Option<()>) -> (Interest, Self::Observation) {
+///         (Interest::EMPTY, NoopRequestObservation)
+///     }
+///     fn begin_connection(&self) -> (Interest, Self::ConnectionObservation) {
+///         (Interest::EMPTY, NoopConnectionObservation)
+///     }
+/// }
+/// ```
+///
+/// ```compile_fail,E0277
+/// use std::rc::Rc;
+/// use aioduct::{Interest, NoopConnectionObservation, NoopRequestObservation, Observer, RequestInfo};
+///
+/// struct NonSendContextObserver;
+/// impl Observer for NonSendContextObserver {
+///     type Context = Rc<()>;
+///     type Observation = NoopRequestObservation;
+///     type ConnectionObservation = NoopConnectionObservation;
+///     fn begin(&self, _: RequestInfo<'_>, _: Option<Rc<()>>) -> (Interest, Self::Observation) {
+///         (Interest::EMPTY, NoopRequestObservation)
+///     }
+///     fn begin_connection(&self) -> (Interest, Self::ConnectionObservation) {
+///         (Interest::EMPTY, NoopConnectionObservation)
+///     }
+/// }
+/// ```
+///
+/// ```
+/// use std::cell::Cell;
+/// use aioduct::{Interest, NoopConnectionObservation, NoopRequestObservation, Observer, RequestInfo};
+///
+/// struct SendNonSyncContextObserver;
+/// impl Observer for SendNonSyncContextObserver {
+///     type Context = Cell<u64>;
+///     type Observation = NoopRequestObservation;
+///     type ConnectionObservation = NoopConnectionObservation;
+///     fn begin(&self, _: RequestInfo<'_>, ctx: Option<Cell<u64>>) -> (Interest, Self::Observation) {
+///         let _ = ctx.map(Cell::into_inner);
+///         (Interest::EMPTY, NoopRequestObservation)
+///     }
+///     fn begin_connection(&self) -> (Interest, Self::ConnectionObservation) {
+///         (Interest::EMPTY, NoopConnectionObservation)
+///     }
+/// }
+/// ```
+pub trait Observer: Send + Sync + 'static {
     /// Per-request context supplied by the caller before execution.
-    type Context: 'static;
+    type Context: Send + 'static;
     /// Request-level observation state owned by aioduct after `begin`.
     type Observation: RequestObservation;
     /// Connection-level observation state owned by aioduct's pool/connection
@@ -849,8 +969,6 @@ impl Observer for NoopObserver {
 mod continuation;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use continuation::{
-    AcquisitionPhases, AttemptDiagnostics, AttemptDispatchObserver, AttemptExecutionObserver,
-    AttemptRetryObserver, AttemptStartObserver, LocalAttemptObserver,
-    LocalRequestObservationHandle, NoopAttemptStartObserver, RequestAttemptCounter,
-    SendAttemptObserver, SendRequestObservationHandle,
+    AcquisitionPhases, AttemptDispatchObserver, AttemptExecutionObserver, AttemptObserver,
+    RequestAttemptCounter, RequestObservationHandle,
 };

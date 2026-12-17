@@ -8,7 +8,7 @@ use futures_channel::oneshot;
 use crate::error::AioductError;
 use crate::mode::{
     ExecutionMode, LocalMode, SendMode,
-    sealed::{LocalChannelSlot, LocalUpgradeIo, SendChannelSlot, SendUpgradeIo},
+    sealed::{LocalUpgradeIo, SendUpgradeIo},
 };
 use crate::pool::ActiveStreamPermit;
 use crate::response::{Response, ResponseBody};
@@ -16,17 +16,21 @@ use crate::runtime::RuntimePoll;
 use crate::runtime::task_group::{CloseOnDrop, TaskGroup};
 
 use super::managed::{ManagedIo, closed};
-use super::observation::{Channel, Handoff, HandoffMetadata, Receiver};
+use super::observation::{Handoff, HandoffMetadata};
 use super::{PendingUpgrade, RawUpgraded, UpgradeIo, Upgraded};
 
-fn start_upgrade_handoff<M: ExecutionMode, R: Receiver>(
+fn start_upgrade_handoff<M: ExecutionMode>(
     response: &mut http::Response<ResponseBody<M>>,
-    receiver: impl FnOnce(&ResponseBody<M>) -> Option<R>,
-) -> Option<Handoff<R>> {
+) -> Option<Handoff> {
     response
         .extensions_mut()
         .remove::<HandoffMetadata>()
-        .and_then(|metadata| receiver(response.body()).map(|rx| Handoff::start(rx, metadata)))
+        .and_then(|metadata| {
+            response
+                .body()
+                .channel_receiver()
+                .map(|rx| Handoff::start(rx, metadata))
+        })
 }
 
 //= references/rfc/rfc9110.txt#section-15.2.2
@@ -36,11 +40,10 @@ fn start_upgrade_handoff<M: ExecutionMode, R: Receiver>(
 //# application protocol being used on this connection.  The server MUST
 //# generate an Upgrade header field in the response that indicates which
 //# protocol(s) will be in effect after this response.
-fn finish_upgrade_handoff<M: ExecutionMode, R: Receiver>(
+fn finish_upgrade_handoff<M: ExecutionMode>(
     response: &mut http::Response<ResponseBody<M>>,
-    mut handoff: Option<Handoff<R>>,
+    mut handoff: Option<Handoff>,
     result: Result<RawUpgraded<M>, AioductError>,
-    wrap_channel: impl FnOnce(Option<Box<Channel<R>>>) -> M::Channel,
 ) -> Result<Upgraded<M>, AioductError> {
     let upgraded = match result {
         Ok(upgraded) => upgraded,
@@ -64,7 +67,7 @@ fn finish_upgrade_handoff<M: ExecutionMode, R: Receiver>(
     let continuation = handoff.and_then(Handoff::succeeded);
     Ok(Upgraded {
         inner: upgraded,
-        continuation: wrap_channel(continuation),
+        continuation,
     })
 }
 
@@ -192,7 +195,7 @@ impl Upgraded<SendMode> {
     fn new(inner: hyper::upgrade::Upgraded) -> Self {
         Self {
             inner: RawUpgraded::<SendMode>::from_hyper(inner, None),
-            continuation: SendChannelSlot(None),
+            continuation: None,
         }
     }
 }
@@ -207,7 +210,7 @@ pub(crate) async fn on_upgrade(
     response: &mut http::Response<ResponseBody>,
     pending: Option<PendingUpgrade>,
 ) -> Result<Upgraded, AioductError> {
-    let handoff = start_upgrade_handoff(response, ResponseBody::<SendMode>::channel_receiver);
+    let handoff = start_upgrade_handoff(response);
     let result = match pending {
         Some(PendingUpgrade::H1Send(pending)) => pending.claim().await,
         Some(PendingUpgrade::H1Local(..)) => Err(AioductError::Unsupported(
@@ -222,7 +225,7 @@ pub(crate) async fn on_upgrade(
             .map(|io| RawUpgraded::<SendMode>::from_hyper(io, None))
             .map_err(|source| AioductError::Other(Box::new(source))),
     };
-    finish_upgrade_handoff(response, handoff, result, SendChannelSlot)
+    finish_upgrade_handoff(response, handoff, result)
 }
 
 // ── LocalMode (RuntimeLocal) ─────────────────────────────────────────────────
@@ -386,7 +389,7 @@ impl Upgraded<LocalMode> {
     ) -> Self {
         Self {
             inner: RawUpgraded::<LocalMode>::new(io, read_buf),
-            continuation: LocalChannelSlot(None),
+            continuation: None,
         }
     }
 }
@@ -395,7 +398,7 @@ pub(crate) async fn on_upgrade_local(
     response: &mut http::Response<ResponseBody<LocalMode>>,
     pending: Option<PendingUpgrade>,
 ) -> Result<Upgraded<LocalMode>, AioductError> {
-    let handoff = start_upgrade_handoff(response, ResponseBody::<LocalMode>::channel_receiver);
+    let handoff = start_upgrade_handoff(response);
     let result = match pending {
         Some(PendingUpgrade::H1Local(pending, close)) => pending.claim(close).await,
         Some(PendingUpgrade::H1Send(pending)) => pending
@@ -418,7 +421,7 @@ pub(crate) async fn on_upgrade_local(
         }
         None => Err(AioductError::Other("no upgrade handle available".into())),
     };
-    finish_upgrade_handoff(response, handoff, result, LocalChannelSlot)
+    finish_upgrade_handoff(response, handoff, result)
 }
 
 #[cfg(all(test, feature = "tokio"))]

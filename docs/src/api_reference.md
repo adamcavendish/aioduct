@@ -818,7 +818,11 @@ let bytes = response.bytes().await?;
 
 Observation is enabled by default, including when context is absent.
 `.disable_observation()` on a request skips `begin`; returning `Interest::EMPTY`
-from `begin` creates no continuation. Original DATA summaries are opt-in and
+from `begin` creates no continuation. `Observer`, `RequestObservation`, and
+`ConnectionObservation` require `Send + Sync + 'static` (and `Observer::Context`
+requires `Send + 'static`) across `SendMode`, `LocalMode`, and `wasi-p2` so
+observation handles are shared uniformly without mode-specific registries.
+Original DATA summaries are opt-in and
 do not enable per-chunk callbacks. The finish event follows actual body
 completion, error, abandonment, or successful channel handoff, not merely
 receipt of headers. Callbacks are synchronous, receive `&self`, and run outside

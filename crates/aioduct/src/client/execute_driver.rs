@@ -7,7 +7,7 @@ use http::{HeaderMap, Method, Uri, Version};
 use crate::body::RequestBody;
 use crate::error::AioductError;
 use crate::mode::LocalMode;
-use crate::observer::{LocalAttemptObserver, Observer, RequestAttemptCounter, SendAttemptObserver};
+use crate::observer::{AttemptObserver, Observer, RequestAttemptCounter};
 use crate::pool::ProtocolHint;
 use crate::runtime::{ConnectorLocal, ConnectorSend, RuntimeLocal, RuntimePoll};
 
@@ -20,11 +20,7 @@ use super::{
 
 // ── SendMode (RuntimePoll + ConnectorSend) ───────────────────────────────────
 
-impl<R: RuntimePoll, C: ConnectorSend, O> HttpEngineSend<R, C, O>
-where
-    O: Observer + Send + Sync + 'static,
-    O::ConnectionObservation: Send + Sync,
-{
+impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn execute_send(
         &self,
@@ -44,7 +40,7 @@ where
         original_fragment: Option<String>,
         finalized_request: Option<&Mutex<FinalizedRequestState>>,
         counter: Option<&RequestAttemptCounter>,
-        attempt_observer: Option<&SendAttemptObserver>,
+        attempt_observer: Option<&AttemptObserver>,
     ) -> Result<PendingResponse, AioductError> {
         let mut machine = ExecuteMachine::new(
             &self.core,
@@ -64,10 +60,9 @@ where
                 original_fragment,
                 finalized_request,
                 counter,
-            },
-            ExecuteMode::Send {
                 observer_extension: attempt_observer.cloned(),
             },
+            ExecuteMode::Send,
         );
         let mut event = ExecuteEvent::Start;
 
@@ -129,10 +124,7 @@ where
 
 // ── LocalMode (RuntimeLocal + ConnectorLocal) ────────────────────────────────
 
-impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O> HttpEngineLocal<R, C, O>
-where
-    O: Observer + 'static,
-{
+impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> HttpEngineLocal<R, C, O> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn execute_local(
         &self,
@@ -152,7 +144,7 @@ where
         original_fragment: Option<String>,
         finalized_request: Option<&Mutex<FinalizedRequestState>>,
         counter: Option<&RequestAttemptCounter>,
-        attempt_observer: Option<&LocalAttemptObserver>,
+        attempt_observer: Option<&AttemptObserver>,
     ) -> Result<PendingResponse<LocalMode>, AioductError> {
         let mut machine = ExecuteMachine::<_, LocalMode>::new(
             &self.core,
@@ -172,6 +164,7 @@ where
                 original_fragment,
                 finalized_request,
                 counter,
+                observer_extension: attempt_observer.cloned(),
             },
             ExecuteMode::Local,
         );
@@ -208,7 +201,7 @@ where
                             protocol_hint,
                             true,
                             body_replayability,
-                            attempt_observer.cloned(),
+                            attempt_observer,
                         )
                         .await;
                     event = ExecuteEvent::Dispatched(result);

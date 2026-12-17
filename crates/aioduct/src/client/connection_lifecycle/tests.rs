@@ -385,13 +385,7 @@ async fn bytes_sent_uses_content_length_header_for_streaming_body() {
         .unwrap();
 
     let uri: http::Uri = "http://example.com/upload".parse().unwrap();
-    let _ = Core::send_on_connection::<crate::mode::SendMode, _>(
-        &mut pooled,
-        request,
-        uri,
-        crate::observer::NoopAttemptStartObserver,
-    )
-    .await;
+    let _ = Core::send_on_connection::<crate::mode::SendMode>(&mut pooled, request, uri).await;
 
     assert_eq!(
         pooled.bytes_sent(),

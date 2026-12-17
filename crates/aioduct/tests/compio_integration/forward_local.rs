@@ -1,6 +1,5 @@
-use std::cell::RefCell;
 use std::io::Write;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 use super::{
     BodyExt, Bytes, CONTENT_DIGEST, CompioClient, Duration, Full, Infallible, MessageSignatureBase,
@@ -1636,10 +1635,10 @@ fn test_compio_forward_local_client_timeout() {
 #[test]
 fn test_compio_forward_on_response_replacing_with_observed_response_completes_both_observers() {
     struct LocalRecorder {
-        reasons: Rc<RefCell<Vec<&'static str>>>,
+        reasons: Arc<Mutex<Vec<&'static str>>>,
     }
 
-    struct LocalObs(Rc<RefCell<Vec<&'static str>>>);
+    struct LocalObs(Arc<Mutex<Vec<&'static str>>>);
 
     impl aioduct::Observer for LocalRecorder {
         type Context = ();
@@ -1666,7 +1665,7 @@ fn test_compio_forward_on_response_replacing_with_observed_response_completes_bo
 
     impl aioduct::RequestObservation for LocalObs {
         fn on_response_headers(&self, _: &aioduct::ResponseHeaders) {
-            self.0.borrow_mut().push("headers");
+            self.0.lock().unwrap().push("headers");
         }
 
         fn on_response_body(&self, event: &aioduct::ResponseBodyEvent<'_>) {
@@ -1677,7 +1676,7 @@ fn test_compio_forward_on_response_replacing_with_observed_response_completes_bo
                 aioduct::ResponseBodyEvent::HandedOff { .. } => "body-handed-off",
                 _ => "body-other",
             };
-            self.0.borrow_mut().push(label);
+            self.0.lock().unwrap().push(label);
         }
 
         fn on_request_finish(&self, event: &aioduct::RequestFinish<'_>) {
@@ -1689,7 +1688,7 @@ fn test_compio_forward_on_response_replacing_with_observed_response_completes_bo
                 | aioduct::RequestFinishReason::HandedOff => "other",
                 _ => "other",
             };
-            self.0.borrow_mut().push(label);
+            self.0.lock().unwrap().push(label);
         }
     }
 
@@ -1703,8 +1702,8 @@ fn test_compio_forward_on_response_replacing_with_observed_response_completes_bo
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let replacement_reasons = Rc::new(RefCell::new(Vec::new()));
-        let forward_reasons = Rc::new(RefCell::new(Vec::new()));
+        let replacement_reasons = Arc::new(Mutex::new(Vec::new()));
+        let forward_reasons = Arc::new(Mutex::new(Vec::new()));
 
         let replacement_client = CompioClient::builder()
             .observer(LocalRecorder {
@@ -1741,11 +1740,11 @@ fn test_compio_forward_on_response_replacing_with_observed_response_completes_bo
 
         assert_eq!(response.text().await.unwrap(), "replacement-local-body");
         assert_eq!(
-            *replacement_reasons.borrow(),
+            *replacement_reasons.lock().unwrap(),
             vec!["headers", "body-ended", "ended"]
         );
         assert_eq!(
-            *forward_reasons.borrow(),
+            *forward_reasons.lock().unwrap(),
             vec!["headers", "body-ended", "ended"]
         );
     });
@@ -1842,10 +1841,10 @@ fn test_compio_forward_read_timeout_and_existing_content_digest() {
 #[test]
 fn test_compio_forward_read_timeout_reports_body_and_request_failure() {
     struct LocalRecorder {
-        events: Rc<RefCell<Vec<&'static str>>>,
+        events: Arc<Mutex<Vec<&'static str>>>,
     }
 
-    struct LocalObs(Rc<RefCell<Vec<&'static str>>>);
+    struct LocalObs(Arc<Mutex<Vec<&'static str>>>);
 
     impl aioduct::Observer for LocalRecorder {
         type Context = ();
@@ -1872,7 +1871,7 @@ fn test_compio_forward_read_timeout_reports_body_and_request_failure() {
 
     impl aioduct::RequestObservation for LocalObs {
         fn on_response_headers(&self, _: &aioduct::ResponseHeaders) {
-            self.0.borrow_mut().push("headers");
+            self.0.lock().unwrap().push("headers");
         }
 
         fn on_response_body(&self, event: &aioduct::ResponseBodyEvent<'_>) {
@@ -1887,7 +1886,7 @@ fn test_compio_forward_read_timeout_reports_body_and_request_failure() {
                 aioduct::ResponseBodyEvent::HandedOff { .. } => "body-handed-off",
                 _ => panic!("unexpected forward response body event: {event:?}"),
             };
-            self.0.borrow_mut().push(label);
+            self.0.lock().unwrap().push(label);
         }
 
         fn on_request_finish(&self, event: &aioduct::RequestFinish<'_>) {
@@ -1902,7 +1901,7 @@ fn test_compio_forward_read_timeout_reports_body_and_request_failure() {
                 aioduct::RequestFinishReason::Failed { .. } => "failed",
                 _ => panic!("unexpected forward finish reason: {:?}", event.reason),
             };
-            self.0.borrow_mut().push(label);
+            self.0.lock().unwrap().push(label);
         }
     }
 
@@ -1921,7 +1920,7 @@ fn test_compio_forward_read_timeout_reports_body_and_request_failure() {
     });
 
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let events = Rc::new(RefCell::new(Vec::new()));
+        let events = Arc::new(Mutex::new(Vec::new()));
         let client = CompioClient::builder()
             .observer(LocalRecorder {
                 events: events.clone(),
@@ -1952,7 +1951,7 @@ fn test_compio_forward_read_timeout_reports_body_and_request_failure() {
         );
 
         assert_eq!(
-            *events.borrow(),
+            *events.lock().unwrap(),
             vec!["headers", "body-failed-read-timeout", "failed-read-timeout"]
         );
     });

@@ -157,6 +157,7 @@ fn base_input<'a>(method: Method, uri: &str) -> ExecuteInput<'a> {
         original_fragment: None,
         finalized_request: None,
         counter: None,
+        observer_extension: None,
     }
 }
 
@@ -410,9 +411,7 @@ fn execute_machine_304_revalidation_merges_headers_and_freshens_cache_entry() {
     let mut machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
         &core,
         base_input(Method::GET, "http://example.com/freshen-machine"),
-        ExecuteMode::Send {
-            observer_extension: None,
-        },
+        ExecuteMode::Send,
     );
     assert!(matches!(
         machine.step(ExecuteEvent::Start, &observer),
@@ -446,9 +445,7 @@ fn execute_machine_304_revalidation_merges_headers_and_freshens_cache_entry() {
     let mut next_machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
         &core,
         base_input(Method::GET, "http://example.com/freshen-machine"),
-        ExecuteMode::Send {
-            observer_extension: None,
-        },
+        ExecuteMode::Send,
     );
     match next_machine.step(ExecuteEvent::Start, &observer) {
         ExecuteAction::Finish(Ok(pending)) => {
@@ -825,13 +822,8 @@ fn execute_machine_send_mode_attaches_rejected_alias_and_refunds_unsubmitted_ret
         let mut input = base_input(Method::GET, "https://example.com/alias");
         input.finalized_request = Some(&finalized);
         input.counter = Some(&counter);
-        let mut machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
-            &core,
-            input,
-            ExecuteMode::Send {
-                observer_extension: None,
-            },
-        );
+        let mut machine =
+            ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input, ExecuteMode::Send);
         assert!(matches!(
             machine.step(ExecuteEvent::Start, &observer),
             ExecuteAction::Dispatch(_)
@@ -854,13 +846,8 @@ fn execute_machine_send_mode_attaches_rejected_alias_and_refunds_unsubmitted_ret
         let mut input = base_input(Method::GET, "https://example.com/alias");
         input.finalized_request = Some(&finalized);
         input.counter = Some(&counter);
-        let mut machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
-            &core,
-            input,
-            ExecuteMode::Send {
-                observer_extension: None,
-            },
-        );
+        let mut machine =
+            ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input, ExecuteMode::Send);
         let dispatch = match machine.step(ExecuteEvent::Start, &observer) {
             ExecuteAction::Dispatch(dispatch) => dispatch,
             other => panic!("expected Dispatch, got {}", action_name(&other)),
@@ -1171,13 +1158,8 @@ fn execute_machine_error_transitions_for_signing_digest_drain_dispatch_and_recov
     {
         let mut input = base_input(Method::GET, "https://example.com/expired-recovery");
         input.finalized_request = Some(&finalized);
-        let mut machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
-            &core,
-            input,
-            ExecuteMode::Send {
-                observer_extension: None,
-            },
-        );
+        let mut machine =
+            ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input, ExecuteMode::Send);
         assert!(matches!(
             machine.step(ExecuteEvent::Start, &observer),
             ExecuteAction::Dispatch(_)
@@ -1193,13 +1175,8 @@ fn execute_machine_error_transitions_for_signing_digest_drain_dispatch_and_recov
     let mut input = base_input(Method::GET, "https://example.com/expired-recovery");
     input.finalized_request = Some(&finalized);
     input.timeouts = AttemptTimeouts::new(None, Some(Duration::ZERO));
-    let mut machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
-        &core,
-        input,
-        ExecuteMode::Send {
-            observer_extension: None,
-        },
-    );
+    let mut machine =
+        ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input, ExecuteMode::Send);
     assert!(matches!(
         machine.step(ExecuteEvent::Start, &observer),
         ExecuteAction::Finish(Err(AioductError::Timeout))
@@ -1315,13 +1292,8 @@ fn execute_machine_terminal_error_releases_retry_token_immediately_in_step() {
     {
         let mut input = base_input(Method::GET, "https://example.com/expired-token");
         input.finalized_request = Some(&finalized);
-        let mut machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
-            &core,
-            input,
-            ExecuteMode::Send {
-                observer_extension: None,
-            },
-        );
+        let mut machine =
+            ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input, ExecuteMode::Send);
         assert!(matches!(
             machine.step(ExecuteEvent::Start, &observer),
             ExecuteAction::Dispatch(_)
@@ -1340,13 +1312,8 @@ fn execute_machine_terminal_error_releases_retry_token_immediately_in_step() {
     let mut input = base_input(Method::GET, "https://example.com/expired-token");
     input.finalized_request = Some(&finalized);
     input.timeouts = AttemptTimeouts::new(None, Some(Duration::ZERO));
-    let mut machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
-        &core,
-        input,
-        ExecuteMode::Send {
-            observer_extension: None,
-        },
-    );
+    let mut machine =
+        ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input, ExecuteMode::Send);
     assert!(matches!(
         machine.step(ExecuteEvent::Start, &observer),
         ExecuteAction::Finish(Err(AioductError::Timeout))
@@ -2155,13 +2122,8 @@ fn execute_machine_signing_prepare_error_send_deadline_symmetry_redirect_error_a
     ));
     let mut input = base_input(Method::GET, "https://example.com/send-sign");
     input.finalized_request = Some(&finalized);
-    let mut machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
-        &core,
-        input,
-        ExecuteMode::Send {
-            observer_extension: None,
-        },
-    );
+    let mut machine =
+        ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input, ExecuteMode::Send);
     let sig = match machine.step(ExecuteEvent::Start, &observer) {
         ExecuteAction::SignRequest(action) => {
             assert!(
@@ -2188,13 +2150,8 @@ fn execute_machine_signing_prepare_error_send_deadline_symmetry_redirect_error_a
         Some((attempt, Arc::new(RejectedAlias::for_test("alt.example"))));
     let mut recovery_input = base_input(Method::GET, "https://example.com/send-sign");
     recovery_input.finalized_request = Some(&finalized);
-    let mut recovery_machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
-        &core,
-        recovery_input,
-        ExecuteMode::Send {
-            observer_extension: None,
-        },
-    );
+    let mut recovery_machine =
+        ExecuteMachine::<_, crate::mode::SendMode>::new(&core, recovery_input, ExecuteMode::Send);
     assert!(matches!(
         recovery_machine.step(ExecuteEvent::Start, &observer),
         ExecuteAction::SignRequest(action) if action.deadline.is_some()
@@ -2438,13 +2395,8 @@ fn execute_machine_coalesced_retry_dispatch_is_cleared_across_redirect() {
     // Attempt 0 records a finalized snapshot.
     let mut input0 = base_input(Method::GET, "https://example.com/hop0");
     input0.finalized_request = Some(&finalized);
-    let mut machine0 = ExecuteMachine::<_, crate::mode::SendMode>::new(
-        &core,
-        input0,
-        ExecuteMode::Send {
-            observer_extension: None,
-        },
-    );
+    let mut machine0 =
+        ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input0, ExecuteMode::Send);
     assert!(matches!(
         machine0.step(ExecuteEvent::Start, &observer),
         ExecuteAction::Dispatch(_)
@@ -2461,13 +2413,8 @@ fn execute_machine_coalesced_retry_dispatch_is_cleared_across_redirect() {
 
     let mut input1 = base_input(Method::GET, "https://example.com/hop0");
     input1.finalized_request = Some(&finalized);
-    let mut machine1 = ExecuteMachine::<_, crate::mode::SendMode>::new(
-        &core,
-        input1,
-        ExecuteMode::Send {
-            observer_extension: None,
-        },
-    );
+    let mut machine1 =
+        ExecuteMachine::<_, crate::mode::SendMode>::new(&core, input1, ExecuteMode::Send);
     let hop0 = match machine1.step(ExecuteEvent::Start, &observer) {
         ExecuteAction::Dispatch(dispatch) => dispatch,
         other => panic!("expected coalesced Dispatch, got {}", action_name(&other)),

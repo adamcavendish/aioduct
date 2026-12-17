@@ -8,7 +8,7 @@ use http_body::{Body, Frame, SizeHint};
 
 pin_project_lite::pin_project! {
     /// Counts original DATA before decoding, without clocks or callbacks.
-    pub(super) struct OriginalDataBody<B> {
+    pub struct OriginalDataBody<B> {
         #[pin]
         inner: B,
         total: u64,

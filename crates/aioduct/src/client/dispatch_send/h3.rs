@@ -8,10 +8,7 @@ use super::{ConnectionDeadline, DirectRoute, HttpEngineCore};
 use crate::AioductError;
 use crate::body::BoxBodySend;
 use crate::h3_transport::{self, DialTarget, Endpoints, H3Acquisition};
-use crate::observer::{
-    ConnectionAcquisitionPhase, ConnectionObservationOwner, EstablishmentReceiver,
-    SendAttemptObserver,
-};
+use crate::observer::{AttemptObserver, ConnectionAcquisitionPhase, ConnectionObservationOwner};
 use crate::pool::{ActiveReservation, DialCandidates, PoolKey, PooledConnection};
 use crate::runtime::RuntimePoll;
 use crate::timeout::race_deadline;
@@ -24,10 +21,10 @@ pub(super) struct Dial<'a> {
     addrs: &'a [SocketAddr],
     advertised: bool,
     deadline: ConnectionDeadline,
-    observer: Option<&'a SendAttemptObserver>,
+    observer: Option<&'a AttemptObserver>,
 }
 
-impl DirectRoute<'_, SendAttemptObserver> {
+impl DirectRoute<'_> {
     pub(super) fn prepare_h3_dial<'a>(
         &'a self,
         key: &'a PoolKey,
@@ -59,7 +56,7 @@ impl HttpEngineCore<BoxBodySend> {
     ) -> Result<Option<H3Acquisition>, AioductError> {
         let establishment = observation
             .as_ref()
-            .and_then(EstablishmentReceiver::establishment_scope);
+            .and_then(ConnectionObservationOwner::establishment_scope);
         let mut phase = dial
             .observer
             .and_then(|o| o.acquisition_scope(ConnectionAcquisitionPhase::QuicConnect));

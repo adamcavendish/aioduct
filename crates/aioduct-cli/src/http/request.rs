@@ -29,10 +29,7 @@ fn apply_headers<'a, O>(
     mut req: RequestBuilder<'a, TokioRuntime, TcpConnector, O>,
 ) -> RequestBuilder<'a, TokioRuntime, TcpConnector, O>
 where
-    O: aioduct::Observer + Send + Sync,
-    O::Context: Send,
-    O::Observation: Send + Sync,
-    O::ConnectionObservation: Send + Sync,
+    O: aioduct::Observer,
 {
     if cli.compressed {
         req = req.header(
@@ -66,10 +63,7 @@ fn apply_auth<'a, O>(
     mut req: RequestBuilder<'a, TokioRuntime, TcpConnector, O>,
 ) -> RequestBuilder<'a, TokioRuntime, TcpConnector, O>
 where
-    O: aioduct::Observer + Send + Sync,
-    O::Context: Send,
-    O::Observation: Send + Sync,
-    O::ConnectionObservation: Send + Sync,
+    O: aioduct::Observer,
 {
     if let Some(ref user_str) = cli.user {
         let (user, pass) = match user_str.split_once(':') {
@@ -91,10 +85,7 @@ fn apply_body<'a, O>(
     mut req: RequestBuilder<'a, TokioRuntime, TcpConnector, O>,
 ) -> Result<RequestBuilder<'a, TokioRuntime, TcpConnector, O>, aioduct::AioductError>
 where
-    O: aioduct::Observer + Send + Sync,
-    O::Context: Send,
-    O::Observation: Send + Sync,
-    O::ConnectionObservation: Send + Sync,
+    O: aioduct::Observer,
 {
     if let Some(ref data) = cli.data {
         let body = if let Some(path) = data.strip_prefix('@') {

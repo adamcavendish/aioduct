@@ -682,17 +682,12 @@ mod tests {
                         .map_err(|never| match never {}),
                 ))
                 .unwrap();
-            let mut send = Box::pin(
-                HttpEngineCore::<BoxBodySend>::try_send_on_pooled_connection::<
-                    crate::mode::SendMode,
-                    _,
-                >(
-                    &mut pooled,
-                    request,
-                    uri,
-                    crate::observer::NoopAttemptStartObserver,
-                ),
-            );
+            let mut send =
+                Box::pin(
+                    HttpEngineCore::<BoxBodySend>::try_send_on_pooled_connection::<
+                        crate::mode::SendMode,
+                    >(&mut pooled, request, uri),
+                );
             assert!(futures_util::poll!(&mut send).is_pending());
             assert!(token.dispatch.is_submitted());
             drop(driver); // Hyper returns the enqueued request without opening a stream.

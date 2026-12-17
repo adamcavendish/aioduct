@@ -7,7 +7,6 @@ use smol::channel;
 
 use super::*;
 use crate::client::AttemptTimeouts;
-use crate::observer::SendAttemptObserver;
 use crate::pool::{TcpAdmission, TcpReuse};
 #[cfg(feature = "tokio")]
 use crate::runtime::TokioRuntime;
@@ -81,7 +80,7 @@ async fn dial<R: RuntimeCompletion, B: 'static>(
     );
     let mut deadline = AttemptTimeouts::new(Some(Duration::from_secs(5)), None).start_connection();
     core.pool
-        .acquire_tcp::<R, SendAttemptObserver>(
+        .acquire_tcp::<R>(
             &key,
             TcpReuse::Member {
                 selected: &member,

@@ -33,7 +33,7 @@ use crate::h3_transport::{
     Endpoints, H3Acquisition, H3ReplayEvidence, permits_tcp_fallback, replay_evidence,
 };
 use crate::mode::SendMode;
-use crate::observer::{self, EstablishmentReceiver};
+use crate::observer::{self, AttemptObserver, Observer};
 use crate::pool::{PoolKey, PooledConnection, ProtocolHint, TcpAdmission, TcpReuse};
 use crate::response::Response;
 use crate::runtime::{ConnectorSend, RuntimePoll};
@@ -43,7 +43,7 @@ use crate::timeout::{FirstByte, UploadProgress};
 
 fn observe_request_source(
     request: Request<BoxBodySend>,
-    observer: Option<&crate::observer::SendAttemptObserver>,
+    observer: Option<&AttemptObserver>,
 ) -> Request<BoxBodySend> {
     match observer.filter(|observer| observer.request_body_enabled()) {
         Some(observer) => {
@@ -53,11 +53,7 @@ fn observe_request_source(
     }
 }
 
-impl<R: RuntimePoll, C: ConnectorSend, O> HttpEngineSend<R, C, O>
-where
-    O: crate::observer::Observer + Send + Sync + 'static,
-    O::ConnectionObservation: Send + Sync,
-{
+impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn execute_single_with_hint_send(
         &self,
@@ -71,13 +67,9 @@ where
         force_addr: Option<std::net::SocketAddr>,
         sign_stale_retries: bool,
         body_replayability: BodyReplayability,
-        attempt_observer: Option<&crate::observer::SendAttemptObserver>,
+        attempt_observer: Option<&AttemptObserver>,
     ) -> Result<Response, AioductError> {
-        HttpEngineCore::<BoxBodySend>::start_observed_attempt(
-            &mut request,
-            original_uri,
-            &crate::observer::NoopAttemptStartObserver,
-        );
+        HttpEngineCore::<BoxBodySend>::start_observed_attempt(&mut request, original_uri);
         request = observe_request_source(request, attempt_observer);
         if let Some(ref limiter) = self.core.rate_limiter {
             let admission = attempt_observer.and_then(|observer| observer.rate_limit());
@@ -159,16 +151,12 @@ where
         head: ReplayableRequestHead,
         body: &Option<Bytes>,
         original_uri: &Uri,
-        attempt_observer: Option<&observer::SendAttemptObserver>,
+        attempt_observer: Option<&AttemptObserver>,
         sign: bool,
         deadline: DispatchDeadline,
     ) -> Result<Request<BoxBodySend>, AioductError> {
         let mut request = replay_request::<SendMode>(head, body);
-        HttpEngineCore::<BoxBodySend>::start_observed_attempt(
-            &mut request,
-            original_uri,
-            &crate::observer::NoopAttemptStartObserver,
-        );
+        HttpEngineCore::<BoxBodySend>::start_observed_attempt(&mut request, original_uri);
         request = observe_request_source(request, attempt_observer);
         if sign
             && let Some(signature) = self
@@ -187,7 +175,7 @@ where
         &self,
         conn: &PooledConnection<BoxBodySend>,
         key: &crate::pool::PoolKey,
-        attempt_observer: Option<&observer::SendAttemptObserver>,
+        attempt_observer: Option<&AttemptObserver>,
     ) -> bool {
         let coalesced = conn.is_coalesced_for(key);
         if coalesced {
@@ -216,7 +204,7 @@ where
         force_addr: Option<std::net::SocketAddr>,
         sign_stale_retries: bool,
         body_replayability: BodyReplayability,
-        attempt_observer: Option<&crate::observer::SendAttemptObserver>,
+        attempt_observer: Option<&AttemptObserver>,
         stale_replay_budget: &mut StaleReplayBudget,
     ) -> Result<DispatchOutcome<BoxBodySend>, AioductError> {
         let fresh_connection_required = request
@@ -472,7 +460,7 @@ where
                     let lookup = if reuse { tcp_reuse } else { TcpReuse::Fresh };
                     self.core
                         .pool
-                        .acquire_tcp::<R, _>(key, lookup, deadline, attempt_observer)
+                        .acquire_tcp::<R>(key, lookup, deadline, attempt_observer)
                         .await
                         .map(Some)
                 } else {
@@ -866,7 +854,7 @@ where
                     None => {
                         self.core
                             .pool
-                            .acquire_fresh_dial::<R, _>(
+                            .acquire_fresh_dial::<R>(
                                 &pool_key,
                                 &mut connection_deadline,
                                 attempt_observer,
@@ -1193,7 +1181,7 @@ where
                 None if wait_h1 || admit_h2 => {
                     self.core
                         .pool
-                        .acquire_fresh_dial::<R, _>(
+                        .acquire_fresh_dial::<R>(
                             &pool_key,
                             &mut connection_deadline,
                             attempt_observer,
@@ -1392,12 +1380,7 @@ where
             write_timeout,
         );
         #[cfg(not(all(feature = "http3", feature = "rustls")))]
-        let fut = HttpEngineCore::send_on_connection(
-            conn,
-            request,
-            original_uri,
-            crate::observer::NoopAttemptStartObserver,
-        );
+        let fut = HttpEngineCore::send_on_connection(conn, request, original_uri);
         #[cfg(all(feature = "http3", feature = "rustls"))]
         let fut = crate::alt_svc::RequestTime::measure(measure_tcp, R::now, fut);
         UploadProgress::watch::<R, _, _>(upload, fut).await
@@ -1431,12 +1414,7 @@ where
             write_timeout,
         );
         #[cfg(not(all(feature = "http3", feature = "rustls")))]
-        let future = HttpEngineCore::try_send_on_pooled_connection(
-            conn,
-            request,
-            original_uri,
-            crate::observer::NoopAttemptStartObserver,
-        );
+        let future = HttpEngineCore::try_send_on_pooled_connection(conn, request, original_uri);
         #[cfg(all(feature = "http3", feature = "rustls"))]
         let future = crate::alt_svc::RequestTime::measure(measure_tcp, R::now, future);
         let result = UploadProgress::watch::<R, _, _>(upload, future).await;

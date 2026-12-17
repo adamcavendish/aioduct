@@ -61,7 +61,7 @@ async fn observed(
         facts,
     });
     connection.metrics = Arc::new(super::super::connection::ConnectionMetrics::new(
-        crate::observer::ConnectionObservationOwner::send(&provider),
+        crate::observer::ConnectionObservationOwner::new(&provider),
     ));
     connection.observe_established();
     connection
@@ -146,7 +146,7 @@ async fn retiring_one_sender_preserves_other_transports_and_their_observers() {
             facts,
         });
         connection.metrics = Arc::new(super::super::connection::ConnectionMetrics::new(
-            crate::observer::ConnectionObservationOwner::send(&provider),
+            crate::observer::ConnectionObservationOwner::new(&provider),
         ));
         connection.sans = vec!["shared.example".into()].into();
         connection.observe_established();

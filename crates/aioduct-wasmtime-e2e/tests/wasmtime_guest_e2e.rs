@@ -119,10 +119,7 @@ async fn run_guest_with_observer<O>(
     observer: O,
 ) -> Result<(std::net::SocketAddr, GuestRunOutput), Box<dyn std::error::Error>>
 where
-    O: aioduct::Observer + Send + Sync,
-    O::Context: Send,
-    O::Observation: Send + Sync,
-    O::ConnectionObservation: Send + Sync,
+    O: aioduct::Observer,
 {
     let (addr, server) = demo_server().await?;
     let origin = format!("http://{addr}");
@@ -179,10 +176,7 @@ fn test_host<O>(
     observer: O,
 ) -> Result<WasiHttpHost, Box<dyn std::error::Error>>
 where
-    O: aioduct::Observer + Send + Sync,
-    O::Context: Send,
-    O::Observation: Send + Sync,
-    O::ConnectionObservation: Send + Sync,
+    O: aioduct::Observer,
 {
     let builder = WasiHttpHost::builder().policy(policy);
     #[cfg(feature = "tokio")]

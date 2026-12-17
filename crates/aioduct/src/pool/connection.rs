@@ -15,9 +15,7 @@ use super::scheduler::PoolMember;
 /// share the `Arc` (each H1 handle owns its own).
 pub(crate) struct ConnectionMetrics {
     association: std::sync::OnceLock<crate::observer::ConnectionAssociation>,
-    pub(crate) observation: Option<crate::observer::ConnectionObservationOwner>,
-    local_observation: std::sync::OnceLock<crate::observer::ConnectionAssociation>,
-    local_interest: AtomicU32,
+    observation: Option<crate::observer::ConnectionObservationOwner>,
     pub(crate) requests_served: AtomicU32,
     pub(crate) bytes_sent: AtomicU64,
     pub(crate) bytes_received: AtomicU64,
@@ -33,8 +31,6 @@ impl ConnectionMetrics {
         Self {
             association: std::sync::OnceLock::new(),
             observation,
-            local_observation: std::sync::OnceLock::new(),
-            local_interest: AtomicU32::new(0),
             requests_served: AtomicU32::new(0),
             bytes_sent: AtomicU64::new(0),
             bytes_received: AtomicU64::new(0),
@@ -47,33 +43,15 @@ impl ConnectionMetrics {
             .get_or_init(crate::observer::ConnectionAssociation::allocate)
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn set_local_observation(
-        &self,
-        connection: crate::observer::ConnectionAssociation,
-        observation: crate::observer::LocalConnectionObservationOwner,
-    ) {
-        let _ = self.association.set(connection);
-        let _ = self.local_observation.set(connection);
-        self.local_interest
-            .store(observation.interest().bits(), Ordering::Relaxed);
-        observation.register(connection);
-    }
-
     fn interested_in(&self, interest: crate::observer::Interest) -> bool {
         self.observation
             .as_ref()
             .is_some_and(|owner| owner.interest().intersects(interest))
-            || self.local_interest.load(Ordering::Relaxed) & interest.bits() != 0
     }
 
     fn emit(&self, event: &crate::observer::ConnectionObservationEvent<'_>) {
         if let Some(owner) = self.observation.as_ref() {
             owner.emit(event);
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(connection) = self.local_observation.get().copied() {
-            crate::observer::LocalConnectionObservationOwner::emit_registered(connection, event);
         }
     }
 
@@ -97,14 +75,6 @@ impl ConnectionMetrics {
         {
             self.observation.take();
         }
-        if let Some(connection) = self.local_observation.get().copied()
-            && self.local_interest.load(Ordering::Relaxed)
-                & crate::observer::Interest::CONNECTION_LIFECYCLE.bits()
-                == 0
-        {
-            crate::observer::LocalConnectionObservationOwner::unregister(connection);
-            self.local_interest.store(0, Ordering::Relaxed);
-        }
     }
 
     pub(crate) fn observe_closed(&self, error: Option<crate::error::AioductError>) {
@@ -113,8 +83,6 @@ impl ConnectionMetrics {
         }
         if let Some(owner) = self.observation.as_ref() {
             owner.closed(error);
-        } else if let Some(connection) = self.local_observation.get().copied() {
-            crate::observer::LocalConnectionObservationOwner::close_registered(connection, error);
         }
     }
 
@@ -125,20 +93,9 @@ impl ConnectionMetrics {
         if !self.interested_in(crate::observer::Interest::CONNECTION_LIFECYCLE) {
             return None;
         }
-        if let Some(owner) = &self.observation {
-            owner.reserve_eligibility(reusable)
-        } else {
-            self.local_observation.get().copied().and_then(|connection| crate::observer::LocalConnectionObservationOwner::reserve_registered_eligibility(connection, reusable))
-        }
-    }
-}
-
-impl Drop for ConnectionMetrics {
-    fn drop(&mut self) {
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(connection) = self.local_observation.get().copied() {
-            crate::observer::LocalConnectionObservationOwner::unregister(connection);
-        }
+        self.observation
+            .as_ref()
+            .and_then(|owner| owner.reserve_eligibility(reusable))
     }
 }
 

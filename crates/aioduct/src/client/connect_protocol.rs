@@ -14,11 +14,10 @@ use rustls::pki_types::CertificateDer;
 
 use crate::error::AioductError;
 use crate::http2::Http2Config;
-use crate::observer::{
-    ConnectionAssociation, ConnectionObservationOwner, LocalConnectionObservationOwner,
-};
 #[cfg(feature = "rustls")]
-use crate::observer::{ConnectionEstablishmentPhase, EstablishmentReceiver};
+use crate::observer::ConnectionEstablishmentPhase;
+use crate::observer::ConnectionObservationOwner;
+#[cfg(feature = "rustls")]
 use crate::pool::PooledConnection;
 #[cfg(any(feature = "rustls", test))]
 use crate::pool::ProtocolHint;
@@ -26,61 +25,8 @@ use crate::runtime::task_group::TaskGroup;
 #[cfg(feature = "rustls")]
 use crate::tls::{AlpnProtocol, RustlsConnector, TlsInfo, TlsStream};
 
-/// Uniform observation hooks for `SendMode` and `LocalMode` connection owners.
-trait ProtocolObservation {
-    #[cfg(feature = "rustls")]
-    fn emit_tls_phase_started(&self);
-    #[cfg(feature = "rustls")]
-    fn emit_tls_phase_completed(&self);
-    fn establishment_failed(&self, error: &AioductError);
-}
-
-impl ProtocolObservation for ConnectionObservationOwner {
-    #[cfg(feature = "rustls")]
-    fn emit_tls_phase_started(&self) {
-        EstablishmentReceiver::emit_establishment_phase_started(
-            self,
-            ConnectionEstablishmentPhase::TlsHandshake,
-        );
-    }
-
-    #[cfg(feature = "rustls")]
-    fn emit_tls_phase_completed(&self) {
-        EstablishmentReceiver::emit_establishment_phase_completed(
-            self,
-            ConnectionEstablishmentPhase::TlsHandshake,
-        );
-    }
-
-    fn establishment_failed(&self, error: &AioductError) {
-        Self::establishment_failed(self, error);
-    }
-}
-
-impl ProtocolObservation for LocalConnectionObservationOwner {
-    #[cfg(feature = "rustls")]
-    fn emit_tls_phase_started(&self) {
-        EstablishmentReceiver::emit_establishment_phase_started(
-            self,
-            ConnectionEstablishmentPhase::TlsHandshake,
-        );
-    }
-
-    #[cfg(feature = "rustls")]
-    fn emit_tls_phase_completed(&self) {
-        EstablishmentReceiver::emit_establishment_phase_completed(
-            self,
-            ConnectionEstablishmentPhase::TlsHandshake,
-        );
-    }
-
-    fn establishment_failed(&self, error: &AioductError) {
-        Self::establishment_failed(self, error);
-    }
-}
-
-fn fail_establishment<O: ProtocolObservation>(
-    observation: Option<&O>,
+fn fail_establishment(
+    observation: Option<&ConnectionObservationOwner>,
     error: AioductError,
 ) -> AioductError {
     if let Some(observation) = observation {
@@ -89,9 +35,9 @@ fn fail_establishment<O: ProtocolObservation>(
     error
 }
 
-async fn fail_group_establishment<O: ProtocolObservation>(
+async fn fail_group_establishment(
     group: &TaskGroup,
-    observation: Option<&O>,
+    observation: Option<&ConnectionObservationOwner>,
     error: AioductError,
 ) -> AioductError {
     group.close();
@@ -105,19 +51,6 @@ fn configure_h2_builder<E: Clone>(executor: E, http2: Option<&Http2Config>) -> h
         h2.apply(&mut builder);
     }
     builder
-}
-
-fn attach_local_observation<B>(
-    pooled: &mut PooledConnection<B>,
-    observation: Option<LocalConnectionObservationOwner>,
-) {
-    if let Some(observation) = observation {
-        let connection = ConnectionAssociation::allocate();
-        pooled
-            .metrics
-            .set_local_observation(connection, observation);
-        pooled.observe_established();
-    }
 }
 
 /// Returns the explicit ALPN protocol override required by `protocol_hint`, or
@@ -154,10 +87,10 @@ struct CompletedTlsHandshake {
 }
 
 #[cfg(feature = "rustls")]
-fn prepare_tls_connector<O: ProtocolObservation>(
+fn prepare_tls_connector(
     tls: Option<&RustlsConnector>,
     protocol_hint: ProtocolHint,
-    observation: Option<&O>,
+    observation: Option<&ConnectionObservationOwner>,
 ) -> Result<RustlsConnector, AioductError> {
     let mut connector = tls
         .ok_or_else(|| {
@@ -213,13 +146,13 @@ fn peer_chain_capture_policy(
 }
 
 #[cfg(feature = "rustls")]
-fn finish_tls_handshake<S, O: ProtocolObservation>(
+fn finish_tls_handshake<S>(
     tls_stream: &TlsStream<S>,
     host: &str,
     protocol_hint: ProtocolHint,
     tls_duration: Duration,
     peer_chain_capture: PeerChainCapture,
-    observation: Option<&O>,
+    observation: Option<&ConnectionObservationOwner>,
 ) -> Result<CompletedTlsHandshake, AioductError> {
     #[cfg(not(feature = "tracing"))]
     let _ = host;
@@ -238,7 +171,7 @@ fn finish_tls_handshake<S, O: ProtocolObservation>(
         .map_err(|error| fail_establishment(observation, error))?;
 
     if let Some(observation) = observation {
-        observation.emit_tls_phase_completed();
+        observation.emit_establishment_phase_completed(ConnectionEstablishmentPhase::TlsHandshake);
     }
 
     let tls_info = Arc::new(tls_stream.tls_info());
@@ -269,7 +202,7 @@ fn attach_tls_metadata<B>(pooled: &mut PooledConnection<B>, completed: Completed
 }
 
 #[cfg(not(feature = "rustls"))]
-fn fail_tls_feature_missing<O: ProtocolObservation>(observation: Option<&O>) -> AioductError {
+fn fail_tls_feature_missing(observation: Option<&ConnectionObservationOwner>) -> AioductError {
     fail_establishment(
         observation,
         AioductError::Tls("HTTPS requires the `rustls` TLS backend feature".into()),

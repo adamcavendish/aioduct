@@ -92,7 +92,6 @@ async fn checkout_with_different_key_returns_none() {
 #[cfg(all(feature = "http3", feature = "rustls"))]
 #[tokio::test]
 async fn version_fallback_rechecks_h1_returned_between_lookup_and_admission() {
-    use crate::observer::SendAttemptObserver;
     use crate::runtime::tokio_rt::TcpConnector;
 
     let (addr, _, tcp) = aioduct_test_server::tls::tls_h1_server(&[b"http/1.1"]).await;
@@ -122,7 +121,7 @@ async fn version_fallback_rechecks_h1_returned_between_lookup_and_admission() {
         .await
         .unwrap();
         let admitted = pool
-            .acquire_tcp::<TokioRuntime, SendAttemptObserver>(
+            .acquire_tcp::<TokioRuntime>(
                 &h1,
                 reuse,
                 &mut crate::client::AttemptTimeouts::default().start_connection(),

@@ -262,7 +262,7 @@ pub struct HttpEngine<R, C, O = crate::observer::NoopObserver, M: ExecutionMode 
     discovery: Option<Arc<discovery::Discovery<M::BoxBody, M::DiscoveryAnswers>>>,
     h1_returns: M::H1Returns,
     pub(crate) connector: C,
-    pub(crate) observer: M::ObserverHandle<O>,
+    pub(crate) observer: Arc<O>,
     #[cfg(feature = "tower")]
     pub(crate) tower_connector: Option<M::TowerConnectorSlot>,
     pub(crate) _phantom: PhantomData<R>,

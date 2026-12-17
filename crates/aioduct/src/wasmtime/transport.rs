@@ -130,10 +130,7 @@ impl<R, C, O> WasiHostTransport for crate::HttpEngine<R, C, O, crate::SendMode>
 where
     R: crate::RuntimePoll,
     C: crate::ConnectorSend,
-    O: crate::observer::Observer + Send + Sync,
-    O::Context: Send,
-    O::Observation: Send + Sync,
-    O::ConnectionObservation: Send + Sync,
+    O: crate::observer::Observer,
 {
     fn forward_wasi_http(
         &self,

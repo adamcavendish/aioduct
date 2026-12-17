@@ -13,8 +13,7 @@ use crate::message_signatures::{
 };
 use crate::mode::{LocalMode, SendMode};
 use crate::observer::{
-    LocalRequestObservationHandle, Observer, RequestInfo, ResponseInfo, ResponseSource,
-    SendRequestObservationHandle,
+    Observer, RequestInfo, RequestObservationHandle, ResponseInfo, ResponseSource,
 };
 use crate::response::{Response, ResponseBody};
 use crate::runtime::time::DeadlineSleep;
@@ -67,10 +66,7 @@ where
 
 impl<'a, R: RuntimePoll, C: ConnectorSend, B, O> ForwardBuilder<'a, R, C, B, O, SendMode>
 where
-    O: Observer + Send + Sync,
-    O::Context: Send,
-    O::Observation: Send + Sync,
-    O::ConnectionObservation: Send + Sync,
+    O: Observer,
     B: Body<Data = Bytes> + Send + 'static,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
@@ -106,7 +102,7 @@ where
         let mut observation = if observation_disabled {
             None
         } else {
-            SendRequestObservationHandle::new(
+            RequestObservationHandle::new(
                 &*client.observer,
                 RequestInfo {
                     method: &request_method,
@@ -198,7 +194,7 @@ where
         };
         if let Some(observation) = &mut observation {
             let awaiting_handoff = is_forward_awaiting_handoff(&request_method, resp.status());
-            observation.attach_to_send_response(&mut resp, awaiting_handoff);
+            observation.attach_to_response(&mut resp, awaiting_handoff);
         }
 
         Ok(resp)
@@ -277,7 +273,7 @@ where
         let mut observation = if observation_disabled {
             None
         } else {
-            LocalRequestObservationHandle::new(
+            RequestObservationHandle::new(
                 &*client.observer,
                 RequestInfo {
                     method: &request_method,
@@ -294,6 +290,9 @@ where
             .and_then(|observation| observation.attempt_counter())
         {
             request.extensions_mut().insert(counter);
+        }
+        if let Some(observer) = &attempt_observer {
+            request.extensions_mut().insert(observer.clone());
         }
         let response_observer = observation
             .as_ref()
@@ -320,7 +319,7 @@ where
                 protocol_hint,
                 sign_final_request,
                 body_replayability,
-                attempt_observer.clone(),
+                attempt_observer.as_ref(),
             ));
             let execution = match &first_byte {
                 Some(clock) => race_deadline(dispatch.as_mut(), clock.expired::<R>())
@@ -369,7 +368,7 @@ where
         };
         if let Some(observation) = &mut observation {
             let awaiting_handoff = is_forward_awaiting_handoff(&request_method, resp.status());
-            observation.attach_to_local_response(&mut resp, awaiting_handoff);
+            observation.attach_to_response(&mut resp, awaiting_handoff);
         }
         Ok(resp)
     }

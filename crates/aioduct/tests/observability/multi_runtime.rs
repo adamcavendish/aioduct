@@ -130,6 +130,7 @@ impl RequestObservation for ContextObserver {
 enum ForwardEvent {
     Begin(Method, String),
     RequestStart,
+    AttemptStarted(u64),
     RequestBodyEnded(Option<u64>),
     RequestBodyFailed,
     ResponseHeaders(StatusCode),
@@ -169,6 +170,7 @@ impl Observer for ForwardObserver {
         ));
         (
             Interest::REQUEST_START
+                | Interest::ATTEMPT
                 | Interest::REQUEST_BODY
                 | Interest::RESPONSE_HEADERS
                 | Interest::RESPONSE_BODY
@@ -185,6 +187,12 @@ impl Observer for ForwardObserver {
 impl RequestObservation for ForwardObserver {
     fn on_request_start(&self, _event: &RequestStart<'_>) {
         self.push(ForwardEvent::RequestStart);
+    }
+
+    fn on_attempt(&self, event: &aioduct::AttemptEvent<'_>) {
+        if let aioduct::AttemptEvent::Started { attempt, .. } = event {
+            self.push(ForwardEvent::AttemptStarted(*attempt));
+        }
     }
 
     fn on_request_body(&self, event: &RequestBodyEvent<'_>) {
@@ -741,6 +749,14 @@ macro_rules! observability_contract {
                         assert_eq!(
                             before_body
                                 .iter()
+                                .filter(|event| **event == ForwardEvent::AttemptStarted(1))
+                                .count(),
+                            1,
+                            "forward should emit AttemptStarted(1) before body read: {before_body:?}"
+                        );
+                        assert_eq!(
+                            before_body
+                                .iter()
                                 .filter(|event| **event == ForwardEvent::ResponseHeaders(StatusCode::OK))
                                 .count(),
                             1,
@@ -830,6 +846,10 @@ macro_rules! observability_contract {
                             .iter()
                             .position(|event| *event == ForwardEvent::RequestStart)
                             .unwrap();
+                        let attempt_pos = after_body
+                            .iter()
+                            .position(|event| *event == ForwardEvent::AttemptStarted(1))
+                            .unwrap();
                         let headers_pos = after_body
                             .iter()
                             .position(|event| *event == ForwardEvent::ResponseHeaders(StatusCode::OK))
@@ -845,8 +865,12 @@ macro_rules! observability_contract {
 
                         assert!(begin_pos < start_pos, "Begin must precede RequestStart: {after_body:?}");
                         assert!(
-                            start_pos < headers_pos,
-                            "RequestStart must precede ResponseHeaders: {after_body:?}"
+                            start_pos < attempt_pos,
+                            "RequestStart must precede AttemptStarted: {after_body:?}"
+                        );
+                        assert!(
+                            attempt_pos < headers_pos,
+                            "AttemptStarted must precede ResponseHeaders: {after_body:?}"
                         );
                         assert!(
                             headers_pos < body_end_pos,

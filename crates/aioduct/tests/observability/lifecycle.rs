@@ -1310,13 +1310,11 @@ async fn encoded_data_completion_does_not_finish_an_unconfirmed_decoder() {
 
 #[cfg(feature = "compio")]
 #[test]
-fn local_observation_accepts_non_send_state_and_fixed_response() {
-    use std::cell::RefCell;
+fn local_observation_reports_fixed_response_with_context() {
     use std::io::{Read, Write};
-    use std::rc::Rc;
-    struct LocalObserver(Rc<RefCell<Vec<Reason>>>);
-    impl Observer for LocalObserver {
-        type Context = Rc<()>;
+    struct ContextObserver(Arc<Mutex<Vec<Reason>>>);
+    impl Observer for ContextObserver {
+        type Context = Arc<()>;
         type Observation = Self;
         type ConnectionObservation = aioduct::NoopConnectionObservation;
         fn begin_connection(&self) -> (Interest, Self::ConnectionObservation) {
@@ -1328,11 +1326,11 @@ fn local_observation_accepts_non_send_state_and_fixed_response() {
         }
     }
 
-    impl RequestObservation for LocalObserver {
+    impl RequestObservation for ContextObserver {
         fn on_request_finish(&self, event: &RequestFinish<'_>) {
             assert_eq!(event.attempt_count, 1);
             assert!(matches!(event.reason, RequestFinishReason::Ended));
-            self.0.borrow_mut().push(Reason::Ended);
+            self.0.lock().unwrap().push(Reason::Ended);
         }
     }
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1349,23 +1347,23 @@ fn local_observation_accepts_non_send_state_and_fixed_response() {
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nlocal")
             .unwrap();
     });
-    let records = Rc::new(RefCell::new(Vec::new()));
+    let records = Arc::new(Mutex::new(Vec::new()));
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let client = aioduct::CompioClient::builder()
-            .observer(LocalObserver(records.clone()))
+            .observer(ContextObserver(records.clone()))
             .build()
             .unwrap();
         let response: aioduct::Response<aioduct::ResponseBody<aioduct::LocalMode>> = client
             .get(&format!("http://{addr}/"))
             .unwrap()
-            .observation_context(Rc::new(()))
+            .observation_context(Arc::new(()))
             .send()
             .await
             .unwrap();
         assert_eq!(response.bytes().await.unwrap(), "local");
     });
     server.join().unwrap();
-    assert_eq!(*records.borrow(), vec![Reason::Ended]);
+    assert_eq!(*records.lock().unwrap(), vec![Reason::Ended]);
 }
 
 #[tokio::test]

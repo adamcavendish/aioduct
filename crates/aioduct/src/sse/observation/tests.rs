@@ -1,8 +1,8 @@
 use crate::error::AioductError;
 use crate::observer::{
-    Interest, LocalRequestObservationHandle, NoopConnectionObservation, Observer, RequestFinish,
-    RequestFinishReason, RequestInfo, RequestObservation, ResponseInfo, ResponseSource,
-    ResponseSseEvent, SendRequestObservationHandle, SseStatisticsSnapshot,
+    Interest, NoopConnectionObservation, Observer, RequestFinish, RequestFinishReason, RequestInfo,
+    RequestObservation, RequestObservationHandle, ResponseInfo, ResponseSource, ResponseSseEvent,
+    SseStatisticsSnapshot,
 };
 use crate::sse::SseEvent;
 use crate::traits::SseStreamExt;
@@ -147,7 +147,7 @@ fn send(
     let (mut response, polls) = response::<crate::mode::SendMode>(steps);
     let method = http::Method::GET;
     let uri = "http://localhost/".parse().unwrap();
-    let mut handle = SendRequestObservationHandle::new(
+    let mut handle = RequestObservationHandle::new(
         recorder,
         RequestInfo {
             method: &method,
@@ -161,7 +161,7 @@ fn send(
         version: Some(http::Version::HTTP_11),
         source: ResponseSource::Transport,
     });
-    handle.attach_to_send_response(&mut response, false);
+    handle.attach_to_response(&mut response, false);
     drop(handle);
     (response.into_sse_stream(), polls)
 }
@@ -176,7 +176,7 @@ fn local(
     let (mut response, polls) = response::<crate::mode::LocalMode>(steps);
     let method = http::Method::GET;
     let uri = "http://localhost/".parse().unwrap();
-    let mut handle = LocalRequestObservationHandle::new(
+    let mut handle = RequestObservationHandle::new(
         recorder,
         RequestInfo {
             method: &method,
@@ -190,7 +190,7 @@ fn local(
         version: Some(http::Version::HTTP_11),
         source: ResponseSource::Transport,
     });
-    handle.attach_to_local_response(&mut response, false);
+    handle.attach_to_response(&mut response, false);
     drop(handle);
     (response.into_sse_stream(), polls)
 }
@@ -519,7 +519,7 @@ fn http_only_observer_preserves_http_lifecycle_without_sse_events_in_both_modes(
             if is_local {
                 let (mut resp, _) =
                     response::<crate::mode::LocalMode>([Step::Data(b"data: one\n\n")]);
-                let mut handle = LocalRequestObservationHandle::new(
+                let mut handle = RequestObservationHandle::new(
                     &observer,
                     RequestInfo {
                         method: &method,
@@ -533,7 +533,7 @@ fn http_only_observer_preserves_http_lifecycle_without_sse_events_in_both_modes(
                     version: Some(http::Version::HTTP_11),
                     source: ResponseSource::Transport,
                 });
-                handle.attach_to_local_response(&mut resp, false);
+                handle.attach_to_response(&mut resp, false);
                 drop(handle);
 
                 let mut stream = resp.into_sse_stream();
@@ -547,7 +547,7 @@ fn http_only_observer_preserves_http_lifecycle_without_sse_events_in_both_modes(
             } else {
                 let (mut resp, _) =
                     response::<crate::mode::SendMode>([Step::Data(b"data: one\n\n")]);
-                let mut handle = SendRequestObservationHandle::new(
+                let mut handle = RequestObservationHandle::new(
                     &observer,
                     RequestInfo {
                         method: &method,
@@ -561,7 +561,7 @@ fn http_only_observer_preserves_http_lifecycle_without_sse_events_in_both_modes(
                     version: Some(http::Version::HTTP_11),
                     source: ResponseSource::Transport,
                 });
-                handle.attach_to_send_response(&mut resp, false);
+                handle.attach_to_response(&mut resp, false);
                 drop(handle);
 
                 let mut stream = resp.into_sse_stream();
@@ -641,7 +641,7 @@ fn sse_started_callback_panic_emits_http_abandoned_without_sse_abandonment() {
             if is_local {
                 let (mut resp, _) =
                     response::<crate::mode::LocalMode>([Step::Data(b"data: x\n\n")]);
-                let mut handle = LocalRequestObservationHandle::new(
+                let mut handle = RequestObservationHandle::new(
                     &observer,
                     RequestInfo {
                         method: &method,
@@ -655,12 +655,12 @@ fn sse_started_callback_panic_emits_http_abandoned_without_sse_abandonment() {
                     version: Some(http::Version::HTTP_11),
                     source: ResponseSource::Transport,
                 });
-                handle.attach_to_local_response(&mut resp, false);
+                handle.attach_to_response(&mut resp, false);
                 drop(handle);
                 let _ = resp.into_sse_stream();
             } else {
                 let (mut resp, _) = response::<crate::mode::SendMode>([Step::Data(b"data: x\n\n")]);
-                let mut handle = SendRequestObservationHandle::new(
+                let mut handle = RequestObservationHandle::new(
                     &observer,
                     RequestInfo {
                         method: &method,
@@ -674,7 +674,7 @@ fn sse_started_callback_panic_emits_http_abandoned_without_sse_abandonment() {
                     version: Some(http::Version::HTTP_11),
                     source: ResponseSource::Transport,
                 });
-                handle.attach_to_send_response(&mut resp, false);
+                handle.attach_to_response(&mut resp, false);
                 drop(handle);
                 let _ = resp.into_sse_stream();
             }

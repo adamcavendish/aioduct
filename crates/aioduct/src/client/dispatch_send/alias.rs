@@ -3,7 +3,7 @@
 use super::{ConnectionDeadline, HttpEngineCore};
 use crate::body::BoxBodySend;
 use crate::error::AioductError;
-use crate::observer::SendAttemptObserver;
+use crate::observer::AttemptObserver;
 use crate::pool::{AliasAdmission, AliasResolution, AliasRoute, TcpAdmission};
 use crate::runtime::RuntimePoll;
 use std::net::SocketAddr;
@@ -15,7 +15,7 @@ pub(super) async fn acquire<R: RuntimePoll>(
     route: AliasRoute<'_>,
     bounded: bool,
     deadline: &mut ConnectionDeadline,
-    observer: Option<&SendAttemptObserver>,
+    observer: Option<&AttemptObserver>,
     lookup: impl Future<Output = Result<Vec<SocketAddr>, AioductError>>,
     resolved: &mut Option<Result<Vec<SocketAddr>, AioductError>>,
 ) -> Result<Option<TcpAdmission<BoxBodySend>>, AioductError> {
@@ -67,7 +67,7 @@ pub(super) async fn acquire<R: RuntimePoll>(
     }
     let mut started = existing;
     let admission = pool
-        .acquire_routed::<R, _>(
+        .acquire_routed::<R>(
             route.target,
             true,
             deadline,

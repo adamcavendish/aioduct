@@ -909,7 +909,7 @@ async fn establishment_only_state_is_released_before_returning_pooled_response()
 
 #[cfg(feature = "compio")]
 #[test]
-fn local_establishment_only_state_is_not_retained_in_the_registry() {
+fn local_establishment_only_state_is_released_before_returning_pooled_response() {
     let server = tokio::runtime::Runtime::new().unwrap();
     let address = {
         let _entered = server.enter();

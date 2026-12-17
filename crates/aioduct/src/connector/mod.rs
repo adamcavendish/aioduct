@@ -21,7 +21,7 @@ pub(crate) use driver::{
 pub struct ConnectorService<R, C, M: ExecutionMode = SendMode> {
     connector: C,
     runtime: PhantomData<fn() -> R>,
-    _mode: PhantomData<M::ObserverHandle<()>>,
+    _mode: PhantomData<M::ModeMarker>,
 }
 
 impl<R, C, M: ExecutionMode> ConnectorService<R, C, M> {

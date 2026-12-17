@@ -36,11 +36,10 @@ async fn assert_recovered_request(
             .extension(retry.clone())
             .body(test_request_body(b"one-shot-upload"))
             .unwrap();
-        let result = Core::try_send_on_pooled_connection::<crate::mode::SendMode, _>(
+        let result = Core::try_send_on_pooled_connection::<crate::mode::SendMode>(
             &mut pooled,
             request,
             uri.clone(),
-            crate::observer::NoopAttemptStartObserver,
         )
         .await;
         let recovered = match result {
@@ -69,14 +68,9 @@ async fn assert_recovered_request(
         .body(test_request_body(b"one-shot-upload"))
         .unwrap();
     // The fresh dispatch entry point also refunds an intact Hyper return.
-    Core::send_on_connection::<crate::mode::SendMode, _>(
-        &mut pooled,
-        request,
-        uri,
-        crate::observer::NoopAttemptStartObserver,
-    )
-    .await
-    .unwrap_err();
+    Core::send_on_connection::<crate::mode::SendMode>(&mut pooled, request, uri)
+        .await
+        .unwrap_err();
     assert!(!retry.is_submitted());
     assert_eq!(pooled.requests_served(), 0);
 }
@@ -114,14 +108,10 @@ async fn pooled_h1_recovery_strips_synthesized_host_and_keeps_explicit_host() {
     let request = http::Request::get("/upload")
         .body(test_request_body(b""))
         .unwrap();
-    let Err(PooledSendError::Recovered { request, .. }) =
-        Core::try_send_on_pooled_connection::<crate::mode::SendMode, _>(
-            &mut pooled,
-            request,
-            uri.clone(),
-            crate::observer::NoopAttemptStartObserver,
-        )
-        .await
+    let Err(PooledSendError::Recovered { request, .. }) = Core::try_send_on_pooled_connection::<
+        crate::mode::SendMode,
+    >(&mut pooled, request, uri.clone())
+    .await
     else {
         panic!("closed H1 sender should recover unsent request");
     };
@@ -134,13 +124,8 @@ async fn pooled_h1_recovery_strips_synthesized_host_and_keeps_explicit_host() {
         .body(test_request_body(b""))
         .unwrap();
     let Err(PooledSendError::Recovered { request, .. }) =
-        Core::try_send_on_pooled_connection::<crate::mode::SendMode, _>(
-            &mut pooled,
-            request,
-            uri,
-            crate::observer::NoopAttemptStartObserver,
-        )
-        .await
+        Core::try_send_on_pooled_connection::<crate::mode::SendMode>(&mut pooled, request, uri)
+            .await
     else {
         panic!("closed H1 sender should recover unsent request");
     };
@@ -200,13 +185,8 @@ async fn remote_h2_goaway_alone_cannot_authorize_post_replay() {
     let request = http::Request::post(uri.clone())
         .body(test_request_body(b"post"))
         .unwrap();
-    let result = Core::try_send_on_pooled_connection::<crate::mode::SendMode, _>(
-        &mut conn,
-        request,
-        uri,
-        crate::observer::NoopAttemptStartObserver,
-    )
-    .await;
+    let result =
+        Core::try_send_on_pooled_connection::<crate::mode::SendMode>(&mut conn, request, uri).await;
     assert!(
         matches!(result, Err(PooledSendError::Failed(_))),
         "the peer accepted the POST"
@@ -259,13 +239,9 @@ async fn pooled_h1_failure_after_serialization_does_not_recover_request() {
         .unwrap();
     let uri = "http://example.com/upload".parse().unwrap();
 
-    let result = Core::try_send_on_pooled_connection::<crate::mode::SendMode, _>(
-        &mut pooled,
-        request,
-        uri,
-        crate::observer::NoopAttemptStartObserver,
-    )
-    .await;
+    let result =
+        Core::try_send_on_pooled_connection::<crate::mode::SendMode>(&mut pooled, request, uri)
+            .await;
     match result {
         Err(PooledSendError::Failed(_)) => {}
         Err(PooledSendError::Recovered { .. }) => {
@@ -282,7 +258,7 @@ struct DropDispatchOnHit<D> {
     drivers: Mutex<Vec<D>>,
 }
 
-impl<D: 'static> Observer for DropDispatchOnHit<D> {
+impl<D: Send + 'static> Observer for DropDispatchOnHit<D> {
     type Context = ();
     type Observation = Self;
     type ConnectionObservation = NoopConnectionObservation;
@@ -300,7 +276,7 @@ impl<D: 'static> Observer for DropDispatchOnHit<D> {
     }
 }
 
-impl<D: 'static> RequestObservation for DropDispatchOnHit<D> {
+impl<D: Send + 'static> RequestObservation for DropDispatchOnHit<D> {
     fn on_connection_acquisition(&self, event: &ConnectionAcquisitionEvent<'_>) {
         if matches!(
             event,
@@ -314,10 +290,12 @@ impl<D: 'static> RequestObservation for DropDispatchOnHit<D> {
     }
 }
 
-async fn h1_closed_after_checkout<B>()
--> (PooledConnection<B>, DropDispatchOnHit<impl std::any::Any>)
+async fn h1_closed_after_checkout<B>() -> (
+    PooledConnection<B>,
+    DropDispatchOnHit<impl std::any::Any + Send>,
+)
 where
-    B: http_body::Body<Data = bytes::Bytes, Error = crate::AioductError> + 'static,
+    B: http_body::Body<Data = bytes::Bytes, Error = crate::AioductError> + Send + 'static,
 {
     // Make the sender ready at checkout, then drop its connection driver from
     // the checkout observer to force the readiness-to-dispatch race.
@@ -337,6 +315,110 @@ where
         drivers: Mutex::new(vec![(connection, server_io)]),
     };
     (PooledConnection::new_h1(sender), observer)
+}
+
+#[cfg(feature = "compio")]
+static NEXT_LOCAL_HIT_DRIVER_ID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+#[cfg(feature = "compio")]
+thread_local! {
+    static LOCAL_HIT_DRIVERS: std::cell::RefCell<
+        std::collections::HashMap<u64, Box<dyn std::any::Any>>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+#[cfg(feature = "compio")]
+fn take_local_hit_driver(id: u64) {
+    let driver = LOCAL_HIT_DRIVERS
+        .try_with(|drivers| drivers.borrow_mut().remove(&id))
+        .ok()
+        .flatten();
+    drop(driver);
+}
+
+#[cfg(feature = "compio")]
+#[derive(Clone, Copy)]
+struct DropLocalDispatchOnHit(u64);
+
+#[cfg(feature = "compio")]
+impl Observer for DropLocalDispatchOnHit {
+    type Context = ();
+    type Observation = Self;
+    type ConnectionObservation = NoopConnectionObservation;
+
+    fn begin(&self, _: RequestInfo<'_>, _: Option<()>) -> (Interest, Self) {
+        (Interest::CONNECTION_ACQUISITION, *self)
+    }
+
+    fn begin_connection(&self) -> (Interest, NoopConnectionObservation) {
+        (Interest::EMPTY, NoopConnectionObservation)
+    }
+}
+
+#[cfg(feature = "compio")]
+impl RequestObservation for DropLocalDispatchOnHit {
+    fn on_connection_acquisition(&self, event: &ConnectionAcquisitionEvent<'_>) {
+        if matches!(
+            event,
+            ConnectionAcquisitionEvent::PoolLookup {
+                result: PoolLookupResult::Hit,
+                ..
+            }
+        ) {
+            take_local_hit_driver(self.0);
+        }
+    }
+}
+
+#[cfg(feature = "compio")]
+#[must_use]
+struct LocalHitDriversGuard {
+    id: u64,
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+#[cfg(feature = "compio")]
+impl Drop for LocalHitDriversGuard {
+    fn drop(&mut self) {
+        take_local_hit_driver(self.id);
+    }
+}
+
+#[cfg(feature = "compio")]
+async fn h1_closed_after_checkout_local() -> (
+    PooledConnection<crate::body::BoxBodyLocal>,
+    DropLocalDispatchOnHit,
+    LocalHitDriversGuard,
+) {
+    let (client_io, server_io) = tokio::io::duplex(8192);
+    let (sender, connection) =
+        hyper::client::conn::http1::handshake::<_, crate::body::BoxBodyLocal>(TokioIo::new(
+            client_io,
+        ))
+        .await
+        .expect("h1 handshake");
+    let mut connection = Box::pin(connection);
+    std::future::poll_fn(|cx| {
+        assert!(connection.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+
+    let id = NEXT_LOCAL_HIT_DRIVER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    LOCAL_HIT_DRIVERS.with(|drivers| {
+        drivers
+            .borrow_mut()
+            .insert(id, Box::new((connection, server_io)));
+    });
+    (
+        PooledConnection::new_h1(sender),
+        DropLocalDispatchOnHit(id),
+        LocalHitDriversGuard {
+            id,
+            _not_send: std::marker::PhantomData,
+        },
+    )
 }
 
 #[tokio::test]
@@ -453,7 +535,7 @@ async fn exact_h1_recovery_dispatches_one_shot_body_fresh_once() {
         .body(body)
         .unwrap();
 
-    let observation = crate::observer::SendRequestObservationHandle::new(
+    let observation = crate::observer::RequestObservationHandle::new(
         engine.observer.as_ref(),
         RequestInfo {
             method: request.method(),

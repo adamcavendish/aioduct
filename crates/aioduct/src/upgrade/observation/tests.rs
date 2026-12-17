@@ -14,12 +14,14 @@ enum Fact {
 }
 #[derive(Clone)]
 struct Recorder(Arc<Mutex<Vec<Fact>>>, Interest);
-impl Receiver for Recorder {
-    fn interest(&self) -> Interest {
+impl BodyObserver for Recorder {
+    fn on_body_end(&self, _: crate::body::BodyEnd) {}
+
+    fn sse_interest(&self) -> Interest {
         self.1
     }
 
-    fn handoff(&self, event: &ResponseChannelHandoffEvent<'_>) {
+    fn on_response_channel_handoff(&self, event: &ResponseChannelHandoffEvent<'_>) {
         let fact = match event {
             ResponseChannelHandoffEvent::ChannelHandoffStarted { .. } => Fact::Started,
             ResponseChannelHandoffEvent::ResponseChannelHandoff {
@@ -31,7 +33,7 @@ impl Receiver for Recorder {
         self.0.lock().unwrap().push(fact);
     }
 
-    fn io(&self, event: &ChannelIoEvent<'_>) {
+    fn on_channel_io(&self, event: &ChannelIoEvent<'_>) {
         let fact = match event {
             ChannelIoEvent::ReadEof { read_bytes_so_far } => Fact::Eof(*read_bytes_so_far),
             ChannelIoEvent::WriteShutdown { write_bytes_so_far } => {
@@ -69,18 +71,20 @@ impl Receiver for Recorder {
     }
 }
 
-fn recorder(interest: Interest) -> Recorder {
-    Recorder(Arc::new(Mutex::new(Vec::new())), interest)
+fn recorder(interest: Interest) -> (Arc<Mutex<Vec<Fact>>>, Arc<dyn BodyObserver>) {
+    let facts = Arc::new(Mutex::new(Vec::new()));
+    let receiver: Arc<dyn BodyObserver> = Arc::new(Recorder(facts.clone(), interest));
+    (facts, receiver)
 }
 
 #[test]
 fn directional_state_and_bytes_are_independent_and_low_frequency() {
-    let recorder = recorder(Interest::CHANNEL_LIFECYCLE | Interest::CHANNEL_BYTES);
+    let (facts, recorder) = recorder(Interest::CHANNEL_LIFECYCLE | Interest::CHANNEL_BYTES);
     let mut channel = Channel::new(&recorder);
     channel.read(0, 0); // Zero capacity is not EOF.
     channel.read(9, 3);
     channel.written(2); // A partial write only accepts two bytes.
-    assert!(recorder.0.lock().unwrap().is_empty());
+    assert!(facts.lock().unwrap().is_empty());
     channel.shutdown();
     channel.shutdown();
     channel.read(9, 1); // The other direction remains active.
@@ -88,7 +92,7 @@ fn directional_state_and_bytes_are_independent_and_low_frequency() {
     channel.read(9, 0);
     drop(channel);
     assert_eq!(
-        *recorder.0.lock().unwrap(),
+        *facts.lock().unwrap(),
         vec![Fact::Shutdown(Some(2)), Fact::Eof(Some(4))]
     );
 }
@@ -105,11 +109,11 @@ impl std::error::Error for Marker {}
 
 #[test]
 fn original_io_error_is_borrowed_and_recoverable_without_direction_termination() {
-    let recorder = recorder(Interest::CHANNEL_LIFECYCLE | Interest::CHANNEL_BYTES);
+    let (facts, recorder) = recorder(Interest::CHANNEL_LIFECYCLE | Interest::CHANNEL_BYTES);
     let mut channel = Some(Box::new(Channel::new(&recorder)));
     let error = std::io::Error::other(Marker(7));
     let pointer = std::ptr::from_ref(error.get_ref().unwrap()) as *const () as usize;
-    let returned = io_error::<(), _>(&channel, ChannelIoOperation::Read, error).unwrap_err();
+    let returned = io_error::<()>(&channel, ChannelIoOperation::Read, error).unwrap_err();
     assert_eq!(
         std::ptr::from_ref(returned.get_ref().unwrap()) as *const () as usize,
         pointer
@@ -120,7 +124,7 @@ fn original_io_error_is_borrowed_and_recoverable_without_direction_termination()
     channel_ref.detach(ChannelDetachReason::IntoInner);
     drop(channel);
     assert_eq!(
-        *recorder.0.lock().unwrap(),
+        *facts.lock().unwrap(),
         vec![
             Fact::Error(ChannelIoOperation::Read, pointer, Some(0), Some(0)),
             Fact::Detached(
@@ -136,14 +140,14 @@ fn original_io_error_is_borrowed_and_recoverable_without_direction_termination()
 
 #[test]
 fn lifecycle_only_is_uncollected_and_drop_is_not_resource_close() {
-    let recorder = recorder(Interest::CHANNEL_LIFECYCLE);
+    let (facts, recorder) = recorder(Interest::CHANNEL_LIFECYCLE);
     let mut channel = Channel::new(&recorder);
     channel.read(3, 2);
     channel.written(1);
     channel.read(3, 0);
     drop(channel);
     assert_eq!(
-        *recorder.0.lock().unwrap(),
+        *facts.lock().unwrap(),
         vec![
             Fact::Eof(None),
             Fact::Detached(ChannelDetachReason::Dropped, true, false, None, None)
@@ -153,7 +157,7 @@ fn lifecycle_only_is_uncollected_and_drop_is_not_resource_close() {
 
 #[test]
 fn counters_saturate_without_affecting_direction_state() {
-    let recorder = recorder(Interest::CHANNEL_BYTES);
+    let (facts, recorder) = recorder(Interest::CHANNEL_BYTES);
     let mut channel = Channel::new(&recorder);
     channel.bytes = Some(Box::new((u64::MAX - 1, u64::MAX - 1)));
     channel.read(4, 4);
@@ -161,7 +165,7 @@ fn counters_saturate_without_affecting_direction_state() {
     channel.read(4, 0);
     channel.shutdown();
     assert_eq!(
-        *recorder.0.lock().unwrap(),
+        *facts.lock().unwrap(),
         vec![Fact::Eof(Some(u64::MAX)), Fact::Shutdown(Some(u64::MAX))]
     );
 }
@@ -169,7 +173,7 @@ fn counters_saturate_without_affecting_direction_state() {
 #[test]
 fn handoff_result_and_cancel_are_mutually_exclusive() {
     for result in 0..3 {
-        let recorder = recorder(Interest::RESPONSE_CHANNEL_HANDOFF);
+        let (facts, recorder) = recorder(Interest::RESPONSE_CHANNEL_HANDOFF);
         let metadata = HandoffMetadata {
             mode: ChannelHandoffMode::Http1Connect,
             protocol: None,
@@ -180,23 +184,17 @@ fn handoff_result_and_cancel_are_mutually_exclusive() {
         match result {
             0 => {
                 drop(handoff);
-                assert_eq!(
-                    *recorder.0.lock().unwrap(),
-                    vec![Fact::Started, Fact::Cancelled]
-                );
+                assert_eq!(*facts.lock().unwrap(), vec![Fact::Started, Fact::Cancelled]);
             }
             1 => {
                 handoff.failed(&AioductError::Io(std::io::Error::other(Marker(9))));
                 drop(handoff);
-                assert_eq!(
-                    *recorder.0.lock().unwrap(),
-                    vec![Fact::Started, Fact::Failed]
-                );
+                assert_eq!(*facts.lock().unwrap(), vec![Fact::Started, Fact::Failed]);
             }
             _ => {
                 assert!(handoff.succeeded().is_none());
                 assert!(matches!(
-                    recorder.0.lock().unwrap().as_slice(),
+                    facts.lock().unwrap().as_slice(),
                     [
                         Fact::Started,
                         Fact::Succeeded(ChannelHandoffMode::Http1Connect, None, _)
@@ -209,7 +207,7 @@ fn handoff_result_and_cancel_are_mutually_exclusive() {
 
 #[test]
 fn channel_lifecycle_only_does_not_require_handoff_association() {
-    let recorder = recorder(Interest::CHANNEL_LIFECYCLE);
+    let (facts, recorder) = recorder(Interest::CHANNEL_LIFECYCLE);
     let metadata = HandoffMetadata {
         mode: ChannelHandoffMode::Http2Connect,
         protocol: None,
@@ -219,9 +217,9 @@ fn channel_lifecycle_only_does_not_require_handoff_association() {
     let handoff = Handoff::start(recorder.clone(), metadata);
     let channel = handoff.succeeded().expect("channel lifecycle is selected");
     drop(channel);
-    assert_eq!(recorder.0.lock().unwrap().len(), 1);
+    assert_eq!(facts.lock().unwrap().len(), 1);
     assert!(matches!(
-        recorder.0.lock().unwrap().first(),
+        facts.lock().unwrap().first(),
         Some(Fact::Detached(
             ChannelDetachReason::Dropped,
             false,
@@ -236,19 +234,21 @@ fn channel_lifecycle_only_does_not_require_handoff_association() {
 fn terminal_callback_panic_does_not_generate_a_second_detach() {
     #[derive(Clone)]
     struct Panicking(Arc<Mutex<usize>>);
-    impl Receiver for Panicking {
-        fn interest(&self) -> Interest {
+    impl BodyObserver for Panicking {
+        fn on_body_end(&self, _: crate::body::BodyEnd) {}
+
+        fn sse_interest(&self) -> Interest {
             Interest::CHANNEL_LIFECYCLE
         }
 
-        fn handoff(&self, _: &ResponseChannelHandoffEvent<'_>) {}
-        fn io(&self, _: &ChannelIoEvent<'_>) {
+        fn on_channel_io(&self, _: &ChannelIoEvent<'_>) {
             *self.0.lock().unwrap() += 1;
             panic!("exporter panic");
         }
     }
     let calls = Arc::new(Mutex::new(0));
-    let mut channel = Channel::new(&Panicking(calls.clone()));
+    let receiver: Arc<dyn BodyObserver> = Arc::new(Panicking(calls.clone()));
+    let mut channel = Channel::new(&receiver);
     let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         channel.detach(ChannelDetachReason::IntoInner)
     }));
@@ -371,7 +371,7 @@ fn accepted_wire_modes_are_not_inferred_from_status_alone() {
 fn handoff_request_requires_both_upgrade_and_connection_upgrade() {
     use crate::observer::{
         NoopConnectionObservation, Observer, RequestInfo, RequestObservation,
-        SendRequestObservationHandle,
+        RequestObservationHandle,
     };
 
     #[derive(Clone)]
@@ -391,7 +391,7 @@ fn handoff_request_requires_both_upgrade_and_connection_upgrade() {
 
     let method = http::Method::GET;
     let uri: http::Uri = "http://localhost/ws".parse().unwrap();
-    let handle = SendRequestObservationHandle::new(
+    let handle = RequestObservationHandle::new(
         &HandoffObs,
         RequestInfo {
             method: &method,
@@ -434,12 +434,14 @@ fn handoff_start_and_succeeded_panics_do_not_emit_spurious_cancel_or_detach() {
         panic_on_succeeded: bool,
     }
 
-    impl Receiver for PanicReceiver {
-        fn interest(&self) -> Interest {
+    impl BodyObserver for PanicReceiver {
+        fn on_body_end(&self, _: crate::body::BodyEnd) {}
+
+        fn sse_interest(&self) -> Interest {
             Interest::RESPONSE_CHANNEL_HANDOFF | Interest::CHANNEL_LIFECYCLE
         }
 
-        fn handoff(&self, event: &ResponseChannelHandoffEvent<'_>) {
+        fn on_response_channel_handoff(&self, event: &ResponseChannelHandoffEvent<'_>) {
             match event {
                 ResponseChannelHandoffEvent::ChannelHandoffStarted { .. } => {
                     self.facts.lock().unwrap().push("started");
@@ -462,7 +464,7 @@ fn handoff_start_and_succeeded_panics_do_not_emit_spurious_cancel_or_detach() {
             }
         }
 
-        fn io(&self, _: &ChannelIoEvent<'_>) {
+        fn on_channel_io(&self, _: &ChannelIoEvent<'_>) {
             self.facts.lock().unwrap().push("io");
         }
     }
@@ -476,11 +478,11 @@ fn handoff_start_and_succeeded_panics_do_not_emit_spurious_cancel_or_detach() {
 
     // Panic in ChannelHandoffStarted must not emit ChannelHandoffCancelled.
     let facts = Arc::new(Mutex::new(Vec::new()));
-    let receiver = PanicReceiver {
+    let receiver: Arc<dyn BodyObserver> = Arc::new(PanicReceiver {
         facts: facts.clone(),
         panic_on_start: true,
         panic_on_succeeded: false,
-    };
+    });
     let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _ = Handoff::start(receiver, make_meta());
     }));
@@ -489,11 +491,11 @@ fn handoff_start_and_succeeded_panics_do_not_emit_spurious_cancel_or_detach() {
 
     // Panic in ResponseChannelHandoff must not emit ChannelHandoffCancelled or Detached.
     let facts = Arc::new(Mutex::new(Vec::new()));
-    let receiver = PanicReceiver {
+    let receiver: Arc<dyn BodyObserver> = Arc::new(PanicReceiver {
         facts: facts.clone(),
         panic_on_start: false,
         panic_on_succeeded: true,
-    };
+    });
     let handoff = Handoff::start(receiver, make_meta());
     let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _ = handoff.succeeded();
@@ -505,9 +507,8 @@ fn handoff_start_and_succeeded_panics_do_not_emit_spurious_cancel_or_detach() {
 #[test]
 fn response_upgrade_cancellation_and_failure_ordering_in_both_modes() {
     use crate::observer::{
-        LocalRequestObservationHandle, NoopConnectionObservation, Observer, RequestFinish,
-        RequestFinishReason, RequestInfo, RequestObservation, ResponseInfo, ResponseSource,
-        SendRequestObservationHandle,
+        NoopConnectionObservation, Observer, RequestFinish, RequestFinishReason, RequestInfo,
+        RequestObservation, RequestObservationHandle, ResponseInfo, ResponseSource,
     };
     use crate::runtime::task_group::TaskGroup;
     use crate::upgrade::{LocalH1Handoff, PendingUpgrade};
@@ -584,11 +585,14 @@ fn response_upgrade_cancellation_and_failure_ordering_in_both_modes() {
             status: http::StatusCode::SWITCHING_PROTOCOLS,
             connection: Some(ConnectionAssociation::allocate()),
         });
-        let mut resp = crate::Response::from_boxed(inner, "http://localhost/".parse().unwrap());
+        let mut resp = crate::Response::<crate::ResponseBody<crate::mode::SendMode>>::from_boxed(
+            inner,
+            "http://localhost/".parse().unwrap(),
+        );
         resp.pending_upgrade = pending.map(Box::new);
         let method = http::Method::GET;
         let uri = "http://localhost/".parse().unwrap();
-        let mut handle = SendRequestObservationHandle::new(
+        let mut handle = RequestObservationHandle::new(
             observer,
             RequestInfo {
                 method: &method,
@@ -602,7 +606,7 @@ fn response_upgrade_cancellation_and_failure_ordering_in_both_modes() {
             version: Some(http::Version::HTTP_11),
             source: ResponseSource::Transport,
         });
-        handle.attach_to_send_response(&mut resp, true);
+        handle.attach_to_response(&mut resp, true);
         drop(handle);
         resp
     };
@@ -627,7 +631,7 @@ fn response_upgrade_cancellation_and_failure_ordering_in_both_modes() {
         resp.pending_upgrade = pending.map(Box::new);
         let method = http::Method::GET;
         let uri = "http://localhost/".parse().unwrap();
-        let mut handle = LocalRequestObservationHandle::new(
+        let mut handle = RequestObservationHandle::new(
             observer,
             RequestInfo {
                 method: &method,
@@ -641,7 +645,7 @@ fn response_upgrade_cancellation_and_failure_ordering_in_both_modes() {
             version: Some(http::Version::HTTP_11),
             source: ResponseSource::Transport,
         });
-        handle.attach_to_local_response(&mut resp, true);
+        handle.attach_to_response(&mut resp, true);
         drop(handle);
         resp
     };

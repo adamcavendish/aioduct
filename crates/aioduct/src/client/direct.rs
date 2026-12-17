@@ -19,9 +19,8 @@ use crate::AioductError;
 use crate::h2c_probe::{H2cProbeKey, H2cProbeToken};
 use crate::mode::{ExecutionMode, LocalMode, SendMode};
 use crate::observer::{
-    AcquisitionPhases, AttemptDiagnostics, AttemptDispatchObserver, ConnectionAcquisitionPhase,
-    ConnectionEstablishmentPhase, EstablishmentReceiver, LocalAttemptObserver, Observer,
-    SendAttemptObserver,
+    AcquisitionPhases, AttemptObserver, ConnectionAcquisitionPhase, ConnectionEstablishmentPhase,
+    ConnectionObservationOwner, Observer,
 };
 use crate::pool::{
     ActiveReservation, BalancedDial, Candidate, DialCandidates, PoolKey, PooledConnection,
@@ -31,38 +30,24 @@ use crate::proxy::ProxyDestination;
 use crate::runtime::{ConnectorLocal, ConnectorSend, RuntimeCompletion, RuntimeLocal, RuntimePoll};
 
 pub(super) trait DirectMode<R, C, O>: TcpMode<R, C> {
-    type Attempt: AttemptDiagnostics + AttemptDispatchObserver;
-
-    fn observe(engine: &HttpEngine<R, C, O, Self>) -> Option<Self::Observation>;
-
     async fn establish(
         engine: &HttpEngine<R, C, O, Self>,
         protocol: DirectOriginProtocol<'_>,
         stream: Self::Stream,
         candidate: &Candidate<PooledConnection<Self::BoxBody>>,
-        observation: Option<Self::Observation>,
-        phases: &mut AcquisitionPhases<'_, Self::Attempt>,
+        observation: Option<ConnectionObservationOwner>,
+        phases: &mut AcquisitionPhases<'_>,
     ) -> Result<PooledConnection<Self::BoxBody>, AioductError>;
 }
 
-impl<R: RuntimePoll, C: ConnectorSend, O> DirectMode<R, C, O> for SendMode
-where
-    O: Observer + Send + Sync + 'static,
-    O::ConnectionObservation: Send + Sync,
-{
-    type Attempt = SendAttemptObserver;
-
-    fn observe(engine: &HttpEngine<R, C, O, Self>) -> Option<Self::Observation> {
-        engine.begin_connection_observation()
-    }
-
+impl<R: RuntimePoll, C: ConnectorSend, O: Observer> DirectMode<R, C, O> for SendMode {
     async fn establish(
         engine: &HttpEngine<R, C, O, Self>,
         protocol: DirectOriginProtocol<'_>,
         stream: C::Stream,
         candidate: &Candidate<PooledConnection<Self::BoxBody>>,
-        observation: Option<Self::Observation>,
-        phases: &mut AcquisitionPhases<'_, Self::Attempt>,
+        observation: Option<ConnectionObservationOwner>,
+        phases: &mut AcquisitionPhases<'_>,
     ) -> Result<PooledConnection<Self::BoxBody>, AioductError> {
         let group = candidate.group();
         match protocol {
@@ -96,23 +81,14 @@ where
     }
 }
 
-impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O> DirectMode<R, C, O> for LocalMode
-where
-    O: Observer + 'static,
-{
-    type Attempt = LocalAttemptObserver;
-
-    fn observe(engine: &HttpEngine<R, C, O, Self>) -> Option<Self::Observation> {
-        engine.begin_connection_observation()
-    }
-
+impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> DirectMode<R, C, O> for LocalMode {
     async fn establish(
         engine: &HttpEngine<R, C, O, Self>,
         protocol: DirectOriginProtocol<'_>,
         stream: C::Stream,
         candidate: &Candidate<PooledConnection<Self::BoxBody>>,
-        observation: Option<Self::Observation>,
-        phases: &mut AcquisitionPhases<'_, Self::Attempt>,
+        observation: Option<ConnectionObservationOwner>,
+        phases: &mut AcquisitionPhases<'_>,
     ) -> Result<PooledConnection<Self::BoxBody>, AioductError> {
         let group = candidate.group();
         match protocol {
@@ -146,15 +122,15 @@ where
     }
 }
 
-pub(super) struct DirectRoute<'a, A> {
+pub(super) struct DirectRoute<'a> {
     pub(super) uri: &'a Uri,
     pub(super) destination: &'a ProxyDestination,
     pub(super) probe_key: Option<&'a H2cProbeKey>,
     pub(super) auto_h1_owner: Option<&'a PoolKey>,
-    pub(super) observer: Option<&'a A>,
+    pub(super) observer: Option<&'a AttemptObserver>,
 }
 
-impl<O: AttemptDiagnostics> DirectRoute<'_, O> {
+impl DirectRoute<'_> {
     /// DNS has no transport-specific fallback. Complete it before deciding
     /// whether a QUIC admission or setup failure can switch to TCP.
     pub(super) async fn discover<A>(
@@ -187,12 +163,12 @@ enum Setup<B> {
     Reroute,
 }
 
-impl<R: RuntimeCompletion, C, O, M: ExecutionMode> HttpEngine<R, C, O, M> {
+impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O, M> {
     /// Discovery and pool admission use the same origin for TCP and QUIC.
     /// The route key selects the transport's own physical capacity.
     pub(super) async fn balanced_admission(
         &self,
-        route: &DirectRoute<'_, M::Attempt>,
+        route: &DirectRoute<'_>,
         key: &PoolKey,
         reuse: bool,
         deadline: &mut ConnectionDeadline,
@@ -215,7 +191,7 @@ impl<R: RuntimeCompletion, C, O, M: ExecutionMode> HttpEngine<R, C, O, M> {
         let admitted = self
             .core
             .pool
-            .acquire_tcp::<R, _>(key, lookup, deadline, route.observer)
+            .acquire_tcp::<R>(key, lookup, deadline, route.observer)
             .await;
         observe_pool_lookup_result(
             reuse,
@@ -232,7 +208,7 @@ impl<R: RuntimeCompletion, C, O, M: ExecutionMode> HttpEngine<R, C, O, M> {
     /// Return the activity guard so refresh stays live through publication.
     pub(super) async fn balanced_tcp<A, F>(
         &self,
-        route: &DirectRoute<'_, M::Attempt>,
+        route: &DirectRoute<'_>,
         key: &PoolKey,
         reuse: bool,
         mut deadline: ConnectionDeadline,
@@ -257,10 +233,10 @@ impl<R: RuntimeCompletion, C, O, M: ExecutionMode> HttpEngine<R, C, O, M> {
             };
             // A pre-dial Alt-Svc change can carry a FIFO deadline into TCP.
             deadline.end_pool_wait();
-            let observation = M::observe(self);
+            let observation = self.begin_connection_observation();
             let establishment = observation
                 .as_ref()
-                .and_then(EstablishmentReceiver::establishment_scope);
+                .and_then(ConnectionObservationOwner::establishment_scope);
             let Some(leader) = dials.member_address() else {
                 return Err(AioductError::Other(
                     "balanced TCP admission lost its member".into(),
@@ -290,12 +266,12 @@ impl<R: RuntimeCompletion, C, O, M: ExecutionMode> HttpEngine<R, C, O, M> {
 
     pub(super) async fn ordinary_tcp(
         &self,
-        route: &DirectRoute<'_, M::Attempt>,
+        route: &DirectRoute<'_>,
         dials: &mut DialCandidates<PooledConnection<M::BoxBody>>,
         active: &mut ActiveReservation<M::BoxBody>,
         deadline: ConnectionDeadline,
         addrs: &[SocketAddr],
-        observation: Option<M::Observation>,
+        observation: Option<ConnectionObservationOwner>,
     ) -> Result<Established<M::BoxBody>, AioductError>
     where
         M: DirectMode<R, C, O>,
@@ -311,12 +287,12 @@ impl<R: RuntimeCompletion, C, O, M: ExecutionMode> HttpEngine<R, C, O, M> {
 
     async fn setup_tcp(
         &self,
-        route: &DirectRoute<'_, M::Attempt>,
+        route: &DirectRoute<'_>,
         dials: &mut DialCandidates<PooledConnection<M::BoxBody>>,
         active: &mut ActiveReservation<M::BoxBody>,
         deadline: ConnectionDeadline,
         addrs: &[SocketAddr],
-        mut observation: Option<M::Observation>,
+        mut observation: Option<ConnectionObservationOwner>,
     ) -> Result<Setup<M::BoxBody>, AioductError>
     where
         M: DirectMode<R, C, O>,
@@ -345,10 +321,10 @@ impl<R: RuntimeCompletion, C, O, M: ExecutionMode> HttpEngine<R, C, O, M> {
                 let (attempts, addresses) = match target {
                     DirectDialTarget::Initial(addrs) => (&mut *dials, addrs),
                     DirectDialTarget::H1Redial(ref addr) => {
-                        observation = M::observe(self);
+                        observation = self.begin_connection_observation();
                         fallback_establishment = observation
                             .as_ref()
-                            .and_then(EstablishmentReceiver::establishment_scope);
+                            .and_then(ConnectionObservationOwner::establishment_scope);
                         redial = dials.h1_redial();
                         (&mut redial, std::slice::from_ref(addr))
                     }

@@ -820,7 +820,6 @@ async fn zero_wait_allows_immediate_expansion_but_never_a_parallel_negotiation()
 #[tokio::test]
 async fn a_late_setup_callback_cannot_displace_an_unclaimed_successor() {
     use crate::client::AttemptTimeouts;
-    use crate::observer::SendAttemptObserver;
     use crate::pool::{PoolKey, TcpAdmission};
     use crate::runtime::TokioRuntime;
     let client = crate::TokioClient::builder()
@@ -831,7 +830,7 @@ async fn a_late_setup_callback_cannot_displace_an_unclaimed_successor() {
     let key = PoolKey::new(http::uri::Scheme::HTTPS, "setup.test".parse().unwrap());
     let acquire = async |timeout| {
         let mut budget = AttemptTimeouts::new(timeout, None).start_connection();
-        pool.acquire_tcp::<TokioRuntime, SendAttemptObserver>(&key, true, &mut budget, None)
+        pool.acquire_tcp::<TokioRuntime>(&key, true, &mut budget, None)
             .await
     };
     let TcpAdmission::Dial(first, active) = acquire(None).await.unwrap() else {

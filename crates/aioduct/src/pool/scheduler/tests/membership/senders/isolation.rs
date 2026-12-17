@@ -130,7 +130,7 @@ async fn tokio_isolation_h1_followers_join_without_a_physical_limit_and_keep_the
     let mut budget =
         AttemptTimeouts::for_runtime::<TokioRuntime>(None, Some(Duration::from_millis(20)))
             .start_connection();
-    let mut short = Box::pin(pool.acquire_tcp::<TokioRuntime, SendAttemptObserver>(
+    let mut short = Box::pin(pool.acquire_tcp::<TokioRuntime>(
         &key,
         TcpReuse::Balanced {
             family: AddressFamily::Any,

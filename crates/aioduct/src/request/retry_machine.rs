@@ -16,7 +16,7 @@ use crate::client::{
 use crate::error::AioductError;
 use crate::mode::{BoxRuntimeBody, ExecutionMode};
 use crate::observer::{
-    AttemptRetryObserver, CleanupState, RequestAttemptCounter, ResponseDisposition, RetryReason,
+    AttemptObserver, CleanupState, RequestAttemptCounter, ResponseDisposition, RetryReason,
 };
 use crate::pool::RejectedAlias;
 use crate::response::{Response, ResponseBody};
@@ -406,9 +406,9 @@ pub(super) fn with_optional_timeout<R: RuntimeCompletion, F>(
     }
 }
 
-pub(super) async fn sleep_backoff<R: RuntimeCompletion, O: AttemptRetryObserver>(
+pub(super) async fn sleep_backoff<R: RuntimeCompletion>(
     backoff: RetryBackoff,
-    attempt_observer: Option<&O>,
+    attempt_observer: Option<&AttemptObserver>,
 ) -> Result<(), AioductError> {
     match backoff {
         RetryBackoff::None => Ok(()),
@@ -432,10 +432,10 @@ pub(super) async fn sleep_backoff<R: RuntimeCompletion, O: AttemptRetryObserver>
     }
 }
 
-pub(super) fn handle_retry_outcome<M: ExecutionMode, O: AttemptRetryObserver>(
+pub(super) fn handle_retry_outcome<M: ExecutionMode>(
     outcome: RetryStepOutcome<M>,
     counter: Option<&RequestAttemptCounter>,
-    attempt_observer: Option<&O>,
+    attempt_observer: Option<&AttemptObserver>,
 ) -> ControlFlow<Result<PendingResponse<M>, AioductError>> {
     let current_attempt = counter.map_or(0, RequestAttemptCounter::current);
     match outcome {
@@ -546,9 +546,8 @@ mod tests {
     use crate::client::{FinalizedCacheState, FinalizedRequestSnapshot};
     use crate::mode::{LocalMode, SendMode};
     use crate::observer::{
-        AttemptEvent, BackoffState, Interest, LocalRequestObservationHandle,
-        NoopConnectionObservation, Observer, RequestInfo, RequestObservation, ResponseSource,
-        SendAttemptObserver, SendRequestObservationHandle,
+        AttemptEvent, BackoffState, Interest, NoopConnectionObservation, Observer, RequestInfo,
+        RequestObservation, RequestObservationHandle, ResponseSource,
     };
     use crate::retry::{RetryBudget, RetryOutcome};
     use crate::runtime::fake::FakeRuntime;
@@ -755,8 +754,8 @@ mod tests {
         }
     }
 
-    fn test_send_observation_handle() -> (
-        SendRequestObservationHandle,
+    fn test_observation_handle() -> (
+        RequestObservationHandle,
         Arc<Mutex<Vec<RecordedAttemptEvent>>>,
     ) {
         let events = Arc::new(Mutex::new(Vec::new()));
@@ -764,28 +763,7 @@ mod tests {
             events: events.clone(),
         };
         let uri = Uri::from_static("https://example.com/resource");
-        let handle = SendRequestObservationHandle::new(
-            &recorder,
-            RequestInfo {
-                method: &Method::GET,
-                initial_uri: &uri,
-            },
-            None,
-        )
-        .unwrap();
-        (handle, events)
-    }
-
-    fn test_local_observation_handle() -> (
-        LocalRequestObservationHandle,
-        Arc<Mutex<Vec<RecordedAttemptEvent>>>,
-    ) {
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let recorder = AttemptRecorder {
-            events: events.clone(),
-        };
-        let uri = Uri::from_static("https://example.com/resource");
-        let handle = LocalRequestObservationHandle::new(
+        let handle = RequestObservationHandle::new(
             &recorder,
             RequestInfo {
                 method: &Method::GET,
@@ -1588,12 +1566,12 @@ mod tests {
     #[test]
     fn sleep_backoff_observes_completion_cancellation_and_deadline_exceeded() {
         FakeRuntime::enter(|rt| {
-            let (handle, events) = test_send_observation_handle();
+            let (handle, events) = test_observation_handle();
             let observer = handle.attempt_observer().unwrap();
 
             let t0 = FakeRuntime::now();
             {
-                let mut fut = std::pin::pin!(sleep_backoff::<FakeRuntime, _>(
+                let mut fut = std::pin::pin!(sleep_backoff::<FakeRuntime>(
                     RetryBackoff::None,
                     Some(&observer),
                 ));
@@ -1605,7 +1583,7 @@ mod tests {
 
             // Sleep completes normally -> Started + Completed at exact virtual deadline.
             {
-                let mut fut = std::pin::pin!(sleep_backoff::<FakeRuntime, _>(
+                let mut fut = std::pin::pin!(sleep_backoff::<FakeRuntime>(
                     RetryBackoff::Sleep(Duration::from_millis(30)),
                     Some(&observer),
                 ));
@@ -1635,7 +1613,7 @@ mod tests {
 
             // Dropped mid-sleep -> Started + Cancelled, timer cleaned up.
             {
-                let mut fut = std::pin::pin!(sleep_backoff::<FakeRuntime, _>(
+                let mut fut = std::pin::pin!(sleep_backoff::<FakeRuntime>(
                     RetryBackoff::Sleep(Duration::from_millis(45)),
                     Some(&observer),
                 ));
@@ -1663,7 +1641,7 @@ mod tests {
             let t_deadline_start = FakeRuntime::now();
             let deadline_end = t_deadline_start + Duration::from_millis(12);
             {
-                let mut fut = std::pin::pin!(sleep_backoff::<FakeRuntime, _>(
+                let mut fut = std::pin::pin!(sleep_backoff::<FakeRuntime>(
                     RetryBackoff::DeadlineExceeded {
                         delay: Duration::from_secs(10),
                         remaining: Duration::from_millis(12),
@@ -1695,35 +1673,11 @@ mod tests {
             assert_eq!(FakeRuntime::now(), deadline_end);
             assert_eq!(rt.pending_timers(), 0);
 
-            // LocalAttemptObserver exercises the same AttemptRetryObserver backoff path.
-            let (local_handle, local_events) = test_local_observation_handle();
-            let local_observer = local_handle.attempt_observer().unwrap();
-            let t_local = FakeRuntime::now();
-            rt.block_on(sleep_backoff::<FakeRuntime, _>(
-                RetryBackoff::Sleep(Duration::from_millis(7)),
-                Some(&local_observer),
-            ))
-            .unwrap();
-            assert_eq!(
-                *local_events.lock().unwrap(),
-                vec![
-                    RecordedAttemptEvent::Backoff {
-                        delay: Duration::from_millis(7),
-                        state: "started",
-                    },
-                    RecordedAttemptEvent::Backoff {
-                        delay: Duration::from_millis(7),
-                        state: "completed",
-                    },
-                ]
-            );
-            assert_eq!(FakeRuntime::now(), t_local + Duration::from_millis(7));
-
             // No observer still sleeps for the requested virtual duration.
             let t_unobserved = FakeRuntime::now();
-            rt.block_on(sleep_backoff::<FakeRuntime, _>(
+            rt.block_on(sleep_backoff::<FakeRuntime>(
                 RetryBackoff::Sleep(Duration::from_millis(1)),
-                None::<&SendAttemptObserver>,
+                None,
             ))
             .unwrap();
             assert_eq!(FakeRuntime::now(), t_unobserved + Duration::from_millis(1));
@@ -1782,9 +1736,7 @@ mod tests {
                 }
             );
             let err = rt
-                .block_on(sleep_backoff::<FakeRuntime, SendAttemptObserver>(
-                    backoff, None,
-                ))
+                .block_on(sleep_backoff::<FakeRuntime>(backoff, None))
                 .unwrap_err();
             assert!(matches!(err, AioductError::Timeout));
             assert_eq!(FakeRuntime::now(), start + Duration::from_secs(10));
@@ -1805,7 +1757,7 @@ mod tests {
 
     #[test]
     fn handle_retry_outcome_emits_expected_observer_and_cleanup_events() {
-        let (handle, events) = test_send_observation_handle();
+        let (handle, events) = test_observation_handle();
         let observer = handle.attempt_observer().unwrap();
         let counter = handle.attempt_counter().unwrap();
         assert_eq!(counter.started(), 1);
@@ -1929,7 +1881,7 @@ mod tests {
 
         // RetryError: failed + retry_scheduled.
         assert!(matches!(
-            handle_retry_outcome::<SendMode, _>(
+            handle_retry_outcome::<SendMode>(
                 RetryStepOutcome::RetryError(AioductError::Timeout),
                 Some(&counter),
                 Some(&observer),
@@ -1948,7 +1900,7 @@ mod tests {
         // ReturnError with an active attempt emits failed only (no retry_scheduled).
         assert_eq!(counter.started(), 2);
         assert!(matches!(
-            handle_retry_outcome::<SendMode, _>(
+            handle_retry_outcome::<SendMode>(
                 RetryStepOutcome::ReturnError(AioductError::Timeout),
                 Some(&counter),
                 Some(&observer),
@@ -1963,7 +1915,7 @@ mod tests {
 
         // ReturnError with None counter maps to attempt 0 (suppressed by observer).
         assert!(matches!(
-            handle_retry_outcome::<SendMode, _>(
+            handle_retry_outcome::<SendMode>(
                 RetryStepOutcome::ReturnError(AioductError::Timeout),
                 None,
                 Some(&observer),
@@ -1972,8 +1924,8 @@ mod tests {
         ));
         assert!(events.lock().unwrap().is_empty());
 
-        // LocalAttemptObserver parity on RetryResponse and RetryError.
-        let (local_handle, local_events) = test_local_observation_handle();
+        // LocalMode parity on RetryResponse and RetryError with the unified AttemptObserver.
+        let (local_handle, local_events) = test_observation_handle();
         let local_observer = local_handle.attempt_observer().unwrap();
         let local_counter = local_handle.attempt_counter().unwrap();
         assert_eq!(local_counter.started(), 1);
@@ -2009,7 +1961,7 @@ mod tests {
 
         assert_eq!(local_counter.started(), 2);
         assert!(matches!(
-            handle_retry_outcome::<LocalMode, _>(
+            handle_retry_outcome::<LocalMode>(
                 RetryStepOutcome::RetryError(AioductError::Timeout),
                 Some(&local_counter),
                 Some(&local_observer),
@@ -2042,7 +1994,7 @@ mod tests {
             ),
         );
         assert!(matches!(
-            handle_retry_outcome::<SendMode, SendAttemptObserver>(
+            handle_retry_outcome::<SendMode>(
                 RetryStepOutcome::RetryResponse {
                     response: unobserved_421,
                     coalesced_421: true,
@@ -2054,7 +2006,7 @@ mod tests {
         ));
         assert_eq!(polls.load(Ordering::Relaxed), 2);
         assert!(matches!(
-            handle_retry_outcome::<SendMode, SendAttemptObserver>(
+            handle_retry_outcome::<SendMode>(
                 RetryStepOutcome::ReturnError(AioductError::Timeout),
                 None,
                 None,

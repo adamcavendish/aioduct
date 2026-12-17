@@ -10,7 +10,7 @@ struct ReplayableRequestMetadata {
     retry_dispatch: Option<super::RetryDispatch>,
     rejected_alias: Option<std::sync::Arc<crate::pool::RejectedAlias>>,
     observation_attempt_counter: Option<crate::observer::RequestAttemptCounter>,
-    send_attempt_observer: Option<crate::observer::SendAttemptObserver>,
+    attempt_observer: Option<crate::observer::AttemptObserver>,
     protocol_hint: Option<ProtocolHint>,
     extended_connect_protocol: Option<hyper::ext::Protocol>,
     deferred_te: Option<crate::forward::dispatch_plan::DeferredTe>,
@@ -33,8 +33,8 @@ impl ReplayableRequestMetadata {
             observation_attempt_counter: extensions
                 .get::<crate::observer::RequestAttemptCounter>()
                 .cloned(),
-            send_attempt_observer: extensions
-                .get::<crate::observer::SendAttemptObserver>()
+            attempt_observer: extensions
+                .get::<crate::observer::AttemptObserver>()
                 .cloned(),
             protocol_hint: extensions.get::<ProtocolHint>().copied(),
             extended_connect_protocol: extensions.get::<hyper::ext::Protocol>().cloned(),
@@ -66,7 +66,7 @@ impl ReplayableRequestMetadata {
         if let Some(counter) = self.observation_attempt_counter {
             extensions.insert(counter);
         }
-        if let Some(observer) = self.send_attempt_observer {
+        if let Some(observer) = self.attempt_observer {
             extensions.insert(observer);
         }
         if let Some(protocol_hint) = self.protocol_hint {

@@ -108,7 +108,7 @@ impl<M: ExecutionMode> Response<ResponseBody<M>> {
             return Ok(self);
         }
         let (mut parts, body) = self.inner.into_parts();
-        let (mut boxed, owner) = body.into_box_parts();
+        let (mut boxed, owner) = body.into_parts();
         // A decoder can remove Content-Length and emit fewer bytes than it
         // consumed. Check both the advertised and streamed encoded size first.
         if let Some(limit_bytes) = max_download_bytes
@@ -118,9 +118,15 @@ impl<M: ExecutionMode> Response<ResponseBody<M>> {
             )
             && parts.headers.contains_key(CONTENT_ENCODING)
         {
-            let length = parse_content_length(&parts.headers, "download response")
-                .map_err(|err| err.with_url(self.url.clone()))?;
+            let length = match parse_content_length(&parts.headers, "download response") {
+                Ok(length) => length,
+                Err(err) => {
+                    drop(boxed);
+                    return Err(err.with_url(self.url));
+                }
+            };
             if length.is_some_and(|n| n > limit_bytes) {
+                drop(boxed);
                 return Err(AioductError::DownloadTooLarge {
                     limit_bytes,
                     actual_bytes: length,
@@ -133,10 +139,7 @@ impl<M: ExecutionMode> Response<ResponseBody<M>> {
         let accept = accept.with_max_decoded_size(max_download_bytes);
         let boxed = crate::decompress::maybe_decompress::<M>(&mut parts.headers, boxed, &accept);
         Ok(Self {
-            inner: http::Response::from_parts(
-                parts,
-                ResponseBody::with_owner_storage(boxed, owner),
-            ),
+            inner: http::Response::from_parts(parts, ResponseBody::with_owner(boxed, owner)),
             ..self
         })
     }
@@ -149,14 +152,11 @@ impl<M: ExecutionMode> Response<ResponseBody<M>> {
         M: BoxRuntimeBody<R>,
     {
         let (parts, body) = self.inner.into_parts();
-        let (boxed, owner) = body.into_box_parts();
+        let (boxed, owner) = body.into_parts();
         let timeout_body = crate::timeout::ReadTimeoutBody::<_, R>::new(boxed, duration);
         let boxed = M::box_read_timeout(timeout_body);
         Self {
-            inner: http::Response::from_parts(
-                parts,
-                ResponseBody::with_owner_storage(boxed, owner),
-            ),
+            inner: http::Response::from_parts(parts, ResponseBody::with_owner(boxed, owner)),
             ..self
         }
     }
@@ -169,14 +169,11 @@ impl<M: ExecutionMode> Response<ResponseBody<M>> {
         M: BoxRuntimeBody<R>,
     {
         let (parts, body) = self.inner.into_parts();
-        let (boxed, owner) = body.into_box_parts();
+        let (boxed, owner) = body.into_parts();
         let wrapped = crate::bandwidth::BandwidthBody::<_, R>::new(boxed, limiter);
         let boxed = M::box_bandwidth(wrapped);
         Self {
-            inner: http::Response::from_parts(
-                parts,
-                ResponseBody::with_owner_storage(boxed, owner),
-            ),
+            inner: http::Response::from_parts(parts, ResponseBody::with_owner(boxed, owner)),
             ..self
         }
     }

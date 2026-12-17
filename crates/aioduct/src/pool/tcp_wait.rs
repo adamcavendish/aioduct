@@ -27,7 +27,7 @@ use super::{AliasResolution, AliasRoute};
 use crate::client::ConnectionDeadline;
 use crate::endpoint_discovery::membership::Member;
 use crate::error::{AioductError, PoolLimitKind};
-use crate::observer::{AttemptDiagnostics, ConnectionAcquisitionPhase};
+use crate::observer::{AttemptObserver, ConnectionAcquisitionPhase};
 use crate::runtime::RuntimeCompletion;
 use crate::runtime::time::SleepUntil;
 use crate::{AddressFamily, NoEndpointsReason};
@@ -186,14 +186,14 @@ impl<B: 'static> ConnectionPool<B> {
 
     /// A recovered request must dial fresh, even if another H1 is returned
     /// while waiting for the stale transport to finish closing.
-    pub(crate) async fn acquire_fresh_dial<R: RuntimeCompletion, O: AttemptDiagnostics>(
+    pub(crate) async fn acquire_fresh_dial<R: RuntimeCompletion>(
         &self,
         key: &PoolKey,
         connection: &mut ConnectionDeadline,
-        observer: Option<&O>,
+        observer: Option<&AttemptObserver>,
     ) -> Result<(DialCandidates<PooledConnection<B>>, ActiveReservation<B>), AioductError> {
         match self
-            .acquire_tcp::<R, O>(key, false, connection, observer)
+            .acquire_tcp::<R>(key, false, connection, observer)
             .await?
         {
             TcpAdmission::Dial(dials, active) => Ok((dials, *active)),
@@ -201,15 +201,15 @@ impl<B: 'static> ConnectionPool<B> {
         }
     }
 
-    pub(crate) async fn acquire_tcp<'a, R: RuntimeCompletion, O: AttemptDiagnostics>(
+    pub(crate) async fn acquire_tcp<'a, R: RuntimeCompletion>(
         &self,
         key: &PoolKey,
         reuse: impl Into<TcpReuse<'a>>,
         connection: &mut ConnectionDeadline,
-        observer: Option<&O>,
+        observer: Option<&AttemptObserver>,
     ) -> Result<TcpAdmission<B>, AioductError> {
         Ok(self
-            .acquire_routed::<R, O>(
+            .acquire_routed::<R>(
                 key,
                 reuse,
                 connection,
@@ -223,12 +223,12 @@ impl<B: 'static> ConnectionPool<B> {
             .unwrap_or_else(|| unreachable!("exact acquisition always selects a resource")))
     }
 
-    pub(crate) async fn acquire_routed<'a, R: RuntimeCompletion, O: AttemptDiagnostics>(
+    pub(crate) async fn acquire_routed<'a, R: RuntimeCompletion>(
         &self,
         key: &PoolKey,
         reuse: impl Into<TcpReuse<'a>>,
         connection: &mut ConnectionDeadline,
-        observer: Option<&O>,
+        observer: Option<&AttemptObserver>,
         #[cfg(feature = "rustls")] mut discovery: Option<AliasRoute<'_>>,
         #[cfg(feature = "rustls")] alias_dns: impl Future<Output = AliasResolution>,
     ) -> Result<Option<TcpAdmission<B>>, AioductError> {
