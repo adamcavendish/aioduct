@@ -16,7 +16,7 @@ aioduct uses feature flags to control runtime, TLS, and serialization dependenci
 | `rustls-aws-lc-rs`    | rustls AWS-LC provider                      | Stable       | AWS-LC crypto provider for rustls                                                                                  |
 | `rustls-native-roots` | rustls-native-certs                         | Stable       | Use OS certificate store with either rustls provider                                                               |
 | `json`                | serde, serde_json, serde_urlencoded         | Stable       | JSON request/response helpers                                                                                      |
-| `charset`             | encoding_rs, mime                           | Stable       | Charset decoding for response text                                                                                 |
+| `charset`             | encoding_rs                                 | Stable       | Charset decoding for response text                                                                                 |
 | `gzip`                | flate2                                      | Stable       | Gzip response decompression                                                                                        |
 | `deflate`             | flate2                                      | Stable       | Deflate response decompression                                                                                     |
 | `brotli`              | brotli                                      | Stable       | Brotli response decompression                                                                                      |

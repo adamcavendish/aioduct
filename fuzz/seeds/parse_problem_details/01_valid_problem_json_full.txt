@@ -1,0 +1,1 @@
+{"type":"https://example.com/probs/out-of-credit","title":"Out of credit","status":403,"detail":"Balance 30 < 50","instance":"/account/12345"}

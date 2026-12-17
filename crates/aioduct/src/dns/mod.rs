@@ -10,6 +10,8 @@
 pub(crate) mod cache;
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod config;
+#[cfg(any(feature = "doh", feature = "__fuzz"))]
+pub(crate) mod doh_response;
 #[cfg(all(feature = "dns", not(target_arch = "wasm32")))]
 pub(crate) mod driver;
 #[cfg_attr(not(test), allow(dead_code))]

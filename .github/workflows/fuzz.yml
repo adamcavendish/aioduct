@@ -18,15 +18,21 @@ on:
       - "crates/aioduct/src/digest_fields.rs"
       - "crates/aioduct/src/dns/cache/**"
       - "crates/aioduct/src/dns/config.rs"
+      - "crates/aioduct/src/dns/doh_response.rs"
+      - "crates/aioduct/src/dns/driver/doh.rs"
       - "crates/aioduct/src/dns/hosts.rs"
       - "crates/aioduct/src/dns/machine/**"
       - "crates/aioduct/src/dns/servers.rs"
       - "crates/aioduct/src/dns/system_conf/**"
       - "crates/aioduct/src/dns/wire/**"
+      - "crates/aioduct/src/h3_transport/quinn_adapter.rs"
+      - "crates/aioduct/src/h3_uni_stream.rs"
       - "crates/aioduct/src/http_date.rs"
       - "crates/aioduct/src/http_field.rs"
       - "crates/aioduct/src/message_framing.rs"
       - "crates/aioduct/src/multipart.rs"
+      - "crates/aioduct/src/problem.rs"
+      - "crates/aioduct/src/response/mod.rs"
       - "crates/aioduct/src/retry.rs"
       - "crates/aioduct/src/link.rs"
       - "crates/aioduct/src/forwarded.rs"
@@ -112,7 +118,10 @@ jobs:
             parse_structured_fields \
             parse_h2_peer_settings \
             parse_connect_handshake \
-            parse_socks_wire
+            parse_socks_wire \
+            parse_doh_response \
+            parse_h3_uni_stream \
+            parse_problem_details
           do
             echo "::group::fuzz-check $target"
             just fuzz-check "$target"
@@ -164,6 +173,9 @@ jobs:
           - parse_h2_peer_settings
           - parse_connect_handshake
           - parse_socks_wire
+          - parse_doh_response
+          - parse_h3_uni_stream
+          - parse_problem_details
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@nightly

@@ -1,0 +1,4 @@
+d
+content-type: application/dns-message
+age: 9999999999999999999999999999
+set-cookie: sid=secret; Path=/

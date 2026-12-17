@@ -752,6 +752,106 @@ fn apply_bandwidth_limit_wraps_body() {
     assert_eq!(resp.status(), StatusCode::OK);
 }
 
+#[cfg(feature = "charset")]
+//= references/rfc/rfc9110.txt#section-5.6.4
+//= type=test
+//# Recipients
+//# that process the value of a quoted-string MUST handle a quoted-pair
+//# as if it were replaced by the octet following the backslash.
+//= references/rfc/rfc9110.txt#section-5.6.6
+//= type=test
+//# Parameter names are case-insensitive.  Parameter values might or
+//# might not be case-sensitive, depending on the semantics of the
+//# parameter name.
+//= references/rfc/rfc9110.txt#section-5.6.6
+//= type=test
+//# A parameter value that matches the token production can be
+//# transmitted either as a token or within a quoted-string.  The quoted
+//# and unquoted values are equivalent.
+//= references/rfc/rfc9110.txt#section-5.6.6
+//= type=test
+//# |  *Note:* Parameters do not allow whitespace (not even "bad"
+//# |  whitespace) around the "=" character.
+//= references/rfc/rfc9110.txt#section-8.3.1
+//= type=test
+//# The type and subtype tokens are case-insensitive.
+//= references/rfc/rfc9110.txt#section-8.3.1
+//= type=test
+//# The type/subtype MAY be followed by semicolon-delimited parameters
+//# (Section 5.6.6) in the form of name/value pairs.
+//= references/rfc/rfc9110.txt#section-8.3.2
+//= type=test
+//# In both cases, charset names are matched case-
+//# insensitively.
+#[test]
+fn resolve_text_encoding_enforces_rfc9110_media_type_and_charset_rules() {
+    // Equivalent RFC 9110 §8.3.1 forms (token vs quoted-string, case-insensitive
+    // type/subtype, parameter names, and charset values, plus HTAB OWS & quoted-pair).
+    for ct in [
+        "text/html;charset=iso-8859-1",
+        "Text/HTML;Charset=\"iso-8859-1\"",
+        "text/html; charset=\"iso-8859-1\"",
+        "text/html;\tCHARSET=ISO-8859-1",
+        " \tText/Plain\t ; \tcharset=\"iso\\-8859\\-1\" \t",
+        "text/plain; ; a=\"x;charset=utf-8\"; charset=\"iso-8859-1\";",
+        "text/plain; charset=iso-8859-1; charset=utf-8",
+    ] {
+        assert_eq!(
+            resolve_text_encoding(Some(ct), "utf-8"),
+            encoding_rs::WINDOWS_1252,
+            "expected WINDOWS_1252 (iso-8859-1) for `{ct}`"
+        );
+    }
+
+    // Unknown or empty charset falls back to `default_encoding`, not hardcoded UTF-8.
+    for ct in [
+        "text/plain; charset=bogus-encoding",
+        "text/plain; charset=\"\"",
+        "text/plain; foo=bar",
+    ] {
+        assert_eq!(
+            resolve_text_encoding(Some(ct), "iso-8859-1"),
+            encoding_rs::WINDOWS_1252,
+            "unknown/missing charset in `{ct}` must fall back to default_encoding"
+        );
+        assert_eq!(
+            resolve_text_encoding(Some(ct), "also-unknown"),
+            encoding_rs::UTF_8,
+            "unknown default_encoding must fall back to UTF-8"
+        );
+    }
+
+    // Malformed media-type or parameters (spaces around `/` or `=`, bare parameter,
+    // unterminated quote, CTLs, trailing garbage, non-OWS NBSP) fall back to default_encoding.
+    for bad in [
+        "text / plain; charset=iso-8859-1",
+        "text/ plain; charset=iso-8859-1",
+        "text /plain; charset=iso-8859-1",
+        "text/plain; charset = iso-8859-1",
+        "text/plain; charset= iso-8859-1",
+        "text/plain; charset =iso-8859-1",
+        "text/plain; bogus; charset=iso-8859-1",
+        "text/plain; charset=iso-8859-1; bogus",
+        "text/plain; charset=\"iso-8859-1",
+        "text/plain; charset=\"iso-8859-1\"trailing",
+        "text/plain; charset=\"iso-8859-1\x01\"",
+        "text/plain; a=\"bad\\\x01\"; charset=iso-8859-1",
+        "\u{00A0}text/plain; charset=iso-8859-1",
+        "text/plain; charset=iso-8859-1, text/html",
+    ] {
+        assert_eq!(
+            extract_media_type_charset(bad),
+            None,
+            "malformed Content-Type `{bad}` must be rejected"
+        );
+        assert_eq!(
+            resolve_text_encoding(Some(bad), "utf-8"),
+            encoding_rs::UTF_8,
+            "malformed Content-Type `{bad}` must fall back to default_encoding"
+        );
+    }
+}
+
 // ── Tests for Response<ResponseBody<LocalMode>> ───────────────────────────
 
 #[cfg(not(target_arch = "wasm32"))]

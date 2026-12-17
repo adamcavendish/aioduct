@@ -698,10 +698,11 @@ impl<B: http_body::Body<Data = Bytes, Error = AioductError>> Response<B> {
     /// Consume the response body and decode it using the charset from Content-Type,
     /// falling back to the given default encoding.
     pub async fn text_with_charset(self, default_encoding: &str) -> Result<String, AioductError> {
-        let content_type = self
-            .headers()
-            .get(http::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok());
+        let mut content_types = self.headers().get_all(http::header::CONTENT_TYPE).iter();
+        let content_type = match (content_types.next(), content_types.next()) {
+            (Some(value), None) => value.to_str().ok(),
+            _ => None,
+        };
         let encoding = resolve_text_encoding(content_type, default_encoding);
         let bytes = self.bytes().await?;
         if encoding == encoding_rs::UTF_8 {
@@ -726,17 +727,106 @@ impl<B: http_body::Body<Data = Bytes, Error = AioductError>> Response<B> {
     pub async fn problem_details(
         self,
     ) -> Option<Result<crate::problem::ProblemDetails, AioductError>> {
-        let is_problem = self
+        let mut content_types = self
             .inner
             .headers()
-            .get(http::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(crate::problem::is_problem_json_content_type);
+            .get_all(http::header::CONTENT_TYPE)
+            .iter();
+        let is_problem = match (content_types.next(), content_types.next()) {
+            (Some(value), None) => value
+                .to_str()
+                .ok()
+                .is_some_and(crate::problem::is_problem_json_content_type),
+            _ => false,
+        };
         if !is_problem {
             return None;
         }
         Some(self.json().await)
     }
+}
+
+/// Extract the first `charset` parameter value from an RFC 9110 §8.3.1
+/// `media-type` header value, validating the `type "/" subtype` essence and
+/// all `;`-delimited parameters per RFC 9110 §5.6.6 and §5.6.4.
+///
+/// Returns `None` if the media type or any parameter is syntactically invalid
+/// or if no `charset` parameter is present.
+#[cfg(feature = "charset")]
+fn extract_media_type_charset(content_type: &str) -> Option<std::borrow::Cow<'_, str>> {
+    use std::borrow::Cow;
+
+    use crate::http_field::{is_token, parse_quoted_string_strict};
+
+    let trimmed = content_type.trim_matches([' ', '\t']);
+    let (essence_raw, mut rest) = match trimmed.find(';') {
+        Some(idx) => (&trimmed[..idx], &trimmed[idx..]),
+        None => (trimmed, ""),
+    };
+    let essence = essence_raw.trim_end_matches([' ', '\t']);
+    let (media_type, media_subtype) = essence.split_once('/')?;
+    //= references/rfc/rfc9110.txt#section-8.3.1
+    //# The type and subtype tokens are case-insensitive.
+    if !is_token(media_type) || !is_token(media_subtype) {
+        return None;
+    }
+
+    let mut charset: Option<Cow<'_, str>> = None;
+    //= references/rfc/rfc9110.txt#section-8.3.1
+    //# The type/subtype MAY be followed by semicolon-delimited parameters
+    //# (Section 5.6.6) in the form of name/value pairs.
+    while !rest.is_empty() {
+        rest = rest.trim_start_matches([' ', '\t']);
+        if rest.is_empty() {
+            break;
+        }
+        rest = rest.strip_prefix(';')?;
+        rest = rest.trim_start_matches([' ', '\t']);
+        if rest.is_empty() || rest.starts_with(';') {
+            // RFC 9110 §5.6.6 allows empty parameters: `*( OWS ";" OWS [ parameter ] )`.
+            continue;
+        }
+
+        //= references/rfc/rfc9110.txt#section-5.6.6
+        //# |  *Note:* Parameters do not allow whitespace (not even "bad"
+        //# |  whitespace) around the "=" character.
+        let (name, after_eq) = rest.split_once('=')?;
+        if !is_token(name) || after_eq.is_empty() {
+            return None;
+        }
+
+        //= references/rfc/rfc9110.txt#section-5.6.6
+        //# A parameter value that matches the token production can be
+        //# transmitted either as a token or within a quoted-string.  The quoted
+        //# and unquoted values are equivalent.
+        let value = if after_eq.starts_with('"') {
+            //= references/rfc/rfc9110.txt#section-5.6.4
+            //# Recipients
+            //# that process the value of a quoted-string MUST handle a quoted-pair
+            //# as if it were replaced by the octet following the backslash.
+            let (unescaped, remaining) = parse_quoted_string_strict(after_eq)?;
+            rest = remaining;
+            Cow::Owned(unescaped)
+        } else {
+            let val_len = after_eq.find([';', ' ', '\t']).unwrap_or(after_eq.len());
+            let token_val = &after_eq[..val_len];
+            if !is_token(token_val) {
+                return None;
+            }
+            rest = &after_eq[val_len..];
+            Cow::Borrowed(token_val)
+        };
+
+        //= references/rfc/rfc9110.txt#section-5.6.6
+        //# Parameter names are case-insensitive.  Parameter values might or
+        //# might not be case-sensitive, depending on the semantics of the
+        //# parameter name.
+        if charset.is_none() && name.eq_ignore_ascii_case("charset") {
+            charset = Some(value);
+        }
+    }
+
+    charset
 }
 
 #[cfg(feature = "charset")]
@@ -746,20 +836,23 @@ fn resolve_text_encoding(
 ) -> &'static encoding_rs::Encoding {
     if let Some(ct) = content_type
         && ct.as_bytes().contains(&b';')
-        && let Ok(mime) = ct.parse::<mime::Mime>()
-        && let Some(charset) = mime.get_param("charset")
+        && let Some(charset) = extract_media_type_charset(ct)
+        && let Some(encoding) = lookup_encoding(&charset)
     {
-        return encoding_for_label(charset.as_str());
+        return encoding;
     }
-    encoding_for_label(default_encoding)
+    lookup_encoding(default_encoding).unwrap_or(encoding_rs::UTF_8)
 }
 
 #[cfg(feature = "charset")]
-fn encoding_for_label(label: &str) -> &'static encoding_rs::Encoding {
+fn lookup_encoding(label: &str) -> Option<&'static encoding_rs::Encoding> {
+    //= references/rfc/rfc9110.txt#section-8.3.2
+    //# In both cases, charset names are matched case-
+    //# insensitively.
     if label.eq_ignore_ascii_case("utf-8") || label.eq_ignore_ascii_case("utf8") {
-        return encoding_rs::UTF_8;
+        return Some(encoding_rs::UTF_8);
     }
-    encoding_rs::Encoding::for_label(label.as_bytes()).unwrap_or(encoding_rs::UTF_8)
+    encoding_rs::Encoding::for_label(label.as_bytes())
 }
 
 #[cfg(feature = "charset")]
@@ -774,5 +867,35 @@ fn decode_utf8_bytes(bytes: Bytes) -> String {
     match String::from_utf8(Vec::from(bytes)) {
         Ok(text) => text,
         Err(err) => encoding_rs::UTF_8.decode(err.as_bytes()).0.into_owned(),
+    }
+}
+
+#[cfg(all(feature = "__fuzz", feature = "charset"))]
+#[doc(hidden)]
+#[allow(missing_docs)]
+pub(crate) mod fuzz_harness {
+    use bytes::Bytes;
+
+    pub fn extract_media_type_charset(content_type: &str) -> Option<String> {
+        super::extract_media_type_charset(content_type).map(std::borrow::Cow::into_owned)
+    }
+
+    pub fn resolve_text_encoding_name(
+        content_type: Option<&str>,
+        default_encoding: &str,
+    ) -> &'static str {
+        super::resolve_text_encoding(content_type, default_encoding).name()
+    }
+
+    pub fn decode_with_resolved_encoding(
+        content_type: Option<&str>,
+        default_encoding: &str,
+        bytes: &[u8],
+    ) -> String {
+        let encoding = super::resolve_text_encoding(content_type, default_encoding);
+        if encoding == encoding_rs::UTF_8 {
+            return super::decode_utf8_bytes(Bytes::copy_from_slice(bytes));
+        }
+        encoding.decode(bytes).0.into_owned()
     }
 }

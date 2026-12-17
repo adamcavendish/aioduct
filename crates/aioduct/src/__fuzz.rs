@@ -63,12 +63,28 @@ pub mod dns_wire {
     };
 }
 
+pub mod doh_response {
+    pub use crate::dns::doh_response::fuzz_harness::{
+        DOH_MEDIA_TYPE, MAX_DOH_RESPONSE_BYTES, append_bounded_dns_chunk, finalize_doh_reply,
+        is_dns_message_content_type, parse_http_age_secs, validate_doh_content_encoding,
+        validate_doh_content_length, validate_doh_response_head,
+    };
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub mod h2_peer_settings {
     pub use crate::client::h2_peer_settings_fuzz_harness::{
         DEFAULT_MAX_FRAME_SIZE, FuzzConnectProtocolState, FuzzPeerFrameEvent,
         FuzzPeerFrameObserver, FuzzSettingsDetector, MAX_MAX_FRAME_SIZE,
         check_observer_chunk_independence, check_settings_chunk_independence,
+    };
+}
+
+pub mod h3_uni_stream {
+    pub use crate::h3_uni_stream::fuzz_harness::{
+        FuzzUniStreamSniffer, H3_CONTROL_STREAM_TYPE, H3_PUSH_STREAM_TYPE,
+        H3_QPACK_DECODER_STREAM_TYPE, H3_QPACK_ENCODER_STREAM_TYPE, check_chunk_independence,
+        is_push_stream_type,
     };
 }
 
@@ -100,6 +116,18 @@ pub mod multipart {
         buffered_encoded_len, check_boundary, check_header_value, check_part_content_type,
         check_token, escape_disposition_param, into_bytes, into_streaming_bytes,
         stream_part_from_chunks, validate,
+    };
+}
+
+#[cfg(feature = "json")]
+pub mod problem {
+    pub use crate::problem::fuzz_harness::{is_problem_json_content_type, parse_problem_details};
+}
+
+#[cfg(all(feature = "charset", not(target_arch = "wasm32")))]
+pub mod response_charset {
+    pub use crate::response::fuzz_harness::{
+        decode_with_resolved_encoding, extract_media_type_charset, resolve_text_encoding_name,
     };
 }
 

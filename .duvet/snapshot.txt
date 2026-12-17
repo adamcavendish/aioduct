@@ -1060,6 +1060,21 @@ SPECIFICATION: references/rfc/rfc9110.txt
     TEXT[!MUST,implementation,test]:    values, but not so much that they could be used as a denial-of-
     TEXT[!MUST,implementation,test]:    service mechanism.
 
+  SECTION: [Quoted Strings](#section-5.6.4)
+    TEXT[!MUST,implementation,test]: Recipients
+    TEXT[!MUST,implementation,test]:    that process the value of a quoted-string MUST handle a quoted-pair
+    TEXT[!MUST,implementation,test]:    as if it were replaced by the octet following the backslash.
+
+  SECTION: [Parameters](#section-5.6.6)
+    TEXT[implementation,test]:    Parameter names are case-insensitive.  Parameter values might or
+    TEXT[implementation,test]:    might not be case-sensitive, depending on the semantics of the
+    TEXT[implementation,test]:    parameter name.
+    TEXT[implementation,test]:    A parameter value that matches the token production can be
+    TEXT[implementation,test]:    transmitted either as a token or within a quoted-string.  The quoted
+    TEXT[implementation,test]:    and unquoted values are equivalent.
+    TEXT[implementation,test]:       |  *Note:* Parameters do not allow whitespace (not even "bad"
+    TEXT[implementation,test]:       |  whitespace) around the "=" character.
+
   SECTION: [Date/Time Formats](#section-5.6.7)
     TEXT[!MUST,implementation,test]:    A recipient that parses a timestamp value in an HTTP field MUST
     TEXT[!MUST,implementation,test]:    accept all three HTTP-date formats.
@@ -1158,6 +1173,15 @@ SPECIFICATION: references/rfc/rfc9110.txt
     TEXT[!MUST,implementation,test]:    A sender of Upgrade MUST also send an "Upgrade" connection option in
     TEXT[!MUST,implementation,test]:    the Connection header field (Section 7.6.1) to inform intermediaries
     TEXT[!MUST,implementation,test]:    not to forward this field.
+
+  SECTION: [Media Type](#section-8.3.1)
+    TEXT[implementation,test]:    The type and subtype tokens are case-insensitive.
+    TEXT[!MAY,implementation,test]:    The type/subtype MAY be followed by semicolon-delimited parameters
+    TEXT[!MAY,implementation,test]:    (Section 5.6.6) in the form of name/value pairs.
+
+  SECTION: [Charset](#section-8.3.2)
+    TEXT[implementation,test]: In both cases, charset names are matched case-
+    TEXT[implementation,test]:    insensitively.
 
   SECTION: [Content-Encoding](#section-8.4)
     TEXT[!MUST,implementation,test]:    If one or more encodings have been applied to a representation, the

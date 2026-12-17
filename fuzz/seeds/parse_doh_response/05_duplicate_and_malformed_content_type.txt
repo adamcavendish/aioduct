@@ -1,0 +1,3 @@
+d
+content-type: application/dns-message; a = 1
+content-type: application/dns-message

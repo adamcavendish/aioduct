@@ -16,7 +16,7 @@ autotests = false
 default = []
 precise-timing = []
 json = ["dep:serde", "dep:serde_json", "dep:serde_urlencoded"]
-charset = ["dep:encoding_rs", "dep:mime"]
+charset = ["dep:encoding_rs"]
 rustls = ["dep:rustls", "dep:webpki-roots", "dep:rustls-pemfile", "dep:x509-parser"]
 rustls-ring = ["rustls?/ring", "quinn?/rustls-ring"]
 rustls-aws-lc-rs = ["rustls?/aws-lc-rs", "quinn?/rustls-aws-lc-rs"]
@@ -76,7 +76,6 @@ httparse.workspace = true
 hyper = { workspace = true, features = ["client", "http1", "http2"] }
 lru = { workspace = true, optional = true }
 memchr.workspace = true
-mime = { workspace = true, optional = true }
 percent-encoding.workspace = true
 pin-project-lite.workspace = true
 quinn = { workspace = true, optional = true }

@@ -150,6 +150,23 @@ scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
   rejection and request round-trips, SOCKS5 method-selection and RFC 1929
   username/password auth replies, IPv4/IPv6/Domain CONNECT request/reply
   framing, reserved-byte validation, and retryable vs. fatal error mapping.
+- `parse_doh_response`: fuzzes internal `aioduct::dns::doh_response`
+  (RFC 8484 / RFC 9110 §8.3.1 / RFC 9111 §5.1) with raw headers/chunks and
+  structure-aware generators verifying strict `200 OK`, `application/dns-message`
+  media-type and parameter parsing, HTTP OWS-only `Content-Encoding` /
+  `Content-Length` / `Age` validation, `Age` `u32::MAX` clamping, and the
+  65,535-byte DNS payload cap.
+- `parse_h3_uni_stream`: fuzzes internal `aioduct::h3_uni_stream`
+  (`UniStreamTypeSniffer`, RFC 9000 §16 / RFC 9114 §§4.6, 6.2) with raw streams
+  and structure-aware 1/2/4/8-byte varint generators verifying chunk-boundary
+  invariance, minimal and non-minimal Push Stream (`0x01`) detection, early EOF
+  tolerance, single-emission semantics, and unknown/GREASE stream types.
+- `parse_problem_details`: fuzzes `aioduct::problem` (RFC 9457 / RFC 9110 §8.3.1)
+  and `aioduct::response` media-type `charset` resolution (RFC 9110 §§5.6.4,
+  5.6.6, 8.3.1, 8.3.2) with raw and structure-aware generators verifying
+  `application/problem+json` parameter validation, mismatched-type member
+  ignoring, quoted-string `quoted-pair` unescaping, unknown-charset fallback to
+  `default_encoding`, and UTF-8/BOM decoding parity.
 
 ## Common commands
 
@@ -183,6 +200,9 @@ just fuzz-check parse_structured_fields
 just fuzz-check parse_h2_peer_settings
 just fuzz-check parse_connect_handshake
 just fuzz-check parse_socks_wire
+just fuzz-check parse_doh_response
+just fuzz-check parse_h3_uni_stream
+just fuzz-check parse_problem_details
 
 # Run bounded exploration using a temporary corpus seeded from fuzz/seeds/
 just fuzz-explore parse_link_headers 30
@@ -211,6 +231,9 @@ just fuzz-explore parse_structured_fields 30
 just fuzz-explore parse_h2_peer_settings 30
 just fuzz-explore parse_connect_handshake 30
 just fuzz-explore parse_socks_wire 30
+just fuzz-explore parse_doh_response 30
+just fuzz-explore parse_h3_uni_stream 30
+just fuzz-explore parse_problem_details 30
 
 # List available fuzz targets directly
 cargo +nightly fuzz list --fuzz-dir fuzz
