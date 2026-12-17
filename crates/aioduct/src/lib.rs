@@ -3,6 +3,10 @@
 //! aioduct is runtime-agnostic: enable `tokio`, `smol`, or `compio` via feature flags.
 //! For HTTPS, enable the `rustls` feature.
 
+// Internal async dispatch stacks exceed Rust's default trait-solver recursion
+// depth of 128 on nightly (rust-lang/rust#159228); public `send()` erases its
+// boxed dispatch future in `request::driver` so downstream crates stay under 128.
+#![recursion_limit = "256"]
 #![deny(missing_docs)]
 #![deny(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used, clippy::panic))]
