@@ -1782,6 +1782,38 @@ SPECIFICATION: references/rfc/rfc9112.txt
     TEXT[!MUST,implementation,test]:    client SHOULD NOT assume that they will be processed by the server.
 
 SPECIFICATION: references/rfc/rfc9113.txt
+  SECTION: [Starting HTTP/2](#section-3)
+    TEXT[implementation,test]:    HTTP/2 uses the "http" and "https" URI schemes defined in Section 4.2
+    TEXT[implementation,test]:    of [HTTP], with the same default port numbers as HTTP/1.1 [HTTP/1.1].
+    TEXT[implementation,test]:    These URIs do not include any indication about what HTTP versions an
+    TEXT[implementation,test]:    upstream server (the immediate peer to which the client wishes to
+    TEXT[implementation,test]:    establish a connection) supports.
+    TEXT[implementation,test]:    The means by which support for HTTP/2 is determined is different for
+    TEXT[implementation,test]:    "http" and "https" URIs.  Discovery for "https" URIs is described in
+    TEXT[implementation,test]:    Section 3.2.  HTTP/2 support for "http" URIs can only be discovered
+    TEXT[implementation,test]:    by out-of-band means and requires prior knowledge of the support as
+    TEXT[implementation,test]:    described in Section 3.3.
+
+  SECTION: [HTTP/2 Version Identification](#section-3.1)
+    TEXT[implementation,test]:    *  The "h2c" string was previously used as a token for use in the
+    TEXT[implementation,test]:       HTTP Upgrade mechanism's Upgrade header field (Section 7.8 of
+    TEXT[implementation,test]:       [HTTP]).  This usage was never widely deployed and is deprecated
+    TEXT[implementation,test]:       by this document.  The same applies to the HTTP2-Settings header
+    TEXT[implementation,test]:       field, which was used with the upgrade to "h2c".
+
+  SECTION: [Starting HTTP/2 with Prior Knowledge](#section-3.3)
+    TEXT[!MUST,implementation,test]:    A client that knows that a server supports HTTP/2 can establish a TCP
+    TEXT[!MUST,implementation,test]:    connection and send the connection preface (Section 3.4) followed by
+    TEXT[!MUST,implementation,test]:    HTTP/2 frames.  Servers can identify these connections by the
+    TEXT[!MUST,implementation,test]:    presence of the connection preface.  This only affects the
+    TEXT[!MUST,implementation,test]:    establishment of HTTP/2 connections over cleartext TCP; HTTP/2
+    TEXT[!MUST,implementation,test]:    connections over TLS MUST use protocol negotiation in TLS [TLS-ALPN].
+    TEXT[implementation,test]:    Without additional information, prior support for HTTP/2 is not a
+    TEXT[implementation,test]:    strong signal that a given server will support HTTP/2 for future
+    TEXT[implementation,test]:    connections.  For example, it is possible for server configurations
+    TEXT[implementation,test]:    to change, for configurations to differ between instances in
+    TEXT[implementation,test]:    clustered servers, or for network conditions to change.
+
   SECTION: [Frame Size](#section-4.2)
     TEXT[implementation,test]:    The size of a frame payload is limited by the maximum size that a
     TEXT[implementation,test]:    receiver advertises in the SETTINGS_MAX_FRAME_SIZE setting.  This
