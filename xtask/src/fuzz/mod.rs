@@ -1,3 +1,4 @@
+mod coverage;
 mod issue;
 mod report;
 
@@ -13,17 +14,20 @@ use report::{
     parse_libfuzzer_stats, render_issue_markdown, render_summary_markdown,
 };
 
-const DEFAULT_FUZZ_DIR: &str = "fuzz";
+pub(crate) const DEFAULT_FUZZ_DIR: &str = "fuzz";
 const DEFAULT_TIMEOUT_SECS: u64 = 10;
 const DEFAULT_RSS_LIMIT_MB: u64 = 2048;
 const DEFAULT_MAX_CORPUS_BYTES: u64 = 8 * 1024 * 1024;
 const DEFAULT_CONCURRENCY: usize = 4;
+const DEFAULT_TMIN_RUNS: u64 = 255;
+const DEFAULT_TMIN_MAX_TIME_SECS: u64 = 60;
+const MAX_TMIN_ARTIFACTS_PER_TARGET: usize = 3;
 
 pub(crate) fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let Some(subcommand) = args.next() else {
         print_help();
         return Err(
-            "missing fuzz subcommand (`list`, `check`, `explore`, `run-shard`, `summarize`, or `publish-issue`)"
+            "missing fuzz subcommand (`list`, `check`, `explore`, `run-shard`, `summarize`, `publish-issue`, or `coverage`)"
                 .to_owned(),
         );
     };
@@ -46,8 +50,16 @@ pub(crate) fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> 
             }
             issue::run_publish_issue(cli)
         }
+        "coverage" => {
+            let cli = coverage::parse_coverage_args(args)?;
+            if cli.show_help {
+                print_help();
+                return Ok(());
+            }
+            coverage::run_coverage(cli)
+        }
         other => Err(format!(
-            "unknown fuzz subcommand `{other}` (expected `list`, `check`, `explore`, `run-shard`, `summarize`, or `publish-issue`)"
+            "unknown fuzz subcommand `{other}` (expected `list`, `check`, `explore`, `run-shard`, `summarize`, `publish-issue`, or `coverage`)"
         )),
     }
 }
@@ -73,14 +85,18 @@ Usage:
                              [--summary-md <PATH>] [--issue-body <PATH>]
   cargo xtask fuzz publish-issue --repo <OWNER/REPO> --body-file <PATH>
                                  [--title <TITLE>] [--label <LABEL>]
+  cargo xtask fuzz coverage [--targets <CSV>] [--corpus-root <PATH>]
+                            [--output-dir <PATH>] [--summary-md <PATH>]
+                            [--fuzz-dir <PATH>]
 
 Manage standalone nightly cargo-fuzz targets without inline shell glue:
   list           Discover and verify all fuzz targets and committed seed directories
   check          Build target(s) and replay committed seeds (`-runs=0`, validating dicts)
   explore        Run bounded exploration with guardrails and optional persistent corpus
-  run-shard      Build, replay, explore, and minimize a shard of targets in parallel
+  run-shard      Build, replay, explore, minimize crashes (`tmin`), and merge corpora
   summarize      Aggregate shard JSON reports into Markdown summary and failure issue body
-  publish-issue  Create or comment on a deduplicated GitHub issue via `gh` CLI"
+  publish-issue  Create or comment on a deduplicated GitHub issue via `gh` CLI
+  coverage       Generate merged LLVM source-based HTML and Markdown fuzz coverage"
     );
 }
 
@@ -447,7 +463,10 @@ fn parse_summarize_args(mut args: impl Iterator<Item = String>) -> Result<Summar
     })
 }
 
-fn next_non_empty(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, String> {
+pub(crate) fn next_non_empty(
+    args: &mut impl Iterator<Item = String>,
+    flag: &str,
+) -> Result<String, String> {
     args.next()
         .filter(|value| !value.is_empty())
         .ok_or_else(|| format!("flag `{flag}` requires a non-empty value"))
@@ -464,7 +483,7 @@ fn parse_positive_u64(args: &mut impl Iterator<Item = String>, flag: &str) -> Re
     Ok(value)
 }
 
-fn validate_target_name(target: &str) -> Result<(), String> {
+pub(crate) fn validate_target_name(target: &str) -> Result<(), String> {
     let valid = !target.is_empty()
         && target
             .bytes()
@@ -719,73 +738,94 @@ fn run_shard(args: impl Iterator<Item = String>) -> Result<(), String> {
     Ok(())
 }
 
+fn failed_target_report(
+    target: &str,
+    started: Instant,
+    used_dictionary: bool,
+    crash_artifacts: Vec<String>,
+    minimized_artifacts: Vec<String>,
+    error_excerpt: String,
+) -> FuzzTargetReport {
+    FuzzTargetReport {
+        target: target.to_owned(),
+        passed: false,
+        duration_secs: started.elapsed().as_secs(),
+        stats: Default::default(),
+        corpus_files: None,
+        corpus_bytes: None,
+        used_dictionary,
+        crash_artifacts,
+        minimized_artifacts,
+        error_excerpt: Some(error_excerpt),
+    }
+}
+
 fn execute_shard_target(cli: &RunShardArgs, target: &str) -> FuzzTargetReport {
     let started = Instant::now();
     let dict = find_dictionary(&cli.fuzz_dir, target);
     let used_dictionary = dict.is_some();
+    let existing_artifacts: BTreeSet<String> = list_target_artifacts(&cli.fuzz_dir, target)
+        .into_iter()
+        .collect();
 
     let seeds_dir = match verify_target_and_seeds(&cli.fuzz_dir, target) {
         Ok(dir) => dir,
         Err(err) => {
-            return FuzzTargetReport {
-                target: target.to_owned(),
-                passed: false,
-                duration_secs: started.elapsed().as_secs(),
-                stats: Default::default(),
-                corpus_files: None,
-                corpus_bytes: None,
+            return failed_target_report(
+                target,
+                started,
                 used_dictionary,
-                crash_artifacts: Vec::new(),
-                error_excerpt: Some(err),
-            };
+                Vec::new(),
+                Vec::new(),
+                err,
+            );
         }
     };
 
     // Replay committed seeds first so seed regressions fail fast with a clear signal.
     if let Err(err) = replay_seeds_captured(&cli.fuzz_dir, target, &seeds_dir, dict.as_deref()) {
-        let artifacts = list_target_artifacts(&cli.fuzz_dir, target);
-        return FuzzTargetReport {
-            target: target.to_owned(),
-            passed: false,
-            duration_secs: started.elapsed().as_secs(),
-            stats: Default::default(),
-            corpus_files: None,
-            corpus_bytes: None,
+        minimize_new_crash_artifacts(
+            &cli.fuzz_dir,
+            target,
+            &existing_artifacts,
+            cli.timeout_secs,
+            cli.rss_limit_mb,
+        );
+        let (crash_artifacts, minimized_artifacts) =
+            partition_artifacts(list_target_artifacts(&cli.fuzz_dir, target));
+        return failed_target_report(
+            target,
+            started,
             used_dictionary,
-            crash_artifacts: artifacts,
-            error_excerpt: Some(err),
-        };
+            crash_artifacts,
+            minimized_artifacts,
+            err,
+        );
     }
 
     let working_corpus = match TempDirGuard::create(target) {
         Ok(guard) => guard,
         Err(err) => {
-            return FuzzTargetReport {
-                target: target.to_owned(),
-                passed: false,
-                duration_secs: started.elapsed().as_secs(),
-                stats: Default::default(),
-                corpus_files: None,
-                corpus_bytes: None,
+            return failed_target_report(
+                target,
+                started,
                 used_dictionary,
-                crash_artifacts: Vec::new(),
-                error_excerpt: Some(err),
-            };
+                Vec::new(),
+                Vec::new(),
+                err,
+            );
         }
     };
 
     if let Err(err) = copy_seed_files(&seeds_dir, working_corpus.path()) {
-        return FuzzTargetReport {
-            target: target.to_owned(),
-            passed: false,
-            duration_secs: started.elapsed().as_secs(),
-            stats: Default::default(),
-            corpus_files: None,
-            corpus_bytes: None,
+        return failed_target_report(
+            target,
+            started,
             used_dictionary,
-            crash_artifacts: Vec::new(),
-            error_excerpt: Some(err),
-        };
+            Vec::new(),
+            Vec::new(),
+            err,
+        );
     }
 
     let persistent_dir = cli.corpus_root.as_ref().map(|root| root.join(target));
@@ -793,17 +833,14 @@ fn execute_shard_target(cli: &RunShardArgs, target: &str) -> FuzzTargetReport {
         && dir.is_dir()
         && let Err(err) = copy_corpus_files(dir, working_corpus.path())
     {
-        return FuzzTargetReport {
-            target: target.to_owned(),
-            passed: false,
-            duration_secs: started.elapsed().as_secs(),
-            stats: Default::default(),
-            corpus_files: None,
-            corpus_bytes: None,
+        return failed_target_report(
+            target,
+            started,
             used_dictionary,
-            crash_artifacts: Vec::new(),
-            error_excerpt: Some(err),
-        };
+            Vec::new(),
+            Vec::new(),
+            err,
+        );
     }
 
     let fuzz_flags = match build_explore_libfuzzer_flags(
@@ -814,34 +851,28 @@ fn execute_shard_target(cli: &RunShardArgs, target: &str) -> FuzzTargetReport {
     ) {
         Ok(flags) => flags,
         Err(err) => {
-            return FuzzTargetReport {
-                target: target.to_owned(),
-                passed: false,
-                duration_secs: started.elapsed().as_secs(),
-                stats: Default::default(),
-                corpus_files: None,
-                corpus_bytes: None,
+            return failed_target_report(
+                target,
+                started,
                 used_dictionary,
-                crash_artifacts: Vec::new(),
-                error_excerpt: Some(err),
-            };
+                Vec::new(),
+                Vec::new(),
+                err,
+            );
         }
     };
 
     let corpus_arg = match path_to_str(working_corpus.path()) {
         Ok(arg) => arg,
         Err(err) => {
-            return FuzzTargetReport {
-                target: target.to_owned(),
-                passed: false,
-                duration_secs: started.elapsed().as_secs(),
-                stats: Default::default(),
-                corpus_files: None,
-                corpus_bytes: None,
+            return failed_target_report(
+                target,
+                started,
                 used_dictionary,
-                crash_artifacts: Vec::new(),
-                error_excerpt: Some(err),
-            };
+                Vec::new(),
+                Vec::new(),
+                err,
+            );
         }
     };
 
@@ -858,9 +889,17 @@ fn execute_shard_target(cli: &RunShardArgs, target: &str) -> FuzzTargetReport {
     let error_excerpt = if passed {
         None
     } else {
+        minimize_new_crash_artifacts(
+            &cli.fuzz_dir,
+            target,
+            &existing_artifacts,
+            cli.timeout_secs,
+            cli.rss_limit_mb,
+        );
         extract_error_excerpt(&stderr)
     };
-    let crash_artifacts = list_target_artifacts(&cli.fuzz_dir, target);
+    let (crash_artifacts, minimized_artifacts) =
+        partition_artifacts(list_target_artifacts(&cli.fuzz_dir, target));
 
     let (corpus_files, corpus_bytes) = if let Some(ref dir) = persistent_dir {
         match minimize_corpus(
@@ -892,6 +931,7 @@ fn execute_shard_target(cli: &RunShardArgs, target: &str) -> FuzzTargetReport {
         corpus_bytes,
         used_dictionary,
         crash_artifacts,
+        minimized_artifacts,
         error_excerpt,
     }
 }
@@ -944,7 +984,7 @@ fn run_summarize(args: impl Iterator<Item = String>) -> Result<(), String> {
 /// Discovers all fuzz targets from `<fuzz_dir>/Cargo.toml`, verifies every
 /// `fuzz_targets/*.rs` file is registered (no orphans), and ensures every
 /// target has a non-empty `seeds/<target>/` directory.
-fn discover_targets(fuzz_dir: &Path) -> Result<Vec<String>, String> {
+pub(crate) fn discover_targets(fuzz_dir: &Path) -> Result<Vec<String>, String> {
     let manifest_path = fuzz_dir.join("Cargo.toml");
     let manifest = fs::read_to_string(&manifest_path)
         .map_err(|err| format!("failed to read `{}`: {err}", manifest_path.display()))?;
@@ -1239,7 +1279,84 @@ fn list_target_artifacts(fuzz_dir: &Path, target: &str) -> Vec<String> {
         .collect()
 }
 
-fn write_or_append_markdown(path: &Path, content: &str) -> Result<(), String> {
+fn select_tmin_candidates(
+    all_artifacts: &[String],
+    existing_artifacts: &BTreeSet<String>,
+) -> Vec<String> {
+    all_artifacts
+        .iter()
+        .filter(|name| !existing_artifacts.contains(name.as_str()))
+        .filter(|name| name.starts_with("crash-") || name.starts_with("oom-"))
+        .take(MAX_TMIN_ARTIFACTS_PER_TARGET)
+        .cloned()
+        .collect()
+}
+
+fn partition_artifacts(all_artifacts: Vec<String>) -> (Vec<String>, Vec<String>) {
+    let mut raw = Vec::new();
+    let mut minimized = Vec::new();
+    for name in all_artifacts {
+        if name.starts_with("minimized-from-") {
+            minimized.push(name);
+        } else {
+            raw.push(name);
+        }
+    }
+    (raw, minimized)
+}
+
+fn minimize_new_crash_artifacts(
+    fuzz_dir: &Path,
+    target: &str,
+    existing_artifacts: &BTreeSet<String>,
+    timeout_secs: u64,
+    rss_limit_mb: u64,
+) {
+    let current = list_target_artifacts(fuzz_dir, target);
+    let candidates = select_tmin_candidates(&current, existing_artifacts);
+    if candidates.is_empty() {
+        return;
+    }
+
+    let runs_flag = DEFAULT_TMIN_RUNS.to_string();
+    let timeout_flag = format!("-timeout={timeout_secs}");
+    let rss_flag = format!("-rss_limit_mb={rss_limit_mb}");
+    let max_time_flag = format!("-max_total_time={DEFAULT_TMIN_MAX_TIME_SECS}");
+
+    for name in candidates {
+        let artifact_path = fuzz_dir.join("artifacts").join(target).join(&name);
+        let Ok(artifact_arg) = path_to_str(&artifact_path) else {
+            continue;
+        };
+        eprintln!("[tmin] minimizing {target}/{name}");
+        match run_cargo_fuzz_captured(
+            fuzz_dir,
+            &["tmin", "--fuzz-dir"],
+            &[
+                "--runs",
+                runs_flag.as_str(),
+                target,
+                artifact_arg,
+                "--",
+                timeout_flag.as_str(),
+                rss_flag.as_str(),
+                max_time_flag.as_str(),
+            ],
+        ) {
+            Ok((true, _)) => {}
+            Ok((false, stderr)) => {
+                let reason = extract_error_excerpt(&stderr)
+                    .unwrap_or_else(|| "non-zero exit status".to_owned());
+                eprintln!("[warn] `cargo fuzz tmin` failed for {target}/{name}: {reason}");
+            }
+            Err(err) => {
+                eprintln!("[warn] `cargo fuzz tmin` error for {target}/{name}: {err}");
+            }
+        }
+    }
+}
+
+pub(crate) fn write_or_append_markdown(path: &Path, content: &str) -> Result<(), String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -1256,7 +1373,7 @@ fn write_or_append_markdown(path: &Path, content: &str) -> Result<(), String> {
         .map_err(|err| format!("failed to write `{}`: {err}", path.display()))
 }
 
-fn verify_target_and_seeds(fuzz_dir: &Path, target: &str) -> Result<PathBuf, String> {
+pub(crate) fn verify_target_and_seeds(fuzz_dir: &Path, target: &str) -> Result<PathBuf, String> {
     let target_src = fuzz_dir.join("fuzz_targets").join(format!("{target}.rs"));
     if !target_src.is_file() {
         return Err(format!(
@@ -1297,7 +1414,7 @@ fn collect_seed_files(seeds_dir: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(files)
 }
 
-fn copy_seed_files(seeds_dir: &Path, dst_dir: &Path) -> Result<usize, String> {
+pub(crate) fn copy_seed_files(seeds_dir: &Path, dst_dir: &Path) -> Result<usize, String> {
     let seed_files = collect_seed_files(seeds_dir)?;
     for src in &seed_files {
         let Some(file_name) = src.file_name() else {
@@ -1315,7 +1432,7 @@ fn copy_seed_files(seeds_dir: &Path, dst_dir: &Path) -> Result<usize, String> {
     Ok(seed_files.len())
 }
 
-fn copy_corpus_files(corpus_dir: &Path, dst_dir: &Path) -> Result<usize, String> {
+pub(crate) fn copy_corpus_files(corpus_dir: &Path, dst_dir: &Path) -> Result<usize, String> {
     let files = collect_seed_files(corpus_dir)?;
     let mut copied = 0usize;
     for src in &files {
@@ -1376,7 +1493,11 @@ fn verify_listed_by_cargo_fuzz(fuzz_dir: &Path, target: &str) -> Result<(), Stri
     Ok(())
 }
 
-fn run_cargo_fuzz_status(fuzz_dir: &Path, prefix: &[&str], suffix: &[&str]) -> Result<(), String> {
+pub(crate) fn run_cargo_fuzz_status(
+    fuzz_dir: &Path,
+    prefix: &[&str],
+    suffix: &[&str],
+) -> Result<(), String> {
     let fuzz_dir_arg = path_to_str(fuzz_dir)?;
     let status = crate::clean_cargo_command()
         .arg("+nightly")
@@ -1415,17 +1536,17 @@ fn run_cargo_fuzz_captured(
     Ok((output.status.success(), stderr))
 }
 
-fn path_to_str(path: &Path) -> Result<&str, String> {
+pub(crate) fn path_to_str(path: &Path) -> Result<&str, String> {
     path.to_str()
         .ok_or_else(|| format!("non-UTF-8 path `{}`", path.display()))
 }
 
-struct TempDirGuard {
+pub(crate) struct TempDirGuard {
     path: PathBuf,
 }
 
 impl TempDirGuard {
-    fn create(label: &str) -> Result<Self, String> {
+    pub(crate) fn create(label: &str) -> Result<Self, String> {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |duration| duration.as_nanos());
@@ -1442,7 +1563,7 @@ impl TempDirGuard {
         Ok(Self { path })
     }
 
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.path
     }
 }
@@ -1631,5 +1752,32 @@ path = "fuzz_targets/beta.rs"
         assert!(flags.contains(&"-rss_limit_mb=2048".to_owned()));
         assert!(flags.contains(&"-print_final_stats=1".to_owned()));
         assert!(flags.iter().any(|f| f.starts_with("-dict=")));
+    }
+
+    #[test]
+    fn selects_new_crash_candidates_and_partitions_minimized_artifacts() {
+        let existing: BTreeSet<String> = ["crash-old".to_owned()].into_iter().collect();
+        let all = vec![
+            "crash-old".to_owned(),
+            "crash-new-1".to_owned(),
+            "oom-new-2".to_owned(),
+            "timeout-skip".to_owned(),
+            "minimized-from-abc".to_owned(),
+            "crash-new-3".to_owned(),
+            "crash-new-4".to_owned(),
+        ];
+
+        assert_eq!(
+            select_tmin_candidates(&all, &existing),
+            vec![
+                "crash-new-1".to_owned(),
+                "oom-new-2".to_owned(),
+                "crash-new-3".to_owned(),
+            ]
+        );
+
+        let (raw, minimized) = partition_artifacts(all);
+        assert_eq!(minimized, vec!["minimized-from-abc".to_owned()]);
+        assert_eq!(raw.len(), 6);
     }
 }

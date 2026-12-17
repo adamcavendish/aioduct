@@ -134,6 +134,10 @@ fuzz-check-all:
 fuzz-explore target max_total_time="300":
     cargo xtask fuzz explore --target {{ target }} --max-total-time {{ max_total_time }}
 
+# Generate merged LLVM source-based HTML and Markdown fuzz coverage
+fuzz-coverage output_dir="fuzz-coverage":
+    cargo xtask fuzz coverage --output-dir {{ output_dir }}
+
 # Verify xtask unit tests and cross-profile baseline parity from saved nextest JSON files
 check-test-matrix-baseline dir:
     cargo test -p xtask

@@ -208,6 +208,9 @@ cargo xtask fuzz run-shard \
   --max-total-time 30 --concurrency 4 \
   --corpus-root fuzz/corpus
 
+# Generate merged LLVM source-based HTML + Markdown coverage (requires nightly `llvm-tools-preview`)
+just fuzz-coverage
+
 # List available fuzz targets directly via cargo-fuzz
 cargo +nightly fuzz list --fuzz-dir fuzz
 ```
@@ -221,11 +224,18 @@ cargo +nightly fuzz list --fuzz-dir fuzz
 - **Dictionaries (`fuzz/dicts/<target>.dict`)**: Optional libFuzzer keyword
   dictionaries are automatically passed via `-dict=` during both `fuzz check`
   (syntax-checked on every PR) and `fuzz explore` / `run-shard`.
-- **Sharded persistent corpus**: Scheduled and manual runs execute across 6
-  shards (up to 4 targets in parallel per runner), restore per-shard minimized
-  corpora from `actions/cache`, run `libFuzzer -merge=1` with an 8 MiB per-target
-  cap, publish a Markdown coverage/throughput summary, and open or update a
-  deduplicated `fuzz` GitHub issue on scheduled failures.
+- **Sharded persistent corpus & automatic crash minimization**: Scheduled and
+  manual runs execute across 6 shards (up to 4 targets in parallel per runner),
+  restore per-shard minimized corpora from `actions/cache`, run
+  `libFuzzer -merge=1` with an 8 MiB per-target cap, automatically run
+  `cargo +nightly fuzz tmin` on newly discovered crashes, publish a Markdown
+  coverage/throughput summary, and open or update a deduplicated `fuzz` GitHub
+  issue on scheduled failures.
+- **Weekly source-based coverage**: Every Sunday (`0 4 * * 0`) or on
+  `workflow_dispatch` with `run_coverage=true`, `fuzz-coverage` restores all 6
+  shard corpora, runs `cargo xtask fuzz coverage` (`llvm-profdata` + `llvm-cov`),
+  publishes line/region/function tables in `GITHUB_STEP_SUMMARY`, uploads the
+  HTML report artifact, and caches it for GitHub Pages (`/dev/fuzz-coverage/`).
 
 ## Handling findings
 
