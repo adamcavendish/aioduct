@@ -1,4 +1,4 @@
-//! Server-Sent Events (SSE) stream parser (WHATWG spec §9.2.5).
+//! Server-Sent Events (SSE) stream parser (WHATWG HTML Living Standard §9.2.5–§9.2.6).
 
 #[cfg(not(target_arch = "wasm32"))]
 mod observation;
@@ -20,7 +20,7 @@ use crate::error::AioductError;
 /// A parsed SSE message event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SseMessage {
-    /// Event type (defaults to `"message"` per spec §9.2.5).
+    /// Event type (defaults to `"message"` per WHATWG §9.2.6).
     pub event: String,
     /// Event payload (from one or more `data:` fields, joined with `\n`).
     pub data: String,
@@ -57,11 +57,12 @@ impl DecodeStatistics for crate::observer::SseStatisticsSnapshot {
     }
 }
 
-/// State-machine decoder for Server-Sent Events (WHATWG spec §9.2.5).
+/// State-machine decoder for Server-Sent Events (WHATWG HTML Living Standard §9.2.5–§9.2.6).
 ///
-/// Handles BOM stripping, CR/LF/CRLF line endings, null-byte rejection in
-/// `id:` fields, digits-only `retry:` parsing, payload size limits with
-/// corruption recovery, and two-phase `Last-Event-ID` commit via `Arc<str>`.
+/// Handles single leading UTF-8 BOM stripping, WHATWG UTF-8 replacement
+/// decoding, CR/LF/CRLF line endings, null-byte rejection in `id:` fields,
+/// digits-only `retry:` parsing, payload size limits with corruption recovery,
+/// and two-phase `Last-Event-ID` commit via `Arc<str>`.
 #[derive(Debug, Clone)]
 pub struct SseDecoder {
     last_event_id: Arc<str>,
@@ -187,40 +188,47 @@ impl SseDecoder {
                 }));
             }
 
-            let block_str = String::from_utf8_lossy(&buf[..block_end]).into_owned();
+            let (event, mut data, id, retry) = {
+                // WHATWG §9.2.5 / Encoding §8.1.1: UTF-8 decode with maximal-subpart
+                // U+FFFD replacement. Borrowing `buf[..block_end]` avoids copying
+                // valid UTF-8 blocks before advancing `buf`.
+                let block = String::from_utf8_lossy(&buf[..block_end]);
+                let mut event_type: Option<&str> = None;
+                let mut data = String::new();
+                let mut id: Option<&str> = None;
+                let mut retry: Option<u64> = None;
 
-            buf.advance(consume);
-            self.skip_next_lf = boundary.trailing_cr;
+                let mut remaining = &*block;
+                while !remaining.is_empty() {
+                    let (line, rest) = next_line_str(remaining);
+                    remaining = rest;
 
-            let mut event_type: Option<String> = None;
-            let mut data_lines: Vec<String> = Vec::new();
-            let mut id: Option<String> = None;
-            let mut retry: Option<u64> = None;
-            let mut has_data_field = false;
+                    if line.is_empty() {
+                        continue;
+                    }
+                    if line.starts_with(':') {
+                        statistics.comment();
+                        continue;
+                    }
 
-            let mut remaining = &*block_str;
-            while !remaining.is_empty() {
-                let (line, rest) = next_line_str(remaining);
-                remaining = rest;
+                    // WHATWG §9.2.6: split at first ':', stripping at most one
+                    // leading U+0020 SPACE from value; lines without ':' use the
+                    // entire line as field name and empty string as value.
+                    let (field, value) = match line.split_once(':') {
+                        Some((field, raw_value)) => {
+                            (field, raw_value.strip_prefix(' ').unwrap_or(raw_value))
+                        }
+                        None => (line, ""),
+                    };
 
-                if line.is_empty() {
-                    continue;
-                }
-                if line.starts_with(':') {
-                    statistics.comment();
-                    continue;
-                }
-
-                if let Some((field, value)) = line.split_once(':') {
-                    let value = value.strip_prefix(' ').unwrap_or(value);
                     match field {
-                        "event" => event_type = Some(value.to_owned()),
+                        "event" => event_type = Some(value),
                         "data" => {
-                            has_data_field = true;
-                            data_lines.push(value.to_owned());
+                            data.push_str(value);
+                            data.push('\n');
                         }
                         "id" if !value.contains('\0') => {
-                            id = Some(value.to_owned());
+                            id = Some(value);
                         }
                         "retry"
                             if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) =>
@@ -232,34 +240,36 @@ impl SseDecoder {
                         }
                         _ => {}
                     }
-                } else {
-                    match line {
-                        "data" => {
-                            has_data_field = true;
-                            data_lines.push(String::new());
-                        }
-                        "event" => event_type = Some(String::new()),
-                        "id" => id = Some(String::new()),
-                        _ => {}
-                    }
                 }
-            }
+
+                (
+                    event_type.filter(|e| !e.is_empty()).map(str::to_owned),
+                    data,
+                    id.map(Arc::<str>::from),
+                    retry,
+                )
+            };
+
+            buf.advance(consume);
+            self.skip_next_lf = boundary.trailing_cr;
 
             if let Some(id_val) = id {
-                self.last_event_id = Arc::from(id_val);
+                self.last_event_id = id_val;
             }
 
-            if !has_data_field {
+            if data.is_empty() {
                 if let Some(retry_val) = retry {
                     return Some(Ok(SseEvent::Retry(retry_val)));
                 }
                 continue;
             }
 
-            let data = data_lines.join("\n");
-            let event = event_type
-                .filter(|e| !e.is_empty())
-                .unwrap_or_else(|| "message".to_owned());
+            // WHATWG §9.2.6 step 3: strip the single trailing U+000A LF.
+            if data.ends_with('\n') {
+                data.pop();
+            }
+
+            let event = event.unwrap_or_else(|| "message".to_owned());
 
             return Some(Ok(SseEvent::Message(SseMessage {
                 event,
@@ -1297,5 +1307,182 @@ mod tests {
             assert_eq!(id, baseline_id, "chunk_size={chunk_size}");
             assert_eq!(rem, baseline_rem, "chunk_size={chunk_size}");
         }
+    }
+
+    #[test]
+    fn whatwg_utf8_decoding_and_bom_rules() {
+        // Empty initial decode call must not disable subsequent leading BOM stripping.
+        let mut decoder = SseDecoder::new();
+        let mut buf = BytesMut::new();
+        assert!(decoder.decode(&mut buf).is_none());
+        for byte in b"\xef\xbb\xbfdata: \xef\xbb\xbfsecond-bom\n\n" {
+            buf.extend_from_slice(&[*byte]);
+            if let Some(event) = decoder.decode(&mut buf) {
+                assert_eq!(event.unwrap(), msg("message", "\u{feff}second-bom"));
+            }
+        }
+        assert!(buf.is_empty());
+
+        // Double leading BOM strips only the first; the second becomes part of the field name
+        // (unknown field -> ignored), while subsequent lines in the same block still parse.
+        assert_eq!(
+            decode_one(b"\xef\xbb\xbf\xef\xbb\xbfdata: ignored\ndata: kept\n\n"),
+            msg("message", "kept")
+        );
+
+        // UTF-16 BOMs are NOT stripped by WHATWG UTF-8 decode; they become U+FFFD U+FFFD.
+        assert_eq!(
+            decode_one(b"\xfe\xffdata: ignored\ndata: after-utf16be\n\n"),
+            msg("message", "after-utf16be")
+        );
+        assert_eq!(
+            decode_one(b"\xff\xfedata: ignored\ndata: after-utf16le\n\n"),
+            msg("message", "after-utf16le")
+        );
+
+        // WHATWG Encoding Standard §8.1.1 maximal-subpart U+FFFD replacement:
+        // - lone invalid byte (0x80, 0xFF) -> 1 U+FFFD each
+        // - truncated 3-byte sequence (0xE2 0x82) before ASCII or EOL -> 1 U+FFFD
+        // - truncated 4-byte sequence (0xF0 0x9F 0x9A) before EOL -> 1 U+FFFD
+        // - overlong encoding (0xC0 0xAF) -> 2 U+FFFD
+        // - UTF-16 surrogate (0xED 0xA0 0x80) -> 3 U+FFFD
+        // - > U+10FFFF (0xF4 0x90 0x80 0x80) -> 4 U+FFFD
+        assert_eq!(
+            decode_one(b"data: \x80|\xff|\xe2\x82a|\xf0\x9f\x9a\ndata: \xc0\xaf|\xed\xa0\x80|\xf4\x90\x80\x80\n\n"),
+            msg(
+                "message",
+                "\u{fffd}|\u{fffd}|\u{fffd}a|\u{fffd}\n\u{fffd}\u{fffd}|\u{fffd}\u{fffd}\u{fffd}|\u{fffd}\u{fffd}\u{fffd}\u{fffd}"
+            )
+        );
+
+        // Overlong NUL (0xC0 0x80) decodes to U+FFFD U+FFFD (NOT U+0000), so `id:` accepts it.
+        assert_eq!(
+            decode_one(b"id: \xc0\x80\ndata: ok\n\n"),
+            msg_with_id("message", "ok", "\u{fffd}\u{fffd}")
+        );
+
+        // Multi-byte UTF-8 (2-, 3-, and 4-byte scalars) split across 1-byte chunks.
+        let multibyte = "data: café-中文-🚀\n\n".as_bytes();
+        let (events, _, rem) = decode_chunked(multibyte, 1, 0);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].as_ref().unwrap(), &msg("message", "café-中文-🚀"));
+        assert!(rem.is_empty());
+    }
+
+    #[test]
+    fn whatwg_line_endings_and_split_crlf() {
+        // Split CR at end of chunk 1 + LF at start of chunk 2 inside a block must be ONE EOL,
+        // NOT a blank line dispatching an early event.
+        let mut decoder = SseDecoder::new();
+        let mut buf = BytesMut::new();
+        buf.extend_from_slice(b"data: line1\r");
+        assert!(decoder.decode(&mut buf).is_none());
+        buf.extend_from_slice(b"\ndata: line2\r");
+        assert!(decoder.decode(&mut buf).is_none());
+        buf.extend_from_slice(b"\n\r");
+        assert_eq!(
+            decoder.decode(&mut buf).unwrap().unwrap(),
+            msg("message", "line1\nline2")
+        );
+        buf.extend_from_slice(b"\ndata: next\n\n");
+        assert_eq!(
+            decoder.decode(&mut buf).unwrap().unwrap(),
+            msg("message", "next")
+        );
+        assert!(buf.is_empty());
+
+        // LF followed by CR is TWO line endings (blank line), NOT a single CRLF.
+        for chunk_size in [1, 2, 3, 20] {
+            let (events, _, rem) = decode_chunked(b"data: a\n\rdata: b\n\n", chunk_size, 0);
+            assert_eq!(events.len(), 2, "chunk_size={chunk_size}");
+            assert_eq!(events[0].as_ref().unwrap(), &msg("message", "a"));
+            assert_eq!(events[1].as_ref().unwrap(), &msg("message", "b"));
+            assert!(rem.is_empty());
+        }
+
+        // All 9 blank-line EOL combinations dispatch cleanly regardless of chunk size.
+        for sep in [
+            &b"\n\n"[..],
+            &b"\r\n\r\n"[..],
+            &b"\r\r"[..],
+            &b"\r\n\n"[..],
+            &b"\n\r\n"[..],
+            &b"\r\n\r"[..],
+            &b"\r\r\n"[..],
+            &b"\n\r"[..],
+        ] {
+            let mut input = Vec::new();
+            input.extend_from_slice(b"data: first");
+            input.extend_from_slice(sep);
+            input.extend_from_slice(b"data: second");
+            input.extend_from_slice(sep);
+            for chunk_size in [1, 2, 3, input.len()] {
+                let (events, _, rem) = decode_chunked(&input, chunk_size, 0);
+                assert_eq!(events.len(), 2, "sep={sep:?}, chunk_size={chunk_size}");
+                assert_eq!(events[0].as_ref().unwrap(), &msg("message", "first"));
+                assert_eq!(events[1].as_ref().unwrap(), &msg("message", "second"));
+                assert!(rem.is_empty(), "sep={sep:?}, chunk_size={chunk_size}");
+            }
+        }
+    }
+
+    #[test]
+    fn whatwg_comments_colons_whitespace_and_case_sensitivity() {
+        // Space before colon is NOT a comment (unknown field name " ").
+        // Leading/trailing spaces in field names and uppercase field names are unknown.
+        assert_eq!(
+            decode_one(
+                b":\n:data: commented\n : not-a-comment\n data: leading\ndata : trailing\nDATA: upper\nEVENT: upper\nID: upper\nRETRY: 10\ndata: ok\n\n"
+            ),
+            msg("message", "ok")
+        );
+
+        // Split at FIRST colon; strip AT MOST ONE U+0020 SPACE (not HTAB, VT, FF, NBSP, or 2nd SP).
+        assert_eq!(
+            decode_one(
+                "data: a:b:c\ndata::colon\ndata: :colon\ndata:  :colon\ndata:\ttab\ndata: \ttab\ndata:\u{000b}vt\ndata:\u{000c}ff\ndata:\u{00a0}nbsp\ndata: trail \n\n"
+                    .as_bytes()
+            ),
+            msg(
+                "message",
+                "a:b:c\n:colon\n:colon\n :colon\n\ttab\n\ttab\n\u{000b}vt\n\u{000c}ff\n\u{00a0}nbsp\ntrail "
+            )
+        );
+
+        // Non-empty whitespace event type is preserved verbatim after stripping at most one space.
+        assert_eq!(decode_one(b"event:  \ndata: x\n\n"), msg(" ", "x"));
+        assert_eq!(decode_one(b"event: foo \ndata: x\n\n"), msg("foo ", "x"));
+        assert_eq!(decode_one(b"event: a\0b\ndata: x\n\n"), msg("a\0b", "x"));
+
+        // Non-ASCII digits in `retry:` are ignored per WHATWG (ASCII digits 0..=9 only).
+        assert!(decode_all("retry: \u{0661}\u{0662}\u{0663}\n\n".as_bytes()).is_empty());
+        // Leading zeros in ASCII digits are valid.
+        assert_eq!(decode_one(b"retry: 00500\n\n"), SseEvent::Retry(500));
+    }
+
+    #[test]
+    fn whatwg_id_nul_and_persistence_rules() {
+        let mut decoder = SseDecoder::new();
+        let mut buf = BytesMut::from(
+            &b"id: initial\ndata: 1\n\nid:\0\nid: \0\nid: a\0\nid: \0b\ndata: 2\n\n: comment\n\nevent: orphan\n\nretry: 50\n\ndata: 3\n\nid:  \ndata: 4\n\nid: \ndata: 5\n\nid: uncommitted\nevent: unsent\ndata: eof-discarded\n"[..],
+        );
+
+        let mut events = Vec::new();
+        while let Some(ev) = decoder.decode(&mut buf) {
+            events.push(ev.unwrap());
+        }
+        assert_eq!(
+            events,
+            vec![
+                msg_with_id("message", "1", "initial"),
+                msg_with_id("message", "2", "initial"),
+                SseEvent::Retry(50),
+                msg_with_id("message", "3", "initial"),
+                msg_with_id("message", "4", " "),
+                msg_with_id("message", "5", ""),
+            ]
+        );
+        // Unterminated trailing block at EOF must neither dispatch nor commit last_event_id.
+        assert_eq!(&**decoder.last_event_id(), "");
     }
 }

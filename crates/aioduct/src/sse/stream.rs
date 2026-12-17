@@ -340,4 +340,77 @@ mod tests {
         }
         assert!(stream.next().await.is_none());
     }
+
+    #[tokio::test]
+    async fn eof_discards_unterminated_event() {
+        for raw in [
+            &b"data: complete\n\ndata: unterminated"[..],
+            &b"data: complete\n\nid: 99\nevent: custom\ndata: unterminated\n"[..],
+            &b"data: complete\n\ndata: unterminated\r\n"[..],
+        ] {
+            let mut send_stream = SseStream::new(send_body(raw));
+            let event = send_stream.next().await.unwrap().unwrap();
+            assert!(matches!(event, SseEvent::Message(m) if m.data == "complete"));
+            assert!(send_stream.next().await.is_none());
+
+            let mut local_stream =
+                SseStream::<crate::mode::LocalMode>::from_response_body(local_body(raw));
+            let event = local_stream.next().await.unwrap().unwrap();
+            assert!(matches!(event, SseEvent::Message(m) if m.data == "complete"));
+            assert!(local_stream.next().await.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn chunked_stream_handles_empty_frames_split_bom_utf8_and_crlf() {
+        use std::collections::VecDeque;
+
+        struct ChunkedBody(VecDeque<bytes::Bytes>);
+
+        impl Body for ChunkedBody {
+            type Data = bytes::Bytes;
+            type Error = AioductError;
+
+            fn poll_frame(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+                match self.0.pop_front() {
+                    Some(chunk) => Poll::Ready(Some(Ok(http_body::Frame::data(chunk)))),
+                    None => Poll::Ready(None),
+                }
+            }
+        }
+
+        let chunks: Vec<bytes::Bytes> = vec![
+            bytes::Bytes::new(),
+            bytes::Bytes::from_static(b"\xef"),
+            bytes::Bytes::from_static(b"\xbb"),
+            bytes::Bytes::from_static(b"\xbf"),
+            bytes::Bytes::from_static(b"data: \xf0\x9f"),
+            bytes::Bytes::from_static(b"\x9a\x80\r"),
+            bytes::Bytes::from_static(b"\ndata: bad-\xff-utf8\r\n\r"),
+            bytes::Bytes::from_static(b"\ndata: second\n\n"),
+            bytes::Bytes::from_static(b"data: discarded-at-eof\n"),
+        ];
+
+        let mut stream = SseStream::new(ChunkedBody(chunks.into()));
+        let first = stream.next().await.unwrap().unwrap();
+        match first {
+            SseEvent::Message(m) => {
+                assert_eq!(m.event, "message");
+                assert_eq!(m.data, "🚀\nbad-\u{fffd}-utf8");
+            }
+            other => panic!("expected first message, got {other:?}"),
+        }
+        let second = stream.next().await.unwrap().unwrap();
+        match second {
+            SseEvent::Message(m) => {
+                assert_eq!(m.event, "message");
+                assert_eq!(m.data, "second");
+            }
+            other => panic!("expected second message, got {other:?}"),
+        }
+        assert!(stream.next().await.is_none());
+    }
 }
