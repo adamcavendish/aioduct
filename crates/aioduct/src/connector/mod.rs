@@ -1,5 +1,4 @@
-mod connector_local;
-mod connector_send;
+mod driver;
 
 use std::marker::PhantomData;
 use std::net::{IpAddr, SocketAddr};
@@ -9,8 +8,9 @@ use http::Uri;
 use crate::mode::{ExecutionMode, SendMode};
 use crate::runtime::transport::DialTicket;
 
-pub(crate) use connector_local::{TowerConnectorLocalSlot, apply_layer_local};
-pub(crate) use connector_send::{TowerConnectorSendSlot, apply_layer_send};
+pub(crate) use driver::{
+    TowerConnectorLocalSlot, TowerConnectorSendSlot, apply_layer_local, apply_layer_send,
+};
 
 /// Default connector service that delegates to a runtime connector's `connect`
 /// method, parameterized by [`ExecutionMode`].

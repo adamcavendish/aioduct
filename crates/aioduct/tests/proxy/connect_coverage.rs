@@ -105,12 +105,12 @@ async fn concurrent_h2_multiplex_exercises_checkout_path() {
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 // 5. Successful HTTP CONNECT tunnel
-//    Exercises <proxy_connect_send.rs> (full connect_tunnel success path).
+//    Exercises proxy_connect/driver.rs (full connect_tunnel success path).
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 // 6. Proxy connection with tcp_keepalive configured
-//    Exercises <proxy_connect_send.rs> (keepalive on proxy connections).
+//    Exercises proxy_connect/driver.rs (keepalive on proxy connections).
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 #[tokio::test]
@@ -171,7 +171,7 @@ async fn proxy_connection_with_keepalive() {
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 // 7. Proxy connection with tcp_fast_open enabled
-//    Exercises <proxy_connect_send.rs> (fast_open on proxy connections).
+//    Exercises proxy_connect/driver.rs (fast_open on proxy connections).
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 #[tokio::test]
@@ -323,7 +323,7 @@ async fn observer_reports_stale_retry_on_rst() {
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 // 12. Successful CONNECT tunnel with proxy auth
-//     Exercises <proxy_connect_send.rs> (connect_tunnel auth header).
+//     Exercises proxy_connect/driver.rs (connect_tunnel auth header).
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 #[cfg(feature = "rustls")]

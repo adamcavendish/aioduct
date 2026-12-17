@@ -68,7 +68,7 @@ async fn custom_redirect_policy_infinite_loop_protection() {
     );
 }
 
-// BUG: execute_send.rs:137 strips Cookie on cross-origin redirect, but doesn't strip
+// BUG: redirect.rs (strip_cross_origin_headers, called from request_flow.rs) strips Cookie on cross-origin redirect, but doesn't strip
 // all sensitive headers. For instance, custom Authorization-like headers set by
 // the user (e.g., X-Api-Key) are preserved across origins.
 // This documents the feature gap of not having a configurable sensitive-header list.
@@ -137,7 +137,7 @@ async fn redirect_cross_origin_preserves_custom_sensitive_headers() {
         api_key.is_none(),
         "FEATURE GAP: Custom sensitive headers like X-Api-Key are leaked across \
          cross-origin redirects. Only Authorization, Cookie, and Proxy-Authorization \
-         are stripped (execute_send.rs:136-138). Got X-Api-Key={} on cross-origin target.",
+         are stripped (redirect.rs / request_flow.rs). Got X-Api-Key={} on cross-origin target.",
         api_key.unwrap_or_default()
     );
 }
