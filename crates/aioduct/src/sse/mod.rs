@@ -71,6 +71,7 @@ pub struct SseDecoder {
     skip_next_lf: bool,
     draining: Option<DrainingOversized>,
     scan_pos: usize,
+    pending_message: Option<SseMessage>,
 }
 
 impl SseDecoder {
@@ -89,6 +90,7 @@ impl SseDecoder {
             skip_next_lf: false,
             draining: None,
             scan_pos: 0,
+            pending_message: None,
         }
     }
 
@@ -122,6 +124,10 @@ impl SseDecoder {
         buf: &mut BytesMut,
         statistics: &mut S,
     ) -> Option<Result<SseEvent, AioductError>> {
+        if let Some(message) = self.pending_message.take() {
+            return Some(Ok(SseEvent::Message(message)));
+        }
+
         if !self.strip_bom(buf) {
             return None;
         }
@@ -270,12 +276,21 @@ impl SseDecoder {
             }
 
             let event = event.unwrap_or_else(|| "message".to_owned());
-
-            return Some(Ok(SseEvent::Message(SseMessage {
+            let message = SseMessage {
                 event,
                 data,
                 last_event_id: self.last_event_id.clone(),
-            })));
+            };
+
+            // WHATWG §9.2.6: `retry:` takes effect before the block's message
+            // is dispatched on the blank line. Emit `Retry` first and queue
+            // the `Message` for the next `decode()` call so neither is lost.
+            if let Some(retry_val) = retry {
+                self.pending_message = Some(message);
+                return Some(Ok(SseEvent::Retry(retry_val)));
+            }
+
+            return Some(Ok(SseEvent::Message(message)));
         }
     }
 
@@ -522,13 +537,31 @@ mod tests {
     #[test]
     fn parse_event_with_retry() {
         let events = decode_all(b"retry: 3000\ndata: reconnect\n\n");
-        assert_eq!(events.len(), 1);
-        match &events[0] {
-            Ok(SseEvent::Message(m)) => {
-                assert_eq!(m.data, "reconnect");
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].as_ref().unwrap(), &SseEvent::Retry(3000));
+        assert_eq!(events[1].as_ref().unwrap(), &msg("message", "reconnect"));
+
+        // Invalid retry does not clobber an earlier valid retry in the same block,
+        // and 1-byte chunked delivery matches one-shot output.
+        let raw = b"retry: 100\nretry: 2500\nretry: bogus\nid: 7\nevent: update\ndata: hi\n\ndata: next\n\n";
+        let expected = vec![
+            SseEvent::Retry(2500),
+            msg_with_id("update", "hi", "7"),
+            msg_with_id("message", "next", "7"),
+        ];
+        let one_shot: Vec<_> = decode_all(raw).into_iter().map(Result::unwrap).collect();
+        assert_eq!(one_shot, expected);
+
+        let mut decoder = SseDecoder::new();
+        let mut buf = BytesMut::new();
+        let mut chunked = Vec::new();
+        for &byte in raw {
+            buf.extend_from_slice(&[byte]);
+            while let Some(ev) = decoder.decode(&mut buf) {
+                chunked.push(ev.unwrap());
             }
-            other => panic!("expected message, got {other:?}"),
         }
+        assert_eq!(chunked, expected);
     }
 
     #[test]
@@ -621,9 +654,12 @@ mod tests {
 
     #[test]
     fn parse_full_event() {
+        let events = decode_all(b"id: 1\nevent: message\nretry: 5000\ndata: hello world\n\n");
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].as_ref().unwrap(), &SseEvent::Retry(5000));
         assert_eq!(
-            decode_one(b"id: 1\nevent: message\nretry: 5000\ndata: hello world\n\n"),
-            msg_with_id("message", "hello world", "1")
+            events[1].as_ref().unwrap(),
+            &msg_with_id("message", "hello world", "1")
         );
     }
 
@@ -784,14 +820,11 @@ mod tests {
     }
 
     #[test]
-    fn retry_with_data_yields_message() {
-        let event = decode_one(b"retry: 1000\ndata: hello\n\n");
-        match event {
-            SseEvent::Message(m) => {
-                assert_eq!(m.data, "hello");
-            }
-            _ => panic!("expected message, not retry"),
-        }
+    fn retry_with_data_yields_retry_then_message() {
+        let events = decode_all(b"retry: 1000\ndata: hello\n\n");
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].as_ref().unwrap(), &SseEvent::Retry(1000));
+        assert_eq!(events[1].as_ref().unwrap(), &msg("message", "hello"));
     }
 
     #[test]

@@ -267,6 +267,9 @@ fn fuzz_structured_sse(data: &[u8]) {
         if let Some(id_val) = block_id {
             expected_last_event_id = id_val;
         }
+        if let Some(ms) = block_retry {
+            expected_events.push(DecodedItem::Event(SseEvent::Retry(ms)));
+        }
         if has_data {
             let dispatched_event = if event_type.is_empty() {
                 "message".to_owned()
@@ -278,8 +281,6 @@ fn fuzz_structured_sse(data: &[u8]) {
                 data: data_lines.join("\n"),
                 last_event_id: expected_last_event_id.clone().into(),
             })));
-        } else if let Some(ms) = block_retry {
-            expected_events.push(DecodedItem::Event(SseEvent::Retry(ms)));
         }
     }
 
@@ -509,7 +510,9 @@ fn reference_whatwg_decode(data: &[u8]) -> (Vec<DecodedItem>, String) {
             };
 
             let data = std::mem::take(&mut data_buffer);
-            pending_retry = None;
+            if let Some(ms) = pending_retry.take() {
+                events.push(DecodedItem::Event(SseEvent::Retry(ms)));
+            }
 
             events.push(DecodedItem::Event(SseEvent::Message(SseMessage {
                 event: event_type,

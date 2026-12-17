@@ -224,6 +224,10 @@ async fn test_sse_comments_and_retry() {
         .unwrap();
 
     let mut sse = resp.into_sse_stream();
+    assert_eq!(
+        sse.next().await.unwrap().unwrap(),
+        aioduct::SseEvent::Retry(5000)
+    );
     let event = sse.next().await.unwrap().unwrap();
     match event {
         aioduct::SseEvent::Message(m) => {
