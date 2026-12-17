@@ -263,3 +263,24 @@ path = "fuzz_targets/fuzz_decompress.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_forward_headers_trailers"
+path = "fuzz_targets/fuzz_forward_headers_trailers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_forward_target_plan"
+path = "fuzz_targets/fuzz_forward_target_plan.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_redirect"
+path = "fuzz_targets/fuzz_redirect.rs"
+test = false
+doc = false
+bench = false

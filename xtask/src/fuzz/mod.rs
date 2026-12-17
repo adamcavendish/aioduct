@@ -1,6 +1,7 @@
 mod coverage;
 mod issue;
 mod report;
+mod workflow_paths;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -503,6 +504,7 @@ fn run_list(args: impl Iterator<Item = String>) -> Result<(), String> {
     }
 
     let targets = discover_targets(&cli.fuzz_dir)?;
+    workflow_paths::verify_fuzz_workflow_paths(&cli.fuzz_dir)?;
     for target in targets {
         println!("{target}");
     }

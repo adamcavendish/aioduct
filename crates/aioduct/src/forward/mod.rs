@@ -2,6 +2,9 @@
 
 pub(crate) mod dispatch_plan;
 mod driver;
+#[cfg(feature = "__fuzz")]
+#[doc(hidden)]
+pub(crate) mod fuzz_harness;
 mod hop_by_hop;
 mod request_target;
 mod scheme;

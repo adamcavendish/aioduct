@@ -1,0 +1,6 @@
+Connection: keep-alive, x-hop-secret
+X-Hop-Secret: secret
+Keep-Alive: timeout=5
+Upgrade: h2c
+TE: trailers
+X-Custom: ok

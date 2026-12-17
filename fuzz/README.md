@@ -202,6 +202,24 @@ scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
   normalization, strict `max_decoded_size` enforcement, slice vs. arbitrarily
   chunked `DecompressBody` streaming parity, partial-decode `Content-Encoding`
   trimming, `Content-Length` stripping, and trailer preservation.
+- `fuzz_forward_headers_trailers`: fuzzes internal `aioduct::forward::hop_by_hop`
+  and `trailer_policy` (RFC 9110 §§6.5, 7.6.1, 7.8, 10.1.4; RFC 9112 §7.1.2)
+  with raw header blocks and structure-aware request/response generators
+  verifying static and `Connection`-nominated hop-by-hop stripping, H2/H3
+  canonical `TE: trailers` rules, bodyless response payload/trailer rejection,
+  `101 Switching Protocols` upgrade preservation, and forbidden trailer removal.
+- `fuzz_forward_target_plan`: fuzzes internal `aioduct::forward::request_target`,
+  `dispatch_plan`, and `scheme` (RFC 9112 §3.2; RFC 8441) with raw URIs and
+  structure-aware rewrite + hook + dispatch-plan sequences verifying duplicate
+  and missing `Host` rejection, `OPTIONS *` and `CONNECT` authority rules,
+  protocol-hint and `allow_h3` / `allow_extended_connect` enforcement, canonical
+  scheme/authority invariants, and deferred protocol adapters.
+- `fuzz_redirect`: fuzzes internal `aioduct::redirect` (RFC 3986 §5.2; RFC 6454
+  §§4–5; RFC 9110 §§4.2.4, 10.2.2) with raw `Location` values and structured
+  origin/header inputs verifying `same_origin` symmetry and opaque-origin
+  isolation, http/https scheme restriction, userinfo rejection, fragment
+  inheritance, `Referer` sanitization, and cross-origin credential/sensitive
+  header stripping.
 
 ## Common commands
 
@@ -241,10 +259,14 @@ cargo +nightly fuzz list --fuzz-dir fuzz
 
 ## Continuous fuzzing layout
 
-- **Dynamic discovery**: `cargo xtask fuzz list` (enforced by `just check-gates`)
-  discovers targets from `fuzz/Cargo.toml`, rejects unregistered
-  `fuzz/fuzz_targets/*.rs` files, and requires non-empty `fuzz/seeds/<target>/`
-  directories. `.github/workflows/fuzz.yml` never hardcodes target names.
+- **Dynamic discovery & workflow path sync**: `cargo xtask fuzz list` (enforced
+  by `just check-gates`) discovers targets from `fuzz/Cargo.toml`, rejects
+  unregistered `fuzz/fuzz_targets/*.rs` files, requires non-empty
+  `fuzz/seeds/<target>/` directories, and verifies that every fuzzed source
+  module referenced in `crates/aioduct/src/__fuzz.rs` and `fuzz/fuzz_targets/*.rs`
+  is covered by `.github/workflows/fuzz.yml`'s `on.pull_request.paths` (with no
+  stale/missing workflow path entries). `.github/workflows/fuzz.yml` never
+  hardcodes target names.
 - **Dictionaries (`fuzz/dicts/<target>.dict`)**: Optional libFuzzer keyword
   dictionaries are automatically passed via `-dict=` during both `fuzz check`
   (syntax-checked on every PR) and `fuzz explore` / `run-shard`.

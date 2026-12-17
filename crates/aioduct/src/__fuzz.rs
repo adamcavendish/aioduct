@@ -98,6 +98,15 @@ pub mod doh_response {
     };
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod forward {
+    pub use crate::forward::fuzz_harness::{
+        FuzzHeaderProtocol, FuzzHookMutation, FuzzProtocolHint, check_forward_dispatch_pipeline,
+        check_forward_request_headers_and_trailers, check_forward_response_headers_and_body,
+        check_request_target_and_scheme,
+    };
+}
+
 pub mod h2_h3_field_policy {
     pub use crate::h2_h3_field_policy::fuzz_harness::{
         CONNECTION_SPECIFIC_FIELDS, FORBIDDEN_REQUEST_TRAILER_FIELDS, FORBIDDEN_TRAILER_FIELDS,
@@ -158,6 +167,12 @@ pub mod multipart {
 #[cfg(feature = "json")]
 pub mod problem {
     pub use crate::problem::fuzz_harness::{is_problem_json_content_type, parse_problem_details};
+}
+
+pub mod redirect {
+    pub use crate::redirect::fuzz_harness::{
+        referer_header_value, resolve_redirect, same_origin, strip_cross_origin_headers,
+    };
 }
 
 #[cfg(all(feature = "charset", not(target_arch = "wasm32")))]
