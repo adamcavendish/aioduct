@@ -17,7 +17,7 @@ use crate::tcp::seq::{SeqNum, now_ns_to_ts_ms, ts_lt};
 use crate::tcp::socket::{
     DirtyQueue, DpdkTcpConnect, DpdkTcpListener, ListenerShared, TcpSocketShared,
 };
-use crate::tcp::tcb::{OutboundTcpSegment, Tcb, TcbStart, TcpState};
+use crate::tcp::tcb::{OutboundTcpSegment, RxBatchStage, Tcb, TcbStart, TcpState};
 use crate::tcp::timer::TimerWheel;
 use crate::wire::{
     IP_PROTO_TCP, IPV4_MIN_HDR_LEN, TCP_ACK, TCP_FIN, TCP_RST, TCP_SYN, TcpOptions, TcpSegment,
@@ -28,6 +28,15 @@ const MAX_TIME_WAIT_ENTRIES: usize = 4096;
 
 /// Factory constructing a per-connection [`CongestionControl`] instance from `(initial_mss, max_cwnd)`.
 pub type CcFactory = Arc<dyn Fn(u32, u32) -> Box<dyn CongestionControl> + Send + Sync>;
+
+/// Outcome returned by [`TcpTable::on_rx`] for one incoming TCP segment.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TcpRxOutcome {
+    /// `true` if the segment matched a live connection, `TIME_WAIT` entry, or listener.
+    pub(crate) handled: bool,
+    /// Index in the TX scratch vector after any prior connection's staged RX batch was flushed.
+    pub(crate) emitted_start: usize,
+}
 
 /// Configuration for the pure-Rust per-worker TCP engine ([`TcpTable`]).
 #[derive(Clone)]
@@ -185,6 +194,8 @@ pub struct TcpTable {
     deferred_syn_timers: Vec<TcpTuple>,
     dirty_scratch: Vec<TcpTuple>,
     expired_scratch: Vec<WheelKey>,
+    rx_stage_tuple: Option<TcpTuple>,
+    rx_stage: RxBatchStage,
     worker_ooo_bytes: usize,
     events: VecDeque<TcpPortEvent>,
     pending_reincarnated_tw: Vec<(TcpTuple, TimeWaitEntry)>,
@@ -223,6 +234,8 @@ impl TcpTable {
             deferred_syn_timers: Vec::new(),
             dirty_scratch: Vec::with_capacity(64),
             expired_scratch: Vec::with_capacity(64),
+            rx_stage_tuple: None,
+            rx_stage: RxBatchStage::new(),
             worker_ooo_bytes: 0,
             events: VecDeque::new(),
             pending_reincarnated_tw: Vec::new(),
@@ -386,6 +399,10 @@ impl TcpTable {
     }
 
     fn abort_conn_tcb(&mut self, tuple: TcpTuple) {
+        if self.rx_stage_tuple == Some(tuple) {
+            self.rx_stage_tuple = None;
+            self.rx_stage.clear();
+        }
         if let Some(tcb) = self.conns.remove(&tuple) {
             self.worker_ooo_bytes = self.worker_ooo_bytes.saturating_sub(tcb.ooo_bytes());
             self.wheel.cancel(WheelKey::Conn(tuple));
@@ -450,6 +467,20 @@ impl TcpTable {
         self.pending_reincarnated_tw.clear();
     }
 
+    /// Commit any staged in-order RX payload and emit a burst-ending cumulative ACK if needed.
+    pub(crate) fn finish_rx_batch(&mut self, now_ns: u64, out: &mut Vec<OutboundTcpSegment>) {
+        let Some(tuple) = self.rx_stage_tuple.take() else {
+            return;
+        };
+        let mut stage = mem::replace(&mut self.rx_stage, RxBatchStage::empty());
+        let _ = self.mutate_tcb(tuple, now_ns, |tcb| {
+            tcb.flush_rx_batch(&mut stage, now_ns, out);
+            false
+        });
+        stage.clear();
+        self.rx_stage = stage;
+    }
+
     /// Process an incoming IPv4 TCP segment addressed to `self.local_ip`.
     pub(crate) fn on_rx(
         &mut self,
@@ -457,12 +488,17 @@ impl TcpTable {
         seg: &TcpSegment<'_>,
         now_ns: u64,
         out: &mut Vec<OutboundTcpSegment>,
-    ) -> bool {
+    ) -> TcpRxOutcome {
         let remote = SocketAddrV4::new(src_ip, seg.src_port);
         let tuple = TcpTuple {
             local_port: seg.dst_port,
             remote,
         };
+
+        if self.rx_stage_tuple.is_some() && self.rx_stage_tuple != Some(tuple) {
+            self.finish_rx_batch(now_ns, out);
+        }
+        let emitted_start = out.len();
 
         // 1. Existing active connection fast path.
         if self.conns.contains_key(&tuple) {
@@ -470,13 +506,28 @@ impl TcpTable {
                 .config
                 .worker_max_ooo_bytes
                 .saturating_sub(self.worker_ooo_bytes);
+            let mut stage = mem::replace(&mut self.rx_stage, RxBatchStage::empty());
             let schedule_tx = self.mutate_tcb(tuple, now_ns, |tcb| {
-                tcb.on_segment(seg, now_ns, worker_avail, out)
+                tcb.on_segment(seg, now_ns, worker_avail, &mut stage, out)
             });
+            let needs_batch_flush = self
+                .conns
+                .get(&tuple)
+                .is_some_and(|tcb| !stage.is_empty() || tcb.has_pending_rx_batch_ack());
+            if needs_batch_flush {
+                self.rx_stage_tuple = Some(tuple);
+            } else {
+                stage.clear();
+                self.rx_stage_tuple = None;
+            }
+            self.rx_stage = stage;
             if schedule_tx {
                 self.enqueue_ready_tx(tuple);
             }
-            return true;
+            return TcpRxOutcome {
+                handled: true,
+                emitted_start,
+            };
         }
 
         // 2. Compact TIME_WAIT table handling (RFC 9293 §3.10.7.4 + RFC 7323 PAWS & §3.2).
@@ -484,7 +535,10 @@ impl TcpTable {
         if let Some(tw) = self.time_wait.get(&tuple).copied() {
             let has_rst = (seg.flags & TCP_RST) != 0;
             if has_rst {
-                return true;
+                return TcpRxOutcome {
+                    handled: true,
+                    emitted_start,
+                };
             }
             let has_syn = (seg.flags & TCP_SYN) != 0;
             let has_ack = (seg.flags & TCP_ACK) != 0;
@@ -536,14 +590,20 @@ impl TcpTable {
                         tso_segsz: 0,
                     });
                 }
-                return true;
+                return TcpRxOutcome {
+                    handled: true,
+                    emitted_start,
+                };
             }
         }
 
         // 3. Passive listener matching incoming SYN.
         if let Some(listener) = self.listeners.get(&seg.dst_port).cloned() {
             if (seg.flags & TCP_RST) != 0 {
-                return true;
+                return TcpRxOutcome {
+                    handled: true,
+                    emitted_start,
+                };
             }
             if (seg.flags & TCP_ACK) != 0 {
                 // RFC 9293 §3.10.7.2: ACK in LISTEN -> RST with seq = SEG.ACK.
@@ -559,12 +619,18 @@ impl TcpTable {
                     payload: Vec::new(),
                     tso_segsz: 0,
                 });
-                return true;
+                return TcpRxOutcome {
+                    handled: true,
+                    emitted_start,
+                };
             }
             if (seg.flags & TCP_SYN) != 0 {
                 if listener.is_app_dropped() {
                     self.emit_closed_rst(src_ip, seg, out);
-                    return false;
+                    return TcpRxOutcome {
+                        handled: false,
+                        emitted_start,
+                    };
                 }
                 let mut iss = self.generate_isn(seg.dst_port, remote, now_ns);
                 // RFC 1122 §4.2.2.13: reincarnated TIME_WAIT ISS must be strictly above prior SND.NXT.
@@ -602,14 +668,23 @@ impl TcpTable {
                     local_port: seg.dst_port,
                     remote,
                 });
-                return true;
+                return TcpRxOutcome {
+                    handled: true,
+                    emitted_start,
+                };
             }
-            return true;
+            return TcpRxOutcome {
+                handled: true,
+                emitted_start,
+            };
         }
 
         // 4. Closed port: emit RFC 9293 §3.10.7.1 RST (never reply to RST).
         self.emit_closed_rst(src_ip, seg, out);
-        false
+        TcpRxOutcome {
+            handled: false,
+            emitted_start,
+        }
     }
 
     /// Apply a validated RFC 1191 ICMP Fragmentation Needed quote to a matching TCP connection.
@@ -661,6 +736,7 @@ impl TcpTable {
         now_ns: u64,
         max_segments: usize,
         offloads: OffloadCaps,
+        payload_pool: &mut Vec<Vec<u8>>,
         out: &mut Vec<OutboundTcpSegment>,
     ) {
         if self.listeners_dirty.swap(false, Ordering::AcqRel) {
@@ -727,7 +803,7 @@ impl TcpTable {
             self.ready_tx_set.remove(&tuple);
 
             let requeue = self.mutate_tcb(tuple, now_ns, |tcb| {
-                tcb.poll_tx(now_ns, remaining, offloads, out)
+                tcb.poll_tx(now_ns, remaining, offloads, payload_pool, out)
             });
             if requeue && self.conns.contains_key(&tuple) {
                 self.enqueue_ready_tx(tuple);
@@ -786,6 +862,8 @@ impl TcpTable {
         self.ready_tx_set.clear();
         self.deferred_syn_timers.clear();
         self.pending_reincarnated_tw.clear();
+        self.rx_stage_tuple = None;
+        self.rx_stage.clear();
         self.worker_ooo_bytes = 0;
     }
 

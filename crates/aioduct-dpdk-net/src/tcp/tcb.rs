@@ -7,7 +7,9 @@ use crate::tcp::cc::CongestionControl;
 use crate::tcp::reass::ReassemblyQueue;
 use crate::tcp::rtx::{AckInput, RecordFin, RetransmitQueue, SentSegment};
 use crate::tcp::seq::{SeqNum, now_ns_to_ts_ms, ts_lt};
-use crate::tcp::socket::{KeepaliveParams, ListenerShared, TcpSocketShared};
+use crate::tcp::socket::{
+    KeepaliveParams, ListenerShared, RxWindowState, TcpSocketShared, TxPullOutcome,
+};
 use crate::tcp::table::{TcpConfig, TcpTuple};
 use crate::tcp::timer::{ConnTimers, TimerKind};
 use crate::wire::{
@@ -100,6 +102,65 @@ pub enum TcpState {
     TimeWait,
 }
 
+/// Maximum recycled TCP TX payload buffers kept per worker.
+const MAX_TCP_PAYLOAD_POOL: usize = 64;
+
+/// Return a cleared TCP TX payload buffer to the worker pool if capacity allows.
+pub(crate) fn recycle_tcp_payload_buf(pool: &mut Vec<Vec<u8>>, mut buf: Vec<u8>) {
+    if buf.capacity() > 0 && pool.len() < MAX_TCP_PAYLOAD_POOL {
+        buf.clear();
+        pool.push(buf);
+    }
+}
+
+/// Initial quick-ACK segment budget matching Linux `ICSK_ACK_QUICK` so peer slow-start
+/// grows `cwnd` promptly per RFC 5681 §4.2 before burst-coalesced ACKing takes over.
+const INITIAL_QUICKACK_SEGS: u8 = 16;
+
+/// Per-burst in-order RX staging buffer owned by [`crate::tcp::TcpTable`].
+///
+/// Coalesces consecutive in-order payload segments for one active connection across a single
+/// `rx_burst` before committing them to `TcpSocketShared::rx` under a single mutex acquisition
+/// and emitting one cumulative ACK for the burst.
+pub(crate) struct RxBatchStage {
+    buf: Vec<u8>,
+    cached_free_wnd: Option<usize>,
+}
+
+impl RxBatchStage {
+    pub(crate) fn new() -> Self {
+        Self {
+            buf: Vec::with_capacity(128 * 1024),
+            cached_free_wnd: None,
+        }
+    }
+
+    pub(crate) const fn empty() -> Self {
+        Self {
+            buf: Vec::new(),
+            cached_free_wnd: None,
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.buf.clear();
+        self.cached_free_wnd = None;
+    }
+
+    pub(crate) fn flush_data(&mut self, shared: &TcpSocketShared) {
+        if !self.buf.is_empty() {
+            let written = shared.deliver_staged_in_order(&self.buf);
+            debug_assert_eq!(written, self.buf.len());
+            self.buf.clear();
+        }
+        self.cached_free_wnd = None;
+    }
+}
+
 /// Outbound TCP segment emitted by [`Tcb`] for L2/L3 framing by [`crate::NetStack`].
 #[derive(Clone, Debug)]
 pub(crate) struct OutboundTcpSegment {
@@ -174,6 +235,8 @@ pub(crate) struct Tcb {
     sws_override: bool,
     /// Count of in-order full segments received since last ACK (RFC 9293 §3.8.6.3).
     in_order_unacked_segs: u8,
+    /// Remaining initial slow-start segments using 2-segment quick-ACK cadence (RFC 5681 §4.2).
+    quickack_remaining: u8,
     /// Active loss recovery state (`recover` per RFC 6675 / RFC 8985 / RFC 9438).
     recovery: RecoveryState,
 
@@ -255,6 +318,7 @@ impl Tcb {
             ack_now: false,
             sws_override: false,
             in_order_unacked_segs: 0,
+            quickack_remaining: INITIAL_QUICKACK_SEGS,
             recovery: RecoveryState::None,
             rtx,
             reass: ReassemblyQueue::new(config.max_ooo_bytes),
@@ -344,6 +408,7 @@ impl Tcb {
             ack_now: false,
             sws_override: false,
             in_order_unacked_segs: 0,
+            quickack_remaining: INITIAL_QUICKACK_SEGS,
             recovery: RecoveryState::None,
             rtx,
             reass: ReassemblyQueue::new(config.max_ooo_bytes),
@@ -458,19 +523,15 @@ impl Tcb {
     }
 
     /// Shared helper emitting any ACK-bearing segment (data, FIN, retransmit, pure ACK, or probe),
-    /// atomically computing and recording the advertised window under a single lock acquisition.
-    fn push_ack_segment(
+    /// using a precomputed `raw_wnd` when the caller already computed it under the socket lock.
+    fn push_ack_segment_with_wnd(
         &mut self,
         meta: AckSegMeta,
+        raw_wnd: u16,
         payload: Vec<u8>,
         now_ns: u64,
         out: &mut Vec<OutboundTcpSegment>,
     ) {
-        let raw_wnd = self.shared.compute_and_record_advertised_window(
-            self.rcv_wscale_shift(),
-            self.last_ack_sent,
-            self.rcv_nxt,
-        );
         self.last_ack_sent = self.rcv_nxt;
         let seg_payload_len = if meta.tso_segsz > 0 {
             usize::from(meta.tso_segsz)
@@ -495,6 +556,35 @@ impl Tcb {
             payload,
             tso_segsz: meta.tso_segsz,
         });
+    }
+
+    /// Returns `true` when at least two in-order data segments were staged during this RX batch
+    /// and still need a cumulative ACK flushed at batch end.
+    pub(crate) fn has_pending_rx_batch_ack(&self) -> bool {
+        self.in_order_unacked_segs >= 2
+    }
+
+    fn rx_window_state(&self) -> RxWindowState {
+        RxWindowState {
+            wscale_shift: self.rcv_wscale_shift(),
+            prev_rcv_nxt: self.last_ack_sent,
+            cur_rcv_nxt: self.rcv_nxt,
+        }
+    }
+
+    /// Shared helper emitting any ACK-bearing segment (data, FIN, retransmit, pure ACK, or probe),
+    /// atomically computing and recording the advertised window under a single lock acquisition.
+    fn push_ack_segment(
+        &mut self,
+        meta: AckSegMeta,
+        payload: Vec<u8>,
+        now_ns: u64,
+        out: &mut Vec<OutboundTcpSegment>,
+    ) {
+        let raw_wnd = self
+            .shared
+            .compute_and_record_advertised_window(self.rx_window_state());
+        self.push_ack_segment_with_wnd(meta, raw_wnd, payload, now_ns, out);
     }
 
     fn emit_syn(&mut self, seq: SeqNum, now_ns: u64, out: &mut Vec<OutboundTcpSegment>) {
@@ -629,6 +719,24 @@ impl Tcb {
         });
     }
 
+    /// Flush any coalesced in-order RX payload and emit one cumulative ACK for the burst if needed.
+    pub(crate) fn flush_rx_batch(
+        &mut self,
+        stage: &mut RxBatchStage,
+        now_ns: u64,
+        out: &mut Vec<OutboundTcpSegment>,
+    ) {
+        stage.flush_data(&self.shared);
+        if (self.in_order_unacked_segs >= 2 || self.ack_now)
+            && !matches!(
+                self.state,
+                TcpState::Closed | TcpState::Listen | TcpState::TimeWait
+            )
+        {
+            self.emit_ack(now_ns, out);
+        }
+    }
+
     /// Process an incoming TCP segment matching this connection's 4-tuple (RFC 9293 §3.10.7).
     ///
     /// Returns `true` if the connection now has follow-up TX work and should be scheduled for `poll_tx`.
@@ -637,6 +745,7 @@ impl Tcb {
         seg: &TcpSegment<'_>,
         now_ns: u64,
         worker_ooo_avail: usize,
+        stage: &mut RxBatchStage,
         out: &mut Vec<OutboundTcpSegment>,
     ) -> bool {
         self.last_rx_ns = now_ns;
@@ -649,15 +758,22 @@ impl Tcb {
         }
 
         match self.state {
-            TcpState::Closed | TcpState::Listen => false,
-            TcpState::SynSent => self.on_segment_syn_sent(seg, now_ns, out),
+            TcpState::Closed | TcpState::Listen => {
+                stage.flush_data(&self.shared);
+                false
+            }
+            TcpState::SynSent => {
+                stage.flush_data(&self.shared);
+                self.on_segment_syn_sent(seg, now_ns, out)
+            }
             TcpState::TimeWait => {
+                stage.flush_data(&self.shared);
                 if (seg.flags & TCP_RST) == 0 && (seg.flags & TCP_FIN) != 0 {
                     self.emit_ack(now_ns, out);
                 }
                 false
             }
-            _ => self.on_segment_synchronized(seg, now_ns, worker_ooo_avail, out),
+            _ => self.on_segment_synchronized(seg, now_ns, worker_ooo_avail, stage, out),
         }
     }
 
@@ -750,6 +866,7 @@ impl Tcb {
         seg: &TcpSegment<'_>,
         now_ns: u64,
         worker_ooo_avail: usize,
+        stage: &mut RxBatchStage,
         out: &mut Vec<OutboundTcpSegment>,
     ) -> bool {
         let seg_seq = SeqNum(seg.seq);
@@ -759,7 +876,48 @@ impl Tcb {
         let has_ack = (seg.flags & TCP_ACK) != 0;
         let has_fin = (seg.flags & TCP_FIN) != 0;
         let seg_len = seg.payload.len() as u32 + u32::from(has_syn) + u32::from(has_fin);
-        let rcv_wnd = self.current_rcv_wnd();
+
+        // Fast-path in-order data staging avoids per-packet mutex acquisitions and premature
+        // reader wakeups while an RX burst is still draining.
+        let mut can_stage = self.state == TcpState::Established
+            && !has_rst
+            && !has_syn
+            && !has_fin
+            && !seg.payload.is_empty()
+            && self.reass.is_empty()
+            && self.pending_fin_seq.is_none()
+            && seg_seq == self.rcv_nxt
+            && self.delayed_ack_ns > 0;
+        let rcv_wnd = if can_stage {
+            let mut avail = match stage.cached_free_wnd {
+                Some(free) => free.saturating_sub(stage.buf.len()),
+                None => {
+                    let (free, app_dropped) = self.shared.rx_free_space_and_dropped();
+                    if app_dropped {
+                        can_stage = false;
+                        free
+                    } else {
+                        stage.cached_free_wnd = Some(free);
+                        free
+                    }
+                }
+            };
+            if can_stage && seg.payload.len() > avail {
+                stage.flush_data(&self.shared);
+                let (free, app_dropped) = self.shared.rx_free_space_and_dropped();
+                if app_dropped || seg.payload.len() > free {
+                    can_stage = false;
+                    avail = free;
+                } else {
+                    stage.cached_free_wnd = Some(free);
+                    avail = free;
+                }
+            }
+            avail.min(u32::MAX as usize) as u32
+        } else {
+            stage.flush_data(&self.shared);
+            self.current_rcv_wnd()
+        };
 
         // 0. Simultaneous open SYN|ACK arriving in active-originated SynReceived (RFC 9293 §3.10.7.3/4):
         //    strictly requires `self.listener.is_none()` so passive server sockets reject forged SYN|ACK.
@@ -821,6 +979,7 @@ impl Tcb {
                 return false;
             };
             if ts_lt(ts_val, self.ts_recent) {
+                stage.flush_data(&self.shared);
                 self.emit_ack(now_ns, out);
                 return false;
             }
@@ -851,11 +1010,13 @@ impl Tcb {
 
         if !acceptable {
             if !has_rst {
+                stage.flush_data(&self.shared);
                 if !seg.payload.is_empty() && seg_seq.lt(self.rcv_nxt) {
                     let dup_end = seg_seq
                         .wrapping_add(seg.payload.len() as u32)
                         .min_seq(self.rcv_nxt);
                     self.reass.record_dsack(seg_seq, dup_end);
+                    self.quickack_remaining = INITIAL_QUICKACK_SEGS;
                 }
                 self.emit_ack(now_ns, out);
             }
@@ -909,6 +1070,7 @@ impl Tcb {
         }
 
         if seg_ack.gt(self.rtx.snd_nxt) {
+            stage.flush_data(&self.shared);
             self.emit_ack(now_ns, out);
             return false;
         }
@@ -1074,24 +1236,50 @@ impl Tcb {
             return schedule_tx && !self.is_closed() && !self.is_time_wait();
         }
 
-        // 6. Deliver payload data (in-order or out-of-order reassembly).
+        // 6. Deliver payload data (batched in-order fast path, or direct / OOO reassembly).
         if !seg.payload.is_empty()
             && matches!(
                 self.state,
                 TcpState::Established | TcpState::FinWait1 | TcpState::FinWait2
             )
         {
-            if self.shared.is_app_dropped() {
-                // RFC 1122 §4.2.2.13: data received after local application closed its
-                // handle cannot be delivered, so reset the connection immediately.
-                self.emit_rst(self.rtx.snd_nxt, None, out);
-                self.timers.cancel_all();
-                self.reass.clear();
-                self.state = TcpState::Closed;
-                self.shared.mark_worker_closed();
-                return false;
+            if can_stage && (rcv_wnd as usize) >= seg.payload.len() {
+                stage.buf.extend_from_slice(seg.payload);
+                self.rcv_nxt = self.rcv_nxt.wrapping_add(seg.payload.len() as u32);
+                self.in_order_unacked_segs = self.in_order_unacked_segs.saturating_add(1);
+                // During initial slow-start (`quickack_remaining > 0`), emit an ACK every 2
+                // segments per RFC 5681 §4.2 / RFC 9293 §3.8.6.3; in steady-state streaming,
+                // coalesce ACKs within a burst up to 32 segments (~46 KiB, matching Linux GRO)
+                // and emit any remaining >= 2-segment ACK in `flush_rx_batch`.
+                let ack_threshold = if self.quickack_remaining > 0 {
+                    self.quickack_remaining = self.quickack_remaining.saturating_sub(1);
+                    2
+                } else {
+                    32
+                };
+                if self.in_order_unacked_segs >= ack_threshold {
+                    stage.flush_data(&self.shared);
+                    self.ack_now = true;
+                } else if !self.timers.is_armed(TimerKind::DelayedAck) {
+                    self.timers.arm(
+                        TimerKind::DelayedAck,
+                        now_ns.saturating_add(self.delayed_ack_ns),
+                    );
+                }
+            } else {
+                stage.flush_data(&self.shared);
+                if self.shared.is_app_dropped() {
+                    // RFC 1122 §4.2.2.13: data received after local application closed its
+                    // handle cannot be delivered, so reset the connection immediately.
+                    self.emit_rst(self.rtx.snd_nxt, None, out);
+                    self.timers.cancel_all();
+                    self.reass.clear();
+                    self.state = TcpState::Closed;
+                    self.shared.mark_worker_closed();
+                    return false;
+                }
+                self.deliver_rx_payload(seg_seq, seg.payload, now_ns, worker_ooo_avail);
             }
-            self.deliver_rx_payload(seg_seq, seg.payload, now_ns, worker_ooo_avail);
         }
 
         // 7. Handle FIN (either immediately at rcv_nxt or parked behind OOO gap).
@@ -1103,6 +1291,7 @@ impl Tcb {
         {
             let fin_seq = seg_seq.wrapping_add(seg.payload.len() as u32);
             if fin_seq == self.rcv_nxt {
+                stage.flush_data(&self.shared);
                 self.process_in_order_fin(now_ns, out);
             } else if fin_seq.gt(self.rcv_nxt) {
                 self.pending_fin_seq = Some(fin_seq);
@@ -1113,10 +1302,12 @@ impl Tcb {
             && self.rcv_nxt == fin_seq
         {
             self.pending_fin_seq = None;
+            stage.flush_data(&self.shared);
             self.process_in_order_fin(now_ns, out);
         }
 
         if self.ack_now && self.state != TcpState::Closed {
+            stage.flush_data(&self.shared);
             self.emit_ack(now_ns, out);
         }
 
@@ -1134,6 +1325,7 @@ impl Tcb {
 
     fn enter_loss_recovery(&mut self, now_ns: u64) {
         self.timers.cancel(TimerKind::Tlp);
+        self.quickack_remaining = INITIAL_QUICKACK_SEGS;
         let already_in_recovery = self
             .recovery
             .end_seq()
@@ -1155,6 +1347,7 @@ impl Tcb {
             let skip = seq.distance_to(self.rcv_nxt) as usize;
             let dup_len = skip.min(payload.len()) as u32;
             self.reass.record_dsack(seq, seq.wrapping_add(dup_len));
+            self.quickack_remaining = INITIAL_QUICKACK_SEGS;
             self.ack_now = true;
             if skip >= payload.len() {
                 return;
@@ -1188,6 +1381,8 @@ impl Tcb {
             }
         } else {
             // Out-of-order segment: trim to receive window, buffer, and ACK immediately with SACK.
+            // Re-arm quick-ACK mode so subsequent recovery segments keep RFC 5681 §4.2 cadence.
+            self.quickack_remaining = INITIAL_QUICKACK_SEGS;
             let offset = self.rcv_nxt.distance_to(seq) as usize;
             if offset < free_wnd {
                 let take = payload.len().min(free_wnd - offset);
@@ -1238,6 +1433,7 @@ impl Tcb {
         now_ns: u64,
         max_segments: usize,
         offloads: OffloadCaps,
+        payload_pool: &mut Vec<Vec<u8>>,
         out: &mut Vec<OutboundTcpSegment>,
     ) -> bool {
         if matches!(
@@ -1413,10 +1609,20 @@ impl Tcb {
                     budget.min(mss)
                 };
 
-                let mut payload = Vec::new();
-                let (taken, now_empty) = self.shared.take_tx_chunk(chunk_cap, &mut payload);
+                let mut payload = payload_pool.pop().unwrap_or_default();
+                payload.clear();
+                let TxPullOutcome {
+                    taken,
+                    tx_empty: now_empty,
+                    raw_wnd,
+                } = self.shared.take_tx_chunk_with_window(
+                    chunk_cap,
+                    &mut payload,
+                    self.rx_window_state(),
+                );
                 tx_empty = now_empty;
                 if taken == 0 {
+                    recycle_tcp_payload_buf(payload_pool, payload);
                     break;
                 }
                 self.sws_override = false;
@@ -1443,7 +1649,7 @@ impl Tcb {
                     | if tx_empty { TCP_PSH } else { 0 }
                     | if send_fin { TCP_FIN } else { 0 };
                 let tso_segsz = if is_tso_super { mss as u16 } else { 0 };
-                self.push_ack_segment(
+                self.push_ack_segment_with_wnd(
                     AckSegMeta {
                         seq,
                         flags,
@@ -1451,6 +1657,7 @@ impl Tcb {
                         tso_segsz,
                         ack_clear: AckClear::Clear,
                     },
+                    raw_wnd,
                     payload,
                     now_ns,
                     out,
@@ -1567,6 +1774,7 @@ impl Tcb {
                 return false;
             }
             self.cc.on_rto(now_ns);
+            self.quickack_remaining = INITIAL_QUICKACK_SEGS;
             if !matches!(self.state, TcpState::SynSent | TcpState::SynReceived) {
                 self.recovery = RecoveryState::Rto(self.rtx.snd_nxt);
             }

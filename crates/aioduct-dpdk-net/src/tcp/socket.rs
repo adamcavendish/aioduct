@@ -80,6 +80,22 @@ struct StreamIoState {
     keepalive_dirty: bool,
 }
 
+/// Receive-window snapshot bundled for computing and recording the advertised window.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RxWindowState {
+    pub(crate) wscale_shift: u8,
+    pub(crate) prev_rcv_nxt: SeqNum,
+    pub(crate) cur_rcv_nxt: SeqNum,
+}
+
+/// Result of pulling a TX chunk alongside the updated advertised receive window.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TxPullOutcome {
+    pub(crate) taken: usize,
+    pub(crate) tx_empty: bool,
+    pub(crate) raw_wnd: u16,
+}
+
 pub(crate) struct TcpSocketShared {
     local_addr: SocketAddrV4,
     peer_addr: SocketAddrV4,
@@ -161,23 +177,42 @@ impl TcpSocketShared {
         self.state.lock().rx.free_space()
     }
 
-    /// Atomically compute the scaled receive window with RFC 9293 §3.8.6.2.2 (MUST-39) receiver SWS
-    /// avoidance and record `last_adv_wnd` while clearing `window_update_needed` under the SAME
-    /// lock, preventing concurrent `poll_read` window-reopen notifications from being lost and
-    /// never shrinking the advertised right window edge.
-    pub(crate) fn compute_and_record_advertised_window(
-        &self,
-        wscale_shift: u8,
-        prev_rcv_nxt: SeqNum,
-        cur_rcv_nxt: SeqNum,
+    pub(crate) fn rx_free_space_and_dropped(&self) -> (usize, bool) {
+        let st = self.state.lock();
+        (st.rx.free_space(), st.app_dropped)
+    }
+
+    /// Append a burst of already-validated in-order payload bytes into the RX ring under one lock
+    /// and wake any waiting reader once.
+    ///
+    /// Returns the number of bytes written (equal to `payload.len()` whenever the caller bounded
+    /// the staged batch by the free space observed before staging).
+    pub(crate) fn deliver_staged_in_order(&self, payload: &[u8]) -> usize {
+        if payload.is_empty() {
+            return 0;
+        }
+        let (written, rx_waker) = {
+            let mut st = self.state.lock();
+            let n = st.rx.write(payload);
+            let waker = if n > 0 { st.rx_waker.take() } else { None };
+            (n, waker)
+        };
+        if let Some(w) = rx_waker {
+            w.wake();
+        }
+        written
+    }
+
+    fn compute_and_record_advertised_window_locked(
+        st: &mut StreamIoState,
+        wnd: RxWindowState,
     ) -> u16 {
-        let mut st = self.state.lock();
         let free = st.rx.free_space().min(u32::MAX as usize) as u32;
         let mss = st.mss_hint.max(536);
         let half_cap = (st.rx.capacity().min(u32::MAX as usize) as u32) / 2;
         // RFC 9293 §3.8.6.2.2 (MUST-39) & RFC 7323 §2.4: suppress tiny window increases below
         // min(MSS, cap/2), while never shrinking the right window edge (`rcv_nxt + adv_wnd`).
-        let consumed = prev_rcv_nxt.distance_to(cur_rcv_nxt);
+        let consumed = wnd.prev_rcv_nxt.distance_to(wnd.cur_rcv_nxt);
         let min_right_edge = st.last_adv_wnd.saturating_sub(consumed);
         let increment = free.saturating_sub(min_right_edge);
         let target = if increment < mss.min(half_cap.max(1)) {
@@ -185,12 +220,21 @@ impl TcpSocketShared {
         } else {
             free.max(min_right_edge)
         };
-        let raw = (target >> wscale_shift).min(u32::from(u16::MAX)) as u16;
-        let adv = u32::from(raw) << wscale_shift;
+        let raw = (target >> wnd.wscale_shift).min(u32::from(u16::MAX)) as u16;
+        let adv = u32::from(raw) << wnd.wscale_shift;
         st.last_adv_wnd = adv;
-        st.max_adv_wnd = u32::from(u16::MAX) << wscale_shift;
+        st.max_adv_wnd = u32::from(u16::MAX) << wnd.wscale_shift;
         st.window_update_needed = false;
         raw
+    }
+
+    /// Atomically compute the scaled receive window with RFC 9293 §3.8.6.2.2 (MUST-39) receiver SWS
+    /// avoidance and record `last_adv_wnd` while clearing `window_update_needed` under the SAME
+    /// lock, preventing concurrent `poll_read` window-reopen notifications from being lost and
+    /// never shrinking the advertised right window edge.
+    pub(crate) fn compute_and_record_advertised_window(&self, wnd: RxWindowState) -> u16 {
+        let mut st = self.state.lock();
+        Self::compute_and_record_advertised_window_locked(&mut st, wnd)
     }
 
     /// Deliver in-order payload bytes and drain newly contiguous OOO segments into the RX ring.
@@ -258,19 +302,44 @@ impl TcpSocketShared {
         !st.tx.is_empty() || st.tx_shutdown || st.app_dropped
     }
 
-    /// Take up to `max_bytes` from the TX ring into `out`, returning `(taken, tx_now_empty)`.
-    pub(crate) fn take_tx_chunk(&self, max_bytes: usize, out: &mut Vec<u8>) -> (usize, bool) {
-        let (taken, tx_empty, tx_waker) = {
+    /// Take up to `max_bytes` from the TX ring into `out` and compute the current advertised
+    /// receive window under the same lock.
+    pub(crate) fn take_tx_chunk_with_window(
+        &self,
+        max_bytes: usize,
+        out: &mut Vec<u8>,
+        wnd: RxWindowState,
+    ) -> TxPullOutcome {
+        let (outcome, tx_waker) = {
             let mut st = self.state.lock();
-            let n = st.tx.drain_into_vec(out, max_bytes);
-            let empty = st.tx.is_empty();
-            let waker = if n > 0 { st.tx_waker.take() } else { None };
-            (n, empty, waker)
+            let taken = st.tx.drain_into_vec(out, max_bytes);
+            let tx_empty = st.tx.is_empty();
+            let raw_wnd = if taken > 0 {
+                Self::compute_and_record_advertised_window_locked(&mut st, wnd)
+            } else {
+                0
+            };
+            // Wake blocked writers once the TX ring is empty or has a meaningful batch of free
+            // space so streaming producers avoid 1-TSO-chunk wake thrashing.
+            let wake_floor = (st.tx.capacity() / 8).min(256 * 1024);
+            let waker = if taken > 0 && (tx_empty || st.tx.free_space() >= wake_floor) {
+                st.tx_waker.take()
+            } else {
+                None
+            };
+            (
+                TxPullOutcome {
+                    taken,
+                    tx_empty,
+                    raw_wnd,
+                },
+                waker,
+            )
         };
         if let Some(w) = tx_waker {
             w.wake();
         }
-        (taken, tx_empty)
+        outcome
     }
 
     pub(crate) fn mark_connected(&self) {
@@ -434,16 +503,20 @@ impl Read for DpdkTcpStream {
                 let copied = n1 + n2;
                 st.rx.advance(copied);
 
-                // Structurally prevent zero-window deadlocks: trigger an immediate pure ACK
-                // window update whenever the advertisable receive window reopens from < MSS to >= MSS,
-                // or grows by at least min(rx_cap / 2, 2 * MSS) (RFC 1122 §4.2.3.3).
+                // Structurally prevent zero-window deadlocks without spamming unsolicited ACKs when
+                // the receive window is already wide open (>= half capacity): wake the worker
+                // immediately whenever the window reopens from < MSS to >= MSS, grows by >= half
+                // capacity, or grows by >= min(rx_cap / 2, 2 * MSS) while below half capacity
+                // (RFC 1122 §4.2.3.3 / RFC 9293 §3.8.6.2.2).
                 let eff_free =
                     (st.rx.free_space().min(u32::MAX as usize) as u32).min(st.max_adv_wnd);
                 let mss = st.mss_hint.max(536);
                 let half_cap = (st.rx.capacity().min(u32::MAX as usize) as u32) / 2;
                 let threshold = half_cap.min(mss.saturating_mul(2));
                 let reopened = st.last_adv_wnd < mss && eff_free >= mss;
-                let significant = eff_free.saturating_sub(st.last_adv_wnd) >= threshold.max(1);
+                let freed_since_ack = eff_free.saturating_sub(st.last_adv_wnd);
+                let significant = freed_since_ack >= half_cap.max(1)
+                    || (st.last_adv_wnd < half_cap && freed_since_ack >= threshold.max(1));
                 if reopened || significant {
                     st.window_update_needed = true;
                     wake_worker = true;

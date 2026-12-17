@@ -4,23 +4,27 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll, Wake, Waker};
 
 use atomic_waker::AtomicWaker;
 use hyper::rt::{Read, ReadBuf, Write};
+use parking_lot::Mutex;
 
 use crate::checksum::ipv4_header_checksum;
 use crate::device::{MacAddr, OffloadCaps, PacketDevice, RxPacket, TxFrameMeta, TxPacket};
 use crate::error::AioductDpdkNetError;
 use crate::sim::{LinkProfile, SimNetwork, SimPacketDevice};
 use crate::stack::{NetConfig, NetStack};
+use crate::tcp::rtx::{AckInput, RecordFin, RetransmitQueue};
+use crate::tcp::seq::SeqNum;
 use crate::tcp::{
     CongestionControl, Cubic, DpdkTcpConnect, DpdkTcpListener, DpdkTcpStream, TcpPortEvent,
     TcpState, TcpTuple,
 };
 use crate::wire::{
-    ETHERTYPE_IPV4, ICMP_CODE_FRAG_NEEDED, ICMP_TYPE_DEST_UNREACH, IP_PROTO_ICMP, IP_PROTO_TCP,
-    TCP_ACK, TCP_FIN, TCP_SYN, TcpFrameParams, TcpOptions, build_tcp_frame,
+    ETHERTYPE_IPV4, EtherFrame, ICMP_CODE_FRAG_NEEDED, ICMP_TYPE_DEST_UNREACH, IP_PROTO_ICMP,
+    IP_PROTO_TCP, Ipv4Packet, TCP_ACK, TCP_FIN, TCP_SYN, TcpFrameParams, TcpOptions, TcpSegment,
+    build_tcp_frame,
 };
 
 fn noop_cx() -> Context<'static> {
@@ -1356,4 +1360,491 @@ fn tcp_ooo_never_shrinks_advertised_window_right_edge() {
         }
     }
     assert_eq!(got, payload);
+}
+
+#[test]
+fn tcp_rx_batch_flushes_staged_data_before_completing_parked_fin() {
+    // Exercise the exact race where an empty out-of-order FIN parks `pending_fin_seq` while
+    // `reass` remains empty, and the missing in-order data segment then arrives in `Established`.
+    // A custom `Wake` callback reads the stream immediately when `rx_waker` fires inside
+    // `poll_once` (before `finish_rx_batch` runs) so any premature `mark_rx_eof()` before
+    // flushing staged data immediately fails with `Some(0)` EOF.
+    struct ReadOnWake {
+        stream: Mutex<DpdkTcpStream>,
+        first_read: Mutex<Option<(Option<usize>, Vec<u8>)>>,
+    }
+
+    impl Wake for ReadOnWake {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            let mut slot = self.first_read.lock();
+            if slot.is_some() {
+                return;
+            }
+            let mut stream = self.stream.lock();
+            let mut buf = Vec::new();
+            let res = poll_stream_read(&mut stream, &mut buf).unwrap();
+            *slot = Some((res, buf));
+        }
+    }
+
+    let (net, mut client_stack, mut server_stack, ip_c, ip_s) = build_pair(
+        LinkProfile::default(),
+        |_| {},
+        |c| {
+            // Ensure RX batching (`delayed_ack_ns > 0`) is enabled.
+            c.tcp.delayed_ack_ns = 40_000_000;
+        },
+    );
+    let listener = server_stack.listen_tcp(Some(8101)).unwrap();
+    let mut connect_fut = client_stack
+        .connect_tcp(SocketAddrV4::new(ip_s, 8101), Some(41001))
+        .unwrap();
+    let mut now_ns = 0u64;
+    let (mut c_stream, s_stream, _) = handshake_pair(
+        &net,
+        &mut client_stack,
+        &mut server_stack,
+        &listener,
+        &mut connect_fut,
+        &mut now_ns,
+        (1_000_000, 120),
+    );
+
+    // Send a short payload so the client emits one in-order data segment.
+    let payload = b"final-payload-before-parked-fin-must-not-be-lost".to_vec();
+    let written = poll_stream_write(&mut c_stream, &payload).unwrap().unwrap();
+    assert_eq!(written, payload.len());
+    now_ns += 1_000_000;
+    client_stack.poll_once(now_ns);
+    net.advance(now_ns);
+
+    // Intercept the data frame from server's RX queue and forge an empty out-of-order FIN
+    // immediately at `seq + payload.len()`, delivering the empty FIN BEFORE the data frame.
+    let mut intercepted = Vec::new();
+    let got_frames = server_stack.device_mut().rx_burst(&mut intercepted, 16);
+    assert_eq!(got_frames, 1);
+    let data_frame = intercepted.remove(0);
+
+    let eth = EtherFrame::parse(&data_frame.data).unwrap();
+    let ip = Ipv4Packet::parse(eth.payload, data_frame.meta).unwrap();
+    assert_eq!(ip.proto, IP_PROTO_TCP);
+    let tcp = TcpSegment::parse(ip.src, ip.dst, ip.payload, data_frame.meta).unwrap();
+    assert_eq!(tcp.payload, payload.as_slice());
+
+    let ooo_fin_frame = build_tcp_frame(
+        Vec::new(),
+        TcpFrameParams {
+            dst_mac: eth.dst_mac,
+            src_mac: eth.src_mac,
+            vlan_id: eth.vlan_id,
+            src_ip: ip_c,
+            dst_ip: ip_s,
+            src_port: tcp.src_port,
+            dst_port: tcp.dst_port,
+            ip_id: 9999,
+            ecn: None,
+            dont_fragment: true,
+            seq: tcp.seq.wrapping_add(payload.len() as u32),
+            ack: tcp.ack,
+            flags: TCP_ACK | TCP_FIN,
+            window: tcp.window,
+            options: tcp.options,
+            tso_segsz: 0,
+        },
+        &[],
+        OffloadCaps::default(),
+    );
+
+    // Register `ReadOnWake` as `s_stream`'s `rx_waker` before processing the burst.
+    let reader = Arc::new(ReadOnWake {
+        stream: Mutex::new(s_stream),
+        first_read: Mutex::new(None),
+    });
+    {
+        let waker = Waker::from(Arc::clone(&reader));
+        let mut cx = Context::from_waker(&waker);
+        let mut tmp = [0u8; 64];
+        let mut rbuf = ReadBuf::new(&mut tmp);
+        let mut stream = reader.stream.lock();
+        assert!(matches!(
+            Pin::new(&mut *stream).poll_read(&mut cx, rbuf.unfilled()),
+            Poll::Pending
+        ));
+    }
+
+    // Feed OOO empty FIN first, then the missing in-order data frame through the virtual wire
+    // into a single `server_stack.poll_once()` RX burst.
+    let mut injected = vec![
+        ooo_fin_frame,
+        TxPacket {
+            data: data_frame.data,
+            meta: TxFrameMeta::default(),
+        },
+    ];
+    assert_eq!(client_stack.device_mut().tx_burst(&mut injected), 2);
+    now_ns += 1_000_000;
+    net.advance(now_ns);
+    server_stack.poll_once(now_ns);
+
+    let (wake_n, wake_bytes) = reader
+        .first_read
+        .lock()
+        .take()
+        .expect("rx_waker must fire during poll_once");
+    assert_eq!(
+        wake_n,
+        Some(payload.len()),
+        "reader woke with premature EOF or missing staged bytes"
+    );
+    assert_eq!(wake_bytes, payload);
+
+    let mut trailing = Vec::new();
+    let mut stream = reader.stream.lock();
+    assert_eq!(
+        poll_stream_read(&mut stream, &mut trailing).unwrap(),
+        Some(0),
+        "EOF must arrive immediately after final payload"
+    );
+}
+
+#[test]
+fn tcp_rejected_passive_syn_preserves_other_conn_flushed_ack() {
+    // Establish Conn A, exhaust its initial 16-segment quick-ACK budget so subsequent in-order
+    // segments remain staged in `RxBatchStage` (coalesced up to 32 segments), then deliver 2
+    // staged segments for Conn A followed by a passive SYN for Conn B in the SAME RX burst where
+    // `on_tcp_event` rejects Conn B's `ConnectionBound`. Conn A's cumulative ACK flushed by
+    // `finish_rx_batch` MUST still be transmitted and NOT truncated with Conn B's SYN-ACK.
+    let (net, mut client_stack, mut server_stack, _ip_c, ip_s) = build_pair(
+        LinkProfile::default(),
+        |_| {},
+        |c| {
+            c.tcp.delayed_ack_ns = 40_000_000;
+        },
+    );
+    let listener_a = server_stack.listen_tcp(Some(8102)).unwrap();
+    let _listener_b = server_stack.listen_tcp(Some(8103)).unwrap();
+    let mut connect_a = client_stack
+        .connect_tcp(SocketAddrV4::new(ip_s, 8102), Some(41002))
+        .unwrap();
+    let mut now_ns = 0u64;
+    let (mut c_a, mut s_a, _) = handshake_pair(
+        &net,
+        &mut client_stack,
+        &mut server_stack,
+        &listener_a,
+        &mut connect_a,
+        &mut now_ns,
+        (1_000_000, 120),
+    );
+
+    // Exhaust Conn A's initial 16-segment quick-ACK budget so steady-state 32-segment staging
+    // is active.
+    let warmup = vec![0x33u8; 20 * 1448];
+    let mut sent = 0usize;
+    let mut drained = Vec::new();
+    for _ in 0..80 {
+        if sent < warmup.len()
+            && let Some(n) = poll_stream_write(&mut c_a, &warmup[sent..]).unwrap()
+        {
+            sent += n;
+        }
+        now_ns += 1_000_000;
+        step_pair(&net, &mut client_stack, &mut server_stack, now_ns);
+        while let Some(n) = poll_stream_read(&mut s_a, &mut drained).unwrap() {
+            if n == 0 {
+                break;
+            }
+        }
+        if drained.len() == warmup.len() {
+            break;
+        }
+    }
+    assert_eq!(drained.len(), warmup.len());
+    // Flush any remaining client ACKs so the wire is quiet before the burst.
+    for _ in 0..5 {
+        now_ns += 50_000_000;
+        step_pair(&net, &mut client_stack, &mut server_stack, now_ns);
+    }
+
+    // Emit 2 full-sized segments on Conn A FIRST so they precede Conn B's passive SYN in the
+    // exact same `server_stack` RX burst (`connect_tcp` enqueues its SYN immediately into
+    // `client_stack.tx_queue`, whereas `poll_stream_write` flushes on `client_stack.poll_once`).
+    let data = vec![0x42u8; 2920];
+    let n = poll_stream_write(&mut c_a, &data).unwrap().unwrap();
+    assert_eq!(n, data.len());
+    now_ns += 1_000_000;
+    client_stack.poll_once(now_ns);
+    let _connect_b = client_stack
+        .connect_tcp(SocketAddrV4::new(ip_s, 8103), Some(41003))
+        .unwrap();
+    client_stack.poll_once(now_ns);
+    net.advance(now_ns);
+
+    // Verify wire ordering: Conn A's data segments MUST arrive before Conn B's SYN in the
+    // server's RX queue, then re-inject them unchanged so `server_stack` processes them together
+    // in one burst.
+    let mut queued_for_server = Vec::new();
+    let got = server_stack
+        .device_mut()
+        .rx_burst(&mut queued_for_server, 16);
+    assert!(
+        got >= 3,
+        "expected >=2 Conn A data segments plus Conn B SYN, got {got}"
+    );
+    let dst_ports: Vec<u16> = queued_for_server
+        .iter()
+        .map(|pkt| {
+            let eth = EtherFrame::parse(&pkt.data).unwrap();
+            let ip = Ipv4Packet::parse(eth.payload, pkt.meta).unwrap();
+            TcpSegment::parse(ip.src, ip.dst, ip.payload, pkt.meta)
+                .unwrap()
+                .dst_port
+        })
+        .collect();
+    assert_eq!(
+        dst_ports.first(),
+        Some(&8102),
+        "Conn A data must precede Conn B SYN in server RX burst: {dst_ports:?}"
+    );
+    assert_eq!(
+        dst_ports.last(),
+        Some(&8103),
+        "Conn B SYN must trail Conn A data in server RX burst: {dst_ports:?}"
+    );
+    let mut reinject: Vec<TxPacket> = queued_for_server
+        .into_iter()
+        .map(|pkt| TxPacket {
+            data: pkt.data,
+            meta: TxFrameMeta::default(),
+        })
+        .collect();
+    let reinject_len = reinject.len();
+    assert_eq!(
+        client_stack.device_mut().tx_burst(&mut reinject),
+        reinject_len
+    );
+    now_ns += 1_000_000;
+    net.advance(now_ns);
+
+    // Server processes the burst with an event hook rejecting Conn B (`local_port == 8103`).
+    let mut rejected_b = false;
+    server_stack.poll_once_with_tcp_event_hook(now_ns, |ev| {
+        if matches!(
+            ev,
+            TcpPortEvent::ConnectionBound {
+                local_port: 8103,
+                ..
+            }
+        ) {
+            rejected_b = true;
+            false
+        } else {
+            true
+        }
+    });
+    assert!(rejected_b, "Conn B passive SYN should have been rejected");
+    net.advance(now_ns);
+
+    // Inspect every TCP frame emitted by server: Conn A MUST have received its ACK, and Conn B
+    // MUST have received zero SYN|ACK.
+    let mut server_tx = Vec::new();
+    let _ = client_stack.device_mut().rx_burst(&mut server_tx, 32);
+    let mut saw_ack_for_a = false;
+    let mut saw_syn_ack_for_b = false;
+    for pkt in &server_tx {
+        let eth = EtherFrame::parse(&pkt.data).unwrap();
+        let ip = Ipv4Packet::parse(eth.payload, pkt.meta).unwrap();
+        if ip.proto != IP_PROTO_TCP {
+            continue;
+        }
+        let seg = TcpSegment::parse(ip.src, ip.dst, ip.payload, pkt.meta).unwrap();
+        if seg.src_port == 8102 && (seg.flags & TCP_ACK) != 0 {
+            saw_ack_for_a = true;
+        }
+        if seg.src_port == 8103 && (seg.flags & (TCP_SYN | TCP_ACK)) == (TCP_SYN | TCP_ACK) {
+            saw_syn_ack_for_b = true;
+        }
+    }
+    assert!(
+        saw_ack_for_a,
+        "Conn A's flushed cumulative ACK was truncated by Conn B's rejected SYN"
+    );
+    assert!(!saw_syn_ack_for_b, "rejected Conn B must emit zero SYN|ACK");
+}
+
+#[test]
+fn tcp_gated_window_update_avoids_storm_and_reopens_zero_window() {
+    // Verify that reading small chunks from a mostly-empty 256 KiB RX ring does NOT trigger
+    // unsolicited pure-ACK window updates, while draining a full/zero-window ring still triggers
+    // an immediate window-update ACK (RFC 9293 §3.8.6.2.2).
+    let (net, mut client_stack, mut server_stack, _ip_c, ip_s) = build_pair(
+        LinkProfile::default(),
+        |c| {
+            c.tcp.tx_buffer_bytes = 256 * 1024;
+        },
+        |c| {
+            c.tcp.rx_buffer_bytes = 256 * 1024;
+        },
+    );
+    let listener = server_stack.listen_tcp(Some(8104)).unwrap();
+    let mut connect_fut = client_stack
+        .connect_tcp(SocketAddrV4::new(ip_s, 8104), Some(41004))
+        .unwrap();
+    let mut now_ns = 0u64;
+    let (mut c_stream, mut s_stream, _) = handshake_pair(
+        &net,
+        &mut client_stack,
+        &mut server_stack,
+        &listener,
+        &mut connect_fut,
+        &mut now_ns,
+        (1_000_000, 120),
+    );
+
+    // Send 8 KiB on a 256 KiB ring (>96% open): draining 8 KiB must NOT emit a pure window update.
+    let small = vec![0x11u8; 8 * 1024];
+    assert_eq!(
+        poll_stream_write(&mut c_stream, &small).unwrap(),
+        Some(small.len())
+    );
+    for _ in 0..8 {
+        now_ns += 1_000_000;
+        step_pair(&net, &mut client_stack, &mut server_stack, now_ns);
+    }
+    let mut tmp = Vec::new();
+    while let Some(n) = poll_stream_read(&mut s_stream, &mut tmp).unwrap() {
+        if n == 0 {
+            break;
+        }
+    }
+    assert_eq!(tmp.len(), small.len());
+
+    now_ns += 1_000_000;
+    server_stack.poll_once(now_ns);
+    net.advance(now_ns);
+    let mut spurious = Vec::new();
+    let _ = client_stack.device_mut().rx_burst(&mut spurious, 16);
+    let pure_acks = spurious
+        .iter()
+        .filter(|pkt| {
+            let eth = EtherFrame::parse(&pkt.data).unwrap();
+            let ip = Ipv4Packet::parse(eth.payload, pkt.meta).unwrap();
+            ip.proto == IP_PROTO_TCP
+                && TcpSegment::parse(ip.src, ip.dst, ip.payload, pkt.meta)
+                    .unwrap()
+                    .payload
+                    .is_empty()
+        })
+        .count();
+    assert_eq!(
+        pure_acks, 0,
+        "draining 8 KiB from a 256 KiB open RX ring should not emit unsolicited window-update ACKs"
+    );
+
+    // Now fill the entire 256 KiB RX ring until RCV.WND == 0, then drain it and confirm a
+    // window-update ACK is emitted immediately without waiting for Persist!
+    let big = vec![0x22u8; 300 * 1024];
+    let mut sent = 0usize;
+    for _ in 0..300 {
+        if sent < big.len()
+            && let Some(n) = poll_stream_write(&mut c_stream, &big[sent..]).unwrap()
+        {
+            sent += n;
+        }
+        now_ns += 1_000_000;
+        step_pair(&net, &mut client_stack, &mut server_stack, now_ns);
+    }
+    let mut drained = Vec::with_capacity(big.len());
+    while let Some(n) = poll_stream_read(&mut s_stream, &mut drained).unwrap() {
+        if n == 0 {
+            break;
+        }
+    }
+    assert!(
+        drained.len() >= 256 * 1024,
+        "expected full 256 KiB ring before zero-window reopen, got {}",
+        drained.len()
+    );
+    // Single server tick (1 ms, far shorter than 1s Persist timer) MUST emit the window update.
+    now_ns += 1_000_000;
+    server_stack.poll_once(now_ns);
+    net.advance(now_ns);
+    let mut updates = Vec::new();
+    let got_update = client_stack.device_mut().rx_burst(&mut updates, 16);
+    assert!(
+        got_update >= 1,
+        "reopening a full/zero RX window must immediately emit a window-update ACK"
+    );
+}
+
+#[test]
+fn tcp_rtx_byte_ring_wraps_and_retransmits_exact_slices() {
+    let mut rtx = RetransmitQueue::new(SeqNum(1000), 200_000_000);
+    let mut next_byte = 0u32;
+    let mut now_ns = 1_000_000u64;
+
+    // Use a non-power-of-two MSS stride (1448 B) across 30 cycles (~130 KiB > 64 KiB initial
+    // ByteRing backing) so wraparound splits individual `copy_payload` reads across `s1` and `s2`.
+    const MSS: usize = 1448;
+    const CHUNK_LEN: usize = MSS * 3;
+    const ACK_STEP: u32 = (MSS * 2) as u32;
+    let mut carry_tail = Vec::<u8>::new();
+
+    for round in 0..30u32 {
+        let mut chunk = vec![0u8; CHUNK_LEN];
+        for b in &mut chunk {
+            *b = (next_byte.wrapping_mul(37) ^ (round * 13)) as u8;
+            next_byte = next_byte.wrapping_add(1);
+        }
+        let seg_start = rtx.snd_nxt;
+        rtx.record_data_sent(&chunk, MSS, RecordFin::No, now_ns);
+
+        // Verify exact slice retrieval for every sub-segment AND a wider multi-MSS span from
+        // `snd_una` that straddles the internal ring wrap boundary (`offset < s1.len() < offset+len`).
+        for sub in 0..3usize {
+            let seq = seg_start.wrapping_add((sub * MSS) as u32);
+            let mut copied = Vec::new();
+            rtx.copy_payload(seq, MSS as u32, &mut copied);
+            assert_eq!(copied.as_slice(), &chunk[sub * MSS..(sub + 1) * MSS]);
+        }
+        let mut expected_window = Vec::with_capacity(carry_tail.len() + chunk.len());
+        expected_window.extend_from_slice(&carry_tail);
+        expected_window.extend_from_slice(&chunk);
+        let mut full_copied = Vec::new();
+        rtx.copy_payload(rtx.snd_una, expected_window.len() as u32, &mut full_copied);
+        assert_eq!(full_copied, expected_window);
+
+        // ACK the first 2*MSS of the new chunk (plus any prior carry), leaving 1*MSS unacked.
+        now_ns += 1_000_000;
+        let _ = rtx.on_ack(AckInput {
+            ack: seg_start.wrapping_add(ACK_STEP),
+            sack_blocks: &[],
+            ts_rtt_ns: None,
+            now_ns,
+            is_pure_dupack: false,
+        });
+        carry_tail.clear();
+        carry_tail.extend_from_slice(&chunk[MSS * 2..]);
+    }
+
+    // Drain remaining unacked tail and ensure payload stays byte-exact until full ACK.
+    let rem_seq = rtx.snd_una;
+    let rem_len = rem_seq.distance_to(rtx.snd_nxt);
+    assert_eq!(rem_len as usize, MSS);
+    let mut tail = Vec::new();
+    rtx.copy_payload(rem_seq, rem_len, &mut tail);
+    assert_eq!(tail, carry_tail);
+    now_ns += 1_000_000;
+    let _ = rtx.on_ack(AckInput {
+        ack: rtx.snd_nxt,
+        sack_blocks: &[],
+        ts_rtt_ns: None,
+        now_ns,
+        is_pure_dupack: false,
+    });
+    assert!(!rtx.has_unacked());
 }

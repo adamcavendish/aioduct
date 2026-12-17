@@ -13,7 +13,7 @@ use crate::arp::{ArpLookup, ArpTable, PendingUdp};
 use crate::checksum::ipv4_header_checksum;
 use crate::device::{MacAddr, OffloadCaps, PacketDevice, RxPacket, TxPacket};
 use crate::error::AioductDpdkNetError;
-use crate::tcp::tcb::{MAX_SAFE_TSO_PAYLOAD, OutboundTcpSegment};
+use crate::tcp::tcb::{MAX_SAFE_TSO_PAYLOAD, OutboundTcpSegment, recycle_tcp_payload_buf};
 use crate::tcp::{
     DpdkTcpConnect, DpdkTcpListener, TcpConfig, TcpPortEvent, TcpState, TcpTable, TcpTuple,
 };
@@ -257,6 +257,7 @@ pub struct NetStack<D: PacketDevice> {
     rx_recycle_scratch: Vec<Vec<u8>>,
     tx_udp_scratch: Vec<UdpTxDatagram>,
     tx_tcp_scratch: Vec<OutboundTcpSegment>,
+    tcp_payload_pool: Vec<Vec<u8>>,
     pending_tcp: HashMap<Ipv4Addr, VecDeque<TxPacket>>,
     tx_recycle_bufs: Vec<Vec<u8>>,
     tx_queue: Vec<TxPacket>,
@@ -327,6 +328,7 @@ impl<D: PacketDevice> NetStack<D> {
             rx_recycle_scratch: Vec::with_capacity(128),
             tx_udp_scratch: Vec::with_capacity(64),
             tx_tcp_scratch: Vec::with_capacity(64),
+            tcp_payload_pool: Vec::with_capacity(64),
             pending_tcp: HashMap::new(),
             tx_recycle_bufs: Vec::with_capacity(64),
             tx_queue: Vec::with_capacity(128),
@@ -674,25 +676,25 @@ impl<D: PacketDevice> NetStack<D> {
                                     match TcpSegment::parse(ip.src, ip.dst, ip.payload, pkt.meta) {
                                         Ok(tcp_seg) => {
                                             stats.tcp_rx_segments += 1;
-                                            let scratch_before = tcp_tx_scratch.len();
-                                            let handled = self.tcp.on_rx(
+                                            let rx = self.tcp.on_rx(
                                                 ip.src,
                                                 &tcp_seg,
                                                 now_ns,
                                                 &mut tcp_tx_scratch,
                                             );
-                                            if !handled {
+                                            if !rx.handled {
                                                 stats.tcp_rx_dropped += 1;
                                             }
                                             // Deliver any TCP lifecycle events emitted by THIS
                                             // packet immediately so a rejected passive SYN only
-                                            // truncates its own SYN-ACK and restores TIME_WAIT
-                                            // before any subsequent packet in the same RX batch.
+                                            // truncates its own SYN-ACK (preserving any prior
+                                            // connection's flushed cumulative ACK) and restores
+                                            // TIME_WAIT before subsequent packets in this batch.
                                             if let Some(on_event) = on_tcp_event.as_deref_mut() {
                                                 if self.tcp.has_events()
                                                     && self.tcp.process_rx_events(on_event)
                                                 {
-                                                    tcp_tx_scratch.truncate(scratch_before);
+                                                    tcp_tx_scratch.truncate(rx.emitted_start);
                                                 }
                                             } else {
                                                 self.tcp.clear_pending_reincarnations();
@@ -785,6 +787,9 @@ impl<D: PacketDevice> NetStack<D> {
         self.rx_udp_batch = rx_udp_batch;
         self.rx_scratch = rx_batch;
 
+        // Flush any coalesced in-order TCP RX burst and its cumulative ACK before TX framing.
+        self.tcp.finish_rx_batch(now_ns, &mut tcp_tx_scratch);
+
         // Frame immediate RX-triggered TCP responses (SYN-ACKs, immediate ACKs, RSTs).
         for seg in tcp_tx_scratch.drain(..) {
             self.enqueue_tcp_tx(seg, now_ns, max_ctrl_tx_queue);
@@ -827,8 +832,15 @@ impl<D: PacketDevice> NetStack<D> {
         let tcp_tx_budget = max_tx_queue
             .saturating_sub(self.tx_queue.len())
             .min(self.config.tx_burst_size);
-        self.tcp
-            .poll_timers_and_tx(now_ns, tcp_tx_budget, offloads, &mut tcp_tx_scratch);
+        let mut payload_pool = mem::take(&mut self.tcp_payload_pool);
+        self.tcp.poll_timers_and_tx(
+            now_ns,
+            tcp_tx_budget,
+            offloads,
+            &mut payload_pool,
+            &mut tcp_tx_scratch,
+        );
+        self.tcp_payload_pool = payload_pool;
         for seg in tcp_tx_scratch.drain(..) {
             self.enqueue_tcp_tx(seg, now_ns, max_ctrl_tx_queue);
         }
@@ -1024,11 +1036,13 @@ impl<D: PacketDevice> NetStack<D> {
 
     fn enqueue_tcp_tx(&mut self, seg: OutboundTcpSegment, now_ns: u64, max_ctrl_tx_queue: usize) {
         if self.tx_queue.len() >= max_ctrl_tx_queue {
+            recycle_tcp_payload_buf(&mut self.tcp_payload_pool, seg.payload);
             return;
         }
         let next_hop = self.arp.next_hop(seg.dst_ip);
         let (dst_mac, is_pending) = if !self.device.receives_arp() {
             let Some(mac) = self.arp.lookup_pinned(next_hop) else {
+                recycle_tcp_payload_buf(&mut self.tcp_payload_pool, seg.payload);
                 return;
             };
             (mac, false)
@@ -1086,6 +1100,7 @@ impl<D: PacketDevice> NetStack<D> {
             &seg.payload,
             offloads,
         );
+        recycle_tcp_payload_buf(&mut self.tcp_payload_pool, seg.payload);
 
         if is_pending {
             if !self.pending_tcp.contains_key(&next_hop)
