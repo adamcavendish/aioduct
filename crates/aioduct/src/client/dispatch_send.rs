@@ -500,12 +500,6 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
             pooled_connection
         };
 
-        #[cfg(all(feature = "http3", feature = "rustls"))]
-        let reroute = |mut request: Request<_>, deadline: ConnectionDeadline| {
-            // No body bytes have been submitted. Keep the original acquisition budget.
-            request.extensions_mut().insert(deadline);
-            Ok(DispatchOutcome::Retry(request))
-        };
         let mut fresh_after_pooled_recovery = false;
         // Keep discovery active until the sender has been published or consumed.
         let mut _activity;
@@ -524,7 +518,14 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                 connection_deadline.check()?;
                 let advertised = h3_alt_svc.is_some();
                 let admission = self
-                    .balanced_admission(&direct, &pool_key, reuse, &mut connection_deadline, None)
+                    .balanced_admission(
+                        &direct,
+                        &pool_key,
+                        reuse,
+                        &mut connection_deadline,
+                        None,
+                        &stale_replay_budget.peers,
+                    )
                     .await;
                 let result = match admission {
                     // The connect budget also runs while waiting for a QUIC slot.
@@ -541,7 +542,11 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                                     .still_advertises_origin_h3(&pool_key.origin)
                         };
                         if !current() {
-                            return reroute(request, connection_deadline);
+                            return Ok(h3::reroute(
+                                request,
+                                connection_deadline,
+                                fresh_after_pooled_recovery,
+                            ));
                         }
                         // Accept the grant only after validating the advertised route.
                         // A later DNS withdrawal can interrupt an active handshake.
@@ -574,7 +579,13 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                         acquired_h3 = Some(first);
                         break None;
                     }
-                    Ok(None) => return reroute(request, connection_deadline),
+                    Ok(None) => {
+                        return Ok(h3::reroute(
+                            request,
+                            connection_deadline,
+                            fresh_after_pooled_recovery,
+                        ));
+                    }
                     Err(error) if advertised && permits_tcp_fallback(&error) => {
                         connection_deadline.request.check()?;
                         connection_deadline = timeouts.start_connection_for(recovery);
@@ -592,9 +603,14 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                 conn
             } else if balanced {
                 let (activity, connection) = self
-                    .balanced_tcp(&direct, &pool_key, reuse, connection_deadline, |deadline| {
-                        self.discover(original_uri, deadline)
-                    })
+                    .balanced_tcp(
+                        &direct,
+                        &pool_key,
+                        reuse,
+                        connection_deadline,
+                        &stale_replay_budget.peers,
+                        |deadline| self.discover(original_uri, deadline),
+                    )
                     .await?;
                 _activity = activity;
                 match connection {
@@ -768,7 +784,11 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                         || self.core.alt_svc_cache.still_selects(key, used_alt_svc)
                 };
                 if first_h3_dial.is_some() && !route_is_current(&pool_key) {
-                    return reroute(request, connection_deadline);
+                    return Ok(h3::reroute(
+                        request,
+                        connection_deadline,
+                        fresh_after_pooled_recovery,
+                    ));
                 }
                 self.core.pool.record_checkout_miss();
                 pool_miss_recorded = true;
@@ -830,7 +850,11 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                 let resolved = connection_deadline.check().and(resolved);
                 if resolved.is_err() && !route_is_current(&pool_key) {
                     connection_deadline.check()?;
-                    return reroute(request, connection_deadline);
+                    return Ok(h3::reroute(
+                        request,
+                        connection_deadline,
+                        fresh_after_pooled_recovery,
+                    ));
                 }
                 if let Some(establishment) = &dns_establishment {
                     establishment.result(&resolved);
@@ -883,7 +907,13 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                     Ok(Some(H3Acquisition::Fresh(first) | H3Acquisition::Reuse(first))) => {
                         Some(first)
                     }
-                    Ok(None) => return reroute(request, connection_deadline),
+                    Ok(None) => {
+                        return Ok(h3::reroute(
+                            request,
+                            connection_deadline,
+                            fresh_after_pooled_recovery,
+                        ));
+                    }
                     Err(error @ (AioductError::Timeout | AioductError::ReadTimeout)) => {
                         return Err(error);
                     }
@@ -943,7 +973,6 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                 if HttpEngineCore::should_evict_after_send_failure(&pooled, &error) {
                     pooled.retire_multiplex_transport();
                 }
-                drop(pooled);
                 let reason = match evidence {
                     Some(H3ReplayEvidence::ProvenUnprocessed) if original.is_some() => {
                         ReplayReason::ExactRequestRecovered
@@ -957,6 +986,8 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                 if !stale_replay_budget.claim(replay_policy, reason) {
                     return Err(error);
                 }
+                stale_replay_budget.peers.record(&pooled);
+                drop(pooled);
                 recovery = timeouts.recovery_deadline(first_byte_timeout);
                 recovery.check()?;
                 if let Some(original) = original {
@@ -1345,6 +1376,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
             result,
             saved_request,
             pending_h1_probe,
+            &mut stale_replay_budget.peers,
         )? {
             FreshSendDecision::Response(resp) => Ok(DispatchOutcome::Response(
                 self.finish_response_send(pool_key, pooled, resp, &req_method, req_body_empty)

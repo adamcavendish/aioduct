@@ -67,6 +67,7 @@ async fn tokio_handshake_failover_distinguishes_exhaustion_from_a_cooling_replac
             .acquire_tcp::<TokioRuntime>(
                 &key,
                 TcpReuse::Balanced {
+                    recovery_peers: Default::default(),
                     failover: Some(&mut failover),
                     family: AddressFamily::Any,
                     reuse: true,
@@ -186,6 +187,7 @@ async fn tokio_isolation_h1_followers_join_without_a_physical_limit_and_keep_the
     let mut short = Box::pin(pool.acquire_tcp::<TokioRuntime>(
         &key,
         TcpReuse::Balanced {
+            recovery_peers: Default::default(),
             failover: None,
             family: AddressFamily::Any,
             reuse: true,

@@ -329,7 +329,9 @@ A peer's `RST_STREAM(REFUSED_STREAM)` allows one transport replay of an
 empty or reproducible request, including a POST. The retry joins normal
 pool admission with the original request deadline. With a live SSE and
 room for another exchange, the peer can receive the retry on a new stream
-of the same connection. The refused exchange retains its charge. A full
+of the same connection. With client-side load balancing, [transport
+recovery](request_dispatch.md#endpoint-selection-during-transport-recovery)
+prefers a different eligible address. The refused exchange retains its charge. A full
 connection, a connection in GOAWAY, or existing waiters can therefore
 change where or when the retry runs. A second refusal or a consumed
 one-shot upload returns the peer error. [RFC 9113 §5.4.2](https://www.rfc-editor.org/rfc/rfc9113#section-5.4.2) · [§8.7](https://www.rfc-editor.org/rfc/rfc9113#section-8.7)

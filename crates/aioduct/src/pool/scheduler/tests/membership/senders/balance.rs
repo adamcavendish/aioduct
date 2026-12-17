@@ -30,6 +30,7 @@ pub(super) fn balanced_ticket(
         /* queue */ true,
     );
     request.balance = Some(Balance {
+        recovery_peers: Default::default(),
         family: AddressFamily::Any,
         tried: Default::default(),
     });

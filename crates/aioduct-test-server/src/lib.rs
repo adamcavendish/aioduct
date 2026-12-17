@@ -13,9 +13,23 @@ pub use counting::ConnectionCounter;
 
 use std::io;
 use std::pin::Pin;
+use std::sync::OnceLock;
 use std::task::{Context, Poll};
 
 use hyper::rt::{self, Read, Write};
+use tokio::runtime::{Builder, Runtime};
+
+/// Keep the loopback peers alive independently of the client executor.
+pub fn peer_runtime() -> &'static Runtime {
+    static PEERS: OnceLock<Runtime> = OnceLock::new();
+    PEERS.get_or_init(|| {
+        Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap()
+    })
+}
 
 #[derive(Clone)]
 pub struct TokioExec;

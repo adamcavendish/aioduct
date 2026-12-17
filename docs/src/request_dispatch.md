@@ -76,6 +76,26 @@ trigger failover before submission. The same applies to a queued request
 that follows another connection's HTTP/1.1 negotiation and must first
 dial that specific endpoint.
 
+### Endpoint selection during transport recovery
+
+If the transport returns the original request intact or a replay is already
+permitted, the pool prefers a different eligible address for the same direct
+route. For example, after an HTTP/2 `REFUSED_STREAM` or an HTTP/3
+`H3_REQUEST_REJECTED`, it can reuse a stream on another address or dial
+that address under the usual pool limits. A single rejection does not
+isolate an address. A request that requires a fresh connection still dials.
+
+If another address cannot serve the request, the original address remains
+eligible. For example, when the pool is full and a long-lived response
+occupies the other endpoint, a FIFO waiter can use a free stream on the
+original connection. The pool still checks DNS membership, isolation and
+connection eligibility. An address removed and added again starts a new
+generation. TCP and QUIC track their choices separately.
+
+The preference ends with this transport recovery. It does not authorize
+another replay, change [configured retries](retry.md), or carry over to
+the next request. [Replay safety](#replay-safety)
+
 ## One-Shot Bodies and Pooling
 
 A one-shot body may start on a ready pooled HTTP/1.1 or HTTP/2 connection.
@@ -195,7 +215,7 @@ forward-proxy dispatch is also separate from the transparent CONNECT mode.
 | Runtime | Dispatch coverage |
 |---------|-------------------|
 | Tokio | Send path, HTTP/1.0 semantics, HTTP/1.1, HTTP/2, HTTP/3, TLS, and proxies |
-| smol | Shared Send path, HTTP/1.0 semantics, HTTP/1.1, HTTP/2, TLS, and proxies |
+| smol | Shared Send path, HTTP/1.0 semantics, HTTP/1.1, HTTP/2, HTTP/3, TLS, and proxies |
 | compio | Local path, HTTP/1.0 semantics, HTTP/1.1, HTTP/2, TLS, and proxies |
 | blocking | Guarantees inherited from the wrapped native client |
 | wasi-p2 | Host-managed WASI HTTP transport |

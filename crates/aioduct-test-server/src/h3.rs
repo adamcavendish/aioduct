@@ -55,7 +55,8 @@ pub async fn h3_server_on(
     h3_server_on_socket(UdpSocket::bind(bind).unwrap(), handler).await
 }
 
-fn server_endpoint(
+/// Bind a QUIC peer whose test controls when to accept or refuse each handshake.
+pub fn server_endpoint(
     socket: UdpSocket,
     transport: Arc<TransportConfig>,
 ) -> (Endpoint, CertificateDer<'static>) {
