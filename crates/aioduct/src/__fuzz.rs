@@ -40,6 +40,12 @@ pub mod digest_fields {
     };
 }
 
+pub mod dns_endpoint {
+    pub use crate::dns::config::fuzz_harness::{
+        FuzzDohEndpoint, parse_doh_endpoint_url, parse_tls_server_name,
+    };
+}
+
 pub mod dns_machine {
     pub use crate::dns::machine::fuzz_harness::{
         FuzzAddressFamily, FuzzDomainRouteSpec, FuzzEndpointSelection, FuzzExchangeAnswer,

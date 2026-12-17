@@ -4,7 +4,17 @@ use std::{error::Error, io, sync::Arc};
 
 use http::Uri;
 
+#[cfg(any(
+    all(feature = "dns", not(target_arch = "wasm32")),
+    feature = "__fuzz",
+    all(test, not(target_arch = "wasm32"))
+))]
 use crate::dns::machine::exchange::ExchangeError;
+#[cfg(any(
+    all(feature = "dns", not(target_arch = "wasm32")),
+    feature = "__fuzz",
+    all(test, not(target_arch = "wasm32"))
+))]
 use crate::dns::wire::WireError;
 
 #[cfg(feature = "http3")]
@@ -838,11 +848,17 @@ fn is_closed_io_error(error: &std::io::Error) -> bool {
 }
 
 fn is_dns_source(source: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
-    source.is::<ExchangeError>()
-        || source.is::<WireError>()
-        || source
-            .downcast_ref::<std::io::Error>()
-            .is_some_and(is_dns_io_error)
+    #[cfg(any(
+        all(feature = "dns", not(target_arch = "wasm32")),
+        feature = "__fuzz",
+        all(test, not(target_arch = "wasm32"))
+    ))]
+    if source.is::<ExchangeError>() || source.is::<WireError>() {
+        return true;
+    }
+    source
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(is_dns_io_error)
 }
 
 fn is_dns_io_error(error: &std::io::Error) -> bool {
@@ -1573,41 +1589,46 @@ mod tests {
 
     #[test]
     fn is_dns_matches_direct_dns_resolver_errors_and_rejects_unrelated_other() {
-        use crate::dns::machine::exchange::ServerFailureKind;
-        use crate::dns::wire::Rcode;
+        #[cfg(any(not(target_arch = "wasm32"), feature = "__fuzz"))]
+        {
+            use crate::dns::machine::exchange::ServerFailureKind;
+            use crate::dns::wire::Rcode;
 
-        let url: Uri = "https://service.example/".parse().unwrap();
+            let url: Uri = "https://service.example/".parse().unwrap();
 
-        let all_servers_failed = AioductError::Other(Box::new(ExchangeError::AllServersFailed {
-            last_server: "127.0.0.1:53".parse().unwrap(),
-            last_failure: ServerFailureKind::ServerRcode(Rcode::ServFail),
-        }));
-        assert!(all_servers_failed.is_dns());
-        assert!(with_url(all_servers_failed, url.clone()).is_dns());
+            let all_servers_failed =
+                AioductError::Other(Box::new(ExchangeError::AllServersFailed {
+                    last_server: "127.0.0.1:53".parse().unwrap(),
+                    last_failure: ServerFailureKind::ServerRcode(Rcode::ServFail),
+                }));
+            assert!(all_servers_failed.is_dns());
+            assert!(with_url(all_servers_failed, url.clone()).is_dns());
 
-        let no_servers = AioductError::Other(Box::new(ExchangeError::NoNameServers));
-        assert!(no_servers.is_dns());
+            let no_servers = AioductError::Other(Box::new(ExchangeError::NoNameServers));
+            assert!(no_servers.is_dns());
 
-        let encode_err = AioductError::Other(Box::new(ExchangeError::Encode(WireError::EmptyName)));
-        assert!(encode_err.is_dns());
+            let encode_err =
+                AioductError::Other(Box::new(ExchangeError::Encode(WireError::EmptyName)));
+            assert!(encode_err.is_dns());
 
-        let wire_err = AioductError::Other(Box::new(WireError::EmptyName));
-        assert!(wire_err.is_dns());
-        assert!(with_url(wire_err, url.clone()).is_dns());
+            let wire_err = AioductError::Other(Box::new(WireError::EmptyName));
+            assert!(wire_err.is_dns());
+            assert!(with_url(wire_err, url.clone()).is_dns());
 
-        let direct_context_exchange = AioductError::Context {
-            url: Some(Box::new(url.clone())),
-            remote_addr: None,
-            source: Box::new(ExchangeError::NoNameServers),
-        };
-        assert!(direct_context_exchange.is_dns());
+            let direct_context_exchange = AioductError::Context {
+                url: Some(Box::new(url.clone())),
+                remote_addr: None,
+                source: Box::new(ExchangeError::NoNameServers),
+            };
+            assert!(direct_context_exchange.is_dns());
 
-        let direct_context_wire = AioductError::Context {
-            url: Some(Box::new(url)),
-            remote_addr: None,
-            source: Box::new(WireError::EmptyName),
-        };
-        assert!(direct_context_wire.is_dns());
+            let direct_context_wire = AioductError::Context {
+                url: Some(Box::new(url)),
+                remote_addr: None,
+                source: Box::new(WireError::EmptyName),
+            };
+            assert!(direct_context_wire.is_dns());
+        }
 
         let other_dns_io =
             AioductError::Other(Box::new(std::io::Error::other("DNS resolution failed")));

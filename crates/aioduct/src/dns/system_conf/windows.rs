@@ -6,16 +6,16 @@ use std::env;
 use std::ffi::c_void;
 use std::io;
 use std::iter;
-use std::mem::{align_of, size_of};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::mem::{align_of, offset_of, size_of};
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::ptr;
-use std::slice;
 
 use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_NO_DATA, ERROR_SUCCESS};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_FRIENDLY_NAME, GAA_FLAG_SKIP_MULTICAST,
-    GAA_FLAG_SKIP_UNICAST, GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH, IP_ADAPTER_IPV4_ENABLED,
+    GAA_FLAG_SKIP_UNICAST, GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
+    IP_ADAPTER_DNS_SERVER_ADDRESS_XP, IP_ADAPTER_DNS_SUFFIX, IP_ADAPTER_IPV4_ENABLED,
     IP_ADAPTER_IPV6_ENABLED,
 };
 use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
@@ -27,6 +27,10 @@ use windows_sys::Win32::System::Registry::{
     RegQueryInfoKeyW,
 };
 
+use super::windows_ffi::{
+    MAX_LINKED_LIST_NODES, MAX_PWSTR_UNITS, RawSockAddrIn, RawSockAddrIn6, WINSOCK_AF_INET,
+    WINSOCK_AF_INET6, parse_raw_sockaddr, read_pwstr_bounded, walk_linked_list,
+};
 use super::windows_parse::{
     WindowsAdapterDns, build_windows_search_domains, decode_utf16_nul_terminated,
     extract_windows_name_servers,
@@ -38,8 +42,6 @@ use crate::dns::config::{DnsConfig, SystemConfigSnapshot, UnhandledOsPolicy};
 const INITIAL_ADAPTER_BUF_BYTES: u32 = 16 * 1024;
 const MAX_ADAPTER_BUF_BYTES: u32 = 16 * 1024 * 1024;
 const MAX_ADAPTER_RETRIES: usize = 5;
-const MAX_LINKED_LIST_NODES: usize = 4096;
-const MAX_PWSTR_UNITS: usize = 1024;
 const MAX_REGISTRY_VALUE_BYTES: u32 = 64 * 1024;
 
 const GP_DNS_CLIENT_KEY: &str = r"SOFTWARE\Policies\Microsoft\Windows NT\DNSClient";
@@ -162,88 +164,20 @@ fn load_windows_adapters() -> Result<Vec<WindowsAdapterDns>, AioductError> {
 /// `head` must be either null or a valid pointer to the start of a linked list
 /// populated by a successful `GetAdaptersAddresses` call whose backing buffer
 /// remains alive for the entire duration of this function.
-unsafe fn parse_adapter_list(
-    mut current: *const IP_ADAPTER_ADDRESSES_LH,
-) -> Vec<WindowsAdapterDns> {
+unsafe fn parse_adapter_list(head: *const IP_ADAPTER_ADDRESSES_LH) -> Vec<WindowsAdapterDns> {
     let mut adapters = Vec::new();
-    let mut visited = 0usize;
+    let next_adapter = |adapter: &IP_ADAPTER_ADDRESSES_LH| adapter.Next.cast_const();
+    let visit_adapter = |adapter: &IP_ADAPTER_ADDRESSES_LH| {
+        // SAFETY: `adapter` resides in the live `GetAdaptersAddresses` buffer
+        // guaranteed by the caller of `parse_adapter_list`.
+        adapters.push(unsafe { parse_adapter_entry(adapter) });
+    };
 
-    while !current.is_null() && visited < MAX_LINKED_LIST_NODES {
-        visited += 1;
-        // SAFETY: `current` is non-null and points to a valid `IP_ADAPTER_ADDRESSES_LH`
-        // element inside the caller's live `GetAdaptersAddresses` buffer.
-        let adapter = unsafe { &*current };
-
-        // SAFETY: `Anonymous1.Anonymous` is the active union view populated by
-        // `GetAdaptersAddresses` carrying `Length` and `IfIndex`.
-        let v4_index = unsafe { adapter.Anonymous1.Anonymous.IfIndex };
-        let if_index = if v4_index != 0 {
-            v4_index
-        } else {
-            adapter.Ipv6IfIndex
-        };
-
-        let mut dns_servers = Vec::new();
-        let mut dns_ptr = adapter.FirstDnsServerAddress.cast_const();
-        let mut dns_nodes = 0usize;
-        while !dns_ptr.is_null() && dns_nodes < MAX_LINKED_LIST_NODES {
-            dns_nodes += 1;
-            // SAFETY: `dns_ptr` is non-null and resides inside the live
-            // `GetAdaptersAddresses` buffer.
-            let dns_entry = unsafe { &*dns_ptr };
-            // SAFETY: `dns_entry.Address` was populated by `GetAdaptersAddresses`
-            // and points inside the same live buffer.
-            if let Some(ip) = unsafe { parse_socket_address(&dns_entry.Address) } {
-                dns_servers.push(ip);
-            }
-            dns_ptr = dns_entry.Next.cast_const();
-        }
-
-        // SAFETY: `adapter.DnsSuffix` is either null or a NUL-terminated UTF-16
-        // string inside the live `GetAdaptersAddresses` buffer.
-        let dns_suffix = unsafe { read_pwstr_bounded(adapter.DnsSuffix) }
-            .filter(|suffix| !suffix.trim().is_empty());
-
-        let mut extra_dns_suffixes = Vec::new();
-        let mut suffix_ptr = adapter.FirstDnsSuffix.cast_const();
-        let mut suffix_nodes = 0usize;
-        while !suffix_ptr.is_null() && suffix_nodes < MAX_LINKED_LIST_NODES {
-            suffix_nodes += 1;
-            // SAFETY: `suffix_ptr` is non-null and resides inside the live
-            // `GetAdaptersAddresses` buffer.
-            let suffix_entry = unsafe { &*suffix_ptr };
-            let decoded = decode_utf16_nul_terminated(&suffix_entry.String);
-            if !decoded.trim().is_empty() {
-                extra_dns_suffixes.push(decoded);
-            }
-            suffix_ptr = suffix_entry.Next.cast_const();
-        }
-
-        // SAFETY: `Anonymous2.Flags` reads the bitfield flags populated by
-        // `GetAdaptersAddresses` (`IP_ADAPTER_IPV4_ENABLED`, `IP_ADAPTER_IPV6_ENABLED`).
-        let flags = unsafe { adapter.Anonymous2.Flags };
-        let ipv4_metric = if (flags & IP_ADAPTER_IPV4_ENABLED) != 0 {
-            adapter.Ipv4Metric
-        } else {
-            0
-        };
-        let ipv6_metric = if (flags & IP_ADAPTER_IPV6_ENABLED) != 0 {
-            adapter.Ipv6Metric
-        } else {
-            0
-        };
-
-        adapters.push(WindowsAdapterDns {
-            is_up: adapter.OperStatus == IfOperStatusUp,
-            ipv4_metric,
-            ipv6_metric,
-            if_index,
-            dns_servers,
-            dns_suffix,
-            extra_dns_suffixes,
-        });
-
-        current = adapter.Next.cast_const();
+    // SAFETY: Caller guarantees every reachable `IP_ADAPTER_ADDRESSES_LH` node
+    // in the `GetAdaptersAddresses` buffer remains readable and immutable for
+    // the full duration of this call.
+    unsafe {
+        walk_linked_list(head, MAX_LINKED_LIST_NODES, next_adapter, visit_adapter);
     }
 
     adapters
@@ -251,70 +185,117 @@ unsafe fn parse_adapter_list(
 
 /// # Safety
 ///
-/// If `socket_addr.lpSockaddr` is non-null, it must be readable for at least
-/// `socket_addr.iSockaddrLength` bytes (when positive).
-unsafe fn parse_socket_address(socket_addr: &SOCKET_ADDRESS) -> Option<IpAddr> {
-    if socket_addr.lpSockaddr.is_null()
-        || socket_addr.iSockaddrLength < size_of::<SOCKADDR>() as i32
-    {
-        return None;
-    }
+/// `adapter` and every linked list, sockaddr, and UTF-16 string pointer inside
+/// it must originate from a live, immutable `GetAdaptersAddresses` buffer.
+unsafe fn parse_adapter_entry(adapter: &IP_ADAPTER_ADDRESSES_LH) -> WindowsAdapterDns {
+    // SAFETY: `Anonymous1.Anonymous` is the active union view populated by
+    // `GetAdaptersAddresses` carrying `Length` and `IfIndex`.
+    let v4_index = unsafe { adapter.Anonymous1.Anonymous.IfIndex };
+    let if_index = if v4_index != 0 {
+        v4_index
+    } else {
+        adapter.Ipv6IfIndex
+    };
 
-    let raw_ptr = socket_addr.lpSockaddr.cast_const();
-    // SAFETY: Non-null and at least `size_of::<SOCKADDR>()` readable bytes were
-    // checked above; `read_unaligned` avoids any alignment assumptions.
-    let family = unsafe { ptr::read_unaligned(raw_ptr).sa_family };
-
-    if family == AF_INET {
-        if socket_addr.iSockaddrLength < size_of::<SOCKADDR_IN>() as i32 {
-            return None;
+    let mut dns_servers = Vec::new();
+    let next_dns = |entry: &IP_ADAPTER_DNS_SERVER_ADDRESS_XP| entry.Next.cast_const();
+    let visit_dns = |dns_entry: &IP_ADAPTER_DNS_SERVER_ADDRESS_XP| {
+        // SAFETY: `dns_entry.Address` was populated by `GetAdaptersAddresses`
+        // inside the same live buffer.
+        if let Some(ip) = unsafe { parse_socket_address(&dns_entry.Address) } {
+            dns_servers.push(ip);
         }
-        // SAFETY: `sa_family == AF_INET` and `iSockaddrLength >= size_of::<SOCKADDR_IN>()`.
-        let v4 = unsafe { ptr::read_unaligned(raw_ptr.cast::<SOCKADDR_IN>()) };
-        // SAFETY: `S_un_b` reads the four raw octets of the IPv4 address.
-        let octets = unsafe { v4.sin_addr.S_un.S_un_b };
-        return Some(IpAddr::V4(Ipv4Addr::new(
-            octets.s_b1,
-            octets.s_b2,
-            octets.s_b3,
-            octets.s_b4,
-        )));
+    };
+    // SAFETY: Every reachable `FirstDnsServerAddress` entry resides in the same
+    // live `GetAdaptersAddresses` buffer.
+    unsafe {
+        walk_linked_list(
+            adapter.FirstDnsServerAddress.cast_const(),
+            MAX_LINKED_LIST_NODES,
+            next_dns,
+            visit_dns,
+        );
     }
 
-    if family == AF_INET6 {
-        if socket_addr.iSockaddrLength < size_of::<SOCKADDR_IN6>() as i32 {
-            return None;
+    // SAFETY: `adapter.DnsSuffix` is either null or a NUL-terminated UTF-16
+    // string inside the live buffer.
+    let dns_suffix = unsafe { read_pwstr_bounded(adapter.DnsSuffix, MAX_PWSTR_UNITS) }
+        .filter(|suffix| !suffix.trim().is_empty());
+
+    let mut extra_dns_suffixes = Vec::new();
+    let next_suffix = |entry: &IP_ADAPTER_DNS_SUFFIX| entry.Next.cast_const();
+    let visit_suffix = |suffix_entry: &IP_ADAPTER_DNS_SUFFIX| {
+        let decoded = decode_utf16_nul_terminated(&suffix_entry.String);
+        if !decoded.trim().is_empty() {
+            extra_dns_suffixes.push(decoded);
         }
-        // SAFETY: `sa_family == AF_INET6` and `iSockaddrLength >= size_of::<SOCKADDR_IN6>()`.
-        let v6 = unsafe { ptr::read_unaligned(raw_ptr.cast::<SOCKADDR_IN6>()) };
-        // SAFETY: `u.Byte` reads the 16 raw octets of the IPv6 address.
-        let bytes = unsafe { v6.sin6_addr.u.Byte };
-        return Some(IpAddr::V6(Ipv6Addr::from(bytes)));
+    };
+    // SAFETY: Every reachable `FirstDnsSuffix` entry resides in the same live
+    // `GetAdaptersAddresses` buffer.
+    unsafe {
+        walk_linked_list(
+            adapter.FirstDnsSuffix.cast_const(),
+            MAX_LINKED_LIST_NODES,
+            next_suffix,
+            visit_suffix,
+        );
     }
 
-    None
+    // SAFETY: `Anonymous2.Flags` reads the bitfield flags populated by
+    // `GetAdaptersAddresses` (`IP_ADAPTER_IPV4_ENABLED`,
+    // `IP_ADAPTER_IPV6_ENABLED`).
+    let flags = unsafe { adapter.Anonymous2.Flags };
+    let ipv4_metric = if (flags & IP_ADAPTER_IPV4_ENABLED) != 0 {
+        adapter.Ipv4Metric
+    } else {
+        0
+    };
+    let ipv6_metric = if (flags & IP_ADAPTER_IPV6_ENABLED) != 0 {
+        adapter.Ipv6Metric
+    } else {
+        0
+    };
+
+    WindowsAdapterDns {
+        is_up: adapter.OperStatus == IfOperStatusUp,
+        ipv4_metric,
+        ipv6_metric,
+        if_index,
+        dns_servers,
+        dns_suffix,
+        extra_dns_suffixes,
+    }
 }
+
+const _: () = {
+    assert!(WINSOCK_AF_INET == AF_INET);
+    assert!(WINSOCK_AF_INET6 == AF_INET6);
+    assert!(offset_of!(SOCKADDR, sa_family) == 0);
+    assert!(size_of::<RawSockAddrIn>() == size_of::<SOCKADDR_IN>());
+    assert!(align_of::<RawSockAddrIn>() == align_of::<SOCKADDR_IN>());
+    assert!(offset_of!(RawSockAddrIn, sin_family) == offset_of!(SOCKADDR_IN, sin_family));
+    assert!(offset_of!(RawSockAddrIn, sin_addr) == offset_of!(SOCKADDR_IN, sin_addr));
+    assert!(size_of::<RawSockAddrIn6>() == size_of::<SOCKADDR_IN6>());
+    assert!(align_of::<RawSockAddrIn6>() == align_of::<SOCKADDR_IN6>());
+    assert!(offset_of!(RawSockAddrIn6, sin6_family) == offset_of!(SOCKADDR_IN6, sin6_family));
+    assert!(offset_of!(RawSockAddrIn6, sin6_addr) == offset_of!(SOCKADDR_IN6, sin6_addr));
+};
 
 /// # Safety
 ///
-/// `ptr` must be either null or point to a valid NUL-terminated UTF-16 string.
-unsafe fn read_pwstr_bounded(ptr: *const u16) -> Option<String> {
-    if ptr.is_null() {
-        return None;
+/// If `socket_addr.lpSockaddr` is non-null, it must be readable for at least
+/// `socket_addr.iSockaddrLength` bytes (when positive).
+unsafe fn parse_socket_address(socket_addr: &SOCKET_ADDRESS) -> Option<IpAddr> {
+    // SAFETY: Caller guarantees `lpSockaddr`, when non-null, is readable for
+    // `iSockaddrLength` bytes, and the module-level compile-time assertions
+    // above guarantee exact layout equivalence between `RawSockAddr*` and
+    // WinSock `SOCKADDR*`.
+    unsafe {
+        parse_raw_sockaddr(
+            socket_addr.lpSockaddr.cast::<u8>().cast_const(),
+            socket_addr.iSockaddrLength,
+        )
     }
-    let mut len = 0usize;
-    while len < MAX_PWSTR_UNITS {
-        // SAFETY: Caller guarantees `ptr` points to a NUL-terminated UTF-16
-        // string; scanning stops immediately at the first NUL unit.
-        if unsafe { *ptr.add(len) } == 0 {
-            break;
-        }
-        len += 1;
-    }
-    // SAFETY: All `len` UTF-16 units before the NUL terminator are valid and
-    // readable.
-    let slice = unsafe { slice::from_raw_parts(ptr, len) };
-    Some(String::from_utf16_lossy(slice))
 }
 
 fn encode_wide_nul(input: &str) -> Vec<u16> {

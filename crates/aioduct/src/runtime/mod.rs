@@ -3,13 +3,7 @@ pub(crate) mod executor;
 #[cfg(test)]
 pub(crate) mod fake;
 mod fallback_resolver;
-#[cfg(any(
-    test,
-    feature = "smol",
-    feature = "compio",
-    feature = "dot",
-    feature = "doh"
-))]
+#[cfg(any(test, feature = "smol", feature = "compio", feature = "dns"))]
 pub(crate) mod read_buf;
 pub(crate) mod resolve_plan;
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]

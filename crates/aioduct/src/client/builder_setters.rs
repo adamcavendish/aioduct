@@ -540,11 +540,12 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
         server_ip: std::net::IpAddr,
         server_name: &str,
     ) -> Result<Self, crate::error::AioductError> {
-        let normalized_host = crate::dns::config::normalize_tls_server_name(server_name)?;
+        let validated_host = crate::dns::config::parse_tls_server_name(server_name)?;
+        let normalized_host = validated_host.as_str();
         let url_host = if normalized_host.parse::<std::net::Ipv6Addr>().is_ok() {
             format!("[{normalized_host}]")
         } else {
-            normalized_host
+            normalized_host.to_owned()
         };
         let endpoint_url = format!("https://{url_host}/dns-query");
         let server = crate::dns::NameServer::doh(

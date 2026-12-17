@@ -11,7 +11,7 @@ use http::{HeaderMap, Method, StatusCode, Uri};
 #[cfg(feature = "__fuzz")]
 #[doc(hidden)]
 pub(crate) mod fuzz_harness;
-mod headers;
+pub(crate) mod headers;
 mod policy;
 mod store;
 

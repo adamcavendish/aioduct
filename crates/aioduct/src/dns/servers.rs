@@ -459,7 +459,9 @@ mod tests {
         let dot = NameServer::new(
             addr,
             NameServerProtocol::DoT {
-                tls_server_name: "one.one.one.one".to_owned(),
+                tls_server_name: std::sync::Arc::new(
+                    crate::dns::config::parse_tls_server_name("one.one.one.one").unwrap(),
+                ),
             },
         );
 

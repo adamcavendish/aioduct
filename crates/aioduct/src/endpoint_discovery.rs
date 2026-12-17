@@ -7,9 +7,17 @@ use std::io::ErrorKind;
 #[cfg(any(test, not(target_arch = "wasm32")))]
 use crate::AioductError;
 use crate::EndpointDiscoveryErrorKind;
-#[cfg(any(test, not(target_arch = "wasm32")))]
+#[cfg(any(
+    all(feature = "dns", not(target_arch = "wasm32")),
+    feature = "__fuzz",
+    all(test, not(target_arch = "wasm32"))
+))]
 use crate::dns::machine::exchange::{ExchangeError, ExchangeTransportError, ServerFailureKind};
-#[cfg(any(test, not(target_arch = "wasm32")))]
+#[cfg(any(
+    all(feature = "dns", not(target_arch = "wasm32")),
+    feature = "__fuzz",
+    all(test, not(target_arch = "wasm32"))
+))]
 use crate::dns::wire::Rcode;
 
 impl EndpointDiscoveryErrorKind {
@@ -32,6 +40,11 @@ impl EndpointDiscoveryErrorKind {
 
     #[cfg(any(test, not(target_arch = "wasm32")))]
     fn classify_boxed_source(cause: &(dyn std::error::Error + Send + Sync + 'static)) -> Self {
+        #[cfg(any(
+            all(feature = "dns", not(target_arch = "wasm32")),
+            feature = "__fuzz",
+            all(test, not(target_arch = "wasm32"))
+        ))]
         if let Some(error) = cause.downcast_ref::<ExchangeError>() {
             return match error {
                 ExchangeError::TimedOut => Self::Timeout,

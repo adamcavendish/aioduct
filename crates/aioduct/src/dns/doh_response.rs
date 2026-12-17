@@ -7,8 +7,11 @@
 
 #![forbid(unsafe_code)]
 
+use crate::cache::headers::parse_age_header;
+use crate::decompress::parse_content_encodings;
 use crate::dns::machine::exchange::ExchangeTransportError;
 use crate::http_field::{is_token, parse_quoted_string_strict};
+use crate::message_framing::parse_content_length;
 
 /// RFC 8484 §6 media type for binary DNS wire messages.
 pub(crate) const DOH_MEDIA_TYPE: &str = "application/dns-message";
@@ -84,24 +87,15 @@ pub(crate) fn validate_doh_content_encoding(
     status: http::StatusCode,
     headers: &http::HeaderMap,
 ) -> Result<(), ExchangeTransportError> {
-    for val in headers.get_all(http::header::CONTENT_ENCODING) {
-        let Ok(text) = val.to_str() else {
-            return Err(ExchangeTransportError::Http {
-                status: Some(status.as_u16()),
-                message: "DoH response carried non-UTF-8 Content-Encoding".to_owned(),
-            });
-        };
-        for token in text.split(',') {
-            // RFC 9110 §5.6.3: trim HTTP OWS (`SP` / `HTAB`) only, never Unicode whitespace.
-            let coding = token.trim_matches([' ', '\t']);
-            if coding.is_empty() || coding.eq_ignore_ascii_case("identity") {
-                continue;
-            }
-            return Err(ExchangeTransportError::Http {
-                status: Some(status.as_u16()),
-                message: format!("DoH response used unsupported Content-Encoding `{coding}`"),
-            });
-        }
+    // Reuse crate-root RFC 9110 §5.6.1.2 / §8.4 Content-Encoding parser (strict
+    // HTTP OWS `SP`/`HTAB`, empty-element ignoring, `"identity"` filtering). Any
+    // non-UTF-8 byte produces U+FFFD, which is never empty or `"identity"` and
+    // is rejected alongside non-`identity` codings.
+    if let Some(coding) = parse_content_encodings(headers).into_iter().next() {
+        return Err(ExchangeTransportError::Http {
+            status: Some(status.as_u16()),
+            message: format!("DoH response used unsupported Content-Encoding `{coding}`"),
+        });
     }
     Ok(())
 }
@@ -110,36 +104,15 @@ pub(crate) fn validate_doh_content_length(
     status: http::StatusCode,
     headers: &http::HeaderMap,
 ) -> Result<(), ExchangeTransportError> {
-    let mut expected: Option<u64> = None;
-    for val in headers.get_all(http::header::CONTENT_LENGTH) {
-        let Ok(text) = val.to_str() else {
-            return Err(ExchangeTransportError::Http {
-                status: Some(status.as_u16()),
-                message: "DoH response carried non-UTF-8 Content-Length".to_owned(),
-            });
-        };
-        for member in text.split(',') {
-            // RFC 9110 §5.6.3: trim HTTP OWS (`SP` / `HTAB`) only, never Unicode whitespace.
-            let trimmed = member.trim_matches([' ', '\t']);
-            if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(ExchangeTransportError::Http {
-                    status: Some(status.as_u16()),
-                    message: format!("DoH response carried malformed Content-Length `{text}`"),
-                });
-            }
-            // Digit-only u64 overflow strictly exceeds MAX_DOH_RESPONSE_BYTES.
-            let parsed = trimmed.parse::<u64>().unwrap_or(u64::MAX);
-            if let Some(prev) = expected
-                && prev != parsed
-            {
-                return Err(ExchangeTransportError::Http {
-                    status: Some(status.as_u16()),
-                    message: "DoH response carried conflicting Content-Length values".to_owned(),
-                });
-            }
-            expected = Some(parsed);
+    // Reuse crate-root RFC 9112 §6.3 Content-Length parser (strict HTTP OWS,
+    // ASCII digits, u64 overflow rejection, identical-list normalization, and
+    // conflict rejection), then enforce RFC 8484 §6 bounds (1..=65535 bytes).
+    let expected = parse_content_length(headers, "DoH response").map_err(|err| {
+        ExchangeTransportError::Http {
+            status: Some(status.as_u16()),
+            message: err.to_string(),
         }
-    }
+    })?;
     if let Some(cl) = expected {
         if cl == 0 {
             return Err(ExchangeTransportError::Http {
@@ -247,22 +220,7 @@ pub(crate) fn is_dns_message_content_type(header_value: &str) -> bool {
 /// used and subsequent members are discarded; if that member is not a valid
 /// non-negative integer, the field is ignored (`0`).
 pub(crate) fn parse_http_age_secs(headers: &http::HeaderMap) -> u32 {
-    let Some(first_header) = headers.get(http::header::AGE) else {
-        return 0;
-    };
-    let Ok(text) = first_header.to_str() else {
-        return 0;
-    };
-    let Some(first_member) = text.split(',').next() else {
-        return 0;
-    };
-    // RFC 9110 §5.6.3: trim HTTP OWS (`SP` / `HTAB`) only, never Unicode whitespace.
-    let trimmed = first_member.trim_matches([' ', '\t']);
-    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
-        return 0;
-    }
-    let parsed = trimmed.parse::<u64>().unwrap_or(u64::MAX);
-    u32::try_from(parsed).unwrap_or(u32::MAX)
+    parse_age_header(headers).map_or(0, |age| u32::try_from(age.as_secs()).unwrap_or(u32::MAX))
 }
 
 pub(crate) fn append_bounded_dns_chunk(
@@ -448,5 +406,21 @@ mod tests {
                 "expected invalid DoH media type `{invalid}`"
             );
         }
+    }
+
+    #[test]
+    fn doh_body_accumulation_enforces_rfc8484_65535_byte_limit_and_non_empty() {
+        assert!(finalize_doh_reply(Vec::new(), 0).is_err());
+
+        let mut wire = Vec::new();
+        append_bounded_dns_chunk(&mut wire, &[0xAB; 128]).unwrap();
+        append_bounded_dns_chunk(&mut wire, &[0xCD; MAX_DOH_RESPONSE_BYTES - 128]).unwrap();
+        assert_eq!(wire.len(), MAX_DOH_RESPONSE_BYTES);
+        assert!(append_bounded_dns_chunk(&mut wire, &[0xEF]).is_err());
+        assert_eq!(wire.len(), MAX_DOH_RESPONSE_BYTES);
+
+        let reply = finalize_doh_reply(wire, 42).unwrap();
+        assert_eq!(reply.packet.len(), MAX_DOH_RESPONSE_BYTES);
+        assert_eq!(reply.age_secs, 42);
     }
 }

@@ -151,6 +151,12 @@ scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
   rejection and request round-trips, SOCKS5 method-selection and RFC 1929
   username/password auth replies, IPv4/IPv6/Domain CONNECT request/reply
   framing, reserved-byte validation, and retryable vs. fatal error mapping.
+- `parse_dns_endpoint`: fuzzes internal `aioduct::dns::config` DoT SNI
+  (`parse_tls_server_name`) and DoH endpoint URL (`parse_doh_endpoint_url`,
+  RFC 7858 / RFC 8484 §5) validators with raw inputs and structure-aware
+  hostname/IPv4/IPv6/URL generators verifying canonicalization idempotence,
+  `https://`-only enforcement, userinfo/fragment/port-0/CTL rejection, and
+  HTTP/1.1 vs. HTTP/2 URI derivation.
 - `parse_doh_response`: fuzzes internal `aioduct::dns::doh_response`
   (RFC 8484 / RFC 9110 §8.3.1 / RFC 9111 §5.1) with raw headers/chunks and
   structure-aware generators verifying strict `200 OK`, `application/dns-message`
