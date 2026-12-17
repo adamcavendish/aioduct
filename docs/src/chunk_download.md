@@ -115,3 +115,9 @@ For parallel ranged downloading to activate (under default `Validator::Strong`),
 - Support `Range: bytes=start-end` and respond with single-part `206 Partial Content` carrying a valid `Content-Range` (RFC 9110 §§14.4, 15.3.7.1)
 - Provide a strong `ETag` (or, with no `ETag`, a `Last-Modified` header alongside a `Date` header at least 60 seconds later), unless the caller explicitly opts into `.if_range(Validator::None)`
 - When using `Probe::Head`, respond to `HEAD` with `200`/`203`, `Accept-Ranges: bytes`, and positive `Content-Length`
+
+## Custom Engine Providers
+
+By default, `HttpEngine::chunk_download` executes all probe and range requests on a single `HttpEngine`. Multi-engine or sharded clients can implement `ChunkEngineProvider` and construct a downloader with `ChunkDownload::from_provider(provider, url)`.
+
+Each probe, byte-range part, prefix continuation, and body-read retry calls `ChunkEngineProvider::checkout` to obtain an engine lease (`Deref<Target = HttpEngine<...>>`) and holds that lease inside the response body until the body reaches end-of-stream, encounters an error, or is dropped on cancellation. This keeps per-shard in-flight load accurate across the entire chunk body transfer and lets fast shards dynamically steal remaining parts from the shared queue while retries fail over onto healthy shards.

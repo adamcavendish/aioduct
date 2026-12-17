@@ -84,13 +84,17 @@ macro_rules! chunk_download_contract {
         pub mod $name {
             pub mod core {
                 use std::convert::Infallible;
+                use std::ops::Deref;
                 use std::sync::Arc;
                 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
                 use std::time::{Duration, Instant};
 
                 use aioduct::runtime::RuntimeCompletion;
                 use aioduct::$client as Client;
-                use aioduct::{AioductError, HttpCache, Probe, RetryBudget, RetryConfig, Validator};
+                use aioduct::{
+                    AioductError, ChunkDownload, ChunkEngineProvider, ExecutionMode, HttpCache,
+                    HttpEngine, NoopObserver, Probe, RetryBudget, RetryConfig, Validator,
+                };
                 use aioduct_test_server::h1::{H1Server, hello};
                 use bytes::Bytes;
                 use http_body_util::Full;
@@ -2206,6 +2210,149 @@ macro_rules! chunk_download_contract {
                             err.to_string().contains("chunk body length mismatch"),
                             "expected short body mismatch error, got: {err}"
                         );
+                    })
+                    .unwrap();
+                }
+
+                #[test]
+                fn custom_engine_provider_distributes_chunks_and_holds_leases_for_body_lifetime() {
+                    struct TrackingLease<R, C, M: ExecutionMode> {
+                        engine: HttpEngine<R, C, NoopObserver, M>,
+                        active: Arc<AtomicUsize>,
+                    }
+
+                    impl<R, C, M: ExecutionMode> Deref for TrackingLease<R, C, M> {
+                        type Target = HttpEngine<R, C, NoopObserver, M>;
+
+                        fn deref(&self) -> &Self::Target {
+                            &self.engine
+                        }
+                    }
+
+                    impl<R, C, M: ExecutionMode> Drop for TrackingLease<R, C, M> {
+                        fn drop(&mut self) {
+                            self.active.fetch_sub(1, Ordering::SeqCst);
+                        }
+                    }
+
+                    struct TwoEngineProvider<R, C, M: ExecutionMode> {
+                        engines: [HttpEngine<R, C, NoopObserver, M>; 2],
+                        active: [Arc<AtomicUsize>; 2],
+                        checkouts: [Arc<AtomicUsize>; 2],
+                        peak_total: Arc<AtomicUsize>,
+                        cursor: AtomicUsize,
+                    }
+
+                    impl<R, C: Clone, M: ExecutionMode> ChunkEngineProvider<R, C, NoopObserver, M>
+                        for TwoEngineProvider<R, C, M>
+                    {
+                        type Lease = TrackingLease<R, C, M>;
+
+                        fn checkout(&self) -> Result<Self::Lease, AioductError> {
+                            let idx = self.cursor.fetch_add(1, Ordering::Relaxed) % 2;
+                            self.checkouts[idx].fetch_add(1, Ordering::SeqCst);
+                            let a0 = if idx == 0 {
+                                self.active[0].fetch_add(1, Ordering::SeqCst) + 1
+                            } else {
+                                self.active[0].load(Ordering::SeqCst)
+                            };
+                            let a1 = if idx == 1 {
+                                self.active[1].fetch_add(1, Ordering::SeqCst) + 1
+                            } else {
+                                self.active[1].load(Ordering::SeqCst)
+                            };
+                            self.peak_total.fetch_max(a0 + a1, Ordering::SeqCst);
+                            Ok(TrackingLease {
+                                engine: self.engines[idx].clone(),
+                                active: Arc::clone(&self.active[idx]),
+                            })
+                        }
+                    }
+
+                    let payload: Vec<u8> = (0usize..(64 * 1024))
+                        .map(|i| ((i.wrapping_mul(31) ^ (i >> 5)) & 0xFF) as u8)
+                        .collect();
+                    let payload_srv = Arc::new(payload.clone());
+                    let server = RawPeer::spawn_streaming(move |req_bytes, mut stream| {
+                        let payload = Arc::clone(&payload_srv);
+                        async move {
+                            let req_str = String::from_utf8_lossy(&req_bytes);
+                            if req_str.starts_with("HEAD ") {
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nETag: \"prov-v1\"\r\nConnection: close\r\n\r\n",
+                                    payload.len()
+                                );
+                                let _ = stream.write_all(resp.as_bytes()).await;
+                                return;
+                            }
+                            let range_line = req_str
+                                .lines()
+                                .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                                .and_then(|l| l.split_once(':'))
+                                .map(|(_, v)| v.trim().to_owned());
+                            if let Some(spec) =
+                                range_line.as_deref().and_then(|v| v.strip_prefix("bytes="))
+                                && let Some((s, e)) = spec.split_once('-')
+                                && let (Ok(first), Ok(last)) =
+                                    (s.parse::<usize>(), e.parse::<usize>())
+                            {
+                                let slice = &payload[first..=last];
+                                let header = format!(
+                                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {first}-{last}/{}\r\nContent-Length: {}\r\nETag: \"prov-v1\"\r\nConnection: close\r\n\r\n",
+                                    payload.len(),
+                                    slice.len()
+                                );
+                                let _ = stream.write_all(header.as_bytes()).await;
+                                // Split body across two frames with a brief pause so concurrent
+                                // chunks overlap while streaming and keep both engine leases held.
+                                let mid = slice.len() / 2;
+                                let _ = stream.write_all(&slice[..mid]).await;
+                                tokio::time::sleep(Duration::from_millis(15)).await;
+                                let _ = stream.write_all(&slice[mid..]).await;
+                            }
+                        }
+                    });
+                    let addr = server.addr;
+
+                    <$runtime as RuntimeCompletion>::block_on(async {
+                        let active = [Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0))];
+                        let checkouts =
+                            [Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0))];
+                        let peak_total = Arc::new(AtomicUsize::new(0));
+                        let provider = TwoEngineProvider {
+                            engines: [Client::new(), Client::new()],
+                            active: [Arc::clone(&active[0]), Arc::clone(&active[1])],
+                            checkouts: [Arc::clone(&checkouts[0]), Arc::clone(&checkouts[1])],
+                            peak_total: Arc::clone(&peak_total),
+                            cursor: AtomicUsize::new(0),
+                        };
+
+                        let result =
+                            ChunkDownload::from_provider(provider, format!("http://{addr}/blob"))
+                                .chunks(4)
+                                .concurrency(2)
+                                .download()
+                                .await
+                                .unwrap();
+
+                        assert_eq!(result.total_size, payload.len() as u64);
+                        assert_eq!(result.data.as_ref(), payload.as_slice());
+                        assert!(
+                            checkouts[0].load(Ordering::SeqCst) >= 2
+                                && checkouts[1].load(Ordering::SeqCst) >= 2,
+                            "both engines must receive range checkouts: {:?}",
+                            [
+                                checkouts[0].load(Ordering::SeqCst),
+                                checkouts[1].load(Ordering::SeqCst)
+                            ]
+                        );
+                        assert!(
+                            peak_total.load(Ordering::SeqCst) >= 2,
+                            "leases must stay held across concurrent body streaming (peak={})",
+                            peak_total.load(Ordering::SeqCst)
+                        );
+                        assert_eq!(active[0].load(Ordering::SeqCst), 0);
+                        assert_eq!(active[1].load(Ordering::SeqCst), 0);
                     })
                     .unwrap();
                 }

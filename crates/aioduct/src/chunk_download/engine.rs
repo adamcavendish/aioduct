@@ -57,8 +57,8 @@ pub(super) trait DownloadTransport {
     ) -> Self::RequestFut<'a>;
 
     fn sleep(&self, duration: Duration) -> Self::Sleep;
-    fn accept_encoding(&self) -> &AcceptEncoding;
-    fn default_retry(&self) -> Option<RetryConfig>;
+    fn accept_encoding(&self) -> AcceptEncoding;
+    fn default_retry(&self) -> Option<&RetryConfig>;
 }
 
 /// RAII guard over the caller-owned output buffer.
@@ -174,7 +174,6 @@ struct DownloadCtx<'a, T> {
     transport: &'a T,
     url: &'a str,
     config: &'a DownloadConfig,
-    effective_retry: Option<&'a RetryConfig>,
 }
 
 fn attach_url_if_valid(err: AioductError, url: &str) -> AioductError {
@@ -231,8 +230,15 @@ impl Drop for BodyRetryReservation<'_> {
 }
 
 impl<T: DownloadTransport> DownloadCtx<'_, T> {
+    fn effective_retry(&self) -> Option<&RetryConfig> {
+        self.config
+            .retry
+            .as_ref()
+            .or_else(|| self.transport.default_retry())
+    }
+
     async fn retry_body(&self, err: AioductError, attempt: &mut u32) -> Result<(), AioductError> {
-        let Some(cfg) = self.effective_retry else {
+        let Some(cfg) = self.effective_retry() else {
             return Err(err);
         };
         if err.is_download_too_large() || err.is_validator_mismatch() || *attempt >= cfg.max_retries
@@ -255,7 +261,7 @@ impl<T: DownloadTransport> DownloadCtx<'_, T> {
     }
 
     fn deposit_retry_budget(&self) {
-        if let Some(cfg) = self.effective_retry
+        if let Some(cfg) = self.effective_retry()
             && let Some(ref budget) = cfg.budget
         {
             budget.deposit();
@@ -811,12 +817,10 @@ pub(super) async fn run_download_into<T: DownloadTransport>(
 ) -> Result<u64, AioductError> {
     config.validate()?;
     let mut guard = OutputGuard::new(out);
-    let effective_retry = config.retry.clone().or_else(|| transport.default_retry());
     let ctx = DownloadCtx {
         transport,
         url,
         config,
-        effective_retry: effective_retry.as_ref(),
     };
 
     match config.probe {
@@ -926,10 +930,7 @@ pub(super) async fn run_download_into<T: DownloadTransport>(
 
 /// Stream a response body directly into `dest`, enforcing exact byte length
 /// (rejecting both truncated and oversized bodies).
-pub(super) async fn stream_exact_into_slice<B>(
-    resp: Response<B>,
-    dest: &mut [u8],
-) -> Result<(), AioductError>
+async fn stream_exact_into_slice<B>(resp: Response<B>, dest: &mut [u8]) -> Result<(), AioductError>
 where
     B: Body<Data = Bytes, Error = AioductError>,
 {
@@ -1091,11 +1092,11 @@ mod tests {
             future::ready(())
         }
 
-        fn accept_encoding(&self) -> &AcceptEncoding {
-            &self.accept_encoding
+        fn accept_encoding(&self) -> AcceptEncoding {
+            self.accept_encoding.clone()
         }
 
-        fn default_retry(&self) -> Option<RetryConfig> {
+        fn default_retry(&self) -> Option<&RetryConfig> {
             None
         }
     }

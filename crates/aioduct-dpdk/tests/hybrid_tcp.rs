@@ -1,6 +1,6 @@
 //! End-to-end integration tests for `DpdkWorker`, `DpdkTcpConnector`, and `HybridTcpConnector`.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::future::{Future, poll_fn};
 use std::io;
@@ -20,13 +20,14 @@ use aioduct::tls::{Certificate, RustlsConnector, TlsVersion};
 use aioduct::{
     ClientSideLoadBalancingConfig, ConnectorSend, EndpointPlan, EndpointQuery, Http3Config,
     HttpClient, HttpEngine, LocalMode, NoopObserver, RequestBuilderExt, Resolve, ResolvePlan,
-    ResolveRequest, RuntimeCompletion, StaticResolver, TokioClient, TransportLifetime,
+    ResolveRequest, RetryConfig, RuntimeCompletion, StaticResolver, TokioClient, TransportLifetime,
 };
 use aioduct_dpdk::{
     AioductDpdkError, DpdkClient, DpdkClientBuilder, DpdkH3ServerEndpoint, DpdkTcpConnector,
     DpdkTcpListener, DpdkTcpStream, DpdkWorker, EcmpRehashConfig, FlowHook, HybridH3SocketFactory,
-    HybridTcpConnector, Ipv4Cidr, NoopFlowHook, PollMode, TokioDpdkClient, balanced_port_spread,
-    lacp_xor_fold_port, split_port_range,
+    HybridTcpConnector, Ipv4Cidr, NoopFlowHook, PollMode, TokioDpdkClient, WorkStealingError,
+    WorkStealingRetry, balanced_port_spread, lacp_xor_fold_port, split_bytes_chunks,
+    split_port_range,
 };
 use aioduct_dpdk_net::{
     LinkProfile, MacAddr, NetConfig, OffloadCaps, PacketDevice, RxPacket, SimNetwork,
@@ -35,12 +36,13 @@ use aioduct_dpdk_net::{
 use atomic_waker::AtomicWaker;
 use bytes::{Buf, Bytes};
 use http::header::{self, HeaderName, HeaderValue};
-use http::{Request, Response, StatusCode, Version};
+use http::{Method, Request, Response, StatusCode, Version};
 use http_body_util::{BodyExt, Full};
 use hyper::rt::{Read as HyperRead, ReadBuf as HyperReadBuf, ReadBufCursor, Write as HyperWrite};
 use hyper::service::service_fn;
 use parking_lot::Mutex;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf as TokioReadBuf};
+use tokio::task::JoinHandle;
 
 const CLIENT_IP: Ipv4Addr = Ipv4Addr::new(10, 78, 0, 1);
 const SERVER_IP: Ipv4Addr = Ipv4Addr::new(10, 78, 0, 2);
@@ -2223,4 +2225,876 @@ async fn dpdk_client_integrates_with_dynamic_discovery_rolling_drain_and_smol_ru
     }
     hook_a.assert_balanced();
     hook_b.assert_balanced();
+}
+
+#[derive(Default)]
+struct RangeServerRecorder {
+    hits_by_client_ip: Mutex<HashMap<Ipv4Addr, usize>>,
+    truncated_shard_ip: Mutex<Option<Ipv4Addr>>,
+    retry_ips_for_truncated: Mutex<Vec<Ipv4Addr>>,
+}
+
+impl RangeServerRecorder {
+    fn record_hit(&self, ip: Ipv4Addr) {
+        *self.hits_by_client_ip.lock().entry(ip).or_insert(0) += 1;
+    }
+
+    fn hits_for(&self, ip: Ipv4Addr) -> usize {
+        self.hits_by_client_ip.lock().get(&ip).copied().unwrap_or(0)
+    }
+
+    fn total_hits(&self) -> usize {
+        self.hits_by_client_ip.lock().values().sum()
+    }
+
+    fn snapshot_hits(&self) -> HashMap<Ipv4Addr, usize> {
+        self.hits_by_client_ip.lock().clone()
+    }
+
+    fn record_truncated(&self, ip: Ipv4Addr) {
+        *self.truncated_shard_ip.lock() = Some(ip);
+    }
+
+    fn record_truncated_offset_hit(&self, ip: Ipv4Addr) {
+        self.retry_ips_for_truncated.lock().push(ip);
+    }
+
+    fn truncated_offset_ips(&self) -> Vec<Ipv4Addr> {
+        self.retry_ips_for_truncated.lock().clone()
+    }
+}
+
+struct RangeServerConfig {
+    payload: Arc<Vec<u8>>,
+    slow_client_ip: Option<Ipv4Addr>,
+    slow_delay: Duration,
+    all_clients_delay: Duration,
+    truncate_first_range_offset: Option<usize>,
+    recorder: Arc<RangeServerRecorder>,
+}
+
+fn spawn_range_http1_server(listener: DpdkTcpListener, cfg: RangeServerConfig) -> JoinHandle<()> {
+    let truncated_once = Arc::new(AtomicBool::new(false));
+    let cfg = Arc::new(cfg);
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, peer)) = listener.accept().await else {
+                break;
+            };
+            let cfg = Arc::clone(&cfg);
+            let truncated = Arc::clone(&truncated_once);
+            let peer_ip = *peer.ip();
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                    let cfg = Arc::clone(&cfg);
+                    let truncated = Arc::clone(&truncated);
+                    async move {
+                        if req.method() == Method::HEAD {
+                            let resp = Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::ACCEPT_RANGES, "bytes")
+                                .header(header::CONTENT_LENGTH, cfg.payload.len().to_string())
+                                .header(header::ETAG, "\"dpdk-ws-v1\"")
+                                .body(Full::new(Bytes::new()))
+                                .unwrap();
+                            return Ok::<_, Infallible>(resp);
+                        }
+
+                        cfg.recorder.record_hit(peer_ip);
+
+                        if !cfg.all_clients_delay.is_zero() {
+                            tokio::time::sleep(cfg.all_clients_delay).await;
+                        }
+                        if cfg.slow_client_ip == Some(peer_ip) && !cfg.slow_delay.is_zero() {
+                            tokio::time::sleep(cfg.slow_delay).await;
+                        }
+
+                        if let Some(range_hdr) = req
+                            .headers()
+                            .get(header::RANGE)
+                            .and_then(|v| v.to_str().ok())
+                            && let Some(spec) = range_hdr.strip_prefix("bytes=")
+                            && let Some((s, e)) = spec.split_once('-')
+                            && let (Ok(first), Ok(last)) = (s.parse::<usize>(), e.parse::<usize>())
+                            && first <= last
+                            && last < cfg.payload.len()
+                        {
+                            let slice = &cfg.payload[first..=last];
+                            let expected_len = slice.len();
+                            if cfg.truncate_first_range_offset == Some(first) {
+                                cfg.recorder.record_truncated_offset_hit(peer_ip);
+                                if !truncated.swap(true, Ordering::SeqCst) {
+                                    cfg.recorder.record_truncated(peer_ip);
+                                    // Advertise full Content-Length but deliver a short body so hyper
+                                    // surfaces a mid-body unexpected EOF error on the client shard.
+                                    let short = Bytes::copy_from_slice(&slice[..expected_len / 2]);
+                                    let resp = Response::builder()
+                                        .status(StatusCode::PARTIAL_CONTENT)
+                                        .header(
+                                            header::CONTENT_RANGE,
+                                            format!("bytes {first}-{last}/{}", cfg.payload.len()),
+                                        )
+                                        .header(header::CONTENT_LENGTH, expected_len.to_string())
+                                        .header(header::ETAG, "\"dpdk-ws-v1\"")
+                                        .header(header::CONNECTION, "close")
+                                        .body(Full::new(short))
+                                        .unwrap();
+                                    return Ok(resp);
+                                }
+                            }
+
+                            let resp = Response::builder()
+                                .status(StatusCode::PARTIAL_CONTENT)
+                                .header(
+                                    header::CONTENT_RANGE,
+                                    format!("bytes {first}-{last}/{}", cfg.payload.len()),
+                                )
+                                .header(header::CONTENT_LENGTH, expected_len.to_string())
+                                .header(header::ETAG, "\"dpdk-ws-v1\"")
+                                .body(Full::new(Bytes::copy_from_slice(slice)))
+                                .unwrap();
+                            return Ok(resp);
+                        }
+
+                        let resp = Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_LENGTH, cfg.payload.len().to_string())
+                            .header(header::ETAG, "\"dpdk-ws-v1\"")
+                            .body(Full::new(Bytes::copy_from_slice(&cfg.payload)))
+                            .unwrap();
+                        Ok(resp)
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(stream, svc)
+                    .await;
+            });
+        }
+    })
+}
+
+#[derive(Default)]
+struct UploadServerRecorder {
+    chunks: Mutex<HashMap<usize, Vec<u8>>>,
+    attempts_by_chunk: Mutex<HashMap<usize, Vec<usize>>>,
+}
+
+impl UploadServerRecorder {
+    fn insert_chunk(&self, idx: usize, data: Vec<u8>) {
+        self.chunks.lock().insert(idx, data);
+    }
+
+    fn record_chunk_attempt(&self, chunk_idx: usize, shard_idx: usize) {
+        self.attempts_by_chunk
+            .lock()
+            .entry(chunk_idx)
+            .or_default()
+            .push(shard_idx);
+    }
+
+    fn attempts_for_chunk(&self, chunk_idx: usize) -> Vec<usize> {
+        self.attempts_by_chunk
+            .lock()
+            .get(&chunk_idx)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn reassemble(&self, count: usize, capacity: usize) -> Vec<u8> {
+        let map = self.chunks.lock();
+        let mut out = Vec::with_capacity(capacity);
+        for idx in 0..count {
+            out.extend_from_slice(map.get(&idx).unwrap());
+        }
+        out
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dpdk_client_chunk_download_work_steals_around_slow_shard_and_recovers_mid_body_error() {
+    let sim = SimNetwork::new(LinkProfile::default().with_offloads(tso_offloads()));
+    let srv_ip = Ipv4Addr::new(10, 78, 0, 80);
+    let srv_mac = MacAddr([0x02, 0x78, 0x00, 0x00, 0x00, 0x80]);
+    let srv_hook = Arc::new(TrackingFlowHook::default());
+    let srv_worker = DpdkWorker::spawn(
+        "dpdk-ws-dl-server".to_owned(),
+        sim.attach_port(srv_mac, Arc::new(AtomicWaker::new())),
+        NetConfig::new(srv_ip, 24, srv_ip),
+        Arc::clone(&srv_hook) as Arc<dyn FlowHook>,
+        fast_adaptive(),
+        None,
+    )
+    .unwrap();
+
+    let payload: Vec<u8> = (0usize..(512 * 1024))
+        .map(|i| ((i.wrapping_mul(131) ^ (i >> 7)) & 0xFF) as u8)
+        .collect();
+    let payload_arc = Arc::new(payload.clone());
+
+    let shard_ips: Vec<Ipv4Addr> = (0..4u8).map(|i| Ipv4Addr::new(10, 78, 0, 81 + i)).collect();
+    let mut client_workers = Vec::with_capacity(4);
+    let mut client_hooks = Vec::with_capacity(4);
+    for (idx, &ip) in shard_ips.iter().enumerate() {
+        let hook = Arc::new(TrackingFlowHook::default());
+        let mac = MacAddr([0x02, 0x78, 0x00, 0x00, 0x00, 0x81 + idx as u8]);
+        let worker = DpdkWorker::spawn(
+            format!("dpdk-ws-dl-client-{idx}"),
+            sim.attach_port(mac, Arc::new(AtomicWaker::new())),
+            NetConfig::new(ip, 24, ip),
+            Arc::clone(&hook) as Arc<dyn FlowHook>,
+            fast_adaptive(),
+            None,
+        )
+        .unwrap();
+        client_hooks.push(hook);
+        client_workers.push(worker);
+    }
+
+    let client: TokioDpdkClient =
+        DpdkClientBuilder::from_workers(client_workers, TokioTcpConnector)
+            .dpdk_cidrs(vec![
+                Ipv4Cidr::new(Ipv4Addr::new(10, 78, 0, 0), 24).unwrap(),
+            ])
+            .ecmp_rehash(EcmpRehashConfig::default().with_enabled(false))
+            .configure_engine(|b| b.timeout(Duration::from_secs(10)))
+            .build()
+            .unwrap();
+
+    // 1. Work-stealing around slow shard 0: 16 chunks of 32 KiB across 4 shards.
+    let rec_slow = Arc::new(RangeServerRecorder::default());
+    let listener_slow = srv_worker.handle().listen_tcp(Some(8101)).unwrap();
+    let srv_task_slow = spawn_range_http1_server(
+        listener_slow,
+        RangeServerConfig {
+            payload: Arc::clone(&payload_arc),
+            slow_client_ip: Some(shard_ips[0]),
+            slow_delay: Duration::from_millis(120),
+            all_clients_delay: Duration::ZERO,
+            truncate_first_range_offset: None,
+            recorder: Arc::clone(&rec_slow),
+        },
+    );
+
+    let dl = client
+        .chunk_download(&format!("http://{srv_ip}:8101/object.bin"))
+        .chunk_bytes(32 * 1024)
+        .download()
+        .await
+        .unwrap();
+    assert_eq!(dl.total_size, payload.len() as u64);
+    assert_eq!(dl.data.as_ref(), payload.as_slice());
+
+    let slow_hits = rec_slow.hits_for(shard_ips[0]);
+    let fast_hits: usize = shard_ips[1..].iter().map(|&ip| rec_slow.hits_for(ip)).sum();
+    assert_eq!(slow_hits + fast_hits, 16);
+    assert!(
+        fast_hits >= 12 && slow_hits <= 4,
+        "fast shards must dynamically steal most chunks around slow shard 0 (slow={slow_hits}, fast={fast_hits}, counts={:?})",
+        rec_slow.snapshot_hits()
+    );
+    let st = client.stats();
+    assert_eq!(st.total_in_flight, 0);
+    assert!(st.total_dpdk_connects >= 4);
+    assert_eq!(st.total_kernel_connects, 0);
+
+    // 2. Mid-body truncation on chunk #1 (offset 64 KiB) recovers via retry onto a healthy shard.
+    let rec_retry = Arc::new(RangeServerRecorder::default());
+    let listener_retry = srv_worker.handle().listen_tcp(Some(8102)).unwrap();
+    let srv_task_retry = spawn_range_http1_server(
+        listener_retry,
+        RangeServerConfig {
+            payload: Arc::clone(&payload_arc),
+            slow_client_ip: None,
+            slow_delay: Duration::ZERO,
+            all_clients_delay: Duration::ZERO,
+            truncate_first_range_offset: Some(64 * 1024),
+            recorder: Arc::clone(&rec_retry),
+        },
+    );
+
+    let dl_retry = client
+        .chunk_download(&format!("http://{srv_ip}:8102/retry.bin"))
+        .chunk_bytes(64 * 1024)
+        .retry(
+            RetryConfig::default()
+                .max_retries(2)
+                .initial_backoff(Duration::from_millis(5)),
+        )
+        .download()
+        .await
+        .unwrap();
+    assert_eq!(dl_retry.total_size, payload.len() as u64);
+    assert_eq!(dl_retry.data.as_ref(), payload.as_slice());
+    assert_eq!(
+        rec_retry.total_hits(),
+        9,
+        "expected 8 range chunks + 1 retry after mid-body truncation"
+    );
+    let truncated_attempts = rec_retry.truncated_offset_ips();
+    assert_eq!(truncated_attempts.len(), 2);
+    assert_eq!(client.stats().total_in_flight, 0);
+
+    // 3. Synchronous cancellation mid-download genuinely interrupts in-flight chunks and releases
+    //    every checked-out shard lease immediately.
+    let rec_cancel = Arc::new(RangeServerRecorder::default());
+    let listener_cancel = srv_worker.handle().listen_tcp(Some(8103)).unwrap();
+    let srv_task_cancel = spawn_range_http1_server(
+        listener_cancel,
+        RangeServerConfig {
+            payload: Arc::clone(&payload_arc),
+            slow_client_ip: None,
+            slow_delay: Duration::ZERO,
+            all_clients_delay: Duration::from_millis(250),
+            truncate_first_range_offset: None,
+            recorder: Arc::clone(&rec_cancel),
+        },
+    );
+    let cancel_fut = client
+        .chunk_download(&format!("http://{srv_ip}:8103/slow.bin"))
+        .chunk_bytes(32 * 1024)
+        .download();
+    let timed = tokio::time::timeout(Duration::from_millis(40), cancel_fut).await;
+    assert!(
+        timed.is_err(),
+        "cancellation test must interrupt the slow download mid-flight"
+    );
+    assert_eq!(client.stats().total_in_flight, 0);
+
+    let client_for_shutdown = client.clone();
+    tokio::task::spawn_blocking(move || client_for_shutdown.shutdown())
+        .await
+        .unwrap();
+    drop(client);
+    srv_task_slow.abort();
+    srv_task_retry.abort();
+    srv_task_cancel.abort();
+    tokio::task::spawn_blocking(move || srv_worker.shutdown())
+        .await
+        .unwrap();
+    for hook in &client_hooks {
+        hook.assert_balanced();
+    }
+    srv_hook.assert_balanced();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dpdk_client_work_stealing_parallel_upload_with_retry_failover_and_smol_parity() {
+    let sim = SimNetwork::new(LinkProfile::default().with_offloads(tso_offloads()));
+    let srv_ip = Ipv4Addr::new(10, 78, 0, 90);
+    let srv_mac = MacAddr([0x02, 0x78, 0x00, 0x00, 0x00, 0x90]);
+    let srv_hook = Arc::new(TrackingFlowHook::default());
+    let srv_worker = DpdkWorker::spawn(
+        "dpdk-ws-up-server".to_owned(),
+        sim.attach_port(srv_mac, Arc::new(AtomicWaker::new())),
+        NetConfig::new(srv_ip, 24, srv_ip),
+        Arc::clone(&srv_hook) as Arc<dyn FlowHook>,
+        fast_adaptive(),
+        None,
+    )
+    .unwrap();
+
+    let upload_rec = Arc::new(UploadServerRecorder::default());
+    let failed_chunk3_once = Arc::new(AtomicBool::new(false));
+    let listener = srv_worker.handle().listen_tcp(Some(8105)).unwrap();
+    let srv_rec = Arc::clone(&upload_rec);
+    let srv_fail3 = Arc::clone(&failed_chunk3_once);
+    let srv_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _peer)) = listener.accept().await else {
+                break;
+            };
+            let rec = Arc::clone(&srv_rec);
+            let fail3 = Arc::clone(&srv_fail3);
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                    let rec = Arc::clone(&rec);
+                    let fail3 = Arc::clone(&fail3);
+                    async move {
+                        let idx: usize = req
+                            .uri()
+                            .path()
+                            .strip_prefix("/chunk/")
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(usize::MAX);
+                        let body = req.into_body().collect().await.unwrap().to_bytes();
+                        if idx == 3 && !fail3.swap(true, Ordering::SeqCst) {
+                            return Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::SERVICE_UNAVAILABLE)
+                                    .body(Full::new(Bytes::from_static(b"retry")))
+                                    .unwrap(),
+                            );
+                        }
+                        rec.insert_chunk(idx, body.to_vec());
+                        Ok(Response::builder()
+                            .status(StatusCode::OK)
+                            .body(Full::new(Bytes::from(format!("chunk-{idx}-ok"))))
+                            .unwrap())
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(stream, svc)
+                    .await;
+            });
+        }
+    });
+
+    // Also host a range object on port 8106 for SmolRuntime chunk_download verification.
+    let smol_dl_payload: Vec<u8> = (0usize..(64 * 1024))
+        .map(|i| ((i.wrapping_mul(29) ^ (i >> 4)) & 0xFF) as u8)
+        .collect();
+    let smol_dl_rec = Arc::new(RangeServerRecorder::default());
+    let listener_smol_dl = srv_worker.handle().listen_tcp(Some(8106)).unwrap();
+    let srv_task_smol_dl = spawn_range_http1_server(
+        listener_smol_dl,
+        RangeServerConfig {
+            payload: Arc::new(smol_dl_payload.clone()),
+            slow_client_ip: None,
+            slow_delay: Duration::ZERO,
+            all_clients_delay: Duration::ZERO,
+            truncate_first_range_offset: None,
+            recorder: Arc::clone(&smol_dl_rec),
+        },
+    );
+
+    let mut client_workers = Vec::with_capacity(4);
+    let mut client_hooks = Vec::with_capacity(4);
+    for idx in 0..4u8 {
+        let ip = Ipv4Addr::new(10, 78, 0, 91 + idx);
+        let mac = MacAddr([0x02, 0x78, 0x00, 0x00, 0x00, 0x91 + idx]);
+        let hook = Arc::new(TrackingFlowHook::default());
+        let worker = DpdkWorker::spawn(
+            format!("dpdk-ws-up-client-{idx}"),
+            sim.attach_port(mac, Arc::new(AtomicWaker::new())),
+            NetConfig::new(ip, 24, ip),
+            Arc::clone(&hook) as Arc<dyn FlowHook>,
+            fast_adaptive(),
+            None,
+        )
+        .unwrap();
+        client_hooks.push(hook);
+        client_workers.push(worker);
+    }
+
+    let client: TokioDpdkClient =
+        DpdkClientBuilder::from_workers(client_workers, TokioTcpConnector)
+            .dpdk_cidrs(vec![
+                Ipv4Cidr::new(Ipv4Addr::new(10, 78, 0, 0), 24).unwrap(),
+            ])
+            .ecmp_rehash(EcmpRehashConfig::default().with_enabled(false))
+            .configure_engine(|b| b.timeout(Duration::from_secs(10)))
+            .build()
+            .unwrap();
+
+    let payload = Bytes::from(
+        (0usize..(256 * 1024))
+            .map(|i| ((i.wrapping_mul(73) ^ (i >> 3)) & 0xFF) as u8)
+            .collect::<Vec<u8>>(),
+    );
+    let chunk_iter = split_bytes_chunks(payload.clone(), 16 * 1024).unwrap();
+    assert_eq!(chunk_iter.len(), 16);
+
+    let rec_for_op = Arc::clone(&upload_rec);
+    let url_base = format!("http://{srv_ip}:8105/chunk");
+
+    let replies = client
+        .work_stealing(chunk_iter)
+        .run_with_retry(
+            WorkStealingRetry::default()
+                .with_max_retries(2)
+                .with_initial_backoff(Duration::from_millis(5)),
+            |status_or_err: &String| status_or_err == "503",
+            move |shard, chunk| {
+                let url = format!("{url_base}/{}", chunk.index);
+                let rec = Arc::clone(&rec_for_op);
+                async move {
+                    let shard_idx = shard.shard_index();
+                    rec.record_chunk_attempt(chunk.index, shard_idx);
+                    let resp = shard
+                        .post(&url)
+                        .map_err(|e| e.to_string())?
+                        .body(chunk.data)
+                        .send()
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    if resp.status() == StatusCode::SERVICE_UNAVAILABLE {
+                        return Err("503".to_owned());
+                    }
+                    if resp.status() != StatusCode::OK {
+                        return Err(format!("status {}", resp.status()));
+                    }
+                    let text = resp.text().await.map_err(|e| e.to_string())?;
+                    Ok((chunk.index, shard_idx, text))
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(replies.len(), 16);
+    for (idx, (got_idx, _shard, text)) in replies.iter().enumerate() {
+        assert_eq!(*got_idx, idx, "results must preserve original chunk order");
+        assert_eq!(text, &format!("chunk-{idx}-ok"));
+    }
+
+    // Verify chunk 3 retried on a different shard index than the one that observed 503.
+    let attempts3 = upload_rec.attempts_for_chunk(3);
+    assert_eq!(attempts3.len(), 2, "chunk 3 must fail once and retry once");
+    assert_ne!(
+        attempts3[0], attempts3[1],
+        "retry must steer away from the shard that failed (attempts={attempts3:?})"
+    );
+
+    // Verify server reassembled the entire 256 KiB payload byte-for-byte.
+    let reassembled = upload_rec.reassemble(16, payload.len());
+    assert_eq!(reassembled.as_slice(), payload.as_ref());
+    assert_eq!(client.stats().total_in_flight, 0);
+
+    // Verify retry backoff on item 0 does not stall concurrent completion of peer items.
+    let item0_failed = Arc::new(AtomicBool::new(false));
+    let peers_finished_before_retry = Arc::new(AtomicUsize::new(0));
+    let peers_seen_on_retry = Arc::new(AtomicUsize::new(0));
+    let backoff_out = client
+        .work_stealing(0..6usize)
+        .concurrency(4)
+        .run_with_retry(
+            WorkStealingRetry::default()
+                .with_max_retries(1)
+                .with_initial_backoff(Duration::from_millis(80)),
+            |e: &&'static str| *e == "backoff-me",
+            {
+                let item0_failed = Arc::clone(&item0_failed);
+                let peers_finished = Arc::clone(&peers_finished_before_retry);
+                let peers_seen = Arc::clone(&peers_seen_on_retry);
+                move |_shard, idx| {
+                    let item0_failed = Arc::clone(&item0_failed);
+                    let peers_finished = Arc::clone(&peers_finished);
+                    let peers_seen = Arc::clone(&peers_seen);
+                    async move {
+                        if idx == 0 {
+                            if !item0_failed.swap(true, Ordering::SeqCst) {
+                                return Err("backoff-me");
+                            }
+                            peers_seen
+                                .store(peers_finished.load(Ordering::SeqCst), Ordering::SeqCst);
+                            return Ok(idx);
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        peers_finished.fetch_add(1, Ordering::SeqCst);
+                        Ok(idx)
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(backoff_out, vec![0, 1, 2, 3, 4, 5]);
+    assert_eq!(
+        peers_seen_on_retry.load(Ordering::SeqCst),
+        5,
+        "all 5 peer items must finish while item 0 sleeps in retry backoff"
+    );
+    assert_eq!(client.stats().total_in_flight, 0);
+
+    // Verify fatal error cancels remaining items and releases every shard lease.
+    let err = client
+        .work_stealing(0..8usize)
+        .run(|_shard, idx| async move {
+            if idx == 1 {
+                return Err("fatal-item-error");
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            Ok(idx)
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.item_index(), Some(1));
+    assert_eq!(err.into_item_error(), Some("fatal-item-error"));
+    assert_eq!(client.stats().total_in_flight, 0);
+
+    // Verify dropping an in-flight work_stealing future synchronously releases all leases.
+    let cancelled = tokio::time::timeout(
+        Duration::from_millis(20),
+        client
+            .work_stealing(0..8usize)
+            .run(|_shard, idx| async move {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                Ok::<usize, &'static str>(idx)
+            }),
+    )
+    .await;
+    assert!(
+        cancelled.is_err(),
+        "future drop must cancel in-flight tasks"
+    );
+    assert_eq!(client.stats().total_in_flight, 0);
+
+    // Verify zero concurrency is rejected cleanly before checkout on both `run` and `run_with_retry`.
+    let zero_err = client
+        .work_stealing(0..2usize)
+        .concurrency(0)
+        .run(|_shard, idx| async move { Ok::<usize, &'static str>(idx) })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        zero_err,
+        WorkStealingError::ZeroLimit {
+            field: "concurrency"
+        }
+    ));
+    let zero_retry_err = client
+        .work_stealing(0..2usize)
+        .concurrency(0)
+        .run_with_retry(
+            WorkStealingRetry::default(),
+            |_: &&'static str| true,
+            |_shard, idx| async move { Ok::<usize, &'static str>(idx) },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        zero_retry_err,
+        WorkStealingError::ZeroLimit {
+            field: "concurrency"
+        }
+    ));
+
+    // Verify empty input returns `Ok(vec![])` without checking out any shard.
+    let empty_run = client
+        .work_stealing(std::iter::empty::<usize>())
+        .run(|_shard, idx| async move { Ok::<usize, &'static str>(idx) })
+        .await
+        .unwrap();
+    assert!(empty_run.is_empty());
+    let empty_retry = client
+        .work_stealing(std::iter::empty::<usize>())
+        .run_with_retry(
+            WorkStealingRetry::default(),
+            |_: &&'static str| true,
+            |_shard, idx| async move { Ok::<usize, &'static str>(idx) },
+        )
+        .await
+        .unwrap();
+    assert!(empty_retry.is_empty());
+
+    // Verify retry exhaustion reports `attempts == max_retries + 1` and releases all leases.
+    let exhaust_err = client
+        .work_stealing(0..4usize)
+        .concurrency(4)
+        .run_with_retry(
+            WorkStealingRetry::default()
+                .with_max_retries(2)
+                .with_initial_backoff(Duration::from_millis(2)),
+            |e: &&'static str| *e == "always-retryable",
+            |_shard, idx| async move {
+                if idx == 2 {
+                    return Err("always-retryable");
+                }
+                Ok(idx)
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        exhaust_err,
+        WorkStealingError::Item {
+            index: 2,
+            attempts: 3,
+            source: "always-retryable",
+        }
+    ));
+    assert_eq!(client.stats().total_in_flight, 0);
+
+    // Verify non-retryable error stops at `attempts == 1` even when `max_retries > 0`.
+    let non_retry_err = client
+        .work_stealing(0..4usize)
+        .concurrency(4)
+        .run_with_retry(
+            WorkStealingRetry::default()
+                .with_max_retries(3)
+                .with_initial_backoff(Duration::from_millis(5)),
+            |e: &&'static str| *e == "transient-only",
+            |_shard, idx| async move {
+                if idx == 1 {
+                    return Err("permanent-400");
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                Ok(idx)
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        non_retry_err,
+        WorkStealingError::Item {
+            index: 1,
+            attempts: 1,
+            source: "permanent-400",
+        }
+    ));
+    assert_eq!(client.stats().total_in_flight, 0);
+
+    // Verify `WorkStealingRetry::no_retry()` executes a single attempt with no retries.
+    let no_retry_err = client
+        .work_stealing(0..2usize)
+        .run_with_retry(
+            WorkStealingRetry::no_retry(),
+            |_: &&'static str| true,
+            |_shard, idx| async move {
+                if idx == 0 {
+                    return Err("single-shot");
+                }
+                Ok(idx)
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        no_retry_err,
+        WorkStealingError::Item {
+            index: 0,
+            attempts: 1,
+            source: "single-shot",
+        }
+    ));
+    assert_eq!(client.stats().total_in_flight, 0);
+
+    // Verify zero-backoff immediate retry path (`delay.is_zero()`) succeeds without sleeping.
+    let zero_backoff_failed = Arc::new(AtomicBool::new(false));
+    let zero_backoff_out = client
+        .work_stealing(0..4usize)
+        .run_with_retry(
+            WorkStealingRetry::default()
+                .with_max_retries(1)
+                .with_initial_backoff(Duration::ZERO),
+            |e: &&'static str| *e == "retry-now",
+            {
+                let failed = Arc::clone(&zero_backoff_failed);
+                move |_shard, idx| {
+                    let failed = Arc::clone(&failed);
+                    async move {
+                        if idx == 3 && !failed.swap(true, Ordering::SeqCst) {
+                            return Err("retry-now");
+                        }
+                        Ok(idx)
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(zero_backoff_out, vec![0, 1, 2, 3]);
+    assert_eq!(client.stats().total_in_flight, 0);
+
+    // Verify `work_stealing` (`run_with_retry`) + `chunk_download` on `SmolRuntime` with zero
+    // ambient Tokio runtime.
+    let smol_hook = Arc::new(TrackingFlowHook::default());
+    let smol_ip = Ipv4Addr::new(10, 78, 0, 96);
+    let smol_mac = MacAddr([0x02, 0x78, 0x00, 0x00, 0x00, 0x96]);
+    let smol_worker = DpdkWorker::spawn(
+        "dpdk-ws-smol".to_owned(),
+        sim.attach_port(smol_mac, Arc::new(AtomicWaker::new())),
+        NetConfig::new(smol_ip, 24, smol_ip),
+        Arc::clone(&smol_hook) as Arc<dyn FlowHook>,
+        fast_adaptive(),
+        None,
+    )
+    .unwrap();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let expected_smol_dl = smol_dl_payload.clone();
+    std::thread::spawn(move || {
+        assert!(
+            tokio::runtime::Handle::try_current().is_err(),
+            "smol work-stealing test must run without ambient Tokio runtime"
+        );
+        let smol_client: DpdkClient<SmolRuntime, SmolTcpConnector> =
+            DpdkClientBuilder::from_workers(vec![smol_worker], SmolTcpConnector)
+                .dpdk_cidrs(vec![
+                    Ipv4Cidr::new(Ipv4Addr::new(10, 78, 0, 0), 24).unwrap(),
+                ])
+                .configure_engine(|b| b.timeout(Duration::from_secs(5)))
+                .build()
+                .unwrap();
+        let client_async = smol_client.clone();
+        SmolRuntime::block_on(async move {
+            let parts = split_bytes_chunks(Bytes::from(vec![0xABu8; 32 * 1024]), 8 * 1024).unwrap();
+            let smol_fail_once = Arc::new(AtomicBool::new(false));
+            let out = client_async
+                .work_stealing(parts)
+                .run_with_retry(
+                    WorkStealingRetry::default()
+                        .with_max_retries(1)
+                        .with_initial_backoff(Duration::from_millis(5)),
+                    |e: &String| e == "transient",
+                    move |shard, chunk| {
+                        let fail_once = Arc::clone(&smol_fail_once);
+                        async move {
+                            if chunk.index == 1 && !fail_once.swap(true, Ordering::SeqCst) {
+                                return Err("transient".to_owned());
+                            }
+                            let resp = shard
+                                .post(&format!("http://{srv_ip}:8105/chunk/{}", 100 + chunk.index))
+                                .map_err(|e| e.to_string())?
+                                .body(chunk.data)
+                                .send()
+                                .await
+                                .map_err(|e| e.to_string())?;
+                            assert_eq!(resp.status(), StatusCode::OK);
+                            resp.text().await.map_err(|e| e.to_string())
+                        }
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                out,
+                vec![
+                    "chunk-100-ok",
+                    "chunk-101-ok",
+                    "chunk-102-ok",
+                    "chunk-103-ok"
+                ]
+            );
+
+            let dl = client_async
+                .chunk_download(&format!("http://{srv_ip}:8106/smol.bin"))
+                .chunks(4)
+                .download()
+                .await
+                .unwrap();
+            assert_eq!(dl.total_size, expected_smol_dl.len() as u64);
+            assert_eq!(dl.data.as_ref(), expected_smol_dl.as_slice());
+            assert_eq!(client_async.stats().total_in_flight, 0);
+        })
+        .unwrap();
+        smol_client.shutdown();
+        let _ = done_tx.send(());
+    });
+    done_rx.await.unwrap();
+    smol_hook.assert_balanced();
+
+    let client_for_shutdown = client.clone();
+    tokio::task::spawn_blocking(move || client_for_shutdown.shutdown())
+        .await
+        .unwrap();
+    // Verify checkout failure after shutdown surfaces as `WorkStealingError::Checkout`.
+    let shutdown_err = client
+        .work_stealing(0..2usize)
+        .run(|_shard, idx| async move { Ok::<usize, &'static str>(idx) })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        shutdown_err,
+        WorkStealingError::Checkout(AioductDpdkError::WorkerStopped)
+    ));
+    drop(client);
+    srv_task.abort();
+    srv_task_smol_dl.abort();
+    tokio::task::spawn_blocking(move || srv_worker.shutdown())
+        .await
+        .unwrap();
+    for hook in &client_hooks {
+        hook.assert_balanced();
+    }
+    srv_hook.assert_balanced();
 }

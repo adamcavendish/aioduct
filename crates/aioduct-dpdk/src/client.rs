@@ -15,8 +15,9 @@ use aioduct::observer::{NoopObserver, Observer};
 use aioduct::response::{Response, ResponseBody};
 use aioduct::runtime::tokio_rt::{TcpConnector as TokioTcpConnector, TokioRuntime};
 use aioduct::{
-    AioductError, ConnectorSend, EngineMode, HttpClient, HttpEngine, HttpEngineBuilder,
-    OwnedRequestBuilder, RequestBuilderExt, RuntimeCompletion, RuntimePoll,
+    AioductError, ChunkDownload, ChunkEngineProvider, ConnectorSend, EngineMode, HttpClient,
+    HttpEngine, HttpEngineBuilder, OwnedRequestBuilder, RequestBuilderExt, RuntimeCompletion,
+    RuntimePoll,
 };
 use aioduct_dpdk_net::TcpWorkerStats;
 use bytes::Bytes;
@@ -28,6 +29,7 @@ use crate::config::Ipv4Cidr;
 use crate::error::AioductDpdkError;
 use crate::hybrid::HybridH3SocketFactory;
 use crate::tcp::HybridTcpConnector;
+use crate::work_stealing::DpdkWorkStealing;
 use crate::worker::{DpdkWorker, WorkerHandle};
 
 const DEFAULT_ESTIMATED_SEGMENT_BYTES: u64 = 1_448;
@@ -52,6 +54,10 @@ type EngineFactoryFn<R, K, O> = Arc<
 
 /// Convenience alias for [`DpdkClient`] running on Tokio with OS kernel TCP fallback.
 pub type TokioDpdkClient<O = NoopObserver> = DpdkClient<TokioRuntime, TokioTcpConnector, O>;
+
+/// Convenience alias for a multi-shard work-stealing [`ChunkDownload`] backed by [`DpdkClient`].
+pub type DpdkChunkDownload<R, K, O = NoopObserver> =
+    ChunkDownload<R, HybridTcpConnector<K>, O, SendMode, DpdkClient<R, K, O>>;
 
 /// Policy controlling automatic slow-path detection and graceful ECMP re-hashing across shards.
 ///
@@ -294,6 +300,7 @@ struct ShardEvalOutcome {
 struct ShardPriority {
     stopped: bool,
     degraded: bool,
+    avoided: bool,
     in_flight: usize,
 }
 
@@ -799,9 +806,33 @@ where
     /// Returns [`AioductDpdkError::WorkerStopped`] after [`Self::shutdown`] has cleared the
     /// shard engines.
     pub fn checkout(&self) -> Result<DpdkShardLease<R, K, O>, AioductDpdkError> {
+        self.checkout_excluding(None)
+    }
+
+    /// Create a dynamic multi-shard work-stealing executor over `items`.
+    ///
+    /// Defaults concurrency to [`Self::shard_count`]. At most `concurrency` items execute
+    /// concurrently; each item retains its [`DpdkShardLease`] for the entire lifetime of the
+    /// task future so fast shards dynamically steal remaining items from slow or degraded
+    /// shards.
+    ///
+    /// Intended for large-object parallel uploads (`PUT`/`POST` parts, S3 multipart uploads,
+    /// cross-pod tensor or checkpoint transfers) and any multi-part workload. Pair with
+    /// [`crate::split_bytes_chunks`] to zero-copy slice a large [`Bytes`] payload into chunks.
+    pub fn work_stealing<I>(&self, items: I) -> DpdkWorkStealing<R, K, O, I::IntoIter>
+    where
+        I: IntoIterator,
+    {
+        DpdkWorkStealing::new(self.clone(), items.into_iter(), self.shard_count())
+    }
+
+    pub(crate) fn checkout_excluding(
+        &self,
+        avoid_shard: Option<usize>,
+    ) -> Result<DpdkShardLease<R, K, O>, AioductDpdkError> {
         self.maybe_evaluate_health();
         for _ in 0..self.inner.shards.len() {
-            let idx = self.pick_shard_index();
+            let idx = self.pick_shard_index(avoid_shard);
             match self.lease_shard(idx) {
                 Ok(lease) => return Ok(lease),
                 Err(AioductDpdkError::WorkerStopped) => {
@@ -1035,14 +1066,14 @@ where
         Ok(true)
     }
 
-    fn pick_shard_index(&self) -> usize {
+    fn pick_shard_index(&self, avoid_shard: Option<usize>) -> usize {
         let len = self.inner.shards.len();
         let start = self.inner.rr_cursor.fetch_add(1, Ordering::Relaxed) % len;
         let mut best_idx = start;
-        let mut best_key = shard_priority(&self.inner.shards[start]);
+        let mut best_key = shard_priority(&self.inner.shards[start], avoid_shard);
         for offset in 1..len {
             let idx = (start + offset) % len;
-            let key = shard_priority(&self.inner.shards[idx]);
+            let key = shard_priority(&self.inner.shards[idx], avoid_shard);
             if key < best_key {
                 best_key = key;
                 best_idx = idx;
@@ -1172,10 +1203,12 @@ fn evaluate_shard_window(
 
 fn shard_priority<R: 'static, K: 'static, O: Observer>(
     shard: &DpdkShard<R, K, O>,
+    avoid_shard: Option<usize>,
 ) -> ShardPriority {
     ShardPriority {
         stopped: shard.is_unavailable(),
         degraded: shard.degraded.load(Ordering::Relaxed),
+        avoided: avoid_shard == Some(shard.index),
         in_flight: shard.in_flight.load(Ordering::Relaxed),
     }
 }
@@ -1454,6 +1487,38 @@ where
     /// Start a `DELETE` request on the optimal shard.
     pub fn delete(&self, uri: &str) -> Result<DpdkRequestBuilder<R, K, O>, AioductError> {
         self.request(Method::DELETE, uri)
+    }
+
+    /// Start a multi-shard, dynamic work-stealing RFC 9110 byte-range download across all
+    /// healthy shards of this [`DpdkClient`].
+    ///
+    /// Defaults both chunk count and concurrency to [`Self::shard_count`] so every worker
+    /// shard can pull byte ranges in parallel immediately. Each probe, range request, prefix
+    /// continuation, and body-read retry leases the least-loaded healthy shard via
+    /// [`Self::checkout`] and retains that [`DpdkShardLease`] for the entire response body
+    /// transfer, allowing fast shards to steal remaining chunks while slow or degraded shards
+    /// remain charged.
+    ///
+    /// Callers may override sizing, concurrency, probe mode, validator policy, retries,
+    /// `max_bytes`, or decompression using the standard [`ChunkDownload`] builder methods.
+    pub fn chunk_download(&self, url: &str) -> DpdkChunkDownload<R, K, O> {
+        let shards = self.shard_count();
+        ChunkDownload::from_provider(self.clone(), url)
+            .chunks(shards)
+            .concurrency(shards)
+    }
+}
+
+impl<R, K, O> ChunkEngineProvider<R, HybridTcpConnector<K>, O, SendMode> for DpdkClient<R, K, O>
+where
+    R: 'static,
+    K: Clone + 'static,
+    O: Observer + 'static,
+{
+    type Lease = DpdkShardLease<R, K, O>;
+
+    fn checkout(&self) -> Result<Self::Lease, AioductError> {
+        DpdkClient::checkout(self).map_err(|err| AioductError::Io(err.into_io_error()))
     }
 }
 

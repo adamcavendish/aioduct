@@ -25,20 +25,20 @@ use std::time::{Duration, Instant};
 
 use aioduct::body::StreamingBody;
 use aioduct::runtime::tokio_rt::{TcpConnector as TokioTcpConnector, TokioRuntime};
-use aioduct::{ConnectorSend, Http2Config, HttpEngine};
+use aioduct::{ConnectorSend, Http2Config, HttpEngine, StaticResolver};
 use aioduct_dpdk::{
-    AioductDpdkError, DpdkEalConfig, DpdkPort, DpdkPortConfig, DpdkRuntime, DpdkTcpStream,
-    DpdkWorker, HybridTcpConnector, Ipv4Cidr, MemoryMode, OffloadOverrides, PollMode,
-    PortOwnershipMode, balanced_port_spread_for_dst, pin_current_thread, read_linux_proc_arp,
-    split_port_range,
+    AioductDpdkError, DpdkClientBuilder, DpdkEalConfig, DpdkPort, DpdkPortConfig, DpdkRuntime,
+    DpdkTcpStream, DpdkWorker, EcmpRehashConfig, HybridTcpConnector, Ipv4Cidr, MemoryMode,
+    OffloadOverrides, PollMode, PortOwnershipMode, TokioDpdkClient, WorkStealingRetry,
+    balanced_port_spread_for_dst, pin_current_thread, read_linux_proc_arp, split_port_range,
 };
 use aioduct_dpdk_net::{
     ArpTable, Cubic, DctcpConfig, EcnMode, MacAddr, NetConfig, OffloadCaps, PacketDevice, RxPacket,
     SwiftConfig, TcpConfig, TxPacket,
 };
 use bytes::Bytes;
-use http::header::{self, HeaderName, HeaderValue};
-use http::{Request, Response, StatusCode};
+use http::header::{self, HeaderMap, HeaderName, HeaderValue};
+use http::{Method, Request, Response, StatusCode};
 use http_body::{Body, Frame, SizeHint};
 use http_body_util::{BodyExt as _, Full};
 use hyper::rt::{Read as HyperRead, ReadBuf as HyperReadBuf, ReadBufCursor, Write as HyperWrite};
@@ -82,6 +82,23 @@ enum CcChoice {
     Cubic,
     Dctcp,
     Swift,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Workload {
+    Upload,
+    WsUpload,
+    ChunkDownload,
+}
+
+impl Workload {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Upload => "upload",
+            Self::WsUpload => "ws-upload",
+            Self::ChunkDownload => "chunk-download",
+        }
+    }
 }
 
 fn apply_tcp_cc_and_ecn(mut tcp: TcpConfig, cc: CcChoice, ecn: Option<EcnMode>) -> TcpConfig {
@@ -383,9 +400,23 @@ impl<D: PacketDevice> PacketDevice for ImpairedDevice<D> {
     }
 }
 
+struct ServedOnComplete {
+    served_reqs: Arc<AtomicU64>,
+    expected_total: Option<u64>,
+    done: Arc<AtomicBool>,
+}
+
+impl Drop for ServedOnComplete {
+    fn drop(&mut self) {
+        record_served_request(&self.served_reqs, self.expected_total, &self.done);
+    }
+}
+
 struct PatternBody {
+    offset: u64,
     remaining: u64,
     chunk: Bytes,
+    _on_complete: Option<ServedOnComplete>,
 }
 
 fn build_pattern_chunk(chunk_size: usize) -> Bytes {
@@ -398,9 +429,20 @@ fn build_pattern_chunk(chunk_size: usize) -> Bytes {
 
 impl PatternBody {
     fn new(total_bytes: u64, chunk: Bytes) -> Self {
+        Self::from_offset(0, total_bytes, chunk, None)
+    }
+
+    fn from_offset(
+        offset: u64,
+        total_bytes: u64,
+        chunk: Bytes,
+        on_complete: Option<ServedOnComplete>,
+    ) -> Self {
         Self {
+            offset,
             remaining: total_bytes,
             chunk,
+            _on_complete: on_complete,
         }
     }
 }
@@ -416,12 +458,15 @@ impl Body for PatternBody {
         if self.remaining == 0 {
             return Poll::Ready(None);
         }
-        let take = (self.remaining as usize).min(self.chunk.len());
+        let period = self.chunk.len();
+        let pos = (self.offset as usize) % period;
+        let take = (self.remaining as usize).min(period - pos);
+        self.offset += take as u64;
         self.remaining -= take as u64;
-        let data = if take == self.chunk.len() {
+        let data = if pos == 0 && take == period {
             self.chunk.clone()
         } else {
-            self.chunk.slice(..take)
+            self.chunk.slice(pos..pos + take)
         };
         Poll::Ready(Some(Ok(Frame::data(data))))
     }
@@ -432,6 +477,40 @@ impl Body for PatternBody {
 
     fn size_hint(&self) -> SizeHint {
         SizeHint::with_exact(self.remaining)
+    }
+}
+
+enum ProbeRespBody {
+    Full(Full<Bytes>),
+    Pattern(PatternBody),
+}
+
+impl Body for ProbeRespBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match self.get_mut() {
+            Self::Full(body) => Pin::new(body).poll_frame(cx),
+            Self::Pattern(body) => Pin::new(body).poll_frame(cx),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        match self {
+            Self::Full(body) => body.is_end_stream(),
+            Self::Pattern(body) => body.is_end_stream(),
+        }
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        match self {
+            Self::Full(body) => body.size_hint(),
+            Self::Pattern(body) => body.size_hint(),
+        }
     }
 }
 
@@ -612,6 +691,10 @@ struct Args {
     cc: CcChoice,
     ecn: Option<EcnMode>,
     port_spread: bool,
+    workload: Workload,
+    chunk_mb: u64,
+    object_host: String,
+    server_delay_q0_ms: u64,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -619,9 +702,10 @@ fn parse_args() -> Result<Args, String> {
     if raw.is_empty() {
         return Err(
             "usage: dpdk-tcp-probe <server|client|kernel-server|kernel-client> \
-             [--proto http1|https1|http2|ws] [--mode vf|bifurcated] [--huge|--no-huge] \
-             [--workers N] [--local-ip IP] [--cc cubic|dctcp|swift] \
-             [--ecn disabled|rfc3168|dctcp] [--no-port-spread] ..."
+             [--proto http1|https1|http2|ws] [--workload upload|ws-upload|chunk-download] \
+             [--mode vf|bifurcated] [--huge|--no-huge] [--workers N] [--local-ip IP] \
+             [--chunk-mb N] [--object-host HOST] [--server-delay-q0-ms MS] \
+             [--cc cubic|dctcp|swift] [--ecn disabled|rfc3168|dctcp] [--no-port-spread] ..."
                 .into(),
         );
     }
@@ -685,6 +769,10 @@ fn parse_args() -> Result<Args, String> {
         cc: CcChoice::Cubic,
         ecn: None,
         port_spread: true,
+        workload: Workload::Upload,
+        chunk_mb: 64,
+        object_host: "obj.dpdk.local".to_owned(),
+        server_delay_q0_ms: 0,
     };
 
     let mut i = 1usize;
@@ -889,6 +977,35 @@ fn parse_args() -> Result<Args, String> {
                 });
             }
             "--no-port-spread" => args.port_spread = false,
+            "--workload" => {
+                args.workload = match next(&mut i)?.as_str() {
+                    "upload" => Workload::Upload,
+                    "ws-upload" => Workload::WsUpload,
+                    "chunk-download" => Workload::ChunkDownload,
+                    other => {
+                        return Err(format!(
+                            "expected --workload upload|ws-upload|chunk-download, got `{other}`"
+                        ));
+                    }
+                };
+            }
+            "--chunk-mb" => {
+                args.chunk_mb = next(&mut i)?
+                    .parse()
+                    .map_err(|e| format!("bad chunk-mb: {e}"))?;
+            }
+            "--object-host" => {
+                let host = next(&mut i)?;
+                if host.is_empty() {
+                    return Err("object-host must be non-empty".into());
+                }
+                args.object_host = host;
+            }
+            "--server-delay-q0-ms" => {
+                args.server_delay_q0_ms = next(&mut i)?
+                    .parse()
+                    .map_err(|e| format!("bad server-delay-q0-ms: {e}"))?;
+            }
             other => return Err(format!("unknown argument: {other}")),
         }
         i += 1;
@@ -905,6 +1022,7 @@ fn parse_args() -> Result<Args, String> {
         || args.requests_per_worker == 0
         || args.streams_per_worker == 0
         || args.size_mb == 0
+        || args.chunk_mb == 0
     {
         return Err(
             "invalid worker count, port range, chunk size, stream count, or request count/size"
@@ -1191,23 +1309,199 @@ fn record_served_request(served_reqs: &AtomicU64, expected_total: Option<u64>, d
     }
 }
 
-async fn handle_request(
-    req: Request<hyper::body::Incoming>,
+#[derive(Clone)]
+struct ServerHandlerCtx {
     expected_pattern: Bytes,
     verify: bool,
     served_reqs: Arc<AtomicU64>,
     expected_total: Option<u64>,
     done: Arc<AtomicBool>,
     path_tag: &'static str,
-) -> Result<Response<Full<Bytes>>, Infallible> {
+    object_bytes: u64,
+    delay: Duration,
+}
+
+impl ServerHandlerCtx {
+    fn for_worker(
+        args: &Args,
+        worker_idx: usize,
+        expected_pattern: Bytes,
+        served_reqs: Arc<AtomicU64>,
+        done: Arc<AtomicBool>,
+        path_tag: &'static str,
+    ) -> Self {
+        Self {
+            expected_pattern,
+            verify: args.verify,
+            served_reqs,
+            expected_total: args.server_expected_reqs,
+            done,
+            path_tag,
+            object_bytes: args.size_mb * 1024 * 1024,
+            delay: if worker_idx == 0 {
+                Duration::from_millis(args.server_delay_q0_ms)
+            } else {
+                Duration::ZERO
+            },
+        }
+    }
+
+    fn served_on_complete(&self) -> ServedOnComplete {
+        ServedOnComplete {
+            served_reqs: Arc::clone(&self.served_reqs),
+            expected_total: self.expected_total,
+            done: Arc::clone(&self.done),
+        }
+    }
+}
+
+enum ParsedRange {
+    None,
+    Satisfiable(u64, u64),
+    Unsatisfiable,
+}
+
+fn parse_query_size(query: Option<&str>, default_size: u64) -> u64 {
+    let Some(q) = query else {
+        return default_size;
+    };
+    for pair in q.split('&') {
+        if let Some(val) = pair.strip_prefix("size=")
+            && let Ok(parsed) = val.parse::<u64>()
+            && parsed > 0
+        {
+            return parsed;
+        }
+    }
+    default_size
+}
+
+fn parse_byte_range(headers: &HeaderMap, total: u64) -> ParsedRange {
+    let Some(raw) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) else {
+        return ParsedRange::None;
+    };
+    let Some(spec) = raw.strip_prefix("bytes=") else {
+        return ParsedRange::Unsatisfiable;
+    };
+    let Some((s, e)) = spec.split_once('-') else {
+        return ParsedRange::Unsatisfiable;
+    };
+    let Ok(first) = s.parse::<u64>() else {
+        return ParsedRange::Unsatisfiable;
+    };
+    let Some(max_last) = total.checked_sub(1) else {
+        return ParsedRange::Unsatisfiable;
+    };
+    if first > max_last {
+        return ParsedRange::Unsatisfiable;
+    }
+    let last = if e.is_empty() {
+        max_last
+    } else {
+        let Ok(parsed_last) = e.parse::<u64>() else {
+            return ParsedRange::Unsatisfiable;
+        };
+        if parsed_last < first {
+            return ParsedRange::Unsatisfiable;
+        }
+        parsed_last.min(max_last)
+    };
+    ParsedRange::Satisfiable(first, last)
+}
+
+fn empty_probe_body() -> ProbeRespBody {
+    ProbeRespBody::Full(Full::new(Bytes::new()))
+}
+
+fn empty_probe_response() -> Response<ProbeRespBody> {
+    Response::new(empty_probe_body())
+}
+
+async fn handle_request(
+    req: Request<hyper::body::Incoming>,
+    ctx: ServerHandlerCtx,
+) -> Result<Response<ProbeRespBody>, Infallible> {
     if req.uri().path() == "/ping" {
-        record_served_request(&served_reqs, expected_total, &done);
+        record_served_request(&ctx.served_reqs, ctx.expected_total, &ctx.done);
         let resp = Response::builder()
             .status(StatusCode::OK)
-            .header("x-path", path_tag)
-            .body(Full::new(Bytes::from_static(b"kernel-ok")))
-            .unwrap_or_else(|_| Response::new(Full::new(Bytes::from_static(b"kernel-ok"))));
+            .header("x-path", ctx.path_tag)
+            .body(ProbeRespBody::Full(Full::new(Bytes::from_static(
+                b"kernel-ok",
+            ))))
+            .unwrap_or_else(|_| {
+                Response::new(ProbeRespBody::Full(Full::new(Bytes::from_static(
+                    b"kernel-ok",
+                ))))
+            });
         return Ok(resp);
+    }
+
+    if req.uri().path() == "/object" {
+        let total = parse_query_size(req.uri().query(), ctx.object_bytes);
+        if req.method() == Method::HEAD {
+            let resp = Response::builder()
+                .status(StatusCode::OK)
+                .header(header::ACCEPT_RANGES, "bytes")
+                .header(header::CONTENT_LENGTH, total.to_string())
+                .header(header::ETAG, "\"dpdk-probe-v1\"")
+                .header("x-path", ctx.path_tag)
+                .body(empty_probe_body())
+                .unwrap_or_else(|_| empty_probe_response());
+            return Ok(resp);
+        }
+        if !ctx.delay.is_zero() {
+            tokio::time::sleep(ctx.delay).await;
+        }
+        match parse_byte_range(req.headers(), total) {
+            ParsedRange::Satisfiable(first, last) => {
+                let len = last - first + 1;
+                let guard = ctx.served_on_complete();
+                let resp = Response::builder()
+                    .status(StatusCode::PARTIAL_CONTENT)
+                    .header(
+                        header::CONTENT_RANGE,
+                        format!("bytes {first}-{last}/{total}"),
+                    )
+                    .header(header::CONTENT_LENGTH, len.to_string())
+                    .header(header::ETAG, "\"dpdk-probe-v1\"")
+                    .header("x-path", ctx.path_tag)
+                    .body(ProbeRespBody::Pattern(PatternBody::from_offset(
+                        first,
+                        len,
+                        ctx.expected_pattern,
+                        Some(guard),
+                    )))
+                    .unwrap_or_else(|_| empty_probe_response());
+                return Ok(resp);
+            }
+            ParsedRange::Unsatisfiable => {
+                record_served_request(&ctx.served_reqs, ctx.expected_total, &ctx.done);
+                let resp = Response::builder()
+                    .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                    .header(header::CONTENT_RANGE, format!("bytes */{total}"))
+                    .header("x-path", ctx.path_tag)
+                    .body(empty_probe_body())
+                    .unwrap_or_else(|_| empty_probe_response());
+                return Ok(resp);
+            }
+            ParsedRange::None => {
+                let guard = ctx.served_on_complete();
+                let resp = Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_LENGTH, total.to_string())
+                    .header(header::ETAG, "\"dpdk-probe-v1\"")
+                    .header("x-path", ctx.path_tag)
+                    .body(ProbeRespBody::Pattern(PatternBody::from_offset(
+                        0,
+                        total,
+                        ctx.expected_pattern,
+                        Some(guard),
+                    )))
+                    .unwrap_or_else(|_| empty_probe_response());
+                return Ok(resp);
+            }
+        }
     }
 
     let is_ws_upgrade = req
@@ -1222,6 +1516,12 @@ async fn handle_request(
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(1024 * 1024);
+        let expected_pattern = ctx.expected_pattern;
+        let verify = ctx.verify;
+        let served_reqs = ctx.served_reqs;
+        let expected_total = ctx.expected_total;
+        let done = ctx.done;
+        let path_tag = ctx.path_tag;
         tokio::spawn(async move {
             let Ok(mut upgraded) = upgrade::on(req).await else {
                 return;
@@ -1263,9 +1563,13 @@ async fn handle_request(
             .header(header::CONNECTION, "Upgrade")
             .header(header::UPGRADE, "websocket")
             .header("x-path", path_tag)
-            .body(Full::new(Bytes::new()))
-            .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())));
+            .body(empty_probe_body())
+            .unwrap_or_else(|_| empty_probe_response());
         return Ok(resp);
+    }
+
+    if !ctx.delay.is_zero() {
+        tokio::time::sleep(ctx.delay).await;
     }
 
     let mut body = req.into_body();
@@ -1275,7 +1579,7 @@ async fn handle_request(
         match frame_res {
             Ok(frame) => {
                 if let Some(data) = frame.data_ref() {
-                    if verify && !verify_pattern(data, received, &expected_pattern) {
+                    if ctx.verify && !verify_pattern(data, received, &ctx.expected_pattern) {
                         ok = false;
                     }
                     received += data.len() as u64;
@@ -1294,12 +1598,14 @@ async fn handle_request(
         StatusCode::BAD_REQUEST
     };
     let summary = format!("ok={ok} bytes={received}");
-    record_served_request(&served_reqs, expected_total, &done);
+    record_served_request(&ctx.served_reqs, ctx.expected_total, &ctx.done);
     let resp = Response::builder()
         .status(status)
-        .header("x-path", path_tag)
-        .body(Full::new(Bytes::from(summary)))
-        .unwrap_or_else(|_| Response::new(Full::new(Bytes::from_static(b"err"))));
+        .header("x-path", ctx.path_tag)
+        .body(ProbeRespBody::Full(Full::new(Bytes::from(summary))))
+        .unwrap_or_else(|_| {
+            Response::new(ProbeRespBody::Full(Full::new(Bytes::from_static(b"err"))))
+        });
     Ok(resp)
 }
 
@@ -1464,11 +1770,15 @@ fn run_server(args: Args) -> Result<(), String> {
 
         let tls_clone = tls_acceptor.clone();
         let proto = args.proto;
-        let served_clone = Arc::clone(&served_reqs);
+        let handler_ctx = ServerHandlerCtx::for_worker(
+            &args,
+            w,
+            expected_pattern.clone(),
+            Arc::clone(&served_reqs),
+            Arc::clone(&done),
+            "dpdk-tcp",
+        );
         let done_clone = Arc::clone(&done);
-        let expected = args.server_expected_reqs;
-        let verify = args.verify;
-        let pat_clone = expected_pattern.clone();
 
         let handle = std::thread::Builder::new()
             .name(format!("dpdk-tcp-srv-app-{w}"))
@@ -1494,21 +1804,9 @@ fn run_server(args: Args) -> Result<(), String> {
                             continue;
                         };
                         let tls_opt = tls_clone.clone();
-                        let served = Arc::clone(&served_clone);
-                        let done_req = Arc::clone(&done_clone);
-                        let pat = pat_clone.clone();
+                        let ctx_req = handler_ctx.clone();
                         tokio::spawn(async move {
-                            let svc = service_fn(move |req| {
-                                handle_request(
-                                    req,
-                                    pat.clone(),
-                                    verify,
-                                    Arc::clone(&served),
-                                    expected,
-                                    Arc::clone(&done_req),
-                                    "dpdk-tcp",
-                                )
-                            });
+                            let svc = service_fn(move |req| handle_request(req, ctx_req.clone()));
                             serve_hyper_connection(
                                 proto,
                                 tls_opt,
@@ -1607,15 +1905,20 @@ fn run_kernel_server(args: Args) -> Result<(), String> {
 
     rt.block_on(async {
         let mut join_set = Vec::with_capacity(std_listeners.len());
-        for std_listener in std_listeners {
+        for (w, std_listener) in std_listeners.into_iter().enumerate() {
             let listener = tokio::net::TcpListener::from_std(std_listener)
                 .map_err(|e| format!("tokio listener: {e}"))?;
             let tls_clone = tls_acceptor.clone();
             let proto = args.proto;
-            let served_c = Arc::clone(&served);
             let done_c = Arc::clone(&done);
-            let pat = expected_pattern.clone();
-            let verify = args.verify;
+            let handler_ctx = ServerHandlerCtx::for_worker(
+                &args,
+                w,
+                expected_pattern.clone(),
+                Arc::clone(&served),
+                Arc::clone(&done),
+                "kernel-tcp",
+            );
             join_set.push(tokio::spawn(async move {
                 loop {
                     if done_c.load(Ordering::Acquire) {
@@ -1628,21 +1931,9 @@ fn run_kernel_server(args: Args) -> Result<(), String> {
                     };
                     let _ = stream.set_nodelay(true);
                     let tls_opt = tls_clone.clone();
-                    let served_inner = Arc::clone(&served_c);
-                    let done_inner = Arc::clone(&done_c);
-                    let pat_inner = pat.clone();
+                    let ctx_req = handler_ctx.clone();
                     tokio::spawn(async move {
-                        let svc = service_fn(move |req| {
-                            handle_request(
-                                req,
-                                pat_inner.clone(),
-                                verify,
-                                Arc::clone(&served_inner),
-                                expected,
-                                Arc::clone(&done_inner),
-                                "kernel-tcp",
-                            )
-                        });
+                        let svc = service_fn(move |req| handle_request(req, ctx_req.clone()));
                         serve_hyper_connection(
                             proto,
                             tls_opt,
@@ -1708,7 +1999,7 @@ async fn serve_hyper_connection<Raw, I, T, S>(
 ) where
     I: HyperRead + HyperWrite + Unpin + Send + 'static,
     T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    S: hyper::service::HttpService<hyper::body::Incoming, ResBody = Full<Bytes>> + 'static,
+    S: hyper::service::HttpService<hyper::body::Incoming, ResBody = ProbeRespBody> + 'static,
     S::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     S::Future: Send + 'static,
 {
@@ -1993,8 +2284,380 @@ fn print_client_summary(
     );
 }
 
+struct WorkStealingClientEnv<'a> {
+    args: &'a Args,
+    peer_ip: Ipv4Addr,
+    port: &'a Arc<DpdkPort>,
+    neighbors: &'a [(Ipv4Addr, MacAddr)],
+    client_tls: Option<aioduct::tls::RustlsConnector>,
+    dpdk_cidr: Ipv4Cidr,
+    poll_mode: PollMode,
+}
+
+struct WsRunParams<'a> {
+    args: &'a Args,
+    peer_ip: Ipv4Addr,
+    scheme: &'a str,
+    pattern_chunk: &'a Bytes,
+    total_bytes: u64,
+    chunk_bytes: u64,
+    warmup_bytes: u64,
+}
+
+async fn execute_ws_upload(
+    params: &WsRunParams<'_>,
+    dpdk_client: &TokioDpdkClient,
+) -> Result<(), String> {
+    let args = params.args;
+    let peer_ip = params.peer_ip;
+    let scheme = params.scheme;
+    let pattern_chunk = params.pattern_chunk;
+    let total_bytes = params.total_bytes;
+    let chunk_bytes = params.chunk_bytes;
+    let warmup_bytes = params.warmup_bytes;
+    let base_port = args.base_port;
+    if warmup_bytes > 0 {
+        let warm_items: Vec<usize> = (0..args.workers).collect();
+        let pat = pattern_chunk.clone();
+        let _ = dpdk_client
+            .work_stealing(warm_items)
+            .concurrency(args.workers)
+            .run(move |shard, _i| {
+                let target_port = base_port + shard.shard_index() as u16;
+                let url = format!("{scheme}://{peer_ip}:{target_port}/upload");
+                let pat = pat.clone();
+                async move {
+                    send_upload_stream(shard.engine(), &url, &pat, warmup_bytes, 1, "ws-warmup")
+                        .await
+                }
+            })
+            .await
+            .map_err(|e| format!("ws-upload warmup: {e}"))?;
+    }
+
+    let mut parts = Vec::new();
+    let mut rem = total_bytes;
+    let mut idx = 0usize;
+    while rem > 0 {
+        let len = rem.min(chunk_bytes);
+        parts.push((idx, len));
+        rem -= len;
+        idx += 1;
+    }
+    let total_chunks = parts.len();
+    let shard_chunks: Arc<Vec<AtomicU64>> =
+        Arc::new((0..args.workers).map(|_| AtomicU64::new(0)).collect());
+    let shard_bytes: Arc<Vec<AtomicU64>> =
+        Arc::new((0..args.workers).map(|_| AtomicU64::new(0)).collect());
+
+    let wall_start = Instant::now();
+    let pat = pattern_chunk.clone();
+    let sc = Arc::clone(&shard_chunks);
+    let sb = Arc::clone(&shard_bytes);
+    let concurrency = args.workers.saturating_mul(args.streams_per_worker);
+    let completed = dpdk_client
+        .work_stealing(parts)
+        .concurrency(concurrency)
+        .run_with_retry(
+            WorkStealingRetry::default()
+                .with_max_retries(2)
+                .with_initial_backoff(Duration::from_millis(5)),
+            |_: &String| true,
+            move |shard, (chunk_idx, len)| {
+                let shard_idx = shard.shard_index();
+                let target_port = base_port + shard_idx as u16;
+                let url = format!("{scheme}://{peer_ip}:{target_port}/upload");
+                let pat = pat.clone();
+                let sc = Arc::clone(&sc);
+                let sb = Arc::clone(&sb);
+                async move {
+                    let label = format!("ws-c{chunk_idx}-s{shard_idx}");
+                    let sent =
+                        send_upload_stream(shard.engine(), &url, &pat, len, 1, &label).await?;
+                    if let Some(c) = sc.get(shard_idx) {
+                        c.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if let Some(b) = sb.get(shard_idx) {
+                        b.fetch_add(sent, Ordering::Relaxed);
+                    }
+                    Ok::<u64, String>(sent)
+                }
+            },
+        )
+        .await
+        .map_err(|e| format!("ws-upload run: {e}"))?;
+    let wall = wall_start.elapsed();
+    let sent_total: u64 = completed.into_iter().sum();
+    if sent_total != total_bytes {
+        return Err(format!(
+            "ws-upload total mismatch: sent={sent_total} expected={total_bytes}"
+        ));
+    }
+    let st = dpdk_client.stats();
+    for s in &st.shards {
+        let c = shard_chunks
+            .get(s.shard_index)
+            .map_or(0, |a| a.load(Ordering::Relaxed));
+        let b = shard_bytes
+            .get(s.shard_index)
+            .map_or(0, |a| a.load(Ordering::Relaxed));
+        eprintln!(
+            "SHARD_{} chunks={} bytes={} dpdk_connects={} kernel_connects={} in_flight={}",
+            s.shard_index, c, b, s.dpdk_connects, s.kernel_connects, s.in_flight
+        );
+    }
+    let agg_gbps = (sent_total as f64 * 8.0) / (wall.as_secs_f64() * 1e9);
+    eprintln!(
+        "WS_UPLOAD_SUMMARY proto={} workload={} workers={} concurrency={} total_mb={} chunks={} chunk_mb={} wall_ms={:.1} agg_gbps={:.2} total_in_flight={}",
+        args.proto.as_str(),
+        args.workload.as_str(),
+        args.workers,
+        concurrency,
+        sent_total / (1024 * 1024),
+        total_chunks,
+        args.chunk_mb,
+        wall.as_secs_f64() * 1e3,
+        agg_gbps,
+        st.total_in_flight
+    );
+    Ok(())
+}
+
+async fn execute_chunk_download(
+    params: &WsRunParams<'_>,
+    dpdk_client: &TokioDpdkClient,
+) -> Result<(), String> {
+    let args = params.args;
+    let scheme = params.scheme;
+    let pattern_chunk = params.pattern_chunk;
+    let total_bytes = params.total_bytes;
+    let chunk_bytes = params.chunk_bytes;
+    let warmup_bytes = params.warmup_bytes;
+    let base_port = args.base_port;
+    let object_host = &args.object_host;
+    if warmup_bytes > 0 {
+        let warm_url = format!("{scheme}://{object_host}:{base_port}/object?size={warmup_bytes}");
+        let mut warm_buf = Vec::new();
+        let _ = dpdk_client
+            .chunk_download(&warm_url)
+            .chunks(args.workers)
+            .concurrency(args.workers)
+            .no_decompression()
+            .download_into(&mut warm_buf)
+            .await
+            .map_err(|e| format!("chunk-download warmup: {e}"))?;
+    }
+
+    let total_usize =
+        usize::try_from(total_bytes).map_err(|_| format!("size {total_bytes} exceeds usize"))?;
+    // Pre-fault destination buffer with a non-zero byte (avoiding `calloc` lazy
+    // zero-page mappings) so the timed window measures transport & work-stealing
+    // reassembly rather than first-touch OS page faults.
+    let mut out_buf = vec![1u8; total_usize];
+    out_buf.clear();
+
+    let url = format!("{scheme}://{object_host}:{base_port}/object?size={total_bytes}");
+    let expected_chunks = total_bytes.div_ceil(chunk_bytes);
+    let concurrency = args.workers.saturating_mul(args.streams_per_worker);
+
+    let wall_start = Instant::now();
+    let downloaded = dpdk_client
+        .chunk_download(&url)
+        .chunk_bytes(chunk_bytes)
+        .concurrency(concurrency)
+        .no_decompression()
+        .download_into(&mut out_buf)
+        .await
+        .map_err(|e| format!("chunk-download failed: {e}"))?;
+    let wall = wall_start.elapsed();
+
+    if downloaded != total_bytes || out_buf.len() != total_usize {
+        return Err(format!(
+            "chunk-download size mismatch: got={downloaded} buf={} expected={total_bytes}",
+            out_buf.len()
+        ));
+    }
+    let verified = if args.verify {
+        verify_pattern(&out_buf, 0, pattern_chunk)
+    } else {
+        true
+    };
+    if !verified {
+        return Err("chunk-download payload pattern verification failed".to_owned());
+    }
+    let st = dpdk_client.stats();
+    for s in &st.shards {
+        eprintln!(
+            "SHARD_{} rx_bytes={} tx_bytes={} dpdk_connects={} kernel_connects={} in_flight={}",
+            s.shard_index,
+            s.tcp_stats.total_rx_bytes,
+            s.tcp_stats.total_tx_bytes,
+            s.dpdk_connects,
+            s.kernel_connects,
+            s.in_flight
+        );
+    }
+    let agg_gbps = (downloaded as f64 * 8.0) / (wall.as_secs_f64() * 1e9);
+    eprintln!(
+        "CHUNK_DOWNLOAD_SUMMARY proto={} workload={} workers={} concurrency={} total_mb={} chunks={} chunk_mb={} wall_ms={:.1} agg_gbps={:.2} verified={} total_in_flight={}",
+        args.proto.as_str(),
+        args.workload.as_str(),
+        args.workers,
+        concurrency,
+        downloaded / (1024 * 1024),
+        expected_chunks,
+        args.chunk_mb,
+        wall.as_secs_f64() * 1e3,
+        agg_gbps,
+        verified,
+        st.total_in_flight
+    );
+    Ok(())
+}
+
+fn run_work_stealing_client(env: WorkStealingClientEnv<'_>) -> Result<(), String> {
+    let args = env.args;
+    let peer_ip = env.peer_ip;
+    let slices = split_port_range(args.client_port_start..=args.client_port_end, args.workers)
+        .map_err(|e| e.to_string())?;
+    let total_bytes = args.size_mb * 1024 * 1024;
+    let chunk_bytes = (args.chunk_mb * 1024 * 1024).min(total_bytes);
+    let warmup_bytes = args.warmup_mb * 1024 * 1024;
+    let pattern_chunk = build_pattern_chunk(args.chunk_kb * 1024);
+    let scheme = if args.proto.uses_tls() {
+        "https"
+    } else {
+        "http"
+    };
+
+    let impair_counters = Arc::new(ImpairmentCounters::default());
+    let mut workers = Vec::with_capacity(args.workers);
+    for (w, slice) in slices.into_iter().enumerate() {
+        let q = w as u16;
+        let target_port = args.base_port + q;
+        let mut net_cfg = NetConfig::new(args.local_ip, args.prefix_len, args.gateway);
+        net_cfg.tcp = apply_tcp_cc_and_ecn(net_cfg.tcp, args.cc, args.ecn);
+        if args.port_spread {
+            let (offset, stride) = balanced_port_spread_for_dst(slice.clone(), w, target_port);
+            net_cfg.tcp = net_cfg.tcp.with_ephemeral_port_spread(offset, stride);
+        }
+        net_cfg.ephemeral_ports = slice;
+        net_cfg.static_neighbors = env.neighbors.to_vec();
+        net_cfg.rx_ring_capacity = 8192;
+        net_cfg.tx_ring_capacity = 8192;
+        let pmd_core = args.worker_cores.get(w * 2).copied();
+        let worker = spawn_dpdk_worker(DpdkWorkerSpec {
+            name: format!("dpdk-ws-cli-pmd-{w}"),
+            port: env.port,
+            queue_id: q,
+            net_cfg,
+            poll_mode: env.poll_mode,
+            pmd_core,
+            impairment: args.impairment,
+            impair_counters: &impair_counters,
+        })?;
+        workers.push(worker);
+    }
+
+    let shard_cursor = Arc::new(AtomicU64::new(0));
+    let worker_count = args.workers;
+    let base_port = args.base_port;
+    let object_host = args.object_host.clone();
+    let proto = args.proto;
+    let tls_for_builder = env.client_tls;
+
+    let dpdk_client: TokioDpdkClient = DpdkClientBuilder::from_workers(workers, TokioTcpConnector)
+        .dpdk_cidrs(vec![env.dpdk_cidr])
+        .ecmp_rehash(EcmpRehashConfig::default().with_enabled(false))
+        .configure_engine(move |mut b| {
+            let idx = (shard_cursor.fetch_add(1, Ordering::Relaxed) as usize) % worker_count;
+            let mut resolver = StaticResolver::new(None);
+            resolver.add(
+                object_host.clone(),
+                vec![SocketAddr::from((peer_ip, base_port + idx as u16))],
+            );
+            b = b.timeout(Duration::from_secs(120)).resolver(resolver);
+            if let Some(tls) = tls_for_builder.clone() {
+                b = b.tls(tls);
+            }
+            if proto == Proto::Http2 {
+                b = b.http2(
+                    Http2Config::new()
+                        .initial_stream_window_size(16 * 1024 * 1024)
+                        .initial_connection_window_size(32 * 1024 * 1024),
+                );
+            }
+            b
+        })
+        .build()
+        .map_err(|e| format!("build DpdkClient: {e}"))?;
+
+    let app_cores = args.worker_cores.clone();
+    let app_thread_idx = Arc::new(AtomicU64::new(0));
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(args.workers.max(2))
+        .on_thread_start(move || {
+            let idx = app_thread_idx.fetch_add(1, Ordering::Relaxed) as usize;
+            if let Some(&cpu) = app_cores.get(idx * 2 + 1) {
+                pin_current_thread(cpu);
+            }
+        })
+        .enable_all()
+        .build()
+        .map_err(|e| format!("tokio multi-thread rt: {e}"))?;
+
+    let params = WsRunParams {
+        args,
+        peer_ip,
+        scheme,
+        pattern_chunk: &pattern_chunk,
+        total_bytes,
+        chunk_bytes,
+        warmup_bytes,
+    };
+    let result = rt.block_on(async {
+        match args.workload {
+            Workload::WsUpload => execute_ws_upload(&params, &dpdk_client).await,
+            Workload::ChunkDownload => execute_chunk_download(&params, &dpdk_client).await,
+            Workload::Upload => Err("unexpected upload workload in work-stealing runner".into()),
+        }
+    });
+
+    drop(rt);
+    dpdk_client.shutdown();
+
+    if args.impairment.is_enabled() {
+        impair_counters.log();
+    }
+    if let Ok(stats) = env.port.stats() {
+        eprintln!(
+            "CLIENT_STATS rx_pkts={} tx_pkts={} rx_bytes={} tx_bytes={} \
+             imissed={} ierrors={} oerrors={} rx_nombuf={} active_flows={}",
+            stats.ipackets,
+            stats.opackets,
+            stats.ibytes,
+            stats.obytes,
+            stats.imissed,
+            stats.ierrors,
+            stats.oerrors,
+            stats.rx_nombuf,
+            env.port.active_flow_count()
+        );
+    }
+
+    result
+}
+
 fn run_client(args: Args) -> Result<(), String> {
-    if args.streams_per_worker > 1 && args.proto != Proto::Http2 {
+    if args.workload != Workload::Upload && args.proto == Proto::Ws {
+        return Err(
+            "--proto ws is not supported with --workload ws-upload or chunk-download".into(),
+        );
+    }
+    if args.workload == Workload::Upload
+        && args.streams_per_worker > 1
+        && args.proto != Proto::Http2
+    {
         return Err("--streams > 1 is only supported with --proto http2".to_owned());
     }
     let peer_ip = args
@@ -2012,6 +2675,18 @@ fn run_client(args: Args) -> Result<(), String> {
     } else {
         PollMode::default()
     };
+
+    if args.workload != Workload::Upload {
+        return run_work_stealing_client(WorkStealingClientEnv {
+            args: &args,
+            peer_ip,
+            port: &port,
+            neighbors: &neighbors,
+            client_tls,
+            dpdk_cidr,
+            poll_mode,
+        });
+    }
 
     let slices = split_port_range(args.client_port_start..=args.client_port_end, args.workers)
         .map_err(|e| e.to_string())?;
@@ -2254,6 +2929,12 @@ fn run_client(args: Args) -> Result<(), String> {
 }
 
 fn run_kernel_client(args: Args) -> Result<(), String> {
+    if args.workload != Workload::Upload {
+        return Err(
+            "--workload ws-upload and chunk-download are supported only with the `client` role"
+                .to_owned(),
+        );
+    }
     if args.streams_per_worker > 1 && args.proto != Proto::Http2 {
         return Err("--streams > 1 is only supported with --proto http2".to_owned());
     }

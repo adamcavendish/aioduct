@@ -26,13 +26,16 @@ pub mod server;
 mod steering;
 /// DPDK user-space TCP connectors (`DpdkTcpConnector`, `HybridTcpConnector`) for `aioduct`.
 pub mod tcp;
+/// Multi-shard dynamic work-stealing execution and zero-copy byte chunking for [`DpdkClient`].
+pub mod work_stealing;
 /// Dedicated per-queue dual-exit worker thread (`DpdkWorker`) and control handle (`WorkerHandle`).
 pub mod worker;
 
 pub use aioduct_dpdk_net::{DpdkTcpListener, DpdkTcpStream, TcpConnStats, TcpWorkerStats};
 pub use client::{
-    DpdkClient, DpdkClientBuilder, DpdkClientStats, DpdkRequestBuilder, DpdkShardEngine,
-    DpdkShardHandle, DpdkShardLease, EcmpRehashConfig, ShardHealthSnapshot, TokioDpdkClient,
+    DpdkChunkDownload, DpdkClient, DpdkClientBuilder, DpdkClientStats, DpdkRequestBuilder,
+    DpdkShardEngine, DpdkShardHandle, DpdkShardLease, EcmpRehashConfig, ShardHealthSnapshot,
+    TokioDpdkClient,
 };
 #[cfg(target_os = "linux")]
 pub use config::read_linux_proc_arp;
@@ -48,4 +51,8 @@ pub use pmd::{ActivePortCaps, PortInfo, PortStats, is_native_dpdk_available, pin
 pub use pmd::{DpdkPort, DpdkQueueDevice, DpdkRuntime};
 pub use server::DpdkH3ServerEndpoint;
 pub use tcp::{DpdkTcpConnector, DpdkTcpTransport, HybridTcpConnector, HybridTcpStream};
+pub use work_stealing::{
+    ByteChunk, ByteChunkIter, DpdkWorkStealing, WorkStealingError, WorkStealingRetry,
+    split_bytes_chunks,
+};
 pub use worker::{DpdkWorker, FlowHook, NoopFlowHook, PollMode, WorkerHandle};

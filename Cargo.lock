@@ -154,6 +154,7 @@ dependencies = [
  "aioduct-test-server",
  "atomic-waker",
  "bytes",
+ "futures-util",
  "h3",
  "h3-quinn",
  "http",
