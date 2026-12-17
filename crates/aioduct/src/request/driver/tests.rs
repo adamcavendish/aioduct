@@ -1,29 +1,44 @@
 use std::collections::VecDeque;
 use std::future::{Future, pending};
+use std::io;
+use std::net::SocketAddr;
 use std::ops::ControlFlow;
 use std::pin::{Pin, pin};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
 use bytes::Bytes;
-use http::header::{HeaderMap, HeaderValue};
+use http::header::{CACHE_CONTROL, HeaderMap, HeaderValue};
 use http::{Method, StatusCode, Uri};
 use http_body::{Body, Frame};
+use hyper::rt::{Read, ReadBufCursor, Write};
 
+use crate::cache::HttpCache;
+use crate::client::{HttpEngine, HttpEngineBuilder, PendingResponse};
 use crate::error::AioductError;
-use crate::mode::{LocalMode, SendMode};
+use crate::mode::{EngineMode, ExecutionMode, LocalMode, SendMode};
 use crate::observer::{
-    AttemptEvent, BackoffState, CleanupState, Interest, NoopConnectionObservation, Observer,
-    RequestInfo, RequestObservation, RequestObservationHandle, ResponseDisposition, RetryReason,
+    AttemptEvent, AttemptObserver, BackoffState, CleanupState, Interest, NoopConnectionObservation,
+    Observer, RequestAttemptCounter, RequestFinish, RequestFinishReason, RequestInfo,
+    RequestObservation, RequestObservationHandle, ResponseDisposition, ResponseHeaders,
+    ResponseSource, RetryReason,
 };
-use crate::runtime::RuntimeCompletion;
-use crate::runtime::fake::FakeRuntime;
+use crate::request::RequestBuilder;
+use crate::retry::RetryConfig;
+use crate::runtime::fake::{FakeHandle, FakeLocalRuntime, FakeRuntime};
+use crate::runtime::tcp_transport::TcpTransport;
+use crate::runtime::{
+    ConnectorLocal, ConnectorSend, RuntimeCompletion, RuntimeLocal, RuntimePoll, SocketConfig,
+    TransportLifetime,
+};
 
 use super::super::retry_machine::tests::{pending_response, pending_response_with_body};
 use super::super::retry_machine::{RetryBackoff, RetryStepOutcome};
-use super::{discard_ready_frames, handle_retry_outcome, sleep_backoff, with_optional_timeout};
+use super::{
+    RequestMode, discard_ready_frames, handle_retry_outcome, sleep_backoff, with_optional_timeout,
+};
 
 type BodyPollStep = Poll<Option<Result<Frame<Bytes>, AioductError>>>;
 
@@ -98,6 +113,16 @@ enum RecordedAttemptEvent {
     Cleanup(u64, &'static str, Option<u64>),
     ResponseDropped,
     Failed(u64),
+    ResponseHeaders {
+        status: StatusCode,
+        source: ResponseSource,
+    },
+    RequestFinish {
+        reason: &'static str,
+        has_response: bool,
+        attempt_count: u64,
+        original_data_bytes: Option<u64>,
+    },
 }
 
 struct AttemptRecorder {
@@ -122,6 +147,35 @@ impl Observer for AttemptRecorder {
 }
 
 impl RequestObservation for AttemptObservation {
+    fn on_response_headers(&self, event: &ResponseHeaders) {
+        self.0
+            .lock()
+            .unwrap()
+            .push(RecordedAttemptEvent::ResponseHeaders {
+                status: event.response.status,
+                source: event.response.source,
+            });
+    }
+
+    fn on_request_finish(&self, event: &RequestFinish<'_>) {
+        let reason = match event.reason {
+            RequestFinishReason::Ended => "ended",
+            RequestFinishReason::Failed { .. } => "failed",
+            RequestFinishReason::ConsumerAbandoned => "consumer-abandoned",
+            RequestFinishReason::ExecutionAbandoned => "execution-abandoned",
+            RequestFinishReason::HandedOff => "handed-off",
+        };
+        self.0
+            .lock()
+            .unwrap()
+            .push(RecordedAttemptEvent::RequestFinish {
+                reason,
+                has_response: event.response.is_some(),
+                attempt_count: event.attempt_count,
+                original_data_bytes: event.original_data_bytes,
+            });
+    }
+
     fn on_attempt(&self, event: &AttemptEvent<'_>) {
         let recorded = match event {
             AttemptEvent::Backoff { delay, state, .. } => RecordedAttemptEvent::Backoff {
@@ -882,4 +936,892 @@ fn handle_retry_outcome_emits_expected_observer_and_cleanup_events() {
         ),
         ControlFlow::Break(Err(AioductError::Timeout))
     ));
+}
+
+struct StubStream {
+    response: &'static [u8],
+    offset: usize,
+    request_written: bool,
+    read_waker: Option<Waker>,
+}
+
+impl StubStream {
+    fn new(response: &'static [u8]) -> Self {
+        Self {
+            response,
+            offset: 0,
+            request_written: false,
+            read_waker: None,
+        }
+    }
+}
+
+impl Read for StubStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        mut buf: ReadBufCursor<'_>,
+    ) -> Poll<io::Result<()>> {
+        if !self.request_written {
+            self.read_waker = Some(cx.waker().clone());
+            return Poll::Pending;
+        }
+        let remaining = &self.response[self.offset..];
+        if remaining.is_empty() {
+            return Poll::Ready(Ok(()));
+        }
+        let n = remaining.len().min(buf.remaining());
+        buf.put_slice(&remaining[..n]);
+        self.offset += n;
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl Write for StubStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.request_written = true;
+        if let Some(waker) = self.read_waker.take() {
+            waker.wake();
+        }
+        Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl SocketConfig for StubStream {
+    fn set_keepalive(
+        &self,
+        _time: Duration,
+        _interval: Option<Duration>,
+        _retries: Option<u32>,
+    ) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum StubConnectMode {
+    Refused,
+    Pending,
+    Http1Response(&'static [u8]),
+}
+
+#[derive(Clone)]
+struct StubConnector {
+    mode: StubConnectMode,
+    dials: Arc<Mutex<Vec<SocketAddr>>>,
+}
+
+impl StubConnector {
+    fn new(mode: StubConnectMode) -> (Self, Arc<Mutex<Vec<SocketAddr>>>) {
+        let dials = Arc::new(Mutex::new(Vec::new()));
+        (
+            Self {
+                mode,
+                dials: dials.clone(),
+            },
+            dials,
+        )
+    }
+
+    async fn connect_impl(
+        &self,
+        addr: SocketAddr,
+        mut lifetime: TransportLifetime,
+    ) -> io::Result<TcpTransport<StubStream>> {
+        self.dials.lock().unwrap().push(addr);
+        match self.mode {
+            StubConnectMode::Refused => TcpTransport::connected(
+                Err(io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    "stub refused",
+                )),
+                lifetime,
+            ),
+            StubConnectMode::Pending => {
+                lifetime.close_requested().await;
+                TcpTransport::connected(
+                    Err(io::Error::new(io::ErrorKind::Interrupted, "stub cancelled")),
+                    lifetime,
+                )
+            }
+            StubConnectMode::Http1Response(bytes) => {
+                TcpTransport::connected(Ok(StubStream::new(bytes)), lifetime)
+            }
+        }
+    }
+}
+
+impl ConnectorSend for StubConnector {
+    type Stream = TcpTransport<StubStream>;
+
+    async fn connect(
+        &self,
+        addr: SocketAddr,
+        lifetime: TransportLifetime,
+    ) -> io::Result<Self::Stream> {
+        self.connect_impl(addr, lifetime).await
+    }
+}
+
+impl ConnectorLocal for StubConnector {
+    type Stream = TcpTransport<StubStream>;
+
+    async fn connect(
+        &self,
+        addr: SocketAddr,
+        lifetime: TransportLifetime,
+    ) -> io::Result<Self::Stream> {
+        self.connect_impl(addr, lifetime).await
+    }
+}
+
+struct CountingObserver {
+    begins: Arc<AtomicUsize>,
+    events: Arc<Mutex<Vec<RecordedAttemptEvent>>>,
+}
+
+impl Observer for CountingObserver {
+    type Context = ();
+    type Observation = AttemptObservation;
+    type ConnectionObservation = NoopConnectionObservation;
+
+    fn begin_connection(&self) -> (Interest, Self::ConnectionObservation) {
+        (Interest::EMPTY, NoopConnectionObservation)
+    }
+
+    fn begin(&self, _info: RequestInfo<'_>, _context: Option<()>) -> (Interest, Self::Observation) {
+        self.begins.fetch_add(1, Ordering::Relaxed);
+        (
+            Interest::ATTEMPT
+                | Interest::RESPONSE_HEADERS
+                | Interest::REQUEST_FINISH
+                | Interest::RESPONSE_BODY_BYTES,
+            AttemptObservation(self.events.clone()),
+        )
+    }
+}
+
+struct StubEngineHarness<R, M: ExecutionMode> {
+    engine: HttpEngine<R, StubConnector, CountingObserver, M>,
+    dials: Arc<Mutex<Vec<SocketAddr>>>,
+    begins: Arc<AtomicUsize>,
+    events: Arc<Mutex<Vec<RecordedAttemptEvent>>>,
+}
+
+fn build_stub_engine<R, M>(
+    mode: StubConnectMode,
+    cache: Option<HttpCache>,
+) -> StubEngineHarness<R, M>
+where
+    M: EngineMode<R, StubConnector, CountingObserver>,
+{
+    let (connector, dials) = StubConnector::new(mode);
+    let begins = Arc::new(AtomicUsize::new(0));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut builder = HttpEngineBuilder::<R, _, _, M>::new(connector).observer(CountingObserver {
+        begins: begins.clone(),
+        events: events.clone(),
+    });
+    if let Some(cache) = cache {
+        builder = builder.cache(cache);
+    }
+    #[cfg(feature = "rustls")]
+    let builder = builder.danger_accept_invalid_certs();
+    StubEngineHarness {
+        engine: builder.build().unwrap(),
+        dials,
+        begins,
+        events,
+    }
+}
+
+struct FlagWaker(AtomicBool);
+
+impl Wake for FlagWaker {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+fn drive_until_stalled<F: Future>(rt: &FakeHandle, mut fut: Pin<&mut F>) -> Poll<F::Output> {
+    let flag = Arc::new(FlagWaker(AtomicBool::new(true)));
+    let waker = Waker::from(flag.clone());
+    let mut cx = Context::from_waker(&waker);
+    for _ in 0..32 {
+        if flag.0.swap(false, Ordering::AcqRel)
+            && let Poll::Ready(output) = fut.as_mut().poll(&mut cx)
+        {
+            return Poll::Ready(output);
+        }
+        rt.run_until_stalled();
+        if !flag.0.load(Ordering::Acquire) {
+            return Poll::Pending;
+        }
+    }
+    panic!("future exceeded 32 wakeups without stalling or completing");
+}
+
+#[test]
+fn unified_request_driver_preserves_send_and_accepts_local_modes() {
+    fn assert_send<F: Future + Send>(_fut: F) {}
+    fn assert_future<F: Future>(_fut: F) {}
+    fn assert_same_type<T>(_value: T) {}
+
+    #[allow(dead_code)]
+    fn check_send_mode<'a, 'b, 'f, R: RuntimePoll, C: ConnectorSend, O: Observer>(
+        requests: [RequestBuilder<'a, R, C, O, SendMode>; 5],
+        engine: &HttpEngine<R, C, O, SendMode>,
+        config: RetryConfig,
+        counter: Option<RequestAttemptCounter>,
+        observer: Option<AttemptObserver>,
+        attempts: [&'b mut u32; 4],
+    ) where
+        'a: 'f,
+        'b: 'f,
+    {
+        let [request, request2, request3, request4, request5] = requests;
+        let [attempt1, attempt2, attempt3, attempt4] = attempts;
+        assert_send(request.send());
+        assert_send(request2.send_inner(Some(attempt1)));
+        assert_send(request3.send_once(counter.clone(), observer.clone()));
+        assert_send(request4.send_with_retry(
+            config.clone(),
+            counter.clone(),
+            observer.clone(),
+            Some(attempt2),
+        ));
+        // Pin exact dyn Future + Send type erasure for SendMode (recursion-limit firewall).
+        let erased: Pin<
+            Box<dyn Future<Output = Result<PendingResponse<SendMode>, AioductError>> + Send + 'f>,
+        > = <SendMode as RequestMode<R, C, O>>::dispatch(
+            request5,
+            Some(config),
+            counter,
+            observer,
+            Some(attempt3),
+        );
+        assert_same_type::<<SendMode as RequestMode<R, C, O>>::DispatchFuture<'f>>(erased);
+        // Literally exercise `'b: 'local` (local engine borrow outlived by `attempt4`).
+        let local_engine = engine.clone();
+        let local_request = local_engine.get("http://example.test/").unwrap();
+        assert_send(local_request.send_inner(Some(attempt4)));
+    }
+
+    #[allow(dead_code)]
+    fn check_local_mode<'a, 'b, 'f, R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer>(
+        requests: [RequestBuilder<'a, R, C, O, LocalMode>; 5],
+        engine: &HttpEngine<R, C, O, LocalMode>,
+        config: RetryConfig,
+        counter: Option<RequestAttemptCounter>,
+        observer: Option<AttemptObserver>,
+        attempts: [&'b mut u32; 4],
+    ) where
+        'a: 'f,
+        'b: 'f,
+    {
+        let [request, request2, request3, request4, request5] = requests;
+        let [attempt1, attempt2, attempt3, attempt4] = attempts;
+        assert_future(request.send());
+        assert_future(request2.send_inner(Some(attempt1)));
+        assert_future(request3.send_once(counter.clone(), observer.clone()));
+        assert_future(request4.send_with_retry(
+            config.clone(),
+            counter.clone(),
+            observer.clone(),
+            Some(attempt2),
+        ));
+        let erased: Pin<
+            Box<dyn Future<Output = Result<PendingResponse<LocalMode>, AioductError>> + 'f>,
+        > = <LocalMode as RequestMode<R, C, O>>::dispatch(
+            request5,
+            Some(config),
+            counter,
+            observer,
+            Some(attempt3),
+        );
+        assert_same_type::<<LocalMode as RequestMode<R, C, O>>::DispatchFuture<'f>>(erased);
+        let local_engine = engine.clone();
+        let local_request = local_engine.get("http://example.test/").unwrap();
+        assert_future(local_request.send_inner(Some(attempt4)));
+    }
+}
+
+#[test]
+fn send_inner_short_circuits_builder_error_without_observing_or_dialing() {
+    let url = "http://example.test/invalid-header";
+
+    async fn run<R, M>(url: &str)
+    where
+        R: RuntimeCompletion,
+        M: RequestMode<R, StubConnector, CountingObserver>
+            + EngineMode<R, StubConnector, CountingObserver>,
+    {
+        let h = build_stub_engine::<R, M>(StubConnectMode::Refused, None);
+        let err = h
+            .engine
+            .get(url)
+            .unwrap()
+            .bearer_auth("bad\nval")
+            .send_inner(None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err.inner(), Some(AioductError::InvalidHeader(_))),
+            "expected InvalidHeader, got {err:?}"
+        );
+        assert_eq!(err.url().map(Uri::to_string).as_deref(), Some(url));
+        assert_eq!(h.begins.load(Ordering::Relaxed), 0);
+        assert!(h.dials.lock().unwrap().is_empty());
+        assert!(h.events.lock().unwrap().is_empty());
+    }
+
+    FakeRuntime::enter(|rt| rt.block_on(run::<FakeRuntime, SendMode>(url)));
+    FakeLocalRuntime::enter(|rt| rt.block_on(run::<FakeLocalRuntime, LocalMode>(url)));
+}
+
+#[test]
+fn send_inner_without_retry_applies_virtual_timeout_and_wraps_url_in_both_modes() {
+    let forced: SocketAddr = "192.0.2.77:80".parse().unwrap();
+    let url = "http://example.test/timeout";
+
+    fn run<R, M>(rt: &FakeHandle, url: &str, forced: SocketAddr)
+    where
+        R: RuntimeCompletion,
+        M: RequestMode<R, StubConnector, CountingObserver>
+            + EngineMode<R, StubConnector, CountingObserver>,
+    {
+        let h = build_stub_engine::<R, M>(StubConnectMode::Pending, None);
+        let err = {
+            let mut fut = pin!(
+                h.engine
+                    .get(url)
+                    .unwrap()
+                    .force_addr(forced)
+                    .timeout(Duration::from_millis(50))
+                    .send_inner(None)
+            );
+            assert!(drive_until_stalled(rt, fut.as_mut()).is_pending());
+            assert_eq!(*h.dials.lock().unwrap(), vec![forced]);
+            rt.advance(Duration::from_millis(50));
+            let Poll::Ready(Err(err)) = drive_until_stalled(rt, fut.as_mut()) else {
+                panic!("expected timeout error");
+            };
+            err
+        };
+        rt.run_until_stalled();
+        assert!(err.is_timeout());
+        assert_eq!(err.url().map(Uri::to_string).as_deref(), Some(url));
+        assert_eq!(h.begins.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            *h.events.lock().unwrap(),
+            vec![
+                RecordedAttemptEvent::Failed(1),
+                RecordedAttemptEvent::RequestFinish {
+                    reason: "failed",
+                    has_response: false,
+                    attempt_count: 1,
+                    original_data_bytes: None,
+                },
+            ]
+        );
+        assert_eq!(rt.pending_timers(), 0);
+        assert_eq!(rt.pending_tasks(), 0);
+    }
+
+    FakeRuntime::enter(|rt| run::<FakeRuntime, SendMode>(rt, url, forced));
+    FakeLocalRuntime::enter(|rt| run::<FakeLocalRuntime, LocalMode>(rt, url, forced));
+}
+
+#[test]
+fn send_inner_with_retry_advances_part_attempt_and_backoff_in_both_modes() {
+    const BACKOFF: Duration = Duration::from_millis(20);
+    let forced: SocketAddr = "192.0.2.88:80".parse().unwrap();
+    let url = "http://example.test/retry";
+    let retry = RetryConfig::default()
+        .max_retries(2)
+        .initial_backoff(BACKOFF)
+        .max_backoff(BACKOFF);
+
+    fn run<R, M>(rt: &FakeHandle, url: &str, forced: SocketAddr, retry: RetryConfig)
+    where
+        R: RuntimeCompletion,
+        M: RequestMode<R, StubConnector, CountingObserver>
+            + EngineMode<R, StubConnector, CountingObserver>,
+    {
+        let h = build_stub_engine::<R, M>(StubConnectMode::Refused, None);
+        let mut part_attempt = 0_u32;
+        let err = {
+            let mut fut = pin!(
+                h.engine
+                    .get(url)
+                    .unwrap()
+                    .force_addr(forced)
+                    .retry(retry.clone())
+                    .send_inner(Some(&mut part_attempt))
+            );
+            // Attempt 1 fails immediately -> schedules backoff 1.
+            assert!(drive_until_stalled(rt, fut.as_mut()).is_pending());
+            assert_eq!(h.dials.lock().unwrap().len(), 1);
+            // Backoff 1 expires -> attempt 2 fails -> schedules backoff 2.
+            assert_eq!(rt.advance_to_next_timer(), Some(BACKOFF));
+            assert!(drive_until_stalled(rt, fut.as_mut()).is_pending());
+            assert_eq!(h.dials.lock().unwrap().len(), 2);
+            // Backoff 2 expires -> attempt 3 exhausts retries.
+            assert_eq!(rt.advance_to_next_timer(), Some(BACKOFF));
+            let Poll::Ready(Err(err)) = drive_until_stalled(rt, fut.as_mut()) else {
+                panic!("expected exhausted retry error");
+            };
+            err
+        };
+        assert!(err.is_connect(), "expected connect error, got {err:?}");
+        assert_eq!(err.url().map(Uri::to_string).as_deref(), Some(url));
+        assert_eq!(part_attempt, 2);
+        assert_eq!(rt.elapsed(), Duration::from_millis(40));
+        assert_eq!(h.begins.load(Ordering::Relaxed), 1);
+        assert_eq!(h.dials.lock().unwrap().len(), 3);
+        assert_eq!(
+            *h.events.lock().unwrap(),
+            vec![
+                RecordedAttemptEvent::Failed(1),
+                RecordedAttemptEvent::RetryScheduledError(1, 2),
+                RecordedAttemptEvent::Backoff {
+                    delay: BACKOFF,
+                    state: "started",
+                },
+                RecordedAttemptEvent::Backoff {
+                    delay: BACKOFF,
+                    state: "completed",
+                },
+                RecordedAttemptEvent::Failed(2),
+                RecordedAttemptEvent::RetryScheduledError(2, 3),
+                RecordedAttemptEvent::Backoff {
+                    delay: BACKOFF,
+                    state: "started",
+                },
+                RecordedAttemptEvent::Backoff {
+                    delay: BACKOFF,
+                    state: "completed",
+                },
+                RecordedAttemptEvent::Failed(3),
+                RecordedAttemptEvent::RequestFinish {
+                    reason: "failed",
+                    has_response: false,
+                    attempt_count: 3,
+                    original_data_bytes: None,
+                },
+            ]
+        );
+        assert_eq!(rt.pending_timers(), 0);
+
+        // Non-zero incoming `part_attempt = 1` with `max_retries(2)` shares the budget:
+        // runs only 2 dials and 1 backoff before stopping at `part_attempt == 2`.
+        h.dials.lock().unwrap().clear();
+        h.events.lock().unwrap().clear();
+        let mut resumed_attempt = 1_u32;
+        let err = {
+            let mut fut = pin!(
+                h.engine
+                    .get(url)
+                    .unwrap()
+                    .force_addr(forced)
+                    .retry(retry)
+                    .send_inner(Some(&mut resumed_attempt))
+            );
+            assert!(drive_until_stalled(rt, fut.as_mut()).is_pending());
+            assert_eq!(h.dials.lock().unwrap().len(), 1);
+            assert_eq!(rt.advance_to_next_timer(), Some(BACKOFF));
+            let Poll::Ready(Err(err)) = drive_until_stalled(rt, fut.as_mut()) else {
+                panic!("expected exhausted resumed retry error");
+            };
+            err
+        };
+        assert!(err.is_connect(), "expected connect error, got {err:?}");
+        assert_eq!(resumed_attempt, 2);
+        assert_eq!(h.dials.lock().unwrap().len(), 2);
+        assert_eq!(
+            *h.events.lock().unwrap(),
+            vec![
+                RecordedAttemptEvent::Failed(1),
+                RecordedAttemptEvent::RetryScheduledError(1, 2),
+                RecordedAttemptEvent::Backoff {
+                    delay: BACKOFF,
+                    state: "started",
+                },
+                RecordedAttemptEvent::Backoff {
+                    delay: BACKOFF,
+                    state: "completed",
+                },
+                RecordedAttemptEvent::Failed(2),
+                RecordedAttemptEvent::RequestFinish {
+                    reason: "failed",
+                    has_response: false,
+                    attempt_count: 2,
+                    original_data_bytes: None,
+                },
+            ]
+        );
+        assert_eq!(rt.pending_timers(), 0);
+    }
+
+    FakeRuntime::enter(|rt| run::<FakeRuntime, SendMode>(rt, url, forced, retry.clone()));
+    FakeLocalRuntime::enter(|rt| run::<FakeLocalRuntime, LocalMode>(rt, url, forced, retry));
+}
+
+#[test]
+fn send_inner_serves_fresh_cache_hit_and_finalizes_cached_wire_response_in_both_modes() {
+    let forced: SocketAddr = "192.0.2.91:80".parse().unwrap();
+    let cache_url = "http://example.test/fresh-cache";
+    let wire_url = "http://example.test/wire-cache";
+    let no_store_url = "http://example.test/no-store";
+    const WIRE_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nCache-Control: max-age=60\r\nConnection: close\r\n\r\ncached-wire";
+    const NO_STORE_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nno-store";
+
+    fn run<R, M>(
+        rt: &FakeHandle,
+        cache_url: &str,
+        wire_url: &str,
+        no_store_url: &str,
+        forced: SocketAddr,
+    ) where
+        R: RuntimeCompletion,
+        M: RequestMode<R, StubConnector, CountingObserver>
+            + EngineMode<R, StubConnector, CountingObserver>,
+    {
+        // 1. Fresh HttpCache hit (`pending.processing == None`, `buffered == false`):
+        // RequestFinish is deferred until the caller consumes the response body.
+        let cache = HttpCache::new();
+        let mut stored_headers = HeaderMap::new();
+        stored_headers.insert(CACHE_CONTROL, HeaderValue::from_static("max-age=60"));
+        cache.store(
+            &Method::GET,
+            &cache_url.parse().unwrap(),
+            StatusCode::OK,
+            &stored_headers,
+            &Bytes::from_static(b"fresh-cached"),
+            &HeaderMap::new(),
+        );
+        let h =
+            build_stub_engine::<R, M>(StubConnectMode::Http1Response(WIRE_RESPONSE), Some(cache));
+        let resp = rt
+            .block_on(h.engine.get(cache_url).unwrap().send_inner(None))
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(h.dials.lock().unwrap().is_empty());
+        assert_eq!(
+            *h.events.lock().unwrap(),
+            vec![RecordedAttemptEvent::ResponseHeaders {
+                status: StatusCode::OK,
+                source: ResponseSource::CacheHit,
+            }]
+        );
+        let body = rt.block_on(resp.bytes()).unwrap();
+        assert_eq!(body, Bytes::from_static(b"fresh-cached"));
+        assert_eq!(
+            *h.events.lock().unwrap(),
+            vec![
+                RecordedAttemptEvent::ResponseHeaders {
+                    status: StatusCode::OK,
+                    source: ResponseSource::CacheHit,
+                },
+                RecordedAttemptEvent::RequestFinish {
+                    reason: "ended",
+                    has_response: true,
+                    attempt_count: 0,
+                    original_data_bytes: Some(12),
+                },
+            ]
+        );
+
+        // 2. Cacheable wire response (`pending.processing == Some(...)`, `buffered == true`):
+        // `finish_ended()` fires eagerly inside `send_inner` BEFORE `resp.bytes()`, and
+        // consuming `resp.bytes()` must not emit a duplicate `RequestFinish`.
+        h.events.lock().unwrap().clear();
+        let resp = rt
+            .block_on(
+                h.engine
+                    .get(wire_url)
+                    .unwrap()
+                    .force_addr(forced)
+                    .send_inner(None),
+            )
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(*h.dials.lock().unwrap(), vec![forced]);
+        assert_eq!(
+            *h.events.lock().unwrap(),
+            vec![
+                RecordedAttemptEvent::ResponseHeaders {
+                    status: StatusCode::OK,
+                    source: ResponseSource::Transport,
+                },
+                RecordedAttemptEvent::RequestFinish {
+                    reason: "ended",
+                    has_response: true,
+                    attempt_count: 1,
+                    original_data_bytes: Some(11),
+                },
+            ]
+        );
+        let body = rt.block_on(resp.bytes()).unwrap();
+        assert_eq!(body, Bytes::from_static(b"cached-wire"));
+        assert_eq!(h.events.lock().unwrap().len(), 2);
+
+        // 3. Follow-up GET to `wire_url` via public `RequestBuilder::send()` hits `HttpCache`
+        // with zero additional dials, exercising `EngineModeSealed::send_request` in both modes.
+        h.events.lock().unwrap().clear();
+        let cached_resp = rt
+            .block_on(h.engine.get(wire_url).unwrap().force_addr(forced).send())
+            .unwrap();
+        let cached_body = rt.block_on(cached_resp.bytes()).unwrap();
+        assert_eq!(cached_body, Bytes::from_static(b"cached-wire"));
+        assert_eq!(h.dials.lock().unwrap().len(), 1);
+        assert_eq!(
+            *h.events.lock().unwrap(),
+            vec![
+                RecordedAttemptEvent::ResponseHeaders {
+                    status: StatusCode::OK,
+                    source: ResponseSource::CacheHit,
+                },
+                RecordedAttemptEvent::RequestFinish {
+                    reason: "ended",
+                    has_response: true,
+                    attempt_count: 0,
+                    original_data_bytes: Some(11),
+                },
+            ]
+        );
+
+        // 4. Non-cacheable wire response with `HttpCache` present (`pending.processing == Some(...)`,
+        // `buffered == false`): `RequestFinish` stays deferred until `resp.bytes()` reaches EOF.
+        let no_store_harness = build_stub_engine::<R, M>(
+            StubConnectMode::Http1Response(NO_STORE_RESPONSE),
+            Some(HttpCache::new()),
+        );
+        let resp = rt
+            .block_on(
+                no_store_harness
+                    .engine
+                    .get(no_store_url)
+                    .unwrap()
+                    .force_addr(forced)
+                    .send_inner(None),
+            )
+            .unwrap();
+        assert_eq!(
+            *no_store_harness.events.lock().unwrap(),
+            vec![RecordedAttemptEvent::ResponseHeaders {
+                status: StatusCode::OK,
+                source: ResponseSource::Transport,
+            }]
+        );
+        let body = rt.block_on(resp.bytes()).unwrap();
+        assert_eq!(body, Bytes::from_static(b"no-store"));
+        assert_eq!(
+            *no_store_harness.events.lock().unwrap(),
+            vec![
+                RecordedAttemptEvent::ResponseHeaders {
+                    status: StatusCode::OK,
+                    source: ResponseSource::Transport,
+                },
+                RecordedAttemptEvent::RequestFinish {
+                    reason: "ended",
+                    has_response: true,
+                    attempt_count: 1,
+                    original_data_bytes: Some(8),
+                },
+            ]
+        );
+        drop(no_store_harness);
+        drop(h);
+        rt.run_until_stalled();
+        assert_eq!(rt.pending_timers(), 0);
+        assert_eq!(rt.pending_tasks(), 0);
+    }
+
+    FakeRuntime::enter(|rt| {
+        run::<FakeRuntime, SendMode>(rt, cache_url, wire_url, no_store_url, forced)
+    });
+    FakeLocalRuntime::enter(|rt| {
+        run::<FakeLocalRuntime, LocalMode>(rt, cache_url, wire_url, no_store_url, forced)
+    });
+}
+
+#[test]
+fn send_inner_reports_failure_on_truncated_cacheable_response_in_both_modes() {
+    let forced: SocketAddr = "192.0.2.93:80".parse().unwrap();
+    let url = "http://example.test/truncated";
+    const TRUNCATED_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\nCache-Control: max-age=60\r\nConnection: close\r\n\r\nshort";
+
+    fn run<R, M>(rt: &FakeHandle, url: &str, forced: SocketAddr)
+    where
+        R: RuntimeCompletion,
+        M: RequestMode<R, StubConnector, CountingObserver>
+            + EngineMode<R, StubConnector, CountingObserver>,
+    {
+        let cache = HttpCache::new();
+        let h = build_stub_engine::<R, M>(
+            StubConnectMode::Http1Response(TRUNCATED_RESPONSE),
+            Some(cache.clone()),
+        );
+        let err = rt
+            .block_on(
+                h.engine
+                    .get(url)
+                    .unwrap()
+                    .force_addr(forced)
+                    .send_inner(None),
+            )
+            .unwrap_err();
+        rt.run_until_stalled();
+        assert!(
+            matches!(
+                err.inner(),
+                Some(AioductError::Hyper(e))
+                    if std::error::Error::source(e)
+                        .and_then(|s| s.downcast_ref::<io::Error>())
+                        .is_some_and(|io_err| io_err.kind() == io::ErrorKind::UnexpectedEof)
+            ),
+            "expected truncated hyper body UnexpectedEof error, got {err:?}"
+        );
+        assert_eq!(err.url().map(Uri::to_string).as_deref(), Some(url));
+        assert_eq!(*h.dials.lock().unwrap(), vec![forced]);
+        assert_eq!(
+            *h.events.lock().unwrap(),
+            vec![
+                RecordedAttemptEvent::ResponseHeaders {
+                    status: StatusCode::OK,
+                    source: ResponseSource::Transport,
+                },
+                RecordedAttemptEvent::RequestFinish {
+                    reason: "failed",
+                    has_response: true,
+                    attempt_count: 1,
+                    original_data_bytes: Some(5),
+                },
+            ]
+        );
+        // A failed cache buffering attempt must not populate the cache.
+        assert!(cache.is_empty());
+        // Drop the engine so the pool's idle reaper exits cleanly as well.
+        drop(h);
+        rt.run_until_stalled();
+        assert_eq!(rt.pending_timers(), 0);
+        assert_eq!(rt.pending_tasks(), 0);
+    }
+
+    FakeRuntime::enter(|rt| run::<FakeRuntime, SendMode>(rt, url, forced));
+    FakeLocalRuntime::enter(|rt| run::<FakeLocalRuntime, LocalMode>(rt, url, forced));
+}
+
+#[test]
+fn send_inner_drop_mid_backoff_and_mid_dispatch_preserve_cancellation_order_in_both_modes() {
+    const BACKOFF: Duration = Duration::from_millis(20);
+    let forced: SocketAddr = "192.0.2.92:80".parse().unwrap();
+    let backoff_url = "http://example.test/cancel-backoff";
+    let dispatch_url = "http://example.test/cancel-dispatch";
+    let retry = RetryConfig::default()
+        .max_retries(2)
+        .initial_backoff(BACKOFF)
+        .max_backoff(BACKOFF);
+
+    fn run<R, M>(
+        rt: &FakeHandle,
+        backoff_url: &str,
+        dispatch_url: &str,
+        forced: SocketAddr,
+        retry: RetryConfig,
+    ) where
+        R: RuntimeCompletion,
+        M: RequestMode<R, StubConnector, CountingObserver>
+            + EngineMode<R, StubConnector, CountingObserver>,
+    {
+        // 1. Dropping mid-backoff cancels backoff strictly before RequestFinish(ExecutionAbandoned).
+        let h = build_stub_engine::<R, M>(StubConnectMode::Refused, None);
+        {
+            let mut fut = pin!(
+                h.engine
+                    .get(backoff_url)
+                    .unwrap()
+                    .force_addr(forced)
+                    .retry(retry)
+                    .send_inner(None)
+            );
+            assert!(drive_until_stalled(rt, fut.as_mut()).is_pending());
+            assert_eq!(h.dials.lock().unwrap().len(), 1);
+            assert_eq!(rt.pending_timers(), 1);
+        }
+        rt.run_until_stalled();
+        assert_eq!(rt.pending_timers(), 0);
+        assert_eq!(rt.pending_tasks(), 0);
+        assert_eq!(
+            *h.events.lock().unwrap(),
+            vec![
+                RecordedAttemptEvent::Failed(1),
+                RecordedAttemptEvent::RetryScheduledError(1, 2),
+                RecordedAttemptEvent::Backoff {
+                    delay: BACKOFF,
+                    state: "started",
+                },
+                RecordedAttemptEvent::Backoff {
+                    delay: BACKOFF,
+                    state: "cancelled",
+                },
+                RecordedAttemptEvent::RequestFinish {
+                    reason: "execution-abandoned",
+                    has_response: false,
+                    attempt_count: 1,
+                    original_data_bytes: None,
+                },
+            ]
+        );
+
+        // 2. Dropping mid-dispatch cancels the supervised connect cleanly without AttemptEvent::Failed.
+        let h = build_stub_engine::<R, M>(StubConnectMode::Pending, None);
+        {
+            let mut fut = pin!(
+                h.engine
+                    .get(dispatch_url)
+                    .unwrap()
+                    .force_addr(forced)
+                    .send_inner(None)
+            );
+            assert!(drive_until_stalled(rt, fut.as_mut()).is_pending());
+            assert_eq!(*h.dials.lock().unwrap(), vec![forced]);
+        }
+        rt.run_until_stalled();
+        assert_eq!(rt.pending_timers(), 0);
+        assert_eq!(rt.pending_tasks(), 0);
+        assert_eq!(
+            *h.events.lock().unwrap(),
+            vec![RecordedAttemptEvent::RequestFinish {
+                reason: "execution-abandoned",
+                has_response: false,
+                attempt_count: 1,
+                original_data_bytes: None,
+            }]
+        );
+    }
+
+    FakeRuntime::enter(|rt| {
+        run::<FakeRuntime, SendMode>(rt, backoff_url, dispatch_url, forced, retry.clone())
+    });
+    FakeLocalRuntime::enter(|rt| {
+        run::<FakeLocalRuntime, LocalMode>(rt, backoff_url, dispatch_url, forced, retry)
+    });
 }
