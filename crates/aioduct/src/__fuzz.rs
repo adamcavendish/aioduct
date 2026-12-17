@@ -11,6 +11,15 @@ pub mod cache_control {
     };
 }
 
+pub mod cache_policy {
+    pub use crate::cache::fuzz_harness::{
+        FuzzCacheLookup, FuzzCachedResponse, FuzzHttpCache, FuzzValidators, can_store_request,
+        can_store_response, has_conditional_headers, is_cacheable_method, is_cacheable_status,
+        is_response_cacheable, is_unsafe_method, merge_revalidation_headers,
+        resolve_same_origin_invalidation_uri, same_origin, vary_contains_star,
+    };
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub mod connect_handshake {
     pub use crate::client::connect_handshake_fuzz_harness::{
@@ -23,7 +32,19 @@ pub mod content_range {
 }
 
 pub mod decompress {
-    pub use crate::decompress::fuzz_harness::parse_content_encodings;
+    #[cfg(feature = "brotli")]
+    pub use crate::decompress::fuzz_harness::encode_brotli;
+    #[cfg(feature = "gzip")]
+    pub use crate::decompress::fuzz_harness::encode_gzip;
+    #[cfg(feature = "deflate")]
+    pub use crate::decompress::fuzz_harness::encode_zlib_deflate;
+    #[cfg(feature = "zstd")]
+    pub use crate::decompress::fuzz_harness::encode_zstd;
+    pub use crate::decompress::fuzz_harness::{
+        FuzzAcceptEncoding, FuzzDecompressError, decompress_slice, parse_content_encodings,
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    pub use crate::decompress::fuzz_harness::{FuzzStreamOutcome, decompress_streaming_chunks};
 }
 
 pub mod digest_auth {
@@ -74,6 +95,15 @@ pub mod doh_response {
         DOH_MEDIA_TYPE, MAX_DOH_RESPONSE_BYTES, append_bounded_dns_chunk, finalize_doh_reply,
         is_dns_message_content_type, parse_http_age_secs, validate_doh_content_encoding,
         validate_doh_content_length, validate_doh_response_head,
+    };
+}
+
+pub mod h2_h3_field_policy {
+    pub use crate::h2_h3_field_policy::fuzz_harness::{
+        CONNECTION_SPECIFIC_FIELDS, FORBIDDEN_REQUEST_TRAILER_FIELDS, FORBIDDEN_TRAILER_FIELDS,
+        FuzzFieldDirection, FuzzFieldProtocol, has_only_te_trailers, is_forbidden_trailer_field,
+        is_valid_h2_h3_field_name, is_valid_h2_h3_field_value, validate_headers,
+        validate_headers_for_version, validate_trailers,
     };
 }
 

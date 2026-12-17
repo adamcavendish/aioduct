@@ -184,6 +184,24 @@ scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
   state machines under arbitrary packet sequences, flags, options, timestamps,
   ECN marks, timer advances, and application read/write/half-close/drop actions
   verifying panic-freedom and strict out-of-order reassembly memory caps.
+- `parse_h2_h3_field_policy`: fuzzes internal `aioduct::h2_h3_field_policy`
+  (RFC 9110 §§6.5, 15.2, 15.3.5, 15.4.5; RFC 9113 §8.2; RFC 9114 §4.2) with
+  raw bytes and structure-aware header/trailer generators verifying HTTP/2 and
+  HTTP/3 parity, connection-specific field rejection, `TE: trailers` request
+  exception, forbidden request/response trailer lists, `1xx`/`204`/`304`
+  trailer prohibition, and leading/trailing OWS rejection.
+- `fuzz_cache_policy`: fuzzes internal `aioduct::cache::policy` and
+  `HttpCache` (RFC 9111 §§3, 3.5, 4, 4.1, 4.3, 4.4) with raw URI/`Vary`
+  inputs and multi-step state-machine sequences verifying same-origin
+  invalidation symmetry and fragment stripping, `Vary: *` and comma-OWS /
+  `Cookie` / absent-vs-empty matching, authenticated storage gating, `304`
+  revalidation header sanitization, and cross-origin eviction isolation.
+- `fuzz_decompress`: fuzzes internal `aioduct::decompress` (RFC 9110 §§5.6.1.2,
+  8.4, 12.5.3; gzip/deflate/brotli/zstd) with raw frames and structure-aware
+  single/stacked codec round-trip generators verifying `Content-Encoding`
+  normalization, strict `max_decoded_size` enforcement, slice vs. arbitrarily
+  chunked `DecompressBody` streaming parity, partial-decode `Content-Encoding`
+  trimming, `Content-Length` stripping, and trailer preservation.
 
 ## Common commands
 
