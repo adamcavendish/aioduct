@@ -1,7 +1,9 @@
 #![cfg(feature = "tokio")]
-//! Tests verifying correct behavior when both Transfer-Encoding: chunked and
-//! Content-Length headers are present (RFC 7230 Section 3.3.3), and graceful
-//! handling of oversized Content-Length with early connection close.
+//! Tests verifying graceful handling of oversized `Content-Length` with early
+//! connection close (RFC 9112 Section 6.3).
+//!
+//! Cross-runtime `Transfer-Encoding` + `Content-Length` precedence and pool
+//! isolation are covered by `http1::multi_runtime`.
 
 use std::time::Duration;
 
@@ -19,11 +21,7 @@ fn client_with_read_timeout() -> HttpEngine<TokioRuntime, TcpConnector> {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
-// Test 1: TE/CL smuggling — chunked takes priority over Content-Length
-// ═══════════════════════════════════════════════════════════════════════════════
-
-// ═══════════════════════════════════════════════════════════════════════════════
-// Test 2: Oversized Content-Length with early close
+// Oversized Content-Length with early close
 // ═══════════════════════════════════════════════════════════════════════════════
 
 /// Server declares Content-Length: 1048576 (1 MB) but sends only 100 bytes

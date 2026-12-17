@@ -429,53 +429,74 @@ macro_rules! http1_contract {
                 //#     (Section 11.1) and ought to be handled as an error.
                 #[test]
                 fn te_and_content_length_prefers_chunked_without_pool_contamination() {
-                    let peer = RawScriptedPeer::spawn_first_then_followup(
-                        b"HTTP/1.1 200 OK\r\n\
-                          Transfer-Encoding: chunked\r\n\
-                          Content-Length: 5\r\n\
-                          Connection: keep-alive\r\n\
-                          \r\n\
-                          5\r\nhello\r\n0\r\n\r\n",
-                        b"HTTP/1.1 200 OK\r\n\
-                          Content-Length: 5\r\n\
-                          Connection: keep-alive\r\n\
-                          \r\n\
-                          clean",
-                    );
-                    let url = peer.url("/te-cl");
+                    // Exercise both a smaller (2 < 5) and a larger (100 > 5) conflicting
+                    // Content-Length alongside a 5-byte chunked body ("hello") so neither
+                    // value accidentally matches the decoded length or wire framing.
+                    const CASES: &[(&str, &[u8])] = &[
+                        (
+                            "shorter conflicting Content-Length",
+                            b"HTTP/1.1 200 OK\r\n\
+                              Transfer-Encoding: chunked\r\n\
+                              Content-Length: 2\r\n\
+                              Connection: keep-alive\r\n\
+                              \r\n\
+                              5\r\nhello\r\n0\r\n\r\n",
+                        ),
+                        (
+                            "longer conflicting Content-Length",
+                            b"HTTP/1.1 200 OK\r\n\
+                              Transfer-Encoding: chunked\r\n\
+                              Content-Length: 100\r\n\
+                              Connection: keep-alive\r\n\
+                              \r\n\
+                              5\r\nhello\r\n0\r\n\r\n",
+                        ),
+                    ];
 
-                    $runtime::block_on(async {
-                        let client = Client::builder()
-                            .pool_idle_timeout(Duration::from_secs(60))
-                            .pool_max_idle_connections_per_key(1)
-                            .timeout(Duration::from_secs(5))
-                            .build()
-                            .unwrap();
-
-                        let first = client.get(&url).unwrap().send().await.unwrap();
-                        assert_eq!(first.status(), StatusCode::OK);
-                        assert!(
-                            !first.headers().contains_key(CONTENT_LENGTH),
-                            "conflicting Content-Length must be stripped when Transfer-Encoding is present"
+                    for &(label, first_response) in CASES {
+                        let peer = RawScriptedPeer::spawn_first_then_followup(
+                            first_response,
+                            b"HTTP/1.1 200 OK\r\n\
+                              Content-Length: 5\r\n\
+                              Connection: keep-alive\r\n\
+                              \r\n\
+                              clean",
                         );
-                        assert_eq!(first.content_length(), None);
-                        assert!(first.headers().contains_key(TRANSFER_ENCODING));
-                        let first_body = first.text().await.unwrap();
-                        assert_eq!(
-                            first_body, "hello",
-                            "Transfer-Encoding: chunked must override Content-Length per RFC 9112 §6.3"
-                        );
+                        let url = peer.url("/te-cl");
 
-                        // A follow-up request on the same client must see clean framing
-                        // with no leftover chunked bytes contaminating the stream or pool.
-                        let second = client.get(&url).unwrap().send().await.unwrap();
-                        let status = second.status();
-                        let body = second.text().await.unwrap();
-                        assert_clean_response(status, &body, "clean");
-                    })
-                    .unwrap();
+                        $runtime::block_on(async {
+                            let client = Client::builder()
+                                .pool_idle_timeout(Duration::from_secs(60))
+                                .pool_max_idle_connections_per_key(1)
+                                .timeout(Duration::from_secs(5))
+                                .build()
+                                .unwrap();
 
-                    assert_eq!(peer.requests(), 2);
+                            let first = client.get(&url).unwrap().send().await.unwrap();
+                            assert_eq!(first.status(), StatusCode::OK, "{label}");
+                            assert!(
+                                !first.headers().contains_key(CONTENT_LENGTH),
+                                "{label}: conflicting Content-Length must be stripped when Transfer-Encoding is present"
+                            );
+                            assert_eq!(first.content_length(), None, "{label}");
+                            assert!(first.headers().contains_key(TRANSFER_ENCODING), "{label}");
+                            let first_body = first.text().await.unwrap();
+                            assert_eq!(
+                                first_body, "hello",
+                                "{label}: Transfer-Encoding: chunked must override Content-Length per RFC 9112 §6.3"
+                            );
+
+                            // A follow-up request on the same client must see clean framing
+                            // with no leftover chunked bytes contaminating the stream or pool.
+                            let second = client.get(&url).unwrap().send().await.unwrap();
+                            let status = second.status();
+                            let body = second.text().await.unwrap();
+                            assert_clean_response(status, &body, "clean");
+                        })
+                        .unwrap();
+
+                        assert_eq!(peer.requests(), 2, "{label}");
+                    }
                 }
 
                 #[test]
