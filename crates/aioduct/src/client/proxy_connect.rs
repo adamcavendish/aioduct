@@ -1,3 +1,7 @@
+mod driver;
+mod machine;
+mod policy;
+
 use std::io;
 use std::net::SocketAddr;
 use std::time::Instant;
@@ -10,9 +14,6 @@ use crate::socks5::socks5_handshake_async;
 
 use super::HttpEngineCore;
 use super::connect_handshake::do_connect_handshake;
-
-mod machine;
-mod policy;
 
 pub(super) use machine::{
     ProxyConnectAction, ProxyConnectComplete, ProxyConnectEvent, ProxyConnectMachine,
@@ -27,7 +28,7 @@ pub(super) struct ProxyConnectCandidates {
 }
 
 impl ProxyConnectCandidates {
-    pub(super) async fn resolve<R: RuntimeCompletion, B: 'static>(
+    async fn resolve<R: RuntimeCompletion, B: 'static>(
         core: &HttpEngineCore<B>,
         plan: &ProxyEstablishmentPlan,
         force_addr: Option<SocketAddr>,
@@ -67,7 +68,7 @@ impl ProxyConnectCandidates {
 
 /// Run a single HTTP CONNECT, SOCKS4, SOCKS4a, or SOCKS5 handshake over any
 /// `hyper::rt` byte stream (`ProxyStreamSend` or `ProxyStreamLocal`).
-pub(super) async fn negotiate_proxy_stream<S>(
+async fn negotiate_proxy_stream<S>(
     mut stream: S,
     negotiation: ProxyNegotiation<'_>,
 ) -> Result<S, ProxyNegotiationError>

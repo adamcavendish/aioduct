@@ -1,7 +1,7 @@
 //! Request forwarding for proxy/gateway use cases.
 
 pub(crate) mod dispatch_plan;
-mod forward_local;
+mod driver;
 mod hop_by_hop;
 mod request_target;
 mod scheme;
@@ -16,18 +16,15 @@ use http::Uri;
 use http::header::{HeaderMap, HeaderName, HeaderValue};
 use http_body::Body;
 
-use crate::client::{
-    AttemptTimeouts, BodyReplayability, FreshConnectionRequired, HttpEngine, HttpEngineCore,
-};
+use crate::client::{BodyReplayability, FreshConnectionRequired, HttpEngine, HttpEngineCore};
 use crate::error::{AioductError, BuilderError};
 use crate::message_signatures::{
-    AutomaticMessageSignature, MessageSignatureAsyncSigner, MessageSignatureConfig,
-    MessageSignatureSigner,
+    AutomaticMessageSignature, MessageSignatureConfig, MessageSignatureSigner,
 };
 use crate::mode::{BoxRuntimeBody, ExecutionMode, SendMode};
 use crate::pool::ProtocolHint;
 use crate::response::{Response, ResponseBody};
-use crate::runtime::{ConnectorSend, RuntimeCompletion, RuntimePoll};
+use crate::runtime::RuntimeCompletion;
 
 pub(crate) use hop_by_hop::SanitizedForwardResponseBody;
 
@@ -678,46 +675,6 @@ where
     }
 }
 
-impl<'a, R, C, B, O> ForwardBuilder<'a, R, C, B, O, SendMode>
-where
-    O: crate::observer::Observer,
-{
-    /// Mutate the request parts just before sending to the upstream.
-    ///
-    /// This is the escape hatch for any transformation not covered by other
-    /// builder methods.
-    pub fn on_request(
-        mut self,
-        f: impl FnOnce(&mut http::request::Parts) + Send + 'static,
-    ) -> Self {
-        self.on_request = Some(Box::new(f));
-        self
-    }
-
-    /// Mutate the response before returning to the caller.
-    ///
-    /// Use `resp.headers_mut()`, `resp.extensions_mut()`, etc.
-    pub fn on_response(mut self, f: impl FnOnce(&mut Response) + Send + 'static) -> Self {
-        self.on_response = Some(Box::new(f));
-        self
-    }
-
-    /// Sign the downstream response with an async signer on [`SendMode`] runtimes.
-    ///
-    /// The returned signing future must be [`Send`].
-    pub fn response_message_signature_async(
-        mut self,
-        config: MessageSignatureConfig,
-        signer: impl MessageSignatureAsyncSigner,
-    ) -> Self {
-        self.response_message_signature = Some(AutomaticMessageSignature::new_async_send(
-            config,
-            Arc::new(signer),
-        ));
-        self
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ForwardH3Policy {
     Disabled,
@@ -1006,149 +963,6 @@ where
     }
 }
 
-impl<'a, R: RuntimePoll, C: ConnectorSend, B, O> ForwardBuilder<'a, R, C, B, O, SendMode>
-where
-    O: crate::observer::Observer + Send + Sync,
-    O::Context: Send,
-    O::Observation: Send + Sync,
-    O::ConnectionObservation: Send + Sync,
-    B: Body<Data = Bytes> + Send + 'static,
-    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
-{
-    /// Execute the forwarded request.
-    pub async fn send(self) -> Result<Response, AioductError> {
-        #[cfg(all(feature = "http3", feature = "rustls"))]
-        let h3_policy = if self.client.core.h3_endpoint.is_some() {
-            ForwardH3Policy::Enabled
-        } else {
-            ForwardH3Policy::Disabled
-        };
-        #[cfg(not(all(feature = "http3", feature = "rustls")))]
-        let h3_policy = ForwardH3Policy::Disabled;
-
-        let PreparedForwardRequest {
-            client,
-            mut request,
-            full_uri,
-            protocol_hint,
-            body_replayability,
-            finalizer,
-            timeout,
-            connect_timeout,
-            first_byte_timeout,
-            write_timeout,
-            sign_final_request,
-            observation_disabled,
-            observation_context,
-        } = self.prepare_request(h3_policy, |body| Box::pin(body))?;
-
-        let read_timeout = finalizer.read_timeout;
-        let request_method = finalizer.request_method.clone();
-        let mut observation = if observation_disabled {
-            None
-        } else {
-            crate::observer::SendRequestObservationHandle::new(
-                &*client.observer,
-                crate::observer::RequestInfo {
-                    method: &request_method,
-                    initial_uri: &full_uri,
-                },
-                observation_context,
-            )
-        };
-        let attempt_observer = observation
-            .as_ref()
-            .and_then(|observation| observation.attempt_observer());
-        if let Some(counter) = observation
-            .as_ref()
-            .and_then(|observation| observation.attempt_counter())
-        {
-            request.extensions_mut().insert(counter);
-        }
-        if let Some(observer) = &attempt_observer {
-            request.extensions_mut().insert(observer.clone());
-        }
-        let response_observer = observation
-            .as_ref()
-            .map(|observation| observation.response_observer());
-        // Bound the stack footprint of concurrent broker handlers. The
-        // forwarding lifecycle includes dispatch and response finalization,
-        // but callers should retain only one pointer per in-flight request.
-        let timeouts = AttemptTimeouts::for_runtime::<R>(connect_timeout, timeout);
-        let send_fut = Box::pin(async move {
-            sign_final_forward_request::<SendMode>(
-                &client.core,
-                &full_uri,
-                &mut request,
-                sign_final_request,
-            )
-            .await?;
-            let execution = client
-                .execute_single_with_hint_send(
-                    request,
-                    &full_uri,
-                    protocol_hint,
-                    None,
-                    timeouts,
-                    write_timeout,
-                    first_byte_timeout,
-                    None,
-                    sign_final_request,
-                    body_replayability,
-                    attempt_observer.as_ref(),
-                )
-                .await;
-            if let (Err(error), Some(observer)) = (&execution, &attempt_observer) {
-                observer.failed(observer.current_attempt(), error);
-            }
-            let resp = execution?;
-
-            if let Some(observer) = response_observer.as_ref() {
-                observer.observe_headers(crate::observer::ResponseInfo {
-                    status: resp.status(),
-                    version: Some(resp.version()),
-                    source: crate::observer::ResponseSource::Transport,
-                });
-            }
-
-            finalizer.finalize::<R>(resp).await
-        });
-
-        let result = if let Some(duration) = timeout {
-            crate::timeout::Timeout::WithTimeout {
-                future: send_fut,
-                sleep: crate::runtime::time::DeadlineSleep::<R>::new(
-                    timeouts.request_deadline().end,
-                    duration,
-                ),
-            }
-            .await
-        } else {
-            send_fut.await
-        };
-        let resp = match result {
-            Ok(response) => response,
-            Err(error) => {
-                if let Some(observation) = &mut observation {
-                    observation.finish_failed(&error);
-                }
-                return Err(error);
-            }
-        };
-        let mut resp = if let Some(duration) = read_timeout {
-            resp.apply_read_timeout::<R>(duration)
-        } else {
-            resp
-        };
-        if let Some(observation) = &mut observation {
-            let awaiting_handoff = is_forward_awaiting_handoff(&request_method, resp.status());
-            observation.attach_to_send_response(&mut resp, awaiting_handoff);
-        }
-
-        Ok(resp)
-    }
-}
-
 fn validate_forward_content_length(
     headers: &mut HeaderMap,
     body_size: http_body::SizeHint,
@@ -1165,135 +979,9 @@ fn validate_forward_content_length(
     Ok(())
 }
 
-#[cfg(all(test, feature = "tokio"))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::client::HttpEngineSend;
-    use crate::runtime::tokio_rt::{TcpConnector, TokioRuntime};
-
-    fn test_client() -> HttpEngineSend<TokioRuntime, TcpConnector> {
-        HttpEngineSend::new()
-    }
-
-    fn dummy_request(path: &str) -> http::Request<http_body_util::Empty<Bytes>> {
-        http::Request::builder()
-            .uri(path)
-            .header(http::header::HOST, "downstream.test")
-            .body(http_body_util::Empty::new())
-            .unwrap()
-    }
-
-    #[test]
-    fn strip_prefix_sets_field() {
-        let client = test_client();
-        let req = dummy_request("/api/users");
-        let builder = ForwardBuilder::new(&client, req).strip_prefix("/api");
-        assert_eq!(builder.strip_prefix.as_deref(), Some("/api"));
-    }
-
-    #[test]
-    fn preserve_host_sets_flag() {
-        let client = test_client();
-        let req = dummy_request("/path");
-        let builder = ForwardBuilder::new(&client, req).preserve_host();
-        assert!(builder.preserve_host);
-    }
-
-    #[test]
-    fn timeout_sets_duration() {
-        let client = test_client();
-        let req = dummy_request("/path");
-        let builder = ForwardBuilder::new(&client, req).timeout(Duration::from_secs(5));
-        assert_eq!(builder.timeout, Some(Duration::from_secs(5)));
-    }
-
-    #[test]
-    fn phase_timeouts_set_fields() {
-        let client = test_client();
-        let req = dummy_request("/path");
-        let builder = ForwardBuilder::new(&client, req)
-            .connect_timeout(Duration::from_secs(1))
-            .first_byte_timeout(Duration::from_secs(2))
-            .write_timeout(Duration::from_secs(3))
-            .read_timeout(Duration::from_secs(4));
-        assert_eq!(builder.connect_timeout, Some(Duration::from_secs(1)));
-        assert_eq!(builder.first_byte_timeout, Some(Duration::from_secs(2)));
-        assert_eq!(builder.write_timeout, Some(Duration::from_secs(3)));
-        assert_eq!(builder.read_timeout, Some(Duration::from_secs(4)));
-    }
-
-    #[test]
-    fn without_message_signature_clears_signing_flag() {
-        let client = test_client();
-        let req = dummy_request("/path");
-        let builder = ForwardBuilder::new(&client, req).without_message_signature();
-        assert!(!builder.sign_final_request);
-    }
-
-    #[test]
-    fn header_adds_to_extra_headers() {
-        let client = test_client();
-        let req = dummy_request("/path");
-        let builder = ForwardBuilder::new(&client, req)
-            .header(http::header::ACCEPT, HeaderValue::from_static("text/html"));
-        assert_eq!(builder.extra_headers.get("accept").unwrap(), "text/html");
-    }
-
-    #[test]
-    fn forward_header_adds_to_list() {
-        let client = test_client();
-        let req = dummy_request("/path");
-        let builder = ForwardBuilder::new(&client, req).forward_header(http::header::AUTHORIZATION);
-        assert_eq!(builder.forward_headers.len(), 1);
-        assert_eq!(builder.forward_headers[0], http::header::AUTHORIZATION);
-    }
-
-    #[test]
-    fn remove_header_adds_to_list() {
-        let client = test_client();
-        let req = dummy_request("/path");
-        let builder = ForwardBuilder::new(&client, req).remove_header(http::header::COOKIE);
-        assert_eq!(builder.remove_headers.len(), 1);
-        assert_eq!(builder.remove_headers[0], http::header::COOKIE);
-    }
-
-    #[test]
-    fn upstream_sets_uri() {
-        let client = test_client();
-        let req = dummy_request("/path");
-        let builder = ForwardBuilder::new(&client, req).upstream("http://backend:8080");
-        assert_eq!(
-            builder.upstream.unwrap().to_string(),
-            "http://backend:8080/"
-        );
-    }
-
-    #[test]
-    fn h2c_sets_protocol_hint() {
-        let client = test_client();
-        let req = dummy_request("/path");
-        let builder = ForwardBuilder::new(&client, req).h2c();
-        assert_eq!(builder.protocol_hint, ProtocolHint::H2c);
-    }
-
-    #[test]
-    fn adaptive_h2c_sets_protocol_hint() {
-        let client = test_client();
-        let req = dummy_request("/path");
-        let builder = ForwardBuilder::new(&client, req).adaptive_h2c();
-        assert_eq!(builder.protocol_hint, ProtocolHint::AdaptiveH2c);
-    }
-
-    #[test]
-    fn upgrade_pushes_connection_and_upgrade_headers() {
-        let client = test_client();
-        let req = dummy_request("/ws");
-        let builder = ForwardBuilder::new(&client, req).upgrade();
-        assert!(builder.force_h1_upgrade);
-        assert_eq!(builder.forward_headers.len(), 2);
-        assert_eq!(builder.forward_headers[0], http::header::CONNECTION);
-        assert_eq!(builder.forward_headers[1], http::header::UPGRADE);
-    }
 
     #[test]
     fn h1_upgrade_detection_requires_connection_upgrade_token() {
@@ -1312,113 +1000,5 @@ mod tests {
             HeaderValue::from_static("keep-alive, Upgrade"),
         );
         assert!(is_h1_upgrade_request(&headers));
-    }
-
-    #[test]
-    fn on_request_hook_is_set() {
-        let client = test_client();
-        let req = dummy_request("/path");
-        let builder = ForwardBuilder::new(&client, req).on_request(|_parts| {});
-        assert!(builder.on_request.is_some());
-    }
-
-    #[test]
-    fn on_response_hook_is_set() {
-        let client = test_client();
-        let req = dummy_request("/path");
-        let builder = ForwardBuilder::new(&client, req).on_response(|_resp| {});
-        assert!(builder.on_response.is_some());
-    }
-
-    #[test]
-    fn chained_builder() {
-        let client = test_client();
-        let req = dummy_request("/api/users?page=1");
-        let builder = ForwardBuilder::new(&client, req)
-            .upstream("http://backend:8080")
-            .strip_prefix("/api")
-            .preserve_host()
-            .timeout(Duration::from_secs(30))
-            .connect_timeout(Duration::from_secs(1))
-            .first_byte_timeout(Duration::from_secs(2))
-            .write_timeout(Duration::from_secs(3))
-            .read_timeout(Duration::from_secs(4))
-            .without_message_signature()
-            .h2c()
-            .header(
-                http::header::ACCEPT,
-                HeaderValue::from_static("application/json"),
-            )
-            .forward_header(http::header::AUTHORIZATION)
-            .remove_header(http::header::COOKIE);
-
-        assert!(builder.upstream.is_some());
-        assert_eq!(builder.strip_prefix.as_deref(), Some("/api"));
-        assert!(builder.preserve_host);
-        assert_eq!(builder.timeout, Some(Duration::from_secs(30)));
-        assert_eq!(builder.connect_timeout, Some(Duration::from_secs(1)));
-        assert_eq!(builder.first_byte_timeout, Some(Duration::from_secs(2)));
-        assert_eq!(builder.write_timeout, Some(Duration::from_secs(3)));
-        assert_eq!(builder.read_timeout, Some(Duration::from_secs(4)));
-        assert!(!builder.sign_final_request);
-        assert_eq!(builder.protocol_hint, ProtocolHint::H2c);
-        assert_eq!(builder.extra_headers.len(), 1);
-        assert_eq!(builder.forward_headers.len(), 1);
-        assert_eq!(builder.remove_headers.len(), 1);
-    }
-
-    #[tokio::test]
-    async fn send_without_upstream_returns_error() {
-        let client = test_client();
-        let req = dummy_request("/path");
-        let result = ForwardBuilder::new(&client, req).send().await;
-        assert!(result.is_err());
-        match result.unwrap_err() {
-            AioductError::InvalidUrl(msg) => assert!(msg.contains("no upstream")),
-            other => panic!("expected InvalidUrl, got: {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn send_with_upstream_no_authority_returns_error() {
-        let client = test_client();
-        let req = dummy_request("/path");
-        let result = ForwardBuilder::new(&client, req)
-            .upstream("/just-a-path")
-            .send()
-            .await;
-        match result.unwrap_err() {
-            AioductError::InvalidUrl(msg) => assert!(msg.contains("upstream has no authority")),
-            other => panic!("expected InvalidUrl, got: {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn send_with_invalid_upstream_returns_recorded_error() {
-        let client = test_client();
-        let req = dummy_request("/path");
-        let result = ForwardBuilder::new(&client, req)
-            .upstream("http://bad host")
-            .send()
-            .await;
-        match result.unwrap_err() {
-            AioductError::InvalidUrl(msg) => assert!(msg.contains("invalid forward upstream")),
-            other => panic!("expected InvalidUrl, got: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn debug_formats_forward_builder_without_header_values() {
-        let client = test_client();
-        let req = http::Request::builder()
-            .uri("/secret-path")
-            .header(http::header::AUTHORIZATION, "Bearer super-secret-token")
-            .body(http_body_util::Full::new(Bytes::new()))
-            .unwrap();
-        let builder = ForwardBuilder::new(&client, req).upstream("http://127.0.0.1:8080");
-        let rendered = format!("{builder:?}");
-        assert!(rendered.contains("ForwardBuilder"), "{rendered}");
-        assert!(rendered.contains("/secret-path"), "{rendered}");
-        assert!(!rendered.contains("super-secret-token"), "{rendered}");
     }
 }

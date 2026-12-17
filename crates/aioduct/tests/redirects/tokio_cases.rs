@@ -725,7 +725,7 @@ async fn redirect_custom_policy_stop_returns_response() {
 }
 
 // HSTS upgrades redirect target URIs (not just the initial URI).
-// execute_send.rs:30 and the redirect loop tail both call maybe_upgrade_hsts().
+// execute_machine.rs and the redirect loop tail both call maybe_upgrade_hsts().
 #[tokio::test]
 async fn redirect_target_is_hsts_upgraded() {
     let hsts_store = aioduct::hsts::HstsStore::new();

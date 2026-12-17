@@ -1,10 +1,9 @@
 //! HTTP upgrade (e.g., WebSocket) support.
 
+mod driver;
 mod local_handoff;
 mod managed;
 mod observation;
-mod upgrade_local;
-mod upgrade_send;
 
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -272,9 +271,10 @@ impl<M: ExecutionMode> tokio::io::AsyncWrite for Upgraded<M> {
     }
 }
 
+pub(crate) use driver::{
+    LocalBufferedIo, LocalIo, PendingUpgradeSend, SendIo, on_upgrade, on_upgrade_local,
+};
 pub(crate) use local_handoff::{LocalH1Handoff, LocalUpgrade};
 pub(crate) use observation::{
     HandoffMetadata, HandoffRequest, LocalChannel, SendChannel, io_error as channel_io_error,
 };
-pub(crate) use upgrade_local::{LocalBufferedIo, LocalIo, on_upgrade_local};
-pub(crate) use upgrade_send::{PendingUpgradeSend, SendIo, on_upgrade};

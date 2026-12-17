@@ -1,7 +1,6 @@
 mod auto_tune;
 mod builder;
-mod builder_build_local;
-mod builder_build_send;
+mod builder_build;
 mod builder_setters;
 mod connect_handshake;
 mod connect_protocol_local;
@@ -13,13 +12,10 @@ mod discovery;
 mod dispatch_local;
 mod dispatch_machine;
 mod dispatch_send;
-mod execute_local;
+mod execute_driver;
 mod execute_machine;
-mod execute_send;
 mod h2_peer_settings;
 mod proxy_connect;
-mod proxy_connect_local;
-mod proxy_connect_send;
 mod proxy_stream;
 #[cfg(feature = "rustls")]
 mod proxy_tls;
