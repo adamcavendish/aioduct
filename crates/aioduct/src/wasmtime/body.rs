@@ -1,5 +1,6 @@
 use std::error::Error as StdError;
 use std::fmt;
+use std::future::Future;
 use std::pin::Pin;
 use std::sync::Mutex;
 use std::task::{Context, Poll};
@@ -376,18 +377,18 @@ where
 }
 
 pin_project! {
-    pub(crate) struct DeadlineBody<B> {
+    pub(crate) struct DeadlineBody<B, R: crate::RuntimeCompletion> {
         #[pin]
         inner: B,
         deadline: Instant,
         rejection_observer: Option<RejectionObserver>,
         rejected: bool,
         #[pin]
-        timer: Option<async_io::Timer>,
+        timer: Option<crate::runtime::time::SleepUntil<R>>,
     }
 }
 
-impl<B> DeadlineBody<B> {
+impl<B, R: crate::RuntimeCompletion> DeadlineBody<B, R> {
     pub(crate) fn new(
         inner: B,
         deadline: Instant,
@@ -403,9 +404,10 @@ impl<B> DeadlineBody<B> {
     }
 }
 
-impl<B> Body for DeadlineBody<B>
+impl<B, R> Body for DeadlineBody<B, R>
 where
     B: Body<Data = Bytes, Error = ErrorCode>,
+    R: crate::RuntimeCompletion,
 {
     type Data = Bytes;
     type Error = ErrorCode;
@@ -415,7 +417,8 @@ where
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         let mut this = self.project();
-        if Instant::now() >= *this.deadline {
+        if R::now() >= *this.deadline {
+            this.timer.set(None);
             notify_rejection_once(
                 this.rejection_observer,
                 this.rejected,
@@ -425,13 +428,19 @@ where
         }
 
         match this.inner.as_mut().poll_frame(cx) {
-            Poll::Ready(result) => Poll::Ready(result),
+            Poll::Ready(result) => {
+                if result.is_none() || matches!(result, Some(Err(_))) {
+                    this.timer.set(None);
+                }
+                Poll::Ready(result)
+            }
             Poll::Pending => {
                 if this.timer.as_ref().get_ref().is_none() {
-                    this.timer.set(Some(async_io::Timer::at(*this.deadline)));
+                    this.timer
+                        .set(Some(crate::runtime::time::SleepUntil::new(*this.deadline)));
                 }
                 if let Some(timer) = this.timer.as_mut().as_pin_mut()
-                    && let Poll::Ready(_) = timer.poll(cx)
+                    && timer.poll(cx).is_ready()
                 {
                     this.timer.set(None);
                     notify_rejection_once(

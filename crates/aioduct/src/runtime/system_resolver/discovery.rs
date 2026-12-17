@@ -18,9 +18,9 @@ use scoped_tls::scoped_thread_local;
 
 use super::{EndpointPlan, EndpointQuery, Resolve, ResolvePlan, ResolveRequest, lookup_all};
 use crate::AioductError;
-use crate::runtime::EndpointAnswer;
-use crate::runtime::endpoint_resolution::{Clock, system_list_answers};
+use crate::runtime::endpoint_resolution::system_list_answers;
 use crate::runtime::resolve_plan::EndpointStream;
+use crate::runtime::{EndpointAnswer, RuntimeCompletion};
 use pool::Pool;
 
 static POOL: LazyLock<Arc<Pool>> = LazyLock::new(|| Arc::new(Pool::default()));
@@ -72,9 +72,9 @@ impl Resolve for ClientResolver {
 }
 
 pin_project! {
-    struct ClientScopedActive<Cl: Clock> {
+    struct ClientScopedActive<R: RuntimeCompletion> {
         client: Arc<Client>,
-        answers: EndpointStream<Cl>,
+        answers: EndpointStream<R>,
         #[pin]
         shutdown: EventListener,
     }
@@ -82,41 +82,38 @@ pin_project! {
 
 pin_project! {
     #[project = ClientScopedStreamProj]
-    pub(in crate::runtime) enum ClientScopedStream<Cl: Clock> {
+    pub(in crate::runtime) enum ClientScopedStream<R: RuntimeCompletion> {
         Lazy {
             client: Arc<Client>,
             inner: Option<Arc<dyn Resolve>>,
             query: Option<EndpointQuery>,
             outer_deadline: Option<Instant>,
-            clock: Cl,
         },
         Active {
             #[pin]
-            active: ClientScopedActive<Cl>,
+            active: ClientScopedActive<R>,
         },
         Done,
     }
 }
 
-impl<Cl: Clock> ClientScopedStream<Cl> {
+impl<R: RuntimeCompletion> ClientScopedStream<R> {
     pub(in crate::runtime) fn new(
         client: Arc<Client>,
         inner: Arc<dyn Resolve>,
         query: EndpointQuery,
         outer_deadline: Option<Instant>,
-        clock: Cl,
     ) -> Self {
         Self::Lazy {
             client,
             inner: Some(inner),
             query: Some(query),
             outer_deadline,
-            clock,
         }
     }
 }
 
-impl<Cl: Clock> Stream for ClientScopedStream<Cl> {
+impl<R: RuntimeCompletion> Stream for ClientScopedStream<R> {
     type Item = Result<EndpointAnswer, AioductError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
@@ -125,7 +122,6 @@ impl<Cl: Clock> Stream for ClientScopedStream<Cl> {
             inner,
             query,
             outer_deadline,
-            clock,
         } = self.as_mut().project()
         {
             // Register the shutdown listener before checking `is_closed` so a
@@ -144,7 +140,6 @@ impl<Cl: Clock> Stream for ClientScopedStream<Cl> {
             let answers = CLIENT.set(&client, || {
                 EndpointStream::new_with_deadline(
                     inner.resolve_endpoints(query).kind,
-                    *clock,
                     outer_deadline,
                 )
             });

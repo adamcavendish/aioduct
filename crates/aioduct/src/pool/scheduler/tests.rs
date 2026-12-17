@@ -25,13 +25,16 @@ fn key(host: &str) -> PoolKey {
 }
 
 fn pool<T>(connections: usize, idle: usize, waiters: usize) -> Scheduler<T> {
-    Scheduler::new(Limits {
-        connections,
-        idle,
-        waiters,
-        idle_timeout: Duration::from_secs(60),
-        lifetime: None,
-    })
+    Scheduler::new(
+        Limits {
+            connections,
+            idle,
+            waiters,
+            idle_timeout: Duration::from_secs(60),
+            lifetime: None,
+        },
+        std::time::Instant::now,
+    )
 }
 
 fn poll<F: Future + Unpin>(future: &mut F) -> Poll<F::Output> {

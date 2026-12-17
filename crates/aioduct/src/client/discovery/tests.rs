@@ -744,7 +744,10 @@ async fn tokio_logical_timeout_drops_a_resolver_that_ignores_its_deadline() {
         .build()
         .unwrap();
     let uri = uri();
-    let mut first = Box::pin(client.discover(&uri, DispatchDeadline::default()));
+    let mut first = Box::pin(client.discover(
+        &uri,
+        DispatchDeadline::none_for_runtime::<crate::runtime::TokioRuntime>(),
+    ));
     assert!(first.as_mut().now_or_never().is_none());
     let lookup = calls.recv().await.unwrap();
     tokio::time::advance(Duration::from_secs(6)).await;
@@ -798,7 +801,10 @@ async fn tokio_pinned_empty_survives_an_idle_refresh_failure() {
         .build()
         .unwrap();
     let uri = uri();
-    let mut first = Box::pin(client.discover(&uri, DispatchDeadline::default()));
+    let mut first = Box::pin(client.discover(
+        &uri,
+        DispatchDeadline::none_for_runtime::<crate::runtime::TokioRuntime>(),
+    ));
     assert!(first.as_mut().now_or_never().is_none());
     let lookup = calls.recv().await.unwrap();
     let mut empty = positive(1);

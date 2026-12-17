@@ -13,6 +13,7 @@ pub(crate) struct AttemptTimeouts {
     request: Option<(Instant, Duration)>,
 }
 
+#[cfg(test)]
 impl Default for AttemptTimeouts {
     fn default() -> Self {
         Self {
@@ -139,7 +140,7 @@ impl DispatchDeadline {
         }
     }
 
-    #[cfg(all(feature = "http3", feature = "rustls"))]
+    #[cfg(any(test, all(feature = "http3", feature = "rustls")))]
     pub(crate) fn none_for_runtime<R: RuntimeCompletion>() -> Self {
         Self::with_clock(R::now)
     }
@@ -317,6 +318,7 @@ pub(super) enum ProxyStepResult<T, E> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::fake::FakeRuntime;
 
     #[cfg(all(feature = "http3", feature = "rustls"))]
     #[test]
@@ -407,51 +409,69 @@ mod tests {
 
         assert_eq!(deadline.remaining().unwrap(), None);
         assert!(deadline.check().is_ok());
+
+        let none = DispatchDeadline::none_for_runtime::<FakeRuntime>();
+        assert_eq!(none.end, None);
+        assert!(none.check().is_ok());
     }
 
     #[test]
     fn deadline_reports_a_decreasing_remaining_budget() {
-        let deadline =
-            AttemptTimeouts::new(Some(Duration::from_millis(100)), None).start_connection();
-        let first = deadline.remaining().unwrap().unwrap();
-        std::thread::sleep(Duration::from_millis(5));
-        let second = deadline.remaining().unwrap().unwrap();
-
-        assert!(second < first);
+        FakeRuntime::enter(|rt| {
+            let deadline =
+                AttemptTimeouts::for_runtime::<FakeRuntime>(Some(Duration::from_millis(100)), None)
+                    .start_connection();
+            let first = deadline.remaining().unwrap().unwrap();
+            assert_eq!(first, Duration::from_millis(100));
+            rt.advance(Duration::from_millis(25));
+            let second = deadline.remaining().unwrap().unwrap();
+            assert_eq!(second, Duration::from_millis(75));
+            assert!(second < first);
+        });
     }
 
     #[test]
     fn expired_deadline_is_a_connect_timeout() {
-        let deadline =
-            AttemptTimeouts::new(Some(Duration::from_millis(1)), None).start_connection();
-        std::thread::sleep(Duration::from_millis(5));
-
-        assert!(matches!(
-            deadline.check(),
-            Err(AioductError::ConnectTimeout)
-        ));
+        FakeRuntime::enter(|rt| {
+            let deadline =
+                AttemptTimeouts::for_runtime::<FakeRuntime>(Some(Duration::from_millis(10)), None)
+                    .start_connection();
+            rt.advance(Duration::from_millis(9));
+            assert!(deadline.check().is_ok());
+            rt.advance(Duration::from_millis(1));
+            assert!(matches!(
+                deadline.check(),
+                Err(AioductError::ConnectTimeout)
+            ));
+        });
     }
 
-    #[cfg(feature = "tokio")]
-    #[tokio::test]
-    async fn sequential_phases_share_one_budget() {
-        use crate::runtime::TokioRuntime;
+    #[test]
+    fn sequential_phases_share_one_budget() {
+        FakeRuntime::enter(|rt| {
+            let start = FakeRuntime::now();
+            let deadline =
+                AttemptTimeouts::for_runtime::<FakeRuntime>(Some(Duration::from_millis(200)), None)
+                    .start_connection();
+            rt.block_on(async {
+                deadline
+                    .run::<FakeRuntime, _, _>(async {
+                        FakeRuntime::sleep(Duration::from_millis(40)).await;
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(FakeRuntime::now(), start + Duration::from_millis(40));
 
-        let deadline =
-            AttemptTimeouts::new(Some(Duration::from_millis(200)), None).start_connection();
-        deadline
-            .run::<TokioRuntime, _, _>(async {
-                tokio::time::sleep(Duration::from_millis(40)).await;
-                Ok(())
-            })
-            .await
-            .unwrap();
+                let result = deadline
+                    .run::<FakeRuntime, _, ()>(std::future::pending())
+                    .await;
 
-        let result = deadline
-            .run::<TokioRuntime, _, ()>(std::future::pending())
-            .await;
-
-        assert!(matches!(result, Err(AioductError::ConnectTimeout)));
+                assert!(matches!(result, Err(AioductError::ConnectTimeout)));
+                assert_eq!(FakeRuntime::now(), start + Duration::from_millis(200));
+            });
+            assert_eq!(rt.pending_timers(), 0);
+        });
     }
 
     #[cfg(feature = "tokio")]

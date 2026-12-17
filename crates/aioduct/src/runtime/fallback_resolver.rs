@@ -13,9 +13,9 @@ use pin_project_lite::pin_project;
 
 use super::{
     EndpointAnswer, EndpointFamilies, EndpointOutcome, EndpointPlan, EndpointQuery, EndpointScope,
-    EndpointSelection, Resolve, ResolvePlan, ResolveRequest,
+    EndpointSelection, Resolve, ResolvePlan, ResolveRequest, RuntimeCompletion,
     endpoint_resolution::{
-        Clock, ResolutionBranch,
+        ResolutionBranch,
         evidence::{FamilyCoverage, ScopeEvidence, has_address, project_answer},
         poll_until,
     },
@@ -89,53 +89,39 @@ impl Resolve for FallbackResolver {
     }
 }
 
-impl FallbackResolver {
-    #[cfg(test)]
-    pub(super) fn resolve_with_clock<Cl: Clock>(
-        &self,
-        query: EndpointQuery,
-        clock: Cl,
-    ) -> EndpointStream<Cl> {
-        EndpointStream::new(self.resolve_endpoints(query).kind, clock)
-    }
-}
-
 pin_project! {
     #[project = FallbackStreamProj]
-    pub(super) enum FallbackStream<Cl: Clock> {
+    pub(super) enum FallbackStream<R: RuntimeCompletion> {
         Lazy {
             primary: Option<Arc<dyn Resolve>>,
             fallback: Option<Arc<dyn Resolve>>,
             query: Option<EndpointQuery>,
             outer_deadline: Option<Instant>,
-            clock: Cl,
         },
         Active {
             #[pin]
-            select: SelectAnswers<Cl>,
+            select: SelectAnswers<R>,
         },
     }
 }
 
-impl<Cl: Clock> FallbackStream<Cl> {
+impl<R: RuntimeCompletion> FallbackStream<R> {
     pub(super) fn new(
         primary: Arc<dyn Resolve>,
         fallback: Arc<dyn Resolve>,
         query: EndpointQuery,
         outer_deadline: Option<Instant>,
-        clock: Cl,
     ) -> Self {
         Self::Lazy {
             primary: Some(primary),
             fallback: Some(fallback),
             query: Some(query),
             outer_deadline,
-            clock,
         }
     }
 }
 
-impl<Cl: Clock> Stream for FallbackStream<Cl> {
+impl<R: RuntimeCompletion> Stream for FallbackStream<R> {
     type Item = Result<EndpointAnswer, AioductError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
@@ -144,7 +130,6 @@ impl<Cl: Clock> Stream for FallbackStream<Cl> {
             fallback,
             query,
             outer_deadline,
-            clock,
         } = self.as_mut().project()
         {
             let (Some(primary), Some(fallback), Some(query)) =
@@ -152,7 +137,7 @@ impl<Cl: Clock> Stream for FallbackStream<Cl> {
             else {
                 return Poll::Ready(None);
             };
-            let select = build_select(primary, fallback, query, *outer_deadline, *clock);
+            let select = build_select::<R>(primary, fallback, query, *outer_deadline);
             self.set(Self::Active { select });
         }
         match self.project() {
@@ -162,13 +147,12 @@ impl<Cl: Clock> Stream for FallbackStream<Cl> {
     }
 }
 
-fn build_select<Cl: Clock>(
+fn build_select<R: RuntimeCompletion>(
     primary: Arc<dyn Resolve>,
     fallback: Arc<dyn Resolve>,
     query: EndpointQuery,
     outer_deadline: Option<Instant>,
-    clock: Cl,
-) -> SelectAnswers<Cl> {
+) -> SelectAnswers<R> {
     let deadline = query.deadline;
     let source = if query
         .selection
@@ -213,35 +197,19 @@ fn build_select<Cl: Clock>(
             fallback,
         ),
     };
-    let candidate_probe = (!pinned).then(|| {
-        BranchProbe::new(
-            other,
-            query.clone(),
-            other_branch,
-            policy,
-            outer_deadline,
-            clock,
-        )
-    });
-    let current_probe = BranchProbe::new(
-        current,
-        query,
-        current_branch,
-        policy,
-        outer_deadline,
-        clock,
-    );
+    let candidate_probe = (!pinned)
+        .then(|| BranchProbe::new(other, query.clone(), other_branch, policy, outer_deadline));
+    let current_probe = BranchProbe::new(current, query, current_branch, policy, outer_deadline);
     // Only delay starting the backup. Both branches keep the same deadline.
     let delay_end = if source == CurrentSource::AdoptedFallback || pinned {
         None
     } else {
         deadline.map(|end| {
-            let now = clock.now();
+            let now = R::now();
             now + end.saturating_duration_since(now) / 2
         })
     };
     SelectAnswers {
-        clock,
         current_probe: Some(current_probe),
         current_stream: None,
         candidate_probe,
@@ -273,19 +241,19 @@ enum BranchRole {
     ReplacementOnly,
 }
 
-struct SelectedBranch<Cl: Clock> {
+struct SelectedBranch<R: RuntimeCompletion> {
     first: Option<EndpointAnswer>,
-    rest: BranchAnswers<EndpointStream<Cl>>,
+    rest: BranchAnswers<EndpointStream<R>>,
     branch: ResolutionBranch,
     policy: EndpointFamilies,
 }
 
-enum SelectedStream<Cl: Clock> {
+enum SelectedStream<R: RuntimeCompletion> {
     Iter(IntoIter<EndpointAnswer>),
-    Branch(Box<SelectedBranch<Cl>>),
+    Branch(Box<SelectedBranch<R>>),
 }
 
-impl<Cl: Clock> Stream for SelectedStream<Cl> {
+impl<R: RuntimeCompletion> Stream for SelectedStream<R> {
     type Item = Result<EndpointAnswer, AioductError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
@@ -313,37 +281,35 @@ impl<Cl: Clock> Stream for SelectedStream<Cl> {
     }
 }
 
-enum BranchOutcome<Cl: Clock> {
-    Selected(SelectedStream<Cl>),
+enum BranchOutcome<R: RuntimeCompletion> {
+    Selected(SelectedStream<R>),
     CompleteNegative(Vec<EndpointAnswer>),
     Failed(Option<AioductError>),
 }
 
-enum BranchProbe<Cl: Clock> {
+enum BranchProbe<R: RuntimeCompletion> {
     Pending {
         resolver: Arc<dyn Resolve>,
         query: EndpointQuery,
         branch: ResolutionBranch,
         policy: EndpointFamilies,
         outer_deadline: Option<Instant>,
-        clock: Cl,
     },
     Polling {
-        answers: BranchAnswers<EndpointStream<Cl>>,
+        answers: BranchAnswers<EndpointStream<R>>,
         branch: ResolutionBranch,
         policy: EndpointFamilies,
     },
     Done,
 }
 
-impl<Cl: Clock> BranchProbe<Cl> {
+impl<R: RuntimeCompletion> BranchProbe<R> {
     fn new(
         resolver: Arc<dyn Resolve>,
         query: EndpointQuery,
         branch: ResolutionBranch,
         policy: EndpointFamilies,
         outer_deadline: Option<Instant>,
-        clock: Cl,
     ) -> Self {
         Self::Pending {
             resolver,
@@ -351,13 +317,12 @@ impl<Cl: Clock> BranchProbe<Cl> {
             branch,
             policy,
             outer_deadline,
-            clock,
         }
     }
 }
 
-impl<Cl: Clock> Future for BranchProbe<Cl> {
-    type Output = BranchOutcome<Cl>;
+impl<R: RuntimeCompletion> Future for BranchProbe<R> {
+    type Output = BranchOutcome<R>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         if matches!(*self, Self::Pending { .. }) {
@@ -367,7 +332,6 @@ impl<Cl: Clock> Future for BranchProbe<Cl> {
                 branch,
                 policy,
                 outer_deadline,
-                clock,
             } = mem::replace(&mut *self, Self::Done)
             else {
                 return Poll::Ready(BranchOutcome::Failed(None));
@@ -416,7 +380,6 @@ impl<Cl: Clock> Future for BranchProbe<Cl> {
                 ready: IntoIter::default(),
                 source: Some(EndpointStream::new_with_deadline(
                     resolver.resolve_endpoints(query).kind,
-                    clock,
                     outer_deadline,
                 )),
             };
@@ -488,17 +451,16 @@ pin_project! {
     // the other family or a replacement is still pending. Only a conclusive
     // primary answer cancels the backup. A refresh of an adopted fallback keeps
     // driving the primary.
-    pub(super) struct SelectAnswers<Cl: Clock> {
-        clock: Cl,
+    pub(super) struct SelectAnswers<R: RuntimeCompletion> {
         #[pin]
-        current_probe: Option<BranchProbe<Cl>>,
-        current_stream: Option<SelectedStream<Cl>>,
+        current_probe: Option<BranchProbe<R>>,
+        current_stream: Option<SelectedStream<R>>,
         #[pin]
-        candidate_probe: Option<BranchProbe<Cl>>,
-        replacement: Option<SelectedStream<Cl>>,
+        candidate_probe: Option<BranchProbe<R>>,
+        replacement: Option<SelectedStream<R>>,
         delay_end: Option<Instant>,
         #[pin]
-        delay: Option<Cl::Sleep>,
+        delay: Option<R::Sleep>,
         source: CurrentSource,
         expected_primary_refresh: Option<(EndpointScope, EndpointFamilies)>,
         primary_covered: FamilyCoverage,
@@ -510,7 +472,7 @@ pin_project! {
     }
 }
 
-impl<Cl: Clock> Stream for SelectAnswers<Cl> {
+impl<R: RuntimeCompletion> Stream for SelectAnswers<R> {
     type Item = Result<EndpointAnswer, AioductError>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
@@ -586,7 +548,7 @@ impl<Cl: Clock> Stream for SelectAnswers<Cl> {
                 *this.delay_end = None;
                 this.delay.set(None);
             } else if let Some(delay_end) = *this.delay_end
-                && poll_until(*this.clock, delay_end, this.delay.as_mut(), cx).is_ready()
+                && poll_until::<R>(delay_end, this.delay.as_mut(), cx).is_ready()
             {
                 *this.racing = true;
                 *this.delay_end = None;
@@ -743,7 +705,7 @@ mod tests {
     use std::net::SocketAddr;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use super::FallbackResolver;
     use crate::runtime::{Resolve, ResolvePlan, ResolveRequest, TokioRuntime};
@@ -883,30 +845,40 @@ mod tests {
         assert_eq!(result, vec![addr1, addr2, addr3]);
     }
 
-    #[tokio::test]
-    async fn fallback_resolver_expired_deadline_skips_fallback() {
-        let fallback_calls = Arc::new(AtomicUsize::new(0));
-        let calls = fallback_calls.clone();
-        let primary = |_req: ResolveRequest| async move {
-            tokio::time::sleep(Duration::from_millis(40)).await;
-            Err(io::Error::other("late failure").into())
-        };
-        let fallback = move |_req: ResolveRequest| {
-            calls.fetch_add(1, Ordering::Relaxed);
-            async move { Ok(vec!["10.0.0.9:80".parse().unwrap()]) }
-        };
+    #[test]
+    fn fallback_resolver_expired_deadline_skips_fallback() {
+        use crate::runtime::RuntimeCompletion;
+        use crate::runtime::fake::FakeRuntime;
 
-        let resolver = FallbackResolver::new(primary, fallback);
-        let err = resolver
-            .resolve(
-                ResolveRequest::new("timeout.example", 80)
-                    .with_deadline(Some(Instant::now() + Duration::from_millis(10))),
-            )
-            .drive::<TokioRuntime>()
-            .await
-            .unwrap_err();
-        assert!(matches!(err, AioductError::Timeout));
-        assert_eq!(fallback_calls.load(Ordering::Relaxed), 0);
+        FakeRuntime::enter(|rt| {
+            let start = FakeRuntime::now();
+            let fallback_calls = Arc::new(AtomicUsize::new(0));
+            let calls = fallback_calls.clone();
+            let primary = |_req: ResolveRequest| async move {
+                FakeRuntime::sleep(Duration::from_millis(40)).await;
+                Err(io::Error::other("late failure").into())
+            };
+            let fallback = move |_req: ResolveRequest| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                async move { Ok(vec!["10.0.0.9:80".parse().unwrap()]) }
+            };
+
+            let resolver = FallbackResolver::new(primary, fallback);
+            let err = rt
+                .block_on(
+                    resolver
+                        .resolve(
+                            ResolveRequest::new("timeout.example", 80)
+                                .with_deadline(Some(start + Duration::from_millis(10))),
+                        )
+                        .drive::<FakeRuntime>(),
+                )
+                .unwrap_err();
+            assert!(matches!(err, AioductError::Timeout));
+            assert_eq!(FakeRuntime::now(), start + Duration::from_millis(10));
+            assert_eq!(fallback_calls.load(Ordering::Relaxed), 0);
+            assert_eq!(rt.pending_timers(), 0);
+        });
     }
 
     #[tokio::test]

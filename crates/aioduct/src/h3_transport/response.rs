@@ -633,6 +633,7 @@ impl Receiving {
         &mut self,
         response: http::Response<()>,
         started: Option<std::time::Instant>,
+        now: fn() -> std::time::Instant,
     ) -> Result<Response, AioductError> {
         let Some(body) = self.body.take() else {
             return Err(AioductError::Other(
@@ -644,7 +645,7 @@ impl Receiving {
             http::Response::from_parts(parts, crate::body::box_send_body(body)),
             self.url.clone(),
         );
-        crate::alt_svc::RequestTime::record(started, &mut response);
+        crate::alt_svc::RequestTime::record(started, now, &mut response);
         Ok(response)
     }
 }

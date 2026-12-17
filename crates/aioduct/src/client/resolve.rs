@@ -179,12 +179,13 @@ impl<B> HttpEngineCore<B> {
             //# origin requests all alternatives for that origin to be invalidated
             //# (including those specified in the same response, in case of an
             //# invalid reply containing both "clear" and alternative services).
-            if let Some(entries) = crate::alt_svc::parse_alt_svc_headers(
+            if let Some(entries) = crate::alt_svc::parse_alt_svc_headers_at(
                 headers
                     .get_all(ALT_SVC)
                     .iter()
                     .filter_map(|v| v.to_str().ok()),
                 age,
+                self.alt_svc_cache.now(),
             ) {
                 let origin = crate::pool::PoolOrigin::new(Scheme::HTTPS, authority);
                 //= references/rfc/rfc7838.txt#section-3.1

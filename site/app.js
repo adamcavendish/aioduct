@@ -1,5 +1,5 @@
 import {
-    cargoToml, exampleRuntime, resolveFeatures, selectRuntime, setFeature,
+    cargoToml, configWarning, exampleRuntime, resolveFeatures, selectRuntime, setFeature,
 } from './configurator.mjs';
 
 function updateCargoOutput(features, runtime) {
@@ -9,18 +9,13 @@ function updateCargoOutput(features, runtime) {
 
     copy.textContent = 'Copy';
     copy.disabled = !runtime && !features.includes('wasi-p2');
+    warnings.textContent = configWarning(features);
     if (copy.disabled) {
         output.textContent = '';
-        warnings.textContent = features.includes('wasmtime')
-            ? 'Select Tokio, smol, or compio for the Wasmtime host.'
-            : 'Select a runtime to generate your Cargo.toml.';
         return;
     }
 
     output.textContent = cargoToml(features);
-    warnings.textContent = features.includes('http3') && !features.includes('tokio')
-        ? 'The built-in HTTP/3 transport requires Tokio.'
-        : '';
 }
 
 function updateExample(runtime) {

@@ -523,14 +523,15 @@ impl<T> Scheduler<T> {
         self.lock_state()
     }
 
+    #[cfg(test)]
     pub(in crate::pool) fn set_clock(&self, now: fn() -> Instant) {
         self.lock_state().now = now;
     }
 
-    pub(super) fn new(limits: Limits) -> Self {
+    pub(super) fn new(limits: Limits, now: fn() -> Instant) -> Self {
         Self(Arc::new_cyclic(|_this| {
             Mutex::new(State {
-                now: Instant::now,
+                now,
                 #[cfg(feature = "rustls")]
                 this: _this.clone(),
                 #[cfg(feature = "rustls")]

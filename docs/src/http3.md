@@ -30,9 +30,11 @@ aioduct = { version = "0.2.6", features = ["tokio", "http3", "rustls", "rustls-a
 
 The `http3` feature only selects the QUIC/HTTP/3 transport dependencies. Today HTTP/3 still requires the rustls backend because quinn uses rustls for QUIC TLS; choose exactly one of `rustls-ring` or `rustls-aws-lc-rs`.
 
-The supported built-in HTTP/3 setup currently uses Tokio. Enabling `smol` or
-`compio` alone does not configure a Quinn runtime for HTTP/3. Their native
-HTTP/1.1 and HTTP/2 support is validated separately.
+The supported built-in HTTP/3 setups use `SendMode` runtimes (`tokio` or `smol`),
+selecting Quinn's matching runtime (`quinn::TokioRuntime` for `TokioRuntime`,
+`quinn::SmolRuntime` for `SmolRuntime`) explicitly from the client runtime type
+rather than ambient runtime sniffing. Compio's local client supports HTTP/1.1
+and HTTP/2; its native HTTP/1.1 and HTTP/2 support is validated separately.
 
 ## Endpoint selection
 
@@ -685,10 +687,11 @@ and cannot be repeated after cleanup.
 
 - **Experimental** — the h3 ecosystem is pre-1.0.
 - **No fallback** — when a request requires HTTP/3, a server without QUIC support causes the request to fail. Use Alt-Svc mode or the default (non-h3) client for servers where QUIC support is uncertain.
-- **QUIC runtime** — the built-in HTTP/3 configuration enables Quinn's Tokio
-  driver through the `tokio` feature. Build the client inside a Tokio runtime.
-  The Send builder asks Quinn for its configured runtime. With only aioduct's
-  `smol` feature and no Quinn runtime available, HTTP/3 client setup returns
-  an error. Compio's local client supports HTTP/1.1 and HTTP/2. Forwarded
-  HTTP/3 requests require a configured QUIC endpoint.
+- **QUIC runtime** — `SendMode` clients select Quinn's runtime explicitly from
+  the client runtime type (`TokioRuntime` -> `quinn::TokioRuntime`,
+  `SmolRuntime` -> `quinn::SmolRuntime`, falling back to `quinn::default_runtime()`
+  only for custom `RuntimePoll` runtimes). Shared Tokio endpoints still require
+  a Tokio reactor context when wrapping OS UDP sockets at build time. Compio's
+  local client supports HTTP/1.1 and HTTP/2. Forwarded HTTP/3 requests require
+  a configured QUIC endpoint.
 - **rustls required today** — future TLS backend work may change the available combinations, but current HTTP/3 support composes with rustls provider features.

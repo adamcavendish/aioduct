@@ -15,10 +15,11 @@ pub trait RuntimeCompletion: 'static {
     /// Execution mode associating this runtime with `Send` or thread-local
     /// resolution carriers.
     ///
-    /// Poll-based runtimes (`TokioRuntime`, `SmolRuntime`) set [`SendMode`],
-    /// while thread-local completion runtimes (`CompioRuntime`) set
+    /// Poll-based runtimes (`TokioRuntime`, `SmolRuntime`) set [`SendMode`]
+    /// (requiring a `Send` [`Self::Sleep`] future), while thread-local
+    /// completion runtimes (`CompioRuntime`) set
     /// [`LocalMode`](crate::mode::LocalMode).
-    type Mode: ExecutionMode;
+    type Mode: ExecutionMode + crate::mode::sealed::RuntimeSleepMode<Self::Sleep>;
 
     /// A sleep future returned by the runtime.
     type Sleep: Future<Output = ()>;

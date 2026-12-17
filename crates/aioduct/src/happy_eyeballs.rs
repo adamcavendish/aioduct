@@ -130,16 +130,17 @@ fn interleave<M: Copy + Into<SocketAddr>>(addrs: &[M]) -> Vec<M> {
 /// The native dialing task reports the first poll that actually invoked its
 /// connector. A singleton or the last candidate has no successor to wake.
 pub(crate) struct AttemptStart {
-    now: fn() -> Instant,
+    now: Option<fn() -> Instant>,
     next: Option<futures_channel::oneshot::Sender<Instant>>,
     fallback: Option<futures_channel::oneshot::Sender<Instant>>,
     tcp: Option<PendingTcp>,
 }
 
+#[cfg(test)]
 impl Default for AttemptStart {
     fn default() -> Self {
         Self {
-            now: Instant::now,
+            now: Some(Instant::now),
             next: None,
             fallback: None,
             tcp: None,
@@ -170,10 +171,21 @@ impl PendingTcp {
 }
 
 impl AttemptStart {
+    pub(crate) const fn unobserved() -> Self {
+        Self {
+            now: None,
+            next: None,
+            fallback: None,
+            tcp: None,
+        }
+    }
+
     pub(crate) fn for_runtime<R: RuntimeCompletion>() -> Self {
         Self {
-            now: R::now,
-            ..Self::default()
+            now: Some(R::now),
+            next: None,
+            fallback: None,
+            tcp: None,
         }
     }
 
@@ -198,9 +210,10 @@ impl AttemptStart {
         let (tx, rx) = futures_channel::oneshot::channel();
         (
             Self {
-                now: R::now,
+                now: Some(R::now),
                 next: Some(tx),
-                ..Self::default()
+                fallback: None,
+                tcp: None,
             },
             rx,
         )
@@ -216,11 +229,14 @@ impl AttemptStart {
         rx
     }
 
-    fn record(self, pending: bool) -> (Option<PendingTcp>, fn() -> Instant) {
-        let now = self.now;
+    fn record(self, pending: bool) -> Option<(PendingTcp, fn() -> Instant)> {
         if !self.is_observed() {
-            return (None, now);
+            return None;
         }
+        let Some(now) = self.now else {
+            debug_assert!(false, "observed AttemptStart must carry a runtime clock");
+            return None;
+        };
         let at = now();
         let tcp = self.tcp.filter(|_| pending);
         if let Some(tcp) = &tcp {
@@ -229,14 +245,14 @@ impl AttemptStart {
         for tx in [self.next, self.fallback].into_iter().flatten() {
             let _ = tx.send(at);
         }
-        (tcp, now)
+        tcp.map(|tcp| (tcp, now))
     }
 
     #[cfg(feature = "smol")]
     pub(crate) fn observe_blocking<T>(self, connect: impl FnOnce() -> T) -> T {
-        let (tcp, now) = self.record(true);
+        let tcp = self.record(true);
         let result = connect();
-        if let Some(tcp) = tcp {
+        if let Some((tcp, now)) = tcp {
             let _ = tcp.0.end.set(now());
         }
         result
@@ -257,14 +273,13 @@ impl AttemptStart {
     ) -> F::Output {
         let mut start = Some(start);
         let mut tcp = None;
-        let mut now: fn() -> Instant = Instant::now;
         let mut future = pin!(future);
         poll_fn(|cx| {
             let result = future.as_mut().poll(cx);
             if let Some(take) = start.take() {
-                (tcp, now) = take().record(result.is_pending());
+                tcp = take().record(result.is_pending());
             } else if result.is_ready()
-                && let Some(tcp) = &tcp
+                && let Some((tcp, now)) = &tcp
             {
                 let _ = tcp.0.end.set(now());
             }

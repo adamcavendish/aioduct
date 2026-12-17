@@ -1,9 +1,7 @@
 pub(crate) mod evidence;
 
-use std::any::TypeId;
 use std::future::Future;
 use std::io;
-use std::marker::PhantomData;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -37,21 +35,19 @@ pub type EndpointAnswers =
     Pin<Box<dyn Stream<Item = Result<EndpointAnswer, AioductError>> + Send + 'static>>;
 
 pin_project! {
-    pub(super) struct LimitedStream<Cl: Clock, S> {
-        clock: Cl,
+    pub(super) struct LimitedStream<R: RuntimeCompletion, S> {
         end: Instant,
         delivered: bool,
         #[pin]
         answers: Option<S>,
         #[pin]
-        timer: Option<Cl::Sleep>,
+        timer: Option<R::Sleep>,
     }
 }
 
-impl<Cl: Clock, S> LimitedStream<Cl, S> {
-    pub(super) fn new(clock: Cl, end: Instant, answers: S) -> Self {
+impl<R: RuntimeCompletion, S> LimitedStream<R, S> {
+    pub(super) fn new(end: Instant, answers: S) -> Self {
         Self {
-            clock,
             end,
             delivered: false,
             answers: Some(answers),
@@ -60,9 +56,9 @@ impl<Cl: Clock, S> LimitedStream<Cl, S> {
     }
 }
 
-impl<Cl, S> Stream for LimitedStream<Cl, S>
+impl<R, S> Stream for LimitedStream<R, S>
 where
-    Cl: Clock,
+    R: RuntimeCompletion,
     S: Stream<Item = Result<EndpointAnswer, AioductError>>,
 {
     type Item = Result<EndpointAnswer, AioductError>;
@@ -75,15 +71,15 @@ where
         // Also check after polling: a ready result can cross the deadline
         // without the timer ever having registered a waker.
         let mut expired = true;
-        if this.clock.now() < *this.end {
+        if R::now() < *this.end {
             match answers.poll_next(cx) {
-                Poll::Ready(Some(item)) if this.clock.now() < *this.end => {
+                Poll::Ready(Some(item)) if R::now() < *this.end => {
                     *this.delivered = true;
                     return Poll::Ready(Some(item));
                 }
                 Poll::Ready(None) => expired = false,
                 Poll::Pending
-                    if poll_until(*this.clock, *this.end, this.timer.as_mut(), cx).is_pending() =>
+                    if poll_until::<R>(*this.end, this.timer.as_mut(), cx).is_pending() =>
                 {
                     return Poll::Pending;
                 }
@@ -98,68 +94,12 @@ where
     }
 }
 
-// The deadline and the primary's head start use the same monotonic clock.
-pub(super) trait Clock: Copy + Unpin + 'static {
-    type Mode: crate::mode::ExecutionMode;
-    type Sleep: Future + 'static;
-
-    fn now(self) -> Instant;
-
-    #[must_use = "the deadline cannot wake the caller unless the timer is polled"]
-    fn until(self, end: Instant) -> Self::Sleep;
-
-    #[cfg_attr(not(feature = "dns"), allow(dead_code))]
-    fn runtime_type_id(self) -> TypeId {
-        TypeId::of::<Self>()
-    }
-}
-
-pub(super) fn poll_until<Cl: Clock>(
-    clock: Cl,
+pub(super) fn poll_until<R: RuntimeCompletion>(
     end: Instant,
-    timer: Pin<&mut Option<Cl::Sleep>>,
+    timer: Pin<&mut Option<R::Sleep>>,
     cx: &mut Context<'_>,
 ) -> Poll<()> {
-    poll_until_deadline(
-        || clock.now(),
-        |deadline| clock.until(deadline),
-        end,
-        timer,
-        cx,
-    )
-}
-
-pub(super) struct RuntimeClock<R>(PhantomData<fn() -> R>);
-
-impl<R> Copy for RuntimeClock<R> {}
-
-impl<R> Clone for RuntimeClock<R> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<R: RuntimeCompletion> RuntimeClock<R> {
-    pub(super) const fn new() -> Self {
-        Self(PhantomData)
-    }
-}
-
-impl<R: RuntimeCompletion> Clock for RuntimeClock<R> {
-    type Mode = R::Mode;
-    type Sleep = R::Sleep;
-
-    fn now(self) -> Instant {
-        R::now()
-    }
-
-    fn until(self, end: Instant) -> Self::Sleep {
-        R::sleep_until(end)
-    }
-
-    fn runtime_type_id(self) -> TypeId {
-        TypeId::of::<R>()
-    }
+    poll_until_deadline(R::now, R::sleep_until, end, timer, cx)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

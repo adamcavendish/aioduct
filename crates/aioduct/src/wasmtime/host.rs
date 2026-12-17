@@ -13,8 +13,8 @@ use http_body_util::BodyExt;
 use super::TokioTransportBuilder;
 use super::transport::HostForwardOptions;
 use super::{
-    DeadlineBody, ExactOriginPolicy, RejectionReason, RequestLimitBody, ResponseLimitBody,
-    WasiHostError, WasiHostTransport, map_aioduct_error, map_wasi_body_error,
+    ExactOriginPolicy, RejectionReason, RequestLimitBody, ResponseLimitBody, WasiHostError,
+    WasiHostTransport, map_aioduct_error, map_wasi_body_error,
 };
 
 /// Host-side implementation of Wasmtime's WASI HTTP hooks.
@@ -47,17 +47,18 @@ impl WasiHttpHost {
         // Wasmtime passes unset guest options through to the host hook.
         // Retain the ten-minute defaults previously applied by its P2 handler.
         let default_timeout = Duration::from_secs(600);
+        let now = self.transport.clock_now();
         let connect_timeout = self
             .policy
-            .cap_with_deadline(config.connect_timeout.unwrap_or(default_timeout))?;
+            .cap_with_deadline(config.connect_timeout.unwrap_or(default_timeout), now)?;
         let first_byte_timeout = self
             .policy
-            .cap_with_deadline(config.first_byte_timeout.unwrap_or(default_timeout))?;
+            .cap_with_deadline(config.first_byte_timeout.unwrap_or(default_timeout), now)?;
         let read_timeout = self
             .policy
-            .cap_with_deadline(config.between_bytes_timeout.unwrap_or(default_timeout))?;
+            .cap_with_deadline(config.between_bytes_timeout.unwrap_or(default_timeout), now)?;
 
-        let total_timeout = self.policy.deadline_remaining()?;
+        let total_timeout = self.policy.deadline_remaining(now)?;
         let options = HostForwardOptions {
             upstream: self.policy.origin_uri.clone(),
             timeout: total_timeout,
@@ -71,7 +72,10 @@ impl WasiHttpHost {
             .transport
             .forward_wasi_http(native_request, options)
             .await
-            .map_err(|error| self.policy.map_forward_error(error))?;
+            .map_err(|error| {
+                self.policy
+                    .map_forward_error(error, self.transport.clock_now())
+            })?;
         self.policy
             .check_response_header_limit(response.response.headers())?;
 
@@ -89,8 +93,11 @@ impl WasiHttpHost {
             .boxed_unsync();
         }
         if let Some(deadline) = self.policy.deadline {
-            body = DeadlineBody::new(body, deadline, self.policy.rejection_observer.clone())
-                .boxed_unsync();
+            body = self.transport.apply_response_deadline(
+                body,
+                deadline,
+                self.policy.rejection_observer.clone(),
+            );
         }
 
         Ok(IncomingResponse {

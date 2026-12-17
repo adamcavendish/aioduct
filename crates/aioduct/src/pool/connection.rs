@@ -271,13 +271,15 @@ impl<B> PooledConnection<B> {
     }
 
     /// Wrap an HTTP/1.1 connection.
+    #[cfg(test)]
     pub(crate) fn new_h1(sender: hyper::client::conn::http1::SendRequest<B>) -> Self {
-        Self::new_h1_with_observation(sender, None)
+        Self::new_h1_with_observation(sender, None, Instant::now())
     }
 
     pub(crate) fn new_h1_with_observation(
         sender: hyper::client::conn::http1::SendRequest<B>,
         observation: Option<crate::observer::ConnectionObservationOwner>,
+        created_at: Instant,
     ) -> Self {
         Self {
             conn: HttpConnection::H1(sender),
@@ -292,7 +294,7 @@ impl<B> PooledConnection<B> {
             peer_chain: None,
             #[cfg(all(feature = "rustls", feature = "http3"))]
             alternative_service: false,
-            created_at: Instant::now(),
+            created_at,
             metrics: Arc::new(ConnectionMetrics::new(observation)),
             task_group: None,
             is_multiplex_clone: false,
@@ -307,15 +309,17 @@ impl<B> PooledConnection<B> {
     }
 
     /// Wrap an HTTP/2 connection.
+    #[cfg(test)]
     pub(crate) fn new_h2(
         sender: hyper::client::conn::http2::SendRequest<super::H2Body<B>>,
     ) -> Self {
-        Self::new_h2_with_observation(sender, None)
+        Self::new_h2_with_observation(sender, None, Instant::now())
     }
 
     pub(crate) fn new_h2_with_observation(
         sender: hyper::client::conn::http2::SendRequest<super::H2Body<B>>,
         observation: Option<crate::observer::ConnectionObservationOwner>,
+        created_at: Instant,
     ) -> Self {
         Self {
             conn: HttpConnection::H2(sender),
@@ -330,7 +334,7 @@ impl<B> PooledConnection<B> {
             peer_chain: None,
             #[cfg(all(feature = "rustls", feature = "http3"))]
             alternative_service: false,
-            created_at: Instant::now(),
+            created_at,
             metrics: Arc::new(ConnectionMetrics::new(observation)),
             task_group: None,
             is_multiplex_clone: false,
@@ -348,6 +352,7 @@ impl<B> PooledConnection<B> {
     pub(crate) fn new_h3_with_observation(
         sender: crate::h3_transport::H3Connection,
         observation: Option<crate::observer::ConnectionObservationOwner>,
+        created_at: Instant,
     ) -> Self {
         Self {
             conn: HttpConnection::H3(sender),
@@ -362,7 +367,7 @@ impl<B> PooledConnection<B> {
             peer_chain: None,
             #[cfg(all(feature = "rustls", feature = "http3"))]
             alternative_service: false,
-            created_at: Instant::now(),
+            created_at,
             metrics: Arc::new(ConnectionMetrics::new(observation)),
             task_group: None,
             is_multiplex_clone: false,
@@ -376,6 +381,7 @@ impl<B> PooledConnection<B> {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn with_created_at(mut self, created_at: Instant) -> Self {
         self.created_at = created_at;
         self

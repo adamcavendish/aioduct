@@ -7,12 +7,15 @@
 use std::cell::RefCell;
 use std::future::Future;
 use std::io;
+use std::marker::PhantomData;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+#[cfg(any(feature = "dot", feature = "doh"))]
 use std::pin::Pin;
 #[cfg(all(feature = "doh", any(feature = "compio", test)))]
 use std::rc::Rc;
 #[cfg(feature = "doh")]
 use std::sync::Arc;
+#[cfg(any(feature = "dot", feature = "doh"))]
 use std::task::{Context, Poll};
 use std::time::Instant;
 
@@ -496,26 +499,6 @@ fn zero_length_frame_error() -> ExchangeTransportError {
     }
 }
 
-/// Runtime-independent sleep future backed by `async_io::Timer`.
-pub(super) struct TimerSleep(async_io::Timer);
-
-impl TimerSleep {
-    pub(super) fn at(deadline: Instant) -> Self {
-        Self(async_io::Timer::at(deadline))
-    }
-}
-
-impl Future for TimerSleep {
-    type Output = ();
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        match Pin::new(&mut self.0).poll(cx) {
-            Poll::Ready(_) => Poll::Ready(()),
-            Poll::Pending => Poll::Pending,
-        }
-    }
-}
-
 // ── Tokio adapter ────────────────────────────────────────────────────────────
 
 #[cfg(feature = "tokio")]
@@ -600,18 +583,18 @@ pub(super) struct SmolTransport;
 #[cfg(feature = "smol")]
 impl DnsTransport for SmolTransport {
     type UdpSocket = smol::net::UdpSocket;
-    type Sleep = TimerSleep;
+    type Sleep = crate::runtime::smol_rt::SmolSleep;
     #[cfg(any(feature = "dot", feature = "doh"))]
     type TcpStream = crate::runtime::smol_rt::SmolIo<smol::net::TcpStream>;
     #[cfg(feature = "doh")]
     type H2Exec = SendInlineExecutor;
 
     fn now() -> Instant {
-        Instant::now()
+        <crate::runtime::SmolRuntime as crate::runtime::RuntimeCompletion>::now()
     }
 
     fn sleep_until(deadline: Instant) -> Self::Sleep {
-        TimerSleep::at(deadline)
+        <crate::runtime::SmolRuntime as crate::runtime::RuntimeCompletion>::sleep_until(deadline)
     }
 
     async fn udp_connect(server: SocketAddr) -> io::Result<Self::UdpSocket> {
@@ -679,7 +662,7 @@ pub(super) struct CompioTransport;
 #[cfg(feature = "compio")]
 impl DnsTransport for CompioTransport {
     type UdpSocket = compio_net::UdpSocket;
-    type Sleep = TimerSleep;
+    type Sleep = crate::runtime::compio_rt::CompioSleep;
     #[cfg(any(feature = "dot", feature = "doh"))]
     type TcpStream = crate::runtime::compio_rt::CompioIo<
         compio_runtime::fd::PollFd<compio_net::SocketWithState>,
@@ -688,11 +671,11 @@ impl DnsTransport for CompioTransport {
     type H2Exec = LocalInlineExecutor;
 
     fn now() -> Instant {
-        Instant::now()
+        <crate::runtime::CompioRuntime as crate::runtime::RuntimeCompletion>::now()
     }
 
     fn sleep_until(deadline: Instant) -> Self::Sleep {
-        TimerSleep::at(deadline)
+        <crate::runtime::CompioRuntime as crate::runtime::RuntimeCompletion>::sleep_until(deadline)
     }
 
     async fn udp_connect(server: SocketAddr) -> io::Result<Self::UdpSocket> {
@@ -753,22 +736,22 @@ impl DnsTransport for CompioTransport {
 
 // ── Generic async-io fallback adapter (custom RuntimeCompletion runtimes) ────
 
-pub(super) struct AsyncIoTransport;
+pub(super) struct AsyncIoTransport<R>(PhantomData<fn() -> R>);
 
-impl DnsTransport for AsyncIoTransport {
+impl<R: crate::runtime::RuntimeCompletion> DnsTransport for AsyncIoTransport<R> {
     type UdpSocket = async_io::Async<std::net::UdpSocket>;
-    type Sleep = TimerSleep;
+    type Sleep = R::Sleep;
     #[cfg(any(feature = "dot", feature = "doh"))]
     type TcpStream = AsyncIoTcpStream;
     #[cfg(feature = "doh")]
     type H2Exec = SendInlineExecutor;
 
     fn now() -> Instant {
-        Instant::now()
+        R::now()
     }
 
     fn sleep_until(deadline: Instant) -> Self::Sleep {
-        TimerSleep::at(deadline)
+        R::sleep_until(deadline)
     }
 
     async fn udp_connect(server: SocketAddr) -> io::Result<Self::UdpSocket> {
@@ -883,10 +866,21 @@ async fn async_io_read_exact(
 }
 
 #[cfg(test)]
+pub(super) type TestAsyncIoTransport = AsyncIoTransport<crate::runtime::resolve_plan::TestRuntime>;
+
+#[cfg(test)]
 mod tests {
+    use std::pin::pin;
+    use std::task::{Context, Waker};
     use std::time::Duration;
 
+    use futures_util::{Stream, StreamExt};
+
     use super::*;
+    use crate::dns::{DnsConfig, DnsResolver, LookupSource, NameServer};
+    use crate::endpoint_discovery::types::{EndpointOutcome, EndpointQuery, EndpointSelection};
+    use crate::runtime::fake::{FakeLocalRuntime, FakeRuntime};
+    use crate::runtime::{Resolve, ResolveRequest, RuntimeCompletion};
 
     async fn verify_connected_udp_enforces_four_tuple<T: DnsTransport>(
         local_addr_of: impl Fn(&T::UdpSocket) -> io::Result<SocketAddr>,
@@ -934,11 +928,9 @@ mod tests {
 
     #[test]
     fn async_io_connected_udp_enforces_concrete_local_ip_and_four_tuple() {
-        smol::block_on(
-            verify_connected_udp_enforces_four_tuple::<AsyncIoTransport>(|sock| {
-                sock.get_ref().local_addr()
-            }),
-        );
+        smol::block_on(verify_connected_udp_enforces_four_tuple::<
+            TestAsyncIoTransport,
+        >(|sock| sock.get_ref().local_addr()));
     }
 
     #[test]
@@ -953,14 +945,14 @@ mod tests {
         let peer_addr = peer.local_addr().unwrap();
 
         smol::block_on(async {
-            let client = AsyncIoTransport::udp_connect(peer_addr).await.unwrap();
+            let client = TestAsyncIoTransport::udp_connect(peer_addr).await.unwrap();
             let client_local = client.get_ref().local_addr().unwrap();
             assert!(client_local.is_ipv6());
             assert!(!client_local.ip().is_unspecified());
             assert_eq!(client_local.ip(), Ipv6Addr::LOCALHOST);
             assert_ne!(client_local.port(), 0);
 
-            let (send_res, _) = AsyncIoTransport::udp_send(&client, b"v6ping".to_vec()).await;
+            let (send_res, _) = TestAsyncIoTransport::udp_send(&client, b"v6ping".to_vec()).await;
             assert_eq!(send_res.unwrap(), 6);
 
             let mut peer_buf = [0u8; 32];
@@ -970,7 +962,8 @@ mod tests {
 
             let _ = rogue.send_to(b"rogue", client_local);
             peer.send_to(b"v6pong", client_local).unwrap();
-            let (recv_res, buf) = AsyncIoTransport::udp_recv(&client, Vec::with_capacity(64)).await;
+            let (recv_res, buf) =
+                TestAsyncIoTransport::udp_recv(&client, Vec::with_capacity(64)).await;
             let recv_len = recv_res.unwrap();
             assert_eq!(&buf[..recv_len], b"v6pong");
         });
@@ -1006,11 +999,129 @@ mod tests {
     }
 
     #[test]
-    fn timer_sleep_completes_and_error_mappers_classify_transport_errors() {
-        smol::block_on(async {
-            TimerSleep::at(Instant::now() + Duration::from_millis(2)).await;
+    fn async_io_transport_delegates_clock_and_timer_to_custom_runtime() {
+        FakeRuntime::enter(|rt| {
+            let start = FakeRuntime::now();
+            assert_eq!(AsyncIoTransport::<FakeRuntime>::now(), start);
+
+            let deadline = start + Duration::from_secs(30);
+            let mut sleep = pin!(AsyncIoTransport::<FakeRuntime>::sleep_until(deadline));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(sleep.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(rt.pending_timers(), 1);
+
+            rt.advance(Duration::from_secs(29));
+            assert_eq!(
+                AsyncIoTransport::<FakeRuntime>::now(),
+                start + Duration::from_secs(29)
+            );
+            assert!(sleep.as_mut().poll(&mut cx).is_pending());
+
+            rt.advance(Duration::from_secs(1));
+            assert!(sleep.as_mut().poll(&mut cx).is_ready());
+            assert_eq!(rt.pending_timers(), 0);
         });
 
+        FakeLocalRuntime::enter(|rt| {
+            let start = FakeLocalRuntime::now();
+            assert_eq!(AsyncIoTransport::<FakeLocalRuntime>::now(), start);
+            let deadline = start + Duration::from_secs(12);
+            rt.block_on(AsyncIoTransport::<FakeLocalRuntime>::sleep_until(deadline));
+            assert_eq!(FakeLocalRuntime::now(), deadline);
+        });
+    }
+
+    #[test]
+    fn dns_resolver_driven_on_fake_runtime_uses_fake_clock_and_timer() {
+        // Bind a silent local UDP socket so the resolver sends a query and waits
+        // solely on its internal per-exchange timer (`DnsConfig::with_timeout`).
+        let silent_server = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let server_addr = silent_server.local_addr().unwrap();
+
+        FakeRuntime::enter(|rt| {
+            // Diverge virtual clock far ahead of wall clock so any wall-clock
+            // fallback in `AsyncIoTransport<FakeRuntime>` would fail immediately.
+            rt.advance(Duration::from_secs(60));
+
+            let config = DnsConfig::from_name_servers([NameServer::udp(server_addr)])
+                .with_lookup_order([LookupSource::Dns])
+                .with_timeout(Duration::from_secs(5))
+                .with_attempts(1)
+                .with_cache_max_entries(0);
+            let resolver = DnsResolver::from_config(config);
+
+            // 1. Ordinary `resolve` with `deadline: None` installs zero outer
+            //    `ResolvePlan` timers; the only registered timer must come from
+            //    `AsyncIoTransport<FakeRuntime>`'s 5-second exchange timeout.
+            let resolve_start = FakeRuntime::now();
+            let mut fut = pin!(
+                resolver
+                    .resolve(
+                        ResolveRequest::new("fake-clock.example.test", 443)
+                            .with_address_family(crate::AddressFamily::Ipv4Only),
+                    )
+                    .drive::<FakeRuntime>()
+            );
+
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(fut.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(
+                rt.pending_timers(),
+                1,
+                "DnsResolver on FakeRuntime must arm its exchange timer on FakeRuntime"
+            );
+
+            rt.advance(Duration::from_secs(4));
+            assert!(fut.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(rt.pending_timers(), 1);
+
+            let err = rt.block_on(fut).unwrap_err();
+            assert!(
+                matches!(err, crate::AioductError::Timeout),
+                "expected Timeout from internal 5s DNS timer, got {err:?}"
+            );
+            assert_eq!(FakeRuntime::now(), resolve_start + Duration::from_secs(5));
+            assert_eq!(rt.pending_timers(), 0);
+
+            // 2. Streaming `resolve_endpoints` with `deadline: None` likewise arms
+            //    only the internal DNS exchange timer on `FakeRuntime`.
+            let endpoints_start = FakeRuntime::now();
+            let mut stream = pin!(
+                resolver
+                    .resolve_endpoints(EndpointQuery {
+                        host: "fake-clock-endpoints.example.test".to_owned(),
+                        port: 443,
+                        address_family: crate::AddressFamily::Ipv4Only,
+                        selection: EndpointSelection::Initial,
+                        deadline: None,
+                    })
+                    .drive::<FakeRuntime>()
+            );
+
+            assert!(stream.as_mut().poll_next(&mut cx).is_pending());
+            assert_eq!(rt.pending_timers(), 1);
+
+            rt.advance(Duration::from_secs(4));
+            assert!(stream.as_mut().poll_next(&mut cx).is_pending());
+            assert_eq!(rt.pending_timers(), 1);
+
+            let next_item = rt.block_on(stream.as_mut().next());
+            assert!(
+                matches!(
+                    next_item,
+                    Some(Ok(ref answer))
+                        if matches!(answer.outcome, EndpointOutcome::Failed(crate::AioductError::Timeout))
+                ),
+                "expected Failed(Timeout) answer from internal 5s endpoint discovery DNS timer, got {next_item:?}"
+            );
+            assert!(rt.block_on(stream.as_mut().next()).is_none());
+            assert_eq!(FakeRuntime::now(), endpoints_start + Duration::from_secs(5));
+            assert_eq!(rt.pending_timers(), 0);
+        });
+    }
+
+    #[test]
+    fn error_mappers_classify_transport_errors() {
         let connect_err =
             map_connect_error(io::Error::new(io::ErrorKind::ConnectionRefused, "refused"));
         assert!(matches!(
@@ -1069,7 +1180,7 @@ mod tests {
     #[test]
     fn async_io_tcp_connect_refused_early_eof_and_rst() {
         smol::block_on(async {
-            verify_tcp_connect_refused_and_early_eof::<AsyncIoTransport>().await;
+            verify_tcp_connect_refused_and_early_eof::<TestAsyncIoTransport>().await;
 
             // Peer reads the query frame, then sets SO_LINGER(0) and closes to
             // force TCP RST (`ConnectionReset`) during `async_io_read_exact`.
@@ -1082,7 +1193,7 @@ mod tests {
                 let _ = socket2::SockRef::from(&stream).set_linger(Some(Duration::ZERO));
                 drop(stream);
             });
-            let rst_err = AsyncIoTransport::tcp_exchange(rst_addr, vec![0, 4, 1, 2, 3, 4])
+            let rst_err = TestAsyncIoTransport::tcp_exchange(rst_addr, vec![0, 4, 1, 2, 3, 4])
                 .await
                 .unwrap_err();
             rst_peer.join().unwrap();
@@ -1134,7 +1245,9 @@ mod tests {
             send_res.unwrap();
             let _ = futures_util::future::select(
                 std::pin::pin!(SmolTransport::udp_recv(&sock, Vec::with_capacity(64))),
-                std::pin::pin!(TimerSleep::at(Instant::now() + Duration::from_millis(100))),
+                std::pin::pin!(SmolTransport::sleep_until(
+                    SmolTransport::now() + Duration::from_millis(100)
+                )),
             )
             .await;
         });
@@ -1194,7 +1307,7 @@ mod tests {
         });
 
         smol::block_on(async {
-            let mut stream = AsyncIoTransport::tcp_connect(addr).await.unwrap();
+            let mut stream = TestAsyncIoTransport::tcp_connect(addr).await.unwrap();
             assert!(stream.is_write_vectored());
 
             // Zero-byte poll_read returns Ready(Ok(())) without touching the OS socket.
@@ -1296,7 +1409,7 @@ mod tests {
         let mut total_written = 0usize;
         let mut signaled = false;
         smol::block_on(async {
-            let mut stream = AsyncIoTransport::tcp_connect(addr).await.unwrap();
+            let mut stream = TestAsyncIoTransport::tcp_connect(addr).await.unwrap();
             let _ = socket2::SockRef::from(stream.0.get_ref()).set_send_buffer_size(16 * 1024);
             accepted_rx
                 .recv_timeout(Duration::from_secs(5))

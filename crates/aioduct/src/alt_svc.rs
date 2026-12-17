@@ -16,6 +16,8 @@ use crate::pool::{PoolKey, PoolOrigin};
 #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
 use crate::runtime::RuntimeCompletion;
 #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
+use crate::runtime::time::SleepUntil;
+#[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
 use crate::timeout::race_deadline;
 
 const MAX_ALTERNATIVES: usize = 5000;
@@ -23,25 +25,33 @@ const MAX_ALTERNATIVES: usize = 5000;
 /// Transport dispatch time of the request that produced an advertisement.
 #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
 #[derive(Clone, Copy)]
-pub(crate) struct RequestTime(Instant);
+pub(crate) struct RequestTime {
+    started: Instant,
+    now: fn() -> Instant,
+}
 
 #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
 impl RequestTime {
     pub(crate) async fn measure<E>(
         enabled: bool,
+        now: fn() -> Instant,
         send: impl Future<Output = Result<crate::Response, E>>,
     ) -> Result<crate::Response, E> {
-        let started = enabled.then(Instant::now);
+        let started = enabled.then(now);
         let mut response = send.await?;
-        Self::record(started, &mut response);
+        Self::record(started, now, &mut response);
         Ok(response)
     }
 
-    pub(crate) fn record(started: Option<Instant>, response: &mut crate::Response) {
+    pub(crate) fn record(
+        started: Option<Instant>,
+        now: fn() -> Instant,
+        response: &mut crate::Response,
+    ) {
         if let Some(started) = started
             && response.headers().contains_key(http::header::ALT_SVC)
         {
-            response.extensions_mut().insert(Self(started));
+            response.extensions_mut().insert(Self { started, now });
         }
     }
 
@@ -49,7 +59,9 @@ impl RequestTime {
         response
             .extensions()
             .get::<Self>()
-            .map_or(Duration::ZERO, |time| time.0.elapsed())
+            .map_or(Duration::ZERO, |time| {
+                (time.now)().saturating_duration_since(time.started)
+            })
     }
 }
 
@@ -88,7 +100,7 @@ pub(crate) struct AltSvcEntry {
 
 impl AltSvcEntry {
     fn is_expired(&self, now: Instant) -> bool {
-        now.duration_since(self.recorded_at) >= self.max_age
+        now.saturating_duration_since(self.recorded_at) >= self.max_age
     }
 
     pub fn supports_h3(&self) -> bool {
@@ -100,14 +112,31 @@ impl AltSvcEntry {
 #[derive(Clone)]
 pub(crate) struct AltSvcCache {
     inner: Arc<OnceLock<Mutex<Advertisements>>>,
+    now: fn() -> Instant,
 }
 
 #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
 impl AltSvcCache {
-    pub fn new() -> Self {
+    #[cfg(test)]
+    pub(crate) fn new() -> Self {
+        Self::new_with_clock(Instant::now)
+    }
+
+    pub(crate) fn new_with_clock(now: fn() -> Instant) -> Self {
         Self {
             inner: Arc::default(),
+            now,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_clock(mut self, now: fn() -> Instant) -> Self {
+        self.now = now;
+        self
+    }
+
+    pub(crate) fn now(&self) -> Instant {
+        (self.now)()
     }
 
     pub fn insert(&self, origin: PoolOrigin, entries: VecDeque<AltSvcEntry>) {
@@ -126,7 +155,7 @@ impl AltSvcCache {
             .get()?
             .lock()
             .ok()?
-            .lookup_h3(origin, |e| Some((e.host.clone(), e.port)))
+            .lookup_h3(origin, (self.now)(), |e| Some((e.host.clone(), e.port)))
     }
 
     // The selected route belongs to this request. A reused connection
@@ -158,11 +187,15 @@ impl AltSvcCache {
 
     /// Skip foreign services even when they precede a usable advertisement.
     pub(crate) fn origin_h3_port(&self, origin: &PoolOrigin) -> Option<u16> {
-        self.inner.get()?.lock().ok()?.lookup_h3(origin, |e| {
-            origin
-                .matches_named_service(e.host.as_deref(), e.port)
-                .then_some(e.port)
-        })
+        self.inner
+            .get()?
+            .lock()
+            .ok()?
+            .lookup_h3(origin, (self.now)(), |e| {
+                origin
+                    .matches_named_service(e.host.as_deref(), e.port)
+                    .then_some(e.port)
+            })
     }
 
     fn current_origin_h3<T>(
@@ -172,7 +205,7 @@ impl AltSvcCache {
     ) -> Option<T> {
         let cache = self.inner.get()?.lock().ok()?;
         let services = cache.origins.peek(origin)?;
-        let now = Instant::now();
+        let now = (self.now)();
         let entry = services.entries.iter().find(|e| {
             e.supports_h3()
                 && !e.is_expired(now)
@@ -192,7 +225,7 @@ impl AltSvcCache {
             (event.listen(), entry.recorded_at.checked_add(entry.max_age))
         }) {
             if let Some(until) = until {
-                let timer = R::sleep(until.saturating_duration_since(Instant::now()));
+                let timer = SleepUntil::<R>::new(until);
                 let _ = race_deadline(changed, timer).await;
             } else {
                 changed.await;
@@ -207,7 +240,7 @@ impl AltSvcCache {
         let Some(cache) = self.inner.get().and_then(|cache| cache.lock().ok()) else {
             return !advertised;
         };
-        let now = Instant::now();
+        let now = (self.now)();
         cache
             .origins
             .peek(&key.origin)
@@ -321,11 +354,11 @@ impl Advertisements {
     fn lookup_h3<T>(
         &mut self,
         origin: &PoolOrigin,
+        now: Instant,
         select: impl FnMut(&AltSvcEntry) -> Option<T>,
     ) -> Option<T> {
         let entries = &mut self.origins.peek_mut(origin)?.entries;
         let before = entries.len();
-        let now = Instant::now();
         entries.retain(|e| !e.is_expired(now));
         if entries.len() < before {
             self.count -= before - entries.len();
@@ -359,9 +392,25 @@ pub(crate) fn parse_alt_svc(header_value: &str, age: Duration) -> Option<VecDequ
 ///
 /// Any `clear` element invalidates all alternatives for the origin, including
 /// alternatives advertised elsewhere in the same response.
+#[cfg(any(test, feature = "__fuzz"))]
 pub(crate) fn parse_alt_svc_headers<'a>(
     header_values: impl IntoIterator<Item = &'a str>,
     age: Duration,
+) -> Option<VecDeque<AltSvcEntry>> {
+    parse_alt_svc_headers_at(header_values, age, Instant::now())
+}
+
+/// Combine one or more `Alt-Svc` header field lines using an explicit monotonic
+/// timestamp from the active runtime clock.
+#[cfg(any(
+    test,
+    feature = "__fuzz",
+    all(feature = "http3", feature = "rustls", not(target_arch = "wasm32"))
+))]
+pub(crate) fn parse_alt_svc_headers_at<'a>(
+    header_values: impl IntoIterator<Item = &'a str>,
+    age: Duration,
+    recorded_at: Instant,
 ) -> Option<VecDeque<AltSvcEntry>> {
     let mut entries = VecDeque::new();
     let mut recognized = false;
@@ -376,7 +425,7 @@ pub(crate) fn parse_alt_svc_headers<'a>(
             if trimmed == "clear" {
                 return Some(VecDeque::new());
             }
-            if let Some(mut entry) = parse_single_entry(trimmed) {
+            if let Some(mut entry) = parse_single_entry(trimmed, recorded_at) {
                 recognized = true;
                 //= references/rfc/rfc7838.txt#section-3.1
                 //# When an alternative service is advertised using Alt-Svc, it is
@@ -395,7 +444,12 @@ pub(crate) fn parse_alt_svc_headers<'a>(
     recognized.then_some(entries)
 }
 
-fn parse_single_entry(s: &str) -> Option<AltSvcEntry> {
+#[cfg(any(
+    test,
+    feature = "__fuzz",
+    all(feature = "http3", feature = "rustls", not(target_arch = "wasm32"))
+))]
+fn parse_single_entry(s: &str, recorded_at: Instant) -> Option<AltSvcEntry> {
     let mut parts = split_unquoted(s, ';');
     let proto_authority = parts.next()?.trim();
     let (proto_raw, authority_raw) = proto_authority.split_once('=')?;
@@ -433,7 +487,7 @@ fn parse_single_entry(s: &str) -> Option<AltSvcEntry> {
         host: (!host.is_empty()).then_some(host),
         port,
         max_age,
-        recorded_at: Instant::now(),
+        recorded_at,
     })
 }
 
@@ -1070,5 +1124,196 @@ mod tests {
     fn test_split_entries_escaped_quote_in_value() {
         let entries: Vec<_> = split_unquoted(r#"h3="val\"ue:443", h2=":80""#, ',').collect();
         assert_eq!(entries.len(), 2);
+    }
+
+    #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
+    #[test]
+    fn virtual_clock_controls_alt_svc_cache_expiration_and_request_time() {
+        use crate::pool::PoolKey;
+        use crate::runtime::RuntimeCompletion;
+        use crate::runtime::fake::FakeRuntime;
+
+        FakeRuntime::enter(|rt| {
+            let cache = AltSvcCache::new().with_clock(FakeRuntime::now);
+            let origin = PoolOrigin::new(http::uri::Scheme::HTTPS, &"example.com".parse().unwrap());
+            let entries =
+                parse_alt_svc_headers_at([r#"h3=":8443"; ma=30"#], Duration::ZERO, cache.now())
+                    .unwrap();
+            cache.insert(origin.clone(), entries);
+
+            let mut key = PoolKey::with_hint(
+                http::uri::Scheme::HTTPS,
+                "example.com".parse().unwrap(),
+                crate::pool::ProtocolHint::Http3,
+            );
+            key.h3_endpoint = Some(("example.com".to_owned(), 8443));
+            assert_eq!(cache.lookup_h3(&origin), Some((None, 8443)));
+            assert!(cache.still_selects(&key, true));
+
+            rt.advance(Duration::from_secs(29));
+            assert_eq!(cache.lookup_h3(&origin), Some((None, 8443)));
+            assert!(cache.still_selects(&key, true));
+
+            rt.advance(Duration::from_secs(1));
+            assert!(!cache.still_selects(&key, true));
+            assert_eq!(cache.lookup_h3(&origin), None);
+
+            // RequestTime::measure and RequestTime::delay follow the runtime clock.
+            let response = rt
+                .block_on(RequestTime::measure::<crate::AioductError>(
+                    true,
+                    FakeRuntime::now,
+                    async {
+                        use http_body_util::BodyExt as _;
+                        FakeRuntime::sleep(Duration::from_secs(4)).await;
+                        let body = crate::body::box_send_body(
+                            http_body_util::Empty::new().map_err(|never| match never {}),
+                        );
+                        let mut raw = http::Response::new(body);
+                        raw.headers_mut().insert(
+                            http::header::ALT_SVC,
+                            http::HeaderValue::from_static(r#"h3=":443"; ma=60"#),
+                        );
+                        Ok(crate::Response::from_boxed(
+                            raw,
+                            "https://example.com/".parse().unwrap(),
+                        ))
+                    },
+                ))
+                .unwrap();
+            assert_eq!(RequestTime::delay(&response), Duration::from_secs(4));
+            rt.advance(Duration::from_secs(2));
+            assert_eq!(RequestTime::delay(&response), Duration::from_secs(6));
+        });
+    }
+
+    #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
+    #[test]
+    fn origin_h3_withdrawn_tracks_virtual_clock_and_invalidation() {
+        use std::future::Future;
+        use std::pin::pin;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::{Context, Wake, Waker};
+
+        use crate::runtime::RuntimeCompletion;
+        use crate::runtime::fake::FakeRuntime;
+
+        #[derive(Default)]
+        struct CountingWaker(AtomicUsize);
+
+        impl Wake for CountingWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        FakeRuntime::enter(|rt| {
+            // Offset virtual clock well ahead of wall clock so any accidental
+            // `Instant::now()` read diverges visibly.
+            rt.advance(Duration::from_secs(60));
+
+            let cache = AltSvcCache::new_with_clock(FakeRuntime::now);
+            let authority: http::uri::Authority = "example.com".parse().unwrap();
+            let origin = PoolOrigin::new(http::uri::Scheme::HTTPS, &authority);
+            let wakes = Arc::new(CountingWaker::default());
+            let waker = Waker::from(Arc::clone(&wakes));
+            let mut cx = Context::from_waker(&waker);
+
+            // 1. Single advertisement waits on FakeRuntime until expiry without spinning.
+            let entries =
+                parse_alt_svc_headers_at([r#"h3=":443"; ma=30"#], Duration::ZERO, cache.now())
+                    .unwrap();
+            cache.insert(origin.clone(), entries);
+            assert_eq!(cache.origin_h3_port(&origin), Some(443));
+            assert!(cache.still_advertises_origin_h3(&origin));
+
+            let start = FakeRuntime::now();
+            let mut withdrawn = pin!(cache.origin_h3_withdrawn::<FakeRuntime>(&origin));
+            assert!(withdrawn.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(rt.pending_timers(), 1);
+            assert_eq!(wakes.0.load(Ordering::SeqCst), 0);
+
+            rt.advance(Duration::from_secs(29));
+            assert_eq!(wakes.0.load(Ordering::SeqCst), 0);
+            assert!(withdrawn.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(rt.pending_timers(), 1);
+            assert_eq!(cache.origin_h3_port(&origin), Some(443));
+            assert!(cache.still_advertises_origin_h3(&origin));
+
+            rt.advance(Duration::from_secs(1));
+            assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
+            assert!(withdrawn.as_mut().poll(&mut cx).is_ready());
+            assert_eq!(FakeRuntime::now(), start + Duration::from_secs(30));
+            assert_eq!(rt.pending_timers(), 0);
+            assert!(!cache.still_advertises_origin_h3(&origin));
+            assert_eq!(cache.origin_h3_port(&origin), None);
+
+            // 2. Staggered same-origin advertisements keep waiting until the later
+            //    matching service also expires.
+            let staggered = parse_alt_svc_headers_at(
+                [r#"h3=":443"; ma=10, h3="EXAMPLE.COM:443"; ma=25"#],
+                Duration::ZERO,
+                cache.now(),
+            )
+            .unwrap();
+            cache.insert(origin.clone(), staggered);
+            wakes.0.store(0, Ordering::SeqCst);
+
+            let mut withdrawn = pin!(cache.origin_h3_withdrawn::<FakeRuntime>(&origin));
+            assert!(withdrawn.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(rt.pending_timers(), 1);
+
+            rt.advance(Duration::from_secs(10));
+            assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
+            assert!(withdrawn.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(rt.pending_timers(), 1);
+            assert!(cache.still_advertises_origin_h3(&origin));
+
+            rt.advance(Duration::from_secs(14));
+            assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
+            assert!(withdrawn.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(rt.pending_timers(), 1);
+
+            rt.advance(Duration::from_secs(1));
+            assert_eq!(wakes.0.load(Ordering::SeqCst), 2);
+            assert!(withdrawn.as_mut().poll(&mut cx).is_ready());
+            assert_eq!(rt.pending_timers(), 0);
+            assert!(!cache.still_advertises_origin_h3(&origin));
+
+            // 3. Live 421 invalidation wakes the watcher immediately and drops its timer.
+            let entries =
+                parse_alt_svc_headers_at([r#"h3=":443"; ma=60"#], Duration::ZERO, cache.now())
+                    .unwrap();
+            cache.insert(origin.clone(), entries);
+            wakes.0.store(0, Ordering::SeqCst);
+
+            let mut key = PoolKey::new(http::uri::Scheme::HTTPS, authority.clone());
+            key.select_h3_endpoint(&authority, None);
+            let mut withdrawn = pin!(cache.origin_h3_withdrawn::<FakeRuntime>(&origin));
+            assert!(withdrawn.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(rt.pending_timers(), 1);
+
+            cache.observe_h3_response(&key, true, http::StatusCode::MISDIRECTED_REQUEST);
+            assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
+            assert!(withdrawn.as_mut().poll(&mut cx).is_ready());
+            assert_eq!(rt.pending_timers(), 0);
+            assert_eq!(cache.origin_h3_port(&origin), None);
+
+            // 4. Dropping the watcher cleanly cancels its pending timer.
+            let entries =
+                parse_alt_svc_headers_at([r#"h3=":443"; ma=60"#], Duration::ZERO, cache.now())
+                    .unwrap();
+            cache.insert(origin.clone(), entries);
+            {
+                let mut withdrawn = pin!(cache.origin_h3_withdrawn::<FakeRuntime>(&origin));
+                assert!(withdrawn.as_mut().poll(&mut cx).is_pending());
+                assert_eq!(rt.pending_timers(), 1);
+            }
+            assert_eq!(rt.pending_timers(), 0);
+        });
     }
 }

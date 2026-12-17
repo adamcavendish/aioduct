@@ -105,6 +105,12 @@ pin_project! {
 }
 
 impl<R: RuntimeCompletion> DeadlineSleep<R> {
+    /// Arm an absolute deadline timer for `R::now() + duration`, falling back
+    /// to relative `R::sleep(duration)` if `checked_add` overflows.
+    pub(crate) fn after(duration: Duration) -> Self {
+        Self::new(R::now().checked_add(duration), duration)
+    }
+
     /// Arm an absolute deadline timer when `end` is present, or a relative
     /// sleep of `fallback` when `checked_add` overflowed.
     pub(crate) fn new(end: Option<Instant>, fallback: Duration) -> Self {
@@ -441,6 +447,32 @@ mod tests {
             ));
             let mut cx = Context::from_waker(Waker::noop());
             assert_eq!(race.as_mut().poll(&mut cx), Poll::Ready(None));
+            assert_eq!(rt.pending_timers(), 0);
+        });
+    }
+
+    #[test]
+    fn deadline_sleep_after_tracks_virtual_clock_and_handles_overflow() {
+        FakeRuntime::enter(|rt| {
+            let start = FakeRuntime::now();
+            let mut timer = pin!(DeadlineSleep::<FakeRuntime>::after(Duration::from_secs(3)));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(timer.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(rt.pending_timers(), 1);
+
+            rt.advance(Duration::from_secs(2));
+            assert!(timer.as_mut().poll(&mut cx).is_pending());
+
+            rt.advance(Duration::from_secs(1));
+            assert!(timer.as_mut().poll(&mut cx).is_ready());
+            assert_eq!(FakeRuntime::now(), start + Duration::from_secs(3));
+            assert_eq!(rt.pending_timers(), 0);
+
+            // Overflowing duration falls back cleanly to relative `R::sleep`.
+            {
+                let mut overflowing = pin!(DeadlineSleep::<FakeRuntime>::after(Duration::MAX));
+                assert!(overflowing.as_mut().poll(&mut cx).is_pending());
+            }
             assert_eq!(rt.pending_timers(), 0);
         });
     }

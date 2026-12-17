@@ -1,3 +1,5 @@
+#[cfg(not(target_arch = "wasm32"))]
+use std::any::TypeId;
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
@@ -7,6 +9,27 @@ use http::HeaderMap;
 use http::header::HeaderValue;
 
 use crate::http_field::{directive, split_unquoted};
+
+#[cfg(not(target_arch = "wasm32"))]
+struct WallClock;
+
+struct HstsState {
+    entries: HashMap<String, HstsEntry>,
+    #[cfg(not(target_arch = "wasm32"))]
+    clock_id: TypeId,
+    now: fn() -> Instant,
+}
+
+impl Default for HstsState {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            clock_id: TypeId::of::<WallClock>(),
+            now: Instant::now,
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 struct HstsEntry {
@@ -30,7 +53,7 @@ impl HstsEntry {
 /// `https://`.
 #[derive(Clone, Default)]
 pub struct HstsStore {
-    inner: Arc<Mutex<HashMap<String, HstsEntry>>>,
+    inner: Arc<Mutex<HstsState>>,
 }
 
 impl std::fmt::Debug for HstsStore {
@@ -43,6 +66,35 @@ impl HstsStore {
     /// Create an empty HSTS store.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Bind this shared store and all its clones to runtime `R`'s monotonic
+    /// clock, re-anchoring any pre-existing entries to preserve their remaining
+    /// lifetimes across clock domains.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn bind_clock<R: crate::runtime::RuntimeCompletion>(&self) {
+        let clock_id = TypeId::of::<R>();
+        let Ok(mut state) = self.inner.lock() else {
+            return;
+        };
+        if state.clock_id == clock_id {
+            return;
+        }
+        if !state.entries.is_empty() {
+            let old_now = (state.now)();
+            let new_instant = R::now();
+            state.entries.retain(|_, entry| {
+                let remaining = entry.remaining(old_now);
+                if remaining.is_zero() {
+                    return false;
+                }
+                entry.received = new_instant;
+                entry.max_age = remaining;
+                true
+            });
+        }
+        state.clock_id = clock_id;
+        state.now = R::now;
     }
 
     /// Process a `Strict-Transport-Security` header from a response.
@@ -65,7 +117,7 @@ impl HstsStore {
         if let Some(value) = headers.get("strict-transport-security")
             && let Some((max_age, include_subdomains)) = parse_hsts(value)
         {
-            let Ok(mut store) = self.inner.lock() else {
+            let Ok(mut state) = self.inner.lock() else {
                 return;
             };
             //= references/rfc/rfc6797.txt#section-8.1
@@ -75,24 +127,25 @@ impl HstsStore {
             //# known, or the UA MUST NOT note this HSTS Host if it is not yet
             //# known.
             if max_age.is_zero() {
-                store.remove(&host);
+                state.entries.remove(&host);
             } else {
-                let now = Instant::now();
-                if store.len() >= 1024 && !store.contains_key(&host) {
-                    store.retain(|_, e| !e.remaining(now).is_zero());
-                    if store.len() >= 1024
-                        && let Some(oldest_key) = store
+                let now = (state.now)();
+                if state.entries.len() >= 1024 && !state.entries.contains_key(&host) {
+                    state.entries.retain(|_, e| !e.remaining(now).is_zero());
+                    if state.entries.len() >= 1024
+                        && let Some(oldest_key) = state
+                            .entries
                             .iter()
                             .min_by_key(|(_, e)| e.remaining(now))
                             .map(|(k, _)| k.clone())
                     {
-                        store.remove(&oldest_key);
+                        state.entries.remove(&oldest_key);
                     }
                 }
                 //= references/rfc/rfc6797.txt#section-8.1.1
                 //# The UA MUST NOT modify the expiry time or the includeSubDomains
                 //# directive of any superdomain matched Known HSTS Host.
-                store.insert(
+                state.entries.insert(
                     host,
                     HstsEntry {
                         include_subdomains,
@@ -109,11 +162,11 @@ impl HstsStore {
         let Some(host) = canonical_host(host) else {
             return false;
         };
-        let Ok(store) = self.inner.lock() else {
+        let Ok(state) = self.inner.lock() else {
             return false;
         };
 
-        let now = Instant::now();
+        let now = (state.now)();
         //= references/rfc/rfc6797.txt#section-8.2
         //# Compare the given domain name with the domain name of each of the
         //# UA's unexpired Known HSTS Hosts.  For each Known HSTS Host's
@@ -121,7 +174,7 @@ impl HstsStore {
         //# label-by-label (comparing only labels) using an ASCII case-
         //# insensitive comparison beginning with the rightmost label, and
         //# continuing right-to-left.
-        if let Some(entry) = store.get(&host)
+        if let Some(entry) = state.entries.get(&host)
             && !entry.remaining(now).is_zero()
         {
             return true;
@@ -136,7 +189,7 @@ impl HstsStore {
         let mut domain = host.as_str();
         while let Some(dot_pos) = domain.find('.') {
             domain = &domain[dot_pos + 1..];
-            if let Some(entry) = store.get(domain)
+            if let Some(entry) = state.entries.get(domain)
                 && entry.include_subdomains
                 && !entry.remaining(now).is_zero()
             {
@@ -149,10 +202,10 @@ impl HstsStore {
 
     /// Remove all stored HSTS entries.
     pub fn clear(&self) {
-        let Ok(mut inner) = self.inner.lock() else {
+        let Ok(mut state) = self.inner.lock() else {
             return;
         };
-        inner.clear();
+        state.entries.clear();
     }
 }
 
@@ -362,7 +415,7 @@ mod tests {
             store.store_from_response(host, &headers);
             assert!(!store.should_upgrade(host), "{host}");
         }
-        assert_eq!(store.inner.lock().unwrap().len(), 1);
+        assert_eq!(store.inner.lock().unwrap().entries.len(), 1);
     }
 
     //= references/rfc/rfc6797.txt#section-8.1
@@ -636,7 +689,7 @@ mod tests {
         ] {
             fresh.store_from_response(invalid, &headers);
         }
-        assert!(fresh.inner.lock().unwrap().is_empty());
+        assert!(fresh.inner.lock().unwrap().entries.is_empty());
     }
 
     //= references/rfc/rfc6797.txt#section-8.1
@@ -717,5 +770,73 @@ mod tests {
             s.store_from_response("bad.example", &hsts_headers(bad));
             assert!(!s.should_upgrade("bad.example"), "should reject: {bad}");
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn virtual_clock_controls_hsts_expiration_and_shared_handle_reanchoring() {
+        use crate::runtime::fake::FakeRuntime;
+
+        FakeRuntime::enter(|rt| {
+            // 1. Pre-populated entries inserted on wall clock before `bind_clock`
+            //    survive a large virtual-time offset with preserved remaining TTL,
+            //    while already-expired entries are pruned during re-anchoring.
+            let store = HstsStore::new();
+            store.store_from_response("prepopulated.example", &hsts_headers("max-age=60"));
+            // Insert an already-expired wall-clock entry to verify pruning on re-anchor.
+            {
+                let mut state = store.inner.lock().unwrap();
+                let now = (state.now)();
+                state.entries.insert(
+                    "already-expired.example".to_owned(),
+                    HstsEntry {
+                        include_subdomains: false,
+                        received: now,
+                        max_age: Duration::ZERO,
+                    },
+                );
+            }
+
+            // Diverge virtual clock far ahead of wall clock before binding.
+            rt.advance(Duration::from_secs(600));
+
+            let client_clone = store.clone();
+            client_clone.bind_clock::<FakeRuntime>();
+            // Binding the same runtime a second time is an idempotent no-op.
+            client_clone.bind_clock::<FakeRuntime>();
+
+            assert!(!store.should_upgrade("already-expired.example"));
+            assert!(
+                !store
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .entries
+                    .contains_key("already-expired.example")
+            );
+            assert!(store.should_upgrade("prepopulated.example"));
+            assert!(client_clone.should_upgrade("prepopulated.example"));
+
+            // 2. Entries stored via either cloned handle share the bound virtual clock.
+            client_clone.store_from_response(
+                "example.com",
+                &hsts_headers("max-age=60; includeSubDomains"),
+            );
+            assert!(store.should_upgrade("example.com"));
+            assert!(store.should_upgrade("sub.example.com"));
+            assert!(client_clone.should_upgrade("example.com"));
+
+            rt.advance(Duration::from_secs(58));
+            assert!(store.should_upgrade("prepopulated.example"));
+            assert!(store.should_upgrade("example.com"));
+            assert!(store.should_upgrade("sub.example.com"));
+
+            rt.advance(Duration::from_secs(2));
+            assert!(!store.should_upgrade("prepopulated.example"));
+            assert!(!client_clone.should_upgrade("prepopulated.example"));
+            assert!(!store.should_upgrade("example.com"));
+            assert!(!store.should_upgrade("sub.example.com"));
+            assert!(!client_clone.should_upgrade("example.com"));
+        });
     }
 }

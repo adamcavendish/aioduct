@@ -85,7 +85,7 @@ impl H2PeerSettingsConfirmation {
         let confirmation = async { Ok::<_, crate::error::AioductError>(self.confirmed().await) };
         crate::timeout::Timeout::WithTimeout {
             future: confirmation,
-            sleep: R::sleep(CONFIRMATION_TIMEOUT),
+            sleep: crate::runtime::time::DeadlineSleep::<R>::after(CONFIRMATION_TIMEOUT),
         }
         .await
         .unwrap_or(false)

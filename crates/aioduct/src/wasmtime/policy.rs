@@ -282,11 +282,10 @@ impl ExactOriginPolicy {
         }
     }
 
-    pub(crate) fn deadline_remaining(&self) -> Result<Option<Duration>, ErrorCode> {
+    pub(crate) fn deadline_remaining(&self, now: Instant) -> Result<Option<Duration>, ErrorCode> {
         let Some(deadline) = self.deadline else {
             return Ok(None);
         };
-        let now = Instant::now();
         if deadline <= now {
             self.notify_rejection(RejectionReason::Deadline);
             return Err(ErrorCode::HttpResponseTimeout);
@@ -294,23 +293,27 @@ impl ExactOriginPolicy {
         Ok(Some(deadline.duration_since(now)))
     }
 
-    pub(crate) fn cap_with_deadline(&self, duration: Duration) -> Result<Duration, ErrorCode> {
-        match self.deadline_remaining()? {
+    pub(crate) fn cap_with_deadline(
+        &self,
+        duration: Duration,
+        now: Instant,
+    ) -> Result<Duration, ErrorCode> {
+        match self.deadline_remaining(now)? {
             Some(remaining) => Ok(duration.min(remaining)),
             None => Ok(duration),
         }
     }
 
-    pub(crate) fn map_forward_error(&self, error: crate::AioductError) -> ErrorCode {
-        if self.deadline_expired() && timeout_code_from_aioduct_error(&error).is_some() {
+    pub(crate) fn map_forward_error(&self, error: crate::AioductError, now: Instant) -> ErrorCode {
+        if self.deadline_expired(now) && timeout_code_from_aioduct_error(&error).is_some() {
             self.notify_rejection(RejectionReason::Deadline);
         }
         map_aioduct_error(error)
     }
 
-    pub(crate) fn deadline_expired(&self) -> bool {
+    pub(crate) fn deadline_expired(&self, now: Instant) -> bool {
         match self.deadline {
-            Some(deadline) => Instant::now() >= deadline,
+            Some(deadline) => now >= deadline,
             None => false,
         }
     }

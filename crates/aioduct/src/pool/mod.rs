@@ -972,8 +972,15 @@ impl<B> Clone for ConnectionPool<B> {
 }
 
 impl<B: 'static> ConnectionPool<B> {
-    /// Create a pool with default settings.
+    /// Create a pool with default settings and wall-clock time (tests only).
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
+        Self::new_with_clock(Instant::now)
+    }
+
+    /// Create a pool whose idle expiration, connection lifetimes, scheduler
+    /// membership checks, and background reaper all read monotonic time from `now`.
+    pub(crate) fn new_with_clock(now: fn() -> Instant) -> Self {
         let counters = Arc::new(PoolCounters::new());
         Self {
             has_physical_limit: false,
@@ -983,16 +990,19 @@ impl<B: 'static> ConnectionPool<B> {
             inner: Arc::new_cyclic(|this| {
                 Mutex::new(PoolInner {
                     this: this.clone(),
-                    now: Instant::now,
+                    now,
                     next_expiry: None,
                     counters: counters.clone(),
-                    physical: scheduler::Scheduler::new(scheduler::Limits {
-                        connections: 0,
-                        idle: DEFAULT_MAX_IDLE_PER_HOST,
-                        waiters: 0,
-                        idle_timeout: DEFAULT_IDLE_TIMEOUT,
-                        lifetime: None,
-                    }),
+                    physical: scheduler::Scheduler::new(
+                        scheduler::Limits {
+                            connections: 0,
+                            idle: DEFAULT_MAX_IDLE_PER_HOST,
+                            waiters: 0,
+                            idle_timeout: DEFAULT_IDLE_TIMEOUT,
+                            lifetime: None,
+                        },
+                        now,
+                    ),
                     san_index: HashMap::new(),
                     rejected_aliases: Default::default(),
                     max_idle_per_host: DEFAULT_MAX_IDLE_PER_HOST,
@@ -1012,6 +1022,7 @@ impl<B: 'static> ConnectionPool<B> {
 
     /// Configure the monotonic clock shared by idle expiration, connection
     /// lifetimes, scheduler membership checks, and the background reaper.
+    #[cfg(test)]
     pub(crate) fn with_clock(self, now: fn() -> Instant) -> Self {
         if let Ok(mut inner) = self.inner.lock() {
             inner.now = now;

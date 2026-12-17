@@ -1399,7 +1399,7 @@ where
             crate::observer::NoopAttemptStartObserver,
         );
         #[cfg(all(feature = "http3", feature = "rustls"))]
-        let fut = crate::alt_svc::RequestTime::measure(measure_tcp, fut);
+        let fut = crate::alt_svc::RequestTime::measure(measure_tcp, R::now, fut);
         UploadProgress::watch::<R, _, _>(upload, fut).await
     }
 
@@ -1438,7 +1438,7 @@ where
             crate::observer::NoopAttemptStartObserver,
         );
         #[cfg(all(feature = "http3", feature = "rustls"))]
-        let future = crate::alt_svc::RequestTime::measure(measure_tcp, future);
+        let future = crate::alt_svc::RequestTime::measure(measure_tcp, R::now, future);
         let result = UploadProgress::watch::<R, _, _>(upload, future).await;
         if matches!(result, Err(PooledSendError::Failed(_)))
             && let Some(clock) = first_byte_timeout

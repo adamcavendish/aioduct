@@ -29,9 +29,9 @@ impl<R: RuntimeCompletion, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M>
     ) -> Result<ConnectionPool<M::BoxBody>, AioductError> {
         let exchange_limit = self.pool_exchange_limit()?;
         let pool = if self.no_connection_reuse {
-            ConnectionPool::new().without_connection_reuse()
+            ConnectionPool::new_with_clock(R::now).without_connection_reuse()
         } else {
-            let pool = ConnectionPool::new()
+            let pool = ConnectionPool::new_with_clock(R::now)
                 .with_max_idle_per_host(self.pool_max_idle_connections_per_key)
                 .with_idle_timeout(self.pool_idle_timeout);
             if let Some(max_lifetime) = self.pool_max_lifetime {
@@ -40,8 +40,7 @@ impl<R: RuntimeCompletion, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M>
                 pool
             }
         };
-        pool.with_clock(R::now)
-            .with_max_active_streams_per_connection(exchange_limit)
+        pool.with_max_active_streams_per_connection(exchange_limit)
             .with_max_active_per_host(self.pool_max_connections_per_key)
             .with_tcp_wait(
                 self.pool_wait_timeout,
@@ -230,7 +229,7 @@ where
             let tls = tls
                 .as_ref()
                 .ok_or_else(|| AioductError::Other("HTTP/3 requires TLS".into()))?;
-            Some(crate::h3_transport::Endpoints::new_with(
+            Some(crate::h3_transport::Endpoints::new_with::<R>(
                 tls.config().clone(),
                 self.local_address,
                 self.pool_max_connections_per_key.is_some(),
@@ -287,11 +286,11 @@ where
                 message_signature: self.message_signature,
                 automatic_content_digest: self.automatic_content_digest,
                 cache: self.cache,
-                hsts: self.hsts,
+                hsts: self.hsts.inspect(|store| store.bind_clock::<R>()),
                 h2c_probe_cache: self
                     .h2c_probe_ttl
-                    .map(H2cProbeCache::with_ttl)
-                    .unwrap_or_else(H2cProbeCache::new),
+                    .map(|ttl| H2cProbeCache::with_ttl_and_clock(ttl, R::now))
+                    .unwrap_or_else(|| H2cProbeCache::new_with_clock(R::now)),
                 connection_coalescing: self.connection_coalescing,
                 sensitive_headers: self.sensitive_headers,
                 #[cfg(feature = "rustls")]
@@ -301,7 +300,7 @@ where
                 #[cfg(all(feature = "http3", feature = "rustls"))]
                 prefer_h3: self.prefer_h3,
                 #[cfg(all(feature = "http3", feature = "rustls"))]
-                alt_svc_cache: crate::alt_svc::AltSvcCache::new(),
+                alt_svc_cache: crate::alt_svc::AltSvcCache::new_with_clock(R::now),
             },
             discovery: self
                 .client_side_load_balancing
@@ -442,11 +441,11 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer>
                 message_signature: self.message_signature,
                 automatic_content_digest: self.automatic_content_digest,
                 cache: self.cache,
-                hsts: self.hsts,
+                hsts: self.hsts.inspect(|store| store.bind_clock::<R>()),
                 h2c_probe_cache: self
                     .h2c_probe_ttl
-                    .map(H2cProbeCache::with_ttl)
-                    .unwrap_or_else(H2cProbeCache::new),
+                    .map(|ttl| H2cProbeCache::with_ttl_and_clock(ttl, R::now))
+                    .unwrap_or_else(|| H2cProbeCache::new_with_clock(R::now)),
                 connection_coalescing: false,
                 sensitive_headers: self.sensitive_headers,
                 #[cfg(feature = "rustls")]
@@ -456,7 +455,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer>
                 #[cfg(all(feature = "http3", feature = "rustls"))]
                 prefer_h3: false,
                 #[cfg(all(feature = "http3", feature = "rustls"))]
-                alt_svc_cache: crate::alt_svc::AltSvcCache::new(),
+                alt_svc_cache: crate::alt_svc::AltSvcCache::new_with_clock(R::now),
             },
             discovery,
             h1_returns: Default::default(),
