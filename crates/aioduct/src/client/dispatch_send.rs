@@ -1176,7 +1176,9 @@ where
                         ))
                     }
                 };
-                let result = connection_deadline.run::<R, _, _>(connect_fut).await;
+                let result = connection_deadline
+                    .run::<R, _, _>(std::pin::pin!(connect_fut))
+                    .await;
                 if let Some(establishment) = &establishment {
                     establishment.result(&result);
                 }
