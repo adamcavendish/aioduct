@@ -145,6 +145,30 @@ fn fuzz_structured_connect_response(data: &[u8]) {
         "bare LF CONNECT response was accepted"
     );
 
+    // Leading CRLF or leading whitespace before status-line must be rejected
+    // (RFC 9112 §2.2 leading-CRLF tolerance applies only to server request-lines).
+    for prefix in [&b"\r\n"[..], &b"\r\n\r\n"[..], &b" "[..], &b"\t"[..]] {
+        let mut prefixed = Vec::with_capacity(prefix.len() + head.len());
+        prefixed.extend_from_slice(prefix);
+        prefixed.extend_from_slice(&head);
+        assert!(
+            parse_connect_response(&prefixed).is_err(),
+            "CONNECT response with leading prefix {prefix:?} was accepted"
+        );
+    }
+
+    // Multiple spaces or HTAB between version and status code must be rejected.
+    for bad_sep in [
+        format!("{version}  {status:03} OK\r\n\r\n"),
+        format!("{version}\t{status:03} OK\r\n\r\n"),
+        format!("{version} {status:03}\tOK\r\n\r\n"),
+    ] {
+        assert!(
+            parse_connect_response(bad_sep.as_bytes()).is_err(),
+            "malformed status-line delimiter was accepted: {bad_sep:?}"
+        );
+    }
+
     // Bare CR injected into reason phrase must be rejected.
     let mut bare_cr = format!("{version} {status:03} OK\rBAD\r\n\r\n").into_bytes();
     assert!(

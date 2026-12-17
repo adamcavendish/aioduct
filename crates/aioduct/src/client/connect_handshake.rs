@@ -83,7 +83,14 @@ where
                     "proxy closed connection during CONNECT handshake",
                 )));
             }
-            resp_buf.push(one[0]);
+            let prev = resp_buf.last().copied();
+            let byte = one[0];
+            if (byte == b'\n' && prev != Some(b'\r')) || (prev == Some(b'\r') && byte != b'\n') {
+                return Err(AioductError::Other(
+                    "malformed CONNECT response: lines must use CRLF framing".into(),
+                ));
+            }
+            resp_buf.push(byte);
 
             if resp_buf.len() > MAX_CONNECT_RESPONSE_HEAD {
                 return Err(AioductError::Other("CONNECT response too large".into()));
@@ -133,6 +140,12 @@ where
 }
 
 pub(crate) fn parse_connect_response(response_head: &[u8]) -> Result<u16, AioductError> {
+    //= references/rfc/rfc9112.txt#section-2.2
+    //# A sender MUST NOT generate a bare CR (a CR character not immediately
+    //# followed by LF) within any protocol elements other than the content.
+    //# A recipient of such a bare CR MUST consider that element to be
+    //# invalid or replace each bare CR with SP before processing the element
+    //# or forwarding the message.
     if !response_head.ends_with(b"\r\n\r\n")
         || response_head.iter().enumerate().any(|(index, byte)| {
             (*byte == b'\n' && (index == 0 || response_head[index - 1] != b'\r'))
@@ -144,6 +157,31 @@ pub(crate) fn parse_connect_response(response_head: &[u8]) -> Result<u16, Aioduc
         ));
     }
 
+    //= references/rfc/rfc9112.txt#section-4
+    //# The first line of a response message is the status-line, consisting
+    //# of the protocol version, a space (SP), the status code, and another
+    //# space and ending with an OPTIONAL textual phrase describing the
+    //# status code.
+    //#
+    //#   status-line = HTTP-version SP status-code SP [ reason-phrase ]
+    // Reject leading CRLF, leading whitespace, or any non-HTTP/1.x prefix
+    // before invoking `httparse`: `httparse::Response::parse` calls
+    // `skip_empty_lines`, which RFC 9112 §2.2 permits only for servers reading
+    // a request-line, never for clients reading a response status-line.
+    if !(response_head.starts_with(b"HTTP/1.0 ") || response_head.starts_with(b"HTTP/1.1 ")) {
+        return Err(AioductError::Other(
+            "malformed CONNECT response: status-line must start with HTTP/1.0 or HTTP/1.1 followed by SP"
+                .into(),
+        ));
+    }
+
+    //= references/rfc/rfc9112.txt#section-2.2
+    //# A recipient that receives whitespace between the start-line and the
+    //# first header field MUST either reject the message as invalid or
+    //# consume each whitespace-preceded line without further processing of
+    //# it (i.e., ignore the entire line, along with any subsequent lines
+    //# preceded by whitespace, until a properly formed header field is
+    //# received or the header section is terminated).
     let mut headers = [httparse::EMPTY_HEADER; MAX_CONNECT_RESPONSE_HEADERS];
     let mut response = httparse::Response::new(&mut headers);
     let parsed = response.parse(response_head).map_err(|error| {

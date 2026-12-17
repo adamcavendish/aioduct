@@ -1,6 +1,72 @@
 #[cfg(test)]
 mod tests {
-    use crate::client::connect_handshake::parse_connect_response;
+    use std::future::Future;
+    use std::pin::{Pin, pin};
+    use std::task::{Context, Poll, Waker};
+
+    use crate::client::connect_handshake::{do_connect_handshake, parse_connect_response};
+
+    struct PendingAfterBytesStream {
+        response: Vec<u8>,
+        read_pos: usize,
+        eof_at_end: bool,
+    }
+
+    impl PendingAfterBytesStream {
+        fn new(response: &[u8], eof_at_end: bool) -> Self {
+            Self {
+                response: response.to_vec(),
+                read_pos: 0,
+                eof_at_end,
+            }
+        }
+    }
+
+    impl hyper::rt::Write for PendingAfterBytesStream {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl hyper::rt::Read for PendingAfterBytesStream {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            mut buf: hyper::rt::ReadBufCursor<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            let this = self.get_mut();
+            if this.read_pos < this.response.len() {
+                let remaining = &this.response[this.read_pos..];
+                let to_copy = remaining.len().min(buf.remaining());
+                buf.put_slice(&remaining[..to_copy]);
+                this.read_pos += to_copy;
+                return Poll::Ready(Ok(()));
+            }
+            if this.eof_at_end {
+                Poll::Ready(Ok(()))
+            } else {
+                Poll::Pending
+            }
+        }
+    }
+
+    fn poll_once<F: Future>(future: F) -> Poll<F::Output> {
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        pin!(future).poll(&mut cx)
+    }
 
     #[test]
     fn parses_http10_and_http11_responses() {
@@ -8,25 +74,159 @@ mod tests {
             let response = format!("{version} 200 Connection Established\r\nX-Proxy: yes\r\n\r\n");
             assert_eq!(parse_connect_response(response.as_bytes()).unwrap(), 200);
         }
+        // Empty reason phrase with or without trailing SP, and obs-text in reason phrase.
+        assert_eq!(
+            parse_connect_response(b"HTTP/1.1 200 \r\n\r\n").unwrap(),
+            200
+        );
+        assert_eq!(
+            parse_connect_response(b"HTTP/1.1 200\r\n\r\n").unwrap(),
+            200
+        );
+        assert_eq!(
+            parse_connect_response(b"HTTP/1.1 200 O\xff\xfe\r\n\r\n").unwrap(),
+            200
+        );
     }
 
+    //= references/rfc/rfc9112.txt#section-4
+    //= type=test
+    //# The first line of a response message is the status-line, consisting
+    //# of the protocol version, a space (SP), the status code, and another
+    //# space and ending with an OPTIONAL textual phrase describing the
+    //# status code.
+    //#
+    //#   status-line = HTTP-version SP status-code SP [ reason-phrase ]
+    #[test]
+    fn rejects_leading_crlf_and_malformed_status_line_prefixes() {
+        for response in [
+            // Leading CRLF(s) before status-line (fuzz crash regression):
+            // RFC 9112 §2.2 leading-CRLF tolerance applies only to servers
+            // reading request-lines, never to clients reading status-lines.
+            &b"\r\nHTTP/1.1 200 OK\r\n\r\n"[..],
+            &b"\r\n\r\nHTTP/1.1 200 OK\r\n\r\n"[..],
+            &b"\r\nHTTP/1.0 200 Connection Established\r\n\r\n"[..],
+            &b"\r\nHTTP/1.1 200 O\xff\xfe\r\n\r\n"[..],
+            &b"\r\n\r\n"[..],
+            // Leading whitespace before status-line.
+            &b" HTTP/1.1 200 OK\r\n\r\n"[..],
+            &b"\tHTTP/1.1 200 OK\r\n\r\n"[..],
+            // Malformed version / status-code delimiters and status codes.
+            &b"HTTP/1.1  200 OK\r\n\r\n"[..],
+            &b"HTTP/1.1\t200 OK\r\n\r\n"[..],
+            &b"HTTP/1.1200 OK\r\n\r\n"[..],
+            &b"HTTP/1.1 200\tOK\r\n\r\n"[..],
+            &b"HTTP/1.1 200OK\r\n\r\n"[..],
+            &b"HTTP/1.1 20 OK\r\n\r\n"[..],
+            &b"HTTP/1.1 2000 OK\r\n\r\n"[..],
+            &b"HTTP/1.1 abc Forbidden\r\n\r\n"[..],
+            &b"HTTP/1.1 \xc2\xb200 OK\r\n\r\n"[..],
+            // Unsupported or wrong-case HTTP versions.
+            &b"http/1.1 200 OK\r\n\r\n"[..],
+            &b"HTTP/0.9 200 OK\r\n\r\n"[..],
+            &b"HTTP/1.2 200 OK\r\n\r\n"[..],
+            &b"HTTP/2.0 200 OK\r\n\r\n"[..],
+            &b"ICY/1.1 200 OK\r\n\r\n"[..],
+            // Forbidden CTL bytes in reason-phrase.
+            &b"HTTP/1.1 200 OK\x00\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\x0b\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\x0c\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\x1f\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\x7f\r\n\r\n"[..],
+        ] {
+            assert!(
+                parse_connect_response(response).is_err(),
+                "accepted malformed status-line response: {response:?}",
+            );
+        }
+    }
+
+    //= references/rfc/rfc9112.txt#section-2.2
+    //= type=test
+    //# A sender MUST NOT generate a bare CR (a CR character not immediately
+    //# followed by LF) within any protocol elements other than the content.
+    //# A recipient of such a bare CR MUST consider that element to be
+    //# invalid or replace each bare CR with SP before processing the element
+    //# or forwarding the message.
+    #[test]
+    fn rejects_bare_cr_and_bare_lf_framing() {
+        for response in [
+            &b"HTTP/1.1 200 OK\n\n"[..],
+            &b"\nHTTP/1.1 200 OK\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\rBAD\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nX-Test: a\rb\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nX-Test: 1\n\r\n"[..],
+        ] {
+            assert!(
+                parse_connect_response(response).is_err(),
+                "accepted bare CR/LF response: {response:?}",
+            );
+        }
+    }
+
+    //= references/rfc/rfc9112.txt#section-2.2
+    //= type=test
+    //# A recipient that receives whitespace between the start-line and the
+    //# first header field MUST either reject the message as invalid or
+    //# consume each whitespace-preceded line without further processing of
+    //# it (i.e., ignore the entire line, along with any subsequent lines
+    //# preceded by whitespace, until a properly formed header field is
+    //# received or the header section is terminated).
     #[test]
     fn rejects_malformed_status_and_header_framing() {
         for response in [
             &b""[..],
             &b"garbage\r\n\r\n"[..],
-            &b"HTTP/1.1 abc Forbidden\r\n\r\n"[..],
-            &b"HTTP/1.1 200 OK\n\n"[..],
+            &b"HTTP/1.1 200 OK\r\n X-Test: value\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\n\tX-Test: value\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nX-Test: a\r\n b\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nX-Test: a\r\n\tb\r\n\r\n"[..],
             &b"HTTP/1.1 200 OK\r\ninvalid header\r\n\r\n"[..],
             &b"HTTP/1.1 200 OK\r\nBad Header: value\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nX-Test : value\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nX-Test\t: value\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nX-Test: a\x00b\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nX-Test: a\x7fb\r\n\r\n"[..],
             &b"HTTP/1.1 200 OK\r\nX-Test: value\r\n"[..],
             &b"HTTP/1.1 200 OK\r\n\r\nextra"[..],
+            &b"HTTP/1.1 200 OK\r\n\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\n\r\nHTTP/1.1 200 OK\r\n\r\n"[..],
         ] {
             assert!(
                 parse_connect_response(response).is_err(),
                 "accepted malformed response: {:?}",
                 String::from_utf8_lossy(response)
             );
+        }
+    }
+
+    #[test]
+    fn do_connect_handshake_rejects_leading_crlf_and_bare_line_endings_without_hanging() {
+        let proxy = crate::proxy::ProxyConfig::http("http://proxy:8080").unwrap();
+
+        for malformed in [
+            &b"\r\nHTTP/1.1 200 OK\r\n\r\n"[..],
+            &b"\r\n\r\nHTTP/1.1 200 OK\r\n\r\n"[..],
+            &b"HTTP/1.1 100 Continue\r\n\r\n\r\nHTTP/1.1 200 OK\r\n\r\n"[..],
+            // Stalled peers that send bare LF/CR without closing must fail immediately.
+            &b"HTTP/1.1 200 OK\n\n"[..],
+            &b"HTTP/1.1 200 OK\rBAD"[..],
+        ] {
+            let stream = PendingAfterBytesStream::new(malformed, false);
+            let outcome = poll_once(do_connect_handshake(
+                stream,
+                &proxy,
+                "target.example.com:443",
+            ));
+            match outcome {
+                Poll::Ready(Err(_)) => {}
+                Poll::Ready(Ok(_)) => {
+                    panic!("accepted malformed CONNECT handshake bytes: {malformed:?}")
+                }
+                Poll::Pending => {
+                    panic!("CONNECT handshake stalled on malformed bytes: {malformed:?}")
+                }
+            }
         }
     }
 }
