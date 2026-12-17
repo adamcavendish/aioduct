@@ -14,10 +14,11 @@ pub(crate) enum TimerKind {
     Persist = 4,
     Keepalive = 5,
     FinWait2 = 6,
+    Pacing = 7,
 }
 
 impl TimerKind {
-    pub(crate) const COUNT: usize = 7;
+    pub(crate) const COUNT: usize = 8;
 }
 
 /// Zero-allocation per-connection timer bank (`O(1)` arm, cancel, and earliest deadline).
@@ -54,7 +55,7 @@ impl ConnTimers {
         false
     }
 
-    /// Return the earliest armed deadline across all 7 timer slots.
+    /// Return the earliest armed deadline across all 8 timer slots.
     pub(crate) fn earliest(&self) -> Option<u64> {
         self.deadlines.into_iter().flatten().min()
     }

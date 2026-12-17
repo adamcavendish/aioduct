@@ -3,18 +3,18 @@ use std::net::Ipv4Addr;
 use std::sync::Arc;
 
 use crate::device::OffloadCaps;
-use crate::tcp::cc::CongestionControl;
+use crate::tcp::cc::{CongestionControl, EcnAckFeedback};
 use crate::tcp::reass::ReassemblyQueue;
 use crate::tcp::rtx::{AckInput, RecordFin, RetransmitQueue, SentSegment};
 use crate::tcp::seq::{SeqNum, now_ns_to_ts_ms, ts_lt};
 use crate::tcp::socket::{
     KeepaliveParams, ListenerShared, RxWindowState, TcpSocketShared, TxPullOutcome,
 };
-use crate::tcp::table::{TcpConfig, TcpTuple};
+use crate::tcp::table::{EcnMode, TcpConfig, TcpTuple};
 use crate::tcp::timer::{ConnTimers, TimerKind};
 use crate::wire::{
-    IPV4_MIN_HDR_LEN, TCP_ACK, TCP_FIN, TCP_MAX_HDR_LEN, TCP_MIN_HDR_LEN, TCP_PSH, TCP_RST,
-    TCP_SYN, TcpOptions, TcpSegment,
+    EcnCodepoint, IPV4_MIN_HDR_LEN, TCP_ACK, TCP_CWR, TCP_ECE, TCP_FIN, TCP_MAX_HDR_LEN,
+    TCP_MIN_HDR_LEN, TCP_PSH, TCP_RST, TCP_SYN, TcpOptions, TcpSegment,
 };
 
 /// Maximum Persist zero-window probe interval (60 seconds).
@@ -42,34 +42,43 @@ enum AckClear {
 struct AckSegMeta {
     seq: SeqNum,
     flags: u8,
+    ecn: Option<EcnCodepoint>,
     sack: SackPolicy,
     tso_segsz: u16,
     ack_clear: AckClear,
 }
 
-/// Active loss-recovery episode state (RFC 6675 §5 / RFC 9438 §4.8).
+/// Active loss or ECN congestion-reduction episode state (RFC 6675 §5 / RFC 3168 §6.1.2 / RFC 9438 §4.8).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RecoveryState {
     None,
     /// Fast recovery entered via RACK/SACK/TLP loss: `cwnd` stays frozen until `SEG.ACK >= recover`.
     Fast(SeqNum),
+    /// ECN congestion window reduction window (CWR): further ECN reductions are suppressed
+    /// until `SEG.ACK > recover` and ECE-bearing ACKs do not grow `cwnd` (RFC 3168 §6.1.2),
+    /// while non-ECE ACKs resume normal growth (RFC 8257 §3.4) and TSO/TLP remain enabled.
+    Ecn(SeqNum),
     /// RTO recovery: `recover` prevents re-entering fast recovery while `cwnd` slow-starts up to `ssthresh`.
     Rto(SeqNum),
 }
 
 impl RecoveryState {
-    fn is_active(self) -> bool {
-        !matches!(self, Self::None)
+    fn is_loss_recovery(self) -> bool {
+        matches!(self, Self::Fast(_) | Self::Rto(_))
     }
 
-    fn is_fast(self) -> bool {
-        matches!(self, Self::Fast(_))
+    fn suppresses_cwnd_growth(self, has_ece: bool) -> bool {
+        match self {
+            Self::Fast(_) => true,
+            Self::Ecn(_) => has_ece,
+            Self::None | Self::Rto(_) => false,
+        }
     }
 
     fn end_seq(self) -> Option<SeqNum> {
         match self {
             Self::None => None,
-            Self::Fast(seq) | Self::Rto(seq) => Some(seq),
+            Self::Fast(seq) | Self::Ecn(seq) | Self::Rto(seq) => Some(seq),
         }
     }
 }
@@ -171,6 +180,7 @@ pub(crate) struct OutboundTcpSegment {
     pub(crate) ack: u32,
     pub(crate) flags: u8,
     pub(crate) window: u16,
+    pub(crate) ecn: Option<EcnCodepoint>,
     pub(crate) options: TcpOptions,
     pub(crate) payload: Vec<u8>,
     pub(crate) tso_segsz: u16,
@@ -184,7 +194,7 @@ pub(crate) struct TcbStart {
     pub(crate) local_mtu: u16,
 }
 
-/// Pure safe Rust RFC 9293 / 7323 / 2018 / 2883 / 8985 / 9438 TCP Control Block.
+/// Pure safe Rust RFC 9293 / 7323 / 2018 / 2883 / 3168 / 8257 / 8985 / 9438 TCP Control Block.
 pub(crate) struct Tcb {
     pub(crate) tuple: TcpTuple,
     pub(crate) state: TcpState,
@@ -237,8 +247,23 @@ pub(crate) struct Tcb {
     in_order_unacked_segs: u8,
     /// Remaining initial slow-start segments using 2-segment quick-ACK cadence (RFC 5681 §4.2).
     quickack_remaining: u8,
-    /// Active loss recovery state (`recover` per RFC 6675 / RFC 8985 / RFC 9438).
+    /// Active loss/ECN recovery state (`recover` per RFC 6675 / RFC 3168 / RFC 8985 / RFC 9438).
     recovery: RecoveryState,
+
+    // RFC 3168 / RFC 8257 ECN state.
+    ecn_mode: EcnMode,
+    ecn_enabled: bool,
+    /// RFC 3168 ECE latch or RFC 8257 §3.2 `DCTCP.CE` receive state.
+    ecn_ce_echo: bool,
+    /// RFC 3168 §6.1.2: set `CWR` on the next newly transmitted data segment.
+    cwr_pending: bool,
+    /// RFC 8257 §3.3 `DCTCP.WindowEnd` sequence boundary for EWMA `alpha` updates.
+    ecn_window_end: Option<SeqNum>,
+    /// RFC 3168 §6.1.2 / RFC 9438 §4.6 exponential backoff exponent for persistent ECE at 1 SMSS.
+    ecn_backoff_shift: u8,
+
+    /// Earliest monotonic timestamp at which the next paced data segment may leave the wire.
+    pacing_next_tx_ns: u64,
 
     /// Retransmission queue + RTT/RTO + RACK-TLP tracker.
     pub(crate) rtx: RetransmitQueue,
@@ -320,6 +345,13 @@ impl Tcb {
             in_order_unacked_segs: 0,
             quickack_remaining: INITIAL_QUICKACK_SEGS,
             recovery: RecoveryState::None,
+            ecn_mode: config.ecn_mode,
+            ecn_enabled: false,
+            ecn_ce_echo: false,
+            cwr_pending: false,
+            ecn_window_end: None,
+            ecn_backoff_shift: 0,
+            pacing_next_tx_ns: 0,
             rtx,
             reass: ReassemblyQueue::new(config.max_ooo_bytes),
             cc: config.make_cc(u32::from(local_mss), max_cwnd),
@@ -364,6 +396,8 @@ impl Tcb {
             Some((ts_val, _)) => (true, ts_val),
             None => (false, 0),
         };
+        let peer_ecn_setup = (syn.flags & (TCP_ECE | TCP_CWR)) == (TCP_ECE | TCP_CWR);
+        let ecn_enabled = config.ecn_mode != EcnMode::Disabled && peer_ecn_setup;
 
         let max_cwnd = config.tx_buffer_bytes.min(u32::MAX as usize) as u32;
         let payload_mss = usize::from(eff_mss)
@@ -410,6 +444,13 @@ impl Tcb {
             in_order_unacked_segs: 0,
             quickack_remaining: INITIAL_QUICKACK_SEGS,
             recovery: RecoveryState::None,
+            ecn_mode: config.ecn_mode,
+            ecn_enabled,
+            ecn_ce_echo: false,
+            cwr_pending: false,
+            ecn_window_end: None,
+            ecn_backoff_shift: 0,
+            pacing_next_tx_ns: 0,
             rtx,
             reass: ReassemblyQueue::new(config.max_ooo_bytes),
             cc: config.make_cc(payload_mss, max_cwnd),
@@ -445,6 +486,11 @@ impl Tcb {
 
     pub(crate) fn ooo_bytes(&self) -> usize {
         self.reass.buffered_bytes()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ecn_enabled(&self) -> bool {
+        self.ecn_enabled
     }
 
     /// Arm a deferred initial SYN RTO timer with the live monotonic timestamp.
@@ -544,14 +590,19 @@ impl Tcb {
             self.in_order_unacked_segs = 0;
             self.timers.cancel(TimerKind::DelayedAck);
         }
+        let mut flags = meta.flags;
+        if self.ecn_enabled && self.ecn_ce_echo && (flags & TCP_ACK) != 0 {
+            flags |= TCP_ECE;
+        }
         out.push(OutboundTcpSegment {
             dst_ip: *self.tuple.remote.ip(),
             src_port: self.tuple.local_port,
             dst_port: self.tuple.remote.port(),
             seq: meta.seq.0,
             ack: self.rcv_nxt.0,
-            flags: meta.flags,
+            flags,
             window: raw_wnd,
+            ecn: meta.ecn,
             options: opts,
             payload,
             tso_segsz: meta.tso_segsz,
@@ -596,14 +647,24 @@ impl Tcb {
             timestamps: Some((now_ns_to_ts_ms(now_ns), 0)),
             ..TcpOptions::default()
         };
+        // RFC 3168 §6.1.1: ECN-setup SYN sets ECE + CWR.
+        // RFC 8257 §3.6: DCTCP MAY/SHOULD set ECT(0) on SYN packets.
+        let flags = TCP_SYN
+            | if self.ecn_mode != EcnMode::Disabled {
+                TCP_ECE | TCP_CWR
+            } else {
+                0
+            };
+        let ecn = (self.ecn_mode == EcnMode::Dctcp).then_some(EcnCodepoint::Ect0);
         out.push(OutboundTcpSegment {
             dst_ip: *self.tuple.remote.ip(),
             src_port: self.tuple.local_port,
             dst_port: self.tuple.remote.port(),
             seq: seq.0,
             ack: 0,
-            flags: TCP_SYN,
+            flags,
             window: raw_wnd,
+            ecn,
             options: opts,
             payload: Vec::new(),
             tso_segsz: 0,
@@ -622,14 +683,19 @@ impl Tcb {
             ..TcpOptions::default()
         };
         self.last_ack_sent = self.rcv_nxt;
+        // RFC 3168 §6.1.1 & §6.1.1.2: ECN-setup SYN-ACK sets ECE ONLY (never CWR).
+        let flags = TCP_SYN | TCP_ACK | if self.ecn_enabled { TCP_ECE } else { 0 };
+        let ecn =
+            (self.ecn_enabled && self.ecn_mode == EcnMode::Dctcp).then_some(EcnCodepoint::Ect0);
         out.push(OutboundTcpSegment {
             dst_ip: *self.tuple.remote.ip(),
             src_port: self.tuple.local_port,
             dst_port: self.tuple.remote.port(),
             seq: seq.0,
             ack: self.rcv_nxt.0,
-            flags: TCP_SYN | TCP_ACK,
+            flags,
             window: raw_wnd,
+            ecn,
             options: opts,
             payload: Vec::new(),
             tso_segsz: 0,
@@ -637,10 +703,12 @@ impl Tcb {
     }
 
     fn emit_ack(&mut self, now_ns: u64, out: &mut Vec<OutboundTcpSegment>) {
+        // RFC 3168 §6.1.4: pure ACKs MUST carry Not-ECT.
         self.push_ack_segment(
             AckSegMeta {
                 seq: self.rtx.snd_nxt,
                 flags: TCP_ACK,
+                ecn: None,
                 sack: SackPolicy::Include,
                 tso_segsz: 0,
                 ack_clear: AckClear::Clear,
@@ -670,10 +738,12 @@ impl Tcb {
         let flags = TCP_ACK
             | if seg.is_fin { TCP_FIN } else { 0 }
             | if !payload.is_empty() { TCP_PSH } else { 0 };
+        // RFC 3168 §6.1.5: retransmitted packets MUST NOT set ECT or CWR.
         self.push_ack_segment(
             AckSegMeta {
                 seq: seg.seq,
                 flags,
+                ecn: None,
                 sack: SackPolicy::Include,
                 tso_segsz: 0,
                 ack_clear: AckClear::Clear,
@@ -686,10 +756,12 @@ impl Tcb {
 
     /// Emit a 0-length probe at `SND.UNA - 1` (shared by Persist ZWP and Keepalive per RFC 9293).
     fn emit_zero_window_probe(&mut self, now_ns: u64, out: &mut Vec<OutboundTcpSegment>) {
+        // RFC 3168 §6.1.4/§6.1.5: probes carry Not-ECT.
         self.push_ack_segment(
             AckSegMeta {
                 seq: self.rtx.snd_una.wrapping_sub(1),
                 flags: TCP_ACK,
+                ecn: None,
                 sack: SackPolicy::Omit,
                 tso_segsz: 0,
                 ack_clear: AckClear::Keep,
@@ -713,6 +785,9 @@ impl Tcb {
             ack: ack_num,
             flags,
             window: 0,
+            // RFC 8257 §3.6: DCTCP marks ECT(0) on RST; RFC 3168 leaves RST Not-ECT.
+            ecn: (self.ecn_enabled && self.ecn_mode == EcnMode::Dctcp)
+                .then_some(EcnCodepoint::Ect0),
             options: TcpOptions::default(),
             payload: Vec::new(),
             tso_segsz: 0,
@@ -743,6 +818,7 @@ impl Tcb {
     pub(crate) fn on_segment(
         &mut self,
         seg: &TcpSegment<'_>,
+        ip_ecn: Option<EcnCodepoint>,
         now_ns: u64,
         worker_ooo_avail: usize,
         stage: &mut RxBatchStage,
@@ -773,7 +849,7 @@ impl Tcb {
                 }
                 false
             }
-            _ => self.on_segment_synchronized(seg, now_ns, worker_ooo_avail, stage, out),
+            _ => self.on_segment_synchronized(seg, ip_ecn, now_ns, worker_ooo_avail, stage, out),
         }
     }
 
@@ -833,13 +909,21 @@ impl Tcb {
         self.recovery = RecoveryState::None;
 
         if has_ack {
-            let _ = self.rtx.on_ack(AckInput {
+            // RFC 3168 §6.1.1 & §6.1.1.2: ECN is negotiated iff SYN-ACK has ECE=1 and CWR=0.
+            self.ecn_enabled = self.ecn_mode != EcnMode::Disabled
+                && (seg.flags & TCP_ECE) != 0
+                && (seg.flags & TCP_CWR) == 0;
+            let ack_out = self.rtx.on_ack(AckInput {
                 ack: seg_ack,
                 sack_blocks: &[],
                 ts_rtt_ns: None,
                 now_ns,
                 is_pure_dupack: false,
             });
+            if let Some(rtt) = ack_out.rtt_sample_ns {
+                self.cc.on_rtt_sample(rtt, now_ns);
+            }
+            self.ecn_window_end = self.ecn_enabled.then_some(self.rtx.snd_nxt);
             self.timers.cancel(TimerKind::Retransmit);
             self.state = TcpState::Established;
             self.emit_ack(now_ns, out);
@@ -850,7 +934,9 @@ impl Tcb {
             }
             true
         } else {
-            // Simultaneous open (RFC 9293 §3.10.7.3).
+            // Simultaneous open (RFC 9293 §3.10.7.3): peer SYN must carry ECE + CWR for ECN.
+            self.ecn_enabled = self.ecn_mode != EcnMode::Disabled
+                && (seg.flags & (TCP_ECE | TCP_CWR)) == (TCP_ECE | TCP_CWR);
             self.state = TcpState::SynReceived;
             self.emit_syn_ack(self.rtx.snd_una, now_ns, out);
             self.timers.arm(
@@ -864,6 +950,7 @@ impl Tcb {
     fn on_segment_synchronized(
         &mut self,
         seg: &TcpSegment<'_>,
+        ip_ecn: Option<EcnCodepoint>,
         now_ns: u64,
         worker_ooo_avail: usize,
         stage: &mut RxBatchStage,
@@ -934,15 +1021,22 @@ impl Tcb {
                 self.ts_enabled = true;
                 self.ts_recent = ts_val;
             }
-            let _ = self.rtx.on_ack(AckInput {
+            if (seg.flags & TCP_ECE) == 0 || (seg.flags & TCP_CWR) != 0 {
+                self.ecn_enabled = false;
+            }
+            let ack_out = self.rtx.on_ack(AckInput {
                 ack: seg_ack,
                 sack_blocks: &[],
                 ts_rtt_ns: None,
                 now_ns,
                 is_pure_dupack: false,
             });
+            if let Some(rtt) = ack_out.rtt_sample_ns {
+                self.cc.on_rtt_sample(rtt, now_ns);
+            }
             self.timers.cancel(TimerKind::Retransmit);
             self.state = TcpState::Established;
+            self.ecn_window_end = self.ecn_enabled.then_some(self.rtx.snd_nxt);
             // RFC 7323 §2.2: SYN-ACK window is unscaled.
             self.snd_wnd = u32::from(seg.window);
             self.max_snd_wnd = self.max_snd_wnd.max(self.snd_wnd);
@@ -962,6 +1056,10 @@ impl Tcb {
             && !has_rst
             && seg_seq == self.rcv_nxt.wrapping_sub(1)
         {
+            // RFC 3168 §6.1.1.1: downgrade if peer falls back to a non-ECN-setup SYN.
+            if (seg.flags & (TCP_ECE | TCP_CWR)) != (TCP_ECE | TCP_CWR) {
+                self.ecn_enabled = false;
+            }
             if self.ts_enabled
                 && let Some((ts_val, _)) = seg.options.timestamps
                 && !ts_lt(ts_val, self.ts_recent)
@@ -1126,8 +1224,12 @@ impl Tcb {
         });
 
         if completing_syn_rcvd {
+            if let Some(rtt) = ack_out.rtt_sample_ns {
+                self.cc.on_rtt_sample(rtt, now_ns);
+            }
             self.timers.cancel(TimerKind::Retransmit);
             self.state = TcpState::Established;
+            self.ecn_window_end = self.ecn_enabled.then_some(self.rtx.snd_nxt);
             self.shared.mark_connected();
             if let Some(listener) = self.listener.take()
                 && !listener.push_accepted(Arc::clone(&self.shared))
@@ -1151,12 +1253,30 @@ impl Tcb {
             self.enter_loss_recovery(now_ns);
         }
 
-        // Exit loss recovery on any advancing ACK reaching `recover` (including SYN/FIN ACKs).
-        if let Some(rec) = self.recovery.end_seq()
-            && seg_ack.ge(rec)
-        {
-            self.recovery = RecoveryState::None;
-            self.rtx.on_recovery_exit();
+        // Exit recovery when an advancing ACK passes the recovery boundary:
+        // - Loss recovery (`Fast`/`Rto`) exits on `SEG.ACK >= rec` and notifies RACK (RFC 8985 §6.2).
+        //   When ECN is enabled and `SEG.ACK == rec`, retain an ECN suppression barrier at `rec` so
+        //   pre-CWR `ECE=1` on the recovery-completing ACK (including TLP repair at `SEG.ACK == SND.NXT`)
+        //   cannot trigger a second congestion cut in the same window (RFC 3168 §6.1.2).
+        // - ECN recovery exits strictly on `SEG.ACK > rec` (RFC 3168 §6.1.2 / RFC 8257 §3.3 step 4)
+        //   because the last pre-CWR ACK carries `SEG.ACK == rec` with `ECE=1`.
+        match self.recovery {
+            RecoveryState::None => {}
+            RecoveryState::Fast(rec) | RecoveryState::Rto(rec) => {
+                if seg_ack.ge(rec) {
+                    self.rtx.on_recovery_exit();
+                    self.recovery = if self.ecn_enabled && seg_ack == rec {
+                        RecoveryState::Ecn(rec)
+                    } else {
+                        RecoveryState::None
+                    };
+                }
+            }
+            RecoveryState::Ecn(rec) => {
+                if seg_ack.gt(rec) {
+                    self.recovery = RecoveryState::None;
+                }
+            }
         }
 
         // Enter loss recovery BEFORE growing cwnd or re-arming TLP when this ACK detected new loss
@@ -1166,14 +1286,27 @@ impl Tcb {
             schedule_tx = true;
         }
 
-        // RFC 5681 §3.1: credit each newly delivered byte ONCE (unsacked cumACK + newly SACKed).
-        // Fast recovery freezes cwnd until `recover` is ACKed; RTO recovery slow-starts up to ssthresh.
+        // RFC 3168 §6.1.2 / RFC 8257 §3.3: deliver per-ACK ECN feedback to congestion control
+        // before regular `on_ack` growth so DCTCP updates `alpha` on every window and ECE
+        // cuts cwnd at most once per window of data.
+        let has_ece = (seg.flags & TCP_ECE) != 0;
+        self.process_ecn_ack_feedback(
+            seg_ack,
+            has_ece,
+            ack_out.newly_acked_payload,
+            ack_out.rtt_sample_ns,
+            now_ns,
+        );
+
+        // RFC 5681 §3.1 / RFC 3168 §6.1.2 / RFC 8257 §3.4: credit each newly delivered byte ONCE
+        // (unsacked cumACK + newly SACKed). Fast recovery freezes cwnd until `recover` is ACKed;
+        // ECN recovery suppresses growth only on ECE-bearing ACKs while non-ECE ACKs grow normally.
         let cc_progress_bytes = ack_out
             .newly_acked_unsacked
             .saturating_add(ack_out.newly_sacked_bytes);
         if ack_out.newly_acked_payload > 0 || ack_out.newly_sacked_bytes > 0 {
             schedule_tx = true;
-            if !self.recovery.is_fast() && cc_progress_bytes > 0 {
+            if !self.recovery.suppresses_cwnd_growth(has_ece) && cc_progress_bytes > 0 {
                 self.cc
                     .on_ack(cc_progress_bytes, ack_out.rtt_sample_ns, now_ns);
             }
@@ -1189,7 +1322,7 @@ impl Tcb {
                 TimerKind::Retransmit,
                 now_ns.saturating_add(self.rtx.rto_ns()),
             );
-            if !self.recovery.is_active() && !self.rtx.has_active_tlp() {
+            if !self.recovery.is_loss_recovery() && !self.rtx.has_active_tlp() {
                 self.timers
                     .arm(TimerKind::Tlp, now_ns.saturating_add(self.rtx.tlp_pto_ns()));
             } else {
@@ -1229,9 +1362,14 @@ impl Tcb {
             }
         }
 
+        // RFC 3168 §6.1.3, §6.1.6 & RFC 8257 §3.2: process receiver CWR/CE -> ECE BEFORE
+        // the zero-window probe early return so CE-marked window probes echo ECE as required.
+        self.process_rx_ecn(seg, ip_ecn, &mut can_stage, stage, now_ns, out);
+
         // If this was a 1-byte ZWP arriving at RCV.WND == 0, discard unbufferable payload
         // and immediately reply with ACK advertising the current window.
         if zwp_at_zero_wnd {
+            stage.flush_data(&self.shared);
             self.emit_ack(now_ns, out);
             return schedule_tx && !self.is_closed() && !self.is_time_wait();
         }
@@ -1323,16 +1461,161 @@ impl Tcb {
         u32::from(raw) << shift
     }
 
+    fn is_in_loss_window(&self) -> bool {
+        self.recovery
+            .end_seq()
+            .is_some_and(|rec| self.rtx.snd_una.lt(rec))
+    }
+
+    fn is_in_ecn_recovery(&self, seg_ack: SeqNum) -> bool {
+        match self.recovery {
+            RecoveryState::None => false,
+            RecoveryState::Fast(rec) | RecoveryState::Rto(rec) => self.rtx.snd_una.lt(rec),
+            RecoveryState::Ecn(rec) => seg_ack.le(rec),
+        }
+    }
+
+    fn process_ecn_ack_feedback(
+        &mut self,
+        seg_ack: SeqNum,
+        has_ece: bool,
+        newly_acked_payload: u32,
+        rtt_sample_ns: Option<u64>,
+        now_ns: u64,
+    ) {
+        if !self.ecn_enabled {
+            return;
+        }
+        if newly_acked_payload > 0 && !has_ece && self.ecn_backoff_shift > 0 {
+            self.ecn_backoff_shift = 0;
+            if self
+                .cc
+                .pacing_delay_ns(self.max_seg_payload() as u32)
+                .is_none()
+            {
+                self.pacing_next_tx_ns = 0;
+                self.timers.cancel(TimerKind::Pacing);
+            }
+        }
+        // RFC 3168 §6.1.2 / RFC 8257 §3.3: only acceptable ACKs (`SEG.ACK >= SND.UNA`) trigger ECN.
+        if newly_acked_payload == 0
+            && !(has_ece && seg_ack.ge(self.rtx.snd_una) && self.rtx.has_unacked())
+        {
+            return;
+        }
+        let window_ended = if newly_acked_payload > 0 {
+            match self.ecn_window_end {
+                Some(end) if seg_ack.gt(end) => {
+                    self.ecn_window_end = Some(self.rtx.snd_nxt);
+                    true
+                }
+                Some(_) => false,
+                None => {
+                    self.ecn_window_end = Some(self.rtx.snd_nxt);
+                    false
+                }
+            }
+        } else {
+            false
+        };
+        let cwnd_before = self.cc.cwnd();
+        let ecn_reduced = self.cc.on_ecn(EcnAckFeedback {
+            cum_acked_bytes: newly_acked_payload,
+            ece: has_ece,
+            window_ended,
+            in_recovery: self.is_in_ecn_recovery(seg_ack),
+            rtt_ns: rtt_sample_ns,
+            now_ns,
+        });
+        if ecn_reduced {
+            self.cwr_pending = true;
+            if !self.recovery.is_loss_recovery() {
+                self.recovery = RecoveryState::Ecn(self.rtx.snd_nxt);
+            }
+            // RFC 3168 §6.1.2 / RFC 9438 §4.6: when congestion persists while cwnd was already
+            // at or below 1 SMSS, reduce sending rate further using exponential RTO-scale backoff.
+            let mss = self.max_seg_payload() as u32;
+            if cwnd_before <= mss && self.cc.cwnd() <= mss {
+                let shift = self.ecn_backoff_shift.min(6);
+                let backoff_ns = self
+                    .rtx
+                    .rto_ns()
+                    .saturating_mul(1u64 << shift)
+                    .min(MAX_PERSIST_NS);
+                self.ecn_backoff_shift = self.ecn_backoff_shift.saturating_add(1).min(6);
+                self.pacing_next_tx_ns = self
+                    .pacing_next_tx_ns
+                    .max(now_ns.saturating_add(backoff_ns));
+                self.timers.arm(TimerKind::Pacing, self.pacing_next_tx_ns);
+            }
+        }
+    }
+
+    fn process_rx_ecn(
+        &mut self,
+        seg: &TcpSegment<'_>,
+        ip_ecn: Option<EcnCodepoint>,
+        can_stage: &mut bool,
+        stage: &mut RxBatchStage,
+        now_ns: u64,
+        out: &mut Vec<OutboundTcpSegment>,
+    ) {
+        if !self.ecn_enabled {
+            return;
+        }
+        let has_cwr = (seg.flags & TCP_CWR) != 0;
+        let is_ce = ip_ecn == Some(EcnCodepoint::Ce);
+        // CWR is processed before CE per RFC 3168 Errata 3639.
+        match self.ecn_mode {
+            EcnMode::Disabled => {}
+            EcnMode::Rfc3168 => {
+                if has_cwr {
+                    // RFC 3168 §6.1.3: if previously buffered CE-marked segments await an ACK,
+                    // flush them with ECE=1 before CWR clears the latch.
+                    if self.ecn_ce_echo && self.in_order_unacked_segs > 0 {
+                        stage.flush_data(&self.shared);
+                        *can_stage = false;
+                        self.emit_ack(now_ns, out);
+                    }
+                    self.ecn_ce_echo = false;
+                }
+                if is_ce && !seg.payload.is_empty() {
+                    self.ecn_ce_echo = true;
+                }
+            }
+            EcnMode::Dctcp => {
+                if !seg.payload.is_empty() {
+                    if is_ce != self.ecn_ce_echo {
+                        // Flush staged data and any pending delayed ACK for previously buffered
+                        // packets under the old `DCTCP.CE` state before toggling (RFC 8257 §3.2).
+                        stage.flush_data(&self.shared);
+                        *can_stage = false;
+                        if self.in_order_unacked_segs > 0 {
+                            self.emit_ack(now_ns, out);
+                        }
+                        self.ecn_ce_echo = is_ce;
+                        self.ack_now = true;
+                    }
+                } else if has_cwr && !is_ce && self.in_order_unacked_segs == 0 {
+                    self.ecn_ce_echo = false;
+                }
+            }
+        }
+    }
+
     fn enter_loss_recovery(&mut self, now_ns: u64) {
         self.timers.cancel(TimerKind::Tlp);
         self.quickack_remaining = INITIAL_QUICKACK_SEGS;
-        let already_in_recovery = self
-            .recovery
-            .end_seq()
-            .is_some_and(|rec| self.rtx.snd_una.lt(rec));
-        if !already_in_recovery {
+        if !self.is_in_loss_window() {
             self.recovery = RecoveryState::Fast(self.rtx.snd_nxt);
             self.cc.on_congestion_event(now_ns);
+            if self.ecn_enabled {
+                self.cwr_pending = true;
+            }
+        } else if let RecoveryState::Ecn(rec) = self.recovery {
+            // Upgrade an active ECN reduction window to Fast recovery without cutting cwnd twice
+            // in the same window of data (RFC 3168 §6.1.2 / RFC 8257 §3.5).
+            self.recovery = RecoveryState::Fast(rec);
         }
     }
 
@@ -1570,8 +1853,9 @@ impl Tcb {
             }
 
             let use_tso = offloads.tx_tcp_tso
-                && !self.recovery.is_active()
-                && self.rtx.peek_next_lost_retransmit().is_none();
+                && !self.recovery.is_loss_recovery()
+                && self.rtx.peek_next_lost_retransmit().is_none()
+                && self.pacing_next_tx_ns <= now_ns;
             let max_tso = if offloads.max_tso_payload > 0 {
                 (offloads.max_tso_payload as usize).min(self.max_tso_payload)
             } else {
@@ -1582,6 +1866,14 @@ impl Tcb {
 
             let mut tx_empty = !app.has_tx_bytes;
             while emitted < max_segments && budget > 0 && !tx_empty {
+                if self.pacing_next_tx_ns > now_ns {
+                    if self.cc.pacing_delay_ns(mss as u32).is_some() || self.ecn_backoff_shift > 0 {
+                        self.timers.arm(TimerKind::Pacing, self.pacing_next_tx_ns);
+                        break;
+                    }
+                    self.pacing_next_tx_ns = 0;
+                    self.timers.cancel(TimerKind::Pacing);
+                }
                 // RFC 9293 §3.8.6.2.1 (MUST-38): sender SWS avoidance for sub-MSS windows.
                 let in_flight_now = self.rtx.snd_una.distance_to(self.rtx.snd_nxt);
                 if !self.sws_override
@@ -1600,7 +1892,10 @@ impl Tcb {
                     }
                 }
 
-                let chunk_cap = if use_tso && budget >= mss * 2 {
+                // Force a single-MSS segment when `TCP_CWR` is pending so NICs lacking TSO-ECN
+                // CWR clearing never replicate CWR onto later packets in a TSO super-segment.
+                let seg_use_tso = use_tso && !(self.ecn_enabled && self.cwr_pending);
+                let chunk_cap = if seg_use_tso && budget >= mss * 2 {
                     let raw = budget.min(max_tso);
                     // Align TSO super-segments to whole MSS multiples so hardware TSO never
                     // emits unnecessary runt tail segments mid-stream.
@@ -1633,7 +1928,7 @@ impl Tcb {
                 // Piggyback FIN only if at least 1 byte of window remains beyond `taken`.
                 let send_fin = want_fin && tx_empty && !self.fin_queued && budget > taken;
                 let seq = self.rtx.snd_nxt;
-                let is_tso_super = use_tso && taken > mss;
+                let is_tso_super = seg_use_tso && taken > mss;
                 let fin_flag = if send_fin {
                     RecordFin::Yes
                 } else {
@@ -1645,14 +1940,21 @@ impl Tcb {
                     self.transition_on_fin_sent();
                 }
 
+                let set_cwr = self.ecn_enabled && self.cwr_pending;
+                if set_cwr {
+                    self.cwr_pending = false;
+                }
                 let flags = TCP_ACK
                     | if tx_empty { TCP_PSH } else { 0 }
-                    | if send_fin { TCP_FIN } else { 0 };
+                    | if send_fin { TCP_FIN } else { 0 }
+                    | if set_cwr { TCP_CWR } else { 0 };
+                let ecn = self.ecn_enabled.then_some(EcnCodepoint::Ect0);
                 let tso_segsz = if is_tso_super { mss as u16 } else { 0 };
                 self.push_ack_segment_with_wnd(
                     AckSegMeta {
                         seq,
                         flags,
+                        ecn,
                         sack: SackPolicy::Omit,
                         tso_segsz,
                         ack_clear: AckClear::Clear,
@@ -1662,6 +1964,16 @@ impl Tcb {
                     now_ns,
                     out,
                 );
+
+                if let Some(delay_ns) = self.cc.pacing_delay_ns(taken as u32)
+                    && delay_ns > 0
+                {
+                    self.pacing_next_tx_ns = now_ns.saturating_add(delay_ns);
+                    self.timers.arm(TimerKind::Pacing, self.pacing_next_tx_ns);
+                } else {
+                    self.pacing_next_tx_ns = 0;
+                    self.timers.cancel(TimerKind::Pacing);
+                }
 
                 budget = budget.saturating_sub(taken + usize::from(send_fin));
                 emitted += 1;
@@ -1683,6 +1995,7 @@ impl Tcb {
                     AckSegMeta {
                         seq,
                         flags: TCP_FIN | TCP_ACK,
+                        ecn: None,
                         sack: SackPolicy::Include,
                         tso_segsz: 0,
                         ack_clear: AckClear::Clear,
@@ -1706,7 +2019,7 @@ impl Tcb {
                     now_ns.saturating_add(self.rtx.rto_ns()),
                 );
             }
-            if !self.recovery.is_active() && !self.rtx.has_active_tlp() {
+            if !self.recovery.is_loss_recovery() && !self.rtx.has_active_tlp() {
                 self.timers
                     .arm(TimerKind::Tlp, now_ns.saturating_add(self.rtx.tlp_pto_ns()));
             }
@@ -1777,6 +2090,9 @@ impl Tcb {
             self.quickack_remaining = INITIAL_QUICKACK_SEGS;
             if !matches!(self.state, TcpState::SynSent | TcpState::SynReceived) {
                 self.recovery = RecoveryState::Rto(self.rtx.snd_nxt);
+                if self.ecn_enabled {
+                    self.cwr_pending = true;
+                }
             }
             let first_seg = self.rtx.on_rto(now_ns);
             self.timers.arm(
@@ -1791,7 +2107,7 @@ impl Tcb {
         // 4. Tail Loss Probe expiry (RFC 8985 §7.2–7.3): emit probe only outside loss
         //    recovery with no active TLP episode, and ensure RTO is armed.
         if self.timers.take_expired(TimerKind::Tlp, now_ns)
-            && !self.recovery.is_active()
+            && !self.recovery.is_loss_recovery()
             && !self.rtx.has_active_tlp()
             && self.rtx.has_unacked()
             && self.rtx.peek_next_lost_retransmit().is_none()
@@ -1861,6 +2177,11 @@ impl Tcb {
             self.reass.clear();
             self.shared.mark_worker_closed();
             return false;
+        }
+
+        // 8. Pacing gate expiry (Swift sub-MSS pacing and RFC 3168 persistent-ECE 1-SMSS backoff).
+        if self.timers.take_expired(TimerKind::Pacing, now_ns) {
+            schedule_tx = true;
         }
 
         schedule_tx

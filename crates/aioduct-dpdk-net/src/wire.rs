@@ -1,6 +1,6 @@
 use std::net::Ipv4Addr;
 
-use quinn::udp::EcnCodepoint;
+pub use quinn::udp::EcnCodepoint;
 
 use crate::checksum::{
     ipv4_header_checksum, ipv4_pseudo_header_sum, ipv4_tcp_checksum, ipv4_udp_checksum,
@@ -974,6 +974,49 @@ pub fn build_tcp_frame(
     }
 }
 
+/// Mark an in-place Ethernet/IPv4 frame with RFC 3168 Congestion Encountered (`CE`)
+/// if and only if its IPv4 header has a valid checksum and currently carries `ECT(0)` or `ECT(1)`.
+///
+/// Updates the IPv4 header checksum when the ECN bits transition to `CE` and returns
+/// `true`. Non-IPv4, malformed, checksum-corrupt, `Not-ECT`, or already-`CE` frames are left
+/// untouched and return `false`.
+pub fn mark_ipv4_ecn_ce(frame: &mut [u8]) -> bool {
+    let Ok(eth) = EtherFrame::parse(frame) else {
+        return false;
+    };
+    let l2_len = eth.header_len;
+    if eth.ethertype != ETHERTYPE_IPV4 || frame.len() < l2_len + IPV4_MIN_HDR_LEN {
+        return false;
+    }
+    let ver_ihl = frame[l2_len];
+    if (ver_ihl >> 4) != 4 {
+        return false;
+    }
+    let ihl = usize::from(ver_ihl & 0x0f) * 4;
+    if ihl < IPV4_MIN_HDR_LEN || frame.len() < l2_len + ihl {
+        return false;
+    }
+    let total_len = usize::from(u16::from_be_bytes([frame[l2_len + 2], frame[l2_len + 3]]));
+    if total_len < ihl || frame.len() < l2_len + total_len {
+        return false;
+    }
+    let tos = frame[l2_len + 1];
+    let ecn_bits = tos & 0x03;
+    // RFC 3168 §5: only mark ECT(0) (0b10) or ECT(1) (0b01) packets; never mark Not-ECT (0b00).
+    if ecn_bits != 0b01 && ecn_bits != 0b10 {
+        return false;
+    }
+    // RFC 1812 §5.2.2: never repair a corrupted IPv4 header checksum when setting CE.
+    if ipv4_header_checksum(&frame[l2_len..l2_len + ihl]) != 0 {
+        return false;
+    }
+    frame[l2_len + 1] = tos | 0x03;
+    frame[l2_len + 10..l2_len + 12].fill(0);
+    let cksum = ipv4_header_checksum(&frame[l2_len..l2_len + ihl]);
+    frame[l2_len + 10..l2_len + 12].copy_from_slice(&cksum.to_be_bytes());
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1231,5 +1274,94 @@ mod tests {
             u16::from_be_bytes([tso_tx.data[14 + 20 + 16], tso_tx.data[14 + 20 + 17]]),
             expected_phdr
         );
+    }
+
+    #[test]
+    fn mark_ipv4_ecn_ce_marks_only_ect_and_keeps_checksum_valid() {
+        let src_mac = MacAddr::new([0x02, 0, 0, 0, 0, 1]);
+        let dst_mac = MacAddr::new([0x02, 0, 0, 0, 0, 2]);
+        let src_ip = Ipv4Addr::new(10, 30, 0, 1);
+        let dst_ip = Ipv4Addr::new(10, 30, 0, 2);
+
+        let build = |vlan: Option<u16>, ecn: Option<EcnCodepoint>| {
+            build_tcp_frame(
+                Vec::new(),
+                TcpFrameParams {
+                    dst_mac,
+                    src_mac,
+                    vlan_id: vlan,
+                    src_ip,
+                    dst_ip,
+                    src_port: 40000,
+                    dst_port: 443,
+                    seq: 100,
+                    ack: 200,
+                    flags: TCP_ACK | TCP_ECE | TCP_CWR,
+                    window: 1024,
+                    ip_id: 1,
+                    ecn,
+                    dont_fragment: true,
+                    options: TcpOptions::default(),
+                    tso_segsz: 0,
+                },
+                b"ecn-test",
+                OffloadCaps::default(),
+            )
+            .data
+        };
+
+        // Not-ECT must never be marked CE (RFC 3168 §5).
+        let mut not_ect = build(None, None);
+        assert!(!mark_ipv4_ecn_ce(&mut not_ect));
+        let ip = Ipv4Packet::parse(
+            EtherFrame::parse(&not_ect).unwrap().payload,
+            RxFrameMeta::default(),
+        )
+        .unwrap();
+        assert_eq!(ip.ecn, None);
+
+        // ECT(0) with VLAN tag transitions cleanly to CE with valid checksum.
+        let mut ect0 = build(Some(77), Some(EcnCodepoint::Ect0));
+        assert!(mark_ipv4_ecn_ce(&mut ect0));
+        assert!(!mark_ipv4_ecn_ce(&mut ect0)); // already CE
+        let eth = EtherFrame::parse(&ect0).unwrap();
+        let ip = Ipv4Packet::parse(eth.payload, RxFrameMeta::default()).unwrap();
+        assert_eq!(ip.ecn, Some(EcnCodepoint::Ce));
+        let seg = TcpSegment::parse(ip.src, ip.dst, ip.payload, RxFrameMeta::default()).unwrap();
+        assert_eq!(seg.flags, TCP_ACK | TCP_ECE | TCP_CWR);
+
+        // ECT(1) also transitions to CE.
+        let mut ect1 = build(None, Some(EcnCodepoint::Ect1));
+        assert!(mark_ipv4_ecn_ce(&mut ect1));
+        let ip = Ipv4Packet::parse(
+            EtherFrame::parse(&ect1).unwrap().payload,
+            RxFrameMeta::default(),
+        )
+        .unwrap();
+        assert_eq!(ip.ecn, Some(EcnCodepoint::Ce));
+
+        // Corrupted IPv4 header checksum must return false untouched (RFC 1812 §5.2.2).
+        let mut corrupt = build(None, Some(EcnCodepoint::Ect0));
+        corrupt[14 + 10] ^= 0xFF;
+        let snapshot = corrupt.clone();
+        assert!(!mark_ipv4_ecn_ce(&mut corrupt));
+        assert_eq!(corrupt, snapshot);
+
+        // Non-IPv4 (ARP) returns false untouched.
+        let mut arp = build_arp_frame(
+            Vec::new(),
+            MacAddr::BROADCAST,
+            src_mac,
+            None,
+            ArpPacket {
+                opcode: ARP_OP_REQUEST,
+                sender_mac: src_mac,
+                sender_ip: src_ip,
+                target_mac: MacAddr::ZERO,
+                target_ip: dst_ip,
+            },
+        )
+        .data;
+        assert!(!mark_ipv4_ecn_ce(&mut arp));
     }
 }

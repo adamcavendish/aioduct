@@ -486,12 +486,15 @@ impl RetransmitQueue {
 
         // 2. Process cumulative ACK advancing SND.UNA (RFC 7323 Appendix C: only compute
         //    timestamp RTTM when SND.UNA < SEG.ACK <= SND.NXT).
+        //    Prefer exact nanosecond `now_ns - seg.xmit_ns` from un-retransmitted segments so
+        //    sub-millisecond delay-based CC (Swift) observes true RTT rather than 1 ms TSopt
+        //    quantization, falling back to `ts_rtt_ns` when all acked segments were retransmitted.
         let mut rtt_sample: Option<u64> = None;
         if ack.gt(self.snd_una) && ack.le(self.snd_nxt) {
             self.rto_backoff = 0;
             let prev_una = self.snd_una;
             self.snd_una = ack;
-            rtt_sample = ts_rtt_ns;
+            let mut exact_rtt_sample: Option<u64> = None;
 
             if self.dsack_round_end.is_some_and(|end| ack.ge(end)) {
                 self.dsack_round_end = None;
@@ -544,10 +547,10 @@ impl RetransmitQueue {
                                 self.reordering_seen = true;
                             }
                             self.update_rack_for_seg(&seg, now_ns);
-                            if !seg.retransmitted && rtt_sample.is_none() {
+                            if !seg.retransmitted {
                                 let sample = now_ns.saturating_sub(seg.xmit_ns);
                                 if sample > 0 {
-                                    rtt_sample = Some(sample);
+                                    exact_rtt_sample = Some(sample);
                                 }
                             }
                         }
@@ -613,6 +616,7 @@ impl RetransmitQueue {
                 let ctrl = u32::from(outcome.syn_acked) + u32::from(outcome.fin_acked);
                 outcome.newly_acked_payload = raw.saturating_sub(ctrl);
             }
+            rtt_sample = exact_rtt_sample.or(ts_rtt_ns);
         }
 
         // 3. Apply SACK blocks to outstanding segments (RFC 2018 / RFC 6675 / RFC 8985)

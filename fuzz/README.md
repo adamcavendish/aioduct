@@ -1,7 +1,8 @@
 # aioduct parser fuzzing
 
-Standalone `cargo-fuzz` workspace for stateless RFC header parsers in
-`crates/aioduct`. This directory is intentionally isolated from the root Cargo
+Standalone `cargo-fuzz` workspace for stateless RFC parsers and DPDK wire/TCP
+state machines in `crates/aioduct` and `crates/aioduct-dpdk-net`. This directory
+is intentionally isolated from the root Cargo
 workspace so the shipped crates stay on stable Rust (MSRV 1.97); nightly is
 scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
 
@@ -167,6 +168,16 @@ scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
   `application/problem+json` parameter validation, mismatched-type member
   ignoring, quoted-string `quoted-pair` unescaping, unknown-charset fallback to
   `default_encoding`, and UTF-8/BOM decoding parity.
+- `parse_dpdk_wire`: fuzzes all `aioduct-dpdk-net::wire` codecs (`EtherFrame`,
+  `ArpPacket`, `Ipv4Packet`, `IcmpMessage`, `UdpDatagram`, `TcpSegment`,
+  `mark_ipv4_ecn_ce`, and RFC 1071 checksums) with raw frames and
+  structure-aware round-trip generators verifying VLAN/ECN/option decoding,
+  checksum verification, and panic-freedom.
+- `fuzz_dpdk_tcp_state`: fuzzes `aioduct-dpdk-net` `NetStack` / `TcpTable` /
+  `Tcb` reassembly, SACK/D-SACK, RACK-TLP, PMTU, and ECN/DCTCP/Swift/CUBIC
+  state machines under arbitrary packet sequences, flags, options, timestamps,
+  ECN marks, timer advances, and application read/write/half-close/drop actions
+  verifying panic-freedom and strict out-of-order reassembly memory caps.
 
 ## Common commands
 
@@ -203,6 +214,8 @@ just fuzz-check parse_socks_wire
 just fuzz-check parse_doh_response
 just fuzz-check parse_h3_uni_stream
 just fuzz-check parse_problem_details
+just fuzz-check parse_dpdk_wire
+just fuzz-check fuzz_dpdk_tcp_state
 
 # Run bounded exploration using a temporary corpus seeded from fuzz/seeds/
 just fuzz-explore parse_link_headers 30
@@ -234,6 +247,8 @@ just fuzz-explore parse_socks_wire 30
 just fuzz-explore parse_doh_response 30
 just fuzz-explore parse_h3_uni_stream 30
 just fuzz-explore parse_problem_details 30
+just fuzz-explore parse_dpdk_wire 30
+just fuzz-explore fuzz_dpdk_tcp_state 30
 
 # List available fuzz targets directly
 cargo +nightly fuzz list --fuzz-dir fuzz
@@ -245,6 +260,7 @@ cargo +nightly fuzz list --fuzz-dir fuzz
    `cargo +nightly fuzz run --fuzz-dir fuzz <target> fuzz/artifacts/<target>/<crash-file>`
 2. Minimize the reproducer with `cargo +nightly fuzz tmin --fuzz-dir fuzz <target> <crash-file>`.
 3. Verify expected behavior against the vendored RFC text in `references/rfc/`.
-4. Add a regular stable Rust unit regression test in `crates/aioduct/src/`
-   before fixing the parser, and add a small human-readable seed under
-   `fuzz/seeds/<target>/` only when it covers a new syntax shape.
+4. Add a regular stable Rust unit regression test in `crates/aioduct/src/` or
+   `crates/aioduct-dpdk-net/src/` before fixing the parser/state machine, and add
+   a small human-readable seed under `fuzz/seeds/<target>/` only when it covers a
+   new syntax shape.
