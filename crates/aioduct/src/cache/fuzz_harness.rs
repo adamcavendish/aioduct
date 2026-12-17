@@ -1,6 +1,7 @@
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
-use http::{HeaderMap, Method, StatusCode};
+use bytes::Bytes;
+use http::{HeaderMap, Method, StatusCode, Uri};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CacheDirectives {
@@ -30,6 +31,14 @@ pub fn is_response_cacheable(status: StatusCode, headers: &HeaderMap) -> bool {
     super::policy::is_response_cacheable(status, headers)
 }
 
+pub fn can_store_response(
+    status: StatusCode,
+    response_headers: &HeaderMap,
+    request_headers: &HeaderMap,
+) -> bool {
+    super::policy::can_store_response(status, response_headers, request_headers)
+}
+
 pub fn can_store_request(method: &Method, headers: &HeaderMap) -> bool {
     super::can_store_request(method, headers)
 }
@@ -46,6 +55,177 @@ pub fn sanitize_stored_headers(headers: &HeaderMap) -> HeaderMap {
     super::headers::sanitize_stored_headers(headers)
 }
 
+pub fn merge_revalidation_headers(stored: &HeaderMap, not_modified: &HeaderMap) -> HeaderMap {
+    super::headers::merge_revalidation_headers(stored, not_modified)
+}
+
 pub fn validators_match_for_freshen(stored: &HeaderMap, update: &HeaderMap) -> bool {
     super::headers::validators_match_for_freshen(stored, update)
+}
+
+pub fn is_cacheable_method(method: &Method) -> bool {
+    super::policy::is_cacheable_method(method)
+}
+
+pub fn is_cacheable_status(status: StatusCode) -> bool {
+    super::policy::is_cacheable_status(status)
+}
+
+pub fn is_unsafe_method(method: &Method) -> bool {
+    super::policy::is_unsafe_method(method)
+}
+
+pub fn has_conditional_headers(headers: &HeaderMap) -> bool {
+    super::policy::has_conditional_headers(headers)
+}
+
+pub fn vary_contains_star(headers: &HeaderMap) -> bool {
+    super::policy::vary_contains_star(headers)
+}
+
+pub fn same_origin(a: &Uri, b: &Uri) -> bool {
+    super::policy::same_origin(a, b)
+}
+
+pub fn resolve_same_origin_invalidation_uri(base: &Uri, reference: &str) -> Option<Uri> {
+    super::policy::resolve_same_origin_invalidation_uri(base, reference)
+}
+
+pub struct FuzzCachedResponse {
+    inner: super::CachedResponse,
+}
+
+impl FuzzCachedResponse {
+    pub fn status(&self) -> StatusCode {
+        self.inner.status
+    }
+
+    pub fn headers(&self) -> &HeaderMap {
+        &self.inner.headers
+    }
+
+    pub fn body(&self) -> &Bytes {
+        &self.inner.body
+    }
+}
+
+pub struct FuzzValidators {
+    inner: super::Validators,
+}
+
+impl FuzzValidators {
+    pub fn etag(&self) -> Option<&str> {
+        self.inner.etag.as_deref()
+    }
+
+    pub fn last_modified(&self) -> Option<&str> {
+        self.inner.last_modified.as_deref()
+    }
+
+    pub fn apply_to_request(&self, headers: &mut HeaderMap) {
+        self.inner.apply_to_request(headers);
+    }
+}
+
+pub enum FuzzCacheLookup {
+    Fresh(FuzzCachedResponse),
+    Stale {
+        validators: FuzzValidators,
+        cached: FuzzCachedResponse,
+        stale_if_error: Option<Duration>,
+    },
+    Miss,
+}
+
+pub struct FuzzHttpCache {
+    inner: super::HttpCache,
+}
+
+impl FuzzHttpCache {
+    pub fn with_capacity(max_entries: usize) -> Self {
+        Self {
+            inner: super::HttpCache::with_config(super::CacheConfig { max_entries }),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.inner.is_empty()
+    }
+
+    pub fn lookup(
+        &self,
+        method: &Method,
+        uri: &Uri,
+        request_headers: &HeaderMap,
+    ) -> FuzzCacheLookup {
+        match self.inner.lookup(method, uri, request_headers) {
+            super::CacheLookup::Fresh(cached) => {
+                FuzzCacheLookup::Fresh(FuzzCachedResponse { inner: cached })
+            }
+            super::CacheLookup::Stale {
+                validators,
+                cached,
+                stale_if_error,
+            } => FuzzCacheLookup::Stale {
+                validators: FuzzValidators { inner: validators },
+                cached: FuzzCachedResponse { inner: cached },
+                stale_if_error,
+            },
+            super::CacheLookup::Miss => FuzzCacheLookup::Miss,
+        }
+    }
+
+    pub fn store(
+        &self,
+        method: &Method,
+        uri: &Uri,
+        status: StatusCode,
+        headers: &HeaderMap,
+        body: &Bytes,
+        request_headers: &HeaderMap,
+    ) {
+        self.inner.store_with_request_time(
+            method,
+            uri,
+            status,
+            headers,
+            body,
+            request_headers,
+            Instant::now(),
+        );
+    }
+
+    pub fn revalidate(
+        &self,
+        method: &Method,
+        uri: &Uri,
+        cached: FuzzCachedResponse,
+        not_modified_headers: &HeaderMap,
+        request_headers: &HeaderMap,
+    ) -> FuzzCachedResponse {
+        FuzzCachedResponse {
+            inner: self.inner.revalidate_with_request_time(
+                method,
+                uri,
+                cached.inner,
+                not_modified_headers,
+                request_headers,
+                Instant::now(),
+            ),
+        }
+    }
+
+    pub fn invalidate(
+        &self,
+        method: &Method,
+        uri: &Uri,
+        status: StatusCode,
+        response_headers: &HeaderMap,
+    ) {
+        self.inner.invalidate(method, uri, status, response_headers);
+    }
 }

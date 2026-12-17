@@ -351,6 +351,93 @@ fn trim_ows(mut value: &[u8]) -> &[u8] {
     value
 }
 
+#[cfg(feature = "__fuzz")]
+#[doc(hidden)]
+#[allow(missing_docs)]
+pub(crate) mod fuzz_harness {
+    use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Version};
+
+    pub const FORBIDDEN_TRAILER_FIELDS: &[&str] = super::FORBIDDEN_TRAILER_FIELDS;
+    pub const FORBIDDEN_REQUEST_TRAILER_FIELDS: &[&str] = super::FORBIDDEN_REQUEST_TRAILER_FIELDS;
+    pub const CONNECTION_SPECIFIC_FIELDS: &[&str] = super::CONNECTION_SPECIFIC_FIELDS;
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum FuzzFieldProtocol {
+        Http2,
+        Http3,
+    }
+
+    impl From<FuzzFieldProtocol> for super::FieldProtocol {
+        fn from(value: FuzzFieldProtocol) -> Self {
+            match value {
+                FuzzFieldProtocol::Http2 => Self::Http2,
+                FuzzFieldProtocol::Http3 => Self::Http3,
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum FuzzFieldDirection {
+        Request,
+        Response,
+    }
+
+    impl From<FuzzFieldDirection> for super::FieldDirection {
+        fn from(value: FuzzFieldDirection) -> Self {
+            match value {
+                FuzzFieldDirection::Request => Self::Request,
+                FuzzFieldDirection::Response => Self::Response,
+            }
+        }
+    }
+
+    pub fn validate_headers(
+        protocol: FuzzFieldProtocol,
+        direction: FuzzFieldDirection,
+        headers: &HeaderMap,
+    ) -> Result<(), String> {
+        super::H2H3FieldPolicy::new(protocol.into(), direction.into())
+            .validate_headers(headers)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn validate_headers_for_version(
+        version: Version,
+        direction: FuzzFieldDirection,
+        headers: &HeaderMap,
+    ) -> Option<Result<(), String>> {
+        super::H2H3FieldPolicy::for_version(version, direction.into())
+            .map(|policy| policy.validate_headers(headers).map_err(|e| e.to_string()))
+    }
+
+    pub fn validate_trailers(
+        protocol: FuzzFieldProtocol,
+        direction: FuzzFieldDirection,
+        status: Option<StatusCode>,
+        trailers: &HeaderMap,
+    ) -> Result<(), String> {
+        super::H2H3FieldPolicy::new(protocol.into(), direction.into())
+            .validate_trailers(status, trailers)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn is_forbidden_trailer_field(direction: FuzzFieldDirection, name: &HeaderName) -> bool {
+        super::is_forbidden_trailer_field(direction.into(), name)
+    }
+
+    pub fn is_valid_h2_h3_field_name(name: &[u8]) -> bool {
+        super::is_valid_h2_h3_field_name(name)
+    }
+
+    pub fn is_valid_h2_h3_field_value(value: &[u8]) -> bool {
+        super::is_valid_h2_h3_field_value(value)
+    }
+
+    pub fn has_only_te_trailers<'a>(values: impl IntoIterator<Item = &'a HeaderValue>) -> bool {
+        super::has_only_te_trailers(values)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

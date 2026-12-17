@@ -249,7 +249,7 @@ pub(crate) fn is_response_cacheable(status: StatusCode, headers: &HeaderMap) -> 
         || headers.contains_key(http::header::LAST_MODIFIED)
 }
 
-#[cfg(any(not(target_arch = "wasm32"), test))]
+#[cfg(any(not(target_arch = "wasm32"), test, feature = "__fuzz"))]
 pub(crate) fn can_store_response(
     status: StatusCode,
     response_headers: &HeaderMap,

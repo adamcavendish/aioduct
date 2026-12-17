@@ -783,10 +783,203 @@ use imp::decompress_slice_impl;
 #[doc(hidden)]
 #[allow(missing_docs)]
 pub(crate) mod fuzz_harness {
-    use http::HeaderMap;
+    use std::collections::VecDeque;
+    use std::pin::Pin;
+    use std::task::{Context, Poll, Waker};
+
+    use bytes::Bytes;
+    use http::{HeaderMap, HeaderValue};
+
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct FuzzAcceptEncoding {
+        pub gzip: bool,
+        pub deflate: bool,
+        pub brotli: bool,
+        pub zstd: bool,
+        pub max_decoded_size: Option<u64>,
+    }
+
+    impl FuzzAcceptEncoding {
+        fn to_inner(self) -> super::AcceptEncoding {
+            let mut accept = super::AcceptEncoding::none();
+            #[cfg(feature = "gzip")]
+            {
+                accept.gzip = self.gzip;
+            }
+            #[cfg(feature = "deflate")]
+            {
+                accept.deflate = self.deflate;
+            }
+            #[cfg(feature = "brotli")]
+            {
+                accept.brotli = self.brotli;
+            }
+            #[cfg(feature = "zstd")]
+            {
+                accept.zstd = self.zstd;
+            }
+            accept.max_decoded_size = self.max_decoded_size;
+            accept
+        }
+
+        pub fn header_value(self) -> Option<HeaderValue> {
+            self.to_inner().header_value()
+        }
+
+        pub fn is_empty(self) -> bool {
+            self.to_inner().is_empty()
+        }
+
+        pub fn with_max_decoded_size(self, limit: Option<u64>) -> Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let capped = self.to_inner().with_max_decoded_size(limit);
+                Self {
+                    max_decoded_size: capped.max_decoded_size,
+                    ..self
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                let _ = limit;
+                self
+            }
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum FuzzDecompressError {
+        SizeExceeded(u64),
+        Other(String),
+    }
+
+    fn map_error(err: crate::error::AioductError) -> FuzzDecompressError {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(limit) = super::decoded_size_exceeded_limit(&err) {
+            return FuzzDecompressError::SizeExceeded(limit);
+        }
+        FuzzDecompressError::Other(err.to_string())
+    }
 
     pub fn parse_content_encodings(headers: &HeaderMap) -> Vec<String> {
         super::parse_content_encodings(headers)
+    }
+
+    pub fn decompress_slice(
+        data: &[u8],
+        encodings: &[String],
+        accept: FuzzAcceptEncoding,
+    ) -> Result<Option<Vec<u8>>, FuzzDecompressError> {
+        super::decompress_slice(data, encodings, &accept.to_inner()).map_err(map_error)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    struct SyncChunkBody {
+        frames: VecDeque<hyper::body::Frame<Bytes>>,
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    impl http_body::Body for SyncChunkBody {
+        type Data = Bytes;
+        type Error = crate::error::AioductError;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, Self::Error>>> {
+            Poll::Ready(self.frames.pop_front().map(Ok))
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[derive(Debug)]
+    pub struct FuzzStreamOutcome {
+        pub headers: HeaderMap,
+        pub data: Vec<u8>,
+        pub trailers: Option<HeaderMap>,
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn decompress_streaming_chunks(
+        mut headers: HeaderMap,
+        chunks: Vec<Bytes>,
+        trailers: Option<HeaderMap>,
+        accept: FuzzAcceptEncoding,
+    ) -> Result<FuzzStreamOutcome, (HeaderMap, FuzzDecompressError)> {
+        let mut frames: VecDeque<hyper::body::Frame<Bytes>> =
+            chunks.into_iter().map(hyper::body::Frame::data).collect();
+        if let Some(t) = trailers {
+            frames.push_back(hyper::body::Frame::trailers(t));
+        }
+        let body = crate::body::box_send_body(SyncChunkBody { frames });
+        let mut decompressed = super::maybe_decompress::<crate::mode::SendMode>(
+            &mut headers,
+            body,
+            &accept.to_inner(),
+        );
+
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut out = Vec::new();
+        let mut out_trailers = None;
+        loop {
+            match http_body::Body::poll_frame(decompressed.as_mut(), &mut cx) {
+                Poll::Ready(Some(Ok(frame))) => match frame.into_data() {
+                    Ok(chunk) => out.extend_from_slice(&chunk),
+                    Err(frame) => {
+                        if let Ok(t) = frame.into_trailers() {
+                            out_trailers = Some(t);
+                        }
+                    }
+                },
+                Poll::Ready(Some(Err(err))) => return Err((headers, map_error(err))),
+                Poll::Ready(None) => {
+                    return Ok(FuzzStreamOutcome {
+                        headers,
+                        data: out,
+                        trailers: out_trailers,
+                    });
+                }
+                Poll::Pending => {
+                    return Err((
+                        headers,
+                        FuzzDecompressError::Other("unexpected Poll::Pending on sync body".into()),
+                    ));
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "gzip")]
+    pub fn encode_gzip(data: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let _ = enc.write_all(data);
+        enc.finish().unwrap_or_default()
+    }
+
+    #[cfg(feature = "deflate")]
+    pub fn encode_zlib_deflate(data: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        let _ = enc.write_all(data);
+        enc.finish().unwrap_or_default()
+    }
+
+    #[cfg(feature = "brotli")]
+    pub fn encode_brotli(data: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut out = Vec::new();
+        {
+            let mut enc = brotli::CompressorWriter::new(&mut out, 4096, 1, 20);
+            let _ = enc.write_all(data);
+        }
+        out
+    }
+
+    #[cfg(feature = "zstd")]
+    pub fn encode_zstd(data: &[u8]) -> Vec<u8> {
+        zstd::stream::encode_all(data, 1).unwrap_or_default()
     }
 }
 
