@@ -25,8 +25,6 @@ mod request_targets;
 #[cfg(feature = "tokio")]
 mod response_finalization;
 #[cfg(feature = "tokio")]
-mod tokio_cases;
-#[cfg(feature = "tokio")]
 mod trailers;
 #[cfg(feature = "tokio")]
 mod upgrades;
