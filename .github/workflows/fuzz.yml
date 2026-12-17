@@ -5,7 +5,7 @@ on:
     paths:
       - "fuzz/**"
       - ".github/workflows/fuzz.yml"
-      - "xtask/src/fuzz.rs"
+      - "xtask/src/fuzz/**"
       - "crates/aioduct/src/__fuzz.rs"
       - "crates/aioduct/src/alt_svc.rs"
       - "crates/aioduct/src/cache/**"
@@ -45,7 +45,7 @@ on:
       - "crates/aioduct/src/proxy/no_proxy.rs"
       - "crates/aioduct/src/socks4.rs"
       - "crates/aioduct/src/socks5.rs"
-      - "crates/aioduct-dpdk-net/src/**"
+      - "crates/aioduct-dpdk-net/**"
   schedule:
     - cron: "0 3 * * *"
   workflow_dispatch:
@@ -54,6 +54,16 @@ on:
         description: "Maximum fuzz duration per target in seconds"
         required: false
         default: "300"
+        type: string
+      targets:
+        description: "Optional comma-separated subset of fuzz targets (blank = all targets)"
+        required: false
+        default: ""
+        type: string
+      concurrency:
+        description: "Parallel fuzz targets per shard runner"
+        required: false
+        default: "4"
         type: string
 
 permissions:
@@ -81,7 +91,7 @@ jobs:
           workspaces: |
             . -> target
             fuzz -> target
-          shared-key: fuzz-nightly
+          shared-key: fuzz-pr-nightly
       - name: Cache cargo-fuzz binary
         id: cargo-fuzz-cache
         uses: actions/cache@v6
@@ -92,44 +102,7 @@ jobs:
         if: steps.cargo-fuzz-cache.outputs.cache-hit != 'true'
         run: cargo install --locked --version "${CARGO_FUZZ_VERSION}" cargo-fuzz
       - name: Build and replay committed fuzz seeds for all targets
-        run: |
-          for target in \
-            parse_link_headers \
-            parse_forwarded \
-            parse_accept_signature \
-            parse_message_signature \
-            parse_sse \
-            parse_cookies \
-            parse_hsts \
-            parse_netrc \
-            parse_no_proxy \
-            parse_dns_wire \
-            parse_digest_auth \
-            parse_digest_fields \
-            parse_alt_svc \
-            parse_content_range \
-            parse_http_date \
-            parse_retry_after \
-            parse_cache_control \
-            parse_message_framing \
-            parse_dns_system_conf \
-            fuzz_dns_exchange_lookup \
-            parse_multipart \
-            parse_http_field \
-            parse_structured_fields \
-            parse_h2_peer_settings \
-            parse_connect_handshake \
-            parse_socks_wire \
-            parse_doh_response \
-            parse_h3_uni_stream \
-            parse_problem_details \
-            parse_dpdk_wire \
-            fuzz_dpdk_tcp_state
-          do
-            echo "::group::fuzz-check $target"
-            just fuzz-check "$target"
-            echo "::endgroup::"
-          done
+        run: just fuzz-check-all
       - name: Upload crash artifacts on failure
         if: failure()
         uses: actions/upload-artifact@v7
@@ -139,58 +112,27 @@ jobs:
           if-no-files-found: warn
 
   fuzz:
-    name: Fuzz (${{ matrix.target }})
+    name: Fuzz (shard ${{ matrix.shard }})
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     env:
       CARGO_FUZZ_VERSION: "0.13.2"
       CARGO_INCREMENTAL: "0"
     strategy:
       fail-fast: false
       matrix:
-        target:
-          - parse_link_headers
-          - parse_forwarded
-          - parse_accept_signature
-          - parse_message_signature
-          - parse_sse
-          - parse_cookies
-          - parse_hsts
-          - parse_netrc
-          - parse_no_proxy
-          - parse_dns_wire
-          - parse_digest_auth
-          - parse_digest_fields
-          - parse_alt_svc
-          - parse_content_range
-          - parse_http_date
-          - parse_retry_after
-          - parse_cache_control
-          - parse_message_framing
-          - parse_dns_system_conf
-          - fuzz_dns_exchange_lookup
-          - parse_multipart
-          - parse_http_field
-          - parse_structured_fields
-          - parse_h2_peer_settings
-          - parse_connect_handshake
-          - parse_socks_wire
-          - parse_doh_response
-          - parse_h3_uni_stream
-          - parse_problem_details
-          - parse_dpdk_wire
-          - fuzz_dpdk_tcp_state
+        shard: [0, 1, 2, 3, 4, 5]
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@nightly
-      - uses: taiki-e/install-action@just
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
             . -> target
             fuzz -> target
-          shared-key: fuzz-nightly
+          key: fuzz-shard-${{ matrix.shard }}
+          cache-on-failure: true
       - name: Cache cargo-fuzz binary
         id: cargo-fuzz-cache
         uses: actions/cache@v6
@@ -200,15 +142,86 @@ jobs:
       - name: Install pinned cargo-fuzz
         if: steps.cargo-fuzz-cache.outputs.cache-hit != 'true'
         run: cargo install --locked --version "${CARGO_FUZZ_VERSION}" cargo-fuzz
-      - name: Build and replay committed fuzz seeds
-        run: just fuzz-check "${{ matrix.target }}"
-      - name: Run bounded fuzz exploration
-        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-        run: just fuzz-explore "${{ matrix.target }}" "${{ inputs.max_total_time || '300' }}"
+      - name: Restore persistent minimized corpus
+        uses: actions/cache/restore@v6
+        with:
+          path: fuzz/corpus
+          key: ${{ runner.os }}-fuzz-corpus-v1-shard-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ${{ runner.os }}-fuzz-corpus-v1-shard-${{ matrix.shard }}-
+      - name: Run sharded fuzz exploration and corpus minimization
+        env:
+          FUZZ_MAX_TOTAL_TIME: ${{ inputs.max_total_time || '300' }}
+          FUZZ_CONCURRENCY: ${{ inputs.concurrency || '4' }}
+          FUZZ_TARGETS: ${{ inputs.targets || '' }}
+        run: |
+          cargo xtask fuzz run-shard \
+            --shard-index "${{ matrix.shard }}" \
+            --shard-total 6 \
+            --max-total-time "${FUZZ_MAX_TOTAL_TIME}" \
+            --concurrency "${FUZZ_CONCURRENCY}" \
+            --targets "${FUZZ_TARGETS}" \
+            --corpus-root fuzz/corpus \
+            --report-json "fuzz-reports/shard-${{ matrix.shard }}.json" \
+            --summary-md "${GITHUB_STEP_SUMMARY}"
+      - name: Save minimized corpus
+        if: always() && hashFiles('fuzz/corpus/**') != ''
+        uses: actions/cache/save@v6
+        with:
+          path: fuzz/corpus
+          key: ${{ runner.os }}-fuzz-corpus-v1-shard-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Upload shard report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-report-shard-${{ matrix.shard }}
+          path: fuzz-reports/shard-${{ matrix.shard }}.json
+          if-no-files-found: warn
       - name: Upload crash artifacts on failure
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: fuzz-artifacts-${{ matrix.target }}
-          path: fuzz/artifacts/${{ matrix.target }}
+          name: fuzz-artifacts-shard-${{ matrix.shard }}
+          path: fuzz/artifacts
           if-no-files-found: warn
+
+  fuzz-report:
+    name: Fuzz summary
+    needs: [fuzz]
+    if: always() && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: xtask
+      - name: Download shard reports
+        uses: actions/download-artifact@v8
+        with:
+          pattern: fuzz-report-shard-*
+          path: fuzz-reports
+          merge-multiple: true
+      - name: Summarize fuzz run
+        env:
+          FUZZ_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          mkdir -p fuzz-reports
+          cargo xtask fuzz summarize \
+            --reports-dir fuzz-reports \
+            --run-url "${FUZZ_RUN_URL}" \
+            --summary-md "${GITHUB_STEP_SUMMARY}" \
+            --issue-body fuzz-reports/issue-body.md
+      - name: Open or update issue on scheduled fuzz failure
+        if: github.event_name == 'schedule' && hashFiles('fuzz-reports/issue-body.md') != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FUZZ_REPO: ${{ github.repository }}
+        run: |
+          cargo xtask fuzz publish-issue \
+            --repo "${FUZZ_REPO}" \
+            --body-file fuzz-reports/issue-body.md

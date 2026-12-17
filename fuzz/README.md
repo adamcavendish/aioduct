@@ -184,75 +184,48 @@ scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
 Run from the repository root (`Justfile` delegates to `cargo xtask fuzz`):
 
 ```console
-# Build a target and replay all committed seeds (`-runs=0`)
-just fuzz-check parse_link_headers
-just fuzz-check parse_forwarded
-just fuzz-check parse_accept_signature
-just fuzz-check parse_message_signature
-just fuzz-check parse_sse
-just fuzz-check parse_cookies
-just fuzz-check parse_hsts
-just fuzz-check parse_netrc
-just fuzz-check parse_no_proxy
-just fuzz-check parse_dns_wire
+# Discover and validate all registered targets and committed seed directories
+just fuzz-list
+
+# Build every target once and replay all committed seeds (`-runs=0`, validating dicts)
+just fuzz-check-all
+
+# Build a single target and replay its committed seeds (`-runs=0`)
 just fuzz-check parse_digest_auth
-just fuzz-check parse_digest_fields
-just fuzz-check parse_alt_svc
-just fuzz-check parse_content_range
-just fuzz-check parse_http_date
-just fuzz-check parse_retry_after
-just fuzz-check parse_cache_control
-just fuzz-check parse_message_framing
-just fuzz-check parse_dns_system_conf
-just fuzz-check fuzz_dns_exchange_lookup
-just fuzz-check parse_multipart
-just fuzz-check parse_http_field
-just fuzz-check parse_structured_fields
-just fuzz-check parse_h2_peer_settings
-just fuzz-check parse_connect_handshake
-just fuzz-check parse_socks_wire
-just fuzz-check parse_doh_response
-just fuzz-check parse_h3_uni_stream
-just fuzz-check parse_problem_details
-just fuzz-check parse_dpdk_wire
-just fuzz-check fuzz_dpdk_tcp_state
 
-# Run bounded exploration using a temporary corpus seeded from fuzz/seeds/
-just fuzz-explore parse_link_headers 30
-just fuzz-explore parse_forwarded 30
-just fuzz-explore parse_accept_signature 30
-just fuzz-explore parse_message_signature 30
-just fuzz-explore parse_sse 30
-just fuzz-explore parse_cookies 30
-just fuzz-explore parse_hsts 30
-just fuzz-explore parse_netrc 30
-just fuzz-explore parse_no_proxy 30
-just fuzz-explore parse_dns_wire 30
+# Run bounded exploration with guardrails (-timeout=10, -rss_limit_mb=2048)
 just fuzz-explore parse_digest_auth 30
-just fuzz-explore parse_digest_fields 30
-just fuzz-explore parse_alt_svc 30
-just fuzz-explore parse_content_range 30
-just fuzz-explore parse_http_date 30
-just fuzz-explore parse_retry_after 30
-just fuzz-explore parse_cache_control 30
-just fuzz-explore parse_message_framing 30
-just fuzz-explore parse_dns_system_conf 30
-just fuzz-explore fuzz_dns_exchange_lookup 30
-just fuzz-explore parse_multipart 30
-just fuzz-explore parse_http_field 30
-just fuzz-explore parse_structured_fields 30
-just fuzz-explore parse_h2_peer_settings 30
-just fuzz-explore parse_connect_handshake 30
-just fuzz-explore parse_socks_wire 30
-just fuzz-explore parse_doh_response 30
-just fuzz-explore parse_h3_uni_stream 30
-just fuzz-explore parse_problem_details 30
-just fuzz-explore parse_dpdk_wire 30
-just fuzz-explore fuzz_dpdk_tcp_state 30
 
-# List available fuzz targets directly
+# Run exploration with persistent minimized corpus (`-merge=1`, 8 MiB cap)
+cargo xtask fuzz explore \
+  --target parse_digest_auth \
+  --max-total-time 60 \
+  --corpus-dir fuzz/corpus/parse_digest_auth
+
+# Run a CI shard locally (parallel exploration + corpus minimization + reports)
+cargo xtask fuzz run-shard \
+  --shard-index 0 --shard-total 6 \
+  --max-total-time 30 --concurrency 4 \
+  --corpus-root fuzz/corpus
+
+# List available fuzz targets directly via cargo-fuzz
 cargo +nightly fuzz list --fuzz-dir fuzz
 ```
+
+## Continuous fuzzing layout
+
+- **Dynamic discovery**: `cargo xtask fuzz list` (enforced by `just check-gates`)
+  discovers targets from `fuzz/Cargo.toml`, rejects unregistered
+  `fuzz/fuzz_targets/*.rs` files, and requires non-empty `fuzz/seeds/<target>/`
+  directories. `.github/workflows/fuzz.yml` never hardcodes target names.
+- **Dictionaries (`fuzz/dicts/<target>.dict`)**: Optional libFuzzer keyword
+  dictionaries are automatically passed via `-dict=` during both `fuzz check`
+  (syntax-checked on every PR) and `fuzz explore` / `run-shard`.
+- **Sharded persistent corpus**: Scheduled and manual runs execute across 6
+  shards (up to 4 targets in parallel per runner), restore per-shard minimized
+  corpora from `actions/cache`, run `libFuzzer -merge=1` with an 8 MiB per-target
+  cap, publish a Markdown coverage/throughput summary, and open or update a
+  deduplicated `fuzz` GitHub issue on scheduled failures.
 
 ## Handling findings
 

@@ -116,10 +116,19 @@ check-gates:
     cargo test -p xtask
     cargo xtask check-docs-links
     cargo xtask check-feature-docs
+    cargo xtask fuzz list > /dev/null
+
+# List and validate all registered fuzz targets and committed seed directories
+fuzz-list:
+    cargo xtask fuzz list
 
 # Build a standalone nightly fuzz target and replay its committed seeds (`-runs=0`)
 fuzz-check target:
     cargo xtask fuzz check --target {{ target }}
+
+# Build all standalone nightly fuzz targets once and replay every committed seed (`-runs=0`)
+fuzz-check-all:
+    cargo xtask fuzz check --all
 
 # Run bounded nightly fuzz exploration for a target using a temporary seeded corpus
 fuzz-explore target max_total_time="300":
