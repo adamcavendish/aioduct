@@ -439,9 +439,7 @@ pub(in crate::client) enum ProxyOriginProtocol<'a> {
 }
 
 impl<'a> ProxyOriginProtocol<'a> {
-    pub(in crate::client) fn for_plan(
-        plan: &'a ProxyEstablishmentPlan,
-    ) -> Result<Self, AioductError> {
+    pub(super) fn for_plan(plan: &'a ProxyEstablishmentPlan) -> Result<Self, AioductError> {
         if plan.origin_is_https() {
             return Ok(Self::Tls {
                 server_name: plan.origin().host(),
@@ -460,6 +458,126 @@ impl<'a> ProxyOriginProtocol<'a> {
             }
         }
     }
+}
+
+/// Proxy scheme whose target endpoint requires local DNS resolution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LocalTargetDnsScheme {
+    Socks4,
+    Socks5,
+}
+
+/// Pure target-address plan for one proxy hop before any DNS I/O.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ProxyTargetResolution {
+    /// Target address decision is complete without local DNS (`force_addr` or remote DNS).
+    Ready(Option<SocketAddr>),
+    /// Resolve the target authority locally, then filter via [`filter_resolved_target_addrs`].
+    ResolveLocally(LocalTargetDnsScheme),
+}
+
+/// Pure target-resolution pairing for one proxy hop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct HopTargetResolutionPlan<'a> {
+    pub(super) target: &'a ProxyEndpoint,
+    pub(super) resolution: ProxyTargetResolution,
+}
+
+/// Pure target-resolution plan for a 1-hop or 2-hop proxy establishment plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ProxyCandidateResolutionPlan<'a> {
+    pub(super) first: HopTargetResolutionPlan<'a>,
+    pub(super) second: Option<HopTargetResolutionPlan<'a>>,
+}
+
+/// Decide whether a proxy hop target requires local DNS resolution or is already
+/// determined by `force_addr` or remote-DNS proxy semantics.
+fn plan_target_resolution(
+    scheme: &ProxyScheme,
+    force_addr: Option<SocketAddr>,
+) -> Result<ProxyTargetResolution, AioductError> {
+    if let Some(addr) = force_addr {
+        if matches!(scheme, ProxyScheme::Socks4 | ProxyScheme::Socks4a) && !addr.is_ipv4() {
+            return Err(AioductError::Unsupported(
+                "SOCKS4 cannot connect to an IPv6 force_addr".to_owned(),
+            ));
+        }
+        return Ok(ProxyTargetResolution::Ready(Some(addr)));
+    }
+
+    match scheme {
+        ProxyScheme::Socks4 => Ok(ProxyTargetResolution::ResolveLocally(
+            LocalTargetDnsScheme::Socks4,
+        )),
+        ProxyScheme::Socks5 => Ok(ProxyTargetResolution::ResolveLocally(
+            LocalTargetDnsScheme::Socks5,
+        )),
+        ProxyScheme::Http | ProxyScheme::Https | ProxyScheme::Socks4a | ProxyScheme::Socks5h => {
+            Ok(ProxyTargetResolution::Ready(None))
+        }
+    }
+}
+
+/// Validate `force_addr` and plan target resolution for all hops in `plan`.
+///
+/// In a 2-hop chain, `force_addr` applies exclusively to the final (origin)
+/// hop and never overrides the intermediate proxy endpoint dialed by hop 0.
+pub(super) fn plan_candidate_resolution(
+    plan: &ProxyEstablishmentPlan,
+    force_addr: Option<SocketAddr>,
+) -> Result<ProxyCandidateResolutionPlan<'_>, AioductError> {
+    plan.validate_force_addr(force_addr)?;
+    let (first_target, first_target_force_addr) = match plan.second() {
+        Some(hop) => (hop.endpoint(), None),
+        None => (plan.origin(), force_addr),
+    };
+    let first = HopTargetResolutionPlan {
+        target: first_target,
+        resolution: plan_target_resolution(plan.first().scheme(), first_target_force_addr)?,
+    };
+    let second = match plan.second() {
+        Some(second) => Some(HopTargetResolutionPlan {
+            target: plan.origin(),
+            resolution: plan_target_resolution(second.scheme(), force_addr)?,
+        }),
+        None => None,
+    };
+    Ok(ProxyCandidateResolutionPlan { first, second })
+}
+
+/// Filter locally resolved addresses for a SOCKS4/SOCKS5 proxy hop target.
+pub(super) fn filter_resolved_target_addrs(
+    scheme: LocalTargetDnsScheme,
+    target: &ProxyEndpoint,
+    addrs: &[SocketAddr],
+) -> Result<Vec<Option<SocketAddr>>, AioductError> {
+    let candidates = addrs
+        .iter()
+        .copied()
+        .filter_map(|addr| match scheme {
+            LocalTargetDnsScheme::Socks4 => addr.is_ipv4().then_some(Some(addr)),
+            LocalTargetDnsScheme::Socks5 => Some(Some(addr)),
+        })
+        .collect::<Vec<_>>();
+
+    if candidates.is_empty() {
+        let message = match scheme {
+            LocalTargetDnsScheme::Socks4 => format!(
+                "SOCKS4 requires a locally resolved IPv4 destination for {}",
+                target.connect_target()
+            ),
+            LocalTargetDnsScheme::Socks5 => format!(
+                "SOCKS5 resolution returned no usable destination addresses for {}",
+                target.connect_target()
+            ),
+        };
+        return Err(AioductError::Io(io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            message,
+        )));
+    }
+
+    Ok(candidates)
 }
 
 #[cfg(test)]
@@ -770,5 +888,250 @@ mod tests {
             .into_error(),
             AioductError::Io(err) if err.kind() == io::ErrorKind::ConnectionRefused
         ));
+    }
+
+    #[test]
+    fn plan_and_filter_target_resolution_cover_all_proxy_schemes_and_force_addr() {
+        let v4_a = addr("192.0.2.10:443");
+        let v4_b = addr("192.0.2.11:443");
+        let v6_a = addr("[2001:db8::1]:443");
+        let v6_b = addr("[2001:db8::2]:443");
+
+        // force_addr short-circuits DNS for every scheme except IPv6 on SOCKS4/SOCKS4a.
+        for scheme in [
+            ProxyScheme::Http,
+            ProxyScheme::Https,
+            ProxyScheme::Socks4,
+            ProxyScheme::Socks4a,
+            ProxyScheme::Socks5,
+            ProxyScheme::Socks5h,
+        ] {
+            assert_eq!(
+                plan_target_resolution(&scheme, Some(v4_a)).unwrap(),
+                ProxyTargetResolution::Ready(Some(v4_a))
+            );
+        }
+        for scheme in [ProxyScheme::Socks4, ProxyScheme::Socks4a] {
+            let err = plan_target_resolution(&scheme, Some(v6_a)).unwrap_err();
+            assert!(matches!(err, AioductError::Unsupported(_)));
+        }
+        for scheme in [
+            ProxyScheme::Http,
+            ProxyScheme::Https,
+            ProxyScheme::Socks5,
+            ProxyScheme::Socks5h,
+        ] {
+            assert_eq!(
+                plan_target_resolution(&scheme, Some(v6_a)).unwrap(),
+                ProxyTargetResolution::Ready(Some(v6_a))
+            );
+        }
+
+        // Without force_addr, only SOCKS4 and SOCKS5 require local DNS resolution.
+        for scheme in [
+            ProxyScheme::Http,
+            ProxyScheme::Https,
+            ProxyScheme::Socks4a,
+            ProxyScheme::Socks5h,
+        ] {
+            assert_eq!(
+                plan_target_resolution(&scheme, None).unwrap(),
+                ProxyTargetResolution::Ready(None)
+            );
+        }
+        assert_eq!(
+            plan_target_resolution(&ProxyScheme::Socks4, None).unwrap(),
+            ProxyTargetResolution::ResolveLocally(LocalTargetDnsScheme::Socks4)
+        );
+        assert_eq!(
+            plan_target_resolution(&ProxyScheme::Socks5, None).unwrap(),
+            ProxyTargetResolution::ResolveLocally(LocalTargetDnsScheme::Socks5)
+        );
+
+        // Address filtering: SOCKS4 keeps IPv4 in order; SOCKS5 keeps all families;
+        // empty candidate lists fail with AddrNotAvailable.
+        let p = plan(
+            "https://origin.example/",
+            vec![ProxyConfig::socks4("socks4://proxy.example:1080").unwrap()],
+            ProtocolHint::Http1,
+        );
+        let origin = p.origin();
+        assert_eq!(
+            filter_resolved_target_addrs(
+                LocalTargetDnsScheme::Socks4,
+                origin,
+                &[v6_a, v4_a, v6_b, v4_b],
+            )
+            .unwrap(),
+            vec![Some(v4_a), Some(v4_b)]
+        );
+        for empty_or_v6_only in [&[][..], &[v6_a][..]] {
+            let err = filter_resolved_target_addrs(
+                LocalTargetDnsScheme::Socks4,
+                origin,
+                empty_or_v6_only,
+            )
+            .unwrap_err();
+            assert!(matches!(
+                err,
+                AioductError::Io(ref io_err)
+                    if io_err.kind() == io::ErrorKind::AddrNotAvailable
+                        && io_err.to_string().contains("SOCKS4")
+                        && io_err.to_string().contains("origin.example:443")
+            ));
+        }
+
+        assert_eq!(
+            filter_resolved_target_addrs(LocalTargetDnsScheme::Socks5, origin, &[v6_a, v4_a])
+                .unwrap(),
+            vec![Some(v6_a), Some(v4_a)]
+        );
+        let err =
+            filter_resolved_target_addrs(LocalTargetDnsScheme::Socks5, origin, &[]).unwrap_err();
+        assert!(matches!(
+            err,
+            AioductError::Io(ref io_err)
+                if io_err.kind() == io::ErrorKind::AddrNotAvailable
+                    && io_err.to_string().contains("SOCKS5")
+                    && io_err.to_string().contains("origin.example:443")
+        ));
+    }
+
+    #[test]
+    fn plan_candidate_resolution_scopes_force_addr_to_final_hop() {
+        let v4 = addr("192.0.2.10:443");
+        let v6 = addr("[2001:db8::1]:443");
+
+        // 1-hop plan applies force_addr to hop 0 (targeting origin) and has no second hop.
+        let single_hop = plan(
+            "https://origin.example/",
+            vec![ProxyConfig::socks5("socks5://proxy1.example:1080").unwrap()],
+            ProtocolHint::Http1,
+        );
+        let single = plan_candidate_resolution(&single_hop, Some(v6)).unwrap();
+        assert_eq!(
+            single.first,
+            HopTargetResolutionPlan {
+                target: single_hop.origin(),
+                resolution: ProxyTargetResolution::Ready(Some(v6)),
+            }
+        );
+        assert_eq!(single.second, None);
+
+        // 2-hop SOCKS4 -> SOCKS5 with IPv6 force_addr succeeds because force_addr
+        // applies only to hop 1 (SOCKS5 -> origin), while hop 0 resolves hop 1 locally.
+        let two_hop_s4_s5 = plan(
+            "https://origin.example/",
+            vec![
+                ProxyConfig::socks4("socks4://proxy1.example:1080").unwrap(),
+                ProxyConfig::socks5("socks5://proxy2.example:1081").unwrap(),
+            ],
+            ProtocolHint::Http1,
+        );
+        let chained = plan_candidate_resolution(&two_hop_s4_s5, Some(v6)).unwrap();
+        assert_eq!(
+            chained.first,
+            HopTargetResolutionPlan {
+                target: two_hop_s4_s5.second().unwrap().endpoint(),
+                resolution: ProxyTargetResolution::ResolveLocally(LocalTargetDnsScheme::Socks4),
+            }
+        );
+        assert_eq!(
+            chained.second,
+            Some(HopTargetResolutionPlan {
+                target: two_hop_s4_s5.origin(),
+                resolution: ProxyTargetResolution::Ready(Some(v6)),
+            })
+        );
+
+        // 2-hop SOCKS5 -> SOCKS4 rejects IPv6 force_addr because hop 1 is SOCKS4,
+        // while accepting IPv4 force_addr scoped exclusively to hop 1.
+        let two_hop_s5_s4 = plan(
+            "https://origin.example/",
+            vec![
+                ProxyConfig::socks5("socks5://proxy1.example:1080").unwrap(),
+                ProxyConfig::socks4("socks4://proxy2.example:1081").unwrap(),
+            ],
+            ProtocolHint::Http1,
+        );
+        assert!(matches!(
+            plan_candidate_resolution(&two_hop_s5_s4, Some(v6)),
+            Err(AioductError::Unsupported(_))
+        ));
+        let chained_v4 = plan_candidate_resolution(&two_hop_s5_s4, Some(v4)).unwrap();
+        assert_eq!(
+            chained_v4.first,
+            HopTargetResolutionPlan {
+                target: two_hop_s5_s4.second().unwrap().endpoint(),
+                resolution: ProxyTargetResolution::ResolveLocally(LocalTargetDnsScheme::Socks5),
+            }
+        );
+        assert_eq!(
+            chained_v4.second,
+            Some(HopTargetResolutionPlan {
+                target: two_hop_s5_s4.origin(),
+                resolution: ProxyTargetResolution::Ready(Some(v4)),
+            })
+        );
+
+        // force_addr = None: validate_force_addr rejects IPv6 literal origins on SOCKS4,
+        // whereas an IPv4 force_addr overrides the literal origin and succeeds.
+        let ipv6_origin_s4 = plan(
+            "https://[2001:db8::1]/",
+            vec![ProxyConfig::socks4("socks4://proxy1.example:1080").unwrap()],
+            ProtocolHint::Http1,
+        );
+        assert!(matches!(
+            plan_candidate_resolution(&ipv6_origin_s4, None),
+            Err(AioductError::Unsupported(_))
+        ));
+        let ipv6_origin_overridden = plan_candidate_resolution(&ipv6_origin_s4, Some(v4)).unwrap();
+        assert_eq!(
+            ipv6_origin_overridden.first,
+            HopTargetResolutionPlan {
+                target: ipv6_origin_s4.origin(),
+                resolution: ProxyTargetResolution::Ready(Some(v4)),
+            }
+        );
+
+        // force_addr = None on 1-hop remote-DNS and 2-hop mixed remote/local-DNS chains.
+        let single_http = plan(
+            "https://origin.example/",
+            vec![ProxyConfig::http("http://proxy1.example:8080").unwrap()],
+            ProtocolHint::Http1,
+        );
+        let single_none = plan_candidate_resolution(&single_http, None).unwrap();
+        assert_eq!(
+            single_none.first,
+            HopTargetResolutionPlan {
+                target: single_http.origin(),
+                resolution: ProxyTargetResolution::Ready(None),
+            }
+        );
+        assert_eq!(single_none.second, None);
+
+        let two_hop_http_s4 = plan(
+            "https://origin.example/",
+            vec![
+                ProxyConfig::http("http://proxy1.example:8080").unwrap(),
+                ProxyConfig::socks4("socks4://proxy2.example:1080").unwrap(),
+            ],
+            ProtocolHint::Http1,
+        );
+        let chained_none = plan_candidate_resolution(&two_hop_http_s4, None).unwrap();
+        assert_eq!(
+            chained_none.first,
+            HopTargetResolutionPlan {
+                target: two_hop_http_s4.second().unwrap().endpoint(),
+                resolution: ProxyTargetResolution::Ready(None),
+            }
+        );
+        assert_eq!(
+            chained_none.second,
+            Some(HopTargetResolutionPlan {
+                target: two_hop_http_s4.origin(),
+                resolution: ProxyTargetResolution::ResolveLocally(LocalTargetDnsScheme::Socks4),
+            })
+        );
     }
 }

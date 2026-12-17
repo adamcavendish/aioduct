@@ -9,8 +9,8 @@ fn http1_connector(connector: &RustlsConnector) -> RustlsConnector {
     connector
 }
 
-fn validate_http1_alpn<S>(stream: &TlsStream<S>) -> Result<(), AioductError> {
-    match stream.tls_connection().alpn_protocol() {
+fn validate_http1_alpn_protocol(alpn: Option<&[u8]>) -> Result<(), AioductError> {
+    match alpn {
         Some(b"http/1.1") => Ok(()),
         Some(protocol) => Err(AioductError::Tls(
             format!(
@@ -23,6 +23,10 @@ fn validate_http1_alpn<S>(stream: &TlsStream<S>) -> Result<(), AioductError> {
         // HTTP/1.1, no negotiated protocol falls back to HTTP/1.1 semantics.
         None => Ok(()),
     }
+}
+
+fn validate_http1_alpn<S>(stream: &TlsStream<S>) -> Result<(), AioductError> {
+    validate_http1_alpn_protocol(stream.tls_connection().alpn_protocol())
 }
 
 pub(super) fn preflight_https_proxy_hops(
@@ -39,34 +43,17 @@ pub(super) fn preflight_https_proxy_hops(
     Ok(())
 }
 
-pub(super) async fn connect_send<S>(
+pub(super) async fn connect<S>(
     connector: &RustlsConnector,
     host: &str,
     stream: S,
 ) -> Result<TlsStream<S>, AioductError>
 where
-    S: hyper::rt::Read + hyper::rt::Write + Send + Unpin + 'static,
+    S: hyper::rt::Read + hyper::rt::Write + Unpin,
 {
     let connector = http1_connector(connector);
     let stream = connector
-        .connect_https_proxy_send(host, stream)
-        .await
-        .map_err(|error| AioductError::Tls(Box::new(error)))?;
-    validate_http1_alpn(&stream)?;
-    Ok(stream)
-}
-
-pub(super) async fn connect_local<S>(
-    connector: &RustlsConnector,
-    host: &str,
-    stream: S,
-) -> Result<TlsStream<S>, AioductError>
-where
-    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
-{
-    let connector = http1_connector(connector);
-    let stream = connector
-        .connect_https_proxy_local(host, stream)
+        .connect_https_proxy(host, stream)
         .await
         .map_err(|error| AioductError::Tls(Box::new(error)))?;
     validate_http1_alpn(&stream)?;
@@ -75,47 +62,80 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::marker::PhantomData;
+    use std::rc::Rc;
     use std::sync::Arc;
 
-    #[cfg(feature = "rustls-aws-lc-rs")]
-    #[derive(Debug)]
-    struct PanicOnProxyTlsIo;
+    use futures_util::FutureExt as _;
 
-    #[cfg(feature = "rustls-aws-lc-rs")]
-    impl hyper::rt::Read for PanicOnProxyTlsIo {
+    use crate::pool::ProtocolHint;
+    use crate::proxy::{ProxyChain, ProxyConfig, ProxyDispatchRoute};
+
+    use super::*;
+
+    #[derive(Debug)]
+    struct PanicOnProxyTlsIo<M = ()>(PhantomData<M>);
+
+    impl PanicOnProxyTlsIo<()> {
+        fn send() -> Self {
+            Self(PhantomData)
+        }
+    }
+
+    impl PanicOnProxyTlsIo<Rc<()>> {
+        fn local() -> Self {
+            Self(PhantomData)
+        }
+    }
+
+    impl<M> Unpin for PanicOnProxyTlsIo<M> {}
+
+    impl<M> hyper::rt::Read for PanicOnProxyTlsIo<M> {
         fn poll_read(
             self: std::pin::Pin<&mut Self>,
             _cx: &mut std::task::Context<'_>,
             _buf: hyper::rt::ReadBufCursor<'_>,
         ) -> std::task::Poll<std::io::Result<()>> {
-            panic!("ECH proxy rejection must happen before reading from the transport")
+            panic!("proxy TLS preflight rejection must happen before reading from the transport")
         }
     }
 
-    #[cfg(feature = "rustls-aws-lc-rs")]
-    impl hyper::rt::Write for PanicOnProxyTlsIo {
+    impl<M> hyper::rt::Write for PanicOnProxyTlsIo<M> {
         fn poll_write(
             self: std::pin::Pin<&mut Self>,
             _cx: &mut std::task::Context<'_>,
             _buf: &[u8],
         ) -> std::task::Poll<std::io::Result<usize>> {
-            panic!("ECH proxy rejection must happen before writing to the transport")
+            panic!("proxy TLS preflight rejection must happen before writing to the transport")
         }
 
         fn poll_flush(
             self: std::pin::Pin<&mut Self>,
             _cx: &mut std::task::Context<'_>,
         ) -> std::task::Poll<std::io::Result<()>> {
-            panic!("ECH proxy rejection must happen before flushing the transport")
+            panic!("proxy TLS preflight rejection must happen before flushing the transport")
         }
 
         fn poll_shutdown(
             self: std::pin::Pin<&mut Self>,
             _cx: &mut std::task::Context<'_>,
         ) -> std::task::Poll<std::io::Result<()>> {
-            panic!("ECH proxy rejection must happen before shutting down the transport")
+            panic!("proxy TLS preflight rejection must happen before shutting down the transport")
         }
+    }
+
+    fn assert_send<F: Future + Send>(fut: F) -> F {
+        fut
+    }
+
+    fn proxy_plan(proxies: Vec<ProxyConfig>) -> ProxyEstablishmentPlan {
+        let origin = "https://origin.example/".parse().unwrap();
+        let chain = ProxyChain::new(proxies);
+        ProxyDispatchRoute::resolve(&origin, Some(&chain), None, ProtocolHint::Http1, None)
+            .unwrap()
+            .establishment_plan()
+            .unwrap()
+            .expect("proxy plan")
     }
 
     #[cfg(feature = "rustls-aws-lc-rs")]
@@ -144,6 +164,107 @@ mod tests {
             matches!(error, AioductError::Tls(ref source) if source.to_string().contains("cannot inherit an ECH-enabled origin configuration")),
             "{error}"
         );
+    }
+
+    #[test]
+    fn validate_http1_alpn_protocol_accepts_http1_and_none_and_rejects_others() {
+        assert!(validate_http1_alpn_protocol(Some(b"http/1.1")).is_ok());
+        assert!(validate_http1_alpn_protocol(None).is_ok());
+
+        let h2_err = validate_http1_alpn_protocol(Some(b"h2")).unwrap_err();
+        assert!(matches!(
+            h2_err,
+            AioductError::Tls(ref err)
+                if err.to_string().contains("unsupported ALPN protocol `h2`")
+        ));
+
+        let non_utf8_err = validate_http1_alpn_protocol(Some(b"\xff\xfe")).unwrap_err();
+        assert!(matches!(
+            non_utf8_err,
+            AioductError::Tls(ref err)
+                if err.to_string().contains("textual CONNECT requires `http/1.1`")
+        ));
+    }
+
+    #[test]
+    fn preflight_https_proxy_hops_validates_single_and_two_hop_chains() {
+        crate::tls::install_default_crypto_provider();
+        let connector = RustlsConnector::danger_accept_invalid_certs();
+
+        // RFC 1035 limits DNS labels to 63 bytes; rustls ServerName rejects a 64-byte label.
+        let oversized_label = "a".repeat(64);
+        let oversized_http = format!("http://{oversized_label}.example:8080");
+        let oversized_https = format!("https://{oversized_label}.example:8443");
+
+        // Non-HTTPS hops must be skipped even when their hostname is not a valid TLS ServerName.
+        let http_only_oversized = proxy_plan(vec![ProxyConfig::http(&oversized_http).unwrap()]);
+        assert!(preflight_https_proxy_hops(&connector, &http_only_oversized).is_ok());
+
+        let chained_http_oversized_then_https = proxy_plan(vec![
+            ProxyConfig::http(&oversized_http).unwrap(),
+            ProxyConfig::https("https://proxy2.example:8443").unwrap(),
+        ]);
+        assert!(preflight_https_proxy_hops(&connector, &chained_http_oversized_then_https).is_ok());
+
+        let single_https = proxy_plan(vec![
+            ProxyConfig::https("https://proxy.example:8443").unwrap(),
+        ]);
+        assert!(preflight_https_proxy_hops(&connector, &single_https).is_ok());
+
+        let chained_https_https = proxy_plan(vec![
+            ProxyConfig::https("https://proxy1.example:8443").unwrap(),
+            ProxyConfig::https("https://proxy2.example:8443").unwrap(),
+        ]);
+        assert!(preflight_https_proxy_hops(&connector, &chained_https_https).is_ok());
+
+        let invalid_single_https = proxy_plan(vec![ProxyConfig::https(&oversized_https).unwrap()]);
+        assert!(matches!(
+            preflight_https_proxy_hops(&connector, &invalid_single_https),
+            Err(AioductError::Tls(_))
+        ));
+
+        let invalid_second_hop_after_http = proxy_plan(vec![
+            ProxyConfig::http("http://proxy1.example:8080").unwrap(),
+            ProxyConfig::https(&oversized_https).unwrap(),
+        ]);
+        assert!(matches!(
+            preflight_https_proxy_hops(&connector, &invalid_second_hop_after_http),
+            Err(AioductError::Tls(_))
+        ));
+
+        let invalid_second_hop_after_https = proxy_plan(vec![
+            ProxyConfig::https("https://proxy1.example:8443").unwrap(),
+            ProxyConfig::https(&oversized_https).unwrap(),
+        ]);
+        assert!(matches!(
+            preflight_https_proxy_hops(&connector, &invalid_second_hop_after_https),
+            Err(AioductError::Tls(_))
+        ));
+
+        let invalid_first_hop_before_https = proxy_plan(vec![
+            ProxyConfig::https(&oversized_https).unwrap(),
+            ProxyConfig::https("https://proxy2.example:8443").unwrap(),
+        ]);
+        assert!(matches!(
+            preflight_https_proxy_hops(&connector, &invalid_first_hop_before_https),
+            Err(AioductError::Tls(_))
+        ));
+    }
+
+    #[test]
+    fn proxy_tls_connect_is_send_for_send_streams_and_accepts_local_streams() {
+        crate::tls::install_default_crypto_provider();
+        let connector = RustlsConnector::danger_accept_invalid_certs();
+
+        let send_result = assert_send(connect(&connector, "", PanicOnProxyTlsIo::send()))
+            .now_or_never()
+            .expect("invalid server name rejection must not yield");
+        assert!(matches!(send_result, Err(AioductError::Tls(_))));
+
+        let local_result = connect(&connector, "", PanicOnProxyTlsIo::local())
+            .now_or_never()
+            .expect("invalid server name rejection must not yield");
+        assert!(matches!(local_result, Err(AioductError::Tls(_))));
     }
 
     #[test]
@@ -197,33 +318,43 @@ mod tests {
 
     #[cfg(feature = "rustls-aws-lc-rs")]
     #[test]
-    fn send_proxy_tls_rejects_origin_ech_before_transport_io() {
-        use futures_util::FutureExt as _;
-
+    fn proxy_tls_rejects_origin_ech_before_transport_io_for_send_and_local_streams() {
         let connector = ech_grease_connector();
-        let result = connect_send(&connector, "proxy.example", PanicOnProxyTlsIo)
-            .now_or_never()
-            .expect("ECH rejection must not yield");
-        let error = match result {
+
+        let non_https_chain = proxy_plan(vec![
+            ProxyConfig::http("http://proxy1.example:8080").unwrap(),
+            ProxyConfig::socks5("socks5://proxy2.example:1080").unwrap(),
+        ]);
+        assert!(preflight_https_proxy_hops(&connector, &non_https_chain).is_ok());
+
+        let second_hop_https = proxy_plan(vec![
+            ProxyConfig::http("http://proxy1.example:8080").unwrap(),
+            ProxyConfig::https("https://proxy2.example:8443").unwrap(),
+        ]);
+        assert_ech_proxy_rejection(
+            preflight_https_proxy_hops(&connector, &second_hop_https).unwrap_err(),
+        );
+
+        let send_result = assert_send(connect(
+            &connector,
+            "proxy.example",
+            PanicOnProxyTlsIo::send(),
+        ))
+        .now_or_never()
+        .expect("ECH rejection must not yield");
+        let send_error = match send_result {
             Err(error) => error,
             Ok(_) => panic!("origin ECH must not be reused for an HTTPS proxy"),
         };
-        assert_ech_proxy_rejection(error);
-    }
+        assert_ech_proxy_rejection(send_error);
 
-    #[cfg(feature = "rustls-aws-lc-rs")]
-    #[test]
-    fn local_proxy_tls_rejects_origin_ech_before_transport_io() {
-        use futures_util::FutureExt as _;
-
-        let connector = ech_grease_connector();
-        let result = connect_local(&connector, "proxy.example", PanicOnProxyTlsIo)
+        let local_result = connect(&connector, "proxy.example", PanicOnProxyTlsIo::local())
             .now_or_never()
             .expect("ECH rejection must not yield");
-        let error = match result {
+        let local_error = match local_result {
             Err(error) => error,
             Ok(_) => panic!("origin ECH must not be reused for an HTTPS proxy"),
         };
-        assert_ech_proxy_rejection(error);
+        assert_ech_proxy_rejection(local_error);
     }
 }

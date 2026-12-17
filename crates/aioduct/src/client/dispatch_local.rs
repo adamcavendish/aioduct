@@ -388,7 +388,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> HttpEngineLocal<R,
                             probe_key,
                         } = adaptive.as_ref();
                         let (conn, token) = self
-                            .connect_via_proxy_plan_adaptive_h2c_local(
+                            .connect_via_proxy_plan_adaptive_h2c(
                                 &dials,
                                 h2_plan,
                                 h1_plan,
@@ -402,7 +402,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> HttpEngineLocal<R,
                     }
                     ProxyPlan::Standard(plan) => {
                         let conn = self
-                            .connect_via_proxy_plan_local(
+                            .connect_via_proxy_plan(
                                 &dials,
                                 plan,
                                 force_addr,

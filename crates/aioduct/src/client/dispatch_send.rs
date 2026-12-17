@@ -1205,7 +1205,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                             probe_key,
                         } = adaptive.as_ref();
                         let (conn, token) = self
-                            .connect_via_proxy_plan_adaptive_h2c_send(
+                            .connect_via_proxy_plan_adaptive_h2c(
                                 &dials,
                                 h2_plan,
                                 h1_plan,
@@ -1219,7 +1219,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                     }
                     ProxyPlan::Standard(plan) => {
                         let conn = self
-                            .connect_via_proxy_plan_send(
+                            .connect_via_proxy_plan(
                                 &dials,
                                 plan,
                                 force_addr,
