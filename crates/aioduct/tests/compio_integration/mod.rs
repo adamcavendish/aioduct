@@ -11,8 +11,7 @@ use hyper::service::service_fn;
 use hyper::{Request, Response};
 
 use aioduct::{
-    CONTENT_DIGEST, CompioClient, MessageSignatureBase, MessageSignatureComponent,
-    MessageSignatureConfig, sha256_content_digest_value,
+    CompioClient, MessageSignatureBase, MessageSignatureComponent, MessageSignatureConfig,
 };
 
 fn valid_forward_request<B>(mut request: Request<B>) -> Request<B> {
@@ -25,30 +24,6 @@ fn valid_forward_request<B>(mut request: Request<B>) -> Request<B> {
         );
     }
     request
-}
-
-fn compio_signature(_: &[u8]) -> Result<Vec<u8>, aioduct::AioductError> {
-    Ok(b"compio".to_vec())
-}
-
-fn read_raw_request_headers(stream: &mut std::net::TcpStream) {
-    use std::io::Read;
-
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    let mut request = Vec::with_capacity(1024);
-    let mut buf = [0u8; 512];
-    while request.len() < 16 * 1024 {
-        let n = stream.read(&mut buf).unwrap();
-        assert_ne!(n, 0, "client closed before sending request headers");
-        request.extend_from_slice(&buf[..n]);
-        if request.windows(4).any(|window| window == b"\r\n\r\n") {
-            stream.set_read_timeout(None).unwrap();
-            return;
-        }
-    }
-    panic!("request headers exceeded 16 KiB");
 }
 
 fn start_server_with_tokio<F, Fut>(handler: F) -> SocketAddr

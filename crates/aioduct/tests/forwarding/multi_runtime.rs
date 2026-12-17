@@ -1,19 +1,25 @@
 use std::convert::Infallible;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use aioduct::RuntimeCompletion;
 use aioduct::forwarded::{ForwardedElement, format_forwarded, parse_forwarded};
+use aioduct::{
+    CONTENT_DIGEST, MessageSignatureBase, MessageSignatureComponent, MessageSignatureConfig,
+    sha256_content_digest_value,
+};
 use aioduct_test_server::h1::{H1Server, hello};
 use aioduct_test_support::random_password;
 use bytes::Bytes;
 use futures_util::stream;
 use http::header::{
-    AUTHORIZATION, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, FORWARDED, HOST, HeaderMap,
-    HeaderName, HeaderValue, LOCATION, RETRY_AFTER, SET_COOKIE, TE, TRAILER, VIA,
+    AUTHORIZATION, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, FORWARDED, HOST, HeaderMap,
+    HeaderName, HeaderValue, LOCATION, RETRY_AFTER, SET_COOKIE, TE, TRAILER, UPGRADE, VIA,
 };
 use http::{Method, Request, Response, StatusCode, Uri, Version};
 use http_body::Frame;
@@ -243,7 +249,13 @@ fn spawn_routing_upstream() -> H1Server {
             .map(http::uri::PathAndQuery::as_str)
             .unwrap_or("/")
             .to_owned();
-        let has_auth = req.headers().contains_key(AUTHORIZATION);
+        let auth = req
+            .headers()
+            .get(AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("none")
+            .to_owned();
+        let has_cookie = req.headers().contains_key(COOKIE);
         let keep = req
             .headers()
             .get("x-keep")
@@ -254,10 +266,134 @@ fn spawn_routing_upstream() -> H1Server {
         Ok(Response::builder()
             .status(StatusCode::OK)
             .body(Full::new(Bytes::from(format!(
-                "host={host}|target={target}|auth={has_auth}|keep={keep}"
+                "host={host}|target={target}|auth={auth}|cookie={has_cookie}|keep={keep}"
             ))))
             .unwrap())
     })
+}
+
+async fn await_with_timeout<R, F>(future: F, description: &str) -> F::Output
+where
+    R: RuntimeCompletion,
+    F: Future,
+{
+    let future = std::pin::pin!(future);
+    let sleep = std::pin::pin!(R::sleep(Duration::from_secs(5)));
+    match futures_util::future::select(future, sleep).await {
+        futures_util::future::Either::Left((output, _)) => output,
+        futures_util::future::Either::Right((_, _)) => {
+            panic!("timed out waiting for {description}");
+        }
+    }
+}
+
+struct StalledPeer {
+    addr: SocketAddr,
+    _thread: LoopbackThread,
+}
+
+impl StalledPeer {
+    fn spawn(partial_response: Option<&'static [u8]>) -> Self {
+        let (thread, addr) = LoopbackThread::spawn(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    stream.set_nodelay(true).unwrap();
+                    tokio::spawn(async move {
+                        let Some(_head) = read_http_head(&mut stream).await else {
+                            return;
+                        };
+                        if let Some(payload) = partial_response {
+                            if stream.write_all(payload).await.is_err() {
+                                return;
+                            }
+                            let _ = stream.flush().await;
+                        }
+                        tokio::time::sleep(Duration::from_secs(60)).await;
+                    });
+                }
+            });
+            addr
+        });
+
+        Self {
+            addr,
+            _thread: thread,
+        }
+    }
+
+    fn upstream_uri(&self) -> Uri {
+        format!("http://{}", self.addr).parse().unwrap()
+    }
+}
+
+struct ForwardObserverRecorder {
+    events: Arc<Mutex<Vec<&'static str>>>,
+}
+
+struct ForwardObserverObs(Arc<Mutex<Vec<&'static str>>>);
+
+impl aioduct::Observer for ForwardObserverRecorder {
+    type Context = ();
+    type Observation = ForwardObserverObs;
+    type ConnectionObservation = aioduct::NoopConnectionObservation;
+
+    fn begin_connection(&self) -> (aioduct::Interest, Self::ConnectionObservation) {
+        (aioduct::Interest::EMPTY, aioduct::NoopConnectionObservation)
+    }
+
+    fn begin(
+        &self,
+        _: aioduct::RequestInfo<'_>,
+        _: Option<()>,
+    ) -> (aioduct::Interest, Self::Observation) {
+        (
+            aioduct::Interest::RESPONSE_HEADERS
+                | aioduct::Interest::RESPONSE_BODY
+                | aioduct::Interest::REQUEST_FINISH,
+            ForwardObserverObs(Arc::clone(&self.events)),
+        )
+    }
+}
+
+impl aioduct::RequestObservation for ForwardObserverObs {
+    fn on_response_headers(&self, _: &aioduct::ResponseHeaders) {
+        self.0.lock().unwrap().push("headers");
+    }
+
+    fn on_response_body(&self, event: &aioduct::ResponseBodyEvent<'_>) {
+        let label = match event {
+            aioduct::ResponseBodyEvent::Ended { .. } => "body-ended",
+            aioduct::ResponseBodyEvent::Abandoned { .. } => "body-abandoned",
+            aioduct::ResponseBodyEvent::Failed {
+                error: aioduct::AioductError::ReadTimeout,
+                ..
+            } => "body-failed-read-timeout",
+            aioduct::ResponseBodyEvent::Failed { .. } => "body-failed",
+            aioduct::ResponseBodyEvent::HandedOff { .. } => "body-handed-off",
+            _ => panic!("unexpected forward response body event: {event:?}"),
+        };
+        self.0.lock().unwrap().push(label);
+    }
+
+    fn on_request_finish(&self, event: &aioduct::RequestFinish<'_>) {
+        let label = match event.reason {
+            aioduct::RequestFinishReason::Ended => "ended",
+            aioduct::RequestFinishReason::ConsumerAbandoned => "abandoned",
+            aioduct::RequestFinishReason::ExecutionAbandoned => "execution-abandoned",
+            aioduct::RequestFinishReason::HandedOff => "handed-off",
+            aioduct::RequestFinishReason::Failed {
+                error: aioduct::AioductError::ReadTimeout,
+            } => "failed-read-timeout",
+            aioduct::RequestFinishReason::Failed { .. } => "failed",
+            _ => panic!("unexpected forward finish reason: {:?}", event.reason),
+        };
+        self.0.lock().unwrap().push(label);
+    }
 }
 
 fn spawn_streaming_and_early_reject_upstream() -> H1Server {
@@ -336,16 +472,18 @@ macro_rules! forwarding_contract {
                 use aioduct::runtime::$runtime;
 
                 use super::super::super::{
-                    AUTHORIZATION, BodyExt, Bytes, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE,
-                    Duration, FIRST_CHUNK, FORWARDED, ForwardedElement, Frame, Full, H1Server,
-                    HOST, HeaderMap, HeaderName, HeaderValue, Infallible, LOCATION, Method,
-                    RawHttpPeer, RETRY_AFTER, Request, Response, RuntimeCompletion, SET_COOKIE,
-                    STALLED_UPLOAD_LENGTH, StalledUploadBody, StatusCode, StreamBody, TE, TRAILER,
-                    Uri, VIA, Version, append_comma_header, format_forwarded, hello,
-                    parse_forwarded, random_password, spawn_echo_upstream,
-                    spawn_forwarded_via_upstream, spawn_routing_upstream,
-                    spawn_status_passthrough_upstream, spawn_streaming_and_early_reject_upstream,
-                    stream, valid_forward_request,
+                    AUTHORIZATION, Arc, AtomicUsize, BodyExt, Bytes, CONNECTION, CONTENT_DIGEST,
+                    CONTENT_LENGTH, CONTENT_TYPE, COOKIE, Duration, FIRST_CHUNK, FORWARDED,
+                    ForwardObserverRecorder, ForwardedElement, Frame, Full, H1Server, HOST,
+                    HeaderMap, HeaderName, HeaderValue, Infallible, LOCATION, MessageSignatureBase,
+                    MessageSignatureComponent, MessageSignatureConfig, Method, Mutex, Ordering,
+                    RETRY_AFTER, RawHttpPeer, Request, Response, RuntimeCompletion, SET_COOKIE,
+                    STALLED_UPLOAD_LENGTH, StalledPeer, StalledUploadBody, StatusCode, StreamBody,
+                    TE, TRAILER, UPGRADE, Uri, VIA, Version, append_comma_header,
+                    await_with_timeout, format_forwarded, hello, parse_forwarded, random_password,
+                    sha256_content_digest_value, spawn_echo_upstream, spawn_forwarded_via_upstream,
+                    spawn_routing_upstream, spawn_status_passthrough_upstream,
+                    spawn_streaming_and_early_reject_upstream, stream, valid_forward_request,
                 };
 
                 #[test]
@@ -432,21 +570,37 @@ macro_rules! forwarding_contract {
                             .build()
                             .unwrap();
 
-                        let req = Request::builder()
+                        let mut req = Request::builder()
                             .method(Method::GET)
                             .uri("/hop-test")
                             .header(CONNECTION, "keep-alive, x-req-hop")
                             .header("x-req-hop", "downstream-hop-secret")
+                            .header("x-second-hop", "downstream-second-secret")
                             .header("keep-alive", "timeout=5")
                             .header("proxy-connection", "keep-alive")
+                            .header(UPGRADE, "h2c")
                             .header(TE, "trailers")
                             .header("x-end-to-end-req", "kept-request-value")
                             .body(Full::new(Bytes::new()))
                             .unwrap();
+                        req.headers_mut().append(
+                            CONNECTION,
+                            HeaderValue::from_static("x-SECOND-hop, bad token"),
+                        );
 
                         let resp = client
                             .forward(valid_forward_request(req))
                             .upstream(upstream)
+                            .on_response(|response| {
+                                response.headers_mut().append(
+                                    CONNECTION,
+                                    HeaderValue::from_static("x-hook-hop"),
+                                );
+                                response.headers_mut().insert(
+                                    "x-hook-hop",
+                                    HeaderValue::from_static("hook-secret"),
+                                );
+                            })
                             .send()
                             .await
                             .unwrap();
@@ -459,6 +613,10 @@ macro_rules! forwarding_contract {
                         assert!(
                             !resp.headers().contains_key("x-resp-hop"),
                             "Connection-nominated response header must be stripped"
+                        );
+                        assert!(
+                            !resp.headers().contains_key("x-hook-hop"),
+                            "on_response Connection-nominated header must be stripped"
                         );
                         assert!(
                             !resp.headers().contains_key("keep-alive"),
@@ -494,6 +652,14 @@ macro_rules! forwarding_contract {
                     assert!(
                         !has_header("x-req-hop"),
                         "Connection-nominated request header must be stripped: {req_headers:?}"
+                    );
+                    assert!(
+                        !has_header("x-second-hop"),
+                        "repeated Connection-nominated request header must be stripped: {req_headers:?}"
+                    );
+                    assert!(
+                        !has_header("upgrade"),
+                        "orphan Upgrade without Connection: upgrade must be stripped: {req_headers:?}"
                     );
                     assert!(
                         !has_header("keep-alive"),
@@ -764,7 +930,7 @@ macro_rules! forwarding_contract {
 
                         let rewrite_resp = client
                             .forward(valid_forward_request(rewrite_req))
-                            .upstream(upstream_base)
+                            .upstream(upstream_base.clone())
                             .strip_prefix("/api")
                             .remove_header(AUTHORIZATION)
                             .send()
@@ -775,23 +941,27 @@ macro_rules! forwarding_contract {
                         assert_eq!(
                             rewrite_resp.text().await.unwrap(),
                             format!(
-                                "host={upstream_host}|target=/v2/users?active=true|auth=false|keep=yes"
+                                "host={upstream_host}|target=/v2/users?active=true|auth=none|cookie=false|keep=yes"
                             )
                         );
 
-                        // preserve_host() keeps the original Host header intact.
+                        // preserve_host() keeps the original Host header intact and composes with upstream base path.
                         let preserve_req = Request::builder()
                             .method(Method::GET)
-                            .uri("/status")
+                            .uri("/users/123")
                             .header(HOST, "downstream.example.test")
+                            .header(AUTHORIZATION, &bearer_header)
+                            .header(COOKIE, "session=strip-me")
                             .header("x-keep", "still-yes")
                             .body(Full::new(Bytes::new()))
                             .unwrap();
 
                         let preserve_resp = client
                             .forward(valid_forward_request(preserve_req))
-                            .upstream(upstream_root)
+                            .upstream(upstream_base)
                             .preserve_host()
+                            .forward_header(AUTHORIZATION)
+                            .remove_header(COOKIE)
                             .send()
                             .await
                             .unwrap();
@@ -799,7 +969,32 @@ macro_rules! forwarding_contract {
                         assert_eq!(preserve_resp.status(), StatusCode::OK);
                         assert_eq!(
                             preserve_resp.text().await.unwrap(),
-                            "host=downstream.example.test|target=/status|auth=false|keep=still-yes"
+                            format!(
+                                "host=downstream.example.test|target=/v2/users/123|auth={bearer_header}|cookie=false|keep=still-yes"
+                            )
+                        );
+
+                        // preserve_host() on root upstream also keeps original Host intact.
+                        let preserve_root_req = Request::builder()
+                            .method(Method::GET)
+                            .uri("/status")
+                            .header(HOST, "downstream.example.test")
+                            .header("x-keep", "root-yes")
+                            .body(Full::new(Bytes::new()))
+                            .unwrap();
+
+                        let preserve_root_resp = client
+                            .forward(valid_forward_request(preserve_root_req))
+                            .upstream(upstream_root)
+                            .preserve_host()
+                            .send()
+                            .await
+                            .unwrap();
+
+                        assert_eq!(preserve_root_resp.status(), StatusCode::OK);
+                        assert_eq!(
+                            preserve_root_resp.text().await.unwrap(),
+                            "host=downstream.example.test|target=/status|auth=none|cookie=false|keep=root-yes"
                         );
                     })
                     .unwrap();
@@ -974,6 +1169,8 @@ macro_rules! forwarding_contract {
                         let trailers = collected.trailers().unwrap();
                         assert!(!trailers.contains_key(CONNECTION));
                         assert!(!trailers.contains_key("x-hop-secret"));
+                        assert!(!trailers.contains_key(AUTHORIZATION));
+                        assert!(!trailers.contains_key(CONTENT_TYPE));
                         let checksum = trailers
                             .get("x-checksum")
                             .unwrap()
@@ -989,6 +1186,8 @@ macro_rules! forwarding_contract {
                         let mut trailers = HeaderMap::new();
                         trailers.insert("x-checksum", HeaderValue::from_static("preserved"));
                         trailers.insert("x-hop-secret", HeaderValue::from_static("remove"));
+                        trailers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer secret"));
+                        trailers.insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
                         let body = StreamBody::new(stream::iter([
                             Ok::<_, Infallible>(Frame::data(Bytes::from_static(b"body"))),
                             Ok(Frame::trailers(trailers)),
@@ -998,7 +1197,10 @@ macro_rules! forwarding_contract {
                             .uri("/upload")
                             .header(CONTENT_LENGTH, "4")
                             .header(CONNECTION, "x-hop-secret")
-                            .header(TRAILER, "x-checksum, x-hop-secret")
+                            .header(
+                                TRAILER,
+                                "x-checksum, x-hop-secret, Authorization, Content-Type",
+                            )
                             .body(body)
                             .unwrap();
 
@@ -1087,6 +1289,594 @@ macro_rules! forwarding_contract {
                         assert!(!trailers.contains_key("x-hop-secret"));
                         assert_eq!(trailers.get("x-checksum").unwrap(), "preserved");
                         assert_eq!(body, b"body");
+                    })
+                    .unwrap();
+                }
+
+                #[test]
+                fn forward_timeout_and_client_default_timeout() {
+                    let peer = StalledPeer::spawn(None);
+                    let upstream = peer.upstream_uri();
+
+                    $runtime::block_on(async {
+                        // Per-request forward timeout fires on stalled upstream.
+                        let default_client = Client::new();
+                        let req = Request::builder()
+                            .method(Method::GET)
+                            .uri("/slow")
+                            .body(Full::new(Bytes::new()))
+                            .unwrap();
+                        let err = default_client
+                            .forward(valid_forward_request(req))
+                            .upstream(upstream.clone())
+                            .timeout(Duration::from_millis(50))
+                            .send()
+                            .await
+                            .unwrap_err();
+                        assert!(err.is_timeout(), "expected timeout, got {err:?}");
+
+                        // Client-level default timeout fires when forward sets no override.
+                        let timed_client = Client::builder()
+                            .timeout(Duration::from_millis(80))
+                            .build()
+                            .unwrap();
+                        let req = Request::builder()
+                            .method(Method::GET)
+                            .uri("/slow-default")
+                            .body(Full::new(Bytes::new()))
+                            .unwrap();
+                        let err = timed_client
+                            .forward(valid_forward_request(req))
+                            .upstream(upstream)
+                            .send()
+                            .await
+                            .unwrap_err();
+                        assert!(err.is_timeout(), "expected client timeout, got {err:?}");
+                    })
+                    .unwrap();
+                }
+
+                #[test]
+                fn missing_upstream_errors() {
+                    $runtime::block_on(async {
+                        let client = Client::new();
+                        let incoming = Request::builder()
+                            .method(Method::GET)
+                            .uri("/")
+                            .body(Full::new(Bytes::new()))
+                            .unwrap();
+                        let result = client.forward(valid_forward_request(incoming)).send().await;
+                        assert!(result.is_err(), "forward without upstream must fail");
+                    })
+                    .unwrap();
+                }
+
+                #[test]
+                fn on_request_uri_and_ingress_version_canonicalize_before_send() {
+                    let server = H1Server::spawn(|req: Request<hyper::body::Incoming>| async move {
+                        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(format!(
+                            "{:?} {}",
+                            req.version(),
+                            req.uri()
+                        )))))
+                    });
+                    let upstream: Uri = format!("http://{}/base", server.addr).parse().unwrap();
+
+                    $runtime::block_on(async {
+                        let client = Client::new();
+                        let incoming = Request::builder()
+                            .method(Method::GET)
+                            .uri("/ingress")
+                            .version(Version::HTTP_3)
+                            .body(Full::new(Bytes::new()))
+                            .unwrap();
+
+                        let resp = client
+                            .forward(valid_forward_request(incoming))
+                            .upstream(upstream)
+                            .on_request(|parts| {
+                                parts.uri = "/hooked?q=contract".parse().unwrap();
+                            })
+                            .send()
+                            .await
+                            .unwrap();
+
+                        assert_eq!(resp.text().await.unwrap(), "HTTP/1.1 /hooked?q=contract");
+                    })
+                    .unwrap();
+                }
+
+                #[test]
+                fn connection_nominated_host_restored_to_canonical_upstream_host() {
+                    let server = H1Server::spawn(|req: Request<hyper::body::Incoming>| async move {
+                        let host = req
+                            .headers()
+                            .get(HOST)
+                            .and_then(|value| value.to_str().ok())
+                            .unwrap_or("missing");
+                        let connection = req
+                            .headers()
+                            .get(CONNECTION)
+                            .and_then(|value| value.to_str().ok())
+                            .unwrap_or("missing");
+                        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(format!(
+                            "host={host};connection={connection}"
+                        )))))
+                    });
+                    let addr = server.addr;
+                    let upstream: Uri = format!("http://{addr}").parse().unwrap();
+
+                    $runtime::block_on(async {
+                        let req = Request::builder()
+                            .method(Method::GET)
+                            .uri("/chat")
+                            .version(Version::HTTP_11)
+                            .header(HOST, "broker.test")
+                            .header(CONNECTION, "upgrade, host")
+                            .header(UPGRADE, "websocket")
+                            .body(Full::new(Bytes::new()))
+                            .unwrap();
+                        let resp = Client::new()
+                            .forward(req)
+                            .upstream(upstream)
+                            .send()
+                            .await
+                            .unwrap();
+
+                        assert_eq!(
+                            resp.text().await.unwrap(),
+                            format!("host={addr};connection=upgrade")
+                        );
+                    })
+                    .unwrap();
+                }
+
+                #[test]
+                fn connect_host_without_port_rejected_and_on_response_cannot_promote_failed_connect()
+                {
+                    // 1. CONNECT Host missing port must fail before any upstream I/O.
+                    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                    listener.set_nonblocking(true).unwrap();
+                    let unused_addr = listener.local_addr().unwrap();
+
+                    // 2. Failed 407 CONNECT must not be promoted to 200 via on_response.
+                    let server = H1Server::spawn(|req: Request<hyper::body::Incoming>| async move {
+                        let status = if req.method() == Method::CONNECT {
+                            StatusCode::PROXY_AUTHENTICATION_REQUIRED
+                        } else {
+                            assert_eq!(req.uri().path(), "/replacement");
+                            StatusCode::OK
+                        };
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(status)
+                                .body(Full::new(Bytes::new()))
+                                .unwrap(),
+                        )
+                    });
+                    let upstream_addr = server.addr;
+
+                    $runtime::block_on(async {
+                        let missing_port_req = Request::builder()
+                            .method(Method::CONNECT)
+                            .uri("target.example:443")
+                            .version(Version::HTTP_11)
+                            .header(HOST, "target.example")
+                            .body(Full::new(Bytes::new()))
+                            .unwrap();
+                        let error = Client::new()
+                            .forward(missing_port_req)
+                            .upstream(format!("http://{unused_addr}").parse::<Uri>().unwrap())
+                            .send()
+                            .await
+                            .unwrap_err();
+                        assert!(
+                            matches!(error, aioduct::AioductError::InvalidHeader(_)),
+                            "{error}"
+                        );
+
+                        let replacement = Client::new()
+                            .get(&format!("http://{upstream_addr}/replacement"))
+                            .unwrap()
+                            .send()
+                            .await
+                            .unwrap();
+                        let connect_req = Request::builder()
+                            .method(Method::CONNECT)
+                            .uri("target.example:443")
+                            .version(Version::HTTP_11)
+                            .header(HOST, "target.example:443")
+                            .body(Full::new(Bytes::new()))
+                            .unwrap();
+                        let error = Client::new()
+                            .forward(connect_req)
+                            .upstream(format!("http://{upstream_addr}").parse::<Uri>().unwrap())
+                            .on_response(move |response| *response = replacement)
+                            .send()
+                            .await
+                            .unwrap_err();
+                        assert!(
+                            matches!(error, aioduct::AioductError::InvalidHeader(ref message) if message.contains("establishes a tunnel")),
+                            "{error}"
+                        );
+                    })
+                    .unwrap();
+
+                    assert_eq!(
+                        listener.accept().unwrap_err().kind(),
+                        std::io::ErrorKind::WouldBlock
+                    );
+                }
+
+                #[test]
+                fn automatic_request_and_response_message_signatures_with_content_digest() {
+                    let existing_digest =
+                        sha256_content_digest_value(b"existing-digest-body").unwrap();
+                    let existing_digest_for_server = existing_digest.clone();
+                    let server = H1Server::spawn(move |req: Request<hyper::body::Incoming>| {
+                        let existing_digest_for_server = existing_digest_for_server.clone();
+                        async move {
+                            let resp = match req.uri().path() {
+                                "/req-sign" => {
+                                    let sig_in = req
+                                        .headers()
+                                        .get("signature-input")
+                                        .and_then(|v| v.to_str().ok())
+                                        .unwrap_or("");
+                                    let sig = req
+                                        .headers()
+                                        .get("signature")
+                                        .and_then(|v| v.to_str().ok())
+                                        .unwrap_or("");
+                                    Response::new(Full::new(Bytes::from(format!(
+                                        "{sig_in}\n{sig}"
+                                    ))))
+                                }
+                                "/resp-sign" => Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(CONNECTION, "x-upstream-hop")
+                                    .header("x-upstream-hop", "remove-me")
+                                    .body(Full::new(Bytes::from_static(b"signed-body")))
+                                    .unwrap(),
+                                "/existing-digest" => Response::builder()
+                                    .header(CONTENT_DIGEST, existing_digest_for_server)
+                                    .body(Full::new(Bytes::from_static(b"existing-digest-body")))
+                                    .unwrap(),
+                                "/not-modified" => Response::builder()
+                                    .status(StatusCode::NOT_MODIFIED)
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap(),
+                                "/no-content" => Response::builder()
+                                    .status(StatusCode::NO_CONTENT)
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap(),
+                                other => panic!("unexpected path: {other}"),
+                            };
+                            Ok::<_, Infallible>(resp)
+                        }
+                    });
+                    let upstream: Uri = format!("http://{}", server.addr).parse().unwrap();
+
+                    $runtime::block_on(async {
+                        // 1. Automatic request message signature on forwarded request.
+                        let req_sig_config = MessageSignatureConfig::new("sig1")
+                            .unwrap()
+                            .component(MessageSignatureComponent::method())
+                            .component(MessageSignatureComponent::request_target());
+                        let signing_client = Client::builder()
+                            .message_signature(req_sig_config, |_: &[u8]| {
+                                Ok(b"contract-req".to_vec())
+                            })
+                            .build()
+                            .unwrap();
+                        let req = Request::builder()
+                            .method(Method::GET)
+                            .uri("/req-sign")
+                            .body(Full::new(Bytes::new()))
+                            .unwrap();
+                        let body = signing_client
+                            .forward(valid_forward_request(req))
+                            .upstream(upstream.clone())
+                            .send()
+                            .await
+                            .unwrap()
+                            .text()
+                            .await
+                            .unwrap();
+                        assert!(body.contains("sig1="), "{body}");
+                        assert!(body.contains("sig1=:Y29udHJhY3QtcmVx:"), "{body}");
+
+                        // 2. Response Content-Digest generation + response message signature after
+                        // hop-by-hop cleanup and on_response, alongside read_timeout.
+                        let bases = Arc::new(Mutex::new(Vec::new()));
+                        let signer_bases = Arc::clone(&bases);
+                        let resp_sig_config = MessageSignatureConfig::new("sig1")
+                            .unwrap()
+                            .component(MessageSignatureComponent::status())
+                            .component(MessageSignatureComponent::header(HeaderName::from_static(
+                                "x-hook",
+                            )))
+                            .component(MessageSignatureComponent::header(HeaderName::from_static(
+                                CONTENT_DIGEST,
+                            )));
+                        let client = Client::new();
+                        let req = Request::builder()
+                            .method(Method::GET)
+                            .uri("/resp-sign")
+                            .body(Full::new(Bytes::new()))
+                            .unwrap();
+                        let resp = client
+                            .forward(valid_forward_request(req))
+                            .upstream(upstream.clone())
+                            .read_timeout(Duration::from_secs(5))
+                            .on_response(|resp| {
+                                resp.headers_mut()
+                                    .insert("x-hook", HeaderValue::from_static("hooked"));
+                            })
+                            .response_content_digest(1024)
+                            .response_message_signature(resp_sig_config, move |base: &[u8]| {
+                                signer_bases
+                                    .lock()
+                                    .unwrap()
+                                    .push(std::str::from_utf8(base).unwrap().to_owned());
+                                Ok(b"contract-resp".to_vec())
+                            })
+                            .send()
+                            .await
+                            .unwrap();
+                        let expected_digest =
+                            sha256_content_digest_value(b"signed-body").unwrap();
+                        assert_eq!(resp.status(), StatusCode::OK);
+                        assert!(!resp.headers().contains_key(CONNECTION));
+                        assert!(!resp.headers().contains_key("x-upstream-hop"));
+                        assert_eq!(resp.headers().get(CONTENT_DIGEST).unwrap(), &expected_digest);
+                        assert_eq!(
+                            resp.headers().get("signature").unwrap().to_str().unwrap(),
+                            "sig1=:Y29udHJhY3QtcmVzcA==:"
+                        );
+                        assert_eq!(resp.text().await.unwrap(), "signed-body");
+                        {
+                            let recorded = bases.lock().unwrap();
+                            assert_eq!(recorded.len(), 1);
+                            assert!(recorded[0].contains(r#""@status": 200"#));
+                            assert!(recorded[0].contains(r#""x-hook": hooked"#));
+                            assert!(recorded[0].contains(&format!(
+                                r#""content-digest": {}"#,
+                                expected_digest.to_str().unwrap()
+                            )));
+                        }
+
+                        // 3. Existing Content-Digest preserved untouched with read_timeout.
+                        let req = Request::builder()
+                            .method(Method::GET)
+                            .uri("/existing-digest")
+                            .body(Full::new(Bytes::new()))
+                            .unwrap();
+                        let resp = client
+                            .forward(valid_forward_request(req))
+                            .upstream(upstream.clone())
+                            .read_timeout(Duration::from_secs(5))
+                            .response_content_digest(1024)
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_eq!(
+                            resp.headers().get(CONTENT_DIGEST).unwrap(),
+                            &existing_digest
+                        );
+                        assert_eq!(resp.text().await.unwrap(), "existing-digest-body");
+
+                        // 4. Bodyless 304 and 204 skip synthesized Content-Digest (including with read_timeout).
+                        for (path, expected_status) in [
+                            ("/not-modified", StatusCode::NOT_MODIFIED),
+                            ("/no-content", StatusCode::NO_CONTENT),
+                        ] {
+                            let req = Request::builder()
+                                .method(Method::GET)
+                                .uri(path)
+                                .body(Full::new(Bytes::new()))
+                                .unwrap();
+                            let resp = client
+                                .forward(valid_forward_request(req))
+                                .upstream(upstream.clone())
+                                .read_timeout(Duration::from_secs(5))
+                                .response_content_digest(0)
+                                .send()
+                                .await
+                                .unwrap();
+                            assert_eq!(resp.status(), expected_status);
+                            assert!(!resp.headers().contains_key(CONTENT_DIGEST));
+                            assert!(resp.bytes().await.unwrap().is_empty());
+                        }
+                    })
+                    .unwrap();
+                }
+
+                #[test]
+                fn async_request_and_response_signing_honors_forward_timeout() {
+                    let req_attempts = Arc::new(AtomicUsize::new(0));
+                    let server_attempts = Arc::clone(&req_attempts);
+                    let server = H1Server::spawn(move |req: Request<hyper::body::Incoming>| {
+                        let server_attempts = Arc::clone(&server_attempts);
+                        async move {
+                            if req.uri().path() == "/slow-req-sign" {
+                                server_attempts.fetch_add(1, Ordering::SeqCst);
+                            }
+                            Ok::<_, Infallible>(Response::new(Full::new(Bytes::new())))
+                        }
+                    });
+                    let upstream: Uri = format!("http://{}", server.addr).parse().unwrap();
+
+                    $runtime::block_on(async {
+                        // 1. Pending async request signer is bounded by forward timeout before dialing.
+                        let req_config = MessageSignatureConfig::new("sig1")
+                            .unwrap()
+                            .component(MessageSignatureComponent::method())
+                            .component(MessageSignatureComponent::request_target());
+                        let req_client = Client::builder()
+                            .message_signature_async(req_config, |_base: MessageSignatureBase| async move {
+                                std::future::pending::<Result<Vec<u8>, aioduct::AioductError>>()
+                                    .await
+                            })
+                            .build()
+                            .unwrap();
+                        let req = Request::builder()
+                            .method(Method::GET)
+                            .uri("/slow-req-sign")
+                            .body(Full::new(Bytes::new()))
+                            .unwrap();
+                        let result = await_with_timeout::<$runtime, _>(
+                            req_client
+                                .forward(valid_forward_request(req))
+                                .upstream(upstream.clone())
+                                .timeout(Duration::from_millis(30))
+                                .send(),
+                            "async request signing timeout",
+                        )
+                        .await;
+                        assert!(result.unwrap_err().is_timeout());
+                        assert_eq!(req_attempts.load(Ordering::SeqCst), 0);
+
+                        // 2. Pending async response signer is bounded by forward timeout.
+                        let resp_calls = Arc::new(AtomicUsize::new(0));
+                        let signer_calls = Arc::clone(&resp_calls);
+                        let resp_config = MessageSignatureConfig::new("sig1")
+                            .unwrap()
+                            .component(MessageSignatureComponent::status());
+                        let req = Request::builder()
+                            .method(Method::GET)
+                            .uri("/slow-resp-sign")
+                            .body(Full::new(Bytes::new()))
+                            .unwrap();
+                        let result = await_with_timeout::<$runtime, _>(
+                            Client::new()
+                                .forward(valid_forward_request(req))
+                                .upstream(upstream)
+                                .response_message_signature_async(
+                                    resp_config,
+                                    move |_base: MessageSignatureBase| {
+                                        let calls = Arc::clone(&signer_calls);
+                                        async move {
+                                            calls.fetch_add(1, Ordering::SeqCst);
+                                            std::future::pending::<
+                                                Result<Vec<u8>, aioduct::AioductError>,
+                                            >()
+                                            .await
+                                        }
+                                    },
+                                )
+                                .timeout(Duration::from_millis(100))
+                                .send(),
+                            "async response signing timeout",
+                        )
+                        .await;
+                        assert!(
+                            matches!(result, Err(aioduct::AioductError::Timeout)),
+                            "{result:?}"
+                        );
+                        assert_eq!(
+                            resp_calls.load(Ordering::SeqCst),
+                            1,
+                            "timeout preceded response signing"
+                        );
+                    })
+                    .unwrap();
+                }
+
+                #[test]
+                fn observer_tracks_replaced_response_and_read_timeout_failure() {
+                    let server = H1Server::spawn(|req: Request<hyper::body::Incoming>| async move {
+                        let body = if req.uri().path() == "/replacement" {
+                            "replacement-body"
+                        } else {
+                            "original-body"
+                        };
+                        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(body))))
+                    });
+                    let addr = server.addr;
+                    let partial_peer = StalledPeer::spawn(Some(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhello",
+                    ));
+
+                    $runtime::block_on(async {
+                        // 1. Replacing forwarded response with another observed response completes both observers.
+                        let replacement_events = Arc::new(Mutex::new(Vec::new()));
+                        let forward_events = Arc::new(Mutex::new(Vec::new()));
+                        let replacement_client = Client::builder()
+                            .observer(ForwardObserverRecorder {
+                                events: Arc::clone(&replacement_events),
+                            })
+                            .build()
+                            .unwrap();
+                        let forward_client = Client::builder()
+                            .observer(ForwardObserverRecorder {
+                                events: Arc::clone(&forward_events),
+                            })
+                            .build()
+                            .unwrap();
+
+                        let replacement = replacement_client
+                            .get(&format!("http://{addr}/replacement"))
+                            .unwrap()
+                            .send()
+                            .await
+                            .unwrap();
+                        let incoming = Request::builder()
+                            .uri("/forwarded")
+                            .header(HOST, "example.com")
+                            .body(Full::new(Bytes::new()))
+                            .unwrap();
+                        let response = forward_client
+                            .forward(incoming)
+                            .upstream(format!("http://{addr}").parse::<Uri>().unwrap())
+                            .on_response(move |resp| *resp = replacement)
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_eq!(response.text().await.unwrap(), "replacement-body");
+                        assert_eq!(
+                            *replacement_events.lock().unwrap(),
+                            vec!["headers", "body-ended", "ended"]
+                        );
+                        assert_eq!(
+                            *forward_events.lock().unwrap(),
+                            vec!["headers", "body-ended", "ended"]
+                        );
+
+                        // 2. Stalled forward body read_timeout reports body + request ReadTimeout failure.
+                        let timeout_events = Arc::new(Mutex::new(Vec::new()));
+                        let timeout_client = Client::builder()
+                            .observer(ForwardObserverRecorder {
+                                events: Arc::clone(&timeout_events),
+                            })
+                            .build()
+                            .unwrap();
+                        let incoming = Request::builder()
+                            .uri("/stalled")
+                            .header(HOST, "example.com")
+                            .body(Full::new(Bytes::new()))
+                            .unwrap();
+                        let response = timeout_client
+                            .forward(incoming)
+                            .upstream(partial_peer.upstream_uri())
+                            .read_timeout(Duration::from_millis(40))
+                            .send()
+                            .await
+                            .unwrap();
+                        let error = await_with_timeout::<$runtime, _>(
+                            response.bytes(),
+                            "forward read_timeout failure",
+                        )
+                        .await
+                        .unwrap_err();
+                        assert!(
+                            matches!(error, aioduct::AioductError::ReadTimeout),
+                            "expected ReadTimeout, got {error:?}"
+                        );
+                        assert_eq!(
+                            *timeout_events.lock().unwrap(),
+                            vec!["headers", "body-failed-read-timeout", "failed-read-timeout"]
+                        );
                     })
                     .unwrap();
                 }
