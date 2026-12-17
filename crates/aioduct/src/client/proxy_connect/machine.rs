@@ -2,9 +2,9 @@
 //!
 //! Unifies TLS preflight checks, multi-target and first-proxy endpoint fallback,
 //! multi-hop proxy TLS and negotiation transitions, adaptive h2c probing and H1
-//! fallback, and endpoint error attribution across the `SendMode` and
-//! `LocalMode` proxy-connect drivers while keeping streams, pool candidates,
-//! deadlines, and observation scopes inside each thin async driver shell.
+//! fallback, and endpoint error attribution across `SendMode` and `LocalMode`
+//! while keeping streams, pool candidates, deadlines, and observation scopes
+//! inside the thin async driver shell.
 
 use std::net::SocketAddr;
 
@@ -16,13 +16,19 @@ use crate::proxy::ProxyEstablishmentPlan;
 use crate::socks4::Socks4HandshakeError;
 use crate::socks5::Socks5HandshakeError;
 
-use super::ProxyConnectCandidates;
 use super::policy::{
     ProxyAttemptError, ProxyConnectionTransitions, ProxyEndpointFailureOwner, ProxyHopTransition,
     ProxyHopTransport, ProxyNegotiation, ProxyOriginProtocol, ProxyTargetAttempt,
     ProxyTargetTraversal, classify_first_proxy_endpoint_error, classify_pre_request_endpoint_error,
     classify_socks4_error, classify_socks5_error,
 };
+
+/// Resolved candidate addresses fed into [`ProxyConnectMachine`] after candidate DNS.
+pub(in crate::client) struct ProxyConnectCandidates {
+    pub(in crate::client) first_proxy_addrs: Vec<SocketAddr>,
+    pub(in crate::client) first_target_addrs: Vec<Option<SocketAddr>>,
+    pub(in crate::client) second_target_addrs: Vec<Option<SocketAddr>>,
+}
 
 /// Proxy establishment mode driven by [`ProxyConnectMachine`].
 pub(in crate::client) enum ProxyConnectMode<'a> {
@@ -156,8 +162,8 @@ enum Phase {
     Finished,
 }
 
-/// Synchronous Sans-IO orchestration state machine shared by the `SendMode`
-/// and `LocalMode` proxy-connect drivers in [`super::driver`].
+/// Synchronous Sans-IO orchestration state machine driven by the unified
+/// `SendMode` / `LocalMode` proxy-connect driver in [`super::driver`].
 pub(in crate::client) struct ProxyConnectMachine<'a, B> {
     core: &'a HttpEngineCore<B>,
     mode: ProxyConnectMode<'a>,

@@ -421,10 +421,10 @@ fn new_client_connection_with_server_name(
 
 fn new_client_connection(
     config: Arc<rustls::ClientConfig>,
-    server_name: String,
+    server_name: &str,
     reject_ech: bool,
 ) -> io::Result<rustls::ClientConnection> {
-    let dns_name = super::super::parse_server_name(&server_name)?;
+    let dns_name = super::super::parse_server_name(server_name)?;
     new_client_connection_with_server_name(config, dns_name, reject_ech)
 }
 
@@ -536,33 +536,21 @@ impl RustlsConnector {
         let mut config = self.config.as_ref().clone();
         // A validation-only connection must not consume a cached origin session ticket.
         config.resumption = rustls::client::Resumption::disabled();
-        new_client_connection(Arc::new(config), server_name.to_owned(), true).map(drop)
+        new_client_connection(Arc::new(config), server_name, true).map(drop)
     }
 
-    pub(crate) fn connect_https_proxy_send<S>(
+    /// Perform an HTTPS proxy TLS handshake (rejecting origin ECH configurations)
+    /// over `stream` without requiring `S: Send`.
+    pub(crate) async fn connect_https_proxy<S>(
         &self,
         server_name: &str,
         stream: S,
-    ) -> Pin<Box<dyn std::future::Future<Output = io::Result<TlsStream<S>>> + Send + '_>>
+    ) -> io::Result<TlsStream<S>>
     where
-        S: hyper::rt::Read + hyper::rt::Write + Send + Unpin + 'static,
+        S: hyper::rt::Read + hyper::rt::Write + Unpin,
     {
-        let server_name = server_name.to_owned();
-        let config = Arc::clone(&self.config);
-        Box::pin(connect_stream(config, server_name, stream, true))
-    }
-
-    pub(crate) fn connect_https_proxy_local<S>(
-        &self,
-        server_name: &str,
-        stream: S,
-    ) -> Pin<Box<dyn std::future::Future<Output = io::Result<TlsStream<S>>> + '_>>
-    where
-        S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
-    {
-        let server_name = server_name.to_owned();
-        let config = Arc::clone(&self.config);
-        Box::pin(connect_stream(config, server_name, stream, true))
+        let dns_name = super::super::parse_server_name(server_name)?;
+        connect_stream_with_server_name(Arc::clone(&self.config), dns_name, stream, true).await
     }
 }
 
