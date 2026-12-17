@@ -3,6 +3,9 @@ use std::fmt;
 
 use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
 
+#[cfg(any(test, feature = "__fuzz", not(target_arch = "wasm32")))]
+use crate::http_field::{is_token, parse_quoted_string_strict};
+
 /// RFC 9457 Problem Details for HTTP APIs.
 ///
 /// Represents the standard `application/problem+json` error format.
@@ -23,18 +26,73 @@ pub struct ProblemDetails {
 }
 
 /// Returns `true` when `content_type` identifies the `application/problem+json`
-/// media type (ignoring optional media-type parameters and surrounding OWS).
-#[cfg(any(test, not(target_arch = "wasm32")))]
+/// media type (case-insensitive) with strictly valid RFC 9110 §8.3.1 / §5.6.6
+/// `;`-delimited parameters and surrounding HTTP OWS (`SP` / `HTAB`).
+#[cfg(any(test, feature = "__fuzz", not(target_arch = "wasm32")))]
 pub(crate) fn is_problem_json_content_type(content_type: &str) -> bool {
+    let trimmed = content_type.trim_matches([' ', '\t']);
+    let (essence_raw, mut rest) = match trimmed.find(';') {
+        Some(idx) => (&trimmed[..idx], &trimmed[idx..]),
+        None => (trimmed, ""),
+    };
+    let essence = essence_raw.trim_end_matches([' ', '\t']);
     //= references/rfc/rfc9457.txt#section-3
     //# The canonical model for problem details is a JSON [JSON] object.
     //# When serialized in a JSON document, that format is identified with
     //# the "application/problem+json" media type.
-    content_type
-        .split(';')
-        .next()
-        .map(|media_type| media_type.trim_matches([' ', '\t']))
-        .is_some_and(|media_type| media_type.eq_ignore_ascii_case("application/problem+json"))
+    //= references/rfc/rfc9110.txt#section-8.3.1
+    //# The type and subtype tokens are case-insensitive.
+    if !essence.eq_ignore_ascii_case("application/problem+json") {
+        return false;
+    }
+
+    //= references/rfc/rfc9110.txt#section-8.3.1
+    //# The type/subtype MAY be followed by semicolon-delimited parameters
+    //# (Section 5.6.6) in the form of name/value pairs.
+    while !rest.is_empty() {
+        rest = rest.trim_start_matches([' ', '\t']);
+        if rest.is_empty() {
+            return true;
+        }
+        let Some(after_semi) = rest.strip_prefix(';') else {
+            return false;
+        };
+        rest = after_semi.trim_start_matches([' ', '\t']);
+        if rest.is_empty() || rest.starts_with(';') {
+            // RFC 9110 §5.6.6 allows empty parameters: `*( OWS ";" OWS [ parameter ] )`.
+            continue;
+        }
+
+        //= references/rfc/rfc9110.txt#section-5.6.6
+        //# |  *Note:* Parameters do not allow whitespace (not even "bad"
+        //# |  whitespace) around the "=" character.
+        let Some((name, after_eq)) = rest.split_once('=') else {
+            return false;
+        };
+        if !is_token(name) || after_eq.is_empty() {
+            return false;
+        }
+
+        if after_eq.starts_with('"') {
+            //= references/rfc/rfc9110.txt#section-5.6.4
+            //# Recipients
+            //# that process the value of a quoted-string MUST handle a quoted-pair
+            //# as if it were replaced by the octet following the backslash.
+            let Some((_, remaining)) = parse_quoted_string_strict(after_eq) else {
+                return false;
+            };
+            rest = remaining;
+        } else {
+            let val_len = after_eq.find([';', ' ', '\t']).unwrap_or(after_eq.len());
+            let token_val = &after_eq[..val_len];
+            if !is_token(token_val) {
+                return false;
+            }
+            rest = &after_eq[val_len..];
+        }
+    }
+
+    true
 }
 
 impl<'de> Deserialize<'de> for ProblemDetails {
@@ -73,47 +131,46 @@ impl<'de> Deserialize<'de> for ProblemDetails {
                         //# The "type" member is a JSON string containing a URI reference [URI]
                         //# that identifies the problem type.
                         "type" => {
-                            problem_type = match value {
-                                serde_json::Value::String(s) => Some(s),
-                                _ => None,
-                            };
+                            if let serde_json::Value::String(s) = value {
+                                problem_type = Some(s);
+                            }
                         }
                         //= references/rfc/rfc9457.txt#section-3.1.3
                         //# The "title" member is a JSON string containing a short, human-
                         //# readable summary of the problem type.
                         "title" => {
-                            title = match value {
-                                serde_json::Value::String(s) => Some(s),
-                                _ => None,
-                            };
+                            if let serde_json::Value::String(s) = value {
+                                title = Some(s);
+                            }
                         }
                         //= references/rfc/rfc9457.txt#section-3.1.2
                         //# The "status" member is a JSON number indicating the HTTP status code
                         //# ([HTTP], Section 15) generated by the origin server for this
                         //# occurrence of the problem.
                         "status" => {
-                            status = value
+                            if let Some(code) = value
                                 .as_u64()
                                 .and_then(|n| u16::try_from(n).ok())
-                                .filter(|&code| (100..=999).contains(&code));
+                                .filter(|&code| (100..=999).contains(&code))
+                            {
+                                status = Some(code);
+                            }
                         }
                         //= references/rfc/rfc9457.txt#section-3.1.4
                         //# The "detail" member is a JSON string containing a human-readable
                         //# explanation specific to this occurrence of the problem.
                         "detail" => {
-                            detail = match value {
-                                serde_json::Value::String(s) => Some(s),
-                                _ => None,
-                            };
+                            if let serde_json::Value::String(s) = value {
+                                detail = Some(s);
+                            }
                         }
                         //= references/rfc/rfc9457.txt#section-3.1.5
                         //# The "instance" member is a JSON string containing a URI reference
                         //# that identifies the specific occurrence of the problem.
                         "instance" => {
-                            instance = match value {
-                                serde_json::Value::String(s) => Some(s),
-                                _ => None,
-                            };
+                            if let serde_json::Value::String(s) = value {
+                                instance = Some(s);
+                            }
                         }
                         //= references/rfc/rfc9457.txt#section-3.2
                         //# Clients consuming problem details MUST ignore any such extensions
@@ -141,6 +198,19 @@ impl<'de> Deserialize<'de> for ProblemDetails {
         //# When serialized in a JSON document, that format is identified with
         //# the "application/problem+json" media type.
         deserializer.deserialize_map(ProblemDetailsVisitor)
+    }
+}
+
+#[cfg(feature = "__fuzz")]
+#[doc(hidden)]
+#[allow(missing_docs)]
+pub(crate) mod fuzz_harness {
+    pub fn is_problem_json_content_type(content_type: &str) -> bool {
+        super::is_problem_json_content_type(content_type)
+    }
+
+    pub fn parse_problem_details(bytes: &[u8]) -> Result<super::ProblemDetails, String> {
+        serde_json::from_slice(bytes).map_err(|err| err.to_string())
     }
 }
 
@@ -306,8 +376,47 @@ mod tests {
         assert!(is_problem_json_content_type(
             " \t application/problem+json ; charset=utf-8"
         ));
+        assert!(is_problem_json_content_type(
+            "application/problem+json; charset=\"utf-8\""
+        ));
+        assert!(is_problem_json_content_type(
+            "application/problem+json; ; a=\"x;y,z\"; charset=\"utf\\-8\";"
+        ));
         assert!(!is_problem_json_content_type("application/problem+jsonx"));
         assert!(!is_problem_json_content_type("application/json"));
         assert!(!is_problem_json_content_type("application/problem+xml"));
+        // Strict RFC 9110 §8.3.1 / §5.6.6 / §5.6.4 parameter rejections:
+        for bad in [
+            "application / problem+json",
+            "application/ problem+json",
+            "application /problem+json",
+            "\u{00A0}application/problem+json",
+            "application/problem+json; foo",
+            "application/problem+json; =val",
+            "application/problem+json; charset=",
+            "application/problem+json; charset = utf-8",
+            "application/problem+json; charset= utf-8",
+            "application/problem+json; charset =utf-8",
+            "application/problem+json; charset=\"unterminated",
+            "application/problem+json; charset=\"bad\x01\"",
+            "application/problem+json; charset=\"bad\\\x01\"",
+            "application/problem+json; charset=\"ok\"trailing",
+            "application/problem+json, text/plain",
+            "application/problem+json; charset=utf-8, text/plain",
+        ] {
+            assert!(
+                !is_problem_json_content_type(bad),
+                "malformed problem+json Content-Type `{bad}` must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn mismatched_duplicate_standard_member_does_not_clobber_valid_value() {
+        let json =
+            r#"{"type": "https://example.com/err", "type": 42, "status": 422, "status": "bad"}"#;
+        let pd: ProblemDetails = serde_json::from_str(json).unwrap();
+        assert_eq!(pd.problem_type.as_deref(), Some("https://example.com/err"));
+        assert_eq!(pd.status, Some(422));
     }
 }

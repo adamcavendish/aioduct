@@ -1,0 +1,5 @@
+d
+content-type: application/dns-message; a="bad"
+content-encoding:  identity
+content-length:  48
+age:  120

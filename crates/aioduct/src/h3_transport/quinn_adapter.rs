@@ -14,11 +14,12 @@ use bytes::{Buf, Bytes};
 use futures_util::ready;
 use futures_util::stream::{self, Stream, StreamExt as _};
 use h3::error::{Code, StreamError};
+use h3::quic::{self, ConnectionErrorIncoming, StreamErrorIncoming, StreamId, WriteBuf};
+use quinn::{AcceptBi, AcceptUni, OpenBi, OpenUni, ReadError, VarInt};
 
 use super::admission::{Admission, Opening};
 use super::endpoint::ConnectionOwner;
-use h3::quic::{self, ConnectionErrorIncoming, StreamErrorIncoming, StreamId, WriteBuf};
-use quinn::{AcceptBi, AcceptUni, OpenBi, OpenUni, ReadError, VarInt};
+use crate::h3_uni_stream::{UniStreamTypeSniffer, is_push_stream_type};
 
 type BoxStreamSync<'a, T> = Pin<Box<dyn Stream<Item = T> + Send + Sync + 'a>>;
 type StopFuture = Pin<
@@ -508,39 +509,6 @@ impl std::fmt::Display for UnexpectedPushStreamError {
 
 impl std::error::Error for UnexpectedPushStreamError {}
 
-/// Peeks the leading QUIC variable-length stream type on peer-initiated
-/// unidirectional streams without consuming bytes from `h3`.
-enum UniStreamTypeSniffer {
-    Off,
-    Reading { buf: [u8; 8], len: usize },
-    Done,
-}
-
-impl UniStreamTypeSniffer {
-    fn observe(&mut self, chunk: &[u8]) -> Option<u64> {
-        let Self::Reading { buf, len } = self else {
-            return None;
-        };
-        if chunk.is_empty() {
-            return None;
-        }
-        let first = if *len == 0 { chunk[0] } else { buf[0] };
-        let needed = 1usize << (first >> 6);
-        let take = (needed - *len).min(chunk.len());
-        buf[*len..*len + take].copy_from_slice(&chunk[..take]);
-        *len += take;
-        if *len < needed {
-            return None;
-        }
-        let mut value = u64::from(buf[0] & 0x3f);
-        for &byte in &buf[1..needed] {
-            value = (value << 8) | u64::from(byte);
-        }
-        *self = Self::Done;
-        Some(value)
-    }
-}
-
 pub(crate) struct RecvStream {
     stream: quinn::RecvStream,
     cancel_on_drop: bool,
@@ -562,7 +530,7 @@ impl RecvStream {
             stream,
             cancel_on_drop,
             closed: false,
-            uni_type: UniStreamTypeSniffer::Off,
+            uni_type: UniStreamTypeSniffer::off(),
             connection: None,
             _connection_owner: connection_owner,
         }
@@ -587,10 +555,7 @@ impl RecvStream {
             stream,
             cancel_on_drop: false,
             closed: false,
-            uni_type: UniStreamTypeSniffer::Reading {
-                buf: [0; 8],
-                len: 0,
-            },
+            uni_type: UniStreamTypeSniffer::reading(),
             connection: Some(connection),
             _connection_owner: connection_owner,
         }
@@ -628,7 +593,7 @@ impl quic::RecvStream for RecvStream {
                     //# error of type H3_ID_ERROR when no MAX_PUSH_ID frame has been sent or
                     //# when the stream references a push ID that is greater than the maximum
                     //# push ID.
-                    if stream_type == 0x01 {
+                    if is_push_stream_type(stream_type) {
                         if let Some(connection) = connection {
                             connection.close(
                                 quinn_varint(Code::H3_ID_ERROR.value()),

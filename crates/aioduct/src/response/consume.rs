@@ -362,7 +362,7 @@ mod tests {
                     .unwrap();
                 let resp = Response::new(inner, "http://example.com/".parse().unwrap());
                 let default_enc = if content_type == Some("text/plain; charset=made-up-encoding") {
-                    "iso-8859-1"
+                    "also-made-up"
                 } else {
                     "utf-8"
                 };
@@ -373,5 +373,67 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(feature = "charset")]
+    #[tokio::test]
+    async fn text_with_charset_unknown_charset_falls_back_to_default_encoding() {
+        // Latin-1 byte 0xe9 decodes to 'é' under iso-8859-1 (windows-1252), not U+FFFD.
+        let body = crate::body::box_send_body(
+            http_body_util::Full::new(bytes::Bytes::from(vec![0x63, 0x61, 0x66, 0xe9]))
+                .map_err(|never| match never {}),
+        );
+        let inner = http::Response::builder()
+            .status(200)
+            .header("content-type", "text/plain; charset=made-up-encoding")
+            .body(ResponseBody::<crate::mode::SendMode>::from_boxed(body))
+            .unwrap();
+        let resp = Response::new(inner, "http://example.com/".parse().unwrap());
+        let text = resp.text_with_charset("iso-8859-1").await.unwrap();
+        assert_eq!(text, "caf\u{e9}");
+    }
+
+    #[cfg(feature = "charset")]
+    #[tokio::test]
+    async fn text_with_charset_handles_quoted_escaped_and_ows_parameters() {
+        for content_type in [
+            "text/plain; charset=\"iso-8859-1\"",
+            "Text/Plain;\tCHARSET=\"ISO-8859-1\"",
+            " \ttext/plain \t;\t charset=\"iso\\-8859\\-1\" \t ",
+            "text/plain; ; a=\"x;charset=utf-8\"; charset=\"iso-8859-1\";",
+        ] {
+            let body = crate::body::box_send_body(
+                http_body_util::Full::new(bytes::Bytes::from(vec![0x63, 0x61, 0x66, 0xe9]))
+                    .map_err(|never| match never {}),
+            );
+            let inner = http::Response::builder()
+                .status(200)
+                .header("content-type", content_type)
+                .body(ResponseBody::<crate::mode::SendMode>::from_boxed(body))
+                .unwrap();
+            let resp = Response::new(inner, "http://example.com/".parse().unwrap());
+            let text = resp.text_with_charset("utf-8").await.unwrap();
+            assert_eq!(
+                text, "caf\u{e9}",
+                "failed to honor charset from `{content_type}`"
+            );
+        }
+    }
+
+    #[cfg(feature = "json")]
+    #[tokio::test]
+    async fn problem_details_rejects_duplicate_content_type_headers() {
+        let body = crate::body::box_send_body(
+            http_body_util::Full::new(bytes::Bytes::from_static(b"{\"title\":\"Dup\"}"))
+                .map_err(|never| match never {}),
+        );
+        let inner = http::Response::builder()
+            .status(400)
+            .header("content-type", "application/problem+json")
+            .header("content-type", "text/plain")
+            .body(ResponseBody::<crate::mode::SendMode>::from_boxed(body))
+            .unwrap();
+        let resp = Response::new(inner, "http://example.com/".parse().unwrap());
+        assert!(resp.problem_details().await.is_none());
     }
 }

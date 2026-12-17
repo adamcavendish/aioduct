@@ -1,0 +1,3 @@
+d
+content-type: application/dns-message
+content-encoding: identity, gzip

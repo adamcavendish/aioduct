@@ -1,0 +1,1 @@
+[{"type":"https://example.com/not-an-object","status":500}]

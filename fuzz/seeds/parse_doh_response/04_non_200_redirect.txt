@@ -1,0 +1,3 @@
+Ê
+content-type: application/dns-message
+location: https://evil.example/dns-query

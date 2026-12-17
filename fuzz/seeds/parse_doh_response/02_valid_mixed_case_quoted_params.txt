@@ -1,0 +1,4 @@
+d
+content-type: 	Application/DNS-Message ; ; param="a;b,c"; esc="x\"y\\z";
+content-encoding: IDENTITY, identity
+content-length: 48, 48

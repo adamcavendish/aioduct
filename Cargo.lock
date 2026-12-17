@@ -64,7 +64,6 @@ dependencies = [
  "libc",
  "lru 0.19.2",
  "memchr",
- "mime",
  "parking_lot 0.13.0",
  "percent-encoding",
  "pin-project-lite",

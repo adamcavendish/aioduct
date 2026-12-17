@@ -1,0 +1,61 @@
+# Curated RFC 9110 Media-Type, Parameter, Quoted-String, and Charset
+# requirements tracked by Duvet.
+# References point directly to the vendored canonical RFC text in references/rfc/.
+
+[[spec]]
+target = "references/rfc/rfc9110.txt#section-5.6.4"
+level = "MUST"
+quote = '''
+Recipients
+that process the value of a quoted-string MUST handle a quoted-pair
+as if it were replaced by the octet following the backslash.
+'''
+
+# Normative case-insensitivity of parameter names.
+[[spec]]
+target = "references/rfc/rfc9110.txt#section-5.6.6"
+quote = '''
+Parameter names are case-insensitive.  Parameter values might or
+might not be case-sensitive, depending on the semantics of the
+parameter name.
+'''
+
+# Normative equivalence of token and quoted-string parameter values.
+[[spec]]
+target = "references/rfc/rfc9110.txt#section-5.6.6"
+quote = '''
+A parameter value that matches the token production can be
+transmitted either as a token or within a quoted-string.  The quoted
+and unquoted values are equivalent.
+'''
+
+# Normative prohibition on whitespace around "=" in parameters.
+[[spec]]
+target = "references/rfc/rfc9110.txt#section-5.6.6"
+quote = '''
+|  *Note:* Parameters do not allow whitespace (not even "bad"
+|  whitespace) around the "=" character.
+'''
+
+# Normative case-insensitivity of media type and subtype tokens.
+[[spec]]
+target = "references/rfc/rfc9110.txt#section-8.3.1"
+quote = '''
+The type and subtype tokens are case-insensitive.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9110.txt#section-8.3.1"
+level = "MAY"
+quote = '''
+The type/subtype MAY be followed by semicolon-delimited parameters
+(Section 5.6.6) in the form of name/value pairs.
+'''
+
+# Normative case-insensitivity of charset parameter values.
+[[spec]]
+target = "references/rfc/rfc9110.txt#section-8.3.2"
+quote = '''
+In both cases, charset names are matched case-
+insensitively.
+'''
