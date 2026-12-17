@@ -15,7 +15,8 @@ use crate::error::AioductDpdkNetError;
 use crate::tcp::cc::{CongestionControl, Cubic, Dctcp, DctcpConfig, Swift, SwiftConfig};
 use crate::tcp::seq::{SeqNum, now_ns_to_ts_ms, ts_lt};
 use crate::tcp::socket::{
-    DirtyQueue, DpdkTcpConnect, DpdkTcpListener, ListenerShared, TcpSocketShared,
+    DirtyQueue, DpdkTcpConnect, DpdkTcpListener, ListenerShared, TcpConnStats, TcpSocketShared,
+    TcpWorkerStats,
 };
 use crate::tcp::tcb::{OutboundTcpSegment, RxBatchStage, Tcb, TcbStart, TcpState};
 use crate::tcp::timer::TimerWheel;
@@ -83,6 +84,16 @@ pub struct TcpConfig {
     pub ecn_mode: EcnMode,
     /// Optional pluggable congestion-control factory (defaults to RFC 9438 [`Cubic`]).
     pub cc_factory: Option<CcFactory>,
+    /// Initial offset within the worker's ephemeral port slice (modulo slice length; default: `0`).
+    ///
+    /// Staggering this offset across workers balances initial source-port parities and low bits
+    /// across LACP and ECMP hash buckets even when `split_port_range` produces aligned boundaries.
+    pub ephemeral_port_offset: u16,
+    /// Step between consecutive ephemeral port allocations within the worker's slice (default: `1`).
+    ///
+    /// Values `> 1` are rounded up to the nearest odd stride coprime to the slice length so every
+    /// port in the slice is visited once per cycle while consecutive dials flip LACP/ECMP buckets.
+    pub ephemeral_port_stride: u16,
 }
 
 impl fmt::Debug for TcpConfig {
@@ -101,6 +112,8 @@ impl fmt::Debug for TcpConfig {
             .field("max_tso_payload", &self.max_tso_payload)
             .field("ecn_mode", &self.ecn_mode)
             .field("cc_factory", &self.cc_factory.is_some())
+            .field("ephemeral_port_offset", &self.ephemeral_port_offset)
+            .field("ephemeral_port_stride", &self.ephemeral_port_stride)
             .finish()
     }
 }
@@ -121,11 +134,20 @@ impl Default for TcpConfig {
             max_tso_payload: 32 * 1024,
             ecn_mode: EcnMode::Disabled,
             cc_factory: None,
+            ephemeral_port_offset: 0,
+            ephemeral_port_stride: 1,
         }
     }
 }
 
 impl TcpConfig {
+    /// Configure LACP/ECMP ephemeral source-port spreading within this worker's port slice.
+    #[must_use]
+    pub const fn with_ephemeral_port_spread(mut self, offset: u16, stride: u16) -> Self {
+        self.ephemeral_port_offset = offset;
+        self.ephemeral_port_stride = stride;
+        self
+    }
     /// Configure the Explicit Congestion Notification (ECN) mode for TCP connections.
     #[must_use]
     pub const fn with_ecn_mode(mut self, mode: EcnMode) -> Self {
@@ -222,12 +244,32 @@ struct TimeWaitEntry {
     expires_ns: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct RetiredConnCounters {
+    tx_bytes: u64,
+    rx_bytes: u64,
+    retransmits: u64,
+    ecn_ce_events: u64,
+    rto_timeouts: u64,
+}
+
+impl RetiredConnCounters {
+    fn fold(&mut self, st: TcpConnStats) {
+        self.tx_bytes = self.tx_bytes.saturating_add(st.tx_bytes);
+        self.rx_bytes = self.rx_bytes.saturating_add(st.rx_bytes);
+        self.retransmits = self.retransmits.saturating_add(st.retransmits);
+        self.ecn_ce_events = self.ecn_ce_events.saturating_add(st.ecn_ce_events);
+        self.rto_timeouts = self.rto_timeouts.saturating_add(st.rto_timeouts);
+    }
+}
+
 /// Per-worker pure-Rust TCP listener, connection, timing wheel, and `TIME_WAIT` table.
 pub struct TcpTable {
     local_ip: Ipv4Addr,
     local_mtu: u16,
     ephemeral_start: u16,
     ephemeral_end: u16,
+    ephemeral_stride: usize,
     next_ephemeral: u16,
     config: TcpConfig,
     driver_waker: Arc<AtomicWaker>,
@@ -245,6 +287,7 @@ pub struct TcpTable {
     rx_stage_tuple: Option<TcpTuple>,
     rx_stage: RxBatchStage,
     worker_ooo_bytes: usize,
+    retired_stats: RetiredConnCounters,
     events: VecDeque<TcpPortEvent>,
     pending_reincarnated_tw: Vec<(TcpTuple, TimeWaitEntry)>,
     isn_counter: u64,
@@ -263,12 +306,16 @@ impl TcpTable {
     ) -> Self {
         let start = (*ephemeral_ports.start()).max(1);
         let end = (*ephemeral_ports.end()).max(start);
+        let span = usize::from(end - start) + 1;
+        let offset = usize::from(config.ephemeral_port_offset) % span;
+        let ephemeral_stride = coprime_port_stride(span, usize::from(config.ephemeral_port_stride));
         Self {
             local_ip,
             local_mtu,
             ephemeral_start: start,
             ephemeral_end: end,
-            next_ephemeral: start,
+            ephemeral_stride,
+            next_ephemeral: start + (offset as u16),
             config,
             driver_waker,
             dirty_queue: Arc::new(DirtyQueue::new()),
@@ -285,6 +332,7 @@ impl TcpTable {
             rx_stage_tuple: None,
             rx_stage: RxBatchStage::new(),
             worker_ooo_bytes: 0,
+            retired_stats: RetiredConnCounters::default(),
             events: VecDeque::new(),
             pending_reincarnated_tw: Vec::new(),
             isn_counter: 1,
@@ -338,6 +386,48 @@ impl TcpTable {
     #[must_use]
     pub fn active_connections(&self) -> Vec<TcpTuple> {
         self.conns.keys().copied().collect()
+    }
+
+    /// Return a lock-free health and traffic snapshot for an active connection `tuple`.
+    #[must_use]
+    pub fn conn_stats(&self, tuple: TcpTuple) -> Option<TcpConnStats> {
+        self.conns.get(&tuple).map(Tcb::stats)
+    }
+
+    /// Return aggregated health and traffic statistics across active and closed connections on this worker.
+    #[must_use]
+    pub fn worker_stats(&self) -> TcpWorkerStats {
+        let mut agg = TcpWorkerStats {
+            active_connections: self.conns.len(),
+            total_tx_bytes: self.retired_stats.tx_bytes,
+            total_rx_bytes: self.retired_stats.rx_bytes,
+            total_retransmits: self.retired_stats.retransmits,
+            total_ecn_ce_events: self.retired_stats.ecn_ce_events,
+            total_rto_timeouts: self.retired_stats.rto_timeouts,
+            ..TcpWorkerStats::default()
+        };
+        let mut srtt_sum: u128 = 0;
+        let mut min_srtt = u64::MAX;
+        for tcb in self.conns.values() {
+            let st = tcb.stats();
+            if st.srtt_ns > 0 {
+                agg.rtt_sampled_connections = agg.rtt_sampled_connections.saturating_add(1);
+                srtt_sum = srtt_sum.saturating_add(u128::from(st.srtt_ns));
+                min_srtt = min_srtt.min(st.srtt_ns);
+                agg.max_srtt_ns = agg.max_srtt_ns.max(st.srtt_ns);
+            }
+            agg.total_tx_bytes = agg.total_tx_bytes.saturating_add(st.tx_bytes);
+            agg.total_rx_bytes = agg.total_rx_bytes.saturating_add(st.rx_bytes);
+            agg.total_retransmits = agg.total_retransmits.saturating_add(st.retransmits);
+            agg.total_ecn_ce_events = agg.total_ecn_ce_events.saturating_add(st.ecn_ce_events);
+            agg.total_rto_timeouts = agg.total_rto_timeouts.saturating_add(st.rto_timeouts);
+        }
+        if agg.rtt_sampled_connections > 0 {
+            agg.min_srtt_ns = min_srtt;
+            agg.avg_srtt_ns =
+                (srtt_sum / (agg.rtt_sampled_connections as u128)).min(u128::from(u64::MAX)) as u64;
+        }
+        agg
     }
 
     /// Return `true` if there are queued TCP port bind/release events.
@@ -452,6 +542,7 @@ impl TcpTable {
             self.rx_stage.clear();
         }
         if let Some(tcb) = self.conns.remove(&tuple) {
+            self.retired_stats.fold(tcb.stats());
             self.worker_ooo_bytes = self.worker_ooo_bytes.saturating_sub(tcb.ooo_bytes());
             self.wheel.cancel(WheelKey::Conn(tuple));
             self.ready_tx_set.remove(&tuple);
@@ -905,6 +996,7 @@ impl TcpTable {
             self.events.push_back(TcpPortEvent::ListenerReleased(port));
         }
         for (tuple, tcb) in self.conns.drain() {
+            self.retired_stats.fold(tcb.stats());
             self.worker_ooo_bytes = self.worker_ooo_bytes.saturating_sub(tcb.ooo_bytes());
             tcb.shared.fail_and_close(io::ErrorKind::BrokenPipe);
             self.events.push_back(TcpPortEvent::ConnectionReleased {
@@ -951,6 +1043,17 @@ impl TcpTable {
         }
     }
 
+    fn retire_removed_tcb(&mut self, tuple: TcpTuple, tcb: &Tcb) {
+        self.retired_stats.fold(tcb.stats());
+        self.worker_ooo_bytes = self.worker_ooo_bytes.saturating_sub(tcb.ooo_bytes());
+        self.wheel.cancel(WheelKey::Conn(tuple));
+        tcb.shared.mark_worker_closed();
+        self.events.push_back(TcpPortEvent::ConnectionReleased {
+            local_port: tuple.local_port,
+            remote: tuple.remote,
+        });
+    }
+
     fn finish_conn_if_terminal(&mut self, tuple: TcpTuple, now_ns: u64) {
         let status = self
             .conns
@@ -959,20 +1062,12 @@ impl TcpTable {
         match status {
             Some((true, _)) => {
                 if let Some(tcb) = self.conns.remove(&tuple) {
-                    self.worker_ooo_bytes = self.worker_ooo_bytes.saturating_sub(tcb.ooo_bytes());
-                    self.wheel.cancel(WheelKey::Conn(tuple));
-                    tcb.shared.mark_worker_closed();
-                    self.events.push_back(TcpPortEvent::ConnectionReleased {
-                        local_port: tuple.local_port,
-                        remote: tuple.remote,
-                    });
+                    self.retire_removed_tcb(tuple, &tcb);
                 }
             }
             Some((_, true)) => {
                 if let Some(tcb) = self.conns.remove(&tuple) {
-                    self.worker_ooo_bytes = self.worker_ooo_bytes.saturating_sub(tcb.ooo_bytes());
-                    self.wheel.cancel(WheelKey::Conn(tuple));
-                    tcb.shared.mark_worker_closed();
+                    self.retire_removed_tcb(tuple, &tcb);
                     if self.config.time_wait_ns > 0 {
                         if self.time_wait.len() >= MAX_TIME_WAIT_ENTRIES
                             && let Some((&oldest_key, _)) = self
@@ -996,10 +1091,6 @@ impl TcpTable {
                         );
                         self.wheel.schedule(WheelKey::TimeWait(tuple), expires_ns);
                     }
-                    self.events.push_back(TcpPortEvent::ConnectionReleased {
-                        local_port: tuple.local_port,
-                        remote: tuple.remote,
-                    });
                 }
             }
             _ => {}
@@ -1027,13 +1118,7 @@ impl TcpTable {
                 .collect();
             for tuple in orphan_syn_rcvd {
                 if let Some(tcb) = self.conns.remove(&tuple) {
-                    self.worker_ooo_bytes = self.worker_ooo_bytes.saturating_sub(tcb.ooo_bytes());
-                    self.wheel.cancel(WheelKey::Conn(tuple));
-                    tcb.shared.mark_worker_closed();
-                    self.events.push_back(TcpPortEvent::ConnectionReleased {
-                        local_port: tuple.local_port,
-                        remote: tuple.remote,
-                    });
+                    self.retire_removed_tcb(tuple, &tcb);
                 }
             }
         }
@@ -1076,13 +1161,12 @@ impl TcpTable {
         remote: Option<SocketAddrV4>,
     ) -> Result<u16, AioductDpdkNetError> {
         let span = usize::from(self.ephemeral_end.saturating_sub(self.ephemeral_start)) + 1;
+        let stride = self.ephemeral_stride;
         for _ in 0..span {
             let candidate = self.next_ephemeral;
-            self.next_ephemeral = if candidate >= self.ephemeral_end {
-                self.ephemeral_start
-            } else {
-                candidate + 1
-            };
+            let rel = usize::from(candidate.saturating_sub(self.ephemeral_start));
+            let next_rel = (rel + stride) % span;
+            self.next_ephemeral = self.ephemeral_start + (next_rel as u16);
             let busy = if let Some(remote) = remote {
                 let tuple = TcpTuple {
                     local_port: candidate,
@@ -1123,6 +1207,43 @@ impl Drop for TcpTable {
             self.shutdown_all();
         }
     }
+}
+
+fn gcd_usize(mut a: usize, mut b: usize) -> usize {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+/// Select an allocation stride coprime to `span` so every port in the slice is visited once per
+/// cycle. Prefers odd strides when `desired > 1` so sequential allocations flip LACP/ECMP parity.
+fn coprime_port_stride(span: usize, desired: usize) -> usize {
+    if span <= 1 || desired <= 1 {
+        return 1;
+    }
+    let mut cand = desired % span;
+    if cand == 0 {
+        cand = 1;
+    }
+    if cand.is_multiple_of(2) {
+        cand = (cand + 1) % span;
+        if cand == 0 {
+            cand = 1;
+        }
+    }
+    for _ in 0..span {
+        if gcd_usize(cand, span) == 1 {
+            return cand;
+        }
+        cand = (cand + 2) % span;
+        if cand == 0 {
+            cand = 1;
+        }
+    }
+    1
 }
 
 fn sync_tcb_wheel(wheel: &mut TimerWheel<WheelKey>, tuple: TcpTuple, tcb: &mut Tcb) {

@@ -10,6 +10,8 @@
 #![deny(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used, clippy::panic))]
 
+/// Multi-worker shared-nothing DPDK HTTP client (`DpdkClient`) with ECMP re-hashing.
+pub mod client;
 /// Configuration types for EAL, dual port ownership modes, CIDRs, and read-only neighbor loading.
 pub mod config;
 /// Structured error types for `aioduct-dpdk`.
@@ -27,12 +29,17 @@ pub mod tcp;
 /// Dedicated per-queue dual-exit worker thread (`DpdkWorker`) and control handle (`WorkerHandle`).
 pub mod worker;
 
-pub use aioduct_dpdk_net::{DpdkTcpListener, DpdkTcpStream};
+pub use aioduct_dpdk_net::{DpdkTcpListener, DpdkTcpStream, TcpConnStats, TcpWorkerStats};
+pub use client::{
+    DpdkClient, DpdkClientBuilder, DpdkClientStats, DpdkRequestBuilder, DpdkShardEngine,
+    DpdkShardHandle, DpdkShardLease, EcmpRehashConfig, ShardHealthSnapshot, TokioDpdkClient,
+};
 #[cfg(target_os = "linux")]
 pub use config::read_linux_proc_arp;
 pub use config::{
     DpdkEalConfig, DpdkPortConfig, Ipv4Cidr, MemoryMode, OffloadOverrides, PortOwnershipMode,
-    parse_proc_arp, split_port_range,
+    balanced_port_spread, balanced_port_spread_for_dst, lacp_xor_fold_port, parse_proc_arp,
+    split_port_range,
 };
 pub use error::AioductDpdkError;
 pub use hybrid::{HybridH3SocketFactory, HybridUdpSocket};

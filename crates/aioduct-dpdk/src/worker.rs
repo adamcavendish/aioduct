@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use aioduct::TransportLifetime;
 use aioduct_dpdk_net::{
     DpdkTcpConnect, DpdkTcpListener, DpdkUdpSocket, MacAddr, NetConfig, NetStack, PacketDevice,
-    TcpPortEvent, TcpState, TcpTuple, UdpPortEvent,
+    TcpPortEvent, TcpState, TcpTuple, TcpWorkerStats, UdpPortEvent,
 };
 use atomic_waker::AtomicWaker;
 use parking_lot::Mutex;
@@ -269,6 +269,7 @@ struct WorkerShared {
     waker: Arc<AtomicWaker>,
     stop: AtomicBool,
     stopped: AtomicBool,
+    tcp_stats: Mutex<TcpWorkerStats>,
     shutdown_release_errors: Mutex<HashMap<TcpConnId, io::Error>>,
 }
 
@@ -306,6 +307,19 @@ impl WorkerHandle {
     #[must_use]
     pub fn local_ip(&self) -> Ipv4Addr {
         self.shared.local_ip
+    }
+
+    /// Return `true` once the worker thread has finished shutting down.
+    #[must_use]
+    pub fn is_stopped(&self) -> bool {
+        self.shared.stopped.load(Ordering::Acquire)
+    }
+
+    /// Return the most recently published aggregated TCP health and traffic snapshot for this
+    /// worker without blocking the caller's executor.
+    #[must_use]
+    pub fn tcp_worker_stats(&self) -> TcpWorkerStats {
+        *self.shared.tcp_stats.lock()
     }
 
     /// Bind a local UDP socket (`Some(port)` for fixed port, `None` for ephemeral port).
@@ -542,6 +556,7 @@ impl DpdkWorker {
             waker: stack.driver_waker(),
             stop: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
+            tcp_stats: Mutex::new(TcpWorkerStats::default()),
             shutdown_release_errors: Mutex::new(HashMap::new()),
         });
 
@@ -877,7 +892,9 @@ fn run_worker_loop<D: PacketDevice>(
     let mut idle_streak = 0u32;
     let mut tracker = FlowTracker::new();
     let mut pending_cmds = Vec::with_capacity(8);
+    const TCP_STATS_PUBLISH_INTERVAL_NS: u64 = 10_000_000;
     let park_waker = Waker::from(Arc::new(ThreadParkWaker(thread::current())));
+    let mut last_stats_publish_ns = 0u64;
 
     while !shared.stop.load(Ordering::Acquire) {
         // 1. Handle control commands (UDP bind, TCP listen/connect, lifetime, neighbor).
@@ -1015,6 +1032,12 @@ fn run_worker_loop<D: PacketDevice>(
         // 3. Reap dropped UDP/TCP resources, update `rte_flow`, and confirm pending lifetimes.
         tracker.drain_events(&mut stack, hook, None);
 
+        if had_cmd || now_ns.saturating_sub(last_stats_publish_ns) >= TCP_STATS_PUBLISH_INTERVAL_NS
+        {
+            *shared.tcp_stats.lock() = stack.tcp_worker_stats();
+            last_stats_publish_ns = now_ns;
+        }
+
         if had_cmd || stats.rx_frames > 0 || stats.tx_frames > 0 || stack.has_pending_tcp_tx() {
             idle_streak = 0;
         } else {
@@ -1044,6 +1067,8 @@ fn run_worker_loop<D: PacketDevice>(
                                 && !shared.has_commands.load(Ordering::Acquire)
                                 && let Some(sleep) = clamp_park_timeout(&stack, now_ns, idle_sleep)
                             {
+                                *shared.tcp_stats.lock() = stack.tcp_worker_stats();
+                                last_stats_publish_ns = now_ns;
                                 thread::park_timeout(sleep);
                                 now_ns = start.elapsed().as_nanos() as u64;
                             }
@@ -1078,9 +1103,12 @@ fn run_worker_loop<D: PacketDevice>(
     tracker.release_all(hook, &shared.shutdown_release_errors);
 
     // Mark `stopped` while holding `shared.commands` so no concurrent `attach_tcp_lifetime` can
-    // slip between `release_all` and `stopped = true`.
+    // slip between `release_all` and `stopped = true`. Publish final monotonic stats after
+    // `shutdown_tcp` so cumulative byte/retransmit/ECN/RTO totals never regress to zero.
+    let final_stats = stack.tcp_worker_stats();
     let tail_cmds = {
         let mut guard = shared.commands.lock();
+        *shared.tcp_stats.lock() = final_stats;
         shared.stopped.store(true, Ordering::Release);
         shared.has_commands.store(false, Ordering::Release);
         mem::take(&mut *guard)

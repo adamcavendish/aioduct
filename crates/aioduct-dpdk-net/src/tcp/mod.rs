@@ -23,6 +23,8 @@ pub(crate) mod timer;
 
 pub use cc::{CongestionControl, Cubic, Dctcp, DctcpConfig, EcnAckFeedback, Swift, SwiftConfig};
 pub use seq::SeqNum;
-pub use socket::{AcceptFuture, DpdkTcpConnect, DpdkTcpListener, DpdkTcpStream};
+pub use socket::{
+    AcceptFuture, DpdkTcpConnect, DpdkTcpListener, DpdkTcpStream, TcpConnStats, TcpWorkerStats,
+};
 pub use table::{CcFactory, EcnMode, TcpConfig, TcpPortEvent, TcpTable, TcpTuple};
 pub use tcb::TcpState;

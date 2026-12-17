@@ -6,7 +6,7 @@ use std::mem;
 use std::net::SocketAddrV4;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
@@ -96,6 +96,104 @@ pub(crate) struct TxPullOutcome {
     pub(crate) raw_wnd: u16,
 }
 
+/// Point-in-time health and traffic statistics for a single [`DpdkTcpStream`].
+///
+/// Updated lock-free from the worker poll loop on ACK, RX delivery, retransmission,
+/// and ECN congestion events so higher-level schedulers can monitor per-connection
+/// SRTT and loss without blocking the data plane.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TcpConnStats {
+    /// Smoothed round-trip time in nanoseconds (`0` until the first RTT sample arrives).
+    pub srtt_ns: u64,
+    /// Minimum observed round-trip time in nanoseconds (`0` until the first RTT sample arrives).
+    pub min_rtt_ns: u64,
+    /// Cumulative acknowledged transmit payload bytes.
+    pub tx_bytes: u64,
+    /// Cumulative in-order delivered receive payload bytes.
+    pub rx_bytes: u64,
+    /// Cumulative retransmitted segments (RACK/SACK/RTO/TLP).
+    pub retransmits: u64,
+    /// Cumulative ECN congestion reduction events triggered by peer `ECE`.
+    pub ecn_ce_events: u64,
+    /// Cumulative retransmission timeout (RTO) expirations.
+    pub rto_timeouts: u64,
+    /// Current congestion window in bytes.
+    pub cwnd_bytes: u32,
+    /// Current estimated bytes in flight (`pipe`).
+    pub in_flight_bytes: u32,
+}
+
+/// Aggregated TCP health and traffic snapshot across one worker.
+///
+/// RTT fields (`min_srtt_ns`, `avg_srtt_ns`, `max_srtt_ns`) summarize currently active
+/// connections with measured RTT samples; cumulative traffic, retransmit, ECN, and RTO
+/// counters are strictly monotonic across both active and closed connections.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TcpWorkerStats {
+    /// Total active non-`TIME_WAIT` TCP connections currently tracked on this worker.
+    pub active_connections: usize,
+    /// Number of active connections with at least one measured RTT sample (`srtt_ns > 0`).
+    pub rtt_sampled_connections: usize,
+    /// Minimum smoothed RTT across active RTT-sampled connections in nanoseconds (`0` if none).
+    pub min_srtt_ns: u64,
+    /// Mean smoothed RTT across active RTT-sampled connections in nanoseconds (`0` if none).
+    pub avg_srtt_ns: u64,
+    /// Maximum smoothed RTT across active RTT-sampled connections in nanoseconds (`0` if none).
+    pub max_srtt_ns: u64,
+    /// Cumulative acknowledged transmit payload bytes across active and closed connections.
+    pub total_tx_bytes: u64,
+    /// Cumulative delivered receive payload bytes across active and closed connections.
+    pub total_rx_bytes: u64,
+    /// Cumulative retransmitted segments across active and closed connections.
+    pub total_retransmits: u64,
+    /// Cumulative ECN congestion reduction events across active and closed connections.
+    pub total_ecn_ce_events: u64,
+    /// Cumulative retransmission timeout (RTO) expirations across active and closed connections.
+    pub total_rto_timeouts: u64,
+}
+
+struct ConnStatsAtomics {
+    srtt_ns: AtomicU64,
+    min_rtt_ns: AtomicU64,
+    tx_bytes: AtomicU64,
+    rx_bytes: AtomicU64,
+    retransmits: AtomicU64,
+    ecn_ce_events: AtomicU64,
+    rto_timeouts: AtomicU64,
+    cwnd_bytes: AtomicU32,
+    in_flight_bytes: AtomicU32,
+}
+
+impl ConnStatsAtomics {
+    fn new(initial_cwnd: u32) -> Self {
+        Self {
+            srtt_ns: AtomicU64::new(0),
+            min_rtt_ns: AtomicU64::new(0),
+            tx_bytes: AtomicU64::new(0),
+            rx_bytes: AtomicU64::new(0),
+            retransmits: AtomicU64::new(0),
+            ecn_ce_events: AtomicU64::new(0),
+            rto_timeouts: AtomicU64::new(0),
+            cwnd_bytes: AtomicU32::new(initial_cwnd),
+            in_flight_bytes: AtomicU32::new(0),
+        }
+    }
+
+    fn snapshot(&self) -> TcpConnStats {
+        TcpConnStats {
+            srtt_ns: self.srtt_ns.load(Ordering::Relaxed),
+            min_rtt_ns: self.min_rtt_ns.load(Ordering::Relaxed),
+            tx_bytes: self.tx_bytes.load(Ordering::Relaxed),
+            rx_bytes: self.rx_bytes.load(Ordering::Relaxed),
+            retransmits: self.retransmits.load(Ordering::Relaxed),
+            ecn_ce_events: self.ecn_ce_events.load(Ordering::Relaxed),
+            rto_timeouts: self.rto_timeouts.load(Ordering::Relaxed),
+            cwnd_bytes: self.cwnd_bytes.load(Ordering::Relaxed),
+            in_flight_bytes: self.in_flight_bytes.load(Ordering::Relaxed),
+        }
+    }
+}
+
 pub(crate) struct TcpSocketShared {
     local_addr: SocketAddrV4,
     peer_addr: SocketAddrV4,
@@ -103,6 +201,7 @@ pub(crate) struct TcpSocketShared {
     driver_waker: Arc<AtomicWaker>,
     dirty_queue: Arc<DirtyQueue>,
     queued_dirty: AtomicBool,
+    stats: ConnStatsAtomics,
     state: Mutex<StreamIoState>,
 }
 
@@ -127,6 +226,7 @@ impl TcpSocketShared {
             driver_waker,
             dirty_queue,
             queued_dirty: AtomicBool::new(false),
+            stats: ConnStatsAtomics::new(mss_hint.max(536).saturating_mul(10)),
             state: Mutex::new(StreamIoState {
                 rx: ByteRing::new(rx_cap),
                 tx: ByteRing::new(tx_cap),
@@ -147,6 +247,53 @@ impl TcpSocketShared {
                 keepalive_dirty: false,
             }),
         }
+    }
+
+    pub(crate) fn stats(&self) -> TcpConnStats {
+        self.stats.snapshot()
+    }
+
+    pub(crate) fn record_rtt(&self, srtt_ns: u64, min_rtt_ns: u64) {
+        self.stats.srtt_ns.store(srtt_ns, Ordering::Relaxed);
+        self.stats.min_rtt_ns.store(min_rtt_ns, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_tx_acked(&self, bytes: u32) {
+        if bytes > 0 {
+            self.stats
+                .tx_bytes
+                .fetch_add(u64::from(bytes), Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn record_rx_delivered(&self, bytes: usize) {
+        if bytes > 0 {
+            self.stats
+                .rx_bytes
+                .fetch_add(bytes as u64, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn record_retransmit(&self) {
+        self.stats.retransmits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_ecn_ce_event(&self) {
+        self.stats.ecn_ce_events.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_rto_timeout(&self) {
+        self.stats.rto_timeouts.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_cwnd(&self, cwnd_bytes: u32) {
+        self.stats.cwnd_bytes.store(cwnd_bytes, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_in_flight(&self, in_flight_bytes: u32) {
+        self.stats
+            .in_flight_bytes
+            .store(in_flight_bytes, Ordering::Relaxed);
     }
 
     pub(crate) fn notify_worker(&self) {
@@ -197,6 +344,9 @@ impl TcpSocketShared {
             let waker = if n > 0 { st.rx_waker.take() } else { None };
             (n, waker)
         };
+        if written > 0 {
+            self.record_rx_delivered(written);
+        }
         if let Some(w) = rx_waker {
             w.wake();
         }
@@ -247,13 +397,13 @@ impl TcpSocketShared {
         rcv_nxt: &mut SeqNum,
         reass: &mut ReassemblyQueue,
     ) {
-        let rx_waker = {
+        let (total_written, rx_waker) = {
             let mut st = self.state.lock();
-            let mut wrote_any = false;
+            let mut total_written = 0usize;
             let n = st.rx.write(payload);
             if n > 0 {
                 *rcv_nxt = rcv_nxt.wrapping_add(n as u32);
-                wrote_any = true;
+                total_written = total_written.saturating_add(n);
             }
             while let Some((blk_start, blk_data)) = reass.pop_contiguous(*rcv_nxt) {
                 let trim = blk_start.distance_to(*rcv_nxt) as usize;
@@ -261,16 +411,22 @@ impl TcpSocketShared {
                     let slice = &blk_data[trim..];
                     let written = st.rx.write(slice);
                     *rcv_nxt = rcv_nxt.wrapping_add(written as u32);
-                    if written > 0 {
-                        wrote_any = true;
-                    }
+                    total_written = total_written.saturating_add(written);
                     if written < slice.len() {
                         break;
                     }
                 }
             }
-            if wrote_any { st.rx_waker.take() } else { None }
+            let waker = if total_written > 0 {
+                st.rx_waker.take()
+            } else {
+                None
+            };
+            (total_written, waker)
         };
+        if total_written > 0 {
+            self.record_rx_delivered(total_written);
+        }
         if let Some(w) = rx_waker {
             w.wake();
         }
@@ -373,6 +529,7 @@ impl TcpSocketShared {
     }
 
     fn close_and_wake_all(&self, error: Option<io::ErrorKind>) {
+        self.record_in_flight(0);
         let (cw, rw, tw) = {
             let mut st = self.state.lock();
             if let Some(kind) = error
@@ -436,6 +593,12 @@ impl DpdkTcpStream {
     #[must_use]
     pub fn peer_addr(&self) -> SocketAddrV4 {
         self.shared.peer_addr
+    }
+
+    /// Return a lock-free snapshot of connection RTT, throughput, retransmit, and ECN statistics.
+    #[must_use]
+    pub fn stats(&self) -> TcpConnStats {
+        self.shared.stats()
     }
 
     /// Configure TCP keepalive probes on this stream.

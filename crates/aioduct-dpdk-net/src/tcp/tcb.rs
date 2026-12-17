@@ -8,7 +8,7 @@ use crate::tcp::reass::ReassemblyQueue;
 use crate::tcp::rtx::{AckInput, RecordFin, RetransmitQueue, SentSegment};
 use crate::tcp::seq::{SeqNum, now_ns_to_ts_ms, ts_lt};
 use crate::tcp::socket::{
-    KeepaliveParams, ListenerShared, RxWindowState, TcpSocketShared, TxPullOutcome,
+    KeepaliveParams, ListenerShared, RxWindowState, TcpConnStats, TcpSocketShared, TxPullOutcome,
 };
 use crate::tcp::table::{EcnMode, TcpConfig, TcpTuple};
 use crate::tcp::timer::{ConnTimers, TimerKind};
@@ -309,6 +309,7 @@ impl Tcb {
         let max_cwnd = config.tx_buffer_bytes.min(u32::MAX as usize) as u32;
         let mut rtx = RetransmitQueue::new(start.iss, config.min_rto_ns);
         rtx.record_syn(start.iss, now_ns);
+        shared.record_in_flight(rtx.pipe_bytes());
 
         let mut tcb = Self {
             tuple: start.tuple,
@@ -405,6 +406,7 @@ impl Tcb {
             .max(512) as u32;
         let mut rtx = RetransmitQueue::new(start.iss, config.min_rto_ns);
         rtx.record_syn(start.iss, now_ns);
+        shared.record_in_flight(rtx.pipe_bytes());
 
         let rcv_nxt = SeqNum(syn.seq).wrapping_add(1);
         let init_snd_wnd = u32::from(syn.window);
@@ -719,12 +721,28 @@ impl Tcb {
         );
     }
 
+    pub(crate) fn stats(&self) -> TcpConnStats {
+        self.shared.stats()
+    }
+
+    fn sync_stats_after_ack(&self, newly_acked_payload: u32) {
+        self.shared.record_tx_acked(newly_acked_payload);
+        if let Some(srtt) = self.rtx.srtt_ns() {
+            let min_rtt = self.rtx.min_rtt_ns().unwrap_or(srtt);
+            self.shared.record_rtt(srtt, min_rtt);
+        }
+        self.shared.record_cwnd(self.cc.cwnd());
+        self.shared.record_in_flight(self.rtx.pipe_bytes());
+    }
+
     fn emit_retransmit_segment(
         &mut self,
         seg: SentSegment,
         now_ns: u64,
         out: &mut Vec<OutboundTcpSegment>,
     ) {
+        self.shared.record_retransmit();
+        self.shared.record_in_flight(self.rtx.pipe_bytes());
         if seg.is_syn {
             if self.state == TcpState::SynSent {
                 self.emit_syn(seg.seq, now_ns, out);
@@ -923,6 +941,7 @@ impl Tcb {
             if let Some(rtt) = ack_out.rtt_sample_ns {
                 self.cc.on_rtt_sample(rtt, now_ns);
             }
+            self.sync_stats_after_ack(0);
             self.ecn_window_end = self.ecn_enabled.then_some(self.rtx.snd_nxt);
             self.timers.cancel(TimerKind::Retransmit);
             self.state = TcpState::Established;
@@ -1034,6 +1053,7 @@ impl Tcb {
             if let Some(rtt) = ack_out.rtt_sample_ns {
                 self.cc.on_rtt_sample(rtt, now_ns);
             }
+            self.sync_stats_after_ack(0);
             self.timers.cancel(TimerKind::Retransmit);
             self.state = TcpState::Established;
             self.ecn_window_end = self.ecn_enabled.then_some(self.rtx.snd_nxt);
@@ -1227,6 +1247,7 @@ impl Tcb {
             if let Some(rtt) = ack_out.rtt_sample_ns {
                 self.cc.on_rtt_sample(rtt, now_ns);
             }
+            self.sync_stats_after_ack(0);
             self.timers.cancel(TimerKind::Retransmit);
             self.state = TcpState::Established;
             self.ecn_window_end = self.ecn_enabled.then_some(self.rtx.snd_nxt);
@@ -1311,6 +1332,7 @@ impl Tcb {
                     .on_ack(cc_progress_bytes, ack_out.rtt_sample_ns, now_ns);
             }
         }
+        self.sync_stats_after_ack(ack_out.newly_acked_payload);
 
         // Rearm / cancel RTO & TLP based on remaining unacked flight.
         if !self.rtx.has_unacked() {
@@ -1528,6 +1550,7 @@ impl Tcb {
             now_ns,
         });
         if ecn_reduced {
+            self.shared.record_ecn_ce_event();
             self.cwr_pending = true;
             if !self.recovery.is_loss_recovery() {
                 self.recovery = RecoveryState::Ecn(self.rtx.snd_nxt);
@@ -1617,6 +1640,8 @@ impl Tcb {
             // in the same window of data (RFC 3168 §6.1.2 / RFC 8257 §3.5).
             self.recovery = RecoveryState::Fast(rec);
         }
+        self.shared.record_cwnd(self.cc.cwnd());
+        self.shared.record_in_flight(self.rtx.pipe_bytes());
     }
 
     fn deliver_rx_payload(
@@ -1935,6 +1960,7 @@ impl Tcb {
                     RecordFin::No
                 };
                 self.rtx.record_data_sent(&payload, mss, fin_flag, now_ns);
+                self.shared.record_in_flight(self.rtx.pipe_bytes());
                 if send_fin {
                     self.fin_queued = true;
                     self.transition_on_fin_sent();
@@ -1989,6 +2015,7 @@ impl Tcb {
             if want_fin && !self.fin_queued && tx_empty && fin_wnd_ok && emitted < max_segments {
                 let seq = self.rtx.snd_nxt;
                 self.rtx.record_data_sent(&[], mss, RecordFin::Yes, now_ns);
+                self.shared.record_in_flight(self.rtx.pipe_bytes());
                 self.fin_queued = true;
                 self.transition_on_fin_sent();
                 self.push_ack_segment(
@@ -2068,6 +2095,8 @@ impl Tcb {
             if newly_lost {
                 self.enter_loss_recovery(now_ns);
                 schedule_tx = true;
+            } else {
+                self.shared.record_in_flight(self.rtx.pipe_bytes());
             }
         }
 
@@ -2075,6 +2104,7 @@ impl Tcb {
         //    both have elapsed; retransmit ONLY the oldest segment (`1 SMSS`, matching `cwnd`).
         if self.timers.take_expired(TimerKind::Retransmit, now_ns) && self.rtx.has_unacked() {
             self.timers.cancel(TimerKind::Tlp);
+            self.shared.record_rto_timeout();
             let max_retries = match self.state {
                 TcpState::SynSent | TcpState::SynReceived => self.max_syn_retries,
                 _ => self.max_rto_retries,
@@ -2083,10 +2113,12 @@ impl Tcb {
                 self.timers.cancel_all();
                 self.state = TcpState::Closed;
                 self.reass.clear();
+                self.shared.record_in_flight(0);
                 self.shared.fail_and_close(io::ErrorKind::TimedOut);
                 return false;
             }
             self.cc.on_rto(now_ns);
+            self.shared.record_cwnd(self.cc.cwnd());
             self.quickack_remaining = INITIAL_QUICKACK_SEGS;
             if !matches!(self.state, TcpState::SynSent | TcpState::SynReceived) {
                 self.recovery = RecoveryState::Rto(self.rtx.snd_nxt);
@@ -2095,6 +2127,7 @@ impl Tcb {
                 }
             }
             let first_seg = self.rtx.on_rto(now_ns);
+            self.shared.record_in_flight(self.rtx.pipe_bytes());
             self.timers.arm(
                 TimerKind::Retransmit,
                 now_ns.saturating_add(self.rtx.rto_ns()),
