@@ -39,14 +39,25 @@ fn connect_error(error: ConnectionError, exit: Option<Arc<DriverExit>>) -> Aiodu
     // driver cause in that case, and never downgrade a fatal protocol error.
     if let Some(exit) = exit
         && !matches!(*exit, DriverExit::Finished(_))
-        && driver_can_explain(&error)
+        && driver_can_explain(&error, &exit)
     {
         return AioductError::Other(Box::new(exit));
     }
     AioductError::Other(Box::new(error))
 }
 
-pub(super) fn driver_can_explain(error: &ConnectionError) -> bool {
+pub(super) fn driver_can_explain(error: &ConnectionError, exit: &DriverExit) -> bool {
+    // Quinn's process_conn_events synthesizes this local error when the
+    // endpoint channel closes. The pinned version has no dedicated variant.
+    // Require the matching driver receipt too. Neither a peer close nor an
+    // unrelated local INTERNAL_ERROR should inherit a later socket failure.
+    if let (ConnectionError::TransportError(error), DriverExit::EndpointLost(_)) = (error, exit)
+        && error.code == TransportErrorCode::INTERNAL_ERROR
+        && error.frame.is_none()
+        && error.reason == "endpoint driver future was dropped"
+    {
+        return true;
+    }
     matches!(error, ConnectionError::LocallyClosed) || quinn_error(error)
 }
 
@@ -251,6 +262,58 @@ mod tests {
                 .kind(),
             ErrorKind::ConnectionRefused
         );
+    }
+
+    #[test]
+    fn endpoint_loss_explains_only_quinns_local_driver_shutdown() {
+        let lost = Arc::new(DriverExit::EndpointLost(Arc::new(DriverExit::Io(
+            Arc::new(io::Error::from(ErrorKind::PermissionDenied)),
+        ))));
+        let code = TransportErrorCode::INTERNAL_ERROR;
+        let mut dropped = ConnectionError::TransportError(code.into());
+        let ConnectionError::TransportError(transport) = &mut dropped else {
+            unreachable!()
+        };
+        transport.reason = "endpoint driver future was dropped".into();
+
+        let setup = lifecycle::setup_driver_cause(lost.clone(), Some(dropped.clone()));
+        assert!(matches!(
+            lifecycle::connection_error_source(&setup).downcast_ref::<DriverExit>(),
+            Some(DriverExit::EndpointLost(_))
+        ));
+        let connecting = connect_error(dropped.clone(), Some(lost.clone()));
+        assert_eq!(
+            connecting
+                .root_cause()
+                .downcast_ref::<io::Error>()
+                .unwrap()
+                .kind(),
+            ErrorKind::PermissionDenied
+        );
+        assert!(!retryable(&connecting));
+
+        let peer = ConnectionError::ConnectionClosed(ConnectionClose {
+            error_code: code,
+            frame_type: None,
+            reason: Bytes::from_static(b"endpoint driver future was dropped"),
+        });
+        for (reason, exit) in [
+            (peer, lost.clone()),
+            (ConnectionError::TransportError(code.into()), lost.clone()),
+            (
+                ConnectionError::TransportError(TransportErrorCode::crypto(42).into()),
+                lost,
+            ),
+            (dropped, Arc::new(DriverExit::Stopped)),
+        ] {
+            let setup = lifecycle::setup_driver_cause(exit.clone(), Some(reason.clone()));
+            assert_eq!(
+                lifecycle::connection_error_source(&setup).downcast_ref(),
+                Some(&reason)
+            );
+            let connecting = connect_error(reason.clone(), Some(exit));
+            assert_eq!(connecting.root_cause().downcast_ref(), Some(&reason));
+        }
     }
 
     #[test]

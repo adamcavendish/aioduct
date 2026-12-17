@@ -202,7 +202,7 @@ pub(super) fn setup_driver_cause(
     reason: Option<QuinnConnectionError>,
 ) -> h3::error::ConnectionError {
     if let Some(reason) = reason
-        && !driver_can_explain(&reason)
+        && !driver_can_explain(&reason, &outcome)
     {
         return transport_cause(reason);
     }
@@ -251,11 +251,12 @@ pub(super) fn prefer_quinn_cause(
     // timeout or peer application close that preceded a later driver failure.
     if let h3::error::ConnectionError::Remote(h3::quic::ConnectionErrorIncoming::Undefined(source)) =
         &cause
-        && source
-            .downcast_ref::<QuinnConnectionError>()
-            .is_some_and(driver_can_explain)
+        && let Some(reason) = source.downcast_ref::<QuinnConnectionError>()
+        && let Some(exit) = driver.outcome()
+        && !matches!(*exit, DriverExit::Finished(_))
+        && driver_can_explain(reason, &exit)
     {
-        return failed_driver_cause(driver).unwrap_or(cause);
+        return quinn_cause(exit);
     }
     cause
 }
