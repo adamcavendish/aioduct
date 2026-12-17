@@ -202,6 +202,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "parse_dns_endpoint"
+path = "fuzz_targets/parse_dns_endpoint.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "parse_doh_response"
 path = "fuzz_targets/parse_doh_response.rs"
 test = false

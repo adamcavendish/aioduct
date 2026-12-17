@@ -1445,7 +1445,8 @@ fn bounded_lru_promotion_eviction_overwrite_free_list_and_disabled_mode() {
         (state >> 32) as usize
     };
 
-    for iter in 0..250u64 {
+    let iters = if cfg!(miri) { 40u64 } else { 250u64 };
+    for iter in 0..iters {
         let now = t0 + Duration::from_secs(iter / 5);
         let key = keys[next_rand() % keys.len()].clone();
         match next_rand() % 6 {

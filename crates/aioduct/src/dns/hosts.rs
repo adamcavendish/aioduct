@@ -4,11 +4,14 @@
 #![forbid(unsafe_code)]
 
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
+#[cfg(any(test, feature = "__fuzz"))]
+use std::net::SocketAddr;
 
-use super::config::{
-    canonicalize_domain, canonicalize_domain_cow, parse_ip_stripping_zone, push_unique,
-};
+#[cfg(any(test, feature = "__fuzz"))]
+use super::config::push_unique;
+use super::config::{canonicalize_domain, canonicalize_domain_cow, parse_ip_stripping_zone};
+#[cfg(any(test, feature = "__fuzz"))]
 use crate::AddressFamily;
 
 /// Parsed static hostname-to-IP mapping table from a system `hosts` file.
@@ -66,6 +69,7 @@ impl HostsTable {
     }
 
     /// Returns the number of canonical hostnames present in the table.
+    #[cfg(any(test, feature = "__fuzz"))]
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }
@@ -78,6 +82,7 @@ impl HostsTable {
 
     /// Looks up all socket addresses recorded for `host` with `port`, in
     /// insertion order.
+    #[cfg(any(test, feature = "__fuzz"))]
     pub(crate) fn lookup(&self, host: &str, port: u16) -> Option<Vec<SocketAddr>> {
         let ips = self.lookup_ips(host)?;
         Some(ips.iter().map(|&ip| SocketAddr::new(ip, port)).collect())
@@ -91,6 +96,7 @@ impl HostsTable {
     /// matches `family`. Callers that need to distinguish "absent from hosts"
     /// from "present only in the other address family" should inspect
     /// [`Self::lookup_ips`].
+    #[cfg(any(test, feature = "__fuzz"))]
     pub(crate) fn lookup_with_family(
         &self,
         host: &str,
@@ -329,7 +335,8 @@ mod tests {
         let mut raw = Vec::new();
         raw.extend_from_slice(b"# Latin-1 comment: caf\xe9\n");
         raw.extend_from_slice(b"127.0.0.1 valid.test ");
-        raw.extend_from_slice(&vec![b'a'; 100_000]);
+        let junk_len = if cfg!(miri) { 4_096 } else { 100_000 };
+        raw.extend_from_slice(&vec![b'a'; junk_len]);
         raw.extend_from_slice(b"\n\xff\xfe\xfd garbage\n");
         raw.extend_from_slice(b"::1 ok.test\n");
 

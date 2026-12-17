@@ -20,7 +20,9 @@ use http_body_util::Full;
 
 use super::tls::{DnsTlsConfig, DohHttpVersion, connect_dns_tls, verify_doh_alpn};
 use super::transport::{DnsTransport, InlineH2Executor};
-use crate::dns::config::{ValidatedDohEndpoint, parse_doh_endpoint_url};
+use crate::dns::config::ValidatedDohEndpoint;
+#[cfg(test)]
+use crate::dns::config::parse_doh_endpoint_url;
 pub(super) use crate::dns::doh_response::{
     DOH_MEDIA_TYPE, DohExchangeReply, MAX_DOH_RESPONSE_BYTES, append_bounded_dns_chunk,
     finalize_doh_reply, validate_doh_response_head,
@@ -54,26 +56,18 @@ const MAX_CONSECUTIVE_DOH_BODY_FRAMES: usize = 64;
 
 const MAX_INLINE_DRIVE_PASSES: usize = 8;
 
-fn parse_doh_endpoint(endpoint_url: &str) -> Result<ValidatedDohEndpoint, ExchangeTransportError> {
-    parse_doh_endpoint_url(endpoint_url).map_err(|err| ExchangeTransportError::Http {
-        status: None,
-        message: err.to_string(),
-    })
-}
-
-/// Execute one RFC 8484 DNS-over-HTTPS exchange over transport `T`.
+/// Execute one RFC 8484 DNS-over-HTTPS exchange over transport `T` using a
+/// pre-validated [`ValidatedDohEndpoint`].
 ///
 /// The caller (`engine.rs`) wraps this future in `race_until_deadline` so TCP
 /// connect, TLS handshake, HTTP handshake, request transmission, response head,
 /// and bounded body reading are all strictly bounded by the attempt deadline.
 pub(super) async fn exchange_doh<T: DnsTransport>(
     server_addr: SocketAddr,
-    endpoint_url: &str,
+    endpoint: &ValidatedDohEndpoint,
     packet: &[u8],
     tls_config: &DnsTlsConfig,
 ) -> Result<DohExchangeReply, ExchangeTransportError> {
-    let endpoint = parse_doh_endpoint(endpoint_url)?;
-
     if packet.len() > MAX_DOH_RESPONSE_BYTES {
         return Err(ExchangeTransportError::Framing {
             message: format!(
@@ -85,13 +79,13 @@ pub(super) async fn exchange_doh<T: DnsTransport>(
 
     let tls_stream = connect_dns_tls::<T>(
         server_addr,
-        &endpoint.tls_server_name,
+        endpoint.tls_server_name.to_pki_server_name(),
         tls_config.doh_client_config(),
     )
     .await?;
 
     let version = verify_doh_alpn(tls_stream.tls_connection().alpn_protocol())?;
-    let request = build_doh_request(&endpoint, version, packet)?;
+    let request = build_doh_request(endpoint, version, packet)?;
 
     match version {
         DohHttpVersion::Http1 => execute_doh_http1(tls_stream, request).await,
@@ -126,7 +120,7 @@ fn build_doh_request(
         .header(http::header::ACCEPT, DOH_MEDIA_TYPE)
         .header(http::header::CONTENT_LENGTH, packet.len().to_string());
     if version == DohHttpVersion::Http1 {
-        builder = builder.header(http::header::HOST, &endpoint.authority);
+        builder = builder.header(http::header::HOST, endpoint.host_header.clone());
     }
 
     // RFC 8484 §8.2: omit Cookie, User-Agent, Accept-Language, and other
@@ -409,9 +403,10 @@ mod tests {
 
     #[test]
     fn parsed_doh_endpoint_derives_sni_authority_and_h1_h2_uris() {
-        let std_port = parse_doh_endpoint("https://dns.example.test:443/dns-query").unwrap();
-        assert_eq!(std_port.tls_server_name, "dns.example.test");
+        let std_port = parse_doh_endpoint_url("https://dns.example.test:443/dns-query").unwrap();
+        assert_eq!(std_port.tls_server_name.as_str(), "dns.example.test");
         assert_eq!(std_port.authority, "dns.example.test");
+        assert_eq!(std_port.host_header, "dns.example.test");
         assert_eq!(std_port.http1_uri.to_string(), "/dns-query");
         assert_eq!(
             std_port.http2_uri.to_string(),
@@ -419,9 +414,11 @@ mod tests {
         );
 
         let custom =
-            parse_doh_endpoint("https://[2001:db8::53]:8443/custom/doh?profile=strict").unwrap();
-        assert_eq!(custom.tls_server_name, "2001:db8::53");
+            parse_doh_endpoint_url("https://[2001:db8::53]:8443/custom/doh?profile=strict")
+                .unwrap();
+        assert_eq!(custom.tls_server_name.as_str(), "2001:db8::53");
         assert_eq!(custom.authority, "[2001:db8::53]:8443");
+        assert_eq!(custom.host_header, "[2001:db8::53]:8443");
         assert_eq!(custom.http1_uri.to_string(), "/custom/doh?profile=strict");
         assert_eq!(
             custom.http2_uri.to_string(),
@@ -429,12 +426,12 @@ mod tests {
         );
 
         // Non-https scheme rejected.
-        assert!(parse_doh_endpoint("http://dns.example.test/dns-query").is_err());
+        assert!(parse_doh_endpoint_url("http://dns.example.test/dns-query").is_err());
     }
 
     #[test]
     fn build_doh_request_sets_rfc8484_headers_and_omits_tracking_headers() {
-        let ep = parse_doh_endpoint("https://dns.example.test:8443/dns-query").unwrap();
+        let ep = parse_doh_endpoint_url("https://dns.example.test:8443/dns-query").unwrap();
         let wire = [0u8, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
 
         let h1 = build_doh_request(&ep, DohHttpVersion::Http1, &wire).unwrap();
@@ -719,21 +716,15 @@ mod tests {
 
     #[test]
     fn exchange_doh_rejects_invalid_url_and_oversized_query_before_connecting() {
+        // Non-https endpoint URLs are rejected at construction time before any exchange can start.
+        assert!(parse_doh_endpoint_url("http://insecure.example/dns-query").is_err());
+
+        let endpoint = parse_doh_endpoint_url("https://dns.example.test/dns-query").unwrap();
         let tls = DnsTlsConfig::default_lazy();
         smol::block_on(async {
-            let err_url = exchange_doh::<TestAsyncIoTransport>(
-                "127.0.0.1:443".parse().unwrap(),
-                "http://insecure.example/dns-query",
-                &[0u8; 12],
-                &tls,
-            )
-            .await
-            .unwrap_err();
-            assert!(matches!(err_url, ExchangeTransportError::Http { .. }));
-
             let err_size = exchange_doh::<TestAsyncIoTransport>(
                 "127.0.0.1:443".parse().unwrap(),
-                "https://dns.example.test/dns-query",
+                &endpoint,
                 &vec![0u8; MAX_DOH_RESPONSE_BYTES + 1],
                 &tls,
             )
@@ -1037,7 +1028,7 @@ mod tests {
             }
         }
 
-        let ep = parse_doh_endpoint("https://dns.example.test/dns-query").unwrap();
+        let ep = parse_doh_endpoint_url("https://dns.example.test/dns-query").unwrap();
         let query_wire = [0u8, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
 
         // 1. Chunked 200 OK with HTTP trailers ignores trailer frame and returns DNS bytes.

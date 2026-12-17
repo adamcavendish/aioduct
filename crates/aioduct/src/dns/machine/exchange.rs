@@ -14,11 +14,14 @@
 #![forbid(unsafe_code)]
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
 
-use crate::dns::config::{LookupOptions, NameServer, NameServerProtocol};
+use crate::dns::config::{
+    LookupOptions, NameServer, NameServerProtocol, ValidatedDohEndpoint, ValidatedTlsServerName,
+};
 use crate::dns::servers::{ServerTracker, add_duration_clamped};
 use crate::dns::wire::{
     DEFAULT_EDNS_UDP_PAYLOAD_SIZE, DnsClass, Message, Name, OptRecord, QueryOptions, Rcode,
@@ -143,13 +146,13 @@ pub(crate) enum QueryTransport {
     Tcp,
     /// DNS over TLS (RFC 7858).
     DoT {
-        /// TLS server name (SNI / certificate identity) for verification.
-        tls_server_name: String,
+        /// Pre-validated TLS server name (SNI / certificate identity) for verification.
+        tls_server_name: Arc<ValidatedTlsServerName>,
     },
     /// DNS over HTTPS (RFC 8484).
     DoH {
-        /// Target HTTPS endpoint URL.
-        endpoint_url: String,
+        /// Pre-validated HTTPS endpoint URL, SNI, authority, and HTTP/1.1 + HTTP/2 URIs.
+        endpoint: Arc<ValidatedDohEndpoint>,
     },
     /// DNS over QUIC (RFC 9250).
     DoQ {
@@ -211,10 +214,10 @@ impl QueryTransport {
                 Self::Tcp
             }
             NameServerProtocol::DoT { tls_server_name } => Self::DoT {
-                tls_server_name: tls_server_name.clone(),
+                tls_server_name: Arc::clone(tls_server_name),
             },
-            NameServerProtocol::DoH { endpoint_url } => Self::DoH {
-                endpoint_url: endpoint_url.clone(),
+            NameServerProtocol::DoH { endpoint } => Self::DoH {
+                endpoint: Arc::clone(endpoint),
             },
             NameServerProtocol::DoQ { tls_server_name } => Self::DoQ {
                 tls_server_name: tls_server_name.clone(),
@@ -1978,10 +1981,11 @@ mod tests {
     fn stream_transport_malformed_or_mismatched_reply_fails_attempt_and_advances() {
         let t0 = Instant::now();
         let s1 = NameServer::tcp("1.1.1.1:53".parse().unwrap());
+        let s2_sni = Arc::new(crate::dns::config::parse_tls_server_name("dns.google").unwrap());
         let s2 = NameServer::new(
             "8.8.8.8:853".parse().unwrap(),
             NameServerProtocol::DoT {
-                tls_server_name: "dns.google".to_owned(),
+                tls_server_name: Arc::clone(&s2_sni),
             },
         );
         let mut tracker = ServerTracker::new();
@@ -2022,7 +2026,7 @@ mod tests {
         assert_eq!(
             transport2,
             QueryTransport::DoT {
-                tls_server_name: "dns.google".to_owned()
+                tls_server_name: s2_sni,
             }
         );
         assert!(tracker.is_backed_off(&s1, t0 + Duration::from_millis(10)));
@@ -2607,17 +2611,23 @@ mod tests {
         let mut tracker = ServerTracker::new();
         let mut rng = SeededDnsRng::new(70);
 
+        let dot_sni =
+            Arc::new(crate::dns::config::parse_tls_server_name("one.one.one.one").unwrap());
+        let doh_ep = Arc::new(
+            crate::dns::config::parse_doh_endpoint_url("https://cloudflare-dns.com/dns-query")
+                .unwrap(),
+        );
         let servers = vec![
             NameServer::new(
                 "1.1.1.1:853".parse().unwrap(),
                 NameServerProtocol::DoT {
-                    tls_server_name: "one.one.one.one".to_owned(),
+                    tls_server_name: Arc::clone(&dot_sni),
                 },
             ),
             NameServer::new(
                 "1.1.1.1:443".parse().unwrap(),
                 NameServerProtocol::DoH {
-                    endpoint_url: "https://cloudflare-dns.com/dns-query".to_owned(),
+                    endpoint: Arc::clone(&doh_ep),
                 },
             ),
             NameServer::doq("9.9.9.9:853".parse().unwrap(), "dns.quad9.net".to_owned()),
@@ -2638,7 +2648,7 @@ mod tests {
         assert_eq!(
             t1,
             QueryTransport::DoT {
-                tls_server_name: "one.one.one.one".to_owned()
+                tls_server_name: dot_sni,
             }
         );
 
@@ -2656,12 +2666,7 @@ mod tests {
                 )
                 .unwrap(),
         );
-        assert_eq!(
-            t2,
-            QueryTransport::DoH {
-                endpoint_url: "https://cloudflare-dns.com/dns-query".to_owned()
-            }
-        );
+        assert_eq!(t2, QueryTransport::DoH { endpoint: doh_ep });
 
         let (_, t3, pkt3, _) = expect_send(
             machine
@@ -3352,7 +3357,12 @@ mod tests {
         let doh = NameServer::new(
             "1.1.1.1:443".parse().unwrap(),
             NameServerProtocol::DoH {
-                endpoint_url: "https://cloudflare-dns.com/dns-query".to_owned(),
+                endpoint: Arc::new(
+                    crate::dns::config::parse_doh_endpoint_url(
+                        "https://cloudflare-dns.com/dns-query",
+                    )
+                    .unwrap(),
+                ),
             },
         );
         let mut tracker = ServerTracker::new();
@@ -3588,13 +3598,17 @@ mod tests {
         let dot_primary = NameServer::new(
             "1.1.1.1:853".parse().unwrap(),
             NameServerProtocol::DoT {
-                tls_server_name: "one.one.one.one".to_owned(),
+                tls_server_name: Arc::new(
+                    crate::dns::config::parse_tls_server_name("one.one.one.one").unwrap(),
+                ),
             },
         );
         let dot_backup = NameServer::new(
             "9.9.9.9:853".parse().unwrap(),
             NameServerProtocol::DoT {
-                tls_server_name: "dns.quad9.net".to_owned(),
+                tls_server_name: Arc::new(
+                    crate::dns::config::parse_tls_server_name("dns.quad9.net").unwrap(),
+                ),
             },
         );
         let mut cfg = ExchangeConfig {
@@ -3725,13 +3739,18 @@ mod tests {
         let dot = NameServer::new(
             "1.1.1.1:853".parse().unwrap(),
             NameServerProtocol::DoT {
-                tls_server_name: "one.one.one.one".to_owned(),
+                tls_server_name: Arc::new(
+                    crate::dns::config::parse_tls_server_name("one.one.one.one").unwrap(),
+                ),
             },
         );
         let doh = NameServer::new(
             "8.8.8.8:443".parse().unwrap(),
             NameServerProtocol::DoH {
-                endpoint_url: "https://dns.google/dns-query".to_owned(),
+                endpoint: Arc::new(
+                    crate::dns::config::parse_doh_endpoint_url("https://dns.google/dns-query")
+                        .unwrap(),
+                ),
             },
         );
         let mut tracker = ServerTracker::new();

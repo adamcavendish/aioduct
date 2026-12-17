@@ -63,8 +63,10 @@ mod digest_fields;
 /// Runtime-agnostic Sans-IO DNS resolver and configuration types.
 #[cfg(all(feature = "dns", not(target_arch = "wasm32")))]
 pub mod dns;
-#[cfg(not(all(feature = "dns", not(target_arch = "wasm32"))))]
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(all(
+    not(all(feature = "dns", not(target_arch = "wasm32"))),
+    any(feature = "__fuzz", all(test, not(target_arch = "wasm32")))
+))]
 pub(crate) mod dns;
 mod endpoint_discovery;
 /// Error types for HTTP operations.

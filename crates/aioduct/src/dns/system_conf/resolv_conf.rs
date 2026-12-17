@@ -2,6 +2,16 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(any(
+    all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
+    ),
+    test,
+    feature = "__fuzz"
+))]
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
@@ -11,6 +21,16 @@ use crate::dns::config::{
 };
 
 /// `systemd-resolved` local DNS stub listener address (`stub-resolv.conf`).
+#[cfg(any(
+    all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
+    ),
+    test,
+    feature = "__fuzz"
+))]
 const SYSTEMD_RESOLVED_STUB_IP: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 53);
 
 /// Parsed representation of `/etc/resolv.conf`.
@@ -161,6 +181,16 @@ pub(super) fn apply_option_token(token: &str, options: &mut LookupOptions) -> Op
 
 /// Returns `true` if `addr` targets `systemd-resolved`'s local stub listener
 /// (`127.0.0.53`).
+#[cfg(any(
+    all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
+    ),
+    test,
+    feature = "__fuzz"
+))]
 pub(crate) fn is_systemd_resolved_stub_addr(addr: SocketAddr) -> bool {
     addr.ip() == IpAddr::V4(SYSTEMD_RESOLVED_STUB_IP)
 }

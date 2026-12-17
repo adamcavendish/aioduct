@@ -34,6 +34,7 @@ fn discovery_preserves_io_kinds_and_only_retries_transient_failures() {
     ))));
 }
 
+#[cfg(any(not(target_arch = "wasm32"), feature = "__fuzz"))]
 #[test]
 fn dns_exchange_errors_are_classified_without_parsing_messages() {
     use crate::EndpointDiscoveryErrorKind::{Io, Permanent, ServFail, Timeout, Transient};
@@ -238,6 +239,7 @@ fn no_eligible_endpoints_is_not_a_retryable_discovery_failure() {
     }
 }
 
+#[cfg(any(not(target_arch = "wasm32"), feature = "__fuzz"))]
 #[test]
 fn encrypted_dns_transport_errors_classify_tls_permanent_and_http_by_status() {
     let server = "127.0.0.1:853".parse().unwrap();

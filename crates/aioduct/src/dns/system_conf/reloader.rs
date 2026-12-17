@@ -211,12 +211,14 @@ impl SystemConfig {
 
     /// Overrides the minimum interval between reload checks, clamping values
     /// below [`MIN_RELOAD_INTERVAL`] (5 seconds) up to [`MIN_RELOAD_INTERVAL`].
+    #[cfg(test)]
     pub(crate) fn with_reload_interval(mut self, interval: Duration) -> Self {
         self.reload_interval = interval.max(MIN_RELOAD_INTERVAL);
         self
     }
 
     /// Returns the effective reload interval (always `>= 5s`).
+    #[cfg(test)]
     pub(crate) fn reload_interval(&self) -> Duration {
         self.reload_interval
     }
@@ -234,6 +236,7 @@ impl SystemConfig {
     /// Intended for synchronous/blocking callers and unit tests; async
     /// executors must call [`Self::reload_if_needed`] instead so filesystem and
     /// OS calls never block an async worker thread.
+    #[cfg(test)]
     pub(crate) fn reload_sync_if_needed(&self, now: Instant) -> CurrentSystemConfig {
         match self.begin_reload(now) {
             ReloadAction::UseCurrent(current) => current,

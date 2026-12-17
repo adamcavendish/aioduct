@@ -4,47 +4,178 @@
 #[cfg(feature = "__fuzz")]
 #[doc(hidden)]
 pub(crate) mod fuzz_harness;
+#[cfg(any(target_os = "macos", test, feature = "__fuzz"))]
 pub(crate) mod macos_resolver;
+#[cfg(any(
+    all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
+    ),
+    test,
+    feature = "__fuzz"
+))]
 pub(crate) mod nsswitch;
+#[cfg(any(
+    all(unix, not(target_os = "ios"), not(target_os = "android")),
+    test,
+    feature = "__fuzz"
+))]
 pub(crate) mod resolv_conf;
+#[cfg(any(
+    all(target_os = "windows", feature = "dns"),
+    all(test, not(target_arch = "wasm32"))
+))]
+pub(crate) mod windows_ffi;
+#[cfg(any(target_os = "windows", test, feature = "__fuzz"))]
 pub(crate) mod windows_parse;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "dns", test)))]
 pub(crate) mod reloader;
 
 #[cfg(all(
     unix,
     not(target_os = "macos"),
     not(target_os = "ios"),
-    not(target_os = "android")
+    not(target_os = "android"),
+    any(feature = "dns", test)
 ))]
 mod unix;
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", any(feature = "dns", test)))]
 mod macos;
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", any(feature = "dns", test)))]
 mod windows;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(
+        all(
+            any(
+                all(unix, not(target_os = "ios"), not(target_os = "android")),
+                target_os = "windows"
+            ),
+            feature = "dns"
+        ),
+        test
+    )
+))]
 use std::fs;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(
+        all(
+            any(
+                all(unix, not(target_os = "ios"), not(target_os = "android")),
+                target_os = "windows"
+            ),
+            feature = "dns"
+        ),
+        test
+    )
+))]
 use std::io;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(
+        all(
+            any(
+                all(unix, not(target_os = "ios"), not(target_os = "android")),
+                target_os = "windows"
+            ),
+            feature = "dns"
+        ),
+        test
+    )
+))]
 use std::path::Path;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(
+        all(
+            unix,
+            not(target_os = "macos"),
+            not(target_os = "ios"),
+            not(target_os = "android"),
+            feature = "dns"
+        ),
+        test
+    )
+))]
 use std::time::SystemTime;
 
+#[cfg(any(
+    all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
+    ),
+    test,
+    feature = "__fuzz"
+))]
 use self::nsswitch::parse_nsswitch_hosts;
+#[cfg(any(
+    all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
+    ),
+    test,
+    feature = "__fuzz"
+))]
 use self::resolv_conf::{is_systemd_resolved_stub_addr, parse_resolv_conf};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "dns", test)))]
 use crate::AioductError;
-use crate::dns::config::{DnsConfig, SystemConfigSnapshot, UnhandledOsPolicy};
+#[cfg(any(
+    all(not(target_arch = "wasm32"), feature = "dns"),
+    test,
+    feature = "__fuzz"
+))]
+use crate::dns::config::SystemConfigSnapshot;
+#[cfg(any(
+    all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
+    ),
+    test,
+    feature = "__fuzz"
+))]
+use crate::dns::config::{DnsConfig, UnhandledOsPolicy};
+#[cfg(any(
+    all(
+        not(target_arch = "wasm32"),
+        any(
+            all(unix, not(target_os = "ios"), not(target_os = "android")),
+            target_os = "windows"
+        ),
+        feature = "dns"
+    ),
+    test,
+    feature = "__fuzz"
+))]
 use crate::dns::hosts::HostsTable;
 
 /// File metadata snapshot used for fast change detection before re-reading OS
 /// configuration files.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(
+        all(
+            unix,
+            not(target_os = "macos"),
+            not(target_os = "ios"),
+            not(target_os = "android"),
+            feature = "dns"
+        ),
+        test
+    )
+))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FileStamp {
     /// Last modification timestamp when supported by the filesystem.
@@ -59,7 +190,19 @@ pub(crate) struct FileStamp {
     pub(crate) ino: u64,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(
+        all(
+            unix,
+            not(target_os = "macos"),
+            not(target_os = "ios"),
+            not(target_os = "android"),
+            feature = "dns"
+        ),
+        test
+    )
+))]
 impl FileStamp {
     /// Captures metadata for `path`, returning `None` if `path` cannot be
     /// stated.
@@ -82,18 +225,28 @@ impl FileStamp {
 }
 
 /// Change-detection token produced by a system configuration loader.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "dns", test)))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ReloadStamp {
     /// Watched file metadata snapshots (used on Unix).
+    #[cfg(any(
+        all(
+            unix,
+            not(target_os = "macos"),
+            not(target_os = "ios"),
+            not(target_os = "android")
+        ),
+        test
+    ))]
     Files(Vec<Option<FileStamp>>),
     /// Platform queries dynamic OS APIs directly whenever the reload interval
     /// elapses (used on macOS and Windows).
+    #[cfg(any(target_os = "macos", target_os = "windows", test))]
     AlwaysRefresh,
 }
 
 /// Result of checking whether system DNS configuration changed.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "dns", test)))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ReloadOutcome {
     /// Watched configuration files were unchanged; caller retains current state.
@@ -109,6 +262,16 @@ pub(crate) enum ReloadOutcome {
 
 /// Assembles a [`SystemConfigSnapshot`] from parsed Unix `resolv.conf`,
 /// `hosts`, and optional `nsswitch.conf` contents.
+#[cfg(any(
+    all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
+    ),
+    test,
+    feature = "__fuzz"
+))]
 pub(crate) fn assemble_unix_snapshot(
     resolv_input: &str,
     hosts: HostsTable,
@@ -164,7 +327,19 @@ pub(crate) fn assemble_unix_snapshot(
 /// Reads an optional system `hosts` file. A missing file produces an empty
 /// [`HostsTable`] without a diagnostic note; other I/O errors return an empty
 /// table plus a diagnostic note.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(
+        all(
+            any(
+                all(unix, not(target_os = "ios"), not(target_os = "android")),
+                target_os = "windows"
+            ),
+            feature = "dns"
+        ),
+        test
+    )
+))]
 pub(crate) fn read_hosts_file_optional(path: &Path) -> (HostsTable, Option<String>) {
     match fs::read(path) {
         Ok(bytes) => (HostsTable::parse_lossy(&bytes), None),
@@ -184,7 +359,7 @@ pub(crate) fn read_hosts_file_optional(path: &Path) -> (HostsTable, Option<Strin
 /// Returns [`AioductError::Unsupported`] on operating systems without a native
 /// configuration reader (such as Android and iOS), or [`AioductError::Io`] if
 /// reading required OS configuration fails.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "dns", test)))]
 pub(crate) fn load_system_conf() -> Result<SystemConfigSnapshot, AioductError> {
     #[cfg(all(
         unix,
@@ -223,7 +398,7 @@ pub(crate) fn load_system_conf() -> Result<SystemConfigSnapshot, AioductError> {
 
 /// Reloads OS DNS configuration only when `prev_stamp` indicates a change (or
 /// unconditionally on platforms that read dynamic OS APIs).
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "dns", test)))]
 pub(crate) fn reload_system_conf_if_changed(
     prev_stamp: Option<&ReloadStamp>,
 ) -> Result<ReloadOutcome, AioductError> {
@@ -265,6 +440,7 @@ pub(crate) fn reload_system_conf_if_changed(
 
 #[cfg(all(
     not(target_arch = "wasm32"),
+    any(feature = "dns", test),
     not(any(
         all(
             unix,

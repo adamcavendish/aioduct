@@ -49,6 +49,41 @@ const MAX_DNS_LABEL_LEN: usize = 63;
 /// dot, corresponding to the 255-octet wire limit (RFC 1035 §2.3.4).
 const MAX_DNS_DOMAIN_LEN: usize = 253;
 
+/// Pre-validated TLS server name (DNS hostname or IP literal) parsed once at
+/// [`NameServer`] construction and reused across DoT/DoH TLS handshakes.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ValidatedTlsServerName {
+    canonical: String,
+    #[cfg(any(feature = "dot", feature = "doh"))]
+    pki_name: rustls::pki_types::ServerName<'static>,
+}
+
+impl ValidatedTlsServerName {
+    /// Return the canonical lowercase DNS hostname or canonical IP literal.
+    pub(crate) fn as_str(&self) -> &str {
+        &self.canonical
+    }
+
+    /// Return a cloned `rustls::pki_types::ServerName<'static>` without
+    /// re-parsing or re-validating on the query path.
+    #[cfg(any(feature = "dot", feature = "doh"))]
+    pub(crate) fn to_pki_server_name(&self) -> rustls::pki_types::ServerName<'static> {
+        self.pki_name.clone()
+    }
+}
+
+/// Pre-validated DNS-over-HTTPS endpoint components parsed once at
+/// [`NameServer::doh`] construction and reused across every DoH exchange.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ValidatedDohEndpoint {
+    pub(crate) normalized_url: String,
+    pub(crate) tls_server_name: ValidatedTlsServerName,
+    pub(crate) authority: String,
+    pub(crate) host_header: http::HeaderValue,
+    pub(crate) http1_uri: http::Uri,
+    pub(crate) http2_uri: http::Uri,
+}
+
 /// Transport protocol for an upstream DNS name server.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum NameServerProtocol {
@@ -58,13 +93,13 @@ pub(crate) enum NameServerProtocol {
     Tcp,
     /// DNS over TLS (RFC 7858).
     DoT {
-        /// TLS server name (SNI / certificate identity) for verification.
-        tls_server_name: String,
+        /// Pre-validated TLS server name (SNI / certificate identity) for verification.
+        tls_server_name: Arc<ValidatedTlsServerName>,
     },
     /// DNS over HTTPS (RFC 8484).
     DoH {
-        /// Target HTTPS endpoint URL (for example `https://dns.example/dns-query`).
-        endpoint_url: String,
+        /// Pre-validated HTTPS endpoint URL, SNI, authority, and HTTP/1.1 + HTTP/2 URIs.
+        endpoint: Arc<ValidatedDohEndpoint>,
     },
     /// DNS over QUIC (RFC 9250).
     DoQ {
@@ -143,7 +178,7 @@ impl NameServer {
                 "DNS-over-TLS must not use port 53 (RFC 7858 §3.1)".to_owned(),
             ));
         }
-        let tls_server_name = normalize_tls_server_name(tls_server_name.as_ref())?;
+        let tls_server_name = Arc::new(parse_tls_server_name(tls_server_name.as_ref())?);
         Ok(Self::new(addr, NameServerProtocol::DoT { tls_server_name }))
     }
 
@@ -166,13 +201,8 @@ impl NameServer {
                 "invalid DoH name server address `{addr}`"
             )));
         }
-        let validated = parse_doh_endpoint_url(endpoint_url.as_ref())?;
-        Ok(Self::new(
-            addr,
-            NameServerProtocol::DoH {
-                endpoint_url: validated.normalized_url,
-            },
-        ))
+        let endpoint = Arc::new(parse_doh_endpoint_url(endpoint_url.as_ref())?);
+        Ok(Self::new(addr, NameServerProtocol::DoH { endpoint }))
     }
 
     /// Create a DNS-over-QUIC name server entry.
@@ -231,8 +261,8 @@ impl NameServer {
     /// [`Self::doh_endpoint_url`]).
     pub fn tls_server_name(&self) -> Option<&str> {
         match &self.protocol {
-            NameServerProtocol::DoT { tls_server_name }
-            | NameServerProtocol::DoQ { tls_server_name } => Some(tls_server_name.as_str()),
+            NameServerProtocol::DoT { tls_server_name } => Some(tls_server_name.as_str()),
+            NameServerProtocol::DoQ { tls_server_name } => Some(tls_server_name.as_str()),
             NameServerProtocol::Udp | NameServerProtocol::Tcp | NameServerProtocol::DoH { .. } => {
                 None
             }
@@ -243,7 +273,7 @@ impl NameServer {
     /// DNS-over-HTTPS (RFC 8484).
     pub fn doh_endpoint_url(&self) -> Option<&str> {
         match &self.protocol {
-            NameServerProtocol::DoH { endpoint_url } => Some(endpoint_url.as_str()),
+            NameServerProtocol::DoH { endpoint } => Some(endpoint.normalized_url.as_str()),
             NameServerProtocol::Udp
             | NameServerProtocol::Tcp
             | NameServerProtocol::DoT { .. }
@@ -501,7 +531,7 @@ impl DnsConfig {
     /// Returns [`AioductError::Unsupported`] on operating systems without a
     /// native configuration reader (such as Android and iOS), or
     /// [`AioductError::Io`] if reading required OS configuration fails.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), any(feature = "dns", test)))]
     pub fn from_system() -> Result<Self, AioductError> {
         let mut snapshot = super::system_conf::load_system_conf()?;
         snapshot.config.hosts = snapshot.hosts;
@@ -882,15 +912,79 @@ fn domain_matches_suffix(canonical_host: &str, canonical_suffix: &str) -> bool {
         .is_some_and(|prefix| prefix.ends_with('.'))
 }
 
-/// Normalizes and validates a TLS server name (DNS hostname or IP literal)
-/// against `rustls::pki_types::ServerName`.
+/// Validates an ASCII DNS hostname against RFC 1035 / `rustls-pki-types`
+/// `DnsName` rules (labels `1..=63` octets, total `<= 253` octets, ASCII
+/// letters/digits/underscore/hyphen, no leading or trailing hyphens, and
+/// non-all-numeric final label).
+#[cfg(any(not(any(feature = "dot", feature = "doh")), test))]
+fn is_valid_tls_dns_name(candidate: &str) -> bool {
+    #[derive(Clone, Copy)]
+    enum State {
+        Start,
+        Next,
+        NumericOnly { len: usize },
+        NextAfterNumericOnly,
+        Subsequent { len: usize },
+        Hyphen { len: usize },
+    }
+
+    if candidate.len() > MAX_DNS_DOMAIN_LEN {
+        return false;
+    }
+
+    let mut state = State::Start;
+    for &byte in candidate.as_bytes() {
+        state = match (state, byte) {
+            (
+                State::Start | State::Next | State::NextAfterNumericOnly | State::Hyphen { .. },
+                b'.',
+            ) => {
+                return false;
+            }
+            (State::Subsequent { .. }, b'.') => State::Next,
+            (State::NumericOnly { .. }, b'.') => State::NextAfterNumericOnly,
+            (State::Subsequent { len } | State::NumericOnly { len } | State::Hyphen { len }, _)
+                if len >= MAX_DNS_LABEL_LEN =>
+            {
+                return false;
+            }
+            (State::Start | State::Next | State::NextAfterNumericOnly, b'0'..=b'9') => {
+                State::NumericOnly { len: 1 }
+            }
+            (State::NumericOnly { len }, b'0'..=b'9') => State::NumericOnly { len: len + 1 },
+            (
+                State::Start | State::Next | State::NextAfterNumericOnly,
+                b'a'..=b'z' | b'A'..=b'Z' | b'_',
+            ) => State::Subsequent { len: 1 },
+            (
+                State::Subsequent { len } | State::NumericOnly { len } | State::Hyphen { len },
+                b'-',
+            ) => State::Hyphen { len: len + 1 },
+            (
+                State::Subsequent { len } | State::NumericOnly { len } | State::Hyphen { len },
+                b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'0'..=b'9',
+            ) => State::Subsequent { len: len + 1 },
+            _ => return false,
+        };
+    }
+
+    !matches!(
+        state,
+        State::Start
+            | State::Hyphen { .. }
+            | State::NumericOnly { .. }
+            | State::NextAfterNumericOnly
+    )
+}
+
+/// Parses, normalizes, and caches a validated TLS server name (DNS hostname or
+/// IP literal) once for DoT/DoH configuration.
 ///
 /// Unbrackets valid IPv6 literals (`[2001:db8::1]` -> `2001:db8::1`) and
 /// strips at most one trailing dot from DNS hostnames so TLS SNI never carries
 /// a trailing dot (RFC 6066 §3). Rejects empty strings, multiple trailing
 /// dots, IP addresses with trailing dots, ports, paths, and invalid syntax.
-#[cfg(any(feature = "dot", feature = "doh"))]
-pub(crate) fn normalize_tls_server_name(raw: &str) -> Result<String, AioductError> {
+pub(crate) fn parse_tls_server_name(raw: &str) -> Result<ValidatedTlsServerName, AioductError> {
     let unbracketed = raw
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
@@ -913,30 +1007,51 @@ pub(crate) fn normalize_tls_server_name(raw: &str) -> Result<String, AioductErro
         unbracketed
     };
 
-    match rustls::pki_types::ServerName::try_from(candidate)
-        .map_err(|_| AioductError::InvalidUrl(format!("invalid DNS TLS server name `{raw}`")))?
+    #[cfg(any(feature = "dot", feature = "doh"))]
     {
-        rustls::pki_types::ServerName::IpAddress(ip) => Ok(IpAddr::from(ip).to_string()),
-        _ => Ok(candidate.to_ascii_lowercase()),
+        let invalid = || AioductError::InvalidUrl(format!("invalid DNS TLS server name `{raw}`"));
+        match rustls::pki_types::ServerName::try_from(candidate).map_err(|_| invalid())? {
+            rustls::pki_types::ServerName::IpAddress(ip) => Ok(ValidatedTlsServerName {
+                canonical: IpAddr::from(ip).to_string(),
+                pki_name: rustls::pki_types::ServerName::IpAddress(ip),
+            }),
+            rustls::pki_types::ServerName::DnsName(dns) => {
+                let lowered = dns.to_lowercase_owned();
+                let canonical = lowered.as_ref().to_owned();
+                Ok(ValidatedTlsServerName {
+                    canonical,
+                    pki_name: rustls::pki_types::ServerName::DnsName(lowered),
+                })
+            }
+            _ => Err(invalid()),
+        }
+    }
+
+    #[cfg(not(any(feature = "dot", feature = "doh")))]
+    {
+        if is_valid_tls_dns_name(candidate) {
+            return Ok(ValidatedTlsServerName {
+                canonical: candidate.to_ascii_lowercase(),
+            });
+        }
+        if let Ok(ip) = candidate.parse::<IpAddr>() {
+            return Ok(ValidatedTlsServerName {
+                canonical: ip.to_string(),
+            });
+        }
+        Err(AioductError::InvalidUrl(format!(
+            "invalid DNS TLS server name `{raw}`"
+        )))
     }
 }
 
-/// Validated DNS-over-HTTPS endpoint components parsed once and reused by
-/// both [`NameServer::doh`] and the DoH exchange driver.
-#[cfg(feature = "doh")]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ValidatedDohEndpoint {
-    pub(crate) normalized_url: String,
-    pub(crate) tls_server_name: String,
-    pub(crate) authority: String,
-    pub(crate) http1_uri: http::Uri,
-    pub(crate) http2_uri: http::Uri,
+fn invalid_doh_url(context: &str, err: impl std::fmt::Display) -> AioductError {
+    AioductError::InvalidUrl(format!("invalid DoH {context}: {err}"))
 }
 
 /// Validates and parses an `https://` DNS-over-HTTPS endpoint URL
 /// (RFC 8484 §5), rejecting non-HTTPS schemes, userinfo, fragments, port `0`,
 /// missing or invalid hosts, and malformed HTTP authorities or request targets.
-#[cfg(feature = "doh")]
 pub(crate) fn parse_doh_endpoint_url(raw: &str) -> Result<ValidatedDohEndpoint, AioductError> {
     if raw
         .bytes()
@@ -946,9 +1061,7 @@ pub(crate) fn parse_doh_endpoint_url(raw: &str) -> Result<ValidatedDohEndpoint, 
             "DoH endpoint URL `{raw}` must not contain ASCII whitespace or control characters"
         )));
     }
-    let parsed = url::Url::parse(raw).map_err(|err| {
-        AioductError::InvalidUrl(format!("invalid DoH endpoint URL `{raw}`: {err}"))
-    })?;
+    let parsed = url::Url::parse(raw).map_err(|err| invalid_doh_url("endpoint URL", err))?;
 
     //= references/rfc/rfc8484.txt#section-5
     //# This protocol MUST be used with the https URI scheme [RFC7230].
@@ -973,48 +1086,44 @@ pub(crate) fn parse_doh_endpoint_url(raw: &str) -> Result<ValidatedDohEndpoint, 
             "DoH endpoint URL port must be non-zero".to_owned(),
         ));
     }
-    let host = parsed.host_str().ok_or_else(|| {
-        AioductError::InvalidUrl("DoH endpoint URL must include a host".to_owned())
-    })?;
-    let tls_server_name = normalize_tls_server_name(host)?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| AioductError::InvalidUrl("DoH endpoint URL must include a host".into()))?;
+    let tls_server_name = parse_tls_server_name(host)?;
 
     let authority_str = match parsed.port() {
         Some(port) => format!("{host}:{port}"),
         None => host.to_owned(),
     };
-    let authority = http::uri::Authority::try_from(authority_str.as_str()).map_err(|err| {
-        AioductError::InvalidUrl(format!("invalid DoH authority `{authority_str}`: {err}"))
-    })?;
+    let authority = http::uri::Authority::try_from(authority_str.as_str())
+        .map_err(|err| invalid_doh_url("authority", err))?;
+    let host_header = http::HeaderValue::from_str(&authority_str)
+        .map_err(|err| invalid_doh_url("Host header", err))?;
 
     let path_and_query_str = match parsed.query() {
         Some(query) => format!("{}?{query}", parsed.path()),
         None => parsed.path().to_owned(),
     };
-    let path_and_query =
-        http::uri::PathAndQuery::try_from(path_and_query_str.as_str()).map_err(|err| {
-            AioductError::InvalidUrl(format!(
-                "invalid DoH request target `{path_and_query_str}`: {err}"
-            ))
-        })?;
+    let path_and_query = http::uri::PathAndQuery::try_from(path_and_query_str.as_str())
+        .map_err(|err| invalid_doh_url("request target", err))?;
 
     let mut h1_parts = http::uri::Parts::default();
     h1_parts.path_and_query = Some(path_and_query.clone());
-    let http1_uri = http::Uri::from_parts(h1_parts).map_err(|err| {
-        AioductError::InvalidUrl(format!("invalid DoH HTTP/1.1 request target: {err}"))
-    })?;
+    let http1_uri = http::Uri::from_parts(h1_parts)
+        .map_err(|err| invalid_doh_url("HTTP/1.1 request target", err))?;
 
     let mut h2_parts = http::uri::Parts::default();
     h2_parts.scheme = Some(http::uri::Scheme::HTTPS);
     h2_parts.authority = Some(authority);
     h2_parts.path_and_query = Some(path_and_query);
-    let http2_uri = http::Uri::from_parts(h2_parts).map_err(|err| {
-        AioductError::InvalidUrl(format!("invalid DoH HTTP/2 request URI: {err}"))
-    })?;
+    let http2_uri = http::Uri::from_parts(h2_parts)
+        .map_err(|err| invalid_doh_url("HTTP/2 request URI", err))?;
 
     Ok(ValidatedDohEndpoint {
         normalized_url: parsed.to_string(),
         tls_server_name,
         authority: authority_str,
+        host_header,
         http1_uri,
         http2_uri,
     })
@@ -1141,11 +1250,11 @@ impl Fnv1a64 {
             NameServerProtocol::Tcp => self.write_u8(2),
             NameServerProtocol::DoT { tls_server_name } => {
                 self.write_u8(3);
-                self.write_str(tls_server_name);
+                self.write_str(tls_server_name.as_str());
             }
-            NameServerProtocol::DoH { endpoint_url } => {
+            NameServerProtocol::DoH { endpoint } => {
                 self.write_u8(4);
-                self.write_str(endpoint_url);
+                self.write_str(&endpoint.normalized_url);
             }
             NameServerProtocol::DoQ { tls_server_name } => {
                 self.write_u8(5);
@@ -1157,6 +1266,38 @@ impl Fnv1a64 {
 
     fn finish(self) -> u64 {
         self.0
+    }
+}
+
+#[cfg(feature = "__fuzz")]
+#[doc(hidden)]
+#[allow(missing_docs)]
+pub(crate) mod fuzz_harness {
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct FuzzDohEndpoint {
+        pub normalized_url: String,
+        pub tls_server_name: String,
+        pub authority: String,
+        pub http1_uri: String,
+        pub http2_uri: String,
+    }
+
+    pub fn parse_tls_server_name(raw: &str) -> Result<String, String> {
+        super::parse_tls_server_name(raw)
+            .map(|validated| validated.as_str().to_owned())
+            .map_err(|err| err.to_string())
+    }
+
+    pub fn parse_doh_endpoint_url(raw: &str) -> Result<FuzzDohEndpoint, String> {
+        super::parse_doh_endpoint_url(raw)
+            .map(|ep| FuzzDohEndpoint {
+                normalized_url: ep.normalized_url,
+                tls_server_name: ep.tls_server_name.as_str().to_owned(),
+                authority: ep.authority,
+                http1_uri: ep.http1_uri.to_string(),
+                http2_uri: ep.http2_uri.to_string(),
+            })
+            .map_err(|err| err.to_string())
     }
 }
 
@@ -1199,16 +1340,17 @@ mod tests {
         assert_eq!(tcp.protocol, NameServerProtocol::Tcp);
         assert!(tcp.trust_negative_responses);
 
+        let dot_sni = Arc::new(parse_tls_server_name("cloudflare-dns.com").unwrap());
         let dot = NameServer::new(
             SocketAddr::new("1.1.1.1".parse().unwrap(), DEFAULT_DOT_PORT),
             NameServerProtocol::DoT {
-                tls_server_name: "cloudflare-dns.com".to_owned(),
+                tls_server_name: Arc::clone(&dot_sni),
             },
         );
         assert_eq!(
             dot.protocol,
             NameServerProtocol::DoT {
-                tls_server_name: "cloudflare-dns.com".to_owned()
+                tls_server_name: dot_sni,
             }
         );
         assert!(dot.is_dot());
@@ -1216,18 +1358,15 @@ mod tests {
         assert_eq!(dot.tls_server_name(), Some("cloudflare-dns.com"));
         assert_eq!(dot.doh_endpoint_url(), None);
 
+        let doh_ep =
+            Arc::new(parse_doh_endpoint_url("https://cloudflare-dns.com/dns-query").unwrap());
         let doh = NameServer::new(
             SocketAddr::new("1.1.1.1".parse().unwrap(), DEFAULT_DOH_PORT),
             NameServerProtocol::DoH {
-                endpoint_url: "https://cloudflare-dns.com/dns-query".to_owned(),
+                endpoint: Arc::clone(&doh_ep),
             },
         );
-        assert_eq!(
-            doh.protocol,
-            NameServerProtocol::DoH {
-                endpoint_url: "https://cloudflare-dns.com/dns-query".to_owned()
-            }
-        );
+        assert_eq!(doh.protocol, NameServerProtocol::DoH { endpoint: doh_ep });
         assert!(doh.is_doh());
         assert!(!doh.is_dot());
         assert_eq!(doh.tls_server_name(), None);
@@ -1719,5 +1858,60 @@ mod tests {
             NameServer::doh("1.1.1.1:443".parse().unwrap(), &overlong),
             Err(AioductError::InvalidUrl(_))
         ));
+    }
+
+    #[cfg(any(feature = "dot", feature = "doh"))]
+    #[test]
+    fn pure_tls_dns_name_validator_matches_rustls_pki_types() {
+        let max_label = "a".repeat(63);
+        let over_label = "a".repeat(64);
+        let max_name = format!(
+            "{}.{}.{}.{}",
+            "a".repeat(62),
+            "b".repeat(62),
+            "c".repeat(62),
+            "d".repeat(62)
+        );
+        let valid_253 = format!("{max_name}.x");
+        let invalid_254 = format!("{max_name}.xx");
+
+        for sample in [
+            "",
+            ".",
+            "..",
+            "example.com",
+            "example.com.",
+            "EXAMPLE.COM",
+            "a-b.c_d.example",
+            "123.example",
+            "123-a.example",
+            "1a.example",
+            "123..example",
+            "123.",
+            "a.123.",
+            "example.123",
+            "123",
+            "-leading.example",
+            "trailing-.example",
+            "a.-b.example",
+            "a.b-.example",
+            "a..b.example",
+            "1.1.1.1",
+            "2001:db8::1",
+            "bad host",
+            "example.com:443",
+            "café.example",
+            max_label.as_str(),
+            over_label.as_str(),
+            valid_253.as_str(),
+            invalid_254.as_str(),
+        ] {
+            let pure_ok = is_valid_tls_dns_name(sample);
+            let rustls_ok = rustls::pki_types::DnsName::try_from(sample).is_ok();
+            assert_eq!(
+                pure_ok, rustls_ok,
+                "pure DNS name validator disagreed with rustls-pki-types for {sample:?}"
+            );
+        }
     }
 }

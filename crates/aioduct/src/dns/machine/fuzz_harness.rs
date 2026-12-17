@@ -21,7 +21,8 @@ use crate::dns::cache::{
 };
 use crate::dns::config::{
     CurrentSystemConfig, DnsConfig, DomainRoute, LookupOptions, LookupSource, NameServer,
-    NameServerProtocol, SystemConfigSnapshot, canonicalize_domain,
+    NameServerProtocol, SystemConfigSnapshot, canonicalize_domain, parse_doh_endpoint_url,
+    parse_tls_server_name,
 };
 use crate::dns::hosts::HostsTable;
 use crate::dns::servers::{ServerTracker, add_duration_clamped};
@@ -700,7 +701,7 @@ pub fn check_structured_exchange(input: StructuredExchangeInput) -> Result<(), S
         .iter()
         .take(4)
         .map(build_name_server)
-        .collect();
+        .collect::<Result<Vec<_>, _>>()?;
 
     let mut tracker = ServerTracker::new();
     seed_tracker_health(&mut tracker, &input.servers, &servers, base_now);
@@ -1347,26 +1348,28 @@ pub fn check_structured_lookup(input: StructuredLookupInput) -> Result<(), Strin
         .iter()
         .take(3)
         .map(build_name_server)
-        .collect();
+        .collect::<Result<Vec<_>, _>>()?;
 
-    let domain_routes: Vec<DomainRoute> = input
-        .domain_routes
-        .iter()
-        .take(2)
-        .filter_map(|spec| {
-            let domain = canonicalize_domain(&spec.domain)?;
-            let route_servers: Vec<NameServer> =
-                spec.servers.iter().take(2).map(build_name_server).collect();
-            Some(DomainRoute {
-                domain,
-                name_servers: route_servers,
-                search_order: spec.search_order,
-                timeout: spec
-                    .timeout_ms
-                    .map(|ms| Duration::from_millis(ms.clamp(10, 5_000))),
-            })
-        })
-        .collect();
+    let mut domain_routes: Vec<DomainRoute> = Vec::new();
+    for spec in input.domain_routes.iter().take(2) {
+        let Some(domain) = canonicalize_domain(&spec.domain) else {
+            continue;
+        };
+        let route_servers: Vec<NameServer> = spec
+            .servers
+            .iter()
+            .take(2)
+            .map(build_name_server)
+            .collect::<Result<Vec<_>, _>>()?;
+        domain_routes.push(DomainRoute {
+            domain,
+            name_servers: route_servers,
+            search_order: spec.search_order,
+            timeout: spec
+                .timeout_ms
+                .map(|ms| Duration::from_millis(ms.clamp(10, 5_000))),
+        });
+    }
 
     let lookup_order = match input.lookup_order {
         FuzzLookupOrder::FilesThenDns => vec![LookupSource::Files, LookupSource::Dns],
@@ -2145,7 +2148,7 @@ fn verify_cache_bounds(cache: &DnsCache) -> Result<(), String> {
     Ok(())
 }
 
-fn build_name_server(spec: &FuzzServerSpec) -> NameServer {
+fn build_name_server(spec: &FuzzServerSpec) -> Result<NameServer, String> {
     let port = if spec.addr.port() == 0 {
         53
     } else {
@@ -2156,16 +2159,25 @@ fn build_name_server(spec: &FuzzServerSpec) -> NameServer {
         FuzzServerProtocol::Udp => NameServerProtocol::Udp,
         FuzzServerProtocol::Tcp => NameServerProtocol::Tcp,
         FuzzServerProtocol::DoT => NameServerProtocol::DoT {
-            tls_server_name: "dns.example.test".to_owned(),
+            tls_server_name: Arc::new(
+                parse_tls_server_name("dns.example.test")
+                    .map_err(|err| format!("static DoT SNI failed: {err}"))?,
+            ),
         },
         FuzzServerProtocol::DoH => NameServerProtocol::DoH {
-            endpoint_url: "https://dns.example.test/dns-query".to_owned(),
+            endpoint: Arc::new(
+                parse_doh_endpoint_url("https://dns.example.test/dns-query")
+                    .map_err(|err| format!("static DoH endpoint failed: {err}"))?,
+            ),
         },
         FuzzServerProtocol::DoQ => NameServerProtocol::DoQ {
             tls_server_name: "dns.example.test".to_owned(),
         },
     };
-    NameServer::new(addr, protocol).with_trust_negative_responses(spec.trust_negative_responses)
+    Ok(
+        NameServer::new(addr, protocol)
+            .with_trust_negative_responses(spec.trust_negative_responses),
+    )
 }
 
 fn seed_tracker_health(

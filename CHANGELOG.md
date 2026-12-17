@@ -48,6 +48,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `DnsResolver::with_tls(RustlsConnector)`.
 
 ### Changed
+- Tightened internal DNS compilation boundaries so disabling `dns` (including
+  WASI/wasm32 and runtime-only native builds) compiles zero DNS implementation
+  code, cached pre-validated DoT SNI and DoH endpoint/URI components inside
+  `NameServer` instead of re-parsing per query, reused crate-root HTTP header
+  parsers in DoH response validation, unified all poll-based TCP and DoT
+  2-byte length framing onto `dns::wire::framing` with consistent flushing, and
+  expanded `just miri` coverage to DNS Sans-IO parsers and Windows IP Helper
+  raw-pointer walking helpers.
 - **Breaking** Require `RuntimeCompletion::now() -> std::time::Instant` and
   `RuntimeCompletion::sleep_until(deadline: std::time::Instant) -> Self::Sleep`
   alongside `sleep(duration)` with no default implementations so every runtime

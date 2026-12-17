@@ -137,7 +137,7 @@ pub(super) fn parse_cache_control(headers: &HeaderMap) -> CacheDirectives {
     directives
 }
 
-pub(super) fn parse_age_header(headers: &HeaderMap) -> Option<Duration> {
+pub(crate) fn parse_age_header(headers: &HeaderMap) -> Option<Duration> {
     //= references/rfc/rfc9111.txt#section-5.1
     //# Although it is defined as a singleton header field, a cache
     //# encountering a message with a list-based Age field value SHOULD use

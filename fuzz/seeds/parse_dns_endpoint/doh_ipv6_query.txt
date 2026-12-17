@@ -1,0 +1,1 @@
+https://[2001:4860:4860::8888]:8443/custom/dns-query?profile=strict

@@ -2697,12 +2697,14 @@ fn failover_config_builders_and_empty_source_edge_cases() {
 
 #[test]
 fn doh_age_header_reduces_positive_and_negative_cache_lifetimes() {
-    use crate::dns::config::NameServerProtocol;
+    use crate::dns::config::{NameServerProtocol, parse_doh_endpoint_url};
 
     let doh_server = NameServer::new(
         "1.1.1.1:443".parse().unwrap(),
         NameServerProtocol::DoH {
-            endpoint_url: "https://cloudflare-dns.com/dns-query".to_owned(),
+            endpoint: Arc::new(
+                parse_doh_endpoint_url("https://cloudflare-dns.com/dns-query").unwrap(),
+            ),
         },
     );
     let mut env = TestEnv::new(true)

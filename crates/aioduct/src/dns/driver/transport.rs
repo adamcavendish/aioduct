@@ -5,22 +5,20 @@
 
 #[cfg(all(feature = "doh", any(feature = "compio", test)))]
 use std::cell::RefCell;
-use std::future::Future;
+use std::future::{Future, poll_fn};
 use std::io;
 use std::marker::PhantomData;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
-#[cfg(any(feature = "dot", feature = "doh"))]
 use std::pin::Pin;
 #[cfg(all(feature = "doh", any(feature = "compio", test)))]
 use std::rc::Rc;
 #[cfg(feature = "doh")]
 use std::sync::Arc;
-#[cfg(any(feature = "dot", feature = "doh"))]
 use std::task::{Context, Poll};
 use std::time::Instant;
 
 use crate::dns::machine::exchange::ExchangeTransportError;
-use crate::dns::wire::TCP_LENGTH_PREFIX_LEN;
+use crate::dns::wire::{TCP_LENGTH_PREFIX_LEN, TcpFrameDecode, decode_tcp_frame, encode_tcp_frame};
 
 /// Maximum UDP datagram receive buffer capacity in octets (covers EDNS0 replies
 /// up to 4096 bytes while keeping per-exchange allocations bounded).
@@ -286,10 +284,8 @@ where
 /// Safe `hyper::rt::Read` + `hyper::rt::Write` TCP stream wrapper over
 /// `async_io::Async<std::net::TcpStream>` for custom `RuntimeCompletion`
 /// runtimes.
-#[cfg(any(feature = "dot", feature = "doh"))]
 pub(super) struct AsyncIoTcpStream(async_io::Async<std::net::TcpStream>);
 
-#[cfg(any(feature = "dot", feature = "doh"))]
 impl hyper::rt::Read for AsyncIoTcpStream {
     fn poll_read(
         self: Pin<&mut Self>,
@@ -316,7 +312,6 @@ impl hyper::rt::Read for AsyncIoTcpStream {
     }
 }
 
-#[cfg(any(feature = "dot", feature = "doh"))]
 impl AsyncIoTcpStream {
     fn poll_write_op(
         &self,
@@ -339,7 +334,6 @@ impl AsyncIoTcpStream {
     }
 }
 
-#[cfg(any(feature = "dot", feature = "doh"))]
 impl hyper::rt::Write for AsyncIoTcpStream {
     fn poll_write(
         self: Pin<&mut Self>,
@@ -420,12 +414,12 @@ pub(super) trait DnsTransport: 'static {
         buf: Vec<u8>,
     ) -> impl Future<Output = (io::Result<usize>, Vec<u8>)>;
 
-    /// Connect over TCP to `server`, transmit a 2-byte length-prefixed DNS
-    /// query frame, and read one complete 2-byte length-prefixed DNS response
+    /// Connect over TCP to `server`, transmit a pre-framed 2-byte length-prefixed
+    /// DNS query, and read one complete 2-byte length-prefixed DNS response
     /// payload (RFC 1035 §4.2.2, RFC 7766).
     fn tcp_exchange(
         server: SocketAddr,
-        framed_packet: Vec<u8>,
+        query: FramedDnsQuery,
     ) -> impl Future<Output = Result<Vec<u8>, ExchangeTransportError>>;
 
     /// Establish a TCP connection to `server` with `TCP_NODELAY` enabled for
@@ -495,7 +489,137 @@ fn map_read_error(err: io::Error) -> ExchangeTransportError {
 
 fn zero_length_frame_error() -> ExchangeTransportError {
     ExchangeTransportError::Framing {
-        message: "DNS TCP response carried zero-length frame".to_owned(),
+        message: "DNS stream response carried zero-length frame".to_owned(),
+    }
+}
+
+/// Pre-encoded 2-byte length-prefixed DNS-over-TCP/DoT query frame backed by
+/// [`encode_tcp_frame`] (RFC 1035 §4.2.2, RFC 7766 §8, RFC 7858 §3.3).
+pub(super) struct FramedDnsQuery(Vec<u8>);
+
+impl FramedDnsQuery {
+    /// Validate and encode a raw DNS wire query with its 2-byte big-endian
+    /// length prefix before opening any socket.
+    pub(super) fn encode(packet: &[u8]) -> Result<Self, ExchangeTransportError> {
+        encode_tcp_frame(packet)
+            .map(Self)
+            .map_err(|err| ExchangeTransportError::Framing {
+                message: err.to_string(),
+            })
+    }
+
+    pub(super) fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    #[cfg(feature = "compio")]
+    pub(super) fn into_bytes(self) -> Vec<u8> {
+        self.0
+    }
+}
+
+/// Execute one 2-byte length-prefixed DNS exchange over any poll-based
+/// `hyper::rt::Read + hyper::rt::Write` stream (`TokioIo`, `SmolIo`,
+/// `AsyncIoTcpStream`, or `TlsStream` for DoT).
+///
+/// Writes the 2-byte length prefix and DNS query payload in a single contiguous
+/// write + `flush()`, then reads exact bytes guided by [`decode_tcp_frame`] so
+/// split headers, short reads, zero-length frames, and trailing pipelined bytes
+/// are handled uniformly across all poll-based transports.
+pub(super) async fn framed_dns_exchange<S>(
+    stream: &mut S,
+    query: &FramedDnsQuery,
+) -> Result<Vec<u8>, ExchangeTransportError>
+where
+    S: hyper::rt::Read + hyper::rt::Write + Unpin,
+{
+    write_all_hyper(stream, query.as_bytes())
+        .await
+        .map_err(map_io_error)?;
+    flush_hyper(stream).await.map_err(map_io_error)?;
+
+    let mut wire = Vec::new();
+    let mut filled = 0usize;
+    loop {
+        match decode_tcp_frame(&wire[..filled]) {
+            TcpFrameDecode::Ready { consumed, .. } => {
+                wire.truncate(consumed);
+                wire.drain(..TCP_LENGTH_PREFIX_LEN);
+                return Ok(wire);
+            }
+            TcpFrameDecode::InvalidLength => return Err(zero_length_frame_error()),
+            TcpFrameDecode::Incomplete { needed } => {
+                let target = filled + needed;
+                if wire.len() < target {
+                    wire.resize(target, 0);
+                }
+                let n = read_some_hyper(stream, &mut wire[filled..target])
+                    .await
+                    .map_err(map_read_error)?;
+                if n == 0 {
+                    return Err(ExchangeTransportError::UnexpectedEof);
+                }
+                filled += n;
+            }
+        }
+    }
+}
+
+async fn write_all_hyper<S>(stream: &mut S, buf: &[u8]) -> io::Result<()>
+where
+    S: hyper::rt::Write + Unpin,
+{
+    let mut written = 0usize;
+    while let Some(remaining) = buf.get(written..) {
+        if remaining.is_empty() {
+            break;
+        }
+        match poll_fn(|cx| Pin::new(&mut *stream).poll_write(cx, remaining)).await {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write complete DNS stream frame",
+                ));
+            }
+            Ok(n) => written += n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+async fn flush_hyper<S>(stream: &mut S) -> io::Result<()>
+where
+    S: hyper::rt::Write + Unpin,
+{
+    loop {
+        match poll_fn(|cx| Pin::new(&mut *stream).poll_flush(cx)).await {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+async fn read_some_hyper<S>(stream: &mut S, buf: &mut [u8]) -> io::Result<usize>
+where
+    S: hyper::rt::Read + Unpin,
+{
+    loop {
+        let res = poll_fn(|cx| {
+            let mut rbuf = hyper::rt::ReadBuf::new(buf);
+            match Pin::new(&mut *stream).poll_read(cx, rbuf.unfilled()) {
+                Poll::Ready(Ok(())) => Poll::Ready(Ok(rbuf.filled().len())),
+                Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+                Poll::Pending => Poll::Pending,
+            }
+        })
+        .await;
+        match res {
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            other => return other,
+        }
     }
 }
 
@@ -543,28 +667,14 @@ impl DnsTransport for TokioTransport {
 
     async fn tcp_exchange(
         server: SocketAddr,
-        framed_packet: Vec<u8>,
+        query: FramedDnsQuery,
     ) -> Result<Vec<u8>, ExchangeTransportError> {
-        let mut stream = tokio::net::TcpStream::connect(server)
+        let stream = tokio::net::TcpStream::connect(server)
             .await
             .map_err(map_connect_error)?;
         let _ = stream.set_nodelay(true);
-        tokio::io::AsyncWriteExt::write_all(&mut stream, &framed_packet)
-            .await
-            .map_err(map_io_error)?;
-        let mut len_buf = [0u8; TCP_LENGTH_PREFIX_LEN];
-        tokio::io::AsyncReadExt::read_exact(&mut stream, &mut len_buf)
-            .await
-            .map_err(map_read_error)?;
-        let frame_len = usize::from(u16::from_be_bytes(len_buf));
-        if frame_len == 0 {
-            return Err(zero_length_frame_error());
-        }
-        let mut payload = vec![0u8; frame_len];
-        tokio::io::AsyncReadExt::read_exact(&mut stream, &mut payload)
-            .await
-            .map_err(map_read_error)?;
-        Ok(payload)
+        let mut io = crate::runtime::tokio_rt::TokioIo::new(stream);
+        framed_dns_exchange(&mut io, &query).await
     }
 
     #[cfg(any(feature = "dot", feature = "doh"))]
@@ -619,31 +729,14 @@ impl DnsTransport for SmolTransport {
 
     async fn tcp_exchange(
         server: SocketAddr,
-        framed_packet: Vec<u8>,
+        query: FramedDnsQuery,
     ) -> Result<Vec<u8>, ExchangeTransportError> {
-        let mut stream = smol::net::TcpStream::connect(server)
+        let stream = smol::net::TcpStream::connect(server)
             .await
             .map_err(map_connect_error)?;
         let _ = stream.set_nodelay(true);
-        smol::io::AsyncWriteExt::write_all(&mut stream, &framed_packet)
-            .await
-            .map_err(map_io_error)?;
-        smol::io::AsyncWriteExt::flush(&mut stream)
-            .await
-            .map_err(map_io_error)?;
-        let mut len_buf = [0u8; TCP_LENGTH_PREFIX_LEN];
-        smol::io::AsyncReadExt::read_exact(&mut stream, &mut len_buf)
-            .await
-            .map_err(map_read_error)?;
-        let frame_len = usize::from(u16::from_be_bytes(len_buf));
-        if frame_len == 0 {
-            return Err(zero_length_frame_error());
-        }
-        let mut payload = vec![0u8; frame_len];
-        smol::io::AsyncReadExt::read_exact(&mut stream, &mut payload)
-            .await
-            .map_err(map_read_error)?;
-        Ok(payload)
+        let mut io = crate::runtime::smol_rt::SmolIo::new(stream);
+        framed_dns_exchange(&mut io, &query).await
     }
 
     #[cfg(any(feature = "dot", feature = "doh"))]
@@ -700,23 +793,27 @@ impl DnsTransport for CompioTransport {
 
     async fn tcp_exchange(
         server: SocketAddr,
-        framed_packet: Vec<u8>,
+        query: FramedDnsQuery,
     ) -> Result<Vec<u8>, ExchangeTransportError> {
         let mut stream = compio_net::TcpStream::connect(server)
             .await
             .map_err(map_connect_error)?;
         let _ = stream.set_nodelay(true);
-        compio_io::AsyncWriteExt::write_all(&mut stream, framed_packet)
+        compio_io::AsyncWriteExt::write_all(&mut stream, query.into_bytes())
             .await
             .0
+            .map_err(map_io_error)?;
+        compio_io::AsyncWrite::flush(&mut stream)
+            .await
             .map_err(map_io_error)?;
         let len_res =
             compio_io::AsyncReadExt::read_exact(&mut stream, [0u8; TCP_LENGTH_PREFIX_LEN]).await;
         len_res.0.map_err(map_read_error)?;
-        let frame_len = usize::from(u16::from_be_bytes(len_res.1));
-        if frame_len == 0 {
-            return Err(zero_length_frame_error());
-        }
+        let frame_len = match decode_tcp_frame(&len_res.1) {
+            TcpFrameDecode::Incomplete { needed } => needed,
+            TcpFrameDecode::InvalidLength => return Err(zero_length_frame_error()),
+            TcpFrameDecode::Ready { frame, .. } => return Ok(frame.to_vec()),
+        };
         // `Box<[u8]>` has exact `buf_capacity() == frame_len` so `read_exact`
         // reads the exact DNS frame length without over-reading spare capacity.
         let payload_buf = vec![0u8; frame_len].into_boxed_slice();
@@ -776,31 +873,14 @@ impl<R: crate::runtime::RuntimeCompletion> DnsTransport for AsyncIoTransport<R> 
 
     async fn tcp_exchange(
         server: SocketAddr,
-        framed_packet: Vec<u8>,
+        query: FramedDnsQuery,
     ) -> Result<Vec<u8>, ExchangeTransportError> {
         let stream = async_io::Async::<std::net::TcpStream>::connect(server)
             .await
             .map_err(map_connect_error)?;
         let _ = stream.get_ref().set_nodelay(true);
-
-        async_io_write_all(&stream, &framed_packet)
-            .await
-            .map_err(map_io_error)?;
-
-        let mut len_buf = [0u8; TCP_LENGTH_PREFIX_LEN];
-        async_io_read_exact(&stream, &mut len_buf)
-            .await
-            .map_err(map_read_error)?;
-        let frame_len = usize::from(u16::from_be_bytes(len_buf));
-        if frame_len == 0 {
-            return Err(zero_length_frame_error());
-        }
-
-        let mut payload = vec![0u8; frame_len];
-        async_io_read_exact(&stream, &mut payload)
-            .await
-            .map_err(map_read_error)?;
-        Ok(payload)
+        let mut io = AsyncIoTcpStream(stream);
+        framed_dns_exchange(&mut io, &query).await
     }
 
     #[cfg(any(feature = "dot", feature = "doh"))]
@@ -809,60 +889,6 @@ impl<R: crate::runtime::RuntimeCompletion> DnsTransport for AsyncIoTransport<R> 
         let _ = stream.get_ref().set_nodelay(true);
         Ok(AsyncIoTcpStream(stream))
     }
-}
-
-async fn async_io_write_all(
-    stream: &async_io::Async<std::net::TcpStream>,
-    buf: &[u8],
-) -> io::Result<()> {
-    let mut written = 0;
-    while let Some(remaining) = buf.get(written..) {
-        if remaining.is_empty() {
-            break;
-        }
-        match stream
-            .write_with(|inner| io::Write::write(&mut &*inner, remaining))
-            .await
-        {
-            Ok(0) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    "failed to write complete DNS TCP frame",
-                ));
-            }
-            Ok(n) => written += n,
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(err),
-        }
-    }
-    Ok(())
-}
-
-async fn async_io_read_exact(
-    stream: &async_io::Async<std::net::TcpStream>,
-    buf: &mut [u8],
-) -> io::Result<()> {
-    let mut read = 0;
-    while let Some(remaining) = buf.get_mut(read..) {
-        if remaining.is_empty() {
-            break;
-        }
-        match stream
-            .read_with(|inner| io::Read::read(&mut &*inner, remaining))
-            .await
-        {
-            Ok(0) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "DNS peer closed TCP connection prematurely",
-                ));
-            }
-            Ok(n) => read += n,
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(err),
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1146,9 +1172,10 @@ mod tests {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             listener.local_addr().unwrap()
         };
-        let connect_err = T::tcp_exchange(closed_addr, vec![0, 4, 1, 2, 3, 4])
-            .await
-            .unwrap_err();
+        let connect_err =
+            T::tcp_exchange(closed_addr, FramedDnsQuery::encode(&[1, 2, 3, 4]).unwrap())
+                .await
+                .unwrap_err();
         assert!(
             matches!(connect_err, ExchangeTransportError::Connect { .. }),
             "expected Connect error on closed port, got {connect_err:?}"
@@ -1164,7 +1191,7 @@ mod tests {
             let _ = io::Read::read_exact(&mut stream, &mut req);
             drop(stream);
         });
-        let eof_err = T::tcp_exchange(eof_addr, vec![0, 4, 1, 2, 3, 4])
+        let eof_err = T::tcp_exchange(eof_addr, FramedDnsQuery::encode(&[1, 2, 3, 4]).unwrap())
             .await
             .unwrap_err();
         eof_peer.join().unwrap();
@@ -1183,7 +1210,7 @@ mod tests {
             verify_tcp_connect_refused_and_early_eof::<TestAsyncIoTransport>().await;
 
             // Peer reads the query frame, then sets SO_LINGER(0) and closes to
-            // force TCP RST (`ConnectionReset`) during `async_io_read_exact`.
+            // force TCP RST (`ConnectionReset`) during `framed_dns_exchange`.
             let rst_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let rst_addr = rst_listener.local_addr().unwrap();
             let rst_peer = std::thread::spawn(move || {
@@ -1193,9 +1220,12 @@ mod tests {
                 let _ = socket2::SockRef::from(&stream).set_linger(Some(Duration::ZERO));
                 drop(stream);
             });
-            let rst_err = TestAsyncIoTransport::tcp_exchange(rst_addr, vec![0, 4, 1, 2, 3, 4])
-                .await
-                .unwrap_err();
+            let rst_err = TestAsyncIoTransport::tcp_exchange(
+                rst_addr,
+                FramedDnsQuery::encode(&[1, 2, 3, 4]).unwrap(),
+            )
+            .await
+            .unwrap_err();
             rst_peer.join().unwrap();
             assert!(
                 matches!(
@@ -1673,5 +1703,234 @@ mod tests {
         >>::is_empty(&local_exec));
         drop(local_exec);
         assert_eq!(local_weak.strong_count(), 0);
+    }
+
+    struct ScriptedHyperStream {
+        read_chunks: std::collections::VecDeque<io::Result<Vec<u8>>>,
+        write_results: std::collections::VecDeque<io::Result<usize>>,
+        flush_results: std::collections::VecDeque<io::Result<()>>,
+        written: Vec<u8>,
+        write_calls: usize,
+        flush_calls: usize,
+    }
+
+    impl ScriptedHyperStream {
+        fn new(read_chunks: impl IntoIterator<Item = io::Result<Vec<u8>>>) -> Self {
+            Self {
+                read_chunks: read_chunks.into_iter().collect(),
+                write_results: std::collections::VecDeque::new(),
+                flush_results: std::collections::VecDeque::new(),
+                written: Vec::new(),
+                write_calls: 0,
+                flush_calls: 0,
+            }
+        }
+
+        fn remaining_unread_bytes(&self) -> Vec<u8> {
+            let mut out = Vec::new();
+            for bytes in self.read_chunks.iter().flatten() {
+                out.extend_from_slice(bytes);
+            }
+            out
+        }
+    }
+
+    impl hyper::rt::Read for ScriptedHyperStream {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            mut buf: hyper::rt::ReadBufCursor<'_>,
+        ) -> Poll<io::Result<()>> {
+            match self.read_chunks.pop_front() {
+                Some(Ok(chunk)) => {
+                    let n = chunk.len().min(buf.remaining());
+                    buf.put_slice(&chunk[..n]);
+                    if n < chunk.len() {
+                        self.read_chunks.push_front(Ok(chunk[n..].to_vec()));
+                    }
+                    Poll::Ready(Ok(()))
+                }
+                Some(Err(err)) => Poll::Ready(Err(err)),
+                None => Poll::Ready(Ok(())),
+            }
+        }
+    }
+
+    impl hyper::rt::Write for ScriptedHyperStream {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.write_calls += 1;
+            match self.write_results.pop_front() {
+                Some(Ok(n)) => {
+                    let actual = n.min(buf.len());
+                    self.written.extend_from_slice(&buf[..actual]);
+                    Poll::Ready(Ok(actual))
+                }
+                Some(Err(err)) => Poll::Ready(Err(err)),
+                None => {
+                    self.written.extend_from_slice(buf);
+                    Poll::Ready(Ok(buf.len()))
+                }
+            }
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.flush_calls += 1;
+            match self.flush_results.pop_front() {
+                Some(res) => Poll::Ready(res),
+                None => Poll::Ready(Ok(())),
+            }
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[test]
+    fn framed_dns_exchange_writes_single_frame_flushes_and_handles_split_header_short_reads() {
+        // Empty and >65535-byte queries are rejected before touching any stream;
+        // exact 1-byte and 65535-byte boundary frames encode cleanly.
+        assert!(matches!(
+            FramedDnsQuery::encode(&[]),
+            Err(ExchangeTransportError::Framing { .. })
+        ));
+        assert!(matches!(
+            FramedDnsQuery::encode(&vec![0u8; usize::from(u16::MAX) + 1]),
+            Err(ExchangeTransportError::Framing { .. })
+        ));
+        assert_eq!(
+            FramedDnsQuery::encode(&[0x42]).unwrap().as_bytes(),
+            &[0x00, 0x01, 0x42]
+        );
+        let max_query = FramedDnsQuery::encode(&vec![0x5A; usize::from(u16::MAX)]).unwrap();
+        assert_eq!(max_query.as_bytes().len(), usize::from(u16::MAX) + 2);
+        assert_eq!(&max_query.as_bytes()[..2], &[0xFF, 0xFF]);
+
+        let query = FramedDnsQuery::encode(&[0x12, 0x34, 0xAB, 0xCD]).unwrap();
+        assert_eq!(query.as_bytes(), &[0x00, 0x04, 0x12, 0x34, 0xAB, 0xCD]);
+
+        smol::block_on(async {
+            // 1. Single write + flush + split 2-byte header (1 + 1) + short reads + EINTR retries.
+            let mut split_stream = ScriptedHyperStream::new([
+                Err(io::Error::new(io::ErrorKind::Interrupted, "eintr")),
+                Ok(vec![0x00]),
+                Err(io::Error::new(io::ErrorKind::Interrupted, "eintr")),
+                Ok(vec![0x05]),
+                Ok(vec![0xDE, 0xAD]),
+                Err(io::Error::new(io::ErrorKind::Interrupted, "eintr")),
+                Ok(vec![0xBE]),
+                Ok(vec![0xEF, 0x42]),
+            ]);
+            split_stream.write_results = std::collections::VecDeque::from([
+                Err(io::Error::new(io::ErrorKind::Interrupted, "eintr")),
+                Ok(2),
+                Ok(4),
+            ]);
+            split_stream.flush_results = std::collections::VecDeque::from([
+                Err(io::Error::new(io::ErrorKind::Interrupted, "eintr")),
+                Ok(()),
+            ]);
+            let reply = framed_dns_exchange(&mut split_stream, &query)
+                .await
+                .unwrap();
+            assert_eq!(reply, vec![0xDE, 0xAD, 0xBE, 0xEF, 0x42]);
+            assert_eq!(split_stream.written, &[0x00, 0x04, 0x12, 0x34, 0xAB, 0xCD]);
+            assert_eq!(split_stream.flush_calls, 2);
+
+            // 2. Single contiguous write on unfragmented stream + exact frame read leaving
+            //    trailing pipelined bytes untouched in the stream.
+            let mut trailing_stream = ScriptedHyperStream::new([Ok(vec![
+                0x00, 0x03, 0xAA, 0xBB, 0xCC, // first frame
+                0x00, 0x02, 0x99, 0x88, // trailing second frame
+            ])]);
+            let exact = framed_dns_exchange(&mut trailing_stream, &query)
+                .await
+                .unwrap();
+            assert_eq!(exact, vec![0xAA, 0xBB, 0xCC]);
+            assert_eq!(trailing_stream.write_calls, 1);
+            assert_eq!(trailing_stream.flush_calls, 1);
+            assert_eq!(
+                trailing_stream.remaining_unread_bytes(),
+                vec![0x00, 0x02, 0x99, 0x88],
+                "framed_dns_exchange must not over-read past the exact frame boundary"
+            );
+        });
+    }
+
+    #[test]
+    fn framed_dns_exchange_maps_zero_length_eof_and_io_errors() {
+        let query = FramedDnsQuery::encode(&[0x01, 0x02]).unwrap();
+
+        smol::block_on(async {
+            // 1. Zero-length frame rejected as Framing without reading trailing bytes.
+            let mut zero_len = ScriptedHyperStream::new([Ok(vec![0x00, 0x00, 0xFF, 0xEE])]);
+            let err_zero = framed_dns_exchange(&mut zero_len, &query)
+                .await
+                .unwrap_err();
+            assert!(matches!(err_zero, ExchangeTransportError::Framing { .. }));
+            assert_eq!(zero_len.remaining_unread_bytes(), vec![0xFF, 0xEE]);
+
+            // 2. Truncated header (0 bytes and 1 byte) and truncated body -> UnexpectedEof.
+            for chunks in [
+                vec![],
+                vec![Ok(vec![0x00])],
+                vec![Ok(vec![0x00, 0x04]), Ok(vec![0xAA, 0xBB])],
+            ] {
+                let mut eof_stream = ScriptedHyperStream::new(chunks);
+                assert_eq!(
+                    framed_dns_exchange(&mut eof_stream, &query)
+                        .await
+                        .unwrap_err(),
+                    ExchangeTransportError::UnexpectedEof
+                );
+            }
+
+            // 3. WriteZero, write error, flush error, and read error all map to Io.
+            let mut write_zero = ScriptedHyperStream::new([]);
+            write_zero.write_results.push_back(Ok(0));
+            assert!(matches!(
+                framed_dns_exchange(&mut write_zero, &query)
+                    .await
+                    .unwrap_err(),
+                ExchangeTransportError::Io { .. }
+            ));
+
+            let mut write_err = ScriptedHyperStream::new([]);
+            write_err
+                .write_results
+                .push_back(Err(io::Error::new(io::ErrorKind::BrokenPipe, "pipe")));
+            assert!(matches!(
+                framed_dns_exchange(&mut write_err, &query)
+                    .await
+                    .unwrap_err(),
+                ExchangeTransportError::Io { .. }
+            ));
+
+            let mut flush_err = ScriptedHyperStream::new([]);
+            flush_err
+                .flush_results
+                .push_back(Err(io::Error::new(io::ErrorKind::BrokenPipe, "flush")));
+            assert!(matches!(
+                framed_dns_exchange(&mut flush_err, &query)
+                    .await
+                    .unwrap_err(),
+                ExchangeTransportError::Io { .. }
+            ));
+
+            let mut read_err = ScriptedHyperStream::new([Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "rst",
+            ))]);
+            assert!(matches!(
+                framed_dns_exchange(&mut read_err, &query)
+                    .await
+                    .unwrap_err(),
+                ExchangeTransportError::Io { .. }
+            ));
+        });
     }
 }

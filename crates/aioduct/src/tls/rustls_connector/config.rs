@@ -403,14 +403,13 @@ pub(super) fn ensure_handshake_wants_read(wants_read: bool) -> io::Result<()> {
 //# The client SHOULD
 //# include the same server_name extension in the session resumption
 //# request as it did in the full handshake that established the session.
-fn new_client_connection(
+fn new_client_connection_with_server_name(
     config: Arc<rustls::ClientConfig>,
-    server_name: String,
+    server_name: rustls::pki_types::ServerName<'static>,
     reject_ech: bool,
 ) -> io::Result<rustls::ClientConnection> {
     validate_alpn_protocols(&config.alpn_protocols)?;
-    let dns_name = super::super::parse_server_name(&server_name)?;
-    let tls_conn = rustls::ClientConnection::new(config, dns_name).map_err(io::Error::other)?;
+    let tls_conn = rustls::ClientConnection::new(config, server_name).map_err(io::Error::other)?;
     if reject_ech && tls_conn.ech_status() != rustls::client::EchStatus::NotOffered {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -418,6 +417,15 @@ fn new_client_connection(
         ));
     }
     Ok(tls_conn)
+}
+
+fn new_client_connection(
+    config: Arc<rustls::ClientConfig>,
+    server_name: String,
+    reject_ech: bool,
+) -> io::Result<rustls::ClientConnection> {
+    let dns_name = super::super::parse_server_name(&server_name)?;
+    new_client_connection_with_server_name(config, dns_name, reject_ech)
 }
 
 async fn connect_stream<S>(
@@ -429,7 +437,20 @@ async fn connect_stream<S>(
 where
     S: hyper::rt::Read + hyper::rt::Write + Unpin,
 {
-    let tls_conn = new_client_connection(config, server_name, reject_ech)?;
+    let dns_name = super::super::parse_server_name(&server_name)?;
+    connect_stream_with_server_name(config, dns_name, stream, reject_ech).await
+}
+
+async fn connect_stream_with_server_name<S>(
+    config: Arc<rustls::ClientConfig>,
+    server_name: rustls::pki_types::ServerName<'static>,
+    stream: S,
+    reject_ech: bool,
+) -> io::Result<TlsStream<S>>
+where
+    S: hyper::rt::Read + hyper::rt::Write + Unpin,
+{
+    let tls_conn = new_client_connection_with_server_name(config, server_name, reject_ech)?;
     let mut tls_stream = TlsStream::new(stream, tls_conn);
 
     // rustls queues the ClientHello on construction. Alternate writes and
@@ -497,17 +518,18 @@ where
 
 impl RustlsConnector {
     /// Perform an async TLS handshake over `stream` using an explicit
-    /// `rustls::ClientConfig` without requiring `S: Send`.
+    /// `rustls::ClientConfig` and a pre-validated `ServerName` without
+    /// requiring `S: Send`.
     #[cfg(any(feature = "dot", feature = "doh"))]
     pub(crate) async fn connect_with_config<S>(
         config: Arc<rustls::ClientConfig>,
-        server_name: String,
+        server_name: rustls::pki_types::ServerName<'static>,
         stream: S,
     ) -> io::Result<TlsStream<S>>
     where
         S: hyper::rt::Read + hyper::rt::Write + Unpin,
     {
-        connect_stream(config, server_name, stream, false).await
+        connect_stream_with_server_name(config, server_name, stream, false).await
     }
 
     pub(crate) fn preflight_https_proxy(&self, server_name: &str) -> io::Result<()> {

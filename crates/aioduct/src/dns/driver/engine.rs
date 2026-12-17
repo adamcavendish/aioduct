@@ -28,15 +28,18 @@ use super::doh::exchange_doh;
 use super::dot::exchange_dot;
 #[cfg(any(feature = "dot", feature = "doh"))]
 use super::tls::DnsTlsConfig;
-use super::transport::{DnsTransport, UDP_RECV_BUF_LEN};
+use super::transport::{DnsTransport, FramedDnsQuery, UDP_RECV_BUF_LEN};
 use crate::AioductError;
 use crate::dns::config::NameServer;
+#[cfg(feature = "doh")]
+use crate::dns::config::ValidatedDohEndpoint;
+#[cfg(feature = "dot")]
+use crate::dns::config::ValidatedTlsServerName;
 use crate::dns::machine::exchange::{ExchangeTransportError, QueryTransport, QueryTransportKind};
 use crate::dns::machine::lookup::{
     ExchangeId, LookupAction, LookupEvent, LookupMachine, LookupResult,
 };
 use crate::dns::resolver::DnsResolverState;
-use crate::dns::wire::encode_tcp_frame;
 use crate::endpoint_discovery::types::{EndpointAnswer, EndpointQuery, ResolveRequest};
 
 /// Maximum number of consecutive immediate UDP continuation / retry cycles
@@ -366,8 +369,8 @@ async fn run_exchange_step<T: DnsTransport>(step: ExchangeStep<T>) -> ExchangeSt
                 error: ExchangeTransportError::Unsupported,
             },
             #[cfg(feature = "doh")]
-            QueryTransport::DoH { endpoint_url } => {
-                run_doh_exchange::<T>(id, server.addr, endpoint_url, packet, deadline, tls).await
+            QueryTransport::DoH { endpoint } => {
+                run_doh_exchange::<T>(id, server.addr, endpoint, packet, deadline, tls).await
             }
             #[cfg(not(feature = "doh"))]
             QueryTransport::DoH { .. } => ExchangeStepOutcome::TransportError {
@@ -563,21 +566,19 @@ async fn run_tcp_exchange<T: DnsTransport>(
         };
     }
 
-    let framed = match encode_tcp_frame(&packet) {
-        Ok(framed) => framed,
-        Err(err) => {
+    let query = match FramedDnsQuery::encode(&packet) {
+        Ok(query) => query,
+        Err(error) => {
             return ExchangeStepOutcome::TransportError {
                 id,
                 server: server_addr,
                 transport: QueryTransportKind::Tcp,
-                error: ExchangeTransportError::Framing {
-                    message: err.to_string(),
-                },
+                error,
             };
         }
     };
 
-    match race_until_deadline::<T, _>(deadline, T::tcp_exchange(server_addr, framed)).await {
+    match race_until_deadline::<T, _>(deadline, T::tcp_exchange(server_addr, query)).await {
         Some(Ok(response)) => ExchangeStepOutcome::StreamPacket {
             id,
             from: server_addr,
@@ -598,7 +599,7 @@ async fn run_tcp_exchange<T: DnsTransport>(
 async fn run_dot_exchange<T: DnsTransport>(
     id: ExchangeId,
     server_addr: SocketAddr,
-    tls_server_name: String,
+    tls_server_name: Arc<ValidatedTlsServerName>,
     packet: Vec<u8>,
     deadline: Instant,
     tls: Arc<DnsTlsConfig>,
@@ -641,7 +642,7 @@ async fn run_dot_exchange<T: DnsTransport>(
 async fn run_doh_exchange<T: DnsTransport>(
     id: ExchangeId,
     server_addr: SocketAddr,
-    endpoint_url: String,
+    endpoint: Arc<ValidatedDohEndpoint>,
     packet: Vec<u8>,
     deadline: Instant,
     tls: Arc<DnsTlsConfig>,
@@ -660,7 +661,7 @@ async fn run_doh_exchange<T: DnsTransport>(
 
     match race_until_deadline::<T, _>(
         deadline,
-        exchange_doh::<T>(server_addr, &endpoint_url, &packet, &tls),
+        exchange_doh::<T>(server_addr, &endpoint, &packet, &tls),
     )
     .await
     {
@@ -1477,7 +1478,7 @@ mod tests {
 
         async fn tcp_exchange(
             _server: SocketAddr,
-            _framed_packet: Vec<u8>,
+            _query: FramedDnsQuery,
         ) -> Result<Vec<u8>, ExchangeTransportError> {
             std::future::pending().await
         }
@@ -1584,11 +1585,16 @@ mod tests {
         let transports = vec![
             #[cfg(not(feature = "dot"))]
             QueryTransport::DoT {
-                tls_server_name: "dns.example".to_owned(),
+                tls_server_name: Arc::new(
+                    crate::dns::config::parse_tls_server_name("dns.example").unwrap(),
+                ),
             },
             #[cfg(not(feature = "doh"))]
             QueryTransport::DoH {
-                endpoint_url: "https://dns.example/dns-query".to_owned(),
+                endpoint: Arc::new(
+                    crate::dns::config::parse_doh_endpoint_url("https://dns.example/dns-query")
+                        .unwrap(),
+                ),
             },
             QueryTransport::DoQ {
                 tls_server_name: "dns.example".to_owned(),
@@ -1637,11 +1643,13 @@ mod tests {
             rt.block_on(async {
                 #[cfg(feature = "dot")]
                 {
+                    let dot_sni =
+                        Arc::new(crate::dns::config::parse_tls_server_name("dns.example").unwrap());
                     assert!(matches!(
                         run_dot_exchange::<ScriptedTransport>(
                             id,
                             addr,
-                            "dns.example".to_owned(),
+                            Arc::clone(&dot_sni),
                             vec![0u8; 12],
                             past,
                             Arc::clone(&tls),
@@ -1653,7 +1661,7 @@ mod tests {
                         run_dot_exchange::<ScriptedTransport>(
                             id,
                             invalid,
-                            "dns.example".to_owned(),
+                            Arc::clone(&dot_sni),
                             vec![0u8; 12],
                             FakeRuntime::now() + Duration::from_secs(2),
                             Arc::clone(&tls),
@@ -1670,7 +1678,7 @@ mod tests {
                         run_dot_exchange::<ScriptedTransport>(
                             id,
                             addr,
-                            "dns.example".to_owned(),
+                            dot_sni,
                             vec![0u8; 12],
                             dot_deadline,
                             Arc::clone(&tls),
@@ -1683,11 +1691,15 @@ mod tests {
 
                 #[cfg(feature = "doh")]
                 {
+                    let doh_ep = Arc::new(
+                        crate::dns::config::parse_doh_endpoint_url("https://dns.example/dns-query")
+                            .unwrap(),
+                    );
                     assert!(matches!(
                         run_doh_exchange::<ScriptedTransport>(
                             id,
                             addr,
-                            "https://dns.example/dns-query".to_owned(),
+                            Arc::clone(&doh_ep),
                             vec![0u8; 12],
                             past,
                             Arc::clone(&tls),
@@ -1699,7 +1711,7 @@ mod tests {
                         run_doh_exchange::<ScriptedTransport>(
                             id,
                             invalid,
-                            "https://dns.example/dns-query".to_owned(),
+                            Arc::clone(&doh_ep),
                             vec![0u8; 12],
                             FakeRuntime::now() + Duration::from_secs(2),
                             Arc::clone(&tls),
@@ -1716,7 +1728,7 @@ mod tests {
                         run_doh_exchange::<ScriptedTransport>(
                             id,
                             addr,
-                            "https://dns.example/dns-query".to_owned(),
+                            doh_ep,
                             vec![0u8; 12],
                             doh_deadline,
                             Arc::clone(&tls),

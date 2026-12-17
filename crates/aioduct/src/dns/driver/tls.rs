@@ -164,12 +164,13 @@ fn map_tls_handshake_error(err: io::Error) -> ExchangeTransportError {
 }
 
 /// Establish a TCP connection to `server_addr` on transport `T` and immediately
-/// complete a verified TLS handshake for `server_name` using `client_config`.
+/// complete a verified TLS handshake for a pre-validated `server_name` using
+/// `client_config`.
 ///
 /// Never falls back to cleartext on failure.
 pub(super) async fn connect_dns_tls<T: DnsTransport>(
     server_addr: SocketAddr,
-    server_name: &str,
+    server_name: rustls::pki_types::ServerName<'static>,
     client_config: Arc<rustls::ClientConfig>,
 ) -> Result<TlsStream<T::TcpStream>, ExchangeTransportError> {
     let tcp_stream =
@@ -187,7 +188,7 @@ pub(super) async fn connect_dns_tls<T: DnsTransport>(
     //# DNS clients MUST NOT send and DNS servers MUST NOT
     //# respond to cleartext DNS messages on any port used for DNS over TLS
     //# (including, for example, after a failed TLS handshake).
-    RustlsConnector::connect_with_config(client_config, server_name.to_owned(), tcp_stream)
+    RustlsConnector::connect_with_config(client_config, server_name, tcp_stream)
         .await
         .map_err(map_tls_handshake_error)
 }
@@ -352,9 +353,10 @@ mod tests {
         #[cfg(all(not(feature = "dot"), feature = "doh"))]
         let cfg = tls.doh_client_config();
 
+        let server_name = rustls::pki_types::ServerName::try_from("dns.example.test").unwrap();
         let err = match smol::block_on(connect_dns_tls::<TestAsyncIoTransport>(
             closed_addr,
-            "dns.example.test",
+            server_name,
             cfg,
         )) {
             Ok(_) => panic!("expected TCP connect failure against closed port"),
@@ -429,9 +431,10 @@ mod tests {
         #[cfg(all(not(feature = "dot"), feature = "doh"))]
         let cfg = tls.doh_client_config();
 
+        let server_name = rustls::pki_types::ServerName::try_from("dns.example.test").unwrap();
         let live_err = match smol::block_on(connect_dns_tls::<TestAsyncIoTransport>(
             addr,
-            "dns.example.test",
+            server_name,
             cfg,
         )) {
             Ok(_) => panic!("expected EOF when peer drops during TLS handshake"),
