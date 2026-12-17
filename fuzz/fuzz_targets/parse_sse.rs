@@ -52,12 +52,25 @@ fn fuzz_raw_sse(data: &[u8]) {
     // invariants, and exact chunk-boundary invariance across split patterns.
     assert_chunk_invariance(data, 512 * 1024, &random_splits);
 
-    // Unlimited payload mode (`0`).
+    // Unlimited payload mode (`0`) must match both the default 512 KiB limit
+    // (since `data.len() <= MAX_INPUT_LEN`) and an independent spec-literal
+    // WHATWG §9.2.5 / §9.2.6 reference interpreter on arbitrary raw bytes
+    // (including invalid UTF-8, partial/repeated BOMs, NULs, and mixed EOLs).
     let (unlimited_events, unlimited_id, unlimited_rem) = decode_one_shot(data, 0);
     let (default_events, default_id, default_rem) = decode_one_shot(data, 512 * 1024);
     assert_eq!(unlimited_events, default_events);
     assert_eq!(unlimited_id, default_id);
     assert_eq!(unlimited_rem, default_rem);
+
+    let (ref_events, ref_id) = reference_whatwg_decode(data);
+    assert_eq!(
+        unlimited_events, ref_events,
+        "WHATWG §9.2.6 differential event mismatch on raw input"
+    );
+    assert_eq!(
+        unlimited_id, ref_id,
+        "WHATWG §9.2.6 differential last_event_id mismatch on raw input"
+    );
 
     // Small payload limits exercise `SseEventTooLarge`, `DrainingOversized`,
     // partial BOM holding, and split-CRLF recovery.
@@ -70,7 +83,7 @@ fn assert_chunk_invariance(data: &[u8], max_payload_size: usize, random_splits: 
     let (one_shot, one_shot_id, one_shot_rem) = decode_one_shot(data, max_payload_size);
     assert_event_invariants(&one_shot, &one_shot_id);
 
-    for chunk_size in [1usize, 2] {
+    for chunk_size in [1usize, 2, 3] {
         let (chunked, chunked_id, chunked_rem) =
             decode_fixed_chunks(data, chunk_size, max_payload_size);
         assert_eq!(
@@ -166,12 +179,16 @@ fn fuzz_structured_sse(data: &[u8]) {
                     wire.extend_from_slice(text.as_bytes());
                 }
                 1 => {
-                    // `data` field (including empty, colon-less, tabs, leading spaces, NUL).
+                    // `data` field (including empty, colon-less, tabs, leading spaces, NUL,
+                    // multi-byte UTF-8, and embedded U+FEFF BOM).
                     let Ok(mut val) = gen_string(&mut u, TEXT_ALPHABET, 0..=MAX_VALUE_LEN) else {
                         return;
                     };
                     if u.arbitrary::<bool>().unwrap_or(false) {
                         val.push('\0');
+                    }
+                    if u.arbitrary::<bool>().unwrap_or(false) {
+                        val.push_str("\u{feff}é中🚀");
                     }
                     has_data = true;
                     data_lines.push(val.clone());
@@ -419,4 +436,124 @@ fn decode_variable_chunks(
         }
     }
     (events, decoder.last_event_id().to_string(), buf.to_vec())
+}
+
+/// Independent, line-by-line WHATWG HTML §9.2.5 / §9.2.6 reference interpreter
+/// used for differential testing against `SseDecoder::with_max_payload_size(0)`.
+fn reference_whatwg_decode(data: &[u8]) -> (Vec<DecodedItem>, String) {
+    // WHATWG §9.2.5 / Encoding §8.1.1: strip at most one leading UTF-8 BOM,
+    // then UTF-8 decode with maximal-subpart U+FFFD replacement.
+    let without_bom = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(data);
+    let text = String::from_utf8_lossy(without_bom);
+
+    // Split into complete lines terminated by CRLF, LF, or CR. Any trailing
+    // unterminated text at EOF has no blank line and is discarded per §9.2.6.
+    let mut lines: Vec<&str> = Vec::new();
+    let bytes = text.as_bytes();
+    let mut line_start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\r' => {
+                lines.push(&text[line_start..i]);
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                line_start = i;
+            }
+            b'\n' => {
+                lines.push(&text[line_start..i]);
+                i += 1;
+                line_start = i;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+
+    let mut data_buffer = String::new();
+    let mut event_type_buffer = String::new();
+    let mut last_event_id_buffer = String::new();
+    let mut last_event_id_string = String::new();
+    let mut pending_retry: Option<u64> = None;
+    let mut events = Vec::new();
+
+    for line in lines {
+        if line.is_empty() {
+            // Dispatch the event (WHATWG §9.2.6):
+            // 1. Commit last event ID string from last event ID buffer.
+            last_event_id_string.clone_from(&last_event_id_buffer);
+
+            // 2. If data buffer is empty, reset data & event type buffers and do not dispatch.
+            if data_buffer.is_empty() {
+                event_type_buffer.clear();
+                if let Some(ms) = pending_retry.take() {
+                    events.push(DecodedItem::Event(SseEvent::Retry(ms)));
+                }
+                continue;
+            }
+
+            // 3. Remove one trailing U+000A LF from data buffer.
+            if data_buffer.ends_with('\n') {
+                data_buffer.pop();
+            }
+
+            // 4-6. Event type defaults to "message" when empty.
+            let event_type = if event_type_buffer.is_empty() {
+                "message".to_owned()
+            } else {
+                std::mem::take(&mut event_type_buffer)
+            };
+
+            let data = std::mem::take(&mut data_buffer);
+            pending_retry = None;
+
+            events.push(DecodedItem::Event(SseEvent::Message(SseMessage {
+                event: event_type,
+                data,
+                last_event_id: last_event_id_string.clone().into(),
+            })));
+            continue;
+        }
+
+        if line.starts_with(':') {
+            continue;
+        }
+
+        let (field, value) = match line.split_once(':') {
+            Some((name, raw_val)) => (name, raw_val.strip_prefix(' ').unwrap_or(raw_val)),
+            None => (line, ""),
+        };
+
+        match field {
+            "event" => {
+                event_type_buffer.clear();
+                event_type_buffer.push_str(value);
+            }
+            "data" => {
+                data_buffer.push_str(value);
+                data_buffer.push('\n');
+            }
+            "id" => {
+                if !value.contains('\0') {
+                    last_event_id_buffer.clear();
+                    last_event_id_buffer.push_str(value);
+                }
+            }
+            "retry" => {
+                if !value.is_empty()
+                    && value.bytes().all(|b| b.is_ascii_digit())
+                    && let Ok(ms) = value.parse::<u64>()
+                {
+                    pending_retry = Some(ms);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    (events, last_event_id_string)
 }
