@@ -28,7 +28,7 @@ impl<B: Send + 'static> DialCandidates<PooledConnection<B>> {
     /// Withdrawal, expiry or losing the last stream credit lets cold backups
     /// join the race without imposing a TCP SYN timeout on QUIC.
     async fn wait_for_warm_loss<R: RuntimePoll>(&self, within: &HashSet<PoolMember>) {
-        let Some(family) = self.reuse_family else {
+        let Some(balance) = self.reuse_balance().as_deref().cloned() else {
             return;
         };
         let capacity = CapacityKey::from(&self.key);
@@ -44,7 +44,8 @@ impl<B: Send + 'static> DialCandidates<PooledConnection<B>> {
                 if state.closed {
                     return;
                 }
-                let Ok(member) = state.select_member(&self.key, &capacity, family, warm, None, now)
+                let Ok(member) =
+                    state.select_member(&self.key, &capacity, &balance, warm, None, now)
                 else {
                     return;
                 };
@@ -85,7 +86,7 @@ impl<B: Send + 'static> DialCandidates<PooledConnection<B>> {
             (Cow::Borrowed(std::slice::from_ref(&first)), false)
         } else {
             let allowed: HashSet<_> = addrs.iter().copied().map(canonical_address).collect();
-            let reuse = self.reuse_family.is_some();
+            let reuse = self.reuse;
             eligible.reserve(allowed.len());
             let (mut order, warm) = self.pool.lock_state().dial_order(
                 &self.key,
@@ -122,8 +123,10 @@ impl<B: Send + 'static> DialCandidates<PooledConnection<B>> {
         let mut first_id = None;
         let mut backups = Vec::new();
         let outcome = {
+            let mut failure = None;
             let race = happy_eyeballs::race_candidates::<R, _, _, _, _, _>(
                 &order,
+                &mut failure,
                 async {
                     if warm {
                         dials.wait_for_warm_loss::<R>(eligible).await;

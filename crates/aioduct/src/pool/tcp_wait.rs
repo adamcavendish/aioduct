@@ -16,7 +16,8 @@ use http::uri::Scheme;
 
 use super::h2_exchange::ExchangeUnavailable;
 use super::scheduler::{
-    AcquireError, Acquired, Effects, NativeAdmission, PoolMember, Recovery, SpareDemand,
+    AcquireError, Acquired, Balance, Effects, NativeAdmission, PoolMember, Recovery, SpareDemand,
+    TriedMembers,
 };
 use super::{
     ActiveReservation, ActiveStreamPermit, ConnectionPool, DialCandidates, PoolKey,
@@ -40,14 +41,22 @@ pub(crate) enum TcpAdmission<B> {
     ),
 }
 
+/// The scheduler needs only the generation history. Keep the original
+/// setup error with its caller until no untried candidate remains.
+#[derive(Default)]
+pub(crate) struct TcpFailover {
+    pub(crate) tried: TriedMembers,
+    pub(crate) error: Option<Box<AioductError>>,
+}
+
 /// Only the initial acquisition of an H3 version retry can borrow an idle H1
 /// from the automatic route. A FIFO ticket or a new dial still uses its exact key.
-#[derive(Clone, Copy)]
 pub(crate) enum TcpReuse<'a> {
     Fresh,
     Exact,
     Http1Fallback(&'a PoolKey),
     Balanced {
+        failover: Option<&'a mut TcpFailover>,
         family: AddressFamily,
         reuse: bool,
         auto_h1: Option<&'a PoolKey>,
@@ -67,7 +76,7 @@ impl From<bool> for TcpReuse<'_> {
 
 impl TcpReuse<'_> {
     fn checkout<T>(
-        self,
+        &self,
         key: &PoolKey,
         mut lookup: impl FnMut(&PoolKey, bool) -> Option<T>,
     ) -> Option<T> {
@@ -240,15 +249,32 @@ impl<B: 'static> ConnectionPool<B> {
             )
         };
         let wait = self.wait_timeout.unwrap_or_default();
-        let lookup = reuse.into();
-        let (member, balance, reuse, auto_h1) = match lookup {
+        let mut lookup = reuse.into();
+        let mut failover = None;
+        let (member, balance, reuse, auto_h1) = match &mut lookup {
             TcpReuse::Balanced {
+                failover: previous,
                 family,
                 reuse,
                 auto_h1,
-            } => (None, Some(family), reuse, auto_h1),
+            } => {
+                failover = previous.take();
+                let tried = failover
+                    .as_deref_mut()
+                    .map(|state| mem::take(&mut state.tried))
+                    .unwrap_or_default();
+                (
+                    None,
+                    Some(Balance {
+                        family: *family,
+                        tried,
+                    }),
+                    *reuse,
+                    *auto_h1,
+                )
+            }
             TcpReuse::Member { selected, reuse } => {
-                (Some(PoolMember::from(selected)), None, reuse, None)
+                (Some(PoolMember::from(*selected)), None, *reuse, None)
             }
             _ => (None, None, !matches!(lookup, TcpReuse::Fresh), None),
         };
@@ -265,6 +291,7 @@ impl<B: 'static> ConnectionPool<B> {
         let mut acquisition = physical.acquire_tcp(key.clone(), reuse, deadline, queue);
         acquisition.join_recovery = self.wait_timeout != Some(Duration::ZERO);
         acquisition.member = member;
+        let balanced = balance.is_some();
         acquisition.balance = balance;
         let mut wake_at = None;
         let mut timer = pin!(None::<SleepUntil<R>>);
@@ -301,7 +328,7 @@ impl<B: 'static> ConnectionPool<B> {
                     break Poll::Ready(Ok(TcpAdmission::Reuse(conn)));
                 }
                 if !initial
-                    && balance.is_none()
+                    && !balanced
                     && reuse
                     && let Some(h1_key) = key.h1_reuse_key().as_deref()
                 {
@@ -352,7 +379,7 @@ impl<B: 'static> ConnectionPool<B> {
                                     Some((key.clone(), reservation.id, reservation.member));
                             }
                             let mut dials = physical.dial_candidates(key, Some(reservation));
-                            dials.reuse_family = balance.filter(|_| reuse);
+                            dials.set_balance(acquisition.balance.take(), reuse);
                             if initial && reuse {
                                 dials.auto_h1 = auto_h1.map(|owner| Box::new(owner.clone()));
                             }
@@ -465,13 +492,19 @@ impl<B: 'static> ConnectionPool<B> {
             AcquireError::IncompatibleFamily => AioductError::NoAvailableEndpoints {
                 reason: NoEndpointsReason::AddressFamilyMismatch,
             },
+            // Withdrawals can consume the last permitted redial without
+            // a transport failure. No address remains for this acquisition.
+            AcquireError::Exhausted => failover.and_then(|state| state.error.take()).map_or_else(
+                || io::Error::from(io::ErrorKind::AddrNotAvailable).into(),
+                |failure| *failure,
+            ),
             AcquireError::Isolated => AioductError::NoAvailableEndpoints {
                 reason: NoEndpointsReason::AllIsolated,
             },
             AcquireError::Stale => AioductError::NoAvailableEndpoints {
                 reason: NoEndpointsReason::MaxStaleExceeded,
             },
-            AcquireError::Withdrawn if balance.is_some() => AioductError::NoAvailableEndpoints {
+            AcquireError::Withdrawn if balanced => AioductError::NoAvailableEndpoints {
                 reason: NoEndpointsReason::ConfirmedEmpty,
             },
             AcquireError::Withdrawn => io::Error::from(io::ErrorKind::AddrNotAvailable).into(),

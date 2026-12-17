@@ -1,15 +1,18 @@
+use std::future::{poll_fn, ready};
 use std::net::TcpListener;
+use std::pin::pin;
 use std::sync::Mutex;
 
 use tokio::sync::{Notify, mpsc};
 use tokio::task::yield_now;
+use tokio::time::advance;
 
 use super::*;
 use crate::client::ConnectionDeadline;
 use crate::happy_eyeballs::HAPPY_EYEBALLS_DELAY;
 use crate::observer::ConnectionObservationOwner;
-use crate::pool::scheduler::DialObservation;
-use crate::pool::{ActiveReservation, BalancedDial, DialCandidates};
+use crate::pool::scheduler::{DialObservation, TcpOutcome, TriedMembers};
+use crate::pool::{ActiveReservation, BalancedDial, DialCandidates, TcpFailover};
 use crate::runtime::ConnectorSend;
 use crate::runtime::tokio_rt::TcpConnector;
 use crate::runtime::transport::connect_send;
@@ -254,6 +257,7 @@ async fn tokio_version_fallback_recovers_the_same_auto_h1_after_a_cold_failure_o
         yield_now().await;
         pool.checkin(auto.clone(), warm);
         let lookup = TcpReuse::Balanced {
+            failover: None,
             family: AddressFamily::PreferIpv6,
             reuse: true,
             auto_h1: Some(&auto),
@@ -396,7 +400,7 @@ async fn tokio_full_or_negotiating_members_cannot_be_dialed_as_alternates() {
             observe,
             |addr, _| {
                 assert_eq!(addr, a.address);
-                std::future::ready(Err(io::ErrorKind::ConnectionRefused.into()))
+                ready(Err(io::ErrorKind::ConnectionRefused.into()))
             },
             |addr, _, kind| {
                 assert_eq!(addr, a.address);
@@ -448,7 +452,7 @@ async fn tokio_only_transport_failures_can_switch_addresses() {
                 observe,
                 |addr, _| {
                     assert_eq!(Some(addr), first);
-                    std::future::ready(Err(error.lock().unwrap().take().unwrap()))
+                    ready(Err(error.lock().unwrap().take().unwrap()))
                 },
                 |_, _, _| panic!("fatal errors must not count as endpoint failures"),
             )
@@ -585,7 +589,7 @@ async fn tokio_fast_failure_can_claim_idle_h1_but_fresh_requests_never_do() {
                 observe,
                 |addr, _| {
                     calls.lock().unwrap().push(addr);
-                    std::future::ready(Err(io::ErrorKind::ConnectionRefused.into()))
+                    ready(Err(io::ErrorKind::ConnectionRefused.into()))
                 },
                 |_, _, _| {},
             )
@@ -714,6 +718,53 @@ async fn tokio_fast_failure_reselects_if_the_warm_sender_was_taken() {
 }
 
 #[tokio::test]
+async fn tokio_handshake_failover_releases_a_refused_h1_follower_before_reselection() {
+    let pool = pool(3, 1, 1);
+    let key = key();
+    let (a, b) = (member(1, 1), member(2, 2));
+    pool.publish_members(&key.origin, &[a]);
+    let leader = balanced::<TokioRuntime, _>(&pool, &key, AddressFamily::Any, true)
+        .await
+        .unwrap();
+    let mut follower = pin!(cold(&pool, &key));
+    assert!(poll(&mut follower).is_pending());
+    let _leader = attach(&pool, &key, leader, make_h1_conn().await).await;
+    let (mut dials, mut active) = follower.await;
+    assert_eq!(
+        dials.direct_protocol(&[a.address], &mut active, |_| true),
+        ProtocolHint::Http1
+    );
+    pool.publish_members(&key.origin, &[a, b]);
+    let result = dials
+        .race::<TokioRuntime, (), _>(
+            &mut active,
+            deadline(),
+            None::<&ConnectionObservationOwner>,
+            observe,
+            |addr, _| {
+                assert_eq!(addr, a.address);
+                ready(Err(io::ErrorKind::ConnectionRefused.into()))
+            },
+            |_, _, _| {},
+        )
+        .await;
+    assert!(result.is_err());
+    drop(active);
+    assert!(
+        dials
+            .wait_for_failover::<TokioRuntime>(deadline())
+            .await
+            .unwrap()
+    );
+    let mut failover = TcpFailover {
+        tried: dials.take_tried().unwrap(),
+        error: result.err().map(Box::new),
+    };
+    let admission = reselect(&pool, &key, &mut failover).await.unwrap();
+    assert_eq!(address(&admission), b.address);
+}
+
+#[tokio::test]
 async fn tokio_h1_redial_keeps_the_original_negotiation_until_established() {
     let pool = pool(2, 1, 1);
     let key = key();
@@ -722,15 +773,17 @@ async fn tokio_h1_redial_keeps_the_original_negotiation_until_established() {
     let (mut dials, mut active) = cold(&pool, &key).await;
     let physical = pool.inner.lock().unwrap().physical.clone();
     let original = active.negotiation.clone();
-    let mut redial = dials.h1_redial();
-    for attempt in [&mut dials, &mut redial] {
-        let result = attempt
+    for redial in [false, true] {
+        if redial {
+            dials.prepare_direct_h1_redial();
+        }
+        let result = dials
             .race::<TokioRuntime, _, _>(
                 &mut active,
                 deadline(),
                 None::<&ConnectionObservationOwner>,
                 observe,
-                |addr, _| std::future::ready(Ok(addr)),
+                |addr, _| ready(Ok(addr)),
                 |_, _, _| panic!("successful connection"),
             )
             .await
@@ -792,4 +845,365 @@ async fn tokio_request_deadline_wakes_a_dial_waiting_on_middleware() {
     };
     assert!(matches!(result, Err(AioductError::Timeout)));
     assert!(active.negotiation.is_none());
+}
+
+#[tokio::test]
+async fn tokio_handshake_failover_skips_a_refused_peer_that_becomes_warm_mid_race() {
+    let pool = pool(4, 1, 1);
+    let mut key = key();
+    key.protocol = ProtocolHint::Http1;
+    let (a, b, c) = (member(1, 1), member(2, 2), member(3, 3));
+    pool.publish_members(&key.origin, &[a]);
+    let mut busy = establish(&pool, &key, a, make_h1_conn().await).await;
+    let (mut dials, mut active) = cold(&pool, &key).await;
+    pool.publish_members(&key.origin, &[a, b, c]);
+    assert!(poll_fn(|cx| busy.poll_ready(cx)).await);
+    let sender = Mutex::new(Some(busy));
+    let result = dials
+        .race::<TokioRuntime, (), _>(
+            &mut active,
+            deadline(),
+            None::<&ConnectionObservationOwner>,
+            observe,
+            |addr, _| {
+                if addr == b.address {
+                    // A refused its new dial, then returned a different idle
+                    // connection while B was connecting. C is still untried.
+                    let conn = sender.lock().unwrap().take().unwrap();
+                    assert!(conn.is_ready());
+                    pool.checkin(key.clone(), conn);
+                }
+                ready(if addr == c.address {
+                    Ok(())
+                } else {
+                    Err(io::ErrorKind::ConnectionRefused.into())
+                })
+            },
+            |_, _, _| {},
+        )
+        .await
+        .unwrap();
+    assert!(matches!(result, BalancedDial::Connected(_, _, addr) if addr == c.address));
+    assert!(sender.lock().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn tokio_handshake_failover_rejects_terminal_errors_with_transport_causes() {
+    let pool = pool(2, 1, 1);
+    let key = key();
+    let a = member(1, 1);
+    pool.publish_members(&key.origin, &[a]);
+    for error in [
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            io::Error::from(io::ErrorKind::ConnectionReset),
+        ),
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            io::Error::from(io::ErrorKind::UnexpectedEof),
+        ),
+        #[cfg(feature = "rustls")]
+        io::Error::new(
+            io::ErrorKind::ConnectionReset,
+            Arc::new(rustls::Error::NoApplicationProtocol),
+        ),
+    ] {
+        let (dials, active) = cold(&pool, &key).await;
+        let (candidate, ticket, observation) = dials.start::<TokioRuntime>().await.unwrap();
+        dials.tcp_setup_failed(
+            candidate.physical_id(),
+            &AioductError::Tls(Box::new(error)),
+            TokioRuntime::now(),
+        );
+        drop((candidate, ticket, active));
+        observation.run().await;
+        assert!(
+            !dials
+                .wait_for_failover::<TokioRuntime>(deadline())
+                .await
+                .unwrap()
+        );
+    }
+    assert_eq!(cold(&pool, &key).await.0.member_address(), Some(a.address));
+}
+
+#[tokio::test(start_paused = true)]
+async fn tokio_handshake_failover_requires_its_own_receipt_and_original_deadline() {
+    enum Disposal {
+        Confirmed,
+        Unconfirmed,
+        ConnectTimeout,
+        RequestTimeout,
+    }
+
+    for outcome in [
+        Disposal::Confirmed,
+        Disposal::Unconfirmed,
+        Disposal::ConnectTimeout,
+        Disposal::RequestTimeout,
+    ] {
+        let pool = pool(2, 1, 1);
+        let key = key();
+        let (a, b) = (member(1, 1), member(2, 2));
+        pool.publish_members(&key.origin, &[a]);
+        let (dials, active) = cold(&pool, &key).await;
+        pool.publish_members(&key.origin, &[a, b]);
+        let (candidate, ticket, observation) = dials.start::<TokioRuntime>().await.unwrap();
+        let (lifetime, returned) = ticket.start().unwrap();
+        let limit = Duration::from_secs(1);
+        let (connect, request) = match outcome {
+            Disposal::RequestTimeout => (None, Some(limit)),
+            _ => (Some(limit), None),
+        };
+        let budget =
+            AttemptTimeouts::for_runtime::<TokioRuntime>(connect, request).start_connection();
+        advance(Duration::from_millis(900)).await;
+        dials.tcp_setup_failed(
+            candidate.physical_id(),
+            &AioductError::Io(io::ErrorKind::ConnectionReset.into()),
+            TokioRuntime::now(),
+        );
+        drop((candidate, active));
+        let mut released = pin!(dials.wait_for_failover::<TokioRuntime>(budget));
+        // A spare slot and even an unrelated disposal are not A's receipt.
+        assert!(poll(&mut released).is_pending());
+        drop(cold(&pool, &key).await);
+        assert!(poll(&mut released).is_pending());
+        assert_eq!(pool.snapshot().in_flight_requests, 0);
+        assert_eq!(pool.snapshot().connections, 1);
+        assert_eq!(pool.snapshot().waiters, 0);
+        if matches!(outcome, Disposal::ConnectTimeout | Disposal::RequestTimeout) {
+            advance(Duration::from_millis(100)).await;
+            assert!(matches!(
+                (&outcome, poll(&mut released)),
+                (
+                    Disposal::ConnectTimeout,
+                    Poll::Ready(Err(AioductError::ConnectTimeout))
+                ) | (
+                    Disposal::RequestTimeout,
+                    Poll::Ready(Err(AioductError::Timeout))
+                )
+            ));
+        }
+        returned.send(()).unwrap();
+        if matches!(outcome, Disposal::Unconfirmed) {
+            lifetime.finish(Err(io::Error::other("disposal failed")));
+        } else {
+            lifetime.finish(Ok(()));
+        }
+        observation.run().await;
+        match outcome {
+            Disposal::Confirmed => assert!(released.await.unwrap()),
+            Disposal::Unconfirmed => assert!(!released.await.unwrap()),
+            Disposal::ConnectTimeout | Disposal::RequestTimeout => {}
+        }
+        assert_eq!(
+            pool.snapshot().connections,
+            usize::from(matches!(outcome, Disposal::Unconfirmed))
+        );
+    }
+}
+
+#[tokio::test]
+async fn tokio_handshake_failover_keeps_tried_generations_out_of_fifo_and_warm_reuse() {
+    let pool = pool(2, 1, 1);
+    let key = key();
+    let (a, b) = (member(1, 1), member(2, 2));
+    pool.publish_members(&key.origin, &[a, b]);
+    let first = establish(&pool, &key, a, make_h2_conn().await).await;
+    let second = establish(&pool, &key, b, make_h2_conn().await).await;
+    let mut failover = TcpFailover::default();
+    failover.tried.record((&a).into(), TcpOutcome::Failed);
+    let mut budget = deadline();
+    let mut next = pin!(pool.acquire_tcp::<TokioRuntime>(
+        &key,
+        TcpReuse::Balanced {
+            failover: Some(&mut failover),
+            family: AddressFamily::Any,
+            reuse: true,
+            auto_h1: None,
+        },
+        &mut budget,
+        None,
+    ));
+    assert!(poll(&mut next).is_pending());
+    assert_eq!(pool.snapshot().waiters, 1);
+    drop(first);
+    assert!(poll(&mut next).is_pending());
+    assert_eq!(pool.snapshot().waiters, 1);
+    drop(second);
+    assert_eq!(address(&next.await.unwrap()), b.address);
+    assert_eq!(pool.snapshot().waiters, 0);
+}
+
+//= references/rfc/rfc8305.txt#section-5
+//= type=test
+//# More specifically, a
+//# subsequent connection MUST NOT be started within 10 milliseconds of
+//# the previous attempt.
+#[tokio::test(start_paused = true)]
+async fn tokio_handshake_failover_accepts_a_new_generation_but_preserves_dial_spacing() {
+    let pool = pool(1, 1, 1);
+    let key = key();
+    let (a, replacement) = (member(1, 1), member(1, 3));
+    let mut failover = TcpFailover::default();
+    failover
+        .tried
+        .setup_failed((&a).into(), TokioRuntime::now());
+    let mut budget =
+        AttemptTimeouts::for_runtime::<TokioRuntime>(Some(Duration::from_millis(5)), None)
+            .start_connection();
+    pool.publish_members(&key.origin, &[a]);
+    pool.publish_members(&key.origin, &[]);
+    pool.publish_members(&key.origin, &[replacement]);
+    let admission = pool
+        .acquire_tcp::<TokioRuntime>(
+            &key,
+            TcpReuse::Balanced {
+                failover: Some(&mut failover),
+                family: AddressFamily::Any,
+                reuse: false,
+                auto_h1: None,
+            },
+            &mut budget,
+            None,
+        )
+        .await
+        .unwrap();
+    let TcpAdmission::Dial(mut dials, mut active) = admission else {
+        panic!("expected a new generation");
+    };
+    assert_eq!(dials.member_generation(), Some(replacement.generation));
+    let result = dials
+        .race::<TokioRuntime, (), _>(
+            &mut active,
+            budget,
+            None::<&ConnectionObservationOwner>,
+            observe,
+            |_, _| ready(Ok(())),
+            |_, _, _| panic!("no dial should start"),
+        )
+        .await;
+    assert!(matches!(result, Err(AioductError::ConnectTimeout)));
+}
+
+async fn reselect(
+    pool: &Pool,
+    key: &PoolKey,
+    failover: &mut TcpFailover,
+) -> Result<TcpAdmission<BoxBodySend>, AioductError> {
+    pool.acquire_tcp::<TokioRuntime>(
+        key,
+        TcpReuse::Balanced {
+            failover: Some(failover),
+            family: AddressFamily::Any,
+            reuse: true,
+            auto_h1: None,
+        },
+        &mut deadline(),
+        None,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn tokio_handshake_failover_exhausts_a_redial_dropped_by_another_candidates_withdrawal() {
+    let pool = pool(3, 1, 1);
+    let key = key();
+    let (a, b) = (member(1, 1), member(2, 2));
+    pool.publish_members(&key.origin, &[a]);
+    let mut failover = TcpFailover::default();
+    failover.tried.record((&a).into(), TcpOutcome::Cancelled);
+    let TcpAdmission::Dial(mut dials, mut active) =
+        reselect(&pool, &key, &mut failover).await.unwrap()
+    else {
+        panic!("expected redial")
+    };
+    pool.publish_members(&key.origin, &[a, b]);
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (connector, mut started) = Controlled::new(b.address, &server);
+    let outcome = dials
+        .race::<TokioRuntime, _, _>(
+            &mut active,
+            deadline(),
+            None::<&ConnectionObservationOwner>,
+            observe,
+            |addr, ticket| {
+                let (connector, pool, key) = (&connector, &pool, &key);
+                async move {
+                    if addr == a.address {
+                        return connect_send::<TokioRuntime, _>(connector, addr, None, ticket)
+                            .await;
+                    }
+                    // Both leases expire. B observes it first, so the race drops
+                    // A without polling its own withdrawal future again.
+                    pool.publish_members(&key.origin, &[]);
+                    Err(io::ErrorKind::Interrupted.into())
+                }
+            },
+            |_, _, _| panic!("withdrawal is not a passive failure"),
+        )
+        .await
+        .unwrap();
+    connector.dispose.notify_one();
+    assert_eq!(started.try_recv().unwrap(), a.address);
+    assert!(matches!(outcome, BalancedDial::Reroute));
+    assert!(!dials.take_tried().unwrap().allows((&a).into()));
+}
+
+#[tokio::test]
+async fn tokio_handshake_failover_consumes_the_last_dial_even_on_withdrawal() {
+    for during_connect in [true, false] {
+        let pool = pool(1, 1, 1);
+        let key = key();
+        let a = member(1, 1);
+        pool.publish_members(&key.origin, &[a]);
+        let mut failover = TcpFailover::default();
+        failover.tried.record((&a).into(), TcpOutcome::Cancelled);
+        let admission = reselect(&pool, &key, &mut failover).await.unwrap();
+        let TcpAdmission::Dial(mut dials, mut active) = admission else {
+            panic!("expected redial")
+        };
+        let outcome = dials
+            .race::<TokioRuntime, (), _>(
+                &mut active,
+                deadline(),
+                None::<&ConnectionObservationOwner>,
+                observe,
+                |_, ticket| {
+                    let (lifetime, returned) = ticket.start().unwrap();
+                    if during_connect {
+                        pool.publish_members(&key.origin, &[]);
+                    }
+                    lifetime.finish(Ok(()));
+                    returned.send(()).unwrap();
+                    ready(Ok(()))
+                },
+                |_, _, _| panic!("withdrawal is not a passive failure"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(matches!(outcome, BalancedDial::Reroute), during_connect);
+        // A renewal can grant the very same generation after a stale cutoff.
+        failover.tried = dials.take_tried().unwrap();
+        assert!(!failover.tried.allows((&a).into()));
+        drop(outcome);
+        drop(active);
+        pool.publish_members(&key.origin, &[a]);
+        // Withdrawal alone neither isolates A nor yields a socket error.
+        assert!(matches!(
+            reselect(&pool, &key, &mut failover).await,
+            Err(AioductError::Io(error)) if error.kind() == io::ErrorKind::AddrNotAvailable
+        ));
+    }
+}
+
+#[test]
+fn only_one_more_dial_is_allowed_after_a_cancelled_tcp_attempt() {
+    let a = (&member(1, 1)).into();
+    let mut tried = TriedMembers::default();
+    tried.record(a, TcpOutcome::Cancelled);
+    assert!(tried.allows(a));
+    tried.record(a, TcpOutcome::Cancelled);
+    assert!(!tried.allows(a));
 }

@@ -71,6 +71,7 @@ async fn balanced<R: RuntimeCompletion, B: 'static>(
     pool.acquire_tcp::<R>(
         key,
         TcpReuse::Balanced {
+            failover: None,
             family,
             reuse,
             auto_h1: None,

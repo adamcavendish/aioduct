@@ -10,14 +10,16 @@ use std::io;
 use std::iter::once;
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
-use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
 
 #[cfg(test)]
 use super::Assignment;
 use super::{
-    Acquire, AcquireError, Candidate, CapacityKey, DialObservation, DialProtocol, Effects,
+    Acquire, AcquireError, Balance, Candidate, CapacityKey, DialObservation, DialProtocol, Effects,
     IoDisposal, Lease, NativeAdmission, Phase, PhysicalId, PoolMember, Reservation, Scheduler,
     State,
 };
@@ -88,13 +90,16 @@ impl<T> Scheduler<T> {
     ) -> DialCandidates<T> {
         DialCandidates {
             recovery: first.as_ref().and_then(|r| r.recovery),
-            reuse_family: None,
+            balance: None,
+            failed_setup: OnceLock::new(),
+            prior_failure: OnceLock::new(),
+            reuse: false,
             auto_h1: None,
             member: first.as_ref().and_then(|r| r.member),
             dial_protocol: DialProtocol::Negotiate,
             pool: self.clone(),
             key: key.clone(),
-            first: parking_lot::Mutex::new(first),
+            first: Mutex::new(first),
         }
     }
 
@@ -471,17 +476,34 @@ pub(crate) struct DialCandidates<T> {
     // A version retry can reclaim a warm Auto H1 during the initial race.
     // Its own reservations and any FIFO ticket still use the HTTP/1.1 key.
     pub(in crate::pool) auto_h1: Option<Box<PoolKey>>,
-    pub(in crate::pool) reuse_family: Option<crate::AddressFamily>,
+    // Race futures must exclude a refusal from the next warm selection,
+    // even before this race returns to the caller.
+    balance: Option<Mutex<Balance>>,
+    failed_setup: OnceLock<PhysicalId>,
+    prior_failure: OnceLock<Box<AioductError>>,
+    reuse: bool,
     dial_protocol: DialProtocol,
     pool: Scheduler<T>,
     key: PoolKey,
-    first: parking_lot::Mutex<Option<Reservation<T>>>,
+    first: Mutex<Option<Reservation<T>>>,
 }
 
 impl<T> DialCandidates<T> {
+    pub(in crate::pool) fn set_balance(&mut self, balance: Option<Balance>, reuse: bool) {
+        self.reuse = reuse && balance.is_some();
+        self.balance = balance.map(Mutex::new);
+    }
+
     /// A displaced waiter can have a different destination at claim time.
     pub(crate) fn member_address(&self) -> Option<SocketAddr> {
         self.member.map(|member| member.address)
+    }
+
+    /// Direct h2c rejection pins the next H1 dial to the TCP winner.
+    /// Keep the acquisition history in case that new dial itself fails.
+    pub(crate) fn prepare_direct_h1_redial(&mut self) {
+        self.dial_protocol = DialProtocol::Http1Only;
+        self.reuse = false;
     }
 
     /// A rejected probe is retried on the same endpoint. Use a fresh physical

@@ -161,36 +161,6 @@ async fn streaming_peer() -> Peer {
     }
 }
 
-#[cfg(feature = "rustls")]
-async fn tls_gate(
-    target: SocketAddr,
-) -> (
-    SocketAddr,
-    futures_channel::oneshot::Receiver<()>,
-    futures_channel::oneshot::Sender<()>,
-) {
-    use futures_channel::oneshot;
-    use tokio::net::{TcpListener, TcpStream};
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (accepted, observed) = oneshot::channel();
-    let (resume, wait) = oneshot::channel();
-    tokio::spawn(async move {
-        let (mut incoming, _) = listener.accept().await.unwrap();
-        incoming.set_nodelay(true).unwrap();
-        // Receiving the beginning of ClientHello proves TCP is established.
-        assert_ne!(incoming.peek(&mut [0u8; 1]).await.unwrap(), 0);
-        accepted.send(()).unwrap();
-        if wait.await.is_ok() {
-            let mut outgoing = TcpStream::connect(target).await.unwrap();
-            outgoing.set_nodelay(true).unwrap();
-            let _ = tokio::io::copy_bidirectional(&mut incoming, &mut outgoing).await;
-        }
-    });
-    (addr, observed, resume)
-}
-
 // Keep the loopback peers alive independently of the client executor.
 fn peers() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread()
@@ -201,15 +171,47 @@ fn peers() -> tokio::runtime::Runtime {
 }
 
 macro_rules! dispatch_contract {
-    ($name:ident, $runtime:ident, $client:ident) => {
+    ($name:ident, $runtime:ident, $client:ident, $module:ident, $mode:ident, $connector:ident) => {
         mod $name {
+            use std::io;
+            use std::net::SocketAddr;
+
+            use aioduct::runtime::$module::TcpConnector;
+            use aioduct::runtime::{TransportLifetime, $connector, $runtime};
+            use aioduct::{HttpEngine, NoopObserver, $mode};
+            use aioduct_test_support::tcp_race::DialScript;
+
+            #[derive(Clone)]
+            struct RacingConnector(DialScript);
+
+            impl $connector for RacingConnector {
+                type Stream = <TcpConnector as $connector>::Stream;
+
+                async fn connect(
+                    &self,
+                    addr: SocketAddr,
+                    lifetime: TransportLifetime,
+                ) -> io::Result<Self::Stream> {
+                    let (target, lifetime) = self.0.route(addr, lifetime).await?;
+                    TcpConnector.connect(target, lifetime).await
+                }
+            }
+
+            type RacingClient = HttpEngine<$runtime, RacingConnector, NoopObserver, $mode>;
+
             mod core {
+                use aioduct::runtime::$runtime;
+                use aioduct::$client;
+                use aioduct_test_support::tcp_race::{DialScript, FirstDial};
+                use bytes::Bytes;
+                use http::Request;
+                use http_body_util::Full;
+
+                use super::{RacingClient, RacingConnector, SocketAddr};
                 use super::super::super::{
                     Duration, FirstFamily, RuntimeCompletion, answers, h1_server, h2_server, peers,
                     pending_answers, policy, streaming_peer,
                 };
-                use aioduct::runtime::$runtime;
-                use aioduct::$client;
 
                 #[test]
                 fn first_dns_family_allows_dial_and_reuse_before_the_second_answer() {
@@ -257,6 +259,37 @@ macro_rules! dispatch_contract {
                             aioduct::AioductError::ConnectTimeout), "{error:?}");
                         assert_eq!(client.pool_stats().connections, 0);
                         assert_eq!(client.pool_stats().waiters, 0);
+                    }).unwrap();
+                }
+
+                #[test]
+                fn adaptive_h2c_retries_h1_on_the_same_peer_then_fails_over_on_refusal() {
+                    let server = peers();
+                    let (h1, first) = server.block_on(h1_server());
+                    let (h2, second) = server.block_on(h2_server());
+                    $runtime::block_on(async {
+                        let script = DialScript::new(FirstDial::RejectH2c(h1), None, h2);
+                        let client = RacingClient::builder_with_connector(RacingConnector(script.clone()))
+                            .resolve_to_addrs("jobs.test", &[h1, h2])
+                            .client_side_load_balancing(Default::default())
+                            .pool_max_connections_per_key(1)
+                            .pool_connection_wait_timeout(Duration::ZERO)
+                            .timeout(Duration::from_secs(3))
+                            .build().unwrap();
+                        let request = Request::builder().method("POST").uri("/upload")
+                            .header("host", "downstream.test")
+                            .body(Full::new(Bytes::from_static(b"payload"))).unwrap();
+                        let response = client.forward(request).upstream("http://jobs.test")
+                            .adaptive_h2c().send().await.unwrap();
+                        let [probe, fallback, next]: [SocketAddr; 3] =
+                            script.attempts().try_into().unwrap();
+                        assert_eq!(probe, fallback);
+                        assert_ne!(next, fallback);
+                        assert_eq!(response.remote_addr(), Some(next));
+                        assert_eq!(response.text().await.unwrap(), "hello aioduct");
+                        assert_eq!(first.connections(), 1);
+                        assert_eq!(first.requests(), 0);
+                        assert_eq!(second.requests(), 1);
                     }).unwrap();
                 }
 
@@ -542,12 +575,23 @@ macro_rules! dispatch_contract {
 
             #[cfg(feature = "rustls")]
             mod tls {
+                use std::future::ready;
+                use std::io::ErrorKind;
+                use std::net::SocketAddr;
+                use std::pin::pin;
+
+                use aioduct::body::StreamingBody;
                 use aioduct::runtime::$runtime;
-                use aioduct::{AioductError, NoEndpointsReason, $client};
-                use aioduct_test_server::tls::tls_h2_server;
+                use aioduct::{AioductError, Certificate, NoEndpointsReason, $client};
+                use aioduct_test_server::tls::{tls_gate, tls_h2_post_echo, tls_h2_server, with_tls_eof};
+                use aioduct_test_support::tcp_race::{DialScript, FirstDial};
+                use bytes::Bytes;
+                use futures_util::future::{Either, select};
+                use http_body_util::Full;
                 use ::tokio::net::TcpListener;
 
-                use super::super::super::{Duration, RuntimeCompletion, answers, peers, policy, tls_gate};
+                use super::{RacingClient, RacingConnector};
+                use super::super::super::{Duration, RuntimeCompletion, answers, peers, policy};
 
                 #[test]
                 fn untrusted_cold_peer_fails_without_sending_on_the_warm_connection() {
@@ -559,7 +603,7 @@ macro_rules! dispatch_contract {
                         let client = $client::builder()
                             .resolver(resolver)
                             .client_side_load_balancing(policy())
-                            .add_root_certificates(&[aioduct::Certificate::from_der(cert.to_vec())])
+                            .add_root_certificates(&[Certificate::from_der(cert.to_vec())])
                             .timeout(Duration::from_secs(3))
                             .build().unwrap();
                         let get = || client.get("https://localhost/").unwrap().send();
@@ -623,7 +667,7 @@ macro_rules! dispatch_contract {
                     $runtime::block_on(async {
                         let client = $client::builder().resolver(resolver)
                             .client_side_load_balancing(policy())
-                            .add_root_certificates(&[aioduct::Certificate::from_der(cert.to_vec())])
+                            .add_root_certificates(&[Certificate::from_der(cert.to_vec())])
                             .connect_timeout(Duration::from_secs(2))
                             .timeout(Duration::from_secs(3)).build().unwrap();
                         let get = async || {
@@ -649,6 +693,172 @@ macro_rules! dispatch_contract {
                 }
 
                 #[test]
+                fn tls_eof_releases_the_only_slot_and_sends_a_one_shot_post_once() {
+                    let server = peers();
+                    for wait in [Duration::ZERO, Duration::from_secs(1)] {
+                        let (b, cert, peer) = server.block_on(tls_h2_post_echo());
+                        let (a, accepted, resume) = server.block_on(tls_gate(b));
+                        let (resolver, updates) = answers(&[a]);
+                        $runtime::block_on(async {
+                            let client = $client::builder().resolver(resolver)
+                                .client_side_load_balancing(policy())
+                                .add_root_certificates(&[Certificate::from_der(cert.to_vec())])
+                                .pool_max_connections_per_key(1)
+                                .pool_connection_wait_timeout(wait)
+                                .timeout(Duration::from_secs(3)).build().unwrap();
+                            // The original race did not see B. A remains a valid member.
+                            let refresh = async {
+                                updates.published.recv().await.unwrap();
+                                updates.replace(&[a, b]).await;
+                            };
+                            let body = StreamingBody::new(Full::new(Bytes::from_static(b"once")));
+                            let post = client.post("https://localhost/upload").unwrap()
+                                .body_stream(body).send();
+                            let response = with_tls_eof(post, accepted, resume, refresh).await.unwrap();
+                            assert_eq!(response.remote_addr(), Some(b));
+                            assert_eq!(response.text().await.unwrap(), "once");
+                            assert_eq!(peer.connections(), 1);
+                            assert_eq!(peer.requests(), 1);
+                            assert_eq!(client.pool_stats().waiters, 0);
+                        }).unwrap();
+                    }
+                }
+
+                fn racing_client(
+                    healthy: SocketAddr,
+                    cert: Certificate,
+                    gate: Option<SocketAddr>,
+                    first: FirstDial,
+                    wait: Duration,
+                ) -> (RacingClient, DialScript) {
+                    let script = DialScript::new(first, gate, healthy);
+                    let client = RacingClient::builder_with_connector(RacingConnector(script.clone()))
+                    .resolve_to_addrs("localhost", &[([127, 0, 0, 1], 443).into(), ([127, 0, 0, 2], 443).into()])
+                    .client_side_load_balancing(Default::default())
+                    .pool_max_connections_per_key(if gate.is_some() { 2 } else { 1 })
+                    .pool_connection_wait_timeout(wait)
+                    .add_root_certificates(&[cert])
+                    .timeout(Duration::from_secs(3))
+                    .build().unwrap();
+                    (client, script)
+                }
+
+                #[test]
+                fn refused_tcp_releases_the_only_slot_and_sends_a_one_shot_post_once() {
+                    let server = peers();
+                    for wait in [Duration::ZERO, Duration::from_secs(1)] {
+                        let (healthy, cert, peer) = server.block_on(tls_h2_post_echo());
+                        $runtime::block_on(async {
+                            let (client, script) = racing_client(
+                                healthy, Certificate::from_der(cert.to_vec()), None, FirstDial::Refused, wait,
+                            );
+                            let upload = StreamingBody::new(Full::new(Bytes::from_static(b"one shot")));
+                            let response = client.post("https://localhost/").unwrap()
+                                .body_stream(upload).send().await.unwrap();
+                            let [first, second]: [SocketAddr; 2] = script.attempts().try_into().unwrap();
+                            assert_ne!(first, second);
+                            assert_eq!(response.remote_addr(), Some(second));
+                            assert_eq!(response.text().await.unwrap(), "one shot");
+                            assert_eq!(peer.requests(), 1);
+                        }).unwrap();
+                    }
+                }
+
+                #[test]
+                fn tls_eof_retries_a_cancelled_loser_but_never_a_refused_peer() {
+                    let server = peers();
+                    for first in [FirstDial::Pending, FirstDial::Refused] {
+                        let (healthy, cert, peer) = server.block_on(tls_h2_post_echo());
+                        let (gate, accepted, resume) = server.block_on(tls_gate(healthy));
+                        $runtime::block_on(async {
+                            let (client, script) = racing_client(
+                                healthy, Certificate::from_der(cert.to_vec()), Some(gate), first, Duration::ZERO,
+                            );
+                            let upload = StreamingBody::new(Full::new(Bytes::from_static(b"one shot")));
+                            let post = client.post("https://localhost/").unwrap().body_stream(upload).send();
+                            let result = with_tls_eof(post, accepted, resume, ready(())).await;
+                            let attempts = script.attempts();
+                            let [loser, winner, rest @ ..] = attempts.as_slice() else {
+                                panic!("missing TCP attempts: {attempts:?}");
+                            };
+                            assert_ne!(winner, loser);
+                            if matches!(first, FirstDial::Pending) {
+                                let response = result.unwrap();
+                                assert_eq!(rest, &[*loser]);
+                                assert_eq!(response.remote_addr(), Some(*loser));
+                                assert_eq!(response.text().await.unwrap(), "one shot");
+                                assert_eq!(peer.requests(), 1);
+                            } else {
+                                assert!(rest.is_empty());
+                                let error = result.unwrap_err();
+                                assert_eq!(error.remote_addr(), Some(*winner));
+                                assert!(
+                                    matches!(error.inner().unwrap_or(&error), AioductError::Tls(_)),
+                                    "{error:?}"
+                                );
+                                assert_eq!(peer.requests(), 0);
+                            }
+                        }).unwrap();
+                    }
+                }
+
+                #[test]
+                fn withdrawal_of_the_tcp_winner_preserves_an_earlier_refusal() {
+                    let server = peers();
+                    let (healthy, cert, peer) = server.block_on(tls_h2_server());
+                    let (gate, accepted, _resume) = server.block_on(tls_gate(healthy));
+                    let (resolver, updates) = answers(&[gate, healthy]);
+                    $runtime::block_on(async {
+                        let script = DialScript::new(FirstDial::Refused, Some(gate), healthy);
+                        let client = RacingClient::builder_with_connector(RacingConnector(script.clone()))
+                            .resolver(resolver)
+                            .client_side_load_balancing(policy())
+                            .add_root_certificates(&[Certificate::from_der(cert.to_vec())])
+                            .timeout(Duration::from_secs(3))
+                            .build().unwrap();
+                        let post = client.post("https://localhost/upload").unwrap()
+                            .body_stream(StreamingBody::new(Full::new(Bytes::from_static(b"once")))).send();
+                        let mut post = pin!(post);
+                        match select(accepted, &mut post).await {
+                            Either::Left((accepted, _)) => accepted.unwrap(),
+                            Either::Right(_) => panic!("request finished before ClientHello"),
+                        }
+                        let [refused, _]: [SocketAddr; 2] = script.attempts().try_into().unwrap();
+                        // The pending request can finish only after this withdrawal or its timeout.
+                        updates.next.try_send(vec![refused]).unwrap();
+                        let error = post.await.unwrap_err();
+                        assert_eq!(error.remote_addr(), Some(refused), "{error:?}");
+                        assert!(matches!(error.inner().unwrap_or(&error), AioductError::Io(source)
+                            if source.kind() == ErrorKind::ConnectionRefused));
+                        assert_eq!(script.attempts().len(), 2);
+                        assert_eq!(peer.requests(), 0);
+                    }).unwrap();
+                }
+
+                #[test]
+                fn tls_eof_can_fail_over_to_an_existing_h2_sender() {
+                    let server = peers();
+                    let (b, cert, peer) = server.block_on(tls_h2_server());
+                    let (a, accepted, resume) = server.block_on(tls_gate(b));
+                    let (resolver, updates) = answers(&[b]);
+                    $runtime::block_on(async {
+                        let client = $client::builder().resolver(resolver)
+                            .client_side_load_balancing(policy())
+                            .add_root_certificates(&[Certificate::from_der(cert.to_vec())])
+                            .timeout(Duration::from_secs(3)).build().unwrap();
+                        let get = || client.get("https://localhost/").unwrap().send();
+                        get().await.unwrap().bytes().await.unwrap();
+                        updates.published.recv().await.unwrap();
+                        updates.replace(&[b, a]).await;
+                        let response = with_tls_eof(get(), accepted, resume, ready(())).await.unwrap();
+                        assert_eq!(response.remote_addr(), Some(b));
+                        assert_eq!(response.text().await.unwrap(), "hello tls");
+                        assert_eq!(peer.connections(), 1);
+                        assert_eq!(peer.requests(), 2);
+                    }).unwrap();
+                }
+
+                #[test]
                 fn withdrawal_during_tls_reselects_before_a_one_shot_upload() {
                     let server = peers();
                     let (a, cert, first) = server.block_on(tls_h2_server());
@@ -657,7 +867,7 @@ macro_rules! dispatch_contract {
                     $runtime::block_on(async {
                         let client = $client::builder().resolver(resolver)
                             .client_side_load_balancing(policy())
-                            .add_root_certificates(&[aioduct::Certificate::from_der(cert.to_vec())])
+                            .add_root_certificates(&[Certificate::from_der(cert.to_vec())])
                             .pool_max_connections_per_key(1)
                             .pool_connection_wait_timeout(Duration::ZERO)
                             .timeout(Duration::from_secs(3)).build().unwrap();
@@ -686,11 +896,32 @@ macro_rules! dispatch_contract {
 
 mod contract {
     #[cfg(feature = "tokio")]
-    dispatch_contract!(tokio, TokioRuntime, TokioClient);
+    dispatch_contract!(
+        tokio,
+        TokioRuntime,
+        TokioClient,
+        tokio_rt,
+        SendMode,
+        ConnectorSend
+    );
     #[cfg(feature = "smol")]
-    dispatch_contract!(smol, SmolRuntime, SmolClient);
+    dispatch_contract!(
+        smol,
+        SmolRuntime,
+        SmolClient,
+        smol_rt,
+        SendMode,
+        ConnectorSend
+    );
     #[cfg(feature = "compio")]
-    dispatch_contract!(compio, CompioRuntime, CompioClient);
+    dispatch_contract!(
+        compio,
+        CompioRuntime,
+        CompioClient,
+        compio_rt,
+        LocalMode,
+        ConnectorLocal
+    );
 }
 
 #[cfg(all(feature = "rustls", feature = "http3", feature = "smol"))]

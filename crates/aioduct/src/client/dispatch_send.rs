@@ -316,7 +316,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
             owner.protocol = ProtocolHint::Auto;
             owner
         });
-        let tcp_reuse = match &auto_h1_owner {
+        let tcp_reuse = || match &auto_h1_owner {
             Some(owner) => TcpReuse::Http1Fallback(owner),
             None => TcpReuse::from(can_use_pooled_connection),
         };
@@ -337,7 +337,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                     if h3_dispatch_selected {
                         return self.core.pool.checkout_h3(&pool_key);
                     }
-                    self.core.pool.checkout_tcp(&pool_key, tcp_reuse)
+                    self.core.pool.checkout_tcp(&pool_key, tcp_reuse())
                 })
                 .flatten();
             observe_pool_lookup_result(
@@ -431,7 +431,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                     // the origin its normal priority before starting alias DNS.
                     if h3_dispatch_selected
                         && key.h3_endpoint.is_none()
-                        && let Some(conn) = self.core.pool.checkout_tcp(key, tcp_reuse)
+                        && let Some(conn) = self.core.pool.checkout_tcp(key, tcp_reuse())
                     {
                         deadline.check()?;
                         return Ok(Some(TcpAdmission::Reuse(conn)));
@@ -457,7 +457,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                 #[cfg(not(feature = "rustls"))]
                 let _ = (alternate, resolved);
                 if bounded || version_fallback {
-                    let lookup = if reuse { tcp_reuse } else { TcpReuse::Fresh };
+                    let lookup = if reuse { tcp_reuse() } else { TcpReuse::Fresh };
                     self.core
                         .pool
                         .acquire_tcp::<R>(key, lookup, deadline, attempt_observer)
@@ -522,7 +522,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                 connection_deadline.check()?;
                 let advertised = h3_alt_svc.is_some();
                 let admission = self
-                    .balanced_admission(&direct, &pool_key, reuse, &mut connection_deadline)
+                    .balanced_admission(&direct, &pool_key, reuse, &mut connection_deadline, None)
                     .await;
                 let result = match admission {
                     // The connect budget also runs while waiting for a QUIC slot.

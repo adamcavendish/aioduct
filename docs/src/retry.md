@@ -116,11 +116,14 @@ distinguishes a confirmed empty answer, expired stale addresses, failed
 readiness checks, isolation and an address-family mismatch.
 
 With [client-side load balancing](runtime.md#endpoint-discovery-and-client-side-load-balancing),
-TCP and QUIC address races and [automatic fallback to TCP](http3.md#endpoint-selection)
-before submission consume no HTTP retry attempts. A later retry follows the
-usual method, body and budget rules. A resolver without endpoint discovery
-returns `Unsupported`. The
-default classifier stops there and `stale-if-error` cannot hide that error.
+address races, [TCP handshake failover](request_dispatch.md#direct-endpoint-selection)
+and [automatic fallback to TCP](http3.md#endpoint-selection) before submission
+consume no HTTP retry attempts. Even with retries disabled, a one-shot POST
+can use another endpoint if setup fails before the body is handed to HTTP.
+Once submitted, the usual method, body and budget rules apply.
+
+A resolver without endpoint discovery returns `Unsupported`. The default
+classifier stops there and `stale-if-error` cannot hide that error.
 
 ## Custom Classifier
 

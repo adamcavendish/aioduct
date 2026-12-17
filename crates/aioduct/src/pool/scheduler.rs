@@ -18,7 +18,6 @@ use std::time::{Duration, Instant};
 
 use super::h2_exchange::ExchangeUnavailable;
 use super::{IdleConnection, PoolKey, PoolOrigin, ProxyRoute};
-use crate::AddressFamily;
 use crate::runtime::task_group::TaskGroup;
 use crate::runtime::transport::{DialTicket, DisposalReceipt};
 
@@ -34,10 +33,10 @@ mod tcp;
 #[cfg(any(feature = "rustls", test, feature = "__bench"))]
 pub(super) use cache::AliasCheckout;
 pub(super) use cache::{CacheCheckout, CacheMetadata, CachePolicy, CheckinResult, SpareDemand};
-pub(crate) use membership::MemberPublisher;
-pub(in crate::pool) use membership::PoolMember;
 pub(super) use membership::Recovery;
-use membership::{Candidates, Eligibility, Failure, FailureSource};
+pub(in crate::pool) use membership::{Balance, PoolMember};
+use membership::{Candidates, Eligibility, Failure, FailureSource, TcpOutcome};
+pub(crate) use membership::{MemberPublisher, TriedMembers};
 pub(super) use tcp::H1Offer;
 pub(crate) use tcp::{BalancedDial, DialCandidates};
 
@@ -117,6 +116,7 @@ pub(super) enum AcquireError {
     Withdrawn,
     Stale,
     IncompatibleFamily,
+    Exhausted,
     Isolated,
     QueueFull,
     Timeout,
@@ -241,7 +241,7 @@ impl<T> Assignment<T> {
 }
 
 struct Waiter<T> {
-    balance: Option<AddressFamily>,
+    balance: Option<Balance>,
     // Only a failed physical reservation warrants evicting a different member.
     needs_slot: bool,
     member: Option<PoolMember>,
@@ -1341,18 +1341,21 @@ impl<T> State<T> {
         let waiter = &self.waiters[&id];
         let key = waiter.key.clone();
         let member = waiter.member;
-        let balance = waiter.balance;
+        let balance = waiter.balance.clone();
         // Reconsider a family fallback before taking even same-member
         // credit. Both families may have become ready since the last poll.
-        let fallback = balance.zip(member).is_some_and(|(family, selected)| {
-            self.members.is_fallback_dial(&key, selected, family, now)
-        });
+        let fallback = balance
+            .as_ref()
+            .zip(member)
+            .is_some_and(|(filter, selected)| {
+                self.members.is_fallback_dial(&key, selected, filter, now)
+            });
         let warm = |state: &mut Self, effects: &mut Effects<T>| {
             let target = state
                 .select_member(
                     &key,
                     capacity,
-                    balance?,
+                    balance.as_ref()?,
                     Candidates::Warm {
                         auto_h1: None,
                         exclude: None,
@@ -1390,7 +1393,7 @@ impl<T> State<T> {
         };
         self.retire(dial, effects);
         if target != member {
-            self.members.advance(&key, balance, target);
+            self.members.advance(&key, balance.as_ref(), target);
         }
         self.update_waiter(
             id,
@@ -1498,12 +1501,12 @@ impl<T> State<T> {
                     let waiter = &self.waiters[&id];
                     let key = waiter.key.clone();
                     let reuse = waiter.reuse;
-                    let balance = waiter.balance;
-                    let member = if let Some(family) = balance {
+                    let balance = waiter.balance.clone();
+                    let member = if let Some(filter) = &balance {
                         let Ok(selected) = self.select_member(
                             &key,
                             &capacity,
-                            family,
+                            filter,
                             Candidates::for_request(reuse, None),
                             Some(id),
                             now,
@@ -1535,7 +1538,7 @@ impl<T> State<T> {
                                 blocked_reuse.contains(&(hint, ReuseTarget::Exact(member)))
                             }));
                     if result.is_ok() {
-                        self.members.advance(&key, balance, member);
+                        self.members.advance(&key, balance.as_ref(), member);
                     } else if reuse && key.allows_multiplex() {
                         let target = if managed_h3 && balance.is_some() {
                             ReuseTarget::BalancedH3
@@ -1615,7 +1618,7 @@ pub(super) enum Acquired<T> {
 }
 
 pub(super) struct Acquire<T> {
-    pub(super) balance: Option<AddressFamily>,
+    pub(super) balance: Option<Balance>,
     pub(super) member: Option<PoolMember>,
     pub(super) member_until: Option<Instant>,
     pool: Weak<Mutex<State<T>>>,
@@ -1791,7 +1794,9 @@ impl<T> Acquire<T> {
                     state.schedule(sample(), effects);
                     return ControlFlow::Continue(());
                 }
-                state.members.advance(&self.key, self.balance, self.member);
+                state
+                    .members
+                    .advance(&self.key, self.balance.as_ref(), self.member);
                 Poll::Ready(Ok(state.claim(&self.pool, assignment, None)))
             } else if joining && !self.join_recovery {
                 Poll::Ready(Err(AcquireError::Isolated))
@@ -1821,7 +1826,7 @@ impl<T> Acquire<T> {
                     state.waiters.insert(
                         id,
                         Waiter {
-                            balance: self.balance,
+                            balance: self.balance.clone(),
                             needs_slot,
                             member: self.member,
                             h1_peer: None,

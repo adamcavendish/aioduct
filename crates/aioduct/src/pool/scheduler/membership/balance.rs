@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasher;
 use std::time::Instant;
 
-use super::{Eligibility, Permit, PoolMember, PoolMembership, View};
+use super::{Balance, Eligibility, Permit, PoolMember, PoolMembership, View};
 use crate::AddressFamily;
 use crate::pool::h2_exchange::ExchangeUnavailable;
 use crate::pool::scheduler::cache::recycle_queue;
@@ -66,15 +66,35 @@ pub(super) struct Slot {
 }
 
 impl View {
-    pub(super) fn unavailable(&self, family: AddressFamily, now: Instant) -> AcquireError {
+    pub(super) fn unavailable(
+        &self,
+        key: &PoolKey,
+        balance: &Balance,
+        now: Instant,
+    ) -> AcquireError {
         let mut unavailable = AcquireError::Stale;
-        for (member, permit) in &self.permits {
-            if permit.valid(now) {
-                if member.compatible(family) {
-                    return AcquireError::Isolated;
-                }
-                unavailable = AcquireError::IncompatibleFamily;
+        for (&member, permit) in &self.permits {
+            if !permit.valid(now) {
+                continue;
             }
+            if !member.compatible(balance.family) {
+                if unavailable == AcquireError::Stale {
+                    unavailable = AcquireError::IncompatibleFamily;
+                }
+                continue;
+            }
+            // Only a usable generation skipped by this acquisition can
+            // restore its previous error. A real cooldown takes precedence
+            // when no such generation remains in the current DNS view.
+            if !balance.tried.allows(member)
+                && matches!(
+                    permit.eligibility(key, now),
+                    Eligibility::Ready | Eligibility::Due(_)
+                )
+            {
+                return AcquireError::Exhausted;
+            }
+            unavailable = AcquireError::Isolated;
         }
         unavailable
     }
@@ -130,13 +150,15 @@ impl PoolMembership {
         &self,
         key: &PoolKey,
         member: PoolMember,
-        family: AddressFamily,
+        balance: &Balance,
         now: Instant,
     ) -> bool {
+        let family = balance.family;
         member.is_fallback(family)
             && self.view(key).is_some_and(|view| {
                 view.permits.iter().any(|(other, permit)| {
-                    !other.is_fallback(family)
+                    balance.allows(*other)
+                        && !other.is_fallback(family)
                         && permit.valid(now)
                         && permit.eligibility(key, now) == Eligibility::Ready
                 })
@@ -158,7 +180,7 @@ impl PoolMembership {
     pub(in crate::pool::scheduler) fn advance(
         &mut self,
         key: &PoolKey,
-        balance: Option<AddressFamily>,
+        balance: Option<&Balance>,
         member: Option<PoolMember>,
     ) {
         if balance.is_some()
@@ -388,12 +410,13 @@ impl<T> State<T> {
         &mut self,
         key: &PoolKey,
         capacity: &CapacityKey,
-        family: AddressFamily,
+        balance: &Balance,
         candidates: Candidates<'_>,
         ticket: Option<WaiterId>,
         now: Instant,
     ) -> Result<PoolMember, AcquireError> {
         let reuse = candidates != Candidates::Fresh;
+        let family = balance.family;
         let free = self.has_physical_capacity(capacity);
         self.mark_available(key, candidates, ticket, now)?;
         let h2 = reuse && key.allows_tcp_h2();
@@ -402,7 +425,7 @@ impl<T> State<T> {
         let valid = view
             .permits
             .iter()
-            .filter(|(member, permit)| member.compatible(family) && permit.valid(now));
+            .filter(|(member, permit)| balance.allows(**member) && permit.valid(now));
         let mut warm_count = 0;
         let mut has_preferred = false;
         let mut recovering = None;
@@ -491,6 +514,6 @@ impl<T> State<T> {
             })
             .map(|(member, _)| member)
             .or(recovering.filter(|_| !warm_only))
-            .ok_or_else(|| view.unavailable(family, now))
+            .ok_or_else(|| view.unavailable(key, balance, now))
     }
 }

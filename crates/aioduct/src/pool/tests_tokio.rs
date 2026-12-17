@@ -101,7 +101,6 @@ async fn version_fallback_rechecks_h1_returned_between_lookup_and_admission() {
         protocol: ProtocolHint::Http1,
         ..auto.clone()
     };
-    let reuse = TcpReuse::Http1Fallback(&auto);
     for wait in [Duration::ZERO, Duration::from_secs(1)] {
         let client = crate::HttpEngine::<TokioRuntime, TcpConnector>::builder()
             .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
@@ -111,7 +110,10 @@ async fn version_fallback_rechecks_h1_returned_between_lookup_and_admission() {
             .unwrap();
         let pool = &client.core.pool;
         let response = client.get(&url).unwrap().send().await.unwrap();
-        assert!(pool.checkout_tcp(&h1, reuse).is_none());
+        assert!(
+            pool.checkout_tcp(&h1, TcpReuse::Http1Fallback(&auto))
+                .is_none()
+        );
         response.bytes().await.unwrap();
         tokio::time::timeout(Duration::from_secs(2), async {
             while pool.snapshot().reusable_connections != 1 {
@@ -123,7 +125,7 @@ async fn version_fallback_rechecks_h1_returned_between_lookup_and_admission() {
         let admitted = pool
             .acquire_tcp::<TokioRuntime>(
                 &h1,
-                reuse,
+                TcpReuse::Http1Fallback(&auto),
                 &mut crate::client::AttemptTimeouts::default().start_connection(),
                 None,
             )

@@ -775,11 +775,20 @@ fn context_message(
 /// the outer socket error kind. Both Box and Arc forward past their payload.
 #[cfg(all(not(target_arch = "wasm32"), feature = "rustls"))]
 pub(crate) fn io_error_contains<E: Error + 'static>(error: &io::Error) -> bool {
+    io_error_payload::<E>(error).is_some()
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "rustls"))]
+pub(crate) fn io_error_payload<E: Error + 'static>(error: &io::Error) -> Option<&E> {
     // io::Error::source skips the immediate payload, even in nested wrappers.
     let mut cause = error.get_ref().map(|inner| inner as &dyn Error);
     while let Some(err) = cause {
-        if err.is::<E>() || err.is::<Box<E>>() || err.is::<Arc<E>>() {
-            return true;
+        if let Some(payload) = err
+            .downcast_ref::<E>()
+            .or_else(|| err.downcast_ref::<Box<E>>().map(Box::as_ref))
+            .or_else(|| err.downcast_ref::<Arc<E>>().map(Arc::as_ref))
+        {
+            return Some(payload);
         }
         // Arc::source forwards past the erased payload, including a
         // terminal protocol error with no source of its own.
@@ -796,7 +805,7 @@ pub(crate) fn io_error_contains<E: Error + 'static>(error: &io::Error) -> bool {
             None => err.source(),
         };
     }
-    false
+    None
 }
 
 #[cfg(not(target_arch = "wasm32"))]

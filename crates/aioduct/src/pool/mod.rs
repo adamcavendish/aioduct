@@ -10,7 +10,7 @@ use h2_exchange::ExchangeBudget;
 #[cfg(all(feature = "http3", feature = "rustls"))]
 pub(crate) use h2_exchange::H3Lease;
 pub(crate) use h2_exchange::{H2Body, H2Response};
-pub(crate) use tcp_wait::{TcpAdmission, TcpReuse};
+pub(crate) use tcp_wait::{TcpAdmission, TcpFailover, TcpReuse};
 
 // TCP dispatch and exclusive H1 handoff share the same physical records.
 mod scheduler;

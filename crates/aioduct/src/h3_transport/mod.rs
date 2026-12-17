@@ -460,7 +460,7 @@ pub(crate) async fn connect_h3_addrs<R: RuntimePoll>(
     };
     if let Some(result) = result {
         let mut pooled = result
-            .inspect_err(|error| dials.setup_failed(id, error))
+            .inspect_err(|error| dials.quic_setup_failed(id, error))
             .map_err(|error| error.with_remote_addr(addr))?;
         if route_lost() {
             return Ok(None);

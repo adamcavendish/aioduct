@@ -109,10 +109,25 @@ the address immediately and returns the original error to that request.
 A shorter request or first-byte deadline, cancellation, pool contention,
 GOAWAY and HTTP response status codes do not count as setup failures.
 
+For [TCP handshake failover](request_dispatch.md#direct-endpoint-selection),
+the pool releases the failed candidate's provisional request load and waits
+for that connection's I/O and tasks to finish. This wait uses the remaining
+acquisition budget even with zero pool wait or a spare physical slot.
+Unconfirmed disposal stops failover. Once disposal is confirmed, the request
+re-enters normal admission with the current endpoint list. It can reuse a
+warm connection or dial a new address, subject to the same FIFO, waiter
+limit and physical cap as other arrivals.
+
 Isolation stops new claims and drains cached connections. Already claimed
 requests can finish. Physical slots remain charged through disposal.
 When every eligible address is cooling down, the pool returns
-`NoAvailableEndpoints` with `NoEndpointsReason::AllIsolated`.
+`NoAvailableEndpoints` with `NoEndpointsReason::AllIsolated`, including
+when the pool rechecks membership after a setup failure. If eligible
+addresses remain but this acquisition has already exhausted them, it
+returns the setup error with the peer address. If DNS withdrawal used
+the last permitted redial without a socket failure, the request gets
+an I/O error of kind `AddrNotAvailable`. The endpoint remains eligible
+for later requests.
 
 After 250 ms, a request can try a fresh connection. A failed recovery extends
 the next cooldown to 500 ms, then 1 s, 2 s, 4 s and finally 5 s. Successful
