@@ -946,7 +946,7 @@ pub(crate) mod sealed {
                 AioductError,
             >,
         > {
-            request.send_send_inner()
+            request.send_inner(None)
         }
     }
 
@@ -973,7 +973,7 @@ pub(crate) mod sealed {
                 AioductError,
             >,
         > {
-            request.send_local_inner()
+            request.send_inner(None)
         }
     }
 

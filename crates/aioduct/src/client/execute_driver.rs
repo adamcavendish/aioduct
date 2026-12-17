@@ -1,18 +1,18 @@
+use std::future::Future;
 use std::net::SocketAddr;
-use std::sync::Mutex;
 use std::time::Duration;
 
-use http::{HeaderMap, Method, Request, Uri, Version};
+use bytes::Bytes;
+use http::{Request, Uri};
 
-use crate::body::RequestBody;
 use crate::error::AioductError;
-use crate::mode::{BoxRuntimeBody, ExecutionMode, LocalMode};
+use crate::mode::{BoxRuntimeBody, ExecutionMode, LocalMode, SendMode};
 use crate::observer::{
     AttemptObserver, CleanupState, Observer, RequestAttemptCounter, ResponseDisposition,
     ResponseInfo, ResponseSource,
 };
 use crate::pool::ProtocolHint;
-use crate::response::Response;
+use crate::response::{Response, ResponseBody};
 use crate::runtime::{ConnectorLocal, ConnectorSend, RuntimeCompletion, RuntimeLocal, RuntimePoll};
 use crate::timeout::WriteTimeoutBody;
 
@@ -20,9 +20,7 @@ use super::execute_machine::{
     DiscardBodyAction, ExecuteAction, ExecuteEvent, ExecuteInput, ExecuteMachine, ExecuteMode,
     FinishObservation, PreparedBody, PreparedDispatch,
 };
-use super::{
-    AttemptTimeouts, FinalizedRequestState, HttpEngineLocal, HttpEngineSend, PendingResponse,
-};
+use super::{AttemptTimeouts, BodyReplayability, HttpEngine, PendingResponse};
 
 fn box_prepared_body<R: RuntimeCompletion, M: BoxRuntimeBody<R>>(
     body: PreparedBody<M>,
@@ -135,153 +133,96 @@ fn emit_finish_observation<M: ExecutionMode>(
     }
 }
 
-// ── SendMode (RuntimePoll + ConnectorSend) ───────────────────────────────────
+pub(crate) struct SingleDispatchContext<'a> {
+    current_uri: &'a Uri,
+    protocol_hint: ProtocolHint,
+    replay_bytes_for_stale: Option<Bytes>,
+    timeouts: AttemptTimeouts,
+    write_timeout: Option<Duration>,
+    force_addr: Option<SocketAddr>,
+    body_replayability: BodyReplayability,
+    attempt_observer: Option<&'a AttemptObserver>,
+}
 
-impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn execute_send(
-        &self,
-        method: Method,
-        original_uri: Uri,
-        headers: HeaderMap,
-        body: Option<RequestBody>,
-        version: Option<Version>,
-        timeouts: AttemptTimeouts,
-        write_timeout: Option<Duration>,
-        read_timeout: Option<Duration>,
-        no_decompression: bool,
-        bypass_cache: bool,
-        force_addr: Option<SocketAddr>,
-        protocol_hint: ProtocolHint,
-        automatic_content_digest: bool,
-        original_fragment: Option<String>,
-        finalized_request: Option<&Mutex<FinalizedRequestState>>,
-        counter: Option<&RequestAttemptCounter>,
-        attempt_observer: Option<&AttemptObserver>,
-    ) -> Result<PendingResponse, AioductError> {
-        let mut machine = ExecuteMachine::new(
-            &self.core,
-            ExecuteInput {
-                method,
-                original_uri,
-                headers,
-                body,
-                version,
-                timeouts,
-                read_timeout,
-                no_decompression,
-                bypass_cache,
-                force_addr,
-                protocol_hint,
-                automatic_content_digest,
-                original_fragment,
-                finalized_request,
-            },
-            ExecuteMode::Send,
-        );
-        let mut event = ExecuteEvent::Start;
+/// Mode-specific dispatch seam for [`HttpEngine::execute`], keeping
+/// `SendMode` auto-`Send` and `LocalMode` `!Send`-compatible.
+pub(crate) trait ExecuteDriverMode<R: RuntimeCompletion, C, O: Observer>:
+    BoxRuntimeBody<R>
+{
+    const EXECUTE_MODE: ExecuteMode;
 
-        loop {
-            match machine.step(event) {
-                ExecuteAction::SignRequest(action) => {
-                    let result = action
-                        .deadline
-                        .unwrap_or_else(|| timeouts.no_recovery_deadline())
-                        .before_dispatch(action.signature.sign_send())
-                        .await
-                        .flatten();
-                    event = ExecuteEvent::Signed(result);
-                }
-                ExecuteAction::Dispatch(PreparedDispatch {
-                    request,
-                    protocol_hint,
-                    replay_bytes_for_stale,
-                    force_addr,
-                    body_replayability,
-                }) => {
-                    let mut request =
-                        request.map(|body| box_prepared_body::<R, _>(body, write_timeout));
-                    attach_attempt_extensions(&mut request, counter, attempt_observer);
-                    let result = self
-                        .execute_single_with_hint_send(
-                            request,
-                            machine.current_uri(),
-                            protocol_hint,
-                            replay_bytes_for_stale,
-                            timeouts,
-                            write_timeout,
-                            None,
-                            force_addr,
-                            true,
-                            body_replayability,
-                            attempt_observer,
-                        )
-                        .await;
-                    event = ExecuteEvent::Dispatched(result);
-                }
-                ExecuteAction::DiscardBody(action) => {
-                    let result =
-                        discard_body_observed(*action, timeouts, counter, attempt_observer).await;
-                    event = ExecuteEvent::BodyDiscarded(result);
-                }
-                ExecuteAction::Finish {
-                    result,
-                    observation,
-                } => {
-                    if let Some(observation) = observation {
-                        emit_finish_observation(&result, observation, counter, attempt_observer);
-                    }
-                    return result;
-                }
-            }
-        }
+    fn dispatch_single<'a>(
+        engine: &'a HttpEngine<R, C, O, Self>,
+        request: Request<Self::BoxBody>,
+        context: SingleDispatchContext<'a>,
+    ) -> impl Future<Output = Result<Response<ResponseBody<Self>>, AioductError>>;
+}
+
+impl<R: RuntimePoll, C: ConnectorSend, O: Observer> ExecuteDriverMode<R, C, O> for SendMode {
+    const EXECUTE_MODE: ExecuteMode = ExecuteMode::Send;
+
+    #[inline]
+    fn dispatch_single<'a>(
+        engine: &'a HttpEngine<R, C, O, Self>,
+        request: Request<Self::BoxBody>,
+        context: SingleDispatchContext<'a>,
+    ) -> impl Future<Output = Result<Response<ResponseBody<Self>>, AioductError>> {
+        engine.execute_single_with_hint_send(
+            request,
+            context.current_uri,
+            context.protocol_hint,
+            context.replay_bytes_for_stale,
+            context.timeouts,
+            context.write_timeout,
+            None,
+            context.force_addr,
+            /* sign_stale_retries */ true,
+            context.body_replayability,
+            context.attempt_observer,
+        )
     }
 }
 
-// ── LocalMode (RuntimeLocal + ConnectorLocal) ────────────────────────────────
+impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> ExecuteDriverMode<R, C, O>
+    for LocalMode
+{
+    const EXECUTE_MODE: ExecuteMode = ExecuteMode::Local;
 
-impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> HttpEngineLocal<R, C, O> {
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn execute_local(
+    #[inline]
+    fn dispatch_single<'a>(
+        engine: &'a HttpEngine<R, C, O, Self>,
+        request: Request<Self::BoxBody>,
+        context: SingleDispatchContext<'a>,
+    ) -> impl Future<Output = Result<Response<ResponseBody<Self>>, AioductError>> {
+        engine.execute_single_local(
+            request,
+            context.current_uri,
+            context.replay_bytes_for_stale,
+            context.timeouts,
+            context.write_timeout,
+            None,
+            context.force_addr,
+            context.protocol_hint,
+            /* sign_stale_retries */ true,
+            context.body_replayability,
+            context.attempt_observer,
+        )
+    }
+}
+
+impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O, M> {
+    pub(crate) async fn execute(
         &self,
-        method: Method,
-        original_uri: Uri,
-        headers: HeaderMap,
-        body: Option<RequestBody<LocalMode>>,
-        version: Option<Version>,
-        timeouts: AttemptTimeouts,
+        input: ExecuteInput<'_, M>,
         write_timeout: Option<Duration>,
-        read_timeout: Option<Duration>,
-        no_decompression: bool,
-        bypass_cache: bool,
-        force_addr: Option<SocketAddr>,
-        protocol_hint: ProtocolHint,
-        automatic_content_digest: bool,
-        original_fragment: Option<String>,
-        finalized_request: Option<&Mutex<FinalizedRequestState>>,
         counter: Option<&RequestAttemptCounter>,
         attempt_observer: Option<&AttemptObserver>,
-    ) -> Result<PendingResponse<LocalMode>, AioductError> {
-        let mut machine = ExecuteMachine::<_, LocalMode>::new(
-            &self.core,
-            ExecuteInput {
-                method,
-                original_uri,
-                headers,
-                body,
-                version,
-                timeouts,
-                read_timeout,
-                no_decompression,
-                bypass_cache,
-                force_addr,
-                protocol_hint,
-                automatic_content_digest,
-                original_fragment,
-                finalized_request,
-            },
-            ExecuteMode::Local,
-        );
+    ) -> Result<PendingResponse<M>, AioductError>
+    where
+        M: ExecuteDriverMode<R, C, O>,
+    {
+        let timeouts = input.timeouts;
+        let mut machine = ExecuteMachine::<_, M>::new(&self.core, input, M::EXECUTE_MODE);
         let mut event = ExecuteEvent::Start;
 
         loop {
@@ -290,7 +231,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> HttpEngineLocal<R,
                     let result = action
                         .deadline
                         .unwrap_or_else(|| timeouts.no_recovery_deadline())
-                        .before_dispatch(action.signature.sign_local())
+                        .before_dispatch(action.signature.sign_for_mode::<M>())
                         .await
                         .flatten();
                     event = ExecuteEvent::Signed(result);
@@ -303,23 +244,23 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> HttpEngineLocal<R,
                     body_replayability,
                 }) => {
                     let mut request =
-                        request.map(|body| box_prepared_body::<R, _>(body, write_timeout));
+                        request.map(|body| box_prepared_body::<R, M>(body, write_timeout));
                     attach_attempt_extensions(&mut request, counter, attempt_observer);
-                    let result = self
-                        .execute_single_local(
-                            request,
-                            machine.current_uri(),
+                    let result = M::dispatch_single(
+                        self,
+                        request,
+                        SingleDispatchContext {
+                            current_uri: machine.current_uri(),
+                            protocol_hint,
                             replay_bytes_for_stale,
                             timeouts,
                             write_timeout,
-                            None,
                             force_addr,
-                            protocol_hint,
-                            true,
                             body_replayability,
                             attempt_observer,
-                        )
-                        .await;
+                        },
+                    )
+                    .await;
                     event = ExecuteEvent::Dispatched(result);
                 }
                 ExecuteAction::DiscardBody(action) => {
@@ -343,33 +284,50 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> HttpEngineLocal<R,
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::collections::VecDeque;
     use std::future::Future;
+    use std::io;
+    use std::net::SocketAddr;
     use std::pin::{Pin, pin};
+    use std::rc::Rc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::task::{Context, Poll, Waker};
     use std::time::Duration;
 
     use bytes::Bytes;
+    use http::header::{CACHE_CONTROL, ETAG, HeaderMap};
     use http::{Method, Request, StatusCode, Uri};
     use http_body::{Body, Frame};
     use http_body_util::{BodyExt, Full};
+    use hyper::rt::{Read, ReadBufCursor, Write};
 
-    use crate::body::{StreamingBody, box_send_body};
+    use crate::body::{BoxBodyLocal, BoxBodySend, StreamingBody, box_send_body};
+    use crate::cache::HttpCache;
+    use crate::client::{BodyReplayability, ExecuteInput, HttpEngine, HttpEngineBuilder};
     use crate::error::AioductError;
-    use crate::mode::{ExecutionMode, LocalMode, SendMode};
-    use crate::observer::{
-        AttemptEvent, AttemptObserver, CleanupState, Interest, NoopConnectionObservation, Observer,
-        RequestAttemptCounter, RequestInfo, RequestObservation, RequestObservationHandle,
-        ResponseDisposition, ResponseSource,
+    use crate::message_signatures::{
+        MessageSignatureBase, MessageSignatureComponent, MessageSignatureConfig,
     };
+    use crate::mode::{EngineMode, ExecutionMode, LocalMode, SendMode};
+    use crate::observer::{
+        AttemptEvent, AttemptObserver, CleanupState, Interest, NoopConnectionObservation,
+        NoopObserver, Observer, RequestAttemptCounter, RequestInfo, RequestObservation,
+        RequestObservationHandle, ResponseDisposition, ResponseSource,
+    };
+    use crate::pool::ProtocolHint;
     use crate::response::{Response, ResponseBody};
     use crate::runtime::fake::{FakeLocalRuntime, FakeRuntime};
+    use crate::runtime::{
+        ConnectorLocal, ConnectorSend, RuntimeCompletion, RuntimeLocal, RuntimePoll, SocketConfig,
+        TransportLifetime,
+    };
 
     use super::{
-        AttemptTimeouts, DiscardBodyAction, FinishObservation, PendingResponse, PreparedBody,
-        attach_attempt_extensions, box_prepared_body, discard_body_observed,
-        emit_finish_observation,
+        AttemptTimeouts, DiscardBodyAction, ExecuteDriverMode, FinishObservation, PendingResponse,
+        PreparedBody, SingleDispatchContext, attach_attempt_extensions, box_prepared_body,
+        discard_body_observed, emit_finish_observation,
     };
 
     struct ExecuteRecorder {
@@ -1094,6 +1052,434 @@ mod tests {
                 Poll::Ready(Some(Err(AioductError::WriteTimeout)))
             ));
             assert_eq!(rt.pending_timers(), 0);
+        });
+    }
+
+    struct StubStream;
+
+    impl Read for StubStream {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: ReadBufCursor<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl Write for StubStream {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl SocketConfig for StubStream {
+        fn set_keepalive(
+            &self,
+            _time: Duration,
+            _interval: Option<Duration>,
+            _retries: Option<u32>,
+        ) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[derive(Clone)]
+    struct FailingConnector {
+        dials: Arc<Mutex<Vec<SocketAddr>>>,
+    }
+
+    impl FailingConnector {
+        fn new() -> (Self, Arc<Mutex<Vec<SocketAddr>>>) {
+            let dials = Arc::new(Mutex::new(Vec::new()));
+            (
+                Self {
+                    dials: dials.clone(),
+                },
+                dials,
+            )
+        }
+
+        async fn connect_impl(
+            &self,
+            addr: SocketAddr,
+            lifetime: TransportLifetime,
+        ) -> io::Result<StubStream> {
+            self.dials.lock().unwrap().push(addr);
+            // Disposal succeeded cleanly; report the connect error separately.
+            lifetime.finish(Ok(()));
+            Err(io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                "stub refused",
+            ))
+        }
+    }
+
+    impl ConnectorSend for FailingConnector {
+        type Stream = StubStream;
+
+        async fn connect(
+            &self,
+            addr: SocketAddr,
+            lifetime: TransportLifetime,
+        ) -> io::Result<Self::Stream> {
+            self.connect_impl(addr, lifetime).await
+        }
+    }
+
+    impl ConnectorLocal for FailingConnector {
+        type Stream = StubStream;
+
+        async fn connect(
+            &self,
+            addr: SocketAddr,
+            lifetime: TransportLifetime,
+        ) -> io::Result<Self::Stream> {
+            self.connect_impl(addr, lifetime).await
+        }
+    }
+
+    fn build_test_engine<R, C, O: Observer, M>(
+        builder: HttpEngineBuilder<R, C, O, M>,
+    ) -> HttpEngine<R, C, O, M>
+    where
+        M: EngineMode<R, C, O>,
+    {
+        #[cfg(feature = "rustls")]
+        let builder = builder.danger_accept_invalid_certs();
+        builder.build().unwrap()
+    }
+
+    fn base_execute_input<M: ExecutionMode>(
+        uri: &str,
+        force_addr: Option<SocketAddr>,
+    ) -> ExecuteInput<'static, M> {
+        ExecuteInput {
+            method: Method::GET,
+            original_uri: uri.parse().unwrap(),
+            headers: HeaderMap::new(),
+            body: None,
+            version: None,
+            timeouts: AttemptTimeouts::default(),
+            read_timeout: None,
+            no_decompression: false,
+            bypass_cache: false,
+            force_addr,
+            protocol_hint: ProtocolHint::Http1,
+            automatic_content_digest: false,
+            original_fragment: None,
+            finalized_request: None,
+        }
+    }
+
+    #[test]
+    fn unified_execute_driver_preserves_send_and_accepts_local_modes() {
+        fn assert_send<F: Future + Send>(_fut: F) {}
+        fn assert_future<F: Future>(_fut: F) {}
+
+        #[allow(dead_code)]
+        fn check_send_mode<R: RuntimePoll, C: ConnectorSend, O: Observer>(
+            engine: &HttpEngine<R, C, O, SendMode>,
+            input: ExecuteInput<'_, SendMode>,
+            request: Request<BoxBodySend>,
+            current_uri: &Uri,
+            counter: Option<&RequestAttemptCounter>,
+            observer: Option<&AttemptObserver>,
+        ) {
+            assert_send(engine.execute(input, None, counter, observer));
+            assert_send(<SendMode as ExecuteDriverMode<R, C, O>>::dispatch_single(
+                engine,
+                request,
+                SingleDispatchContext {
+                    current_uri,
+                    protocol_hint: ProtocolHint::Http1,
+                    replay_bytes_for_stale: None,
+                    timeouts: AttemptTimeouts::default(),
+                    write_timeout: None,
+                    force_addr: None,
+                    body_replayability: BodyReplayability::Empty,
+                    attempt_observer: observer,
+                },
+            ));
+        }
+
+        #[allow(dead_code)]
+        fn check_local_mode<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer>(
+            engine: &HttpEngine<R, C, O, LocalMode>,
+            input: ExecuteInput<'_, LocalMode>,
+            request: Request<BoxBodyLocal>,
+            current_uri: &Uri,
+            counter: Option<&RequestAttemptCounter>,
+            observer: Option<&AttemptObserver>,
+        ) {
+            assert_future(engine.execute(input, None, counter, observer));
+            assert_future(<LocalMode as ExecuteDriverMode<R, C, O>>::dispatch_single(
+                engine,
+                request,
+                SingleDispatchContext {
+                    current_uri,
+                    protocol_hint: ProtocolHint::Http1,
+                    replay_bytes_for_stale: None,
+                    timeouts: AttemptTimeouts::default(),
+                    write_timeout: None,
+                    force_addr: None,
+                    body_replayability: BodyReplayability::Empty,
+                    attempt_observer: observer,
+                },
+            ));
+        }
+    }
+
+    #[test]
+    fn execute_https_only_rejects_http_without_dialing_in_send_and_local_modes() {
+        async fn run<R, M>()
+        where
+            R: RuntimeCompletion,
+            M: ExecuteDriverMode<R, FailingConnector, NoopObserver>
+                + EngineMode<R, FailingConnector, NoopObserver>,
+        {
+            let (connector, dials) = FailingConnector::new();
+            let engine =
+                build_test_engine(HttpEngineBuilder::<R, _, _, M>::new(connector).https_only(true));
+            let err = engine
+                .execute(
+                    base_execute_input("http://example.test/path", None),
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(err, AioductError::HttpsOnly(ref s) if s == "http"));
+            assert!(dials.lock().unwrap().is_empty());
+        }
+
+        FakeRuntime::enter(|rt| rt.block_on(run::<FakeRuntime, SendMode>()));
+        FakeLocalRuntime::enter(|rt| rt.block_on(run::<FakeLocalRuntime, LocalMode>()));
+    }
+
+    #[test]
+    fn execute_drives_async_message_signing_and_dispatch_for_send_and_local_modes() {
+        let forced: SocketAddr = "192.0.2.42:80".parse().unwrap();
+        let sign_config = || {
+            MessageSignatureConfig::new("sig1")
+                .unwrap()
+                .component(MessageSignatureComponent::method())
+        };
+
+        // 1. Yielding async signer succeeds across a virtual timer, then dispatches.
+        FakeRuntime::enter(|rt| {
+            let (connector, dials) = FailingConnector::new();
+            let sign_calls = Arc::new(AtomicUsize::new(0));
+            let sign_calls_ref = sign_calls.clone();
+            let engine = build_test_engine(
+                HttpEngineBuilder::<FakeRuntime, _, _, SendMode>::new(connector)
+                    .message_signature_async(sign_config(), move |_base: MessageSignatureBase| {
+                        let sign_calls = sign_calls_ref.clone();
+                        async move {
+                            FakeRuntime::sleep(Duration::from_millis(10)).await;
+                            sign_calls.fetch_add(1, Ordering::Relaxed);
+                            Ok(vec![0xAB, 0xCD])
+                        }
+                    }),
+            );
+            let (handle, events) = make_observation();
+            let counter = handle.attempt_counter().unwrap();
+            let observer = handle.attempt_observer().unwrap();
+
+            let mut fut = pin!(engine.execute(
+                base_execute_input("http://example.test/signed", Some(forced)),
+                None,
+                Some(&counter),
+                Some(&observer),
+            ));
+            assert!(poll_once(fut.as_mut()).is_pending());
+            assert_eq!(rt.pending_timers(), 1);
+            assert!(dials.lock().unwrap().is_empty());
+            rt.advance(Duration::from_millis(10));
+            let err = rt.block_on(fut).unwrap_err();
+            assert!(err.is_connect(), "expected connect error, got {err:?}");
+            assert_eq!(rt.elapsed(), Duration::from_millis(10));
+            assert_eq!(sign_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(*dials.lock().unwrap(), vec![forced]);
+            assert_eq!(*events.lock().unwrap(), vec!["failed:1"]);
+            assert_eq!(rt.pending_timers(), 0);
+        });
+
+        FakeLocalRuntime::enter(|rt| {
+            let (connector, dials) = FailingConnector::new();
+            let sign_calls = Arc::new(AtomicUsize::new(0));
+            let sign_calls_ref = sign_calls.clone();
+            let engine = build_test_engine(
+                HttpEngineBuilder::<FakeLocalRuntime, _, _, LocalMode>::new(connector)
+                    .message_signature_async(sign_config(), move |_base: MessageSignatureBase| {
+                        let sign_calls = sign_calls_ref.clone();
+                        // Hold a !Send Rc across an .await point to pin local-only signing.
+                        let local_marker = Rc::new(Cell::new(0_usize));
+                        async move {
+                            FakeLocalRuntime::sleep(Duration::from_millis(10)).await;
+                            local_marker.set(local_marker.get() + 1);
+                            sign_calls.fetch_add(local_marker.get(), Ordering::Relaxed);
+                            Ok(vec![0xEF, 0x01])
+                        }
+                    }),
+            );
+            let (handle, events) = make_observation();
+            let counter = handle.attempt_counter().unwrap();
+            let observer = handle.attempt_observer().unwrap();
+
+            let mut fut = pin!(engine.execute(
+                base_execute_input("http://example.test/signed", Some(forced)),
+                None,
+                Some(&counter),
+                Some(&observer),
+            ));
+            assert!(poll_once(fut.as_mut()).is_pending());
+            assert_eq!(rt.pending_timers(), 1);
+            assert!(dials.lock().unwrap().is_empty());
+            rt.advance(Duration::from_millis(10));
+            let err = rt.block_on(fut).unwrap_err();
+            assert!(err.is_connect(), "expected connect error, got {err:?}");
+            assert_eq!(rt.elapsed(), Duration::from_millis(10));
+            assert_eq!(sign_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(*dials.lock().unwrap(), vec![forced]);
+            assert_eq!(*events.lock().unwrap(), vec!["failed:1"]);
+            assert_eq!(rt.pending_timers(), 0);
+        });
+
+        // 2. Signer failure aborts before dispatch_single with zero dials and no attempt failure.
+        FakeRuntime::enter(|rt| {
+            rt.block_on(async {
+                let (connector, dials) = FailingConnector::new();
+                let engine = build_test_engine(
+                    HttpEngineBuilder::<FakeRuntime, _, _, SendMode>::new(connector)
+                        .message_signature_async(
+                            sign_config(),
+                            |_base: MessageSignatureBase| async {
+                                Err(AioductError::Other("signer failed".into()))
+                            },
+                        ),
+                );
+                let (handle, events) = make_observation();
+                let counter = handle.attempt_counter().unwrap();
+                let observer = handle.attempt_observer().unwrap();
+
+                let err = engine
+                    .execute(
+                        base_execute_input("http://example.test/sign-err", Some(forced)),
+                        None,
+                        Some(&counter),
+                        Some(&observer),
+                    )
+                    .await
+                    .unwrap_err();
+                assert!(err.to_string().contains("signer failed"), "{err}");
+                assert!(dials.lock().unwrap().is_empty());
+                assert!(events.lock().unwrap().is_empty());
+            });
+        });
+
+        FakeLocalRuntime::enter(|rt| {
+            rt.block_on(async {
+                let (connector, dials) = FailingConnector::new();
+                let engine = build_test_engine(
+                    HttpEngineBuilder::<FakeLocalRuntime, _, _, LocalMode>::new(connector)
+                        .message_signature_async(sign_config(), |_base: MessageSignatureBase| {
+                            let local_marker = Rc::new(Cell::new(true));
+                            async move {
+                                assert!(local_marker.get());
+                                Err(AioductError::Other("local signer failed".into()))
+                            }
+                        }),
+                );
+                let (handle, events) = make_observation();
+                let counter = handle.attempt_counter().unwrap();
+                let observer = handle.attempt_observer().unwrap();
+
+                let err = engine
+                    .execute(
+                        base_execute_input("http://example.test/sign-err", Some(forced)),
+                        None,
+                        Some(&counter),
+                        Some(&observer),
+                    )
+                    .await
+                    .unwrap_err();
+                assert!(err.to_string().contains("local signer failed"), "{err}");
+                assert!(dials.lock().unwrap().is_empty());
+                assert!(events.lock().unwrap().is_empty());
+            });
+        });
+    }
+
+    #[test]
+    fn execute_recovers_stale_if_error_and_emits_failure_in_send_and_local_modes() {
+        let forced: SocketAddr = "192.0.2.55:80".parse().unwrap();
+        let make_cache = || {
+            let cache = HttpCache::new();
+            let uri: Uri = "http://example.test/sie".parse().unwrap();
+            let mut stored_headers = HeaderMap::new();
+            stored_headers.insert(
+                CACHE_CONTROL,
+                "max-age=0, stale-if-error=60".parse().unwrap(),
+            );
+            stored_headers.insert(ETAG, "\"sie-v1\"".parse().unwrap());
+            cache.store(
+                &Method::GET,
+                &uri,
+                StatusCode::OK,
+                &stored_headers,
+                &Bytes::from_static(b"stale-body"),
+                &HeaderMap::new(),
+            );
+            cache
+        };
+
+        async fn run<R, M>(forced: SocketAddr, cache: HttpCache)
+        where
+            R: RuntimeCompletion,
+            M: ExecuteDriverMode<R, FailingConnector, NoopObserver>
+                + EngineMode<R, FailingConnector, NoopObserver>,
+        {
+            let (connector, dials) = FailingConnector::new();
+            let engine =
+                build_test_engine(HttpEngineBuilder::<R, _, _, M>::new(connector).cache(cache));
+            let (handle, events) = make_observation();
+            let counter = handle.attempt_counter().unwrap();
+            let observer = handle.attempt_observer().unwrap();
+
+            let pending = engine
+                .execute(
+                    base_execute_input("http://example.test/sie", Some(forced)),
+                    None,
+                    Some(&counter),
+                    Some(&observer),
+                )
+                .await
+                .unwrap();
+            assert_eq!(pending.status(), StatusCode::OK);
+            assert_eq!(pending.source, ResponseSource::CacheStaleIfError);
+            let body = pending.response.bytes().await.unwrap();
+            assert_eq!(body, Bytes::from_static(b"stale-body"));
+            assert_eq!(*dials.lock().unwrap(), vec![forced]);
+            assert_eq!(*events.lock().unwrap(), vec!["failed:1"]);
+        }
+
+        FakeRuntime::enter(|rt| rt.block_on(run::<FakeRuntime, SendMode>(forced, make_cache())));
+        FakeLocalRuntime::enter(|rt| {
+            rt.block_on(run::<FakeLocalRuntime, LocalMode>(forced, make_cache()))
         });
     }
 }

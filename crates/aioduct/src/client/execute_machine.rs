@@ -3,8 +3,8 @@
 //! Unifies request preparation, cache lookup and revalidation, RFC 9421 signing,
 //! Digest authentication replay, `stale-if-error` handling, and redirect hops
 //! across the `Send` (`RuntimePoll`) and `Local` (`RuntimeLocal`) engines while
-//! keeping async I/O, body boxing, and attempt observation inside each thin
-//! driver shell.
+//! keeping async I/O, body boxing, and attempt observation inside the unified
+//! driver shell in [`super::execute_driver`].
 
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -91,29 +91,29 @@ impl<M: ExecutionMode> Body for PreparedBody<M> {
     }
 }
 
-/// Differences explicitly owned by the `Send` vs `Local` engine shells.
+/// Mode-specific execution semantics selected by `SendMode` vs `LocalMode`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ExecuteMode {
+pub(crate) enum ExecuteMode {
     Send,
     Local,
 }
 
 /// All inputs required to start one execution flow.
-pub(super) struct ExecuteInput<'a, M: ExecutionMode = SendMode> {
-    pub(super) method: Method,
-    pub(super) original_uri: Uri,
-    pub(super) headers: HeaderMap,
-    pub(super) body: Option<RequestBody<M>>,
-    pub(super) version: Option<Version>,
-    pub(super) timeouts: AttemptTimeouts,
-    pub(super) read_timeout: Option<Duration>,
-    pub(super) no_decompression: bool,
-    pub(super) bypass_cache: bool,
-    pub(super) force_addr: Option<SocketAddr>,
-    pub(super) protocol_hint: ProtocolHint,
-    pub(super) automatic_content_digest: bool,
-    pub(super) original_fragment: Option<String>,
-    pub(super) finalized_request: Option<&'a Mutex<FinalizedRequestState>>,
+pub(crate) struct ExecuteInput<'a, M: ExecutionMode = SendMode> {
+    pub(crate) method: Method,
+    pub(crate) original_uri: Uri,
+    pub(crate) headers: HeaderMap,
+    pub(crate) body: Option<RequestBody<M>>,
+    pub(crate) version: Option<Version>,
+    pub(crate) timeouts: AttemptTimeouts,
+    pub(crate) read_timeout: Option<Duration>,
+    pub(crate) no_decompression: bool,
+    pub(crate) bypass_cache: bool,
+    pub(crate) force_addr: Option<SocketAddr>,
+    pub(crate) protocol_hint: ProtocolHint,
+    pub(crate) automatic_content_digest: bool,
+    pub(crate) original_fragment: Option<String>,
+    pub(crate) finalized_request: Option<&'a Mutex<FinalizedRequestState>>,
 }
 
 /// A finalized single-hop dispatch prepared by [`ExecuteMachine`].
@@ -259,8 +259,8 @@ enum Phase<'a, M: ExecutionMode> {
     Finished,
 }
 
-/// Synchronous Sans-IO orchestration state machine shared by `execute_send`
-/// and `execute_local`.
+/// Synchronous Sans-IO orchestration state machine driven by the unified
+/// `SendMode` / `LocalMode` executor in [`super::execute_driver`].
 pub(super) struct ExecuteMachine<'a, B, M: ExecutionMode = SendMode> {
     core: &'a HttpEngineCore<B>,
     version: Option<Version>,
