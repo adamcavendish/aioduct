@@ -10,6 +10,7 @@ aioduct keeps security-sensitive HTTP behavior explicit and feature-scoped. This
 | HSTS | Opt-in `HstsStore` records `Strict-Transport-Security` only from HTTPS responses, upgrades later HTTP requests, handles `includeSubDomains`, `max-age=0`, case-insensitive host matching, and host inputs with a single port suffix. It ignores IP literals and malformed policies. |
 | Alt-Svc HTTP/3 upgrade | Opt-in `.alt_svc_h3(true)` caches `h3` advertisements by origin, respects `ma`, supports `clear`, and keeps the original request host for TLS SNI when the alternate service uses a different endpoint. |
 | Header safety | Request construction uses typed `http` header parsing and rejects invalid header names/values through builder errors. Cross-origin redirects strip built-in credential headers plus request headers whose values are marked sensitive. |
+| HTTP/1.1 framing | Rejects HTTP/1.0 responses carrying `Transfer-Encoding` and responses with invalid or conflicting `Content-Length` values. For HTTP/1.1 responses carrying both `Transfer-Encoding: chunked` and `Content-Length`, delegates response framing to Hyper, which strips `Content-Length` and decodes chunked framing per RFC 9112 §6.3 (see [HTTP/1.1 Framing Boundary](#http11-framing-boundary)). |
 | HTTP Message Signatures | `message_signatures` builds RFC 9421 request and response signature bases, covers caller-supplied trailer fields with `;tr`, formats `Signature-Input` / `Signature` headers for caller-provided signature bytes, parses and formats `Accept-Signature`, converts accepted signature requests into concrete signing configs, applies verification policy checks, verifies covered SHA-256 `Content-Digest` fields when body bytes are attached, can generate buffered request and bounded forward response SHA-256 `Content-Digest` fields, automatically signs finalized native request attempts, and can automatically sign forwarded downstream responses. |
 | QUIC/TLS dependency line | HTTP/3 uses the workspace `quinn` dependency through the `http3` and `rustls` feature set; dependency updates are handled through normal Cargo resolution and security review. |
 | Proxy/environment settings | Client configuration is an immutable snapshot. Reusing a client keeps its configured proxy/cache/HSTS/Alt-Svc state; rebuild a client to re-read environment proxy variables or apply different proxy policy. |
@@ -36,6 +37,17 @@ such as `HEAD`, `204`, `205`, and `304`. Automatic trailer generation remains
 Future Work because request and response trailer transport semantics are not yet
 consistent across native HTTP/1, HTTP/2, HTTP/3, WASI, and
 forwarding paths.
+
+## HTTP/1.1 Framing Boundary
+
+Native HTTP/1.x client framing delegates response head parsing to Hyper:
+
+- HTTP/1.0 responses containing `Transfer-Encoding` are rejected as parse errors.
+- Responses without `Transfer-Encoding` that carry malformed or conflicting `Content-Length` values are rejected as parse errors.
+- HTTP/1.1 responses whose final `Transfer-Encoding` is not `chunked` are decoded as close-delimited and are not kept alive.
+- HTTP/1.1 responses containing both `Transfer-Encoding: chunked` and `Content-Length` follow RFC 9112 §6.3 precedence: Hyper strips `Content-Length` before constructing the response (preventing downstream forwarding of ambiguous framing headers), decodes the body using `Transfer-Encoding: chunked`, and leaves the connection eligible for reuse once the chunked stream finishes cleanly.
+
+aioduct does not insert a separate raw-wire parser ahead of Hyper to reject or force-close HTTP/1.1 responses that originally carried both `Transfer-Encoding: chunked` and `Content-Length`. Internal connection-persistence helpers still treat simultaneous `Transfer-Encoding` and `Content-Length` as non-persistent defense-in-depth whenever both fields appear on a header map.
 
 ## WASI Preview 2
 

@@ -24,6 +24,14 @@ fn trim_ows(mut value: &[u8]) -> &[u8] {
 }
 
 /// HTTP/1.0 persistence is opt-in. A close option always wins (RFC 9112 §9.3).
+///
+/// Note on the Hyper HTTP/1.1 client boundary (RFC 9112 §6.3): Hyper removes
+/// `Content-Length` from HTTP/1.1 responses carrying `Transfer-Encoding: chunked`
+/// before constructing `http::Response` and decodes with chunked framing while
+/// keeping `keep_alive` enabled. Accordingly, the `TRANSFER_ENCODING` +
+/// `CONTENT_LENGTH` check below acts as defense-in-depth for synthetic or
+/// non-Hyper header maps; aioduct does not re-parse raw HTTP/1.1 response heads
+/// ahead of Hyper to reject or force-close such responses.
 pub(crate) fn connection_close(version: http::Version, headers: &HeaderMap) -> bool {
     if version == http::Version::HTTP_09 {
         return true;
