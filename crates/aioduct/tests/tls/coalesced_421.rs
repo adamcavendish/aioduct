@@ -119,21 +119,25 @@ fn reply(
 }
 
 fn tls(alpn: &[u8]) -> (rustls::ServerConfig, aioduct::tls::Certificate) {
-    aioduct_test_server::tls::install_crypto_provider();
-    let cert = aioduct_test_server::tls::generate_self_signed(&[
-        A,
-        B,
-        "*.churn.pool.test",
-        "127.0.0.1",
-        "::ffff:127.0.0.1",
-    ]);
+    static CERT: std::sync::OnceLock<aioduct_test_server::tls::TlsCert> =
+        std::sync::OnceLock::new();
+    let cert = CERT.get_or_init(|| {
+        aioduct_test_server::tls::install_crypto_provider();
+        aioduct_test_server::tls::generate_self_signed(&[
+            A,
+            B,
+            "*.churn.pool.test",
+            "127.0.0.1",
+            "::ffff:127.0.0.1",
+        ])
+    });
     let root = aioduct::tls::Certificate::from_der(cert.cert_der.to_vec());
     let mut config =
         rustls::ServerConfig::builder_with_provider(aioduct_test_server::tls::crypto_provider())
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_no_client_auth()
-            .with_single_cert(vec![cert.cert_der], cert.key_der)
+            .with_single_cert(vec![cert.cert_der.clone()], cert.key_der.clone_key())
             .unwrap();
     config.alpn_protocols = vec![alpn.to_vec()];
     (config, root)
@@ -526,7 +530,7 @@ async fn refund_while_signing(peer: Peer, cancel: bool) {
     let timeout = if cancel {
         Duration::from_secs(5)
     } else {
-        Duration::from_millis(400)
+        Duration::from_millis(150)
     };
     let mut request = Box::pin(
         client
@@ -579,7 +583,7 @@ async fn retry_after_is_bounded_by_the_original_deadline() {
     let sending = client
         .get(&peer.url(B, "/backoff"))
         .unwrap()
-        .timeout(Duration::from_millis(150))
+        .timeout(Duration::from_millis(80))
         .send();
     let error = tokio::time::timeout(Duration::from_secs(3), sending)
         .await
@@ -633,7 +637,7 @@ async fn recovery_waits_at_the_target_cap_until_its_deadline() {
         .retry(
             retry()
                 .budget(budget.clone())
-                .initial_backoff(Duration::from_millis(300))
+                .initial_backoff(Duration::from_millis(100))
                 .classify(move |ctx| {
                     if matches!(ctx.outcome(), RetryOutcome::Error(_)) {
                         counter.fetch_add(1, Ordering::Relaxed);
@@ -651,7 +655,7 @@ async fn recovery_waits_at_the_target_cap_until_its_deadline() {
         .unwrap();
     assert_eq!(held.status(), StatusCode::OK);
     get(&peer, &client, A, "/warm").await;
-    let timeout = Duration::from_secs(1);
+    let timeout = Duration::from_millis(300);
     let mut recovery = Box::pin(
         client
             .get(&peer.url(B, "/blocked"))
@@ -775,12 +779,18 @@ async fn recovering_request_remembers_its_connection_after_other_requests_evict_
             // the retry. This makes eviction deterministic with real pool entries.
             tokio::task::block_in_place(|| {
                 tokio::runtime::Handle::current().block_on(async {
-                    for n in 0..256 {
-                        let url = format!("https://{n}.churn.pool.test:{port}/churn");
-                        let response = other.get(&url).unwrap().send().await.unwrap();
-                        assert_eq!(response.status(), StatusCode::MISDIRECTED_REQUEST);
-                        response.bytes().await.unwrap();
-                    }
+                    use futures_util::StreamExt as _;
+                    futures_util::stream::iter(0..256)
+                        .for_each_concurrent(32, |n| {
+                            let other = other.clone();
+                            async move {
+                                let url = format!("https://{n}.churn.pool.test:{port}/churn");
+                                let response = other.get(&url).unwrap().send().await.unwrap();
+                                assert_eq!(response.status(), StatusCode::MISDIRECTED_REQUEST);
+                                response.bytes().await.unwrap();
+                            }
+                        })
+                        .await;
                 })
             });
         }
@@ -871,7 +881,7 @@ async fn queued_alias_on_release<R: RuntimePoll, C: ConnectorSend + Default>(
         .await
         .unwrap();
     let older = client.get(&peer.url(B, "/older")).unwrap();
-    let alias_timeout = Duration::from_millis(250);
+    let alias_timeout = Duration::from_millis(120);
     let older = if expire_alias {
         older.timeout(alias_timeout)
     } else {
@@ -1216,7 +1226,7 @@ async fn pending_alias_dns_respects_the_waiter_limit_and_pool_deadline() {
         .pool_max_connections_per_key(1)
         .pool_max_in_flight_requests_per_connection(1)
         .pool_max_waiters(1)
-        .pool_connection_wait_timeout(Duration::from_millis(300))
+        .pool_connection_wait_timeout(Duration::from_millis(100))
         .retry(RetryConfig::default().max_retries(0))
         .build()
         .unwrap();

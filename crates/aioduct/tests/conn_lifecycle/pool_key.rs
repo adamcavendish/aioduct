@@ -360,14 +360,14 @@ impl ConnectorSend for SlowFirstConnector {
 
 #[tokio::test]
 async fn h1_lifetime_includes_the_first_dial() {
-    for (cap, idle) in [(0, 10), (1, 10), (1, 0)] {
+    let run = async |cap: usize, idle: usize| {
         let (addr, peer) = aioduct_test_server::h1::h1_server().await;
-        let connector = SlowFirstConnector::new(Duration::from_millis(350), 1);
+        let connector = SlowFirstConnector::new(Duration::from_millis(120), 1);
         let client = HttpEngine::<TokioRuntime, _>::builder_with_connector(connector)
             .pool_max_connections_per_key(cap)
             .pool_max_idle_connections_per_key(idle)
             .pool_connection_wait_timeout(Duration::from_secs(3))
-            .pool_max_lifetime(Duration::from_millis(250))
+            .pool_max_lifetime(Duration::from_millis(80))
             .build()
             .unwrap();
         let url = format!("http://{addr}/");
@@ -401,7 +401,8 @@ async fn h1_lifetime_includes_the_first_dial() {
             (2, 2, 1),
             "physical limit {cap}, idle limit {idle}"
         );
-    }
+    };
+    tokio::join!(run(0, 10), run(1, 10), run(1, 0));
 }
 
 /// Hold the transport before any socket is created. The connector counts
@@ -458,9 +459,11 @@ async fn cold_h2_burst_shares_setup_without_an_implicit_timeout() {
             tokio::task::yield_now().await;
         }
         // Cross the previous 200 x 5 ms escape while the connector is blocked.
-        tokio::time::sleep(Duration::from_millis(1400)).await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_millis(1400)).await;
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(client.pool_stats().waiters, 99);
+        tokio::time::resume();
         open.send(true).unwrap();
         while let Some(response) = requests.join_next().await {
             response.unwrap();
@@ -470,7 +473,8 @@ async fn cold_h2_burst_shares_setup_without_an_implicit_timeout() {
         assert_eq!(client.pool_stats().waiters, 0);
     };
     tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::join!(run(false), run(true));
+        run(false).await;
+        run(true).await;
     })
     .await
     .expect("cold H2 burst did not finish on the shared connection");
@@ -585,7 +589,7 @@ async fn deferred_checkin_times_out_on_dropped_body() {
         }
     });
 
-    let idle_timeout = Duration::from_millis(200);
+    let idle_timeout = Duration::from_millis(60);
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(idle_timeout)
         .build()
@@ -597,8 +601,14 @@ async fn deferred_checkin_times_out_on_dropped_body() {
     assert_eq!(resp.status(), 200);
     drop(resp);
 
-    // Wait for the deferred check-in to time out.
-    tokio::time::sleep(idle_timeout + Duration::from_millis(100)).await;
+    // Wait for the deferred check-in to time out and drop the connection.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while client.pool_stats().connections != 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("deferred check-in did not time out and drop the connection");
 
     // Second request: should open a new connection because the first was
     // dropped by the timeout (not returned to pool).

@@ -89,7 +89,7 @@ impl RawH1Server {
                 return;
             }
             let _ = stream.flush().await;
-            for digit in 0..3 {
+            for digit in 0..2 {
                 tokio::time::sleep(chunk_gap).await;
                 let chunk = format!("1\r\n{digit}\r\n");
                 if stream.write_all(chunk.as_bytes()).await.is_err() {
@@ -151,7 +151,7 @@ async fn per_request_timeout_fires_on_slow_server(client: impl HttpClient) {
     let Err(error) = client
         .get(&format!("http://{}/", server.addr))
         .unwrap()
-        .timeout(Duration::from_millis(80))
+        .timeout(Duration::from_millis(50))
         .send()
         .await
     else {
@@ -218,7 +218,7 @@ macro_rules! timeout_contract {
                     $runtime::block_on(async {
                         let server = spawn_delayed_server(Duration::from_millis(500), "slow");
                         let client = Client::builder()
-                            .timeout(Duration::from_millis(80))
+                            .timeout(Duration::from_millis(50))
                             .build()
                             .unwrap();
                         let error = client
@@ -235,9 +235,9 @@ macro_rules! timeout_contract {
                 #[test]
                 fn per_request_timeout_overrides_client_default() {
                     $runtime::block_on(async {
-                        let server = spawn_delayed_server(Duration::from_millis(120), "delayed");
+                        let server = spawn_delayed_server(Duration::from_millis(70), "delayed");
                         let client = Client::builder()
-                            .timeout(Duration::from_millis(30))
+                            .timeout(Duration::from_millis(20))
                             .build()
                             .unwrap();
                         let response = client
@@ -256,9 +256,9 @@ macro_rules! timeout_contract {
                 #[test]
                 fn no_timeout_bypasses_client_default() {
                     $runtime::block_on(async {
-                        let server = spawn_delayed_server(Duration::from_millis(120), "unbounded");
+                        let server = spawn_delayed_server(Duration::from_millis(70), "unbounded");
                         let client = Client::builder()
-                            .timeout(Duration::from_millis(30))
+                            .timeout(Duration::from_millis(20))
                             .build()
                             .unwrap();
                         let response = client
@@ -279,7 +279,7 @@ macro_rules! timeout_contract {
                     $runtime::block_on(async {
                         let server = RawH1Server::spawn_stalled_body();
                         let client = Client::builder()
-                            .read_timeout(Duration::from_millis(80))
+                            .read_timeout(Duration::from_millis(50))
                             .timeout(Duration::from_secs(2))
                             .build()
                             .unwrap();
@@ -293,9 +293,9 @@ macro_rules! timeout_contract {
                 fn read_timeout_does_not_apply_to_headers() {
                     $runtime::block_on(async {
                         let server =
-                            spawn_delayed_server(Duration::from_millis(120), "slow headers");
+                            spawn_delayed_server(Duration::from_millis(70), "slow headers");
                         let client = Client::builder()
-                            .read_timeout(Duration::from_millis(40))
+                            .read_timeout(Duration::from_millis(25))
                             .timeout(Duration::from_secs(2))
                             .build()
                             .unwrap();
@@ -314,7 +314,7 @@ macro_rules! timeout_contract {
                 #[test]
                 fn per_request_read_timeout_overrides_client_default() {
                     $runtime::block_on(async {
-                        let server = RawH1Server::spawn_steady_chunked(Duration::from_millis(60));
+                        let server = RawH1Server::spawn_steady_chunked(Duration::from_millis(45));
                         let client = Client::builder()
                             .read_timeout(Duration::from_millis(20))
                             .timeout(Duration::from_secs(2))
@@ -328,7 +328,7 @@ macro_rules! timeout_contract {
                             .await
                             .unwrap();
                         assert_eq!(response.status(), StatusCode::OK);
-                        assert_eq!(response.text().await.unwrap(), "012");
+                        assert_eq!(response.text().await.unwrap(), "01");
                     })
                     .unwrap();
                 }
@@ -345,7 +345,7 @@ macro_rules! timeout_contract {
                         let response = client
                             .get(&server.url())
                             .unwrap()
-                            .read_timeout(Duration::from_millis(80))
+                            .read_timeout(Duration::from_millis(50))
                             .send()
                             .await
                             .unwrap();
@@ -359,7 +359,7 @@ macro_rules! timeout_contract {
                     $runtime::block_on(async {
                         let client = Client::builder()
                             .resolver(PendingResolver)
-                            .connect_timeout(Duration::from_millis(80))
+                            .connect_timeout(Duration::from_millis(50))
                             .timeout(Duration::from_secs(2))
                             .build()
                             .unwrap();

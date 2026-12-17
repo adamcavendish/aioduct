@@ -116,7 +116,7 @@ async fn shutdown_during_partial_headers(shutdown: Shutdown) {
         Arc::new(quinn::TokioRuntime),
         16,
         1,
-        (shutdown == Shutdown::IdleTimeout).then_some(Duration::from_millis(500)),
+        (shutdown == Shutdown::IdleTimeout).then_some(Duration::from_millis(200)),
     );
     let origin = format!("https://{}", endpoint.local_addr().unwrap());
     let events = Arc::new(RecoveredPostEvents::default());
@@ -141,6 +141,7 @@ async fn shutdown_during_partial_headers(shutdown: Shutdown) {
         .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
         .unwrap()
+        .http3_config(crate::Http3Config::new().initial_rtt(Duration::from_millis(10)))
         .retry(crate::RetryConfig::default().max_retries(0))
         .pool_max_connections_per_key(1)
         .pool_max_in_flight_requests_per_connection(3)

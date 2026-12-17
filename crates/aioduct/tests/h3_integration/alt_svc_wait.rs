@@ -3,7 +3,7 @@ use std::fmt::Write;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use aioduct::runtime::{ConnectorSend, RuntimePoll, TokioRuntime, tokio_rt};
 #[cfg(feature = "smol")]
@@ -108,22 +108,33 @@ impl Peers {
             Ok::<_, Infallible>(head.body(Full::new(Bytes::from_static(b"TCP"))).unwrap())
         })
         .await;
-        let (filler, filler_cert, _) = tls_server_with(&[b"http/1.1"], |_| async {
-            let mut field = String::new();
-            for port in 1..=5000 {
-                if port > 1 {
-                    field.push(',');
+        let mut roots = vec![
+            Certificate::from_der(tcp_cert.to_vec()),
+            Certificate::from_der(a_cert.to_vec()),
+            Certificate::from_der(b_cert.to_vec()),
+        ];
+        let filler = if change == Change::Evict {
+            let (filler, filler_cert, _) = tls_server_with(&[b"http/1.1"], |_| async {
+                let mut field = String::new();
+                for port in 1..=5000 {
+                    if port > 1 {
+                        field.push(',');
+                    }
+                    write!(field, "h2=\":{port}\"").unwrap();
                 }
-                write!(field, "h2=\":{port}\"").unwrap();
-            }
-            Ok::<_, Infallible>(
-                Response::builder()
-                    .header(ALT_SVC, field)
-                    .body(Full::new(Bytes::from_static(b"filler")))
-                    .unwrap(),
-            )
-        })
-        .await;
+                Ok::<_, Infallible>(
+                    Response::builder()
+                        .header(ALT_SVC, field)
+                        .body(Full::new(Bytes::from_static(b"filler")))
+                        .unwrap(),
+                )
+            })
+            .await;
+            roots.push(Certificate::from_der(filler_cert.to_vec()));
+            format!("https://localhost:{}/fill", filler.port())
+        } else {
+            String::new()
+        };
         Self {
             origin: format!(
                 "https://localhost:{}",
@@ -133,11 +144,8 @@ impl Peers {
                     origin.port()
                 }
             ),
-            filler: format!("https://localhost:{}/fill", filler.port()),
-            roots: [tcp_cert, a_cert, b_cert, filler_cert]
-                .into_iter()
-                .map(|der| Certificate::from_der(der.to_vec()))
-                .collect(),
+            filler,
+            roots,
             gates,
             tcp,
             a: a_count,
@@ -167,10 +175,19 @@ impl Peers {
     }
 }
 
-async fn check<R: RuntimePoll, C: ConnectorSend + Default>(p: Peers, change: Change) {
+async fn check<R: RuntimePoll, C: ConnectorSend + Default>(
+    p: Peers,
+    change: Change,
+    can_pause: bool,
+) {
     let mut builder = p.builder::<R, C>();
     if change == Change::ReplaceWhileHeld {
-        builder = builder.pool_connection_wait_timeout(Duration::from_millis(400));
+        let wait_timeout = if can_pause {
+            Duration::from_millis(400)
+        } else {
+            Duration::from_millis(220)
+        };
+        builder = builder.pool_connection_wait_timeout(wait_timeout);
     }
     let client = builder.build().unwrap();
     let get = |path| {
@@ -182,7 +199,7 @@ async fn check<R: RuntimePoll, C: ConnectorSend + Default>(p: Peers, change: Cha
         }
         .send()
     };
-    let start = Instant::now();
+    let start = R::now();
     let tcp_seed = usize::from(change != Change::First);
     if tcp_seed != 0 {
         assert_eq!(get("/seed").await.unwrap().text().await.unwrap(), "TCP");
@@ -197,15 +214,25 @@ async fn check<R: RuntimePoll, C: ConnectorSend + Default>(p: Peers, change: Cha
     assert_eq!(client.pool_stats().waiters, 1);
     assert_eq!(p.counts(), [(tcp_seed, tcp_seed), (1, 1), (0, 0)]);
     if change == Change::Expire {
-        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(R::now().saturating_duration_since(start) < Duration::from_secs(2));
     }
     p.gates.send_headers.notify_one();
     let held = held.await.unwrap();
     assert_eq!(held.version(), Version::HTTP_3);
     if change == Change::ReplaceWhileHeld {
         // Keep polling both requests while A's only exchange stays occupied.
-        let (waiting, next) = futures_util::join!(queued, get("/new"));
-        let error = waiting.unwrap_err();
+        let mut next = Box::pin(get("/new"));
+        let next = tokio::select! {
+            result = &mut next => result,
+            result = &mut queued => panic!("queued finished before /new: {result:?}"),
+        };
+        if can_pause {
+            tokio::time::pause();
+        }
+        let error = queued.await.unwrap_err();
+        if can_pause {
+            tokio::time::resume();
+        }
         assert!(
             matches!(
                 error.inner().unwrap_or(&error),
@@ -221,6 +248,14 @@ async fn check<R: RuntimePoll, C: ConnectorSend + Default>(p: Peers, change: Cha
     }
     match change {
         Change::First => assert_eq!(get("/fresh").await.unwrap().text().await.unwrap(), "B"),
+        Change::Expire if can_pause => {
+            // Let QUIC finish exchanging ACKs for `/hold` before pausing so
+            // advancing virtual time does not trigger PTO backoff on `A`.
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_millis(2100)).await;
+            tokio::time::resume();
+        }
         Change::Expire => R::sleep(Duration::from_millis(2100)).await,
         Change::Evict => {
             let fill = client.get(&p.filler).unwrap().send().await.unwrap();
@@ -258,15 +293,23 @@ fn server_runtime() -> Runtime {
         .unwrap()
 }
 
+fn current_thread_runtime() -> Runtime {
+    Builder::new_current_thread().enable_all().build().unwrap()
+}
+
 fn check_tokio_queued_change(server: &Runtime, change: Change) {
     let peers = server.block_on(Peers::start(change));
-    server.block_on(check::<TokioRuntime, tokio_rt::TcpConnector>(peers, change));
+    current_thread_runtime().block_on(check::<TokioRuntime, tokio_rt::TcpConnector>(
+        peers, change, true,
+    ));
 }
 
 #[cfg(feature = "smol")]
 fn check_smol_queued_change(server: &Runtime, change: Change) {
     let peers = server.block_on(Peers::start(change));
-    smol::block_on(check::<SmolRuntime, smol_rt::TcpConnector>(peers, change));
+    smol::block_on(check::<SmolRuntime, smol_rt::TcpConnector>(
+        peers, change, false,
+    ));
 }
 
 fn check_queued_change(change: Change) {
@@ -415,7 +458,7 @@ async fn check_rerouted_upload(wait: DestinationWait) {
         result = &mut held => panic!("expected held request, got {result:?}"),
     }
     let body = aioduct::body::StreamingBody::new(Full::new(Bytes::from_static(b"one-shot upload")));
-    let started = Instant::now();
+    let started = tokio::time::Instant::now();
     let mut upload = Box::pin(
         client
             .post(&format!("{}/upload", p.origin))
@@ -432,7 +475,9 @@ async fn check_rerouted_upload(wait: DestinationWait) {
     assert!(futures_util::poll!(&mut ahead).is_pending());
     assert_eq!(client.pool_stats().waiters, 2);
     if wait != DestinationWait::Fifo {
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_millis(400)).await;
+        tokio::time::resume();
     }
     p.gates.finish_body.notify_one();
     assert_eq!(held.text().await.unwrap(), "A");
@@ -450,11 +495,12 @@ async fn check_rerouted_upload(wait: DestinationWait) {
     .await
     .unwrap();
     if wait != DestinationWait::Fifo {
-        let error =
-            tokio::time::timeout_at((started + Duration::from_millis(1050)).into(), &mut upload)
-                .await
-                .expect("the original deadline was restarted")
-                .unwrap_err();
+        tokio::time::pause();
+        let error = tokio::time::timeout_at(started + Duration::from_millis(1050), &mut upload)
+            .await
+            .expect("the original deadline was restarted")
+            .unwrap_err();
+        tokio::time::resume();
         match wait {
             DestinationWait::PoolTimeout => assert!(
                 matches!(
@@ -602,6 +648,10 @@ async fn change_between_quic_candidates(limit: usize, change: CandidateChange) {
     // Candidate two must revalidate both withdrawals and first advertisements.
     gates.send_headers.notify_one();
     assert_eq!(update.await.unwrap().text().await.unwrap(), "origin TCP");
+    assert!(futures_util::poll!(&mut pending).is_pending());
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_millis(260)).await;
+    tokio::time::resume();
     let response = tokio::select! {
         biased;
         packet = second.recv(&mut packet) => panic!("withdrawn candidate received {packet:?} bytes"),

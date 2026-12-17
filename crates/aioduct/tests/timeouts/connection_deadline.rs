@@ -18,7 +18,7 @@ use aioduct::{
     AioductError, ConnectionEstablishmentPhase, ConnectionObservation, ConnectionObservationEvent,
 };
 
-const CONNECT_TIMEOUT: Duration = Duration::from_millis(80);
+const CONNECT_TIMEOUT: Duration = Duration::from_millis(50);
 const TEST_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn assert_connect_timeout(error: &AioductError) {
@@ -129,7 +129,7 @@ async fn wait_for_connection_attempt<R: RuntimeCompletion, S>(connector: &Pendin
 fn join_server(server: std::thread::JoinHandle<()>, description: &str) {
     let deadline = Instant::now() + TEST_TIMEOUT;
     while !server.is_finished() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(5));
+        std::thread::sleep(Duration::from_millis(1));
     }
     assert!(server.is_finished(), "timed out waiting for {description}");
     server.join().unwrap();
@@ -216,7 +216,11 @@ fn start_delayed_chain_proxy(
                 String::from_utf8_lossy(&first)
             );
             server_negotiations.fetch_add(1, Ordering::SeqCst);
-            tokio::time::sleep(delay).await;
+            let mut eof = [0u8; 1];
+            tokio::select! {
+                () = tokio::time::sleep(delay) => {}
+                _ = stream.read(&mut eof) => return,
+            }
             if stream
                 .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 .await
@@ -232,7 +236,11 @@ fn start_delayed_chain_proxy(
                 String::from_utf8_lossy(&second)
             );
             server_negotiations.fetch_add(1, Ordering::SeqCst);
-            tokio::time::sleep(delay).await;
+            let mut eof = [0u8; 1];
+            tokio::select! {
+                () = tokio::time::sleep(delay) => {}
+                _ = stream.read(&mut eof) => return,
+            }
             if stream
                 .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 .await
@@ -319,7 +327,7 @@ macro_rules! connection_deadline_contract {
                                 .get(url)
                                 .unwrap()
                                 .h2c_prior_knowledge()
-                                .connect_timeout(Duration::from_millis(400))
+                                .connect_timeout(Duration::from_millis(160))
                                 .send()
                                 .await;
                             let _ = first_tx.send(result);
@@ -447,7 +455,7 @@ macro_rules! connection_deadline_contract {
 
                 #[test]
                 fn chained_proxy_hops_share_one_connection_budget() {
-                    let delay = Duration::from_millis(200);
+                    let delay = Duration::from_millis(90);
                     let (first_addr, second_addr, negotiations, server) =
                         start_delayed_chain_proxy(delay);
                     <$runtime as RuntimeCompletion>::block_on(async {
@@ -457,7 +465,7 @@ macro_rules! connection_deadline_contract {
                         ]);
                         let client = Client::builder()
                             .proxy_chain(chain)
-                            .connect_timeout(Duration::from_millis(300))
+                            .connect_timeout(Duration::from_millis(140))
                             .timeout(Duration::from_secs(1))
                             .build()
                             .unwrap();

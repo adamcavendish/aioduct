@@ -174,6 +174,13 @@ impl Pair {
     }
 }
 
+async fn advance_stagger() {
+    tokio::task::yield_now().await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_millis(260)).await;
+    tokio::time::resume();
+}
+
 #[tokio::test]
 async fn tokio_h3_backup_wins_while_first_handshake_is_still_pending() {
     for cap in [0, 2] {
@@ -193,6 +200,7 @@ async fn tokio_h3_backup_wins_while_first_handshake_is_still_pending() {
                 ),
                 async {
                     let held = service.peer.accept().await.unwrap();
+                    advance_stagger().await;
                     let backup = pair.backup.accept().await.unwrap();
                     assert_eq!(pool.snapshot().connections, 2);
                     (held, backup.await.unwrap())
@@ -245,6 +253,7 @@ async fn tokio_h3_replacing_a_pending_backup_preserves_the_first_handshake() {
             Duration::from_secs(5),
             join(pair.dial(pair.endpoints(), || true, || {}), async {
                 let first = service.peer.accept().await.unwrap();
+                advance_stagger().await;
                 let _held = pair.backup.accept().await.unwrap();
                 let replacement = Member {
                     generation: 3,
@@ -304,6 +313,7 @@ async fn tokio_h3_cancelled_fifo_waiter_leaves_the_backup_eligible_at_cap_one() 
             let first = service.peer.accept().await.unwrap();
             let mut waiting = balanced_ticket(&physical, &service.key, None);
             assert!(poll(&mut waiting).is_pending());
+            advance_stagger().await;
             until(|| both_listening(&physical)).await;
             assert_eq!(pool.snapshot().connections, 1);
             drop(waiting);
@@ -332,7 +342,13 @@ async fn tokio_h3_route_loss_cancels_active_and_waiting_candidates() {
             || current.get(),
             || panic!("unexpected winner")
         ));
+        assert!(poll(&mut dial).is_pending());
         timeout(Duration::from_secs(5), async {
+            // Wait until the first handshake is accepted on the peer, then advance
+            // past the Happy Eyeballs stagger so the second candidate registers.
+            let _first = pair.service.peer.accept().await.unwrap();
+            assert!(poll(&mut dial).is_pending());
+            advance_stagger().await;
             loop {
                 assert!(poll(&mut dial).is_pending());
                 if both_listening(&physical) {
@@ -377,7 +393,7 @@ async fn tokio_h3_crypto_error_aborts_the_race_with_another_peer_pending() {
         let service = &pair.service;
         // Use the normal verifier against the self-signed test peer.
         let tls = RustlsConnector::with_webpki_roots();
-        let config = Http3Config::new().initial_rtt(Duration::from_millis(25));
+        let config = Http3Config::new().initial_rtt(Duration::from_millis(10));
         let endpoints = Endpoints::new_with::<TokioRuntime>(
             tls.config().clone(),
             None,
@@ -392,6 +408,7 @@ async fn tokio_h3_crypto_error_aborts_the_race_with_another_peer_pending() {
                 pair.dial(&endpoints, || true, || panic!("untrusted peer")),
                 async {
                     let first = service.peer.accept().await.unwrap();
+                    advance_stagger().await;
                     let held = pair.backup.accept().await.unwrap();
                     // The peer may receive a TLS alert or a connection reset.
                     let _ = first.await;
@@ -461,10 +478,13 @@ async fn tokio_h3_incompatible_family_releases_the_only_slot_for_a_compatible_me
     };
     pool.publish_members(&key.origin, &[v6, service.a]);
     let tls = RustlsConnector::danger_accept_invalid_certs();
-    let endpoints = Endpoints::new::<TokioRuntime>(
+    let config = Http3Config::new().initial_rtt(Duration::from_millis(10));
+    let endpoints = Endpoints::new_with::<TokioRuntime>(
         tls.config().clone(),
         Some(Ipv4Addr::LOCALHOST.into()),
         /* finite */ true,
+        Some(&config),
+        None,
     )
     .unwrap();
     let addrs = [v6.address, service.a.address];
@@ -739,11 +759,14 @@ async fn tokio_h3_losing_the_warm_alternative_unblocks_a_staggered_cold_backup()
         );
         let mut race = pin!(race);
         // B must stay alone past the stagger while A has spare credit.
+        assert!(poll(&mut race).is_pending());
+        tokio::time::pause();
         assert!(
             timeout(Duration::from_millis(350), race.as_mut())
                 .await
                 .is_err()
         );
+        tokio::time::resume();
         let _last_credit = if withdraw {
             pool.publish_members(&service.key.origin, &[pair.b, c]);
             None
@@ -772,6 +795,7 @@ async fn tokio_h3_a_formerly_warm_peer_can_be_the_only_backup() {
                 let held = pair.backup.accept().await.unwrap();
                 let last_credit = reuse(pool, &service.key, service.a).await;
                 assert_eq!(last_credit.physical_id, warm.physical_id);
+                advance_stagger().await;
                 let backup = service.peer.accept().await.unwrap().await.unwrap();
                 (held, last_credit, backup)
             }),
@@ -837,6 +861,7 @@ async fn tokio_h3_queued_backup_claims_returned_credit_after_fifo_waiters() {
             pair.dial_cold(pair.endpoints(), &addresses, /* reuse */ true),
             async {
                 let held = pair.backup.accept().await.unwrap();
+                advance_stagger().await;
                 until(|| both_listening(&physical)).await;
                 let mut older = pin!(next(pool, &service.key));
                 assert!(poll(&mut older).is_pending());
@@ -913,8 +938,15 @@ async fn tokio_h3_cold_failure_cannot_claim_a_replacement_generation() {
 async fn tokio_h3_certificate_failure_never_falls_back_to_a_warm_sender() {
     let (pair, _warm, _peer) = Pair::with_warm_first(2).await;
     let tls = RustlsConnector::with_webpki_roots();
-    let endpoints =
-        Endpoints::new::<TokioRuntime>(tls.config().clone(), None, /* finite */ true).unwrap();
+    let config = Http3Config::new().initial_rtt(Duration::from_millis(10));
+    let endpoints = Endpoints::new_with::<TokioRuntime>(
+        tls.config().clone(),
+        None,
+        /* finite */ true,
+        Some(&config),
+        None,
+    )
+    .unwrap();
     let addresses = [pair.service.a.address, pair.b.address];
     let (result, ()) = timeout(
         Duration::from_secs(5),
@@ -980,10 +1012,13 @@ async fn tokio_h3_incompatible_first_family_can_still_claim_the_only_warm_sender
     };
     assert_eq!(dials.member_address(), Some(v6.address));
     let tls = RustlsConnector::danger_accept_invalid_certs();
-    let endpoints = Endpoints::new::<TokioRuntime>(
+    let config = Http3Config::new().initial_rtt(Duration::from_millis(10));
+    let endpoints = Endpoints::new_with::<TokioRuntime>(
         tls.config().clone(),
         Some(Ipv4Addr::LOCALHOST.into()),
         /* finite */ true,
+        Some(&config),
+        None,
     )
     .unwrap();
     let result = h3_transport::connect_h3_addrs::<TokioRuntime>(

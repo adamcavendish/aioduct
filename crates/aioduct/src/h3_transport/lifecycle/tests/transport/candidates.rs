@@ -121,7 +121,7 @@ async fn third_dial_waits_for_loser_socket_while_winner_keeps_streaming() {
         let a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut client = crate::TokioClient::builder()
-            .http3_config(crate::Http3Config::new().initial_rtt(Duration::from_millis(25)))
+            .http3_config(crate::Http3Config::new().initial_rtt(Duration::from_millis(10)))
             .resolver(DialAddresses {
                 first: Mutex::new(Some(vec![a.local_addr().unwrap(), b.local_addr().unwrap()])),
                 fresh: server,
@@ -146,6 +146,10 @@ async fn third_dial_waits_for_loser_socket_while_winner_keeps_streaming() {
         });
         let mut initial = vec![0; 65536];
         let (len, a_addr) = first_packet(&a, &mut initial, &runtime, 0).await;
+        tokio::task::yield_now().await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_millis(260)).await;
+        tokio::time::resume();
         let (_, b_addr) = first_packet(&b, &mut [0; 2048], &runtime, 1).await;
         assert_ne!(a_addr.port(), b_addr.port());
         let mut fresh = Box::pin(async move {
@@ -156,7 +160,9 @@ async fn third_dial_waits_for_loser_socket_while_winner_keeps_streaming() {
                 .await
         });
         assert!(futures_util::poll!(&mut fresh).is_pending());
+        tokio::time::pause();
         assert!(tokio::time::timeout(Duration::from_millis(50), &mut fresh).await.is_err());
+        tokio::time::resume();
         let fresh = tokio::spawn(fresh);
         assert_eq!(*runtime.sockets.lock().unwrap(), [SocketEvent::Bound(a_addr), SocketEvent::Bound(b_addr)]);
         let a_relay = tokio::spawn(async move { relay(a, a_addr, &initial[..len], server).await });

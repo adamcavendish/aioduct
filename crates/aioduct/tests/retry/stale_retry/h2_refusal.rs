@@ -464,7 +464,7 @@ async fn the_original_deadline_bounds_resigning_after_a_refusal() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::oneshot;
 
-    for pooled in [false, true] {
+    let run = async |pooled: bool| {
         let peer = Peer::start().await;
         let (started, signing) = oneshot::channel();
         let (release, gate) = oneshot::channel();
@@ -508,7 +508,8 @@ async fn the_original_deadline_bounds_resigning_after_a_refusal() {
         } else {
             None
         };
-        let budget = Duration::from_millis(350);
+        let budget = Duration::from_millis(120);
+        let deadline = tokio::time::Instant::now() + budget;
         let post = client
             .post(&format!("{}/retry", peer.url))
             .unwrap()
@@ -520,7 +521,7 @@ async fn the_original_deadline_bounds_resigning_after_a_refusal() {
             signal = signing => signal.unwrap(),
             result = &mut post => panic!("POST finished before its second signature: {result:?}"),
         }
-        tokio::time::sleep(budget).await;
+        tokio::time::sleep_until(deadline + Duration::from_millis(15)).await;
         release.send(()).unwrap();
         let error = post.await.unwrap_err();
         assert!(
@@ -538,7 +539,8 @@ async fn the_original_deadline_bounds_resigning_after_a_refusal() {
         } else {
             peer.assert_trace(&[(1, 1, "/retry")]);
         }
-    }
+    };
+    tokio::join!(run(false), run(true));
 }
 
 #[cfg(all(feature = "blocking", feature = "rustls"))]
@@ -684,10 +686,11 @@ macro_rules! goaway_deadline {
             .await
             .unwrap(); }
         let timeout = if late {
-            Duration::from_millis(350)
+            Duration::from_millis(120)
         } else {
             Duration::from_secs(3)
         };
+        let deadline = <$runtime as RuntimeCompletion>::now() + timeout;
         let mut request = Box::pin(
             client
                 .$get(&format!("{}/late-goaway", peer.url))
@@ -712,7 +715,7 @@ macro_rules! goaway_deadline {
         if warm { expected.push((1, 1, "/warm")); }
         expected.push((1, if warm { 3 } else { 1 }, "/late-goaway"));
         if late {
-            <$runtime as RuntimeCompletion>::sleep(timeout).await;
+            <$runtime as RuntimeCompletion>::sleep_until(deadline + Duration::from_millis(15)).await;
             assert_request_timeout(request.await.unwrap_err());
             assert_eq!(calls.load(Ordering::SeqCst), 1);
             assert_eq!(client.pool_stats().stale_reuse_retries, 0);
@@ -729,7 +732,7 @@ macro_rules! goaway_deadline {
 
 #[tokio::test]
 async fn tokio_goaway_replay_respects_the_original_deadline() {
-    for (warm, late) in [(false, false), (false, true), (true, false), (true, true)] {
+    let one = async |warm: bool, late: bool| {
         goaway_deadline!(
             Peer::start().await,
             late,
@@ -739,7 +742,13 @@ async fn tokio_goaway_replay_respects_the_original_deadline() {
             get,
             aioduct::runtime::TokioRuntime
         );
-    }
+    };
+    tokio::join!(
+        one(false, false),
+        one(false, true),
+        one(true, false),
+        one(true, true),
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -807,7 +816,7 @@ async fn cold_goaway_first_byte_timeout_wakes_a_parked_replay_signer() {
             .forward(downstream)
             .upstream(&peer.url)
             .h2c()
-            .first_byte_timeout(Duration::from_millis(350))
+            .first_byte_timeout(Duration::from_millis(100))
             .send(),
     );
     tokio::select! {
@@ -833,7 +842,7 @@ async fn cold_goaway_first_byte_timeout_wakes_a_parked_replay_signer() {
 #[cfg(feature = "smol")]
 #[tokio::test]
 async fn smol_goaway_replay_respects_the_original_deadline() {
-    for (warm, late) in [(false, false), (false, true), (true, false), (true, true)] {
+    let one = async |warm: bool, late: bool| {
         let peer = Peer::start().await;
         tokio::task::spawn_blocking(move || {
             smol::block_on(async {
@@ -850,13 +859,19 @@ async fn smol_goaway_replay_respects_the_original_deadline() {
         })
         .await
         .unwrap();
-    }
+    };
+    tokio::join!(
+        one(false, false),
+        one(false, true),
+        one(true, false),
+        one(true, true),
+    );
 }
 
 #[cfg(feature = "compio")]
 #[tokio::test]
 async fn compio_goaway_replay_respects_the_original_deadline() {
-    for (warm, late) in [(false, false), (false, true), (true, false), (true, true)] {
+    let one = async |warm: bool, late: bool| {
         let peer = Peer::start().await;
         tokio::task::spawn_blocking(move || {
             compio_runtime::Runtime::new().unwrap().block_on(async {
@@ -873,7 +888,13 @@ async fn compio_goaway_replay_respects_the_original_deadline() {
         })
         .await
         .unwrap();
-    }
+    };
+    tokio::join!(
+        one(false, false),
+        one(false, true),
+        one(true, false),
+        one(true, true),
+    );
 }
 
 #[tokio::test]

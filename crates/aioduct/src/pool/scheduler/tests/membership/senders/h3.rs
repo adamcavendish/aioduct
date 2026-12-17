@@ -98,7 +98,7 @@ impl Service {
         let client = TokioClient::builder()
             .tls(RustlsConnector::danger_accept_invalid_certs())
             // Keep Quinn's real drain timer short for stalled loopback handshakes.
-            .http3_config(Http3Config::new().initial_rtt(Duration::from_millis(25)))
+            .http3_config(Http3Config::new().initial_rtt(Duration::from_millis(10)))
             .http3(true)
             .unwrap()
             .pool_max_connections_per_key(cap)

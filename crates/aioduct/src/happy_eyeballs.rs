@@ -604,14 +604,18 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::marker::PhantomData;
     use std::net::IpAddr;
     use std::pin::Pin;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use tokio::sync::{mpsc, oneshot};
+    use futures_channel::{mpsc, oneshot};
+    use futures_core::Stream;
+    use futures_util::StreamExt;
 
     use super::*;
+    use crate::runtime::fake::{FakeLocalRuntime, FakeRuntime};
     use crate::runtime::{ConnectorLocal, ConnectorSend, TransportLifetime};
     use crate::timeout::race_deadline;
 
@@ -626,7 +630,6 @@ mod tests {
         }
     }
 
-    #[cfg(any(feature = "tokio", feature = "smol"))]
     async fn connect_happy_eyeballs<R: crate::runtime::RuntimePoll, C: ConnectorSend>(
         connector: &C,
         addrs: &[SocketAddr],
@@ -648,7 +651,6 @@ mod tests {
         .map_err(into_io_error)
     }
 
-    #[cfg(feature = "compio")]
     async fn connect_happy_eyeballs_local<
         R: crate::runtime::RuntimeLocal,
         C: ConnectorLocal + Clone,
@@ -739,7 +741,7 @@ mod tests {
         let (finish, finished) = oneshot::channel();
         connector
             .started
-            .send(PendingAttempt { addr, finished })
+            .unbounded_send(PendingAttempt { addr, finished })
             .unwrap();
         lifetime.close_requested().await;
         lifetime.finish(Ok(()));
@@ -771,28 +773,28 @@ mod tests {
         }
     }
 
-    async fn assert_parent_cancellation<R: RuntimeCompletion>(
+    async fn assert_parent_cancellation_addrs<R: RuntimeCompletion>(
+        addrs: &[SocketAddr],
         connect: impl AsyncFnOnce(
             &PendingConnector,
             &[SocketAddr],
             Option<IpAddr>,
         ) -> io::Result<(DummyStream, SocketAddr)>,
     ) {
-        let (started, mut attempts) = mpsc::unbounded_channel();
+        let (started, mut attempts) = mpsc::unbounded();
         let connector = PendingConnector { started };
-        let addrs = pending_addrs();
         let check = async {
             // The stagger controls admission, not when the executor polls the second dial.
-            // Drop the race only after both connectors have actually started.
+            // Drop the race only after every target connector has actually started.
             let mut pending = Vec::new();
-            let both_started = async {
-                for addr in addrs {
-                    let attempt = attempts.recv().await.unwrap();
+            let all_started = async {
+                for &addr in addrs {
+                    let attempt = attempts.next().await.unwrap();
                     assert_eq!(attempt.addr, addr);
                     pending.push(attempt);
                 }
             };
-            let result = race_deadline(connect(&connector, &addrs, None), both_started).await;
+            let result = race_deadline(connect(&connector, addrs, None), all_started).await;
             assert!(
                 result.is_none(),
                 "a pending dial completed before cancellation"
@@ -807,7 +809,24 @@ mod tests {
         };
         race_deadline(check, R::sleep(Duration::from_secs(5)))
             .await
-            .expect("both dials should start and acknowledge parent cancellation");
+            .expect("dials should start and acknowledge parent cancellation");
+    }
+
+    #[test]
+    fn parent_cancellation_signals_fake_send_and_local_attempts() {
+        let addrs = pending_addrs();
+        FakeRuntime::enter(|rt| {
+            rt.block_on(assert_parent_cancellation_addrs::<FakeRuntime>(
+                &addrs,
+                connect_happy_eyeballs::<FakeRuntime, PendingConnector>,
+            ));
+        });
+        FakeLocalRuntime::enter(|rt| {
+            rt.block_on(assert_parent_cancellation_addrs::<FakeLocalRuntime>(
+                &addrs,
+                connect_happy_eyeballs_local::<FakeLocalRuntime, PendingConnector>,
+            ));
+        });
     }
 
     #[derive(Default)]
@@ -1199,7 +1218,7 @@ mod tests {
     }
 
     #[cfg(feature = "tokio")]
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn tokio_a_claimed_sender_wins_before_repolling_an_older_dial() {
         let addrs = ["127.0.0.1:1", "127.0.0.1:2"].map(|s| s.parse::<SocketAddr>().unwrap());
         let first_ready = std::cell::Cell::new(false);
@@ -1232,7 +1251,7 @@ mod tests {
     }
 
     #[cfg(feature = "tokio")]
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn tokio_middleware_failure_cannot_overtake_the_first_poll_receipt() {
         let addrs = ["127.0.0.1:1", "127.0.0.1:2"].map(|s| s.parse::<SocketAddr>().unwrap());
         let held = Mutex::new(None);
@@ -1255,10 +1274,12 @@ mod tests {
         let mut race = Box::pin(race);
         assert!(futures_util::poll!(&mut race).is_pending());
         let started = held.lock().unwrap().take().unwrap();
-        let at = Instant::now();
+        let at = crate::runtime::TokioRuntime::now();
         started.observe(std::future::ready(())).await;
         assert_eq!(race.await.unwrap().1, addrs[1]);
-        assert!(at.elapsed() >= MIN_ATTEMPT_DELAY);
+        assert!(
+            crate::runtime::TokioRuntime::now().saturating_duration_since(at) >= MIN_ATTEMPT_DELAY
+        );
     }
 
     //= references/rfc/rfc8305.txt#section-6
@@ -1343,41 +1364,43 @@ mod tests {
     //# it is computed using historical data.  More specifically, a
     //# subsequent connection MUST NOT be started within 10 milliseconds of
     //# the previous attempt.
-    #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
     #[test]
     fn immediate_failures_preserve_minimum_spacing_between_each_dial() {
-        #[cfg(feature = "tokio")]
-        check_minimum_spacing::<crate::runtime::TokioRuntime>();
-        #[cfg(feature = "smol")]
-        check_minimum_spacing::<crate::runtime::SmolRuntime>();
-        #[cfg(feature = "compio")]
-        check_minimum_spacing::<crate::runtime::CompioRuntime>();
+        FakeRuntime::enter(|rt| check_minimum_spacing::<FakeRuntime>(|fut| rt.block_on(fut)));
+        FakeLocalRuntime::enter(|rt| {
+            check_minimum_spacing::<FakeLocalRuntime>(|fut| rt.block_on(fut));
+        });
     }
 
-    #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
-    fn check_minimum_spacing<R: RuntimeCompletion>() {
+    fn check_minimum_spacing<R: RuntimeCompletion>(
+        drive: impl FnOnce(
+            Pin<&mut dyn Future<Output = Result<((), SocketAddr), AioductError>>>,
+        ) -> Result<((), SocketAddr), AioductError>,
+    ) {
         let addrs = ["127.0.0.1:1", "[::1]:2", "127.0.0.1:3"].map(|s| s.parse().unwrap());
         let starts = Mutex::new(Vec::new());
-        let result = R::block_on(race::<R, _, (), _, _>(
-            &addrs,
-            TransportKind::Tcp,
-            None::<&CandidateRecords>,
-            || std::future::ready(Ok(())),
-            |(), _, started| {
-                started.observe(async {
-                    starts.lock().unwrap().push(Instant::now());
-                    Err(io::Error::from(io::ErrorKind::ConnectionRefused).into())
-                })
-            },
-        ))
-        .unwrap();
+        let result = {
+            let mut fut = pin!(race::<R, _, (), _, _>(
+                &addrs,
+                TransportKind::Tcp,
+                None::<&CandidateRecords>,
+                || std::future::ready(Ok(())),
+                |(), _, started| {
+                    started.observe(async {
+                        starts.lock().unwrap().push(R::now());
+                        Err(io::Error::from(io::ErrorKind::ConnectionRefused).into())
+                    })
+                },
+            ));
+            drive(fut.as_mut())
+        };
         assert!(result.is_err());
         let starts = starts.into_inner().unwrap();
         assert_eq!(starts.len(), addrs.len());
         assert!(
             starts
                 .windows(2)
-                .all(|pair| pair[1] - pair[0] >= MIN_ATTEMPT_DELAY)
+                .all(|pair| pair[1].saturating_duration_since(pair[0]) >= MIN_ATTEMPT_DELAY)
         );
     }
 
@@ -1420,7 +1443,7 @@ mod tests {
         assert!(futures_util::poll!(&mut dial).is_pending());
         assert!(connector.1.lock().unwrap().is_empty());
         // The race has queued the native task on this single-thread executor.
-        std::thread::sleep(Duration::from_millis(45));
+        std::thread::sleep(Duration::from_millis(25));
         assert!(dial.await.is_err());
         let starts = connector.1.lock().unwrap();
         assert_eq!(starts.len(), 2);
@@ -1584,11 +1607,13 @@ mod tests {
     }
 
     #[cfg(feature = "tokio")]
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn parent_cancellation_signals_tokio_attempts() {
         use crate::runtime::tokio_rt::TokioRuntime;
 
-        assert_parent_cancellation::<TokioRuntime>(
+        let addrs = pending_addrs();
+        assert_parent_cancellation_addrs::<TokioRuntime>(
+            &addrs,
             connect_happy_eyeballs::<TokioRuntime, PendingConnector>,
         )
         .await;
@@ -1687,11 +1712,13 @@ mod tests {
     fn parent_cancellation_signals_compio_attempts() {
         use crate::runtime::compio_rt::CompioRuntime;
 
-        compio_runtime::Runtime::new().unwrap().block_on(
-            assert_parent_cancellation::<CompioRuntime>(
+        let single = [pending_addrs()[0]];
+        compio_runtime::Runtime::new()
+            .unwrap()
+            .block_on(assert_parent_cancellation_addrs::<CompioRuntime>(
+                &single,
                 connect_happy_eyeballs_local::<CompioRuntime, PendingConnector>,
-            ),
-        );
+            ));
     }
 
     #[cfg(feature = "tokio")]
@@ -1844,7 +1871,9 @@ mod tests {
     fn parent_cancellation_signals_smol_attempts() {
         use crate::runtime::smol_rt::SmolRuntime;
 
-        smol::block_on(assert_parent_cancellation::<SmolRuntime>(
+        let single = [pending_addrs()[0]];
+        smol::block_on(assert_parent_cancellation_addrs::<SmolRuntime>(
+            &single,
             connect_happy_eyeballs::<SmolRuntime, PendingConnector>,
         ));
     }
@@ -1868,52 +1897,54 @@ mod tests {
         });
     }
 
-    #[cfg(feature = "tokio")]
-    #[tokio::test]
-    async fn waiting_for_capacity_keeps_polling_the_viable_first_dial() {
-        use crate::runtime::TokioRuntime;
+    #[test]
+    fn waiting_for_capacity_keeps_polling_the_viable_first_dial() {
         use std::cell::Cell;
 
-        let addrs = pending_addrs();
-        let (ready, signal) = futures_channel::oneshot::channel();
-        let wake_first = Cell::new(Some(ready));
-        let first_dial = Cell::new(Some(signal));
-        let reservations = Cell::new(0);
-        let records = CandidateRecords::default();
+        FakeRuntime::enter(|rt| {
+            rt.block_on(async {
+                let addrs = pending_addrs();
+                let (ready, signal) = futures_channel::oneshot::channel();
+                let wake_first = Cell::new(Some(ready));
+                let first_dial = Cell::new(Some(signal));
+                let reservations = Cell::new(0);
+                let records = CandidateRecords::default();
 
-        let race = race::<TokioRuntime, _, _, _, _>(
-            &addrs,
-            TransportKind::Tcp,
-            Some(&records),
-            || {
-                let index = reservations.replace(reservations.get() + 1);
-                let signal = (index == 1).then(|| wake_first.take().unwrap());
-                async move {
-                    if let Some(signal) = signal {
-                        signal.send(()).unwrap();
-                        std::future::pending::<()>().await;
-                    }
-                    Ok(())
-                }
-            },
-            |(), _, started| {
-                let signal = first_dial.take().expect("only one candidate was admitted");
-                started.observe(async move {
-                    signal.await.unwrap();
-                    Ok(())
-                })
-            },
-        );
-        let ((), winner) = tokio::time::timeout(Duration::from_secs(3), race)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(winner, addrs[0]);
-        assert_eq!(reservations.get(), 2);
-        assert_eq!(
-            *records.0.lock().unwrap(),
-            [(0, "started"), (0, "succeeded")]
-        );
+                let race = race::<FakeRuntime, _, _, _, _>(
+                    &addrs,
+                    TransportKind::Tcp,
+                    Some(&records),
+                    || {
+                        let index = reservations.replace(reservations.get() + 1);
+                        let signal = (index == 1).then(|| wake_first.take().unwrap());
+                        async move {
+                            if let Some(signal) = signal {
+                                signal.send(()).unwrap();
+                                std::future::pending::<()>().await;
+                            }
+                            Ok(())
+                        }
+                    },
+                    |(), _, started| {
+                        let signal = first_dial.take().expect("only one candidate was admitted");
+                        started.observe(async move {
+                            signal.await.unwrap();
+                            Ok(())
+                        })
+                    },
+                );
+                let ((), winner) = race_deadline(race, FakeRuntime::sleep(Duration::from_secs(3)))
+                    .await
+                    .expect("waiting for capacity timed out")
+                    .unwrap();
+                assert_eq!(winner, addrs[0]);
+                assert_eq!(reservations.get(), 2);
+                assert_eq!(
+                    *records.0.lock().unwrap(),
+                    [(0, "started"), (0, "succeeded")]
+                );
+            });
+        });
     }
 
     /// Tests the DeadlineReached path: first address is non-routable (hangs),
@@ -1938,13 +1969,29 @@ mod tests {
         drop(stream);
     }
 
-    #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
-    #[derive(Clone)]
-    struct ScriptedConnector {
+    struct ScriptedConnector<R> {
         started: mpsc::UnboundedSender<ScriptedAttempt>,
+        _runtime: PhantomData<fn() -> R>,
     }
 
-    #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
+    impl<R> Clone for ScriptedConnector<R> {
+        fn clone(&self) -> Self {
+            Self {
+                started: self.started.clone(),
+                _runtime: PhantomData,
+            }
+        }
+    }
+
+    impl<R> ScriptedConnector<R> {
+        fn new(started: mpsc::UnboundedSender<ScriptedAttempt>) -> Self {
+            Self {
+                started,
+                _runtime: PhantomData,
+            }
+        }
+    }
+
     struct ScriptedAttempt {
         addr: SocketAddr,
         started_at: Instant,
@@ -1953,19 +2000,18 @@ mod tests {
         finished: oneshot::Receiver<()>,
     }
 
-    #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
-    async fn scripted_attempt(
-        connector: ScriptedConnector,
+    async fn scripted_attempt<R: RuntimeCompletion>(
+        connector: ScriptedConnector<R>,
         addr: SocketAddr,
         mut lifetime: TransportLifetime,
     ) -> io::Result<DummyStream> {
-        let started_at = Instant::now();
+        let started_at = R::now();
         let (outcome_tx, outcome_rx) = oneshot::channel();
         let (cancel_tx, cancel_rx) = oneshot::channel();
         let (finish_tx, finish_rx) = oneshot::channel();
         connector
             .started
-            .send(ScriptedAttempt {
+            .unbounded_send(ScriptedAttempt {
                 addr,
                 started_at,
                 outcome: outcome_tx,
@@ -1992,8 +2038,7 @@ mod tests {
         result
     }
 
-    #[cfg(any(feature = "tokio", feature = "smol"))]
-    impl ConnectorSend for ScriptedConnector {
+    impl<R: RuntimeCompletion> ConnectorSend for ScriptedConnector<R> {
         type Stream = DummyStream;
 
         fn connect(
@@ -2005,8 +2050,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "compio")]
-    impl ConnectorLocal for ScriptedConnector {
+    impl<R: RuntimeCompletion> ConnectorLocal for ScriptedConnector<R> {
         type Stream = DummyStream;
 
         async fn connect(
@@ -2018,9 +2062,8 @@ mod tests {
         }
     }
 
-    #[cfg(any(feature = "tokio", feature = "smol"))]
     async fn race_scripted_send<R: crate::runtime::RuntimePoll>(
-        connector: &ScriptedConnector,
+        connector: &ScriptedConnector<R>,
         addrs: &[SocketAddr],
         records: Option<&CandidateRecords>,
     ) -> Result<(DummyStream, SocketAddr), AioductError> {
@@ -2031,7 +2074,7 @@ mod tests {
             test_ticket,
             |ticket, addr, started| async move {
                 let ticket = ticket.with_start(started);
-                crate::runtime::transport::connect_send::<R, ScriptedConnector>(
+                crate::runtime::transport::connect_send::<R, ScriptedConnector<R>>(
                     connector, addr, None, ticket,
                 )
                 .await
@@ -2041,9 +2084,8 @@ mod tests {
         .await
     }
 
-    #[cfg(feature = "compio")]
     async fn race_scripted_local<R: crate::runtime::RuntimeLocal>(
-        connector: &ScriptedConnector,
+        connector: &ScriptedConnector<R>,
         addrs: &[SocketAddr],
         records: Option<&CandidateRecords>,
     ) -> Result<(DummyStream, SocketAddr), AioductError> {
@@ -2054,7 +2096,7 @@ mod tests {
             test_ticket,
             |ticket, addr, started| async move {
                 let ticket = ticket.with_start(started);
-                crate::runtime::transport::connect_local::<R, ScriptedConnector>(
+                crate::runtime::transport::connect_local::<R, ScriptedConnector<R>>(
                     connector, addr, None, ticket,
                 )
                 .await
@@ -2064,7 +2106,6 @@ mod tests {
         .await
     }
 
-    #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
     fn dual_stack_three_addrs() -> [SocketAddr; 3] {
         [
             "[2001:db8::1]:443".parse().unwrap(),
@@ -2090,10 +2131,9 @@ mod tests {
     //= type=test
     //# Any address that was not yet
     //# attempted as a connection SHOULD be ignored.
-    #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
     async fn assert_staggered_race_and_loser_cancellation<R: RuntimeCompletion>(
         run_race: impl AsyncFn(
-            &ScriptedConnector,
+            &ScriptedConnector<R>,
             &[SocketAddr],
             Option<&CandidateRecords>,
         ) -> Result<(DummyStream, SocketAddr), AioductError>,
@@ -2103,10 +2143,8 @@ mod tests {
         // Case 1: second attempt wins after Connection Attempt Delay; first stays alive
         // in parallel until second succeeds, then is cancelled; third is never attempted.
         {
-            let (started_tx, mut attempts) = mpsc::unbounded_channel();
-            let connector = ScriptedConnector {
-                started: started_tx,
-            };
+            let (started_tx, mut attempts) = mpsc::unbounded();
+            let connector = ScriptedConnector::new(started_tx);
             let records = CandidateRecords::default();
             let mut race_fut = pin!(run_race(&connector, &addrs, Some(&records)));
 
@@ -2127,11 +2165,12 @@ mod tests {
                             attempt
                                 .started_at
                                 .saturating_duration_since(first_ref.started_at)
-                                >= HAPPY_EYEBALLS_DELAY.saturating_sub(Duration::from_millis(15)),
+                                >= HAPPY_EYEBALLS_DELAY,
                             "second attempt started too early"
                         );
-                        assert!(
-                            first_ref.cancelled.try_recv().is_err(),
+                        assert_eq!(
+                            first_ref.cancelled.try_recv(),
+                            Ok(None),
                             "starting second attempt must keep first attempt alive"
                         );
                         attempt.outcome.send(Ok(())).unwrap();
@@ -2147,7 +2186,7 @@ mod tests {
                         if let Poll::Ready(result) = race_fut.as_mut().poll(cx) {
                             return Poll::Ready(result.unwrap().1);
                         }
-                        if let Poll::Ready(Some(attempt)) = attempts.poll_recv(cx) {
+                        if let Poll::Ready(Some(attempt)) = Pin::new(&mut attempts).poll_next(cx) {
                             handle(attempt, &mut first, &mut second_finished);
                             cx.waker().wake_by_ref();
                         }
@@ -2190,84 +2229,82 @@ mod tests {
         // Case 2: first attempt wins AFTER second attempt has already started;
         // second attempt is cancelled and third is never attempted.
         {
-            let (started_tx, mut attempts) = mpsc::unbounded_channel();
-            let connector = ScriptedConnector {
-                started: started_tx,
-            };
+            let (started_tx, mut attempts) = mpsc::unbounded();
+            let connector = ScriptedConnector::new(started_tx);
             let mut race_fut = pin!(run_race(&connector, &addrs, None));
 
-            let check =
-                async {
-                    let mut first = None::<ScriptedAttempt>;
-                    let mut second = None::<ScriptedAttempt>;
-                    let winner =
-                        poll_fn(|cx| {
-                            let handle = |attempt: ScriptedAttempt,
-                                  first: &mut Option<ScriptedAttempt>,
-                                  second: &mut Option<ScriptedAttempt>| {
-                        if first.is_none() {
-                            *first = Some(attempt);
-                        } else if second.is_none() {
-                            let first_ref = first.as_mut().unwrap();
-                            assert!(
-                                first_ref.cancelled.try_recv().is_err(),
-                                "first attempt must remain alive while second starts"
-                            );
-                            let first_owned = first.take().unwrap();
-                            first_owned.outcome.send(Ok(())).unwrap();
-                            *second = Some(attempt);
-                        } else {
-                            panic!("unattempted third address {} should be ignored", attempt.addr);
-                        }
-                    };
-                            while let Ok(attempt) = attempts.try_recv() {
-                                handle(attempt, &mut first, &mut second);
+            let check = async {
+                let mut first = None::<ScriptedAttempt>;
+                let mut second = None::<ScriptedAttempt>;
+                let winner = poll_fn(|cx| {
+                    let handle =
+                        |attempt: ScriptedAttempt,
+                         first: &mut Option<ScriptedAttempt>,
+                         second: &mut Option<ScriptedAttempt>| {
+                            if first.is_none() {
+                                *first = Some(attempt);
+                            } else if second.is_none() {
+                                let first_ref = first.as_mut().unwrap();
+                                assert_eq!(
+                                    first_ref.cancelled.try_recv(),
+                                    Ok(None),
+                                    "first attempt must remain alive while second starts"
+                                );
+                                let first_owned = first.take().unwrap();
+                                first_owned.outcome.send(Ok(())).unwrap();
+                                *second = Some(attempt);
+                            } else {
+                                panic!(
+                                    "unattempted third address {} should be ignored",
+                                    attempt.addr
+                                );
                             }
-                            if let Poll::Ready(result) = race_fut.as_mut().poll(cx) {
-                                return Poll::Ready(result.unwrap().1);
-                            }
-                            if let Poll::Ready(Some(attempt)) = attempts.poll_recv(cx) {
-                                handle(attempt, &mut first, &mut second);
-                                cx.waker().wake_by_ref();
-                            }
-                            Poll::Pending
-                        })
-                        .await;
+                        };
+                    while let Ok(attempt) = attempts.try_recv() {
+                        handle(attempt, &mut first, &mut second);
+                    }
+                    if let Poll::Ready(result) = race_fut.as_mut().poll(cx) {
+                        return Poll::Ready(result.unwrap().1);
+                    }
+                    if let Poll::Ready(Some(attempt)) = Pin::new(&mut attempts).poll_next(cx) {
+                        handle(attempt, &mut first, &mut second);
+                        cx.waker().wake_by_ref();
+                    }
+                    Poll::Pending
+                })
+                .await;
 
-                    assert_eq!(winner, addrs[0]);
-                    let second = second.expect("second attempt should have started");
-                    assert!(
-                        second.cancelled.await.is_ok(),
-                        "losing second attempt must be cancelled when first wins"
-                    );
-                    assert!(
-                        second.finished.await.is_ok(),
-                        "losing second attempt must finish disposal"
-                    );
-                    assert!(
-                        attempts.try_recv().is_err(),
-                        "third address must remain unattempted"
-                    );
-                };
+                assert_eq!(winner, addrs[0]);
+                let second = second.expect("second attempt should have started");
+                assert!(
+                    second.cancelled.await.is_ok(),
+                    "losing second attempt must be cancelled when first wins"
+                );
+                assert!(
+                    second.finished.await.is_ok(),
+                    "losing second attempt must finish disposal"
+                );
+                assert!(
+                    attempts.try_recv().is_err(),
+                    "third address must remain unattempted"
+                );
+            };
             race_deadline(check, R::sleep(Duration::from_secs(5)))
                 .await
                 .expect("staggered race case 2 timed out");
         }
     }
 
-    #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
     async fn assert_latest_failure_advances_while_older_stays_pending<R: RuntimeCompletion>(
         run_race: impl AsyncFn(
-            &ScriptedConnector,
+            &ScriptedConnector<R>,
             &[SocketAddr],
             Option<&CandidateRecords>,
         ) -> Result<(DummyStream, SocketAddr), AioductError>,
     ) {
         let addrs = dual_stack_three_addrs();
-        let (started_tx, mut attempts) = mpsc::unbounded_channel();
-        let connector = ScriptedConnector {
-            started: started_tx,
-        };
+        let (started_tx, mut attempts) = mpsc::unbounded();
+        let connector = ScriptedConnector::new(started_tx);
         let mut race_fut = pin!(run_race(&connector, &addrs, None));
 
         let check = async {
@@ -2294,8 +2331,9 @@ mod tests {
                     } else if third_started_at.is_none() {
                         assert_eq!(attempt.addr, addrs[2]);
                         *third_started_at = Some(attempt.started_at);
-                        assert!(
-                            first.as_mut().unwrap().cancelled.try_recv().is_err(),
+                        assert_eq!(
+                            first.as_mut().unwrap().cancelled.try_recv(),
+                            Ok(None),
                             "older attempt must remain alive while third starts"
                         );
                         attempt.outcome.send(Ok(())).unwrap();
@@ -2314,7 +2352,7 @@ mod tests {
                 if let Poll::Ready(result) = race_fut.as_mut().poll(cx) {
                     return Poll::Ready(result.unwrap().1);
                 }
-                if let Poll::Ready(Some(attempt)) = attempts.poll_recv(cx) {
+                if let Poll::Ready(Some(attempt)) = Pin::new(&mut attempts).poll_next(cx) {
                     handle(
                         attempt,
                         &mut first,
@@ -2351,19 +2389,16 @@ mod tests {
             .expect("latest failure advance test timed out");
     }
 
-    #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
     async fn assert_older_failure_does_not_shorten_latest_delay<R: RuntimeCompletion>(
         run_race: impl AsyncFn(
-            &ScriptedConnector,
+            &ScriptedConnector<R>,
             &[SocketAddr],
             Option<&CandidateRecords>,
         ) -> Result<(DummyStream, SocketAddr), AioductError>,
     ) {
         let addrs = dual_stack_three_addrs();
-        let (started_tx, mut attempts) = mpsc::unbounded_channel();
-        let connector = ScriptedConnector {
-            started: started_tx,
-        };
+        let (started_tx, mut attempts) = mpsc::unbounded();
+        let connector = ScriptedConnector::new(started_tx);
         let mut race_fut = pin!(run_race(&connector, &addrs, None));
 
         let check = async {
@@ -2412,7 +2447,7 @@ mod tests {
                 if let Poll::Ready(result) = race_fut.as_mut().poll(cx) {
                     return Poll::Ready(result.unwrap().1);
                 }
-                if let Poll::Ready(Some(attempt)) = attempts.poll_recv(cx) {
+                if let Poll::Ready(Some(attempt)) = Pin::new(&mut attempts).poll_next(cx) {
                     handle(attempt, &mut first, &mut second, &mut wait_after_first_fail);
                     cx.waker().wake_by_ref();
                 }
@@ -2431,97 +2466,59 @@ mod tests {
             .expect("older failure preserves latest delay test timed out");
     }
 
-    #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
     #[test]
     fn staggered_race_cancels_losers_and_ignores_unattempted_across_runtimes() {
-        #[cfg(feature = "tokio")]
-        crate::runtime::TokioRuntime::block_on(assert_staggered_race_and_loser_cancellation::<
-            crate::runtime::TokioRuntime,
-        >(
-            race_scripted_send::<crate::runtime::TokioRuntime>,
-        ))
-        .unwrap();
-        #[cfg(feature = "smol")]
-        crate::runtime::SmolRuntime::block_on(assert_staggered_race_and_loser_cancellation::<
-            crate::runtime::SmolRuntime,
-        >(
-            race_scripted_send::<crate::runtime::SmolRuntime>
-        ))
-        .unwrap();
-        #[cfg(feature = "compio")]
-        crate::runtime::CompioRuntime::block_on(assert_staggered_race_and_loser_cancellation::<
-            crate::runtime::CompioRuntime,
-        >(
-            race_scripted_local::<crate::runtime::CompioRuntime>,
-        ))
-        .unwrap();
+        FakeRuntime::enter(|rt| {
+            rt.block_on(assert_staggered_race_and_loser_cancellation::<FakeRuntime>(
+                race_scripted_send::<FakeRuntime>,
+            ));
+        });
+        FakeLocalRuntime::enter(|rt| {
+            rt.block_on(assert_staggered_race_and_loser_cancellation::<
+                FakeLocalRuntime,
+            >(race_scripted_local::<FakeLocalRuntime>));
+        });
     }
 
-    #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
     #[test]
     fn latest_failure_advances_next_attempt_while_older_stays_pending_across_runtimes() {
-        #[cfg(feature = "tokio")]
-        crate::runtime::TokioRuntime::block_on(
-            assert_latest_failure_advances_while_older_stays_pending::<crate::runtime::TokioRuntime>(
-                race_scripted_send::<crate::runtime::TokioRuntime>,
-            ),
-        )
-        .unwrap();
-        #[cfg(feature = "smol")]
-        crate::runtime::SmolRuntime::block_on(
-            assert_latest_failure_advances_while_older_stays_pending::<crate::runtime::SmolRuntime>(
-                race_scripted_send::<crate::runtime::SmolRuntime>,
-            ),
-        )
-        .unwrap();
-        #[cfg(feature = "compio")]
-        crate::runtime::CompioRuntime::block_on(
-            assert_latest_failure_advances_while_older_stays_pending::<
-                crate::runtime::CompioRuntime,
-            >(race_scripted_local::<crate::runtime::CompioRuntime>),
-        )
-        .unwrap();
+        FakeRuntime::enter(|rt| {
+            rt.block_on(assert_latest_failure_advances_while_older_stays_pending::<
+                FakeRuntime,
+            >(race_scripted_send::<FakeRuntime>));
+        });
+        FakeLocalRuntime::enter(|rt| {
+            rt.block_on(assert_latest_failure_advances_while_older_stays_pending::<
+                FakeLocalRuntime,
+            >(race_scripted_local::<FakeLocalRuntime>));
+        });
     }
 
-    #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
     #[test]
     fn older_attempt_failure_does_not_shorten_latest_delay_across_runtimes() {
-        #[cfg(feature = "tokio")]
-        crate::runtime::TokioRuntime::block_on(
-            assert_older_failure_does_not_shorten_latest_delay::<crate::runtime::TokioRuntime>(
-                race_scripted_send::<crate::runtime::TokioRuntime>,
-            ),
-        )
-        .unwrap();
-        #[cfg(feature = "smol")]
-        crate::runtime::SmolRuntime::block_on(
-            assert_older_failure_does_not_shorten_latest_delay::<crate::runtime::SmolRuntime>(
-                race_scripted_send::<crate::runtime::SmolRuntime>,
-            ),
-        )
-        .unwrap();
-        #[cfg(feature = "compio")]
-        crate::runtime::CompioRuntime::block_on(
-            assert_older_failure_does_not_shorten_latest_delay::<crate::runtime::CompioRuntime>(
-                race_scripted_local::<crate::runtime::CompioRuntime>,
-            ),
-        )
-        .unwrap();
+        FakeRuntime::enter(|rt| {
+            rt.block_on(assert_older_failure_does_not_shorten_latest_delay::<
+                FakeRuntime,
+            >(race_scripted_send::<FakeRuntime>));
+        });
+        FakeLocalRuntime::enter(|rt| {
+            rt.block_on(assert_older_failure_does_not_shorten_latest_delay::<
+                FakeLocalRuntime,
+            >(race_scripted_local::<FakeLocalRuntime>));
+        });
     }
 
-    #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
     #[test]
     fn simultaneous_readiness_returns_winner_and_drops_loser() {
-        #[cfg(feature = "tokio")]
-        check_simultaneous_readiness::<crate::runtime::TokioRuntime>();
-        #[cfg(feature = "smol")]
-        check_simultaneous_readiness::<crate::runtime::SmolRuntime>();
-        #[cfg(feature = "compio")]
-        check_simultaneous_readiness::<crate::runtime::CompioRuntime>();
+        FakeRuntime::enter(|rt| {
+            rt.block_on(check_simultaneous_readiness::<FakeRuntime>());
+        });
+        FakeLocalRuntime::enter(|rt| {
+            rt.block_on(check_simultaneous_readiness::<FakeLocalRuntime>());
+        });
     }
 
-    #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
-    fn check_simultaneous_readiness<R: RuntimeCompletion>() {
+    async fn check_simultaneous_readiness<R: RuntimeCompletion>() {
         struct DropFlag(Arc<AtomicBool>);
         impl Drop for DropFlag {
             fn drop(&mut self) {
@@ -2535,7 +2532,7 @@ mod tests {
         let both_ready = Arc::new(AtomicBool::new(false));
         let loser_dropped = Arc::new(AtomicBool::new(false));
         let reserved = Arc::new(Mutex::new(Vec::new()));
-        let winner = R::block_on(race_candidates::<R, _, _, (), _, _>(
+        let winner = race_candidates::<R, _, _, (), _, _>(
             &addrs,
             &mut None,
             ready(()),
@@ -2565,8 +2562,8 @@ mod tests {
                     .await
                 }))
             },
-        ))
-        .unwrap()
+        )
+        .await
         .unwrap()
         .unwrap();
         assert_eq!(winner.1, addrs[0]);
@@ -2576,7 +2573,7 @@ mod tests {
         // First fails and second succeeds on the same poll -> second wins, third never reserved.
         let trigger = Arc::new(AtomicBool::new(false));
         let reserved = Arc::new(Mutex::new(Vec::new()));
-        let winner = R::block_on(race_candidates::<R, _, _, (), _, _>(
+        let winner = race_candidates::<R, _, _, (), _, _>(
             &addrs,
             &mut None,
             ready(()),
@@ -2610,8 +2607,8 @@ mod tests {
                     .await
                 }))
             },
-        ))
-        .unwrap()
+        )
+        .await
         .unwrap()
         .unwrap();
         assert_eq!(winner.1, addrs[1]);

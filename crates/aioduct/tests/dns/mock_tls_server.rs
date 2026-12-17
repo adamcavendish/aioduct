@@ -3,11 +3,12 @@
 //! runtime (`tokio`, `smol`, `compio`, `blocking`, and custom
 //! `RuntimeCompletion`) can exercise encrypted DNS hermetically on loopback.
 
+use std::collections::HashMap;
 #[cfg(feature = "doh")]
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -38,6 +39,21 @@ use super::mock_server::ReplyGate;
 #[cfg(feature = "dot")]
 use super::mock_server::TcpDelivery;
 use super::mock_server::{MockReply, ParsedQuery, TransportKind, parse_query};
+
+fn cached_self_signed(domains: &[&str]) -> TlsCert {
+    static CACHE: OnceLock<Mutex<HashMap<Vec<String>, TlsCert>>> = OnceLock::new();
+    let mut key: Vec<String> = domains.iter().map(|d| (*d).to_owned()).collect();
+    key.sort();
+    let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap();
+    let entry = guard
+        .entry(key)
+        .or_insert_with(|| generate_self_signed(domains));
+    TlsCert {
+        cert_der: entry.cert_der.clone(),
+        key_der: entry.key_der.clone_key(),
+    }
+}
 
 fn make_server_config(cert: &TlsCert, alpns: &[&[u8]]) -> Arc<rustls::ServerConfig> {
     let mut cfg = rustls::ServerConfig::builder_with_provider(crypto_provider())
@@ -107,7 +123,7 @@ impl MockDotServer {
         stall_handshake: bool,
         handler: Arc<dyn Fn(&ParsedQuery) -> MockReply + Send + Sync>,
     ) -> Self {
-        let cert = generate_self_signed(domains);
+        let cert = cached_self_signed(domains);
         let cert_der = cert.cert_der.as_ref().to_vec();
         let alpns: &[&[u8]] = match alpn_mode {
             DotAlpnMode::Dot => &[b"dot"],
@@ -214,11 +230,11 @@ impl MockDotServer {
                                     TcpDelivery::SplitHeaderAndChunks => {
                                         let _ = tls.write_all(&len_bytes[..1]).await;
                                         let _ = tls.flush().await;
-                                        tokio::time::sleep(Duration::from_millis(5)).await;
+                                        tokio::time::sleep(Duration::from_millis(1)).await;
                                         let _ = tls.write_all(&len_bytes[1..]).await;
                                         let _ = tls.flush().await;
-                                        for chunk in wire.chunks(7) {
-                                            tokio::time::sleep(Duration::from_millis(2)).await;
+                                        for chunk in wire.chunks(16) {
+                                            tokio::time::sleep(Duration::from_millis(1)).await;
                                             let _ = tls.write_all(chunk).await;
                                             let _ = tls.flush().await;
                                         }
@@ -428,7 +444,7 @@ impl MockDohServer {
         stall_handshake: bool,
         handler: Arc<dyn Fn(&RecordedDohRequest) -> MockDohReply + Send + Sync>,
     ) -> Self {
-        let cert = generate_self_signed(domains);
+        let cert = cached_self_signed(domains);
         let cert_der = cert.cert_der.as_ref().to_vec();
         let alpns: &[&[u8]] = match alpn_mode {
             DohAlpnMode::Http1Only => &[b"http/1.1"],
@@ -756,7 +772,7 @@ async fn handle_doh_http_request(
                         return None;
                     }
                     if idx > 0 {
-                        tokio::time::sleep(Duration::from_millis(2)).await;
+                        tokio::time::sleep(Duration::from_millis(1)).await;
                     }
                     counter.fetch_add(1, Ordering::SeqCst);
                     let chunk = Bytes::from(vec![0x5Au8; chunk_size]);

@@ -25,7 +25,7 @@ type Pool = ConnectionPool<BoxBodySend>;
 type Connection = PooledConnection<BoxBodySend>;
 
 fn pool(cap: usize, expand: usize, streams: usize) -> Pool {
-    Pool::new()
+    Pool::new_with_clock(TokioRuntime::now)
         .with_max_active_per_host(NonZeroUsize::new(cap))
         .with_max_active_streams_per_connection(NonZeroUsize::new(streams))
         .with_tcp_wait(Some(Duration::from_secs(30)), expand, 8, |_| {})
@@ -504,7 +504,7 @@ async fn tokio_stale_initial_selection_reuses_the_replacements_cached_h1() {
     assert_eq!(conn.remote_addr, Some(b.address));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn tokio_h1_expiry_before_claim_finds_an_already_cached_replacement() {
     let pool = pool(2, 1, 1);
     let mut key = key();
@@ -519,12 +519,12 @@ async fn tokio_h1_expiry_before_claim_finds_an_already_cached_replacement() {
     tokio::task::yield_now().await;
     pool.checkin(key.clone(), first);
     pool.checkin(key.clone(), second);
-    let until = Instant::now() + Duration::from_millis(10);
+    let until = TokioRuntime::now() + Duration::from_millis(10);
     pool.member_publisher(&key.origin)
         .publish([(&a, Some(until)), (&b, None)].into_iter())
         .run();
     // No new publication, capacity notification or sender return after expiry.
-    tokio::time::sleep_until(until.into()).await;
+    TokioRuntime::sleep_until(until).await;
     let Poll::Ready(Ok(TcpAdmission::Reuse(conn))) = poll(&mut waiting) else {
         panic!("the original ticket must claim the cached replacement");
     };

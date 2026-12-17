@@ -17,7 +17,7 @@ use aioduct_test_server::h1::{h1_server, h1_server_with};
 #[tokio::test]
 async fn test_connect_timeout() {
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .connect_timeout(Duration::from_millis(100))
+        .connect_timeout(Duration::from_millis(60))
         .build()
         .unwrap();
 
@@ -88,7 +88,7 @@ async fn connect_timeout_per_request() {
     let result = client
         .get("http://192.0.2.1:81/unreachable")
         .unwrap()
-        .connect_timeout(Duration::from_millis(100))
+        .connect_timeout(Duration::from_millis(60))
         .send()
         .await;
 
@@ -136,7 +136,7 @@ async fn timeout_during_body_upload() {
     });
 
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .timeout(Duration::from_millis(500))
+        .timeout(Duration::from_millis(150))
         .build()
         .unwrap();
 
@@ -187,7 +187,7 @@ async fn timeout_cancellation_does_not_pool_broken_connection() {
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(Duration::from_secs(60))
         .pool_max_idle_connections_per_key(5)
-        .timeout(Duration::from_millis(200))
+        .timeout(Duration::from_millis(80))
         .build()
         .unwrap();
 
@@ -200,15 +200,29 @@ async fn timeout_cancellation_does_not_pool_broken_connection() {
         .unwrap();
     assert_eq!(resp.status(), http::StatusCode::OK);
     let _body = resp.text().await.unwrap();
-    // Allow time for connection to be returned to pool.
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Wait for the connection to be returned to the pool.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while client.pool_stats().reusable_connections == 0
+            || client.pool_stats().in_flight_requests != 0
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
 
     // Second request uses the pooled connection but times out mid-response.
     let result = client.get(&format!("http://{addr}/")).unwrap().send().await;
     assert!(result.is_err(), "second request should time out");
     assert!(result.unwrap_err().is_timeout());
-    // Allow time for pool eviction.
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Wait for pool eviction.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while client.pool_stats().connections != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
 
     // After timeout, a new request should still succeed (fresh connection).
     let resp = client
@@ -225,9 +239,9 @@ async fn timeout_cancellation_does_not_pool_broken_connection() {
 // 4. Timeout covers the entire redirect chain, not reset per hop.
 #[tokio::test]
 async fn timeout_during_redirect_chain() {
-    // Server B: slow — sleeps 500 ms before responding.
+    // Server B: slow — sleeps 220 ms before responding.
     let (slow_addr, _slow_counter) = h1_server_with(|_req| async {
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::sleep(Duration::from_millis(220)).await;
         Ok::<_, Infallible>(Response::new(Full::new(Bytes::from("slow response"))))
     })
     .await;
@@ -248,7 +262,7 @@ async fn timeout_during_redirect_chain() {
     .await;
 
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .timeout(Duration::from_millis(200))
+        .timeout(Duration::from_millis(80))
         .build()
         .unwrap();
 
@@ -331,7 +345,7 @@ async fn per_request_read_timeout_overrides_client_default() {
     let resp = client
         .get(&format!("http://{addr}/"))
         .unwrap()
-        .read_timeout(Duration::from_millis(100))
+        .read_timeout(Duration::from_millis(60))
         .send()
         .await
         .unwrap();
@@ -359,8 +373,8 @@ async fn read_timeout_resets_between_chunks_not_total_transfer() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
 
-    // 10 chunks, 50ms apart = ~500ms total, well over the 150ms read_timeout
-    // but each gap (50ms) is under it.
+    // 6 chunks, 40ms apart = ~240ms total, well over the 120ms read_timeout
+    // but each gap (40ms) is under it.
     tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
         let mut buf = [0u8; 4096];
@@ -370,8 +384,8 @@ async fn read_timeout_resets_between_chunks_not_total_transfer() {
             .await
             .unwrap();
         stream.flush().await.unwrap();
-        for i in 0..10u8 {
-            tokio::time::sleep(Duration::from_millis(50)).await;
+        for i in 0..6u8 {
+            tokio::time::sleep(Duration::from_millis(40)).await;
             let chunk = format!("1\r\n{}\r\n", (b'0' + i) as char);
             stream.write_all(chunk.as_bytes()).await.unwrap();
             stream.flush().await.unwrap();
@@ -381,7 +395,7 @@ async fn read_timeout_resets_between_chunks_not_total_transfer() {
     });
 
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .read_timeout(Duration::from_millis(150))
+        .read_timeout(Duration::from_millis(120))
         .timeout(Duration::from_secs(30))
         .build()
         .unwrap();
@@ -396,7 +410,7 @@ async fn read_timeout_resets_between_chunks_not_total_transfer() {
 
     let body = resp.text().await.unwrap();
     assert_eq!(
-        body, "0123456789",
+        body, "012345",
         "steady sub-interval chunks should complete; read_timeout must reset per chunk"
     );
 }
@@ -412,7 +426,7 @@ async fn read_timeout_bounds_stalled_text_read() {
     let resp = client
         .get(&format!("http://{addr}/"))
         .unwrap()
-        .read_timeout(Duration::from_millis(100))
+        .read_timeout(Duration::from_millis(60))
         .send()
         .await
         .unwrap();
@@ -439,7 +453,7 @@ async fn read_timeout_bounds_stalled_text_read() {
 #[tokio::test]
 async fn per_request_timeout_vs_read_timeout_distinguished_by_elapsed() {
     let (addr, _counter) = h1_server_with(|_req| async {
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
         Ok::<_, Infallible>(Response::new(Full::new(Bytes::from("delayed"))))
     })
     .await;
@@ -453,7 +467,7 @@ async fn per_request_timeout_vs_read_timeout_distinguished_by_elapsed() {
     let result = client
         .get(&format!("http://{addr}/"))
         .unwrap()
-        .timeout(Duration::from_millis(200))
+        .timeout(Duration::from_millis(80))
         .send()
         .await;
 
@@ -518,7 +532,7 @@ async fn read_timeout_evicts_pooled_connection() {
                             .unwrap();
                         stream.flush().await.unwrap();
                         // Stall: never send the remaining bytes.
-                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        tokio::time::sleep(Duration::from_millis(250)).await;
                         break; // Close connection after stall.
                     }
                     // Request 2+ — full body on fresh connection
@@ -540,7 +554,7 @@ async fn read_timeout_evicts_pooled_connection() {
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .pool_idle_timeout(Duration::from_secs(60))
         .pool_max_idle_connections_per_key(5)
-        .read_timeout(Duration::from_millis(100))
+        .read_timeout(Duration::from_millis(60))
         .timeout(Duration::from_secs(10))
         .observer(obs.clone())
         .build()
@@ -555,8 +569,16 @@ async fn read_timeout_evicts_pooled_connection() {
         .unwrap();
     assert_eq!(resp.status(), http::StatusCode::OK);
     let _body = resp.bytes().await.unwrap();
-    // Give the connection time to be returned to the pool.
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Wait for the connection to be returned to the pool.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while client.pool_stats().reusable_connections == 0
+            || client.pool_stats().in_flight_requests != 0
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
 
     // Clear events — we only want request 2's phases.
     obs.events.lock().unwrap().clear();
@@ -593,8 +615,14 @@ async fn read_timeout_evicts_pooled_connection() {
             assert!(e.is_timeout(), "expected read_timeout error, got: {e:?}");
         }
     }
-    // Allow time for the broken connection to be evicted from the pool.
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Wait for the broken connection to be evicted from the pool.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while client.pool_stats().connections != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
 
     // Clear events so we only see the third request's lifecycle.
     obs.events.lock().unwrap().clear();
@@ -631,7 +659,7 @@ async fn timeout_between_retry_attempts_is_per_attempt() {
         let a = Arc::clone(&attempt_clone);
         async move {
             a.fetch_add(1, Ordering::SeqCst);
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            tokio::time::sleep(Duration::from_millis(90)).await;
             Ok::<_, Infallible>(
                 Response::builder()
                     .status(500)
@@ -648,11 +676,11 @@ async fn timeout_between_retry_attempts_is_per_attempt() {
     let resp = client
         .get(&format!("http://{addr}/"))
         .unwrap()
-        .timeout(Duration::from_millis(300))
+        .timeout(Duration::from_millis(180))
         .retry(
             aioduct::RetryConfig::default()
                 .max_retries(2)
-                .initial_backoff(Duration::from_millis(10)),
+                .initial_backoff(Duration::from_millis(5)),
         )
         .send()
         .await

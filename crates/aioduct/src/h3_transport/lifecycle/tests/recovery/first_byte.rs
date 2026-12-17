@@ -1,6 +1,6 @@
 use super::*;
 use crate::h3_transport::test_peer::accept_request;
-use tokio::time::{Instant, pause, sleep, timeout, timeout_at};
+use tokio::time::{Instant, pause, resume, sleep, timeout, timeout_at};
 
 #[tokio::test]
 async fn parked_forwarder_times_out_from_upload_eof() {
@@ -218,15 +218,8 @@ enum FirstExpiry {
 }
 
 impl FirstExpiry {
-    const EARLY: Duration = Duration::from_millis(350);
-    const LATE: Duration = Duration::from_millis(900);
-
-    fn budget(self, phase: Self) -> Duration {
-        if phase == self {
-            Self::EARLY
-        } else {
-            Self::LATE
-        }
+    fn budget(self, phase: Self, early: Duration, late: Duration) -> Duration {
+        if phase == self { early } else { late }
     }
 
     fn assert_error(self, error: crate::AioductError) {
@@ -245,13 +238,13 @@ impl FirstExpiry {
 }
 
 macro_rules! parked_deadline_cases {
-    ($module:ident, $runtime:ty, $connector:ty, $assigned:expr, #[$test:meta]) => {
+    ($module:ident, $runtime:ty, $connector:ty, $assigned:expr, $can_pause:expr, #[$test:meta]) => {
         mod $module {
             use super::*;
 
             async fn check(first: FirstExpiry) {
                 within::<TokioRuntime, _>(Box::pin(parked_recovery::<$runtime, $connector>(
-                    $assigned, first,
+                    $assigned, $can_pause, first,
                 )))
                 .await;
             }
@@ -284,6 +277,7 @@ parked_deadline_cases!(
     TokioRuntime,
     crate::runtime::tokio_rt::TcpConnector,
     false,
+    true,
     #[tokio::test]
 );
 parked_deadline_cases!(
@@ -291,6 +285,7 @@ parked_deadline_cases!(
     TokioRuntime,
     crate::runtime::tokio_rt::TcpConnector,
     true,
+    false,
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 );
 #[cfg(feature = "smol")]
@@ -298,6 +293,7 @@ parked_deadline_cases!(
     smol_queued_recovery,
     crate::runtime::SmolRuntime,
     crate::runtime::smol_rt::TcpConnector,
+    false,
     false,
     #[tokio::test]
 );
@@ -307,18 +303,26 @@ parked_deadline_cases!(
     crate::runtime::SmolRuntime,
     crate::runtime::smol_rt::TcpConnector,
     true,
+    false,
     #[tokio::test]
 );
 
 async fn parked_recovery<R: RuntimePoll, C: crate::runtime::ConnectorSend + Default>(
     assigned: bool,
+    can_pause: bool,
     first: FirstExpiry,
 ) {
     use futures_util::future::join;
 
+    let (early, late) = if can_pause {
+        (Duration::from_millis(350), Duration::from_millis(900))
+    } else {
+        (Duration::from_millis(200), Duration::from_millis(500))
+    };
+
     let server = endpoint(Arc::new(quinn::TokioRuntime), 16, 1);
     let origin = format!("https://{}", server.local_addr().unwrap());
-    let client = capped_client::<R, C>(first.budget(FirstExpiry::Pool));
+    let client = capped_client::<R, C>(first.budget(FirstExpiry::Pool, early, late));
     let (response, (old, mut h3, mut sse)) = join(
         client.get(&format!("{origin}/events")).unwrap().send(),
         accept_sse(&server),
@@ -333,9 +337,9 @@ async fn parked_recovery<R: RuntimePoll, C: crate::runtime::ConnectorSend + Defa
         client
             .forward(empty_upload())
             .upstream(origin.as_str())
-            .timeout(first.budget(FirstExpiry::Total))
-            .connect_timeout(first.budget(FirstExpiry::Connect))
-            .first_byte_timeout(first.budget(FirstExpiry::FirstByte))
+            .timeout(first.budget(FirstExpiry::Total, early, late))
+            .connect_timeout(first.budget(FirstExpiry::Connect, early, late))
+            .first_byte_timeout(first.budget(FirstExpiry::FirstByte, early, late))
             .send(),
     );
     let started = Instant::now();
@@ -353,10 +357,13 @@ async fn parked_recovery<R: RuntimePoll, C: crate::runtime::ConnectorSend + Defa
     .await;
     assert_eq!(client.pool_stats().stale_reuse_retries, 1);
     let queued = Instant::now();
+    if can_pause {
+        pause();
+    }
     if first == FirstExpiry::Pool {
         // Both tickets use the same pool wait. Stagger their registration so
         // the successor still has time to claim and dial after the POST expires.
-        sleep(FirstExpiry::EARLY / 2).await;
+        sleep(early / 2).await;
     }
     let mut next = Box::pin(client.get(&format!("{origin}/next")).unwrap().send());
     assert!(futures_util::poll!(&mut next).is_pending());
@@ -370,6 +377,9 @@ async fn parked_recovery<R: RuntimePoll, C: crate::runtime::ConnectorSend + Defa
         })
         .await
         .expect("parked POST kept its expired ticket");
+    }
+    if can_pause {
+        resume();
     }
     sse.finish().await.unwrap();
     assert!(events.next().await.is_none());
@@ -406,15 +416,22 @@ async fn parked_recovery<R: RuntimePoll, C: crate::runtime::ConnectorSend + Defa
     assert_eq!(server.stats().accepted_handshakes, 2);
     assert_eq!(client.pool_stats().waiters, 0);
     assert!(
-        Instant::now() >= started + FirstExpiry::EARLY,
+        Instant::now() >= started + early,
         "early handoff for {first:?}"
     );
     assert!(
-        Instant::now() < started + FirstExpiry::LATE,
+        Instant::now() < started + late,
         "late handoff for {first:?}"
     );
     // Only the survivor was driven. Report the original cause even when all
     // four clocks have elapsed by the POST's next poll.
-    tokio::time::sleep_until(queued + FirstExpiry::LATE).await;
-    first.assert_error(post.await.unwrap_err());
+    if can_pause {
+        pause();
+    }
+    tokio::time::sleep_until(queued + late).await;
+    let error = post.await.unwrap_err();
+    if can_pause {
+        resume();
+    }
+    first.assert_error(error);
 }

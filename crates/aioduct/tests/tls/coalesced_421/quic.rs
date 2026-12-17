@@ -170,7 +170,7 @@ async fn publication_wakes_dns_and_an_exact_h3_request_can_take_the_last_slot() 
         .pool_max_connections_per_key(1)
         .pool_max_in_flight_requests_per_connection(2)
         .pool_max_waiters(1)
-        .pool_connection_wait_timeout(Duration::from_millis(600))
+        .pool_connection_wait_timeout(Duration::from_millis(200))
         .build()
         .unwrap();
     get(&peer, &client, B, "/warm").await;

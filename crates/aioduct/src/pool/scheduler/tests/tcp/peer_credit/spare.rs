@@ -157,6 +157,7 @@ pub(super) async fn claimed_at_lifetime<R, B, T>(
         ),
         (2, 1, 0)
     );
+    super::super::expire_lifetime_now(pool);
     until::<R>(|| pool.snapshot().draining_connections == 1).await;
 
     // A occupies the peer's one stream. B already owns a local exchange.
@@ -201,6 +202,9 @@ pub(super) async fn claimed_at_lifetime<R, B, T>(
         .unwrap();
     assert_eq!(c.bytes().await.unwrap(), "data: ready\n\nend C");
     assert_eq!((peer.count.connections(), peer.count.requests()), (2, 3));
+    // Shorten the reaper sweep-batching cadence before expiring the replacement.
+    pool.inner.lock().unwrap().max_lifetime = Some(Duration::from_millis(1));
+    super::super::expire_lifetime_now(pool);
     until::<R>(|| charged(&physical) == 0).await;
 }
 
@@ -250,6 +254,8 @@ pub(super) async fn drain<R, B, T>(
         let trigger = get("/goaway").await;
         assert_eq!(trigger.headers()["x-test-connection"], "1");
         assert!(trigger.bytes().await.unwrap().is_empty());
+    } else {
+        super::super::expire_lifetime_now(pool);
     }
     until::<R>(|| pool.snapshot().draining_connections == 1).await;
     let before = peer.count.requests();

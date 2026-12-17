@@ -1,9 +1,9 @@
 use std::convert::Infallible;
 use std::net::SocketAddr;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::Bytes;
 use http_body_util::{BodyExt as _, Full};
@@ -18,11 +18,21 @@ pub const TEST_TIMEOUT: Duration = Duration::from_secs(30);
 const MULTIPART_BOUNDARY: &str = "aioductProxyIncomingBoundary";
 const MULTIPART_FILE_PREFIX: &[u8] = b"%PDF-1.4\nproxied real Incoming upload\n";
 const MULTIPART_FILE_SUFFIX: &[u8] = b"%%EOF\n";
-// Large enough to exceed the proxy's constrained receive buffer repeatedly,
+// Large enough to exceed the proxy's throttled read chunk size repeatedly,
 // without making instrumented full-suite runs spend most of their time in TLS.
 const BACKPRESSURE_PADDING_BYTES: usize = 256 * 1024;
+const HTTPS_PROXY_RECV_BUFFER_BYTES: usize = 64 * 1024;
 const HTTPS_PROXY_TUNNEL_CHUNK_BYTES: usize = 8 * 1024;
+const HTTPS_PROXY_THROTTLE_WINDOW_BYTES: usize = 16 * 1024;
 const HTTPS_PROXY_TUNNEL_DELAY: Duration = Duration::from_millis(1);
+
+fn localhost_cert() -> &'static aioduct_test_server::tls::TlsCert {
+    static CERT: OnceLock<aioduct_test_server::tls::TlsCert> = OnceLock::new();
+    CERT.get_or_init(|| {
+        aioduct_test_server::tls::install_crypto_provider();
+        aioduct_test_server::tls::generate_self_signed(&["localhost"])
+    })
+}
 
 #[derive(Clone)]
 pub struct ThreadPhase(Arc<std::sync::Mutex<&'static str>>);
@@ -197,8 +207,7 @@ pub struct HttpsConnectProxy {
 
 impl HttpsConnectProxy {
     pub fn start() -> Self {
-        aioduct_test_server::tls::install_crypto_provider();
-        let cert = aioduct_test_server::tls::generate_self_signed(&["localhost"]);
+        let cert = localhost_cert();
         let certificate = cert.cert_der.clone();
         let mut config = rustls::ServerConfig::builder_with_provider(
             aioduct_test_server::tls::crypto_provider(),
@@ -206,7 +215,7 @@ impl HttpsConnectProxy {
         .with_safe_default_protocol_versions()
         .expect("configured rustls provider should support default TLS versions")
         .with_no_client_auth()
-        .with_single_cert(vec![cert.cert_der], cert.key_der)
+        .with_single_cert(vec![cert.cert_der.clone()], cert.key_der.clone_key())
         .unwrap();
         // Prefer H2 as a trap: a successful HTTP/1.1 negotiation proves that
         // the HTTPS-proxy connector restricted its ALPN offer for CONNECT.
@@ -221,7 +230,9 @@ impl HttpsConnectProxy {
         let thread = std::thread::spawn(move || {
             let phase = completion_guard.phase();
             phase.set("creating HTTPS proxy runtime");
-            tokio::runtime::Runtime::new()
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
                 .unwrap()
                 .block_on(async move {
                     phase.set("binding HTTPS proxy listener");
@@ -239,7 +250,7 @@ impl HttpsConnectProxy {
                                 let (tcp, _) = accepted.unwrap();
                                 let _ = tcp.set_nodelay(true);
                                 socket2::SockRef::from(&tcp)
-                                    .set_recv_buffer_size(HTTPS_PROXY_TUNNEL_CHUNK_BYTES)
+                                    .set_recv_buffer_size(HTTPS_PROXY_RECV_BUFFER_BYTES)
                                     .expect("HTTPS proxy receive buffer should be configurable");
                                 server_observations
                                     .connections
@@ -352,10 +363,14 @@ async fn relay_throttled_https_tunnel(
 
     let client_to_origin = async move {
         let mut connection_total = 0;
+        let mut next_throttle = HTTPS_PROXY_THROTTLE_WINDOW_BYTES;
         if !prefetched.is_empty() {
             connection_total += prefetched.len();
             observations.record_client_read(connection_total);
-            tokio::time::sleep(HTTPS_PROXY_TUNNEL_DELAY).await;
+            if connection_total >= next_throttle {
+                next_throttle = connection_total + HTTPS_PROXY_THROTTLE_WINDOW_BYTES;
+                tokio::time::sleep(HTTPS_PROXY_TUNNEL_DELAY).await;
+            }
             upstream_write.write_all(&prefetched).await?;
         }
 
@@ -367,7 +382,10 @@ async fn relay_throttled_https_tunnel(
             }
             connection_total += read;
             observations.record_client_read(connection_total);
-            tokio::time::sleep(HTTPS_PROXY_TUNNEL_DELAY).await;
+            if connection_total >= next_throttle {
+                next_throttle = connection_total + HTTPS_PROXY_THROTTLE_WINDOW_BYTES;
+                tokio::time::sleep(HTTPS_PROXY_TUNNEL_DELAY).await;
+            }
             upstream_write.write_all(&chunk[..read]).await?;
         }
     };
@@ -459,7 +477,7 @@ pub struct HttpsMultipartOrigin {
     pub certificate: rustls::pki_types::CertificateDer<'static>,
     pub observations: Arc<MultipartOriginObservations>,
     close_first: Arc<tokio::sync::Notify>,
-    first_closed: Arc<AtomicBool>,
+    first_closed: Arc<(Mutex<bool>, Condvar)>,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     completion: ThreadCompletion,
     thread: Option<JoinHandle<()>>,
@@ -467,8 +485,7 @@ pub struct HttpsMultipartOrigin {
 
 impl HttpsMultipartOrigin {
     fn start(protocol: HttpsOriginProtocol, expected_multipart: (String, Bytes)) -> Self {
-        aioduct_test_server::tls::install_crypto_provider();
-        let cert = aioduct_test_server::tls::generate_self_signed(&["localhost"]);
+        let cert = localhost_cert();
         let certificate = cert.cert_der.clone();
         let mut config = rustls::ServerConfig::builder_with_provider(
             aioduct_test_server::tls::crypto_provider(),
@@ -476,7 +493,7 @@ impl HttpsMultipartOrigin {
         .with_safe_default_protocol_versions()
         .expect("configured rustls provider should support default TLS versions")
         .with_no_client_auth()
-        .with_single_cert(vec![cert.cert_der], cert.key_der)
+        .with_single_cert(vec![cert.cert_der.clone()], cert.key_der.clone_key())
         .unwrap();
         config.alpn_protocols = vec![protocol.alpn().to_vec()];
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
@@ -485,7 +502,7 @@ impl HttpsMultipartOrigin {
         let server_observations = observations.clone();
         let close_first = Arc::new(tokio::sync::Notify::new());
         let server_close_first = close_first.clone();
-        let first_closed = Arc::new(AtomicBool::new(false));
+        let first_closed = Arc::new((Mutex::new(false), Condvar::new()));
         let server_first_closed = first_closed.clone();
         let (expected_content_type, expected_body) = expected_multipart;
         let (addr_tx, addr_rx) = std::sync::mpsc::sync_channel(1);
@@ -496,7 +513,9 @@ impl HttpsMultipartOrigin {
         let thread = std::thread::spawn(move || {
             let phase = completion_guard.phase();
             phase.set("creating HTTPS multipart origin runtime");
-            tokio::runtime::Runtime::new()
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
                 .unwrap()
                 .block_on(async move {
                     phase.set("binding HTTPS multipart origin listener");
@@ -594,7 +613,9 @@ impl HttpsMultipartOrigin {
                                             }
                                         }
                                     }
-                                    first_closed.store(true, Ordering::SeqCst);
+                                    let (lock, cvar) = &*first_closed;
+                                    *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                                    cvar.notify_all();
                                 });
                             }
                         }
@@ -624,14 +645,12 @@ impl HttpsMultipartOrigin {
 
     pub fn close_first_and_wait_blocking(&self) {
         self.close_first.notify_one();
-        let deadline = Instant::now() + TEST_TIMEOUT;
-        while !self.first_closed.load(Ordering::SeqCst) {
-            assert!(
-                Instant::now() < deadline,
-                "warm origin connection did not close"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        let (lock, cvar) = &*self.first_closed;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (closed, _) = cvar
+            .wait_timeout_while(guard, TEST_TIMEOUT, |closed| !*closed)
+            .unwrap_or_else(|e| e.into_inner());
+        assert!(*closed, "warm origin connection did not close");
     }
 }
 

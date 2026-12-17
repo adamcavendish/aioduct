@@ -11,7 +11,7 @@ use tokio::net::UdpSocket;
 
 // Keep Quinn's actual disposal ordering with a loopback RTT for the
 // abandoned candidate, whether it shares a socket or owns one.
-const INITIAL_RTT: Duration = Duration::from_millis(25);
+const INITIAL_RTT: Duration = Duration::from_millis(10);
 
 fn build_quinn_endpoint(tls: Arc<rustls::ClientConfig>, local: IpAddr) -> ClientEndpoint {
     let config = crate::Http3Config::new().initial_rtt(INITIAL_RTT);

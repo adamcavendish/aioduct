@@ -1,5 +1,6 @@
 use super::*;
 use crate::h3_transport::test_peer::{accept_sse, endpoint};
+use crate::runtime::RuntimeCompletion;
 use crate::{AioductError, Response, SseEvent, TokioClient};
 use bytes::{Buf, Bytes};
 use futures_util::{FutureExt, future::join};
@@ -96,7 +97,7 @@ fn client(physical: usize, streams: usize, lifetime: Option<Duration>) -> TokioC
         .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
         .unwrap()
-        .http3_config(crate::Http3Config::new().initial_rtt(Duration::from_millis(25)))
+        .http3_config(crate::Http3Config::new().initial_rtt(Duration::from_millis(10)))
         .retry(crate::RetryConfig::default().max_retries(0))
         .pool_max_connections_per_key(physical)
         .pool_max_in_flight_requests_per_connection(streams)
@@ -114,7 +115,7 @@ async fn exercise(action: BeforeClaim) {
     let client = client(
         1,
         2,
-        (action == BeforeClaim::Lifetime).then_some(Duration::from_millis(400)),
+        (action == BeforeClaim::Lifetime).then_some(Duration::from_secs(60)),
     );
     let (a, (old, mut h3, mut sse)) = join(
         client.get(&format!("{origin}/events")).unwrap().send(),
@@ -185,9 +186,11 @@ async fn exercise(action: BeforeClaim) {
         } else {
             // Leave both callers unpolled across C's deadline. Observe handoff
             // without inducing a checkout or granting another QUIC stream.
+            tokio::time::pause();
             tokio::time::timeout(Duration::from_secs(2), until(|| owns_old_slot(younger.0)))
                 .await
                 .expect("the parked upload missed the expired assignment");
+            tokio::time::resume();
             assert_eq!(tickets(), [younger]);
             assert!(poll(&mut d).is_pending());
             assert!(
@@ -215,6 +218,8 @@ async fn exercise(action: BeforeClaim) {
     } else {
         if action != BeforeClaim::Lifetime {
             h3.shutdown(1).await.unwrap(); // GOAWAY 4 permits the existing SSE on stream 0.
+        } else {
+            super::tcp::expire_lifetime_now(&client.core.pool);
         }
         until(|| client.pool_stats().draining_connections == 1).await;
         // Poll D first. Revalidation must return C's old slot and preserve both tickets.
@@ -230,7 +235,9 @@ async fn exercise(action: BeforeClaim) {
         );
         assert_eq!((stats.checkout_hits, stats.stale_reuse_retries), (1, 0));
         if action == BeforeClaim::GoawayThenTimeout {
+            tokio::time::pause();
             let error = c.await.unwrap_err();
+            tokio::time::resume();
             assert!(
                 matches!(
                     error.inner().unwrap_or(&error),
@@ -302,6 +309,8 @@ async fn exercise(action: BeforeClaim) {
 
         if action == BeforeClaim::CancelReplacementDial {
             drop(survivor.take().unwrap());
+        } else {
+            tokio::time::pause();
         }
         // Neither caller is polled while the pool returns C's unused dial and wakes D.
         // D's own request timer can also wake it at the deadline.
@@ -309,7 +318,7 @@ async fn exercise(action: BeforeClaim) {
             loop {
                 wake.0.notified().await;
                 assert!(
-                    Instant::now() < younger.1,
+                    crate::runtime::TokioRuntime::now() < younger.1,
                     "the next upload first woke after its deadline"
                 );
                 if let Some(id) = assigned_dial(younger.0) {
@@ -325,9 +334,10 @@ async fn exercise(action: BeforeClaim) {
         assert_eq!(charged(&physical), 1);
         assert_eq!(c_polls.load(Ordering::SeqCst), 0);
         if let Some(expired) = survivor.take() {
-            assert!(Instant::now() >= oldest.1);
+            assert!(crate::runtime::TokioRuntime::now() >= oldest.1);
             assert_eq!(Arc::strong_count(&c_polls), 2);
             let expired_error = expired.await.unwrap_err();
+            tokio::time::resume();
             assert!(matches!(
                 expired_error.inner().unwrap_or(&expired_error),
                 crate::AioductError::Timeout
@@ -462,12 +472,20 @@ async fn claimed_at_lifetime_opens_after_quic_credit_returns() {
     let work = async {
         let server = endpoint(Arc::new(quinn::TokioRuntime), 16, 1);
         let origin = format!("https://{}", server.local_addr().unwrap());
-        let client = client(2, 3, Some(Duration::from_millis(450)));
+        let client = client(2, 3, Some(Duration::from_secs(10)));
         let url = format!("{origin}/events");
         let (a, (old, mut old_h3, mut stream_a)) = join(client.get(&url).unwrap().send(), async {
-            // Separate the physical candidate's birthday from H3 sender publication.
+            // Separate the physical candidate's birthday from H3 sender publication
+            // without sleeping: backdate the reserved physical record by 5s before
+            // accepting the handshake, then tighten max_lifetime to 5s after publish.
             until(|| client.pool_stats().connections == 1).await;
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            {
+                let physical = client.core.pool.inner.lock().unwrap().physical.clone();
+                let mut state = physical.0.lock().unwrap();
+                for record in state.physical.values_mut() {
+                    record.created -= Duration::from_secs(5);
+                }
+            }
             accept_sse(&server).await
         })
         .await;
@@ -491,6 +509,19 @@ async fn claimed_at_lifetime_opens_after_quic_credit_returns() {
             ),
             (2, 1, 0)
         );
+        // Only a sender whose created_at inherited the physical candidate's
+        // 5-second-older birthday expires at a 5-second max_lifetime.
+        {
+            let mut effects = super::Effects::default();
+            {
+                let mut inner = client.core.pool.inner.lock().unwrap();
+                let now = inner.now();
+                inner.max_lifetime = Some(Duration::from_secs(5));
+                inner.next_expiry = Some(now);
+                inner.physical.wake_reaper(&mut effects);
+            }
+            effects.run();
+        }
         until(|| client.pool_stats().draining_connections == 1).await;
         let (c, (new, _new_h3, mut stream_c)) =
             join(client.get(&url).unwrap().send(), accept_sse(&server)).await;
@@ -533,6 +564,9 @@ async fn claimed_at_lifetime_opens_after_quic_credit_returns() {
             .unwrap();
         stream_c.finish().await.unwrap();
         assert_eq!(c.bytes().await.unwrap(), "data: first\n\nend C");
+        // Shorten the reaper sweep-batching cadence before expiring the replacement.
+        client.core.pool.inner.lock().unwrap().max_lifetime = Some(Duration::from_millis(1));
+        super::tcp::expire_lifetime_now(&client.core.pool);
         new.closed().await;
         until(|| charged(&physical) == 0).await;
     };

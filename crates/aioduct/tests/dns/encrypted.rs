@@ -613,7 +613,7 @@ macro_rules! dot_contract_mod {
                     .resolve(
                         ResolveRequest::new("hang-hs.dot.test.", 443)
                             .with_address_family(AddressFamily::Ipv4Only)
-                            .with_deadline(Some(Instant::now() + Duration::from_millis(200))),
+                            .with_deadline(Some(Instant::now() + Duration::from_millis(80))),
                     )
                     .drive::<$runtime>()
                     .await
@@ -631,7 +631,7 @@ macro_rules! dot_contract_mod {
                         )
                         .unwrap()])
                         .with_lookup_order([LookupSource::Dns])
-                        .with_timeout(Duration::from_millis(1000))
+                        .with_timeout(Duration::from_millis(250))
                         .with_attempts(1)
                         .with_cache_max_entries(0),
                     )
@@ -1166,8 +1166,8 @@ macro_rules! doh_contract_mod {
 
             #[test]
             fn doh_protocol_hardening_status_content_type_oversized_body_and_deadlines() {
-                const STREAM_CHUNK_SIZE: usize = 4096;
-                const STREAM_CHUNK_COUNT: usize = 80; // 327,680 bytes >> 65,535 limit
+                const STREAM_CHUNK_SIZE: usize = 8192;
+                const STREAM_CHUNK_COUNT: usize = 40; // 327,680 bytes >> 65,535 limit
 
                 let bad_h1 = MockDohServer::spawn(
                     &["hard.doh.test"],
@@ -1375,7 +1375,7 @@ macro_rules! doh_contract_mod {
                         .resolve(
                             ResolveRequest::new("hang-h2.doh.test.", 443)
                                 .with_address_family(AddressFamily::Ipv4Only)
-                                .with_deadline(Some(Instant::now() + Duration::from_millis(1000))),
+                                .with_deadline(Some(Instant::now() + Duration::from_millis(250))),
                         )
                         .drive::<$runtime>()
                         .await
@@ -1418,7 +1418,7 @@ macro_rules! doh_contract_mod {
                     .resolve(
                         ResolveRequest::new("hang-hs.doh.test.", 443)
                             .with_address_family(AddressFamily::Ipv4Only)
-                            .with_deadline(Some(Instant::now() + Duration::from_millis(200))),
+                            .with_deadline(Some(Instant::now() + Duration::from_millis(80))),
                     )
                     .drive::<$runtime>()
                     .await
@@ -1631,7 +1631,7 @@ mod blocking_encrypted {
                     let err = session1
                         .get(&format!("http://hang.blocking-dot.test:{origin_port}/hang"))
                         .unwrap()
-                        .timeout(Duration::from_millis(1000))
+                        .timeout(Duration::from_millis(250))
                         .send()
                         .unwrap_err();
                     assert!(
@@ -1740,7 +1740,7 @@ mod blocking_encrypted {
                     let err = session1
                         .get(&format!("http://hang.blocking-doh.test:{origin_port}/hang"))
                         .unwrap()
-                        .timeout(Duration::from_millis(1000))
+                        .timeout(Duration::from_millis(250))
                         .send()
                         .unwrap_err();
                     assert!(

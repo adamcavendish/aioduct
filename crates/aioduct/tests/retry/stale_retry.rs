@@ -121,7 +121,7 @@ async fn h2_goaway_detected_as_stale() {
     let _ = resp.text().await.unwrap();
 
     // Allow GOAWAY frame to propagate through the connection.
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
 
     let resp = client
         .get(&url)
@@ -276,7 +276,7 @@ async fn no_retry_post_buffered_after_ambiguous_stale_failure() {
     let result = client.post(&url).unwrap().body("hello world").send().await;
 
     assert!(result.is_err());
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    tokio::time::sleep(Duration::from_millis(15)).await;
     assert_eq!(
         counter.connections(),
         1,
@@ -350,7 +350,7 @@ async fn processed_post_is_not_replayed_when_response_is_lost() {
         .await;
 
     assert!(result.is_err());
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    tokio::time::sleep(Duration::from_millis(15)).await;
     assert_eq!(requests.load(Ordering::SeqCst), 2);
     assert_eq!(side_effects.load(Ordering::SeqCst), 1);
 }
@@ -376,7 +376,7 @@ async fn no_retry_post_json_after_ambiguous_stale_failure() {
         .send()
         .await;
     assert!(result.is_err());
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    tokio::time::sleep(Duration::from_millis(15)).await;
     assert_eq!(counter.connections(), 1);
 }
 
@@ -398,7 +398,7 @@ async fn no_retry_post_form_after_ambiguous_stale_failure() {
         .send()
         .await;
     assert!(result.is_err());
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    tokio::time::sleep(Duration::from_millis(15)).await;
     assert_eq!(counter.connections(), 1);
 }
 
@@ -453,7 +453,7 @@ async fn no_retry_streaming_body() {
         result.is_err(),
         "streaming request accepted by the stale transport must not be replayed"
     );
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    tokio::time::sleep(Duration::from_millis(15)).await;
     assert_eq!(
         counter.connections(),
         1,
@@ -688,7 +688,7 @@ async fn post_after_h2_goaway_reaches_the_peer_once() {
     let _ = resp.text().await.unwrap();
 
     // Allow GOAWAY to propagate.
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
 
     let resp = client
         .post(&url)

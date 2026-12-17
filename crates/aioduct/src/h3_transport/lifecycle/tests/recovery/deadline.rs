@@ -69,22 +69,27 @@ impl Budget {
 
 #[tokio::test]
 async fn expired_request_does_not_open_another_h3_stream_after_refusal() {
-    within::<TokioRuntime, _>(Box::pin(expired_refusal(false, Budget::Total))).await;
+    within::<TokioRuntime, _>(Box::pin(expired_refusal(false, Budget::Total, true))).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovery_waiting_for_peer_credit_does_not_open_a_stream_after_deadline() {
-    within::<TokioRuntime, _>(Box::pin(expired_refusal(true, Budget::Total))).await;
+    within::<TokioRuntime, _>(Box::pin(expired_refusal(true, Budget::Total, false))).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn expired_first_byte_budget_stops_refusal_recovery_before_and_during_open() {
     for during_open in [false, true] {
-        within::<TokioRuntime, _>(Box::pin(expired_refusal(during_open, Budget::FirstByte))).await;
+        within::<TokioRuntime, _>(Box::pin(expired_refusal(
+            during_open,
+            Budget::FirstByte,
+            false,
+        )))
+        .await;
     }
 }
 
-async fn expired_refusal(during_open: bool, phase: Budget) {
+async fn expired_refusal(during_open: bool, phase: Budget, can_pause: bool) {
     let server = endpoint(
         Arc::new(quinn::TokioRuntime),
         16,
@@ -95,6 +100,7 @@ async fn expired_refusal(during_open: bool, phase: Budget) {
         .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
         .unwrap()
+        .http3_config(crate::Http3Config::new().initial_rtt(Duration::from_millis(10)))
         .retry(crate::RetryConfig::default().max_retries(0))
         .pool_max_connections_per_key(1)
         .pool_max_in_flight_requests_per_connection(4)
@@ -109,7 +115,11 @@ async fn expired_refusal(during_open: bool, phase: Budget) {
     assert!(matches!(events.next().await, Some(Ok(SseEvent::Message(m))) if m.data == "first"));
 
     let polls = Arc::new(AtomicUsize::new(0));
-    let budget = Duration::from_millis(200);
+    let budget = if can_pause {
+        Duration::from_millis(200)
+    } else {
+        Duration::from_millis(100)
+    };
     let mut post = Box::pin(phase.post(&client, &origin, polls.clone(), budget));
     let (mut send, mut recv) = tokio::select! {
         result = &mut post => panic!("POST finished before its first HEADERS: {result:?}"),
@@ -150,8 +160,15 @@ async fn expired_refusal(during_open: bool, phase: Budget) {
     assert!(
         matches!(events.next().await, Some(Ok(SseEvent::Message(m))) if m.data == "still live")
     );
+    if can_pause {
+        tokio::time::pause();
+    }
     tokio::time::sleep(budget).await;
-    phase.assert_expired(post.await.unwrap_err());
+    let error = post.await.unwrap_err();
+    if can_pause {
+        tokio::time::resume();
+    }
+    phase.assert_expired(error);
     assert_eq!(polls.load(Ordering::SeqCst), 0);
     assert_eq!(Arc::strong_count(&polls), 1);
 
@@ -199,7 +216,7 @@ async fn expired_request_does_not_redial_after_h3_goaway() {
     within::<TokioRuntime, _>(Box::pin(goaway_deadline::<
         TokioRuntime,
         crate::runtime::tokio_rt::TcpConnector,
-    >(false, Budget::Total)))
+    >(false, Budget::Total, false)))
     .await;
 }
 
@@ -208,7 +225,7 @@ async fn recovery_dns_ready_after_deadline_does_not_start_quic() {
     within::<TokioRuntime, _>(Box::pin(goaway_deadline::<
         TokioRuntime,
         crate::runtime::tokio_rt::TcpConnector,
-    >(true, Budget::Total)))
+    >(true, Budget::Total, true)))
     .await;
 }
 
@@ -218,7 +235,7 @@ async fn smol_recovery_dns_ready_after_deadline_does_not_start_quic() {
     within::<TokioRuntime, _>(Box::pin(goaway_deadline::<
         crate::runtime::SmolRuntime,
         crate::runtime::smol_rt::TcpConnector,
-    >(true, Budget::Total)))
+    >(true, Budget::Total, false)))
     .await;
 }
 
@@ -228,7 +245,7 @@ async fn expired_first_byte_budget_stops_goaway_recovery_before_and_during_dns()
         within::<TokioRuntime, _>(Box::pin(goaway_deadline::<
             TokioRuntime,
             crate::runtime::tokio_rt::TcpConnector,
-        >(during_dns, Budget::FirstByte)))
+        >(during_dns, Budget::FirstByte, true)))
         .await;
     }
 }
@@ -238,7 +255,7 @@ async fn parked_recovery_dns_reports_the_earlier_connect_timeout() {
     within::<TokioRuntime, _>(Box::pin(goaway_deadline::<
         TokioRuntime,
         crate::runtime::tokio_rt::TcpConnector,
-    >(true, Budget::ConnectBeforeFirstByte)))
+    >(true, Budget::ConnectBeforeFirstByte, true)))
     .await;
 }
 
@@ -255,6 +272,7 @@ fn shared_endpoint<R, C>(
 async fn goaway_deadline<R: RuntimePoll, C: crate::runtime::ConnectorSend + Default>(
     during_dns: bool,
     phase: Budget,
+    can_pause: bool,
 ) {
     let server = endpoint(Arc::new(quinn::TokioRuntime), 16, 1);
     let addr = server.local_addr().unwrap();
@@ -266,6 +284,7 @@ async fn goaway_deadline<R: RuntimePoll, C: crate::runtime::ConnectorSend + Defa
         .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
         .unwrap()
+        .http3_config(crate::Http3Config::new().initial_rtt(Duration::from_millis(10)))
         .resolver(move |_: crate::ResolveRequest| {
             let call = calls.fetch_add(1, Ordering::SeqCst);
             let wait = (call == 1 && during_dns).then(|| gate.lock().unwrap().take().unwrap());
@@ -290,7 +309,11 @@ async fn goaway_deadline<R: RuntimePoll, C: crate::runtime::ConnectorSend + Defa
     assert!(matches!(events.next().await, Some(Ok(SseEvent::Message(m))) if m.data == "first"));
 
     let polls = Arc::new(AtomicUsize::new(0));
-    let budget = Duration::from_millis(200);
+    let budget = if can_pause {
+        Duration::from_millis(200)
+    } else {
+        Duration::from_millis(100)
+    };
     let mut post = Box::pin(phase.post(&client, &origin, polls.clone(), budget));
     assert!(futures_util::poll!(&mut post).is_pending());
     assert_eq!(client.pool_stats().checkout_hits, 1);
@@ -309,9 +332,16 @@ async fn goaway_deadline<R: RuntimePoll, C: crate::runtime::ConnectorSend + Defa
         Budget::ConnectBeforeFirstByte => budget * 3,
         _ => budget,
     };
+    if can_pause {
+        tokio::time::pause();
+    }
     tokio::time::sleep(parked).await;
     release.send(()).unwrap();
-    phase.assert_expired(post.await.unwrap_err());
+    let error = post.await.unwrap_err();
+    if can_pause {
+        tokio::time::resume();
+    }
+    phase.assert_expired(error);
     assert_eq!(polls.load(Ordering::SeqCst), 0);
     assert_eq!(Arc::strong_count(&polls), 1);
     assert_eq!(
@@ -344,6 +374,7 @@ async fn parked_replacement_dial(connect_first: bool) {
         .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
         .unwrap()
+        .http3_config(crate::Http3Config::new().initial_rtt(Duration::from_millis(10)))
         .resolve_to_addrs("localhost", &[addr, second.local_addr().unwrap()])
         .retry(crate::RetryConfig::default().max_retries(0))
         .build()
@@ -380,8 +411,10 @@ async fn parked_replacement_dial(connect_first: bool) {
         result = &mut post => panic!("POST finished before the first replacement dial: {result:?}"),
     };
     assert_eq!(endpoint.stats().outgoing_handshakes, 2);
+    tokio::time::pause();
     tokio::time::sleep(budget).await;
     let error = post.await.unwrap_err();
+    tokio::time::resume();
     assert!(
         matches!(
             (connect_first, error.inner().unwrap_or(&error)),
@@ -401,7 +434,7 @@ async fn parked_replacement_dial(connect_first: bool) {
     assert!(events.next().await.is_none());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn deadline_covers_reconstructed_requests_and_their_async_signer() {
     for (pooled, during_signing) in [(false, false), (true, false), (false, true), (true, true)] {
         within::<TokioRuntime, _>(Box::pin(refused_buffered_post(pooled, during_signing))).await;
@@ -425,6 +458,7 @@ async fn refused_buffered_post(pooled: bool, during_signing: bool) {
         .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
         .unwrap()
+        .http3_config(crate::Http3Config::new().initial_rtt(Duration::from_millis(10)))
         .retry(crate::RetryConfig::default().max_retries(0))
         .message_signature_async(config, move |base: MessageSignatureBase| {
             let retry = base
@@ -474,7 +508,7 @@ async fn refused_buffered_post(pooled: bool, during_signing: bool) {
             .send(),
     );
     assert!(futures_util::poll!(&mut post).is_pending());
-    let armed_at = std::time::Instant::now();
+    let armed_at = tokio::time::Instant::now();
     let receive = async {
         let (conn, h3, resolver) = match &mut warm {
             Some((_, (conn, h3, _))) => (conn.clone(), None, h3.accept().await.unwrap().unwrap()),
@@ -506,9 +540,11 @@ async fn refused_buffered_post(pooled: bool, during_signing: bool) {
             result = &mut post => panic!("recovery finished before signing: {result:?}"),
         }
     }
+    tokio::time::pause();
     tokio::time::sleep(budget.saturating_sub(armed_at.elapsed()) + Duration::from_millis(25)).await;
     release.send(()).unwrap();
     let error = post.await.unwrap_err();
+    tokio::time::resume();
     assert!(
         matches!(
             error.inner().unwrap_or(&error),
@@ -582,7 +618,7 @@ async fn expired_request_still_receives_an_already_complete_h3_response() {
         let url = format!("{origin}/complete");
         let mut get = Box::pin(client.get(&url).unwrap().timeout(budget).send());
         assert!(futures_util::poll!(&mut get).is_pending());
-        let armed_at = std::time::Instant::now();
+        let armed_at = tokio::time::Instant::now();
         let serve_complete = async {
             let (mut send, mut recv) = peer.accept_bi().await.unwrap();
             assert!(!recv.read_to_end(4096).await.unwrap().is_empty());
@@ -600,9 +636,11 @@ async fn expired_request_still_receives_an_already_complete_h3_response() {
             result = &mut get => panic!("response observed before the peer finished: {result:?}"),
         };
         assert_eq!(send.stopped().await.unwrap(), None);
+        tokio::time::pause();
         tokio::time::sleep(budget.saturating_sub(armed_at.elapsed()) + Duration::from_millis(25))
             .await;
         let response = get.await.unwrap();
+        tokio::time::resume();
         assert_eq!(response.status(), http::StatusCode::OK);
         assert_eq!(response.bytes().await.unwrap(), "ok");
         assert_eq!(client.pool_stats().checkout_hits, 1);

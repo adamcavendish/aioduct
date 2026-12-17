@@ -5,7 +5,7 @@ use super::{
 
 #[tokio::test]
 async fn stale_pooled_fallback_starts_a_fresh_connection_budget() {
-    let phase_delay = Duration::from_millis(180);
+    let phase_delay = Duration::from_millis(80);
     let (addr, server) = start_delayed_stale_h1_server(phase_delay).await;
     let connector = DelayAfterFirstConnector {
         inner: TcpConnector,
@@ -14,7 +14,7 @@ async fn stale_pooled_fallback_starts_a_fresh_connection_budget() {
     };
     let client =
         HttpEngine::<TokioRuntime, DelayAfterFirstConnector>::builder_with_connector(connector)
-            .connect_timeout(Duration::from_millis(300))
+            .connect_timeout(Duration::from_millis(130))
             .timeout(Duration::from_secs(2))
             .build()
             .unwrap();
@@ -28,7 +28,7 @@ async fn stale_pooled_fallback_starts_a_fresh_connection_budget() {
     server.await.unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn cancelling_the_leader_promotes_only_the_oldest_with_its_remaining_budget() {
     tokio::time::timeout(Duration::from_secs(4), check_leader_promotion())
         .await

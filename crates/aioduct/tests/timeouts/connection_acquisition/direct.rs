@@ -64,7 +64,7 @@ async fn coalescing_dns_uses_the_connection_deadline() {
 #[tokio::test]
 async fn dns_and_tcp_share_one_connection_budget() {
     let (server_addr, _counter) = aioduct_test_server::h1::h1_server().await;
-    let phase_delay = Duration::from_millis(200);
+    let phase_delay = Duration::from_millis(80);
     let connector = DelayedConnector {
         inner: TcpConnector,
         delay: phase_delay,
@@ -74,7 +74,7 @@ async fn dns_and_tcp_share_one_connection_budget() {
             addr: server_addr,
             delay: phase_delay,
         })
-        .connect_timeout(Duration::from_millis(300))
+        .connect_timeout(Duration::from_millis(130))
         .timeout(Duration::from_secs(2))
         .build()
         .unwrap();
@@ -91,10 +91,10 @@ async fn dns_and_tcp_share_one_connection_budget() {
 
 #[tokio::test]
 async fn connection_deadline_ends_before_response_waiting() {
-    const CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
+    const CONNECT_TIMEOUT: Duration = Duration::from_millis(120);
     let (addr, counter) = aioduct_test_server::h1::h1_server_with(|_request| async {
         // The peer has received the request. Hold its headers past the full setup budget.
-        tokio::time::sleep(CONNECT_TIMEOUT + Duration::from_millis(100)).await;
+        tokio::time::sleep(CONNECT_TIMEOUT + Duration::from_millis(60)).await;
         Ok::<_, std::convert::Infallible>(hyper::Response::new(Full::new(Bytes::from_static(
             b"ok",
         ))))

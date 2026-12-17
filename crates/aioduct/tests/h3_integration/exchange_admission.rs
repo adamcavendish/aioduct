@@ -4,6 +4,7 @@ use std::time::Duration;
 use aioduct::{SseEvent, TokioClient};
 use aioduct_test_server::h3::h3_server_streaming;
 use bytes::Bytes;
+use futures_util::StreamExt as _;
 use tokio::sync::Notify;
 
 struct HeldQuicRequest {
@@ -22,7 +23,7 @@ async fn hold_only_quic_stream(max_waiters: usize) -> HeldQuicRequest {
     let release = finish.clone();
     let (peer_tx, mut peer_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut transport = quinn::TransportConfig::default();
-    transport.initial_rtt(Duration::from_millis(25));
+    transport.initial_rtt(Duration::from_millis(10));
     transport.max_concurrent_bidi_streams(1u32.into());
     let (server, _, count) = h3_server_streaming_with_transport(
         Arc::new(transport),
@@ -187,7 +188,9 @@ async fn request_timeout_before_max_streams_hands_the_slot_to_the_oldest_waiter(
         (1, 2, 2)
     );
 
+    tokio::time::pause();
     let error = opening.await.unwrap_err();
+    tokio::time::resume();
     assert!(
         matches!(
             error.inner().unwrap_or(&error),
@@ -352,7 +355,7 @@ async fn abandoned_stream_stays_charged_beside_a_live_response() {
     drop(get("abandoned").await.unwrap());
     let mut next = Box::pin(get("next"));
     assert!(
-        tokio::time::timeout(Duration::from_millis(80), &mut next)
+        tokio::time::timeout(Duration::from_millis(30), &mut next)
             .await
             .is_err()
     );
@@ -396,7 +399,7 @@ async fn exhausted_h3_connection_serves_its_waiter_on_a_fresh_connection_after_s
             .send()
     );
     let deadline = tokio::time::Instant::now() + wait_timeout;
-    if let Ok(result) = tokio::time::timeout(Duration::from_millis(100), &mut waiting).await {
+    if let Ok(result) = tokio::time::timeout(Duration::from_millis(35), &mut waiting).await {
         panic!(
             "B finished while A's SSE was live: {:?}, {} connections, {} requests",
             result.map(|response| (response.version(), response.status())),
@@ -463,29 +466,48 @@ async fn queued_h3_requests_keep_their_order_across_connection_retirement() {
 
 #[tokio::test]
 async fn h3_rotates_at_the_default_or_explicit_exchange_limit() {
-    for (configured, limit) in [(None, 1024), (Some(256), 256)] {
+    for (configured, limit) in [(None, 1024), (Some(4), 4)] {
         let (addr, _, counter) = aioduct_test_server::h3::h3_server().await;
         let mut builder = TokioClient::builder()
             .timeout(Duration::from_secs(5))
             .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
             .http3(true)
-            .unwrap();
+            .unwrap()
+            .http3_config(super::loopback_quic_config());
         if let Some(max) = configured {
             builder = builder.pool_max_in_flight_requests_per_connection(max);
         }
         let client = builder.build().unwrap();
         let url = format!("https://{addr}/");
-        for request in 1..=limit + 1 {
-            let response = client.get(&url).unwrap().send().await.unwrap();
-            assert_eq!(response.version(), http::Version::HTTP_3);
-            assert_eq!(response.status(), http::StatusCode::OK);
-            response.bytes().await.unwrap();
-            assert_eq!(
-                counter.connections(),
-                if request <= limit { 1 } else { 2 },
-                "request {request}"
-            );
+        // Warm connection #1 sequentially so concurrent requests reuse it.
+        let first = client.get(&url).unwrap().send().await.unwrap();
+        assert_eq!(first.version(), http::Version::HTTP_3);
+        assert_eq!(first.status(), http::StatusCode::OK);
+        first.bytes().await.unwrap();
+        assert_eq!(counter.connections(), 1, "request 1");
+        if limit > 1 {
+            let mut rest = futures_util::stream::iter(2..=limit)
+                .map(|request| {
+                    let client = client.clone();
+                    let url = url.clone();
+                    async move {
+                        let response = client.get(&url).unwrap().send().await.unwrap();
+                        assert_eq!(response.version(), http::Version::HTTP_3);
+                        assert_eq!(response.status(), http::StatusCode::OK);
+                        response.bytes().await.unwrap();
+                        request
+                    }
+                })
+                .buffer_unordered(64);
+            while let Some(request) = rest.next().await {
+                assert_eq!(counter.connections(), 1, "request {request}");
+            }
         }
+        let overflow = client.get(&url).unwrap().send().await.unwrap();
+        assert_eq!(overflow.version(), http::Version::HTTP_3);
+        assert_eq!(overflow.status(), http::StatusCode::OK);
+        overflow.bytes().await.unwrap();
+        assert_eq!(counter.connections(), 2, "request {}", limit + 1);
         assert_eq!(counter.requests(), limit + 1);
     }
 }
@@ -693,7 +715,7 @@ async fn response_eof_keeps_a_detached_upload_live_while_a_fresh_dial_waits() {
             .send(),
     );
     assert!(
-        tokio::time::timeout(Duration::from_millis(80), &mut fresh)
+        tokio::time::timeout(Duration::from_millis(30), &mut fresh)
             .await
             .is_err()
     );

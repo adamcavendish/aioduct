@@ -12,11 +12,12 @@ use std::time::{Duration, Instant};
 use http::uri::Scheme;
 
 use super::{Acquire, Acquired, Scheduler, WakeCount, poll, take};
-use crate::body::BoxBodySend;
+use crate::body::{BoxBodyLocal, BoxBodySend};
 use crate::client::AttemptTimeouts;
 use crate::endpoint_discovery::membership::Member;
 use crate::pool::{ConnectionPool, PoolKey, ProtocolHint, TcpAdmission, TcpReuse};
 use crate::runtime::RuntimeCompletion;
+use crate::runtime::fake::{FakeLocalRuntime, FakeRuntime};
 use crate::timeout::race_deadline;
 use crate::{AddressFamily, AioductError, NoEndpointsReason};
 
@@ -48,7 +49,8 @@ async fn acquire<R: RuntimeCompletion, B: 'static>(
     key: &PoolKey,
     selected: Member,
 ) -> Result<TcpAdmission<B>, AioductError> {
-    let mut budget = AttemptTimeouts::new(Some(Duration::from_secs(30)), None).start_connection();
+    let mut budget =
+        AttemptTimeouts::for_runtime::<R>(Some(Duration::from_secs(30)), None).start_connection();
     pool.acquire_tcp::<R>(
         key,
         TcpReuse::Member {
@@ -67,7 +69,8 @@ async fn balanced<R: RuntimeCompletion, B: 'static>(
     family: AddressFamily,
     reuse: bool,
 ) -> Result<TcpAdmission<B>, AioductError> {
-    let mut budget = AttemptTimeouts::new(Some(Duration::from_secs(30)), None).start_connection();
+    let mut budget =
+        AttemptTimeouts::for_runtime::<R>(Some(Duration::from_secs(30)), None).start_connection();
     pool.acquire_tcp::<R>(
         key,
         TcpReuse::Balanced {
@@ -267,7 +270,7 @@ async fn expires_while_queued<R: RuntimeCompletion, B: 'static>(pool: &Connectio
     let (a, b) = (member(1, 1), member(2, 2));
     pool.publish_members(&key.origin, &[a, b]);
     let _held = acquire::<R, _>(pool, &key, a).await.unwrap();
-    let mut budget = AttemptTimeouts::default().start_connection();
+    let mut budget = AttemptTimeouts::for_runtime::<R>(None, None).start_connection();
     let mut waiting = Box::pin(pool.acquire_tcp::<R>(
         &key,
         TcpReuse::Member {
@@ -283,7 +286,7 @@ async fn expires_while_queued<R: RuntimeCompletion, B: 'static>(pool: &Connectio
     let ticket = *physical.lock().waiters.first_key_value().unwrap().0;
     // Shorten the cutoff of A without withdrawing it. There will be no
     // more publications or capacity notifications to unblock this waiter.
-    let until = Instant::now() + Duration::from_millis(40);
+    let until = R::now() + Duration::from_millis(40);
     pool.member_publisher(&key.origin)
         .publish([(&a, Some(until)), (&b, None)].into_iter())
         .run();
@@ -291,7 +294,7 @@ async fn expires_while_queued<R: RuntimeCompletion, B: 'static>(pool: &Connectio
     let TcpAdmission::Dial(next, _owner) = waiting.await.unwrap() else {
         panic!("expected a dial on the other family");
     };
-    assert!(Instant::now() >= until);
+    assert!(R::now() >= until);
     assert_eq!(next.member_address(), Some(b.address));
     assert_eq!(pool.snapshot().waiters, 0);
 }
@@ -313,7 +316,7 @@ async fn redial_expiry<R: RuntimeCompletion, B: 'static>(pool: &ConnectionPool<B
             .poll(&mut Context::from_waker(&waker))
             .is_pending()
     );
-    let until = Instant::now() + Duration::from_millis(40);
+    let until = R::now() + Duration::from_millis(40);
     pool.member_publisher(&key.origin)
         .publish([(&a, Some(until))].into_iter())
         .run();
@@ -322,8 +325,52 @@ async fn redial_expiry<R: RuntimeCompletion, B: 'static>(pool: &ConnectionPool<B
     // The original dial still owns the only slot. No more events can wake us.
     let result = race_deadline(waiting, R::sleep(Duration::from_secs(3))).await;
     assert!(matches!(result, Some(Err(e)) if e.kind() == io::ErrorKind::AddrNotAvailable));
-    assert!(Instant::now() >= until);
+    assert!(R::now() >= until);
     assert_eq!(pool.snapshot().connections, 1);
+}
+
+#[test]
+fn expiry_wakes_a_queued_ticket_without_an_additional_dns_answer() {
+    FakeRuntime::enter(|rt| {
+        rt.block_on(async {
+            let pool = ConnectionPool::<BoxBodySend>::new_with_clock(FakeRuntime::now)
+                .with_max_active_per_host(NonZeroUsize::new(2))
+                .with_tcp_wait(None, 1, 2, |_| {})
+                .unwrap();
+            expires_while_queued::<FakeRuntime, _>(&pool).await;
+        });
+    });
+    FakeLocalRuntime::enter(|rt| {
+        rt.block_on(async {
+            let pool = ConnectionPool::<BoxBodyLocal>::new_with_clock(FakeLocalRuntime::now)
+                .with_max_active_per_host(NonZeroUsize::new(2))
+                .with_tcp_wait(None, 1, 2, |_| {})
+                .unwrap();
+            expires_while_queued::<FakeLocalRuntime, _>(&pool).await;
+        });
+    });
+}
+
+#[test]
+fn a_redial_waiting_for_capacity_observes_a_shortened_cutoff() {
+    FakeRuntime::enter(|rt| {
+        rt.block_on(async {
+            let pool = ConnectionPool::<BoxBodySend>::new_with_clock(FakeRuntime::now)
+                .with_max_active_per_host(NonZeroUsize::new(1))
+                .with_tcp_wait(None, 1, 2, |_| {})
+                .unwrap();
+            redial_expiry::<FakeRuntime, _>(&pool).await;
+        });
+    });
+    FakeLocalRuntime::enter(|rt| {
+        rt.block_on(async {
+            let pool = ConnectionPool::<BoxBodyLocal>::new_with_clock(FakeLocalRuntime::now)
+                .with_max_active_per_host(NonZeroUsize::new(1))
+                .with_tcp_wait(None, 1, 2, |_| {})
+                .unwrap();
+            redial_expiry::<FakeLocalRuntime, _>(&pool).await;
+        });
+    });
 }
 
 #[test]
@@ -455,30 +502,6 @@ mod contract {
                                 .build()
                                 .unwrap();
                             cold_queue::<$runtime, _>(&client.core.pool).await;
-                        })
-                        .unwrap();
-                    }
-
-                    #[test]
-                    fn expiry_wakes_a_queued_ticket_without_an_additional_dns_answer() {
-                        $runtime::block_on(async {
-                            let client = $client::builder()
-                                .pool_max_connections_per_key(2)
-                                .build()
-                                .unwrap();
-                            expires_while_queued::<$runtime, _>(&client.core.pool).await;
-                        })
-                        .unwrap();
-                    }
-
-                    #[test]
-                    fn a_redial_waiting_for_capacity_observes_a_shortened_cutoff() {
-                        $runtime::block_on(async {
-                            let client = $client::builder()
-                                .pool_max_connections_per_key(1)
-                                .build()
-                                .unwrap();
-                            redial_expiry::<$runtime, _>(&client.core.pool).await;
                         })
                         .unwrap();
                     }
