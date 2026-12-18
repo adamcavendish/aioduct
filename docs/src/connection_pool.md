@@ -134,6 +134,28 @@ together within a client and origin. Keep addresses, generations and opaque
 associations in traces and out of metric labels. These events leave
 `pool_stats()` unchanged.
 
+### Monitoring endpoint health
+
+A service can return 200 on every request while the resolver keeps returning
+SERVFAIL. Use the [client observer](api_reference.md#endpoint-and-connection-observations)
+to detect the outage. One subscription covers every managed origin, including
+refreshes with no waiting request. Clones and blocking wrappers share it.
+
+| Event | When it fires |
+| --- | --- |
+| `RefreshFailed` | The initial lookup or a refresh fails for A or AAAA. Each family reports its own `EndpointDiscoveryErrorKind`. Repeated failures of the same class are silent until recovery or a change of class. |
+| `RefreshRecovered` | The failed family receives a confirmed answer, including a confirmed empty result. The other family may still be pending. |
+| `MemberAdded`, `MemberRemoved` | A generation enters or leaves the published view. Renewing or reordering the addresses produces no membership changes. |
+| `StaleStarted` | The first claim of a connection or stream after all confirmations for that generation expire. Expiry, queueing, and starting a dial alone produce no event. |
+| `FreshAgain` | A member used while stale has a fresh confirmation again. An A record or a mapped AAAA record can supply it. |
+| `Isolated`, `Recovered` | TCP or QUIC enters [passive isolation](#passive-endpoint-isolation) or successfully recovers. Cooldown expiry, cancelled probes and failed probes do not report recovery. |
+
+Removal ends stale use and isolation for that generation without reporting a
+recovery. Draining requests may still finish on the removed connection.
+For alerts, count changes by event kind, family, error class or transport.
+Keep origin, address and generation in diagnostic logs. These events do not
+change the [pool counters](#diagnostics) or trigger additional DNS queries.
+
 ### Passive endpoint isolation
 
 With client-side load balancing enabled, the pool tracks connection failures

@@ -4,8 +4,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use aioduct::{
     AttemptEvent, ConnectAttempt, ConnectionAcquisitionEvent, ConnectionAssociation,
-    ConnectionObservation, ConnectionObservationEvent, DialAssociation, EndpointIdentity, Interest,
-    Observer, RequestInfo, RequestObservation, RetryReason, TransportKind,
+    ConnectionObservation, ConnectionObservationEvent, DialAssociation, EndpointEvent,
+    EndpointEventKind, EndpointIdentity, Interest, Observer, RequestInfo, RequestObservation,
+    RetryReason, TransportKind,
 };
 use http::StatusCode;
 
@@ -14,6 +15,7 @@ pub(super) struct Trace(Arc<Mutex<Events>>);
 
 #[derive(Default)]
 struct Events {
+    endpoints: Vec<(String, u64, EndpointEventKind)>,
     links: Vec<(u64, DialAssociation)>,
     races: Vec<DialAssociation>,
     started: Vec<ConnectAttempt>,
@@ -40,6 +42,18 @@ impl Observer for Trace {
             Interest::ATTEMPT | Interest::CONNECTION_ACQUISITION,
             self.clone(),
         )
+    }
+
+    fn endpoint_interest(&self) -> Interest {
+        Interest::ENDPOINT_DISCOVERY
+    }
+
+    fn on_endpoint_event(&self, event: &EndpointEvent<'_>) {
+        self.0.lock().unwrap().endpoints.push((
+            event.origin.to_owned(),
+            event.sequence,
+            event.kind,
+        ));
     }
 
     fn begin_connection(&self) -> (Interest, Dial) {
@@ -136,6 +150,20 @@ impl Events {
 }
 
 impl Trace {
+    pub(super) fn endpoints(&self, origin: &str) -> Vec<EndpointEventKind> {
+        let mut changes = self.0.lock().unwrap().endpoints.clone();
+        changes.sort_by_key(|(_, sequence, _)| *sequence);
+        changes
+            .into_iter()
+            .enumerate()
+            .map(|(i, (actual, sequence, kind))| {
+                assert_eq!(actual, origin);
+                assert_eq!(sequence, i as u64 + 1);
+                kind
+            })
+            .collect()
+    }
+
     pub(super) fn check_retry(
         &self,
         a: SocketAddr,

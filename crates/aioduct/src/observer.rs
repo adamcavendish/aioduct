@@ -1,4 +1,4 @@
-//! Backend-neutral request observations.
+//! Backend-neutral request, connection and endpoint observations.
 //!
 //! Configure an [`Observer`] on the engine builder. Aioduct calls
 //! [`Observer::begin`] once when a logical request actually executes, and keeps
@@ -14,6 +14,9 @@
 //! compatibility adapter.
 //! Native SSE lifecycle and selected protocol statistics are delivered
 //! independently of the HTTP request's terminal summary.
+//! For native clients using client-side load balancing,
+//! [`Observer::endpoint_interest`] selects discovery and health events for all
+//! managed origins, including background refreshes without a waiting request.
 //!
 //! ```no_run
 //! # #[cfg(all(feature = "tokio", not(target_arch = "wasm32")))]
@@ -58,6 +61,17 @@
 use http::{Method, StatusCode, Uri};
 use std::net::SocketAddr;
 
+mod endpoint;
+#[cfg(all(
+    test,
+    not(target_arch = "wasm32"),
+    any(feature = "tokio", feature = "smol", feature = "compio")
+))]
+pub(crate) use endpoint::EndpointRecorder;
+pub use endpoint::{EndpointEvent, EndpointEventKind, EndpointIsolationReason};
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use endpoint::{EndpointEvents, EndpointNotification, EndpointSink};
+
 mod channel;
 pub use channel::{
     ChannelDetachReason, ChannelHandoffInfo, ChannelHandoffMode, ChannelIoEvent,
@@ -76,7 +90,7 @@ pub use std::time::Instant;
 
 // ── 0.3 request-level observer contract ─────────────────────────────────────
 
-/// The observation categories a request may explicitly subscribe to.
+/// The observation categories selected by an observer.
 ///
 /// This is intentionally represented by one `u32`: selecting a summary does
 /// not implicitly enable a high-frequency callback, and an empty interest must
@@ -91,7 +105,7 @@ pub use std::time::Instant;
 pub struct Interest(u32);
 
 impl Interest {
-    /// No request-level facts are collected.
+    /// No facts are collected for the selected subscription.
     pub const EMPTY: Self = Self(0);
     /// The logical request start callback.
     pub const REQUEST_START: Self = Self(1 << 0);
@@ -125,6 +139,9 @@ impl Interest {
     pub const CONNECTION_LIFECYCLE: Self = Self(1 << 13);
     /// Connection-establishment diagnostics.
     pub const CONNECTION_ESTABLISHMENT: Self = Self(1 << 14);
+    /// Client-wide discovery and passive health changes. Select this only in
+    /// [`Observer::endpoint_interest`].
+    pub const ENDPOINT_DISCOVERY: Self = Self(1 << 15);
 
     /// Returns the raw interest bits.
     pub const fn bits(self) -> u32 {
@@ -986,6 +1003,22 @@ pub trait Observer: Send + Sync + 'static {
     /// starts establishment. The returned interest uses
     /// `CONNECTION_LIFECYCLE` and/or `CONNECTION_ESTABLISHMENT`.
     fn begin_connection(&self) -> (Interest, Self::ConnectionObservation);
+
+    /// Select client-wide events once when building a native load-balanced client.
+    ///
+    /// Return [`Interest::ENDPOINT_DISCOVERY`] to receive [`Self::on_endpoint_event`].
+    /// This subscription is shared by client clones and independent of request
+    /// and connection observations, including `disable_observation()`.
+    fn endpoint_interest(&self) -> Interest {
+        Interest::EMPTY
+    }
+
+    /// Observe a change in a managed origin, even during background refresh.
+    ///
+    /// Called synchronously outside discovery and pool locks. Keep this callback
+    /// short. Concurrent callers can deliver changes in a different order from
+    /// their [`EndpointEvent::sequence`].
+    fn on_endpoint_event(&self, _event: &EndpointEvent<'_>) {}
 }
 
 /// The default zero-sized observer.

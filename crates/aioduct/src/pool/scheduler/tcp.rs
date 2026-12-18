@@ -672,7 +672,9 @@ impl<B> Candidate<PooledConnection<B>> {
                 let State {
                     members, physical, ..
                 } = &mut *state;
-                members.connected(&physical[&id].lookup, member);
+                let key = &physical[&id].lookup;
+                members.connected(key, member);
+                members.claimed(key, member, || now, &mut effects);
             }
             let record = state
                 .physical

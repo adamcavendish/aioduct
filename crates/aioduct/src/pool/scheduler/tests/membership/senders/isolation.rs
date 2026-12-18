@@ -131,7 +131,7 @@ async fn tokio_isolation_recovers_once_and_hands_off_cancellation_in_fifo_order(
     let pool = service(9);
     let key = key();
     let (a, b) = (member(1, 1), member(2, 2));
-    pool.publish_members(&key.origin, &[a, b]);
+    let events = observe_members(&pool, &key, &[a, b], TokioRuntime::now());
     for m in [b, a] {
         fail(&pool, &key, m);
         fail(&pool, &key, m);
@@ -141,6 +141,13 @@ async fn tokio_isolation_recovers_once_and_hands_off_cancellation_in_fifo_order(
     advance(Duration::from_millis(250)).await;
     let leader = next(&pool, &key).await;
     assert_eq!(address(&leader), b.address);
+    assert!(matches!(
+        &events.take()[..],
+        [
+            EndpointEventKind::Isolated { .. },
+            EndpointEventKind::Isolated { .. }
+        ]
+    ));
     let mut followers: Vec<_> = (0..9).map(|_| Box::pin(next(&pool, &key))).collect();
     for follower in &mut followers {
         assert!(poll(follower).is_pending());
@@ -159,9 +166,27 @@ async fn tokio_isolation_recovers_once_and_hands_off_cancellation_in_fifo_order(
     let second = followers.remove(0).await;
     assert_eq!(address(&second), b.address);
     assert_eq!(pool.snapshot().connections, 1);
+    assert!(
+        events.take().is_empty(),
+        "cancellation and replacement are not recovery"
+    );
     // Publish only after the first exchange. The healthy sender should
     // satisfy all joined tickets, even though A is due as well.
     let first = attach(&pool, &key, second, make_h2_conn().await).await;
+    let endpoint = EndpointIdentity {
+        address: b.address,
+        generation: b.generation,
+    };
+    assert_eq!(
+        events.take(),
+        [
+            EndpointEventKind::StaleStarted(endpoint),
+            EndpointEventKind::Recovered {
+                endpoint,
+                transport: crate::TransportKind::Tcp
+            },
+        ]
+    );
     for follower in followers {
         let TcpAdmission::Reuse(conn) = follower.await else {
             panic!("duplicate recovery")
@@ -212,7 +237,7 @@ async fn tokio_isolation_failed_recovery_releases_waiters_and_extends_cooldown()
     let pool = service(2);
     let key = key();
     let a = member(1, 1);
-    pool.publish_members(&key.origin, &[a]);
+    let events = observe_members(&pool, &key, &[a], TokioRuntime::now());
     make_due(&pool, &key, a).await;
     let TcpAdmission::Dial(dials, active) = next(&pool, &key).await else {
         panic!()
@@ -231,6 +256,10 @@ async fn tokio_isolation_failed_recovery_releases_waiters_and_extends_cooldown()
     isolated(&pool, &key).await;
     advance(Duration::from_millis(1)).await;
     assert_eq!(address(&next(&pool, &key).await), a.address);
+    assert!(matches!(
+        &events.take()[..],
+        [EndpointEventKind::Isolated { .. }]
+    ));
 }
 
 #[tokio::test]

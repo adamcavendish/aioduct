@@ -795,6 +795,16 @@ impl Observer for Metrics {
         (Interest::EMPTY, aioduct::NoopConnectionObservation)
     }
 
+    fn endpoint_interest(&self) -> Interest {
+        Interest::ENDPOINT_DISCOVERY
+    }
+
+    fn on_endpoint_event(&self, event: &aioduct::EndpointEvent<'_>) {
+        if let aioduct::EndpointEventKind::RefreshFailed { family, error } = event.kind {
+            eprintln!("{} DNS refresh failed for {family:?} ({error:?})", event.origin);
+        }
+    }
+
     fn begin(&self, _: RequestInfo<'_>, context: Option<u64>)
         -> (Interest, RequestMetrics)
     {
@@ -810,13 +820,16 @@ impl RequestObservation for RequestMetrics {
     }
 }
 
-let client = TokioClient::builder().observer(Metrics).build()?;
+let client = TokioClient::builder()
+    .client_side_load_balancing(aioduct::ClientSideLoadBalancingConfig::default())
+    .observer(Metrics)
+    .build()?;
 let response: aioduct::Response = client.get("https://example.com/")?
     .observation_context(42).send().await?;
 let bytes = response.bytes().await?;
 ```
 
-Observation is enabled by default, including when context is absent.
+Request observation is enabled by default, including when context is absent.
 `.disable_observation()` on a request skips `begin`; returning `Interest::EMPTY`
 from `begin` creates no continuation. `Observer`, `RequestObservation`, and
 `ConnectionObservation` require `Send + Sync + 'static` (and `Observer::Context`
@@ -841,6 +854,20 @@ native callback families together: [Tokio](https://github.com/adamcavendish/aiod
 and [compio](https://github.com/adamcavendish/aioduct/tree/main/examples/compio/observability).
 
 ### Endpoint and connection observations
+
+To [monitor endpoint health](connection_pool.md#monitoring-endpoint-health),
+implement `endpoint_interest` and `on_endpoint_event` as in the example above.
+A native client with [client-side load balancing](runtime.md#endpoint-discovery-and-client-side-load-balancing)
+enabled checks this interest once at build time. Both methods have defaults
+that leave the subscription off. You can return `Interest::EMPTY` from
+`begin` and `begin_connection` and still receive endpoint events.
+Disabling observation on a single request also leaves this subscription active.
+
+Each event carries the origin (scheme, host and effective port), a monotonic
+timestamp and a sequence starting at one per client and origin. Concurrent
+callbacks can arrive out of order. Use the sequence to order them. Callbacks
+run synchronously outside discovery and pool locks. Keep them short. The event
+omits the request path, query string, credentials and resolver error text.
 
 For native [endpoint selection](connection_pool.md#tracing-endpoint-selection),
 `ConnectionAcquisitionEvent::ConnectionAcquired` reports the physical

@@ -335,6 +335,10 @@ impl<B: 'static> Scheduler<PooledConnection<B>> {
             }
         }
 
+        if let Some(member) = found.as_ref().and_then(|connection| connection.member) {
+            let clock = state.now;
+            state.members.claimed(key, member, clock, effects);
+        }
         found
     }
 

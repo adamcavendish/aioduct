@@ -89,6 +89,41 @@ async fn finish(pool: &Pool, key: &PoolKey, conn: Connection) {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn tokio_stale_use_begins_on_claim_after_a_queued_offer() {
+    for protocol in [ProtocolHint::Http1, ProtocolHint::Auto] {
+        let pool = pool(1, 1, 1);
+        let mut key = key();
+        key.protocol = protocol;
+        let a = member(1, 1);
+        let observer = observe_members(
+            &pool,
+            &key,
+            &[a],
+            TokioRuntime::now() + Duration::from_secs(2),
+        );
+        let first = open(&pool, &key).await;
+        let physical = first.physical_id;
+        let mut request = Box::pin(reused(&pool, &key));
+        assert!(poll(&mut request).is_pending());
+        tokio::time::advance(Duration::from_secs(3)).await;
+        finish(&pool, &key, first).await;
+        assert!(observer.take().is_empty());
+        let second = request.await;
+        assert_eq!(second.physical_id, physical);
+        assert_eq!(
+            observer.take(),
+            [EndpointEventKind::StaleStarted(EndpointIdentity {
+                address: a.address,
+                generation: a.generation,
+            })]
+        );
+        finish(&pool, &key, second).await;
+        let _third = reused(&pool, &key).await;
+        assert!(observer.take().is_empty());
+    }
+}
+
 #[tokio::test]
 async fn tokio_balanced_h1_and_h2_rotate_on_ties_and_skip_a_busy_member() {
     for protocol in [ProtocolHint::Http1, ProtocolHint::Auto] {

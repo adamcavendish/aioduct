@@ -10,6 +10,8 @@ use aioduct_test_server::tls::generate_self_signed;
 
 use super::*;
 use crate::body::BoxBodySend;
+use crate::endpoint_discovery::membership::Membership;
+use crate::observer::{EndpointEventKind, EndpointEvents, EndpointRecorder};
 use crate::pool::PooledConnection;
 use crate::pool::scheduler::Assignment;
 use crate::pool::tests_tokio::{make_h1_conn, make_h2_conn};
@@ -20,9 +22,56 @@ use crate::runtime::task_group::TaskGroup;
 use crate::runtime::transport::TransportLifetime;
 #[cfg(feature = "rustls")]
 use crate::tls::{Certificate, RustlsConnector};
+use crate::{
+    ClientSideLoadBalancingConfig, EndpointAnswer, EndpointFamilies, EndpointIdentity,
+    EndpointOutcome, EndpointScope,
+};
 
 type Pool = ConnectionPool<BoxBodySend>;
 type Connection = PooledConnection<BoxBodySend>;
+
+fn observe_members(
+    pool: &Pool,
+    key: &PoolKey,
+    members: &[Member],
+    valid_until: Instant,
+) -> Arc<EndpointRecorder> {
+    let inner = Arc::downgrade(&pool.inner);
+    let observer = Arc::new(EndpointRecorder::checking(move || {
+        let pool = inner.upgrade().unwrap();
+        let guard = pool
+            .try_lock()
+            .expect("pool lock held by endpoint callback");
+        assert!(
+            guard.physical.0.try_lock().is_ok(),
+            "scheduler lock held by endpoint callback"
+        );
+    }));
+    let publisher = pool
+        .member_publisher(&key.origin)
+        .observe(EndpointEvents::subscribe(&observer).as_ref());
+    let mut table = Membership::new(AddressFamily::Any, None).unwrap();
+    let round = table.begin(EndpointFamilies::Both, None);
+    table.observe(
+        round,
+        TokioRuntime::now(),
+        Ok(EndpointAnswer {
+            scope: EndpointScope {
+                fqdn: None,
+                view: Default::default(),
+                families: EndpointFamilies::Both,
+            },
+            families: EndpointFamilies::Both,
+            outcome: EndpointOutcome::Addresses(members.iter().map(|m| m.address).collect()),
+            valid_until: Some(valid_until),
+        }),
+    );
+    publisher
+        .publish_view(&table, &ClientSideLoadBalancingConfig::default())
+        .run();
+    assert_eq!(observer.take().len(), members.len());
+    observer
+}
 
 fn pool(cap: usize, expand: usize, streams: usize) -> Pool {
     Pool::new_with_clock(TokioRuntime::now)
