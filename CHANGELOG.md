@@ -55,6 +55,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `DnsResolver::with_tls(RustlsConnector)`.
 
 ### Changed
+- Pool and multiplex persistent DNS-over-HTTPS (HTTP/2 multiplexing and HTTP/1.1
+  keep-alive, RFC 8484 §5.2), DNS-over-TLS (pipelined multiplexing, RFC 7858
+  §3.4), and DNS-over-TCP (pipelined multiplexing, RFC 7766 §§6.2, 7)
+  connections inside `DnsResolver` across `TokioRuntime`, `SmolRuntime`,
+  `CompioRuntime`, blocking clients, and custom `RuntimeCompletion` runtimes,
+  with single-flight dial coalescing, RFC 7766 §6.2.1 in-flight Message ID
+  collision deferral, out-of-order response demultiplexing, virtual-clock idle
+  eviction, immediate `GOAWAY`/shutdown teardown, transparent retry on reused or
+  close-after-reply disconnects, and pool reset in `DnsResolver::with_tls`.
 - **Breaking** Change `NameServer::udp(addr)` and `NameServer::tcp(addr)` to
   return `Result<Self, AioductError>`, eagerly rejecting port `0` and canonical
   unspecified IP addresses (`0.0.0.0`, `::`, `::ffff:0.0.0.0`) with

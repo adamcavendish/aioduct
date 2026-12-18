@@ -200,7 +200,7 @@ macro_rules! dot_contract_mod {
             use http::StatusCode;
 
             use super::super::super::super::mock_server::{
-                MockRecord, MockReply, TYPE_A, TYPE_AAAA,
+                MockRecord, MockReply, ReplyGate, TYPE_A, TYPE_AAAA,
             };
             use super::super::super::super::mock_tls_server::{DotAlpnMode, MockDotServer};
             use super::super::super::{
@@ -734,6 +734,208 @@ macro_rules! dot_contract_mod {
 
                 assert_dot_happy_oracle(&dot.queries(), "resolver.dot.test");
             }
+
+            #[test]
+            fn dot_persistent_pipelining_out_of_order_reuse_and_close_after_one_recovery() {
+                let aaaa_gate = ReplyGate::new();
+                let aaaa_gate_bg = aaaa_gate.clone();
+                let server =
+                    MockDotServer::spawn(&["pipe.dot.test"], DotAlpnMode::Dot, move |q| match (
+                        q.qname_lower.as_str(),
+                        q.qtype,
+                    ) {
+                        ("ooo.dot.test.", TYPE_AAAA) => {
+                            MockReply::noerror(vec![MockRecord::Aaaa {
+                                name: "ooo.dot.test.".to_owned(),
+                                ttl: 60,
+                                ip: "2001:db8::87".parse::<Ipv6Addr>().unwrap(),
+                            }])
+                            .with_gate(aaaa_gate_bg.clone())
+                        }
+                        ("ooo.dot.test.", TYPE_A) => MockReply::noerror(vec![MockRecord::A {
+                            name: "ooo.dot.test.".to_owned(),
+                            ttl: 60,
+                            ip: Ipv4Addr::new(192, 0, 2, 87),
+                        }]),
+                        ("hop1.dot.test.", TYPE_A) => MockReply::noerror(vec![MockRecord::Cname {
+                            name: "hop1.dot.test.".to_owned(),
+                            ttl: 60,
+                            target: "hop2.dot.test.".to_owned(),
+                        }]),
+                        ("hop2.dot.test.", TYPE_A) => MockReply::noerror(vec![MockRecord::A {
+                            name: "hop2.dot.test.".to_owned(),
+                            ttl: 60,
+                            ip: Ipv4Addr::new(192, 0, 2, 88),
+                        }]),
+                        ("followup.dot.test.", TYPE_A) => MockReply::noerror(vec![MockRecord::A {
+                            name: "followup.dot.test.".to_owned(),
+                            ttl: 60,
+                            ip: Ipv4Addr::new(192, 0, 2, 89),
+                        }]),
+                        _ => MockReply::nxdomain_with_soa("dot.test.", 30),
+                    });
+
+                let resolver = DnsResolver::from_config(
+                    DnsConfig::from_name_servers([NameServer::dot(
+                        server.addr(),
+                        "pipe.dot.test",
+                    )
+                    .unwrap()])
+                    .with_lookup_order([LookupSource::Dns])
+                    .with_timeout(Duration::from_secs(3))
+                    .with_attempts(1)
+                    .with_cache_max_entries(0),
+                )
+                .with_tls(server.trusted_connector());
+
+                $runtime::block_on(async {
+                    // 1. Out-of-order pipelined dual-stack discovery over 1 TLS connection:
+                    //    `A` arrives and resolves while `AAAA` is still gated in flight on
+                    //    the same TLS connection, then `AAAA` resolves once ungated.
+                    let mut stream = resolver
+                        .resolve_endpoints(endpoint_query("ooo.dot.test."))
+                        .drive::<$runtime>();
+                    let first = stream.next().await.unwrap().unwrap();
+                    assert!(matches!(
+                        first.outcome,
+                        EndpointOutcome::Addresses(ref addrs)
+                            if addrs == &["192.0.2.87:8443".parse::<SocketAddr>().unwrap()]
+                    ));
+                    let wait_deadline = Instant::now() + Duration::from_secs(3);
+                    while server.queries().len() < 2 && Instant::now() < wait_deadline {
+                        $runtime::sleep(Duration::from_millis(5)).await;
+                    }
+                    assert!(
+                        server.queries().len() >= 2,
+                        "expected pipelined AAAA query to reach server while gated"
+                    );
+                    aaaa_gate.open();
+                    let second = stream.next().await.unwrap().unwrap();
+                    assert!(matches!(
+                        second.outcome,
+                        EndpointOutcome::Addresses(ref addrs)
+                            if addrs == &["[2001:db8::87]:8443".parse::<SocketAddr>().unwrap()]
+                    ));
+                    assert!(stream.next().await.is_none());
+
+                    // 2. Two-hop split CNAME chain + follow-up query reuse the same TLS conn.
+                    let hop_addrs = resolver
+                        .resolve(
+                            ResolveRequest::new("hop1.dot.test.", 443)
+                                .with_address_family(AddressFamily::Ipv4Only),
+                        )
+                        .drive::<$runtime>()
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        hop_addrs,
+                        vec!["192.0.2.88:443".parse::<SocketAddr>().unwrap()]
+                    );
+
+                    let followup = resolver
+                        .resolve(
+                            ResolveRequest::new("followup.dot.test.", 443)
+                                .with_address_family(AddressFamily::Ipv4Only),
+                        )
+                        .drive::<$runtime>()
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        followup,
+                        vec!["192.0.2.89:443".parse::<SocketAddr>().unwrap()]
+                    );
+
+                    assert_eq!(
+                        server.accepted_connections(),
+                        1,
+                        "dual-stack pipelining, split CNAME hops, and follow-up DoT queries must reuse 1 TLS connection"
+                    );
+
+                    drop(resolver);
+                    let close_deadline = Instant::now() + Duration::from_secs(5);
+                    while server.closed_connections() < 1 && Instant::now() < close_deadline {
+                        $runtime::sleep(Duration::from_millis(5)).await;
+                    }
+                    assert!(
+                        server.closed_connections() >= 1,
+                        "dropping DoT resolver must tear down pooled TLS connection promptly"
+                    );
+
+                    // 3. Legacy close-after-one-query DoT server (RFC 7858 §3.4) recovers
+                    //    transparently for concurrent dual-stack + sequential queries.
+                    //= references/rfc/rfc7858.txt#section-3.4
+                    //= type=test
+                    //# As with current DNS over TCP, clients
+                    //# MUST handle abrupt closes and be prepared to reestablish connections
+                    //# and/or retry queries.
+                    let one_shot = MockDotServer::spawn_close_after_one(
+                        &["oneshot.dot.test"],
+                        DotAlpnMode::Dot,
+                        |q| match (q.qname_lower.as_str(), q.qtype) {
+                            ("dual.oneshot.test.", TYPE_A) => {
+                                MockReply::noerror(vec![MockRecord::A {
+                                    name: "dual.oneshot.test.".to_owned(),
+                                    ttl: 60,
+                                    ip: Ipv4Addr::new(192, 0, 2, 90),
+                                }])
+                            }
+                            ("dual.oneshot.test.", TYPE_AAAA) => {
+                                MockReply::noerror(vec![MockRecord::Aaaa {
+                                    name: "dual.oneshot.test.".to_owned(),
+                                    ttl: 60,
+                                    ip: "2001:db8::90".parse::<Ipv6Addr>().unwrap(),
+                                }])
+                            }
+                            ("next.oneshot.test.", TYPE_A) => {
+                                MockReply::noerror(vec![MockRecord::A {
+                                    name: "next.oneshot.test.".to_owned(),
+                                    ttl: 60,
+                                    ip: Ipv4Addr::new(192, 0, 2, 91),
+                                }])
+                            }
+                            _ => MockReply::nxdomain_with_soa("oneshot.test.", 30),
+                        },
+                    );
+                    let one_shot_resolver = DnsResolver::from_config(
+                        DnsConfig::from_name_servers([NameServer::dot(
+                            one_shot.addr(),
+                            "oneshot.dot.test",
+                        )
+                        .unwrap()])
+                        .with_lookup_order([LookupSource::Dns])
+                        .with_timeout(Duration::from_secs(3))
+                        .with_attempts(1)
+                        .with_cache_max_entries(0),
+                    )
+                    .with_tls(one_shot.trusted_connector());
+
+                    let dual = one_shot_resolver
+                        .resolve(
+                            ResolveRequest::new("dual.oneshot.test.", 443)
+                                .with_address_family(AddressFamily::PreferIpv4),
+                        )
+                        .drive::<$runtime>()
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        dual,
+                        vec![
+                            "192.0.2.90:443".parse::<SocketAddr>().unwrap(),
+                            "[2001:db8::90]:443".parse::<SocketAddr>().unwrap(),
+                        ]
+                    );
+                    let next = one_shot_resolver
+                        .resolve(
+                            ResolveRequest::new("next.oneshot.test.", 443)
+                                .with_address_family(AddressFamily::Ipv4Only),
+                        )
+                        .drive::<$runtime>()
+                        .await
+                        .unwrap();
+                    assert_eq!(next, vec!["192.0.2.91:443".parse::<SocketAddr>().unwrap()]);
+                })
+                .unwrap();
+            }
         }
     };
 }
@@ -758,10 +960,10 @@ macro_rules! doh_contract_mod {
             use http::{StatusCode, Version};
 
             use super::super::super::super::mock_server::{
-                MockRecord, MockReply, TYPE_A, TYPE_AAAA,
+                MockRecord, MockReply, ReplyGate, TYPE_A, TYPE_AAAA,
             };
             use super::super::super::super::mock_tls_server::{
-                DohAlpnMode, MockDohReply, MockDohServer,
+                DohAlpnMode, DohServerHooks, MockDohReply, MockDohServer,
             };
             use super::super::super::{
                 assert_doh_age_ttl_oracle, assert_doh_no_redirect_oracle,
@@ -1318,8 +1520,9 @@ macro_rules! doh_contract_mod {
                     );
 
                     // 1. Deterministic mid-flight HTTP/2 cancellation: wait until the server
-                    //    confirms receipt of the H2 POST request inside `execute_doh_http2`,
-                    //    then drop the resolve future and verify prompt TCP/TLS teardown.
+                    //    confirms receipt of the H2 POST request on the pooled connection,
+                    //    then drop the resolve future — HTTP/2 sends RST_STREAM while keeping
+                    //    the shared multiplexed connection healthy.
                     let h2_reqs_before_cancel = huge_h2.requests().len();
                     let h2_accepted_before_cancel = huge_h2.accepted_connections();
                     {
@@ -1350,26 +1553,15 @@ macro_rules! doh_contract_mod {
                             }
                         }
                     }
-                    let h2_accepted_after_cancel = huge_h2.accepted_connections();
-                    assert!(h2_accepted_after_cancel > h2_accepted_before_cancel);
-                    let close_deadline = Instant::now() + Duration::from_secs(5);
-                    while huge_h2.closed_connections() < h2_accepted_after_cancel
-                        && Instant::now() < close_deadline
-                    {
-                        // Yield to the active async runtime (never block a single-threaded
-                        // completion runtime like compio with `std::thread::sleep`).
-                        $runtime::sleep(Duration::from_millis(5)).await;
-                    }
-                    assert!(
-                        huge_h2.closed_connections() >= h2_accepted_after_cancel,
-                        "cancelled mid-flight DoH HTTP/2 exchange must close its TCP/TLS connection promptly ({}/{})",
-                        huge_h2.closed_connections(),
-                        h2_accepted_after_cancel
+                    assert_eq!(
+                        huge_h2.accepted_connections(),
+                        h2_accepted_before_cancel,
+                        "mid-flight H2 query should multiplex over the existing pooled connection"
                     );
 
-                    // 2. Stalled HTTP/2 response bounded by deadline and releases socket on timeout.
+                    // 2. Stalled HTTP/2 response bounded by deadline while keeping the
+                    //    shared H2 connection healthy for subsequent lookups.
                     let h2_reqs_before_dl = huge_h2.requests().len();
-                    let h2_accepted_before = huge_h2.accepted_connections();
                     let h2_start = Instant::now();
                     let h2_err = h2_resolver
                         .resolve(
@@ -1384,21 +1576,50 @@ macro_rules! doh_contract_mod {
                     assert!(h2_start.elapsed() < Duration::from_secs(5));
                     assert!(
                         huge_h2.requests().len() > h2_reqs_before_dl,
-                        "expected deadline-timed-out H2 query to reach server inside execute_doh_http2"
+                        "expected deadline-timed-out H2 query to reach server"
                     );
-                    let h2_accepted_after = huge_h2.accepted_connections();
-                    assert!(h2_accepted_after > h2_accepted_before);
+                    assert_eq!(
+                        huge_h2.accepted_connections(),
+                        h2_accepted_before_cancel,
+                        "timed-out H2 stream should reuse the same pooled connection"
+                    );
+
+                    // 3. Subsequent healthy query still succeeds on the same pooled H2
+                    //    connection, and dropping the resolver tears it down promptly.
+                    let recovered = h2_resolver
+                        .resolve(
+                            ResolveRequest::new("status503.doh.test.", 443)
+                                .with_address_family(AddressFamily::Ipv4Only),
+                        )
+                        .drive::<$runtime>()
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        recovered,
+                        vec!["192.0.2.55:443".parse::<SocketAddr>().unwrap()]
+                    );
+                    assert_eq!(
+                        huge_h2.accepted_connections(),
+                        h2_accepted_before_cancel,
+                        "healthy query after RST_STREAM cancellations must reuse pooled H2 conn"
+                    );
+
+                    let h2_accepted_total = huge_h2.accepted_connections();
+                    drop(h2_resolver);
+                    drop(failover_resolver);
                     let close_deadline = Instant::now() + Duration::from_secs(5);
-                    while huge_h2.closed_connections() < h2_accepted_after
+                    while huge_h2.closed_connections() < h2_accepted_total
                         && Instant::now() < close_deadline
                     {
+                        // Yield to the active async runtime (never block a single-threaded
+                        // completion runtime like compio with `std::thread::sleep`).
                         $runtime::sleep(Duration::from_millis(5)).await;
                     }
                     assert!(
-                        huge_h2.closed_connections() >= h2_accepted_after,
-                        "timed-out DoH HTTP/2 exchange must close its TCP/TLS connection promptly ({}/{})",
+                        huge_h2.closed_connections() >= h2_accepted_total,
+                        "dropping DoH resolvers must close all pooled H2 connections promptly ({}/{})",
                         huge_h2.closed_connections(),
-                        h2_accepted_after
+                        h2_accepted_total
                     );
 
                     // Stalled TLS handshake bounded by deadline.
@@ -1525,6 +1746,400 @@ macro_rules! doh_contract_mod {
                     "/dns-query",
                 );
             }
+
+            #[test]
+            fn doh_http2_multiplexing_goaway_rst_stream_and_http1_keepalive_reuse() {
+                // 1. HTTP/2 multiplexing: concurrent dual-stack + 2-hop CNAME + follow-up +
+                //    single-stream RST_STREAM isolation all share 1 TLS + H2 connection.
+                let aaaa_gate = ReplyGate::new();
+                let aaaa_gate_bg = aaaa_gate.clone();
+                let h2_server = MockDohServer::spawn(
+                    &["mux.doh.test"],
+                    DohAlpnMode::Http2Only,
+                    move |req| match (req.query.qname_lower.as_str(), req.query.qtype) {
+                        ("dual.mux.test.", TYPE_AAAA) => {
+                            MockDohReply::ok(
+                                MockReply::noerror(vec![MockRecord::Aaaa {
+                                    name: "dual.mux.test.".to_owned(),
+                                    ttl: 60,
+                                    ip: "2001:db8::95".parse::<Ipv6Addr>().unwrap(),
+                                }])
+                                .with_gate(aaaa_gate_bg.clone()),
+                            )
+                        }
+                        ("dual.mux.test.", TYPE_A) => {
+                            MockDohReply::ok(MockReply::noerror(vec![MockRecord::A {
+                                name: "dual.mux.test.".to_owned(),
+                                ttl: 60,
+                                ip: Ipv4Addr::new(192, 0, 2, 95),
+                            }]))
+                        }
+                        ("hop1.mux.test.", TYPE_A) => {
+                            MockDohReply::ok(MockReply::noerror(vec![MockRecord::Cname {
+                                name: "hop1.mux.test.".to_owned(),
+                                ttl: 60,
+                                target: "hop2.mux.test.".to_owned(),
+                            }]))
+                        }
+                        ("hop2.mux.test.", TYPE_A) => {
+                            MockDohReply::ok(MockReply::noerror(vec![MockRecord::A {
+                                name: "hop2.mux.test.".to_owned(),
+                                ttl: 60,
+                                ip: Ipv4Addr::new(192, 0, 2, 96),
+                            }]))
+                        }
+                        ("rst.mux.test.", TYPE_A) => MockDohReply::ResetStream,
+                        ("after-rst.mux.test.", TYPE_A) => {
+                            MockDohReply::ok(MockReply::noerror(vec![MockRecord::A {
+                                name: "after-rst.mux.test.".to_owned(),
+                                ttl: 60,
+                                ip: Ipv4Addr::new(192, 0, 2, 97),
+                            }]))
+                        }
+                        _ => MockDohReply::ok(MockReply::nxdomain_with_soa("mux.test.", 30)),
+                    },
+                );
+
+                // 2. HTTP/2 GOAWAY while an active stream is in flight: the active stream
+                //    finishes cleanly on Conn #1 while subsequent queries rebuild Conn #2.
+                let goaway_gate = ReplyGate::new();
+                let inflight_gate = ReplyGate::new();
+                let inflight_gate_bg = inflight_gate.clone();
+                let goaway_server = MockDohServer::spawn_with_hooks(
+                    &["goaway.doh.test"],
+                    DohAlpnMode::Http2Only,
+                    DohServerHooks {
+                        first_conn_goaway_gate: Some(goaway_gate.clone()),
+                        first_conn_abrupt_drop_gate: None,
+                    },
+                    move |req| match (req.query.qname_lower.as_str(), req.query.qtype) {
+                        ("inflight.goaway.test.", TYPE_A) => {
+                            MockDohReply::ok(
+                                MockReply::noerror(vec![MockRecord::A {
+                                    name: "inflight.goaway.test.".to_owned(),
+                                    ttl: 60,
+                                    ip: Ipv4Addr::new(198, 51, 100, 91),
+                                }])
+                                .with_gate(inflight_gate_bg.clone()),
+                            )
+                        }
+                        ("after.goaway.test.", TYPE_A) => {
+                            MockDohReply::ok(MockReply::noerror(vec![MockRecord::A {
+                                name: "after.goaway.test.".to_owned(),
+                                ttl: 60,
+                                ip: Ipv4Addr::new(198, 51, 100, 92),
+                            }]))
+                        }
+                        _ => MockDohReply::ok(MockReply::nxdomain_with_soa("goaway.test.", 30)),
+                    },
+                );
+
+                // 3. HTTP/1.1 keep-alive reuse + `Connection: close` respect.
+                let h1_server = MockDohServer::spawn(
+                    &["h1keep.doh.test"],
+                    DohAlpnMode::Http1Only,
+                    |req| match (req.query.qname_lower.as_str(), req.query.qtype) {
+                        ("hop1.h1.test.", TYPE_A) => {
+                            MockDohReply::ok(MockReply::noerror(vec![MockRecord::Cname {
+                                name: "hop1.h1.test.".to_owned(),
+                                ttl: 60,
+                                target: "hop2.h1.test.".to_owned(),
+                            }]))
+                        }
+                        ("hop2.h1.test.", TYPE_A) => {
+                            MockDohReply::ok(MockReply::noerror(vec![MockRecord::A {
+                                name: "hop2.h1.test.".to_owned(),
+                                ttl: 60,
+                                ip: Ipv4Addr::new(203, 0, 113, 91),
+                            }]))
+                        }
+                        ("close.h1.test.", TYPE_A) => {
+                            MockDohReply::ok(MockReply::noerror(vec![MockRecord::A {
+                                name: "close.h1.test.".to_owned(),
+                                ttl: 60,
+                                ip: Ipv4Addr::new(203, 0, 113, 92),
+                            }]))
+                            .with_connection_close()
+                        }
+                        ("after-close.h1.test.", TYPE_A) => {
+                            MockDohReply::ok(MockReply::noerror(vec![MockRecord::A {
+                                name: "after-close.h1.test.".to_owned(),
+                                ttl: 60,
+                                ip: Ipv4Addr::new(203, 0, 113, 93),
+                            }]))
+                        }
+                        _ => MockDohReply::ok(MockReply::nxdomain_with_soa("h1.test.", 30)),
+                    },
+                );
+
+                // 4. HTTP/1.1 abrupt idle close transparent 1-shot retry.
+                let h1_drop_gate = ReplyGate::new();
+                let h1_abrupt = MockDohServer::spawn_with_hooks(
+                    &["h1abrupt.doh.test"],
+                    DohAlpnMode::Http1Only,
+                    DohServerHooks {
+                        first_conn_goaway_gate: None,
+                        first_conn_abrupt_drop_gate: Some(h1_drop_gate.clone()),
+                    },
+                    |req| match (req.query.qname_lower.as_str(), req.query.qtype) {
+                        ("first.abrupt.test.", TYPE_A) => {
+                            MockDohReply::ok(MockReply::noerror(vec![MockRecord::A {
+                                name: "first.abrupt.test.".to_owned(),
+                                ttl: 60,
+                                ip: Ipv4Addr::new(203, 0, 113, 94),
+                            }]))
+                        }
+                        ("second.abrupt.test.", TYPE_A) => {
+                            MockDohReply::ok(MockReply::noerror(vec![MockRecord::A {
+                                name: "second.abrupt.test.".to_owned(),
+                                ttl: 60,
+                                ip: Ipv4Addr::new(203, 0, 113, 95),
+                            }]))
+                        }
+                        _ => MockDohReply::ok(MockReply::nxdomain_with_soa("abrupt.test.", 30)),
+                    },
+                );
+
+                let make_resolver = |server: &MockDohServer, host: &str| {
+                    DnsResolver::from_config(
+                        DnsConfig::from_name_servers([NameServer::doh(
+                            server.addr(),
+                            format!("https://{host}/dns-query"),
+                        )
+                        .unwrap()])
+                        .with_lookup_order([LookupSource::Dns])
+                        .with_timeout(Duration::from_secs(3))
+                        .with_attempts(1)
+                        .with_cache_max_entries(0),
+                    )
+                    .with_tls(server.trusted_connector())
+                };
+
+                let h2_resolver = make_resolver(&h2_server, "mux.doh.test");
+                let goaway_resolver = make_resolver(&goaway_server, "goaway.doh.test");
+                let h1_resolver = make_resolver(&h1_server, "h1keep.doh.test");
+                let h1_abrupt_resolver = make_resolver(&h1_abrupt, "h1abrupt.doh.test");
+
+                $runtime::block_on(async {
+                    // 1a. Concurrent dual-stack over 1 HTTP/2 connection.
+                    let mut stream = h2_resolver
+                        .resolve_endpoints(endpoint_query("dual.mux.test."))
+                        .drive::<$runtime>();
+                    let first = stream.next().await.unwrap().unwrap();
+                    assert!(matches!(
+                        first.outcome,
+                        EndpointOutcome::Addresses(ref addrs)
+                            if addrs == &["192.0.2.95:8443".parse::<SocketAddr>().unwrap()]
+                    ));
+                    let wait_deadline = Instant::now() + Duration::from_secs(3);
+                    while h2_server.requests().len() < 2 && Instant::now() < wait_deadline {
+                        $runtime::sleep(Duration::from_millis(5)).await;
+                    }
+                    assert!(h2_server.requests().len() >= 2);
+                    aaaa_gate.open();
+                    let second = stream.next().await.unwrap().unwrap();
+                    assert!(matches!(
+                        second.outcome,
+                        EndpointOutcome::Addresses(ref addrs)
+                            if addrs == &["[2001:db8::95]:8443".parse::<SocketAddr>().unwrap()]
+                    ));
+                    assert!(stream.next().await.is_none());
+
+                    // 1b. Two-hop CNAME chain on the same H2 connection.
+                    let hop = h2_resolver
+                        .resolve(
+                            ResolveRequest::new("hop1.mux.test.", 443)
+                                .with_address_family(AddressFamily::Ipv4Only),
+                        )
+                        .drive::<$runtime>()
+                        .await
+                        .unwrap();
+                    assert_eq!(hop, vec!["192.0.2.96:443".parse::<SocketAddr>().unwrap()]);
+
+                    // 1c. Single-stream RST_STREAM fails cleanly without killing the H2 conn.
+                    let rst_err = h2_resolver
+                        .resolve(
+                            ResolveRequest::new("rst.mux.test.", 443)
+                                .with_address_family(AddressFamily::Ipv4Only),
+                        )
+                        .drive::<$runtime>()
+                        .await
+                        .unwrap_err();
+                    assert!(
+                        !matches!(rst_err, AioductError::Timeout),
+                        "single-stream RST_STREAM must fail immediately, got {rst_err:?}"
+                    );
+
+                    // 1d. Follow-up query still reuses the exact same H2 connection.
+                    let after_rst = h2_resolver
+                        .resolve(
+                            ResolveRequest::new("after-rst.mux.test.", 443)
+                                .with_address_family(AddressFamily::Ipv4Only),
+                        )
+                        .drive::<$runtime>()
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        after_rst,
+                        vec!["192.0.2.97:443".parse::<SocketAddr>().unwrap()]
+                    );
+                    assert_eq!(
+                        h2_server.accepted_connections(),
+                        1,
+                        "dual-stack, CNAME chain, RST_STREAM, and follow-up DoH H2 lookups must reuse 1 connection"
+                    );
+                    //= references/rfc/rfc8484.txt#section-5.2
+                    //= type=test
+                    //# HTTP/2 [RFC7540] is the minimum RECOMMENDED version of HTTP for use
+                    //# with DoH.
+
+                    // 2. GOAWAY while an active stream is in flight: fire a
+                    //    concurrent query AFTER GOAWAY while `inflight.goaway.test.`
+                    //    is still draining to prove Conn #1 drains cleanly while
+                    //    Conn #2 is rebuilt in parallel.
+                    let inflight_fut = std::pin::pin!(
+                        goaway_resolver
+                            .resolve(
+                                ResolveRequest::new("inflight.goaway.test.", 443)
+                                    .with_address_family(AddressFamily::Ipv4Only),
+                            )
+                            .drive::<$runtime>()
+                    );
+                    let trigger_and_concurrent_fut = std::pin::pin!(async {
+                        let deadline = Instant::now() + Duration::from_secs(3);
+                        while goaway_server.requests().is_empty() && Instant::now() < deadline {
+                            $runtime::sleep(Duration::from_millis(5)).await;
+                        }
+                        assert!(!goaway_server.requests().is_empty());
+                        goaway_gate.open();
+                        $runtime::sleep(Duration::from_millis(30)).await;
+                        // Issue a new query while `inflight.goaway.test.` is still
+                        // open on draining Conn #1: must rebuild Conn #2 immediately!
+                        let concurrent_after = goaway_resolver
+                            .resolve(
+                                ResolveRequest::new("after.goaway.test.", 443)
+                                    .with_address_family(AddressFamily::Ipv4Only),
+                            )
+                            .drive::<$runtime>()
+                            .await
+                            .unwrap();
+                        assert_eq!(
+                            concurrent_after,
+                            vec!["198.51.100.92:443".parse::<SocketAddr>().unwrap()]
+                        );
+                        inflight_gate.open();
+                    });
+                    let (inflight_res, ()) =
+                        futures_util::future::join(inflight_fut, trigger_and_concurrent_fut).await;
+                    assert_eq!(
+                        inflight_res.unwrap(),
+                        vec!["198.51.100.91:443".parse::<SocketAddr>().unwrap()]
+                    );
+                    let close_deadline = Instant::now() + Duration::from_secs(3);
+                    while goaway_server.closed_connections() < 1 && Instant::now() < close_deadline {
+                        $runtime::sleep(Duration::from_millis(5)).await;
+                    }
+                    assert!(
+                        goaway_server.closed_connections() >= 1,
+                        "draining GOAWAY Conn #1 must close promptly after inflight stream completes"
+                    );
+                    let follow_up_after = goaway_resolver
+                        .resolve(
+                            ResolveRequest::new("after.goaway.test.", 443)
+                                .with_address_family(AddressFamily::Ipv4Only),
+                        )
+                        .drive::<$runtime>()
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        follow_up_after,
+                        vec!["198.51.100.92:443".parse::<SocketAddr>().unwrap()]
+                    );
+                    assert_eq!(
+                        goaway_server.accepted_connections(),
+                        2,
+                        "GOAWAY must retire Conn #1 and seamlessly reuse rebuilt Conn #2"
+                    );
+
+                    // 3. HTTP/1.1 keep-alive reuse across 2-hop CNAME + `Connection: close`.
+                    let h1_hop = h1_resolver
+                        .resolve(
+                            ResolveRequest::new("hop1.h1.test.", 443)
+                                .with_address_family(AddressFamily::Ipv4Only),
+                        )
+                        .drive::<$runtime>()
+                        .await
+                        .unwrap();
+                    assert_eq!(h1_hop, vec!["203.0.113.91:443".parse::<SocketAddr>().unwrap()]);
+                    assert_eq!(
+                        h1_server.accepted_connections(),
+                        1,
+                        "HTTP/1.1 DoH split CNAME chain must reuse 1 keep-alive connection"
+                    );
+                    let h1_close = h1_resolver
+                        .resolve(
+                            ResolveRequest::new("close.h1.test.", 443)
+                                .with_address_family(AddressFamily::Ipv4Only),
+                        )
+                        .drive::<$runtime>()
+                        .await
+                        .unwrap();
+                    assert_eq!(h1_close, vec!["203.0.113.92:443".parse::<SocketAddr>().unwrap()]);
+                    assert_eq!(h1_server.accepted_connections(), 1);
+                    let h1_after_close = h1_resolver
+                        .resolve(
+                            ResolveRequest::new("after-close.h1.test.", 443)
+                                .with_address_family(AddressFamily::Ipv4Only),
+                        )
+                        .drive::<$runtime>()
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        h1_after_close,
+                        vec!["203.0.113.93:443".parse::<SocketAddr>().unwrap()]
+                    );
+                    assert_eq!(
+                        h1_server.accepted_connections(),
+                        2,
+                        "Connection: close must discard H1 socket so next query opens Conn #2"
+                    );
+
+                    // 4. HTTP/1.1 abrupt idle close transparently retries once on a fresh socket.
+                    let first_abrupt = h1_abrupt_resolver
+                        .resolve(
+                            ResolveRequest::new("first.abrupt.test.", 443)
+                                .with_address_family(AddressFamily::Ipv4Only),
+                        )
+                        .drive::<$runtime>()
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        first_abrupt,
+                        vec!["203.0.113.94:443".parse::<SocketAddr>().unwrap()]
+                    );
+                    assert_eq!(h1_abrupt.accepted_connections(), 1);
+                    h1_drop_gate.open();
+                    let drop_deadline = Instant::now() + Duration::from_secs(3);
+                    while h1_abrupt.closed_connections() < 1 && Instant::now() < drop_deadline {
+                        $runtime::sleep(Duration::from_millis(5)).await;
+                    }
+                    assert!(h1_abrupt.closed_connections() >= 1);
+                    let second_abrupt = h1_abrupt_resolver
+                        .resolve(
+                            ResolveRequest::new("second.abrupt.test.", 443)
+                                .with_address_family(AddressFamily::Ipv4Only),
+                        )
+                        .drive::<$runtime>()
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        second_abrupt,
+                        vec!["203.0.113.95:443".parse::<SocketAddr>().unwrap()]
+                    );
+                    assert_eq!(h1_abrupt.accepted_connections(), 2);
+                })
+                .unwrap();
+            }
         }
     };
 }
@@ -1567,7 +2182,7 @@ mod blocking_encrypted {
     use super::super::mock_tls_server::{DotAlpnMode, MockDotServer};
 
     macro_rules! blocking_encrypted_test {
-        ($name:ident, $async_client:ident, $blocking_client:ident) => {
+        ($name:ident, $async_client:ident, $blocking_client:ident, $isolates_per_session:expr) => {
             #[test]
             fn $name() {
                 let origin = H1Server::spawn(hello);
@@ -1625,6 +2240,11 @@ mod blocking_encrypted {
                         assert_eq!(resp.status(), StatusCode::OK);
                         assert_eq!(resp.text().unwrap(), "hello aioduct");
                     }
+                    assert_eq!(
+                        dot.accepted_connections(),
+                        1,
+                        "same blocking session must reuse a single pooled DoT connection"
+                    );
 
                     let dot_queries_before_hang = dot.queries().len();
                     let t0 = Instant::now();
@@ -1664,6 +2284,15 @@ mod blocking_encrypted {
                         assert_eq!(resp.status(), StatusCode::OK);
                         assert_eq!(resp.text().unwrap(), "hello aioduct");
                     }
+                    let dot_total_before_drop = dot.accepted_connections();
+                    drop(session2);
+                    assert!(
+                        dot.wait_for_closed_connections(
+                            dot_total_before_drop,
+                            Duration::from_secs(5),
+                        ),
+                        "dropping final blocking client + DoT resolver must close all pooled TLS connections"
+                    );
 
                     let dot_queries = dot.queries();
                     assert!(!dot_queries.is_empty());
@@ -1733,9 +2362,13 @@ mod blocking_encrypted {
                         assert_eq!(resp.status(), StatusCode::OK);
                         assert_eq!(resp.text().unwrap(), "hello aioduct");
                     }
+                    assert_eq!(
+                        doh.accepted_connections(),
+                        1,
+                        "same blocking session must reuse a single pooled DoH HTTP/2 connection"
+                    );
 
                     let reqs_before_hang = doh.requests().len();
-                    let accepted_before_hang = doh.accepted_connections();
                     let t0 = Instant::now();
                     let err = session1
                         .get(&format!("http://hang.blocking-doh.test:{origin_port}/hang"))
@@ -1752,26 +2385,24 @@ mod blocking_encrypted {
                         doh.requests().len() > reqs_before_hang,
                         "expected stalled blocking H2 DoH query to arrive at server before timing out"
                     );
+                    assert_eq!(
+                        doh.accepted_connections(),
+                        1,
+                        "stalled blocking H2 query must multiplex over the existing pooled connection"
+                    );
                     drop(session1);
-                    let accepted_after_hang = doh.accepted_connections();
-                    assert!(
-                        accepted_after_hang > accepted_before_hang,
-                        "expected stalled blocking H2 query to establish a server connection"
-                    );
-                    assert!(
-                        doh.wait_for_closed_connections(
-                            accepted_after_hang,
-                            Duration::from_secs(5),
-                        ),
-                        "cancelled blocking DoH HTTP/2 session must tear down peer connection promptly ({}/{})",
-                        doh.closed_connections(),
-                        accepted_after_hang
-                    );
+                    if $isolates_per_session {
+                        assert!(
+                            doh.wait_for_closed_connections(1, Duration::from_secs(5)),
+                            "dropping per-session runtime must tear down its pooled H2 connection promptly ({}/1)",
+                            doh.closed_connections(),
+                        );
+                    }
 
                     // Session 2: reuses the same shared DnsResolver cleanly after Session 1 drop.
                     let session2 = aioduct::$blocking_client::new(
                         aioduct::$async_client::builder()
-                            .resolver(resolver)
+                            .resolver(resolver.clone())
                             .timeout(Duration::from_secs(5))
                             .build()
                             .unwrap(),
@@ -1787,6 +2418,60 @@ mod blocking_encrypted {
                         assert_eq!(resp.status(), StatusCode::OK);
                         assert_eq!(resp.text().unwrap(), "hello aioduct");
                     }
+                    let expected_after_s2 = if $isolates_per_session { 2 } else { 1 };
+                    assert_eq!(
+                        doh.accepted_connections(),
+                        expected_after_s2,
+                        "blocking DoH sessions should reuse connections within runtime scope"
+                    );
+                    drop(session2);
+
+                    // Concurrent distinct blocking sessions sharing ONE DnsResolver on
+                    // separate threads must isolate per-runtime pools with zero hang.
+                    let resolver_a = resolver.clone();
+                    let resolver_b = resolver;
+                    let url_a = format!("http://app.blocking-doh.test:{origin_port}/shared-a");
+                    let url_b = format!("http://app.blocking-doh.test:{origin_port}/shared-b");
+                    let t_a = std::thread::spawn(move || {
+                        let client = aioduct::$blocking_client::new(
+                            aioduct::$async_client::builder()
+                                .resolver(resolver_a)
+                                .timeout(Duration::from_secs(5))
+                                .build()
+                                .unwrap(),
+                        )
+                        .unwrap();
+                        for _ in 0..2 {
+                            let resp = client.get(&url_a).unwrap().send().unwrap();
+                            assert_eq!(resp.status(), StatusCode::OK);
+                            assert_eq!(resp.text().unwrap(), "hello aioduct");
+                        }
+                    });
+                    let t_b = std::thread::spawn(move || {
+                        let client = aioduct::$blocking_client::new(
+                            aioduct::$async_client::builder()
+                                .resolver(resolver_b)
+                                .timeout(Duration::from_secs(5))
+                                .build()
+                                .unwrap(),
+                        )
+                        .unwrap();
+                        for _ in 0..2 {
+                            let resp = client.get(&url_b).unwrap().send().unwrap();
+                            assert_eq!(resp.status(), StatusCode::OK);
+                            assert_eq!(resp.text().unwrap(), "hello aioduct");
+                        }
+                    });
+                    t_a.join().unwrap();
+                    t_b.join().unwrap();
+
+                    let total_accepted = doh.accepted_connections();
+                    assert!(
+                        doh.wait_for_closed_connections(total_accepted, Duration::from_secs(5)),
+                        "dropping all blocking clients + shared resolver must close all pooled H2 connections ({}/{})",
+                        doh.closed_connections(),
+                        total_accepted
+                    );
 
                     let doh_reqs = doh.requests();
                     assert!(!doh_reqs.is_empty());
@@ -1804,21 +2489,24 @@ mod blocking_encrypted {
     blocking_encrypted_test!(
         tokio_blocking_dot_doh_sessions_and_cancellation,
         TokioClient,
-        BlockingTokioClient
+        BlockingTokioClient,
+        true
     );
 
     #[cfg(feature = "smol")]
     blocking_encrypted_test!(
         smol_blocking_dot_doh_sessions_and_cancellation,
         SmolClient,
-        BlockingSmolClient
+        BlockingSmolClient,
+        false
     );
 
     #[cfg(feature = "compio")]
     blocking_encrypted_test!(
         compio_blocking_dot_doh_sessions_and_cancellation,
         CompioClient,
-        BlockingCompioClient
+        BlockingCompioClient,
+        true
     );
 }
 
@@ -1930,41 +2618,99 @@ mod custom_runtime_encrypted {
             )
             .with_tls(dot.trusted_connector());
 
-            let send_addrs = CustomSendRuntime::block_on(
-                resolver
-                    .resolve(
-                        ResolveRequest::new("dot.custom.test.", 443)
-                            .with_address_family(AddressFamily::Ipv4Only),
-                    )
-                    .drive::<CustomSendRuntime>(),
-            )
-            .unwrap()
-            .unwrap();
+            for _ in 0..2 {
+                let send_addrs = CustomSendRuntime::block_on(
+                    resolver
+                        .resolve(
+                            ResolveRequest::new("dot.custom.test.", 443)
+                                .with_address_family(AddressFamily::Ipv4Only),
+                        )
+                        .drive::<CustomSendRuntime>(),
+                )
+                .unwrap()
+                .unwrap();
+                assert_eq!(
+                    send_addrs,
+                    vec!["192.0.2.160:443".parse::<SocketAddr>().unwrap()]
+                );
+            }
             assert_eq!(
-                send_addrs,
-                vec!["192.0.2.160:443".parse::<SocketAddr>().unwrap()]
+                dot.accepted_connections(),
+                1,
+                "sequential AsyncIoTransport DoT lookups on one custom runtime must reuse 1 TLS connection"
             );
 
-            let local_addrs = CustomLocalRuntime::block_on(
-                resolver
-                    .resolve(
-                        ResolveRequest::new("dot.custom.test.", 443)
-                            .with_address_family(AddressFamily::Ipv4Only),
-                    )
-                    .drive::<CustomLocalRuntime>(),
-            )
-            .unwrap()
-            .unwrap();
+            for _ in 0..2 {
+                let local_addrs = CustomLocalRuntime::block_on(
+                    resolver
+                        .resolve(
+                            ResolveRequest::new("dot.custom.test.", 443)
+                                .with_address_family(AddressFamily::Ipv4Only),
+                        )
+                        .drive::<CustomLocalRuntime>(),
+                )
+                .unwrap()
+                .unwrap();
+                assert_eq!(
+                    local_addrs,
+                    vec!["192.0.2.160:443".parse::<SocketAddr>().unwrap()]
+                );
+            }
             assert_eq!(
-                local_addrs,
-                vec!["192.0.2.160:443".parse::<SocketAddr>().unwrap()]
+                dot.accepted_connections(),
+                2,
+                "distinct custom runtime TypeIds isolate their own sequential DoT keep-alive buckets"
             );
             let dot_queries = dot.queries();
-            assert_eq!(dot_queries.len(), 2);
+            assert_eq!(dot_queries.len(), 4);
             for entry in &dot_queries {
                 assert_eq!(entry.sni.as_deref(), Some("custom.dot.test"));
                 assert_eq!(entry.alpn.as_deref(), Some(b"dot".as_slice()));
             }
+
+            // Custom runtime DoT recovers transparently when a server closes an idle
+            // connection after one query (stale reused socket 1-shot retry).
+            let dot_oneshot = MockDotServer::spawn_close_after_one(
+                &["oneshot.custom.dot"],
+                DotAlpnMode::Dot,
+                |q| match (q.qname_lower.as_str(), q.qtype) {
+                    ("retry.custom.dot.", TYPE_A) => MockReply::noerror(vec![MockRecord::A {
+                        name: "retry.custom.dot.".to_owned(),
+                        ttl: 30,
+                        ip: Ipv4Addr::new(192, 0, 2, 162),
+                    }]),
+                    _ => MockReply::nxdomain_with_soa("custom.dot.", 30),
+                },
+            );
+            let dot_oneshot_resolver = DnsResolver::from_config(
+                DnsConfig::from_name_servers([NameServer::dot(
+                    dot_oneshot.addr(),
+                    "oneshot.custom.dot",
+                )
+                .unwrap()])
+                .with_lookup_order([LookupSource::Dns])
+                .with_timeout(Duration::from_secs(3))
+                .with_attempts(1)
+                .with_cache_max_entries(0),
+            )
+            .with_tls(dot_oneshot.trusted_connector());
+            for _ in 0..2 {
+                let addrs = CustomSendRuntime::block_on(
+                    dot_oneshot_resolver
+                        .resolve(
+                            ResolveRequest::new("retry.custom.dot.", 443)
+                                .with_address_family(AddressFamily::Ipv4Only),
+                        )
+                        .drive::<CustomSendRuntime>(),
+                )
+                .unwrap()
+                .unwrap();
+                assert_eq!(
+                    addrs,
+                    vec!["192.0.2.162:443".parse::<SocketAddr>().unwrap()]
+                );
+            }
+            assert_eq!(dot_oneshot.accepted_connections(), 2);
         }
 
         #[cfg(feature = "doh")]
@@ -1998,37 +2744,51 @@ mod custom_runtime_encrypted {
                 )
                 .with_tls(doh.trusted_connector());
 
-                let send_addrs = CustomSendRuntime::block_on(
-                    resolver
-                        .resolve(
-                            ResolveRequest::new("doh.custom.test.", 443)
-                                .with_address_family(AddressFamily::Ipv4Only),
-                        )
-                        .drive::<CustomSendRuntime>(),
-                )
-                .unwrap()
-                .unwrap();
+                for _ in 0..2 {
+                    let send_addrs = CustomSendRuntime::block_on(
+                        resolver
+                            .resolve(
+                                ResolveRequest::new("doh.custom.test.", 443)
+                                    .with_address_family(AddressFamily::Ipv4Only),
+                            )
+                            .drive::<CustomSendRuntime>(),
+                    )
+                    .unwrap()
+                    .unwrap();
+                    assert_eq!(
+                        send_addrs,
+                        vec!["192.0.2.161:443".parse::<SocketAddr>().unwrap()]
+                    );
+                }
                 assert_eq!(
-                    send_addrs,
-                    vec!["192.0.2.161:443".parse::<SocketAddr>().unwrap()]
+                    doh.accepted_connections(),
+                    1,
+                    "sequential AsyncIoTransport DoH ({expected_version:?}) lookups on one custom runtime must reuse 1 connection"
                 );
 
-                let local_addrs = CustomLocalRuntime::block_on(
-                    resolver
-                        .resolve(
-                            ResolveRequest::new("doh.custom.test.", 443)
-                                .with_address_family(AddressFamily::Ipv4Only),
-                        )
-                        .drive::<CustomLocalRuntime>(),
-                )
-                .unwrap()
-                .unwrap();
+                for _ in 0..2 {
+                    let local_addrs = CustomLocalRuntime::block_on(
+                        resolver
+                            .resolve(
+                                ResolveRequest::new("doh.custom.test.", 443)
+                                    .with_address_family(AddressFamily::Ipv4Only),
+                            )
+                            .drive::<CustomLocalRuntime>(),
+                    )
+                    .unwrap()
+                    .unwrap();
+                    assert_eq!(
+                        local_addrs,
+                        vec!["192.0.2.161:443".parse::<SocketAddr>().unwrap()]
+                    );
+                }
                 assert_eq!(
-                    local_addrs,
-                    vec!["192.0.2.161:443".parse::<SocketAddr>().unwrap()]
+                    doh.accepted_connections(),
+                    2,
+                    "distinct custom runtime TypeIds isolate their own DoH ({expected_version:?}) keep-alive buckets"
                 );
                 let doh_reqs = doh.requests();
-                assert_eq!(doh_reqs.len(), 2);
+                assert_eq!(doh_reqs.len(), 4);
                 for req in &doh_reqs {
                     assert_eq!(req.version, expected_version);
                     assert_eq!(req.sni.as_deref(), Some("custom.doh.test"));

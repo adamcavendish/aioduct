@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 #[cfg(feature = "doh")]
-use std::convert::Infallible;
+use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
@@ -32,6 +32,8 @@ use hyper::{Request, Response};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
+#[cfg(feature = "dot")]
+use tokio::sync::watch;
 use tokio_rustls::TlsAcceptor;
 
 #[cfg(feature = "doh")]
@@ -94,6 +96,7 @@ pub(crate) struct MockDotServer {
     cert_der: Vec<u8>,
     queries: Arc<Mutex<Vec<RecordedDotQuery>>>,
     accepted_connections: Arc<AtomicUsize>,
+    closed_connections: Arc<AtomicUsize>,
     cleartext_connections: Arc<AtomicUsize>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     join: Option<thread::JoinHandle<()>>,
@@ -105,7 +108,18 @@ impl MockDotServer {
     where
         F: Fn(&ParsedQuery) -> MockReply + Send + Sync + 'static,
     {
-        Self::spawn_inner(domains, alpn_mode, false, Arc::new(handler))
+        Self::spawn_inner(domains, alpn_mode, false, false, Arc::new(handler))
+    }
+
+    pub(crate) fn spawn_close_after_one<F>(
+        domains: &[&str],
+        alpn_mode: DotAlpnMode,
+        handler: F,
+    ) -> Self
+    where
+        F: Fn(&ParsedQuery) -> MockReply + Send + Sync + 'static,
+    {
+        Self::spawn_inner(domains, alpn_mode, false, true, Arc::new(handler))
     }
 
     pub(crate) fn spawn_stalled_handshake(domains: &[&str]) -> Self {
@@ -113,6 +127,7 @@ impl MockDotServer {
             domains,
             DotAlpnMode::Dot,
             true,
+            false,
             Arc::new(|_| MockReply::drop_silently()),
         )
     }
@@ -121,6 +136,7 @@ impl MockDotServer {
         domains: &[&str],
         alpn_mode: DotAlpnMode,
         stall_handshake: bool,
+        close_after_one: bool,
         handler: Arc<dyn Fn(&ParsedQuery) -> MockReply + Send + Sync>,
     ) -> Self {
         let cert = cached_self_signed(domains);
@@ -135,12 +151,14 @@ impl MockDotServer {
 
         let queries = Arc::new(Mutex::new(Vec::new()));
         let accepted_connections = Arc::new(AtomicUsize::new(0));
+        let closed_connections = Arc::new(AtomicUsize::new(0));
         let cleartext_connections = Arc::new(AtomicUsize::new(0));
         let (addr_tx, addr_rx) = mpsc::channel();
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
 
         let queries_bg = Arc::clone(&queries);
         let accepted_bg = Arc::clone(&accepted_connections);
+        let closed_bg = Arc::clone(&closed_connections);
         let cleartext_bg = Arc::clone(&cleartext_connections);
 
         let join = thread::spawn(move || {
@@ -164,18 +182,29 @@ impl MockDotServer {
                             let _ = tcp.set_nodelay(true);
                             accepted_bg.fetch_add(1, Ordering::SeqCst);
                             if stall_handshake {
+                                let closed = Arc::clone(&closed_bg);
                                 tokio::spawn(async move {
                                     // Hold socket open without replying to TLS ClientHello.
                                     let _keep = tcp;
                                     tokio::time::sleep(Duration::from_secs(30)).await;
+                                    closed.fetch_add(1, Ordering::SeqCst);
                                 });
                                 continue;
                             }
                             let acceptor = acceptor.clone();
                             let handler = Arc::clone(&handler);
                             let queries = Arc::clone(&queries_bg);
+                            let closed = Arc::clone(&closed_bg);
                             let cleartext = Arc::clone(&cleartext_bg);
                             tokio::spawn(async move {
+                                struct CountClose(Arc<AtomicUsize>);
+                                impl Drop for CountClose {
+                                    fn drop(&mut self) {
+                                        self.0.fetch_add(1, Ordering::SeqCst);
+                                    }
+                                }
+                                let _on_close = CountClose(closed);
+
                                 // Peek first byte: TLS record layer always starts with 0x16 (Handshake).
                                 let mut peek = [0u8; 1];
                                 if let Ok(1) = tcp.peek(&mut peek).await
@@ -183,74 +212,112 @@ impl MockDotServer {
                                 {
                                     cleartext.fetch_add(1, Ordering::SeqCst);
                                 }
-                                let Ok(mut tls) = acceptor.accept(tcp).await else {
+                                let Ok(tls) = acceptor.accept(tcp).await else {
                                     return;
                                 };
                                 let sni = tls.get_ref().1.server_name().map(str::to_owned);
                                 let alpn = tls.get_ref().1.alpn_protocol().map(<[u8]>::to_vec);
+                                let (mut reader, writer) = tokio::io::split(tls);
+                                let writer = Arc::new(tokio::sync::Mutex::new(Some(writer)));
+                                let (abort_tx, mut abort_rx) = watch::channel(false);
 
-                                let mut len_buf = [0u8; 2];
-                                if tls.read_exact(&mut len_buf).await.is_err() {
-                                    return;
-                                }
-                                let frame_len = usize::from(u16::from_be_bytes(len_buf));
-                                if frame_len == 0 {
-                                    return;
-                                }
-                                let mut packet = vec![0u8; frame_len];
-                                if tls.read_exact(&mut packet).await.is_err() {
-                                    return;
-                                }
-                                let Some(parsed) = parse_query(&packet, TransportKind::Dot, peer) else {
-                                    return;
-                                };
-                                queries.lock().unwrap().push(RecordedDotQuery {
-                                    query: parsed.clone(),
-                                    sni,
-                                    alpn,
-                                });
-                                let reply = handler(&parsed);
-                                if let Some(gate) = &reply.gate {
-                                    gate.wait().await;
-                                }
-                                if reply.drop_silently {
-                                    tokio::time::sleep(Duration::from_secs(30)).await;
-                                    return;
-                                }
-                                let wire = reply.encode(&parsed, None, None);
-                                let len_bytes = (wire.len() as u16).to_be_bytes();
-                                match reply.tcp_delivery {
-                                    TcpDelivery::SingleWrite => {
-                                        let mut framed = Vec::with_capacity(2 + wire.len());
-                                        framed.extend_from_slice(&len_bytes);
-                                        framed.extend_from_slice(&wire);
-                                        let _ = tls.write_all(&framed).await;
-                                        let _ = tls.flush().await;
+                                loop {
+                                    let mut len_buf = [0u8; 2];
+                                    let read_len = tokio::select! {
+                                        biased;
+                                        _ = abort_rx.wait_for(|v| *v) => break,
+                                        res = reader.read_exact(&mut len_buf) => res,
+                                    };
+                                    if read_len.is_err() {
+                                        break;
                                     }
-                                    TcpDelivery::SplitHeaderAndChunks => {
-                                        let _ = tls.write_all(&len_bytes[..1]).await;
-                                        let _ = tls.flush().await;
-                                        tokio::time::sleep(Duration::from_millis(1)).await;
-                                        let _ = tls.write_all(&len_bytes[1..]).await;
-                                        let _ = tls.flush().await;
-                                        for chunk in wire.chunks(16) {
-                                            tokio::time::sleep(Duration::from_millis(1)).await;
-                                            let _ = tls.write_all(chunk).await;
-                                            let _ = tls.flush().await;
+                                    let frame_len = usize::from(u16::from_be_bytes(len_buf));
+                                    if frame_len == 0 {
+                                        break;
+                                    }
+                                    let mut packet = vec![0u8; frame_len];
+                                    let read_body = tokio::select! {
+                                        biased;
+                                        _ = abort_rx.wait_for(|v| *v) => break,
+                                        res = reader.read_exact(&mut packet) => res,
+                                    };
+                                    if read_body.is_err() {
+                                        break;
+                                    }
+                                    let Some(parsed) = parse_query(&packet, TransportKind::Dot, peer) else {
+                                        break;
+                                    };
+                                    queries.lock().unwrap().push(RecordedDotQuery {
+                                        query: parsed.clone(),
+                                        sni: sni.clone(),
+                                        alpn: alpn.clone(),
+                                    });
+                                    let reply = handler(&parsed);
+                                    let writer_task = Arc::clone(&writer);
+                                    let abort_task = abort_tx.clone();
+                                    let handle = tokio::spawn(async move {
+                                        if let Some(gate) = &reply.gate {
+                                            gate.wait().await;
                                         }
-                                    }
-                                    TcpDelivery::TruncatedMidFrameEof => {
-                                        let _ = tls.write_all(&len_bytes).await;
-                                        let half = (wire.len() / 2).max(1);
-                                        let _ = tls.write_all(&wire[..half]).await;
-                                        let _ = tls.flush().await;
-                                    }
-                                    TcpDelivery::ZeroLengthFrame => {
-                                        let _ = tls.write_all(&[0u8, 0u8]).await;
-                                        let _ = tls.flush().await;
+                                        if reply.drop_silently {
+                                            return;
+                                        }
+                                        let wire = reply.encode(&parsed, None, None);
+                                        let len_bytes = (wire.len() as u16).to_be_bytes();
+                                        let mut guard = writer_task.lock().await;
+                                        let Some(tls) = guard.as_mut() else {
+                                            return;
+                                        };
+                                        let close_after = match reply.tcp_delivery {
+                                            TcpDelivery::SingleWrite => {
+                                                let mut framed = Vec::with_capacity(2 + wire.len());
+                                                framed.extend_from_slice(&len_bytes);
+                                                framed.extend_from_slice(&wire);
+                                                let _ = tls.write_all(&framed).await;
+                                                let _ = tls.flush().await;
+                                                close_after_one
+                                            }
+                                            TcpDelivery::SplitHeaderAndChunks => {
+                                                let _ = tls.write_all(&len_bytes[..1]).await;
+                                                let _ = tls.flush().await;
+                                                tokio::time::sleep(Duration::from_millis(1)).await;
+                                                let _ = tls.write_all(&len_bytes[1..]).await;
+                                                let _ = tls.flush().await;
+                                                for chunk in wire.chunks(16) {
+                                                    tokio::time::sleep(Duration::from_millis(1)).await;
+                                                    let _ = tls.write_all(chunk).await;
+                                                    let _ = tls.flush().await;
+                                                }
+                                                close_after_one
+                                            }
+                                            TcpDelivery::TruncatedMidFrameEof => {
+                                                let _ = tls.write_all(&len_bytes).await;
+                                                let half = (wire.len() / 2).max(1);
+                                                let _ = tls.write_all(&wire[..half]).await;
+                                                let _ = tls.flush().await;
+                                                true
+                                            }
+                                            TcpDelivery::ZeroLengthFrame => {
+                                                let _ = tls.write_all(&[0u8, 0u8]).await;
+                                                let _ = tls.flush().await;
+                                                true
+                                            }
+                                        };
+                                        if close_after {
+                                            if let Some(mut w) = guard.take() {
+                                                let _ = w.shutdown().await;
+                                            }
+                                            let _ = abort_task.send_replace(true);
+                                        }
+                                    });
+                                    if close_after_one {
+                                        let _ = handle.await;
+                                        break;
                                     }
                                 }
-                                let _ = tls.shutdown().await;
+                                if let Some(mut w) = writer.lock().await.take() {
+                                    let _ = w.shutdown().await;
+                                }
                             });
                         }
                     }
@@ -264,6 +331,7 @@ impl MockDotServer {
             cert_der,
             queries,
             accepted_connections,
+            closed_connections,
             cleartext_connections,
             shutdown_tx: Some(shutdown_tx),
             join: Some(join),
@@ -288,6 +356,24 @@ impl MockDotServer {
 
     pub(crate) fn accepted_connections(&self) -> usize {
         self.accepted_connections.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn closed_connections(&self) -> usize {
+        self.closed_connections.load(Ordering::SeqCst)
+    }
+
+    #[cfg(feature = "blocking")]
+    pub(crate) fn wait_for_closed_connections(&self, min_closed: usize, timeout: Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if self.closed_connections() >= min_closed {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     pub(crate) fn cleartext_connections(&self) -> usize {
@@ -345,6 +431,7 @@ pub(crate) enum MockDohReply {
         content_type: Option<String>,
         age: Option<String>,
         set_cookie: Option<String>,
+        connection_close: bool,
     },
     Redirect {
         status: StatusCode,
@@ -364,6 +451,9 @@ pub(crate) enum MockDohReply {
     HangBeforeHeaders {
         gate: Option<ReplyGate>,
     },
+    /// Abort this single HTTP/2 stream (triggering `RST_STREAM`) without
+    /// tearing down the parent HTTP/2 connection.
+    ResetStream,
 }
 
 #[cfg(feature = "doh")]
@@ -375,6 +465,7 @@ impl MockDohReply {
             content_type: Some("application/dns-message".to_owned()),
             age: None,
             set_cookie: None,
+            connection_close: false,
         }
     }
 
@@ -405,6 +496,23 @@ impl MockDohReply {
         }
         self
     }
+
+    pub(crate) fn with_connection_close(mut self) -> Self {
+        if let Self::Dns {
+            connection_close, ..
+        } = &mut self
+        {
+            *connection_close = true;
+        }
+        self
+    }
+}
+
+#[cfg(feature = "doh")]
+#[derive(Clone, Default)]
+pub(crate) struct DohServerHooks {
+    pub(crate) first_conn_goaway_gate: Option<ReplyGate>,
+    pub(crate) first_conn_abrupt_drop_gate: Option<ReplyGate>,
 }
 
 #[cfg(feature = "doh")]
@@ -426,7 +534,25 @@ impl MockDohServer {
     where
         F: Fn(&RecordedDohRequest) -> MockDohReply + Send + Sync + 'static,
     {
-        Self::spawn_inner(domains, alpn_mode, false, Arc::new(handler))
+        Self::spawn_inner(
+            domains,
+            alpn_mode,
+            false,
+            DohServerHooks::default(),
+            Arc::new(handler),
+        )
+    }
+
+    pub(crate) fn spawn_with_hooks<F>(
+        domains: &[&str],
+        alpn_mode: DohAlpnMode,
+        hooks: DohServerHooks,
+        handler: F,
+    ) -> Self
+    where
+        F: Fn(&RecordedDohRequest) -> MockDohReply + Send + Sync + 'static,
+    {
+        Self::spawn_inner(domains, alpn_mode, false, hooks, Arc::new(handler))
     }
 
     pub(crate) fn spawn_stalled_handshake(domains: &[&str]) -> Self {
@@ -434,6 +560,7 @@ impl MockDohServer {
             domains,
             DohAlpnMode::Http2AndHttp1,
             true,
+            DohServerHooks::default(),
             Arc::new(|_| MockDohReply::HangBeforeHeaders { gate: None }),
         )
     }
@@ -442,6 +569,7 @@ impl MockDohServer {
         domains: &[&str],
         alpn_mode: DohAlpnMode,
         stall_handshake: bool,
+        hooks: DohServerHooks,
         handler: Arc<dyn Fn(&RecordedDohRequest) -> MockDohReply + Send + Sync>,
     ) -> Self {
         let cert = cached_self_signed(domains);
@@ -489,7 +617,7 @@ impl MockDohServer {
                                 break;
                             };
                             let _ = tcp.set_nodelay(true);
-                            accepted_bg.fetch_add(1, Ordering::SeqCst);
+                            let conn_index = accepted_bg.fetch_add(1, Ordering::SeqCst) + 1;
                             if stall_handshake {
                                 let closed = Arc::clone(&closed_bg);
                                 tokio::spawn(async move {
@@ -506,6 +634,16 @@ impl MockDohServer {
                             let closed = Arc::clone(&closed_bg);
                             let cleartext = Arc::clone(&cleartext_bg);
                             let chunks_sent = Arc::clone(&chunks_bg);
+                            let goaway_gate = if conn_index == 1 {
+                                hooks.first_conn_goaway_gate.clone()
+                            } else {
+                                None
+                            };
+                            let abrupt_drop_gate = if conn_index == 1 {
+                                hooks.first_conn_abrupt_drop_gate.clone()
+                            } else {
+                                None
+                            };
                             tokio::spawn(async move {
                                 struct CountClose(Arc<AtomicUsize>);
                                 impl Drop for CountClose {
@@ -550,13 +688,39 @@ impl MockDohServer {
                                 });
 
                                 if use_h2 {
-                                    let _ = hyper::server::conn::http2::Builder::new(TokioExec)
-                                        .serve_connection(io, svc)
-                                        .await;
+                                    let mut conn = std::pin::pin!(
+                                        hyper::server::conn::http2::Builder::new(TokioExec)
+                                            .serve_connection(io, svc)
+                                    );
+                                    if let Some(gate) = goaway_gate {
+                                        tokio::select! {
+                                            _ = conn.as_mut() => {}
+                                            _ = gate.wait() => {
+                                                conn.as_mut().graceful_shutdown();
+                                                let _ = conn.await;
+                                            }
+                                        }
+                                    } else if let Some(gate) = abrupt_drop_gate {
+                                        tokio::select! {
+                                            _ = conn.as_mut() => {}
+                                            _ = gate.wait() => {}
+                                        }
+                                    } else {
+                                        let _ = conn.await;
+                                    }
                                 } else {
-                                    let _ = hyper::server::conn::http1::Builder::new()
-                                        .serve_connection(io, svc)
-                                        .await;
+                                    let mut conn = std::pin::pin!(
+                                        hyper::server::conn::http1::Builder::new()
+                                            .serve_connection(io, svc)
+                                    );
+                                    if let Some(gate) = abrupt_drop_gate {
+                                        tokio::select! {
+                                            _ = conn.as_mut() => {}
+                                            _ = gate.wait() => {}
+                                        }
+                                    } else {
+                                        let _ = conn.await;
+                                    }
                                 }
                             });
                         }
@@ -647,7 +811,7 @@ async fn handle_doh_http_request(
     handler: Arc<dyn Fn(&RecordedDohRequest) -> MockDohReply + Send + Sync>,
     requests: Arc<Mutex<Vec<RecordedDohRequest>>>,
     streamed_chunks_sent: Arc<AtomicUsize>,
-) -> Result<Response<BoxBody<Bytes, Infallible>>, Infallible> {
+) -> Result<Response<BoxBody<Bytes, io::Error>>, io::Error> {
     let version = req.version();
     let method = req.method().clone();
     let path_and_query = req
@@ -679,19 +843,21 @@ async fn handle_doh_http_request(
     let has_user_agent = req.headers().contains_key(http::header::USER_AGENT);
     let has_accept_language = req.headers().contains_key(http::header::ACCEPT_LANGUAGE);
 
+    let full_body = |bytes: Bytes| Full::new(bytes).map_err(|never| match never {}).boxed();
+
     let body_bytes = match req.into_body().collect().await {
         Ok(collected) => collected.to_bytes(),
         Err(_) => {
             return Ok(Response::builder()
                 .status(StatusCode::BAD_REQUEST)
-                .body(Full::new(Bytes::new()).boxed())
+                .body(full_body(Bytes::new()))
                 .unwrap());
         }
     };
     let Some(parsed) = parse_query(&body_bytes, TransportKind::Doh, peer) else {
         return Ok(Response::builder()
             .status(StatusCode::BAD_REQUEST)
-            .body(Full::new(Bytes::new()).boxed())
+            .body(full_body(Bytes::new()))
             .unwrap());
     };
 
@@ -718,6 +884,7 @@ async fn handle_doh_http_request(
             content_type,
             age,
             set_cookie,
+            connection_close,
         } => {
             if let Some(gate) = &reply.gate {
                 gate.wait().await;
@@ -736,12 +903,15 @@ async fn handle_doh_http_request(
             if let Some(cookie) = set_cookie {
                 builder = builder.header(http::header::SET_COOKIE, cookie);
             }
-            Ok(builder.body(Full::new(Bytes::from(wire)).boxed()).unwrap())
+            if connection_close {
+                builder = builder.header(http::header::CONNECTION, "close");
+            }
+            Ok(builder.body(full_body(Bytes::from(wire))).unwrap())
         }
         MockDohReply::Redirect { status, location } => Ok(Response::builder()
             .status(status)
             .header(http::header::LOCATION, location)
-            .body(Full::new(Bytes::new()).boxed())
+            .body(full_body(Bytes::new()))
             .unwrap()),
         MockDohReply::EmptyBody {
             status,
@@ -749,7 +919,7 @@ async fn handle_doh_http_request(
         } => Ok(Response::builder()
             .status(status)
             .header(http::header::CONTENT_TYPE, content_type)
-            .body(Full::new(Bytes::new()).boxed())
+            .body(full_body(Bytes::new()))
             .unwrap()),
         MockDohReply::OversizedContentLength { total_bytes } => {
             let payload = vec![0x42u8; total_bytes];
@@ -757,7 +927,7 @@ async fn handle_doh_http_request(
                 .status(StatusCode::OK)
                 .header(http::header::CONTENT_TYPE, "application/dns-message")
                 .header(http::header::CONTENT_LENGTH, total_bytes.to_string())
-                .body(Full::new(Bytes::from(payload)).boxed())
+                .body(full_body(Bytes::from(payload)))
                 .unwrap())
         }
         MockDohReply::OversizedStreamed {
@@ -776,7 +946,7 @@ async fn handle_doh_http_request(
                     }
                     counter.fetch_add(1, Ordering::SeqCst);
                     let chunk = Bytes::from(vec![0x5Au8; chunk_size]);
-                    Some((Ok::<_, Infallible>(Frame::data(chunk)), idx + 1))
+                    Some((Ok::<_, io::Error>(Frame::data(chunk)), idx + 1))
                 }
             });
             let body = StreamBody::new(stream).boxed();
@@ -794,8 +964,12 @@ async fn handle_doh_http_request(
             }
             Ok(Response::builder()
                 .status(StatusCode::SERVICE_UNAVAILABLE)
-                .body(Full::new(Bytes::new()).boxed())
+                .body(full_body(Bytes::new()))
                 .unwrap())
         }
+        MockDohReply::ResetStream => Err(io::Error::new(
+            io::ErrorKind::ConnectionReset,
+            "simulated HTTP/2 single-stream reset",
+        )),
     }
 }

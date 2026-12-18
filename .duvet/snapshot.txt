@@ -789,6 +789,46 @@ SPECIFICATION: references/rfc/rfc7766.txt
     TEXT[!MAY,implementation,test]:    local operational reasons.  TCP MAY be used before sending any UDP
     TEXT[!MAY,implementation,test]:    queries.
 
+  SECTION: [Connection Reuse](#section-6.2.1)
+    TEXT[implementation,test]:    When sending multiple queries over a TCP connection, clients MUST NOT
+    TEXT[implementation,test]:    reuse the DNS Message ID of an in-flight query on that connection in
+    TEXT[implementation,test]:    order to avoid Message ID collisions.  This is especially important
+    TEXT[implementation,test]:    if the server could be performing out-of-order processing (see
+    TEXT[implementation,test]:    Section 7).
+
+  SECTION: [Query Pipelining](#section-6.2.1.1)
+    TEXT[implementation,test]:    In order to achieve performance on par with UDP, DNS clients SHOULD
+    TEXT[implementation,test]:    pipeline their queries.  When a DNS client sends multiple queries to
+    TEXT[implementation,test]:    a server, it SHOULD NOT wait for an outstanding reply before sending
+    TEXT[implementation,test]:    the next query.
+
+  SECTION: [Concurrent Connections](#section-6.2.2)
+    TEXT[implementation,test]:    To mitigate the risk of unintentional server overload, DNS clients
+    TEXT[implementation,test]:    MUST take care to minimize the number of concurrent TCP connections
+    TEXT[implementation,test]:    made to any individual server.  It is RECOMMENDED that for any given
+    TEXT[implementation,test]:    client/server interaction there SHOULD be no more than one connection
+    TEXT[implementation,test]:    for regular queries, one for zone transfers, and one for each
+    TEXT[implementation,test]:    protocol that is being used on top of TCP (for example, if the
+    TEXT[implementation,test]:    resolver was using TLS).
+
+  SECTION: [Idle Timeouts](#section-6.2.3)
+    TEXT[implementation,test]:    To mitigate the risk of unintentional server overload, DNS clients
+    TEXT[implementation,test]:    MUST take care to minimise the idle time of established DNS-over-TCP
+    TEXT[implementation,test]:    sessions made to any individual server.  DNS clients SHOULD close the
+    TEXT[implementation,test]:    TCP connection of an idle session, unless an idle timeout has been
+    TEXT[implementation,test]:    established using some other signalling mechanism, for example,
+    TEXT[implementation,test]:    [edns-tcp-keepalive].
+
+  SECTION: [Teardown](#section-6.2.4)
+    TEXT[implementation,test]:    DNS clients SHOULD retry unanswered queries if the connection closes
+    TEXT[implementation,test]:    before receiving all outstanding responses.
+
+  SECTION: [Response Reordering](#section-7)
+    TEXT[implementation,test]:    Since pipelined responses can arrive out of order, clients MUST match
+    TEXT[implementation,test]:    responses to outstanding queries on the same TCP connection using the
+    TEXT[implementation,test]:    Message ID.  If the response contains a question section, the client
+    TEXT[implementation,test]:    MUST match the QNAME, QCLASS, and QTYPE fields.
+
   SECTION: [TCP Message Length Field](#section-8)
     TEXT[!SHOULD,implementation,test]:    DNS clients and servers SHOULD pass the two-octet length field, and
     TEXT[!SHOULD,implementation,test]:    the message described by that length field, to the TCP layer at the
@@ -848,6 +888,11 @@ SPECIFICATION: references/rfc/rfc7858.txt
     TEXT[!MUST,implementation,test]:    responses to outstanding queries on the same TLS connection using the
     TEXT[!MUST,implementation,test]:    Message ID.  If the response contains a Question Section, the client
     TEXT[!MUST,implementation,test]:    MUST match the QNAME, QCLASS, and QTYPE fields.
+
+  SECTION: [Connection Reuse, Close, and Reestablishment](#section-3.4)
+    TEXT[implementation,test]: As with current DNS over TCP, clients
+    TEXT[implementation,test]:    MUST handle abrupt closes and be prepared to reestablish connections
+    TEXT[implementation,test]:    and/or retry queries.
 
 SPECIFICATION: references/rfc/rfc8288.txt
   SECTION: [Target Attributes](#section-2.2)
@@ -1000,6 +1045,10 @@ SPECIFICATION: references/rfc/rfc8484.txt
   SECTION: [Cache Interaction](#section-5.1)
     TEXT[!MUST,implementation,test]:    DoH clients MUST account for the Age response header field's value
     TEXT[!MUST,implementation,test]:    [RFC7234] when calculating the DNS TTL of a response.
+
+  SECTION: [HTTP/2](#section-5.2)
+    TEXT[implementation,test]:    HTTP/2 [RFC7540] is the minimum RECOMMENDED version of HTTP for use
+    TEXT[implementation,test]:    with DoH.
 
   SECTION: [Content Negotiation](#section-5.4)
     TEXT[!MUST,implementation,test]:    In order to maximize interoperability, DoH clients and DoH servers
