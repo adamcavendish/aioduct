@@ -303,15 +303,22 @@ check-snippets:
 check-benchmark-dashboard:
     node --test scripts/benchmark-dashboard.test.mjs
 
-# Check the landing page configurator and benchmark dashboard
-check-site: check-benchmark-dashboard
+# Check fuzz coverage dashboard data normalization
+check-fuzz-coverage-dashboard:
+    node --test scripts/fuzz-coverage-dashboard.test.mjs
+
+# Check the landing page configurator and dev dashboards
+check-site: check-benchmark-dashboard check-fuzz-coverage-dashboard
     node --test scripts/configurator.test.mjs
 
-# Assemble the full site (landing page + mdBook docs)
+# Assemble the full site (landing page + dev dashboards + mdBook docs)
 site-build: book check-site
     rm -rf _site
     mkdir -p _site
     cp site/index.html site/style.css site/app.js site/configurator.mjs _site/
+    cp -r site/dev _site/dev
+    printf '[]\n' > _site/dev/bench/benchmark-data.json
+    printf '[]\n' > _site/dev/fuzz/coverage-data.json
     cp -r docs/book _site/docs
 
 # Serve the site locally on port 8080 (requires: cargo install miniserve)

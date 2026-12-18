@@ -393,7 +393,9 @@ cargo +nightly fuzz list --fuzz-dir fuzz
   `workflow_dispatch` with `run_coverage=true`, `fuzz-coverage` restores all 6
   shard corpora, runs `cargo xtask fuzz coverage` (`llvm-profdata` + `llvm-cov`),
   publishes line/region/function tables in `GITHUB_STEP_SUMMARY`, uploads the
-  HTML report artifact, and caches it for GitHub Pages (`/dev/fuzz-coverage/`).
+  HTML report artifact, updates the coverage history cache for the site
+  dashboard (`/dev/fuzz/`) and source HTML report (`/dev/fuzz-coverage/`), and
+  triggers GitHub Pages deployment on `main`.
 
 ## Handling findings
 

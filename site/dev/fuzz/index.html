@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>aioduct fuzz coverage dashboard</title>
+    <meta name="description" content="Continuous source-based LLVM fuzz coverage history and per-file breakdown for aioduct.">
+    <link rel="stylesheet" href="style.css">
+</head>
+<body>
+    <header class="topbar">
+        <a href="../../" class="brand">aioduct</a>
+        <nav>
+            <a href="../../docs/">Docs</a>
+            <a href="../bench/">Benchmarks</a>
+            <a href="../fuzz-coverage/">LLVM HTML</a>
+            <a href="https://github.com/adamcavendish/aioduct/actions/workflows/fuzz.yml">Workflow</a>
+            <a href="https://github.com/adamcavendish/aioduct">GitHub</a>
+        </nav>
+    </header>
+
+    <main class="shell">
+        <section class="hero">
+            <div>
+                <p class="eyebrow">Continuous Fuzz Coverage</p>
+                <h1>LLVM source-based fuzz coverage over time</h1>
+                <p class="intro">
+                    Merged line, region, and function coverage across all registered
+                    <code>cargo-fuzz</code> targets and persistent shard corpora.
+                    Higher values are better.
+                </p>
+                <div class="hero-actions">
+                    <a href="../fuzz-coverage/" class="btn btn-primary">Open LLVM HTML report →</a>
+                    <a href="https://github.com/adamcavendish/aioduct/actions/workflows/fuzz.yml" class="btn">Fuzz workflow ↗</a>
+                </div>
+            </div>
+            <div class="summary-grid" id="summary-grid" aria-live="polite">
+                <div class="metric">
+                    <span class="label">Targets</span>
+                    <strong id="target-count">-</strong>
+                    <span class="sub">registered fuzzers</span>
+                </div>
+                <div class="metric">
+                    <span class="label">Lines</span>
+                    <strong id="line-percent">-</strong>
+                    <span class="sub" id="line-sub">-</span>
+                </div>
+                <div class="metric">
+                    <span class="label">Regions</span>
+                    <strong id="region-percent">-</strong>
+                    <span class="sub" id="region-sub">-</span>
+                </div>
+                <div class="metric">
+                    <span class="label">Latest</span>
+                    <strong id="latest-date">-</strong>
+                </div>
+            </div>
+        </section>
+
+        <section class="panel" id="empty-state" hidden>
+            <h2>No fuzz coverage history yet</h2>
+            <p>
+                The dashboard is deployed, but the Pages workflow has not restored a fuzz coverage
+                history cache yet. Run the
+                <a class="inline-link" href="https://github.com/adamcavendish/aioduct/actions/workflows/fuzz.yml">Fuzz workflow</a>
+                with <code>run_coverage=true</code> on <code>main</code> to publish coverage data
+                and refresh the <a class="inline-link" href="../fuzz-coverage/">LLVM HTML report</a>.
+            </p>
+        </section>
+
+        <section class="panel" id="dashboard" hidden>
+            <div class="panel-head">
+                <div>
+                    <h2>Coverage Trend</h2>
+                    <p id="selected-meta">Select overall totals or a source file to inspect its history.</p>
+                </div>
+                <label class="select-label">
+                    Series
+                    <select id="series-select"></select>
+                </label>
+            </div>
+            <div class="chart-wrap">
+                <svg id="trend-chart" role="img" aria-label="Fuzz coverage trend chart"></svg>
+            </div>
+        </section>
+
+        <section class="panel" id="latest-panel" hidden>
+            <div class="panel-head">
+                <div>
+                    <h2>Covered Workspace Files</h2>
+                    <p id="latest-commit">Most recent merged fuzz coverage run.</p>
+                </div>
+                <div class="controls-row">
+                    <input id="filter" type="search" placeholder="Filter files">
+                    <select id="sort" aria-label="Sort files">
+                        <option value="path">Sort: Path (A–Z)</option>
+                        <option value="lines-asc">Sort: Lines (low → high)</option>
+                        <option value="lines-desc">Sort: Lines (high → low)</option>
+                        <option value="uncovered-desc">Sort: Uncovered lines</option>
+                    </select>
+                </div>
+            </div>
+            <div class="table-wrap">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>File (click for annotated source)</th>
+                            <th>Lines</th>
+                            <th>Regions</th>
+                            <th>Functions</th>
+                            <th>Delta</th>
+                        </tr>
+                    </thead>
+                    <tbody id="latest-table"></tbody>
+                </table>
+            </div>
+        </section>
+    </main>
+
+    <script type="module" src="coverage.js"></script>
+</body>
+</html>

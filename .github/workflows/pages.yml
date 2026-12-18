@@ -32,6 +32,14 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-benchmark-main-
 
+      - name: Restore fuzz coverage history
+        uses: actions/cache/restore@v6
+        with:
+          path: .fuzz-coverage-cache
+          key: ${{ runner.os }}-fuzz-coverage-history-main-${{ github.run_id }}
+          restore-keys: |
+            ${{ runner.os }}-fuzz-coverage-history-main-
+
       - name: Restore fuzz coverage HTML report
         uses: actions/cache/restore@v6
         with:
@@ -60,10 +68,16 @@ jobs:
           else
             printf '[]\n' > _site/dev/bench/benchmark-data.json
           fi
+          if [ -f .fuzz-coverage-cache/coverage-data.json ]; then
+            cp .fuzz-coverage-cache/coverage-data.json _site/dev/fuzz/coverage-data.json
+          else
+            printf '[]\n' > _site/dev/fuzz/coverage-data.json
+          fi
           # mdBook docs at /docs/
           cp -r docs/book _site/docs
-          # Weekly LLVM fuzz coverage HTML at /dev/fuzz-coverage/ (when cached)
+          # Weekly LLVM fuzz coverage HTML at /dev/fuzz-coverage/ (replaces fallback when cached)
           if [ -f fuzz-coverage/html/index.html ]; then
+            rm -rf _site/dev/fuzz-coverage
             cp -r fuzz-coverage/html _site/dev/fuzz-coverage
           fi
 
