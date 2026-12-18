@@ -67,6 +67,10 @@ pub enum AioductError {
     #[error("TLS error: {0}")]
     Tls(#[source] BoxError),
 
+    /// Cryptographic entropy required for DNS query generation failed.
+    #[error("DNS cryptographic RNG failed: {0}")]
+    DnsEntropy(#[source] BoxError),
+
     /// The request timed out.
     #[error("request timeout")]
     Timeout,
@@ -540,7 +544,7 @@ impl AioductError {
     /// Returns `true` if the error was caused by a DNS resolution failure.
     pub fn is_dns(&self) -> bool {
         match self {
-            AioductError::EndpointDiscovery { .. } => true,
+            AioductError::EndpointDiscovery { .. } | AioductError::DnsEntropy(_) => true,
             AioductError::Context { source, .. } => {
                 source
                     .downcast_ref::<AioductError>()
@@ -1300,6 +1304,11 @@ mod tests {
                 .contains("tls")
         );
         assert!(
+            AioductError::DnsEntropy("csprng err".into())
+                .to_string()
+                .contains("DNS cryptographic RNG failed: csprng err")
+        );
+        assert!(
             AioductError::Other("other".into())
                 .to_string()
                 .contains("other")
@@ -1621,9 +1630,15 @@ mod tests {
             assert!(encode_err.is_dns());
 
             let entropy_err = AioductError::Other(Box::new(ExchangeError::Entropy(
-                crate::dns::machine::exchange::DnsRngError::new("entropy unavailable"),
+                AioductError::DnsEntropy(Box::new(OuterLayer { source: InnerLayer })),
             )));
             assert!(entropy_err.is_dns());
+            assert!(
+                entropy_err
+                    .root_cause()
+                    .downcast_ref::<InnerLayer>()
+                    .is_some()
+            );
             assert!(with_url(entropy_err, url.clone()).is_dns());
 
             let wire_err = AioductError::Other(Box::new(WireError::EmptyName));
@@ -1668,6 +1683,45 @@ mod tests {
             "connection refused",
         )));
         assert!(!unrelated_other_io.is_dns());
+
+        let direct_entropy = AioductError::DnsEntropy(Box::new(OuterLayer { source: InnerLayer }));
+        assert!(direct_entropy.is_dns());
+        assert!(!direct_entropy.is_timeout());
+        assert!(!direct_entropy.is_connect());
+        assert!(!direct_entropy.is_closed());
+        assert!(
+            direct_entropy
+                .to_string()
+                .contains("DNS cryptographic RNG failed")
+        );
+        assert!(
+            direct_entropy
+                .root_cause()
+                .downcast_ref::<InnerLayer>()
+                .is_some()
+        );
+        let url: Uri = "https://service.example/".parse().unwrap();
+        let wrapped_entropy = with_url(direct_entropy, url.clone());
+        assert!(wrapped_entropy.is_dns());
+        assert!(matches!(
+            wrapped_entropy.inner(),
+            Some(AioductError::DnsEntropy(_))
+        ));
+        assert_eq!(
+            wrapped_entropy.to_string(),
+            "DNS cryptographic RNG failed: outer layer: inner cause for url (https://service.example/)"
+        );
+        assert!(
+            wrapped_entropy
+                .root_cause()
+                .downcast_ref::<InnerLayer>()
+                .is_some()
+        );
+        let wrapped_leaf_entropy = with_url(AioductError::DnsEntropy(Box::new(InnerLayer)), url);
+        assert_eq!(
+            wrapped_leaf_entropy.to_string(),
+            "DNS cryptographic RNG failed: inner cause for url (https://service.example/)"
+        );
     }
 
     #[test]

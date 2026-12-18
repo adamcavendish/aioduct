@@ -121,9 +121,28 @@ fn dns_exchange_errors_are_classified_without_parsing_messages() {
             false,
         ),
         (
-            AioductError::Other(Box::new(ExchangeError::Entropy(
-                crate::dns::machine::exchange::DnsRngError::new("unsupported"),
+            AioductError::DnsEntropy(Box::new(std::io::Error::new(
+                ErrorKind::Interrupted,
+                "csprng interrupted",
             ))),
+            Permanent,
+            false,
+            false,
+        ),
+        (
+            AioductError::DnsEntropy(Box::new(std::io::Error::new(
+                ErrorKind::TimedOut,
+                "csprng timed out",
+            )))
+            .with_url(url.clone()),
+            Permanent,
+            false,
+            false,
+        ),
+        (
+            AioductError::Other(Box::new(ExchangeError::Entropy(AioductError::DnsEntropy(
+                Box::new(std::io::Error::other("unsupported")),
+            )))),
             Permanent,
             false,
             false,

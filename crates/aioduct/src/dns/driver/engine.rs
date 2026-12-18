@@ -1045,10 +1045,21 @@ mod tests {
 
     fn assert_rng_permanent_dns_error(err: &AioductError) {
         assert!(
+            matches!(err, AioductError::DnsEntropy(_)),
+            "expected direct AioductError::DnsEntropy, got {err:?}"
+        );
+        assert_eq!(
+            err.root_cause().downcast_ref::<getrandom::Error>(),
+            Some(&getrandom::Error::UNSUPPORTED),
+            "RNG error must preserve original getrandom::Error source: {err:?}"
+        );
+        assert!(
             err.to_string().contains("DNS cryptographic RNG failed"),
             "expected DNS cryptographic RNG error, got {err:?}"
         );
         assert!(err.is_dns(), "RNG error must satisfy is_dns(): {err:?}");
+        assert!(!err.is_timeout());
+        assert!(!err.is_connect());
         assert_eq!(
             EndpointDiscoveryErrorKind::classify(err),
             EndpointDiscoveryErrorKind::Permanent,

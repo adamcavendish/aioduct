@@ -606,6 +606,13 @@ mod tests {
         )));
         assert!(!is_retryable_error(&AioductError::InvalidUrl("bad".into())));
         assert!(!is_retryable_error(&AioductError::Other("misc".into())));
+        let entropy_err = AioductError::DnsEntropy(Box::new(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "csprng interrupted",
+        )));
+        assert!(!is_retryable_error(&entropy_err));
+        let url: http::Uri = "https://service.example/".parse().unwrap();
+        assert!(!is_retryable_error(&entropy_err.with_url(url)));
     }
 
     #[test]

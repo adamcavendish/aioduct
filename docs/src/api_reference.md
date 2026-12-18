@@ -938,6 +938,7 @@ use aioduct::AioductError;
 // AioductError::Hyper(_)        — hyper protocol errors
 // AioductError::Io(_)           — I/O errors
 // AioductError::Tls(_)          — TLS errors
+// AioductError::DnsEntropy(_)   — OS cryptographic entropy failure during DNS query generation
 // AioductError::ZeroLimit { field } — a builder option requiring a positive value was set to zero
 // AioductError::IncompatibleAddressFamily — local bind address conflicts with the address family for load balancing
 // AioductError::EndpointDiscovery { kind, message } — initial endpoint discovery failed

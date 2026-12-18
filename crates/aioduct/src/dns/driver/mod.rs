@@ -21,9 +21,10 @@ mod transport;
 use std::any::TypeId;
 use std::sync::Arc;
 
-use crate::dns::machine::exchange::{DnsRng, DnsRngError};
+use crate::dns::machine::exchange::DnsRng;
 use crate::dns::resolver::DnsResolverState;
 use crate::endpoint_discovery::types::{EndpointQuery, ResolveRequest};
+use crate::error::AioductError;
 use crate::mode::sealed::{
     RuntimeDiscoveryDispatch, RuntimeResolveDispatch, RuntimeSleepMode, Sealed,
 };
@@ -48,13 +49,14 @@ const MIN_PREFILL_BYTES: usize = 72;
 ///
 /// Batches OS entropy into a 128-byte stack buffer refilled outside resolver
 /// mutexes via [`Self::prefill`]. If `getrandom::fill` ever returns an error,
-/// [`DnsRngError`] propagates directly so the lookup fails closed with zero
-/// wire traffic — never falling back to predictable non-cryptographic output
-/// and never panicking.
+/// [`AioductError::DnsEntropy`] propagates directly with the original
+/// `getrandom::Error` preserved as its source so the lookup fails closed with
+/// zero wire traffic — never falling back to predictable non-cryptographic
+/// output and never panicking.
 pub(crate) struct GetrandomDnsRng {
     buf: [u8; ENTROPY_BUF_LEN],
     offset: usize,
-    pending_error: Option<DnsRngError>,
+    pending_error: Option<getrandom::Error>,
     #[cfg(test)]
     injected_error: Option<getrandom::Error>,
     #[cfg(test)]
@@ -149,23 +151,23 @@ impl GetrandomDnsRng {
         }
     }
 
-    fn refill(&mut self) -> Result<(), DnsRngError> {
+    fn refill(&mut self) -> Result<(), getrandom::Error> {
         #[cfg(test)]
         if let Some(err) = self.injected_error {
             self.offset = self.buf.len();
-            return Err(DnsRngError::new(err.to_string()));
+            return Err(err);
         }
         #[cfg(test)]
         if let Some((remaining_refills, err)) = &mut self.fail_after_refills {
             if *remaining_refills == 0 {
                 self.offset = self.buf.len();
-                return Err(DnsRngError::new(err.to_string()));
+                return Err(*err);
             }
             *remaining_refills -= 1;
         }
         if let Err(err) = getrandom::fill(&mut self.buf) {
             self.offset = self.buf.len();
-            return Err(DnsRngError::new(err.to_string()));
+            return Err(err);
         }
         self.offset = 0;
         self.pending_error = None;
@@ -176,20 +178,21 @@ impl GetrandomDnsRng {
         Ok(())
     }
 
-    fn fill_array<const N: usize>(&mut self) -> Result<[u8; N], DnsRngError> {
+    fn fill_array<const N: usize>(&mut self) -> Result<[u8; N], AioductError> {
         const { assert!(N <= ENTROPY_BUF_LEN) };
-        if let Some(err) = self.pending_error.clone() {
-            return Err(err);
+        if let Some(err) = self.pending_error {
+            return Err(AioductError::DnsEntropy(Box::new(err)));
         }
         #[cfg(test)]
         if let Some((remaining, err)) = &mut self.fail_after_draws {
             if *remaining == 0 {
-                return Err(DnsRngError::new(err.to_string()));
+                return Err(AioductError::DnsEntropy(Box::new(*err)));
             }
             *remaining -= 1;
         }
         if self.offset.saturating_add(N) > self.buf.len() {
-            self.refill()?;
+            self.refill()
+                .map_err(|err| AioductError::DnsEntropy(Box::new(err)))?;
         }
         let mut out = [0u8; N];
         for (dst, src) in out.iter_mut().zip(self.buf.iter().skip(self.offset)) {
@@ -201,11 +204,11 @@ impl GetrandomDnsRng {
 }
 
 impl DnsRng for GetrandomDnsRng {
-    fn next_u16(&mut self) -> Result<u16, DnsRngError> {
+    fn next_u16(&mut self) -> Result<u16, AioductError> {
         Ok(u16::from_ne_bytes(self.fill_array::<2>()?))
     }
 
-    fn next_u64(&mut self) -> Result<u64, DnsRngError> {
+    fn next_u64(&mut self) -> Result<u64, AioductError> {
         Ok(u64::from_ne_bytes(self.fill_array::<8>()?))
     }
 }
@@ -409,15 +412,30 @@ mod tests {
     fn getrandom_dns_rng_defers_prefill_error_and_recovers_on_successful_refill() {
         let mut rng = GetrandomDnsRng::with_error(getrandom::Error::UNSUPPORTED);
         rng.prefill();
-        assert!(rng.pending_error.is_some());
+        assert_eq!(rng.pending_error, Some(getrandom::Error::UNSUPPORTED));
         assert_eq!(rng.remaining(), 0);
-        assert!(rng.next_u16().is_err());
-        assert!(rng.next_u64().is_err());
+        let err_u16 = rng.next_u16().unwrap_err();
+        assert!(matches!(err_u16, AioductError::DnsEntropy(_)));
+        assert_eq!(
+            err_u16.root_cause().downcast_ref::<getrandom::Error>(),
+            Some(&getrandom::Error::UNSUPPORTED)
+        );
+        let err_u64 = rng.next_u64().unwrap_err();
+        assert!(matches!(err_u64, AioductError::DnsEntropy(_)));
+        assert_eq!(
+            err_u64.root_cause().downcast_ref::<getrandom::Error>(),
+            Some(&getrandom::Error::UNSUPPORTED)
+        );
         assert_eq!(rng.os_refills, 0);
 
-        // Direct draw without prefill also fails closed.
+        // Direct draw without prefill also fails closed and preserves `getrandom::Error`.
         let mut direct = GetrandomDnsRng::with_error(getrandom::Error::UNSUPPORTED);
-        assert!(direct.next_u16().is_err());
+        let direct_err = direct.next_u16().unwrap_err();
+        assert!(matches!(direct_err, AioductError::DnsEntropy(_)));
+        assert_eq!(
+            direct_err.root_cause().downcast_ref::<getrandom::Error>(),
+            Some(&getrandom::Error::UNSUPPORTED)
+        );
 
         // Subsequent successful prefill clears `pending_error`.
         rng.injected_error = None;
