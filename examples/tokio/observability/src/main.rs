@@ -16,14 +16,15 @@ use std::sync::{
 use std::time::Duration;
 
 use aioduct::{
-    AttemptEvent, BackoffState, ChannelDetachReason, ChannelHandoffInfo, ChannelHandoffMode,
-    ChannelIoEvent, ChannelIoOperation, CleanupState, ConnectionAcquisitionEvent,
-    ConnectionAcquisitionPhase, ConnectionAcquisitionResource, ConnectionEstablishmentPhase,
-    ConnectionObservation, ConnectionObservationEvent, Interest, PhaseSkipReason, PoolLookupResult,
-    RateLimitState, RequestBodyEvent, RequestFinish, RequestFinishReason, RequestInfo,
-    RequestObservation, RequestStart, ResponseBodyEvent, ResponseChannelHandoffEvent,
-    ResponseDisposition, ResponseHeaders, ResponseInfo, ResponseSource, ResponseSseEvent,
-    RetryConfig, RetryReason, SseStatisticsSnapshot, TokioClient, TransportKind,
+    AddressFamily, AttemptEvent, BackoffState, ChannelDetachReason, ChannelHandoffInfo,
+    ChannelHandoffMode, ChannelIoEvent, ChannelIoOperation, CleanupState,
+    ConnectionAcquisitionEvent, ConnectionAcquisitionPhase, ConnectionAcquisitionResource,
+    ConnectionEstablishmentPhase, ConnectionObservation, ConnectionObservationEvent, Interest,
+    PhaseSkipReason, PoolLookupResult, RateLimitState, RequestBodyEvent, RequestFinish,
+    RequestFinishReason, RequestInfo, RequestObservation, RequestStart, ResponseBodyEvent,
+    ResponseChannelHandoffEvent, ResponseDisposition, ResponseHeaders, ResponseInfo,
+    ResponseSource, ResponseSseEvent, RetryConfig, RetryReason, SseStatisticsSnapshot, TokioClient,
+    TransportKind,
 };
 use bytes::Bytes;
 use futures_util::stream;
@@ -368,7 +369,8 @@ impl RequestObservation for RequestLog {
         if !self.theme.trace
             && matches!(
                 event,
-                ConnectionAcquisitionEvent::PhaseStarted { .. }
+                ConnectionAcquisitionEvent::DialLinked { .. }
+                    | ConnectionAcquisitionEvent::PhaseStarted { .. }
                     | ConnectionAcquisitionEvent::PhaseCompleted { .. }
                     | ConnectionAcquisitionEvent::PhaseSkipped { .. }
             )
@@ -407,16 +409,27 @@ impl RequestObservation for RequestLog {
                 acquisition_phase_text(*phase),
                 skip_reason_text(*reason)
             ),
+            ConnectionAcquisitionEvent::DialLinked { attempt, dial, .. } => {
+                format!("#{attempt} linked to {dial:?}")
+            }
             ConnectionAcquisitionEvent::ConnectionAcquired {
                 attempt,
                 resource,
                 version,
+                connection,
+                endpoint,
+                reused,
                 ..
-            } => format!(
-                "#{attempt} acquired {} · {}",
-                resource_text(*resource),
-                version_text(*version)
-            ),
+            } if self.theme.trace => {
+                let peer = endpoint.map_or_else(String::new, |member| {
+                    format!(" · {} generation={}", member.address, member.generation)
+                });
+                format!(
+                    "#{attempt} acquired {} · {} · {connection:?} reused={reused}{peer}",
+                    resource_text(*resource),
+                    version_text(*version)
+                )
+            }
             _ => "other acquisition event".to_owned(),
         };
         let detail = if !self.theme.trace {
@@ -652,12 +665,24 @@ impl ConnectionObservation for ConnectionLog {
             return;
         }
         let detail = match event {
-            ConnectionObservationEvent::ConnectAttemptStarted { attempt, .. } => format!(
-                "candidate #{} {} {} start",
+            ConnectionObservationEvent::DialLinked { dial, .. } => format!("linked to {dial:?}"),
+            ConnectionObservationEvent::ConnectAttemptSelected { attempt, .. } => format!(
+                "candidate #{} {} {} selected",
                 attempt.sequence,
                 transport_text(attempt.kind),
                 attempt.remote_addr
             ),
+            ConnectionObservationEvent::ConnectAttemptStarted { attempt, .. } => {
+                let generation = attempt
+                    .generation
+                    .map_or_else(String::new, |id| format!(" generation={id}"));
+                format!(
+                    "candidate #{} {} {}{generation} start",
+                    attempt.sequence,
+                    transport_text(attempt.kind),
+                    attempt.remote_addr
+                )
+            }
             ConnectionObservationEvent::ConnectAttemptSucceeded { attempt, .. } => format!(
                 "candidate #{} {} {} connected",
                 attempt.sequence,
@@ -687,6 +712,13 @@ impl ConnectionObservation for ConnectionLog {
             }
             ConnectionObservationEvent::EstablishmentCancelled { .. } => {
                 "establish cancelled".to_owned()
+            }
+            ConnectionObservationEvent::Established {
+                connection,
+                version,
+                ..
+            } if self.theme.trace => {
+                format!("ready · {} · {connection:?}", version_text(*version))
             }
             ConnectionObservationEvent::Established { version, .. } => {
                 format!("ready · {}", version_text(*version))
@@ -1501,6 +1533,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let client = TokioClient::builder()
+        // Both fixtures listen only on IPv4. Keep the pool hit deterministic.
+        .address_family(AddressFamily::Ipv4Only)
+        .client_side_load_balancing(Default::default())
         .observer(observer)
         .retry(
             RetryConfig::default()

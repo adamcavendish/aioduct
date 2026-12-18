@@ -480,15 +480,22 @@ fn blocking_clones_honor_load_balancing() {
 #[cfg(feature = "tokio")]
 #[tokio::test]
 async fn tokio_withdrawal_before_first_claim_reselects_without_submitting_the_body() {
+    use std::net::SocketAddr;
     use std::sync::{Arc, Mutex};
 
     use crate::body::BoxBodySend;
     use crate::endpoint_discovery::membership::Member;
     use crate::pool::{MemberPublisher, PoolOrigin};
     use crate::{
-        ConnectionObservation, ConnectionObservationEvent, Interest, NoopRequestObservation,
-        Observer, RequestInfo,
+        ConnectionAcquisitionEvent, ConnectionObservation, ConnectionObservationEvent,
+        EndpointIdentity, Interest, Observer, RequestInfo, RequestObservation,
     };
+
+    #[derive(Debug, PartialEq)]
+    enum Fact {
+        Winner(SocketAddr),
+        Claimed(u64, EndpointIdentity),
+    }
 
     // Publish synchronously in the last poll of the dial or handshake. This
     // isolates the window between readiness and the scheduler's final claim.
@@ -497,15 +504,16 @@ async fn tokio_withdrawal_before_first_claim_reselects_without_submitting_the_bo
         after_handshake: bool,
         publisher: Arc<Mutex<Option<MemberPublisher<BoxBodySend>>>>,
         replacement: Member,
+        events: Arc<Mutex<Vec<Fact>>>,
     }
 
     impl Observer for Replace {
         type Context = ();
-        type Observation = NoopRequestObservation;
+        type Observation = Self;
         type ConnectionObservation = Self;
 
         fn begin(&self, _: RequestInfo<'_>, _: Option<()>) -> (Interest, Self::Observation) {
-            (Interest::EMPTY, NoopRequestObservation)
+            (Interest::CONNECTION_ACQUISITION, self.clone())
         }
 
         fn begin_connection(&self) -> (Interest, Self) {
@@ -513,9 +521,30 @@ async fn tokio_withdrawal_before_first_claim_reselects_without_submitting_the_bo
         }
     }
 
+    impl RequestObservation for Replace {
+        fn on_connection_acquisition(&self, event: &ConnectionAcquisitionEvent<'_>) {
+            if let ConnectionAcquisitionEvent::ConnectionAcquired {
+                attempt, endpoint, ..
+            } = *event
+            {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(Fact::Claimed(attempt, endpoint.unwrap()));
+            }
+        }
+    }
+
     impl ConnectionObservation for Replace {
         fn on_connection(&self, event: &ConnectionObservationEvent<'_>) {
             let after_handshake = match event {
+                ConnectionObservationEvent::ConnectAttemptSelected { attempt, .. } => {
+                    self.events
+                        .lock()
+                        .unwrap()
+                        .push(Fact::Winner(attempt.remote_addr));
+                    return;
+                }
                 ConnectionObservationEvent::ConnectAttemptSucceeded { .. } => false,
                 ConnectionObservationEvent::Established { .. } => true,
                 _ => return,
@@ -535,6 +564,7 @@ async fn tokio_withdrawal_before_first_claim_reselects_without_submitting_the_bo
         let (a, first) = aioduct_test_server::h1::h1_server().await;
         let (b, second) = aioduct_test_server::h1::h1_server().await;
         let publisher = Arc::new(Mutex::new(None));
+        let events = Arc::new(Mutex::new(Vec::new()));
         let client = crate::TokioClient::builder()
             .client_side_load_balancing(Default::default())
             .resolve("jobs.test", a)
@@ -544,6 +574,7 @@ async fn tokio_withdrawal_before_first_claim_reselects_without_submitting_the_bo
             .observer(Replace {
                 after_handshake,
                 publisher: publisher.clone(),
+                events: events.clone(),
                 replacement: Member {
                     address: b,
                     generation: 2,
@@ -564,6 +595,19 @@ async fn tokio_withdrawal_before_first_claim_reselects_without_submitting_the_bo
         assert_eq!(response.remote_addr(), Some(b));
         assert_eq!(response.text().await.unwrap(), "hello aioduct");
         assert!(publisher.lock().unwrap().is_none());
+        let mut expected = Vec::new();
+        if after_handshake {
+            expected.push(Fact::Winner(a));
+        }
+        expected.push(Fact::Winner(b));
+        expected.push(Fact::Claimed(
+            1,
+            EndpointIdentity {
+                address: b,
+                generation: 2,
+            },
+        ));
+        assert_eq!(*events.lock().unwrap(), expected);
         assert_eq!(first.requests(), 0);
         assert_eq!((second.connections(), second.requests()), (1, 1));
     }

@@ -51,6 +51,12 @@ semantic format:
 cargo run -p example-tokio-observability -- --trace
 ```
 
+The Tokio client enables client-side load balancing for the local hostname.
+In trace mode, match the dial identifier on the first `/ok` request to its
+TCP candidates and winner. The second `/ok` request can reuse the same
+connection and endpoint generation. The opaque identifiers are for comparing
+events in a single run.
+
 Color is automatically disabled when output is redirected. Set `NO_COLOR` to
 disable it explicitly.
 

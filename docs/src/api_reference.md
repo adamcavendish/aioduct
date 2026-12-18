@@ -840,6 +840,16 @@ native callback families together: [Tokio](https://github.com/adamcavendish/aiod
 [smol](https://github.com/adamcavendish/aioduct/tree/main/examples/smol/observability),
 and [compio](https://github.com/adamcavendish/aioduct/tree/main/examples/compio/observability).
 
+### Endpoint and connection observations
+
+For native [endpoint selection](connection_pool.md#tracing-endpoint-selection),
+`ConnectionAcquisitionEvent::ConnectionAcquired` reports the physical
+connection, the optional `EndpointIdentity` and whether dispatch reused a
+sender. `DialAssociation` links the two `DialLinked` callbacks when both
+sides subscribe. The independent connection observation can still report
+dial candidates and a winner when a request calls `.disable_observation()`.
+In that case there is no link to the request.
+
 ### Independent SSE observations
 
 Select `Interest::SSE_LIFECYCLE` for `on_response_sse(ResponseSseEvent)` callbacks:

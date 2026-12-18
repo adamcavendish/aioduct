@@ -50,10 +50,16 @@ pub(super) fn observe_pool_lookup_result(
     }
 }
 
+pub(super) enum ConnectionSource {
+    Fresh,
+    Reused,
+}
+
 /// Emit `ConnectionAcquired` before sending a request on a checked-out or fresh connection.
 #[inline]
 pub(super) fn observe_connection_acquired<B>(
     conn: &PooledConnection<B>,
+    source: ConnectionSource,
     observer: Option<&AttemptObserver>,
 ) {
     if let Some(observer) = observer.filter(|observer| observer.acquisition_enabled()) {
@@ -65,15 +71,27 @@ pub(super) fn observe_connection_acquired<B>(
             },
             conn.metrics.association(),
             conn.version(),
+            conn.endpoint(),
+            matches!(source, ConnectionSource::Reused),
         );
     }
 }
 
-/// Emit `RetryReason::StaleConnection` before rebuilding a request for stale-connection replay.
+/// Report the accepted replay before rebuilding the request. A peer rejection
+/// or version fallback can leave the underlying connection healthy.
 #[inline]
-pub(super) fn observe_stale_retry(error: &AioductError, observer: Option<&AttemptObserver>) {
-    if let Some(observer) = observer {
-        observer.transport_retry(error, RetryReason::StaleConnection);
+pub(super) fn observe_transport_retry(
+    error: &AioductError,
+    replay: Option<ReplayReason>,
+    observer: Option<&AttemptObserver>,
+) {
+    if let (Some(observer), Some(replay)) = (observer, replay) {
+        let reason = if replay == ReplayReason::AmbiguousTransportFailure {
+            RetryReason::StaleConnection
+        } else {
+            RetryReason::Error { error }
+        };
+        observer.transport_retry(error, reason);
     }
 }
 

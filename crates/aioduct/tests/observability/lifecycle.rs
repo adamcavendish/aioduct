@@ -192,6 +192,7 @@ impl RequestObservation for Observation {
     fn on_connection_acquisition(&self, event: &ConnectionAcquisitionEvent<'_>) {
         let attempt = match event {
             ConnectionAcquisitionEvent::PoolLookup { attempt, .. }
+            | ConnectionAcquisitionEvent::DialLinked { attempt, .. }
             | ConnectionAcquisitionEvent::ConnectionAcquired { attempt, .. }
             | ConnectionAcquisitionEvent::PhaseStarted { attempt, .. }
             | ConnectionAcquisitionEvent::PhaseCompleted { attempt, .. }

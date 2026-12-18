@@ -823,8 +823,8 @@ mod observer_helpers {
     use crate::pool::{H2Body, PooledConnection};
 
     use super::{
-        observe_connection_acquired, observe_pool_lookup_result, observe_pool_lookup_start,
-        observe_stale_retry,
+        ConnectionSource, ReplayReason, observe_connection_acquired, observe_pool_lookup_result,
+        observe_pool_lookup_start, observe_transport_retry,
     };
 
     struct NullIo;
@@ -1010,10 +1010,10 @@ mod observer_helpers {
         let (_handle, observer, events) = make_attempt_observer(Interest::CONNECTION_ACQUISITION);
         let (_disabled_handle, disabled, disabled_events) =
             make_attempt_observer(Interest::ATTEMPT);
-        observe_connection_acquired(&h1_conn, Some(&observer));
-        observe_connection_acquired(&h2_conn, Some(&observer));
-        observe_connection_acquired(&h1_conn, Some(&disabled));
-        observe_connection_acquired(&h2_conn, None);
+        observe_connection_acquired(&h1_conn, ConnectionSource::Fresh, Some(&observer));
+        observe_connection_acquired(&h2_conn, ConnectionSource::Reused, Some(&observer));
+        observe_connection_acquired(&h1_conn, ConnectionSource::Fresh, Some(&disabled));
+        observe_connection_acquired(&h2_conn, ConnectionSource::Reused, None);
         assert_eq!(
             *events.lock().unwrap(),
             vec!["acquired:Connection:HTTP/1.1", "acquired:Stream:HTTP/2.0"]
@@ -1025,8 +1025,16 @@ mod observer_helpers {
         let counter = attempt_handle.attempt_counter().unwrap();
         assert_eq!(counter.started(), 1);
         let stale_err = AioductError::Io(io::Error::new(io::ErrorKind::ConnectionReset, "stale"));
-        observe_stale_retry(&stale_err, Some(&attempt_observer));
-        observe_stale_retry(&stale_err, None);
+        observe_transport_retry(
+            &stale_err,
+            Some(ReplayReason::AmbiguousTransportFailure),
+            Some(&attempt_observer),
+        );
+        observe_transport_retry(
+            &stale_err,
+            Some(ReplayReason::AmbiguousTransportFailure),
+            None,
+        );
         assert_eq!(
             *attempt_events.lock().unwrap(),
             vec!["failed:1", "retry:1->2:StaleConnection"]
@@ -1034,7 +1042,11 @@ mod observer_helpers {
 
         let (_acq_handle, acq_observer, acq_events) =
             make_attempt_observer(Interest::CONNECTION_ACQUISITION);
-        observe_stale_retry(&stale_err, Some(&acq_observer));
+        observe_transport_retry(
+            &stale_err,
+            Some(ReplayReason::AmbiguousTransportFailure),
+            Some(&acq_observer),
+        );
         assert!(acq_events.lock().unwrap().is_empty());
     }
 }

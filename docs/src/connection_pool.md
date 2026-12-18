@@ -97,6 +97,43 @@ for capacity on the TCP route.
   results. Managed connections cannot serve another origin or borrow its
   connections.
 
+### Tracing endpoint selection
+
+Use the [request lifecycle observer](api_reference.md#request-lifecycle-observer)
+to follow one request through endpoint selection. Return
+`Interest::CONNECTION_ACQUISITION | Interest::ATTEMPT` from `Observer::begin`
+and `Interest::CONNECTION_ESTABLISHMENT` from `begin_connection`.
+
+1. Match the two `DialLinked` events by `dial`. The request event carries
+   the HTTP attempt number. The connection observation groups every TCP or
+   QUIC candidate in that race, including failures and cancellations. Its
+   `ConnectAttempt.sequence` is local to the race.
+2. `ConnectAttemptSucceeded` reports transport success. A candidate can
+   lose eligibility before `ConnectAttemptSelected` identifies the winner.
+   TLS or protocol setup can still fail. Another race can then start under
+   the same HTTP attempt.
+3. `Established` assigns a physical `connection`. Match it to
+   `ConnectionAcquired` on each request that claims the connection or one
+   of its streams. The claim carries the actual `endpoint` and `reused`
+   flag. A cold dial can give way to a warm sender after a pool miss.
+   That race has no selected candidate. A claim alone cannot prove that
+   the peer received the request.
+4. Match `RetryScheduled.attempt` to the previous claim and
+   `next_attempt` to the next `Started` event within the same request.
+   A 503 can cause an HTTP retry. A failed dial before submission keeps
+   the current attempt number. An intact request returned before sending
+   can also have multiple acquisitions under one attempt.
+
+For example, if A wins TCP but fails TLS and B serves the request, both
+races link to attempt 1. Only B has a claim. A subsequent request that
+reuses B reports the same connection and endpoint without another dial.
+
+The request can subscribe to acquisition alone to see the claimed endpoint.
+Unmanaged routes report `endpoint: None`. Compare address and generation
+together within a client and origin. Keep addresses, generations and opaque
+associations in traces and out of metric labels. These events leave
+`pool_stats()` unchanged.
+
 ### Passive endpoint isolation
 
 With client-side load balancing enabled, the pool tracks connection failures

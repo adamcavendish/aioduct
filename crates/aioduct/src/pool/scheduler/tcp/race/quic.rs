@@ -157,6 +157,7 @@ impl<B: Send + 'static> DialCandidates<PooledConnection<B>> {
                             observer,
                             TransportKind::Quic,
                             addr,
+                            Some(member.generation),
                             index,
                             async move { started.observe(connect(ticket, addr)).await },
                         );
@@ -232,6 +233,6 @@ impl<B: Send + 'static> DialCandidates<PooledConnection<B>> {
                 self.release_withdrawn(id).await;
             }
         }
-        Ok(self.finish_race(active, outcome))
+        Ok(self.finish_race(active, outcome, observer, TransportKind::Quic))
     }
 }

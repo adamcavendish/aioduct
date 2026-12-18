@@ -170,6 +170,10 @@ impl Drop for LegacyPermit {
 }
 
 impl<B> PooledConnection<B> {
+    pub(crate) fn endpoint(&self) -> Option<crate::observer::EndpointIdentity> {
+        self.member.map(Into::into)
+    }
+
     pub(crate) fn is_coalesced_for(&self, target: &super::PoolKey) -> bool {
         self.key
             .as_ref()

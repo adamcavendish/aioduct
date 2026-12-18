@@ -295,6 +295,27 @@ pub enum TransportKind {
     Quic,
 }
 
+/// An opaque link between one HTTP attempt and a managed dial race.
+///
+/// A race can fail or hand off to an existing sender. Use
+/// [`ConnectionAssociation`] to identify a physical connection across reuses.
+/// Neither identifier is stable across processes or restarts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DialAssociation(u64);
+
+/// A member of one origin's client-side load balancing pool.
+///
+/// Compare identities only within the same client and origin. An address that
+/// leaves and rejoins the pool receives a new generation. An identity can be
+/// shared by several connections and does not keep a member eligible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct EndpointIdentity {
+    /// The address advertised for this member.
+    pub address: SocketAddr,
+    /// The membership generation, independent of DNS refreshes.
+    pub generation: u64,
+}
+
 /// The stable facts identifying one candidate connection attempt.
 ///
 /// `sequence` is local to one physical connection establishment and is not an
@@ -308,6 +329,8 @@ pub struct ConnectAttempt {
     pub kind: TransportKind,
     /// The resolved remote address targeted by this candidate.
     pub remote_addr: SocketAddr,
+    /// The generation of the targeted member, or `None` for an unmanaged dial.
+    pub generation: Option<u64>,
 }
 
 /// A low-frequency fact belonging to one physical connection observation.
@@ -318,6 +341,15 @@ pub struct ConnectAttempt {
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
 pub enum ConnectionObservationEvent<'a> {
+    /// This managed race belongs to the request reporting the matching
+    /// [`ConnectionAcquisitionEvent::DialLinked`]. Emitted only when both
+    /// request acquisition and connection establishment are observed.
+    DialLinked {
+        /// The association for this race, including unsuccessful candidates.
+        dial: DialAssociation,
+        /// The monotonic time at which the observations were linked.
+        at: Instant,
+    },
     /// A resolved address candidate began its underlying connection attempt.
     ConnectAttemptStarted {
         /// The candidate facts.
@@ -333,6 +365,17 @@ pub enum ConnectionObservationEvent<'a> {
         /// The candidate facts.
         attempt: ConnectAttempt,
         /// The monotonic time at which the underlying connect succeeded.
+        at: Instant,
+    },
+    /// The dial race handed this candidate to the next stage of setup.
+    ///
+    /// A successful connect can lose eligibility before selection. A handoff
+    /// to a pooled connection has no winning dial. Even a selected dial may
+    /// fail during setup or lose eligibility before the first request claim.
+    ConnectAttemptSelected {
+        /// The winning candidate, with the same sequence as at start.
+        attempt: ConnectAttempt,
+        /// The monotonic time of selection.
         at: Instant,
     },
     /// A candidate's underlying connection attempt failed.
@@ -759,16 +802,35 @@ pub enum ConnectionAcquisitionEvent<'a> {
         phase: ConnectionAcquisitionPhase,
         reason: PhaseSkipReason,
     },
+    /// A managed TCP or QUIC race is about to run for this HTTP attempt.
+    ///
+    /// Match `dial` with [`ConnectionObservationEvent::DialLinked`], even if
+    /// setup never reaches `Established`. Requires both acquisition and
+    /// establishment interest. One HTTP attempt may have multiple races.
+    DialLinked {
+        /// The owning HTTP execution attempt.
+        attempt: u64,
+        /// The association for this race.
+        dial: DialAssociation,
+        /// The monotonic time at which the observations were linked.
+        at: Instant,
+    },
     /// The request obtained a usable connection or multiplexed stream.
     ///
-    /// The association identifies the shared physical connection. It is
-    /// allocated lazily only when this acquisition event is subscribed to;
-    /// it is not a handle and does not extend the connection lifetime.
+    /// Match the association to [`ConnectionObservationEvent::Established`].
+    /// The association is allocated lazily and does not extend the lifetime
+    /// of the connection. Dispatch can still fail before writing any bytes.
     ConnectionAcquired {
         /// The owning HTTP execution attempt, not a physical address candidate.
         attempt: u64,
         resource: ConnectionAcquisitionResource,
         connection: super::ConnectionAssociation,
+        /// The member actually claimed for this request. Unmanaged routes
+        /// have no membership identity, even when a remote address is known.
+        endpoint: Option<EndpointIdentity>,
+        /// True when dispatch claimed an existing sender, including a warm
+        /// handoff during a dial race. Independent of the initial pool lookup.
+        reused: bool,
         version: http::Version,
         at: Instant,
     },
