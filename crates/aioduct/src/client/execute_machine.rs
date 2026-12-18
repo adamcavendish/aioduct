@@ -31,7 +31,7 @@ use super::{
     PendingResponse, ResponseProcessing,
 };
 use crate::body::{RequestBody, StreamingBody};
-use crate::cache::{CachedResponse, allows_stale_on_error};
+use crate::cache::{CachedResponse, HttpCache, allows_stale_on_error};
 use crate::digest_auth::PreparedDigestChallenge;
 use crate::digest_fields::ContentDigestBody;
 use crate::error::AioductError;
@@ -474,6 +474,14 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
         !self.bypass_cache && self.core.cache.is_some()
     }
 
+    #[inline]
+    fn cache_now(&self) -> Instant {
+        self.core
+            .cache
+            .as_ref()
+            .map_or_else(|| self.timeouts.now(), HttpCache::now)
+    }
+
     #[cold]
     #[inline(never)]
     fn materialize_deferred_defaults(&mut self) {
@@ -699,7 +707,7 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
                     entry: cache_entry,
                     stale_if_error,
                     request_headers,
-                    request_time: Instant::now(),
+                    request_time: self.cache_now(),
                 })
             });
         let mut request = snapshot.to_request(req_body);
@@ -853,7 +861,7 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
                 entry: cache_entry,
                 stale_if_error,
                 request_headers: request.headers().clone(),
-                request_time: Instant::now(),
+                request_time: self.cache_now(),
             })
         });
         let finalized_cache_state =
@@ -1188,13 +1196,14 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
     ) -> ExecuteAction<M> {
         let cache_enabled = self.cache_enabled();
         if cache_enabled && let Some(value) = self.current_headers.get(AUTHORIZATION).cloned() {
+            let request_time = self.cache_now();
             hop.cache
                 .get_or_insert_with(|| {
                     Box::new(CacheHopState {
                         entry: None,
                         stale_if_error: None,
                         request_headers: HeaderMap::new(),
-                        request_time: Instant::now(),
+                        request_time,
                     })
                 })
                 .request_headers
@@ -1274,7 +1283,7 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
                     || cache_enabled)
                     .then(|| {
                         let (request_headers, request_time) = hop.cache.map_or_else(
-                            || (HeaderMap::new(), Instant::now()),
+                            || (HeaderMap::new(), self.cache_now()),
                             |cache| (cache.request_headers, cache.request_time),
                         );
                         Box::new(ResponseProcessing {

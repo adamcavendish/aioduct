@@ -2770,3 +2770,83 @@ fn action_name(action: &ExecuteAction) -> &'static str {
         ExecuteAction::Finish { result: Err(_), .. } => "Finish(Err)",
     }
 }
+
+#[test]
+fn execute_machine_cache_request_time_and_revalidation_follow_bound_runtime_clock() {
+    use crate::runtime::fake::FakeRuntime;
+
+    FakeRuntime::enter(|rt| {
+        let cache = HttpCache::new();
+        cache.bind_clock::<FakeRuntime>();
+
+        let mut core = empty_core();
+        core.cache = Some(cache.clone());
+        let uri = "http://origin.example/virtual-cache";
+
+        // 1. Fresh hop captures virtual request_time; storing after virtual delay
+        //    accounts for response_delay in the cached entry's initial Age.
+        let mut input = base_input(Method::GET, uri);
+        input.timeouts = AttemptTimeouts::for_runtime::<FakeRuntime>(None, None);
+        let mut machine = ExecuteMachine::new(&core, input, ExecuteMode::Send);
+        assert!(matches!(
+            machine.step(ExecuteEvent::Start),
+            ExecuteAction::Dispatch(_)
+        ));
+        rt.advance(Duration::from_secs(6));
+        let pending = match machine.step(ExecuteEvent::Dispatched(Ok(make_response(
+            StatusCode::OK,
+            &[("cache-control", "max-age=20"), ("etag", "\"v1\"")],
+            b"first-body",
+        )))) {
+            ExecuteAction::Finish {
+                result: Ok(pending),
+                ..
+            } => pending,
+            other => panic!("expected Finish(Ok), got {}", action_name(&other)),
+        };
+        let headers = pending.headers().clone();
+        let processing = pending.processing.expect("cache requires processing");
+        let _stored = core.store_cached_response::<crate::mode::SendMode>(
+            *processing,
+            StatusCode::OK,
+            &headers,
+            Bytes::from_static(b"first-body"),
+            None,
+        );
+
+        // Immediate lookup sees Age=6 from virtual response_delay.
+        let parsed_uri: Uri = uri.parse().unwrap();
+        let CacheLookup::Fresh(hit) = cache.lookup(&Method::GET, &parsed_uri, &HeaderMap::new())
+        else {
+            panic!("expected fresh cache entry");
+        };
+        assert_eq!(hit.into_http_response_with(|b| b).headers()["age"], "6");
+
+        // 2. Advance past max-age (6 + 14 = 20s) and verify 304 revalidation
+        //    also uses ExecuteMachine's virtual request_time for response_delay.
+        rt.advance(Duration::from_secs(14));
+        let mut reval_input = base_input(Method::GET, uri);
+        reval_input.timeouts = AttemptTimeouts::for_runtime::<FakeRuntime>(None, None);
+        let mut machine = ExecuteMachine::new(&core, reval_input, ExecuteMode::Send);
+        let dispatched = match machine.step(ExecuteEvent::Start) {
+            ExecuteAction::Dispatch(dispatched) => dispatched,
+            other => panic!("expected Dispatch, got {}", action_name(&other)),
+        };
+        assert_eq!(dispatched.request.headers()["if-none-match"], "\"v1\"");
+
+        rt.advance(Duration::from_secs(4));
+        let pending = match machine.step(ExecuteEvent::Dispatched(Ok(make_response(
+            StatusCode::NOT_MODIFIED,
+            &[("cache-control", "max-age=30"), ("etag", "\"v1\"")],
+            b"",
+        )))) {
+            ExecuteAction::Finish {
+                result: Ok(pending),
+                ..
+            } => pending,
+            other => panic!("expected Finish(Ok), got {}", action_name(&other)),
+        };
+        assert_eq!(pending.source, ResponseSource::CacheRevalidated);
+        assert_eq!(pending.headers()["age"], "4");
+    });
+}

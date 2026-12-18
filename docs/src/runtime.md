@@ -605,6 +605,6 @@ To add a new poll-based runtime:
 
 For a thread-local runtime, implement `RuntimeCompletion` (with `type Mode = LocalMode`) and `RuntimeLocal` instead, with a `ConnectorLocal` implementation.
 
-> **Clock-domain boundary**: Request/connect/read/write/pool/DNS deadlines, Happy Eyeballs timers, connection pool expiration/reaping, runtime-driven rate/bandwidth limiting, and monotonic protocol caches (`H2cProbeCache`, `AltSvcCache`, `HstsStore`) all run on the active `RuntimeCompletion` clock. RFC 9111 HTTP `Cache` / `Date` (`SystemTime`-anchored) and hyper's `KeepAliveTimer` remain intentionally wall-clock / `SystemTime`-based.
+> **Clock-domain boundary**: Request/connect/read/write/pool/DNS deadlines, Happy Eyeballs timers, connection pool expiration/reaping, runtime-driven rate/bandwidth limiting, TLS handshake duration tracking, and monotonic protocol caches (`H2cProbeCache`, `AltSvcCache`, `HstsStore`, and `HttpCache` monotonic `response_delay`, `resident_time`, `stale-*` windows, and `Age` accounting) all run on the active `RuntimeCompletion` clock. RFC 9111 calendar `Date` / `Expires` comparisons (`SystemTime`-anchored) and hyper's `KeepAliveTimer` remain intentionally wall-clock / `SystemTime`-based.
 
 See `src/runtime/tokio_rt.rs` for a reference `RuntimePoll` + `ConnectorSend` implementation.

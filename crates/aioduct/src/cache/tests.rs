@@ -620,6 +620,7 @@ fn test_cached_response_into_http_response() {
         body: Bytes::from("resp"),
         age: Duration::from_secs(42),
         captured_at: Instant::now(),
+        now: Instant::now,
         staleness: Duration::ZERO,
     };
     let resp = cached.into_http_response_with(|body| body);
@@ -922,6 +923,7 @@ fn test_poisoned_lock_put_is_noop() {
         headers: HeaderMap::new(),
         body: Bytes::from("data"),
         stored_at: Instant::now(),
+        clock: EntryClockMeta::wall_clock(),
         response_date: SystemTime::now(),
         max_age: Some(Duration::from_secs(60)),
         etag: None,
@@ -1435,6 +1437,7 @@ fn delta_seconds_overflow_and_age_arithmetic_saturate_safely() {
             headers: HeaderMap::new(),
             body: Bytes::from("max-age"),
             stored_at,
+            clock: EntryClockMeta::wall_clock(),
             response_date: SystemTime::now(),
             max_age: Some(max_secs),
             etag: Some("\"max\"".to_owned()),
@@ -2099,6 +2102,7 @@ fn into_http_response_overwrites_stale_age_header() {
         body: Bytes::from_static(b"ok"),
         age: Duration::from_secs(42),
         captured_at: Instant::now(),
+        now: Instant::now,
         staleness: Duration::ZERO,
     };
     let resp = cached.into_http_response_with(|body| body);
@@ -2117,6 +2121,7 @@ async fn into_http_response_send_and_local_modes_preserve_body_and_age() {
         body: Bytes::from_static(b"cached body"),
         age: Duration::from_secs(7),
         captured_at: Instant::now(),
+        now: Instant::now,
         staleness: Duration::ZERO,
     };
 
@@ -2131,4 +2136,340 @@ async fn into_http_response_send_and_local_modes_preserve_body_and_age() {
     assert_eq!(local_resp.headers()[AGE], "7");
     let local_bytes = local_resp.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(&local_bytes[..], b"cached body");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn virtual_clock_controls_freshness_stale_windows_age_and_response_delay() {
+    use crate::runtime::fake::FakeRuntime;
+
+    FakeRuntime::enter(|rt| {
+        // 1. Pre-populated entries stored on wall clock before `bind_clock`
+        //    (both via `HttpCache::store` and inserted directly into a `CacheStore`)
+        //    survive a large virtual-time offset and age strictly on `FakeRuntime`.
+        let store = InMemoryCacheStore::new(16);
+        let direct_uri: Uri = "http://example.com/direct-prepopulated".parse().unwrap();
+        store.put(
+            &Method::GET,
+            &direct_uri,
+            CacheEntry {
+                status: StatusCode::OK,
+                headers: HeaderMap::new(),
+                body: Bytes::from_static(b"direct-body"),
+                stored_at: Instant::now(),
+                clock: EntryClockMeta::wall_clock(),
+                response_date: SystemTime::now(),
+                max_age: Some(Duration::from_secs(60)),
+                etag: Some("\"direct-v1\"".to_owned()),
+                last_modified: None,
+                no_cache: false,
+                initial_age: Duration::ZERO,
+                stale_while_revalidate: None,
+                stale_if_error: None,
+                request_vary_headers: Vec::new(),
+            },
+        );
+
+        let cache = HttpCache::with_store(store);
+        let uri: Uri = "http://example.com/prepopulated".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            CACHE_CONTROL,
+            "max-age=60, stale-while-revalidate=20, stale-if-error=30"
+                .parse()
+                .unwrap(),
+        );
+        headers.insert(ETAG, "\"v1\"".parse().unwrap());
+        cache.store(
+            &Method::GET,
+            &uri,
+            StatusCode::OK,
+            &headers,
+            &Bytes::from_static(b"prepopulated"),
+            &HeaderMap::new(),
+        );
+
+        // Diverge virtual clock far ahead of wall clock before binding.
+        rt.advance(Duration::from_secs(600));
+
+        let client_clone = cache.clone();
+        client_clone.bind_clock::<FakeRuntime>();
+        // Binding the same runtime a second time is an idempotent no-op.
+        client_clone.bind_clock::<FakeRuntime>();
+
+        // Both original and cloned handles share the bound virtual clock.
+        rt.advance(Duration::from_secs(58));
+        for handle in [&cache, &client_clone] {
+            let CacheLookup::Fresh(cached) = handle.lookup(&Method::GET, &uri, &HeaderMap::new())
+            else {
+                panic!("expected fresh hit at 58s");
+            };
+            let resp = cached.into_http_response_with(|body| body);
+            assert_eq!(resp.headers()[AGE], "58");
+            assert!(matches!(
+                handle.lookup(&Method::GET, &direct_uri, &HeaderMap::new()),
+                CacheLookup::Fresh(_)
+            ));
+        }
+
+        // At 75s: direct entry is stale (max-age=60), while `uri` stays fresh
+        // inside its 20s stale-while-revalidate window (staleness 15s <= 20s).
+        rt.advance(Duration::from_secs(17));
+        assert!(matches!(
+            cache.lookup(&Method::GET, &direct_uri, &HeaderMap::new()),
+            CacheLookup::Stale { .. }
+        ));
+        let CacheLookup::Fresh(swr_hit) = cache.lookup(&Method::GET, &uri, &HeaderMap::new())
+        else {
+            panic!("expected stale-while-revalidate hit at 75s");
+        };
+        assert_eq!(swr_hit.into_http_response_with(|b| b).headers()[AGE], "75");
+
+        // At 85s: past SWR (25s stale > 20s), returns Stale with 30s stale-if-error.
+        rt.advance(Duration::from_secs(10));
+        let CacheLookup::Stale {
+            cached,
+            stale_if_error,
+            ..
+        } = cache.lookup(&Method::GET, &uri, &HeaderMap::new())
+        else {
+            panic!("expected stale entry at 85s");
+        };
+        let sie_window = stale_if_error.expect("stale-if-error duration");
+        assert_eq!(sie_window, Duration::from_secs(30));
+
+        // `within_stale_window` and `into_http_response_with` advance with FakeRuntime.
+        rt.advance(Duration::from_secs(4));
+        assert!(cached.within_stale_window(sie_window));
+        rt.advance(Duration::from_secs(2));
+        assert!(!cached.within_stale_window(sie_window));
+        let aged_resp = cached.into_http_response_with(|body| body);
+        assert_eq!(aged_resp.headers()[AGE], "91");
+
+        // 2. `response_delay` in `store_with_request_time` and `revalidate_with_request_time`
+        //    measures virtual elapsed time on the bound runtime clock.
+        let delay_uri: Uri = "http://example.com/response-delay".parse().unwrap();
+        let req_start = cache.now();
+        rt.advance(Duration::from_secs(7));
+        let mut delay_headers = HeaderMap::new();
+        delay_headers.insert(CACHE_CONTROL, "max-age=20".parse().unwrap());
+        delay_headers.insert(ETAG, "\"v2\"".parse().unwrap());
+        cache.store_with_request_time(
+            &Method::GET,
+            &delay_uri,
+            StatusCode::OK,
+            &delay_headers,
+            &Bytes::from_static(b"delayed"),
+            &HeaderMap::new(),
+            req_start,
+        );
+
+        let CacheLookup::Fresh(hit) = cache.lookup(&Method::GET, &delay_uri, &HeaderMap::new())
+        else {
+            panic!("expected fresh hit with initial response_delay=7s");
+        };
+        assert_eq!(hit.into_http_response_with(|b| b).headers()[AGE], "7");
+
+        rt.advance(Duration::from_secs(12));
+        assert!(matches!(
+            cache.lookup(&Method::GET, &delay_uri, &HeaderMap::new()),
+            CacheLookup::Fresh(_)
+        ));
+        rt.advance(Duration::from_secs(1));
+        let CacheLookup::Stale { cached, .. } =
+            cache.lookup(&Method::GET, &delay_uri, &HeaderMap::new())
+        else {
+            panic!("expected stale entry once response_delay + resident_time reaches 20s");
+        };
+
+        let reval_start = cache.now();
+        rt.advance(Duration::from_secs(4));
+        let mut not_modified = HeaderMap::new();
+        not_modified.insert(CACHE_CONTROL, "max-age=30".parse().unwrap());
+        not_modified.insert(ETAG, "\"v2\"".parse().unwrap());
+        let updated = cache.revalidate_with_request_time(
+            &Method::GET,
+            &delay_uri,
+            cached,
+            &not_modified,
+            &HeaderMap::new(),
+            reval_start,
+        );
+        rt.advance(Duration::from_secs(5));
+        let updated_resp = updated.into_http_response_with(|body| body);
+        assert_eq!(updated_resp.headers()[AGE], "9");
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn virtual_clock_handles_multi_hop_reanchoring_tiebreak_and_cross_runtime_shared_store() {
+    use std::sync::Arc;
+
+    use http::header::{ACCEPT_ENCODING, ACCEPT_LANGUAGE};
+
+    use crate::mode::SendMode;
+    use crate::runtime::RuntimeCompletion;
+    use crate::runtime::fake::{FakeClock, FakeSleep};
+
+    thread_local! {
+        static CLOCK_A: FakeClock = FakeClock::new();
+        static CLOCK_B: FakeClock = FakeClock::new();
+    }
+
+    struct ClockARuntime;
+    impl RuntimeCompletion for ClockARuntime {
+        type Mode = SendMode;
+        type Sleep = FakeSleep;
+
+        fn now() -> Instant {
+            CLOCK_A.with(FakeClock::now)
+        }
+        fn sleep(duration: Duration) -> Self::Sleep {
+            CLOCK_A.with(|c| c.sleep(duration))
+        }
+        fn sleep_until(deadline: Instant) -> Self::Sleep {
+            CLOCK_A.with(|c| c.sleep_until(deadline))
+        }
+        fn block_on<F: std::future::Future>(_future: F) -> Result<F::Output, crate::AioductError> {
+            unreachable!("test runtime does not use block_on")
+        }
+    }
+
+    struct ClockBRuntime;
+    impl RuntimeCompletion for ClockBRuntime {
+        type Mode = SendMode;
+        type Sleep = FakeSleep;
+
+        fn now() -> Instant {
+            CLOCK_B.with(FakeClock::now)
+        }
+        fn sleep(duration: Duration) -> Self::Sleep {
+            CLOCK_B.with(|c| c.sleep(duration))
+        }
+        fn sleep_until(deadline: Instant) -> Self::Sleep {
+            CLOCK_B.with(|c| c.sleep_until(deadline))
+        }
+        fn block_on<F: std::future::Future>(_future: F) -> Result<F::Output, crate::AioductError> {
+            unreachable!("test runtime does not use block_on")
+        }
+    }
+
+    struct SharedStore(Arc<InMemoryCacheStore>);
+
+    impl CacheStore for SharedStore {
+        fn get(&self, method: &Method, uri: &Uri) -> Vec<CacheEntry> {
+            self.0.get(method, uri)
+        }
+        fn put(&self, method: &Method, uri: &Uri, entry: CacheEntry) {
+            self.0.put(method, uri, entry);
+        }
+        fn remove(&self, method: &Method, uri: &Uri) {
+            self.0.remove(method, uri);
+        }
+        fn clear(&self) {
+            self.0.clear();
+        }
+        fn len(&self) -> usize {
+            self.0.len()
+        }
+    }
+
+    // 1. Multi-hop clock re-anchoring across two independent virtual clocks:
+    //    WallClock -> ClockA (+10s) -> ClockB (+15s) -> ClockA (+5s) = ~30s resident.
+    let cache = HttpCache::new();
+    let uri: Uri = "http://example.com/multi-hop".parse().unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert(CACHE_CONTROL, "max-age=100".parse().unwrap());
+    headers.insert(VARY, "Accept-Encoding".parse().unwrap());
+    let mut req_a = HeaderMap::new();
+    req_a.insert(ACCEPT_ENCODING, "gzip".parse().unwrap());
+    cache.store(
+        &Method::GET,
+        &uri,
+        StatusCode::OK,
+        &headers,
+        &Bytes::from_static(b"epoch-0"),
+        &req_a,
+    );
+
+    CLOCK_A.with(|c| c.advance(Duration::from_secs(500)));
+    cache.bind_clock::<ClockARuntime>();
+    CLOCK_A.with(|c| c.advance(Duration::from_secs(10)));
+
+    CLOCK_B.with(|c| c.advance(Duration::from_secs(100)));
+    cache.bind_clock::<ClockBRuntime>();
+    CLOCK_B.with(|c| c.advance(Duration::from_secs(15)));
+
+    // Returning to ClockA creates epoch 3 while preserving epoch 0..2 spans.
+    CLOCK_A.with(|c| c.advance(Duration::from_secs(200)));
+    cache.bind_clock::<ClockARuntime>();
+    CLOCK_A.with(|c| c.advance(Duration::from_secs(5)));
+
+    let CacheLookup::Fresh(hit) = cache.lookup(&Method::GET, &uri, &req_a) else {
+        panic!("expected fresh hit after multi-hop re-anchoring");
+    };
+    let age_secs: u64 = hit.into_http_response_with(|b| b).headers()[AGE]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        (30..=32).contains(&age_secs),
+        "expected ~30s accumulated across epochs, got {age_secs}s"
+    );
+
+    // 2. Cross-epoch recency tie-breaker prefers newer post-bind entry
+    //    over older pre-bind entry even with equal Date and matching Vary.
+    let mut headers_b = HeaderMap::new();
+    headers_b.insert(CACHE_CONTROL, "max-age=100".parse().unwrap());
+    headers_b.insert(VARY, "Accept-Encoding, Accept-Language".parse().unwrap());
+    let mut req_both = HeaderMap::new();
+    req_both.insert(ACCEPT_ENCODING, "gzip".parse().unwrap());
+    req_both.insert(ACCEPT_LANGUAGE, "en".parse().unwrap());
+    cache.store(
+        &Method::GET,
+        &uri,
+        StatusCode::OK,
+        &headers_b,
+        &Bytes::from_static(b"epoch-3"),
+        &req_both,
+    );
+    let CacheLookup::Fresh(chosen) = cache.lookup(&Method::GET, &uri, &req_both) else {
+        panic!("expected fresh match across variants");
+    };
+    assert_eq!(chosen.body, Bytes::from_static(b"epoch-3"));
+
+    // 3. Two independent `HttpCache` instances bound to different runtimes
+    //    sharing one custom `CacheStore` stay coherent without mixing clocks.
+    let backing = Arc::new(InMemoryCacheStore::new(16));
+    let cache_a = HttpCache::with_store(SharedStore(backing.clone()));
+    let cache_b = HttpCache::with_store(SharedStore(backing));
+    cache_a.bind_clock::<ClockARuntime>();
+    cache_b.bind_clock::<ClockBRuntime>();
+
+    let shared_uri: Uri = "http://example.com/shared-store".parse().unwrap();
+    let mut shared_headers = HeaderMap::new();
+    shared_headers.insert(CACHE_CONTROL, "max-age=60".parse().unwrap());
+    cache_a.store(
+        &Method::GET,
+        &shared_uri,
+        StatusCode::OK,
+        &shared_headers,
+        &Bytes::from_static(b"from-a"),
+        &HeaderMap::new(),
+    );
+
+    // Advance ClockB far ahead while ClockA advances 25s: lookup via `cache_b`
+    // must measure the entry on ClockA (25s), not mix ClockB's +999s offset.
+    CLOCK_B.with(|c| c.advance(Duration::from_secs(999)));
+    CLOCK_A.with(|c| c.advance(Duration::from_secs(25)));
+    let CacheLookup::Fresh(cross_hit) =
+        cache_b.lookup(&Method::GET, &shared_uri, &HeaderMap::new())
+    else {
+        panic!("expected fresh hit from shared store across runtimes");
+    };
+    CLOCK_A.with(|c| c.advance(Duration::from_secs(3)));
+    let resp = cross_hit.into_http_response_with(|b| b);
+    assert_eq!(resp.headers()[AGE], "28");
 }

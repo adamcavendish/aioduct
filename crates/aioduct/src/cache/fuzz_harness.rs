@@ -1,4 +1,4 @@
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use http::{HeaderMap, Method, StatusCode, Uri};
@@ -195,7 +195,7 @@ impl FuzzHttpCache {
             headers,
             body,
             request_headers,
-            Instant::now(),
+            self.inner.now(),
         );
     }
 
@@ -214,7 +214,7 @@ impl FuzzHttpCache {
                 cached.inner,
                 not_modified_headers,
                 request_headers,
-                Instant::now(),
+                self.inner.now(),
             ),
         }
     }
