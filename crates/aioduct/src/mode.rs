@@ -898,7 +898,7 @@ pub(crate) mod sealed {
             download: crate::chunk_download::ChunkDownload<R, C, O, Self, P>,
             out: &mut Vec<u8>,
         ) -> impl std::future::Future<Output = Result<u64, AioductError>> {
-            download.download_into_send_inner(out)
+            download.download_into_inner(out)
         }
 
         #[inline]
@@ -907,7 +907,7 @@ pub(crate) mod sealed {
         ) -> impl std::future::Future<
             Output = Result<crate::chunk_download::ChunkDownloadResult, AioductError>,
         > {
-            download.download_send_inner()
+            download.download_inner()
         }
     }
 
@@ -925,7 +925,7 @@ pub(crate) mod sealed {
             download: crate::chunk_download::ChunkDownload<R, C, O, Self, P>,
             out: &mut Vec<u8>,
         ) -> impl std::future::Future<Output = Result<u64, AioductError>> {
-            download.download_into_local_inner(out)
+            download.download_into_inner(out)
         }
 
         #[inline]
@@ -934,7 +934,7 @@ pub(crate) mod sealed {
         ) -> impl std::future::Future<
             Output = Result<crate::chunk_download::ChunkDownloadResult, AioductError>,
         > {
-            download.download_local_inner()
+            download.download_inner()
         }
     }
 

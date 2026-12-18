@@ -16,18 +16,17 @@ use parking_lot::Mutex;
 
 use self::driver::{Driver, Lookup};
 use super::resolve::check_direct;
-use super::{DispatchDeadline, HttpEngineCore, HttpEngineLocal, HttpEngineSend};
-use crate::body::{BoxBodyLocal, BoxBodySend};
+use super::{DispatchDeadline, HttpEngine, HttpEngineCore};
 #[cfg(any(test, all(feature = "http3", feature = "rustls")))]
 use crate::endpoint_discovery::membership::Member;
 use crate::endpoint_discovery::membership::{Membership, NextRefresh, RoundId, Schedule};
-use crate::pool::{MemberPublisher, PoolKey, PoolOrigin, ProtocolHint};
+use crate::mode::{ExecutionMode, LocalMode, SendMode};
+use crate::pool::{ConnectionPool, MemberPublisher, PoolKey, PoolOrigin, ProtocolHint};
 use crate::proxy::{ProxyChain, ProxyDispatchRoute, ProxySettings};
 use crate::runtime::executor::Session;
 use crate::runtime::time::SleepUntil;
 use crate::runtime::{
-    EndpointAnswer, EndpointAnswers, EndpointPlan, LocalEndpointAnswers, Resolve,
-    RuntimeCompletion, RuntimeLocal, RuntimePoll,
+    EndpointAnswer, EndpointPlan, Resolve, RuntimeCompletion, RuntimeLocal, RuntimePoll,
 };
 use crate::timeout::race_deadline;
 use crate::{
@@ -341,29 +340,47 @@ impl<B: 'static> HttpEngineCore<B> {
     }
 }
 
-impl<R: RuntimePoll, C, O> HttpEngineSend<R, C, O> {
-    pub(crate) async fn discover(
-        &self,
-        uri: &Uri,
-        deadline: DispatchDeadline,
-    ) -> Result<Option<Activity<BoxBodySend, EndpointAnswers>>, AioductError> {
-        self.core
-            .discover::<R, _>(self.discovery.as_deref(), uri, deadline, |driver| {
-                R::spawn_send(driver.run::<R>(self.core.pool.discovery_activity()));
-            })
-            .await
+/// Mode-specific driver spawning seam for [`HttpEngine::discover`].
+pub(crate) trait DiscoverMode<R: RuntimeCompletion>: ExecutionMode {
+    fn spawn_driver(
+        driver: Driver<Self::BoxBody, Self::DiscoveryAnswers>,
+        pool: &ConnectionPool<Self::BoxBody>,
+    );
+}
+
+impl<R: RuntimePoll> DiscoverMode<R> for SendMode {
+    #[inline]
+    fn spawn_driver(
+        driver: Driver<Self::BoxBody, Self::DiscoveryAnswers>,
+        pool: &ConnectionPool<Self::BoxBody>,
+    ) {
+        R::spawn_send(driver.run::<R>(pool.discovery_activity()));
     }
 }
 
-impl<R: RuntimeLocal, C, O> HttpEngineLocal<R, C, O> {
+impl<R: RuntimeLocal> DiscoverMode<R> for LocalMode {
+    #[inline]
+    fn spawn_driver(
+        driver: Driver<Self::BoxBody, Self::DiscoveryAnswers>,
+        pool: &ConnectionPool<Self::BoxBody>,
+    ) {
+        R::spawn_local(driver.run::<R>(pool.discovery_activity()));
+    }
+}
+
+impl<R, C, O, M: ExecutionMode> HttpEngine<R, C, O, M> {
     pub(crate) async fn discover(
         &self,
         uri: &Uri,
         deadline: DispatchDeadline,
-    ) -> Result<Option<Activity<BoxBodyLocal, LocalEndpointAnswers>>, AioductError> {
+    ) -> Result<Option<Activity<M::BoxBody, M::DiscoveryAnswers>>, AioductError>
+    where
+        R: RuntimeCompletion,
+        M: DiscoverMode<R>,
+    {
         self.core
             .discover::<R, _>(self.discovery.as_deref(), uri, deadline, |driver| {
-                R::spawn_local(driver.run::<R>(self.core.pool.discovery_activity()));
+                M::spawn_driver(driver, &self.core.pool);
             })
             .await
     }
@@ -371,3 +388,84 @@ impl<R: RuntimeLocal, C, O> HttpEngineLocal<R, C, O> {
 
 #[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
 mod tests;
+
+#[cfg(test)]
+mod mode_tests {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::rc::Rc;
+
+    use crate::client::builder::BuildEngineMode;
+    use crate::client::{AttemptTimeouts, HttpEngineBuilder};
+    use crate::observer::{NoopObserver, Observer};
+    use crate::runtime::fake::{FakeHandle, FakeLocalRuntime, FakeRuntime};
+
+    use super::*;
+
+    #[test]
+    fn discover_future_is_send_for_generic_send_runtime() {
+        fn assert_send<T: Send>(_: T) {}
+        fn check<R: RuntimePoll, C: Sync, O: Observer>(
+            engine: &HttpEngine<R, C, O, SendMode>,
+            uri: &Uri,
+        ) {
+            assert_send(engine.discover(uri, DispatchDeadline::default()));
+        }
+
+        let engine = HttpEngineBuilder::<FakeRuntime, (), NoopObserver, SendMode>::new(())
+            .build_inner()
+            .unwrap();
+        let uri = Uri::from_static("http://discover-send.test/");
+        check(&engine, &uri);
+    }
+
+    #[test]
+    fn discover_dual_mode_parity_with_fake_runtimes() {
+        fn verify<R, C, M>(rt: &FakeHandle, connector: C)
+        where
+            R: RuntimeCompletion,
+            C: Clone,
+            M: BuildEngineMode<R> + DiscoverMode<R>,
+        {
+            let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 77)), 80);
+            let uri = Uri::from_static("http://discover-dual.test/");
+            let deadline = AttemptTimeouts::for_runtime::<R>(None, None).request_deadline();
+
+            let disabled = HttpEngineBuilder::<R, C, NoopObserver, M>::new(connector.clone())
+                .resolve("discover-dual.test", addr)
+                .build_inner()
+                .unwrap();
+            assert!(
+                rt.block_on(disabled.discover(&uri, deadline))
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(rt.elapsed().is_zero());
+            assert_eq!(rt.spawned_count(), 0);
+
+            let enabled = HttpEngineBuilder::<R, C, NoopObserver, M>::new(connector)
+                .resolve("discover-dual.test", addr)
+                .client_side_load_balancing(ClientSideLoadBalancingConfig::default())
+                .build_inner()
+                .unwrap();
+            let activity = rt
+                .block_on(enabled.discover(&uri, deadline))
+                .unwrap()
+                .expect("expected Some(Activity) when client-side load balancing is enabled");
+            assert!(rt.elapsed().is_zero());
+            assert_eq!(rt.spawned_count(), 1);
+            let members: Vec<SocketAddr> =
+                activity.with_members(|iter| iter.map(|m| m.address).collect());
+            assert_eq!(members, vec![addr]);
+
+            drop(activity);
+            drop(enabled);
+            rt.run_until_stalled();
+            assert_eq!(rt.pending_tasks(), 0);
+        }
+
+        FakeRuntime::enter(|rt| verify::<FakeRuntime, (), SendMode>(rt, ()));
+        FakeLocalRuntime::enter(|rt| {
+            verify::<FakeLocalRuntime, Rc<()>, LocalMode>(rt, Rc::new(()))
+        });
+    }
+}

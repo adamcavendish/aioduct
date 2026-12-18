@@ -20,6 +20,7 @@ use crate::retry::RetryConfig;
 
 use retry_machine::EffectiveRequestOptions;
 
+pub(crate) use driver::RequestMode;
 pub(crate) use engine_ref::EngineRef;
 
 fn generate_websocket_key() -> String {

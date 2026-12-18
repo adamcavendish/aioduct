@@ -24,7 +24,7 @@ use crate::{
 // bound individual waits, never the shared resolver or its other callers.
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub(super) struct Driver<B, S: AnswerStream> {
+pub(crate) struct Driver<B, S: AnswerStream> {
     origin: Arc<Origin<B, S>>,
     session: Session,
     stopped: bool,
