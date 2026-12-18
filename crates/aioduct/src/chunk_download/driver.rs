@@ -1,7 +1,7 @@
 use std::future::Future;
 use std::marker::PhantomData;
 use std::pin::Pin;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -20,7 +20,13 @@ use crate::retry::RetryConfig;
 use crate::runtime::{ConnectorLocal, ConnectorSend, RuntimeLocal, RuntimePoll};
 
 use super::engine::{DownloadTransport, GetOptions, run_download_into};
-use super::{ChunkDownload, ChunkDownloadResult, ChunkEngineProvider};
+use super::parallel::{
+    run_download_chunks_local, run_download_chunks_send, run_download_to_sink_local,
+    run_download_to_sink_send,
+};
+use super::{
+    ChunkDownload, ChunkDownloadResult, ChunkEngineProvider, ChunkSink, ChunkedDownloadResult,
+};
 
 type EngineTypeMarker<R, C, O> = PhantomData<fn() -> (R, C, O)>;
 
@@ -247,20 +253,61 @@ where
     P: ChunkEngineProvider<R, C, O, SendMode> + Send + Sync,
     P::Lease: Send + 'static,
 {
-    pub(crate) async fn download_into_send_inner(
+    #[inline(never)]
+    pub(crate) fn download_into_send_inner(
         self,
         out: &mut Vec<u8>,
-    ) -> Result<u64, AioductError> {
-        let transport = SendTransport::new(self.provider);
-        run_download_into(&transport, &self.url, &self.config, out).await
+    ) -> impl Future<Output = Result<u64, AioductError>> {
+        Box::pin(async move {
+            let transport = SendTransport::new(self.provider);
+            run_download_into(&transport, &self.url, &self.config, out).await
+        })
     }
 
-    pub(crate) async fn download_send_inner(self) -> Result<ChunkDownloadResult, AioductError> {
-        let mut buf = Vec::new();
-        let total_size = self.download_into_send_inner(&mut buf).await?;
-        Ok(ChunkDownloadResult {
-            total_size,
-            data: Bytes::from(buf),
+    #[inline(never)]
+    pub(crate) fn download_send_inner(
+        self,
+    ) -> impl Future<Output = Result<ChunkDownloadResult, AioductError>> {
+        Box::pin(async move {
+            let mut buf = Vec::new();
+            let total_size = self.download_into_send_inner(&mut buf).await?;
+            Ok(ChunkDownloadResult {
+                total_size,
+                data: Bytes::from(buf),
+            })
+        })
+    }
+}
+
+impl<R, C, O, P> ChunkDownload<R, C, O, SendMode, P>
+where
+    R: RuntimePoll,
+    C: ConnectorSend,
+    O: Observer,
+    P: ChunkEngineProvider<R, C, O, SendMode> + Send + Sync + 'static,
+    P::Lease: Send + 'static,
+{
+    #[inline(never)]
+    pub(crate) fn download_chunks_send_inner(
+        self,
+    ) -> impl Future<Output = Result<ChunkedDownloadResult, AioductError>> + Send {
+        Box::pin(async move {
+            let transport = Arc::new(SendTransport::new(self.provider));
+            run_download_chunks_send::<R, _>(transport, self.url, self.config).await
+        })
+    }
+
+    #[inline(never)]
+    pub(crate) fn download_to_sink_send_inner<S>(
+        self,
+        sink: S,
+    ) -> impl Future<Output = Result<u64, AioductError>> + Send
+    where
+        S: ChunkSink + Send + Sync + 'static,
+    {
+        Box::pin(async move {
+            let transport = Arc::new(SendTransport::new(self.provider));
+            run_download_to_sink_send::<R, _, _>(transport, self.url, self.config, sink).await
         })
     }
 }
@@ -366,26 +413,59 @@ where
     P: ChunkEngineProvider<R, C, O, LocalMode>,
     P::Lease: 'static,
 {
-    pub(crate) async fn download_into_local_inner(
+    #[inline(never)]
+    pub(crate) fn download_into_local_inner(
         self,
         out: &mut Vec<u8>,
-    ) -> Result<u64, AioductError> {
-        let transport = LocalTransport::new(self.provider);
-        run_download_into(&transport, &self.url, &self.config, out).await
+    ) -> impl Future<Output = Result<u64, AioductError>> {
+        Box::pin(async move {
+            let transport = LocalTransport::new(self.provider);
+            run_download_into(&transport, &self.url, &self.config, out).await
+        })
     }
 
-    pub(crate) async fn download_local_inner(self) -> Result<ChunkDownloadResult, AioductError> {
-        let mut buf = Vec::new();
-        let total_size = self.download_into_local_inner(&mut buf).await?;
-        Ok(ChunkDownloadResult {
-            total_size,
-            data: Bytes::from(buf),
+    #[inline(never)]
+    pub(crate) fn download_local_inner(
+        self,
+    ) -> impl Future<Output = Result<ChunkDownloadResult, AioductError>> {
+        Box::pin(async move {
+            let mut buf = Vec::new();
+            let total_size = self.download_into_local_inner(&mut buf).await?;
+            Ok(ChunkDownloadResult {
+                total_size,
+                data: Bytes::from(buf),
+            })
+        })
+    }
+
+    #[inline(never)]
+    pub(crate) fn download_chunks_local_inner(
+        self,
+    ) -> impl Future<Output = Result<ChunkedDownloadResult, AioductError>> {
+        Box::pin(async move {
+            let transport = LocalTransport::new(self.provider);
+            run_download_chunks_local(&transport, &self.url, &self.config).await
+        })
+    }
+
+    #[inline(never)]
+    pub(crate) fn download_to_sink_local_inner<S>(
+        self,
+        sink: S,
+    ) -> impl Future<Output = Result<u64, AioductError>>
+    where
+        S: ChunkSink,
+    {
+        Box::pin(async move {
+            let transport = LocalTransport::new(self.provider);
+            run_download_to_sink_local(&transport, &self.url, &self.config, sink).await
         })
     }
 }
 
 #[cfg(all(test, feature = "tokio"))]
 mod tests_send {
+    use std::mem::size_of_val;
     use std::ops::Deref;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -450,17 +530,52 @@ mod tests_send {
 
     #[test]
     fn download_and_download_into_futures_are_send_even_for_generic_runtime() {
+        struct NoopSink;
+        impl ChunkSink for NoopSink {
+            fn write_at(&self, _offset: u64, _data: Bytes) -> Result<(), AioductError> {
+                Ok(())
+            }
+        }
+
         fn assert_send<T: Send>(_: T) {}
         fn assert_generic_send<R: RuntimePoll, C: ConnectorSend, O: Observer>(
             client: HttpEngineSend<R, C, O>,
             buf: &mut Vec<u8>,
         ) {
-            assert_send(client.chunk_download("http://example.com/file").download());
-            assert_send(
-                client
-                    .chunk_download("http://example.com/file")
-                    .download_into(buf),
+            let dl_fut = client.chunk_download("http://example.com/file").download();
+            assert!(
+                size_of_val(&dl_fut) <= 64,
+                "download future must stay boxed and compact on caller stacks: {} bytes",
+                size_of_val(&dl_fut)
             );
+            assert_send(dl_fut);
+            let dl_into_fut = client
+                .chunk_download("http://example.com/file")
+                .download_into(buf);
+            assert!(
+                size_of_val(&dl_into_fut) <= 64,
+                "download_into future must stay boxed and compact on caller stacks: {} bytes",
+                size_of_val(&dl_into_fut)
+            );
+            assert_send(dl_into_fut);
+            let chunks_fut = client
+                .chunk_download("http://example.com/file")
+                .download_chunks();
+            assert!(
+                size_of_val(&chunks_fut) <= 64,
+                "download_chunks future must stay boxed and compact on caller stacks: {} bytes",
+                size_of_val(&chunks_fut)
+            );
+            assert_send(chunks_fut);
+            let sink_fut = client
+                .chunk_download("http://example.com/file")
+                .download_to_sink(NoopSink);
+            assert!(
+                size_of_val(&sink_fut) <= 64,
+                "download_to_sink future must stay boxed and compact on caller stacks: {} bytes",
+                size_of_val(&sink_fut)
+            );
+            assert_send(sink_fut);
             let fwd_req = http::Request::new(http_body_util::Empty::<Bytes>::new());
             assert_send(client.forward(fwd_req).send());
         }
@@ -589,6 +704,8 @@ mod tests_send {
 
 #[cfg(all(test, feature = "compio"))]
 mod tests_local {
+    use std::mem::size_of_val;
+
     use crate::client::HttpEngineLocal;
     use crate::runtime::compio_rt::{CompioRuntime, TcpConnector};
 
@@ -646,5 +763,45 @@ mod tests_local {
         assert_eq!(dl.config.max_bytes, None);
         assert_eq!(dl.config.validator, Validator::Strong);
         assert!(!dl.config.no_decompression);
+
+        struct NoopSink;
+        impl ChunkSink for NoopSink {
+            fn write_at(&self, _offset: u64, _data: Bytes) -> Result<(), AioductError> {
+                Ok(())
+            }
+        }
+        let dl_fut = client
+            .chunk_download("http://example.com/file.bin")
+            .download();
+        assert!(
+            size_of_val(&dl_fut) <= 64,
+            "local download future must stay compact: {} bytes",
+            size_of_val(&dl_fut)
+        );
+        let mut buf = Vec::new();
+        let dl_into_fut = client
+            .chunk_download("http://example.com/file.bin")
+            .download_into(&mut buf);
+        assert!(
+            size_of_val(&dl_into_fut) <= 64,
+            "local download_into future must stay compact: {} bytes",
+            size_of_val(&dl_into_fut)
+        );
+        let chunks_fut = client
+            .chunk_download("http://example.com/file.bin")
+            .download_chunks();
+        assert!(
+            size_of_val(&chunks_fut) <= 64,
+            "local download_chunks future must stay compact: {} bytes",
+            size_of_val(&chunks_fut)
+        );
+        let sink_fut = client
+            .chunk_download("http://example.com/file.bin")
+            .download_to_sink(NoopSink);
+        assert!(
+            size_of_val(&sink_fut) <= 64,
+            "local download_to_sink future must stay compact: {} bytes",
+            size_of_val(&sink_fut)
+        );
     }
 }

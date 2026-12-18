@@ -1,6 +1,6 @@
 # Parallel Chunk Download
 
-aioduct downloads large files with concurrent HTTP `Range` requests. Each part writes directly into one preallocated payload buffer. Scheduling state scales with concurrency, and decompression uses additional buffer space. Dropping the download future cancels all active parts.
+aioduct downloads large files with concurrent HTTP `Range` requests. `.download()` and `.download_into()` write each part directly into one preallocated payload buffer, while `.download_chunks()` and `.download_to_sink()` scale across runtime worker threads without single-buffer zero-fill or reassembly copies. Scheduling state scales with concurrency, and decompression uses additional buffer space. Dropping the download future cancels active parts.
 
 ## Basic Usage
 
@@ -47,6 +47,13 @@ async fn main() -> Result<(), aioduct::AioductError> {
     Ok(())
 }
 ```
+
+### Multi-core zero-reassembly downloads
+
+For multi-gigabyte transfers where single-buffer zero-fill and reassembly would bottleneck one CPU core, use `.download_chunks()` or `.download_to_sink(sink)`:
+
+- **`.download_chunks()`** spawns up to `concurrency` worker tasks across runtime worker threads (on `SendMode`) so each chunk allocates and fills its own buffer in parallel and returns ordered `DownloadedChunk { offset, data }` entries in `ChunkedDownloadResult` without a single-core copy pass.
+- **`.download_to_sink(sink)`** delivers received frames directly to `ChunkSink::write_at(offset, data)` on worker threads (on `SendMode`, or concurrently on the local executor on `LocalMode` without `Send`/`Sync` bounds on `sink`) with O(`concurrency`) memory overhead and no whole-object buffer. Returning an error from the sink aborts immediately without retrying the HTTP request. If decompression is enabled and the origin serves a decodable compressed representation (`Content-Encoding`), `.download_to_sink` falls back to a single decoded `GET` streamed from offset `0`.
 
 ## How It Works
 
@@ -97,12 +104,14 @@ Available on `ChunkDownload` across both `SendMode` (`tokio`, `smol`) and `Local
 | `.no_decompression()` | disabled | Skip post-reassembly and fallback `GET` decompression and return raw transfer bytes |
 | `.download()` | — | Download into a fresh buffer and return `ChunkDownloadResult` |
 | `.download_into(&mut Vec<u8>)` | — | Append downloaded bytes into a caller-owned buffer and return appended byte count |
+| `.download_chunks()` | — | Fetch parts across parallel workers and return ordered `ChunkedDownloadResult` chunks without single-buffer reassembly |
+| `.download_to_sink(ChunkSink)` | — | Deliver received frames directly to `ChunkSink::write_at(offset, data)` on parallel workers with O(`concurrency`) memory overhead |
 
 The last call to `.chunks(n)` or `.chunk_bytes(size)` selects the sizing mode. The selected value and any explicit concurrency must be positive. For example, `.chunks(0).chunk_bytes(4096)` uses 4 KiB parts. A byte limit of `.max_bytes(0)` is valid and allows only empty downloads.
 
 ## Errors
 
-- `AioductError::ZeroLimit { field }` — the final `chunks`, `chunk_bytes` or `concurrency` value was zero. Both download methods reject it before sending a request or modifying the output buffer.
+- `AioductError::ZeroLimit { field }` — the final `chunks`, `chunk_bytes` or `concurrency` value was zero. All four terminal download methods reject it before sending a request, calling `ChunkSink::prepare`, or modifying the output buffer.
 - `AioductError::DownloadTooLarge { limit_bytes, actual_bytes }` (`err.is_download_too_large()`) — download exceeded `.max_bytes(limit)`.
 - `AioductError::Redirect` — a `206` targets a different final URI than the probe.
 - `AioductError::ValidatorMismatch { expected, actual }` (`err.is_validator_mismatch()`) — a `206` part returned a mismatched validator or omitted the expected strong `ETag`.

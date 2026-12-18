@@ -25,6 +25,76 @@ use super::{
 
 const MAX_INITIAL_FALLBACK_RESERVE: usize = 64 * 1024;
 
+/// Distinguishes network/protocol body failures (eligible for per-part retry)
+/// from destination sink failures (which must abort immediately without retry).
+pub(super) enum StreamError {
+    Body(AioductError),
+    Sink(AioductError),
+}
+
+/// Destination for a complete `200`/`203` response streamed frame by frame.
+pub(super) trait FullResponseWriter {
+    fn on_start(&mut self, content_length: Option<u64>, url: &Uri) -> Result<(), StreamError>;
+    fn on_frame(&mut self, offset: u64, data: Bytes, url: &Uri) -> Result<(), StreamError>;
+}
+
+struct VecFullResponseWriter<'a>(&'a mut Vec<u8>);
+
+impl FullResponseWriter for VecFullResponseWriter<'_> {
+    fn on_start(&mut self, content_length: Option<u64>, url: &Uri) -> Result<(), StreamError> {
+        if let Some(len) = content_length {
+            let reserve = usize::try_from(len)
+                .unwrap_or(MAX_INITIAL_FALLBACK_RESERVE)
+                .min(MAX_INITIAL_FALLBACK_RESERVE);
+            self.0.try_reserve(reserve).map_err(|e| {
+                StreamError::Sink(AioductError::Other(Box::new(e)).with_url(url.clone()))
+            })?;
+        }
+        Ok(())
+    }
+
+    fn on_frame(&mut self, _offset: u64, data: Bytes, url: &Uri) -> Result<(), StreamError> {
+        self.0.try_reserve(data.len()).map_err(|e| {
+            StreamError::Sink(AioductError::Other(Box::new(e)).with_url(url.clone()))
+        })?;
+        self.0.extend_from_slice(&data);
+        Ok(())
+    }
+}
+
+/// Destination for a single logical range part's bytes.
+pub(super) trait PartWriter {
+    /// Called immediately before streaming a subrange starting at `part_written`
+    /// bytes into the part, allowing buffered writers to discard partial bytes
+    /// from an aborted prior attempt.
+    fn on_subrange_start(&mut self, _part_written: u64) {}
+
+    /// Accept one data frame at `part_offset` bytes from the start of this part
+    /// and `object_offset` bytes from the start of the representation.
+    fn write_frame(
+        &mut self,
+        part_offset: u64,
+        object_offset: u64,
+        data: Bytes,
+    ) -> Result<(), AioductError>;
+}
+
+struct SlicePartWriter<'a>(&'a mut [u8]);
+
+impl PartWriter for SlicePartWriter<'_> {
+    fn write_frame(
+        &mut self,
+        part_offset: u64,
+        _object_offset: u64,
+        data: Bytes,
+    ) -> Result<(), AioductError> {
+        let start = part_offset as usize;
+        let end = start + data.len();
+        self.0[start..end].copy_from_slice(&data);
+        Ok(())
+    }
+}
+
 /// Request options passed to [`DownloadTransport::send_get`].
 pub(super) struct GetOptions {
     pub(super) range: Option<HeaderValue>,
@@ -102,7 +172,7 @@ impl Drop for OutputGuard<'_> {
 //# beyond those required because the client already has a prior response
 //# containing those header fields.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum OmittedEncodingPolicy {
+pub(super) enum OmittedEncodingPolicy {
     /// Prior probe already established `Content-Encoding` and `If-Range` was
     /// sent, so an omitted `Content-Encoding` on a `206` inherits the probe's
     /// encoding list.
@@ -121,14 +191,28 @@ impl OmittedEncodingPolicy {
     }
 }
 
-struct PartPolicy<'a> {
-    probe_url: &'a Uri,
-    validator: &'a SelectedValidator,
-    probe_encodings: Option<&'a [String]>,
-    omitted_encoding: OmittedEncodingPolicy,
+/// How `fetch_part_with` should react when a `206` part carries a decodable
+/// `Content-Encoding` while no encoding was established by the probe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EncodedPartPolicy {
+    /// Stream raw encoded bytes into the part writer (used when reassembling
+    /// into memory for post-assembly decompression or when decompression is
+    /// disabled).
+    StreamRaw,
+    /// Abort before writing raw compressed frames to the writer and signal a
+    /// decoded single-`GET` fallback.
+    FallbackDecodedGet,
 }
 
-struct InitialPartResponse<B> {
+pub(super) struct PartPolicy<'a> {
+    pub(super) probe_url: &'a Uri,
+    pub(super) validator: &'a SelectedValidator,
+    pub(super) probe_encodings: Option<&'a [String]>,
+    pub(super) omitted_encoding: OmittedEncodingPolicy,
+    pub(super) encoded_part: EncodedPartPolicy,
+}
+
+pub(super) struct InitialPartResponse<B> {
     resp: Response<B>,
     sub_len: u64,
     encodings: Vec<String>,
@@ -141,22 +225,41 @@ struct PartTask<'buf, B> {
     initial_response: Option<InitialPartResponse<B>>,
 }
 
-struct RangedPlan<B> {
-    probe_url: Uri,
-    total_size: u64,
-    validator: SelectedValidator,
-    initial_encodings: Option<Vec<String>>,
-    omitted_encoding: OmittedEncodingPolicy,
-    initial_part0: Option<InitialPartResponse<B>>,
+pub(super) struct RangedPlan<B> {
+    pub(super) probe_url: Uri,
+    pub(super) total_size: u64,
+    pub(super) validator: SelectedValidator,
+    pub(super) initial_encodings: Option<Vec<String>>,
+    pub(super) omitted_encoding: OmittedEncodingPolicy,
+    pub(super) initial_part0: Option<InitialPartResponse<B>>,
 }
 
-enum PartOutcome<B> {
+pub(super) enum ProbeDecision<B> {
+    Empty,
+    FallbackGet {
+        initial: Option<Box<Response<B>>>,
+        attempt: u32,
+    },
+    SinglePart206 {
+        resp: Box<Response<B>>,
+        probe_url: Uri,
+        total_size: u64,
+        encodings: Vec<String>,
+        attempt: u32,
+    },
+    Ranged(Box<RangedPlan<B>>),
+}
+
+pub(super) enum PartOutcome<B> {
     Completed {
         encodings: Vec<String>,
     },
     FullReplacement {
         resp: Box<Response<B>>,
         attempt: u32,
+    },
+    FallbackCompressed {
+        encodings: Vec<String>,
     },
 }
 
@@ -168,12 +271,13 @@ enum RangedOutcome<B> {
         resp: Box<Response<B>>,
         attempt: u32,
     },
+    FallbackCompressed,
 }
 
-struct DownloadCtx<'a, T> {
-    transport: &'a T,
-    url: &'a str,
-    config: &'a DownloadConfig,
+pub(super) struct DownloadCtx<'a, T> {
+    pub(super) transport: &'a T,
+    pub(super) url: &'a str,
+    pub(super) config: &'a DownloadConfig,
 }
 
 fn attach_url_if_valid(err: AioductError, url: &str) -> AioductError {
@@ -185,7 +289,7 @@ fn attach_url_if_valid(err: AioductError, url: &str) -> AioductError {
 
 /// Whether `status` represents a complete representation response to `GET`
 /// (RFC 9110 §§15.3.1, 15.3.4; explicitly excludes `206 Partial Content`).
-fn is_complete_representation_status(status: StatusCode) -> bool {
+pub(super) fn is_complete_representation_status(status: StatusCode) -> bool {
     matches!(
         status,
         StatusCode::OK | StatusCode::NON_AUTHORITATIVE_INFORMATION
@@ -194,7 +298,7 @@ fn is_complete_representation_status(status: StatusCode) -> bool {
 
 /// Reconcile a `206` part's `Content-Encoding` list against the expected
 /// representation encodings (RFC 9110 §§8.4, 15.3.7).
-fn reconcile_part_encodings(
+pub(super) fn reconcile_part_encodings(
     agreed: &mut Option<Vec<String>>,
     observed: Vec<String>,
     policy: OmittedEncodingPolicy,
@@ -237,7 +341,11 @@ impl<T: DownloadTransport> DownloadCtx<'_, T> {
             .or_else(|| self.transport.default_retry())
     }
 
-    async fn retry_body(&self, err: AioductError, attempt: &mut u32) -> Result<(), AioductError> {
+    pub(super) async fn retry_body(
+        &self,
+        err: AioductError,
+        attempt: &mut u32,
+    ) -> Result<(), AioductError> {
         let Some(cfg) = self.effective_retry() else {
             return Err(err);
         };
@@ -260,7 +368,7 @@ impl<T: DownloadTransport> DownloadCtx<'_, T> {
         Ok(())
     }
 
-    fn deposit_retry_budget(&self) {
+    pub(super) fn deposit_retry_budget(&self) {
         if let Some(cfg) = self.effective_retry()
             && let Some(ref budget) = cfg.budget
         {
@@ -268,7 +376,15 @@ impl<T: DownloadTransport> DownloadCtx<'_, T> {
         }
     }
 
-    fn map_decoded_size_error(&self, err: AioductError, url: Option<&Uri>) -> AioductError {
+    pub(super) fn should_decode(&self, encodings: &[String]) -> bool {
+        !self.config.no_decompression && self.transport.accept_encoding().will_decode(encodings)
+    }
+
+    pub(super) fn map_decoded_size_error(
+        &self,
+        err: AioductError,
+        url: Option<&Uri>,
+    ) -> AioductError {
         let client_max = self.transport.accept_encoding().max_decoded_size;
         if let Some(limit) = self.config.max_bytes
             && client_max.is_none_or(|cm| limit <= cm)
@@ -291,7 +407,7 @@ impl<T: DownloadTransport> DownloadCtx<'_, T> {
         }
     }
 
-    async fn send_get(
+    pub(super) async fn send_get(
         &self,
         range: Option<HeaderValue>,
         if_range: Option<HeaderValue>,
@@ -309,8 +425,206 @@ impl<T: DownloadTransport> DownloadCtx<'_, T> {
             .map_err(|err| self.map_decoded_size_error(err, None))
     }
 
-    async fn fallback_full_get(&self, guard: &mut OutputGuard<'_>) -> Result<u64, AioductError> {
-        self.collect_full_response_with_retry(None, 0, guard).await
+    /// Run the RFC 9110 initial probe (`Probe::Head` or `Probe::Get`) and
+    /// classify how the download should proceed.
+    #[inline(never)]
+    pub(super) fn probe_download(
+        &self,
+    ) -> impl Future<Output = Result<ProbeDecision<T::Body>, AioductError>> {
+        Box::pin(async move {
+            match self.config.probe {
+                Probe::Head => {
+                    let head_resp = self
+                        .transport
+                        .send_head(self.url, self.config.retry.as_ref())
+                        .await?;
+                    let probe_url = head_resp.url().clone();
+                    let probe =
+                        finish_head_probe(head_resp, self.config.validator, self.config.max_bytes)
+                            .await?;
+
+                    match probe {
+                        HeadProbe::Ranged {
+                            total_size,
+                            encodings,
+                            validator,
+                        } => {
+                            let probe_established = !encodings.is_empty();
+                            let initial_encodings = probe_established.then_some(encodings);
+                            let omitted_encoding =
+                                OmittedEncodingPolicy::for_plan(&validator, probe_established);
+                            Ok(ProbeDecision::Ranged(Box::new(RangedPlan {
+                                probe_url,
+                                total_size,
+                                validator,
+                                initial_encodings,
+                                omitted_encoding,
+                                initial_part0: None,
+                            })))
+                        }
+                        HeadProbe::FallbackGet => Ok(ProbeDecision::FallbackGet {
+                            initial: None,
+                            attempt: 0,
+                        }),
+                    }
+                }
+                //= references/rfc/rfc9110.txt#section-14.3
+                //# A client MAY generate range requests regardless of having received an
+                //# Accept-Ranges field.  The information only provides advice for the
+                //# sake of improving performance and reducing unnecessary network
+                //# transfers.
+                Probe::Get => {
+                    let probe_end = self.config.probe_get_end();
+                    //= references/rfc/rfc9110.txt#section-15.3.7.2
+                    //# A
+                    //# client that cannot process a "multipart/byteranges" response MUST NOT
+                    //# generate a request that asks for multiple ranges.
+                    let probe_range = HeaderValue::from_str(&format!("bytes=0-{probe_end}"))
+                        .map_err(|e| AioductError::Other(Box::new(e)))?;
+
+                    let mut attempt: u32 = 0;
+                    //= references/rfc/rfc9110.txt#section-13.1.5
+                    //# A client MUST NOT generate an If-Range header field in a request that
+                    //# does not contain a Range header field.
+                    let resp = self.send_get(Some(probe_range), None, &mut attempt).await?;
+
+                    let status = resp.status();
+                    let probe_url = resp.url().clone();
+
+                    match status {
+                        StatusCode::PARTIAL_CONTENT => {
+                            self.classify_probe_get_partial(resp, probe_end, attempt)
+                        }
+                        //= references/rfc/rfc9110.txt#section-14.4
+                        //# The complete-length in a 416 response indicates the current length of
+                        //# the selected representation.
+                        //
+                        //= references/rfc/rfc9110.txt#section-15.5.17
+                        //# |  *Note:* Because servers are free to ignore Range, many
+                        //# |  implementations will respond with the entire selected
+                        //# |  representation in a 200 (OK) response.  That is partly because
+                        //# |  most clients are prepared to receive a 200 (OK) to complete the
+                        //# |  task (albeit less efficiently) and partly because clients might
+                        //# |  not stop making an invalid range request until they have
+                        //# |  received a complete representation.  Thus, clients cannot
+                        //# |  depend on receiving a 416 (Range Not Satisfiable) response even
+                        //# |  when it is most appropriate.
+                        StatusCode::RANGE_NOT_SATISFIABLE => {
+                            let range = resp.content_range();
+                            drop(resp);
+                            if let Some(cr) = range
+                                && cr.is_unsatisfied()
+                                && let Some(total) = cr.complete_length()
+                            {
+                                if total == 0 {
+                                    self.deposit_retry_budget();
+                                    return Ok(ProbeDecision::Empty);
+                                }
+                                if let Some(limit) = self.config.max_bytes
+                                    && total > limit
+                                {
+                                    return Err(AioductError::DownloadTooLarge {
+                                        limit_bytes: limit,
+                                        actual_bytes: Some(total),
+                                    }
+                                    .with_url(probe_url));
+                                }
+                            }
+                            self.deposit_retry_budget();
+                            Ok(ProbeDecision::FallbackGet {
+                                initial: None,
+                                attempt: 0,
+                            })
+                        }
+                        s if is_complete_representation_status(s) => {
+                            Ok(ProbeDecision::FallbackGet {
+                                initial: Some(Box::new(resp)),
+                                attempt,
+                            })
+                        }
+                        _ => Err(AioductError::Status(status).with_url(probe_url)),
+                    }
+                }
+            }
+        })
+    }
+
+    fn classify_probe_get_partial(
+        &self,
+        resp: Response<T::Body>,
+        probe_end: u64,
+        attempt: u32,
+    ) -> Result<ProbeDecision<T::Body>, AioductError> {
+        let probe_url = resp.url().clone();
+        let headers = resp.headers();
+
+        let parsed = validate_probe_get_headers(headers, probe_end)
+            .map_err(|err| err.with_url(probe_url.clone()))?;
+
+        let Some(total_size) = parsed.complete_length else {
+            // Unknown complete length (`bytes 0-N/*`): cannot split remaining
+            // ranges reliably; drop the partial probe and fall back to a
+            // bounded single GET.
+            drop(resp);
+            self.deposit_retry_budget();
+            return Ok(ProbeDecision::FallbackGet {
+                initial: None,
+                attempt: 0,
+            });
+        };
+
+        if let Some(limit) = self.config.max_bytes
+            && total_size > limit
+        {
+            drop(resp);
+            return Err(AioductError::DownloadTooLarge {
+                limit_bytes: limit,
+                actual_bytes: Some(total_size),
+            }
+            .with_url(probe_url));
+        }
+
+        let probe_encodings = parse_content_encodings(headers);
+
+        if let Some(validator) = extract_validator(headers, self.config.validator) {
+            let omitted_encoding = OmittedEncodingPolicy::for_plan(&validator, true);
+            return Ok(ProbeDecision::Ranged(Box::new(RangedPlan {
+                probe_url,
+                total_size,
+                validator,
+                initial_encodings: Some(probe_encodings.clone()),
+                omitted_encoding,
+                initial_part0: Some(InitialPartResponse {
+                    resp,
+                    sub_len: parsed.len,
+                    encodings: probe_encodings,
+                    attempt,
+                }),
+            })));
+        }
+
+        // Without a qualifying strong validator:
+        // - If the entire representation arrived in this single 206, no
+        //   multi-part combining occurs (RFC 9110 §15.3.7.3), so stream it
+        //   directly and retry any transient mid-body failure with a bounded
+        //   full GET.
+        // - Otherwise fall back to a bounded single GET.
+        if parsed.last + 1 == total_size {
+            return Ok(ProbeDecision::SinglePart206 {
+                resp: Box::new(resp),
+                probe_url,
+                total_size,
+                encodings: probe_encodings,
+                attempt,
+            });
+        }
+
+        drop(resp);
+        self.deposit_retry_budget();
+        Ok(ProbeDecision::FallbackGet {
+            initial: None,
+            attempt: 0,
+        })
     }
 
     async fn collect_full_response_with_retry(
@@ -333,105 +647,49 @@ impl<T: DownloadTransport> DownloadCtx<'_, T> {
                     self.deposit_retry_budget();
                     return Ok(guard.commit());
                 }
-                Err(err) => self.retry_body(err, &mut attempt).await?,
+                Err(StreamError::Body(err)) => self.retry_body(err, &mut attempt).await?,
+                Err(StreamError::Sink(err)) => return Err(err),
             }
         }
     }
 
-    async fn handle_probe_get_partial(
+    async fn finish_single_part_206_into(
         &self,
         resp: Response<T::Body>,
-        probe_end: u64,
+        probe_url: Uri,
+        total_size: u64,
+        probe_encodings: Vec<String>,
         mut attempt: u32,
         guard: &mut OutputGuard<'_>,
     ) -> Result<u64, AioductError> {
-        let probe_url = resp.url().clone();
-        let headers = resp.headers();
-
-        let parsed = validate_probe_get_headers(headers, probe_end)
-            .map_err(|err| err.with_url(probe_url.clone()))?;
-
-        let Some(total_size) = parsed.complete_length else {
-            // Unknown complete length (`bytes 0-N/*`): cannot split remaining
-            // ranges reliably; drop the partial probe and fall back to a
-            // bounded single GET.
-            drop(resp);
-            self.deposit_retry_budget();
-            return self.fallback_full_get(guard).await;
-        };
-
-        if let Some(limit) = self.config.max_bytes
-            && total_size > limit
-        {
-            drop(resp);
-            return Err(AioductError::DownloadTooLarge {
-                limit_bytes: limit,
-                actual_bytes: Some(total_size),
-            }
-            .with_url(probe_url));
-        }
-
-        let probe_encodings = parse_content_encodings(headers);
-
-        if let Some(validator) = extract_validator(headers, self.config.validator) {
-            let omitted_encoding = OmittedEncodingPolicy::for_plan(&validator, true);
-            let plan = RangedPlan {
-                probe_url,
-                total_size,
-                validator,
-                initial_encodings: Some(probe_encodings.clone()),
-                omitted_encoding,
-                initial_part0: Some(InitialPartResponse {
-                    resp,
-                    sub_len: parsed.len,
-                    encodings: probe_encodings,
-                    attempt,
-                }),
-            };
-            return self.download_ranged_parts(plan, guard).await;
-        }
-
-        // Without a qualifying strong validator:
-        // - If the entire representation arrived in this single 206, no
-        //   multi-part combining occurs (RFC 9110 §15.3.7.3), so stream it
-        //   directly and retry any transient mid-body failure with a bounded
-        //   full GET.
-        // - Otherwise fall back to a bounded single GET.
-        if parsed.last + 1 == total_size {
-            let total_usize = usize::try_from(total_size).map_err(|_| {
-                AioductError::Other(
-                    format!("download size {total_size} exceeds addressable memory").into(),
-                )
-                .with_url(probe_url.clone())
-            })?;
-            guard
-                .buf
-                .try_reserve_exact(total_usize)
-                .map_err(|e| AioductError::Other(Box::new(e)).with_url(probe_url.clone()))?;
-            let orig_len = guard.orig_len;
-            guard.buf.resize(orig_len + total_usize, 0);
-            match stream_exact_into_slice(resp, &mut guard.buf[orig_len..orig_len + total_usize])
-                .await
-            {
-                Ok(()) => {
-                    self.deposit_retry_budget();
-                    if !self.config.no_decompression && !probe_encodings.is_empty() {
-                        self.decompress_in_place(guard, &probe_encodings, &probe_url)?;
-                    }
-                    return Ok(guard.commit());
+        let total_usize = usize::try_from(total_size).map_err(|_| {
+            AioductError::Other(
+                format!("download size {total_size} exceeds addressable memory").into(),
+            )
+            .with_url(probe_url.clone())
+        })?;
+        guard
+            .buf
+            .try_reserve_exact(total_usize)
+            .map_err(|e| AioductError::Other(Box::new(e)).with_url(probe_url.clone()))?;
+        let orig_len = guard.orig_len;
+        guard.buf.resize(orig_len + total_usize, 0);
+        let mut writer = SlicePartWriter(&mut guard.buf[orig_len..orig_len + total_usize]);
+        match stream_exact_frames(resp, total_size, 0, 0, &mut writer).await {
+            Ok(()) => {
+                self.deposit_retry_budget();
+                if self.should_decode(&probe_encodings) {
+                    self.decompress_in_place(guard, &probe_encodings, &probe_url)?;
                 }
-                Err(err) => {
-                    self.retry_body(err, &mut attempt).await?;
-                    return self
-                        .collect_full_response_with_retry(None, attempt, guard)
-                        .await;
-                }
+                Ok(guard.commit())
             }
+            Err(StreamError::Body(err)) => {
+                self.retry_body(err, &mut attempt).await?;
+                self.collect_full_response_with_retry(None, attempt, guard)
+                    .await
+            }
+            Err(StreamError::Sink(err)) => Err(err),
         }
-
-        drop(resp);
-        self.deposit_retry_budget();
-        self.fallback_full_get(guard).await
     }
 
     async fn download_ranged_parts(
@@ -478,6 +736,7 @@ impl<T: DownloadTransport> DownloadCtx<'_, T> {
             validator: &validator,
             probe_encodings: initial_encodings.as_deref(),
             omitted_encoding,
+            encoded_part: EncodedPartPolicy::StreamRaw,
         };
 
         let ranged_outcome = {
@@ -502,7 +761,7 @@ impl<T: DownloadTransport> DownloadCtx<'_, T> {
             }
 
             let mut agreed_encodings = initial_encodings.clone();
-            let mut replacement: Option<(Box<Response<T::Body>>, u32)> = None;
+            let mut early_exit: Option<RangedOutcome<T::Body>> = None;
 
             while let Some(result) = in_flight.next().await {
                 match result? {
@@ -537,18 +796,19 @@ impl<T: DownloadTransport> DownloadCtx<'_, T> {
                         // Cancel all remaining in-flight parts synchronously by
                         // dropping `in_flight` and `pending`, then consume this
                         // complete 200/203 representation.
-                        replacement = Some((resp, attempt));
+                        early_exit = Some(RangedOutcome::FullReplacement { resp, attempt });
+                        break;
+                    }
+                    PartOutcome::FallbackCompressed { .. } => {
+                        early_exit = Some(RangedOutcome::FallbackCompressed);
                         break;
                     }
                 }
             }
 
-            match replacement {
-                Some((resp, attempt)) => RangedOutcome::FullReplacement { resp, attempt },
-                None => RangedOutcome::Assembled {
-                    encodings: agreed_encodings.unwrap_or_default(),
-                },
-            }
+            early_exit.unwrap_or_else(|| RangedOutcome::Assembled {
+                encodings: agreed_encodings.unwrap_or_default(),
+            })
         };
 
         match ranged_outcome {
@@ -556,6 +816,11 @@ impl<T: DownloadTransport> DownloadCtx<'_, T> {
                 guard.buf.truncate(orig_len);
                 self.collect_full_response_with_retry(Some(*resp), attempt, guard)
                     .await
+            }
+            RangedOutcome::FallbackCompressed => {
+                guard.buf.truncate(orig_len);
+                self.deposit_retry_budget();
+                self.collect_full_response_with_retry(None, 0, guard).await
             }
             RangedOutcome::Assembled { encodings } => {
                 //= references/rfc/rfc9110.txt#section-14.1.2
@@ -571,7 +836,7 @@ impl<T: DownloadTransport> DownloadCtx<'_, T> {
                 //# representation, then the client MUST process the combined response as
                 //# if it were a complete 200 (OK) response, including a Content-Length
                 //# header field that reflects the complete length.
-                if !self.config.no_decompression && !encodings.is_empty() {
+                if self.should_decode(&encodings) {
                     self.decompress_in_place(guard, &encodings, &probe_url)?;
                 }
                 Ok(guard.commit())
@@ -579,138 +844,231 @@ impl<T: DownloadTransport> DownloadCtx<'_, T> {
         }
     }
 
-    /// Download a single planned part into its disjoint `&mut [u8]` slice.
+    async fn fetch_part_into(
+        &self,
+        task: PartTask<'_, T::Body>,
+        policy: &PartPolicy<'_>,
+    ) -> Result<PartOutcome<T::Body>, AioductError> {
+        let mut writer = SlicePartWriter(task.slice);
+        self.fetch_part_with(task.range, task.initial_response, policy, &mut writer)
+            .await
+    }
+
+    /// Download a single planned part into `writer`.
     ///
     /// Supports:
     /// - streaming an already-opened `Probe::Get` part-0 response directly into
-    ///   `slice`,
+    ///   `writer`,
     /// - RFC 9110 §15.3.7 prefix subrange continuation when a server returns a
     ///   shorter prefix of the requested span,
     /// - RFC 9110 §§13.1.5 / 14.2 `200`/`203` full-representation short-circuit,
     /// - unified per-part retries across send errors, retryable HTTP statuses,
-    ///   and transient mid-body transport failures without double-retrying.
-    async fn fetch_part_into(
+    ///   and transient mid-body transport failures without double-retrying,
+    ///   while aborting immediately on destination sink errors.
+    #[inline(never)]
+    pub(super) fn fetch_part_with<W: PartWriter>(
         &self,
-        mut task: PartTask<'_, T::Body>,
+        range: ExpectedChunkRange,
+        mut initial: Option<InitialPartResponse<T::Body>>,
         policy: &PartPolicy<'_>,
-    ) -> Result<PartOutcome<T::Body>, AioductError> {
-        let mut cursor = task.range.start();
-        let end = task.range.end();
-        let total = task.range.total();
-        let mut written: usize = 0;
-        let mut part_encodings = policy.probe_encodings.map(<[String]>::to_vec);
-        let mut initial = task.initial_response.take();
-        let mut attempt: u32 = initial.as_ref().map_or(0, |p| p.attempt);
+        writer: &mut W,
+    ) -> impl Future<Output = Result<PartOutcome<T::Body>, AioductError>> {
+        Box::pin(async move {
+            let mut cursor = range.start();
+            let end = range.end();
+            let total = range.total();
+            let mut written: u64 = 0;
+            let mut part_encodings = policy.probe_encodings.map(<[String]>::to_vec);
+            let mut attempt: u32 = initial.as_ref().map_or(0, |p| p.attempt);
 
-        while cursor <= end {
-            if let Some(part0) = initial.take() {
-                let sub_len_usize = usize::try_from(part0.sub_len).map_err(|_| {
-                    attach_url_if_valid(
-                        AioductError::Other("chunk length exceeds addressable memory".into()),
-                        self.url,
-                    )
-                })?;
-                match stream_exact_into_slice(part0.resp, &mut task.slice[..sub_len_usize]).await {
-                    Ok(()) => {
-                        part_encodings = Some(part0.encodings);
-                        written = sub_len_usize;
-                        match cursor.checked_add(part0.sub_len) {
-                            Some(next) => cursor = next,
-                            None => break,
+            while cursor <= end {
+                if let Some(part0) = initial.take() {
+                    writer.on_subrange_start(0);
+                    match stream_exact_frames(part0.resp, part0.sub_len, 0, cursor, writer).await {
+                        Ok(()) => {
+                            part_encodings = Some(part0.encodings);
+                            written = part0.sub_len;
+                            match cursor.checked_add(part0.sub_len) {
+                                Some(next) => cursor = next,
+                                None => break,
+                            }
+                            continue;
                         }
-                        continue;
-                    }
-                    Err(err) => {
-                        self.retry_body(err, &mut attempt).await?;
-                        continue;
-                    }
-                }
-            }
-
-            let sub_range = ExpectedChunkRange::new(cursor, end, total)?;
-            let range_header = sub_range.range_header_value()?;
-            let if_range_header = policy.validator.if_range_header();
-
-            let resp = self
-                .send_get(Some(range_header), if_range_header, &mut attempt)
-                .await?;
-
-            let resp_url = resp.url().clone();
-            let status = resp.status();
-
-            if is_complete_representation_status(status) {
-                return Ok(PartOutcome::FullReplacement {
-                    resp: Box::new(resp),
-                    attempt,
-                });
-            }
-
-            if status == StatusCode::PARTIAL_CONTENT {
-                //= references/rfc/rfc9110.txt#section-8.8.1
-                //# A
-                //# strong validator is unique across all versions of all representations
-                //# associated with a particular resource over time.  However, there is
-                //# no implication of uniqueness across representations of different
-                //# resources (i.e., the same strong validator might be in use for
-                //# representations of multiple resources at the same time and does not
-                //# imply that those representations are equivalent).
-                if &resp_url != policy.probe_url {
-                    return Err(AioductError::Redirect(
-                        "partial response targets a different resource than the download probe"
-                            .into(),
-                    )
-                    .with_url(resp_url));
-                }
-                let validated = validate_part_headers(resp.headers(), sub_range, policy.validator)
-                    .map_err(|err| err.with_url(resp_url.clone()))?;
-
-                reconcile_part_encodings(
-                    &mut part_encodings,
-                    validated.encodings,
-                    policy.omitted_encoding,
-                    &resp_url,
-                )?;
-
-                let sub_len_usize = usize::try_from(validated.len).map_err(|_| {
-                    AioductError::Other(
-                        format!("chunk length {} exceeds addressable memory", validated.len).into(),
-                    )
-                    .with_url(resp_url.clone())
-                })?;
-
-                match stream_exact_into_slice(
-                    resp,
-                    &mut task.slice[written..written + sub_len_usize],
-                )
-                .await
-                {
-                    Ok(()) => {
-                        written += sub_len_usize;
-                        //= references/rfc/rfc9110.txt#section-14.2
-                        //# The above does not imply that a server will send all requested
-                        //# ranges.  In some cases, it may only be possible (or efficient) to
-                        //# send a portion of the requested ranges first, while expecting the
-                        //# client to re-request the remaining portions later if they are still
-                        //# desired (see Section 15.3.7).
-                        match validated.last.checked_add(1) {
-                            Some(next) => cursor = next,
-                            None => break,
+                        Err(StreamError::Body(err)) => {
+                            self.retry_body(err, &mut attempt).await?;
+                            continue;
                         }
+                        Err(StreamError::Sink(err)) => return Err(err),
                     }
-                    Err(err) => self.retry_body(err, &mut attempt).await?,
                 }
-            } else {
-                return Err(AioductError::Status(status).with_url(resp_url));
-            }
-        }
 
-        debug_assert_eq!(written, task.slice.len());
-        // A probe byte or a short prefix must not replenish the budget
-        // before this logical part has completed.
-        self.deposit_retry_budget();
-        Ok(PartOutcome::Completed {
-            encodings: part_encodings.unwrap_or_default(),
+                let sub_range = ExpectedChunkRange::new(cursor, end, total)?;
+                let range_header = sub_range.range_header_value()?;
+                let if_range_header = policy.validator.if_range_header();
+
+                let resp = self
+                    .send_get(Some(range_header), if_range_header, &mut attempt)
+                    .await?;
+
+                let resp_url = resp.url().clone();
+                let status = resp.status();
+
+                if is_complete_representation_status(status) {
+                    return Ok(PartOutcome::FullReplacement {
+                        resp: Box::new(resp),
+                        attempt,
+                    });
+                }
+
+                if status == StatusCode::PARTIAL_CONTENT {
+                    //= references/rfc/rfc9110.txt#section-8.8.1
+                    //# A
+                    //# strong validator is unique across all versions of all representations
+                    //# associated with a particular resource over time.  However, there is
+                    //# no implication of uniqueness across representations of different
+                    //# resources (i.e., the same strong validator might be in use for
+                    //# representations of multiple resources at the same time and does not
+                    //# imply that those representations are equivalent).
+                    if &resp_url != policy.probe_url {
+                        return Err(AioductError::Redirect(
+                            "partial response targets a different resource than the download probe"
+                                .into(),
+                        )
+                        .with_url(resp_url));
+                    }
+                    let validated =
+                        validate_part_headers(resp.headers(), sub_range, policy.validator)
+                            .map_err(|err| err.with_url(resp_url.clone()))?;
+
+                    reconcile_part_encodings(
+                        &mut part_encodings,
+                        validated.encodings,
+                        policy.omitted_encoding,
+                        &resp_url,
+                    )?;
+
+                    if policy.encoded_part == EncodedPartPolicy::FallbackDecodedGet
+                        && let Some(encodings) = part_encodings.as_ref()
+                        && self.should_decode(encodings)
+                    {
+                        drop(resp);
+                        return Ok(PartOutcome::FallbackCompressed {
+                            encodings: encodings.clone(),
+                        });
+                    }
+
+                    writer.on_subrange_start(written);
+                    match stream_exact_frames(resp, validated.len, written, cursor, writer).await {
+                        Ok(()) => {
+                            written += validated.len;
+                            //= references/rfc/rfc9110.txt#section-14.2
+                            //# The above does not imply that a server will send all requested
+                            //# ranges.  In some cases, it may only be possible (or efficient) to
+                            //# send a portion of the requested ranges first, while expecting the
+                            //# client to re-request the remaining portions later if they are still
+                            //# desired (see Section 15.3.7).
+                            match validated.last.checked_add(1) {
+                                Some(next) => cursor = next,
+                                None => break,
+                            }
+                        }
+                        Err(StreamError::Body(err)) => self.retry_body(err, &mut attempt).await?,
+                        Err(StreamError::Sink(err)) => return Err(err),
+                    }
+                } else {
+                    return Err(AioductError::Status(status).with_url(resp_url));
+                }
+            }
+
+            debug_assert_eq!(written, range.len());
+            // A probe byte or a short prefix must not replenish the budget
+            // before this logical part has completed.
+            self.deposit_retry_budget();
+            Ok(PartOutcome::Completed {
+                encodings: part_encodings.unwrap_or_default(),
+            })
         })
+    }
+
+    /// Stream a complete `200`/`203` response body frame by frame into `writer`,
+    /// enforcing `max_bytes` against both `Content-Length` headers and
+    /// cumulative received bytes.
+    #[inline(never)]
+    pub(super) fn collect_full_response_with<W: FullResponseWriter>(
+        &self,
+        resp: Response<T::Body>,
+        writer: &mut W,
+    ) -> impl Future<Output = Result<u64, StreamError>> {
+        Box::pin(async move {
+            let url = resp.url().clone();
+            let max_bytes = self.config.max_bytes;
+            let content_length = parse_content_length(resp.headers(), "download response")
+                .map_err(|e| StreamError::Body(e.with_url(url.clone())))?;
+            if let Some(len) = content_length
+                && let Some(limit) = max_bytes
+                && len > limit
+            {
+                return Err(StreamError::Body(
+                    AioductError::DownloadTooLarge {
+                        limit_bytes: limit,
+                        actual_bytes: Some(len),
+                    }
+                    .with_url(url),
+                ));
+            }
+
+            writer.on_start(content_length, &url)?;
+
+            let mut body = pin!(resp.into_http_response().into_body());
+            let mut written: u64 = 0;
+
+            while let Some(frame) = body.as_mut().frame().await {
+                let frame = frame.map_err(|err| {
+                    StreamError::Body(self.map_decoded_size_error(err, Some(&url)))
+                })?;
+                if let Ok(data) = frame.into_data() {
+                    let new_written = written.checked_add(data.len() as u64).ok_or_else(|| {
+                        StreamError::Body(
+                            AioductError::DownloadTooLarge {
+                                limit_bytes: max_bytes.unwrap_or(u64::MAX),
+                                actual_bytes: None,
+                            }
+                            .with_url(url.clone()),
+                        )
+                    })?;
+                    if let Some(limit) = max_bytes
+                        && new_written > limit
+                    {
+                        return Err(StreamError::Body(
+                            AioductError::DownloadTooLarge {
+                                limit_bytes: limit,
+                                actual_bytes: None,
+                            }
+                            .with_url(url),
+                        ));
+                    }
+                    if !data.is_empty() {
+                        writer.on_frame(written, data, &url)?;
+                    }
+                    written = new_written;
+                }
+            }
+
+            Ok(written)
+        })
+    }
+
+    /// Stream a complete `200`/`203` response body into `buf`, enforcing
+    /// `max_bytes` before buffering and on every received frame.
+    pub(super) async fn collect_full_response_into_buf(
+        &self,
+        resp: Response<T::Body>,
+        buf: &mut Vec<u8>,
+    ) -> Result<(), StreamError> {
+        let mut writer = VecFullResponseWriter(buf);
+        self.collect_full_response_with(resp, &mut writer)
+            .await
+            .map(|_| ())
     }
 
     /// Stream a complete response (fallback `GET`,
@@ -721,62 +1079,8 @@ impl<T: DownloadTransport> DownloadCtx<'_, T> {
         &self,
         resp: Response<T::Body>,
         guard: &mut OutputGuard<'_>,
-    ) -> Result<(), AioductError> {
-        let url = resp.url().clone();
-        let max_bytes = self.config.max_bytes;
-        if let Some(content_length) = parse_content_length(resp.headers(), "download response")
-            .map_err(|e| e.with_url(url.clone()))?
-        {
-            if let Some(limit) = max_bytes
-                && content_length > limit
-            {
-                return Err(AioductError::DownloadTooLarge {
-                    limit_bytes: limit,
-                    actual_bytes: Some(content_length),
-                }
-                .with_url(url));
-            }
-            let reserve = usize::try_from(content_length)
-                .unwrap_or(MAX_INITIAL_FALLBACK_RESERVE)
-                .min(MAX_INITIAL_FALLBACK_RESERVE);
-            guard
-                .buf
-                .try_reserve(reserve)
-                .map_err(|e| AioductError::Other(Box::new(e)).with_url(url.clone()))?;
-        }
-
-        let mut body = pin!(resp.into_http_response().into_body());
-        let mut written: u64 = 0;
-
-        while let Some(frame) = body.as_mut().frame().await {
-            let frame = frame.map_err(|err| self.map_decoded_size_error(err, Some(&url)))?;
-            if let Ok(data) = frame.into_data() {
-                let new_written = written.checked_add(data.len() as u64).ok_or_else(|| {
-                    AioductError::DownloadTooLarge {
-                        limit_bytes: max_bytes.unwrap_or(u64::MAX),
-                        actual_bytes: None,
-                    }
-                    .with_url(url.clone())
-                })?;
-                if let Some(limit) = max_bytes
-                    && new_written > limit
-                {
-                    return Err(AioductError::DownloadTooLarge {
-                        limit_bytes: limit,
-                        actual_bytes: None,
-                    }
-                    .with_url(url));
-                }
-                guard
-                    .buf
-                    .try_reserve(data.len())
-                    .map_err(|e| AioductError::Other(Box::new(e)).with_url(url.clone()))?;
-                guard.buf.extend_from_slice(&data);
-                written = new_written;
-            }
-        }
-
-        Ok(())
+    ) -> Result<(), StreamError> {
+        self.collect_full_response_into_buf(resp, guard.buf).await
     }
 
     fn decompress_in_place(
@@ -823,150 +1127,87 @@ pub(super) async fn run_download_into<T: DownloadTransport>(
         config,
     };
 
-    match config.probe {
-        Probe::Head => {
-            let head_resp = transport.send_head(url, config.retry.as_ref()).await?;
-            let probe_url = head_resp.url().clone();
-            let probe = finish_head_probe(head_resp, config.validator, config.max_bytes).await?;
-
-            match probe {
-                HeadProbe::Ranged {
-                    total_size,
-                    encodings,
-                    validator,
-                } => {
-                    let probe_established = !encodings.is_empty();
-                    let initial_encodings = probe_established.then_some(encodings);
-                    let omitted_encoding =
-                        OmittedEncodingPolicy::for_plan(&validator, probe_established);
-                    let plan = RangedPlan {
-                        probe_url,
-                        total_size,
-                        validator,
-                        initial_encodings,
-                        omitted_encoding,
-                        initial_part0: None,
-                    };
-                    ctx.download_ranged_parts(plan, &mut guard).await
-                }
-                HeadProbe::FallbackGet => ctx.fallback_full_get(&mut guard).await,
-            }
+    match ctx.probe_download().await? {
+        ProbeDecision::Empty => Ok(guard.commit()),
+        ProbeDecision::FallbackGet { initial, attempt } => {
+            ctx.collect_full_response_with_retry(initial.map(|r| *r), attempt, &mut guard)
+                .await
         }
-        //= references/rfc/rfc9110.txt#section-14.3
-        //# A client MAY generate range requests regardless of having received an
-        //# Accept-Ranges field.  The information only provides advice for the
-        //# sake of improving performance and reducing unnecessary network
-        //# transfers.
-        Probe::Get => {
-            let probe_end = config.probe_get_end();
-            //= references/rfc/rfc9110.txt#section-15.3.7.2
-            //# A
-            //# client that cannot process a "multipart/byteranges" response MUST NOT
-            //# generate a request that asks for multiple ranges.
-            let probe_range = HeaderValue::from_str(&format!("bytes=0-{probe_end}"))
-                .map_err(|e| AioductError::Other(Box::new(e)))?;
-
-            let mut attempt: u32 = 0;
-            //= references/rfc/rfc9110.txt#section-13.1.5
-            //# A client MUST NOT generate an If-Range header field in a request that
-            //# does not contain a Range header field.
-            let resp = ctx.send_get(Some(probe_range), None, &mut attempt).await?;
-
-            let status = resp.status();
-            let probe_url = resp.url().clone();
-
-            match status {
-                StatusCode::PARTIAL_CONTENT => {
-                    ctx.handle_probe_get_partial(resp, probe_end, attempt, &mut guard)
-                        .await
-                }
-                //= references/rfc/rfc9110.txt#section-14.4
-                //# The complete-length in a 416 response indicates the current length of
-                //# the selected representation.
-                //
-                //= references/rfc/rfc9110.txt#section-15.5.17
-                //# |  *Note:* Because servers are free to ignore Range, many
-                //# |  implementations will respond with the entire selected
-                //# |  representation in a 200 (OK) response.  That is partly because
-                //# |  most clients are prepared to receive a 200 (OK) to complete the
-                //# |  task (albeit less efficiently) and partly because clients might
-                //# |  not stop making an invalid range request until they have
-                //# |  received a complete representation.  Thus, clients cannot
-                //# |  depend on receiving a 416 (Range Not Satisfiable) response even
-                //# |  when it is most appropriate.
-                StatusCode::RANGE_NOT_SATISFIABLE => {
-                    let range = resp.content_range();
-                    drop(resp);
-                    if let Some(cr) = range
-                        && cr.is_unsatisfied()
-                        && let Some(total) = cr.complete_length()
-                    {
-                        if total == 0 {
-                            ctx.deposit_retry_budget();
-                            return Ok(guard.commit());
-                        }
-                        if let Some(limit) = config.max_bytes
-                            && total > limit
-                        {
-                            return Err(AioductError::DownloadTooLarge {
-                                limit_bytes: limit,
-                                actual_bytes: Some(total),
-                            }
-                            .with_url(probe_url));
-                        }
-                    }
-                    ctx.deposit_retry_budget();
-                    ctx.fallback_full_get(&mut guard).await
-                }
-                s if is_complete_representation_status(s) => {
-                    ctx.collect_full_response_with_retry(Some(resp), attempt, &mut guard)
-                        .await
-                }
-                _ => Err(AioductError::Status(status).with_url(probe_url)),
-            }
+        ProbeDecision::SinglePart206 {
+            resp,
+            probe_url,
+            total_size,
+            encodings,
+            attempt,
+        } => {
+            ctx.finish_single_part_206_into(
+                *resp, probe_url, total_size, encodings, attempt, &mut guard,
+            )
+            .await
         }
+        ProbeDecision::Ranged(plan) => ctx.download_ranged_parts(*plan, &mut guard).await,
     }
 }
 
-/// Stream a response body directly into `dest`, enforcing exact byte length
-/// (rejecting both truncated and oversized bodies).
-async fn stream_exact_into_slice<B>(resp: Response<B>, dest: &mut [u8]) -> Result<(), AioductError>
+/// Stream a response body into `writer`, enforcing exact byte length
+/// (rejecting both truncated and oversized bodies) and keeping sink failures
+/// distinct from retryable transport/body failures.
+pub(super) async fn stream_exact_frames<B, W>(
+    resp: Response<B>,
+    expected_len: u64,
+    part_base: u64,
+    object_base: u64,
+    writer: &mut W,
+) -> Result<(), StreamError>
 where
     B: Body<Data = Bytes, Error = AioductError>,
+    W: PartWriter,
 {
     let url = resp.url().clone();
-    let expected_len = dest.len();
     let mut body = pin!(resp.into_http_response().into_body());
-    let mut pos: usize = 0;
+    let mut pos: u64 = 0;
 
     while let Some(frame) = body.as_mut().frame().await {
-        let frame = frame.map_err(|err| err.with_url(url.clone()))?;
+        let frame = frame.map_err(|err| StreamError::Body(err.with_url(url.clone())))?;
         if let Ok(data) = frame.into_data() {
-            let new_pos = pos.checked_add(data.len()).ok_or_else(|| {
-                AioductError::Other(
-                    format!("chunk body exceeded expected length of {expected_len} bytes").into(),
+            let len = data.len() as u64;
+            let new_pos = pos.checked_add(len).ok_or_else(|| {
+                StreamError::Body(
+                    AioductError::Other(
+                        format!("chunk body exceeded expected length of {expected_len} bytes")
+                            .into(),
+                    )
+                    .with_url(url.clone()),
                 )
-                .with_url(url.clone())
             })?;
             if new_pos > expected_len {
-                return Err(AioductError::Other(
-                    format!(
-                        "chunk body length mismatch: expected {expected_len} bytes, received more than {expected_len} bytes"
+                return Err(StreamError::Body(
+                    AioductError::Other(
+                        format!(
+                            "chunk body length mismatch: expected {expected_len} bytes, received more than {expected_len} bytes"
+                        )
+                        .into(),
                     )
-                    .into(),
-                )
-                .with_url(url));
+                    .with_url(url),
+                ));
             }
-            dest[pos..new_pos].copy_from_slice(&data);
+            if !data.is_empty() {
+                writer
+                    .write_frame(part_base + pos, object_base + pos, data)
+                    .map_err(StreamError::Sink)?;
+            }
             pos = new_pos;
         }
     }
 
     if pos != expected_len {
-        return Err(AioductError::Other(
-            format!("chunk body length mismatch: expected {expected_len} bytes, got {pos}").into(),
-        )
-        .with_url(url));
+        return Err(StreamError::Body(
+            AioductError::Other(
+                format!("chunk body length mismatch: expected {expected_len} bytes, got {pos}")
+                    .into(),
+            )
+            .with_url(url),
+        ));
     }
 
     Ok(())
