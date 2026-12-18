@@ -2824,25 +2824,27 @@ fn doh_age_header_reduces_positive_and_negative_cache_lifetimes() {
 
 #[test]
 fn rng_failure_aborts_dual_stack_lookup_without_emitting_queries_or_serving_stale() {
-    use crate::dns::machine::exchange::DnsRngError;
-
     struct LimitedRng {
         remaining: usize,
         inner: SeededDnsRng,
     }
 
     impl DnsRng for LimitedRng {
-        fn next_u16(&mut self) -> Result<u16, DnsRngError> {
+        fn next_u16(&mut self) -> Result<u16, AioductError> {
             if self.remaining == 0 {
-                return Err(DnsRngError::new("csprng unavailable"));
+                return Err(AioductError::DnsEntropy(Box::new(std::io::Error::other(
+                    "csprng unavailable",
+                ))));
             }
             self.remaining -= 1;
             self.inner.next_u16()
         }
 
-        fn next_u64(&mut self) -> Result<u64, DnsRngError> {
+        fn next_u64(&mut self) -> Result<u64, AioductError> {
             if self.remaining == 0 {
-                return Err(DnsRngError::new("csprng unavailable"));
+                return Err(AioductError::DnsEntropy(Box::new(std::io::Error::other(
+                    "csprng unavailable",
+                ))));
             }
             self.remaining -= 1;
             self.inner.next_u64()
@@ -2900,7 +2902,16 @@ fn rng_failure_aborts_dual_stack_lookup_without_emitting_queries_or_serving_stal
             _ => None,
         })
         .expect("expected fatal RNG error");
+    assert!(
+        matches!(err, AioductError::DnsEntropy(_)),
+        "expected direct AioductError::DnsEntropy, got {err:?}"
+    );
     assert!(err.is_dns());
+    assert!(
+        err.root_cause()
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.to_string().contains("csprng unavailable"))
+    );
     assert_eq!(
         EndpointDiscoveryErrorKind::classify(&err),
         EndpointDiscoveryErrorKind::Permanent

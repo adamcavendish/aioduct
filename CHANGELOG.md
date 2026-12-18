@@ -30,6 +30,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   limit. Each subsequent part gets its own retry limit.
 - Support `RequestBuilder::retry(RetryConfig)` uniformly across `SendMode`
   and `LocalMode` clients.
+- Add `AioductError::DnsEntropy(BoxError)` to report OS cryptographic entropy
+  failures during DNS query generation while preserving the underlying OS
+  entropy error as its `Error::source()` / `root_cause()` (`is_dns() == true`,
+  `EndpointDiscoveryErrorKind::Permanent`).
 - Add `AioductError::DownloadTooLarge { limit_bytes, actual_bytes }`
   (`is_download_too_large()`) and
   `AioductError::ValidatorMismatch { expected, actual }`

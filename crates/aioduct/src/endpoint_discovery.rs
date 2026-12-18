@@ -33,6 +33,7 @@ impl EndpointDiscoveryErrorKind {
             AioductError::Io(io) => Self::Io(io.kind()),
             AioductError::Other(cause) => Self::classify_boxed_source(cause.as_ref()),
             AioductError::EndpointDiscovery { kind, .. } => *kind,
+            AioductError::DnsEntropy(_) => Self::Permanent,
             error if error.is_timeout() => Self::Timeout,
             _ => Self::Permanent,
         }

@@ -654,8 +654,8 @@ impl FamilyTask {
         ctx: &mut StepContext<'_, R>,
         now: Instant,
     ) -> FamilyProgress {
-        if matches!(err, ExchangeError::Entropy(_)) {
-            return FamilyProgress::Fatal(AioductError::Other(Box::new(err)));
+        if let ExchangeError::Entropy(err) = err {
+            return FamilyProgress::Fatal(err);
         }
 
         let overall_expired = ctx.deadline.is_some_and(|deadline| now >= deadline);

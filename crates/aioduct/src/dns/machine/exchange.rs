@@ -28,23 +28,7 @@ use crate::dns::wire::{
     RecordType, ResponseMismatch, WireError, WireMode, build_query, decode_message, encode_message,
     validate_response_matches_query,
 };
-
-/// Error returned by a [`DnsRng`] implementation when cryptographic entropy
-/// cannot be obtained.
-#[derive(Clone, Debug, PartialEq, Eq, Error)]
-#[error("DNS cryptographic RNG failed: {message}")]
-pub(crate) struct DnsRngError {
-    message: String,
-}
-
-impl DnsRngError {
-    /// Construct a new [`DnsRngError`] describing why entropy generation failed.
-    pub(crate) fn new(message: impl Into<String>) -> Self {
-        Self {
-            message: message.into(),
-        }
-    }
-}
+use crate::error::AioductError;
 
 /// Randomness source for DNS transaction IDs and DNS 0x20 QNAME case bits.
 ///
@@ -52,9 +36,9 @@ impl DnsRngError {
 /// Miri runs use [`SeededDnsRng`].
 pub(crate) trait DnsRng {
     /// Generate a 16-bit random value (used for DNS transaction IDs).
-    fn next_u16(&mut self) -> Result<u16, DnsRngError>;
+    fn next_u16(&mut self) -> Result<u16, AioductError>;
     /// Generate a 64-bit random value (used for DNS 0x20 case entropy).
-    fn next_u64(&mut self) -> Result<u64, DnsRngError>;
+    fn next_u64(&mut self) -> Result<u64, AioductError>;
 }
 
 /// Pure-`std` deterministic SplitMix64 PRNG for reproducible tests and Miri
@@ -83,11 +67,11 @@ impl SeededDnsRng {
 }
 
 impl DnsRng for SeededDnsRng {
-    fn next_u16(&mut self) -> Result<u16, DnsRngError> {
+    fn next_u16(&mut self) -> Result<u16, AioductError> {
         Ok((self.next_raw_u64() >> 48) as u16)
     }
 
-    fn next_u64(&mut self) -> Result<u64, DnsRngError> {
+    fn next_u64(&mut self) -> Result<u64, AioductError> {
         Ok(self.next_raw_u64())
     }
 }
@@ -97,7 +81,7 @@ impl DnsRng for SeededDnsRng {
 pub(crate) fn randomize_name_case(
     name: &Name,
     rng: &mut (impl DnsRng + ?Sized),
-) -> Result<Name, DnsRngError> {
+) -> Result<Name, AioductError> {
     let alpha_count: usize = name
         .labels()
         .flat_map(|label| label.iter())
@@ -338,7 +322,7 @@ pub(crate) enum ServerFailureKind {
 
 /// Terminal error produced when an [`ExchangeMachine`] fails to obtain a
 /// usable DNS response.
-#[derive(Clone, Debug, PartialEq, Eq, Error)]
+#[derive(Debug, Error)]
 pub(crate) enum ExchangeError {
     /// No upstream name servers were provided.
     #[error("no upstream DNS name servers configured")]
@@ -351,8 +335,8 @@ pub(crate) enum ExchangeError {
     Encode(#[from] WireError),
     /// Cryptographic entropy required for query transaction IDs or DNS 0x20
     /// QNAME case bits could not be generated.
-    #[error("{0}")]
-    Entropy(#[from] DnsRngError),
+    #[error(transparent)]
+    Entropy(AioductError),
     /// All upstream server attempts failed without a usable response.
     #[error("all upstream DNS servers failed (last server {last_server}: {last_failure})")]
     AllServersFailed {
@@ -381,7 +365,7 @@ pub(crate) struct ExchangeResponse {
 
 /// Action emitted by [`ExchangeMachine::start`] or
 /// [`ExchangeMachine::handle_event`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) enum ExchangeAction {
     /// Transmit raw DNS wire `packet` (unframed; stream drivers apply 2-byte
     /// TCP length framing) to `server` via `transport`, waiting until
@@ -1551,12 +1535,16 @@ mod tests {
                 .unwrap(),
         )
         .unwrap_err();
-        assert_eq!(
-            err,
-            ExchangeError::AllServersFailed {
-                last_server: s2.addr,
-                last_failure: ServerFailureKind::TruncatedTcpResponse,
-            }
+        assert!(
+            matches!(
+                err,
+                ExchangeError::AllServersFailed {
+                    last_server,
+                    last_failure: ServerFailureKind::TruncatedTcpResponse,
+                } if last_server == s2.addr
+            ),
+            "expected TruncatedTcpResponse from {}, got {err:?}",
+            s2.addr
         );
     }
 
@@ -1737,12 +1725,16 @@ mod tests {
                 .unwrap(),
         )
         .unwrap_err();
-        assert_eq!(
-            err,
-            ExchangeError::AllServersFailed {
-                last_server: s1.addr,
-                last_failure: ServerFailureKind::ServerRcode(Rcode::FormErr),
-            }
+        assert!(
+            matches!(
+                err,
+                ExchangeError::AllServersFailed {
+                    last_server,
+                    last_failure: ServerFailureKind::ServerRcode(Rcode::FormErr),
+                } if last_server == s1.addr
+            ),
+            "expected FormErr from {}, got {err:?}",
+            s1.addr
         );
         assert!(tracker.is_backed_off(&s1, t0 + Duration::from_millis(10)));
     }
@@ -2280,7 +2272,10 @@ mod tests {
                 .unwrap(),
         )
         .unwrap_err();
-        assert_eq!(err, ExchangeError::TimedOut);
+        assert!(
+            matches!(err, ExchangeError::TimedOut),
+            "expected TimedOut, got {err:?}"
+        );
     }
 
     #[test]
@@ -2320,14 +2315,18 @@ mod tests {
                 .unwrap(),
         )
         .unwrap_err();
-        assert_eq!(
-            err,
-            ExchangeError::AllServersFailed {
-                last_server: s1.addr,
-                last_failure: ServerFailureKind::Transport(ExchangeTransportError::Connect {
-                    message: "network unreachable".to_owned(),
-                }),
-            }
+        assert!(
+            matches!(
+                err,
+                ExchangeError::AllServersFailed {
+                    last_server,
+                    last_failure: ServerFailureKind::Transport(ExchangeTransportError::Connect {
+                        ref message,
+                    }),
+                } if last_server == s1.addr && message == "network unreachable"
+            ),
+            "expected Connect error from {}, got {err:?}",
+            s1.addr
         );
     }
 
@@ -2348,10 +2347,10 @@ mod tests {
             ExchangeConfig::default(),
             Some(t0),
         );
-        assert_eq!(
+        assert!(matches!(
             expect_complete(expired.start(&mut tracker, &mut rng, t0)),
             Err(ExchangeError::TimedOut)
-        );
+        ));
         assert!(expired.is_complete());
 
         // Active exchange clamps SendQuery.deadline to overall deadline.
@@ -2378,7 +2377,10 @@ mod tests {
                 .unwrap(),
         )
         .unwrap_err();
-        assert_eq!(err, ExchangeError::TimedOut);
+        assert!(
+            matches!(err, ExchangeError::TimedOut),
+            "expected TimedOut, got {err:?}"
+        );
     }
 
     #[test]
@@ -2799,10 +2801,10 @@ mod tests {
             ExchangeConfig::default(),
             None,
         );
-        assert_eq!(
+        assert!(matches!(
             expect_complete(empty.start(&mut tracker, &mut rng, t0)),
             Err(ExchangeError::NoNameServers)
-        );
+        ));
         assert!(empty.is_complete());
 
         // Events delivered after completion are cleanly ignored.
@@ -3055,12 +3057,16 @@ mod tests {
                 .unwrap(),
         )
         .unwrap_err();
-        assert_eq!(
-            err,
-            ExchangeError::AllServersFailed {
-                last_server: s2.addr,
-                last_failure: ServerFailureKind::ServerRcode(Rcode::FormErr),
-            }
+        assert!(
+            matches!(
+                err,
+                ExchangeError::AllServersFailed {
+                    last_server,
+                    last_failure: ServerFailureKind::ServerRcode(Rcode::FormErr),
+                } if last_server == s2.addr
+            ),
+            "expected FormErr from {}, got {err:?}",
+            s2.addr
         );
     }
 
@@ -3198,7 +3204,10 @@ mod tests {
             .unwrap(),
         )
         .unwrap_err();
-        assert_eq!(err1, ExchangeError::TimedOut);
+        assert!(
+            matches!(err1, ExchangeError::TimedOut),
+            "expected TimedOut, got {err1:?}"
+        );
 
         let mut m2 = ExchangeMachine::new(
             example_name(),
@@ -3223,7 +3232,10 @@ mod tests {
             .unwrap(),
         )
         .unwrap_err();
-        assert_eq!(err2, ExchangeError::TimedOut);
+        assert!(
+            matches!(err2, ExchangeError::TimedOut),
+            "expected TimedOut, got {err2:?}"
+        );
     }
 
     #[test]
@@ -3946,17 +3958,21 @@ mod tests {
         }
 
         impl DnsRng for FailingRng {
-            fn next_u16(&mut self) -> Result<u16, DnsRngError> {
+            fn next_u16(&mut self) -> Result<u16, AioductError> {
                 if self.remaining == 0 {
-                    return Err(DnsRngError::new("entropy exhausted"));
+                    return Err(AioductError::DnsEntropy(Box::new(std::io::Error::other(
+                        "entropy exhausted",
+                    ))));
                 }
                 self.remaining -= 1;
                 Ok(0x1234)
             }
 
-            fn next_u64(&mut self) -> Result<u64, DnsRngError> {
+            fn next_u64(&mut self) -> Result<u64, AioductError> {
                 if self.remaining == 0 {
-                    return Err(DnsRngError::new("entropy exhausted"));
+                    return Err(AioductError::DnsEntropy(Box::new(std::io::Error::other(
+                        "entropy exhausted",
+                    ))));
                 }
                 self.remaining -= 1;
                 Ok(0x0123_4567_89ab_cdef)
@@ -3977,10 +3993,13 @@ mod tests {
             None,
         );
         let err1 = expect_complete(m1.start(&mut tracker, &mut rng_txid_fail, t0)).unwrap_err();
-        assert_eq!(
-            err1,
-            ExchangeError::Entropy(DnsRngError::new("entropy exhausted"))
-        );
+        match err1 {
+            ExchangeError::Entropy(inner) => {
+                assert!(matches!(inner, AioductError::DnsEntropy(_)));
+                assert!(inner.to_string().contains("entropy exhausted"));
+            }
+            other => panic!("expected ExchangeError::Entropy, got {other:?}"),
+        }
         assert!(m1.is_complete());
 
         // Fail on 0x20 QNAME draw after TXID succeeds (`remaining = 1`).
@@ -3994,10 +4013,13 @@ mod tests {
             None,
         );
         let err2 = expect_complete(m2.start(&mut tracker, &mut rng_0x20_fail, t0)).unwrap_err();
-        assert_eq!(
-            err2,
-            ExchangeError::Entropy(DnsRngError::new("entropy exhausted"))
-        );
+        match err2 {
+            ExchangeError::Entropy(inner) => {
+                assert!(matches!(inner, AioductError::DnsEntropy(_)));
+                assert!(inner.to_string().contains("entropy exhausted"));
+            }
+            other => panic!("expected ExchangeError::Entropy, got {other:?}"),
+        }
         assert!(m2.is_complete());
 
         // DoQ (RFC 9250 §4.2.1) sets ID = 0 and skips 0x20, requiring zero RNG draws.
