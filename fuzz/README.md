@@ -295,6 +295,17 @@ scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
   stagger while pending, 10 ms minimum spacing on fast failure, `allow_parallel`
   gating, observer lifecycle ordering, and zero leaked handles/timers/sockets
   across normal wins, all-fail, route withdrawal, and mid-flight cancellation.
+- `fuzz_chunk_download`: fuzzes internal Sans-IO `aioduct::chunk_download`
+  (`validator`, range planning, `HEAD`/`GET` probe classification, `206` part
+  header validation, and the `engine` + `parallel` drivers across
+  `run_download_into`, `run_download_chunks_{local,send}`, and
+  `run_download_to_sink_{local,send}`) over a deterministic single-threaded
+  in-memory `DownloadTransport`, `ChunkSink`, and cooperative `RuntimePoll`
+  verifying RFC 9110 strong `ETag` and 60-second `Last-Modified`/`Date`
+  validator rules, `If-Range` invariants, exact gap-free range partitions,
+  prefix subrange continuation, `200`/`203` replacement, omitted
+  `Content-Encoding` inheritance, `max_bytes` caps, retry recovery,
+  byte-exact reassembly, and `OutputGuard` rollback on error or cancellation.
 
 ## Common commands
 

@@ -9,6 +9,7 @@ on:
       - "crates/aioduct/src/__fuzz.rs"
       - "crates/aioduct/src/alt_svc.rs"
       - "crates/aioduct/src/cache/**"
+      - "crates/aioduct/src/chunk_download/**"
       - "crates/aioduct/src/client/connect_handshake.rs"
       - "crates/aioduct/src/client/dispatch_machine.rs"
       - "crates/aioduct/src/client/execute_machine.rs"

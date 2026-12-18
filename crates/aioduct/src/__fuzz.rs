@@ -21,6 +21,16 @@ pub mod cache_policy {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+pub mod chunk_download {
+    pub use crate::chunk_download::fuzz_harness::{
+        FuzzAdversarialScenario, FuzzBodyFault, FuzzOracleScenario, FuzzOracleServerMode,
+        FuzzPartSizing, FuzzProbe, FuzzScriptedResponse, FuzzServerValidator, FuzzValidator,
+        check_planning_and_header_invariants, check_validator_invariants,
+        run_adversarial_download_scenario, run_oracle_download_scenario,
+    };
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub mod client_dispatch_machine {
     pub use crate::client::dispatch_machine_fuzz_harness::{
         FuzzDirectStepFault, FuzzDispatchBody, FuzzDispatchProtocolHint, FuzzPooledOutcome,
