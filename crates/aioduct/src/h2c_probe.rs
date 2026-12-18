@@ -243,7 +243,7 @@ pub(crate) struct H2cProbeCache {
 }
 
 impl H2cProbeCache {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "__fuzz"))]
     pub(crate) fn new() -> Self {
         Self::new_with_clock(Instant::now)
     }
@@ -275,7 +275,7 @@ impl H2cProbeCache {
     }
 
     /// Returns `Some(true)` if h2c is known, `Some(false)` if h1-only, `None` if unknown/expired.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "__fuzz"))]
     pub(crate) fn lookup_endpoint(&self, key: &H2cEndpointKey) -> Option<bool> {
         if !key.route.is_cleartext_http() {
             return None;
@@ -493,6 +493,229 @@ impl H2cProbeCache {
         for (_, entry_key) in inactive.into_iter().take(excess) {
             state.endpoints.remove(&entry_key);
         }
+    }
+}
+
+#[cfg(feature = "__fuzz")]
+#[doc(hidden)]
+pub(crate) mod fuzz_harness {
+    use std::cell::Cell;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+    use std::time::{Duration, Instant};
+
+    use http::uri::{Authority, Scheme};
+
+    use super::{
+        H2cEndpointKey, H2cProbeAction, H2cProbeCache, H2cProbeKey, H2cProbeToken,
+        MAX_CACHE_ENTRIES,
+    };
+    use crate::pool::ProxyRoute;
+
+    thread_local! {
+        static H2C_CLOCK: Cell<Option<Instant>> = const { Cell::new(None) };
+    }
+
+    fn fuzz_now() -> Instant {
+        H2C_CLOCK.with(|cell| {
+            let current = cell.get().unwrap_or_else(Instant::now);
+            cell.set(Some(current));
+            current
+        })
+    }
+
+    fn reset_clock() {
+        H2C_CLOCK.with(|cell| cell.set(Some(Instant::now())));
+    }
+
+    fn advance_clock(delta: Duration) {
+        H2C_CLOCK.with(|cell| {
+            let base = cell.get().unwrap_or_else(Instant::now);
+            if let Some(next) = base.checked_add(delta) {
+                cell.set(Some(next));
+            }
+        });
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub enum FuzzH2cOp {
+        BeginProbe {
+            endpoint_idx: u8,
+            https: bool,
+            use_proxy_targets: bool,
+            member_gen: Option<u8>,
+        },
+        ConfirmH2c {
+            token_idx: u8,
+        },
+        RejectH2c {
+            token_idx: u8,
+        },
+        ConfirmH1 {
+            token_idx: u8,
+        },
+        DropToken {
+            token_idx: u8,
+        },
+        Query {
+            endpoint_idx: u8,
+            https: bool,
+        },
+        AdvanceClock {
+            ms: u64,
+        },
+    }
+
+    pub fn assert_cache_drained(cache: &H2cProbeCache) {
+        let state = cache.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for entry in state.endpoints.values() {
+            assert_eq!(
+                entry.active_probes, 0,
+                "H2cProbeCache leaked {} active_probes after all tokens dropped",
+                entry.active_probes
+            );
+            assert_eq!(
+                entry.active_fallbacks, 0,
+                "H2cProbeCache leaked {} active_fallbacks after all tokens dropped",
+                entry.active_fallbacks
+            );
+            assert!(
+                entry.capability.is_some(),
+                "H2cProbeCache retained orphan None-capability entry after all probes finished"
+            );
+        }
+    }
+
+    fn build_endpoint(
+        endpoint_idx: u8,
+        https: bool,
+        use_proxy_targets: bool,
+        member_gen: Option<u8>,
+    ) -> H2cEndpointKey {
+        const AUTHORITIES: &[&str] = &[
+            "example.com",
+            "EXAMPLE.COM:80",
+            "api.example:8080",
+            "[::1]:8080",
+            "127.0.0.1:80",
+        ];
+        let scheme = if https { Scheme::HTTPS } else { Scheme::HTTP };
+        let auth_str = AUTHORITIES[usize::from(endpoint_idx) % AUTHORITIES.len()];
+        let authority = Authority::from_static(auth_str);
+        let addr = if endpoint_idx.is_multiple_of(2) {
+            SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1 + (endpoint_idx % 8))),
+                8080,
+            )
+        } else {
+            SocketAddr::new(
+                IpAddr::V6(Ipv6Addr::new(
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    1 + u16::from(endpoint_idx % 8),
+                )),
+                8080,
+            )
+        };
+        let route = H2cProbeKey::new(scheme, authority, ProxyRoute::DIRECT, None);
+        let base = if use_proxy_targets {
+            route.proxy_endpoint(addr, Some(addr), None)
+        } else {
+            route.endpoint(addr)
+        };
+        base.for_generation(member_gen.map(u64::from))
+    }
+
+    pub fn run_h2c_probe_sequence(ttl_ms: u64, ops: &[FuzzH2cOp]) {
+        reset_clock();
+        let ttl = Duration::from_millis(ttl_ms.clamp(1, 60_000));
+        let cache = H2cProbeCache::with_ttl_and_clock(ttl, fuzz_now);
+        let mut tokens: Vec<H2cProbeToken> = Vec::new();
+
+        for &op in ops.iter().take(64) {
+            match op {
+                FuzzH2cOp::BeginProbe {
+                    endpoint_idx,
+                    https,
+                    use_proxy_targets,
+                    member_gen,
+                } => {
+                    let key = build_endpoint(endpoint_idx, https, use_proxy_targets, member_gen);
+                    match cache.begin_endpoint_probe(key) {
+                        H2cProbeAction::UseH1 => {
+                            assert!(!https, "HTTPS endpoint must never return UseH1");
+                        }
+                        H2cProbeAction::Probe(token) => {
+                            if tokens.len() < 24 {
+                                tokens.push(*token);
+                            }
+                        }
+                    }
+                }
+                FuzzH2cOp::ConfirmH2c { token_idx } => {
+                    if !tokens.is_empty() {
+                        let i = usize::from(token_idx) % tokens.len();
+                        let token = tokens.swap_remove(i);
+                        cache.confirm_h2c_endpoint(token);
+                    }
+                }
+                FuzzH2cOp::RejectH2c { token_idx } => {
+                    if !tokens.is_empty() {
+                        let i = usize::from(token_idx) % tokens.len();
+                        cache.reject_h2c_endpoint(&mut tokens[i]);
+                    }
+                }
+                FuzzH2cOp::ConfirmH1 { token_idx } => {
+                    if !tokens.is_empty() {
+                        let i = usize::from(token_idx) % tokens.len();
+                        let token = tokens.swap_remove(i);
+                        cache.confirm_h1_endpoint(token);
+                    }
+                }
+                FuzzH2cOp::DropToken { token_idx } => {
+                    if !tokens.is_empty() {
+                        let i = usize::from(token_idx) % tokens.len();
+                        drop(tokens.swap_remove(i));
+                    }
+                }
+                FuzzH2cOp::Query {
+                    endpoint_idx,
+                    https,
+                } => {
+                    let key = build_endpoint(endpoint_idx, https, false, None);
+                    let lookup = cache.lookup_endpoint(&key);
+                    let follow = cache.can_follow_h1(&key);
+                    if https {
+                        assert_eq!(lookup, None, "HTTPS endpoint must never be cached");
+                        assert!(!follow, "HTTPS endpoint must never allow can_follow_h1");
+                    }
+                }
+                FuzzH2cOp::AdvanceClock { ms } => {
+                    advance_clock(Duration::from_millis(ms.min(120_000)));
+                }
+            }
+
+            let state = cache.inner.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(
+                state.endpoints.len() <= MAX_CACHE_ENTRIES + tokens.len(),
+                "H2cProbeCache exceeded bounded entry count"
+            );
+            for entry in state.endpoints.values() {
+                assert!(
+                    entry.active_fallbacks <= entry.active_probes,
+                    "active_fallbacks ({}) exceeded active_probes ({})",
+                    entry.active_fallbacks,
+                    entry.active_probes
+                );
+            }
+        }
+
+        tokens.clear();
+        assert_cache_drained(&cache);
     }
 }
 

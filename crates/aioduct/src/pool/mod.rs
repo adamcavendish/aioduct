@@ -14,6 +14,8 @@ pub(crate) use tcp_wait::{TcpAdmission, TcpFailover, TcpReuse};
 
 // TCP dispatch and exclusive H1 handoff share the same physical records.
 mod scheduler;
+#[cfg(feature = "__fuzz")]
+pub(crate) use scheduler::fuzz_harness as scheduler_fuzz_harness;
 pub(crate) use scheduler::{
     BalancedDial, Candidate, DialCandidates, DialObservation, MemberPublisher, PhysicalId,
     RecoveryPeers, RetryPeers,

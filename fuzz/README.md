@@ -235,6 +235,25 @@ scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
   and error redaction, `Debug` password redaction, `ProxyRouteIdentity`
   credential isolation, destination userinfo rejection, and `AdaptiveH2c`
   downgrade invariants.
+- `fuzz_pool_scheduler`: fuzzes internal Sans-IO `aioduct::pool::scheduler`
+  (`Scheduler`, `Reservation`, `Candidate`, `Lease`, `Completion`) under a
+  deterministic virtual clock with arbitrary acquire, poll, cancel, dial,
+  establish, checkin/rekey, expire, retire, disposal, and close sequences
+  verifying physical capacity accounting parity, `connections`/`waiters` bounds,
+  idle queue integrity, and zero leaked slots after teardown.
+- `fuzz_proxy_connect_and_h2c_probe`: fuzzes internal Sans-IO
+  `aioduct::client::proxy_connect` (`ProxyConnectMachine` and policy
+  classifiers), `aioduct::h2c_probe` (`H2cProbeCache`), and `aioduct::throttle`
+  (`RateLimiter`) with arbitrary 1/2-hop proxy chains, target/proxy faults,
+  adaptive h2c probe generations, TTL expiries, and synthetic token-bucket
+  clocks verifying bounded termination, zero leaked probe/fallback counters,
+  HTTPS bypass safety, and monotonic rate-limiter bounds.
+- `fuzz_wasmtime_policy`: fuzzes internal `aioduct::wasmtime::policy_core`
+  (`Origin`, `DeniedHeaderPolicy`, `header_section_size`,
+  `known_body_exceeds_limit`) with raw and structure-aware origin URIs, request
+  URIs, denied header names/prefixes, and header/body limits verifying RFC 9110
+  §4.2.4 userinfo rejection, invalid-port rejection, case-insensitive scheme
+  and host canonicalization, prefix matching, and saturating size limits.
 
 ## Common commands
 

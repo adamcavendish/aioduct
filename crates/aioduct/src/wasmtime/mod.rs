@@ -15,29 +15,39 @@
 
 #![deny(missing_docs)]
 
+#[cfg(feature = "wasmtime")]
 mod body;
+#[cfg(feature = "wasmtime")]
 mod host;
+#[cfg(feature = "wasmtime")]
 mod policy;
+pub(crate) mod policy_core;
+#[cfg(feature = "wasmtime")]
 mod transport;
 
+#[cfg(feature = "wasmtime")]
 pub use host::{WasiHttpHost, WasiHttpHostBuilder};
+#[cfg(feature = "wasmtime")]
 pub use policy::{ExactOriginPolicy, RejectionReason, WasiHostError};
-#[cfg(feature = "smol")]
+#[cfg(all(feature = "wasmtime", feature = "smol"))]
 pub use transport::SmolTransportBuilder;
-#[cfg(feature = "tokio")]
+#[cfg(all(feature = "wasmtime", feature = "tokio"))]
 pub use transport::TokioTransportBuilder;
+#[cfg(feature = "wasmtime")]
 pub use transport::{BoxFuture, HostForwardOptions, HostResponse, WasiHostTransport};
-#[cfg(feature = "compio")]
+#[cfg(all(feature = "wasmtime", feature = "compio"))]
 pub use transport::{CompioHostTransport, CompioTransportBuilder};
 
-#[cfg(test)]
+#[cfg(all(feature = "wasmtime", test))]
 pub(crate) use body::request_body_limit_from_error;
+#[cfg(feature = "wasmtime")]
 pub(crate) use body::{
     DeadlineBody, RequestLimitBody, ResponseLimitBody, map_aioduct_error, map_wasi_body_error,
 };
-#[cfg(test)]
+#[cfg(all(feature = "wasmtime", test))]
 pub(crate) use policy::RejectionObserver;
 
+#[cfg(feature = "wasmtime")]
 mod sealed {
     /// Marker trait sealing [`WasiHostTransport`](crate::wasmtime::WasiHostTransport).
     pub trait Sealed {}
@@ -54,5 +64,5 @@ mod sealed {
     impl Sealed for super::CompioHostTransport {}
 }
 
-#[cfg(test)]
+#[cfg(all(feature = "wasmtime", test))]
 mod tests;
