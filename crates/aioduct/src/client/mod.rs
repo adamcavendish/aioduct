@@ -29,8 +29,12 @@ pub use builder::HttpEngineBuilder;
 pub(crate) use connect_handshake::fuzz_harness as connect_handshake_fuzz_harness;
 pub(crate) use connection_deadline::{AttemptTimeouts, ConnectionDeadline, DispatchDeadline};
 pub(crate) use connection_lifecycle::{H1Body, LocalH1Returns, SendH1Returns};
+#[cfg(feature = "__fuzz")]
+pub(crate) use dispatch_machine::fuzz_harness as dispatch_machine_fuzz_harness;
 pub(crate) use execute_driver::{ExecuteDriverMode, ExecuteSingleContext};
 pub(crate) use execute_machine::ExecuteInput;
+#[cfg(feature = "__fuzz")]
+pub(crate) use execute_machine::fuzz_harness as execute_machine_fuzz_harness;
 #[cfg(feature = "__fuzz")]
 pub(crate) use h2_peer_settings::fuzz_harness as h2_peer_settings_fuzz_harness;
 #[cfg(feature = "__fuzz")]

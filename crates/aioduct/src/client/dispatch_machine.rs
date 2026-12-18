@@ -836,3 +836,554 @@ fn classify_fresh_send_error<B: 'static, M: ExecutionMode>(
     }
     Err(error)
 }
+
+#[cfg(feature = "__fuzz")]
+#[doc(hidden)]
+pub(crate) mod fuzz_harness {
+    use std::collections::HashSet;
+    use std::future::Future;
+    use std::io;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::task::{Context, Poll, Waker};
+    use std::time::{Duration, Instant};
+
+    use bytes::Bytes;
+    use http::uri::{Authority, Scheme};
+    use http::{HeaderMap, Method, Request, StatusCode, Uri, Version};
+    use http_body_util::{BodyExt, Empty};
+
+    use super::{
+        DirectConnectAction, DirectConnectEvent, DirectConnectMachine, DirectDialTarget,
+        DirectOriginProtocol, DispatchMode, DispatchRouteInput, DispatchRoutePlan,
+        PooledSendContext, PooledSendDecision, capture_fresh_replay_head,
+        classify_fresh_send_result, classify_pooled_send_result,
+    };
+    use crate::address_family::AddressFamily;
+    use crate::body::BoxBodySend;
+    use crate::client::connection_lifecycle::PooledSendError;
+    use crate::client::replay::{ReplayReason, RequestReplayPolicy, StaleReplayBudget};
+    use crate::client::request_replay::ReplayableRequestHead;
+    use crate::client::{AttemptTimeouts, BodyReplayability, HttpEngineCore};
+    use crate::decompress::AcceptEncoding;
+    use crate::error::AioductError;
+    use crate::h2c_probe::{
+        H2cProbeAction, H2cProbeCache, H2cProbeKey, fuzz_harness::assert_cache_drained,
+    };
+    use crate::mode::SendMode;
+    use crate::mode::sealed::Sealed;
+    use crate::pool::{
+        ConnectionPool, PoolKey, PooledConnection, ProtocolHint, ProxyRoute, RecoveryPeers,
+        RejectedAlias,
+    };
+    use crate::proxy::{ProxyConfig, ProxySettings};
+    use crate::redirect::RedirectPolicy;
+    use crate::response::{Response, ResponseBody};
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum FuzzDispatchProtocolHint {
+        Auto,
+        AutoHttp1,
+        Http1,
+        Http2,
+        H2c,
+        AdaptiveH2c,
+        Http3,
+    }
+
+    impl From<FuzzDispatchProtocolHint> for ProtocolHint {
+        fn from(value: FuzzDispatchProtocolHint) -> Self {
+            match value {
+                FuzzDispatchProtocolHint::Auto => Self::Auto,
+                FuzzDispatchProtocolHint::AutoHttp1 => Self::AutoHttp1,
+                FuzzDispatchProtocolHint::Http1 => Self::Http1,
+                FuzzDispatchProtocolHint::Http2 => Self::Http2,
+                FuzzDispatchProtocolHint::H2c => Self::H2c,
+                FuzzDispatchProtocolHint::AdaptiveH2c => Self::AdaptiveH2c,
+                FuzzDispatchProtocolHint::Http3 => Self::Http3,
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum FuzzDispatchBody {
+        Empty,
+        Replayable,
+        OneShot,
+    }
+
+    impl From<FuzzDispatchBody> for BodyReplayability {
+        fn from(value: FuzzDispatchBody) -> Self {
+            match value {
+                FuzzDispatchBody::Empty => Self::Empty,
+                FuzzDispatchBody::Replayable => Self::Replayable,
+                FuzzDispatchBody::OneShot => Self::OneShot,
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub enum FuzzDirectStepFault {
+        Ok,
+        IoReset,
+        ConnectTimeout,
+        MismatchedRedialAddr,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub enum FuzzPooledOutcome {
+        OkStatus(u16),
+        RecoveredIoReset,
+        FailedIoReset,
+        FailedTimeout,
+        FailedInvalidUrl,
+    }
+
+    fn empty_core<B: 'static>(with_proxy: bool, no_reuse: bool) -> HttpEngineCore<B> {
+        let proxy = with_proxy.then(|| {
+            ProxyConfig::http("http://proxy.example:8080")
+                .map(ProxySettings::all)
+                .ok()
+        });
+        HttpEngineCore {
+            pool: ConnectionPool::new_with_clock(Instant::now),
+            base_url: None,
+            address_family: AddressFamily::default(),
+            redirect_policy: RedirectPolicy::default(),
+            timeout: None,
+            connect_timeout: None,
+            read_timeout: None,
+            write_timeout: None,
+            tcp_keepalive: None,
+            tcp_keepalive_interval: None,
+            tcp_keepalive_retries: None,
+            local_address: None,
+            #[cfg(target_os = "linux")]
+            interface: None,
+            #[cfg(unix)]
+            unix_socket: None,
+            https_only: false,
+            referer: false,
+            no_connection_reuse: no_reuse,
+            tcp_fast_open: false,
+            accept_encoding: AcceptEncoding::default(),
+            accept_encoding_header: None,
+            default_headers: Arc::new(HeaderMap::new()),
+            default_headers_with_accept_encoding: Arc::new(HeaderMap::new()),
+            default_headers_has_framing: false,
+            retry: None,
+            cookie_jar: None,
+            proxy: proxy.flatten(),
+            proxy_chain: None,
+            client_side_load_balancing: false,
+            resolver: None,
+            auto_tune: None,
+            http2: None,
+            netrc: None,
+            rate_limiter: None,
+            bandwidth_limiter: None,
+            digest_auth: None,
+            message_signature: None,
+            automatic_content_digest: false,
+            cache: None,
+            hsts: None,
+            h2c_probe_cache: H2cProbeCache::new(),
+            connection_coalescing: false,
+            sensitive_headers: HashSet::new(),
+            #[cfg(feature = "rustls")]
+            tls: None,
+            #[cfg(all(feature = "http3", feature = "rustls"))]
+            h3_endpoint: None,
+            #[cfg(all(feature = "http3", feature = "rustls"))]
+            prefer_h3: false,
+            #[cfg(all(feature = "http3", feature = "rustls"))]
+            alt_svc_cache: crate::alt_svc::AltSvcCache::new(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn check_dispatch_route_plan(
+        uri: &Uri,
+        method: &Method,
+        version: Version,
+        hint: FuzzDispatchProtocolHint,
+        body: FuzzDispatchBody,
+        with_proxy: bool,
+        no_reuse: bool,
+        fresh_required: bool,
+        has_rejected_alias: bool,
+        local_mode: bool,
+        expired_timeout: bool,
+        budget_already_claimed: bool,
+    ) {
+        let core = empty_core::<()>(with_proxy, no_reuse);
+        let mode = if local_mode {
+            DispatchMode::Local
+        } else {
+            DispatchMode::Send
+        };
+        let proto: ProtocolHint = hint.into();
+        let body_rep: BodyReplayability = body.into();
+        let mut budget = StaleReplayBudget::default();
+        if budget_already_claimed {
+            let policy = RequestReplayPolicy::new(&Method::GET, BodyReplayability::Empty);
+            let _ = budget.claim(policy, ReplayReason::ProvenUnprocessed);
+        }
+        let timeouts = if expired_timeout {
+            AttemptTimeouts::with_clock(Instant::now, None, Some(Duration::ZERO))
+        } else {
+            AttemptTimeouts::with_clock(Instant::now, None, None)
+        };
+
+        let result = DispatchRoutePlan::resolve(
+            &core,
+            DispatchRouteInput {
+                original_uri: uri,
+                request_method: method,
+                request_version: version,
+                fresh_connection_required: fresh_required,
+                has_rejected_alias,
+                protocol_hint: proto,
+                force_addr: None,
+                body_replayability: body_rep,
+                budget: &budget,
+                timeouts,
+                first_byte_timeout: None,
+                mode,
+            },
+        );
+
+        if expired_timeout && (has_rejected_alias || budget_already_claimed) {
+            assert!(
+                result.is_err(),
+                "expired recovery deadline must fail DispatchRoutePlan::resolve"
+            );
+        }
+
+        if let Ok(plan) = result {
+            if local_mode || with_proxy || uri.scheme_str() == Some("http") {
+                assert_ne!(
+                    plan.effective_protocol,
+                    ProtocolHint::Http3,
+                    "Local/proxied/plain-HTTP route must never resolve to Http3"
+                );
+            }
+            assert_eq!(plan.can_use_pooled_connection, !no_reuse && !fresh_required);
+            if body == FuzzDispatchBody::OneShot {
+                assert!(
+                    !plan.can_stale_retry,
+                    "OneShot body must never allow stale retry"
+                );
+            }
+            if budget_already_claimed {
+                assert!(
+                    !plan.can_stale_retry,
+                    "already-claimed budget must not allow another stale retry"
+                );
+            }
+        }
+    }
+
+    pub fn run_direct_connect_sequence(
+        is_https: bool,
+        hint: FuzzDispatchProtocolHint,
+        member_gen: Option<u64>,
+        dial_fault: FuzzDirectStepFault,
+        proto_fault: FuzzDirectStepFault,
+        fallback_dial_fault: FuzzDirectStepFault,
+        fallback_proto_fault: FuzzDirectStepFault,
+    ) {
+        let core = empty_core::<()>(false, false);
+        let addrs = [
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 80),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)), 80),
+        ];
+        let alt_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9)), 80);
+        let proto: ProtocolHint = hint.into();
+        let probe_key = H2cProbeKey::new(
+            if is_https {
+                Scheme::HTTPS
+            } else {
+                Scheme::HTTP
+            },
+            Authority::from_static("origin.example"),
+            ProxyRoute::DIRECT,
+            None,
+        );
+        let use_probe_key = !is_https && proto == ProtocolHint::AdaptiveH2c;
+
+        let mut machine = DirectConnectMachine::new(
+            &core,
+            &addrs,
+            "origin.example",
+            is_https,
+            proto,
+            use_probe_key.then_some(&probe_key),
+        );
+        machine.set_member_generation(member_gen);
+
+        let mut event = DirectConnectEvent::Start;
+        let mut finished = false;
+        let mut returned_probe = None;
+        let mut proto_attempts = 0usize;
+
+        for _ in 0..16 {
+            match machine.step(event) {
+                DirectConnectAction::DialTcp(DirectDialTarget::Initial(candidates)) => {
+                    event = match dial_fault {
+                        FuzzDirectStepFault::Ok | FuzzDirectStepFault::MismatchedRedialAddr => {
+                            DirectConnectEvent::Dialed(Ok(candidates[0]))
+                        }
+                        FuzzDirectStepFault::IoReset => {
+                            DirectConnectEvent::Dialed(Err(AioductError::Io(io::Error::new(
+                                io::ErrorKind::ConnectionReset,
+                                "fuzz dial reset",
+                            ))))
+                        }
+                        FuzzDirectStepFault::ConnectTimeout => {
+                            DirectConnectEvent::Dialed(Err(AioductError::ConnectTimeout))
+                        }
+                    };
+                }
+                DirectConnectAction::DialTcp(DirectDialTarget::H1Redial(addr)) => {
+                    assert!(
+                        !is_https,
+                        "HTTPS direct connect must never enter adaptive h2c H1Redial"
+                    );
+                    event = match fallback_dial_fault {
+                        FuzzDirectStepFault::Ok => DirectConnectEvent::Dialed(Ok(addr)),
+                        FuzzDirectStepFault::MismatchedRedialAddr => {
+                            DirectConnectEvent::Dialed(Ok(alt_addr))
+                        }
+                        FuzzDirectStepFault::IoReset => {
+                            DirectConnectEvent::Dialed(Err(AioductError::Io(io::Error::new(
+                                io::ErrorKind::ConnectionReset,
+                                "fuzz redial reset",
+                            ))))
+                        }
+                        FuzzDirectStepFault::ConnectTimeout => {
+                            DirectConnectEvent::Dialed(Err(AioductError::ConnectTimeout))
+                        }
+                    };
+                }
+                DirectConnectAction::EstablishProtocol { protocol, .. } => {
+                    if is_https {
+                        assert!(
+                            matches!(protocol, DirectOriginProtocol::Tls { .. }),
+                            "HTTPS direct connect must establish TLS, got {protocol:?}"
+                        );
+                    }
+                    let fault = if proto_attempts == 0 {
+                        proto_fault
+                    } else {
+                        fallback_proto_fault
+                    };
+                    proto_attempts += 1;
+                    event = match fault {
+                        FuzzDirectStepFault::Ok | FuzzDirectStepFault::MismatchedRedialAddr => {
+                            DirectConnectEvent::ProtocolEstablished(Ok(()))
+                        }
+                        FuzzDirectStepFault::IoReset => {
+                            DirectConnectEvent::ProtocolEstablished(Err(AioductError::Io(
+                                io::Error::new(io::ErrorKind::ConnectionReset, "fuzz proto reset"),
+                            )))
+                        }
+                        FuzzDirectStepFault::ConnectTimeout => {
+                            DirectConnectEvent::ProtocolEstablished(Err(
+                                AioductError::ConnectTimeout,
+                            ))
+                        }
+                    };
+                }
+                DirectConnectAction::Finish(res) => {
+                    finished = true;
+                    if let Ok(complete) = res {
+                        returned_probe = complete.pending_h1_probe;
+                    }
+                    break;
+                }
+            }
+        }
+
+        assert!(
+            finished,
+            "DirectConnectMachine failed to terminate within 16 steps"
+        );
+        drop(returned_probe);
+        drop(machine);
+        assert_cache_drained(&core.h2c_probe_cache);
+    }
+
+    struct NullIo;
+
+    impl hyper::rt::Read for NullIo {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: hyper::rt::ReadBufCursor<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl hyper::rt::Write for NullIo {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn make_sync_h1_conn() -> Option<PooledConnection<BoxBodySend>> {
+        let mut fut = Box::pin(hyper::client::conn::http1::handshake::<_, BoxBodySend>(
+            NullIo,
+        ));
+        let mut cx = Context::from_waker(Waker::noop());
+        if let Poll::Ready(Ok((sender, _driver))) = fut.as_mut().poll(&mut cx) {
+            Some(PooledConnection::new_h1_with_observation(
+                sender,
+                None,
+                Instant::now(),
+            ))
+        } else {
+            None
+        }
+    }
+
+    pub fn check_send_classification_invariants(
+        method: &Method,
+        body: FuzzDispatchBody,
+        coalesced: bool,
+        outcome: FuzzPooledOutcome,
+        with_saved_head: bool,
+        confirm_h1_probe: bool,
+    ) {
+        let core = empty_core::<BoxBodySend>(false, false);
+        let Some(mut conn) = make_sync_h1_conn() else {
+            return;
+        };
+        let uri = Uri::from_static("https://origin.example/resource");
+        let pool_key = PoolKey::new(Scheme::HTTPS, Authority::from_static("origin.example"));
+        let Ok(req) = Request::builder()
+            .method(method.clone())
+            .uri("/resource")
+            .body(crate::body::box_send_body(
+                Empty::<Bytes>::new().map_err(|never| match never {}),
+            ))
+        else {
+            return;
+        };
+        let saved = with_saved_head.then(|| ReplayableRequestHead::capture(&req));
+        let policy = RequestReplayPolicy::new(method, body.into());
+        let mut budget = StaleReplayBudget::default();
+
+        // Fresh H1 connection must never capture an H2 replay head.
+        assert!(capture_fresh_replay_head(&conn, &req, &budget, policy).is_none());
+
+        let ctx = PooledSendContext {
+            original_uri: &uri,
+            host: "origin.example",
+            pool_key: &pool_key,
+            coalesced,
+            allow_h3_version_fallback: false,
+            replay_policy: policy,
+            timeouts: AttemptTimeouts::with_clock(Instant::now, None, None),
+            first_byte_timeout: None,
+        };
+
+        let send_res: Result<Response<ResponseBody<SendMode>>, PooledSendError<BoxBodySend>> =
+            match outcome {
+                FuzzPooledOutcome::OkStatus(code) => {
+                    let status = StatusCode::from_u16(code).unwrap_or(StatusCode::OK);
+                    match http::Response::builder()
+                        .status(status)
+                        .body(ResponseBody::<SendMode>::from_boxed(SendMode::empty_body()))
+                    {
+                        Ok(raw) => Ok(Response::new(raw, uri.clone())),
+                        Err(_) => return,
+                    }
+                }
+                FuzzPooledOutcome::RecoveredIoReset => Err(PooledSendError::Recovered {
+                    error: AioductError::Io(io::Error::new(
+                        io::ErrorKind::ConnectionReset,
+                        "fuzz recovered",
+                    )),
+                    request: Box::new(req),
+                }),
+                FuzzPooledOutcome::FailedIoReset => Err(PooledSendError::Failed(AioductError::Io(
+                    io::Error::new(io::ErrorKind::ConnectionReset, "fuzz failed"),
+                ))),
+                FuzzPooledOutcome::FailedTimeout => {
+                    Err(PooledSendError::Failed(AioductError::Timeout))
+                }
+                FuzzPooledOutcome::FailedInvalidUrl => Err(PooledSendError::Failed(
+                    AioductError::InvalidUrl("fuzz invalid".into()),
+                )),
+            };
+
+        let decision =
+            classify_pooled_send_result(&core, &mut conn, send_res, saved, &mut budget, &ctx);
+        if let Ok(PooledSendDecision::Response(resp)) = decision
+            && coalesced
+            && resp.status() == StatusCode::MISDIRECTED_REQUEST
+        {
+            assert!(
+                resp.extensions().get::<Arc<RejectedAlias>>().is_some(),
+                "coalesced 421 response must attach RejectedAlias extension"
+            );
+        }
+
+        // Exercise classify_fresh_send_result with an adaptive h2c pending_h1_probe token.
+        let Some(mut fresh_conn) = make_sync_h1_conn() else {
+            return;
+        };
+        let probe_key = H2cProbeKey::new(
+            Scheme::HTTP,
+            Authority::from_static("origin.example"),
+            ProxyRoute::DIRECT,
+            None,
+        );
+        let ep = probe_key.endpoint(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 80));
+        let token = match core.h2c_probe_cache.begin_endpoint_probe(ep.clone()) {
+            H2cProbeAction::Probe(tok) => Some(tok),
+            H2cProbeAction::UseH1 => None,
+        };
+        let mut peers = RecoveryPeers::default();
+        let fresh_res: Result<Response<ResponseBody<SendMode>>, AioductError> = if confirm_h1_probe
+        {
+            match http::Response::builder()
+                .status(StatusCode::OK)
+                .body(ResponseBody::<SendMode>::from_boxed(SendMode::empty_body()))
+            {
+                Ok(raw) => Ok(Response::new(raw, uri)),
+                Err(_) => return,
+            }
+        } else {
+            Err(AioductError::Io(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "fuzz fresh err",
+            )))
+        };
+        let _ =
+            classify_fresh_send_result(&core, &mut fresh_conn, fresh_res, None, token, &mut peers);
+        if confirm_h1_probe {
+            assert_eq!(
+                core.h2c_probe_cache.lookup_endpoint(&ep),
+                Some(false),
+                "successful fresh H1 send with pending_h1_probe must confirm H1Only"
+            );
+        }
+        assert_cache_drained(&core.h2c_probe_cache);
+    }
+}

@@ -1,0 +1,5 @@
+"http://origin.example/path"
+"https://origin.example/secure"
+"http://user:pass@origin.example/bad"
+"ftp://origin.example/unsupported"
+"\x00\x01\x02\x03\x04\x05"
