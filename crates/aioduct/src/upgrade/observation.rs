@@ -324,7 +324,7 @@ impl Drop for Channel {
     }
 }
 
-/// Preserve the original io::Error allocation while borrowing it as aioduct::AioductError.
+/// Preserve the original io::Error allocation while reporting it as aioduct::AioductError.
 pub(super) fn io_error<T>(
     channel: &Option<Box<Channel>>,
     operation: ChannelIoOperation,
@@ -333,6 +333,12 @@ pub(super) fn io_error<T>(
     let Some(channel) = channel else {
         return Err(error);
     };
+    #[cfg(feature = "rustls")]
+    if let Some(rustls_err) = crate::error::io_error_payload::<rustls::Error>(&error) {
+        let tls = AioductError::Tls(crate::tls::TlsError::from_rustls_error(rustls_err));
+        channel.error(operation, &tls);
+        return Err(error);
+    }
     let error = AioductError::Io(error);
     channel.error(operation, &error);
     let AioductError::Io(error) = error else {

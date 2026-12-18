@@ -252,16 +252,14 @@ impl MessageSignatureConfig {
 
         Ok(MessageSignatureHeaders {
             label: self.label.clone(),
-            signature_input: HeaderValue::from_str(&signature_input).map_err(|source| {
+            signature_input: HeaderValue::from_str(&signature_input).map_err(|_| {
                 MessageSignatureError::InvalidGeneratedHeader {
                     header: "Signature-Input",
-                    source,
                 }
             })?,
-            signature: HeaderValue::from_str(&signature).map_err(|source| {
+            signature: HeaderValue::from_str(&signature).map_err(|_| {
                 MessageSignatureError::InvalidGeneratedHeader {
                     header: "Signature",
-                    source,
                 }
             })?,
         })

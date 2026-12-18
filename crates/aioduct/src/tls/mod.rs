@@ -1,15 +1,20 @@
-#[cfg(feature = "rustls")]
+mod error;
+pub use error::TlsError;
+
+#[cfg(all(feature = "rustls", not(target_arch = "wasm32")))]
 mod rustls_connector;
-#[cfg(feature = "rustls")]
+#[cfg(all(feature = "rustls", not(target_arch = "wasm32")))]
 pub use rustls_connector::{AlpnProtocol, RustlsConnector, TlsStream};
 
 #[cfg(all(
+    not(target_arch = "wasm32"),
     feature = "rustls",
     not(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))
 ))]
 compile_error!("rustls support requires either the `rustls-ring` or `rustls-aws-lc-rs` feature");
 
 #[cfg(all(
+    not(target_arch = "wasm32"),
     feature = "rustls",
     feature = "rustls-ring",
     feature = "rustls-aws-lc-rs"
@@ -18,22 +23,25 @@ compile_error!(
     "rustls support requires exactly one crypto provider; enable either `rustls-ring` or `rustls-aws-lc-rs`, not both"
 );
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::future::Future;
+#[cfg(not(target_arch = "wasm32"))]
 use std::io;
+#[cfg(not(target_arch = "wasm32"))]
 use std::pin::Pin;
 
-#[cfg(feature = "rustls")]
+#[cfg(all(feature = "rustls", not(target_arch = "wasm32")))]
 use x509_parser::prelude::{FromDer, GeneralName, X509Certificate};
 
-#[cfg(feature = "rustls")]
+#[cfg(all(feature = "rustls", not(target_arch = "wasm32")))]
 use crate::error::AioductError;
 
-#[cfg(feature = "rustls")]
+#[cfg(all(feature = "rustls", not(target_arch = "wasm32")))]
 pub(crate) fn crypto_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
     std::sync::Arc::new(crypto_provider_value())
 }
 
-#[cfg(feature = "rustls")]
+#[cfg(all(feature = "rustls", not(target_arch = "wasm32")))]
 fn strip_ipv6_zone(host: &str, allow_pct_encoded_prefix: bool) -> Option<&str> {
     let (addr, raw_zone) = host.split_once('%')?;
     let zone = if allow_pct_encoded_prefix {
@@ -62,7 +70,7 @@ fn strip_ipv6_zone(host: &str, allow_pct_encoded_prefix: bool) -> Option<&str> {
 //
 //= references/rfc/rfc6066.txt#section-3
 //# Literal IPv4 and IPv6 addresses are not permitted in "HostName".
-#[cfg(feature = "rustls")]
+#[cfg(all(feature = "rustls", not(target_arch = "wasm32")))]
 pub(crate) fn server_name_host(host: &str) -> &str {
     if let Some(inner) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
         if inner.parse::<std::net::Ipv6Addr>().is_ok() {
@@ -103,7 +111,7 @@ pub(crate) fn server_name_host(host: &str) -> &str {
 //
 //= references/rfc/rfc6066.txt#section-3
 //# Literal IPv4 and IPv6 addresses are not permitted in "HostName".
-#[cfg(feature = "rustls")]
+#[cfg(all(feature = "rustls", not(target_arch = "wasm32")))]
 pub(crate) fn parse_server_name(host: &str) -> io::Result<rustls::pki_types::ServerName<'static>> {
     use rustls::pki_types::ServerName;
 
@@ -171,7 +179,7 @@ pub(crate) fn parse_server_name(host: &str) -> io::Result<rustls::pki_types::Ser
     }
 }
 
-#[cfg(feature = "rustls")]
+#[cfg(all(feature = "rustls", not(target_arch = "wasm32")))]
 fn crypto_provider_value() -> rustls::crypto::CryptoProvider {
     #[cfg(feature = "rustls-aws-lc-rs")]
     {
@@ -195,12 +203,13 @@ fn crypto_provider_value() -> rustls::crypto::CryptoProvider {
     }
 }
 
-#[cfg(all(test, feature = "rustls"))]
+#[cfg(all(test, feature = "rustls", not(target_arch = "wasm32")))]
 pub(crate) fn install_default_crypto_provider() {
     let _ = crypto_provider_value().install_default();
 }
 
 /// TLS protocol version.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 pub enum TlsVersion {
@@ -210,7 +219,7 @@ pub enum TlsVersion {
     Tls1_3,
 }
 
-#[cfg(feature = "rustls")]
+#[cfg(all(feature = "rustls", not(target_arch = "wasm32")))]
 impl TlsVersion {
     pub(crate) fn to_rustls(self) -> &'static rustls::SupportedProtocolVersion {
         match self {
@@ -242,15 +251,17 @@ impl TlsVersion {
             .map(|v| v.to_rustls())
             .collect();
         if versions.is_empty() {
-            return Err(crate::error::AioductError::Other(
-                "no TLS versions match the configured min/max constraints".into(),
-            ));
+            return Err(TlsError::InvalidConfig {
+                message: "no TLS versions match the configured min/max constraints".to_owned(),
+            }
+            .into());
         }
         Ok(versions)
     }
 }
 
 /// Information about the TLS connection, available after handshake.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
 pub struct TlsInfo {
@@ -259,6 +270,7 @@ pub struct TlsInfo {
     cipher_suite: Option<String>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl TlsInfo {
     /// DER-encoded peer (server) certificate, if available.
     pub fn peer_certificate(&self) -> Option<&[u8]> {
@@ -285,7 +297,7 @@ impl TlsInfo {
     }
 }
 
-#[cfg(feature = "rustls")]
+#[cfg(all(feature = "rustls", not(target_arch = "wasm32")))]
 impl TlsInfo {
     pub(crate) fn from_rustls(conn: &rustls::ClientConnection) -> Self {
         let peer_certificate = conn
@@ -309,7 +321,7 @@ impl TlsInfo {
 //# identical to an iPAddress value of the subjectAltName extension of
 //# the certificate.
 /// Extract DNS Subject Alternative Names from a DER-encoded certificate.
-#[cfg(feature = "rustls")]
+#[cfg(all(feature = "rustls", not(target_arch = "wasm32")))]
 pub(crate) fn extract_sans_from_der(der: &[u8]) -> std::sync::Arc<[String]> {
     let Ok((_, cert)) = X509Certificate::from_der(der) else {
         return std::sync::Arc::from([]);
@@ -338,7 +350,7 @@ pub(crate) fn extract_sans_from_der(der: &[u8]) -> std::sync::Arc<[String]> {
     std::sync::Arc::from(sans)
 }
 
-#[cfg(feature = "rustls")]
+#[cfg(all(feature = "rustls", not(target_arch = "wasm32")))]
 fn normalize_san_dns_name(dns: &str) -> Option<String> {
     if dns.is_empty()
         || !dns.is_ascii()
@@ -360,6 +372,7 @@ fn normalize_san_dns_name(dns: &str) -> Option<String> {
 }
 
 /// Async TLS handshake abstraction.
+#[cfg(not(target_arch = "wasm32"))]
 pub trait TlsConnect<S>: Send + Sync + 'static {
     /// The TLS-wrapped stream type returned after handshake.
     type Stream: hyper::rt::Read + hyper::rt::Write + Send + Unpin + 'static;
@@ -372,44 +385,14 @@ pub trait TlsConnect<S>: Send + Sync + 'static {
     ) -> Pin<Box<dyn Future<Output = io::Result<Self::Stream>> + Send + '_>>;
 }
 
-#[cfg(feature = "rustls")]
+#[cfg(all(feature = "rustls", not(target_arch = "wasm32")))]
 /// A TLS certificate for use as a trusted root CA.
 #[derive(Clone)]
 pub struct Certificate {
     pub(crate) der: rustls::pki_types::CertificateDer<'static>,
 }
 
-#[cfg(feature = "rustls")]
-/// Error returned when parsing a strict PEM CA bundle.
-#[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
-pub enum TlsPemBundleError {
-    /// The PEM input is empty or contains only ASCII whitespace.
-    #[error("PEM CA bundle is empty")]
-    Empty,
-
-    /// The PEM input contains private key material.
-    #[error("PEM CA bundle contains private key material")]
-    PrivateKey,
-
-    /// The PEM input did not contain any certificates.
-    #[error("PEM CA bundle does not contain certificates")]
-    NoCertificates,
-
-    /// The PEM input contains a non-certificate section.
-    #[error("PEM CA bundle contains unsupported section: {0}")]
-    UnsupportedSection(&'static str),
-
-    /// The PEM input could not be parsed.
-    #[error("malformed PEM CA bundle: {0}")]
-    Malformed(#[from] io::Error),
-
-    /// A certificate in the PEM input is not accepted by rustls as a trust root.
-    #[error("invalid certificate in PEM CA bundle: {0}")]
-    InvalidCertificate(#[from] rustls::Error),
-}
-
-#[cfg(feature = "rustls")]
+#[cfg(all(feature = "rustls", not(target_arch = "wasm32")))]
 impl Certificate {
     /// Create a certificate from DER-encoded bytes.
     pub fn from_der(der: Vec<u8>) -> Self {
@@ -434,15 +417,13 @@ impl Certificate {
     /// input, and certificates rustls will not accept as trust roots.
     pub fn from_pem_bundle(pem: &[u8]) -> Result<Vec<Self>, AioductError> {
         if pem.iter().all(u8::is_ascii_whitespace) {
-            return Err(TlsPemBundleError::Empty.into());
+            return Err(TlsError::PemEmpty.into());
         }
         validate_pem_bundle_sections(pem)?;
 
         let mut reader = io::BufReader::new(pem);
         let mut certs = Vec::new();
-        while let Some(item) =
-            rustls_pemfile::read_one(&mut reader).map_err(TlsPemBundleError::Malformed)?
-        {
+        while let Some(item) = rustls_pemfile::read_one(&mut reader).map_err(pem_parse_error)? {
             match item {
                 rustls_pemfile::Item::X509Certificate(der) => {
                     certs.push(Self { der });
@@ -450,45 +431,47 @@ impl Certificate {
                 rustls_pemfile::Item::Pkcs1Key(_)
                 | rustls_pemfile::Item::Pkcs8Key(_)
                 | rustls_pemfile::Item::Sec1Key(_) => {
-                    return Err(TlsPemBundleError::PrivateKey.into());
+                    return Err(TlsError::PemPrivateKey.into());
                 }
                 rustls_pemfile::Item::SubjectPublicKeyInfo(_) => {
-                    return Err(TlsPemBundleError::UnsupportedSection("PUBLIC KEY").into());
+                    return Err(TlsError::PemUnsupportedSection("PUBLIC KEY").into());
                 }
                 rustls_pemfile::Item::Crl(_) => {
-                    return Err(TlsPemBundleError::UnsupportedSection("X509 CRL").into());
+                    return Err(TlsError::PemUnsupportedSection("X509 CRL").into());
                 }
                 rustls_pemfile::Item::Csr(_) => {
-                    return Err(TlsPemBundleError::UnsupportedSection("CERTIFICATE REQUEST").into());
+                    return Err(TlsError::PemUnsupportedSection("CERTIFICATE REQUEST").into());
                 }
                 _ => {
-                    return Err(TlsPemBundleError::UnsupportedSection("unknown").into());
+                    return Err(TlsError::PemUnsupportedSection("unknown").into());
                 }
             }
         }
 
         if certs.is_empty() {
-            return Err(TlsPemBundleError::NoCertificates.into());
+            return Err(TlsError::PemNoCertificates.into());
         }
 
         let mut roots = rustls::RootCertStore::empty();
         for cert in &certs {
             roots
                 .add(cert.der.clone())
-                .map_err(TlsPemBundleError::from)?;
+                .map_err(|error| TlsError::PemInvalidCertificate {
+                    message: error.to_string(),
+                })?;
         }
 
         Ok(certs)
     }
 }
 
-#[cfg(feature = "rustls")]
+#[cfg(all(feature = "rustls", not(target_arch = "wasm32")))]
 fn pem_parse_error(error: io::Error) -> AioductError {
-    TlsPemBundleError::Malformed(error).into()
+    TlsError::from_pem_io_error(&error).into()
 }
 
-#[cfg(feature = "rustls")]
-fn validate_pem_bundle_sections(pem: &[u8]) -> Result<(), TlsPemBundleError> {
+#[cfg(all(feature = "rustls", not(target_arch = "wasm32")))]
+fn validate_pem_bundle_sections(pem: &[u8]) -> Result<(), TlsError> {
     let mut rest = pem;
     loop {
         rest = trim_ascii(rest);
@@ -497,7 +480,7 @@ fn validate_pem_bundle_sections(pem: &[u8]) -> Result<(), TlsPemBundleError> {
         }
 
         let Some(after_begin) = rest.strip_prefix(b"-----BEGIN ") else {
-            return Err(TlsPemBundleError::UnsupportedSection("unknown"));
+            return Err(TlsError::PemUnsupportedSection("unknown"));
         };
         let Some(label_end) = find_subslice(after_begin, b"-----") else {
             return Err(malformed_pem_bundle("missing PEM begin marker terminator"));
@@ -516,24 +499,27 @@ fn validate_pem_bundle_sections(pem: &[u8]) -> Result<(), TlsPemBundleError> {
     }
 }
 
-#[cfg(feature = "rustls")]
-fn validate_pem_bundle_label(label: &[u8]) -> Result<(), TlsPemBundleError> {
+#[cfg(all(feature = "rustls", not(target_arch = "wasm32")))]
+fn validate_pem_bundle_label(label: &[u8]) -> Result<(), TlsError> {
     match label {
         b"CERTIFICATE" => Ok(()),
-        b"PUBLIC KEY" => Err(TlsPemBundleError::UnsupportedSection("PUBLIC KEY")),
-        b"X509 CRL" => Err(TlsPemBundleError::UnsupportedSection("X509 CRL")),
-        b"CERTIFICATE REQUEST" => Err(TlsPemBundleError::UnsupportedSection("CERTIFICATE REQUEST")),
-        label if contains_ascii(label, b"PRIVATE KEY") => Err(TlsPemBundleError::PrivateKey),
-        _ => Err(TlsPemBundleError::UnsupportedSection("unknown")),
+        b"PUBLIC KEY" => Err(TlsError::PemUnsupportedSection("PUBLIC KEY")),
+        b"X509 CRL" => Err(TlsError::PemUnsupportedSection("X509 CRL")),
+        b"CERTIFICATE REQUEST" => Err(TlsError::PemUnsupportedSection("CERTIFICATE REQUEST")),
+        label if contains_ascii(label, b"PRIVATE KEY") => Err(TlsError::PemPrivateKey),
+        _ => Err(TlsError::PemUnsupportedSection("unknown")),
     }
 }
 
-#[cfg(feature = "rustls")]
-fn malformed_pem_bundle(message: &'static str) -> TlsPemBundleError {
-    TlsPemBundleError::Malformed(io::Error::new(io::ErrorKind::InvalidData, message))
+#[cfg(all(feature = "rustls", not(target_arch = "wasm32")))]
+fn malformed_pem_bundle(message: &'static str) -> TlsError {
+    TlsError::PemMalformed {
+        kind: io::ErrorKind::InvalidData,
+        message: message.to_owned(),
+    }
 }
 
-#[cfg(feature = "rustls")]
+#[cfg(all(feature = "rustls", not(target_arch = "wasm32")))]
 fn trim_ascii(mut bytes: &[u8]) -> &[u8] {
     while let Some((first, rest)) = bytes.split_first()
         && first.is_ascii_whitespace()
@@ -548,21 +534,21 @@ fn trim_ascii(mut bytes: &[u8]) -> &[u8] {
     bytes
 }
 
-#[cfg(feature = "rustls")]
+#[cfg(all(feature = "rustls", not(target_arch = "wasm32")))]
 fn contains_ascii(haystack: &[u8], needle: &[u8]) -> bool {
     haystack
         .windows(needle.len())
         .any(|window| window.eq_ignore_ascii_case(needle))
 }
 
-#[cfg(feature = "rustls")]
+#[cfg(all(feature = "rustls", not(target_arch = "wasm32")))]
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack
         .windows(needle.len())
         .position(|window| window == needle)
 }
 
-#[cfg(feature = "rustls")]
+#[cfg(all(feature = "rustls", not(target_arch = "wasm32")))]
 /// A client identity (certificate + private key) for mutual TLS.
 #[derive(Debug)]
 pub struct Identity {
@@ -570,7 +556,7 @@ pub struct Identity {
     pub(crate) key: rustls::pki_types::PrivateKeyDer<'static>,
 }
 
-#[cfg(feature = "rustls")]
+#[cfg(all(feature = "rustls", not(target_arch = "wasm32")))]
 impl Identity {
     /// Create an identity from PEM-encoded certificate chain and private key.
     pub fn from_pem(pem: &[u8]) -> Result<Self, AioductError> {
@@ -579,32 +565,33 @@ impl Identity {
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(pem_parse_error)?;
         if certs.is_empty() {
-            return Err(pem_parse_error(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "no certificate found in PEM",
-            )));
+            return Err(TlsError::PemMalformed {
+                kind: io::ErrorKind::InvalidData,
+                message: "no certificate found in PEM".to_owned(),
+            }
+            .into());
         }
         let mut reader = io::BufReader::new(pem);
         let key = rustls_pemfile::private_key(&mut reader)
             .map_err(pem_parse_error)?
             .ok_or_else(|| {
-                pem_parse_error(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "no private key found in PEM",
-                ))
+                AioductError::from(TlsError::PemMalformed {
+                    kind: io::ErrorKind::InvalidData,
+                    message: "no private key found in PEM".to_owned(),
+                })
             })?;
         Ok(Self { certs, key })
     }
 }
 
-#[cfg(feature = "rustls")]
+#[cfg(all(feature = "rustls", not(target_arch = "wasm32")))]
 /// A certificate revocation list (CRL) for revocation checking.
 #[derive(Clone)]
 pub struct CertificateRevocationList {
     pub(crate) der: rustls::pki_types::CertificateRevocationListDer<'static>,
 }
 
-#[cfg(feature = "rustls")]
+#[cfg(all(feature = "rustls", not(target_arch = "wasm32")))]
 impl CertificateRevocationList {
     /// Create a CRL from DER-encoded bytes.
     pub fn from_der(der: Vec<u8>) -> Self {
@@ -623,7 +610,7 @@ impl CertificateRevocationList {
     }
 }
 
-#[cfg(all(test, feature = "rustls"))]
+#[cfg(all(test, feature = "rustls", not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
 
@@ -661,9 +648,12 @@ mod tests {
     fn filter_versions_empty_returns_error() {
         let result =
             TlsVersion::filter_versions(Some(TlsVersion::Tls1_3), Some(TlsVersion::Tls1_2));
-        assert!(result.is_err());
-        let err = result.unwrap_err().to_string();
-        assert!(err.contains("no TLS versions match"));
+        let err = result.unwrap_err();
+        assert!(matches!(
+            err.tls(),
+            Some(TlsError::InvalidConfig { message })
+                if message.contains("no TLS versions match")
+        ));
     }
 
     #[test]
@@ -746,10 +736,8 @@ mod tests {
         let error = Certificate::from_pem_bundle(b" \n\t")
             .err()
             .expect("empty bundle must fail");
-        assert!(matches!(
-            error.tls_pem_bundle(),
-            Some(TlsPemBundleError::Empty)
-        ));
+        assert_eq!(error.tls(), Some(&TlsError::PemEmpty));
+        assert!(!error.is_connect());
     }
 
     #[test]
@@ -761,10 +749,7 @@ mod tests {
         let error = Certificate::from_pem_bundle(pem.as_bytes())
             .err()
             .expect("bundle must fail");
-        assert!(matches!(
-            error.tls_pem_bundle(),
-            Some(TlsPemBundleError::PrivateKey)
-        ));
+        assert_eq!(error.tls(), Some(&TlsError::PemPrivateKey));
     }
 
     #[test]
@@ -776,10 +761,10 @@ mod tests {
         let error = Certificate::from_pem_bundle(pem.as_bytes())
             .err()
             .expect("private key bundle must fail");
-        assert!(matches!(
-            error.tls_pem_bundle(),
-            Some(TlsPemBundleError::UnsupportedSection("unknown"))
-        ));
+        assert_eq!(
+            error.tls(),
+            Some(&TlsError::PemUnsupportedSection("unknown"))
+        );
     }
 
     #[test]
@@ -790,10 +775,10 @@ mod tests {
         let error = Certificate::from_pem_bundle(pem.as_bytes())
             .err()
             .expect("private key bundle must fail");
-        assert!(matches!(
-            error.tls_pem_bundle(),
-            Some(TlsPemBundleError::UnsupportedSection("unknown"))
-        ));
+        assert_eq!(
+            error.tls(),
+            Some(&TlsError::PemUnsupportedSection("unknown"))
+        );
     }
 
     #[test]
@@ -821,9 +806,11 @@ mod tests {
         let pem = ca.cert.pem();
         let err = Identity::from_pem(pem.as_bytes()).unwrap_err();
         assert!(matches!(
-            err.tls_pem_bundle(),
-            Some(TlsPemBundleError::Malformed(source))
-                if source.kind() == std::io::ErrorKind::InvalidData
+            err.tls(),
+            Some(TlsError::PemMalformed {
+                kind: std::io::ErrorKind::InvalidData,
+                ..
+            })
         ));
     }
 
@@ -834,9 +821,11 @@ mod tests {
         let pem = ca.signing_key.serialize_pem();
         let err = Identity::from_pem(pem.as_bytes()).unwrap_err();
         assert!(matches!(
-            err.tls_pem_bundle(),
-            Some(TlsPemBundleError::Malformed(source))
-                if source.kind() == std::io::ErrorKind::InvalidData
+            err.tls(),
+            Some(TlsError::PemMalformed {
+                kind: std::io::ErrorKind::InvalidData,
+                ..
+            })
         ));
     }
 

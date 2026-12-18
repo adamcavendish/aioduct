@@ -86,7 +86,9 @@ fn is_stale_too_many_redirects_not_stale() {
 
 #[test]
 fn is_stale_tls_not_stale() {
-    let err = AioductError::Tls("bad cert".into());
+    let err = AioductError::Tls(crate::tls::TlsError::Certificate {
+        message: "bad cert".to_owned(),
+    });
     assert!(!Core::is_stale_connection_error_pub(&err));
 }
 

@@ -195,10 +195,9 @@ fn insert_dictionary(
     let value = structured_fields::serialize_dictionary(entries);
     headers.insert(
         HeaderName::from_static(name),
-        HeaderValue::from_str(&value).map_err(|source| {
+        HeaderValue::from_str(&value).map_err(|_| {
             MessageSignatureError::InvalidGeneratedHeader {
                 header: header_display_name(name),
-                source,
             }
         })?,
     );

@@ -49,14 +49,14 @@ enum ExpectedValue {
 impl Netrc {
     /// Load the default netrc file (`~/.netrc` or `$NETRC`).
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn load_default() -> Result<Self, io::Error> {
+    pub fn load_default() -> Result<Self, crate::error::AioductError> {
         let path = default_netrc_path()?;
         Self::load(&path)
     }
 
     /// Load a netrc file from a specific path.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn load(path: &Path) -> Result<Self, io::Error> {
+    pub fn load(path: &Path) -> Result<Self, crate::error::AioductError> {
         let content = std::fs::read_to_string(path)?;
         Ok(Self::parse(&content))
     }
@@ -485,8 +485,11 @@ mod tests {
 
     #[test]
     fn load_nonexistent_file_errors() {
-        let result = Netrc::load(std::path::Path::new("/nonexistent/path/.netrc"));
-        assert!(result.is_err());
+        let err = Netrc::load(std::path::Path::new("/nonexistent/path/.netrc")).unwrap_err();
+        assert!(matches!(
+            err,
+            crate::error::AioductError::Io(ref io_err) if io_err.kind() == io::ErrorKind::NotFound
+        ));
     }
 
     #[test]

@@ -67,7 +67,13 @@ async fn within_budget<R: RuntimeCompletion, F: Future>(
 fn setup_failure(error: &AioductError) -> Option<Failure> {
     let mut source: &(dyn Error + 'static) = match error.inner().unwrap_or(error) {
         AioductError::Io(error) => error,
-        AioductError::Tls(error) => error.as_ref(),
+        AioductError::Tls(tls) => {
+            #[cfg(any(feature = "rustls", test, feature = "__fuzz"))]
+            if tls.is_certificate() {
+                return Some(Failure::Identity);
+            }
+            return tls.is_retryable_endpoint_io().then_some(Failure::Transport);
+        }
         AioductError::Hyper(error) => error,
         _ => return None,
     };
@@ -797,7 +803,7 @@ impl<B> DialCandidates<PooledConnection<B>> {
                     async {
                         connect(addr, ticket.with_start(started))
                             .await
-                            .map_err(AioductError::Io)
+                            .map_err(AioductError::from)
                     },
                 );
                 let attempt = dials.connect_or_reuse::<R, _>(
@@ -837,14 +843,18 @@ impl<B> DialCandidates<PooledConnection<B>> {
                         Winner::Fresh(stream, candidate, running.negotiation.take())
                     }
                     Some(ControlFlow::Continue(Err(error))) => {
-                        let AioductError::Io(ref source) = error else {
-                            return Attempt::Fatal(error);
+                        let (retryable, direct_kind) = match error {
+                            AioductError::Io(ref source) => {
+                                let retryable = is_retryable_endpoint_io(source);
+                                (retryable, retryable.then_some(source.kind()))
+                            }
+                            AioductError::Tls(_) => (false, None),
+                            _ => return Attempt::Fatal(error),
                         };
                         running.tcp = None;
                         // The outer error governs fallback. A layer can
                         // wrap a real refusal or reject before invocation.
-                        let retryable = is_retryable_endpoint_io(source);
-                        let failure = control.tcp_failure(retryable.then_some(source.kind()));
+                        let failure = control.tcp_failure(direct_kind);
                         if let Some(kind) = failure {
                             report(member, id, kind);
                         }

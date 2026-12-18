@@ -9,9 +9,7 @@ use http::{HeaderValue, Method, StatusCode, Uri};
 use http_body::Body;
 use http_body_util::BodyExt;
 
-use crate::decompress::{
-    AcceptEncoding, decoded_size_exceeded_limit, decompress_slice, parse_content_encodings,
-};
+use crate::decompress::{AcceptEncoding, decompress_slice, parse_content_encodings};
 use crate::error::AioductError;
 use crate::message_framing::parse_content_length;
 use crate::response::Response;
@@ -388,7 +386,7 @@ impl<T: DownloadTransport> DownloadCtx<'_, T> {
         let client_max = self.transport.accept_encoding().max_decoded_size;
         if let Some(limit) = self.config.max_bytes
             && client_max.is_none_or(|cm| limit <= cm)
-            && let Some(exceeded) = decoded_size_exceeded_limit(&err)
+            && let Some(exceeded) = err.decoded_size_limit()
             && limit <= exceeded
         {
             let mapped = AioductError::DownloadTooLarge {

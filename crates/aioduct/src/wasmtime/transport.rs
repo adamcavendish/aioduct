@@ -344,7 +344,13 @@ where
                 let _ = ready_sender.send(Err(error));
             }
         })
-        .map_err(|error| crate::AioductError::from(WasiHostError::WorkerThread(error)))?;
+        .map_err(|error| {
+            crate::AioductError::from(WasiHostError::WorkerThread {
+                kind: error.kind(),
+                os_code: error.raw_os_error(),
+                message: error.to_string(),
+            })
+        })?;
     ready_receiver
         .recv()
         .map_err(|_| crate::AioductError::from(WasiHostError::WorkerStartup))??;
@@ -465,5 +471,5 @@ impl Body for ChannelBody {
 
 #[cfg(feature = "compio")]
 fn local_worker_closed_error() -> crate::AioductError {
-    crate::AioductError::Other("WASI HTTP local transport worker closed".into())
+    crate::AioductError::WasiHost(WasiHostError::WorkerClosed)
 }

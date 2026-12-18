@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::io;
 use std::net::{IpAddr, SocketAddr, SocketAddrV4};
 
-use crate::error::{AioductError, is_retryable_endpoint_io_kind};
+use crate::error::{AioductError, is_retryable_endpoint_io};
 use crate::pool::ProtocolHint;
 use crate::proxy::{
     ProxyAuth, ProxyConfig, ProxyEndpoint, ProxyEstablishmentPlan, ProxyHopPlan, ProxyScheme,
@@ -333,16 +333,16 @@ pub(super) fn classify_socks4_error(
     if error.is_target_connect_failure() {
         return match target_fallback_hop {
             Some(hop) => ProxyAttemptError::local_target(hop, error.into_io()),
-            None => ProxyAttemptError::Fatal(AioductError::Io(error.into_io())),
+            None => ProxyAttemptError::Fatal(AioductError::from(error.into_io())),
         };
     }
-    if matches!(&error, Socks4HandshakeError::Io(source) if is_retryable_endpoint_io_kind(source.kind()))
+    if matches!(&error, Socks4HandshakeError::Io(source) if is_retryable_endpoint_io(source))
         && let Some(owner) = endpoint_failure_owner
     {
-        return owner.attempt_error(AioductError::Io(error.into_io()));
+        return owner.attempt_error(AioductError::from(error.into_io()));
     }
     match error {
-        Socks4HandshakeError::Io(source) => ProxyAttemptError::Fatal(AioductError::Io(source)),
+        Socks4HandshakeError::Io(source) => ProxyAttemptError::Fatal(AioductError::from(source)),
         fatal => ProxyAttemptError::Fatal(AioductError::Other(fatal.into_io().into())),
     }
 }
@@ -355,16 +355,16 @@ pub(super) fn classify_socks5_error(
     if error.is_target_connect_failure() {
         return match target_fallback_hop {
             Some(hop) => ProxyAttemptError::local_target(hop, error.into_io()),
-            None => ProxyAttemptError::Fatal(AioductError::Io(error.into_io())),
+            None => ProxyAttemptError::Fatal(AioductError::from(error.into_io())),
         };
     }
-    if matches!(&error, Socks5HandshakeError::Io(source) if is_retryable_endpoint_io_kind(source.kind()))
+    if matches!(&error, Socks5HandshakeError::Io(source) if is_retryable_endpoint_io(source))
         && let Some(owner) = endpoint_failure_owner
     {
-        return owner.attempt_error(AioductError::Io(error.into_io()));
+        return owner.attempt_error(AioductError::from(error.into_io()));
     }
     match error {
-        Socks5HandshakeError::Io(source) => ProxyAttemptError::Fatal(AioductError::Io(source)),
+        Socks5HandshakeError::Io(source) => ProxyAttemptError::Fatal(AioductError::from(source)),
         fatal => ProxyAttemptError::Fatal(AioductError::Other(fatal.into_io().into())),
     }
 }
@@ -402,10 +402,13 @@ pub(super) fn classify_pre_request_endpoint_error(
 }
 
 fn error_chain_has_retryable_endpoint_io(error: &AioductError) -> bool {
+    if let Some(tls) = error.tls() {
+        return tls.is_retryable_endpoint_io();
+    }
     let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
     while let Some(current) = source {
         if let Some(error) = current.downcast_ref::<io::Error>()
-            && is_retryable_endpoint_io_kind(error.kind())
+            && is_retryable_endpoint_io(error)
         {
             return true;
         }
@@ -743,29 +746,25 @@ mod tests {
     fn pre_request_fallback_preserves_auth_policy_certificate_and_protocol_failures() {
         let endpoint_io = classify_pre_request_target_error(
             Some(0),
-            AioductError::Tls(Box::new(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "peer closed during TLS",
-            ))),
+            AioductError::Tls(crate::tls::TlsError::UnexpectedEof),
         );
         assert!(matches!(
             endpoint_io,
             ProxyAttemptError::LocalTarget {
                 hop: 0,
-                source: AioductError::Tls(_),
+                source: AioductError::Tls(crate::tls::TlsError::UnexpectedEof),
             }
         ));
 
         let certificate = classify_pre_request_target_error(
             Some(0),
-            AioductError::Tls(Box::new(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid peer certificate",
-            ))),
+            AioductError::Tls(crate::tls::TlsError::Certificate {
+                message: "invalid peer certificate".to_owned(),
+            }),
         );
         assert!(matches!(
             certificate,
-            ProxyAttemptError::Fatal(AioductError::Tls(_))
+            ProxyAttemptError::Fatal(AioductError::Tls(crate::tls::TlsError::Certificate { .. }))
         ));
 
         let policy = classify_pre_request_target_error(

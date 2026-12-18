@@ -717,7 +717,10 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
             .map_err(|error| {
                 #[cfg(feature = "tracing")]
                 tracing::trace!(host = host, error = %error, "tls.handshake.error");
-                fail_establishment(observation.as_ref(), AioductError::Tls(Box::new(error)))
+                fail_establishment(
+                    observation.as_ref(),
+                    AioductError::Tls(crate::tls::TlsError::from_handshake_io_error(&error)),
+                )
             })?;
 
         let tls_duration = R::now().saturating_duration_since(tls_start);
@@ -867,7 +870,12 @@ mod tests {
     #[test]
     fn fail_establishment_notifies_observer_and_returns_error() {
         let (obs, events) = RecordingObserver::establishment_owner();
-        let err = fail_establishment(Some(&obs), AioductError::Tls("boom".into()));
+        let err = fail_establishment(
+            Some(&obs),
+            AioductError::Tls(crate::tls::TlsError::Handshake {
+                message: "boom".to_owned(),
+            }),
+        );
         assert!(matches!(err, AioductError::Tls(_)));
         let recorded = events.lock().unwrap();
         assert_eq!(recorded.len(), 1);
@@ -876,7 +884,12 @@ mod tests {
 
     #[test]
     fn fail_establishment_with_none_observer_passes_error_through() {
-        let err = fail_establishment(None, AioductError::Tls("boom".into()));
+        let err = fail_establishment(
+            None,
+            AioductError::Tls(crate::tls::TlsError::Handshake {
+                message: "boom".to_owned(),
+            }),
+        );
         assert!(matches!(err, AioductError::Tls(_)));
     }
 
@@ -885,7 +898,12 @@ mod tests {
         let (lifecycle_only, suppressed_events) =
             RecordingObserver::new(Interest::CONNECTION_LIFECYCLE);
         let suppressed = ConnectionObservationOwner::new(&lifecycle_only).unwrap();
-        let _ = fail_establishment(Some(&suppressed), AioductError::Tls("suppressed".into()));
+        let _ = fail_establishment(
+            Some(&suppressed),
+            AioductError::Tls(crate::tls::TlsError::Handshake {
+                message: "suppressed".to_owned(),
+            }),
+        );
         assert!(suppressed_events.lock().unwrap().is_empty());
     }
 
@@ -899,7 +917,9 @@ mod tests {
         let mut fail_fut = pin!(fail_group_establishment(
             &group,
             Some(&obs),
-            AioductError::Tls("handshake failed".into()),
+            AioductError::Tls(crate::tls::TlsError::Handshake {
+                message: "handshake failed".to_owned(),
+            }),
         ));
         assert!(fail_fut.as_mut().poll(&mut cx).is_pending());
         assert!(
@@ -922,7 +942,9 @@ mod tests {
         let mut no_obs_fut = pin!(fail_group_establishment(
             &empty_group,
             None,
-            AioductError::Tls("no observer".into()),
+            AioductError::Tls(crate::tls::TlsError::Handshake {
+                message: "no observer".to_owned(),
+            }),
         ));
         assert!(matches!(
             no_obs_fut.as_mut().poll(&mut cx),
@@ -2376,12 +2398,9 @@ mod tests {
                 assert!(
                     matches!(
                         err,
-                        AioductError::Tls(ref source)
-                            if source
-                                .downcast_ref::<io::Error>()
-                                .is_some_and(|e| e.kind() == io::ErrorKind::InvalidData)
+                        AioductError::Tls(crate::tls::TlsError::Handshake { .. })
                     ),
-                    "expected TLS InvalidData error, got {err:?}"
+                    "expected TLS Handshake error, got {err:?}"
                 );
                 {
                     let recorded = events.lock().unwrap();

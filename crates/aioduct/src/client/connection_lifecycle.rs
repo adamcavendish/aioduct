@@ -558,6 +558,9 @@ impl<B: 'static> HttpEngineCore<B> {
         if matches!(conn.conn, HttpConnection::H3(_)) {
             return crate::h3_transport::connection_is_unusable(err);
         }
+        if matches!(err.inner().unwrap_or(err), AioductError::Tls(_)) {
+            return true;
+        }
         Self::stale_replay_reason(conn, err).is_some()
     }
 
@@ -642,7 +645,7 @@ impl<B: 'static> HttpEngineCore<B> {
                         ) {
                             exit.wait().await;
                         }
-                        return Err(AioductError::Hyper(error));
+                        return Err(AioductError::from(error));
                     }
                 };
                 if let Err(error) = validate_h2_connect_tunnel_response(&request_method, &resp) {
@@ -743,7 +746,7 @@ impl<B: 'static> HttpEngineCore<B> {
                     Ok(response) => Ok(response),
                     Err(mut error) => {
                         let request = error.take_message();
-                        let error = AioductError::Hyper(error.into_error());
+                        let error = AioductError::from(error.into_error());
                         match request {
                             Some(mut request) => {
                                 strip_automatic_host(&mut request, &url, automatic_host);
@@ -786,7 +789,7 @@ impl<B: 'static> HttpEngineCore<B> {
                         {
                             exit.wait().await;
                         }
-                        let error = AioductError::Hyper(error);
+                        let error = AioductError::from(error);
                         match request {
                             Some(request) => {
                                 if let Some(crate::pool::ActiveStreamPermit::H2(lease)) =

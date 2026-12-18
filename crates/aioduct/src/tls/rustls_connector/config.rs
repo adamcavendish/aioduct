@@ -200,7 +200,7 @@ impl RustlsConnector {
     pub fn with_identity(
         certs: &[Certificate],
         identity: Identity,
-    ) -> std::result::Result<Self, io::Error> {
+    ) -> Result<Self, crate::error::AioductError> {
         Self::with_identity_versioned(
             certs,
             identity,
@@ -213,11 +213,15 @@ impl RustlsConnector {
         certs: &[Certificate],
         identity: Identity,
         versions: &[&'static rustls::SupportedProtocolVersion],
-    ) -> std::result::Result<Self, io::Error> {
+    ) -> Result<Self, crate::error::AioductError> {
         let mut root_store =
             rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         for cert in certs {
-            root_store.add(cert.der.clone()).map_err(io::Error::other)?;
+            root_store.add(cert.der.clone()).map_err(|error| {
+                crate::error::AioductError::Tls(crate::tls::TlsError::InvalidConfig {
+                    message: error.to_string(),
+                })
+            })?;
         }
         Self::build_configured(
             root_store,
@@ -284,10 +288,15 @@ impl RustlsConnector {
             Vec<rustls::pki_types::CertificateDer<'static>>,
             rustls::pki_types::PrivateKeyDer<'static>,
         )>,
-    ) -> std::result::Result<Self, io::Error> {
+    ) -> Result<Self, crate::error::AioductError> {
+        let map_cfg = |error: &dyn std::fmt::Display| {
+            crate::error::AioductError::Tls(crate::tls::TlsError::InvalidConfig {
+                message: error.to_string(),
+            })
+        };
         let builder = rustls::ClientConfig::builder_with_provider(crypto_provider())
             .with_protocol_versions(versions)
-            .map_err(io::Error::other)?;
+            .map_err(|error| map_cfg(&error))?;
         // An empty native trust store still permits building an exact-origin client.
         let (builder, coalescing_verifier) =
             if root_store.is_empty() && crls.is_empty() && !skip_hostname_verification {
@@ -299,7 +308,7 @@ impl RustlsConnector {
                 )
                 .with_crls(crls)
                 .build()
-                .map_err(io::Error::other)?;
+                .map_err(|error| map_cfg(&error))?;
                 if skip_hostname_verification {
                     (
                         builder
@@ -319,7 +328,7 @@ impl RustlsConnector {
         let mut config = match identity {
             Some((certs, key)) => builder
                 .with_client_auth_cert(certs, key)
-                .map_err(io::Error::other)?,
+                .map_err(|error| map_cfg(&error))?,
             None => builder.with_no_client_auth(),
         };
         Self::set_default_alpn(&mut config);

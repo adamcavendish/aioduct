@@ -1,4 +1,3 @@
-use std::fmt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -65,34 +64,12 @@ impl ChecksumReport {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum ChecksumError {
-    Io(std::io::Error),
+    #[error("checksum read error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("{}", .0.summary())]
     Mismatch(ChecksumReport),
-}
-
-impl fmt::Display for ChecksumError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Io(e) => write!(f, "checksum read error: {e}"),
-            Self::Mismatch(report) => write!(f, "{}", report.summary()),
-        }
-    }
-}
-
-impl std::error::Error for ChecksumError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Io(e) => Some(e),
-            Self::Mismatch(_) => None,
-        }
-    }
-}
-
-impl From<std::io::Error> for ChecksumError {
-    fn from(value: std::io::Error) -> Self {
-        Self::Io(value)
-    }
 }
 
 pub type SharedChecksumStatus = Arc<Mutex<String>>;
@@ -236,8 +213,18 @@ mod tests {
             ChecksumError::Mismatch(report) => {
                 assert!(!report.verified);
                 assert_eq!(report.status_label(), "sha-256 mismatch");
+                let err = ChecksumError::Mismatch(report.clone());
+                assert_eq!(err.to_string(), report.summary());
+                assert!(std::error::Error::source(&err).is_none());
             }
             ChecksumError::Io(_) => panic!("expected mismatch"),
         }
+
+        let io_err = ChecksumError::from(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "missing file",
+        ));
+        assert!(io_err.to_string().contains("checksum read error"));
+        assert!(std::error::Error::source(&io_err).is_some());
     }
 }

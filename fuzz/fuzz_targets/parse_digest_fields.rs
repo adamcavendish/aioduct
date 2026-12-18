@@ -106,15 +106,12 @@ fn fuzz_structured_digest_fields(data: &[u8]) {
 
     // 1. Verify sha256_content_digest_value and insert_sha256_content_digest round-trip.
     let digest = compute_sha256(&body);
-    let hv_from_body =
-        sha256_content_digest_value(&body).expect("SHA-256 digest HeaderValue must succeed");
-    let hv_from_digest = sha256_content_digest_value_from_digest(digest)
-        .expect("precomputed SHA-256 digest HeaderValue must succeed");
+    let hv_from_body = sha256_content_digest_value(&body);
+    let hv_from_digest = sha256_content_digest_value_from_digest(digest);
     assert_eq!(hv_from_body, hv_from_digest);
 
     let mut direct_headers = HeaderMap::new();
-    insert_sha256_content_digest(&mut direct_headers, &body)
-        .expect("insert_sha256_content_digest must succeed");
+    insert_sha256_content_digest(&mut direct_headers, &body);
     assert!(has_content_digest(&direct_headers));
     assert!(
         verify_sha256_content_digest(&direct_headers, &body).is_ok(),

@@ -146,7 +146,12 @@ where
                     Err(error) => return Poll::Ready(Some(Err(error))),
                 },
                 Poll::Ready(Some(Err(error))) => {
-                    return Poll::Ready(Some(Err(AioductError::Other(error.into()))));
+                    let boxed: Box<dyn std::error::Error + Send + Sync> = error.into();
+                    let error = match boxed.downcast::<AioductError>() {
+                        Ok(error) => *error,
+                        Err(other) => AioductError::Other(other),
+                    };
+                    return Poll::Ready(Some(Err(error)));
                 }
                 Poll::Ready(None) => return Poll::Ready(None),
                 Poll::Pending => return Poll::Pending,
@@ -342,19 +347,8 @@ async fn apply_forward_response_content_digest<R: RuntimeCompletion, M: Executio
         resp.into_buffered_with_limit(max_bytes, "forward response Content-Digest")
             .await?
     };
-    insert_forward_response_content_digest(resp.headers_mut(), &body)?;
+    crate::digest_fields::insert_sha256_content_digest(resp.headers_mut(), &body);
     Ok(resp)
-}
-
-fn insert_forward_response_content_digest(
-    headers: &mut HeaderMap,
-    body: &[u8],
-) -> Result<(), AioductError> {
-    crate::digest_fields::insert_sha256_content_digest(headers, body).map_err(|source| {
-        AioductError::InvalidHeader(format!(
-            "generated response Content-Digest header value is invalid: {source}"
-        ))
-    })
 }
 
 fn response_has_no_content(request_method: &http::Method, status: http::StatusCode) -> bool {

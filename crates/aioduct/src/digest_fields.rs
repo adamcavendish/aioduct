@@ -25,9 +25,7 @@ pub(crate) fn has_content_digest(headers: &HeaderMap) -> bool {
 /// already available in memory. For streaming bodies, precompute the SHA-256
 /// digest while preparing the stream, then use
 /// [`sha256_content_digest_value_from_digest`].
-pub fn sha256_content_digest_value(
-    body: &[u8],
-) -> Result<HeaderValue, http::header::InvalidHeaderValue> {
+pub fn sha256_content_digest_value(body: &[u8]) -> HeaderValue {
     let digest = crate::sha256::compute(body);
     sha256_content_digest_value_from_digest(digest)
 }
@@ -38,9 +36,7 @@ pub fn sha256_content_digest_value(
 /// response body bytes that the field describes. This helper is useful for
 /// streaming bodies where callers hash the content before dispatch and then set
 /// `Content-Digest` explicitly instead of asking aioduct to buffer the stream.
-pub fn sha256_content_digest_value_from_digest(
-    digest: [u8; 32],
-) -> Result<HeaderValue, http::header::InvalidHeaderValue> {
+pub fn sha256_content_digest_value_from_digest(digest: [u8; 32]) -> HeaderValue {
     //= references/rfc/rfc9530.txt#section-2
     //# The Content-Digest HTTP field can be used in requests and responses
     //# to communicate digests that are calculated using a hashing algorithm
@@ -59,22 +55,25 @@ pub fn sha256_content_digest_value_from_digest(
     //# purposes and it is RECOMMENDED that applications use these
     //# algorithms.
     let digest = base64::engine::general_purpose::STANDARD.encode(digest);
+    // Standard base64 output is strictly ASCII `[A-Za-z0-9+/=]` with no CTLs or
+    // newlines, so `sha-256=:<base64>:` is unconditionally a valid HeaderValue.
+    #[allow(
+        clippy::expect_used,
+        reason = "base64-encoded SHA-256 digest is strictly printable ASCII and always a valid HeaderValue"
+    )]
     HeaderValue::from_str(&format!("sha-256=:{digest}:"))
+        .expect("base64 SHA-256 Content-Digest is always a valid HeaderValue")
 }
 
 /// Insert a SHA-256 `Content-Digest` header for a complete body.
 ///
 /// Existing `Content-Digest` fields are replaced. If preserving an existing
 /// field matters, check whether the header map contains [`CONTENT_DIGEST`] first.
-pub fn insert_sha256_content_digest(
-    headers: &mut HeaderMap,
-    body: &[u8],
-) -> Result<(), http::header::InvalidHeaderValue> {
+pub fn insert_sha256_content_digest(headers: &mut HeaderMap, body: &[u8]) {
     headers.insert(
         HeaderName::from_static(CONTENT_DIGEST),
-        sha256_content_digest_value(body)?,
+        sha256_content_digest_value(body),
     );
-    Ok(())
 }
 
 pub(crate) fn verify_sha256_content_digest(
@@ -265,7 +264,7 @@ mod tests {
     //# algorithms.
     #[test]
     fn formats_sha256_content_digest() {
-        let value = sha256_content_digest_value(b"hello").unwrap();
+        let value = sha256_content_digest_value(b"hello");
         assert_eq!(
             value,
             HeaderValue::from_static("sha-256=:LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=:")
@@ -274,8 +273,7 @@ mod tests {
 
     #[test]
     fn formats_precomputed_sha256_content_digest() {
-        let value =
-            sha256_content_digest_value_from_digest(crate::sha256::compute(b"hello")).unwrap();
+        let value = sha256_content_digest_value_from_digest(crate::sha256::compute(b"hello"));
         assert_eq!(
             value,
             HeaderValue::from_static("sha-256=:LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=:")
@@ -286,7 +284,7 @@ mod tests {
     fn inserts_sha256_content_digest() {
         let mut headers = HeaderMap::new();
 
-        insert_sha256_content_digest(&mut headers, b"hello").unwrap();
+        insert_sha256_content_digest(&mut headers, b"hello");
 
         assert_eq!(
             headers
@@ -352,14 +350,14 @@ mod tests {
     #[test]
     fn matches_rfc9530_sample_vectors_and_rejects_malformed_byte_sequences() {
         // RFC 9530 Appendix B.2: empty content digest.
-        let empty = sha256_content_digest_value(b"").unwrap();
+        let empty = sha256_content_digest_value(b"");
         assert_eq!(
             empty,
             HeaderValue::from_static("sha-256=:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:")
         );
 
         // RFC 9530 Appendix D: {"hello": "world"} without trailing LF.
-        let json = sha256_content_digest_value(br#"{"hello": "world"}"#).unwrap();
+        let json = sha256_content_digest_value(br#"{"hello": "world"}"#);
         assert_eq!(
             json,
             HeaderValue::from_static("sha-256=:X48E9qOokqqrvdts8nOJRJN3OWDUoyWxBf7kbu9DBPE=:")

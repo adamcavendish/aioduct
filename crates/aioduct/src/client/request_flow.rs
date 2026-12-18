@@ -138,11 +138,8 @@ impl<B> HttpEngineCore<B> {
         match body {
             ContentDigestBody::None => Ok(()),
             ContentDigestBody::Buffered(body) => {
-                digest_fields::insert_sha256_content_digest(headers, body).map_err(|source| {
-                    AioductError::InvalidHeader(format!(
-                        "generated Content-Digest header value is invalid: {source}"
-                    ))
-                })
+                digest_fields::insert_sha256_content_digest(headers, body);
+                Ok(())
             }
             ContentDigestBody::Unavailable => Err(AioductError::Unsupported(
                 "automatic Content-Digest requires a buffered request body or an explicit Content-Digest header"

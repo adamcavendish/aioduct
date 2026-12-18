@@ -251,17 +251,19 @@ pub(crate) fn maybe_decompress<M: ExecutionMode>(
     }
 }
 
-/// Typed error raised inside a streaming or buffered decoder when decoded
-/// output exceeds the active size cap.
+/// File-private `std::io::Write` adapter marker raised inside `BoundedBuf` when
+/// decoded output exceeds `max_decoded_size`. Always converted into
+/// `AioductError::DecodedSizeExceeded` before crossing out of `decompress.rs`.
 #[cfg(any(
     feature = "gzip",
     feature = "deflate",
     feature = "brotli",
     feature = "zstd"
 ))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct DecodedSizeExceeded {
-    pub(crate) limit_bytes: u64,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("decompressed body exceeds max size of {limit_bytes} bytes")]
+struct DecodedSizeExceeded {
+    limit_bytes: u64,
 }
 
 #[cfg(any(
@@ -270,59 +272,25 @@ pub(crate) struct DecodedSizeExceeded {
     feature = "brotli",
     feature = "zstd"
 ))]
-impl std::fmt::Display for DecodedSizeExceeded {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "decompressed body exceeds max size of {} bytes",
-            self.limit_bytes
-        )
-    }
-}
-
-#[cfg(any(
-    feature = "gzip",
-    feature = "deflate",
-    feature = "brotli",
-    feature = "zstd"
-))]
-impl std::error::Error for DecodedSizeExceeded {}
-
-/// If `err` was caused by a decoder exceeding `max_decoded_size`, return the
-/// enforced byte limit.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn decoded_size_exceeded_limit(err: &AioductError) -> Option<u64> {
-    #[cfg(any(
-        feature = "gzip",
-        feature = "deflate",
-        feature = "brotli",
-        feature = "zstd"
-    ))]
-    {
-        let mut cursor: &(dyn std::error::Error + 'static) = err;
-        loop {
-            if let Some(exceeded) = cursor.downcast_ref::<DecodedSizeExceeded>() {
-                return Some(exceeded.limit_bytes);
-            }
-            if let Some(io_err) = cursor.downcast_ref::<std::io::Error>()
-                && let Some(inner) = io_err.get_ref()
-                && let Some(exceeded) = inner.downcast_ref::<DecodedSizeExceeded>()
-            {
-                return Some(exceeded.limit_bytes);
-            }
-            cursor = cursor.source()?;
+fn map_decoder_io_error(error: std::io::Error) -> AioductError {
+    let mut cursor: Option<&(dyn std::error::Error + 'static)> = Some(&error);
+    while let Some(current) = cursor {
+        if let Some(exceeded) = current.downcast_ref::<DecodedSizeExceeded>() {
+            return AioductError::DecodedSizeExceeded {
+                limit_bytes: exceeded.limit_bytes,
+            };
         }
+        if let Some(io_err) = current.downcast_ref::<std::io::Error>()
+            && let Some(inner) = io_err.get_ref()
+            && let Some(exceeded) = inner.downcast_ref::<DecodedSizeExceeded>()
+        {
+            return AioductError::DecodedSizeExceeded {
+                limit_bytes: exceeded.limit_bytes,
+            };
+        }
+        cursor = current.source();
     }
-    #[cfg(not(any(
-        feature = "gzip",
-        feature = "deflate",
-        feature = "brotli",
-        feature = "zstd"
-    )))]
-    {
-        let _ = err;
-        None
-    }
+    AioductError::Other(Box::new(error))
 }
 
 /// Decompress a complete, reassembled byte slice according to `encodings` and `accept`.
@@ -404,7 +372,7 @@ mod imp {
 
     #[cfg(not(target_arch = "wasm32"))]
     use super::parse_content_encodings;
-    use super::{AcceptEncoding, DecodedSizeExceeded};
+    use super::{AcceptEncoding, DecodedSizeExceeded, map_decoder_io_error};
 
     struct BoundedBuf {
         buf: Vec<u8>,
@@ -461,21 +429,13 @@ mod imp {
         fn write_chunk(&mut self, data: &[u8]) -> Result<(), AioductError> {
             match self {
                 #[cfg(feature = "gzip")]
-                StreamDecoder::Gzip(d) => d
-                    .write_all(data)
-                    .map_err(|e| AioductError::Other(Box::new(e))),
+                StreamDecoder::Gzip(d) => d.write_all(data).map_err(map_decoder_io_error),
                 #[cfg(feature = "deflate")]
-                StreamDecoder::Deflate(d) => d
-                    .write_all(data)
-                    .map_err(|e| AioductError::Other(Box::new(e))),
+                StreamDecoder::Deflate(d) => d.write_all(data).map_err(map_decoder_io_error),
                 #[cfg(feature = "brotli")]
-                StreamDecoder::Brotli(d) => d
-                    .write_all(data)
-                    .map_err(|e| AioductError::Other(Box::new(e))),
+                StreamDecoder::Brotli(d) => d.write_all(data).map_err(map_decoder_io_error),
                 #[cfg(feature = "zstd")]
-                StreamDecoder::Zstd(d) => d
-                    .write_all(data)
-                    .map_err(|e| AioductError::Other(Box::new(e))),
+                StreamDecoder::Zstd(d) => d.write_all(data).map_err(map_decoder_io_error),
             }
         }
 
@@ -495,25 +455,18 @@ mod imp {
         fn finish(self) -> Result<Vec<u8>, AioductError> {
             match self {
                 #[cfg(feature = "gzip")]
-                StreamDecoder::Gzip(d) => d
-                    .finish()
-                    .map(|b| b.buf)
-                    .map_err(|e| AioductError::Other(Box::new(e))),
+                StreamDecoder::Gzip(d) => d.finish().map(|b| b.buf).map_err(map_decoder_io_error),
                 #[cfg(feature = "deflate")]
-                StreamDecoder::Deflate(d) => d
-                    .finish()
-                    .map(|b| b.buf)
-                    .map_err(|e| AioductError::Other(Box::new(e))),
+                StreamDecoder::Deflate(d) => {
+                    d.finish().map(|b| b.buf).map_err(map_decoder_io_error)
+                }
                 #[cfg(feature = "brotli")]
                 StreamDecoder::Brotli(mut d) => {
-                    d.close().map_err(|e| AioductError::Other(Box::new(e)))?;
+                    d.close().map_err(map_decoder_io_error)?;
                     Ok(d.get_mut().take())
                 }
                 #[cfg(feature = "zstd")]
-                StreamDecoder::Zstd(d) => d
-                    .finish()
-                    .map(|b| b.buf)
-                    .map_err(|e| AioductError::Other(Box::new(e))),
+                StreamDecoder::Zstd(d) => d.finish().map(|b| b.buf).map_err(map_decoder_io_error),
             }
         }
 
@@ -888,8 +841,7 @@ pub(crate) mod fuzz_harness {
     }
 
     fn map_error(err: crate::error::AioductError) -> FuzzDecompressError {
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(limit) = super::decoded_size_exceeded_limit(&err) {
+        if let Some(limit) = err.decoded_size_limit() {
             return FuzzDecompressError::SizeExceeded(limit);
         }
         FuzzDecompressError::Other(err.to_string())

@@ -11,7 +11,7 @@ use super::super::h2_peer_settings::H2PeerSettingsRequirement;
 use super::super::proxy_connect::{
     ProxyConnectAction, ProxyConnectCandidates, ProxyConnectComplete, ProxyConnectEvent,
     ProxyConnectMachine, ProxyConnectMode, ProxyDialTarget, ProxyNegotiation,
-    ProxyNegotiationError, ProxyOriginProtocol,
+    ProxyNegotiationError, ProxyOriginProtocol, TlsBackendAvailability,
 };
 use crate::address_family::AddressFamily;
 use crate::body::BoxBodySend;
@@ -133,13 +133,16 @@ fn proxy_connect_machine_tls_preflight_rejects_missing_feature_and_connector() {
             plan: &https_plan,
             h2_peer_settings: H2PeerSettingsRequirement::NotRequired,
         },
-        Some("missing tls feature"),
+        TlsBackendAvailability::Unavailable,
     );
     match machine.step(ProxyConnectEvent::Start) {
-        ProxyConnectAction::Finish(Err(AioductError::Tls(message))) => {
-            assert_eq!(message.to_string(), "missing tls feature");
-        }
-        other => panic!("expected Finish(Err(Tls)), got {}", action_name(&other)),
+        ProxyConnectAction::Finish(Err(AioductError::Tls(
+            crate::tls::TlsError::BackendUnavailable,
+        ))) => {}
+        other => panic!(
+            "expected Finish(Err(Tls(BackendUnavailable))), got {}",
+            action_name(&other)
+        ),
     }
 
     let plain_plan = make_plan(
@@ -153,7 +156,7 @@ fn proxy_connect_machine_tls_preflight_rejects_missing_feature_and_connector() {
             plan: &plain_plan,
             h2_peer_settings: H2PeerSettingsRequirement::NotRequired,
         },
-        Some("missing tls feature"),
+        TlsBackendAvailability::Unavailable,
     );
     assert!(matches!(
         machine.step(ProxyConnectEvent::Start),
@@ -168,13 +171,16 @@ fn proxy_connect_machine_tls_preflight_rejects_missing_feature_and_connector() {
                 plan: &https_plan,
                 h2_peer_settings: H2PeerSettingsRequirement::NotRequired,
             },
-            None,
+            TlsBackendAvailability::Available,
         );
         match machine.step(ProxyConnectEvent::Start) {
-            ProxyConnectAction::Finish(Err(AioductError::Tls(message))) => {
-                assert!(message.to_string().contains("no TLS connector configured"));
-            }
-            other => panic!("expected Finish(Err(Tls)), got {}", action_name(&other)),
+            ProxyConnectAction::Finish(Err(AioductError::Tls(
+                crate::tls::TlsError::ConnectorNotConfigured,
+            ))) => {}
+            other => panic!(
+                "expected Finish(Err(Tls(ConnectorNotConfigured))), got {}",
+                action_name(&other)
+            ),
         }
     }
 
@@ -202,12 +208,13 @@ fn proxy_connect_machine_tls_preflight_rejects_missing_feature_and_connector() {
             h1_plan: &https_h1_plan,
             probe_key: &probe_key,
         },
-        Some("missing tls feature"),
+        TlsBackendAvailability::Unavailable,
     );
     assert!(matches!(
         machine.step(ProxyConnectEvent::Start),
-        ProxyConnectAction::Finish(Err(AioductError::Tls(ref msg)))
-            if msg.to_string() == "missing tls feature"
+        ProxyConnectAction::Finish(Err(AioductError::Tls(
+            crate::tls::TlsError::BackendUnavailable
+        )))
     ));
 
     #[cfg(feature = "rustls")]
@@ -219,12 +226,13 @@ fn proxy_connect_machine_tls_preflight_rejects_missing_feature_and_connector() {
                 h1_plan: &https_h1_plan,
                 probe_key: &probe_key,
             },
-            None,
+            TlsBackendAvailability::Available,
         );
         assert!(matches!(
             machine.step(ProxyConnectEvent::Start),
-            ProxyConnectAction::Finish(Err(AioductError::Tls(ref msg)))
-                if msg.to_string().contains("no TLS connector configured")
+            ProxyConnectAction::Finish(Err(AioductError::Tls(
+                crate::tls::TlsError::ConnectorNotConfigured
+            )))
         ));
 
         crate::tls::install_default_crypto_provider();
@@ -239,7 +247,7 @@ fn proxy_connect_machine_tls_preflight_rejects_missing_feature_and_connector() {
                 h1_plan: &https_h1_plan,
                 probe_key: &probe_key,
             },
-            None,
+            TlsBackendAvailability::Available,
         );
         assert!(matches!(
             machine.step(ProxyConnectEvent::Start),
@@ -262,7 +270,7 @@ fn proxy_connect_machine_single_hop_http_connect_happy_path() {
             plan: &plan,
             h2_peer_settings: H2PeerSettingsRequirement::NotRequired,
         },
-        None,
+        TlsBackendAvailability::Available,
     );
 
     assert!(matches!(
@@ -336,7 +344,7 @@ fn proxy_connect_machine_two_hop_https_proxies_and_https_origin() {
             plan: &plan,
             h2_peer_settings: H2PeerSettingsRequirement::NotRequired,
         },
-        None,
+        TlsBackendAvailability::Available,
     );
 
     assert!(matches!(
@@ -412,7 +420,7 @@ fn proxy_connect_machine_first_proxy_endpoint_fallback_retries_remaining_addrs()
             plan: &plan,
             h2_peer_settings: H2PeerSettingsRequirement::NotRequired,
         },
-        None,
+        TlsBackendAvailability::Available,
     );
 
     let p1 = addr("192.0.2.1:8080");
@@ -484,7 +492,7 @@ fn proxy_connect_machine_local_target_traversal_honors_hop_scoped_fallback() {
             plan: &plan,
             h2_peer_settings: H2PeerSettingsRequirement::NotRequired,
         },
-        None,
+        TlsBackendAvailability::Available,
     );
 
     let proxy = addr("192.0.2.1:1080");
@@ -616,7 +624,7 @@ fn proxy_connect_machine_adaptive_h2c_confirm_rejection_fallback_and_cached_use_
             h1_plan: &h1_plan,
             probe_key: &probe_key,
         },
-        None,
+        TlsBackendAvailability::Available,
     );
     assert!(matches!(
         machine.step(ProxyConnectEvent::Start),
@@ -664,7 +672,7 @@ fn proxy_connect_machine_adaptive_h2c_confirm_rejection_fallback_and_cached_use_
             h1_plan: &h1_plan,
             probe_key: &probe_key,
         },
-        None,
+        TlsBackendAvailability::Available,
     );
     assert!(matches!(
         machine.step(ProxyConnectEvent::Start),
@@ -740,7 +748,7 @@ fn proxy_connect_machine_adaptive_h2c_confirm_rejection_fallback_and_cached_use_
             h1_plan: &h1_plan,
             probe_key: &probe_key,
         },
-        None,
+        TlsBackendAvailability::Available,
     );
     assert!(matches!(
         machine.step(ProxyConnectEvent::Start),
@@ -809,7 +817,7 @@ fn proxy_connect_machine_h2c_fallback_dial_failure_retries_next_first_proxy() {
             h1_plan: &h1_plan,
             probe_key: &probe_key,
         },
-        None,
+        TlsBackendAvailability::Available,
     );
     assert!(matches!(
         machine.step(ProxyConnectEvent::Start),
@@ -877,7 +885,7 @@ fn proxy_connect_machine_deadline_expiry_and_inner_timeout_normalization() {
             plan: &plan,
             h2_peer_settings: H2PeerSettingsRequirement::NotRequired,
         },
-        None,
+        TlsBackendAvailability::Available,
     );
     assert!(matches!(
         machine.step(ProxyConnectEvent::Start),
@@ -911,7 +919,7 @@ fn proxy_connect_machine_deadline_expiry_and_inner_timeout_normalization() {
             plan: &plan,
             h2_peer_settings: H2PeerSettingsRequirement::NotRequired,
         },
-        None,
+        TlsBackendAvailability::Available,
     );
     assert!(matches!(
         machine.step(ProxyConnectEvent::Start),
@@ -969,7 +977,7 @@ fn proxy_connect_machine_socks4_and_socks4a_error_and_address_handling() {
             plan: &socks4_plan,
             h2_peer_settings: H2PeerSettingsRequirement::NotRequired,
         },
-        None,
+        TlsBackendAvailability::Available,
     );
     assert!(matches!(
         machine.step(ProxyConnectEvent::Start),
@@ -1057,7 +1065,7 @@ fn proxy_connect_machine_socks4_and_socks4a_error_and_address_handling() {
             plan: &socks4_plan,
             h2_peer_settings: H2PeerSettingsRequirement::NotRequired,
         },
-        None,
+        TlsBackendAvailability::Available,
     );
     let _ = machine.step(ProxyConnectEvent::Start);
     let _ = machine.step(ProxyConnectEvent::CandidatesResolved(Ok(
@@ -1090,7 +1098,7 @@ fn proxy_connect_machine_socks4_and_socks4a_error_and_address_handling() {
             plan: &socks4a_plan,
             h2_peer_settings: H2PeerSettingsRequirement::NotRequired,
         },
-        None,
+        TlsBackendAvailability::Available,
     );
     let _ = machine.step(ProxyConnectEvent::Start);
     let _ = machine.step(ProxyConnectEvent::CandidatesResolved(Ok(
@@ -1125,7 +1133,7 @@ fn proxy_connect_machine_socks4_and_socks4a_error_and_address_handling() {
             plan: &socks4a_plan,
             h2_peer_settings: H2PeerSettingsRequirement::NotRequired,
         },
-        None,
+        TlsBackendAvailability::Available,
     );
     let _ = machine.step(ProxyConnectEvent::Start);
     let _ = machine.step(ProxyConnectEvent::CandidatesResolved(Ok(
@@ -1151,7 +1159,7 @@ fn proxy_connect_machine_socks4_and_socks4a_error_and_address_handling() {
             plan: &socks4a_plan,
             h2_peer_settings: H2PeerSettingsRequirement::NotRequired,
         },
-        None,
+        TlsBackendAvailability::Available,
     );
     let _ = machine.step(ProxyConnectEvent::Start);
     let _ = machine.step(ProxyConnectEvent::CandidatesResolved(Ok(
@@ -1191,7 +1199,7 @@ fn proxy_connect_machine_hop_tls_failure_classification() {
             plan: &https_plan,
             h2_peer_settings: H2PeerSettingsRequirement::NotRequired,
         },
-        None,
+        TlsBackendAvailability::Available,
     );
     let _ = machine.step(ProxyConnectEvent::Start);
     let _ = machine.step(ProxyConnectEvent::CandidatesResolved(Ok(
@@ -1209,13 +1217,10 @@ fn proxy_connect_machine_hop_tls_failure_classification() {
     ));
     assert!(matches!(
         machine.step(ProxyConnectEvent::ProxyTls(Err(AioductError::Tls(
-            Box::new(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "tls peer closed",
-            ))
+            crate::tls::TlsError::UnexpectedEof
         )))),
         ProxyConnectAction::AbortAttempt {
-            error: AioductError::Tls(_)
+            error: AioductError::Tls(crate::tls::TlsError::UnexpectedEof)
         }
     ));
     assert!(matches!(
@@ -1230,12 +1235,13 @@ fn proxy_connect_machine_hop_tls_failure_classification() {
     ));
     assert!(matches!(
         machine.step(ProxyConnectEvent::ProxyTls(Err(AioductError::Tls(
-            Box::new(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "certificate rejected",
-            ))
+            crate::tls::TlsError::Certificate {
+                message: "certificate rejected".to_owned(),
+            }
         )))),
-        ProxyConnectAction::Finish(Err(AioductError::Tls(_)))
+        ProxyConnectAction::Finish(Err(AioductError::Tls(
+            crate::tls::TlsError::Certificate { .. }
+        )))
     ));
 
     // 2. FirstProxyTls inner Timeout normalizes to ConnectTimeout.
@@ -1245,7 +1251,7 @@ fn proxy_connect_machine_hop_tls_failure_classification() {
             plan: &https_plan,
             h2_peer_settings: H2PeerSettingsRequirement::NotRequired,
         },
-        None,
+        TlsBackendAvailability::Available,
     );
     let _ = machine.step(ProxyConnectEvent::Start);
     let _ = machine.step(ProxyConnectEvent::CandidatesResolved(Ok(
@@ -1280,7 +1286,7 @@ fn proxy_connect_machine_hop_tls_failure_classification() {
             plan: &chained_plan,
             h2_peer_settings: H2PeerSettingsRequirement::NotRequired,
         },
-        None,
+        TlsBackendAvailability::Available,
     );
     let _ = machine.step(ProxyConnectEvent::Start);
     let _ = machine.step(ProxyConnectEvent::CandidatesResolved(Ok(
@@ -1303,13 +1309,17 @@ fn proxy_connect_machine_hop_tls_failure_classification() {
     ));
     assert!(matches!(
         machine.step(ProxyConnectEvent::ProxyTls(Err(AioductError::Tls(
-            Box::new(io::Error::new(
-                io::ErrorKind::ConnectionReset,
-                "second hop tls reset",
-            ))
+            crate::tls::TlsError::Io {
+                kind: io::ErrorKind::ConnectionReset,
+                os_code: None,
+                message: "second hop tls reset".to_owned(),
+            }
         )))),
         ProxyConnectAction::AbortAttempt {
-            error: AioductError::Tls(_)
+            error: AioductError::Tls(crate::tls::TlsError::Io {
+                kind: io::ErrorKind::ConnectionReset,
+                ..
+            })
         }
     ));
     assert!(matches!(
@@ -1329,12 +1339,13 @@ fn proxy_connect_machine_hop_tls_failure_classification() {
     ));
     assert!(matches!(
         machine.step(ProxyConnectEvent::ProxyTls(Err(AioductError::Tls(
-            Box::new(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "second hop bad cert",
-            ))
+            crate::tls::TlsError::Certificate {
+                message: "second hop bad cert".to_owned(),
+            }
         )))),
-        ProxyConnectAction::Finish(Err(AioductError::Tls(_)))
+        ProxyConnectAction::Finish(Err(AioductError::Tls(
+            crate::tls::TlsError::Certificate { .. }
+        )))
     ));
 }
 
@@ -1358,7 +1369,7 @@ fn proxy_connect_machine_exhaustion_early_exits_and_second_hop_attribution() {
             plan: &single_plan,
             h2_peer_settings: H2PeerSettingsRequirement::NotRequired,
         },
-        None,
+        TlsBackendAvailability::Available,
     );
     let _ = machine.step(ProxyConnectEvent::Start);
     assert!(matches!(
@@ -1375,7 +1386,7 @@ fn proxy_connect_machine_exhaustion_early_exits_and_second_hop_attribution() {
             plan: &single_plan,
             h2_peer_settings: H2PeerSettingsRequirement::NotRequired,
         },
-        None,
+        TlsBackendAvailability::Available,
     );
     let _ = machine.step(ProxyConnectEvent::Start);
     let _ = machine.step(ProxyConnectEvent::CandidatesResolved(Ok(
@@ -1397,7 +1408,7 @@ fn proxy_connect_machine_exhaustion_early_exits_and_second_hop_attribution() {
             plan: &single_plan,
             h2_peer_settings: H2PeerSettingsRequirement::NotRequired,
         },
-        None,
+        TlsBackendAvailability::Available,
     );
     let _ = machine.step(ProxyConnectEvent::Start);
     let _ = machine.step(ProxyConnectEvent::CandidatesResolved(Ok(
@@ -1434,7 +1445,7 @@ fn proxy_connect_machine_exhaustion_early_exits_and_second_hop_attribution() {
             plan: &socks_chain,
             h2_peer_settings: H2PeerSettingsRequirement::NotRequired,
         },
-        None,
+        TlsBackendAvailability::Available,
     );
     let _ = machine.step(ProxyConnectEvent::Start);
     let _ = machine.step(ProxyConnectEvent::CandidatesResolved(Ok(
@@ -1494,7 +1505,7 @@ fn proxy_connect_machine_exhaustion_early_exits_and_second_hop_attribution() {
             plan: &http_then_socks,
             h2_peer_settings: H2PeerSettingsRequirement::NotRequired,
         },
-        None,
+        TlsBackendAvailability::Available,
     );
     let _ = machine.step(ProxyConnectEvent::Start);
     let _ = machine.step(ProxyConnectEvent::CandidatesResolved(Ok(
@@ -1565,7 +1576,7 @@ fn proxy_connect_machine_adaptive_h2c_fallback_failures_and_token_raii() {
             h1_plan: &h1_plan,
             probe_key: &probe_key,
         },
-        None,
+        TlsBackendAvailability::Available,
     );
     let _ = machine.step(ProxyConnectEvent::Start);
     let _ = machine.step(ProxyConnectEvent::CandidatesResolved(Ok(
@@ -1607,7 +1618,7 @@ fn proxy_connect_machine_adaptive_h2c_fallback_failures_and_token_raii() {
             h1_plan: &h1_plan,
             probe_key: &probe_key,
         },
-        None,
+        TlsBackendAvailability::Available,
     );
     let _ = machine.step(ProxyConnectEvent::Start);
     let _ = machine.step(ProxyConnectEvent::CandidatesResolved(Ok(
@@ -1644,7 +1655,7 @@ fn proxy_connect_machine_adaptive_h2c_fallback_failures_and_token_raii() {
                 h1_plan: &h1_plan,
                 probe_key: &probe_key,
             },
-            None,
+            TlsBackendAvailability::Available,
         );
         let _ = machine.step(ProxyConnectEvent::Start);
         let _ = machine.step(ProxyConnectEvent::CandidatesResolved(Ok(
@@ -1666,7 +1677,7 @@ fn proxy_connect_machine_adaptive_h2c_fallback_failures_and_token_raii() {
             h1_plan: &h1_plan,
             probe_key: &probe_key,
         },
-        None,
+        TlsBackendAvailability::Available,
     );
     let _ = machine.step(ProxyConnectEvent::Start);
     let _ = machine.step(ProxyConnectEvent::CandidatesResolved(Ok(
@@ -1693,7 +1704,7 @@ fn proxy_connect_machine_adaptive_h2c_fallback_failures_and_token_raii() {
             h1_plan: &h1_plan,
             probe_key: &probe_key,
         },
-        None,
+        TlsBackendAvailability::Available,
     );
     let _ = machine.step(ProxyConnectEvent::Start);
     let _ = machine.step(ProxyConnectEvent::CandidatesResolved(Ok(
@@ -1723,7 +1734,7 @@ fn proxy_connect_machine_adaptive_h2c_fallback_failures_and_token_raii() {
             h1_plan: &h1_plan,
             probe_key: &probe_key,
         },
-        None,
+        TlsBackendAvailability::Available,
     );
     let _ = machine.step(ProxyConnectEvent::Start);
     let _ = machine.step(ProxyConnectEvent::CandidatesResolved(Ok(
@@ -1770,7 +1781,7 @@ fn proxy_connect_machine_adaptive_h2c_fallback_failures_and_token_raii() {
             h1_plan: &socks_h1_plan,
             probe_key: &probe_key,
         },
-        None,
+        TlsBackendAvailability::Available,
     );
     let _ = machine.step(ProxyConnectEvent::Start);
     let _ = machine.step(ProxyConnectEvent::CandidatesResolved(Ok(
@@ -1844,7 +1855,7 @@ fn proxy_connect_machine_adaptive_h2c_fallback_failures_and_token_raii() {
             plan: &socks_h2_plan,
             h2_peer_settings: H2PeerSettingsRequirement::Required,
         },
-        None,
+        TlsBackendAvailability::Available,
     );
     let _ = machine.step(ProxyConnectEvent::Start);
     let _ = machine.step(ProxyConnectEvent::CandidatesResolved(Ok(
@@ -1884,7 +1895,7 @@ fn proxy_connect_machine_adaptive_h2c_fallback_failures_and_token_raii() {
             h1_plan: &h1_plan,
             probe_key: &probe_key,
         },
-        None,
+        TlsBackendAvailability::Available,
     );
     let _ = machine.step(ProxyConnectEvent::Start);
     let _ = machine.step(ProxyConnectEvent::CandidatesResolved(Ok(
@@ -1917,7 +1928,7 @@ fn proxy_connect_machine_adaptive_h2c_fallback_failures_and_token_raii() {
             h1_plan: &h1_plan,
             probe_key: &probe_key,
         },
-        None,
+        TlsBackendAvailability::Available,
     );
     let _ = machine.step(ProxyConnectEvent::Start);
     let _ = machine.step(ProxyConnectEvent::CandidatesResolved(Ok(
@@ -1947,7 +1958,7 @@ fn proxy_connect_machine_adaptive_h2c_fallback_failures_and_token_raii() {
             plan: &h2_plan,
             h2_peer_settings: H2PeerSettingsRequirement::Required,
         },
-        None,
+        TlsBackendAvailability::Available,
     );
     let _ = machine.step(ProxyConnectEvent::Start);
     let _ = machine.step(ProxyConnectEvent::CandidatesResolved(Ok(

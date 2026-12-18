@@ -143,11 +143,78 @@ fn setup_observer(
 }
 
 fn exit_code_for_error(e: &aioduct::AioductError) -> ExitCode {
-    match e {
-        aioduct::AioductError::Timeout => ExitCode::from(28),
+    if e.is_timeout() {
+        return ExitCode::from(28);
+    }
+    if e.is_tls() {
+        return ExitCode::from(60);
+    }
+    let mut current = e;
+    while let Some(inner) = current.inner() {
+        current = inner;
+    }
+    match current {
         aioduct::AioductError::Io(_) => ExitCode::from(7),
-        aioduct::AioductError::Tls(_) => ExitCode::from(60),
         aioduct::AioductError::InvalidUrl(_) => ExitCode::from(3),
         _ => ExitCode::from(1),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::exit_code_for_error;
+
+    fn wrap_url(url: &http::Uri, source: aioduct::AioductError) -> aioduct::AioductError {
+        aioduct::AioductError::Context {
+            url: Some(Box::new(url.clone())),
+            remote_addr: None,
+            source: Box::new(source),
+        }
+    }
+
+    #[test]
+    fn exit_code_maps_timeout_tls_io_and_url_through_context() {
+        let url: http::Uri = "https://example.com/".parse().unwrap();
+        assert_eq!(
+            exit_code_for_error(&wrap_url(&url, aioduct::AioductError::Timeout)),
+            std::process::ExitCode::from(28)
+        );
+        assert_eq!(
+            exit_code_for_error(&wrap_url(
+                &url,
+                aioduct::AioductError::Tls(aioduct::TlsError::Io {
+                    kind: std::io::ErrorKind::TimedOut,
+                    os_code: None,
+                    message: "handshake timed out".to_owned(),
+                }),
+            )),
+            std::process::ExitCode::from(28)
+        );
+        assert_eq!(
+            exit_code_for_error(&wrap_url(
+                &url,
+                aioduct::AioductError::Tls(aioduct::TlsError::Certificate {
+                    message: "untrusted".to_owned(),
+                }),
+            )),
+            std::process::ExitCode::from(60)
+        );
+        assert_eq!(
+            exit_code_for_error(&wrap_url(
+                &url,
+                aioduct::AioductError::Io(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionRefused,
+                    "refused",
+                )),
+            )),
+            std::process::ExitCode::from(7)
+        );
+        assert_eq!(
+            exit_code_for_error(&wrap_url(
+                &url,
+                aioduct::AioductError::InvalidUrl("bad".to_owned()),
+            )),
+            std::process::ExitCode::from(3)
+        );
     }
 }

@@ -50,6 +50,7 @@ delay = min(initial_backoff * multiplier^n, max_backoff)
 
 By default, aioduct retries on:
 - **Connection errors** — I/O errors, hyper transport errors
+- **Transient TLS transport drops** — `TlsError::UnexpectedEof` and retryable `TlsError::Io` kinds (such as `ConnectionReset`, `ConnectionAborted`, `BrokenPipe`, `TimedOut`); certificate, peer-alert, ALPN, handshake protocol, configuration, and PEM `TlsError` failures are never retried
 - **Transient DNS errors** — DNS timeouts, `SERVFAIL`, transient upstream I/O/EOF failures, and retryable DoH HTTP failures (`408`/`425`/`429`/`5xx`, `GOAWAY`, `RST_STREAM`, cancellation/transport aborts); permanent DNS failures (`Entropy`, wire/framing, TLS, `REFUSED`, invalid server targets) are never retried
 - **Timeouts** — overall request, connect, response read-gap, and request
   upload write-gap timeouts

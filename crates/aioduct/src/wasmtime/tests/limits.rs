@@ -173,13 +173,23 @@ async fn streaming_request_body_limit_notifies_rejection() {
         .on_rejection(move |reason| {
             observed.lock().expect("observer lock").push(reason);
         });
-    let body: crate::body::BoxBodySend =
-        crate::body::box_send_body(full_body(b"abcd").map_err(map_wasi_body_error));
-    let err = RequestLimitBody::new_policy(body, policy.body_limit, &policy)
+    let slot = RequestBodyErrorSlot::new();
+    let slot_for_map = slot.clone();
+    let body: crate::body::BoxBodySend = crate::body::box_send_body(
+        full_body(b"abcd").map_err(move |code| map_wasi_body_error_into_slot(&slot_for_map, code)),
+    );
+    let err = RequestLimitBody::new_policy(body, policy.body_limit, &policy, slot.clone())
         .collect()
         .await
         .expect_err("request body should exceed limit");
-    assert!(request_body_limit_from_error(&err).is_some());
+    assert_eq!(
+        err.wasi_host(),
+        Some(&WasiHostError::RequestBodyLimitExceeded { limit: 2 })
+    );
+    assert!(matches!(
+        slot.take(),
+        Some(ErrorCode::HttpRequestBodySize(Some(2)))
+    ));
     let captured = reasons.lock().expect("observer lock");
     assert_eq!(captured.as_slice(), &[RejectionReason::BodyLimit]);
 }

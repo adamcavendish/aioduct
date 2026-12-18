@@ -219,11 +219,11 @@ pub(crate) async fn on_upgrade(
         Some(PendingUpgrade::H2 { upgrade, permit }) => upgrade
             .await
             .map(|io| RawUpgraded::<SendMode>::from_hyper(io, permit))
-            .map_err(|source| AioductError::Other(Box::new(source))),
+            .map_err(AioductError::from),
         None => hyper::upgrade::on(&mut *response)
             .await
             .map(|io| RawUpgraded::<SendMode>::from_hyper(io, None))
-            .map_err(|source| AioductError::Other(Box::new(source))),
+            .map_err(AioductError::from),
     };
     finish_upgrade_handoff(response, handoff, result)
 }
@@ -408,7 +408,7 @@ pub(crate) async fn on_upgrade_local(
         Some(PendingUpgrade::H2 { upgrade, permit }) => upgrade
             .await
             .map(|io| RawUpgraded::<LocalMode>::from_hyper(io, permit))
-            .map_err(|error| AioductError::Other(Box::new(error))),
+            .map_err(AioductError::from),
         None if response
             .extensions()
             .get::<hyper::upgrade::OnUpgrade>()
@@ -417,7 +417,7 @@ pub(crate) async fn on_upgrade_local(
             hyper::upgrade::on(&mut *response)
                 .await
                 .map(|io| RawUpgraded::<LocalMode>::from_hyper(io, None))
-                .map_err(|error| AioductError::Other(Box::new(error)))
+                .map_err(AioductError::from)
         }
         None => Err(AioductError::Other("no upgrade handle available".into())),
     };

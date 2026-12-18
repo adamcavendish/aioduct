@@ -556,8 +556,12 @@ fn quinn_client_config_with(
     }
 
     let tls_config = ensure_h3_alpn(tls_config);
-    let quic_config = quinn::crypto::rustls::QuicClientConfig::try_from(tls_config)
-        .map_err(|e| AioductError::Tls(Box::new(e)))?;
+    let quic_config =
+        quinn::crypto::rustls::QuicClientConfig::try_from(tls_config).map_err(|e| {
+            AioductError::Tls(crate::tls::TlsError::InvalidConfig {
+                message: e.to_string(),
+            })
+        })?;
 
     let mut client_config = quinn::ClientConfig::new(Arc::new(quic_config));
     client_config.transport_config(Arc::new(transport_config));

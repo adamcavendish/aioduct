@@ -1,4 +1,3 @@
-use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -9,8 +8,7 @@ use http::header::{HeaderName, HeaderValue};
 use http::{HeaderMap, Uri};
 use http_body::Body;
 
-use super::body::timeout_code_from_aioduct_error;
-use super::map_aioduct_error;
+use super::body::{RequestBodyErrorSlot, map_forward_error_with_slot};
 pub(crate) use super::policy_core::{
     DeniedHeaderPolicy, Origin, OriginCoreError, header_section_size, is_sensitive_header_name,
     known_body_exceeds_limit, limit_to_u32,
@@ -267,11 +265,15 @@ impl ExactOriginPolicy {
         }
     }
 
-    pub(crate) fn map_forward_error(&self, error: crate::AioductError, now: Instant) -> ErrorCode {
-        if self.deadline_expired(now) && timeout_code_from_aioduct_error(&error).is_some() {
+    pub(crate) fn map_forward_error(
+        &self,
+        error: crate::AioductError,
+        body_error_slot: &RequestBodyErrorSlot,
+        now: Instant,
+    ) -> ErrorCode {
+        map_forward_error_with_slot(error, body_error_slot, self.deadline_expired(now), || {
             self.notify_rejection(RejectionReason::Deadline);
-        }
-        map_aioduct_error(error)
+        })
     }
 
     pub(crate) fn deadline_expired(&self, now: Instant) -> bool {
@@ -282,8 +284,8 @@ impl ExactOriginPolicy {
     }
 }
 
-/// WASI HTTP host setup and policy errors.
-#[derive(Debug, thiserror::Error)]
+/// WASI HTTP host setup and request body/trailer policy errors.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum WasiHostError {
     /// No policy was configured.
@@ -318,15 +320,53 @@ pub enum WasiHostError {
     #[error("denied header prefix is invalid: {0}")]
     InvalidDeniedHeaderPrefix(&'static str),
 
-    /// The local-runtime host transport worker could not be started.
-    #[cfg(feature = "compio")]
-    #[error("failed to start WASI HTTP local transport worker")]
-    WorkerThread(#[source] std::io::Error),
+    /// The local-runtime host transport worker thread could not be spawned.
+    #[error("failed to start WASI HTTP local transport worker ({kind:?}): {message}")]
+    WorkerThread {
+        /// Standard I/O error kind reported when spawning the worker thread.
+        kind: std::io::ErrorKind,
+        /// Raw OS error code when reported by the platform.
+        os_code: Option<i32>,
+        /// Diagnostic detail from thread creation.
+        message: String,
+    },
 
     /// The local-runtime host transport worker exited before it was ready.
-    #[cfg(feature = "compio")]
     #[error("WASI HTTP local transport worker exited during startup")]
     WorkerStartup,
+
+    /// The local-runtime host transport worker channel closed unexpectedly.
+    #[error("WASI HTTP local transport worker closed")]
+    WorkerClosed,
+
+    /// A streaming guest request body exceeded the configured byte limit.
+    #[error("WASI request body exceeded limit {limit}")]
+    RequestBodyLimitExceeded {
+        /// Configured maximum request body size in bytes.
+        limit: u64,
+    },
+
+    /// Guest request trailers contained a protected or sensitive header.
+    #[error("WASI request trailers contained protected header")]
+    RequestTrailerProtected,
+
+    /// Guest request trailers contained a host-denied header.
+    #[error("WASI request trailers contained denied header")]
+    RequestTrailerDenied,
+
+    /// Guest request trailers exceeded the configured header section byte limit.
+    #[error("WASI request trailers exceeded header limit {limit}")]
+    RequestTrailerHeaderLimit {
+        /// Configured maximum header/trailer section size in bytes.
+        limit: usize,
+    },
+
+    /// The guest outgoing request body stream reported a WASI HTTP error.
+    #[error("WASI outgoing body error: {message}")]
+    OutgoingBody {
+        /// Diagnostic detail formatted from the guest body error code.
+        message: String,
+    },
 }
 
 /// Low-cardinality reason for a host-side request rejection.
@@ -361,39 +401,6 @@ impl RejectionReason {
     }
 }
 
-#[derive(Debug)]
-pub(crate) enum RequestTrailerPolicyError {
-    ProtectedHeader,
-    DeniedHeader,
-    HeaderLimit { limit: usize },
-}
-
-impl RequestTrailerPolicyError {
-    pub(crate) fn to_error_code(&self) -> ErrorCode {
-        match self {
-            Self::ProtectedHeader => ErrorCode::HttpRequestDenied,
-            Self::DeniedHeader => ErrorCode::HttpRequestDenied,
-            Self::HeaderLimit { limit } => {
-                ErrorCode::HttpRequestTrailerSectionSize(Some(limit_to_u32(*limit)))
-            }
-        }
-    }
-}
-
-impl fmt::Display for RequestTrailerPolicyError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::ProtectedHeader => write!(f, "WASI request trailers contained protected header"),
-            Self::DeniedHeader => write!(f, "WASI request trailers contained denied header"),
-            Self::HeaderLimit { limit } => {
-                write!(f, "WASI request trailers exceeded header limit {limit}")
-            }
-        }
-    }
-}
-
-impl std::error::Error for RequestTrailerPolicyError {}
-
 #[derive(Clone)]
 pub(crate) struct RequestTrailerPolicy {
     forbid_sensitive_headers: bool,
@@ -417,6 +424,7 @@ impl RequestTrailerPolicy {
         trailers: &HeaderMap,
         observer: &Option<RejectionObserver>,
         rejected: &mut bool,
+        body_error_slot: &RequestBodyErrorSlot,
     ) -> Result<(), crate::AioductError> {
         for (name, value) in trailers {
             if DEFAULT_FORBIDDEN_HEADERS.contains(name)
@@ -425,15 +433,17 @@ impl RequestTrailerPolicy {
                     && (is_sensitive_header_name(name) || value.is_sensitive()))
             {
                 notify_rejection_once(observer, rejected, RejectionReason::ProtectedHeader);
-                return Err(crate::AioductError::Other(Box::new(
-                    RequestTrailerPolicyError::ProtectedHeader,
-                )));
+                body_error_slot.record(ErrorCode::HttpRequestDenied);
+                return Err(crate::AioductError::WasiHost(
+                    WasiHostError::RequestTrailerProtected,
+                ));
             }
             if self.is_denied_request_header(name) {
                 notify_rejection_once(observer, rejected, RejectionReason::DeniedHeader);
-                return Err(crate::AioductError::Other(Box::new(
-                    RequestTrailerPolicyError::DeniedHeader,
-                )));
+                body_error_slot.record(ErrorCode::HttpRequestDenied);
+                return Err(crate::AioductError::WasiHost(
+                    WasiHostError::RequestTrailerDenied,
+                ));
             }
         }
 
@@ -441,9 +451,12 @@ impl RequestTrailerPolicy {
             && header_section_size(trailers) > limit
         {
             notify_rejection_once(observer, rejected, RejectionReason::HeaderLimit);
-            return Err(crate::AioductError::Other(Box::new(
-                RequestTrailerPolicyError::HeaderLimit { limit },
+            body_error_slot.record(ErrorCode::HttpRequestTrailerSectionSize(Some(
+                limit_to_u32(limit),
             )));
+            return Err(crate::AioductError::WasiHost(
+                WasiHostError::RequestTrailerHeaderLimit { limit },
+            ));
         }
 
         Ok(())

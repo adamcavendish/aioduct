@@ -2,6 +2,43 @@ use super::*;
 use crate::AioductError;
 
 #[test]
+fn wasi_host_error_variants_clone_eq_and_display() {
+    let samples = vec![
+        WasiHostError::MissingPolicy,
+        WasiHostError::MissingTransport,
+        WasiHostError::InvalidOrigin("not a uri".to_owned()),
+        WasiHostError::UnsupportedScheme("ftp".to_owned()),
+        WasiHostError::MissingAuthority,
+        WasiHostError::OriginMustNotContainPath,
+        WasiHostError::InjectedForbiddenHeader(http::header::HOST),
+        WasiHostError::InvalidDeniedHeaderPrefix("bad prefix"),
+        WasiHostError::WorkerThread {
+            kind: std::io::ErrorKind::OutOfMemory,
+            os_code: Some(12),
+            message: "spawn failed".to_owned(),
+        },
+        WasiHostError::WorkerStartup,
+        WasiHostError::WorkerClosed,
+        WasiHostError::RequestBodyLimitExceeded { limit: 1024 },
+        WasiHostError::RequestTrailerProtected,
+        WasiHostError::RequestTrailerDenied,
+        WasiHostError::RequestTrailerHeaderLimit { limit: 512 },
+        WasiHostError::OutgoingBody {
+            message: "guest reset".to_owned(),
+        },
+    ];
+
+    for (i, left) in samples.iter().enumerate() {
+        assert_eq!(left, &left.clone());
+        assert!(!left.to_string().is_empty());
+        assert!(std::error::Error::source(left).is_none());
+        for (j, right) in samples.iter().enumerate() {
+            assert_eq!(i == j, left == right, "mismatch at ({i}, {j})");
+        }
+    }
+}
+
+#[test]
 fn exact_origin_rejects_path() {
     assert!(matches!(
         ExactOriginPolicy::new("https://example.com/path"),

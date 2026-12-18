@@ -1,8 +1,7 @@
 use std::error::Error as StdError;
-use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Instant;
 
@@ -12,82 +11,206 @@ use http_body::{Body, Frame};
 use pin_project_lite::pin_project;
 
 use super::policy::{
-    ExactOriginPolicy, RejectionObserver, RejectionReason, RequestTrailerPolicy,
-    RequestTrailerPolicyError, header_section_size, limit_to_u32, notify_rejection_once,
+    ExactOriginPolicy, RejectionObserver, RejectionReason, RequestTrailerPolicy, WasiHostError,
+    header_section_size, limit_to_u32, notify_rejection_once,
 };
 
-pub(crate) fn map_wasi_body_error(code: ErrorCode) -> crate::AioductError {
-    crate::AioductError::Other(Box::new(WasiOutgoingBodyError {
-        code: Mutex::new(Some(code)),
-    }))
+/// Per-request side-channel slot carrying the exact `wasmtime_wasi_http::Error`
+/// raised by a guest outgoing request body or host body/trailer policy check.
+///
+/// Kept on the per-request forwarding pipeline instead of inside
+/// `AioductError`, avoiding both a `Mutex` inside the error type and
+/// `downcast_ref` recovery across `hyper::Error`.
+#[derive(Clone, Default)]
+pub(crate) struct RequestBodyErrorSlot {
+    code: Arc<Mutex<Option<ErrorCode>>>,
+}
+
+impl RequestBodyErrorSlot {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn record(&self, code: ErrorCode) {
+        let mut slot = self
+            .code
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.is_none() {
+            *slot = Some(code);
+        }
+    }
+
+    pub(crate) fn take(&self) -> Option<ErrorCode> {
+        self.code
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+}
+
+pub(crate) fn map_wasi_body_error_into_slot(
+    slot: &RequestBodyErrorSlot,
+    code: ErrorCode,
+) -> crate::AioductError {
+    let message = format!("{code:?}");
+    slot.record(code);
+    crate::AioductError::WasiHost(WasiHostError::OutgoingBody { message })
+}
+
+pub(crate) fn map_forward_error_with_slot(
+    error: crate::AioductError,
+    body_error_slot: &RequestBodyErrorSlot,
+    deadline_expired: bool,
+    on_deadline: impl FnOnce(),
+) -> ErrorCode {
+    if timeout_code_from_aioduct_error(&error).is_none()
+        && error_may_originate_from_request_body(&error)
+        && let Some(code) = body_error_slot.take()
+    {
+        return code;
+    }
+    if deadline_expired && timeout_code_from_aioduct_error(&error).is_some() {
+        on_deadline();
+    }
+    map_aioduct_error(error)
+}
+
+fn error_may_originate_from_request_body(error: &crate::AioductError) -> bool {
+    match error {
+        crate::AioductError::WasiHost(
+            WasiHostError::OutgoingBody { .. }
+            | WasiHostError::RequestBodyLimitExceeded { .. }
+            | WasiHostError::RequestTrailerProtected
+            | WasiHostError::RequestTrailerDenied
+            | WasiHostError::RequestTrailerHeaderLimit { .. },
+        ) => true,
+        crate::AioductError::Other(source) => source
+            .downcast_ref::<crate::AioductError>()
+            .is_some_and(error_may_originate_from_request_body),
+        crate::AioductError::Hyper(err) => {
+            let h1_user_body = err.is_user()
+                && StdError::source(err)
+                    .and_then(|s| s.downcast_ref::<crate::AioductError>())
+                    .is_some_and(error_may_originate_from_request_body);
+            // On HTTP/2, hyper's PipeToSendStream resets the stream locally
+            // (`Initiator::User`) when the request body yields an error and
+            // reports `Kind::Http2` (`is_user() == false`) on `send_request`.
+            let h2_user_reset = StdError::source(err)
+                .and_then(|s| s.downcast_ref::<h2::Error>())
+                .is_some_and(|h2_err| {
+                    h2_err.is_reset() && !h2_err.is_remote() && !h2_err.is_library()
+                });
+            h1_user_body || h2_user_reset
+        }
+        crate::AioductError::Context { source, .. } => source
+            .downcast_ref::<crate::AioductError>()
+            .is_some_and(error_may_originate_from_request_body),
+        _ => false,
+    }
 }
 
 pub(crate) fn map_aioduct_error(error: crate::AioductError) -> ErrorCode {
-    if let Some(code) = timeout_code_from_aioduct_error(&error) {
-        return code;
-    }
-    if let Some(code) = request_trailer_policy_error_code_from_error(&error) {
+    map_aioduct_error_ref(&error)
+}
+
+fn map_aioduct_error_ref(error: &crate::AioductError) -> ErrorCode {
+    if let Some(code) = timeout_code_from_aioduct_error(error) {
         return code;
     }
 
     match error {
         crate::AioductError::InvalidUrl(_) => ErrorCode::HttpRequestUriInvalid,
         crate::AioductError::HttpsOnly(_) => ErrorCode::HttpRequestDenied,
-        crate::AioductError::Tls(_) => ErrorCode::TlsProtocolError,
-        crate::AioductError::Hyper(error) => {
-            if let Some(code) = request_trailer_policy_error_code_from_error(&error) {
-                code
-            } else if let Some(limit) = request_body_limit_from_error(&error) {
-                ErrorCode::HttpRequestBodySize(Some(limit))
-            } else if let Some(code) = wasi_body_error_from_error(&error) {
-                code
-            } else {
-                ErrorCode::HttpProtocolError
-            }
+        crate::AioductError::Tls(error) => tls_error_code(error),
+        crate::AioductError::WasiHost(error) => wasi_host_error_code(error),
+        crate::AioductError::DecodedSizeExceeded { limit_bytes } => {
+            ErrorCode::HttpResponseBodySize(Some(*limit_bytes))
         }
+        crate::AioductError::Hyper(_) => ErrorCode::HttpProtocolError,
         crate::AioductError::PoolLimit { .. } | crate::AioductError::PoolWaitTimeout => {
             ErrorCode::ConnectionLimitReached
         }
-        crate::AioductError::Io(error) => io_error_code(&error),
-        crate::AioductError::EndpointDiscovery { kind, .. } => endpoint_discovery_error_code(kind),
+        crate::AioductError::Io(error) => io_error_code(error),
+        crate::AioductError::EndpointDiscovery { kind, .. } => endpoint_discovery_error_code(*kind),
         #[cfg(any(
             all(feature = "dns", not(target_arch = "wasm32")),
             feature = "__fuzz",
             all(test, not(target_arch = "wasm32"))
         ))]
-        crate::AioductError::Dns(error) => dns_error_code(&error),
-        crate::AioductError::Other(source) => {
-            if let Some(code) = request_trailer_policy_error_code_from_error(source.as_ref()) {
-                code
-            } else if let Some(limit) = request_body_limit_from_error(source.as_ref()) {
-                ErrorCode::HttpRequestBodySize(Some(limit))
-            } else if let Some(code) = wasi_body_error_from_error(source.as_ref()) {
-                code
-            } else {
-                ErrorCode::InternalError(Some("transport".into()))
-            }
-        }
+        crate::AioductError::Dns(error) => dns_error_code(error),
+        crate::AioductError::Other(_) => ErrorCode::InternalError(Some("transport".into())),
         crate::AioductError::Context { source, .. } => {
             if let Some(error) = source.downcast_ref::<std::io::Error>() {
                 io_error_code(error)
             } else if let Some(inner) = source.downcast_ref::<crate::AioductError>() {
-                #[cfg(any(
-                    all(feature = "dns", not(target_arch = "wasm32")),
-                    feature = "__fuzz",
-                    all(test, not(target_arch = "wasm32"))
-                ))]
-                if let Some(dns_err) = inner.dns() {
-                    return dns_error_code(dns_err);
-                }
-                if let Some(kind) = endpoint_discovery_kind(inner) {
-                    return endpoint_discovery_error_code(kind);
-                }
-                ErrorCode::DestinationUnavailable
+                map_aioduct_error_ref(inner)
             } else {
                 ErrorCode::DestinationUnavailable
             }
         }
         _ => ErrorCode::InternalError(Some("transport".into())),
+    }
+}
+
+fn tls_error_code(error: &crate::tls::TlsError) -> ErrorCode {
+    match error {
+        crate::tls::TlsError::Certificate { .. } => ErrorCode::TlsCertificateError,
+        crate::tls::TlsError::PeerAlert { alert_id, message } => ErrorCode::TlsAlertReceived {
+            alert_id: *alert_id,
+            alert_message: (!message.is_empty()).then(|| message.clone()),
+        },
+        crate::tls::TlsError::UnexpectedEof
+        | crate::tls::TlsError::Io {
+            kind:
+                std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::UnexpectedEof,
+            ..
+        } => ErrorCode::ConnectionTerminated,
+        crate::tls::TlsError::Io {
+            kind: std::io::ErrorKind::TimedOut,
+            ..
+        } => ErrorCode::ConnectionTimeout,
+        crate::tls::TlsError::AlpnMismatch { .. }
+        | crate::tls::TlsError::Handshake { .. }
+        | crate::tls::TlsError::Io { .. } => ErrorCode::TlsProtocolError,
+        crate::tls::TlsError::InvalidConfig { .. }
+        | crate::tls::TlsError::ConnectorNotConfigured
+        | crate::tls::TlsError::BackendUnavailable
+        | crate::tls::TlsError::PemEmpty
+        | crate::tls::TlsError::PemPrivateKey
+        | crate::tls::TlsError::PemNoCertificates
+        | crate::tls::TlsError::PemUnsupportedSection(_)
+        | crate::tls::TlsError::PemMalformed { .. }
+        | crate::tls::TlsError::PemInvalidCertificate { .. } => ErrorCode::ConfigurationError,
+    }
+}
+
+fn wasi_host_error_code(error: &WasiHostError) -> ErrorCode {
+    match error {
+        WasiHostError::RequestBodyLimitExceeded { limit } => {
+            ErrorCode::HttpRequestBodySize(Some(*limit))
+        }
+        WasiHostError::RequestTrailerProtected | WasiHostError::RequestTrailerDenied => {
+            ErrorCode::HttpRequestDenied
+        }
+        WasiHostError::RequestTrailerHeaderLimit { limit } => {
+            ErrorCode::HttpRequestTrailerSectionSize(Some(limit_to_u32(*limit)))
+        }
+        WasiHostError::OutgoingBody { message } => ErrorCode::InternalError(Some(message.clone())),
+        WasiHostError::WorkerThread { .. }
+        | WasiHostError::WorkerStartup
+        | WasiHostError::WorkerClosed => ErrorCode::InternalError(Some("transport".into())),
+        WasiHostError::MissingPolicy
+        | WasiHostError::MissingTransport
+        | WasiHostError::InvalidOrigin(_)
+        | WasiHostError::UnsupportedScheme(_)
+        | WasiHostError::MissingAuthority
+        | WasiHostError::OriginMustNotContainPath
+        | WasiHostError::InjectedForbiddenHeader(_)
+        | WasiHostError::InvalidDeniedHeaderPrefix(_) => ErrorCode::ConfigurationError,
     }
 }
 
@@ -99,6 +222,10 @@ pub(crate) fn timeout_code_from_aioduct_error(error: &crate::AioductError) -> Op
         }
         crate::AioductError::ReadTimeout => Some(ErrorCode::ConnectionReadTimeout),
         crate::AioductError::WriteTimeout => Some(ErrorCode::ConnectionWriteTimeout),
+        crate::AioductError::Io(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+            Some(ErrorCode::ConnectionTimeout)
+        }
+        crate::AioductError::Tls(tls) if tls.is_timeout() => Some(ErrorCode::ConnectionTimeout),
         crate::AioductError::EndpointDiscovery {
             kind:
                 crate::EndpointDiscoveryErrorKind::Timeout
@@ -132,19 +259,6 @@ fn timeout_code_from_error(error: &(dyn StdError + 'static)) -> Option<ErrorCode
             return Some(ErrorCode::ConnectionTimeout);
         }
         current = error.source();
-    }
-    None
-}
-
-fn endpoint_discovery_kind(
-    error: &crate::AioductError,
-) -> Option<crate::EndpointDiscoveryErrorKind> {
-    let mut current = Some(error);
-    while let Some(err) = current {
-        if let crate::AioductError::EndpointDiscovery { kind, .. } = err {
-            return Some(*kind);
-        }
-        current = err.inner();
     }
     None
 }
@@ -226,97 +340,6 @@ fn io_error_code(error: &std::io::Error) -> ErrorCode {
     }
 }
 
-pub(crate) fn request_body_limit_from_error(error: &(dyn StdError + 'static)) -> Option<u64> {
-    let mut current = Some(error);
-    while let Some(error) = current {
-        if let Some(limit) = error.downcast_ref::<RequestBodyLimitExceeded>() {
-            return Some(limit.limit);
-        }
-        if let Some(crate::AioductError::Other(source)) =
-            error.downcast_ref::<crate::AioductError>()
-            && let Some(limit) = source.downcast_ref::<RequestBodyLimitExceeded>()
-        {
-            return Some(limit.limit);
-        }
-        current = error.source();
-    }
-    None
-}
-
-fn request_trailer_policy_error_code_from_error(
-    error: &(dyn StdError + 'static),
-) -> Option<ErrorCode> {
-    let mut current = Some(error);
-    while let Some(error) = current {
-        if let Some(error) = error.downcast_ref::<RequestTrailerPolicyError>() {
-            return Some(error.to_error_code());
-        }
-        if let Some(crate::AioductError::Other(source)) =
-            error.downcast_ref::<crate::AioductError>()
-            && let Some(error) = source.downcast_ref::<RequestTrailerPolicyError>()
-        {
-            return Some(error.to_error_code());
-        }
-        current = error.source();
-    }
-    None
-}
-
-fn wasi_body_error_from_error(error: &(dyn StdError + 'static)) -> Option<ErrorCode> {
-    let mut current = Some(error);
-    while let Some(error) = current {
-        if let Some(error) = error.downcast_ref::<WasiOutgoingBodyError>() {
-            return error.take_code();
-        }
-        if let Some(crate::AioductError::Other(source)) =
-            error.downcast_ref::<crate::AioductError>()
-            && let Some(error) = source.downcast_ref::<WasiOutgoingBodyError>()
-        {
-            return error.take_code();
-        }
-        current = error.source();
-    }
-    None
-}
-
-#[derive(Debug)]
-struct WasiOutgoingBodyError {
-    // The shared Wasmtime error can own I/O errors and is no longer Clone.
-    // Recovery consumes the enclosing aioduct error but traverses its sources
-    // by reference, so move the original error out exactly once.
-    code: Mutex<Option<ErrorCode>>,
-}
-
-impl WasiOutgoingBodyError {
-    fn take_code(&self) -> Option<ErrorCode> {
-        self.code
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-    }
-}
-
-impl fmt::Display for WasiOutgoingBodyError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "WASI outgoing body error: {:?}", self.code)
-    }
-}
-
-impl std::error::Error for WasiOutgoingBodyError {}
-
-#[derive(Debug)]
-struct RequestBodyLimitExceeded {
-    limit: u64,
-}
-
-impl fmt::Display for RequestBodyLimitExceeded {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "WASI request body exceeded limit {}", self.limit)
-    }
-}
-
-impl std::error::Error for RequestBodyLimitExceeded {}
-
 pin_project! {
     pub(crate) struct RequestLimitBody<B> {
         #[pin]
@@ -325,6 +348,7 @@ pin_project! {
         seen: u64,
         trailer_policy: Option<RequestTrailerPolicy>,
         rejection_observer: Option<RejectionObserver>,
+        body_error_slot: RequestBodyErrorSlot,
         rejected: bool,
     }
 }
@@ -334,6 +358,7 @@ impl<B> RequestLimitBody<B> {
         inner: B,
         body_limit: Option<u64>,
         policy: &ExactOriginPolicy,
+        body_error_slot: RequestBodyErrorSlot,
     ) -> Self {
         Self {
             inner,
@@ -341,6 +366,7 @@ impl<B> RequestLimitBody<B> {
             seen: 0,
             trailer_policy: Some(RequestTrailerPolicy::from_policy(policy)),
             rejection_observer: policy.rejection_observer.clone(),
+            body_error_slot,
             rejected: false,
         }
     }
@@ -370,16 +396,22 @@ where
                             this.rejected,
                             RejectionReason::BodyLimit,
                         );
-                        return Poll::Ready(Some(Err(crate::AioductError::Other(Box::new(
-                            RequestBodyLimitExceeded { limit: *limit },
-                        )))));
+                        this.body_error_slot
+                            .record(ErrorCode::HttpRequestBodySize(Some(*limit)));
+                        return Poll::Ready(Some(Err(crate::AioductError::WasiHost(
+                            WasiHostError::RequestBodyLimitExceeded { limit: *limit },
+                        ))));
                     }
                     *this.seen = this.seen.saturating_add(len);
                 }
                 if let Some(trailers) = frame.trailers_ref()
                     && let Some(policy) = this.trailer_policy
-                    && let Err(error) =
-                        policy.check(trailers, this.rejection_observer, this.rejected)
+                    && let Err(error) = policy.check(
+                        trailers,
+                        this.rejection_observer,
+                        this.rejected,
+                        this.body_error_slot,
+                    )
                 {
                     return Poll::Ready(Some(Err(error)));
                 }

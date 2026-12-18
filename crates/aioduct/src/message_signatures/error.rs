@@ -1,7 +1,7 @@
 use http::header::HeaderName;
 
 /// Errors from RFC 9421 signature-base generation or header formatting.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum MessageSignatureError {
     /// The signature label is not a valid Structured Fields dictionary key.
@@ -157,12 +157,10 @@ pub enum MessageSignatureError {
     #[error("generated signature base contains non-ASCII characters")]
     NonAsciiSignatureBase,
     /// A generated header value was rejected by the `http` crate.
-    #[error("generated `{header}` header value is invalid: {source}")]
+    #[error("generated `{header}` header value is invalid")]
     InvalidGeneratedHeader {
         /// The generated header name.
         header: &'static str,
-        /// The header-value parser error.
-        source: http::header::InvalidHeaderValue,
     },
     /// The caller-provided signer failed.
     #[error("message signer failed: {0}")]
@@ -173,4 +171,99 @@ pub enum MessageSignatureError {
     /// The caller-provided verifier failed.
     #[error("message verifier failed: {0}")]
     Verifier(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use http::header::HeaderName;
+
+    use super::MessageSignatureError;
+
+    #[test]
+    fn message_signature_error_variants_clone_eq_and_display() {
+        let host = HeaderName::from_static("host");
+        let date = HeaderName::from_static("date");
+        let samples = vec![
+            MessageSignatureError::InvalidLabel("bad".to_owned()),
+            MessageSignatureError::EmptyComponents,
+            MessageSignatureError::DuplicateComponent("\"@method\"".to_owned()),
+            MessageSignatureError::MissingScheme,
+            MessageSignatureError::MissingAuthority,
+            MessageSignatureError::MissingHeader(host.clone()),
+            MessageSignatureError::MissingHeader(date.clone()),
+            MessageSignatureError::MissingQueryParam("a".to_owned()),
+            MessageSignatureError::DuplicateQueryParam("a".to_owned()),
+            MessageSignatureError::MissingDictionaryKey {
+                field: host.clone(),
+                key: "k".to_owned(),
+            },
+            MessageSignatureError::MalformedStructuredField(host.clone()),
+            MessageSignatureError::UnknownStructuredFieldType(host.clone()),
+            MessageSignatureError::MalformedSignatureHeader("Signature-Input"),
+            MessageSignatureError::DuplicateSignatureLabel {
+                header: "Signature-Input",
+                label: "sig1".to_owned(),
+            },
+            MessageSignatureError::MismatchedSignatureLabels,
+            MessageSignatureError::MissingSignatureLabel("sig1".to_owned()),
+            MessageSignatureError::UnsupportedComponent("\"@req\"".to_owned()),
+            MessageSignatureError::MissingRequiredComponent("\"@method\"".to_owned()),
+            MessageSignatureError::MissingSignatureParameter("created"),
+            MessageSignatureError::MalformedContentDigest,
+            MessageSignatureError::UnsupportedContentDigestAlgorithm,
+            MessageSignatureError::ContentDigestMismatch,
+            MessageSignatureError::UnfulfillableAcceptSignatureParameter("tag"),
+            MessageSignatureError::MissingValidationTime,
+            MessageSignatureError::UnacceptableAlgorithm(Some("rsa-v1_5-sha256".to_owned())),
+            MessageSignatureError::UnacceptableAlgorithm(None),
+            MessageSignatureError::UnknownKeyId(Some("key-1".to_owned())),
+            MessageSignatureError::UnknownKeyId(None),
+            MessageSignatureError::SignatureExpired {
+                expires: 100,
+                now: 200,
+            },
+            MessageSignatureError::SignatureCreatedInFuture {
+                created: 300,
+                now: 200,
+            },
+            MessageSignatureError::SignatureTooOld {
+                created: 10,
+                now: 200,
+                max_age: 60,
+            },
+            MessageSignatureError::ComponentNotAvailable {
+                component: "\"@status\"".to_owned(),
+                context: "request",
+            },
+            MessageSignatureError::UnsupportedComponentParameters("\"@path\";bs".to_owned()),
+            MessageSignatureError::UnsupportedHeaderValue(host),
+            MessageSignatureError::NewlineInComponentValue,
+            MessageSignatureError::ControlCharacterInComponentValue,
+            MessageSignatureError::InvalidDerivedComponentWhitespace,
+            MessageSignatureError::InvalidStringParameter("tag".to_owned()),
+            MessageSignatureError::InvalidIntegerParameter {
+                parameter: "created",
+                value: u64::MAX,
+            },
+            MessageSignatureError::NonAsciiSignatureBase,
+            MessageSignatureError::InvalidGeneratedHeader {
+                header: "Signature-Input",
+            },
+            MessageSignatureError::InvalidGeneratedHeader {
+                header: "Signature",
+            },
+            MessageSignatureError::Signer("sign failed".to_owned()),
+            MessageSignatureError::VerificationFailed,
+            MessageSignatureError::Verifier("verify failed".to_owned()),
+        ];
+
+        for (i, left) in samples.iter().enumerate() {
+            assert_eq!(left, &left.clone());
+            assert!(!left.to_string().is_empty());
+            assert!(std::error::Error::source(left).is_none());
+            for (j, right) in samples.iter().enumerate() {
+                assert_eq!(i == j, left == right, "mismatch at ({i}, {j})");
+            }
+        }
+    }
 }

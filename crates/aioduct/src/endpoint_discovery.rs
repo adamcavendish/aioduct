@@ -31,6 +31,11 @@ impl EndpointDiscoveryErrorKind {
                 )
             }
             AioductError::Io(io) => Self::Io(io.kind()),
+            AioductError::Tls(tls) => match tls {
+                crate::tls::TlsError::UnexpectedEof => Self::Io(ErrorKind::UnexpectedEof),
+                crate::tls::TlsError::Io { kind, .. } => Self::Io(*kind),
+                _ => Self::Permanent,
+            },
             AioductError::Other(cause) => Self::classify_boxed_source(cause.as_ref()),
             AioductError::EndpointDiscovery { kind, .. } => *kind,
             #[cfg(any(
