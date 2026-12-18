@@ -243,26 +243,95 @@ async fn wasmtime_body_wrapper_preserves_host_deadline_mapping() {
 
 #[test]
 fn wasi_body_error_mapping_preserves_error_code() {
-    let err = map_wasi_body_error(ErrorCode::ConnectionWriteTimeout);
+    let slot = RequestBodyErrorSlot::new();
+    let err = map_wasi_body_error_into_slot(&slot, ErrorCode::ConnectionWriteTimeout);
     assert!(matches!(
-        map_aioduct_error(err),
+        err.wasi_host(),
+        Some(WasiHostError::OutgoingBody { .. })
+    ));
+    assert!(matches!(
+        map_forward_error_with_slot(err, &slot, false, || {}),
         ErrorCode::ConnectionWriteTimeout
     ));
 }
 
 #[test]
 fn wasi_body_error_mapping_preserves_owned_io_error() {
-    let error = map_wasi_body_error(ErrorCode::Connect(std::io::Error::new(
-        std::io::ErrorKind::ConnectionReset,
-        "guest transport reset",
-    )));
-    match map_aioduct_error(error) {
+    let slot = RequestBodyErrorSlot::new();
+    let error = map_wasi_body_error_into_slot(
+        &slot,
+        ErrorCode::Connect(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "guest transport reset",
+        )),
+    );
+    match map_forward_error_with_slot(error, &slot, false, || {}) {
         ErrorCode::Connect(error) => {
             assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
             assert_eq!(error.to_string(), "guest transport reset");
         }
         other => panic!("expected original owned I/O error, got {other:?}"),
     }
+}
+
+#[test]
+fn side_channel_slot_does_not_mask_upstream_connect_or_host_timeout_errors() {
+    let slot = RequestBodyErrorSlot::new();
+    slot.record(ErrorCode::HttpRequestBodySize(Some(4)));
+    // Upstream connect/DNS/TLS errors must never be masked by an eager background body pump.
+    let upstream_io = crate::AioductError::Io(std::io::Error::new(
+        std::io::ErrorKind::ConnectionRefused,
+        "upstream refused",
+    ));
+    assert!(matches!(
+        map_forward_error_with_slot(upstream_io, &slot, false, || {}),
+        ErrorCode::ConnectionRefused
+    ));
+    // Slot remains intact when not consumed by an upstream failure.
+    assert!(matches!(
+        slot.take(),
+        Some(ErrorCode::HttpRequestBodySize(Some(4)))
+    ));
+
+    // Host WriteTimeout and bare Io(TimedOut) must still trigger deadline callback and not be masked.
+    slot.record(ErrorCode::HttpRequestDenied);
+    let mut deadline_notified = false;
+    assert!(matches!(
+        map_forward_error_with_slot(crate::AioductError::WriteTimeout, &slot, true, || {
+            deadline_notified = true;
+        }),
+        ErrorCode::ConnectionWriteTimeout
+    ));
+    assert!(deadline_notified);
+
+    let mut io_timeout_notified = false;
+    assert!(matches!(
+        map_forward_error_with_slot(
+            crate::AioductError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "connect timed out",
+            )),
+            &slot,
+            true,
+            || {
+                io_timeout_notified = true;
+            },
+        ),
+        ErrorCode::ConnectionTimeout
+    ));
+    assert!(io_timeout_notified);
+
+    // Unrelated AioductError::Other (e.g., proxy/H3 failure) must not be masked by the slot.
+    assert!(matches!(
+        map_forward_error_with_slot(
+            crate::AioductError::Other("proxy tunnel failed".into()),
+            &slot,
+            false,
+            || {},
+        ),
+        ErrorCode::InternalError(_)
+    ));
+    assert!(matches!(slot.take(), Some(ErrorCode::HttpRequestDenied)));
 }
 
 #[test]
@@ -450,7 +519,7 @@ fn aioduct_error_mapping_uses_wasi_error_codes() {
             kind: crate::EndpointDiscoveryErrorKind::ServFail,
             message: "servfail".into(),
         }
-        .with_url(url),
+        .with_url(url.clone()),
     ) {
         ErrorCode::DnsError { rcode, info_code } => {
             assert_eq!(rcode.as_deref(), Some("SERVFAIL"));
@@ -458,6 +527,100 @@ fn aioduct_error_mapping_uses_wasi_error_codes() {
         }
         other => panic!("expected EndpointDiscovery ServFail -> DnsError, got {other:?}"),
     }
+
+    // Structured TlsError, WasiHostError, and DecodedSizeExceeded mappings (bare and Context-wrapped).
+    assert!(matches!(
+        map_aioduct_error(
+            crate::AioductError::Tls(crate::tls::TlsError::Certificate {
+                message: "bad cert".to_owned(),
+            })
+            .with_url(url.clone())
+        ),
+        ErrorCode::TlsCertificateError
+    ));
+    assert!(matches!(
+        map_aioduct_error(crate::AioductError::Tls(crate::tls::TlsError::PeerAlert {
+            alert_id: Some(42),
+            message: "bad cert alert".to_owned(),
+        })),
+        ErrorCode::TlsAlertReceived {
+            alert_id: Some(42),
+            alert_message: Some(ref msg),
+        } if msg == "bad cert alert"
+    ));
+    assert!(matches!(
+        map_aioduct_error(crate::AioductError::Tls(
+            crate::tls::TlsError::ConnectorNotConfigured
+        )),
+        ErrorCode::ConfigurationError
+    ));
+    assert!(matches!(
+        map_aioduct_error(
+            crate::AioductError::DecodedSizeExceeded { limit_bytes: 2048 }.with_url(url.clone())
+        ),
+        ErrorCode::HttpResponseBodySize(Some(2048))
+    ));
+    assert!(matches!(
+        map_aioduct_error(
+            crate::AioductError::WasiHost(WasiHostError::RequestBodyLimitExceeded { limit: 128 })
+                .with_url(url.clone())
+        ),
+        ErrorCode::HttpRequestBodySize(Some(128))
+    ));
+    // Context-wrapped Io(ConnectionRefused), Tls(TimedOut), and nested Context preserve exact codes.
+    assert!(matches!(
+        map_aioduct_error(
+            crate::AioductError::Io(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "refused",
+            ))
+            .with_remote_addr("127.0.0.1:443".parse().expect("addr should parse"))
+            .with_url(url.clone())
+        ),
+        ErrorCode::ConnectionRefused
+    ));
+    assert!(matches!(
+        map_aioduct_error(
+            crate::AioductError::Tls(crate::tls::TlsError::Io {
+                kind: std::io::ErrorKind::TimedOut,
+                os_code: None,
+                message: "tls read timeout".to_owned(),
+            })
+            .with_url(url.clone())
+        ),
+        ErrorCode::ConnectionTimeout
+    ));
+    assert!(matches!(
+        map_aioduct_error(crate::AioductError::Tls(
+            crate::tls::TlsError::UnexpectedEof
+        )),
+        ErrorCode::ConnectionTerminated
+    ));
+    assert!(matches!(
+        map_aioduct_error(
+            crate::AioductError::Tls(crate::tls::TlsError::Io {
+                kind: std::io::ErrorKind::ConnectionReset,
+                os_code: None,
+                message: "peer reset".to_owned(),
+            })
+            .with_url(url)
+        ),
+        ErrorCode::ConnectionTerminated
+    ));
+    assert!(matches!(
+        map_aioduct_error(crate::AioductError::Tls(
+            crate::tls::TlsError::AlpnMismatch {
+                message: "no alpn".to_owned(),
+            }
+        )),
+        ErrorCode::TlsProtocolError
+    ));
+    assert!(matches!(
+        map_aioduct_error(crate::AioductError::Tls(crate::tls::TlsError::Handshake {
+            message: "bad handshake".to_owned(),
+        })),
+        ErrorCode::TlsProtocolError
+    ));
 }
 
 #[tokio::test]
@@ -487,4 +650,111 @@ async fn wasi_body_error_mapping_preserves_hyper_wrapped_error() {
         .await
         .expect_err("request body error should be preserved");
     assert!(matches!(err, ErrorCode::ConnectionWriteTimeout));
+}
+
+#[cfg(all(feature = "tokio", feature = "rustls"))]
+#[tokio::test]
+async fn wasi_h2_streaming_body_error_limit_and_trailer_rejections_preserve_error_codes() {
+    let (addr, cert, counter) = aioduct_test_server::tls::tls_h2_server_with(|req| async move {
+        assert_eq!(req.version(), http::Version::HTTP_2);
+        let _ = req.into_body().collect().await;
+        Ok(hyper::Response::new(Full::new(Bytes::new())))
+    })
+    .await;
+
+    let origin = format!("https://localhost:{}", addr.port());
+    let transport = crate::TokioClient::builder()
+        .tls(crate::tls::RustlsConnector::new(
+            aioduct_test_server::tls::make_client_config(&cert),
+        ))
+        .resolve_to_addrs("localhost", &[addr])
+        .build()
+        .expect("h2 TLS transport should build");
+
+    // 1. Streaming guest body error over H2 preserves exact WASI ErrorCode.
+    let host = WasiHttpHost::builder()
+        .transport(transport.clone())
+        .policy(ExactOriginPolicy::new(&origin).expect("policy should build"))
+        .build()
+        .expect("host should build");
+    let req = hyper::Request::builder()
+        .method(http::Method::POST)
+        .uri(format!("{origin}/body-err"))
+        .body(failing_body(ErrorCode::ConnectionWriteTimeout))
+        .expect("request should build");
+    let err = host
+        .send_inner(req, config())
+        .await
+        .expect_err("H2 guest body error must be preserved");
+    assert!(
+        matches!(err, ErrorCode::ConnectionWriteTimeout),
+        "expected ConnectionWriteTimeout over H2, got {err:?}"
+    );
+
+    // 2. Streaming body_limit over H2 preserves HttpRequestBodySize(Some(2)).
+    let host_limit = WasiHttpHost::builder()
+        .transport(transport.clone())
+        .policy(
+            ExactOriginPolicy::new(&origin)
+                .expect("policy should build")
+                .body_limit(2),
+        )
+        .build()
+        .expect("host should build");
+    let stream_oversized = http_body_util::StreamBody::new(futures_util::stream::iter([
+        Ok::<_, ErrorCode>(Frame::data(Bytes::from_static(b"ab"))),
+        Ok(Frame::data(Bytes::from_static(b"cd"))),
+    ]))
+    .boxed_unsync();
+    let req = hyper::Request::builder()
+        .method(http::Method::POST)
+        .uri(format!("{origin}/body-limit"))
+        .body(stream_oversized)
+        .expect("request should build");
+    let err = host_limit
+        .send_inner(req, config())
+        .await
+        .expect_err("H2 streaming body limit must be preserved");
+    assert!(
+        matches!(err, ErrorCode::HttpRequestBodySize(Some(2))),
+        "expected HttpRequestBodySize(Some(2)) over H2, got {err:?}"
+    );
+
+    // 3. Streaming protected request trailer over H2 preserves HttpRequestDenied.
+    let host_trailer = WasiHttpHost::builder()
+        .transport(transport)
+        .policy(
+            ExactOriginPolicy::new(&origin)
+                .expect("policy should build")
+                .forbid_sensitive_headers(),
+        )
+        .build()
+        .expect("host should build");
+    let mut trailers = http::HeaderMap::new();
+    trailers.insert(
+        http::header::AUTHORIZATION,
+        http::HeaderValue::from_static("Bearer secret"),
+    );
+    let stream_trailer = http_body_util::StreamBody::new(futures_util::stream::iter([
+        Ok::<_, ErrorCode>(Frame::data(Bytes::from_static(b"ok"))),
+        Ok(Frame::trailers(trailers)),
+    ]))
+    .boxed_unsync();
+    let req = hyper::Request::builder()
+        .method(http::Method::POST)
+        .uri(format!("{origin}/trailer"))
+        .body(stream_trailer)
+        .expect("request should build");
+    let err = host_trailer
+        .send_inner(req, config())
+        .await
+        .expect_err("H2 streaming protected trailer must be rejected");
+    assert!(
+        matches!(err, ErrorCode::HttpRequestDenied),
+        "expected HttpRequestDenied over H2, got {err:?}"
+    );
+    assert!(
+        counter.connections() >= 1,
+        "requests must have negotiated HTTP/2 over TLS"
+    );
 }

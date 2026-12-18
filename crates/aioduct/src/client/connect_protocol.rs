@@ -70,7 +70,7 @@ fn prepare_tls_connector(
     protocol_hint: ProtocolHint,
 ) -> Result<RustlsConnector, AioductError> {
     let mut connector = tls
-        .ok_or_else(|| AioductError::Tls("no TLS connector configured".into()))?
+        .ok_or_else(|| AioductError::Tls(crate::tls::TlsError::ConnectorNotConfigured))?
         .clone();
     if let Some(alpn_protocols) = alpn_protocols_for_hint(protocol_hint) {
         connector.config_mut().alpn_protocols = alpn_protocols;
@@ -169,7 +169,7 @@ fn attach_tls_metadata<B>(pooled: &mut PooledConnection<B>, completed: Completed
 
 #[cfg(not(feature = "rustls"))]
 fn tls_feature_missing_error() -> AioductError {
-    AioductError::Tls("HTTPS requires the `rustls` TLS backend feature".into())
+    AioductError::Tls(crate::tls::TlsError::BackendUnavailable)
 }
 
 #[cfg(test)]

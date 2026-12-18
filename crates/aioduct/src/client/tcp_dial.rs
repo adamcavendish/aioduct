@@ -126,7 +126,7 @@ impl<R: RuntimeCompletion, C, O, M: ExecutionMode> HttpEngine<R, C, O, M> {
                 let stream = if let Some(uri) = direct_uri {
                     self.dial_tcp(uri, addr, local, ticket)
                         .await
-                        .map_err(|error| AioductError::Io(error).with_remote_addr(addr))?
+                        .map_err(|error| AioductError::from(error).with_remote_addr(addr))?
                 } else {
                     M::connect(&self.connector, addr, local, ticket).await?
                 };

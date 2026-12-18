@@ -963,7 +963,7 @@ async fn tokio_handshake_failover_rejects_terminal_errors_with_transport_causes(
         let (candidate, ticket, observation) = dials.start::<TokioRuntime>().await.unwrap();
         dials.tcp_setup_failed(
             candidate.physical_id(),
-            &AioductError::Tls(Box::new(error)),
+            &AioductError::Tls(crate::tls::TlsError::from_handshake_io_error(&error)),
             TokioRuntime::now(),
         );
         drop((candidate, ticket, active));

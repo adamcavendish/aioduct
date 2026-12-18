@@ -201,8 +201,10 @@ let client = TokioClient::builder()
 
 ## Error Handling
 
-TLS errors surface as `AioductError::Tls(Box<dyn std::error::Error + Send + Sync>)`. Common failure modes:
+TLS errors surface as `AioductError::Tls(TlsError)` (inspectable via `error.tls()` and `error.is_tls()`). Common failure modes:
 
-- Certificate verification failure (expired, wrong hostname, untrusted CA)
-- No TLS connector configured (HTTPS URL without the `rustls` backend and a rustls provider, or without a `.tls()` builder call for a custom connector)
+- Certificate verification failure (`TlsError::Certificate` — expired, wrong hostname, untrusted CA, or missing peer certificate)
+- Peer TLS alert (`TlsError::PeerAlert { alert_id, message }`) or ALPN mismatch (`TlsError::AlpnMismatch`)
+- Handshake protocol or transport failure (`TlsError::Handshake`, `TlsError::UnexpectedEof`, `TlsError::Io`)
+- Missing connector or TLS backend (`TlsError::ConnectorNotConfigured`, `TlsError::BackendUnavailable`) or invalid config / strict PEM parsing (`TlsError::InvalidConfig`, `TlsError::Pem*`)
 - Handshake timeout (use `.timeout()` on the request or client)

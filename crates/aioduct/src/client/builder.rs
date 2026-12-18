@@ -113,7 +113,7 @@ impl<R: RuntimePoll> BuildEngineMode<R> for SendMode {
         }
         let tls = inputs
             .tls
-            .ok_or_else(|| AioductError::Other("HTTP/3 requires TLS".into()))?;
+            .ok_or_else(|| AioductError::Tls(crate::tls::TlsError::ConnectorNotConfigured))?;
         Ok(Some(crate::h3_transport::Endpoints::new_with::<R>(
             tls.config().clone(),
             inputs.local_address,
@@ -429,7 +429,8 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
             self.min_tls_version.is_some() || self.max_tls_version.is_some();
         let has_extra_config = !self.extra_root_certs.is_empty() || self.client_identity.is_some();
         let has_crls = !self.crls.is_empty();
-        let needs_configured = has_crls || self.danger_accept_invalid_hostnames;
+        let needs_configured =
+            has_crls || self.danger_accept_invalid_hostnames || !self.extra_root_certs.is_empty();
         let needs_sni_update = self.tls_sni == Some(false);
 
         let mut connector = if self.tls.is_some()
@@ -451,46 +452,31 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
                     webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
                 );
                 for cert in &self.extra_root_certs {
-                    // Caller-provided root certificate must be valid DER for TLS setup.
-                    #[allow(clippy::expect_used)]
-                    root_store
-                        .add(cert.der.clone())
-                        .expect("invalid extra root certificate");
+                    root_store.add(cert.der.clone()).map_err(|error| {
+                        AioductError::Tls(crate::tls::TlsError::InvalidConfig {
+                            message: error.to_string(),
+                        })
+                    })?;
                 }
                 let crls: Vec<_> = std::mem::take(&mut self.crls)
                     .into_iter()
                     .map(|c| c.der)
                     .collect();
                 let identity = self.client_identity.take().map(|id| (id.certs, id.key));
-                Some(Arc::new(
-                    #[allow(clippy::expect_used)]
-                    crate::tls::RustlsConnector::build_configured(
-                        root_store,
-                        &versions,
-                        crls,
-                        self.danger_accept_invalid_hostnames,
-                        identity,
-                    )
-                    .expect("failed to build TLS configuration — check CRLs and client identity"),
-                ))
+                Some(Arc::new(crate::tls::RustlsConnector::build_configured(
+                    root_store,
+                    &versions,
+                    crls,
+                    self.danger_accept_invalid_hostnames,
+                    identity,
+                )?))
             } else if let Some(identity) = self.client_identity.take() {
                 Some(Arc::new(
-                    #[allow(clippy::expect_used)]
                     crate::tls::RustlsConnector::with_identity_versioned(
                         &self.extra_root_certs,
                         identity,
                         &versions,
-                    )
-                    .expect(
-                        "failed to build TLS configuration — check client identity (cert/key pair)",
-                    ),
-                ))
-            } else if !self.extra_root_certs.is_empty() {
-                Some(Arc::new(
-                    crate::tls::RustlsConnector::with_extra_roots_versioned(
-                        &self.extra_root_certs,
-                        &versions,
-                    ),
+                    )?,
                 ))
             } else {
                 Some(Arc::new(

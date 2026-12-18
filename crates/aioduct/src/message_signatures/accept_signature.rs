@@ -78,10 +78,9 @@ impl AcceptSignature {
     pub fn header_value(&self) -> Result<HeaderValue, AioductError> {
         let entries = self.dictionary_entries()?;
         let value = structured_fields::serialize_dictionary(&entries);
-        HeaderValue::from_str(&value).map_err(|source| {
+        HeaderValue::from_str(&value).map_err(|_| {
             AioductError::from(MessageSignatureError::InvalidGeneratedHeader {
                 header: "Accept-Signature",
-                source,
             })
         })
     }

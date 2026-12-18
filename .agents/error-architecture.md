@@ -72,27 +72,16 @@ structured value types rather than extending these legacy items:
 
 - **Legacy `AioductError` shapes (retiring):** `AioductError::Other`,
   `pub type BoxError`, foreign-error variants (`Http(http::Error)`,
-  `Hyper(hyper::Error)`, raw `Io(std::io::Error)`, `Tls(BoxError)`),
-  `TlsPemBundle(TlsPemBundleError)` / `tls_pem_bundle()` (being absorbed into
-  `TlsError`), erased `Context { source: BoxError }`, and the `Clone` shadow
-  `BuilderError`.
+  `Hyper(hyper::Error)`, raw `Io(std::io::Error)`), erased
+  `Context { source: BoxError }`, and the `Clone` shadow `BuilderError`.
 - **Legacy cross-module `downcast_ref` tunnels (retiring):** boxing internal
   errors into `AioductError::Other` or `io::Error::other` for downstream
   recovery (`DriverExit`, `ConnectionFailure`, `H3DispatchError`, and
-  single-variant `UploadFrameError` in `h3_transport`; `WasiOutgoingBodyError`,
-  `RequestBodyLimitExceeded`, and `RequestTrailerPolicyError` in `wasmtime`;
-  `DecodedSizeExceeded` in `decompress`).
-- **Legacy standalone non-`AioductError` public returns (retiring):**
-  `digest_fields` SHA-256 helpers returning
-  `Result<_, http::header::InvalidHeaderValue>` (infallible for 32-byte SHA-256
-  base64 output) and `Netrc::load` / `Netrc::load_default` returning
-  `Result<Self, std::io::Error>`.
-- **Legacy misnamed control-flow enums and manual `Error` impls (retiring):**
-  non-`std::error::Error` internal enums named `*Error`
-  (`Socks4HandshakeError`, `Socks5HandshakeError`, `ProxyNegotiationError`,
-  `ProxyAttemptError`, `PooledSendError`, `AcquireError`, single-variant
-  `StructuredFieldError`) and hand-written `Display` + `std::error::Error`
-  impls (including `ChecksumError` in `aioduct-cli`).
+  single-variant `UploadFrameError` in `h3_transport`).
+- **Legacy misnamed control-flow enums (retiring):** non-`std::error::Error`
+  internal enums named `*Error` (`Socks4HandshakeError`,
+  `Socks5HandshakeError`, `ProxyNegotiationError`, `ProxyAttemptError`,
+  `PooledSendError`, `AcquireError`, single-variant `StructuredFieldError`).
 
 ## Review checklist
 

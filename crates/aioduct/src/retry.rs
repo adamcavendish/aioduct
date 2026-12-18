@@ -279,6 +279,7 @@ pub(crate) fn is_retryable_error(err: &AioductError) -> bool {
             crate::EndpointDiscoveryErrorKind::classify_dns(error).is_retryable()
         }
         AioductError::NoAvailableEndpoints { .. } => false,
+        AioductError::Tls(tls) => tls.is_retryable_endpoint_io(),
         AioductError::Io(_)
         | AioductError::Hyper(_)
         | AioductError::Timeout
@@ -1341,5 +1342,63 @@ mod tests {
         assert_eq!(mutated.delay_for_attempt(1), Duration::ZERO);
         mutated.backoff_multiplier = f64::INFINITY;
         assert_eq!(mutated.delay_for_attempt(1), mutated.max_backoff);
+    }
+
+    #[test]
+    fn is_retryable_error_classifies_tls_variants() {
+        use std::io::ErrorKind;
+
+        use crate::tls::TlsError;
+
+        // Transient handshake transport drops are retryable (bare and Context-wrapped).
+        for retryable in [
+            TlsError::UnexpectedEof,
+            TlsError::Io {
+                kind: ErrorKind::ConnectionReset,
+                os_code: None,
+                message: "reset".to_owned(),
+            },
+            TlsError::Io {
+                kind: ErrorKind::TimedOut,
+                os_code: None,
+                message: "timed out".to_owned(),
+            },
+        ] {
+            let err = AioductError::Tls(retryable);
+            assert!(is_retryable_error(&err), "expected retryable: {err:?}");
+            let wrapped = err.with_url("https://example.com/".parse().unwrap());
+            assert!(is_retryable_error(&wrapped));
+        }
+
+        // Verification, alert, ALPN, protocol, config, PEM, and terminal I/O are not retryable.
+        for non_retryable in [
+            TlsError::Certificate {
+                message: "unknown ca".to_owned(),
+            },
+            TlsError::PeerAlert {
+                alert_id: Some(42),
+                message: "bad cert".to_owned(),
+            },
+            TlsError::AlpnMismatch {
+                message: "no alpn".to_owned(),
+            },
+            TlsError::Handshake {
+                message: "corrupt".to_owned(),
+            },
+            TlsError::Io {
+                kind: ErrorKind::PermissionDenied,
+                os_code: None,
+                message: "denied".to_owned(),
+            },
+            TlsError::InvalidConfig {
+                message: "bad config".to_owned(),
+            },
+            TlsError::ConnectorNotConfigured,
+            TlsError::BackendUnavailable,
+            TlsError::PemEmpty,
+        ] {
+            let err = AioductError::Tls(non_retryable);
+            assert!(!is_retryable_error(&err), "expected non-retryable: {err:?}");
+        }
     }
 }

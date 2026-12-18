@@ -90,7 +90,7 @@ impl http_body::Body for IncomingBody {
     ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
         Pin::new(&mut self.0)
             .poll_frame(cx)
-            .map(|opt| opt.map(|res| res.map_err(AioductError::Hyper)))
+            .map(|opt| opt.map(|res| res.map_err(AioductError::from)))
     }
 
     #[inline]

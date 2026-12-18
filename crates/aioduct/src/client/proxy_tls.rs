@@ -1,6 +1,6 @@
 use crate::error::AioductError;
 use crate::proxy::{ProxyEstablishmentPlan, ProxyScheme};
-use crate::tls::{RustlsConnector, TlsStream};
+use crate::tls::{RustlsConnector, TlsError, TlsStream};
 
 fn http1_connector(connector: &RustlsConnector) -> RustlsConnector {
     let mut connector = connector.clone();
@@ -12,13 +12,12 @@ fn http1_connector(connector: &RustlsConnector) -> RustlsConnector {
 fn validate_http1_alpn_protocol(alpn: Option<&[u8]>) -> Result<(), AioductError> {
     match alpn {
         Some(b"http/1.1") => Ok(()),
-        Some(protocol) => Err(AioductError::Tls(
-            format!(
+        Some(protocol) => Err(AioductError::Tls(TlsError::AlpnMismatch {
+            message: format!(
                 "HTTPS proxy negotiated unsupported ALPN protocol `{}`; textual CONNECT requires `http/1.1`",
                 String::from_utf8_lossy(protocol)
-            )
-            .into(),
-        )),
+            ),
+        })),
         // RFC 7301 leaves ALPN optional. Because this connector advertises only
         // HTTP/1.1, no negotiated protocol falls back to HTTP/1.1 semantics.
         None => Ok(()),
@@ -37,7 +36,7 @@ pub(super) fn preflight_https_proxy_hops(
         if hop.scheme() == &ProxyScheme::Https {
             connector
                 .preflight_https_proxy(hop.endpoint().host())
-                .map_err(|error| AioductError::Tls(Box::new(error)))?;
+                .map_err(|error| AioductError::Tls(TlsError::from_handshake_io_error(&error)))?;
         }
     }
     Ok(())
@@ -55,7 +54,7 @@ where
     let stream = connector
         .connect_https_proxy(host, stream)
         .await
-        .map_err(|error| AioductError::Tls(Box::new(error)))?;
+        .map_err(|error| AioductError::Tls(TlsError::from_handshake_io_error(&error)))?;
     validate_http1_alpn(&stream)?;
     Ok(stream)
 }

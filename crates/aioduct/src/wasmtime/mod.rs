@@ -39,10 +39,11 @@ pub use transport::{BoxFuture, HostForwardOptions, HostResponse, WasiHostTranspo
 pub use transport::{CompioHostTransport, CompioTransportBuilder};
 
 #[cfg(all(feature = "wasmtime", test))]
-pub(crate) use body::request_body_limit_from_error;
+pub(crate) use body::map_forward_error_with_slot;
 #[cfg(feature = "wasmtime")]
 pub(crate) use body::{
-    DeadlineBody, RequestLimitBody, ResponseLimitBody, map_aioduct_error, map_wasi_body_error,
+    DeadlineBody, RequestBodyErrorSlot, RequestLimitBody, ResponseLimitBody, map_aioduct_error,
+    map_wasi_body_error_into_slot,
 };
 #[cfg(all(feature = "wasmtime", test))]
 pub(crate) use policy::RejectionObserver;

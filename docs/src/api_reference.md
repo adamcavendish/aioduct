@@ -577,17 +577,19 @@ let resp = client.get("http://example.com")?.send().await?;
 ## Error Handling
 
 Every fallible API returns `AioductError`. Structured domain detail payloads
-such as `MessageSignatureError` (RFC 9421) and `DnsError` (DNS resolution, wire,
-framing, TLS/DoT, and DoH failures on native targets with the `dns` feature) are
-reachable through `AioductError::message_signature()` and `AioductError::dns()`.
-Send-phase failures are wrapped in `AioductError::Context`, which carries the
-redacted request URL and, when known, the remote address. `AioductError::url()`
-reads the URL and `inner()` returns the wrapped failure when you need to match
-its variant; classifiers such as `is_timeout()`, `is_connect()`, `is_dns()`,
-`is_status()`, and `status()` see through the context. `source()` supports standard error-chain traversal, and `root_cause()`
-returns the deepest source. Display output includes hidden nested causes for
-boxed TLS or catch-all errors when the outer message would otherwise omit the
-useful detail.
+such as `TlsError` (TLS handshakes, verification, alerts, ALPN, config, and
+strict PEM parsing), `MessageSignatureError` (RFC 9421), and `DnsError` (DNS
+resolution, wire, framing, TLS/DoT, and DoH failures on native targets with the
+`dns` feature) are reachable through `AioductError::tls()`,
+`AioductError::message_signature()`, and `AioductError::dns()`. Send-phase
+failures are wrapped in `AioductError::Context`, which carries the redacted
+request URL and, when known, the remote address. `AioductError::url()` reads the
+URL and `inner()` returns the wrapped failure when you need to match its
+variant; classifiers such as `is_timeout()`, `is_connect()`, `is_tls()`,
+`is_dns()`, `is_status()`, and `status()` see through the context. `source()`
+supports standard error-chain traversal, and `root_cause()` returns the deepest
+source. Display output includes hidden nested causes for catch-all errors when
+the outer message would otherwise omit the useful detail.
 
 Timeout helpers distinguish the configured phases:
 
@@ -948,7 +950,7 @@ use aioduct::AioductError;
 // AioductError::Http(_)         — http crate errors
 // AioductError::Hyper(_)        — hyper protocol errors
 // AioductError::Io(_)           — I/O errors
-// AioductError::Tls(_)          — TLS errors
+// AioductError::Tls(_)          — structured TLS handshake, verification, alert, ALPN, config, and PEM detail (`TlsError`)
 // AioductError::Dns(_)          — structured DNS resolution, wire, and transport detail (`dns` feature on native targets)
 // AioductError::ZeroLimit { field } — a builder option requiring a positive value was set to zero
 // AioductError::IncompatibleAddressFamily — local bind address conflicts with the address family for load balancing
@@ -959,8 +961,7 @@ use aioduct::AioductError;
 // AioductError::Blocking*       — blocking client misuse variants
 // AioductError::Context { url, .. } — a failure with request context
 // AioductError::MessageSignature(_) — RFC 9421 detail payload
-// AioductError::TlsPemBundle(_) — strict PEM CA-bundle detail (rustls)
-// AioductError::WasiHost(_)     — WASI HTTP host setup detail (wasmtime)
+// AioductError::WasiHost(_)     — WASI HTTP host setup and body/trailer policy detail (wasmtime)
 // AioductError::Timeout         — request timed out
 // AioductError::ConnectTimeout  — connection establishment timed out
 // AioductError::ReadTimeout     — reading response timed out
@@ -969,6 +970,7 @@ use aioduct::AioductError;
 // AioductError::InvalidHeader(_) — header name or value errors
 // AioductError::Unsupported(_)  — runtime or transport does not support an option
 // AioductError::Status(_)       — unexpected or error HTTP status (e.g. 4xx/5xx from error_for_status(), non-2xx in chunk_download)
+// AioductError::DecodedSizeExceeded { limit_bytes } — decompressed body exceeded configured max_decoded_size cap
 // AioductError::DownloadTooLarge { limit_bytes, actual_bytes } — download exceeded configured max_bytes limit
 // AioductError::ValidatorMismatch { expected, actual } — ranged download validator changed or was omitted (RFC 9110 §15.3.7.3)
 // AioductError::Other(_)        — other boxed errors
@@ -981,16 +983,18 @@ use aioduct::AioductError;
 | `is_closed()`   | Returns `true` if the error is a closed connection |
 | `is_timeout()`  | Returns `true` if the error is a timeout          |
 | `is_write_timeout()` | Returns `true` if the error is an upload timeout |
-| `is_connect()`  | Returns `true` if the error occurred during connect |
+| `is_connect()`  | Returns `true` if the error occurred during connect (including network TLS handshakes) |
+| `is_tls()`      | Returns `true` if the error is a TLS failure |
 | `is_dns()`      | Returns `true` if the error was caused by a DNS resolution failure |
 | `is_pool_limit()` | Returns `true` if the error is a pool limit (client-side backpressure) |
+| `decoded_size_limit()` | Returns the configured `max_decoded_size` cap when decompression exceeded it |
 | `is_download_too_large()` | Returns `true` if a download exceeded its configured `max_bytes` limit |
 | `is_validator_mismatch()` | Returns `true` if a ranged download detected a validator mismatch or omission |
 | `pool_limit_kind()` | Returns the `PoolLimitKind` that was reached, if any |
 | `pool_limit_value()` | Returns the configured limit value when known |
 | `url()` | Returns the request URL attached to a send-phase failure |
 | `inner()` | Returns the wrapped failure behind the request context |
+| `tls()` | Returns the structured `TlsError` detail payload, if any |
 | `dns()` | Returns the structured `DnsError` detail payload, if any (`dns` feature on native targets) |
 | `message_signature()` | Returns the RFC 9421 detail payload, if any |
-| `tls_pem_bundle()` | Returns the PEM CA-bundle detail payload, if any |
 | `wasi_host()` | Returns the WASI HTTP host detail payload, if any |

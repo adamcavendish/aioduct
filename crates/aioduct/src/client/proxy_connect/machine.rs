@@ -132,9 +132,16 @@ enum NextAfterAbort {
     H2cFallback(H2cFallbackDial),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(any(test, feature = "__fuzz")), allow(dead_code))]
+pub(in crate::client) enum TlsBackendAvailability {
+    Available,
+    Unavailable,
+}
+
 enum Phase {
     Init {
-        tls_missing_feature_error: Option<&'static str>,
+        tls_backend: TlsBackendAvailability,
     },
     ResolvingCandidates,
     DialingFirstProxy {
@@ -177,7 +184,7 @@ impl<'a, B> ProxyConnectMachine<'a, B> {
     pub(in crate::client) fn new(
         core: &'a HttpEngineCore<B>,
         mode: ProxyConnectMode<'a>,
-        tls_missing_feature_error: Option<&'static str>,
+        tls_backend: TlsBackendAvailability,
     ) -> Self {
         Self {
             core,
@@ -185,9 +192,7 @@ impl<'a, B> ProxyConnectMachine<'a, B> {
             traversal: None,
             remaining_first_proxy_addrs: Vec::new(),
             current_targets: None,
-            phase: Phase::Init {
-                tls_missing_feature_error,
-            },
+            phase: Phase::Init { tls_backend },
         }
     }
 
@@ -195,14 +200,8 @@ impl<'a, B> ProxyConnectMachine<'a, B> {
     pub(in crate::client) fn step(&mut self, event: ProxyConnectEvent) -> ProxyConnectAction<'_> {
         let phase = std::mem::replace(&mut self.phase, Phase::Finished);
         match (phase, event) {
-            (
-                Phase::Init {
-                    tls_missing_feature_error,
-                },
-                ProxyConnectEvent::Start,
-            ) => {
-                if let Err(error) = preflight_tls(self.core, &self.mode, tls_missing_feature_error)
-                {
+            (Phase::Init { tls_backend }, ProxyConnectEvent::Start) => {
+                if let Err(error) = preflight_tls(self.core, &self.mode, tls_backend) {
                     return self.finish(Err(error));
                 }
                 self.phase = Phase::ResolvingCandidates;
@@ -746,7 +745,7 @@ impl<'a, B> ProxyConnectMachine<'a, B> {
 fn preflight_tls<B>(
     core: &HttpEngineCore<B>,
     mode: &ProxyConnectMode<'_>,
-    tls_missing_feature_error: Option<&'static str>,
+    tls_backend: TlsBackendAvailability,
 ) -> Result<(), AioductError> {
     let requires_tls = match mode {
         ProxyConnectMode::Standard { plan, .. } => plan.requires_tls(),
@@ -754,9 +753,9 @@ fn preflight_tls<B>(
             h2_plan, h1_plan, ..
         } => h2_plan.requires_tls() || h1_plan.requires_tls(),
     };
-    if let Some(message) = tls_missing_feature_error {
+    if tls_backend == TlsBackendAvailability::Unavailable {
         if requires_tls {
-            return Err(AioductError::Tls(message.into()));
+            return Err(AioductError::Tls(crate::tls::TlsError::BackendUnavailable));
         }
         return Ok(());
     }
@@ -764,7 +763,9 @@ fn preflight_tls<B>(
     #[cfg(feature = "rustls")]
     {
         if requires_tls && core.tls.is_none() {
-            return Err(AioductError::Tls("no TLS connector configured".into()));
+            return Err(AioductError::Tls(
+                crate::tls::TlsError::ConnectorNotConfigured,
+            ));
         }
         if let Some(connector) = core.tls.as_deref() {
             match mode {
@@ -834,6 +835,7 @@ pub(crate) mod fuzz_harness {
     use super::{
         ProxyConnectAction, ProxyConnectCandidates, ProxyConnectEvent, ProxyConnectMachine,
         ProxyConnectMode, ProxyDialTarget, ProxyNegotiation, ProxyNegotiationError,
+        TlsBackendAvailability,
     };
     use crate::address_family::AddressFamily;
     use crate::client::HttpEngineCore;
@@ -909,7 +911,9 @@ pub(crate) mod fuzz_harness {
             }
             FuzzStepFault::Timeout => AioductError::Timeout,
             FuzzStepFault::ConnectTimeout => AioductError::ConnectTimeout,
-            FuzzStepFault::TlsError => AioductError::Tls(Box::new(io::Error::other("fuzz tls"))),
+            FuzzStepFault::TlsError => AioductError::Tls(crate::tls::TlsError::Handshake {
+                message: "fuzz tls".to_owned(),
+            }),
             FuzzStepFault::HttpConnectAuth => {
                 AioductError::Status(http::StatusCode::PROXY_AUTHENTICATION_REQUIRED)
             }
@@ -1082,7 +1086,11 @@ pub(crate) mod fuzz_harness {
         let mut machine = ProxyConnectMachine::new(
             &core,
             mode,
-            tls_missing_error.then_some("fuzz missing tls feature"),
+            if tls_missing_error {
+                TlsBackendAvailability::Unavailable
+            } else {
+                TlsBackendAvailability::Available
+            },
         );
 
         let mut fault_idx = 0usize;

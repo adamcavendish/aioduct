@@ -153,8 +153,7 @@ mod socks4;
 mod socks5;
 #[cfg(not(target_arch = "wasm32"))]
 mod timeout;
-/// TLS configuration and connector types.
-#[cfg(not(target_arch = "wasm32"))]
+/// TLS error types, configuration, and connector abstractions.
 pub mod tls;
 /// HTTP upgrade (e.g., WebSocket) support.
 #[cfg(not(target_arch = "wasm32"))]
@@ -365,12 +364,13 @@ pub type BlockingSmolClient<O = NoopObserver> =
 pub type BlockingCompioClient<O = NoopObserver> =
     blocking::BlockingClient<CompioClient<O>, runtime::compio_rt::CompioRuntime>;
 
+pub use tls::TlsError;
 #[cfg(not(target_arch = "wasm32"))]
 pub use tls::TlsInfo;
 #[cfg(not(target_arch = "wasm32"))]
 pub use tls::TlsVersion;
 #[cfg(all(feature = "rustls", not(target_arch = "wasm32")))]
-pub use tls::{Certificate, Identity, TlsPemBundleError};
+pub use tls::{Certificate, Identity};
 
 pub use http::{HeaderMap, Method, StatusCode, Uri, Version};
 #[cfg(not(target_arch = "wasm32"))]

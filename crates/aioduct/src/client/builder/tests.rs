@@ -426,8 +426,9 @@ fn build_inner_enforces_validation_and_error_precedence_in_both_modes() {
         )
         .http3(true)
         .expect_err("http3(true) without tls must fail");
-        assert!(
-            matches!(err, AioductError::Other(ref msg) if msg.to_string().contains("requires a TLS connector")),
+        assert_eq!(
+            err.tls(),
+            Some(&crate::tls::TlsError::ConnectorNotConfigured),
             "unexpected http3(true) error: {err:?}"
         );
 
@@ -436,8 +437,9 @@ fn build_inner_enforces_validation_and_error_precedence_in_both_modes() {
         )
         .alt_svc_h3(true)
         .expect_err("alt_svc_h3(true) without tls must fail");
-        assert!(
-            matches!(err, AioductError::Other(ref msg) if msg.to_string().contains("requires a TLS connector")),
+        assert_eq!(
+            err.tls(),
+            Some(&crate::tls::TlsError::ConnectorNotConfigured),
             "unexpected alt_svc_h3(true) error: {err:?}"
         );
 
@@ -491,8 +493,13 @@ fn build_inner_enforces_validation_and_error_precedence_in_both_modes() {
                 h3_udp_socket_factory: None,
             });
         assert!(
-            matches!(err, Err(AioductError::Other(ref msg)) if msg.to_string().contains("HTTP/3 requires TLS")),
-            "expected HTTP/3 requires TLS error"
+            matches!(
+                err,
+                Err(AioductError::Tls(
+                    crate::tls::TlsError::ConnectorNotConfigured
+                ))
+            ),
+            "expected TlsError::ConnectorNotConfigured"
         );
     }
 }
@@ -1372,11 +1379,24 @@ fn build_inner_configures_tls_variants_and_errors_in_both_modes() {
         .expect_err("inverted TLS version bounds must fail");
         assert!(
             matches!(
-                err,
-                AioductError::Other(ref msg)
-                    if msg.to_string().contains("no TLS versions match")
+                err.tls(),
+                Some(crate::tls::TlsError::InvalidConfig { message })
+                    if message.contains("no TLS versions match")
             ),
             "expected TLS version constraint error, got {err:?}"
+        );
+
+        // Malformed DER extra root certificate fails cleanly with TlsError::InvalidConfig
+        // rather than panicking inside build_tls().
+        let bad_cert = crate::tls::Certificate::from_der(vec![0xFF, 0x00, 0x01]);
+        let err = build_via_public_api(
+            HttpEngineBuilder::<R, R::Connector, NoopObserver, M>::new(R::Connector::default())
+                .add_root_certificates(&[bad_cert]),
+        )
+        .expect_err("malformed extra root certificate must fail");
+        assert!(
+            matches!(err.tls(), Some(crate::tls::TlsError::InvalidConfig { .. })),
+            "expected TlsError::InvalidConfig for malformed root cert, got {err:?}"
         );
     }
 

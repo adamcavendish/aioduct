@@ -50,7 +50,7 @@ where
     while written < buf.len() {
         let n = std::future::poll_fn(|cx| Pin::new(&mut stream).poll_write(cx, &buf[written..]))
             .await
-            .map_err(AioductError::Io)?;
+            .map_err(AioductError::from)?;
         if n == 0 {
             return Err(AioductError::Io(std::io::Error::new(
                 std::io::ErrorKind::WriteZero,
@@ -65,7 +65,7 @@ where
     // start reading the CONNECT response.
     std::future::poll_fn(|cx| Pin::new(&mut stream).poll_flush(cx))
         .await
-        .map_err(AioductError::Io)?;
+        .map_err(AioductError::from)?;
 
     let mut informational_responses = 0;
     loop {
@@ -75,7 +75,7 @@ where
             let mut read_buf = hyper::rt::ReadBuf::new(&mut one);
             std::future::poll_fn(|cx| Pin::new(&mut stream).poll_read(cx, read_buf.unfilled()))
                 .await
-                .map_err(AioductError::Io)?;
+                .map_err(AioductError::from)?;
 
             if read_buf.filled().is_empty() {
                 return Err(AioductError::Io(std::io::Error::new(

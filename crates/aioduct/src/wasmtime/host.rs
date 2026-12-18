@@ -13,8 +13,8 @@ use http_body_util::BodyExt;
 use super::TokioTransportBuilder;
 use super::transport::HostForwardOptions;
 use super::{
-    ExactOriginPolicy, RejectionReason, RequestLimitBody, ResponseLimitBody, WasiHostError,
-    WasiHostTransport, map_aioduct_error, map_wasi_body_error,
+    ExactOriginPolicy, RejectionReason, RequestBodyErrorSlot, RequestLimitBody, ResponseLimitBody,
+    WasiHostError, WasiHostTransport, map_aioduct_error, map_wasi_body_error_into_slot,
 };
 
 /// Host-side implementation of Wasmtime's WASI HTTP hooks.
@@ -43,7 +43,7 @@ impl WasiHttpHost {
         request: hyper::Request<HyperOutgoingBody>,
         config: RequestOptions,
     ) -> Result<IncomingResponse, ErrorCode> {
-        let native_request = self.prepare_request(request)?;
+        let (native_request, body_error_slot) = self.prepare_request(request)?;
         // Wasmtime passes unset guest options through to the host hook.
         // Retain the ten-minute defaults previously applied by its P2 handler.
         let default_timeout = Duration::from_secs(600);
@@ -74,7 +74,7 @@ impl WasiHttpHost {
             .await
             .map_err(|error| {
                 self.policy
-                    .map_forward_error(error, self.transport.clock_now())
+                    .map_forward_error(error, &body_error_slot, self.transport.clock_now())
             })?;
         self.policy
             .check_response_header_limit(response.response.headers())?;
@@ -109,7 +109,13 @@ impl WasiHttpHost {
     fn prepare_request(
         &self,
         request: hyper::Request<HyperOutgoingBody>,
-    ) -> Result<http::Request<crate::body::BoxBodySend>, ErrorCode> {
+    ) -> Result<
+        (
+            http::Request<crate::body::BoxBodySend>,
+            RequestBodyErrorSlot,
+        ),
+        ErrorCode,
+    > {
         self.policy.validate_origin(request.uri())?;
         self.policy.check_request_headers(request.headers())?;
         self.policy.check_request_header_limit(request.headers())?;
@@ -136,14 +142,19 @@ impl WasiHttpHost {
         }
         self.policy.check_request_header_limit(&parts.headers)?;
 
-        let mut body: crate::body::BoxBodySend = Box::pin(body.map_err(map_wasi_body_error));
+        let body_error_slot = RequestBodyErrorSlot::new();
+        let body_slot_for_map = body_error_slot.clone();
+        let mut body: crate::body::BoxBodySend = Box::pin(
+            body.map_err(move |code| map_wasi_body_error_into_slot(&body_slot_for_map, code)),
+        );
         body = Box::pin(RequestLimitBody::new_policy(
             body,
             self.policy.body_limit,
             &self.policy,
+            body_error_slot.clone(),
         ));
 
-        Ok(http::Request::from_parts(parts, body))
+        Ok((http::Request::from_parts(parts, body), body_error_slot))
     }
 }
 

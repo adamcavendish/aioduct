@@ -879,10 +879,17 @@ fn map_wasi_http_error(code: wasi::http::types::ErrorCode) -> AioductError {
             std::io::ErrorKind::UnexpectedEof,
             "WASI HTTP response incomplete",
         )),
-        ErrorCode::TlsProtocolError
-        | ErrorCode::TlsCertificateError
-        | ErrorCode::TlsAlertReceived(_) => {
-            AioductError::Tls(format!("WASI TLS error: {code:?}").into())
+        ErrorCode::TlsProtocolError => AioductError::Tls(crate::tls::TlsError::Handshake {
+            message: "WASI TLS protocol error".to_owned(),
+        }),
+        ErrorCode::TlsCertificateError => AioductError::Tls(crate::tls::TlsError::Certificate {
+            message: "WASI TLS certificate error".to_owned(),
+        }),
+        ErrorCode::TlsAlertReceived(payload) => {
+            AioductError::Tls(crate::tls::TlsError::PeerAlert {
+                alert_id: payload.alert_id,
+                message: payload.alert_message.unwrap_or_default(),
+            })
         }
         ErrorCode::HttpRequestUriInvalid | ErrorCode::HttpRequestUriTooLong => {
             AioductError::InvalidUrl(format!("WASI rejected request URI: {code:?}"))
@@ -2261,14 +2268,21 @@ mod tests {
         ));
         assert!(matches!(
             map_wasi_http_error(ErrorCode::TlsCertificateError),
-            AioductError::Tls(_)
+            AioductError::Tls(crate::tls::TlsError::Certificate { .. })
         ));
         assert!(matches!(
             map_wasi_http_error(ErrorCode::TlsAlertReceived(TlsAlertReceivedPayload {
                 alert_id: Some(42),
                 alert_message: None,
             })),
-            AioductError::Tls(_)
+            AioductError::Tls(crate::tls::TlsError::PeerAlert {
+                alert_id: Some(42),
+                ..
+            })
+        ));
+        assert!(matches!(
+            map_wasi_http_error(ErrorCode::TlsProtocolError),
+            AioductError::Tls(crate::tls::TlsError::Handshake { .. })
         ));
         assert!(matches!(
             map_wasi_http_error(ErrorCode::HttpRequestUriInvalid),

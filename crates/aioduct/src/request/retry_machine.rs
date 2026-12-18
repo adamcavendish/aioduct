@@ -449,7 +449,9 @@ pub(crate) mod fuzz_harness {
                     std::io::ErrorKind::ConnectionReset,
                     "fuzz connection reset",
                 )),
-                Self::Tls => AioductError::Tls(Box::new(std::io::Error::other("fuzz tls"))),
+                Self::Tls => AioductError::Tls(crate::tls::TlsError::Handshake {
+                    message: "fuzz tls".to_owned(),
+                }),
                 Self::InvalidUrl => AioductError::InvalidUrl("fuzz url".into()),
                 Self::InvalidHeader => AioductError::InvalidHeader("fuzz header".into()),
                 Self::Unsupported => AioductError::Unsupported("fuzz unsupported".into()),

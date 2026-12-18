@@ -230,7 +230,7 @@ async fn forward_response_content_digest_is_signed_and_preserves_body() {
         .await
         .unwrap();
 
-    let expected_digest = sha256_content_digest_value(b"signed body").unwrap();
+    let expected_digest = sha256_content_digest_value(b"signed body");
     assert_eq!(
         resp.headers().get(CONTENT_DIGEST).unwrap(),
         &expected_digest

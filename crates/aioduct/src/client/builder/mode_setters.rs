@@ -124,8 +124,8 @@ impl<R, C, O> HttpEngineBuilder<R, C, O, SendMode> {
     #[cfg(all(feature = "http3", feature = "rustls"))]
     fn enable_h3(&mut self) -> Result<(), AioductError> {
         if self.tls.is_none() {
-            return Err(AioductError::Other(
-                "HTTP/3 requires a TLS connector — call .tls() before enabling HTTP/3".into(),
+            return Err(AioductError::Tls(
+                crate::tls::TlsError::ConnectorNotConfigured,
             ));
         }
         self.h3_enabled = true;

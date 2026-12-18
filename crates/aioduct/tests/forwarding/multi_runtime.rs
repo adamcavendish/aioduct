@@ -1510,8 +1510,7 @@ macro_rules! forwarding_contract {
 
                 #[test]
                 fn automatic_request_and_response_message_signatures_with_content_digest() {
-                    let existing_digest =
-                        sha256_content_digest_value(b"existing-digest-body").unwrap();
+                    let existing_digest = sha256_content_digest_value(b"existing-digest-body");
                     let existing_digest_for_server = existing_digest.clone();
                     let server = H1Server::spawn(move |req: Request<hyper::body::Incoming>| {
                         let existing_digest_for_server = existing_digest_for_server.clone();
@@ -1624,8 +1623,7 @@ macro_rules! forwarding_contract {
                             .send()
                             .await
                             .unwrap();
-                        let expected_digest =
-                            sha256_content_digest_value(b"signed-body").unwrap();
+                        let expected_digest = sha256_content_digest_value(b"signed-body");
                         assert_eq!(resp.status(), StatusCode::OK);
                         assert!(!resp.headers().contains_key(CONNECTION));
                         assert!(!resp.headers().contains_key("x-upstream-hop"));

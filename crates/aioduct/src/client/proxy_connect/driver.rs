@@ -33,24 +33,21 @@ use super::super::{HttpEngine, HttpEngineCore};
 use super::machine::{
     ProxyConnectAction, ProxyConnectCandidates, ProxyConnectComplete, ProxyConnectEvent,
     ProxyConnectMachine, ProxyConnectMode, ProxyDialTarget, ProxyNegotiationError,
+    TlsBackendAvailability,
 };
 use super::policy::{
     HopTargetResolutionPlan, ProxyNegotiation, ProxyOriginProtocol, ProxyTargetResolution,
     filter_resolved_target_addrs, plan_candidate_resolution,
 };
 
-#[cfg(not(feature = "rustls"))]
-const TLS_MISSING_ERROR: &str =
-    "HTTPS origins and proxies require the `rustls` TLS backend feature";
-
-const fn tls_missing_error() -> Option<&'static str> {
+const fn tls_backend_availability() -> TlsBackendAvailability {
     #[cfg(feature = "rustls")]
     {
-        None
+        TlsBackendAvailability::Available
     }
     #[cfg(not(feature = "rustls"))]
     {
-        Some(TLS_MISSING_ERROR)
+        TlsBackendAvailability::Unavailable
     }
 }
 
@@ -369,7 +366,7 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
     where
         M: ProxyMode<R, C> + ConnectProtocolMode<R, M::ProxyStream>,
     {
-        let mut machine = ProxyConnectMachine::new(&self.core, mode, tls_missing_error());
+        let mut machine = ProxyConnectMachine::new(&self.core, mode, tls_backend_availability());
         let mut event = ProxyConnectEvent::Start;
 
         let mut current_observation: Option<ConnectionObservationOwner> = None;
@@ -463,7 +460,7 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
                     {
                         let Some(connector) = self.core.tls.as_deref() else {
                             event = ProxyConnectEvent::ProxyTls(Err(AioductError::Tls(
-                                "no TLS connector configured".into(),
+                                crate::tls::TlsError::ConnectorNotConfigured,
                             )));
                             continue;
                         };
@@ -501,7 +498,7 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
                     {
                         let _ = (server_name, stream);
                         event = ProxyConnectEvent::ProxyTls(Err(AioductError::Tls(
-                            TLS_MISSING_ERROR.into(),
+                            crate::tls::TlsError::BackendUnavailable,
                         )));
                     }
                 }

@@ -30,6 +30,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   limit. Each subsequent part gets its own retry limit.
 - Support `RequestBuilder::retry(RetryConfig)` uniformly across `SendMode`
   and `LocalMode` clients.
+- Add portable value-typed `TlsError` (`Clone + Debug + PartialEq + Eq`,
+  `#[non_exhaustive]`) carried by `AioductError::Tls(TlsError)` with
+  `AioductError::tls()` and `AioductError::is_tls()`, absorbing
+  `TlsPemBundleError` / `AioductError::TlsPemBundle` / `tls_pem_bundle()`,
+  `AioductError::Tls(BoxError)`, WASI Preview 2 TLS errors, wrapped
+  `rustls::Error` conversions on `From<std::io::Error>` and non-user transport
+  `From<hyper::Error>`, and changing `RustlsConnector::with_identity` /
+  `with_identity_versioned` to return `Result<Self, AioductError>`.
+- Make `MessageSignatureError` and `wasmtime::WasiHostError` value-typed
+  (`Clone + Debug + PartialEq + Eq`), absorb Wasmtime request body-limit,
+  trailer-policy, and outgoing-body errors into `WasiHostError` backed by a
+  per-request side-channel slot (retiring the `Mutex`-in-error and `downcast_ref`
+  tunnels), add `AioductError::DecodedSizeExceeded { limit_bytes }`
+  (`decoded_size_limit()`), make `digest_fields` SHA-256 helpers infallible,
+  and change `Netrc::load` / `Netrc::load_default` to return
+  `Result<Netrc, AioductError>`.
 - Add value-typed `DnsError` (`Clone + Debug + PartialEq + Eq`,
   `#[non_exhaustive]`) with supporting `DnsSection`,
   `DnsRdataLengthExpectation`, `DnsWireKind`, `DnsResponseMismatchKind`,
@@ -407,9 +423,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `BlockingInAsyncRuntime`, `BlockingSessionPoisoned`,
   `BlockingNestedSession`). `SendError`, `PoolError`, `PoolLimitError`,
   `BlockingRuntimeError`, `BuildError`, and `PolicyError` are removed.
-  `MessageSignatureError`, `TlsPemBundleError`, and `WasiHostError` remain as
-  payload detail types reached through `message_signature()`,
-  `tls_pem_bundle()`, and `wasi_host()`.
+  `TlsError`, `DnsError`, `MessageSignatureError`, and `WasiHostError` serve as
+  value-typed payload detail types reached through `tls()`, `dns()`,
+  `message_signature()`, and `wasi_host()`.
 
 ### Fixed
 - Route remaining native runtime clocks and timers through the active
@@ -426,7 +442,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Allow custom `RuntimeLocal` / `LocalMode` engines to establish HTTPS origin
   and HTTPS proxy connections with `rustls` without requiring the `compio`
   feature, and guard native-only modules, re-exports, and
-  `AioductError::{TlsPemBundle, WasiHost}` variants/accessors cleanly against
+  `AioductError::WasiHost` variants/accessors cleanly against
   `wasm32` and non-Tokio `__bench` feature combinations.
 - Preserve nested response-body observation owners when a
   `ForwardBuilder::on_response` hook replaces the forwarded response with an

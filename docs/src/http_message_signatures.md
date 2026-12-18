@@ -254,7 +254,7 @@ let mut headers = HeaderMap::new();
 let digest = precomputed_stream_digest();
 headers.insert(
     HeaderName::from_static(CONTENT_DIGEST),
-    sha256_content_digest_value_from_digest(digest)?,
+    sha256_content_digest_value_from_digest(digest),
 );
 # Ok(())
 # }

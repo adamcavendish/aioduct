@@ -1091,7 +1091,13 @@ fn decoded_size_exceeded_limit_extracts_configured_cap() {
 
     let accept = AcceptEncoding::default().with_max_decoded_size(Some(512));
     let err = decompress_slice(&encoded, &["gzip".to_owned()], &accept).unwrap_err();
-    assert_eq!(decoded_size_exceeded_limit(&err), Some(512));
+    assert!(matches!(
+        err,
+        AioductError::DecodedSizeExceeded { limit_bytes: 512 }
+    ));
+    assert_eq!(err.decoded_size_limit(), Some(512));
+    let wrapped = err.with_url("https://example.com/archive.gz".parse().unwrap());
+    assert_eq!(wrapped.decoded_size_limit(), Some(512));
 }
 
 #[test]

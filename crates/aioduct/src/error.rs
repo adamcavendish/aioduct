@@ -44,15 +44,15 @@ pub enum AioductError {
 
     /// An error from hyper's HTTP transport layer.
     #[error("hyper error: {0}")]
-    Hyper(#[from] hyper::Error),
+    Hyper(#[source] hyper::Error),
 
     /// An I/O error (connection refused, broken pipe, etc.).
     #[error("I/O error: {0}")]
-    Io(#[from] std::io::Error),
+    Io(#[source] std::io::Error),
 
-    /// A TLS handshake or protocol error.
-    #[error("TLS error: {0}")]
-    Tls(#[source] BoxError),
+    /// A structured TLS failure (handshake, verification, alert, ALPN, config, or PEM parsing).
+    #[error(transparent)]
+    Tls(#[from] crate::tls::TlsError),
 
     /// The request timed out.
     #[error("request timeout")]
@@ -71,6 +71,13 @@ pub enum AioductError {
     SseEventTooLarge {
         /// The configured maximum event size in bytes.
         limit_bytes: usize,
+    },
+
+    /// A decompressed response body exceeded the configured `max_decoded_size` cap.
+    #[error("decompressed body exceeds max size of {limit_bytes} bytes")]
+    DecodedSizeExceeded {
+        /// The configured maximum decoded size in bytes.
+        limit_bytes: u64,
     },
 
     /// A download exceeded the configured maximum byte limit.
@@ -199,12 +206,7 @@ pub enum AioductError {
     #[error(transparent)]
     MessageSignature(#[from] crate::message_signatures::MessageSignatureError),
 
-    /// Strict PEM CA-bundle parsing failed.
-    #[cfg(all(feature = "rustls", not(target_arch = "wasm32")))]
-    #[error(transparent)]
-    TlsPemBundle(#[from] crate::tls::TlsPemBundleError),
-
-    /// WASI HTTP host setup failed.
+    /// WASI HTTP host setup or body/trailer policy failed.
     #[cfg(all(feature = "wasmtime", not(target_arch = "wasm32")))]
     #[error(transparent)]
     WasiHost(#[from] crate::wasmtime::WasiHostError),
@@ -224,6 +226,26 @@ pub enum AioductError {
         #[source]
         source: BoxError,
     },
+}
+
+impl From<hyper::Error> for AioductError {
+    fn from(error: hyper::Error) -> Self {
+        #[cfg(all(feature = "rustls", not(target_arch = "wasm32")))]
+        if let Some(rustls_err) = hyper_rustls_payload(&error) {
+            return Self::Tls(crate::tls::TlsError::from_rustls_error(rustls_err));
+        }
+        Self::Hyper(error)
+    }
+}
+
+impl From<std::io::Error> for AioductError {
+    fn from(error: std::io::Error) -> Self {
+        #[cfg(all(feature = "rustls", not(target_arch = "wasm32")))]
+        if let Some(rustls_err) = io_error_payload::<rustls::Error>(&error) {
+            return Self::Tls(crate::tls::TlsError::from_rustls_error(rustls_err));
+        }
+        Self::Io(error)
+    }
 }
 
 impl From<std::convert::Infallible> for AioductError {
@@ -432,10 +454,11 @@ impl AioductError {
         source
     }
 
-    /// Returns `true` if the error is a network-level failure (I/O, TLS, timeout).
+    /// Returns `true` if the error is a network-level failure (I/O, TLS connection, timeout).
     pub fn is_connect(&self) -> bool {
         match self {
-            AioductError::Io(_) | AioductError::Tls(_) | AioductError::ConnectTimeout => true,
+            AioductError::Io(_) | AioductError::ConnectTimeout => true,
+            AioductError::Tls(tls) => tls.is_connection_failure(),
             AioductError::Context { source, .. } => {
                 source
                     .downcast_ref::<AioductError>()
@@ -475,6 +498,7 @@ impl AioductError {
                 all(test, not(target_arch = "wasm32"))
             ))]
             AioductError::Dns(error) => error.is_timeout(),
+            AioductError::Tls(tls) => tls.is_timeout(),
             AioductError::Timeout
             | AioductError::ConnectTimeout
             | AioductError::ReadTimeout
@@ -684,16 +708,31 @@ impl AioductError {
         }
     }
 
-    /// Returns the PEM CA-bundle detail payload, if this is a TLS parse failure.
-    #[cfg(all(feature = "rustls", not(target_arch = "wasm32")))]
-    pub fn tls_pem_bundle(&self) -> Option<&crate::tls::TlsPemBundleError> {
+    /// Returns the TLS detail payload, if this is a TLS failure.
+    pub fn tls(&self) -> Option<&crate::tls::TlsError> {
         match self {
-            AioductError::TlsPemBundle(error) => Some(error),
-            _ => self.context_source().and_then(AioductError::tls_pem_bundle),
+            AioductError::Tls(error) => Some(error),
+            _ => self.context_source().and_then(AioductError::tls),
         }
     }
 
-    /// Returns the WASI HTTP host detail payload, if this is a host setup failure.
+    /// Returns `true` if this is a TLS failure.
+    pub fn is_tls(&self) -> bool {
+        self.tls().is_some()
+    }
+
+    /// Returns the configured decoded-size cap if decompression exceeded
+    /// `max_decoded_size`.
+    pub fn decoded_size_limit(&self) -> Option<u64> {
+        match self {
+            AioductError::DecodedSizeExceeded { limit_bytes } => Some(*limit_bytes),
+            _ => self
+                .context_source()
+                .and_then(AioductError::decoded_size_limit),
+        }
+    }
+
+    /// Returns the WASI HTTP host detail payload, if this is a host setup or policy failure.
     #[cfg(all(feature = "wasmtime", not(target_arch = "wasm32")))]
     pub fn wasi_host(&self) -> Option<&crate::wasmtime::WasiHostError> {
         match self {
@@ -835,6 +874,50 @@ pub(crate) fn io_error_payload<E: Error + 'static>(error: &io::Error) -> Option<
     None
 }
 
+#[cfg(all(feature = "rustls", not(target_arch = "wasm32")))]
+fn hyper_rustls_payload(error: &hyper::Error) -> Option<&rustls::Error> {
+    // Never classify user-originating upload body or service errors as TLS
+    // transport failures; otherwise callers such as HTTP/2 connection eviction
+    // could tear down a healthy connection over a request-body error.
+    if error.is_user() {
+        return None;
+    }
+
+    let mut current: Option<&(dyn Error + 'static)> = Error::source(error);
+    while let Some(source) = current {
+        if let Some(rustls_err) = source
+            .downcast_ref::<rustls::Error>()
+            .or_else(|| source.downcast_ref::<Box<rustls::Error>>().map(Box::as_ref))
+            .or_else(|| source.downcast_ref::<Arc<rustls::Error>>().map(Arc::as_ref))
+        {
+            return Some(rustls_err);
+        }
+        if let Some(io_err) = source
+            .downcast_ref::<io::Error>()
+            .or_else(|| source.downcast_ref::<Box<io::Error>>().map(Box::as_ref))
+            .or_else(|| source.downcast_ref::<Arc<io::Error>>().map(Arc::as_ref))
+            && let Some(rustls_err) = io_error_payload::<rustls::Error>(io_err)
+        {
+            return Some(rustls_err);
+        }
+        if let Some(h2_err) = source
+            .downcast_ref::<h2::Error>()
+            .or_else(|| source.downcast_ref::<Box<h2::Error>>().map(Box::as_ref))
+            .or_else(|| source.downcast_ref::<Arc<h2::Error>>().map(Arc::as_ref))
+            && let Some(io_err) = h2_err.get_io()
+            && let Some(rustls_err) = io_error_payload::<rustls::Error>(io_err)
+        {
+            return Some(rustls_err);
+        }
+        if let Some(shared) = source.downcast_ref::<Arc<dyn Error + Send + Sync>>() {
+            current = Some(shared.as_ref());
+            continue;
+        }
+        current = source.source();
+    }
+    None
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn is_retryable_endpoint_io(error: &std::io::Error) -> bool {
     #[cfg(feature = "rustls")]
@@ -845,7 +928,6 @@ pub(crate) fn is_retryable_endpoint_io(error: &std::io::Error) -> bool {
 }
 
 /// Transport failures for which a pre-request attempt may try another endpoint.
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn is_retryable_endpoint_io_kind(kind: std::io::ErrorKind) -> bool {
     matches!(
         kind,
@@ -975,8 +1057,207 @@ mod tests {
 
     #[test]
     fn is_connect_for_tls() {
-        let err = AioductError::Tls("bad cert".into());
-        assert!(err.is_connect());
+        let cert_err = AioductError::Tls(crate::tls::TlsError::Certificate {
+            message: "bad cert".to_owned(),
+        });
+        assert!(cert_err.is_connect());
+        assert!(cert_err.is_tls());
+        assert_eq!(
+            cert_err.tls(),
+            Some(&crate::tls::TlsError::Certificate {
+                message: "bad cert".to_owned(),
+            })
+        );
+
+        let pem_err = AioductError::Tls(crate::tls::TlsError::PemEmpty);
+        assert!(pem_err.is_tls());
+        assert!(!pem_err.is_connect());
+
+        let tls_timeout = AioductError::Tls(crate::tls::TlsError::Io {
+            kind: std::io::ErrorKind::TimedOut,
+            os_code: None,
+            message: "handshake timed out".to_owned(),
+        });
+        assert!(tls_timeout.is_connect());
+        assert!(tls_timeout.is_timeout());
+    }
+
+    #[cfg(all(feature = "rustls", not(target_arch = "wasm32")))]
+    #[test]
+    fn from_io_error_routes_wrapped_rustls_error_to_tls() {
+        use std::io;
+        use std::sync::Arc;
+
+        let plain = AioductError::from(io::Error::new(
+            io::ErrorKind::ConnectionReset,
+            "plain socket reset",
+        ));
+        assert!(matches!(plain, AioductError::Io(_)));
+
+        for wrapped in [
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                rustls::Error::AlertReceived(rustls::AlertDescription::CertificateRequired),
+            ),
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                Box::new(rustls::Error::AlertReceived(
+                    rustls::AlertDescription::CertificateRequired,
+                )),
+            ),
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                Arc::new(rustls::Error::AlertReceived(
+                    rustls::AlertDescription::CertificateRequired,
+                )),
+            ),
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                io::Error::other(rustls::Error::AlertReceived(
+                    rustls::AlertDescription::CertificateRequired,
+                )),
+            ),
+        ] {
+            let err = AioductError::from(wrapped);
+            assert!(
+                matches!(
+                    err.tls(),
+                    Some(crate::tls::TlsError::PeerAlert {
+                        alert_id: Some(116),
+                        ..
+                    })
+                ),
+                "expected wrapped rustls CertificateRequired alert -> TlsError::PeerAlert(116), got {err:?}"
+            );
+        }
+    }
+
+    #[cfg(all(feature = "tokio", feature = "rustls", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn from_hyper_error_extracts_transport_rustls_but_preserves_user_body_errors() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        struct FailingTlsReadIo;
+
+        impl hyper::rt::Read for FailingTlsReadIo {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: hyper::rt::ReadBufCursor<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    rustls::Error::AlertReceived(rustls::AlertDescription::BadCertificate),
+                )))
+            }
+        }
+
+        impl hyper::rt::Write for FailingTlsReadIo {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        // 1. Transport I/O error carrying rustls::Error -> AioductError::Tls(PeerAlert(42)).
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(FailingTlsReadIo)
+            .await
+            .expect("handshake should succeed");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let req = http::Request::builder()
+            .uri("http://example.com/")
+            .body(http_body_util::Empty::<bytes::Bytes>::new())
+            .expect("request");
+        let hyper_err = sender
+            .send_request(req)
+            .await
+            .expect_err("transport TLS read error must fail request");
+        assert!(!hyper_err.is_user());
+        let err = AioductError::from(hyper_err);
+        assert!(
+            matches!(
+                err.tls(),
+                Some(crate::tls::TlsError::PeerAlert {
+                    alert_id: Some(42),
+                    ..
+                })
+            ),
+            "expected transport rustls alert -> TlsError::PeerAlert(42), got {err:?}"
+        );
+
+        // 2. User request-body error wrapping rustls::Error must stay AioductError::Hyper.
+        struct PendingReadOkWriteIo;
+
+        impl hyper::rt::Read for PendingReadOkWriteIo {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: hyper::rt::ReadBufCursor<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Pending
+            }
+        }
+
+        impl hyper::rt::Write for PendingReadOkWriteIo {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(PendingReadOkWriteIo)
+            .await
+            .expect("handshake should succeed");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let failing_body = http_body_util::StreamBody::new(futures_util::stream::once(async {
+            Err::<http_body::Frame<bytes::Bytes>, io::Error>(io::Error::new(
+                io::ErrorKind::InvalidData,
+                rustls::Error::AlertReceived(rustls::AlertDescription::BadCertificate),
+            ))
+        }));
+        let req = http::Request::builder()
+            .method(http::Method::POST)
+            .uri("http://example.com/")
+            .body(failing_body)
+            .expect("request");
+        let hyper_err = sender
+            .send_request(req)
+            .await
+            .expect_err("user body error must fail request");
+        assert!(hyper_err.is_user());
+        let err = AioductError::from(hyper_err);
+        assert!(
+            matches!(err, AioductError::Hyper(_)),
+            "user body error wrapping rustls::Error must remain AioductError::Hyper, got {err:?}"
+        );
+        assert!(!err.is_tls());
     }
 
     #[test]
@@ -1148,7 +1429,12 @@ mod tests {
         assert!(!AioductError::HttpsOnly("http".into()).is_closed());
         assert!(!AioductError::InvalidHeader("bad".into()).is_closed());
         assert!(!AioductError::Other("misc".into()).is_closed());
-        assert!(!AioductError::Tls("bad cert".into()).is_closed());
+        assert!(
+            !AioductError::Tls(crate::tls::TlsError::Certificate {
+                message: "bad cert".to_owned(),
+            })
+            .is_closed()
+        );
     }
 
     #[test]
@@ -1234,14 +1520,17 @@ mod tests {
     }
 
     #[test]
-    fn boxed_tls_error_exposes_source_chain() {
+    fn tls_error_value_payload_has_no_boxed_source() {
         use std::error::Error as StdError;
 
-        let err = AioductError::Tls(Box::new(OuterLayer { source: InnerLayer }));
-        let source = err.source().expect("TLS should expose boxed source");
-
-        assert_eq!(source.to_string(), "outer layer");
-        assert_eq!(err.root_cause().to_string(), "inner cause");
+        let err = AioductError::Tls(crate::tls::TlsError::Handshake {
+            message: "handshake failed".to_owned(),
+        });
+        assert!(err.source().is_none());
+        assert_eq!(
+            err.root_cause().to_string(),
+            "TLS handshake error: handshake failed"
+        );
     }
 
     #[test]
@@ -1270,12 +1559,12 @@ mod tests {
     fn send_error_display_includes_hidden_root_cause_and_redacts_url() {
         let uri: Uri = "http://user:password@example.com/path".parse().unwrap();
         let err = with_url(
-            AioductError::Tls(Box::new(OuterLayer { source: InnerLayer })),
+            AioductError::Other(Box::new(OuterLayer { source: InnerLayer })),
             uri,
         );
 
         let display = err.to_string();
-        assert!(display.contains("TLS error: outer layer: inner cause"));
+        assert!(display.contains("outer layer: inner cause"));
         assert!(display.contains("http://[redacted]@example.com/path"));
         assert!(!display.contains("user:password"));
     }
@@ -1314,9 +1603,15 @@ mod tests {
                 .contains("hdr")
         );
         assert!(
-            AioductError::Tls("tls err".into())
-                .to_string()
-                .contains("tls")
+            AioductError::Tls(crate::tls::TlsError::Handshake {
+                message: "tls err".to_owned(),
+            })
+            .to_string()
+            .contains("TLS handshake error: tls err")
+        );
+        assert_eq!(
+            AioductError::DecodedSizeExceeded { limit_bytes: 1024 }.to_string(),
+            "decompressed body exceeds max size of 1024 bytes"
         );
         #[cfg(any(not(target_arch = "wasm32"), feature = "__fuzz"))]
         assert!(
@@ -1462,7 +1757,12 @@ mod tests {
         assert!(!AioductError::ConnectTimeout.is_dns());
         assert!(!AioductError::ReadTimeout.is_dns());
         assert!(!AioductError::Status(http::StatusCode::OK).is_dns());
-        assert!(!AioductError::Tls("bad".into()).is_dns());
+        assert!(
+            !AioductError::Tls(crate::tls::TlsError::Handshake {
+                message: "bad".to_owned(),
+            })
+            .is_dns()
+        );
         assert!(!AioductError::Redirect("nope".into()).is_dns());
         assert!(!AioductError::TooManyRedirects(5).is_dns());
     }

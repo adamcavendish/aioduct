@@ -142,16 +142,10 @@ async fn builder_http3_without_tls_returns_error() {
     let result = HttpEngineSend::<TokioRuntime, TcpConnector>::builder().http3(true);
     assert!(result.is_err(), "http3(true) without TLS should return Err");
     let err = result.unwrap_err();
-    match err {
-        crate::error::AioductError::Other(msg) => {
-            let msg_str = msg.to_string();
-            assert!(
-                msg_str.contains("TLS"),
-                "error message should mention TLS, got: {msg_str}"
-            );
-        }
-        other => panic!("expected AioductError::Other mentioning TLS, got {other:?}"),
-    }
+    assert!(matches!(
+        err,
+        crate::error::AioductError::Tls(crate::tls::TlsError::ConnectorNotConfigured)
+    ));
 }
 
 #[cfg(all(feature = "http3", feature = "rustls", feature = "tokio"))]

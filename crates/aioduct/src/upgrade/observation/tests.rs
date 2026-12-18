@@ -138,6 +138,50 @@ fn original_io_error_is_borrowed_and_recoverable_without_direction_termination()
     );
 }
 
+#[cfg(feature = "rustls")]
+#[test]
+fn wrapped_rustls_channel_io_error_observes_tls_and_preserves_original_allocation() {
+    #[derive(Clone)]
+    struct TlsRecorder(Arc<Mutex<Vec<Option<crate::tls::TlsError>>>>);
+
+    impl BodyObserver for TlsRecorder {
+        fn on_body_end(&self, _: crate::body::BodyEnd) {}
+
+        fn sse_interest(&self) -> Interest {
+            Interest::CHANNEL_LIFECYCLE
+        }
+
+        fn on_channel_io(&self, event: &ChannelIoEvent<'_>) {
+            if let ChannelIoEvent::IoError { error, .. } = event {
+                self.0.lock().unwrap().push(error.tls().cloned());
+            }
+        }
+    }
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let receiver: Arc<dyn BodyObserver> = Arc::new(TlsRecorder(seen.clone()));
+    let channel = Some(Box::new(Channel::new(&receiver)));
+    let error = std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        rustls::Error::AlertReceived(rustls::AlertDescription::BadCertificate),
+    );
+    let pointer = std::ptr::from_ref(error.get_ref().unwrap()) as *const () as usize;
+    let returned = io_error::<()>(&channel, ChannelIoOperation::Read, error).unwrap_err();
+    assert_eq!(
+        std::ptr::from_ref(returned.get_ref().unwrap()) as *const () as usize,
+        pointer
+    );
+    let recorded = seen.lock().unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert!(matches!(
+        recorded[0],
+        Some(crate::tls::TlsError::PeerAlert {
+            alert_id: Some(42),
+            ..
+        })
+    ));
+}
+
 #[test]
 fn lifecycle_only_is_uncollected_and_drop_is_not_resource_close() {
     let (facts, recorder) = recorder(Interest::CHANNEL_LIFECYCLE);
