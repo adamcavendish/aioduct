@@ -1349,3 +1349,559 @@ fn apply_signature_headers(
 ) -> Result<(), AioductError> {
     result?.insert_into(headers)
 }
+
+#[cfg(feature = "__fuzz")]
+#[doc(hidden)]
+pub(crate) mod fuzz_harness {
+    use std::collections::HashSet;
+    use std::io;
+    use std::sync::{Arc, Mutex};
+    use std::time::Instant;
+
+    use bytes::Bytes;
+    use http::header::{
+        AUTHORIZATION, CACHE_CONTROL, COOKIE, ETAG, HeaderMap, HeaderName, HeaderValue, LOCATION,
+        PROXY_AUTHORIZATION, SET_COOKIE, WWW_AUTHENTICATE,
+    };
+    use http::{Method, StatusCode, Uri, Version};
+
+    use super::{ExecuteAction, ExecuteEvent, ExecuteInput, ExecuteMachine, ExecuteMode};
+    use crate::address_family::AddressFamily;
+    use crate::body::{RequestBody, StreamingBody};
+    use crate::cache::HttpCache;
+    use crate::client::replay::{
+        FinalizedCacheState, FinalizedRequestSnapshot, ReplayReason, RequestReplayPolicy,
+        StaleReplayBudget,
+    };
+    use crate::client::{
+        AttemptTimeouts, BodyReplayability, FinalizedRequestState, HttpEngineCore,
+    };
+    use crate::cookie::CookieJar;
+    use crate::decompress::AcceptEncoding;
+    use crate::digest_auth::DigestAuth;
+    use crate::error::AioductError;
+    use crate::h2c_probe::H2cProbeCache;
+    use crate::hsts::HstsStore;
+    use crate::mode::SendMode;
+    use crate::mode::sealed::Sealed;
+    use crate::pool::{ConnectionPool, ProtocolHint, RejectedAlias};
+    use crate::redirect::RedirectPolicy;
+    use crate::response::{Response, ResponseBody};
+    use crate::retry::{RetryBudget, is_idempotent};
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum FuzzBodySpec {
+        Empty,
+        Buffered,
+        StreamingOneShot,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub enum FuzzCacheSeed {
+        None,
+        Fresh,
+        StaleWithEtagAndStaleIfError,
+    }
+
+    #[derive(Clone, Debug)]
+    pub enum FuzzHopResponse {
+        Ok {
+            status: u16,
+            location: Option<String>,
+            www_authenticate: Option<String>,
+            cache_control: Option<String>,
+            set_cookie: Option<String>,
+        },
+        TransportTimeout,
+        TransportIoReset,
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct FuzzExecuteConfig {
+        pub https_only: bool,
+        pub referer: bool,
+        pub automatic_content_digest: bool,
+        pub redirect_limit: Option<usize>,
+        pub cache_seed: FuzzCacheSeed,
+        pub enable_cookies: bool,
+        pub enable_hsts: bool,
+        pub enable_digest: bool,
+        pub bypass_cache: bool,
+        pub local_mode: bool,
+        pub include_auth_and_secret_headers: bool,
+        pub original_fragment: Option<String>,
+        pub discard_fails: bool,
+    }
+
+    fn build_core(cfg: &FuzzExecuteConfig, seed_uri: &Uri) -> HttpEngineCore<()> {
+        let mut sensitive_headers = HashSet::new();
+        sensitive_headers.insert(HeaderName::from_static("x-custom-secret"));
+
+        let cache = match cfg.cache_seed {
+            FuzzCacheSeed::None => None,
+            FuzzCacheSeed::Fresh => {
+                let c = HttpCache::new();
+                let mut hdrs = HeaderMap::new();
+                hdrs.insert(CACHE_CONTROL, HeaderValue::from_static("max-age=60"));
+                c.store(
+                    &Method::GET,
+                    seed_uri,
+                    StatusCode::OK,
+                    &hdrs,
+                    &Bytes::from_static(b"fresh-cached"),
+                    &HeaderMap::new(),
+                );
+                Some(c)
+            }
+            FuzzCacheSeed::StaleWithEtagAndStaleIfError => {
+                let c = HttpCache::new();
+                let mut hdrs = HeaderMap::new();
+                hdrs.insert(
+                    CACHE_CONTROL,
+                    HeaderValue::from_static("max-age=0, stale-if-error=60"),
+                );
+                hdrs.insert(ETAG, HeaderValue::from_static("\"v1\""));
+                c.store(
+                    &Method::GET,
+                    seed_uri,
+                    StatusCode::OK,
+                    &hdrs,
+                    &Bytes::from_static(b"stale-cached"),
+                    &HeaderMap::new(),
+                );
+                Some(c)
+            }
+        };
+
+        let cookie_jar = cfg.enable_cookies.then(|| {
+            let jar = CookieJar::new();
+            let mut cookie_headers = HeaderMap::new();
+            cookie_headers.insert(
+                SET_COOKIE,
+                HeaderValue::from_static("sid=jar-secret; Path=/"),
+            );
+            jar.store_from_response(
+                seed_uri.host().unwrap_or("example.com"),
+                seed_uri.path(),
+                &cookie_headers,
+            );
+            jar
+        });
+
+        let hsts = cfg.enable_hsts.then(|| {
+            let store = HstsStore::new();
+            let mut hsts_headers = HeaderMap::new();
+            hsts_headers.insert(
+                http::header::STRICT_TRANSPORT_SECURITY,
+                HeaderValue::from_static("max-age=3600; includeSubDomains"),
+            );
+            store.store_from_response("example.com", &hsts_headers);
+            store
+        });
+
+        let redirect_policy = match cfg.redirect_limit {
+            None => RedirectPolicy::none(),
+            Some(limit) => RedirectPolicy::limited(limit.min(5)),
+        };
+
+        HttpEngineCore {
+            pool: ConnectionPool::new_with_clock(Instant::now),
+            base_url: None,
+            address_family: AddressFamily::default(),
+            redirect_policy,
+            timeout: None,
+            connect_timeout: None,
+            read_timeout: None,
+            write_timeout: None,
+            tcp_keepalive: None,
+            tcp_keepalive_interval: None,
+            tcp_keepalive_retries: None,
+            local_address: None,
+            #[cfg(target_os = "linux")]
+            interface: None,
+            #[cfg(unix)]
+            unix_socket: None,
+            https_only: cfg.https_only,
+            referer: cfg.referer,
+            no_connection_reuse: false,
+            tcp_fast_open: false,
+            accept_encoding: AcceptEncoding::default(),
+            accept_encoding_header: None,
+            default_headers: Arc::new(HeaderMap::new()),
+            default_headers_with_accept_encoding: Arc::new(HeaderMap::new()),
+            default_headers_has_framing: false,
+            retry: None,
+            cookie_jar,
+            proxy: None,
+            proxy_chain: None,
+            client_side_load_balancing: false,
+            resolver: None,
+            auto_tune: None,
+            http2: None,
+            netrc: None,
+            rate_limiter: None,
+            bandwidth_limiter: None,
+            digest_auth: cfg
+                .enable_digest
+                .then(|| DigestAuth::new("alice".to_string(), "digest-secret".to_string())),
+            message_signature: None,
+            automatic_content_digest: cfg.automatic_content_digest,
+            cache,
+            hsts,
+            h2c_probe_cache: H2cProbeCache::new(),
+            connection_coalescing: false,
+            sensitive_headers,
+            #[cfg(feature = "rustls")]
+            tls: None,
+            #[cfg(all(feature = "http3", feature = "rustls"))]
+            h3_endpoint: None,
+            #[cfg(all(feature = "http3", feature = "rustls"))]
+            prefer_h3: false,
+            #[cfg(all(feature = "http3", feature = "rustls"))]
+            alt_svc_cache: crate::alt_svc::AltSvcCache::new(),
+        }
+    }
+
+    pub fn run_execute_machine_sequence(
+        method: Method,
+        initial_uri: Uri,
+        body_spec: FuzzBodySpec,
+        cfg: &FuzzExecuteConfig,
+        hops: &[FuzzHopResponse],
+    ) {
+        let core = build_core(cfg, &initial_uri);
+        let initial_host = initial_uri.host().map(str::to_ascii_lowercase);
+
+        let mut headers = HeaderMap::new();
+        if cfg.include_auth_and_secret_headers {
+            headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer top-secret"));
+            headers.insert(COOKIE, HeaderValue::from_static("req=secret"));
+            headers.insert(
+                PROXY_AUTHORIZATION,
+                HeaderValue::from_static("Basic proxy-secret"),
+            );
+            headers.insert("x-custom-secret", HeaderValue::from_static("custom-secret"));
+        }
+
+        let body = match body_spec {
+            FuzzBodySpec::Empty => None,
+            FuzzBodySpec::Buffered => Some(RequestBody::Buffered(Bytes::from_static(b"payload"))),
+            FuzzBodySpec::StreamingOneShot => Some(RequestBody::Streaming(
+                StreamingBody::<SendMode>::new(http_body_util::Empty::<Bytes>::new()),
+            )),
+        };
+        let body_replayability = match body_spec {
+            FuzzBodySpec::Empty => BodyReplayability::Empty,
+            FuzzBodySpec::Buffered => BodyReplayability::Replayable,
+            FuzzBodySpec::StreamingOneShot => BodyReplayability::OneShot,
+        };
+        let finalized_state = Mutex::new(FinalizedRequestState::new(
+            method.clone(),
+            body_replayability,
+            2,
+            Some(RetryBudget::new(4, 1)),
+        ));
+
+        let input = ExecuteInput {
+            method: method.clone(),
+            original_uri: initial_uri.clone(),
+            headers,
+            body,
+            version: None,
+            timeouts: AttemptTimeouts::with_clock(Instant::now, None, None),
+            read_timeout: None,
+            no_decompression: false,
+            bypass_cache: cfg.bypass_cache,
+            force_addr: None,
+            protocol_hint: ProtocolHint::Auto,
+            automatic_content_digest: cfg.automatic_content_digest,
+            original_fragment: cfg.original_fragment.clone(),
+            finalized_request: Some(&finalized_state),
+            retry_peers: None,
+        };
+
+        let mode = if cfg.local_mode {
+            ExecuteMode::Local
+        } else {
+            ExecuteMode::Send
+        };
+        let mut machine = ExecuteMachine::<_, SendMode>::new(&core, input, mode);
+        let mut event = ExecuteEvent::Start;
+        let mut hop_idx = 0usize;
+        let mut dispatches = 0usize;
+        let mut finished = false;
+        let max_allowed_dispatches = cfg.redirect_limit.unwrap_or(0).min(5) + 4;
+
+        for _ in 0..32 {
+            match machine.step(event) {
+                ExecuteAction::SignRequest(_) => {
+                    event = ExecuteEvent::Signed(Err(AioductError::Unsupported(
+                        "no fuzz signer".into(),
+                    )));
+                }
+                ExecuteAction::Dispatch(prepared) => {
+                    dispatches += 1;
+                    assert!(
+                        dispatches <= max_allowed_dispatches,
+                        "ExecuteMachine exceeded bounded dispatch count ({dispatches} > {max_allowed_dispatches})"
+                    );
+                    if cfg.https_only {
+                        assert_ne!(
+                            prepared.request.uri().scheme_str(),
+                            Some("http"),
+                            "https_only machine dispatched cleartext HTTP URI: {}",
+                            prepared.request.uri()
+                        );
+                    }
+                    if dispatches > 1
+                        && let Some(ref orig_host) = initial_host
+                        && let Some(curr_host) = prepared.request.uri().host()
+                        && !curr_host.eq_ignore_ascii_case(orig_host)
+                    {
+                        assert!(
+                            !prepared.request.headers().contains_key(AUTHORIZATION),
+                            "cross-origin redirect leaked Authorization"
+                        );
+                        assert!(
+                            !prepared.request.headers().contains_key(PROXY_AUTHORIZATION),
+                            "cross-origin redirect leaked Proxy-Authorization"
+                        );
+                        assert!(
+                            !prepared.request.headers().contains_key("x-custom-secret"),
+                            "cross-origin redirect leaked custom sensitive header"
+                        );
+                    }
+                    if dispatches == 1 && body_spec == FuzzBodySpec::StreamingOneShot {
+                        assert_eq!(
+                            prepared.body_replayability,
+                            BodyReplayability::OneShot,
+                            "initial StreamingOneShot dispatch must retain OneShot replayability"
+                        );
+                    }
+                    if prepared.body_replayability == BodyReplayability::OneShot {
+                        assert!(
+                            prepared.replay_bytes_for_stale.is_none(),
+                            "OneShot dispatch must never carry stale replay bytes"
+                        );
+                        assert!(
+                            !finalized_state
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .has_replay_snapshot(),
+                            "OneShot streaming body must never record a replay snapshot"
+                        );
+                    }
+
+                    let hop = hops.get(hop_idx);
+                    hop_idx = hop_idx.saturating_add(1);
+                    event = match hop {
+                        Some(FuzzHopResponse::Ok {
+                            status,
+                            location,
+                            www_authenticate,
+                            cache_control,
+                            set_cookie,
+                        }) => {
+                            let status_code =
+                                StatusCode::from_u16(*status).unwrap_or(StatusCode::OK);
+                            let mut builder = http::Response::builder().status(status_code);
+                            if let Some(loc) = location
+                                && let Ok(v) = HeaderValue::from_str(loc)
+                            {
+                                builder = builder.header(LOCATION, v);
+                            }
+                            if let Some(wa) = www_authenticate
+                                && let Ok(v) = HeaderValue::from_str(wa)
+                            {
+                                builder = builder.header(WWW_AUTHENTICATE, v);
+                            }
+                            if let Some(cc) = cache_control
+                                && let Ok(v) = HeaderValue::from_str(cc)
+                            {
+                                builder = builder.header(CACHE_CONTROL, v);
+                            }
+                            if let Some(sc) = set_cookie
+                                && let Ok(v) = HeaderValue::from_str(sc)
+                            {
+                                builder = builder.header(SET_COOKIE, v);
+                            }
+                            let resp_uri = prepared.request.uri().clone();
+                            match builder
+                                .body(ResponseBody::<SendMode>::from_boxed(SendMode::empty_body()))
+                            {
+                                Ok(raw) => {
+                                    ExecuteEvent::Dispatched(Ok(Response::new(raw, resp_uri)))
+                                }
+                                Err(_) => ExecuteEvent::Dispatched(Err(AioductError::Timeout)),
+                            }
+                        }
+                        Some(FuzzHopResponse::TransportTimeout) => {
+                            ExecuteEvent::Dispatched(Err(AioductError::Timeout))
+                        }
+                        Some(FuzzHopResponse::TransportIoReset) => {
+                            ExecuteEvent::Dispatched(Err(AioductError::Io(io::Error::new(
+                                io::ErrorKind::ConnectionReset,
+                                "fuzz reset",
+                            ))))
+                        }
+                        None => {
+                            let resp_uri = prepared.request.uri().clone();
+                            match http::Response::builder()
+                                .status(StatusCode::OK)
+                                .body(ResponseBody::<SendMode>::from_boxed(SendMode::empty_body()))
+                            {
+                                Ok(raw) => {
+                                    ExecuteEvent::Dispatched(Ok(Response::new(raw, resp_uri)))
+                                }
+                                Err(_) => ExecuteEvent::Dispatched(Err(AioductError::Timeout)),
+                            }
+                        }
+                    };
+                }
+                ExecuteAction::DiscardBody(_) => {
+                    event = if cfg.discard_fails {
+                        ExecuteEvent::BodyDiscarded(Err(AioductError::Timeout))
+                    } else {
+                        ExecuteEvent::BodyDiscarded(Ok(0))
+                    };
+                }
+                ExecuteAction::Finish { .. } => {
+                    finished = true;
+                    break;
+                }
+            }
+        }
+
+        assert!(
+            finished,
+            "ExecuteMachine failed to terminate within 32 steps"
+        );
+    }
+
+    pub fn check_replay_policy_and_budget_invariants(
+        method: Method,
+        body_spec: FuzzBodySpec,
+        max_retries: u32,
+        budget_tokens: u32,
+        submit_coalesced_token: bool,
+        version_is_h2: bool,
+    ) {
+        let body = match body_spec {
+            FuzzBodySpec::Empty => BodyReplayability::Empty,
+            FuzzBodySpec::Buffered => BodyReplayability::Replayable,
+            FuzzBodySpec::StreamingOneShot => BodyReplayability::OneShot,
+        };
+        let policy = RequestReplayPolicy::new(&method, body);
+        assert!(
+            policy.permits(ReplayReason::ExactRequestRecovered),
+            "ExactRequestRecovered must always be permitted"
+        );
+        if body == BodyReplayability::OneShot {
+            assert!(!policy.permits(ReplayReason::Configured {
+                method_authorized: true,
+            }));
+            assert!(!policy.permits(ReplayReason::AmbiguousTransportFailure));
+            assert!(!policy.permits(ReplayReason::ProvenUnprocessed));
+        } else {
+            assert!(policy.permits(ReplayReason::ProvenUnprocessed));
+            assert_eq!(
+                policy.permits(ReplayReason::AmbiguousTransportFailure),
+                is_idempotent(&method)
+            );
+            assert!(policy.permits(ReplayReason::Configured {
+                method_authorized: true,
+            }));
+            assert!(!policy.permits(ReplayReason::Configured {
+                method_authorized: false,
+            }));
+        }
+
+        // Single-use StaleReplayBudget invariants.
+        let mut stale = StaleReplayBudget::default();
+        let first = stale.claim(policy, ReplayReason::ProvenUnprocessed);
+        assert_eq!(first, body != BodyReplayability::OneShot);
+        if first {
+            assert!(
+                !stale.claim(policy, ReplayReason::AmbiguousTransportFailure),
+                "StaleReplayBudget::claim must succeed at most once"
+            );
+        }
+
+        let mut returned_budget = StaleReplayBudget::default();
+        let ver = if version_is_h2 {
+            Version::HTTP_2
+        } else {
+            Version::HTTP_11
+        };
+        assert!(returned_budget.claim_returned(policy, ver));
+        if version_is_h2 {
+            assert!(
+                !returned_budget.claim_returned(policy, Version::HTTP_2),
+                "H2 claim_returned must succeed at most once"
+            );
+        }
+
+        // FinalizedRequestState snapshot + coalesced 421 take_send_replay & token refund invariant.
+        let cap = budget_tokens.clamp(1, 8);
+        let budget = RetryBudget::new(cap, 0);
+        let mut state = FinalizedRequestState::new(
+            method.clone(),
+            body,
+            max_retries.min(4),
+            Some(budget.clone()),
+        );
+        if let Ok(uri) = "https://example.com/item".parse::<Uri>()
+            && let Ok(req) = http::Request::builder()
+                .method(method.clone())
+                .uri("/item")
+                .body(http_body_util::Full::new(Bytes::new()))
+        {
+            let replay_bytes =
+                (body == BodyReplayability::Replayable).then_some(Bytes::from_static(b"payload"));
+            let snap = FinalizedRequestSnapshot::capture(
+                &req,
+                &uri,
+                None,
+                replay_bytes,
+                body,
+                FinalizedCacheState::new(None, None, HeaderMap::new()),
+                None,
+            );
+            assert_eq!(snap.is_some(), body != BodyReplayability::OneShot);
+            state.record_finalized(method, body, snap);
+            assert_eq!(
+                state.has_replay_snapshot(),
+                body != BodyReplayability::OneShot
+            );
+            if let Some(attempt) = state.try_start_configured_retry() {
+                let after_withdraw = budget.available();
+                state.rejected_alias =
+                    Some((attempt, Arc::new(RejectedAlias::for_test("alt.example"))));
+                let (replay, tok) = state.take_send_replay();
+                assert!(replay.is_some());
+                let Some(token) = tok else {
+                    return;
+                };
+                if submit_coalesced_token {
+                    assert!(token.dispatch.hand_to_hyper());
+                    assert!(!token.dispatch.hand_to_hyper());
+                    drop(token);
+                    assert_eq!(
+                        budget.available(),
+                        after_withdraw,
+                        "submitted CoalescedRetryToken must not refund budget on drop"
+                    );
+                } else {
+                    assert!(token.dispatch.hand_to_hyper());
+                    token.dispatch.returned_intact();
+                    drop(token);
+                    assert_eq!(
+                        budget.available(),
+                        after_withdraw + 1,
+                        "unsubmitted/intact CoalescedRetryToken must refund budget on drop"
+                    );
+                }
+            }
+        }
+    }
+}

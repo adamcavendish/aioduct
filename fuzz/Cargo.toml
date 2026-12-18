@@ -333,3 +333,17 @@ path = "fuzz_targets/fuzz_dns_driver_pool.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_client_execute_machine"
+path = "fuzz_targets/fuzz_client_execute_machine.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_client_dispatch_machine"
+path = "fuzz_targets/fuzz_client_dispatch_machine.rs"
+test = false
+doc = false
+bench = false

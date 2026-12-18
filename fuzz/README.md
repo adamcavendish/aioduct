@@ -269,6 +269,24 @@ scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
   §6.2.1/§7 pipelining and TXID demuxing integrity, cancellation tainting,
   bounded shutdown eviction, single-flight leader-cancel wakeups, and LRU/TTL
   bounds.
+- `fuzz_client_execute_machine`: fuzzes internal Sans-IO
+  `aioduct::client::execute_machine` (`ExecuteMachine`) and
+  `aioduct::client::replay` (`FinalizedRequestState`, `StaleReplayBudget`,
+  `RequestReplayPolicy`, `CoalescedRetryToken`) with arbitrary multi-hop
+  redirects, cache hits/304 revalidations/`stale-if-error`, Digest 401
+  challenges, cookies, HSTS, and `https_only` configurations verifying bounded
+  termination, cleartext rejection under `https_only`, cross-origin credential
+  and sensitive-header stripping, `OneShot` non-replayability, single-use stale
+  replay budgets, and coalesced retry token refund parity.
+- `fuzz_client_dispatch_machine`: fuzzes internal Sans-IO
+  `aioduct::client::dispatch_machine` (`DispatchRoutePlan`,
+  `DirectConnectMachine`, `classify_pooled_send_result`,
+  `classify_fresh_send_result`, `capture_fresh_replay_head`) with arbitrary
+  URIs, protocol hints, proxy/direct modes, recovery deadlines, adaptive h2c
+  redial faults, and pooled/fresh send outcomes verifying Local/proxied/HTTP
+  HTTP/3 rejection, fail-closed expired recovery deadlines, TLS enforcement on
+  HTTPS origins, zero leaked `H2cProbeCache` probe tokens, and coalesced `421`
+  `RejectedAlias` attachment.
 
 ## Common commands
 

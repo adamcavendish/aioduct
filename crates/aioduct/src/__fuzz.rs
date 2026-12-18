@@ -21,6 +21,23 @@ pub mod cache_policy {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+pub mod client_dispatch_machine {
+    pub use crate::client::dispatch_machine_fuzz_harness::{
+        FuzzDirectStepFault, FuzzDispatchBody, FuzzDispatchProtocolHint, FuzzPooledOutcome,
+        check_dispatch_route_plan, check_send_classification_invariants,
+        run_direct_connect_sequence,
+    };
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub mod client_execute_machine {
+    pub use crate::client::execute_machine_fuzz_harness::{
+        FuzzBodySpec, FuzzCacheSeed, FuzzExecuteConfig, FuzzHopResponse,
+        check_replay_policy_and_budget_invariants, run_execute_machine_sequence,
+    };
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub mod connect_handshake {
     pub use crate::client::connect_handshake_fuzz_harness::{
         MAX_CONNECT_RESPONSE_HEAD, MAX_CONNECT_RESPONSE_HEADERS, parse_connect_response,
