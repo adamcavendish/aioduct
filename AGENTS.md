@@ -10,6 +10,9 @@
 - Before editing code or reviewing a PR, check
   [.agents/defensive-patterns.md](.agents/defensive-patterns.md) for the change
   surface you touch.
+- Before adding, changing, or reviewing error types, foreign-error boundary
+  conversions, or failure-recovery control flow, read
+  [.agents/error-architecture.md](.agents/error-architecture.md).
 - Check vendored RFC texts under `references/rfc/` before fetching external
   RFCs; treat any divergence from a governing RFC as a bug to fix.
 - While in `0.x`, prefer fixing public API shape and contracts cleanly over

@@ -128,10 +128,13 @@ reviewing a PR. For general Rust rules, see the
 
 ## Errors and disabled capabilities
 
-- **Extend `AioductError`; do not invent competing public error enums or
-  `Result` aliases.** Add structured variants on `AioductError` (or payload-only
-  detail enums reachable via `AioductError`), preserving foreign errors via
-  `#[from]` / `#[source]`.
+- **Route every failure through `AioductError` with value-typed payloads.**
+  Extract foreign errors at crate boundaries instead of boxing them into
+  `AioductError::Other` for downstream `downcast_ref`, avoid `Arc` clone
+  wrappers, and separate retry/scheduling control flow into module-private
+  `*Outcome` / `*Disposition` / `*Rejection` types. Check
+  [error-architecture.md](error-architecture.md) for the taxonomy map, boundary
+  conversions, and review checklist.
 - **Fail explicitly when a policy cannot run.** Return
   `AioductError::Unsupported` rather than silently ignoring a configured policy
   because a feature is disabled.

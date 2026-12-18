@@ -114,29 +114,64 @@ and [matching non-exhaustive enums](https://google.github.io/styleguide/rustguid
 
 - **Choose the return type by caller contract.** Return `Option<T>` for
   expected absence when no reason is needed (cache miss, absent header, no
-  proxy) and `Result<T, AioductError>` when the caller must distinguish or
-  recover from failures. Keep protocol outcomes as ordinary values: a `4xx`/`5xx`
-  response is a `Response` unless the caller opts into `error_for_status`, and
-  the end of an SSE or body stream is `None`.
+  proxy), `T` directly when an operation is infallible by construction, and
+  `Result<T, AioductError>` for `aioduct`'s public consumer APIs when callers
+  must distinguish or recover from failures. Low-level `std::io` extension
+  traits (`ConnectorSend`, `ConnectorLocal`, `TlsConnect`, `SocketConfig`,
+  `H3UdpSocketFactory`), `#[doc(hidden)]` fuzz harnesses, and sibling workspace
+  crates keep their own documented error types. Keep protocol outcomes as
+  ordinary values: a `4xx`/`5xx` response is a `Response` unless the caller
+  opts into `error_for_status`, and the end of an SSE or body stream is `None`.
 - **Spell `Result<T, Error>` directly.** Never define or re-export a local
   alias for `Result`.
-- **Use one public entry error type (`AioductError`) with `thiserror`.** Mark
-  it `#[non_exhaustive]` and give variants structured payloads rather than
-  string-only messages. Wrap request context in `AioductError::Context` so
-  callers read `url()` and inspect the underlying failure via `inner()` or a
-  classifier.
-- **Keep subsystem error taxonomies payload-only.** A failure class with a few
-  variants belongs directly on `AioductError`. A subsystem with a large
-  structured taxonomy keeps a detail enum (such as `MessageSignatureError`,
-  `TlsPemBundleError`, or `WasiHostError`) reachable through an `AioductError`
-  variant and accessor, never as a standalone public return type.
-- **Preserve dependency errors via `#[from]` / `#[source]`.** Box only opaque
-  dynamic errors (`Other`, `Tls`, `RemoteAddr`); do not stringify foreign
-  errors at crate boundaries.
+- **Keep `AioductError` value-typed (`Clone + Debug + PartialEq + Eq`).**
+  Every public error type in `aioduct` (`AioductError` and its payload
+  sub-enums) derives `Debug`, `Clone`, `PartialEq`, `Eq`, and
+  `thiserror::Error`, and carries `#[non_exhaustive]`.
+  Represent failures with owned structured payloads rather than string-only
+  messages, opaque catch-alls (`Other`), erased `BoxError` aliases, or `Arc`
+  wrappers added solely to imitate `Clone`; callers avoiding clones borrow
+  `&AioductError`. Use `PartialEq` to keep the taxonomy honest: if two
+  semantically distinct failures match the same variant or kind, refine the
+  structured taxonomy.
+- **Attach request context with a typed `Box<AioductError>`.** Wrap URL and
+  remote-address metadata in `AioductError::Context` around a typed
+  `Box<AioductError>` so `url()`, `inner()`, and classifiers pattern-match
+  directly without runtime downcasting.
+- **Extract foreign errors at crate boundaries.** Convert dependency errors
+  into `aioduct`'s own value-typed payloads where they enter the crate so
+  third-party error types stay out of public error signatures and downstream
+  classifiers never rely on `downcast_ref`.
+- **Keep public subsystem sub-enums rare, self-contained, and payload-only.**
+  Introduce `pub enum <Subsystem>Error` only when a subsystem (1) owns a
+  self-contained domain or RFC boundary, (2) requires 5 or more distinct
+  structured variants (1–4 variant failures live directly on `AioductError`),
+  and (3) stays strictly payload-only—reachable through an `AioductError`
+  variant and accessor, never as a standalone `pub fn` return type—while
+  following the same value-typed contract.
+- **Use the same error hierarchy internally, and separate control-flow
+  outcomes.** Internal fallible functions return `Result<T, AioductError>` (or
+  `Result<T, <PublicSubEnum>>` within a subsystem). Name module-private
+  scheduling, replay, retry, or backpressure results `*Outcome`,
+  `*Disposition`, or `*Rejection`—never `*Error` and never
+  `impl std::error::Error`—embedding `AioductError` when carrying a failure.
+  Only when a foreign trait signature requires `std::error::Error` (such as
+  `h3::quic::StreamErrorIncoming::Unknown` or `std::io::Write` inside
+  decompression), keep a minimal file-private adapter marker and convert it to
+  a structured `AioductError` before leaving that file.
+- **Use `thiserror` across non-test workspace crates.** Derive
+  `thiserror::Error` in `aioduct`, `aioduct-cli`, `aioduct-dpdk`, and
+  `aioduct-dpdk-net` instead of hand-writing `Display` and `std::error::Error`.
 - **Never panic in library code.** `aioduct` denies `clippy::unwrap_used`,
   `clippy::expect_used`, and `clippy::panic`. Reserve panics strictly for
   violated programmer invariants the type system cannot express (such as
   invalid static builder constants), and document them under `# Panics`.
+
+*Transitional note:* While existing modules converge onto the value-typed
+`AioductError` model, legacy foreign-error and `BoxError` shapes still exist in
+`crates/aioduct/src/error.rs` and adjacent modules. New error types, variants,
+and call sites must follow the value-typed rules above without adding new
+legacy `Other`, `BoxError`, or `downcast_ref` paths.
 
 ```rust
 use crate::error::{AioductError, PoolLimitKind};
