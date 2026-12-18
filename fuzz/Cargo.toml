@@ -284,3 +284,17 @@ path = "fuzz_targets/fuzz_redirect.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_retry_machine"
+path = "fuzz_targets/fuzz_retry_machine.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_proxy_routing_credentials"
+path = "fuzz_targets/fuzz_proxy_routing_credentials.rs"
+test = false
+doc = false
+bench = false

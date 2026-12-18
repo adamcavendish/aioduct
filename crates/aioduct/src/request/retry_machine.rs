@@ -361,6 +361,386 @@ struct AttemptSnapshot {
     recovered_421: bool,
 }
 
+#[cfg(feature = "__fuzz")]
+#[doc(hidden)]
+pub(crate) mod fuzz_harness {
+    use std::cell::Cell;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use bytes::Bytes;
+    use http::header::{HeaderMap, HeaderValue, RETRY_AFTER};
+    use http::{Method, StatusCode, Uri, Version};
+
+    use crate::body::{RequestBody, StreamingBody};
+    use crate::client::{
+        BodyReplayability, FinalizedCacheState, FinalizedRequestSnapshot, PendingResponse,
+    };
+    use crate::error::AioductError;
+    use crate::mode::SendMode;
+    use crate::mode::sealed::Sealed;
+    use crate::observer::ResponseSource;
+    use crate::pool::RejectedAlias;
+    use crate::response::{Response, ResponseBody};
+    use crate::retry::{RetryBudget, RetryConfig, RetryDecision, is_idempotent};
+
+    use super::{RetryBackoff, RetryMachine, RetryStepOutcome};
+
+    thread_local! {
+        static FUZZ_CLOCK: Cell<Option<Instant>> = const { Cell::new(None) };
+    }
+
+    fn fuzz_now() -> Instant {
+        FUZZ_CLOCK.with(|cell| {
+            let current = cell.get().unwrap_or_else(Instant::now);
+            cell.set(Some(current));
+            current
+        })
+    }
+
+    fn reset_clock() {
+        FUZZ_CLOCK.with(|cell| cell.set(Some(Instant::now())));
+    }
+
+    fn advance_clock(delta: Duration) {
+        FUZZ_CLOCK.with(|cell| {
+            let base = cell.get().unwrap_or_else(Instant::now);
+            if let Some(next) = base.checked_add(delta) {
+                cell.set(Some(next));
+            }
+        });
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum FuzzBodyKind {
+        Empty,
+        Buffered,
+        StreamingOneShot,
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum FuzzClassifierMode {
+        UseDefault,
+        AlwaysRetry,
+        NeverRetry,
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum FuzzErrorKind {
+        Timeout,
+        ConnectTimeout,
+        ReadTimeout,
+        WriteTimeout,
+        IoConnectionReset,
+        Tls,
+        InvalidUrl,
+        InvalidHeader,
+        Unsupported,
+    }
+
+    impl FuzzErrorKind {
+        fn into_error(self) -> AioductError {
+            match self {
+                Self::Timeout => AioductError::Timeout,
+                Self::ConnectTimeout => AioductError::ConnectTimeout,
+                Self::ReadTimeout => AioductError::ReadTimeout,
+                Self::WriteTimeout => AioductError::WriteTimeout,
+                Self::IoConnectionReset => AioductError::Io(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "fuzz connection reset",
+                )),
+                Self::Tls => AioductError::Tls(Box::new(std::io::Error::other("fuzz tls"))),
+                Self::InvalidUrl => AioductError::InvalidUrl("fuzz url".into()),
+                Self::InvalidHeader => AioductError::InvalidHeader("fuzz header".into()),
+                Self::Unsupported => AioductError::Unsupported("fuzz unsupported".into()),
+            }
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    pub enum FuzzStepOutcome {
+        Response {
+            status: StatusCode,
+            retry_after: Option<String>,
+            coalesced_421: bool,
+        },
+        Error(FuzzErrorKind),
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct FuzzRetryStep {
+        pub advance_ms: u64,
+        pub record_snapshot: bool,
+        pub outcome: FuzzStepOutcome,
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_retry_machine_sequence(
+        method: Method,
+        body_kind: FuzzBodyKind,
+        max_retries: u32,
+        initial_backoff_ms: u64,
+        max_backoff_ms: u64,
+        backoff_multiplier: f64,
+        retry_on_status: bool,
+        use_budget: bool,
+        budget_max_tokens: u32,
+        budget_deposit: u32,
+        classifier_mode: FuzzClassifierMode,
+        connect_timeout_ms: Option<u64>,
+        timeout_ms: Option<u64>,
+        first_attempt: u32,
+        track_part_attempt: bool,
+        steps: &[FuzzRetryStep],
+    ) {
+        reset_clock();
+
+        let max_retries = max_retries.min(8);
+        let first_attempt = first_attempt.min(4);
+        let multiplier = if backoff_multiplier.is_finite() && backoff_multiplier >= 0.0 {
+            backoff_multiplier.min(8.0)
+        } else {
+            2.0
+        };
+
+        let mut config = RetryConfig::default()
+            .max_retries(max_retries)
+            .initial_backoff(Duration::from_millis(initial_backoff_ms.min(60_000)))
+            .max_backoff(Duration::from_millis(max_backoff_ms.min(120_000)))
+            .backoff_multiplier(multiplier)
+            .retry_on_status(retry_on_status);
+        if use_budget {
+            let budget = RetryBudget::new(budget_max_tokens.clamp(1, 16), budget_deposit.min(4));
+            config = config.budget(budget);
+        }
+        match classifier_mode {
+            FuzzClassifierMode::UseDefault => {}
+            FuzzClassifierMode::AlwaysRetry => {
+                config = config.classify(|_| RetryDecision::Retry);
+            }
+            FuzzClassifierMode::NeverRetry => {
+                config = config.classify(|_| RetryDecision::DoNotRetry);
+            }
+        }
+
+        let body = match body_kind {
+            FuzzBodyKind::Empty => None,
+            FuzzBodyKind::Buffered => Some(RequestBody::Buffered(Bytes::from_static(b"fuzz-body"))),
+            FuzzBodyKind::StreamingOneShot => Some(RequestBody::Streaming(
+                StreamingBody::<SendMode>::new(http_body_util::Empty::<Bytes>::new()),
+            )),
+        };
+        let replayability = match body_kind {
+            FuzzBodyKind::Empty => BodyReplayability::Empty,
+            FuzzBodyKind::Buffered => BodyReplayability::Replayable,
+            FuzzBodyKind::StreamingOneShot => BodyReplayability::OneShot,
+        };
+
+        let mut machine = RetryMachine::<SendMode>::with_clock(
+            fuzz_now,
+            &method,
+            body,
+            config,
+            connect_timeout_ms.map(|ms| Duration::from_millis(ms.min(60_000))),
+            timeout_ms.map(|ms| Duration::from_millis(ms.min(60_000))),
+            first_attempt,
+        );
+
+        let mut part_attempt_val = first_attempt;
+        let mut last_part_attempt = first_attempt;
+        let mut attempts_executed: u32 = 0;
+        let mut recovered_421_count: u32 = 0;
+        let max_total_attempts = max_retries.saturating_add(2);
+
+        for step in steps.iter().take(16) {
+            match machine.next_backoff() {
+                RetryBackoff::None => {
+                    assert_eq!(
+                        attempts_executed, 0,
+                        "RetryBackoff::None only on first attempt"
+                    );
+                }
+                RetryBackoff::Sleep(delay) => {
+                    assert!(
+                        attempts_executed > 0,
+                        "backoff sleep must not precede initial attempt"
+                    );
+                    advance_clock(delay.min(Duration::from_secs(120)));
+                }
+                RetryBackoff::DeadlineExceeded {
+                    delay, remaining, ..
+                } => {
+                    assert!(
+                        delay >= remaining,
+                        "DeadlineExceeded requires delay ({delay:?}) >= remaining ({remaining:?})"
+                    );
+                    break;
+                }
+            }
+
+            let Ok(attempt) = machine.begin_attempt() else {
+                break;
+            };
+            attempts_executed = attempts_executed.saturating_add(1);
+            assert!(
+                attempts_executed <= max_total_attempts,
+                "retry machine exceeded max_retries bound: executed {attempts_executed}, max_retries {max_retries}"
+            );
+
+            if step.record_snapshot
+                && let Ok(uri) = "https://example.com/resource".parse::<Uri>()
+                && let Ok(req) = http::Request::builder()
+                    .method(method.clone())
+                    .uri("/resource")
+                    .version(Version::HTTP_11)
+                    .body(http_body_util::Full::new(Bytes::new()))
+            {
+                let replay_body = (replayability == BodyReplayability::Replayable)
+                    .then_some(Bytes::from_static(b"fuzz-body"));
+                if let Some(snapshot) = FinalizedRequestSnapshot::capture(
+                    &req,
+                    &uri,
+                    None,
+                    replay_body,
+                    replayability,
+                    FinalizedCacheState::new(None, None, HeaderMap::new()),
+                    None,
+                ) {
+                    let mut state = machine
+                        .finalized_request()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    state.record_finalized(method.clone(), replayability, Some(snapshot));
+                }
+            }
+
+            advance_clock(Duration::from_millis(step.advance_ms.min(60_000)));
+
+            let result = match &step.outcome {
+                FuzzStepOutcome::Response {
+                    status,
+                    retry_after,
+                    coalesced_421,
+                } => {
+                    let mut builder = http::Response::builder().status(*status);
+                    if let Some(ra) = retry_after
+                        && let Ok(val) = HeaderValue::from_str(ra)
+                    {
+                        builder = builder.header(RETRY_AFTER, val);
+                    }
+                    let Ok(mut raw) =
+                        builder.body(ResponseBody::<SendMode>::from_boxed(SendMode::empty_body()))
+                    else {
+                        break;
+                    };
+                    if *coalesced_421 && *status == StatusCode::MISDIRECTED_REQUEST {
+                        raw.extensions_mut()
+                            .insert(Arc::new(RejectedAlias::for_test("alt.example")));
+                    }
+                    Ok(PendingResponse::ready(
+                        Response::new(raw, Uri::from_static("https://example.com/resource")),
+                        ResponseSource::Transport,
+                    ))
+                }
+                FuzzStepOutcome::Error(kind) => Err(kind.into_error()),
+            };
+
+            let had_snapshot = machine
+                .finalized_request()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .has_replay_snapshot();
+
+            let outcome = machine.on_attempt_result(
+                attempt.active,
+                result,
+                track_part_attempt.then_some(&mut part_attempt_val),
+            );
+
+            if track_part_attempt {
+                assert!(
+                    part_attempt_val >= last_part_attempt,
+                    "part_attempt regressed from {last_part_attempt} to {part_attempt_val}"
+                );
+                last_part_attempt = part_attempt_val;
+            }
+
+            match outcome {
+                RetryStepOutcome::ReturnResponse(_) | RetryStepOutcome::ReturnError(_) => break,
+                RetryStepOutcome::RetryResponse { coalesced_421, .. } => {
+                    assert!(
+                        had_snapshot,
+                        "configured retry must never proceed without a finalized replay snapshot"
+                    );
+                    assert_ne!(
+                        body_kind,
+                        FuzzBodyKind::StreamingOneShot,
+                        "configured retry must never retry a one-shot streaming body"
+                    );
+                    assert_ne!(
+                        classifier_mode,
+                        FuzzClassifierMode::NeverRetry,
+                        "NeverRetry classifier must never authorize RetryResponse"
+                    );
+                    if classifier_mode == FuzzClassifierMode::UseDefault && !coalesced_421 {
+                        assert!(
+                            is_idempotent(&method),
+                            "default retry must not retry non-idempotent {method} without coalesced 421"
+                        );
+                    }
+                    if coalesced_421 {
+                        recovered_421_count = recovered_421_count.saturating_add(1);
+                        assert!(
+                            recovered_421_count <= 1,
+                            "coalesced 421 recovery must happen at most once"
+                        );
+                    }
+                    let pending = machine
+                        .finalized_request()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take_pending_replay();
+                    assert!(
+                        pending.is_some(),
+                        "RetryResponse must queue a pending replay snapshot"
+                    );
+                }
+                RetryStepOutcome::RetryError(_) => {
+                    assert!(
+                        had_snapshot,
+                        "configured error retry must never proceed without a finalized replay snapshot"
+                    );
+                    assert_ne!(
+                        body_kind,
+                        FuzzBodyKind::StreamingOneShot,
+                        "configured error retry must never retry a one-shot streaming body"
+                    );
+                    assert_ne!(
+                        classifier_mode,
+                        FuzzClassifierMode::NeverRetry,
+                        "NeverRetry classifier must never authorize RetryError"
+                    );
+                    if classifier_mode == FuzzClassifierMode::UseDefault {
+                        assert!(
+                            is_idempotent(&method),
+                            "default error retry must not retry non-idempotent {method}"
+                        );
+                    }
+                    let pending = machine
+                        .finalized_request()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take_pending_replay();
+                    assert!(
+                        pending.is_some(),
+                        "RetryError must queue a pending replay snapshot"
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 pub(super) mod tests {
     use bytes::Bytes;

@@ -290,7 +290,7 @@ impl PoolOrigin {
             && host.is_none_or(|name| name.eq_ignore_ascii_case(&self.host_str()))
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "__fuzz"))]
     pub(super) fn from_parts(scheme: Scheme, host: &str, port: Option<u16>) -> Self {
         Self {
             scheme,

@@ -169,6 +169,18 @@ pub mod problem {
     pub use crate::problem::fuzz_harness::{is_problem_json_content_type, parse_problem_details};
 }
 
+pub mod proxy_credential {
+    pub use crate::proxy_credential::fuzz_harness::{
+        basic_auth_header_value, check_basic_auth_invariants, encode_basic_credentials,
+        validate_basic_credentials,
+    };
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub mod proxy_routing {
+    pub use crate::proxy::fuzz_harness::{FuzzProxyProtocolHint, check_proxy_url_and_routing};
+}
+
 pub mod redirect {
     pub use crate::redirect::fuzz_harness::{
         referer_header_value, resolve_redirect, same_origin, strip_cross_origin_headers,
@@ -184,6 +196,14 @@ pub mod response_charset {
 
 pub mod retry_after {
     pub use crate::retry::fuzz_harness::{parse_retry_after, parse_retry_after_at};
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub mod retry_machine {
+    pub use crate::request::retry_machine::fuzz_harness::{
+        FuzzBodyKind, FuzzClassifierMode, FuzzErrorKind, FuzzRetryStep, FuzzStepOutcome,
+        run_retry_machine_sequence,
+    };
 }
 
 #[cfg(not(target_arch = "wasm32"))]

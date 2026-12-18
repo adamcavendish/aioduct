@@ -9,7 +9,7 @@ use std::iter::once;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-#[cfg(any(test, feature = "__bench"))]
+#[cfg(any(test, feature = "__bench", feature = "__fuzz"))]
 use http::uri::Scheme;
 #[cfg(feature = "rustls")]
 use rustls::pki_types::CertificateDer;
@@ -35,7 +35,7 @@ pub(crate) struct RejectedAlias {
     origin: PoolOrigin,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "__fuzz"))]
 impl RejectedAlias {
     pub(crate) fn for_test(host: &str) -> Self {
         Self {

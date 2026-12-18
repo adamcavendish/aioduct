@@ -22,5 +22,134 @@ pub(crate) use dispatch_route::{ProxyDestination, ProxyDispatchRoute};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use establishment_plan::{ProxyEndpoint, ProxyEstablishmentPlan, ProxyHopPlan};
 
+#[cfg(all(feature = "__fuzz", not(target_arch = "wasm32")))]
+#[doc(hidden)]
+pub(crate) mod fuzz_harness {
+    use http::Uri;
+
+    use crate::pool::ProtocolHint;
+
+    use super::{
+        NoProxy, ProxyChain, ProxyConfig, ProxyDestination, ProxyDispatchRoute, ProxySettings,
+    };
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum FuzzProxyProtocolHint {
+        Auto,
+        AutoHttp1,
+        Http1,
+        Http2,
+        H2c,
+        AdaptiveH2c,
+        Http3,
+    }
+
+    impl From<FuzzProxyProtocolHint> for ProtocolHint {
+        fn from(value: FuzzProxyProtocolHint) -> Self {
+            match value {
+                FuzzProxyProtocolHint::Auto => Self::Auto,
+                FuzzProxyProtocolHint::AutoHttp1 => Self::AutoHttp1,
+                FuzzProxyProtocolHint::Http1 => Self::Http1,
+                FuzzProxyProtocolHint::Http2 => Self::Http2,
+                FuzzProxyProtocolHint::H2c => Self::H2c,
+                FuzzProxyProtocolHint::AdaptiveH2c => Self::AdaptiveH2c,
+                FuzzProxyProtocolHint::Http3 => Self::Http3,
+            }
+        }
+    }
+
+    /// Exercise proxy URL parsing, redaction, route identity, and establishment planning.
+    pub fn check_proxy_url_and_routing(
+        raw_proxy_url: &str,
+        dest_uri: &Uri,
+        no_proxy_rules: Option<&str>,
+        protocol_hint: FuzzProxyProtocolHint,
+        cached_h2c: Option<bool>,
+    ) {
+        let _ = ProxyConfig::http(raw_proxy_url);
+        let _ = ProxyConfig::https(raw_proxy_url);
+        let _ = ProxyConfig::socks4(raw_proxy_url);
+        let _ = ProxyConfig::socks5(raw_proxy_url);
+        let _ = ProxyConfig::socks5h(raw_proxy_url);
+
+        let dest_res = ProxyDestination::from_uri(dest_uri);
+        if dest_uri
+            .authority()
+            .is_some_and(|a| a.as_str().contains('@'))
+        {
+            assert!(
+                dest_res.is_err(),
+                "ProxyDestination::from_uri accepted userinfo in {dest_uri}"
+            );
+        }
+
+        let Ok(proxy) = ProxyConfig::try_detect_from_url(raw_proxy_url) else {
+            return;
+        };
+
+        // Debug representation must never leak explicit proxy passwords.
+        let debug_str = format!("{proxy:?}");
+        if let Some(ref auth) = proxy.auth
+            && auth.password.len() >= 8
+            && !proxy
+                .uri
+                .authority()
+                .is_some_and(|a| a.host().contains(&auth.password))
+        {
+            assert!(
+                !debug_str.contains(&auth.password),
+                "ProxyConfig Debug leaked password: {debug_str}"
+            );
+        }
+
+        // Route identity reflexivity and credential isolation.
+        let id_a = proxy.route_identity();
+        let id_b = proxy.route_identity();
+        assert_eq!(id_a, id_b, "ProxyRouteIdentity must be reflexive");
+        let other_auth = proxy.clone().basic_auth("other-user-x", "other-pass-y");
+        let other_id = other_auth.route_identity();
+        if proxy
+            .auth
+            .as_ref()
+            .map(|a| (&a.username[..], &a.password[..]))
+            != Some(("other-user-x", "other-pass-y"))
+        {
+            assert_ne!(
+                id_a, other_id,
+                "distinct proxy credentials must produce distinct ProxyRouteIdentity"
+            );
+        }
+
+        // Exercise single-proxy settings routing and establishment plan.
+        let mut settings = ProxySettings::all(proxy.clone());
+        if let Some(rules) = no_proxy_rules {
+            settings = settings.no_proxy(NoProxy::new(rules));
+        }
+        let hint: ProtocolHint = protocol_hint.into();
+        if let Ok(route) =
+            ProxyDispatchRoute::resolve(dest_uri, None, Some(&settings), hint, cached_h2c)
+        {
+            if route.is_proxied() && hint == ProtocolHint::AdaptiveH2c && cached_h2c.is_none() {
+                assert_eq!(
+                    route.protocol_hint(),
+                    ProtocolHint::Auto,
+                    "proxied AdaptiveH2c without cached h2c must downgrade to Auto"
+                );
+            }
+            let _ = route.pool_identity();
+            let _ = route.establishment_plan_with_protocol(route.protocol_hint());
+        }
+
+        // Exercise 2-hop ProxyChain routing and establishment plan.
+        let chain = ProxyChain::new(vec![proxy.clone(), proxy]);
+        if let Ok(route) =
+            ProxyDispatchRoute::resolve(dest_uri, Some(&chain), Some(&settings), hint, cached_h2c)
+        {
+            let _ = route.pool_identity();
+            let _ = route.establishment_plan_with_protocol(route.protocol_hint());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;

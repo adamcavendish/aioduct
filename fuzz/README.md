@@ -220,6 +220,21 @@ scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
   isolation, http/https scheme restriction, userinfo rejection, fragment
   inheritance, `Referer` sanitization, and cross-origin credential/sensitive
   header stripping.
+- `fuzz_retry_machine`: fuzzes internal Sans-IO `aioduct::request::retry_machine`
+  (RFC 9110 §§9.2.2, 10.2.3, 15.5.20) under a deterministic virtual clock with
+  arbitrary multi-attempt sequences verifying `max_retries` bounds, idempotency
+  and `BodyReplayability::OneShot` safety, `Retry-After` and exponential
+  backoff, `RetryBudget` accounting, single-shot coalesced `421 Misdirected
+  Request` recovery with inherited deadline fail-closed behavior, and monotonic
+  `part_attempt` tracking.
+- `fuzz_proxy_routing_credentials`: fuzzes internal `aioduct::proxy_credential`
+  (RFC 7617) and `aioduct::proxy` (`ProxyConfig`, `ProxyChain`, `ProxySettings`,
+  `ProxyDispatchRoute`, `ProxyEstablishmentPlan`) with raw and structure-aware
+  credentials, proxy URLs, `NoProxy` rules, and destination URIs verifying
+  Basic auth colon/CTL rejection, Base64 round-trips, `HeaderValue` sensitivity
+  and error redaction, `Debug` password redaction, `ProxyRouteIdentity`
+  credential isolation, destination userinfo rejection, and `AdaptiveH2c`
+  downgrade invariants.
 
 ## Common commands
 
