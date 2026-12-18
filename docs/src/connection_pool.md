@@ -78,6 +78,9 @@ connection limit. A QUIC connection draining after withdrawal still counts
 toward the QUIC limit until disposal. A request falling back to TCP competes
 for capacity on the TCP route.
 
+- A [configured retry](retry.md#endpoint-selection-on-retry) prefers an
+  untried address among peers that can serve the request. It follows the
+  same FIFO order, connection limits and stream limits as other requests.
 - The default allows one reusable HTTP/2 connection per address.
   `pool_http2_expand_to(n)` applies separately to each address.
   `pool_max_connections_per_key(n)` still caps the whole route, including

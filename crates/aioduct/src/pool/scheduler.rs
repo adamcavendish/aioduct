@@ -36,7 +36,7 @@ pub(super) use cache::{CacheCheckout, CacheMetadata, CachePolicy, CheckinResult,
 pub(super) use membership::Recovery;
 pub(in crate::pool) use membership::{Balance, PoolMember};
 use membership::{Candidates, DialOutcome, Eligibility, Failure, FailureSource};
-pub(crate) use membership::{MemberPublisher, RecoveryPeers, TriedMembers};
+pub(crate) use membership::{MemberPublisher, RecoveryPeers, RetryPeers, TriedMembers};
 pub(super) use tcp::H1Offer;
 pub(crate) use tcp::{BalancedDial, DialCandidates};
 

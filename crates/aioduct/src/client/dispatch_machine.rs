@@ -43,7 +43,7 @@ pub(super) struct DispatchRouteInput<'a> {
     pub(super) protocol_hint: ProtocolHint,
     pub(super) force_addr: Option<SocketAddr>,
     pub(super) body_replayability: BodyReplayability,
-    pub(super) budget: &'a StaleReplayBudget,
+    pub(super) budget: &'a StaleReplayBudget<'a>,
     pub(super) timeouts: AttemptTimeouts,
     pub(super) first_byte_timeout: Option<&'a FirstByte>,
     pub(super) mode: DispatchMode,

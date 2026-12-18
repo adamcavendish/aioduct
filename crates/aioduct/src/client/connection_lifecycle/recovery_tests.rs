@@ -589,6 +589,7 @@ async fn exact_h1_recovery_dispatches_one_shot_body_fresh_once() {
             false,
             BodyReplayability::OneShot,
             Some(&attempt_observer),
+            None,
         )
         .await
         .unwrap();

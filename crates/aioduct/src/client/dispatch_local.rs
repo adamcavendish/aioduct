@@ -29,7 +29,7 @@ use crate::observer::{
     AttemptObserver, ConnectionAcquisitionPhase, ConnectionEstablishmentPhase, Observer,
     PhaseSkipReason,
 };
-use crate::pool::{PooledConnection, ProtocolHint, TcpAdmission};
+use crate::pool::{PooledConnection, ProtocolHint, RetryPeers, TcpAdmission};
 use crate::response::{Response, ResponseBody};
 use crate::runtime::{ConnectorLocal, RuntimeLocal};
 use crate::timeout::{FirstByte, UploadProgress};
@@ -61,6 +61,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> HttpEngineLocal<R,
         sign_stale_retries: bool,
         body_replayability: BodyReplayability,
         attempt_observer: Option<&AttemptObserver>,
+        retry_peers: Option<&mut RetryPeers>,
     ) -> Result<Response<ResponseBody<LocalMode>>, AioductError> {
         HttpEngineCore::<BoxBodyLocal>::start_observed_attempt(&mut request, original_uri);
         request = observe_request_source(request, attempt_observer);
@@ -72,7 +73,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> HttpEngineLocal<R,
             }
         }
 
-        let mut budget = StaleReplayBudget::default();
+        let mut budget = StaleReplayBudget::for_dispatch(retry_peers);
         loop {
             let outcome = self
                 .dispatch_request_local(
@@ -162,7 +163,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> HttpEngineLocal<R,
         sign_stale_retries: bool,
         body_replayability: BodyReplayability,
         attempt_observer: Option<&AttemptObserver>,
-        budget: &mut StaleReplayBudget,
+        budget: &mut StaleReplayBudget<'_>,
     ) -> Result<DispatchOutcome<BoxBodyLocal, LocalMode>, AioductError> {
         let fresh_connection_required = request
             .extensions()
@@ -282,6 +283,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> HttpEngineLocal<R,
             let req_body_empty = request.body().is_end_stream();
             observe_connection_acquired(&conn, attempt_observer);
             recovery.check()?;
+            budget.sending(&conn);
             let send_result = Self::try_send_on_pooled_connection_with_first_byte_timeout(
                 &mut conn,
                 request,
@@ -506,6 +508,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> HttpEngineLocal<R,
         let req_body_empty = request.body().is_end_stream();
         observe_connection_acquired(&pooled, attempt_observer);
         recovery.check()?;
+        budget.sending(&pooled);
         let saved_request = capture_fresh_replay_head(&pooled, &request, budget, replay_policy);
         let result = Self::send_on_connection_with_first_byte_timeout(
             &mut pooled,

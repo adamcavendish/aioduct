@@ -8,7 +8,7 @@ use http::{HeaderMap, Method, Uri};
 use http_body::Body;
 
 use super::request_replay::ReplayableRequestHead;
-use crate::pool::RecoveryPeers;
+use crate::pool::{PooledConnection, RecoveryPeers, RetryPeers};
 
 /// Whether the bytes in a request body can be reproduced for another dispatch.
 ///
@@ -567,13 +567,33 @@ pub(crate) struct RequestReplayPolicy {
 /// Dispatch has several pooled and fresh-connection branches. Claiming one
 /// shared budget keeps all of them subject to the same one-replay invariant.
 #[derive(Debug, Default)]
-pub(crate) struct StaleReplayBudget {
+pub(crate) struct StaleReplayBudget<'a> {
+    configured: Option<&'a mut RetryPeers>,
     pub(super) peers: RecoveryPeers,
     reason: Option<ReplayReason>,
     h2_request_returned: bool,
 }
 
-impl StaleReplayBudget {
+impl<'a> StaleReplayBudget<'a> {
+    pub(super) fn for_dispatch(configured: Option<&'a mut RetryPeers>) -> Self {
+        Self {
+            peers: configured
+                .as_deref()
+                .map(RetryPeers::previous)
+                .unwrap_or_default(),
+            configured,
+            ..Self::default()
+        }
+    }
+
+    /// Record the actual sender before awaiting I/O. An outer timeout can
+    /// cancel this dispatch without returning a response or an address.
+    pub(super) fn sending<B>(&mut self, conn: &PooledConnection<B>) {
+        if let Some(configured) = self.configured.as_deref_mut() {
+            configured.sending(conn, &mut self.peers);
+        }
+    }
+
     pub(super) fn reason(&self) -> Option<ReplayReason> {
         self.reason
     }

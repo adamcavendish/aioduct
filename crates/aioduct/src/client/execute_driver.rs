@@ -11,7 +11,7 @@ use crate::observer::{
     AttemptObserver, CleanupState, Observer, RequestAttemptCounter, ResponseDisposition,
     ResponseInfo, ResponseSource,
 };
-use crate::pool::ProtocolHint;
+use crate::pool::{ProtocolHint, RetryPeers};
 use crate::response::{Response, ResponseBody};
 use crate::runtime::{ConnectorLocal, ConnectorSend, RuntimeCompletion, RuntimeLocal, RuntimePoll};
 use crate::timeout::WriteTimeoutBody;
@@ -135,6 +135,7 @@ fn emit_finish_observation<M: ExecutionMode>(
 
 pub(crate) struct SingleDispatchContext<'a> {
     current_uri: &'a Uri,
+    retry_peers: Option<&'a mut RetryPeers>,
     protocol_hint: ProtocolHint,
     replay_bytes_for_stale: Option<Bytes>,
     timeouts: AttemptTimeouts,
@@ -179,6 +180,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> ExecuteDriverMode<R, C, O> f
             /* sign_stale_retries */ true,
             context.body_replayability,
             context.attempt_observer,
+            context.retry_peers,
         )
     }
 }
@@ -206,6 +208,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> ExecuteDriverMode<
             /* sign_stale_retries */ true,
             context.body_replayability,
             context.attempt_observer,
+            context.retry_peers,
         )
     }
 }
@@ -246,11 +249,13 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
                     let mut request =
                         request.map(|body| box_prepared_body::<R, M>(body, write_timeout));
                     attach_attempt_extensions(&mut request, counter, attempt_observer);
+                    let (current_uri, retry_peers) = machine.dispatch_target();
                     let result = M::dispatch_single(
                         self,
                         request,
                         SingleDispatchContext {
-                            current_uri: machine.current_uri(),
+                            current_uri,
+                            retry_peers,
                             protocol_hint,
                             replay_bytes_for_stale,
                             timeouts,
@@ -1181,6 +1186,7 @@ mod tests {
             automatic_content_digest: false,
             original_fragment: None,
             finalized_request: None,
+            retry_peers: None,
         }
     }
 
@@ -1204,6 +1210,7 @@ mod tests {
                 request,
                 SingleDispatchContext {
                     current_uri,
+                    retry_peers: None,
                     protocol_hint: ProtocolHint::Http1,
                     replay_bytes_for_stale: None,
                     timeouts: AttemptTimeouts::default(),
@@ -1230,6 +1237,7 @@ mod tests {
                 request,
                 SingleDispatchContext {
                     current_uri,
+                    retry_peers: None,
                     protocol_hint: ProtocolHint::Http1,
                     replay_bytes_for_stale: None,
                     timeouts: AttemptTimeouts::default(),
