@@ -858,3 +858,69 @@ async fn cache_304_revalidation_stores_cookies() {
         "cookie set during 304 revalidation should be stored and sent, got: {body}"
     );
 }
+
+#[tokio::test]
+async fn tokio_cache_expiration_and_age_follow_paused_tokio_clock() {
+    let hits = Arc::new(AtomicU32::new(0));
+    let hits_srv = hits.clone();
+    let (addr, _counter) = h1_server_with(move |req| {
+        let hits = hits_srv.clone();
+        async move {
+            let n = hits.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                Ok(Response::builder()
+                    .status(200)
+                    .header("cache-control", "max-age=60")
+                    .header("etag", "\"v1\"")
+                    .body(Full::new(Bytes::from("cached-on-tokio-clock")))
+                    .unwrap())
+            } else {
+                let inm = req
+                    .headers()
+                    .get("if-none-match")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                assert_eq!(inm, "\"v1\"");
+                Ok(Response::builder()
+                    .status(304)
+                    .header("cache-control", "max-age=60")
+                    .header("etag", "\"v1\"")
+                    .body(Full::new(Bytes::new()))
+                    .unwrap())
+            }
+        }
+    })
+    .await;
+
+    let cache = aioduct::HttpCache::new();
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
+        .cache(cache)
+        .build()
+        .unwrap();
+    let url = format!("http://{addr}/paused-clock");
+
+    // 1. Populate cache on TokioRuntime's clock.
+    let first = client.get(&url).unwrap().send().await.unwrap();
+    assert_eq!(first.text().await.unwrap(), "cached-on-tokio-clock");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // 2. Advance Tokio's paused clock by 25s: entry stays fresh with Age >= 25.
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(25)).await;
+    let second = client.get(&url).unwrap().send().await.unwrap();
+    let age_secs: u64 = second.headers()["age"].to_str().unwrap().parse().unwrap();
+    assert!(
+        (25..=27).contains(&age_secs),
+        "expected Age ~25s from paused Tokio clock, got {age_secs}s"
+    );
+    assert_eq!(second.text().await.unwrap(), "cached-on-tokio-clock");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // 3. Advance past max-age=60 (total 65s) and resume for network revalidation.
+    tokio::time::advance(std::time::Duration::from_secs(40)).await;
+    tokio::time::resume();
+    let third = client.get(&url).unwrap().send().await.unwrap();
+    assert_eq!(third.status(), http::StatusCode::OK);
+    assert_eq!(third.text().await.unwrap(), "cached-on-tokio-clock");
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+}

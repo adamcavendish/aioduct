@@ -278,7 +278,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineBuilder<R, C, O, S
                 digest_auth: self.digest_auth,
                 message_signature: self.message_signature,
                 automatic_content_digest: self.automatic_content_digest,
-                cache: self.cache,
+                cache: self.cache.inspect(|cache| cache.bind_clock::<R>()),
                 hsts: self.hsts.inspect(|store| store.bind_clock::<R>()),
                 h2c_probe_cache: self
                     .h2c_probe_ttl
@@ -433,7 +433,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer>
                 digest_auth: self.digest_auth,
                 message_signature: self.message_signature,
                 automatic_content_digest: self.automatic_content_digest,
-                cache: self.cache,
+                cache: self.cache.inspect(|cache| cache.bind_clock::<R>()),
                 hsts: self.hsts.inspect(|store| store.bind_clock::<R>()),
                 h2c_probe_cache: self
                     .h2c_probe_ttl

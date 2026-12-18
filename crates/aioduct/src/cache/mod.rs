@@ -8,12 +8,15 @@ use http::header::{
 };
 use http::{HeaderMap, Method, StatusCode, Uri};
 
+mod clock;
 #[cfg(feature = "__fuzz")]
 #[doc(hidden)]
 pub(crate) mod fuzz_harness;
 pub(crate) mod headers;
 mod policy;
 mod store;
+
+use clock::{CacheClock, EntryClockMeta};
 
 #[cfg(test)]
 pub(crate) use policy::is_response_cacheable;
@@ -50,6 +53,7 @@ pub struct CacheEntry {
     pub(crate) headers: HeaderMap,
     pub(crate) body: Bytes,
     pub(crate) stored_at: Instant,
+    pub(crate) clock: EntryClockMeta,
     pub(crate) response_date: SystemTime,
     pub(crate) max_age: Option<Duration>,
     pub(crate) etag: Option<String>,
@@ -100,12 +104,14 @@ impl Default for CacheConfig {
 /// in-memory store, or [`HttpCache::with_store`] for a custom backend.
 pub struct HttpCache {
     store: Arc<dyn CacheStore>,
+    clock: CacheClock,
 }
 
 impl Clone for HttpCache {
     fn clone(&self) -> Self {
         Self {
             store: self.store.clone(),
+            clock: self.clock.clone(),
         }
     }
 }
@@ -126,6 +132,7 @@ impl HttpCache {
     pub fn with_config(config: CacheConfig) -> Self {
         Self {
             store: Arc::new(InMemoryCacheStore::new(config.max_entries)),
+            clock: CacheClock::new(),
         }
     }
 
@@ -133,7 +140,21 @@ impl HttpCache {
     pub fn with_store(store: impl CacheStore) -> Self {
         Self {
             store: Arc::new(store),
+            clock: CacheClock::new(),
         }
+    }
+
+    /// Bind this shared cache and all its clones to runtime `R`'s monotonic
+    /// clock so `response_delay`, `resident_time`, `stale-*` windows, and
+    /// generated `Age` headers advance with `R::now`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn bind_clock<R: crate::runtime::RuntimeCompletion>(&self) {
+        self.clock.bind::<R>();
+    }
+
+    /// Sample the monotonic clock currently bound to this cache.
+    pub(crate) fn now(&self) -> Instant {
+        self.clock.now()
     }
 
     /// Clear all cached entries.
@@ -195,25 +216,30 @@ impl HttpCache {
         //# for a target URI and one or more omits the Vary header field, the
         //# cache SHOULD choose the most recent (see Section 4.2.3) stored
         //# response with a valid Vary field value.
-        let entry = entries
-            .into_iter()
-            .enumerate()
-            .filter(|(_, e)| vary_matches(e, request_headers))
-            .max_by(|(idx_a, a), (idx_b, b)| {
-                let has_vary_a = a.headers.contains_key(VARY);
-                let has_vary_b = b.headers.contains_key(VARY);
-                has_vary_a
-                    .cmp(&has_vary_b)
-                    .then_with(|| a.response_date.cmp(&b.response_date))
-                    .then_with(|| a.stored_at.cmp(&b.stored_at))
-                    .then_with(|| idx_a.cmp(idx_b))
-            })
-            .map(|(_, e)| e);
-        let Some(entry) = entry else {
+        let selected = self.clock.with_lookup(|lookup_clock| {
+            entries
+                .into_iter()
+                .enumerate()
+                .filter(|(_, e)| vary_matches(e, request_headers))
+                .map(|(idx, entry)| {
+                    let (captured_at, now, resident_time) =
+                        lookup_clock.measure(entry.stored_at, entry.clock);
+                    (idx, entry, captured_at, now, resident_time)
+                })
+                .max_by(|(idx_a, a, _, _, res_a), (idx_b, b, _, _, res_b)| {
+                    let has_vary_a = a.headers.contains_key(VARY);
+                    let has_vary_b = b.headers.contains_key(VARY);
+                    has_vary_a
+                        .cmp(&has_vary_b)
+                        .then_with(|| a.response_date.cmp(&b.response_date))
+                        .then_with(|| res_b.cmp(res_a))
+                        .then_with(|| idx_a.cmp(idx_b))
+                })
+        });
+        let Some((_, entry, captured_at, now, resident_time)) = selected else {
             return CacheLookup::Miss;
         };
 
-        let captured_at = Instant::now();
         //= references/rfc/rfc9111.txt#section-1.2.2
         //# If a cache receives a delta-seconds value
         //# greater than the greatest integer it can represent, or if any of its
@@ -224,9 +250,7 @@ impl HttpCache {
         //= references/rfc/rfc9111.txt#section-4.2.3
         //# resident_time = now - response_time;
         //# current_age = corrected_initial_age + resident_time;
-        let age = entry
-            .initial_age
-            .saturating_add(captured_at.saturating_duration_since(entry.stored_at));
+        let age = entry.initial_age.saturating_add(resident_time);
         let staleness = entry.staleness(age);
         //= references/rfc/rfc9111.txt#section-5.2.2.4
         //# The no-cache response directive, in its unqualified form (without an
@@ -246,6 +270,7 @@ impl HttpCache {
         let cached = CachedResponse {
             age,
             captured_at,
+            now,
             staleness: staleness.unwrap_or_default(),
             status: entry.status,
             headers: entry.headers,
@@ -282,7 +307,7 @@ impl HttpCache {
             headers,
             body,
             request_headers,
-            Instant::now(),
+            self.now(),
         );
     }
 
@@ -301,7 +326,7 @@ impl HttpCache {
             return;
         }
 
-        let stored_at = Instant::now();
+        let (stored_at, entry_clock) = self.clock.capture_store();
         let response_delay = stored_at.saturating_duration_since(request_time);
         let sanitized_headers = sanitize_stored_headers(headers);
         let Some(entry) = build_cache_entry(
@@ -311,6 +336,7 @@ impl HttpCache {
             body.clone(),
             request_headers,
             stored_at,
+            entry_clock,
             SystemTime::now(),
             response_delay,
         ) else {
@@ -335,7 +361,7 @@ impl HttpCache {
             cached,
             not_modified_headers,
             request_headers,
-            Instant::now(),
+            self.now(),
         )
     }
 
@@ -357,7 +383,7 @@ impl HttpCache {
         }
 
         let merged_headers = merge_revalidation_headers(&cached.headers, not_modified_headers);
-        let captured_at = Instant::now();
+        let (captured_at, entry_clock) = self.clock.capture_store();
         let response_delay = captured_at.saturating_duration_since(request_time);
         let now = SystemTime::now();
         let directives = parse_cache_control(&merged_headers);
@@ -375,6 +401,7 @@ impl HttpCache {
             body: cached.body.clone(),
             age: initial_age,
             captured_at,
+            now: entry_clock.now_fn(),
             staleness: Duration::ZERO,
         };
 
@@ -386,6 +413,7 @@ impl HttpCache {
                 cached.body,
                 request_headers,
                 captured_at,
+                entry_clock,
                 now,
                 response_delay,
             ) {
@@ -461,6 +489,7 @@ pub(crate) struct CachedResponse {
     pub body: Bytes,
     age: Duration,
     captured_at: Instant,
+    now: fn() -> Instant,
     staleness: Duration,
 }
 
@@ -496,7 +525,8 @@ impl Validators {
 
 impl CachedResponse {
     pub(crate) fn within_stale_window(&self, window: Duration) -> bool {
-        self.staleness.saturating_add(self.captured_at.elapsed()) <= window
+        let elapsed = (self.now)().saturating_duration_since(self.captured_at);
+        self.staleness.saturating_add(elapsed) <= window
     }
 
     //= references/rfc/rfc9111.txt#section-4
@@ -508,7 +538,8 @@ impl CachedResponse {
         self,
         make_body: impl FnOnce(Bytes) -> B,
     ) -> http::Response<B> {
-        let age = self.age.saturating_add(self.captured_at.elapsed());
+        let elapsed = (self.now)().saturating_duration_since(self.captured_at);
+        let age = self.age.saturating_add(elapsed);
         let mut response = http::Response::new(make_body(self.body));
         *response.status_mut() = self.status;
         *response.headers_mut() = self.headers;
@@ -541,6 +572,7 @@ fn build_cache_entry(
     body: Bytes,
     request_headers: &HeaderMap,
     stored_at: Instant,
+    clock: EntryClockMeta,
     now: SystemTime,
     response_delay: Duration,
 ) -> Option<CacheEntry> {
@@ -626,6 +658,7 @@ fn build_cache_entry(
         headers: stored_headers,
         body,
         stored_at,
+        clock,
         response_date,
         max_age,
         etag,

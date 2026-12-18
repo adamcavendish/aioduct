@@ -1482,4 +1482,176 @@ mod tests {
             rt.block_on(run::<FakeLocalRuntime, LocalMode>(forced, make_cache()))
         });
     }
+
+    #[test]
+    fn execute_cache_clock_controls_stale_if_error_expiry_and_age_in_send_and_local_modes() {
+        struct DelayedFailingConnector<R> {
+            delay: Arc<Mutex<Duration>>,
+            dials: Arc<Mutex<Vec<SocketAddr>>>,
+            _rt: std::marker::PhantomData<fn() -> R>,
+        }
+
+        impl<R> Clone for DelayedFailingConnector<R> {
+            fn clone(&self) -> Self {
+                Self {
+                    delay: self.delay.clone(),
+                    dials: self.dials.clone(),
+                    _rt: std::marker::PhantomData,
+                }
+            }
+        }
+
+        impl<R: RuntimeCompletion> DelayedFailingConnector<R> {
+            fn new(delay: Duration) -> Self {
+                Self {
+                    delay: Arc::new(Mutex::new(delay)),
+                    dials: Arc::new(Mutex::new(Vec::new())),
+                    _rt: std::marker::PhantomData,
+                }
+            }
+
+            fn set_delay(&self, delay: Duration) {
+                *self.delay.lock().unwrap() = delay;
+            }
+
+            fn dial_count(&self) -> usize {
+                self.dials.lock().unwrap().len()
+            }
+
+            async fn connect_impl(
+                &self,
+                addr: SocketAddr,
+                lifetime: TransportLifetime,
+            ) -> io::Result<StubStream> {
+                self.dials.lock().unwrap().push(addr);
+                let delay = *self.delay.lock().unwrap();
+                if !delay.is_zero() {
+                    R::sleep(delay).await;
+                }
+                lifetime.finish(Ok(()));
+                Err(io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    "stub delayed refusal",
+                ))
+            }
+        }
+
+        impl<R: RuntimePoll> ConnectorSend for DelayedFailingConnector<R> {
+            type Stream = StubStream;
+
+            async fn connect(
+                &self,
+                addr: SocketAddr,
+                lifetime: TransportLifetime,
+            ) -> io::Result<Self::Stream> {
+                self.connect_impl(addr, lifetime).await
+            }
+        }
+
+        impl<R: RuntimeLocal> ConnectorLocal for DelayedFailingConnector<R> {
+            type Stream = StubStream;
+
+            async fn connect(
+                &self,
+                addr: SocketAddr,
+                lifetime: TransportLifetime,
+            ) -> io::Result<Self::Stream> {
+                self.connect_impl(addr, lifetime).await
+            }
+        }
+
+        let forced: SocketAddr = "192.0.2.56:80".parse().unwrap();
+        let uri_str = "http://example.test/virtual-sie";
+        let make_prepopulated_cache = || {
+            let cache = HttpCache::new();
+            let uri: Uri = uri_str.parse().unwrap();
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                CACHE_CONTROL,
+                "max-age=10, stale-if-error=30".parse().unwrap(),
+            );
+            headers.insert(ETAG, "\"sie-clock-v1\"".parse().unwrap());
+            cache.store(
+                &Method::GET,
+                &uri,
+                StatusCode::OK,
+                &headers,
+                &Bytes::from_static(b"cached-v1"),
+                &HeaderMap::new(),
+            );
+            cache
+        };
+
+        async fn run<R, M>(
+            forced: SocketAddr,
+            uri_str: &str,
+            cache: HttpCache,
+            advance: impl Fn(Duration),
+        ) where
+            R: RuntimeCompletion,
+            M: ExecuteDriverMode<R, DelayedFailingConnector<R>, NoopObserver>
+                + EngineMode<R, DelayedFailingConnector<R>, NoopObserver>,
+        {
+            // Diverge virtual clock far ahead before `build()` binds `cache`.
+            advance(Duration::from_secs(600));
+            let connector = DelayedFailingConnector::<R>::new(Duration::ZERO);
+            let engine = build_test_engine(
+                HttpEngineBuilder::<R, _, _, M>::new(connector.clone()).cache(cache),
+            );
+
+            // 1. Pre-populated entry stays fresh after binding despite +600s offset.
+            let mut input = base_execute_input(uri_str, Some(forced));
+            input.timeouts = AttemptTimeouts::for_runtime::<R>(None, None);
+            let fresh = engine.execute(input, None, None, None).await.unwrap();
+            assert_eq!(fresh.source, ResponseSource::CacheHit);
+            assert_eq!(connector.dial_count(), 0);
+
+            // 2. Advance 15s (5s stale). A 20s delayed dial failure stays within
+            //    the 30s stale-if-error window (5 + 20 = 25s <= 30s) and reports Age=35.
+            advance(Duration::from_secs(15));
+            connector.set_delay(Duration::from_secs(20));
+            let mut within_input = base_execute_input(uri_str, Some(forced));
+            within_input.timeouts = AttemptTimeouts::for_runtime::<R>(None, None);
+            let recovered = engine
+                .execute(within_input, None, None, None)
+                .await
+                .unwrap();
+            assert_eq!(recovered.source, ResponseSource::CacheStaleIfError);
+            assert_eq!(recovered.headers()["age"], "35");
+            assert_eq!(connector.dial_count(), 1);
+
+            // 3. Now at age 35s (25s stale). A 6s delayed dial failure crosses the
+            //    30s stale-if-error window (25 + 6 = 31s > 30s), so fallback is rejected.
+            connector.set_delay(Duration::from_secs(6));
+            let mut expired_input = base_execute_input(uri_str, Some(forced));
+            expired_input.timeouts = AttemptTimeouts::for_runtime::<R>(None, None);
+            let err = engine
+                .execute(expired_input, None, None, None)
+                .await
+                .expect_err("stale-if-error window must expire on virtual clock");
+            assert!(err.is_connect(), "expected connect error, got {err}");
+            assert_eq!(connector.dial_count(), 2);
+        }
+
+        FakeRuntime::enter(|rt| {
+            rt.block_on(run::<FakeRuntime, SendMode>(
+                forced,
+                uri_str,
+                make_prepopulated_cache(),
+                |d| {
+                    rt.advance(d);
+                },
+            ))
+        });
+        FakeLocalRuntime::enter(|rt| {
+            rt.block_on(run::<FakeLocalRuntime, LocalMode>(
+                forced,
+                uri_str,
+                make_prepopulated_cache(),
+                |d| {
+                    rt.advance(d);
+                },
+            ))
+        });
+    }
 }

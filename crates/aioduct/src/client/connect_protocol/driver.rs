@@ -1,7 +1,5 @@
 use std::sync::Arc;
 use std::time::Duration;
-#[cfg(feature = "rustls")]
-use std::time::Instant;
 
 use hyper::client::conn::http1;
 use hyper::rt::{Read, Write};
@@ -359,7 +357,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
         #[cfg(feature = "tracing")]
         tracing::trace!(host = host, "tls.handshake.start");
 
-        let tls_start = Instant::now();
+        let tls_start = R::now();
         let tls_connector = prepare_tls_connector_observed(
             self.core.tls.as_deref(),
             protocol_hint,
@@ -375,7 +373,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                     fail_establishment(observation.as_ref(), AioductError::Tls(Box::new(error)))
                 })?;
 
-        let tls_duration = tls_start.elapsed();
+        let tls_duration = R::now().saturating_duration_since(tls_start);
         on_tls_complete(&tls_stream, tls_duration);
 
         let peer_chain_capture =
@@ -683,7 +681,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> HttpEngineLocal<R,
         #[cfg(feature = "tracing")]
         tracing::trace!(host = host, "tls.handshake.start");
 
-        let tls_start = Instant::now();
+        let tls_start = R::now();
         let tls_connector = prepare_tls_connector_observed(
             self.core.tls.as_deref(),
             protocol_hint,
@@ -702,7 +700,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> HttpEngineLocal<R,
             fail_establishment(observation.as_ref(), AioductError::Tls(Box::new(error)))
         })?;
 
-        let tls_duration = tls_start.elapsed();
+        let tls_duration = R::now().saturating_duration_since(tls_start);
         on_tls_complete(&tls_stream, tls_duration);
 
         // LocalMode does not perform HTTP/2 connection coalescing.

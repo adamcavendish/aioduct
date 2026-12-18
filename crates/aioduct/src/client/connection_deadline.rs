@@ -49,6 +49,10 @@ impl AttemptTimeouts {
         }
     }
 
+    pub(crate) fn now(self) -> Instant {
+        (self.now)()
+    }
+
     pub(crate) fn request_remaining(self) -> Option<Duration> {
         let now = (self.now)();
         self.request
