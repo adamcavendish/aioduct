@@ -112,6 +112,7 @@ where
     let HttpConnection::H2(sender) = &mut pooled.conn else {
         unreachable!()
     };
+    let mut responses = Vec::with_capacity(16);
     for _ in 0..16 {
         let body = crate::body::box_send_body(PendingBody {
             _payload: Dropped(bodies_disposed.clone()),
@@ -119,9 +120,9 @@ where
         let request = http::Request::post("https://localhost/upload")
             .body(crate::pool::H2Body::untracked(body))
             .unwrap();
-        drop(sender.send_request(request));
+        responses.push(sender.send_request(request));
     }
-    assert!(bodies_disposed.load(Ordering::SeqCst) < 16);
+    assert_eq!(bodies_disposed.load(Ordering::SeqCst), 0);
     group.close();
     assert!(
         crate::timeout::race_deadline(group.drained(), R::sleep(std::time::Duration::from_secs(5)))
@@ -133,6 +134,9 @@ where
     assert!(!pooled.is_ready());
     assert!(!escaped.is_ready());
     assert!(pooled.clone_for_multiplex().is_none());
+    for response in responses {
+        assert!(response.await.is_err());
+    }
     assert!(
         crate::timeout::race_deadline(peer_done, R::sleep(std::time::Duration::from_secs(5)))
             .await
@@ -308,11 +312,12 @@ fn compio_h2_close_disposes_local_bodies_and_io_with_live_sender_clones() {
         let HttpConnection::H2(sender) = &mut pooled.conn else {
             unreachable!()
         };
+        let mut responses = Vec::with_capacity(16);
         for _ in 0..16 {
             let body: crate::body::BoxBodyLocal = Box::pin(PendingBody {
                 _payload: Dropped(bodies_disposed.clone()),
             });
-            drop(
+            responses.push(
                 sender.send_request(
                     http::Request::post("https://localhost/upload")
                         .body(crate::pool::H2Body::untracked(body))
@@ -320,6 +325,7 @@ fn compio_h2_close_disposes_local_bodies_and_io_with_live_sender_clones() {
                 ),
             );
         }
+        assert_eq!(bodies_disposed.load(Ordering::SeqCst), 0);
         group.close();
         assert!(
             crate::timeout::race_deadline(
@@ -332,6 +338,9 @@ fn compio_h2_close_disposes_local_bodies_and_io_with_live_sender_clones() {
         assert_eq!(bodies_disposed.load(Ordering::SeqCst), 16);
         assert_eq!(io_disposed.load(Ordering::SeqCst), 1);
         assert!(!escaped.is_ready());
+        for response in responses {
+            assert!(response.await.is_err());
+        }
         assert!(
             crate::timeout::race_deadline(peer_done, R::sleep(std::time::Duration::from_secs(5)))
                 .await
