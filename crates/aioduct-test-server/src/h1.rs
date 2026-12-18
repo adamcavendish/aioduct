@@ -11,7 +11,7 @@ use hyper::{Request, Response};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
-use crate::ConnectionCounter;
+use crate::{ConnectionCounter, ErasedHandler};
 
 pub async fn hello(
     _req: Request<hyper::body::Incoming>,
@@ -61,6 +61,9 @@ pub fn http_200_close() -> &'static [u8] {
     b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
 }
 
+pub(crate) type ErasedH1Handler =
+    ErasedHandler<Request<Incoming>, Result<Response<Full<Bytes>>, Infallible>>;
+
 pub async fn h1_server() -> (SocketAddr, ConnectionCounter) {
     h1_server_with(hello).await
 }
@@ -70,8 +73,12 @@ where
     F: Fn(Request<Incoming>) -> Fut + Send + Clone + 'static,
     Fut: Future<Output = Result<Response<Full<Bytes>>, Infallible>> + Send,
 {
+    h1_server_with_erased(ErasedH1Handler::new(handler)).await
+}
+
+async fn h1_server_with_erased(handler: ErasedH1Handler) -> (SocketAddr, ConnectionCounter) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    h1_server_on_listener(listener, handler).await
+    h1_server_on_listener_erased(listener, handler).await
 }
 
 /// Serve HTTP/1.1 on a caller-selected loopback address.
@@ -83,6 +90,13 @@ where
     F: Fn(Request<Incoming>) -> Fut + Send + Clone + 'static,
     Fut: Future<Output = Result<Response<Full<Bytes>>, Infallible>> + Send,
 {
+    h1_server_on_listener_erased(listener, ErasedH1Handler::new(handler)).await
+}
+
+async fn h1_server_on_listener_erased(
+    listener: TcpListener,
+    handler: ErasedH1Handler,
+) -> (SocketAddr, ConnectionCounter) {
     let counter = ConnectionCounter::new();
     let counter2 = counter.clone();
     let addr = listener.local_addr().unwrap();
@@ -103,8 +117,7 @@ where
                         io,
                         service_fn(move |req| {
                             counter3.inc_requests();
-                            let handler = handler.clone();
-                            async move { handler(req).await }
+                            handler.call(req)
                         }),
                     )
                     .await;
@@ -191,6 +204,10 @@ where
     F: Fn(Request<hyper::body::Incoming>) -> Fut + Send + Clone + 'static,
     Fut: Future<Output = Result<Response<Full<Bytes>>, Infallible>> + Send,
 {
+    spawn_h1_server_erased(ErasedH1Handler::new(handler))
+}
+
+fn spawn_h1_server_erased(handler: ErasedH1Handler) -> SocketAddr {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -205,7 +222,7 @@ where
                 let handler = handler.clone();
                 tokio::spawn(async move {
                     let _ = hyper::server::conn::http1::Builder::new()
-                        .serve_connection(io, service_fn(handler))
+                        .serve_connection(io, service_fn(move |req| handler.call(req)))
                         .await;
                 });
             }
@@ -229,8 +246,12 @@ impl H1Server {
         F: Fn(Request<hyper::body::Incoming>) -> Fut + Send + Clone + 'static,
         Fut: Future<Output = Result<Response<Full<Bytes>>, Infallible>> + Send + 'static,
     {
+        Self::spawn_erased(ErasedH1Handler::new(handler))
+    }
+
+    fn spawn_erased(handler: ErasedH1Handler) -> Self {
         Self::start(async move {
-            let (addr, counter) = h1_server_with(handler).await;
+            let (addr, counter) = h1_server_with_erased(handler).await;
             (addr, (), counter)
         })
         .0
@@ -243,7 +264,14 @@ impl H1Server {
         F: Fn(Request<hyper::body::Incoming>) -> Fut + Send + Clone + 'static,
         Fut: Future<Output = Result<Response<Full<Bytes>>, Infallible>> + Send + 'static,
     {
-        Self::start(crate::tls::tls_server_with(&[b"http/1.1"], handler))
+        Self::spawn_tls_erased(ErasedH1Handler::new(handler))
+    }
+
+    #[cfg(feature = "rustls")]
+    fn spawn_tls_erased(
+        handler: ErasedH1Handler,
+    ) -> (Self, rustls::pki_types::CertificateDer<'static>) {
+        Self::start(crate::tls::tls_server_erased(&[b"http/1.1"], handler))
     }
 
     /// Forward one authenticated CONNECT to a fixed loopback origin.

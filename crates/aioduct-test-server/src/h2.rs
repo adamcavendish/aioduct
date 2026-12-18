@@ -6,14 +6,45 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::Bytes;
-use http_body_util::Full;
+use http_body_util::combinators::UnsyncBoxBody;
+use http_body_util::{BodyExt, Full};
 use hyper::body::{Body, Incoming};
 use hyper::service::service_fn;
 use hyper::{Request, Response};
 use tokio::net::TcpListener;
 
-use crate::ConnectionCounter;
-use crate::TokioExec;
+use crate::{ConnectionCounter, ErasedHandler, TokioExec};
+
+struct ErasedH2Error(Box<dyn Error + Send + Sync + 'static>);
+
+impl From<ErasedH2Error> for Box<dyn Error + Send + Sync> {
+    fn from(error: ErasedH2Error) -> Self {
+        error.0
+    }
+}
+
+type ErasedH2Handler = ErasedHandler<
+    Request<Incoming>,
+    Result<Response<UnsyncBoxBody<Bytes, Infallible>>, ErasedH2Error>,
+>;
+
+fn erase_h2_handler<F, Fut, B, E>(handler: F) -> ErasedH2Handler
+where
+    F: Fn(Request<Incoming>) -> Fut + Send + Clone + 'static,
+    Fut: Future<Output = Result<Response<B>, E>> + Send + 'static,
+    B: Body<Data = Bytes, Error = Infallible> + Send + 'static,
+    E: Into<Box<dyn Error + Send + Sync>> + Send + 'static,
+{
+    ErasedHandler::new(move |req| {
+        let handler = handler.clone();
+        async move {
+            handler(req)
+                .await
+                .map(|response| response.map(BodyExt::boxed_unsync))
+                .map_err(|error| ErasedH2Error(error.into()))
+        }
+    })
+}
 
 pub async fn h2_server() -> (SocketAddr, ConnectionCounter) {
     h2_server_with(crate::h1::hello).await
@@ -25,8 +56,12 @@ where
     Fut: Future<Output = Result<Response<B>, Infallible>> + Send + 'static,
     B: Body<Data = Bytes, Error = Infallible> + Send + 'static,
 {
+    h2_server_with_erased(erase_h2_handler(handler)).await
+}
+
+async fn h2_server_with_erased(handler: ErasedH2Handler) -> (SocketAddr, ConnectionCounter) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    h2_server_on_listener(listener, handler).await
+    h2_server_on_listener_erased(listener, handler).await
 }
 
 /// Serve HTTP/2 on the selected loopback address, propagating handler
@@ -41,6 +76,13 @@ where
     B: Body<Data = Bytes, Error = Infallible> + Send + 'static,
     E: Into<Box<dyn Error + Send + Sync>> + Send + 'static,
 {
+    h2_server_on_listener_erased(listener, erase_h2_handler(handler)).await
+}
+
+async fn h2_server_on_listener_erased(
+    listener: TcpListener,
+    handler: ErasedH2Handler,
+) -> (SocketAddr, ConnectionCounter) {
     let counter = ConnectionCounter::new();
     let counter2 = counter.clone();
     let addr = listener.local_addr().unwrap();
@@ -61,8 +103,7 @@ where
                         io,
                         service_fn(move |req| {
                             counter3.inc_requests();
-                            let handler = handler.clone();
-                            async move { handler(req).await }
+                            handler.call(req)
                         }),
                     )
                     .await;

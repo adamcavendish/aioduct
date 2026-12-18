@@ -1,5 +1,7 @@
+use std::future::Future;
 use std::io::ErrorKind;
 use std::net::{SocketAddr, UdpSocket};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -32,6 +34,11 @@ pub type H3RequestStream = h3::server::RequestStream<h3_quinn::BidiStream<Bytes>
 
 pub type H3Handler = dyn Fn(Request<()>, Bytes) -> (StatusCode, Bytes) + Send + Sync + 'static;
 
+type BoxH3StreamingFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
+type ErasedH3StreamingHandler =
+    Arc<dyn Fn(Request<()>, H3RequestStream, Connection) -> BoxH3StreamingFuture + Send + Sync>;
+type ErasedH3StopSendingHandler = Arc<dyn Fn(Request<()>) -> (StatusCode, Bytes) + Send + Sync>;
+
 fn loopback_transport() -> Arc<TransportConfig> {
     let mut transport = TransportConfig::default();
     transport.initial_rtt(Duration::from_millis(25));
@@ -45,14 +52,21 @@ pub async fn h3_server() -> (SocketAddr, CertificateDer<'static>, ConnectionCoun
 pub async fn h3_server_with(
     handler: impl Fn(Request<()>, Bytes) -> (StatusCode, Bytes) + Send + Sync + Clone + 'static,
 ) -> (SocketAddr, CertificateDer<'static>, ConnectionCounter) {
-    h3_server_on("127.0.0.1:0".parse().unwrap(), handler).await
+    h3_server_on_erased("127.0.0.1:0".parse().unwrap(), Arc::new(handler)).await
 }
 
 pub async fn h3_server_on(
     bind: SocketAddr,
     handler: impl Fn(Request<()>, Bytes) -> (StatusCode, Bytes) + Send + Sync + Clone + 'static,
 ) -> (SocketAddr, CertificateDer<'static>, ConnectionCounter) {
-    h3_server_on_socket(UdpSocket::bind(bind).unwrap(), handler).await
+    h3_server_on_erased(bind, Arc::new(handler)).await
+}
+
+async fn h3_server_on_erased(
+    bind: SocketAddr,
+    handler: Arc<H3Handler>,
+) -> (SocketAddr, CertificateDer<'static>, ConnectionCounter) {
+    h3_server_on_socket_erased(UdpSocket::bind(bind).unwrap(), handler).await
 }
 
 /// Bind a QUIC peer whose test controls when to accept or refuse each handshake.
@@ -92,6 +106,13 @@ pub fn server_endpoint(
 pub async fn h3_server_on_socket(
     socket: UdpSocket,
     handler: impl Fn(Request<()>, Bytes) -> (StatusCode, Bytes) + Send + Sync + Clone + 'static,
+) -> (SocketAddr, CertificateDer<'static>, ConnectionCounter) {
+    h3_server_on_socket_erased(socket, Arc::new(handler)).await
+}
+
+async fn h3_server_on_socket_erased(
+    socket: UdpSocket,
+    handler: Arc<H3Handler>,
 ) -> (SocketAddr, CertificateDer<'static>, ConnectionCounter) {
     let (endpoint, cert_der) = server_endpoint(socket, loopback_transport());
     let addr = endpoint.local_addr().unwrap();
@@ -162,7 +183,14 @@ where
     H: Fn(Request<()>, H3RequestStream) -> F + Send + Sync + Clone + 'static,
     F: Future<Output = ()> + Send + 'static,
 {
-    h3_server_streaming_on_socket(UdpSocket::bind("127.0.0.1:0").unwrap(), handler).await
+    let erased: ErasedH3StreamingHandler =
+        Arc::new(move |request, stream, _connection| Box::pin(handler(request, stream)));
+    h3_server_streaming_on_socket_with_transport_erased(
+        UdpSocket::bind("127.0.0.1:0").unwrap(),
+        erased,
+        loopback_transport(),
+    )
+    .await
 }
 
 /// Start a streaming HTTP/3 peer on a reserved UDP socket.
@@ -174,12 +202,9 @@ where
     H: Fn(Request<()>, H3RequestStream) -> F + Send + Sync + Clone + 'static,
     F: Future<Output = ()> + Send + 'static,
 {
-    h3_server_streaming_on_socket_with_transport(
-        socket,
-        move |request, stream, _connection| handler(request, stream),
-        loopback_transport(),
-    )
-    .await
+    let erased: ErasedH3StreamingHandler =
+        Arc::new(move |request, stream, _connection| Box::pin(handler(request, stream)));
+    h3_server_streaming_on_socket_with_transport_erased(socket, erased, loopback_transport()).await
 }
 
 pub async fn h3_server_streaming_with_transport<H, F>(
@@ -190,9 +215,11 @@ where
     H: Fn(Request<()>, H3RequestStream, Connection) -> F + Send + Sync + Clone + 'static,
     F: Future<Output = ()> + Send + 'static,
 {
-    h3_server_streaming_on_socket_with_transport(
+    let erased: ErasedH3StreamingHandler =
+        Arc::new(move |request, stream, connection| Box::pin(handler(request, stream, connection)));
+    h3_server_streaming_on_socket_with_transport_erased(
         UdpSocket::bind("127.0.0.1:0").unwrap(),
-        handler,
+        erased,
         transport,
     )
     .await
@@ -208,6 +235,16 @@ where
     H: Fn(Request<()>, H3RequestStream, Connection) -> F + Send + Sync + Clone + 'static,
     F: Future<Output = ()> + Send + 'static,
 {
+    let erased: ErasedH3StreamingHandler =
+        Arc::new(move |request, stream, connection| Box::pin(handler(request, stream, connection)));
+    h3_server_streaming_on_socket_with_transport_erased(socket, erased, transport).await
+}
+
+async fn h3_server_streaming_on_socket_with_transport_erased(
+    socket: UdpSocket,
+    handler: ErasedH3StreamingHandler,
+    transport: Arc<TransportConfig>,
+) -> (SocketAddr, CertificateDer<'static>, ConnectionCounter) {
     let (endpoint, cert_der) = server_endpoint(socket, transport);
     let addr = endpoint.local_addr().unwrap();
 
@@ -255,6 +292,12 @@ where
 
 pub async fn h3_server_stop_sending(
     handler: impl Fn(Request<()>) -> (StatusCode, Bytes) + Send + Sync + Clone + 'static,
+) -> (SocketAddr, CertificateDer<'static>, ConnectionCounter) {
+    h3_server_stop_sending_erased(Arc::new(handler)).await
+}
+
+async fn h3_server_stop_sending_erased(
+    handler: ErasedH3StopSendingHandler,
 ) -> (SocketAddr, CertificateDer<'static>, ConnectionCounter) {
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     let (endpoint, cert_der) = server_endpoint(socket, loopback_transport());
