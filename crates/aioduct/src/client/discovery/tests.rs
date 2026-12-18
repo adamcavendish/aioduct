@@ -1,16 +1,21 @@
 use std::io;
 use std::net::SocketAddr;
 use std::pin::pin;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use smol::channel;
 
 use super::*;
-use crate::client::AttemptTimeouts;
+use crate::body::BoxBodySend;
+use crate::client::{AttemptTimeouts, HttpEngineBuilder};
+use crate::observer::{EndpointEventKind, EndpointRecorder, NoopObserver};
 use crate::pool::{TcpAdmission, TcpReuse};
+use crate::runtime::EndpointAnswers;
 #[cfg(feature = "tokio")]
 use crate::runtime::TokioRuntime;
+use crate::runtime::fake::FakeRuntime;
 use crate::{
     AddressFamily, EndpointAnswer, EndpointFamilies, EndpointOutcome, EndpointPlan, EndpointQuery,
     EndpointScope, EndpointSelection, PoolLimitKind, ProxyConfig, ProxySettings, Resolve,
@@ -164,6 +169,7 @@ mod contract {
                             answer.ttl = Some(Duration::ZERO);
                             lookup.answers.try_send(Ok(answer)).unwrap();
                             let activity = cold.await.unwrap().unwrap();
+                            assert!(origin(client.inner.discovery.as_ref().unwrap()).publisher.events().is_none());
                             let a = activity.with_members(|members| *members.next().unwrap());
                             let TcpAdmission::Dial(old, _active) = dial::<$runtime, _>(&client.inner.core, a).await.unwrap() else {
                                 panic!("expected a dial");
@@ -562,7 +568,8 @@ mod contract {
                     fn failed_lookup_reports_the_same_kind_with_separate_request_contexts() {
                         $runtime::block_on(async {
                             let (resolver, calls) = script();
-                            let client = $client::builder().resolver(resolver)
+                            let events = EndpointRecorder::default();
+                            let client = $client::builder().resolver(resolver).observer(events.clone())
                                 .client_side_load_balancing(Default::default()).$build().unwrap();
                             let uri = uri();
                             let second = "https://infer.test/second".parse().unwrap();
@@ -582,6 +589,65 @@ mod contract {
                                 }) if message.contains("resolver reset")));
                             }
                             assert!(calls.is_empty());
+                            assert_eq!(events.take(), [EndpointFamilies::Ipv4, EndpointFamilies::Ipv6].map(|family| {
+                                EndpointEventKind::RefreshFailed {
+                                    family,
+                                    error: EndpointDiscoveryErrorKind::Io(io::ErrorKind::ConnectionReset),
+                                }
+                            }));
+                        }).unwrap();
+                    }
+
+                    #[test]
+                    fn family_failures_are_independent_and_recover_on_early_publication() {
+                        $runtime::block_on(async {
+                            let (resolver, calls) = script();
+                            let events = EndpointRecorder::default();
+                            let client = $client::builder().resolver(resolver).observer(events.clone())
+                                .client_side_load_balancing(Default::default()).$build().unwrap();
+                            let uri = uri();
+                            let origin = registered(&client.inner.core, client.inner.discovery.as_ref().unwrap(), &uri);
+                            let clock = origin.clock.clock_for_runtime::<$runtime>();
+                            let v4 = EndpointFamilies::Ipv4;
+                            let v6 = EndpointFamilies::Ipv6;
+                            let failure = |family, error| EndpointEventKind::RefreshFailed { family, error };
+                            for _ in 0..2 {
+                                let mut state = origin.state.lock();
+                                let id = state.table.begin(EndpointFamilies::Both, None);
+                                let mut a = positive(1);
+                                a.families = v4;
+                                a.outcome = EndpointOutcome::Failed(io::Error::from(io::ErrorKind::ConnectionReset).into());
+                                state.table.observe(id, clock.now(), Ok(a));
+                                drop(state);
+                                origin.finish(id, clock, Some(AioductError::Timeout));
+                            }
+                            assert_eq!(events.take(), [
+                                failure(v4, EndpointDiscoveryErrorKind::Io(io::ErrorKind::ConnectionReset)),
+                                failure(v6, EndpointDiscoveryErrorKind::Timeout),
+                            ]);
+                            // Make the retry due without sleeping through jittered backoff.
+                            origin.state.lock().schedule = Schedule::default();
+                            let mut next = Box::pin(client.inner.discover(&uri, Default::default()));
+                            assert!(next.as_mut().now_or_never().is_none());
+                            let lookup = calls.recv().await.unwrap();
+                            let mut a = positive(1);
+                            a.families = v4;
+                            lookup.answers.try_send(Ok(a)).unwrap();
+                            let activity = next.await.unwrap().unwrap();
+                            assert_eq!(addresses(&activity), [address(1)]);
+                            assert!(matches!(&events.take()[..], [
+                                EndpointEventKind::RefreshRecovered { family: EndpointFamilies::Ipv4 },
+                                EndpointEventKind::MemberAdded(_),
+                            ]));
+                            let mut aaaa = positive(1);
+                            aaaa.families = v6;
+                            aaaa.outcome = EndpointOutcome::NoData;
+                            lookup.answers.try_send(Ok(aaaa)).unwrap();
+                            drop(lookup);
+                            while origin.state.lock().lookup.is_some() {
+                                $runtime::sleep(Duration::from_millis(1)).await;
+                            }
+                            assert_eq!(events.take(), [EndpointEventKind::RefreshRecovered { family: v6 }]);
                         }).unwrap();
                     }
 
@@ -658,8 +724,9 @@ mod contract {
                     #[test]
                     fn a_second_session_drives_the_same_lookup_after_the_first_parks() {
                         let (resolver, calls) = script();
+                        let events = EndpointRecorder::default();
                         let client = $client::builder().resolver(resolver).pool_max_waiters(0)
-                            .client_side_load_balancing(Default::default()).$build().unwrap();
+                            .observer(events.clone()).client_side_load_balancing(Default::default()).$build().unwrap();
                         let first = $blocking::new(client.clone()).unwrap();
                         let second = $blocking::new(client).unwrap();
                         let uri = uri();
@@ -679,6 +746,8 @@ mod contract {
                         assert_eq!(addresses(&activity), [address(2)]);
                         assert!(calls.is_empty());
                         assert_eq!(first.inner().pool_stats().waiters, 0);
+                        assert!(matches!(&events.take()[..], [EndpointEventKind::MemberAdded(endpoint)]
+                            if endpoint.address == address(2)));
                     }
 
                     #[test]
@@ -763,6 +832,63 @@ mod contract {
         BlockingCompioClient,
         build
     );
+}
+
+#[test]
+fn endpoint_callbacks_can_read_discovery_and_pool_state_during_refresh() {
+    FakeRuntime::enter(|rt| {
+        let (resolver, calls) = script();
+        let target = Arc::new(OnceLock::<Weak<Origin<BoxBodySend, EndpointAnswers>>>::new());
+        let pool = Arc::new(OnceLock::<ConnectionPool<BoxBodySend>>::new());
+        let events = {
+            let target = target.clone();
+            let pool = pool.clone();
+            EndpointRecorder::checking(move || {
+                let origin = target.get().unwrap().upgrade().unwrap();
+                assert!(
+                    origin.state.try_lock().is_some(),
+                    "origin lock held by endpoint callback"
+                );
+                let _ = pool.get().unwrap().snapshot();
+            })
+        };
+        let client = HttpEngineBuilder::<FakeRuntime, (), NoopObserver>::new(())
+            .resolver(resolver)
+            .client_side_load_balancing(Default::default())
+            .observer(events.clone())
+            .build_inner()
+            .unwrap();
+        let uri = uri();
+        let origin = registered(
+            &client.inner.core,
+            client.inner.discovery.as_ref().unwrap(),
+            &uri,
+        );
+        target.get_or_init(|| Arc::downgrade(&origin));
+        pool.get_or_init(|| client.inner.core.pool.clone());
+
+        let mut cold = Box::pin(client.inner.discover(&uri, Default::default()));
+        assert!(rt.poll_until_stalled(cold.as_mut()).is_pending());
+        let lookup = calls.try_recv().unwrap();
+        let mut answer = positive(1);
+        answer.families = EndpointFamilies::Ipv4;
+        answer.ttl = Some(Duration::from_secs(60));
+        lookup.answers.try_send(Ok(answer)).unwrap();
+        let _activity = rt.block_on(cold).unwrap().unwrap();
+        assert!(matches!(
+            &events.take()[..],
+            [EndpointEventKind::MemberAdded(_)]
+        ));
+        rt.advance_and_drive(Duration::from_secs(6));
+        assert!(lookup.answers.is_closed());
+        assert_eq!(
+            events.take(),
+            [EndpointEventKind::RefreshFailed {
+                family: EndpointFamilies::Ipv6,
+                error: EndpointDiscoveryErrorKind::Timeout,
+            }]
+        );
+    });
 }
 
 #[cfg(feature = "tokio")]

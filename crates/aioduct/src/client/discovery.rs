@@ -21,8 +21,11 @@ use crate::core::entropy::SplitMix64;
 use crate::core::time::MonoTime;
 #[cfg(any(test, all(feature = "http3", feature = "rustls")))]
 use crate::endpoint_discovery::membership::Member;
-use crate::endpoint_discovery::membership::{Membership, NextRefresh, RoundId, Schedule};
+use crate::endpoint_discovery::membership::{
+    Membership, NextRefresh, RefreshFailures, RoundId, Schedule,
+};
 use crate::mode::{ExecutionMode, LocalMode, SendMode};
+use crate::observer::EndpointSubscription;
 use crate::pool::{ConnectionPool, MemberPublisher, PoolKey, PoolOrigin, ProtocolHint};
 use crate::proxy::{ProxyChain, ProxyDispatchRoute, ProxySettings};
 use crate::runtime::executor::Session;
@@ -47,6 +50,7 @@ pub(super) struct Discovery<B, S: AnswerStream> {
     jitter_seed: fn() -> u64,
     config: ClientSideLoadBalancingConfig,
     drive: fn(EndpointPlan) -> S,
+    observer: Option<EndpointSubscription>,
     origins: Mutex<HashMap<PoolOrigin, Arc<Origin<B, S>>>>,
 }
 
@@ -54,6 +58,7 @@ impl<B, S: AnswerStream> Discovery<B, S> {
     pub(super) fn new(
         clock: LazyMonoClock,
         config: ClientSideLoadBalancingConfig,
+        observer: Option<EndpointSubscription>,
         drive: fn(EndpointPlan) -> S,
     ) -> Self {
         Self {
@@ -61,6 +66,7 @@ impl<B, S: AnswerStream> Discovery<B, S> {
             jitter_seed: crate::entropy::non_crypto_jitter_u64,
             config,
             drive,
+            observer,
             origins: Mutex::default(),
         }
     }
@@ -82,7 +88,10 @@ impl<B, S: AnswerStream> Discovery<B, S> {
         }
         let origin = Arc::new(Origin {
             clock: self.clock.clone(),
-            publisher: core.pool.member_publisher(key),
+            publisher: core
+                .pool
+                .member_publisher(key)
+                .observe(self.observer.as_ref()),
             config: self.config.clone(),
             family: core.address_family,
             proxy: core.proxy.clone(),
@@ -94,6 +103,7 @@ impl<B, S: AnswerStream> Discovery<B, S> {
                 table: Membership::new(core.address_family, core.local_address)?,
                 schedule: Schedule::default(),
                 jitter_rng: SplitMix64::new(jitter_seed),
+                failures: RefreshFailures::default(),
                 active: 0,
                 drivers: Vec::new(),
                 lookup: None,
@@ -142,6 +152,7 @@ struct State<B, S: AnswerStream> {
     table: Membership,
     schedule: Schedule,
     jitter_rng: SplitMix64,
+    failures: RefreshFailures,
     active: usize,
     drivers: Vec<Session>,
     lookup: Option<Lookup<B, S>>,

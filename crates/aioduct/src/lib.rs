@@ -246,6 +246,7 @@ pub use digest_fields::{
     CONTENT_DIGEST, insert_sha256_content_digest, sha256_content_digest_value,
     sha256_content_digest_value_from_digest,
 };
+pub use endpoint_discovery::types::EndpointFamilies;
 pub use error::{
     AioductError, BodyDecodeKind, BodyEncodeKind, ChunkDownloadError, ChunkWorkerFailureKind,
     ContentRangeErrorKind, DecompressEncoding, EndpointDiscoveryErrorKind, Http2ErrorScope,
@@ -277,12 +278,13 @@ pub use observer::{
     ChannelIoEvent, ChannelIoOperation, CleanupState, ConnectAttempt, ConnectionAcquisitionEvent,
     ConnectionAcquisitionPhase, ConnectionAcquisitionResource, ConnectionAssociation,
     ConnectionEstablishmentPhase, ConnectionObservation, ConnectionObservationEvent,
-    DialAssociation, EndpointIdentity, Interest, NoopConnectionObservation, NoopContext,
-    NoopObserver, NoopRequestObservation, Observer, PhaseSkipReason, PoolLookupResult,
-    RateLimitState, RequestBodyEvent, RequestFinish, RequestFinishReason, RequestInfo,
-    RequestObservation, RequestStart, ResponseBodyEvent, ResponseChannelHandoffEvent,
-    ResponseDisposition, ResponseHeaders, ResponseInfo, ResponseSource, ResponseSseEvent,
-    RetryReason, SseStatisticsSnapshot, TimingPrecision, TransportKind,
+    DialAssociation, EndpointEvent, EndpointEventKind, EndpointIdentity, EndpointIsolationReason,
+    Interest, NoopConnectionObservation, NoopContext, NoopObserver, NoopRequestObservation,
+    Observer, PhaseSkipReason, PoolLookupResult, RateLimitState, RequestBodyEvent, RequestFinish,
+    RequestFinishReason, RequestInfo, RequestObservation, RequestStart, ResponseBodyEvent,
+    ResponseChannelHandoffEvent, ResponseDisposition, ResponseHeaders, ResponseInfo,
+    ResponseSource, ResponseSseEvent, RetryReason, SseStatisticsSnapshot, TimingPrecision,
+    TransportKind,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use pool::{PoolHostStats, PoolStats};
@@ -357,11 +359,11 @@ pub use runtime::SystemResolver;
 #[cfg(not(target_arch = "wasm32"))]
 pub use runtime::{
     BlockingRuntime, ConnectorLocal, ConnectorSend, EndpointAnswer, EndpointAnswers,
-    EndpointFamilies, EndpointOutcome, EndpointPlan, EndpointPlanStream, EndpointQuery,
-    EndpointScope, EndpointSelection, EndpointView, FallbackResolver, Resolve, ResolvePlan,
-    ResolvePlanFuture, ResolveRequest, RuntimeCompletion, RuntimeLocal, RuntimePoll,
-    ServiceBindingAnswer, ServiceBindingPlan, ServiceBindingPlanFuture, ServiceBindingQuery,
-    ServiceBindingScheme, ServiceEndpoint, SocketConfig, StaticResolver, TransportLifetime,
+    EndpointOutcome, EndpointPlan, EndpointPlanStream, EndpointQuery, EndpointScope,
+    EndpointSelection, EndpointView, FallbackResolver, Resolve, ResolvePlan, ResolvePlanFuture,
+    ResolveRequest, RuntimeCompletion, RuntimeLocal, RuntimePoll, ServiceBindingAnswer,
+    ServiceBindingPlan, ServiceBindingPlanFuture, ServiceBindingQuery, ServiceBindingScheme,
+    ServiceEndpoint, SocketConfig, StaticResolver, TransportLifetime,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use sse::{SseNext, SseStream};

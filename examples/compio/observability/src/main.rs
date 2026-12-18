@@ -17,6 +17,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         observer.heading("complete callback reference");
 
         let client = CompioClient::builder()
+            // The fixture listens on IPv4 only.
+            .address_family(aioduct::AddressFamily::Ipv4Only)
+            .client_side_load_balancing(Default::default())
             .observer(observer)
             .timeout(Duration::from_secs(10))
             .retry(

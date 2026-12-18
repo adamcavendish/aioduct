@@ -8,8 +8,12 @@ use smol::block_on;
 use super::*;
 use crate::EndpointFamilies::{Both, Ipv4, Ipv6};
 use crate::EndpointOutcome::{Addresses, Failed, NoData, NxDomain};
+use crate::observer::EndpointEventKind;
 use crate::runtime::resolve_plan::TestRuntime;
-use crate::{EndpointQuery, EndpointView, FallbackResolver, Resolve, StaticResolver};
+use crate::{
+    EndpointDiscoveryErrorKind, EndpointQuery, EndpointView, FallbackResolver, Resolve,
+    StaticResolver,
+};
 
 fn table() -> Membership {
     Membership::new(AddressFamily::Any, None).unwrap()
@@ -777,6 +781,81 @@ fn schedules_and_expires_sources_independently_including_mapped_addresses() {
         NextRefresh::Start(Both)
     );
     assert_eq!(table.eligible(later, &config).count(), 0);
+    assert_eq!(
+        table
+            .freshness(&config)
+            .map(|(_, end)| end)
+            .collect::<Vec<_>>(),
+        [later, due, later]
+    );
+}
+
+#[test]
+fn refresh_reports_only_the_selected_families_and_distinguishes_partial_deadlines() {
+    let now = MonoTime::ZERO;
+    let mut table = dual(now);
+    let id = table.begin(Ipv4, None);
+    let mut foreign = scope(Both);
+    foreign.view = EndpointView::new();
+    table.observe(
+        id,
+        now,
+        Ok(answer(&foreign, Ipv4, Failed(AioductError::Timeout))),
+    );
+    table.observe(id, now, Ok(answer(&scope(Both), Ipv4, NxDomain)));
+    let finished = RefreshStep::Finished { timed_out: false };
+    assert_eq!(table.refresh_result(id, Ipv4, RefreshStep::Published), None);
+    assert_eq!(
+        table.refresh_result(id, Ipv4, finished),
+        Some(Err(EndpointDiscoveryErrorKind::Transient))
+    );
+    assert_eq!(table.refresh_result(id, Ipv6, finished), None);
+
+    let next = table.begin(Both, Some(now.plus(Duration::from_secs(1))));
+    table.observe(next, now, Ok(answer(&scope(Both), Ipv4, NoData)));
+    let timeout = RefreshStep::Finished { timed_out: true };
+    assert_eq!(table.refresh_result(id, Ipv4, timeout), None);
+    assert_eq!(table.refresh_result(next, Ipv4, timeout), Some(Ok(())));
+    assert_eq!(
+        table.refresh_result(next, Ipv6, timeout),
+        Some(Err(EndpointDiscoveryErrorKind::Timeout))
+    );
+}
+
+#[test]
+fn refresh_changes_deduplicate_failures_and_recover_each_family_once() {
+    let mut table = table();
+    let mut failures = RefreshFailures::default();
+    let finished = RefreshStep::Finished { timed_out: true };
+    let first = table.begin(Both, None);
+    assert_eq!(
+        failures.update(&table, first, finished),
+        [Ipv4, Ipv6].map(|family| {
+            Some(EndpointEventKind::RefreshFailed {
+                family,
+                error: EndpointDiscoveryErrorKind::Timeout,
+            })
+        })
+    );
+    table.finish(first);
+    let second = table.begin(Both, None);
+    assert_eq!(failures.update(&table, second, finished), [None, None]);
+    table.finish(second);
+    let id = table.begin(Both, None);
+    for (family, address, index) in [(Ipv6, v6(1), 1), (Ipv4, v4(1), 0)] {
+        table.observe(
+            id,
+            MonoTime::ZERO,
+            Ok(answer(&scope(Both), family, Addresses(vec![address]))),
+        );
+        let mut expected = [None, None];
+        expected[index] = Some(EndpointEventKind::RefreshRecovered { family });
+        assert_eq!(
+            failures.update(&table, id, RefreshStep::Published),
+            expected
+        );
+    }
+    assert_eq!(failures.update(&table, id, finished), [None, None]);
 }
 
 #[test]

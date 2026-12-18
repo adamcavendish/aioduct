@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use super::{Permit, PoolMember, PoolMembership};
 use crate::core::time::MonoTime;
+use crate::observer::{EndpointEventKind, EndpointIsolationReason};
 use crate::pool::scheduler::{
     AcquireRejection, CapacityKey, Effects, PhysicalId, Scheduler, State,
 };
@@ -198,6 +199,14 @@ impl<T> Scheduler<T> {
                 && let Some(health) = state.members.passive(key, member)
             {
                 *health = Passive::Healthy;
+                state
+                    .members
+                    .observe_health(key, &mut effects, |transport| {
+                        EndpointEventKind::Recovered {
+                            endpoint: member.into(),
+                            transport,
+                        }
+                    });
             }
             state.health_changed(key, &mut effects);
         }
@@ -236,8 +245,26 @@ impl<B> Scheduler<PooledConnection<B>> {
             if let Some(member) = member
                 && state.members.setup_window(key, member, now, owner).is_ok()
                 && let Some(health) = state.members.passive(key, member)
-                && health.failed(cause, owner, now)
             {
+                let entering = !matches!(health, Passive::Isolated { .. });
+                if !health.failed(cause, owner, now) {
+                    return;
+                }
+                if entering {
+                    state
+                        .members
+                        .observe_health(key, &mut effects, |transport| {
+                            EndpointEventKind::Isolated {
+                                endpoint: member.into(),
+                                transport,
+                                reason: match cause {
+                                    Failure::Transport => EndpointIsolationReason::Transport,
+                                    #[cfg(any(feature = "rustls", test, feature = "__fuzz"))]
+                                    Failure::Identity => EndpointIsolationReason::Identity,
+                                },
+                            }
+                        });
+                }
                 // Cached senders and unclaimed offers cannot keep a healthy
                 // backup or the later recovery out of a capped route.
                 state.drain_members(

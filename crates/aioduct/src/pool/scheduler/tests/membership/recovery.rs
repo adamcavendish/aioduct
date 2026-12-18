@@ -32,7 +32,7 @@ fn scheduler<B>(pool: &ConnectionPool<B>) -> Scheduler<PooledConnection<B>> {
 }
 
 // The runtime-specific caller spawns the exchange watcher before publication.
-fn publish<B: 'static>(
+pub(super) fn publish<B: 'static>(
     pool: &ConnectionPool<B>,
     key: &PoolKey,
     mut conn: PooledConnection<B>,

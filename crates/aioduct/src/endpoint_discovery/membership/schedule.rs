@@ -36,25 +36,24 @@ impl Membership {
         &'a self,
         config: &ClientSideLoadBalancingConfig,
     ) -> impl Iterator<Item = (&'a Member, Option<MonoTime>)> + use<'a> {
-        let cutoff = |answer: Confirmation| {
-            config
-                .max_stale
-                .map(|max| answer.due(config).saturating_add(max))
-        };
-        let v4 = self.view.ipv4.map(cutoff);
-        let v6 = self.view.ipv6.map(cutoff);
+        let grace = config.max_stale;
+        self.freshness(config)
+            .map(move |(member, due)| (member, grace.map(|max| due.saturating_add(max))))
+    }
+
+    /// Every published member has a soft expiry, even without an admission cutoff.
+    pub(crate) fn freshness<'a>(
+        &'a self,
+        config: &ClientSideLoadBalancingConfig,
+    ) -> impl Iterator<Item = (&'a Member, MonoTime)> + use<'a> {
+        let v4 = self.view.ipv4.map(|answer| answer.due(config));
+        let v6 = self.view.ipv6.map(|answer| answer.due(config));
         self.members().iter().filter_map(move |member| {
-            // A mapped AAAA and an A can independently confirm the same
-            // address. Either source suffices, including an unbounded one.
-            let end = match (
-                v4.filter(|_| member.sources.overlaps(Ipv4)),
-                v6.filter(|_| member.sources.overlaps(Ipv6)),
-            ) {
-                (Some(a), Some(b)) => a.zip(b).map(|(a, b)| a.max(b)),
-                (Some(end), None) | (None, Some(end)) => end,
-                (None, None) => return None,
-            };
-            Some((member, end))
+            // An A record and a mapped AAAA can confirm the same address.
+            let due = v4
+                .filter(|_| member.sources.overlaps(Ipv4))
+                .max(v6.filter(|_| member.sources.overlaps(Ipv6)))?;
+            Some((member, due))
         })
     }
 }

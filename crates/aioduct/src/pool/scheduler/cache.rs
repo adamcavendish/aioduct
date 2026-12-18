@@ -347,7 +347,11 @@ impl<B: 'static> Scheduler<PooledConnection<B>> {
             }
         }
 
-        found
+        let (connection, claimed_at) = found?;
+        if let Some(member) = connection.member {
+            state.members.claimed(key, member, claimed_at, effects);
+        }
+        Some(connection)
     }
 
     /// Admit, hand off, or cache a returning connection under a single
@@ -1112,7 +1116,7 @@ impl<B: 'static> State<PooledConnection<B>> {
         mode: KeyMatch,
         ctx: &mut CacheCheckout<'_, B, M, L>,
         retired: &mut Vec<RetiredIdle<B>>,
-    ) -> Option<PooledConnection<B>>
+    ) -> Option<(PooledConnection<B>, MonoTime)>
     where
         M: Fn(&PooledConnection<B>) -> bool,
         L: Fn(Version) -> NonZeroUsize,
@@ -1180,7 +1184,7 @@ impl<B: 'static> State<PooledConnection<B>> {
                         }
                         entry.idle_since = now;
                         increment_active(ctx.active, owner);
-                        return Some(cloned);
+                        return Some((cloned, now));
                     }
                 }
             }
@@ -1237,7 +1241,7 @@ impl<B: 'static> State<PooledConnection<B>> {
                                 queue.extend(retained_unavailable.drain(..).rev());
                             }
                             queue.push_back(entry);
-                            result = Some(cloned);
+                            result = Some((cloned, now));
                             break;
                         }
                         entry.idle_since = now;
@@ -1257,7 +1261,7 @@ impl<B: 'static> State<PooledConnection<B>> {
                     }
                     conn.pool = ctx.pool_weak.clone();
                     conn.key = Some(owner.clone());
-                    result = Some(conn);
+                    result = Some((conn, now));
                     break;
                 }
                 ctx.meta
