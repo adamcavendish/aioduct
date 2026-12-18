@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::future::Future;
+use std::marker::PhantomData;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -736,15 +737,15 @@ where
 }
 
 #[inline(never)]
-fn run_local_ranged_workers<T, Target>(
-    ctx: &DownloadCtx<'_, T>,
+fn run_local_ranged_workers<'a, T, Target>(
+    ctx: DownloadCtx<'a, T>,
     plan: RangedPlan<T::Body>,
-    target: &Target,
+    target: Target,
     encoded_part: EncodedPartPolicy,
-) -> impl Future<Output = Result<RangedRunOutcome<T::Body>, AioductError>>
+) -> impl Future<Output = Result<(RangedRunOutcome<T::Body>, Target), AioductError>> + 'a
 where
     T: DownloadTransport,
-    Target: ParallelTarget,
+    Target: ParallelTarget + 'a,
 {
     Box::pin(async move {
         let RangedPlan {
@@ -766,73 +767,80 @@ where
             encoded_part,
         };
 
-        let concurrency = ctx.config.effective_concurrency();
-        let mut queue = RangeQueue::new(plan_ranges(total_size, ctx.config.sizing));
-        let mut in_flight = FuturesUnordered::new();
+        let outcome = {
+            let concurrency = ctx.config.effective_concurrency();
+            let mut queue = RangeQueue::new(plan_ranges(total_size, ctx.config.sizing));
+            let mut in_flight = FuturesUnordered::new();
 
-        for _ in 0..concurrency {
-            let Some((part_idx, range)) = queue.pop() else {
-                break;
-            };
-            let init_resp = if in_flight.is_empty() {
-                initial_part0.take()
-            } else {
-                None
-            };
-            let writer = target.make_writer(range, &probe_url)?;
-            in_flight.push(fetch_local_part::<T, Target>(
-                ctx, &policy, part_idx, range, init_resp, writer,
-            ));
-        }
+            for _ in 0..concurrency {
+                let Some((part_idx, range)) = queue.pop() else {
+                    break;
+                };
+                let init_resp = if in_flight.is_empty() {
+                    initial_part0.take()
+                } else {
+                    None
+                };
+                let writer = target.make_writer(range, &probe_url)?;
+                in_flight.push(fetch_local_part::<T, Target>(
+                    &ctx, &policy, part_idx, range, init_resp, writer,
+                ));
+            }
 
-        let mut agreed_encodings = initial_encodings.clone();
+            let mut agreed_encodings = initial_encodings.clone();
+            let mut early_outcome = None;
 
-        while let Some(res) = in_flight.next().await {
-            let LocalPartCompletion {
-                part_idx,
-                offset,
-                writer,
-                outcome,
-            } = res?;
-            match outcome {
-                PartOutcome::Completed { encodings } => {
-                    reconcile_part_encodings(
-                        &mut agreed_encodings,
-                        encodings,
-                        omitted_encoding,
-                        &probe_url,
-                    )?;
-                    target.on_part_complete(part_idx, offset, writer);
-                    if let Some((next_idx, next_range)) = queue.pop() {
-                        let next_writer = target.make_writer(next_range, &probe_url)?;
-                        in_flight.push(fetch_local_part::<T, Target>(
-                            ctx,
-                            &policy,
-                            next_idx,
-                            next_range,
-                            None,
-                            next_writer,
-                        ));
+            while let Some(res) = in_flight.next().await {
+                let LocalPartCompletion {
+                    part_idx,
+                    offset,
+                    writer,
+                    outcome,
+                } = res?;
+                match outcome {
+                    PartOutcome::Completed { encodings } => {
+                        reconcile_part_encodings(
+                            &mut agreed_encodings,
+                            encodings,
+                            omitted_encoding,
+                            &probe_url,
+                        )?;
+                        target.on_part_complete(part_idx, offset, writer);
+                        if let Some((next_idx, next_range)) = queue.pop() {
+                            let next_writer = target.make_writer(next_range, &probe_url)?;
+                            in_flight.push(fetch_local_part::<T, Target>(
+                                &ctx,
+                                &policy,
+                                next_idx,
+                                next_range,
+                                None,
+                                next_writer,
+                            ));
+                        }
+                    }
+                    PartOutcome::FullReplacement { resp, attempt } => {
+                        early_outcome = Some(RangedRunOutcome::FullReplacement { resp, attempt });
+                        break;
+                    }
+                    PartOutcome::FallbackCompressed { encodings } => {
+                        reconcile_part_encodings(
+                            &mut agreed_encodings,
+                            encodings,
+                            omitted_encoding,
+                            &probe_url,
+                        )?;
+                        early_outcome = Some(RangedRunOutcome::FallbackCompressed);
+                        break;
                     }
                 }
-                PartOutcome::FullReplacement { resp, attempt } => {
-                    return Ok(RangedRunOutcome::FullReplacement { resp, attempt });
-                }
-                PartOutcome::FallbackCompressed { encodings } => {
-                    reconcile_part_encodings(
-                        &mut agreed_encodings,
-                        encodings,
-                        omitted_encoding,
-                        &probe_url,
-                    )?;
-                    return Ok(RangedRunOutcome::FallbackCompressed);
-                }
             }
-        }
 
-        Ok(RangedRunOutcome::Completed {
-            encodings: agreed_encodings.unwrap_or_default(),
-        })
+            early_outcome.unwrap_or_else(|| RangedRunOutcome::Completed {
+                encodings: agreed_encodings.unwrap_or_default(),
+            })
+        };
+
+        Ok((outcome, target))
     })
 }
 
@@ -986,6 +994,198 @@ fn finish_ranged_sink<T: DownloadTransport, S: ChunkSink>(
     })
 }
 
+/// Mode-specific ranged worker execution strategy shared by `download_chunks`
+/// and `download_to_sink` across `SendMode` (multi-core spawned workers) and
+/// `LocalMode` (`FuturesUnordered` without `Send` / `Sync` bounds).
+trait RangedStrategy<T: DownloadTransport, Target: ParallelTarget> {
+    fn transport(&self) -> &T;
+    fn url(&self) -> &str;
+    fn config(&self) -> &DownloadConfig;
+    fn run_ranged(
+        &self,
+        plan: RangedPlan<T::Body>,
+        target: Target,
+        encoded_part: EncodedPartPolicy,
+    ) -> impl Future<Output = Result<(RangedRunOutcome<T::Body>, Target), AioductError>>;
+}
+
+struct SendRangedStrategy<R, T> {
+    transport: Arc<T>,
+    url: String,
+    config: DownloadConfig,
+    _runtime: PhantomData<fn() -> R>,
+}
+
+impl<R, T, Target> RangedStrategy<T, Target> for SendRangedStrategy<R, T>
+where
+    R: RuntimePoll,
+    T: DownloadTransport + Send + Sync + 'static,
+    T::Body: Send + 'static,
+    T::Sleep: Send,
+    for<'a> T::RequestFut<'a>: Send,
+    Target: ParallelTarget + Send + Sync + 'static,
+    for<'a> Target::PartWriter<'a>: Send,
+{
+    #[inline]
+    fn transport(&self) -> &T {
+        &self.transport
+    }
+
+    #[inline]
+    fn url(&self) -> &str {
+        &self.url
+    }
+
+    #[inline]
+    fn config(&self) -> &DownloadConfig {
+        &self.config
+    }
+
+    fn run_ranged(
+        &self,
+        plan: RangedPlan<T::Body>,
+        target: Target,
+        encoded_part: EncodedPartPolicy,
+    ) -> impl Future<Output = Result<(RangedRunOutcome<T::Body>, Target), AioductError>> {
+        run_send_ranged_workers::<R, _, _>(
+            Arc::clone(&self.transport),
+            self.url.clone(),
+            self.config.clone(),
+            plan,
+            target,
+            encoded_part,
+        )
+    }
+}
+
+struct LocalRangedStrategy<'a, T> {
+    transport: &'a T,
+    url: &'a str,
+    config: &'a DownloadConfig,
+}
+
+impl<'a, T, Target> RangedStrategy<T, Target> for LocalRangedStrategy<'a, T>
+where
+    T: DownloadTransport,
+    Target: ParallelTarget + 'a,
+{
+    #[inline]
+    fn transport(&self) -> &T {
+        self.transport
+    }
+
+    #[inline]
+    fn url(&self) -> &str {
+        self.url
+    }
+
+    #[inline]
+    fn config(&self) -> &DownloadConfig {
+        self.config
+    }
+
+    fn run_ranged(
+        &self,
+        plan: RangedPlan<T::Body>,
+        target: Target,
+        encoded_part: EncodedPartPolicy,
+    ) -> impl Future<Output = Result<(RangedRunOutcome<T::Body>, Target), AioductError>> {
+        let ctx = DownloadCtx {
+            transport: self.transport,
+            url: self.url,
+            config: self.config,
+        };
+        run_local_ranged_workers(ctx, plan, target, encoded_part)
+    }
+}
+
+async fn run_download_chunks_with<T, Strategy>(
+    strategy: Strategy,
+) -> Result<ChunkedDownloadResult, AioductError>
+where
+    T: DownloadTransport,
+    Strategy: RangedStrategy<T, ChunksTarget>,
+{
+    strategy.config().validate()?;
+    let ctx = DownloadCtx {
+        transport: strategy.transport(),
+        url: strategy.url(),
+        config: strategy.config(),
+    };
+
+    match ctx.probe_download().await? {
+        ProbeDecision::Empty => Ok(ChunkedDownloadResult {
+            total_size: 0,
+            chunks: Vec::new(),
+        }),
+        ProbeDecision::FallbackGet { initial, attempt } => {
+            collect_full_response_chunks_with_retry(&ctx, initial, attempt).await
+        }
+        ProbeDecision::SinglePart206 {
+            resp,
+            probe_url,
+            total_size,
+            encodings,
+            attempt,
+        } => {
+            finish_single_part_206_chunks(&ctx, resp, probe_url, total_size, encodings, attempt)
+                .await
+        }
+        ProbeDecision::Ranged(plan) => {
+            let probe_url = plan.probe_url.clone();
+            let total_size = plan.total_size;
+            let (outcome, target) = strategy
+                .run_ranged(*plan, ChunksTarget::new(), EncodedPartPolicy::StreamRaw)
+                .await?;
+            finish_ranged_chunks(&ctx, total_size, &probe_url, outcome, target).await
+        }
+    }
+}
+
+async fn run_download_to_sink_with<T, S, Strategy>(
+    strategy: Strategy,
+    sink: S,
+) -> Result<u64, AioductError>
+where
+    T: DownloadTransport,
+    S: ChunkSink,
+    Strategy: RangedStrategy<T, SinkTarget<S>>,
+{
+    strategy.config().validate()?;
+    let ctx = DownloadCtx {
+        transport: strategy.transport(),
+        url: strategy.url(),
+        config: strategy.config(),
+    };
+
+    match ctx.probe_download().await? {
+        ProbeDecision::Empty => {
+            sink.prepare(Some(0))?;
+            Ok(0)
+        }
+        ProbeDecision::FallbackGet { initial, attempt } => {
+            collect_full_response_sink_with_retry(&ctx, initial, attempt, &sink).await
+        }
+        ProbeDecision::SinglePart206 {
+            resp,
+            total_size,
+            encodings,
+            attempt,
+            ..
+        } => finish_single_part_206_sink(&ctx, resp, total_size, encodings, attempt, &sink).await,
+        ProbeDecision::Ranged(plan) => {
+            let Some(encoded_part) = prepare_ranged_sink_plan(&ctx, &plan, &sink)? else {
+                return fallback_decoded_sink_from_plan(&ctx, *plan, &sink).await;
+            };
+            let total_size = plan.total_size;
+            let (outcome, target) = strategy
+                .run_ranged(*plan, SinkTarget(sink), encoded_part)
+                .await?;
+            finish_ranged_sink(&ctx, total_size, outcome, &target.0).await
+        }
+    }
+}
+
 pub(super) async fn run_download_chunks_send<R, T>(
     transport: Arc<T>,
     url: String,
@@ -998,46 +1198,13 @@ where
     T::Sleep: Send,
     for<'a> T::RequestFut<'a>: Send,
 {
-    config.validate()?;
-    let ctx = DownloadCtx {
-        transport: &*transport,
-        url: &url,
-        config: &config,
-    };
-
-    match ctx.probe_download().await? {
-        ProbeDecision::Empty => Ok(ChunkedDownloadResult {
-            total_size: 0,
-            chunks: Vec::new(),
-        }),
-        ProbeDecision::FallbackGet { initial, attempt } => {
-            collect_full_response_chunks_with_retry(&ctx, initial, attempt).await
-        }
-        ProbeDecision::SinglePart206 {
-            resp,
-            probe_url,
-            total_size,
-            encodings,
-            attempt,
-        } => {
-            finish_single_part_206_chunks(&ctx, resp, probe_url, total_size, encodings, attempt)
-                .await
-        }
-        ProbeDecision::Ranged(plan) => {
-            let probe_url = plan.probe_url.clone();
-            let total_size = plan.total_size;
-            let (outcome, target) = run_send_ranged_workers::<R, _, _>(
-                Arc::clone(&transport),
-                url.clone(),
-                config.clone(),
-                *plan,
-                ChunksTarget::new(),
-                EncodedPartPolicy::StreamRaw,
-            )
-            .await?;
-            finish_ranged_chunks(&ctx, total_size, &probe_url, outcome, target).await
-        }
-    }
+    run_download_chunks_with(SendRangedStrategy::<R, T> {
+        transport,
+        url,
+        config,
+        _runtime: PhantomData,
+    })
+    .await
 }
 
 pub(super) async fn run_download_chunks_local<T>(
@@ -1048,41 +1215,12 @@ pub(super) async fn run_download_chunks_local<T>(
 where
     T: DownloadTransport,
 {
-    config.validate()?;
-    let ctx = DownloadCtx {
+    run_download_chunks_with(LocalRangedStrategy {
         transport,
         url,
         config,
-    };
-
-    match ctx.probe_download().await? {
-        ProbeDecision::Empty => Ok(ChunkedDownloadResult {
-            total_size: 0,
-            chunks: Vec::new(),
-        }),
-        ProbeDecision::FallbackGet { initial, attempt } => {
-            collect_full_response_chunks_with_retry(&ctx, initial, attempt).await
-        }
-        ProbeDecision::SinglePart206 {
-            resp,
-            probe_url,
-            total_size,
-            encodings,
-            attempt,
-        } => {
-            finish_single_part_206_chunks(&ctx, resp, probe_url, total_size, encodings, attempt)
-                .await
-        }
-        ProbeDecision::Ranged(plan) => {
-            let probe_url = plan.probe_url.clone();
-            let total_size = plan.total_size;
-            let target = ChunksTarget::new();
-            let outcome =
-                run_local_ranged_workers(&ctx, *plan, &target, EncodedPartPolicy::StreamRaw)
-                    .await?;
-            finish_ranged_chunks(&ctx, total_size, &probe_url, outcome, target).await
-        }
-    }
+    })
+    .await
 }
 
 pub(super) async fn run_download_to_sink_send<R, T, S>(
@@ -1099,45 +1237,16 @@ where
     for<'a> T::RequestFut<'a>: Send,
     S: ChunkSink + Send + Sync + 'static,
 {
-    config.validate()?;
-    let ctx = DownloadCtx {
-        transport: &*transport,
-        url: &url,
-        config: &config,
-    };
-
-    match ctx.probe_download().await? {
-        ProbeDecision::Empty => {
-            sink.prepare(Some(0))?;
-            Ok(0)
-        }
-        ProbeDecision::FallbackGet { initial, attempt } => {
-            collect_full_response_sink_with_retry(&ctx, initial, attempt, &sink).await
-        }
-        ProbeDecision::SinglePart206 {
-            resp,
-            total_size,
-            encodings,
-            attempt,
-            ..
-        } => finish_single_part_206_sink(&ctx, resp, total_size, encodings, attempt, &sink).await,
-        ProbeDecision::Ranged(plan) => {
-            let Some(encoded_part) = prepare_ranged_sink_plan(&ctx, &plan, &sink)? else {
-                return fallback_decoded_sink_from_plan(&ctx, *plan, &sink).await;
-            };
-            let total_size = plan.total_size;
-            let (outcome, target) = run_send_ranged_workers::<R, _, _>(
-                Arc::clone(&transport),
-                url.clone(),
-                config.clone(),
-                *plan,
-                SinkTarget(sink),
-                encoded_part,
-            )
-            .await?;
-            finish_ranged_sink(&ctx, total_size, outcome, &target.0).await
-        }
-    }
+    run_download_to_sink_with(
+        SendRangedStrategy::<R, T> {
+            transport,
+            url,
+            config,
+            _runtime: PhantomData,
+        },
+        sink,
+    )
+    .await
 }
 
 pub(super) async fn run_download_to_sink_local<T, S>(
@@ -1150,38 +1259,15 @@ where
     T: DownloadTransport,
     S: ChunkSink,
 {
-    config.validate()?;
-    let ctx = DownloadCtx {
-        transport,
-        url,
-        config,
-    };
-
-    match ctx.probe_download().await? {
-        ProbeDecision::Empty => {
-            sink.prepare(Some(0))?;
-            Ok(0)
-        }
-        ProbeDecision::FallbackGet { initial, attempt } => {
-            collect_full_response_sink_with_retry(&ctx, initial, attempt, &sink).await
-        }
-        ProbeDecision::SinglePart206 {
-            resp,
-            total_size,
-            encodings,
-            attempt,
-            ..
-        } => finish_single_part_206_sink(&ctx, resp, total_size, encodings, attempt, &sink).await,
-        ProbeDecision::Ranged(plan) => {
-            let Some(encoded_part) = prepare_ranged_sink_plan(&ctx, &plan, &sink)? else {
-                return fallback_decoded_sink_from_plan(&ctx, *plan, &sink).await;
-            };
-            let total_size = plan.total_size;
-            let target = SinkTarget(sink);
-            let outcome = run_local_ranged_workers(&ctx, *plan, &target, encoded_part).await?;
-            finish_ranged_sink(&ctx, total_size, outcome, &target.0).await
-        }
-    }
+    run_download_to_sink_with(
+        LocalRangedStrategy {
+            transport,
+            url,
+            config,
+        },
+        sink,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -1765,6 +1851,12 @@ mod tests {
             concurrency: Some(usize::MAX),
             ..DownloadConfig::default()
         };
+        let local_res = block_on_std(run_download_chunks_local(&*transport, URL, &config)).unwrap();
+        assert_eq!(local_res.total_size, 8);
+        assert_eq!(local_res.chunks.len(), 2);
+        assert_eq!(local_res.chunks[0].data.as_ref(), b"0123");
+        assert_eq!(local_res.chunks[1].data.as_ref(), b"4567");
+
         let res = block_on_std(run_download_chunks_send::<ThreadSpawnRuntime, _>(
             transport,
             URL.to_owned(),
@@ -1877,6 +1969,144 @@ mod tests {
         assert_eq!(single_written, 5);
         assert_eq!(*prepared.borrow(), vec![Some(5)]);
         assert_eq!(*sink_buf.borrow(), b"hello");
+
+        // SendMode parity for Empty, SinglePart206, and FallbackGet across chunks & sink.
+        struct SendVecSink {
+            prepared: Mutex<Vec<Option<u64>>>,
+            buf: Mutex<Vec<u8>>,
+        }
+        impl ChunkSink for SendVecSink {
+            fn prepare(&self, total_size: Option<u64>) -> Result<(), AioductError> {
+                self.prepared.lock().unwrap().push(total_size);
+                self.buf.lock().unwrap().clear();
+                Ok(())
+            }
+
+            fn write_at(&self, offset: u64, data: Bytes) -> Result<(), AioductError> {
+                let mut buf = self.buf.lock().unwrap();
+                let end = offset as usize + data.len();
+                if end > buf.len() {
+                    buf.resize(end, 0);
+                }
+                buf[offset as usize..end].copy_from_slice(&data);
+                Ok(())
+            }
+        }
+
+        let empty_transport = Arc::new(empty_transport);
+        let send_empty_chunks = block_on_std(run_download_chunks_send::<ThreadSpawnRuntime, _>(
+            Arc::clone(&empty_transport),
+            URL.to_owned(),
+            cfg.clone(),
+        ))
+        .unwrap();
+        assert_eq!(send_empty_chunks.total_size, 0);
+        assert!(send_empty_chunks.chunks.is_empty());
+
+        let send_sink = Arc::new(SendVecSink {
+            prepared: Mutex::new(Vec::new()),
+            buf: Mutex::new(Vec::new()),
+        });
+        let send_empty_written =
+            block_on_std(run_download_to_sink_send::<ThreadSpawnRuntime, _, _>(
+                empty_transport,
+                URL.to_owned(),
+                cfg,
+                Arc::clone(&send_sink),
+            ))
+            .unwrap();
+        assert_eq!(send_empty_written, 0);
+        assert_eq!(*send_sink.prepared.lock().unwrap(), vec![Some(0)]);
+        assert!(send_sink.buf.lock().unwrap().is_empty());
+
+        let single_transport = Arc::new(single_transport);
+        let send_single_chunks = block_on_std(run_download_chunks_send::<ThreadSpawnRuntime, _>(
+            Arc::clone(&single_transport),
+            URL.to_owned(),
+            single_cfg.clone(),
+        ))
+        .unwrap();
+        assert_eq!(send_single_chunks.total_size, 5);
+        assert_eq!(send_single_chunks.chunks[0].data.as_ref(), b"hello");
+
+        send_sink.prepared.lock().unwrap().clear();
+        let send_single_written =
+            block_on_std(run_download_to_sink_send::<ThreadSpawnRuntime, _, _>(
+                single_transport,
+                URL.to_owned(),
+                single_cfg,
+                Arc::clone(&send_sink),
+            ))
+            .unwrap();
+        assert_eq!(send_single_written, 5);
+        assert_eq!(*send_sink.prepared.lock().unwrap(), vec![Some(5)]);
+        assert_eq!(*send_sink.buf.lock().unwrap(), b"hello");
+
+        // FallbackGet (HEAD reports Accept-Ranges: none) parity across both modes & targets.
+        let fallback_transport = Arc::new(MockTransport::new(|req| {
+            if req.method == "HEAD" {
+                mock_resp(
+                    URL,
+                    StatusCode::OK,
+                    &[
+                        (ACCEPT_RANGES.as_str(), "none"),
+                        (CONTENT_LENGTH.as_str(), "8"),
+                    ],
+                    b"",
+                )
+            } else {
+                mock_resp(
+                    URL,
+                    StatusCode::OK,
+                    &[(CONTENT_LENGTH.as_str(), "8")],
+                    b"fallback",
+                )
+            }
+        }));
+        let fb_cfg = DownloadConfig {
+            probe: Probe::Head,
+            ..DownloadConfig::default()
+        };
+        let fb_local_chunks = block_on_std(run_download_chunks_local(
+            &*fallback_transport,
+            URL,
+            &fb_cfg,
+        ))
+        .unwrap();
+        assert_eq!(fb_local_chunks.total_size, 8);
+        assert_eq!(fb_local_chunks.chunks[0].data.as_ref(), b"fallback");
+        prepared.borrow_mut().clear();
+        let fb_local_written = block_on_std(run_download_to_sink_local(
+            &*fallback_transport,
+            URL,
+            &fb_cfg,
+            LocalSink {
+                prepared: Rc::clone(&prepared),
+                buf: Rc::clone(&sink_buf),
+            },
+        ))
+        .unwrap();
+        assert_eq!(fb_local_written, 8);
+        assert_eq!(*sink_buf.borrow(), b"fallback");
+
+        let fb_send_chunks = block_on_std(run_download_chunks_send::<ThreadSpawnRuntime, _>(
+            Arc::clone(&fallback_transport),
+            URL.to_owned(),
+            fb_cfg.clone(),
+        ))
+        .unwrap();
+        assert_eq!(fb_send_chunks.total_size, 8);
+        assert_eq!(fb_send_chunks.chunks[0].data.as_ref(), b"fallback");
+        send_sink.prepared.lock().unwrap().clear();
+        let fb_send_written = block_on_std(run_download_to_sink_send::<ThreadSpawnRuntime, _, _>(
+            fallback_transport,
+            URL.to_owned(),
+            fb_cfg,
+            Arc::clone(&send_sink),
+        ))
+        .unwrap();
+        assert_eq!(fb_send_written, 8);
+        assert_eq!(*send_sink.buf.lock().unwrap(), b"fallback");
 
         // 3. max_bytes exceeded must fail BEFORE calling sink.prepare.
         let too_large_transport = MockTransport::new(|_req| {
@@ -2299,5 +2529,254 @@ mod tests {
             vec![Some(16), Some(PLAIN.len() as u64)]
         );
         assert_eq!(*sink.buf.lock().unwrap(), PLAIN);
+    }
+
+    struct LocalDrainCheckSink {
+        leases: Arc<AtomicUsize>,
+        sibling_starts: Arc<AtomicUsize>,
+        prepares: Rc<RefCell<Vec<Option<u64>>>>,
+        buf: Rc<RefCell<Vec<u8>>>,
+    }
+
+    impl ChunkSink for LocalDrainCheckSink {
+        fn prepare(&self, total_size: Option<u64>) -> Result<(), AioductError> {
+            let mut prepares = self.prepares.borrow_mut();
+            if !prepares.is_empty() {
+                // On replacement/fallback prepare, the pending sibling must have started
+                // and then been dropped synchronously with `in_flight`.
+                assert!(
+                    self.sibling_starts.load(Ordering::Acquire) >= 1,
+                    "pending sibling must have acquired a lease before drain verification"
+                );
+                assert_eq!(self.leases.load(Ordering::Acquire), 0);
+            }
+            prepares.push(total_size);
+            self.buf.borrow_mut().clear();
+            Ok(())
+        }
+
+        fn write_at(&self, offset: u64, data: Bytes) -> Result<(), AioductError> {
+            let mut buf = self.buf.borrow_mut();
+            let end = offset as usize + data.len();
+            if end > buf.len() {
+                buf.resize(end, 0);
+            }
+            buf[offset as usize..end].copy_from_slice(&data);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn local_mode_drains_sibling_leases_on_full_replacement_and_part_error() {
+        const URL: &str = "http://example.com/local-replace";
+        const REPLACEMENT: &[u8] = b"LOCAL-REPLACEMENT-OK";
+        let active_leases = Arc::new(AtomicUsize::new(0));
+        let sibling_starts = Arc::new(AtomicUsize::new(0));
+        let leases_srv = Arc::clone(&active_leases);
+        let starts_srv = Arc::clone(&sibling_starts);
+        let transport = MockTransport::new(move |req| {
+            if req.method == "HEAD" {
+                return mock_resp(
+                    URL,
+                    StatusCode::OK,
+                    &[
+                        (ACCEPT_RANGES.as_str(), "bytes"),
+                        (CONTENT_LENGTH.as_str(), "16"),
+                        (ETAG.as_str(), "\"v1\""),
+                    ],
+                    b"",
+                );
+            }
+            let (start, end) = parse_range(req.range.as_deref().unwrap());
+            if start == 0 {
+                starts_srv.fetch_add(1, Ordering::AcqRel);
+                // Pending sibling holds a lease that must be dropped when `in_flight` drops on break.
+                mock_pending_resp(
+                    URL,
+                    StatusCode::PARTIAL_CONTENT,
+                    &[
+                        (CONTENT_RANGE.as_str(), &format!("bytes {start}-{end}/16")),
+                        (CONTENT_LENGTH.as_str(), &(end - start + 1).to_string()),
+                        (ETAG.as_str(), "\"v1\""),
+                    ],
+                    Arc::clone(&leases_srv),
+                )
+            } else {
+                mock_resp(
+                    URL,
+                    StatusCode::OK,
+                    &[
+                        (CONTENT_LENGTH.as_str(), &REPLACEMENT.len().to_string()),
+                        (ETAG.as_str(), "\"v2\""),
+                    ],
+                    REPLACEMENT,
+                )
+            }
+        });
+
+        let config = DownloadConfig {
+            probe: Probe::Head,
+            sizing: PartSizing::Chunks(2),
+            concurrency: Some(2),
+            ..DownloadConfig::default()
+        };
+
+        let chunked = block_on_std(run_download_chunks_local(&transport, URL, &config)).unwrap();
+        assert_eq!(chunked.total_size, REPLACEMENT.len() as u64);
+        assert_eq!(chunked.chunks.len(), 1);
+        assert_eq!(chunked.chunks[0].data.as_ref(), REPLACEMENT);
+        assert_eq!(sibling_starts.load(Ordering::Acquire), 1);
+        assert_eq!(active_leases.load(Ordering::Acquire), 0);
+
+        sibling_starts.store(0, Ordering::Release);
+        let prepares = Rc::new(RefCell::new(Vec::new()));
+        let buf = Rc::new(RefCell::new(Vec::new()));
+        let written = block_on_std(run_download_to_sink_local(
+            &transport,
+            URL,
+            &config,
+            LocalDrainCheckSink {
+                leases: Arc::clone(&active_leases),
+                sibling_starts: Arc::clone(&sibling_starts),
+                prepares: Rc::clone(&prepares),
+                buf: Rc::clone(&buf),
+            },
+        ))
+        .unwrap();
+        assert_eq!(written, REPLACEMENT.len() as u64);
+        assert_eq!(sibling_starts.load(Ordering::Acquire), 1);
+        assert_eq!(
+            *prepares.borrow(),
+            vec![Some(16), Some(REPLACEMENT.len() as u64)]
+        );
+        assert_eq!(*buf.borrow(), REPLACEMENT);
+        assert_eq!(active_leases.load(Ordering::Acquire), 0);
+
+        // Also verify `Err` early exit (`res?`) in `run_local_ranged_workers` drains pending sibling leases.
+        let err_leases = Arc::new(AtomicUsize::new(0));
+        let err_starts = Arc::new(AtomicUsize::new(0));
+        let err_leases_srv = Arc::clone(&err_leases);
+        let err_starts_srv = Arc::clone(&err_starts);
+        let err_transport = MockTransport::new(move |req| {
+            if req.method == "HEAD" {
+                return mock_resp(
+                    URL,
+                    StatusCode::OK,
+                    &[
+                        (ACCEPT_RANGES.as_str(), "bytes"),
+                        (CONTENT_LENGTH.as_str(), "16"),
+                        (ETAG.as_str(), "\"e1\""),
+                    ],
+                    b"",
+                );
+            }
+            let (start, end) = parse_range(req.range.as_deref().unwrap());
+            if start == 0 {
+                err_starts_srv.fetch_add(1, Ordering::AcqRel);
+                mock_pending_resp(
+                    URL,
+                    StatusCode::PARTIAL_CONTENT,
+                    &[
+                        (CONTENT_RANGE.as_str(), &format!("bytes {start}-{end}/16")),
+                        (CONTENT_LENGTH.as_str(), &(end - start + 1).to_string()),
+                        (ETAG.as_str(), "\"e1\""),
+                    ],
+                    Arc::clone(&err_leases_srv),
+                )
+            } else {
+                mock_resp(URL, StatusCode::INTERNAL_SERVER_ERROR, &[], b"")
+            }
+        });
+        let err =
+            block_on_std(run_download_chunks_local(&err_transport, URL, &config)).unwrap_err();
+        assert_eq!(err.status(), Some(StatusCode::INTERNAL_SERVER_ERROR));
+        assert_eq!(err_starts.load(Ordering::Acquire), 1);
+        assert_eq!(err_leases.load(Ordering::Acquire), 0);
+    }
+
+    #[cfg(feature = "gzip")]
+    #[test]
+    fn local_mode_drains_sibling_leases_on_compressed_fallback() {
+        const URL: &str = "http://example.com/local-late-gzip";
+        const PLAIN: &[u8] = b"LOCAL-DECODED-FALLBACK";
+        let active_leases = Arc::new(AtomicUsize::new(0));
+        let sibling_starts = Arc::new(AtomicUsize::new(0));
+        let leases_srv = Arc::clone(&active_leases);
+        let starts_srv = Arc::clone(&sibling_starts);
+
+        let transport = MockTransport::new(move |req| {
+            if req.method == "HEAD" {
+                return mock_resp(
+                    URL,
+                    StatusCode::OK,
+                    &[
+                        (ACCEPT_RANGES.as_str(), "bytes"),
+                        (CONTENT_LENGTH.as_str(), "16"),
+                        (ETAG.as_str(), "\"lgz\""),
+                    ],
+                    b"",
+                );
+            }
+            if let Some(range) = req.range.as_deref() {
+                let (start, end) = parse_range(range);
+                if start == 0 {
+                    starts_srv.fetch_add(1, Ordering::AcqRel);
+                    return mock_pending_resp(
+                        URL,
+                        StatusCode::PARTIAL_CONTENT,
+                        &[
+                            (CONTENT_RANGE.as_str(), &format!("bytes {start}-{end}/16")),
+                            (CONTENT_LENGTH.as_str(), &(end - start + 1).to_string()),
+                            (ETAG.as_str(), "\"lgz\""),
+                        ],
+                        Arc::clone(&leases_srv),
+                    );
+                }
+                return mock_resp(
+                    URL,
+                    StatusCode::PARTIAL_CONTENT,
+                    &[
+                        (CONTENT_RANGE.as_str(), &format!("bytes {start}-{end}/16")),
+                        (CONTENT_LENGTH.as_str(), &(end - start + 1).to_string()),
+                        (CONTENT_ENCODING.as_str(), "gzip"),
+                        (ETAG.as_str(), "\"lgz\""),
+                    ],
+                    &vec![0x1f; end - start + 1],
+                );
+            }
+            assert!(!req.no_decompression);
+            mock_resp(
+                URL,
+                StatusCode::OK,
+                &[(CONTENT_LENGTH.as_str(), &PLAIN.len().to_string())],
+                PLAIN,
+            )
+        });
+
+        let prepares = Rc::new(RefCell::new(Vec::new()));
+        let buf = Rc::new(RefCell::new(Vec::new()));
+        let cfg = DownloadConfig {
+            probe: Probe::Head,
+            sizing: PartSizing::Chunks(2),
+            concurrency: Some(2),
+            ..DownloadConfig::default()
+        };
+        let written = block_on_std(run_download_to_sink_local(
+            &transport,
+            URL,
+            &cfg,
+            LocalDrainCheckSink {
+                leases: Arc::clone(&active_leases),
+                sibling_starts: Arc::clone(&sibling_starts),
+                prepares: Rc::clone(&prepares),
+                buf: Rc::clone(&buf),
+            },
+        ))
+        .unwrap();
+        assert_eq!(written, PLAIN.len() as u64);
+        assert_eq!(sibling_starts.load(Ordering::Acquire), 1);
+        assert_eq!(*prepares.borrow(), vec![Some(16), Some(PLAIN.len() as u64)]);
+        assert_eq!(*buf.borrow(), PLAIN);
+        assert_eq!(active_leases.load(Ordering::Acquire), 0);
     }
 }

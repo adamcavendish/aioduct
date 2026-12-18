@@ -96,7 +96,7 @@ impl PartWriter for SlicePartWriter<'_> {
 }
 
 /// Request options passed to [`DownloadTransport::send_get`].
-pub(super) struct GetOptions {
+pub(crate) struct GetOptions {
     pub(super) range: Option<HeaderValue>,
     pub(super) if_range: Option<HeaderValue>,
     pub(super) no_decompression: bool,
