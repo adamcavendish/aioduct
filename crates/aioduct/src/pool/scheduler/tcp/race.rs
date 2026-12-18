@@ -788,12 +788,18 @@ impl<B> DialCandidates<PooledConnection<B>> {
                     return dials.withdrawn_outcome(None);
                 }
                 let addr = member.address;
-                let tcp =
-                    happy_eyeballs::observed(observer, TransportKind::Tcp, addr, index, async {
+                let tcp = happy_eyeballs::observed(
+                    observer,
+                    TransportKind::Tcp,
+                    addr,
+                    Some(member.generation),
+                    index,
+                    async {
                         connect(addr, ticket.with_start(started))
                             .await
                             .map_err(AioductError::Io)
-                    });
+                    },
+                );
                 let attempt = dials.connect_or_reuse::<R, _>(
                     member,
                     fallback_start.zip(running.tcp.as_ref()),
@@ -887,23 +893,32 @@ impl<B> DialCandidates<PooledConnection<B>> {
         if let Some(error) = failure {
             self.prior_failure = OnceLock::from(Box::new(error));
         }
-        Ok(self.finish_race(active, result))
+        Ok(self.finish_race(active, result, observer, TransportKind::Tcp))
     }
 
     fn finish_race<S>(
         &mut self,
         active: &mut ActiveReservation<B>,
-        result: Option<(Winner<PooledConnection<B>, S>, PoolMember)>,
+        result: Option<(Winner<PooledConnection<B>, S>, PoolMember, usize)>,
+        observer: Option<&impl ConnectAttemptObserver>,
+        kind: TransportKind,
     ) -> BalancedDial<B, S> {
         match result {
-            Some((Winner::Fresh(stream, candidate, negotiation), member)) => {
+            Some((Winner::Fresh(stream, candidate, negotiation), member, index)) => {
                 self.member = Some(member);
                 if let Some(id) = negotiation {
                     active.negotiation = Some((self.key.clone(), id, Some(member)));
                 }
+                happy_eyeballs::selected(
+                    observer,
+                    kind,
+                    member.address,
+                    Some(member.generation),
+                    index,
+                );
                 BalancedDial::Connected(stream, candidate, member.address)
             }
-            Some((Winner::Warm(acquired), _)) => {
+            Some((Winner::Warm(acquired), _, _)) => {
                 BalancedDial::Reuse(Box::new(active.adopt_sender(acquired)))
             }
             None => BalancedDial::Reroute,

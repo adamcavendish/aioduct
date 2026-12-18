@@ -596,8 +596,8 @@ pub(super) enum PooledSendDecision<B, M: ExecutionMode = SendMode> {
     },
     /// Rebuild `saved_request` and either continue fresh or return `DispatchOutcome::Retry`.
     ///
-    /// Callers must emit `RetryReason::StaleConnection` with `stale_error` before
-    /// rebuilding and retrying the request.
+    /// Report the transport error and the budget's accepted replay reason
+    /// before starting the next attempt.
     RebuildAndRetry {
         saved_request: Box<ReplayableRequestHead>,
         recovery: DispatchDeadline,

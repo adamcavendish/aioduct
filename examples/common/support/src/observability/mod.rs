@@ -431,7 +431,8 @@ impl RequestObservationTrait for RequestObservation {
         if !self.theme.trace
             && matches!(
                 event,
-                ConnectionAcquisitionEvent::PhaseStarted { .. }
+                ConnectionAcquisitionEvent::DialLinked { .. }
+                    | ConnectionAcquisitionEvent::PhaseStarted { .. }
                     | ConnectionAcquisitionEvent::PhaseCompleted { .. }
                     | ConnectionAcquisitionEvent::PhaseSkipped { .. }
             )
@@ -470,16 +471,27 @@ impl RequestObservationTrait for RequestObservation {
                 acquisition_phase_text(*phase),
                 skip_reason_text(*reason)
             ),
+            ConnectionAcquisitionEvent::DialLinked { attempt, dial, .. } => {
+                format!("#{attempt} linked to {dial:?}")
+            }
             ConnectionAcquisitionEvent::ConnectionAcquired {
                 attempt,
                 resource,
                 version,
+                connection,
+                endpoint,
+                reused,
                 ..
-            } => format!(
-                "#{attempt} acquired {} · {}",
-                resource_text(*resource),
-                version_text(*version)
-            ),
+            } if self.theme.trace => {
+                let peer = endpoint.map_or_else(String::new, |member| {
+                    format!(" · {} generation={}", member.address, member.generation)
+                });
+                format!(
+                    "#{attempt} acquired {} · {} · {connection:?} reused={reused}{peer}",
+                    resource_text(*resource),
+                    version_text(*version)
+                )
+            }
             _ => "other acquisition event".to_owned(),
         };
         request_line(
@@ -706,12 +718,24 @@ impl ConnectionObservationTrait for ConnectionObservation {
             return;
         }
         let detail = match event {
-            ConnectionObservationEvent::ConnectAttemptStarted { attempt, .. } => format!(
-                "candidate #{} {} {} start",
+            ConnectionObservationEvent::DialLinked { dial, .. } => format!("linked to {dial:?}"),
+            ConnectionObservationEvent::ConnectAttemptSelected { attempt, .. } => format!(
+                "candidate #{} {} {} selected",
                 attempt.sequence,
                 transport_text(attempt.kind),
                 attempt.remote_addr
             ),
+            ConnectionObservationEvent::ConnectAttemptStarted { attempt, .. } => {
+                let generation = attempt
+                    .generation
+                    .map_or_else(String::new, |id| format!(" generation={id}"));
+                format!(
+                    "candidate #{} {} {}{generation} start",
+                    attempt.sequence,
+                    transport_text(attempt.kind),
+                    attempt.remote_addr
+                )
+            }
             ConnectionObservationEvent::ConnectAttemptSucceeded { attempt, .. } => format!(
                 "candidate #{} {} {} connected",
                 attempt.sequence,
@@ -741,6 +765,13 @@ impl ConnectionObservationTrait for ConnectionObservation {
             }
             ConnectionObservationEvent::EstablishmentCancelled { .. } => {
                 "establish cancelled".to_owned()
+            }
+            ConnectionObservationEvent::Established {
+                connection,
+                version,
+                ..
+            } if self.theme.trace => {
+                format!("ready · {} · {connection:?}", version_text(*version))
             }
             ConnectionObservationEvent::Established { version, .. } => {
                 format!("ready · {}", version_text(*version))

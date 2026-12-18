@@ -222,12 +222,13 @@ pub use observer::{
     AttemptEvent, BackoffState, ChannelDetachReason, ChannelHandoffInfo, ChannelHandoffMode,
     ChannelIoEvent, ChannelIoOperation, CleanupState, ConnectAttempt, ConnectionAcquisitionEvent,
     ConnectionAcquisitionPhase, ConnectionAcquisitionResource, ConnectionAssociation,
-    ConnectionEstablishmentPhase, ConnectionObservation, ConnectionObservationEvent, Interest,
-    NoopConnectionObservation, NoopContext, NoopObserver, NoopRequestObservation, Observer,
-    PhaseSkipReason, PoolLookupResult, RateLimitState, RequestBodyEvent, RequestFinish,
-    RequestFinishReason, RequestInfo, RequestObservation, RequestStart, ResponseBodyEvent,
-    ResponseChannelHandoffEvent, ResponseDisposition, ResponseHeaders, ResponseInfo,
-    ResponseSource, ResponseSseEvent, RetryReason, SseStatisticsSnapshot, TransportKind,
+    ConnectionEstablishmentPhase, ConnectionObservation, ConnectionObservationEvent,
+    DialAssociation, EndpointIdentity, Interest, NoopConnectionObservation, NoopContext,
+    NoopObserver, NoopRequestObservation, Observer, PhaseSkipReason, PoolLookupResult,
+    RateLimitState, RequestBodyEvent, RequestFinish, RequestFinishReason, RequestInfo,
+    RequestObservation, RequestStart, ResponseBodyEvent, ResponseChannelHandoffEvent,
+    ResponseDisposition, ResponseHeaders, ResponseInfo, ResponseSource, ResponseSseEvent,
+    RetryReason, SseStatisticsSnapshot, TransportKind,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use pool::{PoolHostStats, PoolStats};

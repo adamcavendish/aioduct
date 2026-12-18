@@ -4,12 +4,13 @@ use std::time::Duration;
 
 use aioduct::runtime::{ConnectorSend, RuntimePoll};
 use aioduct::tls::RustlsConnector;
-use aioduct::{AddressFamily, Certificate, Http3Config, HttpEngine};
+use aioduct::{AddressFamily, Certificate, Http3Config, HttpEngine, TransportKind};
 use aioduct_test_server::h3::{h3_server_on_socket, h3_server_streaming_on_socket};
 use bytes::Bytes;
 use h3::error::Code;
 use http::{Response, StatusCode};
 
+use super::observation::Trace;
 use super::peers;
 
 mod contract {
@@ -63,7 +64,9 @@ fn check_rejection<R: RuntimePoll, C: ConnectorSend + Default>() {
             (a, cert_a, first, b, cert_b, second)
         });
         R::block_on(async {
+            let trace = Trace::default();
             let client = HttpEngine::<R, C>::builder()
+                .observer(trace.clone())
                 .tls(RustlsConnector::with_extra_roots(&[
                     Certificate::from_der(cert_a.to_vec()),
                     Certificate::from_der(cert_b.to_vec()),
@@ -106,6 +109,7 @@ fn check_rejection<R: RuntimePoll, C: ConnectorSend + Default>() {
                 assert_eq!(sibling.text().await.unwrap(), "sibling");
             }
             assert_eq!(client.pool_stats().checkout_hits, usize::from(warm) as u64);
+            trace.check_retry(a, b, warm, None, TransportKind::Quic);
         })
         .unwrap();
     }

@@ -78,6 +78,11 @@ impl HttpEngineCore<BoxBodySend> {
         let mut phase = dial
             .observer
             .and_then(|o| o.acquisition_scope(ConnectionAcquisitionPhase::QuicConnect));
+        if dials.member_address().is_some()
+            && let (Some(request), Some(owner)) = (dial.observer, observation.as_ref())
+        {
+            request.link_dial(owner);
+        }
         let watch_advertisement = dial.advertised && dials.member_address().is_some();
         let retain_chain = dials.member_address().is_none()
             && self.connection_coalescing

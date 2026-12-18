@@ -27,6 +27,7 @@ mod h3;
     any(feature = "tokio", feature = "smol")
 ))]
 mod h3_rejection;
+mod observation;
 #[cfg(feature = "tokio")]
 mod recovery;
 
@@ -200,7 +201,7 @@ macro_rules! dispatch_contract {
 
             mod core {
                 use aioduct::runtime::$runtime;
-                use aioduct::{AddressFamily, $client};
+                use aioduct::{AddressFamily, TransportKind, $client};
                 use aioduct_test_server::h1::echo;
                 use aioduct_test_server::h2::{h2_server_on_listener, h2_server_with};
                 use aioduct_test_support::tcp_race::{DialScript, FirstDial};
@@ -211,6 +212,7 @@ macro_rules! dispatch_contract {
                 use tokio::net::TcpListener;
 
                 use super::{RacingClient, RacingConnector, SocketAddr};
+                use super::super::super::observation::Trace;
                 use super::super::super::{
                     Duration, FirstFamily, RuntimeCompletion, answers, h1_server, h2_server, peers,
                     pending_answers, policy, streaming_peer,
@@ -247,6 +249,45 @@ macro_rules! dispatch_contract {
                 }
 
                 #[test]
+                fn disabling_request_observation_leaves_the_dial_independent() {
+                    let (addr, counter) = peers().block_on(h1_server());
+                    $runtime::block_on(async {
+                        let trace = Trace::default();
+                        let client = $client::builder()
+                            .resolve("jobs.test", addr)
+                            .client_side_load_balancing(Default::default())
+                            .observer(trace.clone())
+                            .timeout(Duration::from_secs(3))
+                            .build().unwrap();
+                        client.get("http://jobs.test/").unwrap().disable_observation()
+                            .send().await.unwrap().bytes().await.unwrap();
+                        client.get("http://jobs.test/").unwrap()
+                            .send().await.unwrap().bytes().await.unwrap();
+                        assert_eq!((counter.connections(), counter.requests()), (1, 2));
+                        trace.check_independent_dial(addr);
+                    }).unwrap();
+                }
+
+                #[test]
+                fn unmanaged_route_reports_reuse_without_a_generation() {
+                    let (addr, counter) = peers().block_on(h1_server());
+                    $runtime::block_on(async {
+                        let trace = Trace::default();
+                        let client = $client::builder()
+                            .client_side_load_balancing(Default::default())
+                            .observer(trace.clone())
+                            .timeout(Duration::from_secs(3))
+                            .build().unwrap();
+                        for _ in 0..2 {
+                            client.get(&format!("http://{addr}/")).unwrap()
+                                .send().await.unwrap().bytes().await.unwrap();
+                        }
+                        assert_eq!((counter.connections(), counter.requests()), (1, 2));
+                        trace.check_unmanaged(addr);
+                    }).unwrap();
+                }
+
+                #[test]
                 fn h2_refusal_prefers_another_member_on_fresh_and_reused_connections() {
                     let server = peers();
                     for warm in [false, true] {
@@ -263,7 +304,9 @@ macro_rules! dispatch_contract {
                         });
                         let (b, second) = server.block_on(h2_server_with(echo));
                         $runtime::block_on(async {
+                            let trace = Trace::default();
                             let client = $client::builder()
+                                .observer(trace.clone())
                                 .resolve_to_addrs("jobs.test", &[a, b])
                                 .client_side_load_balancing(Default::default())
                                 .address_family(AddressFamily::PreferIpv6)
@@ -282,6 +325,7 @@ macro_rules! dispatch_contract {
                             assert_eq!(first.requests(), usize::from(warm) + 1);
                             assert_eq!(second.requests(), 1);
                             assert_eq!(client.pool_stats().checkout_hits, usize::from(warm) as u64);
+                            trace.check_retry(a, b, warm, None, TransportKind::Tcp);
                         }).unwrap();
                     }
                 }
@@ -413,7 +457,9 @@ macro_rules! dispatch_contract {
                     let cold = socket.local_addr().unwrap();
                     let (resolver, updates) = answers(&[a]);
                     $runtime::block_on(async {
+                        let trace = Trace::default();
                         let client = $client::builder().resolver(resolver)
+                            .observer(trace.clone())
                             .client_side_load_balancing(policy())
                             .timeout(Duration::from_secs(3)).build().unwrap();
                         let get = async || {
@@ -429,6 +475,7 @@ macro_rules! dispatch_contract {
                         assert_eq!(first.connections(), 1);
                         assert_eq!(first.requests(), 2);
                         assert_eq!(client.pool_stats().checkout_hits, 1);
+                        trace.check_warm_handoff(a, cold);
                     }).unwrap();
                 }
 
@@ -634,6 +681,7 @@ macro_rules! dispatch_contract {
                 use ::tokio::net::TcpListener;
 
                 use super::{RacingClient, RacingConnector};
+                use super::super::super::observation::Trace;
                 use super::super::super::{Duration, RuntimeCompletion, answers, peers, policy};
 
                 #[test]
@@ -743,7 +791,9 @@ macro_rules! dispatch_contract {
                         let (a, accepted, resume) = server.block_on(tls_gate(b));
                         let (resolver, updates) = answers(&[a]);
                         $runtime::block_on(async {
+                            let trace = Trace::default();
                             let client = $client::builder().resolver(resolver)
+                                .observer(trace.clone())
                                 .client_side_load_balancing(policy())
                                 .add_root_certificates(&[Certificate::from_der(cert.to_vec())])
                                 .pool_max_connections_per_key(1)
@@ -762,6 +812,7 @@ macro_rules! dispatch_contract {
                             assert_eq!(response.text().await.unwrap(), "once");
                             assert_eq!(peer.connections(), 1);
                             assert_eq!(peer.requests(), 1);
+                            trace.check_setup_failover(a, b);
                             assert_eq!(client.pool_stats().waiters, 0);
                         }).unwrap();
                     }

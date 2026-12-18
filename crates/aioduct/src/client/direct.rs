@@ -313,6 +313,9 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
                         .emit_establishment_phase_started(ConnectionEstablishmentPhase::TcpConnect);
                 }
                 let (stream, candidate, addr) = if dials.member_generation().is_some() {
+                    if let (Some(request), Some(owner)) = (route.observer, observation.as_ref()) {
+                        request.link_dial(owner);
+                    }
                     match self
                         .dial_balanced(dials, active, deadline, route.uri, observation.as_ref())
                         .await?

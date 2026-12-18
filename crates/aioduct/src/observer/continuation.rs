@@ -5,9 +5,10 @@ use std::time::Duration;
 use http::{Method, Uri, Version};
 
 use super::{
-    AttemptEvent, Instant, Interest, Observer, RequestFinish, RequestFinishReason, RequestInfo,
-    RequestObservation, RequestStart, ResponseDisposition, ResponseHeaders, ResponseInfo,
-    RetryReason, original_data,
+    AttemptEvent, ConnectionAcquisitionEvent, ConnectionAssociation, ConnectionObservationEvent,
+    ConnectionObservationOwner, DialAssociation, Instant, Interest, Observer, RequestFinish,
+    RequestFinishReason, RequestInfo, RequestObservation, RequestStart, ResponseDisposition,
+    ResponseHeaders, ResponseInfo, RetryReason, original_data,
 };
 use crate::body::{BodyEnd, BodyObserver, ObservationHandle};
 use crate::error::AioductError;
@@ -136,7 +137,7 @@ impl AcquisitionPhaseScope<'_> {
         if !self.completed {
             self.completed = true;
             self.observer
-                .emit_acquisition(&super::ConnectionAcquisitionEvent::PhaseCompleted {
+                .emit_acquisition(&ConnectionAcquisitionEvent::PhaseCompleted {
                     attempt: self.attempt,
                     phase: self.phase,
                     at: Instant::now(),
@@ -155,7 +156,7 @@ impl AcquisitionPhaseScope<'_> {
         if !self.completed {
             self.completed = true;
             self.observer
-                .emit_acquisition(&super::ConnectionAcquisitionEvent::Failed {
+                .emit_acquisition(&ConnectionAcquisitionEvent::Failed {
                     attempt: self.attempt,
                     phase: self.phase,
                     error,
@@ -170,7 +171,7 @@ impl Drop for AcquisitionPhaseScope<'_> {
         if !self.completed {
             self.completed = true;
             self.observer
-                .emit_acquisition(&super::ConnectionAcquisitionEvent::Cancelled {
+                .emit_acquisition(&ConnectionAcquisitionEvent::Cancelled {
                     attempt: self.attempt,
                     phase: self.phase,
                     at: Instant::now(),
@@ -286,8 +287,28 @@ impl AttemptObserver {
         self.0.on_attempt(event);
     }
 
-    fn emit_acquisition(&self, event: &super::ConnectionAcquisitionEvent<'_>) {
+    fn emit_acquisition(&self, event: &ConnectionAcquisitionEvent<'_>) {
         self.0.observation.on_connection_acquisition(event);
+    }
+
+    /// Join the two independent observations before opening any candidates.
+    /// Neither owner retains the other, even if a connection outlives its request.
+    pub(crate) fn link_dial(&self, owner: &ConnectionObservationOwner) {
+        if self.acquisition_enabled()
+            && owner
+                .interest()
+                .contains(Interest::CONNECTION_ESTABLISHMENT)
+        {
+            static NEXT_DIAL: AtomicU64 = AtomicU64::new(1);
+            let dial = DialAssociation(NEXT_DIAL.fetch_add(1, Ordering::Relaxed));
+            let at = Instant::now();
+            self.emit_acquisition(&ConnectionAcquisitionEvent::DialLinked {
+                attempt: self.current_attempt(),
+                dial,
+                at,
+            });
+            owner.emit(&ConnectionObservationEvent::DialLinked { dial, at });
+        }
     }
 
     pub(crate) fn transport_retry(&self, error: &AioductError, reason: RetryReason<'_>) {
@@ -466,7 +487,7 @@ impl AttemptObserver {
     pub(crate) fn acquisition_started(&self, phase: super::ConnectionAcquisitionPhase) {
         if self.0.interest.contains(Interest::CONNECTION_ACQUISITION) {
             self.0.observation.on_connection_acquisition(
-                &super::ConnectionAcquisitionEvent::PhaseStarted {
+                &ConnectionAcquisitionEvent::PhaseStarted {
                     attempt: self.current_attempt(),
                     phase,
                     at: Instant::now(),
@@ -477,20 +498,20 @@ impl AttemptObserver {
 
     pub(crate) fn pool_lookup(&self, result: super::PoolLookupResult) {
         if self.acquisition_enabled() {
-            self.0.observation.on_connection_acquisition(
-                &super::ConnectionAcquisitionEvent::PoolLookup {
+            self.0
+                .observation
+                .on_connection_acquisition(&ConnectionAcquisitionEvent::PoolLookup {
                     attempt: self.current_attempt(),
                     result,
                     at: Instant::now(),
-                },
-            );
+                });
         }
     }
 
     pub(crate) fn acquisition_completed(&self, phase: super::ConnectionAcquisitionPhase) {
         if self.0.interest.contains(Interest::CONNECTION_ACQUISITION) {
             self.0.observation.on_connection_acquisition(
-                &super::ConnectionAcquisitionEvent::PhaseCompleted {
+                &ConnectionAcquisitionEvent::PhaseCompleted {
                     attempt: self.current_attempt(),
                     phase,
                     at: Instant::now(),
@@ -506,7 +527,7 @@ impl AttemptObserver {
     ) {
         if self.0.interest.contains(Interest::CONNECTION_ACQUISITION) {
             self.0.observation.on_connection_acquisition(
-                &super::ConnectionAcquisitionEvent::PhaseSkipped {
+                &ConnectionAcquisitionEvent::PhaseSkipped {
                     attempt: self.current_attempt(),
                     phase,
                     reason,
@@ -518,16 +539,20 @@ impl AttemptObserver {
     pub(crate) fn acquisition_acquired(
         &self,
         resource: super::ConnectionAcquisitionResource,
-        connection: super::ConnectionAssociation,
+        connection: ConnectionAssociation,
         version: Version,
+        endpoint: Option<super::EndpointIdentity>,
+        reused: bool,
     ) {
         if self.0.interest.contains(Interest::CONNECTION_ACQUISITION) {
             self.0.observation.on_connection_acquisition(
-                &super::ConnectionAcquisitionEvent::ConnectionAcquired {
+                &ConnectionAcquisitionEvent::ConnectionAcquired {
                     attempt: self.current_attempt(),
                     resource,
                     connection,
                     version,
+                    endpoint,
+                    reused,
                     at: Instant::now(),
                 },
             );
@@ -833,11 +858,8 @@ mod tests {
     }
 
     impl RequestObservation for Phases {
-        fn on_connection_acquisition(&self, event: &super::super::ConnectionAcquisitionEvent<'_>) {
-            if let super::super::ConnectionAcquisitionEvent::PhaseCompleted {
-                attempt, phase, ..
-            } = event
-            {
+        fn on_connection_acquisition(&self, event: &ConnectionAcquisitionEvent<'_>) {
+            if let ConnectionAcquisitionEvent::PhaseCompleted { attempt, phase, .. } = event {
                 self.0.lock().unwrap().push((*attempt, *phase));
             }
         }

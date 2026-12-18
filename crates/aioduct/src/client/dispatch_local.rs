@@ -6,8 +6,8 @@ use http::{Request, Uri};
 use http_body::Body as _;
 
 use super::connection_lifecycle::{
-    DispatchOutcome, PooledSendError, observe_connection_acquired, observe_pool_lookup_result,
-    observe_pool_lookup_start, observe_stale_retry,
+    ConnectionSource, DispatchOutcome, PooledSendError, observe_connection_acquired,
+    observe_pool_lookup_result, observe_pool_lookup_start, observe_transport_retry,
 };
 use super::direct::{BalancedConnection, DirectRoute};
 use super::dispatch_machine::{
@@ -281,7 +281,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> HttpEngineLocal<R,
             let saved_request = can_stale_retry.then(|| ReplayableRequestHead::capture(&request));
             let req_method = request.method().clone();
             let req_body_empty = request.body().is_end_stream();
-            observe_connection_acquired(&conn, attempt_observer);
+            observe_connection_acquired(&conn, ConnectionSource::Reused, attempt_observer);
             recovery.check()?;
             budget.sending(&conn);
             let send_result = Self::try_send_on_pooled_connection_with_first_byte_timeout(
@@ -340,7 +340,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> HttpEngineLocal<R,
                     stale_error,
                     ..
                 } => {
-                    observe_stale_retry(&stale_error, attempt_observer);
+                    observe_transport_retry(&stale_error, budget.reason(), attempt_observer);
                     recovery = next_recovery;
                     request = self
                         .rebuild_request_local(
@@ -506,7 +506,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> HttpEngineLocal<R,
 
         let req_method = request.method().clone();
         let req_body_empty = request.body().is_end_stream();
-        observe_connection_acquired(&pooled, attempt_observer);
+        observe_connection_acquired(&pooled, ConnectionSource::Fresh, attempt_observer);
         recovery.check()?;
         budget.sending(&pooled);
         let saved_request = capture_fresh_replay_head(&pooled, &request, budget, replay_policy);

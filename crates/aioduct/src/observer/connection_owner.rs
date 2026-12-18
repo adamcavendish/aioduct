@@ -52,6 +52,7 @@ pub(crate) trait ConnectAttemptObserver {
     }
     fn connect_attempt_started(&self, attempt: ConnectAttempt);
     fn connect_attempt_succeeded(&self, attempt: ConnectAttempt);
+    fn connect_attempt_selected(&self, _attempt: ConnectAttempt) {}
     fn connect_attempt_failed(&self, attempt: ConnectAttempt, error: &AioductError);
     fn connect_attempt_cancelled(&self, attempt: ConnectAttempt);
 
@@ -90,6 +91,15 @@ impl ConnectAttemptObserver for ConnectionObservationOwner {
     fn connect_attempt_succeeded(&self, attempt: ConnectAttempt) {
         if self.interest().contains(Interest::CONNECTION_ESTABLISHMENT) {
             self.emit(&ConnectionObservationEvent::ConnectAttemptSucceeded {
+                attempt,
+                at: Instant::now(),
+            });
+        }
+    }
+
+    fn connect_attempt_selected(&self, attempt: ConnectAttempt) {
+        if self.connect_attempts_enabled() {
+            self.emit(&ConnectionObservationEvent::ConnectAttemptSelected {
                 attempt,
                 at: Instant::now(),
             });

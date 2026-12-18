@@ -148,7 +148,7 @@ mod contract {
                     use aioduct::runtime::$runtime;
                     use aioduct::{
                         AddressFamily, AioductError, HttpEngineBuilder, NoopObserver, RetryBudget,
-                        RetryDecision, RetryOutcome, RuntimeCompletion, $client, $mode,
+                        RetryDecision, RetryOutcome, RuntimeCompletion, TransportKind, $client, $mode,
                     };
                     use aioduct_test_server::h1::{h1_server_on_listener, h1_server_with};
                     use aioduct_test_server::h2::h2_server;
@@ -159,6 +159,7 @@ mod contract {
                     use smol::channel;
                     use tokio::net::TcpListener;
 
+                    use super::super::super::super::observation::Trace;
                     use super::super::super::{
                         Duration, FirstReply, h2_pair, h2_pair_with_arrival, peers, policy,
                         preferred_peers, rejoining_peer, retry,
@@ -352,7 +353,9 @@ mod contract {
                     fn retry_can_use_a_new_generation_of_the_same_address() {
                         let (resolver, a, first, second) = rejoining_peer();
                         $runtime::block_on(async {
+                            let trace = Trace::default();
                             let client = $client::builder()
+                                .observer(trace.clone())
                                 .resolver(resolver)
                                 .client_side_load_balancing(policy())
                                 .address_family(AddressFamily::PreferIpv6)
@@ -362,6 +365,7 @@ mod contract {
                             assert_eq!(response.status(), StatusCode::OK);
                             assert_eq!(response.remote_addr(), Some(a));
                             assert_eq!((first.connections(), first.requests(), second.requests()), (2, 2, 0));
+                            trace.check_retry(a, a, false, Some(StatusCode::SERVICE_UNAVAILABLE), TransportKind::Tcp);
                         }).unwrap();
                     }
 

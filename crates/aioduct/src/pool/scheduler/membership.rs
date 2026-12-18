@@ -18,7 +18,7 @@ use super::{
 };
 use crate::AddressFamily;
 use crate::endpoint_discovery::membership::Member;
-use crate::observer::TransportKind;
+use crate::observer::{EndpointIdentity, TransportKind};
 use crate::pool::{
     ConnectionPool, PoolInner, PoolKey, PoolOrigin, PooledConnection, ProtocolHint, ProxyRoute,
     RetiredIdle,
@@ -34,6 +34,15 @@ pub(super) use isolation::{Eligibility, Failure, FailureSource};
 pub(in crate::pool) struct PoolMember {
     pub(super) address: SocketAddr,
     pub(super) generation: u64,
+}
+
+impl From<PoolMember> for EndpointIdentity {
+    fn from(member: PoolMember) -> Self {
+        Self {
+            address: member.address,
+            generation: member.generation,
+        }
+    }
 }
 
 impl From<PoolMember> for SocketAddr {

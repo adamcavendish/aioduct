@@ -122,6 +122,13 @@ consume no HTTP retry attempts. Even with retries disabled, a one-shot POST
 can use another endpoint if setup fails before the body is handed to HTTP.
 Once submitted, the usual method, body and budget rules apply.
 
+With [attempt observation](connection_pool.md#tracing-endpoint-selection)
+enabled, an HTTP/2 or HTTP/3 rejection that causes a request rebuild emits
+`AttemptEvent::Failed`, followed by `RetryScheduled` with
+`RetryReason::Error`. This also covers HTTP/3 version fallback. A replay after an ambiguous
+stale-connection failure reports `RetryReason::StaleConnection`. The
+observer reports a status-based retry with `RetryReason::ResponseStatus`.
+
 A resolver without endpoint discovery returns `Unsupported`. The default
 classifier stops there and `stale-if-error` cannot hide that error.
 

@@ -11,8 +11,8 @@ use http::{Request, Uri};
 use http_body::Body as _;
 
 use super::connection_lifecycle::{
-    DispatchOutcome, PooledSendError, observe_connection_acquired, observe_pool_lookup_result,
-    observe_pool_lookup_start, observe_stale_retry,
+    ConnectionSource, DispatchOutcome, PooledSendError, observe_connection_acquired,
+    observe_pool_lookup_result, observe_pool_lookup_start, observe_transport_retry,
 };
 use super::direct::{BalancedConnection, DirectRoute};
 use super::dispatch_machine::{
@@ -575,9 +575,9 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                 };
                 match result {
                     Ok(Some(H3Acquisition::Reuse(conn))) => pooled_connection = Some(conn),
-                    Ok(Some(H3Acquisition::Fresh(first))) => {
+                    Ok(Some(fresh @ H3Acquisition::Fresh(_))) => {
                         self.core.pool.record_checkout_miss();
-                        acquired_h3 = Some(first);
+                        acquired_h3 = Some(fresh);
                         break None;
                     }
                     Ok(None) => {
@@ -628,7 +628,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
             let saved_request = can_stale_retry.then(|| ReplayableRequestHead::capture(&request));
             let req_method = request.method().clone();
             let req_body_empty = request.body().is_end_stream();
-            observe_connection_acquired(&conn, attempt_observer);
+            observe_connection_acquired(&conn, ConnectionSource::Reused, attempt_observer);
             #[cfg(all(feature = "http3", feature = "rustls"))]
             if conn.is_h3() {
                 recovery.guard_h3_opening(&mut request);
@@ -715,7 +715,11 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                     return_as_retry,
                     stale_error,
                 } => {
-                    observe_stale_retry(&stale_error, attempt_observer);
+                    observe_transport_retry(
+                        &stale_error,
+                        stale_replay_budget.reason(),
+                        attempt_observer,
+                    );
                     recovery = next_recovery;
                     request = self
                         .rebuild_request_send(
@@ -906,9 +910,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                     || route_is_current(&pool_key),
                 );
                 acquired_h3 = match pin!(connect).await {
-                    Ok(Some(H3Acquisition::Fresh(first) | H3Acquisition::Reuse(first))) => {
-                        Some(first)
-                    }
+                    Ok(Some(acquired)) => Some(acquired),
                     Ok(None) => {
                         return Ok(h3::reroute(
                             request,
@@ -930,13 +932,17 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                 };
             }
 
-            if let Some(mut pooled) = acquired_h3 {
+            if let Some(acquired) = acquired_h3 {
+                let (mut pooled, source) = match acquired {
+                    H3Acquisition::Fresh(conn) => (conn, ConnectionSource::Fresh),
+                    H3Acquisition::Reuse(conn) => (conn, ConnectionSource::Reused),
+                };
                 let saved_request = body_replayability
                     .can_reproduce()
                     .then(|| ReplayableRequestHead::capture(&request));
                 let req_method = request.method().clone();
                 let req_body_empty = request.body().is_end_stream();
-                observe_connection_acquired(&pooled, attempt_observer);
+                observe_connection_acquired(&pooled, source, attempt_observer);
                 recovery.guard_h3_opening(&mut request);
                 stale_replay_budget.sending(&pooled);
                 let result = self
@@ -999,6 +1005,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                 let Some(saved_request) = saved_request else {
                     return Err(error);
                 };
+                observe_transport_retry(&error, stale_replay_budget.reason(), attempt_observer);
                 request = self
                     .rebuild_request_send(
                         saved_request,
@@ -1048,7 +1055,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
             let saved_request = can_stale_retry.then(|| ReplayableRequestHead::capture(&request));
             let req_method = request.method().clone();
             let req_body_empty = request.body().is_end_stream();
-            observe_connection_acquired(&conn, attempt_observer);
+            observe_connection_acquired(&conn, ConnectionSource::Reused, attempt_observer);
             recovery.check()?;
             let result = self
                 .try_send_on_pooled_connection_with_first_byte_timeout(
@@ -1108,7 +1115,11 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                     stale_error,
                     ..
                 } => {
-                    observe_stale_retry(&stale_error, attempt_observer);
+                    observe_transport_retry(
+                        &stale_error,
+                        stale_replay_budget.reason(),
+                        attempt_observer,
+                    );
                     recovery = next_recovery;
                     request = self
                         .rebuild_request_send(
@@ -1360,7 +1371,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
 
         let req_method = request.method().clone();
         let req_body_empty = request.body().is_end_stream();
-        observe_connection_acquired(&pooled, attempt_observer);
+        observe_connection_acquired(&pooled, ConnectionSource::Fresh, attempt_observer);
         recovery.check()?;
         stale_replay_budget.sending(&pooled);
         let saved_request =

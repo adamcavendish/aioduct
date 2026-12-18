@@ -369,7 +369,7 @@ where
                     return Attempt::Reroute;
                 }
                 // Unmanaged TCP and QUIC retain their existing retry policy.
-                match observed(observer, kind, addr, index, async {
+                match observed(observer, kind, addr, None, index, async {
                     connect(slot, addr, started).await
                 })
                 .await
@@ -381,6 +381,40 @@ where
         },
     )
     .await
+    .map(|winner| {
+        winner.map(|(stream, addr, index)| {
+            selected(observer, kind, addr, None, index);
+            (stream, addr)
+        })
+    })
+}
+
+fn candidate(
+    kind: TransportKind,
+    remote_addr: SocketAddr,
+    generation: Option<u64>,
+    index: usize,
+) -> ConnectAttempt {
+    ConnectAttempt {
+        sequence: u32::try_from(index)
+            .unwrap_or_else(|_| unreachable!("connection attempt sequence overflow")),
+        kind,
+        remote_addr,
+        generation,
+    }
+}
+
+/// Report only the transport handed off by the race, after releasing losers.
+pub(crate) fn selected(
+    observer: Option<&impl ConnectAttemptObserver>,
+    kind: TransportKind,
+    addr: SocketAddr,
+    generation: Option<u64>,
+    index: usize,
+) {
+    if let Some(observer) = observer.filter(|o| o.connect_attempts_enabled()) {
+        observer.connect_attempt_selected(candidate(kind, addr, generation, index));
+    }
 }
 
 /// Open the scope now so a withdrawal triggered by the start callback can
@@ -394,16 +428,12 @@ pub(crate) fn observed<T>(
     observer: Option<&impl ConnectAttemptObserver>,
     kind: TransportKind,
     addr: SocketAddr,
+    generation: Option<u64>,
     index: usize,
     connect: impl Future<Output = Result<T, AioductError>>,
 ) -> impl Future<Output = Result<T, AioductError>> {
     let mut scope = observer.and_then(|observer| {
-        observer.connect_attempt_scope(ConnectAttempt {
-            sequence: u32::try_from(index)
-                .unwrap_or_else(|_| unreachable!("connection attempt sequence overflow")),
-            kind,
-            remote_addr: addr,
-        })
+        observer.connect_attempt_scope(candidate(kind, addr, generation, index))
     });
     async move {
         let result = connect.await;
@@ -418,7 +448,9 @@ pub(crate) fn observed<T>(
 }
 
 /// Keep the full identity, including any membership generation, through
-/// interleaving and capacity admission. A skipped slot never starts a timer.
+/// interleaving and capacity admission. Return the original candidate index
+/// in race order, even when older attempts have been removed from the list.
+/// A skipped slot never starts a timer.
 /// After the stagger, a warm alternative may still defer parallel attempts.
 /// Once the first attempt ends, subsequent addresses need no such permission.
 /// Leave the last retryable error with the caller if the winner is later
@@ -429,7 +461,7 @@ pub(crate) async fn race_candidates<R, M, A, T, Reserve, Dial>(
     allow_parallel: impl Future<Output = ()>,
     reserve: impl Fn(M) -> Reserve,
     mut dial: impl FnMut(A, M, usize, AttemptStart) -> ControlFlow<T, Dial>,
-) -> Result<Option<(T, M)>, AioductError>
+) -> Result<Option<(T, M, usize)>, AioductError>
 where
     R: RuntimeCompletion,
     M: Copy + Into<SocketAddr>,
@@ -448,11 +480,11 @@ where
             return Ok(None);
         };
         let attempt = match dial(slot, first, 0, AttemptStart::for_runtime::<R>()) {
-            ControlFlow::Break(ready) => return Ok(Some((ready, first))),
+            ControlFlow::Break(ready) => return Ok(Some((ready, first, 0))),
             ControlFlow::Continue(attempt) => attempt,
         };
         return match attempt.await {
-            Attempt::Connected(stream) => Ok(Some((stream, first))),
+            Attempt::Connected(stream) => Ok(Some((stream, first, 0))),
             Attempt::SkipMember | Attempt::Reroute => Ok(None),
             Attempt::RetryableFailure(error) | Attempt::Fatal(error) => Err(error),
         };
@@ -551,7 +583,7 @@ where
                     //= references/rfc/rfc8305.txt#section-5
                     //# Any address that was not yet
                     //# attempted as a connection SHOULD be ignored.
-                    Attempt::Connected(stream) => return Ok(Some((stream, addr))),
+                    Attempt::Connected(stream) => return Ok(Some((stream, addr, id))),
                     Attempt::Reroute => return Ok(None),
                     Attempt::Fatal(error) => return Err(error),
                     Attempt::RetryableFailure(error) => *failure = Some(error),
@@ -590,7 +622,7 @@ where
                 // Admission may have claimed a sender. Commit that handoff
                 // before polling an older candidate that could now be ready.
                 let attempt = match dial(slot, addr, next, started) {
-                    ControlFlow::Break(ready) => return Ok(Some((ready, addr))),
+                    ControlFlow::Break(ready) => return Ok(Some((ready, addr, id))),
                     ControlFlow::Continue(attempt) => attempt,
                 };
                 starting = rx;
@@ -840,6 +872,10 @@ mod tests {
 
         fn connect_attempt_succeeded(&self, attempt: ConnectAttempt) {
             self.0.lock().unwrap().push((attempt.sequence, "succeeded"));
+        }
+
+        fn connect_attempt_selected(&self, attempt: ConnectAttempt) {
+            self.0.lock().unwrap().push((attempt.sequence, "selected"));
         }
 
         fn connect_attempt_failed(&self, attempt: ConnectAttempt, _error: &AioductError) {
@@ -1524,6 +1560,7 @@ mod tests {
                 (0, "failed"),
                 (1, "started"),
                 (1, "succeeded"),
+                (1, "selected"),
             ]
         );
     }
@@ -1941,7 +1978,7 @@ mod tests {
                 assert_eq!(reservations.get(), 2);
                 assert_eq!(
                     *records.0.lock().unwrap(),
-                    [(0, "started"), (0, "succeeded")]
+                    [(0, "started"), (0, "succeeded"), (0, "selected")]
                 );
             });
         });
@@ -2219,6 +2256,7 @@ mod tests {
                     assert!(recorded.contains(&(1, "started")));
                     assert!(recorded.contains(&(1, "succeeded")));
                     assert!(recorded.contains(&(0, "cancelled")));
+                    assert_eq!(recorded.last(), Some(&(1, "selected")));
                     assert!(!recorded.iter().any(|&(seq, _)| seq == 2));
                 };
             race_deadline(check, R::sleep(Duration::from_secs(5)))
