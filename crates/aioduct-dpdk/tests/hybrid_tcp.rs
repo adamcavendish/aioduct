@@ -18,9 +18,10 @@ use aioduct::runtime::tokio_rt::{TcpConnector as TokioTcpConnector, TokioRuntime
 use aioduct::runtime::{CompioRuntime, SmolRuntime};
 use aioduct::tls::{Certificate, RustlsConnector, TlsVersion};
 use aioduct::{
-    ClientSideLoadBalancingConfig, ConnectorSend, EndpointPlan, EndpointQuery, Http3Config,
-    HttpClient, HttpEngine, LocalMode, NoopObserver, RequestBuilderExt, Resolve, ResolvePlan,
-    ResolveRequest, RetryConfig, RuntimeCompletion, StaticResolver, TokioClient, TransportLifetime,
+    AioductError, ChunkSink, ClientSideLoadBalancingConfig, ConnectorSend, EndpointPlan,
+    EndpointQuery, Http3Config, HttpClient, HttpEngine, LocalMode, NoopObserver, RequestBuilderExt,
+    Resolve, ResolvePlan, ResolveRequest, RetryConfig, RuntimeCompletion, StaticResolver,
+    TokioClient, TransportLifetime,
 };
 use aioduct_dpdk::{
     AioductDpdkError, DpdkClient, DpdkClientBuilder, DpdkH3ServerEndpoint, DpdkTcpConnector,
@@ -48,6 +49,31 @@ const CLIENT_IP: Ipv4Addr = Ipv4Addr::new(10, 78, 0, 1);
 const SERVER_IP: Ipv4Addr = Ipv4Addr::new(10, 78, 0, 2);
 const CLIENT_MAC: MacAddr = MacAddr([0x02, 0x78, 0x00, 0x00, 0x00, 0x01]);
 const SERVER_MAC: MacAddr = MacAddr([0x02, 0x78, 0x00, 0x00, 0x00, 0x02]);
+
+#[derive(Default)]
+struct TestBufSink(Mutex<Vec<u8>>);
+
+impl ChunkSink for TestBufSink {
+    fn prepare(&self, total_size: Option<u64>) -> Result<(), AioductError> {
+        let mut buf = self.0.lock();
+        buf.clear();
+        if let Some(len) = total_size {
+            buf.resize(len as usize, 0);
+        }
+        Ok(())
+    }
+
+    fn write_at(&self, offset: u64, data: Bytes) -> Result<(), AioductError> {
+        let mut buf = self.0.lock();
+        let start = offset as usize;
+        let end = start + data.len();
+        if end > buf.len() {
+            buf.resize(end, 0);
+        }
+        buf[start..end].copy_from_slice(&data);
+        Ok(())
+    }
+}
 
 #[derive(Default)]
 struct TrackingFlowHook {
@@ -2560,6 +2586,58 @@ async fn dpdk_client_chunk_download_work_steals_around_slow_shard_and_recovers_m
     );
     assert_eq!(client.stats().total_in_flight, 0);
 
+    // 4. Multi-core `download_chunks()` and `download_to_sink()` fan out across healthy shards,
+    //    preserve ordered offsets, and release leases promptly on cancellation.
+    let chunked = client
+        .chunk_download(&format!("http://{srv_ip}:8101/object.bin"))
+        .chunk_bytes(32 * 1024)
+        .download_chunks()
+        .await
+        .unwrap();
+    assert_eq!(chunked.total_size, payload.len() as u64);
+    assert_eq!(chunked.chunks.len(), 16);
+    let mut assembled_chunks = Vec::with_capacity(payload.len());
+    let mut expected_off = 0u64;
+    for ch in &chunked.chunks {
+        assert_eq!(ch.offset, expected_off);
+        expected_off += ch.data.len() as u64;
+        assembled_chunks.extend_from_slice(&ch.data);
+    }
+    assert_eq!(assembled_chunks, payload);
+    assert_eq!(client.stats().total_in_flight, 0);
+
+    let sink = Arc::new(TestBufSink::default());
+    let sink_written = client
+        .chunk_download(&format!("http://{srv_ip}:8101/object.bin"))
+        .chunk_bytes(32 * 1024)
+        .download_to_sink(Arc::clone(&sink))
+        .await
+        .unwrap();
+    assert_eq!(sink_written, payload.len() as u64);
+    assert_eq!(*sink.0.lock(), payload);
+    assert_eq!(client.stats().total_in_flight, 0);
+
+    // Dropping a spawned `download_to_sink` future signals TaskGroup and releases all leases.
+    let cancel_sink = Arc::new(TestBufSink::default());
+    let cancel_sink_fut = client
+        .chunk_download(&format!("http://{srv_ip}:8103/slow.bin"))
+        .chunk_bytes(32 * 1024)
+        .download_to_sink(cancel_sink);
+    let timed_sink = tokio::time::timeout(Duration::from_millis(40), cancel_sink_fut).await;
+    assert!(
+        timed_sink.is_err(),
+        "cancellation must interrupt spawned download_to_sink mid-flight"
+    );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while client.stats().total_in_flight > 0 {
+        assert!(
+            Instant::now() < deadline,
+            "spawned download_to_sink leaked shard leases after drop: {}",
+            client.stats().total_in_flight
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
     let client_for_shutdown = client.clone();
     tokio::task::spawn_blocking(move || client_for_shutdown.shutdown())
         .await
@@ -3064,6 +3142,35 @@ async fn dpdk_client_work_stealing_parallel_upload_with_retry_failover_and_smol_
                 .unwrap();
             assert_eq!(dl.total_size, expected_smol_dl.len() as u64);
             assert_eq!(dl.data.as_ref(), expected_smol_dl.as_slice());
+            assert_eq!(client_async.stats().total_in_flight, 0);
+
+            let dl_chunks = client_async
+                .chunk_download(&format!("http://{srv_ip}:8106/smol.bin"))
+                .chunks(4)
+                .download_chunks()
+                .await
+                .unwrap();
+            assert_eq!(dl_chunks.total_size, expected_smol_dl.len() as u64);
+            assert_eq!(dl_chunks.chunks.len(), 4);
+            let mut reassembled = Vec::with_capacity(expected_smol_dl.len());
+            let mut cursor = 0u64;
+            for ch in &dl_chunks.chunks {
+                assert_eq!(ch.offset, cursor);
+                cursor += ch.data.len() as u64;
+                reassembled.extend_from_slice(&ch.data);
+            }
+            assert_eq!(reassembled, expected_smol_dl);
+            assert_eq!(client_async.stats().total_in_flight, 0);
+
+            let smol_sink = Arc::new(TestBufSink::default());
+            let dl_sink_len = client_async
+                .chunk_download(&format!("http://{srv_ip}:8106/smol.bin"))
+                .chunks(4)
+                .download_to_sink(Arc::clone(&smol_sink))
+                .await
+                .unwrap();
+            assert_eq!(dl_sink_len, expected_smol_dl.len() as u64);
+            assert_eq!(*smol_sink.0.lock(), expected_smol_dl);
             assert_eq!(client_async.stats().total_in_flight, 0);
         })
         .unwrap();

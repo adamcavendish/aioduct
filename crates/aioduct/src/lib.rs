@@ -256,7 +256,8 @@ pub use problem::ProblemDetails;
 pub use body::{BodyNext, BodyStream};
 #[cfg(not(target_arch = "wasm32"))]
 pub use chunk_download::{
-    ChunkDownload, ChunkDownloadResult, ChunkEngineProvider, EngineLease, Probe, Validator,
+    ChunkDownload, ChunkDownloadResult, ChunkEngineProvider, ChunkSink, ChunkedDownloadResult,
+    DownloadedChunk, EngineLease, Probe, Validator,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use client::{HttpEngine, HttpEngineBuilder};
@@ -272,7 +273,7 @@ pub use h3_transport::H3UdpSocketFactory;
 #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
 pub use http3::Http3Config;
 #[cfg(not(target_arch = "wasm32"))]
-pub use mode::{ChunkDownloadMode, EngineMode};
+pub use mode::{ChunkDownloadMode, ChunkParallelMode, ChunkSinkMode, EngineMode};
 #[cfg(not(target_arch = "wasm32"))]
 pub use request::RequestBuilder;
 

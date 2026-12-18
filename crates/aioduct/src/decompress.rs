@@ -125,6 +125,40 @@ impl AcceptEncoding {
         }
         empty
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn supports_encoding(&self, encoding: &str) -> bool {
+        #[cfg(feature = "gzip")]
+        if (encoding.eq_ignore_ascii_case("gzip") || encoding.eq_ignore_ascii_case("x-gzip"))
+            && self.gzip
+        {
+            return true;
+        }
+        #[cfg(feature = "deflate")]
+        if encoding.eq_ignore_ascii_case("deflate") && self.deflate {
+            return true;
+        }
+        #[cfg(feature = "brotli")]
+        if encoding.eq_ignore_ascii_case("br") && self.brotli {
+            return true;
+        }
+        #[cfg(feature = "zstd")]
+        if encoding.eq_ignore_ascii_case("zstd") && self.zstd {
+            return true;
+        }
+        let _ = encoding;
+        false
+    }
+
+    /// Whether at least the outermost coding in `encodings` (in
+    /// `Content-Encoding` application order) will be decoded by this
+    /// configuration, matching [`maybe_decompress`] and [`decompress_slice`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn will_decode(&self, encodings: &[String]) -> bool {
+        encodings
+            .last()
+            .is_some_and(|outermost| self.supports_encoding(outermost))
+    }
 }
 
 #[cfg(test)]

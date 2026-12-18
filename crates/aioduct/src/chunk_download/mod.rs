@@ -1,11 +1,14 @@
 mod driver;
 mod engine;
+mod parallel;
 mod validator;
 
 use std::fmt::{self, Debug, Formatter};
 use std::future::Future;
 use std::marker::PhantomData;
 use std::ops::Deref;
+use std::rc::Rc;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use http::header::{ACCEPT_RANGES, CONTENT_RANGE};
@@ -17,7 +20,7 @@ use crate::content_range::{ContentRange, is_multipart_byteranges};
 use crate::decompress::parse_content_encodings;
 use crate::error::AioductError;
 use crate::message_framing::parse_content_length;
-use crate::mode::{ChunkDownloadMode, ExecutionMode, SendMode};
+use crate::mode::{ChunkDownloadMode, ChunkParallelMode, ChunkSinkMode, ExecutionMode, SendMode};
 use crate::observer::NoopObserver;
 use crate::response::Response;
 use crate::retry::RetryConfig;
@@ -53,6 +56,117 @@ pub struct ChunkDownloadResult {
     pub total_size: u64,
     /// The reassembled (and, unless disabled, decompressed) file data.
     pub data: Bytes,
+}
+
+/// One contiguous byte range produced by [`ChunkDownload::download_chunks`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DownloadedChunk {
+    /// Zero-based byte offset of this chunk within the downloaded representation.
+    pub offset: u64,
+    /// Chunk payload bytes.
+    pub data: Bytes,
+}
+
+/// Result of a multi-part chunk download returned without single-buffer reassembly.
+///
+/// Chunks are returned in ascending byte-offset order and cover `0..total_size`
+/// contiguously without overlap.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChunkedDownloadResult {
+    /// Total byte length across all returned chunks.
+    pub total_size: u64,
+    /// Ordered, contiguous, non-overlapping chunks covering `0..total_size`.
+    pub chunks: Vec<DownloadedChunk>,
+}
+
+/// Offset-addressed destination for zero-reassembly parallel chunk downloads via
+/// [`ChunkDownload::download_to_sink`].
+///
+/// Implementations receive frames at their exact byte offsets from concurrent
+/// runtime worker tasks on [`SendMode`] (`S: Send + Sync + 'static`) or
+/// concurrent local futures on [`LocalMode`](crate::LocalMode) (no `Send` or
+/// `Sync` bound required). Because individual range parts may retry after
+/// transient mid-body transport failures, writes to the same byte range must be
+/// idempotent.
+///
+/// Dropping a [`ChunkDownload::download_to_sink`] future cancels in-flight
+/// requests synchronously on [`LocalMode`](crate::LocalMode) and asynchronously
+/// via the worker task group on [`SendMode`]; on [`SendMode`], an `Arc`-shared
+/// sink may briefly observe trailing [`Self::write_at`] calls while cancelled
+/// workers unwind.
+pub trait ChunkSink {
+    /// Prepare or reset destination state before writing a ranged download
+    /// (`Some(total_size)`) or a single-`GET` / `200`/`203` full replacement
+    /// (`Some(len)` when `Content-Length` is known, or `None` when unknown).
+    ///
+    /// `prepare` may be invoked more than once for a single download:
+    /// - when an `If-Range` mismatch triggers a `200`/`203` full replacement
+    ///   after partial range writes,
+    /// - when a `206` part reveals a decodable `Content-Encoding` and triggers
+    ///   a decoded single-`GET` fallback, or
+    /// - before retrying a single-`GET` fallback or replacement after a
+    ///   transient mid-body failure.
+    ///
+    /// Before re-invoking `prepare` after a ranged phase, all in-flight ranged
+    /// workers are stopped and drained so the sink can truncate or reset
+    /// partial state cleanly without concurrent [`Self::write_at`] calls.
+    fn prepare(&self, _total_size: Option<u64>) -> Result<(), AioductError> {
+        Ok(())
+    }
+
+    /// Write `data` starting at byte `offset` in the target representation.
+    ///
+    /// Returning an error aborts the download immediately without retrying the
+    /// HTTP request.
+    fn write_at(&self, offset: u64, data: Bytes) -> Result<(), AioductError>;
+}
+
+impl<S: ChunkSink + ?Sized> ChunkSink for &S {
+    #[inline]
+    fn prepare(&self, total_size: Option<u64>) -> Result<(), AioductError> {
+        (**self).prepare(total_size)
+    }
+
+    #[inline]
+    fn write_at(&self, offset: u64, data: Bytes) -> Result<(), AioductError> {
+        (**self).write_at(offset, data)
+    }
+}
+
+impl<S: ChunkSink + ?Sized> ChunkSink for Box<S> {
+    #[inline]
+    fn prepare(&self, total_size: Option<u64>) -> Result<(), AioductError> {
+        (**self).prepare(total_size)
+    }
+
+    #[inline]
+    fn write_at(&self, offset: u64, data: Bytes) -> Result<(), AioductError> {
+        (**self).write_at(offset, data)
+    }
+}
+
+impl<S: ChunkSink + ?Sized> ChunkSink for Rc<S> {
+    #[inline]
+    fn prepare(&self, total_size: Option<u64>) -> Result<(), AioductError> {
+        (**self).prepare(total_size)
+    }
+
+    #[inline]
+    fn write_at(&self, offset: u64, data: Bytes) -> Result<(), AioductError> {
+        (**self).write_at(offset, data)
+    }
+}
+
+impl<S: ChunkSink + ?Sized> ChunkSink for Arc<S> {
+    #[inline]
+    fn prepare(&self, total_size: Option<u64>) -> Result<(), AioductError> {
+        (**self).prepare(total_size)
+    }
+
+    #[inline]
+    fn write_at(&self, offset: u64, data: Bytes) -> Result<(), AioductError> {
+        (**self).write_at(offset, data)
+    }
 }
 
 /// Supplies an [`HttpEngine`] lease for each request issued by [`ChunkDownload`].
@@ -118,7 +232,7 @@ type ChunkDownloadMarker<R, C, O, M> = PhantomData<(
 /// [`ChunkDownload::from_provider`] for sharded/multi-engine providers. Uses
 /// [`SendMode`] by default (`TokioClient`, `SmolClient`) and
 /// [`LocalMode`](crate::LocalMode) on completion-based runtimes (`CompioClient`).
-#[must_use = "a ChunkDownload does nothing unless you call `.download()` or `.download_into()`"]
+#[must_use = "a ChunkDownload does nothing unless you call a terminal download method"]
 pub struct ChunkDownload<
     R,
     C,
@@ -303,6 +417,76 @@ impl<R, C, O, M: ExecutionMode, P> ChunkDownload<R, C, O, M, P> {
         M: ChunkDownloadMode<R, C, O, P>,
     {
         M::chunk_download(self)
+    }
+
+    /// Execute the download across parallel runtime workers and return ordered
+    /// chunks without reassembling into a single contiguous buffer.
+    ///
+    /// On [`SendMode`] (`TokioRuntime`, `SmolRuntime`), each concurrent worker
+    /// runs on a spawned runtime task so multi-shard or multi-connection
+    /// downloads scale across CPU cores without single-core zero-fill or
+    /// reassembly copies; dropping the future closes the worker task group and
+    /// cancels in-flight parts asynchronously. On [`LocalMode`](crate::LocalMode)
+    /// (`CompioRuntime`), parts run concurrently on the local executor without
+    /// requiring `Send` and are cancelled synchronously on drop.
+    ///
+    /// Preserves full RFC 9110 range, `If-Range`, prefix-continuation, retry,
+    /// `max_bytes`, and decompression semantics (if a representation carries a
+    /// decodable `Content-Encoding` and decompression is enabled, parts are
+    /// still fetched in parallel before decoding into a single chunk).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AioductError::ZeroLimit`] before sending any request if the
+    /// final `chunks`, `chunk_bytes`, or `concurrency` setting is zero,
+    /// [`AioductError::DownloadTooLarge`] if [`Self::max_bytes`] is exceeded,
+    /// [`AioductError::Redirect`] if a `206` targets a different final URI than
+    /// the probe, [`AioductError::ValidatorMismatch`] if a `206` disagrees on
+    /// or omits the expected strong validator, or [`AioductError::Status`] on
+    /// terminal non-2xx responses.
+    pub fn download_chunks(
+        self,
+    ) -> impl Future<Output = Result<ChunkedDownloadResult, AioductError>>
+    where
+        M: ChunkParallelMode<R, C, O, P>,
+    {
+        M::chunk_download_chunks(self)
+    }
+
+    /// Execute the download across parallel runtime workers, delivering frames
+    /// directly to `sink` at their exact byte offsets and returning the total
+    /// number of bytes written.
+    ///
+    /// On [`SendMode`], up to `concurrency` spawned runtime workers pull range
+    /// parts and invoke [`ChunkSink::write_at`] directly on worker threads with
+    /// O(`concurrency`) memory overhead and no intermediate whole-object buffer;
+    /// dropping the future closes the worker task group and cancels in-flight
+    /// parts asynchronously. On [`LocalMode`](crate::LocalMode), parts run
+    /// concurrently on the local executor without requiring `Send` or `Sync` on
+    /// `sink` and are cancelled synchronously on drop.
+    ///
+    /// If decompression is enabled (both on this download and on the client)
+    /// and the origin returns a decodable `Content-Encoding` (either on the
+    /// probe or on a `206` part before writing frames), the downloader falls
+    /// back cleanly to a single decoded `GET` streamed sequentially from offset
+    /// `0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AioductError::ZeroLimit`] before sending any request or
+    /// calling [`ChunkSink::prepare`] if the final `chunks`, `chunk_bytes`, or
+    /// `concurrency` setting is zero, [`AioductError::DownloadTooLarge`] if
+    /// [`Self::max_bytes`] is exceeded, [`AioductError::Redirect`] if a `206`
+    /// targets a different final URI than the probe,
+    /// [`AioductError::ValidatorMismatch`] if a `206` disagrees on or omits the
+    /// expected strong validator, [`AioductError::Status`] on terminal non-2xx
+    /// responses, or any error returned by `sink` immediately without retrying
+    /// the HTTP request.
+    pub fn download_to_sink<S>(self, sink: S) -> impl Future<Output = Result<u64, AioductError>>
+    where
+        M: ChunkSinkMode<R, C, S, O, P>,
+    {
+        M::chunk_download_to_sink(self, sink)
     }
 }
 
@@ -570,9 +754,49 @@ impl ExpectedChunkRange {
     }
 }
 
+/// Lazy iterator yielding logical byte ranges for a download.
+#[derive(Clone, Copy, Debug)]
+struct RangePlanIter {
+    total: u64,
+    count: u64,
+    step: u64,
+    next: u64,
+}
+
+impl RangePlanIter {
+    fn remaining(&self) -> u64 {
+        self.count.saturating_sub(self.next)
+    }
+}
+
+impl Iterator for RangePlanIter {
+    type Item = ExpectedChunkRange;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.next >= self.count {
+            return None;
+        }
+        let i = self.next;
+        self.next += 1;
+        // Every non-final boundary is strictly below total, including
+        // when total is u64::MAX. The final part absorbs the remainder.
+        let start = i * self.step;
+        let end = if i + 1 == self.count {
+            self.total - 1
+        } else {
+            start + self.step - 1
+        };
+        Some(ExpectedChunkRange {
+            start,
+            end,
+            total: self.total,
+        })
+    }
+}
+
 /// Yield logical parts on demand. A GET probe is a prefix of the first
 /// part, so both probe methods use the same boundaries and retry units.
-fn plan_ranges(total: u64, sizing: PartSizing) -> impl Iterator<Item = ExpectedChunkRange> {
+fn plan_ranges(total: u64, sizing: PartSizing) -> RangePlanIter {
     let (count, step) = match sizing {
         PartSizing::Chunks(n) => {
             let count = (n as u64).min(total);
@@ -580,17 +804,12 @@ fn plan_ranges(total: u64, sizing: PartSizing) -> impl Iterator<Item = ExpectedC
         }
         PartSizing::ChunkBytes(size) => (total.div_ceil(size), size),
     };
-    (0..count).map(move |i| {
-        // Every non-final boundary is strictly below total, including
-        // when total is u64::MAX. The final part absorbs the remainder.
-        let start = i * step;
-        let end = if i + 1 == count {
-            total - 1
-        } else {
-            start + step - 1
-        };
-        ExpectedChunkRange { start, end, total }
-    })
+    RangePlanIter {
+        total,
+        count,
+        step,
+        next: 0,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

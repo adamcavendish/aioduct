@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use aioduct::body::StreamingBody;
 use aioduct::runtime::tokio_rt::{TcpConnector as TokioTcpConnector, TokioRuntime};
-use aioduct::{ConnectorSend, Http2Config, HttpEngine, StaticResolver};
+use aioduct::{AioductError, ChunkSink, ConnectorSend, Http2Config, HttpEngine, StaticResolver};
 use aioduct_dpdk::{
     AioductDpdkError, DpdkClientBuilder, DpdkEalConfig, DpdkPort, DpdkPortConfig, DpdkRuntime,
     DpdkTcpStream, DpdkWorker, EcmpRehashConfig, HybridTcpConnector, Ipv4Cidr, MemoryMode,
@@ -98,6 +98,147 @@ impl Workload {
             Self::WsUpload => "ws-upload",
             Self::ChunkDownload => "chunk-download",
         }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DownloadMode {
+    Vec,
+    Chunks,
+    Sink,
+}
+
+impl DownloadMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Vec => "vec",
+            Self::Chunks => "chunks",
+            Self::Sink => "sink",
+        }
+    }
+}
+
+struct VerifyChunkSink {
+    pattern: Bytes,
+    verify: bool,
+    expected_total: u64,
+    chunk_bytes: u64,
+    prepared_total: AtomicU64,
+    bounds_ok: AtomicBool,
+    pattern_ok: AtomicBool,
+    /// Per-chunk contiguous high-water offset written relative to each chunk's
+    /// start, or `u64::MAX` if a non-contiguous gap was observed.
+    chunk_progress: Vec<AtomicU64>,
+}
+
+impl VerifyChunkSink {
+    fn new(pattern: Bytes, verify: bool, expected_total: u64, chunk_bytes: u64) -> Self {
+        let chunk_bytes = chunk_bytes.max(1);
+        let num_chunks = usize::try_from(expected_total.div_ceil(chunk_bytes)).unwrap_or(0);
+        let chunk_progress = (0..num_chunks).map(|_| AtomicU64::new(0)).collect();
+        Self {
+            pattern,
+            verify,
+            expected_total,
+            chunk_bytes,
+            prepared_total: AtomicU64::new(u64::MAX),
+            bounds_ok: AtomicBool::new(true),
+            pattern_ok: AtomicBool::new(true),
+            chunk_progress,
+        }
+    }
+
+    fn verify_complete(&self) -> Result<bool, String> {
+        if !self.bounds_ok.load(Ordering::Acquire) {
+            return Err("chunk-download(sink) observed out-of-bounds write".to_owned());
+        }
+        let prepared = self.prepared_total.load(Ordering::Acquire);
+        if prepared != u64::MAX && prepared != self.expected_total {
+            return Err(format!(
+                "chunk-download(sink) prepared size mismatch: prepared={prepared} expected={}",
+                self.expected_total
+            ));
+        }
+        for (idx, slot) in self.chunk_progress.iter().enumerate() {
+            let c_start = (idx as u64).saturating_mul(self.chunk_bytes);
+            let expected_len = c_start
+                .saturating_add(self.chunk_bytes)
+                .min(self.expected_total)
+                .saturating_sub(c_start);
+            let got = slot.load(Ordering::Acquire);
+            if got != expected_len {
+                return Err(format!(
+                    "chunk-download(sink) incomplete or gapped coverage in chunk {idx}: got={got} expected={expected_len}"
+                ));
+            }
+        }
+        Ok(!self.verify || self.pattern_ok.load(Ordering::Acquire))
+    }
+}
+
+impl ChunkSink for VerifyChunkSink {
+    fn prepare(&self, total_size: Option<u64>) -> Result<(), AioductError> {
+        self.prepared_total
+            .store(total_size.unwrap_or(u64::MAX), Ordering::Release);
+        self.bounds_ok.store(true, Ordering::Release);
+        self.pattern_ok.store(true, Ordering::Release);
+        for slot in &self.chunk_progress {
+            slot.store(0, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    fn write_at(&self, offset: u64, data: Bytes) -> Result<(), AioductError> {
+        let len = data.len() as u64;
+        let prepared = self.prepared_total.load(Ordering::Acquire);
+        let limit = self.expected_total.min(prepared);
+        let Some(end) = offset.checked_add(len).filter(|&e| e <= limit) else {
+            self.bounds_ok.store(false, Ordering::Release);
+            return Err(AioductError::Other(
+                format!("sink write out of bounds: offset={offset} len={len} limit={limit}").into(),
+            ));
+        };
+        if self.verify && !verify_pattern(&data, offset, &self.pattern) {
+            self.pattern_ok.store(false, Ordering::Release);
+        }
+
+        let mut seg_start = offset;
+        while seg_start < end {
+            let idx = (seg_start / self.chunk_bytes) as usize;
+            let c_start = (idx as u64).saturating_mul(self.chunk_bytes);
+            let c_end = c_start
+                .saturating_add(self.chunk_bytes)
+                .min(self.expected_total);
+            let seg_end = end.min(c_end);
+            let rel_start = seg_start - c_start;
+            let rel_end = seg_end - c_start;
+            let Some(slot) = self.chunk_progress.get(idx) else {
+                self.bounds_ok.store(false, Ordering::Release);
+                return Err(AioductError::Other(
+                    format!("sink chunk index {idx} out of range").into(),
+                ));
+            };
+            let mut cur = slot.load(Ordering::Acquire);
+            loop {
+                if cur == u64::MAX {
+                    break;
+                }
+                let next = if rel_start > cur {
+                    u64::MAX
+                } else {
+                    cur.max(rel_end)
+                };
+                if next == cur {
+                    break;
+                }
+                match slot.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+                    Ok(_) => break,
+                    Err(actual) => cur = actual,
+                }
+            }
+            seg_start = seg_end;
+        }
+        Ok(())
     }
 }
 
@@ -692,6 +833,7 @@ struct Args {
     ecn: Option<EcnMode>,
     port_spread: bool,
     workload: Workload,
+    download_mode: DownloadMode,
     chunk_mb: u64,
     object_host: String,
     server_delay_q0_ms: u64,
@@ -703,9 +845,10 @@ fn parse_args() -> Result<Args, String> {
         return Err(
             "usage: dpdk-tcp-probe <server|client|kernel-server|kernel-client> \
              [--proto http1|https1|http2|ws] [--workload upload|ws-upload|chunk-download] \
-             [--mode vf|bifurcated] [--huge|--no-huge] [--workers N] [--local-ip IP] \
-             [--chunk-mb N] [--object-host HOST] [--server-delay-q0-ms MS] \
-             [--cc cubic|dctcp|swift] [--ecn disabled|rfc3168|dctcp] [--no-port-spread] ..."
+             [--download-mode vec|chunks|sink] [--mode vf|bifurcated] [--huge|--no-huge] \
+             [--workers N] [--local-ip IP] [--chunk-mb N] [--object-host HOST] \
+             [--server-delay-q0-ms MS] [--cc cubic|dctcp|swift] \
+             [--ecn disabled|rfc3168|dctcp] [--no-port-spread] ..."
                 .into(),
         );
     }
@@ -770,6 +913,7 @@ fn parse_args() -> Result<Args, String> {
         ecn: None,
         port_spread: true,
         workload: Workload::Upload,
+        download_mode: DownloadMode::Vec,
         chunk_mb: 64,
         object_host: "obj.dpdk.local".to_owned(),
         server_delay_q0_ms: 0,
@@ -985,6 +1129,18 @@ fn parse_args() -> Result<Args, String> {
                     other => {
                         return Err(format!(
                             "expected --workload upload|ws-upload|chunk-download, got `{other}`"
+                        ));
+                    }
+                };
+            }
+            "--download-mode" => {
+                args.download_mode = match next(&mut i)?.as_str() {
+                    "vec" => DownloadMode::Vec,
+                    "chunks" => DownloadMode::Chunks,
+                    "sink" => DownloadMode::Sink,
+                    other => {
+                        return Err(format!(
+                            "expected --download-mode vec|chunks|sink, got `{other}`"
                         ));
                     }
                 };
@@ -2448,39 +2604,102 @@ async fn execute_chunk_download(
             .map_err(|e| format!("chunk-download warmup: {e}"))?;
     }
 
-    let total_usize =
-        usize::try_from(total_bytes).map_err(|_| format!("size {total_bytes} exceeds usize"))?;
-    // Pre-fault destination buffer with a non-zero byte (avoiding `calloc` lazy
-    // zero-page mappings) so the timed window measures transport & work-stealing
-    // reassembly rather than first-touch OS page faults.
-    let mut out_buf = vec![1u8; total_usize];
-    out_buf.clear();
-
     let url = format!("{scheme}://{object_host}:{base_port}/object?size={total_bytes}");
     let expected_chunks = total_bytes.div_ceil(chunk_bytes);
     let concurrency = args.workers.saturating_mul(args.streams_per_worker);
 
-    let wall_start = Instant::now();
-    let downloaded = dpdk_client
-        .chunk_download(&url)
-        .chunk_bytes(chunk_bytes)
-        .concurrency(concurrency)
-        .no_decompression()
-        .download_into(&mut out_buf)
-        .await
-        .map_err(|e| format!("chunk-download failed: {e}"))?;
-    let wall = wall_start.elapsed();
+    let (downloaded, wall, verified) = match args.download_mode {
+        DownloadMode::Vec => {
+            let total_usize = usize::try_from(total_bytes)
+                .map_err(|_| format!("size {total_bytes} exceeds usize"))?;
+            // Pre-fault destination buffer with a non-zero byte (avoiding `calloc` lazy
+            // zero-page mappings) so the timed window measures transport & work-stealing
+            // reassembly rather than first-touch OS page faults.
+            let mut out_buf = vec![1u8; total_usize];
+            out_buf.clear();
 
-    if downloaded != total_bytes || out_buf.len() != total_usize {
-        return Err(format!(
-            "chunk-download size mismatch: got={downloaded} buf={} expected={total_bytes}",
-            out_buf.len()
-        ));
-    }
-    let verified = if args.verify {
-        verify_pattern(&out_buf, 0, pattern_chunk)
-    } else {
-        true
+            let wall_start = Instant::now();
+            let downloaded = dpdk_client
+                .chunk_download(&url)
+                .chunk_bytes(chunk_bytes)
+                .concurrency(concurrency)
+                .no_decompression()
+                .download_into(&mut out_buf)
+                .await
+                .map_err(|e| format!("chunk-download failed: {e}"))?;
+            let wall = wall_start.elapsed();
+            if downloaded != total_bytes || out_buf.len() != total_usize {
+                return Err(format!(
+                    "chunk-download size mismatch: got={downloaded} buf={} expected={total_bytes}",
+                    out_buf.len()
+                ));
+            }
+            let verified = !args.verify || verify_pattern(&out_buf, 0, pattern_chunk);
+            (downloaded, wall, verified)
+        }
+        DownloadMode::Chunks => {
+            let wall_start = Instant::now();
+            let res = dpdk_client
+                .chunk_download(&url)
+                .chunk_bytes(chunk_bytes)
+                .concurrency(concurrency)
+                .no_decompression()
+                .download_chunks()
+                .await
+                .map_err(|e| format!("chunk-download(chunks) failed: {e}"))?;
+            let wall = wall_start.elapsed();
+            if res.total_size != total_bytes {
+                return Err(format!(
+                    "chunk-download(chunks) size mismatch: got={} expected={total_bytes}",
+                    res.total_size
+                ));
+            }
+            let mut cursor = 0u64;
+            let mut verified = true;
+            for ch in &res.chunks {
+                if ch.offset != cursor {
+                    return Err(format!(
+                        "chunk-download(chunks) offset gap: got={} expected={cursor}",
+                        ch.offset
+                    ));
+                }
+                if args.verify && !verify_pattern(&ch.data, ch.offset, pattern_chunk) {
+                    verified = false;
+                }
+                cursor += ch.data.len() as u64;
+            }
+            if cursor != total_bytes {
+                return Err(format!(
+                    "chunk-download(chunks) total chunk bytes mismatch: got={cursor} expected={total_bytes}"
+                ));
+            }
+            (res.total_size, wall, verified)
+        }
+        DownloadMode::Sink => {
+            let sink = Arc::new(VerifyChunkSink::new(
+                pattern_chunk.clone(),
+                args.verify,
+                total_bytes,
+                chunk_bytes,
+            ));
+            let wall_start = Instant::now();
+            let downloaded = dpdk_client
+                .chunk_download(&url)
+                .chunk_bytes(chunk_bytes)
+                .concurrency(concurrency)
+                .no_decompression()
+                .download_to_sink(Arc::clone(&sink))
+                .await
+                .map_err(|e| format!("chunk-download(sink) failed: {e}"))?;
+            let wall = wall_start.elapsed();
+            if downloaded != total_bytes {
+                return Err(format!(
+                    "chunk-download(sink) size mismatch: got={downloaded} expected={total_bytes}"
+                ));
+            }
+            let verified = sink.verify_complete()?;
+            (downloaded, wall, verified)
+        }
     };
     if !verified {
         return Err("chunk-download payload pattern verification failed".to_owned());
@@ -2499,9 +2718,10 @@ async fn execute_chunk_download(
     }
     let agg_gbps = (downloaded as f64 * 8.0) / (wall.as_secs_f64() * 1e9);
     eprintln!(
-        "CHUNK_DOWNLOAD_SUMMARY proto={} workload={} workers={} concurrency={} total_mb={} chunks={} chunk_mb={} wall_ms={:.1} agg_gbps={:.2} verified={} total_in_flight={}",
+        "CHUNK_DOWNLOAD_SUMMARY proto={} workload={} mode={} workers={} concurrency={} total_mb={} chunks={} chunk_mb={} wall_ms={:.1} agg_gbps={:.2} verified={} total_in_flight={}",
         args.proto.as_str(),
         args.workload.as_str(),
+        args.download_mode.as_str(),
         args.workers,
         concurrency,
         downloaded / (1024 * 1024),

@@ -1,11 +1,86 @@
 use std::future::Future;
 #[cfg(feature = "gzip")]
 use std::io::Write;
+use std::io::{self, ErrorKind};
 use std::net::SocketAddr;
+use std::sync::Mutex;
 
+use aioduct::{AioductError, ChunkSink};
 use aioduct_test_server::raw::{raw_server, raw_streaming_server};
+use bytes::Bytes;
 #[cfg(feature = "gzip")]
 use flate2::{Compression, write::GzEncoder};
+
+struct RecordingSink {
+    prepares: Mutex<Vec<Option<u64>>>,
+    buf: Mutex<Vec<u8>>,
+}
+
+impl RecordingSink {
+    fn new() -> Self {
+        Self {
+            prepares: Mutex::new(Vec::new()),
+            buf: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn prepares(&self) -> Vec<Option<u64>> {
+        self.prepares.lock().unwrap().clone()
+    }
+
+    fn bytes(&self) -> Vec<u8> {
+        self.buf.lock().unwrap().clone()
+    }
+}
+
+impl ChunkSink for RecordingSink {
+    fn prepare(&self, total_size: Option<u64>) -> Result<(), AioductError> {
+        self.prepares.lock().unwrap().push(total_size);
+        let mut buf = self.buf.lock().unwrap();
+        buf.clear();
+        if let Some(len) = total_size {
+            buf.resize(len as usize, 0);
+        }
+        Ok(())
+    }
+
+    fn write_at(&self, offset: u64, data: Bytes) -> Result<(), AioductError> {
+        let mut buf = self.buf.lock().unwrap();
+        let start = offset as usize;
+        let end = start + data.len();
+        if end > buf.len() {
+            buf.resize(end, 0);
+        }
+        buf[start..end].copy_from_slice(&data);
+        Ok(())
+    }
+}
+
+struct FailingWriteSink;
+
+impl ChunkSink for FailingWriteSink {
+    fn write_at(&self, _offset: u64, _data: Bytes) -> Result<(), AioductError> {
+        Err(AioductError::Io(io::Error::new(
+            ErrorKind::BrokenPipe,
+            "simulated disk write failure",
+        )))
+    }
+}
+
+struct FailingPrepareSink;
+
+impl ChunkSink for FailingPrepareSink {
+    fn prepare(&self, _total_size: Option<u64>) -> Result<(), AioductError> {
+        Err(AioductError::Io(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "simulated sink prepare failure",
+        )))
+    }
+
+    fn write_at(&self, _offset: u64, _data: Bytes) -> Result<(), AioductError> {
+        panic!("write_at must not be called when prepare fails");
+    }
+}
 
 #[cfg(feature = "gzip")]
 fn gzip_encode(data: &[u8], level: Compression) -> Vec<u8> {
@@ -101,7 +176,10 @@ macro_rules! chunk_download_contract {
                 use hyper::Response;
                 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-                use super::super::super::{RawPeer, parse_range_header};
+                use super::super::super::{
+                    FailingPrepareSink, FailingWriteSink, RawPeer, RecordingSink,
+                    parse_range_header,
+                };
 
                 #[test]
                 fn zero_download_limits_fail_before_url_parsing_probe_or_buffer_changes() {
@@ -139,6 +217,34 @@ macro_rules! chunk_download_contract {
                                     matches!(err, AioductError::ZeroLimit { field } if field == expected)
                                 );
                                 assert_eq!(out, b"keep");
+                            }
+                            for (builder, expected) in [
+                                (download().chunks(0), "chunks"),
+                                (download().chunk_bytes(0), "chunk_bytes"),
+                                (download().concurrency(0), "concurrency"),
+                            ] {
+                                let err = builder.download_chunks().await.unwrap_err();
+                                assert!(
+                                    matches!(err, AioductError::ZeroLimit { field } if field == expected)
+                                );
+                            }
+                            for (builder, expected) in [
+                                (download().chunks(0), "chunks"),
+                                (download().chunk_bytes(0), "chunk_bytes"),
+                                (download().concurrency(0), "concurrency"),
+                            ] {
+                                let sink = Arc::new(RecordingSink::new());
+                                let err = builder
+                                    .download_to_sink(Arc::clone(&sink))
+                                    .await
+                                    .unwrap_err();
+                                assert!(
+                                    matches!(err, AioductError::ZeroLimit { field } if field == expected)
+                                );
+                                assert!(
+                                    sink.prepares().is_empty(),
+                                    "sink.prepare must not run on ZeroLimit"
+                                );
                             }
                         }
                     })
@@ -2356,6 +2462,522 @@ macro_rules! chunk_download_contract {
                     })
                     .unwrap();
                 }
+
+                #[test]
+                fn parallel_download_chunks_and_sink_handle_retries_replacements_and_sink_errors() {
+                    let payload: Arc<Vec<u8>> = Arc::new(
+                        (0..(256 * 1024usize))
+                            .map(|i| ((i * 31) ^ (i >> 8)) as u8)
+                            .collect(),
+                    );
+                    let replacement: Arc<Vec<u8>> = Arc::new(b"REPLACED-V2-OBJECT".to_vec());
+                    let fail_part1_once = Arc::new(AtomicBool::new(false));
+                    let sink_err_reqs = Arc::new(AtomicUsize::new(0));
+                    let prepare_err_reqs = Arc::new(AtomicUsize::new(0));
+
+                    let payload_srv = Arc::clone(&payload);
+                    let replacement_srv = Arc::clone(&replacement);
+                    let fail_srv = Arc::clone(&fail_part1_once);
+                    let sink_err_srv = Arc::clone(&sink_err_reqs);
+                    let prepare_err_srv = Arc::clone(&prepare_err_reqs);
+
+                    let peer = RawPeer::spawn_streaming(move |req_bytes, mut stream| {
+                        let payload = Arc::clone(&payload_srv);
+                        let replacement = Arc::clone(&replacement_srv);
+                        let fail_once = Arc::clone(&fail_srv);
+                        let sink_err_reqs = Arc::clone(&sink_err_srv);
+                        let prepare_err_reqs = Arc::clone(&prepare_err_srv);
+                        async move {
+                            let req = String::from_utf8_lossy(&req_bytes);
+                            let first_line = req.lines().next().unwrap_or("");
+                            if first_line.starts_with("HEAD /retry-obj ") {
+                                let hdr = format!(
+                                    "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
+                                    payload.len()
+                                );
+                                let _ = stream.write_all(hdr.as_bytes()).await;
+                            } else if first_line.starts_with("GET /retry-obj ") {
+                                let span = req
+                                    .lines()
+                                    .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                                    .and_then(|l| l.split_once("bytes="))
+                                    .map(|(_, s)| s.trim().to_owned())
+                                    .unwrap();
+                                let (first, last) = span.split_once('-').unwrap();
+                                let first: usize = first.parse().unwrap();
+                                let last: usize = last.parse().unwrap();
+                                // Deliver part 0 as a prefix subrange to exercise continuation.
+                                let eff_last = if first == 0 && last > 8192 {
+                                    4095
+                                } else {
+                                    last
+                                };
+                                let slice = &payload[first..=eff_last];
+                                let hdr = format!(
+                                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {first}-{eff_last}/{}\r\nContent-Length: {}\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
+                                    payload.len(),
+                                    slice.len()
+                                );
+                                let _ = stream.write_all(hdr.as_bytes()).await;
+                                // Truncate part 1 mid-body on its first attempt to verify clean retry truncation.
+                                if first == 65_536 && !fail_once.swap(true, Ordering::SeqCst) {
+                                    let _ = stream.write_all(&slice[..2048]).await;
+                                } else {
+                                    let _ = stream.write_all(slice).await;
+                                }
+                            } else if first_line.starts_with("HEAD /replace-obj ") {
+                                let hdr = format!(
+                                    "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
+                                    payload.len()
+                                );
+                                let _ = stream.write_all(hdr.as_bytes()).await;
+                            } else if first_line.starts_with("GET /replace-obj ") {
+                                let span = req
+                                    .lines()
+                                    .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                                    .and_then(|l| l.split_once("bytes="))
+                                    .map(|(_, s)| s.trim().to_owned());
+                                if let Some(span) = span
+                                    && let Some((first, last)) = span.split_once('-')
+                                    && let (Ok(0), Ok(last)) =
+                                        (first.parse::<usize>(), last.parse::<usize>())
+                                {
+                                    // Return a genuine 206 for part 0 so the sink receives partial
+                                    // writes before a later worker triggers 200 replacement.
+                                    let slice = &payload[0..=last];
+                                    let hdr = format!(
+                                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{last}/{}\r\nContent-Length: {}\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
+                                        payload.len(),
+                                        slice.len()
+                                    );
+                                    let _ = stream.write_all(hdr.as_bytes()).await;
+                                    let _ = stream.write_all(slice).await;
+                                } else {
+                                    // Chunked 200 OK replacement with unknown Content-Length -> `sink.prepare(None)`.
+                                    let hdr = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nETag: \"v2\"\r\nConnection: close\r\n\r\n";
+                                    let _ = stream.write_all(hdr.as_bytes()).await;
+                                    let body_chunk = format!("{:x}\r\n", replacement.len());
+                                    let _ = stream.write_all(body_chunk.as_bytes()).await;
+                                    let _ = stream.write_all(&replacement).await;
+                                    let _ = stream.write_all(b"\r\n0\r\n\r\n").await;
+                                }
+                            } else if first_line.starts_with("HEAD /sink-err ") {
+                                let hdr = "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: 4096\r\nETag: \"se\"\r\nConnection: close\r\n\r\n";
+                                let _ = stream.write_all(hdr.as_bytes()).await;
+                            } else if first_line.starts_with("GET /sink-err ") {
+                                sink_err_reqs.fetch_add(1, Ordering::SeqCst);
+                                let span = req
+                                    .lines()
+                                    .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                                    .and_then(|l| l.split_once("bytes="))
+                                    .map(|(_, s)| s.trim().to_owned())
+                                    .unwrap();
+                                let (first, last) = span.split_once('-').unwrap();
+                                let first: usize = first.parse().unwrap();
+                                let last: usize = last.parse().unwrap();
+                                let slice = &payload[first..=last];
+                                let hdr = format!(
+                                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {first}-{last}/4096\r\nContent-Length: {}\r\nETag: \"se\"\r\nConnection: close\r\n\r\n",
+                                    slice.len()
+                                );
+                                let _ = stream.write_all(hdr.as_bytes()).await;
+                                let _ = stream.write_all(slice).await;
+                            } else if first_line.starts_with("HEAD /prepare-err ") {
+                                let hdr = "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: 4096\r\nETag: \"pe\"\r\nConnection: close\r\n\r\n";
+                                let _ = stream.write_all(hdr.as_bytes()).await;
+                            } else if first_line.starts_with("GET /prepare-err ") {
+                                prepare_err_reqs.fetch_add(1, Ordering::SeqCst);
+                            }
+                        }
+                    });
+                    let addr = peer.addr;
+
+                    <$runtime as RuntimeCompletion>::block_on(async {
+                        let client = Client::new();
+                        let retry = RetryConfig::default()
+                            .max_retries(2)
+                            .initial_backoff(Duration::from_millis(5));
+
+                        // 1. `download_chunks`: ordered chunks, prefix continuation, mid-body retry truncation.
+                        let res = client
+                            .chunk_download(&format!("http://{addr}/retry-obj"))
+                            .chunk_bytes(65_536)
+                            .concurrency(4)
+                            .retry(retry.clone())
+                            .download_chunks()
+                            .await
+                            .unwrap();
+                        assert_eq!(res.total_size, payload.len() as u64);
+                        assert_eq!(res.chunks.len(), 4);
+                        let mut offset = 0u64;
+                        let mut reassembled = Vec::with_capacity(payload.len());
+                        for ch in &res.chunks {
+                            assert_eq!(ch.offset, offset);
+                            offset += ch.data.len() as u64;
+                            reassembled.extend_from_slice(&ch.data);
+                        }
+                        assert_eq!(reassembled, *payload);
+
+                        // 2. `download_to_sink`: parallel ranged writes + mid-body retry.
+                        fail_part1_once.store(false, Ordering::SeqCst);
+                        let sink = Arc::new(RecordingSink::new());
+                        let written = client
+                            .chunk_download(&format!("http://{addr}/retry-obj"))
+                            .chunk_bytes(65_536)
+                            .concurrency(4)
+                            .retry(retry.clone())
+                            .download_to_sink(Arc::clone(&sink))
+                            .await
+                            .unwrap();
+                        assert_eq!(written, payload.len() as u64);
+                        assert_eq!(sink.prepares(), vec![Some(payload.len() as u64)]);
+                        assert_eq!(sink.bytes(), *payload);
+
+                        // 3. `If-Range` chunked 200 replacement after partial 206 writes invokes
+                        //    `prepare(None)` after draining ranged workers.
+                        let rep_sink = Arc::new(RecordingSink::new());
+                        let rep_written = client
+                            .chunk_download(&format!("http://{addr}/replace-obj"))
+                            .chunks(4)
+                            .concurrency(1)
+                            .download_to_sink(Arc::clone(&rep_sink))
+                            .await
+                            .unwrap();
+                        assert_eq!(rep_written, replacement.len() as u64);
+                        assert_eq!(rep_sink.prepares(), vec![Some(payload.len() as u64), None]);
+                        assert_eq!(rep_sink.bytes(), *replacement);
+
+                        let rep_chunks = client
+                            .chunk_download(&format!("http://{addr}/replace-obj"))
+                            .chunks(4)
+                            .concurrency(2)
+                            .download_chunks()
+                            .await
+                            .unwrap();
+                        assert_eq!(rep_chunks.total_size, replacement.len() as u64);
+                        assert_eq!(rep_chunks.chunks.len(), 1);
+                        assert_eq!(rep_chunks.chunks[0].offset, 0);
+                        assert_eq!(rep_chunks.chunks[0].data.as_ref(), replacement.as_slice());
+
+                        // 4. Sink write error aborts immediately without retrying HTTP GET even with BrokenPipe.
+                        let err = client
+                            .chunk_download(&format!("http://{addr}/sink-err"))
+                            .chunks(1)
+                            .concurrency(1)
+                            .retry(retry.clone())
+                            .download_to_sink(FailingWriteSink)
+                            .await
+                            .unwrap_err();
+                        assert!(
+                            err.to_string().contains("simulated disk write failure"),
+                            "unexpected error: {err:?}"
+                        );
+                        assert_eq!(
+                            sink_err_reqs.load(Ordering::SeqCst),
+                            1,
+                            "sink errors must not trigger HTTP range retries"
+                        );
+
+                        // 5. Multi-worker concurrent sink error cancels siblings cleanly without retrying.
+                        sink_err_reqs.store(0, Ordering::SeqCst);
+                        let err = client
+                            .chunk_download(&format!("http://{addr}/sink-err"))
+                            .chunks(4)
+                            .concurrency(4)
+                            .retry(retry.clone())
+                            .download_to_sink(FailingWriteSink)
+                            .await
+                            .unwrap_err();
+                        assert!(
+                            err.to_string().contains("simulated disk write failure"),
+                            "unexpected multi-worker sink error: {err:?}"
+                        );
+                        assert!(
+                            sink_err_reqs.load(Ordering::SeqCst) <= 4,
+                            "multi-worker sink error must not trigger retries"
+                        );
+
+                        // 6. `sink.prepare` failure aborts before issuing any ranged GETs.
+                        let err = client
+                            .chunk_download(&format!("http://{addr}/prepare-err"))
+                            .chunks(2)
+                            .concurrency(2)
+                            .retry(retry)
+                            .download_to_sink(FailingPrepareSink)
+                            .await
+                            .unwrap_err();
+                        assert!(
+                            err.to_string().contains("simulated sink prepare failure"),
+                            "unexpected prepare error: {err:?}"
+                        );
+                        assert_eq!(
+                            prepare_err_reqs.load(Ordering::SeqCst),
+                            0,
+                            "prepare error must abort before sending range GETs"
+                        );
+                    })
+                    .unwrap();
+                }
+
+                #[test]
+                fn parallel_download_chunks_and_sink_cover_probe_get_empty_single_206_max_bytes_and_retry_budget() {
+                    let payload: Arc<Vec<u8>> = Arc::new(
+                        (0..4096usize).map(|i| ((i * 17) ^ 0x5A) as u8).collect(),
+                    );
+                    let single_body: Arc<Vec<u8>> = Arc::new(b"SINGLE-PART-206-BODY".to_vec());
+                    let chunked_body: Arc<Vec<u8>> = Arc::new(b"CHUNKED-200-FALLBACK".to_vec());
+                    let fail_single_once = Arc::new(AtomicBool::new(false));
+                    let fallback_err_reqs = Arc::new(AtomicUsize::new(0));
+
+                    let payload_srv = Arc::clone(&payload);
+                    let single_srv = Arc::clone(&single_body);
+                    let chunked_srv = Arc::clone(&chunked_body);
+                    let fail_single_srv = Arc::clone(&fail_single_once);
+                    let fallback_err_srv = Arc::clone(&fallback_err_reqs);
+
+                    let peer = RawPeer::spawn_streaming(move |req_bytes, mut stream| {
+                        let payload = Arc::clone(&payload_srv);
+                        let single = Arc::clone(&single_srv);
+                        let chunked = Arc::clone(&chunked_srv);
+                        let fail_single = Arc::clone(&fail_single_srv);
+                        let fallback_err_reqs = Arc::clone(&fallback_err_srv);
+                        async move {
+                            let req = String::from_utf8_lossy(&req_bytes);
+                            let first_line = req.lines().next().unwrap_or("");
+                            if first_line.starts_with("GET /probe-ranged ") {
+                                let span = req
+                                    .lines()
+                                    .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                                    .and_then(|l| l.split_once("bytes="))
+                                    .map(|(_, s)| s.trim().to_owned())
+                                    .unwrap();
+                                let (first, last) = span.split_once('-').unwrap();
+                                let first: usize = first.parse().unwrap();
+                                let last: usize = last.parse().unwrap();
+                                // Return a shorter prefix on part 0 to cover Probe::Get continuation.
+                                let eff_last = if first == 0 && last > 512 {
+                                    511
+                                } else {
+                                    last.min(payload.len() - 1)
+                                };
+                                let slice = &payload[first..=eff_last];
+                                let hdr = format!(
+                                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {first}-{eff_last}/{}\r\nContent-Length: {}\r\nETag: \"pg1\"\r\nConnection: close\r\n\r\n",
+                                    payload.len(),
+                                    slice.len()
+                                );
+                                let _ = stream.write_all(hdr.as_bytes()).await;
+                                let _ = stream.write_all(slice).await;
+                            } else if first_line.starts_with("GET /empty-416 ") {
+                                let hdr = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                                let _ = stream.write_all(hdr.as_bytes()).await;
+                            } else if first_line.starts_with("GET /single-206 ") {
+                                let has_range = req
+                                    .lines()
+                                    .any(|l| l.to_ascii_lowercase().starts_with("range:"));
+                                if has_range {
+                                    let hdr = format!(
+                                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                        single.len() - 1,
+                                        single.len(),
+                                        single.len()
+                                    );
+                                    let _ = stream.write_all(hdr.as_bytes()).await;
+                                    if fail_single.swap(false, Ordering::SeqCst) {
+                                        let _ = stream.write_all(&single[..4]).await;
+                                    } else {
+                                        let _ = stream.write_all(&single).await;
+                                    }
+                                } else {
+                                    let hdr = format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                        single.len()
+                                    );
+                                    let _ = stream.write_all(hdr.as_bytes()).await;
+                                    let _ = stream.write_all(&single).await;
+                                }
+                            } else if first_line.starts_with("GET /chunked-200 ") {
+                                fallback_err_reqs.fetch_add(1, Ordering::SeqCst);
+                                let hdr = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                                let _ = stream.write_all(hdr.as_bytes()).await;
+                                let len_line = format!("{:x}\r\n", chunked.len());
+                                let _ = stream.write_all(len_line.as_bytes()).await;
+                                let _ = stream.write_all(&chunked).await;
+                                let _ = stream.write_all(b"\r\n0\r\n\r\n").await;
+                            } else if first_line.starts_with("HEAD /big-head ") {
+                                let hdr = "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: 4096\r\nETag: \"big\"\r\nConnection: close\r\n\r\n";
+                                let _ = stream.write_all(hdr.as_bytes()).await;
+                            }
+                        }
+                    });
+                    let addr = peer.addr;
+
+                    <$runtime as RuntimeCompletion>::block_on(async {
+                        let client = Client::new();
+                        let budget = RetryBudget::new(10, 1);
+                        let retry = RetryConfig::default()
+                            .max_retries(2)
+                            .initial_backoff(Duration::from_millis(5))
+                            .budget(budget.clone());
+
+                        // 1. `Probe::Get` ranged + prefix continuation on `download_chunks` and `download_to_sink`.
+                        let chunks = client
+                            .chunk_download(&format!("http://{addr}/probe-ranged"))
+                            .probe(Probe::Get)
+                            .chunk_bytes(1024)
+                            .concurrency(2)
+                            .retry(retry.clone())
+                            .download_chunks()
+                            .await
+                            .unwrap();
+                        assert_eq!(chunks.total_size, payload.len() as u64);
+                        assert_eq!(chunks.chunks.len(), 4);
+                        let joined: Vec<u8> = chunks
+                            .chunks
+                            .iter()
+                            .flat_map(|c| c.data.iter().copied())
+                            .collect();
+                        assert_eq!(joined, *payload);
+
+                        let pg_sink = Arc::new(RecordingSink::new());
+                        let pg_len = client
+                            .chunk_download(&format!("http://{addr}/probe-ranged"))
+                            .probe(Probe::Get)
+                            .chunk_bytes(1024)
+                            .concurrency(2)
+                            .retry(retry.clone())
+                            .download_to_sink(Arc::clone(&pg_sink))
+                            .await
+                            .unwrap();
+                        assert_eq!(pg_len, payload.len() as u64);
+                        assert_eq!(pg_sink.prepares(), vec![Some(payload.len() as u64)]);
+                        assert_eq!(pg_sink.bytes(), *payload);
+
+                        // 2. `Probe::Get` `416 bytes */0` empty + `max_bytes(0)` accepted for empty.
+                        let empty_chunks = client
+                            .chunk_download(&format!("http://{addr}/empty-416"))
+                            .probe(Probe::Get)
+                            .max_bytes(0)
+                            .download_chunks()
+                            .await
+                            .unwrap();
+                        assert_eq!(empty_chunks.total_size, 0);
+                        assert!(empty_chunks.chunks.is_empty());
+
+                        let empty_sink = Arc::new(RecordingSink::new());
+                        let empty_len = client
+                            .chunk_download(&format!("http://{addr}/empty-416"))
+                            .probe(Probe::Get)
+                            .max_bytes(0)
+                            .download_to_sink(Arc::clone(&empty_sink))
+                            .await
+                            .unwrap();
+                        assert_eq!(empty_len, 0);
+                        assert_eq!(empty_sink.prepares(), vec![Some(0)]);
+                        assert!(empty_sink.bytes().is_empty());
+
+                        // 3. `Probe::Get` `SinglePart206` (no validator): direct stream + mid-body retry fallback.
+                        let single_chunks = client
+                            .chunk_download(&format!("http://{addr}/single-206"))
+                            .probe(Probe::Get)
+                            .chunk_bytes(64)
+                            .download_chunks()
+                            .await
+                            .unwrap();
+                        assert_eq!(single_chunks.total_size, single_body.len() as u64);
+                        assert_eq!(single_chunks.chunks.len(), 1);
+                        assert_eq!(single_chunks.chunks[0].data.as_ref(), single_body.as_slice());
+
+                        fail_single_once.store(true, Ordering::SeqCst);
+                        let retry_sink = Arc::new(RecordingSink::new());
+                        let retried_len = client
+                            .chunk_download(&format!("http://{addr}/single-206"))
+                            .probe(Probe::Get)
+                            .chunk_bytes(64)
+                            .retry(retry.clone())
+                            .download_to_sink(Arc::clone(&retry_sink))
+                            .await
+                            .unwrap();
+                        assert_eq!(retried_len, single_body.len() as u64);
+                        assert_eq!(
+                            retry_sink.prepares(),
+                            vec![Some(single_body.len() as u64), Some(single_body.len() as u64)]
+                        );
+                        assert_eq!(retry_sink.bytes(), *single_body);
+
+                        // `SinglePart206` sink error aborts immediately without retrying.
+                        let err = client
+                            .chunk_download(&format!("http://{addr}/single-206"))
+                            .probe(Probe::Get)
+                            .chunk_bytes(64)
+                            .retry(retry.clone())
+                            .download_to_sink(FailingWriteSink)
+                            .await
+                            .unwrap_err();
+                        assert!(err.to_string().contains("simulated disk write failure"));
+
+                        // 4. `Probe::Get` chunked `200 OK` -> `sink.prepare(None)` + sink error no retry.
+                        let chunked_sink = Arc::new(RecordingSink::new());
+                        let chunked_len = client
+                            .chunk_download(&format!("http://{addr}/chunked-200"))
+                            .probe(Probe::Get)
+                            .download_to_sink(Arc::clone(&chunked_sink))
+                            .await
+                            .unwrap();
+                        assert_eq!(chunked_len, chunked_body.len() as u64);
+                        assert_eq!(chunked_sink.prepares(), vec![None]);
+                        assert_eq!(chunked_sink.bytes(), *chunked_body);
+
+                        fallback_err_reqs.store(0, Ordering::SeqCst);
+                        let err = client
+                            .chunk_download(&format!("http://{addr}/chunked-200"))
+                            .probe(Probe::Get)
+                            .retry(retry.clone())
+                            .download_to_sink(FailingWriteSink)
+                            .await
+                            .unwrap_err();
+                        assert!(err.to_string().contains("simulated disk write failure"));
+                        assert_eq!(
+                            fallback_err_reqs.load(Ordering::SeqCst),
+                            1,
+                            "fallback GET sink error must not retry"
+                        );
+
+                        // 5. `max_bytes` enforced on `download_chunks` and `download_to_sink` without calling `sink.prepare`.
+                        let too_large_sink = Arc::new(RecordingSink::new());
+                        let err = client
+                            .chunk_download(&format!("http://{addr}/big-head"))
+                            .max_bytes(512)
+                            .download_to_sink(Arc::clone(&too_large_sink))
+                            .await
+                            .unwrap_err();
+                        assert!(err.is_download_too_large(), "got: {err:?}");
+                        assert!(too_large_sink.prepares().is_empty());
+
+                        let err = client
+                            .chunk_download(&format!("http://{addr}/big-head"))
+                            .max_bytes(0)
+                            .download_chunks()
+                            .await
+                            .unwrap_err();
+                        assert!(err.is_download_too_large(), "got: {err:?}");
+
+                        let err = client
+                            .chunk_download(&format!("http://{addr}/chunked-200"))
+                            .probe(Probe::Get)
+                            .max_bytes(4)
+                            .download_to_sink(Arc::new(RecordingSink::new()))
+                            .await
+                            .unwrap_err();
+                        assert!(err.is_download_too_large(), "got: {err:?}");
+                        assert_eq!(
+                            budget.available(),
+                            10,
+                            "retry budget must replenish to cap after successful retries and downloads"
+                        );
+                    })
+                    .unwrap();
+                }
             }
 
             #[cfg(feature = "gzip")]
@@ -2373,7 +2995,9 @@ macro_rules! chunk_download_contract {
                 use hyper::Response;
                 use tokio::io::AsyncWriteExt;
 
-                use super::super::super::{RawPeer, gzip_encode, parse_range_header};
+                use super::super::super::{
+                    RawPeer, RecordingSink, gzip_encode, parse_range_header,
+                };
 
                 #[test]
                 fn decodes_content_encoded_206_gzip() {
@@ -2452,6 +3076,57 @@ macro_rules! chunk_download_contract {
                         assert_eq!(raw.total_size, encoded.len() as u64);
                         assert_eq!(raw.data.as_ref(), encoded.as_slice());
 
+                        // `HEAD` omitted `Content-Encoding`, `206` carries `Content-Encoding: gzip`:
+                        // - `download_chunks()` decodes to `plain`,
+                        // - `download_to_sink()` falls back cleanly to a decoded full `GET`,
+                        // - client-level `.no_decompression()` streams raw gzip bytes in parallel.
+                        let chunked = client
+                            .chunk_download(&url)
+                            .chunks(2)
+                            .download_chunks()
+                            .await
+                            .unwrap();
+                        assert_eq!(chunked.total_size, plain.len() as u64);
+                        assert_eq!(chunked.chunks.len(), 1);
+                        assert_eq!(chunked.chunks[0].data.as_ref(), plain.as_slice());
+
+                        let decoded_sink = Arc::new(RecordingSink::new());
+                        let decoded_len = client
+                            .chunk_download(&url)
+                            .chunks(2)
+                            .download_to_sink(Arc::clone(&decoded_sink))
+                            .await
+                            .unwrap();
+                        assert_eq!(decoded_len, plain.len() as u64);
+                        assert_eq!(decoded_sink.bytes(), plain);
+
+                        let no_decomp_client = Client::builder().no_decompression().build().unwrap();
+                        let raw_sink = Arc::new(RecordingSink::new());
+                        let raw_len = no_decomp_client
+                            .chunk_download(&url)
+                            .chunks(2)
+                            .download_to_sink(Arc::clone(&raw_sink))
+                            .await
+                            .unwrap();
+                        assert_eq!(raw_len, encoded.len() as u64);
+                        assert_eq!(raw_sink.prepares(), vec![Some(encoded.len() as u64)]);
+                        assert_eq!(raw_sink.bytes(), *encoded);
+
+                        let raw_chunks = no_decomp_client
+                            .chunk_download(&url)
+                            .chunks(2)
+                            .download_chunks()
+                            .await
+                            .unwrap();
+                        assert_eq!(raw_chunks.total_size, encoded.len() as u64);
+                        assert_eq!(raw_chunks.chunks.len(), 2);
+                        let raw_joined: Vec<u8> = raw_chunks
+                            .chunks
+                            .iter()
+                            .flat_map(|c| c.data.iter().copied())
+                            .collect();
+                        assert_eq!(raw_joined, *encoded);
+
                         let mid = encoded.len() / 2;
                         let partial = client
                             .get(&url)
@@ -2501,17 +3176,25 @@ macro_rules! chunk_download_contract {
                                         .unwrap(),
                                 );
                             }
-                            let (first, last) = parse_range_header(req.headers()).unwrap();
+                            if let Some((first, last)) = parse_range_header(req.headers()) {
+                                return Ok(Response::builder()
+                                    .status(206)
+                                    .header(
+                                        "content-range",
+                                        format!("bytes {first}-{last}/{}", encoded.len()),
+                                    )
+                                    .header("content-length", (last - first + 1).to_string())
+                                    .header("content-encoding", "gzip")
+                                    .header("etag", "\"gz-v1\"")
+                                    .body(Full::new(Bytes::copy_from_slice(&encoded[first..=last])))
+                                    .unwrap());
+                            }
                             Ok(Response::builder()
-                                .status(206)
-                                .header(
-                                    "content-range",
-                                    format!("bytes {first}-{last}/{}", encoded.len()),
-                                )
-                                .header("content-length", (last - first + 1).to_string())
+                                .status(200)
+                                .header("content-length", encoded.len().to_string())
                                 .header("content-encoding", "gzip")
                                 .header("etag", "\"gz-v1\"")
-                                .body(Full::new(Bytes::copy_from_slice(&encoded[first..=last])))
+                                .body(Full::new(Bytes::copy_from_slice(&encoded)))
                                 .unwrap())
                         }
                     });
@@ -2536,6 +3219,24 @@ macro_rules! chunk_download_contract {
                             ),
                             "expected DownloadTooLarge(1024, None), got: {err:?}"
                         );
+
+                        let err = client
+                            .chunk_download(&format!("http://{addr}/bomb"))
+                            .chunks(2)
+                            .max_bytes(1024)
+                            .download_chunks()
+                            .await
+                            .unwrap_err();
+                        assert!(err.is_download_too_large(), "download_chunks bomb: {err:?}");
+
+                        let err = client
+                            .chunk_download(&format!("http://{addr}/bomb"))
+                            .chunks(2)
+                            .max_bytes(1024)
+                            .download_to_sink(Arc::new(RecordingSink::new()))
+                            .await
+                            .unwrap_err();
+                        assert!(err.is_download_too_large(), "download_to_sink bomb: {err:?}");
                     })
                     .unwrap();
                 }
@@ -2817,7 +3518,7 @@ macro_rules! chunk_download_contract {
                 use http_body_util::Full;
                 use hyper::Response;
 
-                use super::super::super::parse_range_header;
+                use super::super::super::{RecordingSink, parse_range_header};
 
                 #[test]
                 fn decodes_content_encoded_206_zstd() {
@@ -2839,18 +3540,30 @@ macro_rules! chunk_download_contract {
                                         .unwrap(),
                                 );
                             }
-                            let (first, last) = parse_range_header(req.headers()).unwrap();
+                            if let Some((first, last)) = parse_range_header(req.headers()) {
+                                return Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(206)
+                                        .header(
+                                            "content-range",
+                                            format!("bytes {first}-{last}/{}", encoded.len()),
+                                        )
+                                        .header("content-length", (last - first + 1).to_string())
+                                        .header("content-encoding", "zstd")
+                                        .header("etag", "\"v1\"")
+                                        .body(Full::new(Bytes::copy_from_slice(
+                                            &encoded[first..=last],
+                                        )))
+                                        .unwrap(),
+                                );
+                            }
                             Ok::<_, Infallible>(
                                 Response::builder()
-                                    .status(206)
-                                    .header(
-                                        "content-range",
-                                        format!("bytes {first}-{last}/{}", encoded.len()),
-                                    )
-                                    .header("content-length", (last - first + 1).to_string())
+                                    .status(200)
+                                    .header("content-length", encoded.len().to_string())
                                     .header("content-encoding", "zstd")
                                     .header("etag", "\"v1\"")
-                                    .body(Full::new(Bytes::copy_from_slice(&encoded[first..=last])))
+                                    .body(Full::new(Bytes::copy_from_slice(&encoded)))
                                     .unwrap(),
                             )
                         }
@@ -2867,6 +3580,41 @@ macro_rules! chunk_download_contract {
                             .unwrap();
                         assert_eq!(result.total_size, plain.len() as u64);
                         assert_eq!(result.data.as_ref(), plain.as_slice());
+
+                        // `download_chunks()` decompresses encoded ranged parts into one decoded chunk.
+                        let chunked = client
+                            .chunk_download(&format!("http://{addr}/file"))
+                            .chunks(2)
+                            .download_chunks()
+                            .await
+                            .unwrap();
+                        assert_eq!(chunked.total_size, plain.len() as u64);
+                        assert_eq!(chunked.chunks.len(), 1);
+                        assert_eq!(chunked.chunks[0].offset, 0);
+                        assert_eq!(chunked.chunks[0].data.as_ref(), plain.as_slice());
+
+                        // `download_to_sink()` with `no_decompression()` writes raw encoded ranges in parallel.
+                        let raw_sink = Arc::new(RecordingSink::new());
+                        let raw_len = client
+                            .chunk_download(&format!("http://{addr}/file"))
+                            .chunks(2)
+                            .no_decompression()
+                            .download_to_sink(Arc::clone(&raw_sink))
+                            .await
+                            .unwrap();
+                        assert_eq!(raw_len, encoded.len() as u64);
+                        assert_eq!(raw_sink.bytes(), *encoded);
+
+                        // `download_to_sink()` with decompression enabled falls back to decoded single GET.
+                        let decoded_sink = Arc::new(RecordingSink::new());
+                        let decoded_len = client
+                            .chunk_download(&format!("http://{addr}/file"))
+                            .chunks(2)
+                            .download_to_sink(Arc::clone(&decoded_sink))
+                            .await
+                            .unwrap();
+                        assert_eq!(decoded_len, plain.len() as u64);
+                        assert_eq!(decoded_sink.bytes(), plain);
                     })
                     .unwrap();
                 }
@@ -2884,4 +3632,95 @@ pub mod contract {
 
     #[cfg(feature = "compio")]
     chunk_download_contract!(compio, aioduct::runtime::CompioRuntime, CompioClient);
+}
+
+#[cfg(feature = "compio")]
+mod compio_local {
+    use std::cell::RefCell;
+    use std::convert::Infallible;
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    use aioduct::runtime::{CompioRuntime, RuntimeCompletion};
+    use aioduct::{AioductError, ChunkSink, CompioClient};
+    use aioduct_test_server::h1::H1Server;
+    use bytes::Bytes;
+    use http::Method;
+    use http_body_util::Full;
+    use hyper::Response;
+
+    use super::parse_range_header;
+
+    struct RcVecSink(Rc<RefCell<Vec<u8>>>);
+
+    impl ChunkSink for RcVecSink {
+        fn prepare(&self, total_size: Option<u64>) -> Result<(), AioductError> {
+            let mut buf = self.0.borrow_mut();
+            buf.clear();
+            if let Some(len) = total_size {
+                buf.resize(len as usize, 0);
+            }
+            Ok(())
+        }
+
+        fn write_at(&self, offset: u64, data: Bytes) -> Result<(), AioductError> {
+            let mut buf = self.0.borrow_mut();
+            let start = offset as usize;
+            let end = start + data.len();
+            if end > buf.len() {
+                buf.resize(end, 0);
+            }
+            buf[start..end].copy_from_slice(&data);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn compio_download_to_non_send_rc_sink() {
+        let payload: Arc<Vec<u8>> = Arc::new((0..16_384usize).map(|i| (i % 251) as u8).collect());
+        let payload_srv = Arc::clone(&payload);
+        let server = H1Server::spawn(move |req| {
+            let payload = Arc::clone(&payload_srv);
+            async move {
+                if req.method() == Method::HEAD {
+                    return Ok::<_, Infallible>(
+                        Response::builder()
+                            .header("accept-ranges", "bytes")
+                            .header("content-length", payload.len().to_string())
+                            .header("etag", "\"rc-sink\"")
+                            .body(Full::new(Bytes::new()))
+                            .unwrap(),
+                    );
+                }
+                let (first, last) = parse_range_header(req.headers()).unwrap();
+                Ok(Response::builder()
+                    .status(206)
+                    .header(
+                        "content-range",
+                        format!("bytes {first}-{last}/{}", payload.len()),
+                    )
+                    .header("content-length", (last - first + 1).to_string())
+                    .header("etag", "\"rc-sink\"")
+                    .body(Full::new(Bytes::copy_from_slice(&payload[first..=last])))
+                    .unwrap())
+            }
+        });
+        let addr = server.addr;
+
+        CompioRuntime::block_on(async {
+            let client = CompioClient::new();
+            let buf = Rc::new(RefCell::new(Vec::new()));
+            let sink = Rc::new(RcVecSink(Rc::clone(&buf)));
+            let written = client
+                .chunk_download(&format!("http://{addr}/local.bin"))
+                .chunks(4)
+                .concurrency(2)
+                .download_to_sink(Rc::clone(&sink))
+                .await
+                .unwrap();
+            assert_eq!(written, payload.len() as u64);
+            assert_eq!(*buf.borrow(), *payload);
+        })
+        .unwrap();
+    }
 }
