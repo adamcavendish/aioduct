@@ -32,6 +32,11 @@ impl LocalH1Handoff {
         debug_assert!(matches!(previous, State::Idle));
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_idle(&self) -> bool {
+        matches!(*self.0.lock(), State::Idle)
+    }
+
     //= references/rfc/rfc9110.txt#section-15.2.2
     //# The 101 (Switching Protocols) status code indicates that the server
     //# understands and is willing to comply with the client's request, via

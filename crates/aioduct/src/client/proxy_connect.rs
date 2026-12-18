@@ -4,7 +4,7 @@ mod driver;
 mod machine;
 mod policy;
 
-pub(super) use driver::configure_proxy_socket;
+pub(super) use driver::{ProxyMode, configure_proxy_socket};
 #[cfg(feature = "__fuzz")]
 pub(crate) use machine::fuzz_harness as proxy_connect_fuzz_harness;
 #[cfg(test)]

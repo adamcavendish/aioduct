@@ -1617,6 +1617,11 @@ impl<B: 'static> ConnectionPool<B> {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_reaper_spawned(&self) -> bool {
+        self.reaper_spawned.load(Ordering::Acquire)
+    }
+
     pub(crate) fn ensure_reaper<R: RuntimePoll>(&self)
     where
         B: Send,

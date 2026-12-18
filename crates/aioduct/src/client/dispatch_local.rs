@@ -1,33 +1,22 @@
-use std::time::Duration;
-
-use http::{Request, Uri};
-use http_body::Body as _;
+use http::Request;
 
 use crate::body::BoxBodyLocal;
 use crate::error::AioductError;
 use crate::mode::LocalMode;
-use crate::observer::{
-    ConnectionAcquisitionPhase, ConnectionEstablishmentPhase, Observer, PhaseSkipReason,
-};
-use crate::pool::{PooledConnection, TcpAdmission};
-use crate::response::{Response, ResponseBody};
+use crate::observer::Observer;
+use crate::pool::TcpAdmission;
 use crate::runtime::{ConnectorLocal, RuntimeLocal};
-use crate::timeout::{FirstByte, UploadProgress};
 
 use super::connection_lifecycle::{
-    ConnectionSource, DispatchOutcome, PooledSendError, observe_connection_acquired,
-    observe_pool_lookup_result, observe_pool_lookup_start, observe_transport_retry,
+    DispatchOutcome, observe_pool_lookup_result, observe_pool_lookup_start,
 };
 use super::direct::{BalancedConnection, DirectRoute};
-use super::dispatch_machine::{
-    AdaptiveProxyPlan, DispatchMode, DispatchRouteInput, DispatchRoutePlan, FreshSendDecision,
-    PooledSendContext, PooledSendDecision, ProxyPlan, capture_fresh_replay_head,
-    classify_fresh_send_result, classify_pooled_send_result,
+use super::dispatch_common::{
+    EstablishTcpContext, FreshSendContext, PooledDispatchContext, PooledDispatchStep,
 };
+use super::dispatch_machine::{DispatchMode, DispatchRouteInput, DispatchRoutePlan};
 use super::execute_driver::DispatchRequestContext;
-use super::h2_peer_settings::H2PeerSettingsRequirement;
-use super::request_replay::ReplayableRequestHead;
-use super::{FreshConnectionRequired, HttpEngineCore, HttpEngineLocal};
+use super::{FreshConnectionRequired, HttpEngineLocal};
 
 // ── Local path (RuntimeLocal + ConnectorLocal) ────────────────────────────────────
 
@@ -138,7 +127,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> HttpEngineLocal<R,
         // Keep discovery active until the sender has been published or consumed.
         let mut _activity;
         let balanced_fresh = loop {
-            let mut conn = if balanced {
+            let conn = if balanced {
                 let reuse = can_use_pooled_connection && !fresh_after_pooled_recovery;
                 let (activity, connection) = self
                     .balanced_tcp(
@@ -163,81 +152,42 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> HttpEngineLocal<R,
                 break None;
             };
 
-            self.core.pool.record_checkout_hit();
-            let saved_request = can_stale_retry.then(|| ReplayableRequestHead::capture(&request));
-            let req_method = request.method().clone();
-            let req_body_empty = request.body().is_end_stream();
-            observe_connection_acquired(&conn, ConnectionSource::Reused, attempt_observer);
-            recovery.check()?;
-            budget.sending(&conn, retry_peers.as_deref_mut());
-            let send_result = Self::try_send_on_pooled_connection_with_first_byte_timeout(
-                &mut conn,
-                request,
-                original_uri.clone(),
-                write_timeout,
-                first_byte_timeout,
-            )
-            .await;
-            let ctx = PooledSendContext {
-                original_uri,
-                host: authority.host(),
-                pool_key: &pool_key,
-                coalesced: false,
-                allow_h3_version_fallback: false,
-                replay_policy,
-                timeouts,
-                first_byte_timeout,
-            };
-            match classify_pooled_send_result(
-                &self.core,
-                &mut conn,
-                send_result,
-                saved_request,
-                budget,
-                &ctx,
-            )? {
-                PooledSendDecision::Response(resp) => {
-                    return Ok(DispatchOutcome::Response(
-                        self.finish_response_local(
-                            pool_key,
-                            conn,
-                            resp,
-                            &req_method,
-                            req_body_empty,
-                        )
-                        .await,
-                    ));
-                }
-                PooledSendDecision::Retry(prepared) => return Ok(DispatchOutcome::Retry(prepared)),
-                PooledSendDecision::RecoverH2(h2_recovery) => {
-                    return Ok(DispatchOutcome::RecoverH2(h2_recovery));
-                }
-                PooledSendDecision::ContinueFresh {
-                    request: recovered,
+            match self
+                .dispatch_pooled_connection(
+                    pool_key,
+                    conn,
+                    request,
+                    PooledDispatchContext {
+                        original_uri,
+                        host: authority.host(),
+                        replay_body,
+                        timeouts,
+                        write_timeout,
+                        first_byte_timeout,
+                        sign_stale_retries,
+                        replay_policy,
+                        can_stale_retry,
+                        allow_h3_version_fallback: false,
+                        h3_advertised: false,
+                        auto_h1_owner: None,
+                        recovery,
+                        attempt_observer,
+                        budget,
+                        retry_peers: retry_peers.as_deref_mut(),
+                    },
+                )
+                .await?
+            {
+                PooledDispatchStep::Outcome(outcome) => return Ok(outcome),
+                PooledDispatchStep::ContinueFresh {
+                    pool_key: next_pool_key,
+                    request: next_request,
                     recovery: next_recovery,
                     ..
                 } => {
-                    request = recovered;
+                    pool_key = next_pool_key;
+                    request = next_request;
                     recovery = next_recovery;
-                }
-                PooledSendDecision::RebuildAndRetry {
-                    saved_request,
-                    recovery: next_recovery,
-                    stale_error,
-                    ..
-                } => {
-                    observe_transport_retry(&stale_error, budget.reason(), attempt_observer);
-                    recovery = next_recovery;
-                    request = self
-                        .rebuild_request(
-                            *saved_request,
-                            replay_body,
-                            original_uri,
-                            attempt_observer,
-                            sign_stale_retries,
-                            recovery,
-                        )
-                        .await?;
                 }
             }
             connection_deadline = timeouts.start_connection_for(recovery);
@@ -248,7 +198,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> HttpEngineLocal<R,
         };
 
         let mut active_reservation;
-        let (mut pooled, pending_h1_probe) = if let Some((connected, active)) = balanced_fresh {
+        let established = if let Some((connected, active)) = balanced_fresh {
             self.core.pool.record_checkout_miss();
             active_reservation = *active;
             connected
@@ -272,204 +222,37 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> HttpEngineLocal<R,
 
             self.core.pool.record_checkout_miss();
 
-            if let Some(proxy_plan) = proxy_plan.as_ref() {
-                match proxy_plan {
-                    ProxyPlan::AdaptiveH2c(adaptive) => {
-                        let AdaptiveProxyPlan {
-                            h2_plan,
-                            h1_plan,
-                            probe_key,
-                        } = adaptive.as_ref();
-                        let (conn, token) = self
-                            .connect_via_proxy_plan_adaptive_h2c(
-                                &dials,
-                                h2_plan,
-                                h1_plan,
-                                force_addr,
-                                probe_key,
-                                attempt_observer,
-                                connection_deadline,
-                            )
-                            .await?;
-                        (conn, token.map(Box::new))
-                    }
-                    ProxyPlan::Standard(plan) => {
-                        let conn = self
-                            .connect_via_proxy_plan(
-                                &dials,
-                                plan,
-                                force_addr,
-                                H2PeerSettingsRequirement::NotRequired,
-                                attempt_observer,
-                                connection_deadline,
-                            )
-                            .await?;
-                        (conn, None)
-                    }
-                }
-            } else {
-                let host = authority.host();
-                let port = destination.effective_port();
-
-                let connection_observation = self.begin_connection_observation();
-                let establishment = connection_observation
-                    .as_ref()
-                    .and_then(|owner| owner.establishment_scope());
-                let addrs = if let Some(addr) = force_addr {
-                    if let Some(observer) = attempt_observer {
-                        observer.acquisition_skipped(
-                            ConnectionAcquisitionPhase::Dns,
-                            PhaseSkipReason::BypassedByConfiguration,
-                        );
-                    }
-                    vec![addr]
-                } else {
-                    if let Some(observation) = connection_observation.as_ref() {
-                        observation
-                            .emit_establishment_phase_started(ConnectionEstablishmentPhase::Dns);
-                    }
-                    let mut dns_acquisition = attempt_observer.and_then(|observer| {
-                        observer.acquisition_scope(ConnectionAcquisitionPhase::Dns)
-                    });
-                    let resolved = connection_deadline
-                        .run::<R, _, _>(self.core.resolve_all_authority_on::<R>(
-                            host,
-                            port,
-                            connection_deadline.acquisition_deadline().end,
-                        ))
-                        .await;
-                    if let Some(acquisition) = &mut dns_acquisition {
-                        acquisition.result(&resolved);
-                    }
-                    let addrs = match resolved {
-                        Ok(addrs) => addrs,
-                        Err(error) => {
-                            if let Some(observation) = connection_observation.as_ref() {
-                                observation.establishment_failed(&error);
-                            }
-                            return Err(error);
-                        }
-                    };
-                    if let Some(observation) = connection_observation.as_ref() {
-                        observation
-                            .emit_establishment_phase_completed(ConnectionEstablishmentPhase::Dns);
-                    }
-                    addrs
-                };
-
-                let result = self
-                    .ordinary_tcp(
-                        &direct,
-                        &mut dials,
-                        &mut active_reservation,
-                        connection_deadline,
-                        &addrs,
-                        connection_observation,
-                    )
-                    .await;
-                if let Some(establishment) = establishment {
-                    establishment.result(&result);
-                }
-                result?
-            }
+            self.establish_direct_or_proxy_tcp(
+                &mut dials,
+                &mut active_reservation,
+                EstablishTcpContext {
+                    direct: &direct,
+                    proxy_plan: proxy_plan.as_ref(),
+                    force_addr,
+                    pre_resolved_addrs: None,
+                    connection_deadline,
+                },
+            )
+            .await?
         };
 
-        self.core
-            .pool
-            .attach_tcp(&mut pool_key, &mut pooled, &mut active_reservation);
-
-        if pooled.is_h2_or_h3() {
-            if can_use_pooled_connection {
-                self.core.pool.ensure_reaper_local::<R>();
-            }
-            let (first, notify) =
-                self.core
-                    .share_multiplex(&pool_key, pooled, can_use_pooled_connection);
-            pooled = first;
-            R::spawn_local(notify);
-        }
-        active_reservation.established(&pooled);
-
-        let req_method = request.method().clone();
-        let req_body_empty = request.body().is_end_stream();
-        observe_connection_acquired(&pooled, ConnectionSource::Fresh, attempt_observer);
-        recovery.check()?;
-        budget.sending(&pooled, retry_peers);
-        let saved_request = capture_fresh_replay_head(&pooled, &request, budget, replay_policy);
-        let result = Self::send_on_connection_with_first_byte_timeout(
-            &mut pooled,
+        self.publish_and_send_fresh_connection(
+            pool_key,
+            active_reservation,
+            established,
             request,
-            original_uri.clone(),
-            write_timeout,
-            first_byte_timeout,
+            FreshSendContext {
+                original_uri,
+                write_timeout,
+                first_byte_timeout,
+                replay_policy,
+                can_use_pooled_connection,
+                recovery,
+                attempt_observer,
+                budget,
+                retry_peers,
+            },
         )
-        .await;
-        match classify_fresh_send_result(
-            &self.core,
-            &mut pooled,
-            result,
-            saved_request,
-            pending_h1_probe,
-            &mut budget.peers,
-        )? {
-            FreshSendDecision::Response(resp) => Ok(DispatchOutcome::Response(
-                self.finish_response_local(pool_key, pooled, resp, &req_method, req_body_empty)
-                    .await,
-            )),
-            FreshSendDecision::RecoverH2(h2_recovery) => {
-                Ok(DispatchOutcome::RecoverH2(h2_recovery))
-            }
-        }
-    }
-
-    async fn send_on_connection_with_first_byte_timeout(
-        conn: &mut PooledConnection<BoxBodyLocal>,
-        request: Request<BoxBodyLocal>,
-        original_uri: Uri,
-        write_timeout: Option<Duration>,
-        first_byte_timeout: Option<&FirstByte>,
-    ) -> Result<Response<ResponseBody<LocalMode>>, AioductError> {
-        if let Some(handoff) = &conn.local_h1_handoff {
-            handoff.request_started();
-        }
-        let (request, upload) =
-            UploadProgress::prepare::<R, _>(request, conn.version(), write_timeout, |body| {
-                Box::pin(body)
-            });
-        let request = match first_byte_timeout {
-            Some(clock) => clock.prepare(request, |body| Box::pin(body)),
-            None => request,
-        };
-        let send = HttpEngineCore::send_on_connection::<LocalMode>(conn, request, original_uri);
-        UploadProgress::watch::<R, _, _>(upload, send).await
-    }
-
-    async fn try_send_on_pooled_connection_with_first_byte_timeout(
-        conn: &mut PooledConnection<BoxBodyLocal>,
-        request: Request<BoxBodyLocal>,
-        original_uri: Uri,
-        write_timeout: Option<Duration>,
-        first_byte_timeout: Option<&FirstByte>,
-    ) -> Result<Response<ResponseBody<LocalMode>>, PooledSendError<BoxBodyLocal>> {
-        if let Some(handoff) = &conn.local_h1_handoff {
-            handoff.request_started();
-        }
-        let (request, upload) =
-            UploadProgress::prepare::<R, _>(request, conn.version(), write_timeout, |body| {
-                Box::pin(body)
-            });
-        let request = match first_byte_timeout {
-            Some(clock) => clock.prepare(request, |body| Box::pin(body)),
-            None => request,
-        };
-        let send =
-            HttpEngineCore::try_send_on_pooled_connection::<LocalMode>(conn, request, original_uri);
-        let result = UploadProgress::watch::<R, _, _>(upload, send).await;
-        if matches!(result, Err(PooledSendError::Failed(_)))
-            && let Some(clock) = first_byte_timeout
-        {
-            clock.clear();
-        }
-        result
+        .await
     }
 }
