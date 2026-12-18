@@ -71,7 +71,7 @@ fn delayed_send_upload_completion_keeps_its_original_attempt() {
     let body = box_send_body(
         http_body_util::Full::new(Bytes::from_static(b"source")).map_err(|never| match never {}),
     );
-    let mut source = observe_request_body_send(body, handle.attempt_observer().unwrap());
+    let mut source = SendMode::observe_request_body(body, handle.attempt_observer().unwrap());
     counter.started(); // A later attempt can begin before this source finishes.
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
     assert!(matches!(
@@ -83,6 +83,31 @@ fn delayed_send_upload_completion_keeps_its_original_attempt() {
 
 #[test]
 fn delayed_local_upload_completion_keeps_its_original_attempt() {
+    struct LocalUploadBody {
+        payload: Option<Bytes>,
+        polls: Rc<std::cell::Cell<usize>>,
+    }
+
+    impl Body for LocalUploadBody {
+        type Data = Bytes;
+        type Error = AioductError;
+
+        fn poll_frame(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+            self.polls.set(self.polls.get() + 1);
+            match self.payload.take() {
+                Some(bytes) => std::task::Poll::Ready(Some(Ok(http_body::Frame::data(bytes)))),
+                None => std::task::Poll::Ready(None),
+            }
+        }
+
+        fn is_end_stream(&self) -> bool {
+            self.payload.is_none()
+        }
+    }
+
     let recorder = UploadRecorder::default();
     let uri = "http://localhost/".parse().unwrap();
     let handle = crate::observer::RequestObservationHandle::new(
@@ -96,17 +121,151 @@ fn delayed_local_upload_completion_keeps_its_original_attempt() {
     .unwrap();
     let counter = handle.attempt_counter().unwrap();
     counter.started();
-    let body: BoxBodyLocal = Box::pin(
-        http_body_util::Full::new(Bytes::from_static(b"source")).map_err(|never| match never {}),
-    );
-    let mut source = observe_request_body_local(body, handle.attempt_observer().unwrap());
+    let polls = Rc::new(std::cell::Cell::new(0_usize));
+    let body: BoxBodyLocal = Box::pin(LocalUploadBody {
+        payload: Some(Bytes::from_static(b"source")),
+        polls: polls.clone(),
+    });
+    let mut source = LocalMode::observe_request_body(body, handle.attempt_observer().unwrap());
     counter.started();
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
     assert!(matches!(
         std::pin::Pin::new(&mut source).poll_frame(&mut cx),
         std::task::Poll::Ready(Some(Ok(_)))
     ));
+    assert_eq!(polls.get(), 1);
     assert_eq!(*recorder.0.lock().unwrap(), vec![(1, 6)]);
+}
+
+#[test]
+fn observe_request_body_preserves_size_hint_and_emits_single_failure_in_both_modes() {
+    #[derive(Clone, Default)]
+    struct EventRecorder(Arc<Mutex<Vec<String>>>);
+
+    impl crate::observer::Observer for EventRecorder {
+        type Context = ();
+        type Observation = Self;
+        type ConnectionObservation = crate::observer::NoopConnectionObservation;
+
+        fn begin(
+            &self,
+            _: crate::observer::RequestInfo<'_>,
+            _: Option<()>,
+        ) -> (crate::observer::Interest, Self) {
+            (crate::observer::Interest::REQUEST_BODY, self.clone())
+        }
+
+        fn begin_connection(&self) -> (crate::observer::Interest, Self::ConnectionObservation) {
+            (
+                crate::observer::Interest::EMPTY,
+                crate::observer::NoopConnectionObservation,
+            )
+        }
+    }
+
+    impl crate::observer::RequestObservation for EventRecorder {
+        fn on_request_body(&self, event: &crate::observer::RequestBodyEvent<'_>) {
+            let line = match event {
+                crate::observer::RequestBodyEvent::Ended { attempt, bytes, .. } => {
+                    format!("ended:{attempt}:{bytes:?}")
+                }
+                crate::observer::RequestBodyEvent::Failed { attempt, error, .. } => {
+                    format!("failed:{attempt}:{error}")
+                }
+            };
+            self.0.lock().unwrap().push(line);
+        }
+    }
+
+    struct FailingSendBody {
+        failed: bool,
+    }
+
+    impl Body for FailingSendBody {
+        type Data = Bytes;
+        type Error = AioductError;
+
+        fn poll_frame(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+            if self.failed {
+                std::task::Poll::Ready(None)
+            } else {
+                self.failed = true;
+                std::task::Poll::Ready(Some(Err(AioductError::Other("upload failed".into()))))
+            }
+        }
+
+        fn size_hint(&self) -> http_body::SizeHint {
+            http_body::SizeHint::with_exact(12)
+        }
+    }
+
+    struct FailingLocalBody {
+        failed: Rc<std::cell::Cell<bool>>,
+    }
+
+    impl Body for FailingLocalBody {
+        type Data = Bytes;
+        type Error = AioductError;
+
+        fn poll_frame(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+            if self.failed.replace(true) {
+                std::task::Poll::Ready(None)
+            } else {
+                std::task::Poll::Ready(Some(Err(AioductError::Other("local upload failed".into()))))
+            }
+        }
+
+        fn size_hint(&self) -> http_body::SizeHint {
+            http_body::SizeHint::with_exact(12)
+        }
+    }
+
+    fn verify<M: ObserveRequestBodyMode>(body: M::BoxBody, expected_err: &str) {
+        let recorder = EventRecorder::default();
+        let uri = "http://localhost/".parse().unwrap();
+        let handle = crate::observer::RequestObservationHandle::new(
+            &recorder,
+            crate::observer::RequestInfo {
+                method: &http::Method::POST,
+                initial_uri: &uri,
+            },
+            None,
+        )
+        .unwrap();
+        let counter = handle.attempt_counter().unwrap();
+        counter.started();
+
+        let mut source = M::observe_request_body(body, handle.attempt_observer().unwrap());
+        assert_eq!(source.size_hint().exact(), Some(12));
+        assert!(!source.is_end_stream());
+
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let first = std::pin::Pin::new(&mut source).poll_frame(&mut cx);
+        assert!(matches!(first, std::task::Poll::Ready(Some(Err(_)))));
+        let second = std::pin::Pin::new(&mut source).poll_frame(&mut cx);
+        assert!(matches!(second, std::task::Poll::Ready(None)));
+        assert_eq!(
+            *recorder.0.lock().unwrap(),
+            vec![format!("failed:1:{expected_err}")]
+        );
+    }
+
+    verify::<SendMode>(
+        box_send_body(FailingSendBody { failed: false }),
+        "upload failed",
+    );
+    verify::<LocalMode>(
+        Box::pin(FailingLocalBody {
+            failed: Rc::new(std::cell::Cell::new(false)),
+        }),
+        "local upload failed",
+    );
 }
 
 struct EndRecorder(Arc<Mutex<Vec<BodyEnd>>>);

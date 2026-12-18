@@ -99,14 +99,14 @@ pub(super) fn observe_transport_retry(
     clippy::large_enum_variant,
     reason = "Return successful responses without a heap allocation"
 )]
-pub(super) enum DispatchOutcome<B, M: ExecutionMode = SendMode> {
+pub(crate) enum DispatchOutcome<B, M: ExecutionMode = SendMode> {
     Response(Response<ResponseBody<M>>),
     Retry(http::Request<B>),
     RecoverH2(H2Recovery),
 }
 
 /// Re-enter admission after releasing the original H2 connection and exchange handles.
-pub(super) struct H2Recovery {
+pub(crate) struct H2Recovery {
     reason: ReplayReason,
     error: AioductError,
     head: Box<ReplayableRequestHead>,

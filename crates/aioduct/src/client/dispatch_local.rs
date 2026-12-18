@@ -1,9 +1,18 @@
-use std::net::SocketAddr;
 use std::time::Duration;
 
-use bytes::Bytes;
 use http::{Request, Uri};
 use http_body::Body as _;
+
+use crate::body::BoxBodyLocal;
+use crate::error::AioductError;
+use crate::mode::LocalMode;
+use crate::observer::{
+    ConnectionAcquisitionPhase, ConnectionEstablishmentPhase, Observer, PhaseSkipReason,
+};
+use crate::pool::{PooledConnection, TcpAdmission};
+use crate::response::{Response, ResponseBody};
+use crate::runtime::{ConnectorLocal, RuntimeLocal};
+use crate::timeout::{FirstByte, UploadProgress};
 
 use super::connection_lifecycle::{
     ConnectionSource, DispatchOutcome, PooledSendError, observe_connection_acquired,
@@ -15,156 +24,33 @@ use super::dispatch_machine::{
     PooledSendContext, PooledSendDecision, ProxyPlan, capture_fresh_replay_head,
     classify_fresh_send_result, classify_pooled_send_result,
 };
+use super::execute_driver::DispatchRequestContext;
 use super::h2_peer_settings::H2PeerSettingsRequirement;
-use super::replay::StaleReplayBudget;
-use super::request_replay::{ReplayableRequestHead, replay_request};
-use super::{
-    AttemptTimeouts, BodyReplayability, DispatchDeadline, FreshConnectionRequired, HttpEngineCore,
-    HttpEngineLocal,
-};
-use crate::body::{BoxBodyLocal, observe_request_body_local};
-use crate::error::AioductError;
-use crate::mode::LocalMode;
-use crate::observer::{
-    AttemptObserver, ConnectionAcquisitionPhase, ConnectionEstablishmentPhase, Observer,
-    PhaseSkipReason,
-};
-use crate::pool::{PooledConnection, ProtocolHint, RetryPeers, TcpAdmission};
-use crate::response::{Response, ResponseBody};
-use crate::runtime::{ConnectorLocal, RuntimeLocal};
-use crate::timeout::{FirstByte, UploadProgress};
+use super::request_replay::ReplayableRequestHead;
+use super::{FreshConnectionRequired, HttpEngineCore, HttpEngineLocal};
 
 // ── Local path (RuntimeLocal + ConnectorLocal) ────────────────────────────────────
 
-fn observe_request_source(
-    request: Request<BoxBodyLocal>,
-    observer: Option<&AttemptObserver>,
-) -> Request<BoxBodyLocal> {
-    match observer.filter(|observer| observer.request_body_enabled()) {
-        Some(observer) => request.map(|body| observe_request_body_local(body, observer.clone())),
-        None => request,
-    }
-}
-
 impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> HttpEngineLocal<R, C, O> {
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn execute_single_local(
+    pub(super) async fn dispatch_request(
         &self,
         mut request: Request<BoxBodyLocal>,
-        original_uri: &Uri,
-        replay_body: Option<Bytes>,
-        timeouts: AttemptTimeouts,
-        write_timeout: Option<Duration>,
-        first_byte_timeout: Option<&FirstByte>,
-        force_addr: Option<SocketAddr>,
-        protocol_hint: ProtocolHint,
-        sign_stale_retries: bool,
-        body_replayability: BodyReplayability,
-        attempt_observer: Option<&AttemptObserver>,
-        retry_peers: Option<&mut RetryPeers>,
-    ) -> Result<Response<ResponseBody<LocalMode>>, AioductError> {
-        HttpEngineCore::<BoxBodyLocal>::start_observed_attempt(&mut request, original_uri);
-        request = observe_request_source(request, attempt_observer);
-        if let Some(ref limiter) = self.core.rate_limiter {
-            let admission = attempt_observer.and_then(|observer| observer.rate_limit());
-            limiter.acquire::<R>().await;
-            if let Some(admission) = admission {
-                admission.admitted();
-            }
-        }
-
-        let mut budget = StaleReplayBudget::for_dispatch(retry_peers);
-        loop {
-            let outcome = self
-                .dispatch_request_local(
-                    request,
-                    original_uri,
-                    &replay_body,
-                    timeouts,
-                    write_timeout,
-                    first_byte_timeout,
-                    force_addr,
-                    protocol_hint,
-                    sign_stale_retries,
-                    body_replayability,
-                    attempt_observer,
-                    &mut budget,
-                )
-                .await?;
-            let recovery = match outcome {
-                DispatchOutcome::Response(response) => return Ok(response),
-                DispatchOutcome::Retry(prepared) => {
-                    request = prepared;
-                    continue;
-                }
-                DispatchOutcome::RecoverH2(recovery) => recovery,
-            };
-            let (head, deadline) = recovery.claim(
-                &mut budget,
-                &self.core.pool,
-                body_replayability,
-                timeouts,
-                first_byte_timeout,
-                |error, reason| {
-                    if let Some(observer) = attempt_observer {
-                        observer.transport_retry(error, reason);
-                    }
-                },
-            )?;
-            request = self
-                .rebuild_request_local(
-                    head,
-                    &replay_body,
-                    original_uri,
-                    attempt_observer,
-                    sign_stale_retries,
-                    deadline,
-                )
-                .await?;
-        }
-    }
-
-    async fn rebuild_request_local(
-        &self,
-        head: ReplayableRequestHead,
-        body: &Option<Bytes>,
-        original_uri: &Uri,
-        attempt_observer: Option<&AttemptObserver>,
-        sign: bool,
-        deadline: DispatchDeadline,
-    ) -> Result<Request<BoxBodyLocal>, AioductError> {
-        let mut request = replay_request::<LocalMode>(head, body);
-        HttpEngineCore::<BoxBodyLocal>::start_observed_attempt(&mut request, original_uri);
-        request = observe_request_source(request, attempt_observer);
-        if sign
-            && let Some(signature) = self
-                .core
-                .prepare_final_request_signature(original_uri, &mut request)?
-        {
-            deadline
-                .before_dispatch(signature.sign_local())
-                .await??
-                .insert_into(request.headers_mut())?;
-        }
-        Ok(request)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn dispatch_request_local(
-        &self,
-        mut request: Request<BoxBodyLocal>,
-        original_uri: &Uri,
-        replay_body: &Option<Bytes>,
-        timeouts: AttemptTimeouts,
-        write_timeout: Option<Duration>,
-        first_byte_timeout: Option<&FirstByte>,
-        force_addr: Option<SocketAddr>,
-        protocol_hint: ProtocolHint,
-        sign_stale_retries: bool,
-        body_replayability: BodyReplayability,
-        attempt_observer: Option<&AttemptObserver>,
-        budget: &mut StaleReplayBudget<'_>,
+        context: DispatchRequestContext<'_>,
     ) -> Result<DispatchOutcome<BoxBodyLocal, LocalMode>, AioductError> {
+        let DispatchRequestContext {
+            original_uri,
+            protocol_hint,
+            replay_body,
+            timeouts,
+            write_timeout,
+            first_byte_timeout,
+            force_addr,
+            sign_stale_retries,
+            body_replayability,
+            attempt_observer,
+            budget,
+            mut retry_peers,
+        } = context;
         let fresh_connection_required = request
             .extensions()
             .get::<FreshConnectionRequired>()
@@ -283,7 +169,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> HttpEngineLocal<R,
             let req_body_empty = request.body().is_end_stream();
             observe_connection_acquired(&conn, ConnectionSource::Reused, attempt_observer);
             recovery.check()?;
-            budget.sending(&conn);
+            budget.sending(&conn, retry_peers.as_deref_mut());
             let send_result = Self::try_send_on_pooled_connection_with_first_byte_timeout(
                 &mut conn,
                 request,
@@ -343,7 +229,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> HttpEngineLocal<R,
                     observe_transport_retry(&stale_error, budget.reason(), attempt_observer);
                     recovery = next_recovery;
                     request = self
-                        .rebuild_request_local(
+                        .rebuild_request(
                             *saved_request,
                             replay_body,
                             original_uri,
@@ -508,7 +394,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> HttpEngineLocal<R,
         let req_body_empty = request.body().is_end_stream();
         observe_connection_acquired(&pooled, ConnectionSource::Fresh, attempt_observer);
         recovery.check()?;
-        budget.sending(&pooled);
+        budget.sending(&pooled, retry_peers);
         let saved_request = capture_fresh_replay_head(&pooled, &request, budget, replay_policy);
         let result = Self::send_on_connection_with_first_byte_timeout(
             &mut pooled,

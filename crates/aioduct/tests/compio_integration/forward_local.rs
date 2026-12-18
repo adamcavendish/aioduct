@@ -7,7 +7,7 @@
 //! across Tokio, smol, and compio.
 //!
 //! This module retains tests that exercise `LocalMode`-only policy
-//! (`ForwardH3Policy::Disabled`), `execute_single_local` one-shot multipart
+//! (`ForwardH3Policy::Disabled`), `LocalMode` `execute_single` one-shot multipart
 //! stale-pool bypass, `LocalMode` H2C / TLS-ALPN HTTP/2 negotiation, and
 //! `LocalMode` CONNECT tunnel teardown (`connect_validation`).
 

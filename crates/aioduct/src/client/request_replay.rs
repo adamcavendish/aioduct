@@ -160,9 +160,9 @@ impl ReplayableRequestHead {
 
 pub(super) fn replay_request<M: ExecutionMode>(
     head: ReplayableRequestHead,
-    replay_body: &Option<bytes::Bytes>,
+    replay_body: Option<&bytes::Bytes>,
 ) -> http::Request<M::BoxBody> {
-    let body = M::full_body(replay_body.clone().unwrap_or_default());
+    let body = M::full_body(replay_body.cloned().unwrap_or_default());
     head.into_request(body)
 }
 
