@@ -153,6 +153,63 @@ impl std::fmt::Debug for RateLimiter {
     }
 }
 
+#[cfg(feature = "__fuzz")]
+#[doc(hidden)]
+pub(crate) mod fuzz_harness {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    use super::RateLimiter;
+
+    #[derive(Clone, Copy, Debug)]
+    pub enum FuzzThrottleOp {
+        TryAcquire,
+        WaitDuration,
+        AdvanceNanos(u64),
+    }
+
+    pub fn run_rate_limiter_sequence(max_tokens: u64, per_ns: u64, ops: &[FuzzThrottleOp]) {
+        let per = Duration::from_nanos(per_ns);
+        let limiter = RateLimiter::new(max_tokens, per);
+        let mut now_ns = limiter.inner.last_refill_ns.load(Ordering::Acquire);
+
+        for &op in ops.iter().take(64) {
+            match op {
+                FuzzThrottleOp::TryAcquire => {
+                    let acquired = limiter.try_acquire_at(now_ns);
+                    if max_tokens == 0 {
+                        assert!(
+                            !acquired,
+                            "zero-capacity RateLimiter must never grant tokens"
+                        );
+                    }
+                }
+                FuzzThrottleOp::WaitDuration => {
+                    let wait = limiter.wait_duration_at(now_ns);
+                    if limiter.inner.tokens.load(Ordering::Relaxed) > 0 {
+                        assert_eq!(wait, Duration::ZERO);
+                    } else {
+                        assert_eq!(wait, limiter.inner.refill_interval);
+                    }
+                }
+                FuzzThrottleOp::AdvanceNanos(delta) => {
+                    now_ns = now_ns.saturating_add(delta);
+                }
+            }
+            let available = limiter.inner.tokens.load(Ordering::Relaxed);
+            assert!(
+                available <= max_tokens,
+                "RateLimiter tokens ({available}) exceeded max_tokens ({max_tokens})"
+            );
+            let last = limiter.inner.last_refill_ns.load(Ordering::Acquire);
+            assert!(
+                last <= now_ns,
+                "RateLimiter last_refill_ns ({last}) exceeded synthetic clock ({now_ns})"
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

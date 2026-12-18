@@ -5,45 +5,27 @@ use std::time::{Duration, Instant};
 use ::wasmtime_wasi_http::DEFAULT_FORBIDDEN_HEADERS;
 use ::wasmtime_wasi_http::Error as ErrorCode;
 use ::wasmtime_wasi_http::p2::body::HyperOutgoingBody;
-use http::header::{
-    AUTHORIZATION, CONTENT_LENGTH, COOKIE, HeaderName, HeaderValue, PROXY_AUTHORIZATION,
-};
+use http::header::{HeaderName, HeaderValue};
 use http::{HeaderMap, Uri};
 use http_body::Body;
 
 use super::body::timeout_code_from_aioduct_error;
 use super::map_aioduct_error;
+pub(crate) use super::policy_core::{
+    DeniedHeaderPolicy, Origin, OriginCoreError, header_section_size, is_sensitive_header_name,
+    known_body_exceeds_limit, limit_to_u32,
+};
 
 pub(crate) type RejectionObserver = Arc<dyn Fn(RejectionReason) + Send + Sync>;
 
-#[derive(Clone, Default)]
-pub(crate) struct DeniedHeaderPolicy {
-    names: Vec<HeaderName>,
-    prefixes: Vec<&'static str>,
-}
-
-impl DeniedHeaderPolicy {
-    fn deny_name(&mut self, name: HeaderName) {
-        self.names.push(name);
-    }
-
-    fn deny_prefix(&mut self, prefix: &'static str) {
-        self.prefixes.push(prefix);
-    }
-
-    pub(crate) fn validate_config(&self) -> Result<(), WasiHostError> {
-        for prefix in &self.prefixes {
-            validate_denied_header_prefix(prefix)?;
+impl From<OriginCoreError> for WasiHostError {
+    fn from(error: OriginCoreError) -> Self {
+        match error {
+            OriginCoreError::InvalidOrigin(message) => Self::InvalidOrigin(message),
+            OriginCoreError::UnsupportedScheme(scheme) => Self::UnsupportedScheme(scheme),
+            OriginCoreError::MissingAuthority => Self::MissingAuthority,
+            OriginCoreError::OriginMustNotContainPath => Self::OriginMustNotContainPath,
         }
-        Ok(())
-    }
-
-    fn contains(&self, name: &HeaderName) -> bool {
-        self.names.iter().any(|denied| denied == name)
-            || self
-                .prefixes
-                .iter()
-                .any(|prefix| header_name_starts_with_ignore_ascii_case(name, prefix))
     }
 }
 
@@ -77,16 +59,8 @@ impl std::fmt::Debug for ExactOriginPolicy {
 impl ExactOriginPolicy {
     /// Create a policy for one allowed origin, for example `https://api.local:8443`.
     pub fn new(origin: &str) -> Result<Self, crate::AioductError> {
-        let uri: Uri = origin
-            .parse()
-            .map_err(|error| WasiHostError::InvalidOrigin(format!("{error}")))?;
-        if let Some(path_and_query) = uri.path_and_query()
-            && path_and_query.as_str() != "/"
-        {
-            return Err(WasiHostError::OriginMustNotContainPath.into());
-        }
-        let parsed = Origin::from_uri(&uri)?;
-        let origin_uri = origin_uri(&uri)?;
+        let (parsed, origin_uri) =
+            Origin::parse_policy_origin(origin).map_err(WasiHostError::from)?;
         Ok(Self {
             origin: parsed,
             origin_uri,
@@ -179,7 +153,9 @@ impl ExactOriginPolicy {
                 return Err(WasiHostError::InjectedForbiddenHeader(name.clone()));
             }
         }
-        self.denied_headers.validate_config()?;
+        if let Some(prefix) = self.denied_headers.first_invalid_prefix() {
+            return Err(WasiHostError::InvalidDeniedHeaderPrefix(prefix));
+        }
         Ok(())
     }
 
@@ -226,21 +202,8 @@ impl ExactOriginPolicy {
         let Some(limit) = self.body_limit else {
             return Ok(());
         };
-        if let Some(content_length) = headers.get(CONTENT_LENGTH)
-            && let Ok(value) = content_length.to_str()
-            && let Ok(length) = value.parse::<u64>()
-            && length > limit
-        {
-            self.notify_rejection(RejectionReason::BodyLimit);
-            return Err(ErrorCode::HttpRequestBodySize(Some(limit)));
-        }
-
         let hint = body.size_hint();
-        if hint.lower() > limit
-            || hint
-                .upper()
-                .is_some_and(|upper| upper == hint.lower() && upper > limit)
-        {
+        if known_body_exceeds_limit(headers, hint.lower(), hint.upper(), limit) {
             self.notify_rejection(RejectionReason::BodyLimit);
             return Err(ErrorCode::HttpRequestBodySize(Some(limit)));
         }
@@ -396,78 +359,6 @@ impl RejectionReason {
             Self::Deadline => "deadline",
         }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Origin {
-    scheme: String,
-    host: String,
-    port: u16,
-}
-
-impl Origin {
-    fn from_uri(uri: &Uri) -> Result<Self, WasiHostError> {
-        let scheme = uri
-            .scheme_str()
-            .ok_or_else(|| WasiHostError::InvalidOrigin("missing scheme".into()))?;
-        if !matches!(scheme, "http" | "https") {
-            return Err(WasiHostError::UnsupportedScheme(scheme.into()));
-        }
-        let authority = uri.authority().ok_or(WasiHostError::MissingAuthority)?;
-        let port = authority
-            .port_u16()
-            .or_else(|| default_port(scheme))
-            .ok_or_else(|| WasiHostError::InvalidOrigin("missing port".into()))?;
-        Ok(Self {
-            scheme: scheme.into(),
-            host: authority.host().to_ascii_lowercase(),
-            port,
-        })
-    }
-}
-
-fn default_port(scheme: &str) -> Option<u16> {
-    match scheme {
-        "http" => Some(80),
-        "https" => Some(443),
-        _ => None,
-    }
-}
-
-fn origin_uri(uri: &Uri) -> Result<Uri, WasiHostError> {
-    let mut parts = http::uri::Parts::default();
-    parts.scheme = uri.scheme().cloned();
-    parts.authority = uri.authority().cloned();
-    parts.path_and_query = Some(http::uri::PathAndQuery::from_static("/"));
-    Uri::from_parts(parts).map_err(|error| WasiHostError::InvalidOrigin(format!("{error}")))
-}
-
-pub(crate) fn is_sensitive_header_name(name: &HeaderName) -> bool {
-    name == AUTHORIZATION || name == COOKIE || name == PROXY_AUTHORIZATION
-}
-
-fn validate_denied_header_prefix(prefix: &'static str) -> Result<(), WasiHostError> {
-    if prefix.is_empty() || HeaderName::from_bytes(prefix.as_bytes()).is_err() {
-        return Err(WasiHostError::InvalidDeniedHeaderPrefix(prefix));
-    }
-    Ok(())
-}
-
-fn header_name_starts_with_ignore_ascii_case(name: &HeaderName, prefix: &str) -> bool {
-    let name = name.as_str().as_bytes();
-    let prefix = prefix.as_bytes();
-    name.len() >= prefix.len() && name[..prefix.len()].eq_ignore_ascii_case(prefix)
-}
-
-pub(crate) fn header_section_size(headers: &HeaderMap) -> usize {
-    headers
-        .iter()
-        .map(|(name, value)| name.as_str().len() + value.as_bytes().len())
-        .sum()
-}
-
-pub(crate) fn limit_to_u32(limit: usize) -> u32 {
-    u32::try_from(limit).unwrap_or(u32::MAX)
 }
 
 #[derive(Debug)]

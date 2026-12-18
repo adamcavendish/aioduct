@@ -125,6 +125,11 @@ pub mod h2_peer_settings {
     };
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod h2c_probe {
+    pub use crate::h2c_probe::fuzz_harness::{FuzzH2cOp, run_h2c_probe_sequence};
+}
+
 pub mod h3_uni_stream {
     pub use crate::h3_uni_stream::fuzz_harness::{
         FuzzUniStreamSniffer, H3_CONTROL_STREAM_TYPE, H3_PUSH_STREAM_TYPE,
@@ -164,9 +169,23 @@ pub mod multipart {
     };
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod pool_scheduler {
+    pub use crate::pool::scheduler_fuzz_harness::{
+        FuzzSchedulerLimits, FuzzSchedulerOp, run_scheduler_sequence,
+    };
+}
+
 #[cfg(feature = "json")]
 pub mod problem {
     pub use crate::problem::fuzz_harness::{is_problem_json_content_type, parse_problem_details};
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub mod proxy_connect {
+    pub use crate::client::proxy_connect_fuzz_harness::{
+        FuzzProxyHopKind, FuzzStepFault, run_proxy_connect_sequence,
+    };
 }
 
 pub mod proxy_credential {
@@ -228,5 +247,16 @@ pub mod structured_fields {
     pub use crate::structured_fields::fuzz_harness::{
         check_dictionary_roundtrip, check_item_roundtrip, check_list_roundtrip,
         parse_dictionary_serialized, parse_item_serialized, parse_list_serialized,
+    };
+}
+
+pub mod throttle {
+    pub use crate::throttle::fuzz_harness::{FuzzThrottleOp, run_rate_limiter_sequence};
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub mod wasmtime_policy {
+    pub use crate::wasmtime::policy_core::fuzz_harness::{
+        check_header_and_limit_invariants, check_origin_policy_invariants,
     };
 }

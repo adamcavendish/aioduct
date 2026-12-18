@@ -606,7 +606,7 @@ impl<T> Scheduler<T> {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "__fuzz"))]
     pub(super) fn expire(&self, now: Instant) {
         let mut effects = Effects::default();
         self.expire_handoffs(now, &mut effects);
@@ -679,7 +679,7 @@ impl<T> Scheduler<T> {
         effects.run();
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "__fuzz"))]
     pub(super) fn close(&self) {
         let mut effects = Effects::default();
         {
@@ -2089,7 +2089,7 @@ impl<T> Candidate<T> {
         self.completion.clone()
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "__fuzz"))]
     pub(super) fn establish(self, value: T) -> Result<Lease<T>, AcquireError> {
         self.establish_with(value, |_, _| {})
     }
@@ -2098,7 +2098,7 @@ impl<T> Candidate<T> {
     /// the candidate was closed while the result was in flight. The callback
     /// runs after the scheduler lock is released, so it may request cleanup or
     /// wake another owner without re-entering the state machine.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "__fuzz"))]
     pub(super) fn establish_with<D>(
         mut self,
         value: T,
@@ -2240,7 +2240,7 @@ impl<T> Lease<T> {
 
     /// Adapter-confirmed H1 readiness is required before returning a lease.
     /// Rekeying updates lookup only; the original CapacityKey stays charged.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "__fuzz"))]
     pub(super) fn checkin(mut self, key: PoolKey) {
         let Some(pool) = self.pool.upgrade() else {
             return;
@@ -2284,6 +2284,366 @@ impl<T> Drop for Lease<T> {
         {
             Scheduler(pool).retire(self.id);
         }
+    }
+}
+
+#[cfg(feature = "__fuzz")]
+#[doc(hidden)]
+pub(crate) mod fuzz_harness {
+    use std::cell::Cell;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{Context, Poll, Waker};
+    use std::time::{Duration, Instant};
+
+    use http::uri::{Authority, Scheme};
+
+    use super::{
+        Acquire, AcquireError, Acquired, Candidate, Completion, Lease, Limits, Phase, Reservation,
+        Scheduler,
+    };
+    use crate::pool::PoolKey;
+
+    thread_local! {
+        static SCHEDULER_CLOCK: Cell<Option<Instant>> = const { Cell::new(None) };
+    }
+
+    fn fuzz_now() -> Instant {
+        SCHEDULER_CLOCK.with(|cell| {
+            let current = cell.get().unwrap_or_else(Instant::now);
+            cell.set(Some(current));
+            current
+        })
+    }
+
+    fn reset_clock() {
+        SCHEDULER_CLOCK.with(|cell| cell.set(Some(Instant::now())));
+    }
+
+    fn advance_clock(delta: Duration) {
+        SCHEDULER_CLOCK.with(|cell| {
+            let base = cell.get().unwrap_or_else(Instant::now);
+            if let Some(next) = base.checked_add(delta) {
+                cell.set(Some(next));
+            }
+        });
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub struct FuzzSchedulerLimits {
+        pub connections: usize,
+        pub idle: usize,
+        pub waiters: usize,
+        pub idle_timeout_ms: u64,
+        pub lifetime_ms: Option<u64>,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub enum FuzzSchedulerOp {
+        Acquire {
+            key_idx: u8,
+            deadline_ms: Option<u64>,
+        },
+        PollWaiter {
+            idx: u8,
+        },
+        DropWaiter {
+            idx: u8,
+        },
+        StartReservation {
+            idx: u8,
+        },
+        DropReservation {
+            idx: u8,
+        },
+        EstablishCandidate {
+            idx: u8,
+        },
+        DropCandidate {
+            idx: u8,
+        },
+        CheckinLease {
+            idx: u8,
+            rekey_idx: Option<u8>,
+        },
+        DropLease {
+            idx: u8,
+        },
+        IoDisposed {
+            idx: u8,
+        },
+        TasksDisposed {
+            idx: u8,
+        },
+        Expire {
+            advance_ms: u64,
+        },
+        RetireActive {
+            idx: u8,
+        },
+        Close,
+    }
+
+    fn poll_once<F: Future + Unpin>(future: &mut F) -> Poll<F::Output> {
+        Pin::new(future).poll(&mut Context::from_waker(Waker::noop()))
+    }
+
+    fn finish_completion(completion: &Completion<u64>) {
+        completion.io_disposed();
+        let mut fut = Box::pin(completion.tasks_disposed());
+        let _ = fut.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+    }
+
+    fn assert_invariants(pool: &Scheduler<u64>, max_connections: usize, max_waiters: usize) {
+        let state = pool.0.lock().unwrap_or_else(|e| e.into_inner());
+        let total_charged: usize = state.counts.values().map(|usage| usage.total).sum();
+        assert_eq!(
+            state.physical.len(),
+            total_charged,
+            "physical record count must match sum of CapacityUsage::total"
+        );
+        for usage in state.counts.values() {
+            if max_connections > 0 {
+                assert!(
+                    usage.total <= max_connections,
+                    "capacity usage {} exceeded max_connections {}",
+                    usage.total,
+                    max_connections
+                );
+            }
+            assert!(
+                usage.reclaiming <= usage.total,
+                "reclaiming {} exceeded total {}",
+                usage.reclaiming,
+                usage.total
+            );
+            assert!(
+                usage.h1_bound <= usage.total,
+                "h1_bound {} exceeded total {}",
+                usage.h1_bound,
+                usage.total
+            );
+        }
+        if max_waiters > 0 {
+            for queue in state.waiting.values() {
+                assert!(
+                    queue.len() <= max_waiters,
+                    "per-key waiter queue {} exceeded max_waiters {}",
+                    queue.len(),
+                    max_waiters
+                );
+            }
+        }
+        for ids in state.idle.values() {
+            for id in ids {
+                if let Some(record) = state.physical.get(id) {
+                    assert!(
+                        record.phase == Phase::Idle || record.phase == Phase::Closing,
+                        "idle queue entry had unexpected phase {:?}",
+                        record.phase
+                    );
+                }
+            }
+        }
+    }
+
+    pub fn run_scheduler_sequence(limits: FuzzSchedulerLimits, ops: &[FuzzSchedulerOp]) {
+        reset_clock();
+
+        let max_connections = limits.connections.min(6);
+        let max_idle = limits.idle.min(6);
+        let max_waiters = limits.waiters.min(8);
+        let pool = Scheduler::<u64>::new(
+            Limits {
+                connections: max_connections,
+                idle: max_idle,
+                waiters: max_waiters,
+                idle_timeout: Duration::from_millis(limits.idle_timeout_ms.clamp(1, 60_000)),
+                lifetime: limits
+                    .lifetime_ms
+                    .map(|ms| Duration::from_millis(ms.clamp(1, 60_000))),
+            },
+            fuzz_now,
+        );
+
+        let keys = [
+            PoolKey::new(Scheme::HTTP, Authority::from_static("alpha.example:80")),
+            PoolKey::new(Scheme::HTTP, Authority::from_static("beta.example:80")),
+            PoolKey::new(Scheme::HTTPS, Authority::from_static("gamma.example:443")),
+        ];
+
+        let mut waiters: Vec<Acquire<u64>> = Vec::new();
+        let mut reservations: Vec<Reservation<u64>> = Vec::new();
+        let mut candidates: Vec<Candidate<u64>> = Vec::new();
+        let mut leases: Vec<(Lease<u64>, usize)> = Vec::new();
+        let mut completions: Vec<Completion<u64>> = Vec::new();
+        let mut next_value: u64 = 1;
+        let mut closed = false;
+
+        for &op in ops.iter().take(64) {
+            match op {
+                FuzzSchedulerOp::Acquire {
+                    key_idx,
+                    deadline_ms,
+                } => {
+                    let k_idx = usize::from(key_idx) % keys.len();
+                    let deadline = deadline_ms.and_then(|ms| {
+                        fuzz_now().checked_add(Duration::from_millis(ms.min(60_000)))
+                    });
+                    let mut acq = pool.acquire(keys[k_idx].clone(), deadline);
+                    match poll_once(&mut acq) {
+                        Poll::Pending => {
+                            assert!(!closed, "acquire must not pend after scheduler.close()");
+                            if waiters.len() < 16 {
+                                waiters.push(acq);
+                            }
+                        }
+                        Poll::Ready(Ok(Acquired::Dial(res))) => reservations.push(res),
+                        Poll::Ready(Ok(Acquired::Reuse(lease))) => leases.push((lease, k_idx)),
+                        Poll::Ready(Ok(Acquired::Stream(_, _))) => {}
+                        Poll::Ready(Err(err)) => {
+                            if closed {
+                                assert_eq!(
+                                    err,
+                                    AcquireError::Closed,
+                                    "closed scheduler must fail acquires with Closed"
+                                );
+                            }
+                        }
+                    }
+                }
+                FuzzSchedulerOp::PollWaiter { idx } => {
+                    if !waiters.is_empty() {
+                        let i = usize::from(idx) % waiters.len();
+                        match poll_once(&mut waiters[i]) {
+                            Poll::Pending => {}
+                            Poll::Ready(res) => {
+                                drop(waiters.swap_remove(i));
+                                match res {
+                                    Ok(Acquired::Dial(r)) => reservations.push(r),
+                                    Ok(Acquired::Reuse(lease)) => leases.push((lease, 0)),
+                                    Ok(Acquired::Stream(_, _)) | Err(_) => {}
+                                }
+                            }
+                        }
+                    }
+                }
+                FuzzSchedulerOp::DropWaiter { idx } => {
+                    if !waiters.is_empty() {
+                        let i = usize::from(idx) % waiters.len();
+                        drop(waiters.swap_remove(i));
+                    }
+                }
+                FuzzSchedulerOp::StartReservation { idx } => {
+                    if !reservations.is_empty() {
+                        let i = usize::from(idx) % reservations.len();
+                        let res = reservations.swap_remove(i);
+                        if let Ok(cand) = res.start() {
+                            completions.push(cand.completion());
+                            candidates.push(cand);
+                        }
+                    }
+                }
+                FuzzSchedulerOp::DropReservation { idx } => {
+                    if !reservations.is_empty() {
+                        let i = usize::from(idx) % reservations.len();
+                        drop(reservations.swap_remove(i));
+                    }
+                }
+                FuzzSchedulerOp::EstablishCandidate { idx } => {
+                    if !candidates.is_empty() {
+                        let i = usize::from(idx) % candidates.len();
+                        let cand = candidates.swap_remove(i);
+                        let val = next_value;
+                        next_value = next_value.saturating_add(1);
+                        if let Ok(lease) = cand.establish(val) {
+                            leases.push((lease, usize::from(idx) % keys.len()));
+                        }
+                    }
+                }
+                FuzzSchedulerOp::DropCandidate { idx } => {
+                    if !candidates.is_empty() {
+                        let i = usize::from(idx) % candidates.len();
+                        drop(candidates.swap_remove(i));
+                    }
+                }
+                FuzzSchedulerOp::CheckinLease { idx, rekey_idx } => {
+                    if !leases.is_empty() {
+                        let i = usize::from(idx) % leases.len();
+                        let (lease, orig_k) = leases.swap_remove(i);
+                        let target_k = rekey_idx
+                            .map(|k| usize::from(k) % keys.len())
+                            .unwrap_or(orig_k);
+                        lease.checkin(keys[target_k].clone());
+                    }
+                }
+                FuzzSchedulerOp::DropLease { idx } => {
+                    if !leases.is_empty() {
+                        let i = usize::from(idx) % leases.len();
+                        drop(leases.swap_remove(i));
+                    }
+                }
+                FuzzSchedulerOp::IoDisposed { idx } => {
+                    if !completions.is_empty() {
+                        let i = usize::from(idx) % completions.len();
+                        completions[i].io_disposed();
+                    }
+                }
+                FuzzSchedulerOp::TasksDisposed { idx } => {
+                    if !completions.is_empty() {
+                        let i = usize::from(idx) % completions.len();
+                        let mut fut = Box::pin(completions[i].tasks_disposed());
+                        let _ = fut.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+                    }
+                }
+                FuzzSchedulerOp::Expire { advance_ms } => {
+                    advance_clock(Duration::from_millis(advance_ms.min(60_000)));
+                    let now = fuzz_now();
+                    pool.expire(now);
+                    pool.expire_waiters(now);
+                }
+                FuzzSchedulerOp::RetireActive { idx } => {
+                    if !completions.is_empty() {
+                        let i = usize::from(idx) % completions.len();
+                        pool.retire(completions[i].id);
+                    }
+                }
+                FuzzSchedulerOp::Close => {
+                    closed = true;
+                    pool.close();
+                }
+            }
+
+            assert_invariants(&pool, max_connections, max_waiters);
+        }
+
+        // Teardown: drop all handles, close pool, dispose all started completions,
+        // and verify zero leaked physical slots or waiters.
+        waiters.clear();
+        reservations.clear();
+        candidates.clear();
+        leases.clear();
+        pool.close();
+        for completion in &completions {
+            finish_completion(completion);
+        }
+
+        let state = pool.0.lock().unwrap_or_else(|e| e.into_inner());
+        let total_charged: usize = state.counts.values().map(|usage| usage.total).sum();
+        assert_eq!(
+            total_charged, 0,
+            "scheduler leaked {total_charged} charged slots after full disposal"
+        );
+        assert!(
+            state.physical.is_empty(),
+            "scheduler retained {} physical records after full disposal",
+            state.physical.len()
+        );
+        assert!(
+            state.waiters.is_empty(),
+            "scheduler retained {} waiters after full teardown",
+            state.waiters.len()
+        );
     }
 }
 

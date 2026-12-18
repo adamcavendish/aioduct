@@ -169,6 +169,11 @@ pub mod wasi_p2;
 /// Host-side Wasmtime WASI HTTP adapter backed by native aioduct transports.
 #[cfg(all(feature = "wasmtime", not(target_arch = "wasm32")))]
 pub mod wasmtime;
+#[cfg(all(
+    not(all(feature = "wasmtime", not(target_arch = "wasm32"))),
+    any(feature = "__fuzz", all(test, not(target_arch = "wasm32")))
+))]
+pub(crate) mod wasmtime;
 
 #[cfg(any(
     all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")),

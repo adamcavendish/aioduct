@@ -298,3 +298,24 @@ path = "fuzz_targets/fuzz_proxy_routing_credentials.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_pool_scheduler"
+path = "fuzz_targets/fuzz_pool_scheduler.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_proxy_connect_and_h2c_probe"
+path = "fuzz_targets/fuzz_proxy_connect_and_h2c_probe.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_wasmtime_policy"
+path = "fuzz_targets/fuzz_wasmtime_policy.rs"
+test = false
+doc = false
+bench = false

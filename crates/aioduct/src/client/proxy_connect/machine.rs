@@ -819,3 +819,440 @@ fn normalize_proxy_timeout(error: ProxyAttemptError) -> ProxyAttemptError {
         error
     }
 }
+
+#[cfg(feature = "__fuzz")]
+#[doc(hidden)]
+pub(crate) mod fuzz_harness {
+    use std::collections::HashSet;
+    use std::io;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::sync::Arc;
+
+    use http::HeaderMap;
+    use http::uri::{Authority, Scheme};
+
+    use super::{
+        ProxyConnectAction, ProxyConnectCandidates, ProxyConnectEvent, ProxyConnectMachine,
+        ProxyConnectMode, ProxyDialTarget, ProxyNegotiation, ProxyNegotiationError,
+    };
+    use crate::address_family::AddressFamily;
+    use crate::client::HttpEngineCore;
+    use crate::client::h2_peer_settings::H2PeerSettingsRequirement;
+    use crate::decompress::AcceptEncoding;
+    use crate::error::AioductError;
+    use crate::h2c_probe::{H2cProbeCache, H2cProbeKey, fuzz_harness::assert_cache_drained};
+    use crate::pool::{ConnectionPool, ProtocolHint, ProxyRoute};
+    use crate::proxy::{ProxyChain, ProxyConfig, ProxyDispatchRoute};
+    use crate::redirect::RedirectPolicy;
+    use crate::socks4::Socks4HandshakeError;
+    use crate::socks5::Socks5HandshakeError;
+
+    #[derive(Clone, Copy, Debug)]
+    pub enum FuzzProxyHopKind {
+        Http,
+        Https,
+        Socks4,
+        Socks4a,
+        Socks5,
+        Socks5h,
+    }
+
+    impl FuzzProxyHopKind {
+        fn into_config(self, port: u16) -> Option<ProxyConfig> {
+            match self {
+                Self::Http => ProxyConfig::http(&format!("http://proxy.example:{port}")).ok(),
+                Self::Https => ProxyConfig::https(&format!("https://proxy.example:{port}")).ok(),
+                Self::Socks4 => ProxyConfig::socks4(&format!("socks4://proxy.example:{port}")).ok(),
+                Self::Socks4a => {
+                    ProxyConfig::socks4(&format!("socks4a://proxy.example:{port}")).ok()
+                }
+                Self::Socks5 => ProxyConfig::socks5(&format!("socks5://proxy.example:{port}")).ok(),
+                Self::Socks5h => {
+                    ProxyConfig::socks5h(&format!("socks5h://proxy.example:{port}")).ok()
+                }
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub enum FuzzStepFault {
+        Ok,
+        IoReset,
+        IoRefused,
+        IoBrokenPipe,
+        Timeout,
+        ConnectTimeout,
+        TlsError,
+        HttpConnectAuth,
+        SocksRejectRetryable,
+        SocksRejectFatal,
+        DeadlineExpired,
+    }
+
+    fn make_io_error(fault: FuzzStepFault) -> io::Error {
+        match fault {
+            FuzzStepFault::IoReset => io::Error::new(io::ErrorKind::ConnectionReset, "fuzz reset"),
+            FuzzStepFault::IoRefused => {
+                io::Error::new(io::ErrorKind::ConnectionRefused, "fuzz refused")
+            }
+            FuzzStepFault::IoBrokenPipe => {
+                io::Error::new(io::ErrorKind::BrokenPipe, "fuzz broken pipe")
+            }
+            _ => io::Error::other("fuzz io"),
+        }
+    }
+
+    fn make_aioduct_error(fault: FuzzStepFault) -> AioductError {
+        match fault {
+            FuzzStepFault::IoReset | FuzzStepFault::IoRefused | FuzzStepFault::IoBrokenPipe => {
+                AioductError::Io(make_io_error(fault))
+            }
+            FuzzStepFault::Timeout => AioductError::Timeout,
+            FuzzStepFault::ConnectTimeout => AioductError::ConnectTimeout,
+            FuzzStepFault::TlsError => AioductError::Tls(Box::new(io::Error::other("fuzz tls"))),
+            FuzzStepFault::HttpConnectAuth => {
+                AioductError::Status(http::StatusCode::PROXY_AUTHENTICATION_REQUIRED)
+            }
+            _ => AioductError::InvalidUrl("fuzz fatal".into()),
+        }
+    }
+
+    fn empty_core() -> HttpEngineCore<()> {
+        HttpEngineCore {
+            pool: ConnectionPool::new_with_clock(std::time::Instant::now),
+            base_url: None,
+            address_family: AddressFamily::default(),
+            redirect_policy: RedirectPolicy::default(),
+            timeout: None,
+            connect_timeout: None,
+            read_timeout: None,
+            write_timeout: None,
+            tcp_keepalive: None,
+            tcp_keepalive_interval: None,
+            tcp_keepalive_retries: None,
+            local_address: None,
+            #[cfg(target_os = "linux")]
+            interface: None,
+            #[cfg(unix)]
+            unix_socket: None,
+            https_only: false,
+            referer: false,
+            no_connection_reuse: false,
+            tcp_fast_open: false,
+            accept_encoding: AcceptEncoding::default(),
+            accept_encoding_header: None,
+            default_headers: Arc::new(HeaderMap::new()),
+            default_headers_with_accept_encoding: Arc::new(HeaderMap::new()),
+            default_headers_has_framing: false,
+            retry: None,
+            cookie_jar: None,
+            proxy: None,
+            proxy_chain: None,
+            client_side_load_balancing: false,
+            resolver: None,
+            auto_tune: None,
+            http2: None,
+            netrc: None,
+            rate_limiter: None,
+            bandwidth_limiter: None,
+            digest_auth: None,
+            message_signature: None,
+            automatic_content_digest: false,
+            cache: None,
+            hsts: None,
+            h2c_probe_cache: H2cProbeCache::new(),
+            connection_coalescing: false,
+            sensitive_headers: HashSet::new(),
+            #[cfg(feature = "rustls")]
+            tls: None,
+            #[cfg(all(feature = "http3", feature = "rustls"))]
+            h3_endpoint: None,
+            #[cfg(all(feature = "http3", feature = "rustls"))]
+            prefer_h3: false,
+            #[cfg(all(feature = "http3", feature = "rustls"))]
+            alt_svc_cache: crate::alt_svc::AltSvcCache::new(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_proxy_connect_sequence(
+        https_origin: bool,
+        hop1: FuzzProxyHopKind,
+        hop2: Option<FuzzProxyHopKind>,
+        adaptive_h2c: bool,
+        require_h2_settings: bool,
+        tls_missing_error: bool,
+        first_proxy_count: u8,
+        first_target_count: u8,
+        second_target_count: u8,
+        faults: &[FuzzStepFault],
+    ) {
+        let origin_str = if https_origin {
+            "https://origin.example/path"
+        } else {
+            "http://origin.example/path"
+        };
+        let Ok(origin_uri) = origin_str.parse::<http::Uri>() else {
+            return;
+        };
+        let Some(p1) = hop1.into_config(8080) else {
+            return;
+        };
+        let mut proxies = vec![p1];
+        if let Some(h2) = hop2
+            && let Some(p2) = h2.into_config(8081)
+        {
+            proxies.push(p2);
+        }
+        let chain = ProxyChain::new(proxies);
+        let core = empty_core();
+
+        let h2_plan_opt = ProxyDispatchRoute::resolve(
+            &origin_uri,
+            Some(&chain),
+            None,
+            ProtocolHint::H2c,
+            Some(true),
+        )
+        .ok()
+        .and_then(|r| {
+            r.establishment_plan_with_protocol(r.protocol_hint())
+                .ok()
+                .flatten()
+        });
+        let h1_plan_opt =
+            ProxyDispatchRoute::resolve(&origin_uri, Some(&chain), None, ProtocolHint::Http1, None)
+                .ok()
+                .and_then(|r| {
+                    r.establishment_plan_with_protocol(r.protocol_hint())
+                        .ok()
+                        .flatten()
+                });
+        let std_plan_opt = ProxyDispatchRoute::resolve(
+            &origin_uri,
+            Some(&chain),
+            None,
+            if https_origin {
+                ProtocolHint::Auto
+            } else {
+                ProtocolHint::Http1
+            },
+            None,
+        )
+        .ok()
+        .and_then(|r| {
+            r.establishment_plan_with_protocol(r.protocol_hint())
+                .ok()
+                .flatten()
+        });
+
+        let probe_key = H2cProbeKey::new(
+            if https_origin {
+                Scheme::HTTPS
+            } else {
+                Scheme::HTTP
+            },
+            Authority::from_static("origin.example"),
+            ProxyRoute::DIRECT,
+            None,
+        );
+
+        let mode = if adaptive_h2c
+            && !https_origin
+            && let (Some(h2_plan), Some(h1_plan)) = (&h2_plan_opt, &h1_plan_opt)
+        {
+            ProxyConnectMode::AdaptiveH2c {
+                h2_plan,
+                h1_plan,
+                probe_key: &probe_key,
+            }
+        } else if let Some(plan) = &std_plan_opt {
+            ProxyConnectMode::Standard {
+                plan,
+                h2_peer_settings: if require_h2_settings {
+                    H2PeerSettingsRequirement::Required
+                } else {
+                    H2PeerSettingsRequirement::NotRequired
+                },
+            }
+        } else {
+            return;
+        };
+
+        let mut machine = ProxyConnectMachine::new(
+            &core,
+            mode,
+            tls_missing_error.then_some("fuzz missing tls feature"),
+        );
+
+        let mut fault_idx = 0usize;
+        let next_fault = |idx: &mut usize| -> FuzzStepFault {
+            let f = faults.get(*idx).copied().unwrap_or(FuzzStepFault::Ok);
+            *idx = idx.saturating_add(1);
+            f
+        };
+
+        let mut event = ProxyConnectEvent::Start;
+        let mut steps = 0usize;
+        let mut finished = false;
+        let mut returned_token = None;
+
+        while steps < 256 {
+            steps += 1;
+            let action = machine.step(event);
+            event = match action {
+                ProxyConnectAction::ResolveCandidates { .. } => {
+                    let f = next_fault(&mut fault_idx);
+                    if matches!(f, FuzzStepFault::IoRefused | FuzzStepFault::Timeout) {
+                        ProxyConnectEvent::CandidatesResolved(Err(make_aioduct_error(f)))
+                    } else {
+                        let p_cnt = usize::from(first_proxy_count.clamp(1, 3));
+                        let first_proxy_addrs: Vec<SocketAddr> = (0..p_cnt)
+                            .map(|i| {
+                                SocketAddr::new(
+                                    IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1 + i as u8)),
+                                    8080,
+                                )
+                            })
+                            .collect();
+                        let t1_cnt = usize::from(first_target_count.min(2));
+                        let first_target_addrs: Vec<Option<SocketAddr>> = if t1_cnt == 0 {
+                            vec![None]
+                        } else {
+                            (0..t1_cnt)
+                                .map(|i| {
+                                    Some(SocketAddr::new(
+                                        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1 + i as u8)),
+                                        80,
+                                    ))
+                                })
+                                .collect()
+                        };
+                        let t2_cnt = usize::from(second_target_count.min(2));
+                        let second_target_addrs: Vec<Option<SocketAddr>> = if t2_cnt == 0 {
+                            vec![None]
+                        } else {
+                            (0..t2_cnt)
+                                .map(|i| {
+                                    Some(SocketAddr::new(
+                                        IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1 + i as u8)),
+                                        80,
+                                    ))
+                                })
+                                .collect()
+                        };
+                        ProxyConnectEvent::CandidatesResolved(Ok(ProxyConnectCandidates {
+                            first_proxy_addrs,
+                            first_target_addrs,
+                            second_target_addrs,
+                        }))
+                    }
+                }
+                ProxyConnectAction::DialFirstProxy(target) => {
+                    let chosen = match target {
+                        ProxyDialTarget::FirstProxy(addrs) => addrs.first().copied(),
+                        ProxyDialTarget::H1Redial(addr) => Some(addr),
+                    };
+                    let f = next_fault(&mut fault_idx);
+                    match (f, chosen) {
+                        (FuzzStepFault::Ok, Some(addr)) => ProxyConnectEvent::Dialed(Ok(addr)),
+                        (_, Some(_)) => ProxyConnectEvent::Dialed(Err(make_aioduct_error(f))),
+                        (_, None) => ProxyConnectEvent::Dialed(Err(AioductError::InvalidUrl(
+                            "no candidate address".into(),
+                        ))),
+                    }
+                }
+                ProxyConnectAction::CommitH1 => ProxyConnectEvent::CommittedH1,
+                ProxyConnectAction::WrapProxyTls { .. } => {
+                    let f = next_fault(&mut fault_idx);
+                    match f {
+                        FuzzStepFault::Ok => ProxyConnectEvent::ProxyTls(Ok(())),
+                        FuzzStepFault::DeadlineExpired => {
+                            ProxyConnectEvent::StepDeadlineExpired(AioductError::Timeout)
+                        }
+                        _ => ProxyConnectEvent::ProxyTls(Err(make_aioduct_error(f))),
+                    }
+                }
+                ProxyConnectAction::NegotiateProxy(neg) => {
+                    let f = next_fault(&mut fault_idx);
+                    match f {
+                        FuzzStepFault::Ok => ProxyConnectEvent::Negotiated(Ok(())),
+                        FuzzStepFault::DeadlineExpired => {
+                            ProxyConnectEvent::StepDeadlineExpired(AioductError::Timeout)
+                        }
+                        _ => {
+                            let err = match neg {
+                                ProxyNegotiation::HttpConnect { .. } => {
+                                    ProxyNegotiationError::HttpConnect(make_aioduct_error(f))
+                                }
+                                ProxyNegotiation::Socks4Local { .. }
+                                | ProxyNegotiation::Socks4aRemote { .. } => {
+                                    let s4 = match f {
+                                        FuzzStepFault::SocksRejectRetryable => {
+                                            Socks4HandshakeError::ConnectRejected {
+                                                code: 0x5B,
+                                                message: "rejected",
+                                            }
+                                        }
+                                        FuzzStepFault::SocksRejectFatal => {
+                                            Socks4HandshakeError::ConnectRejected {
+                                                code: 0x5C,
+                                                message: "identd failed",
+                                            }
+                                        }
+                                        _ => Socks4HandshakeError::Io(make_io_error(f)),
+                                    };
+                                    ProxyNegotiationError::Socks4(s4)
+                                }
+                                ProxyNegotiation::Socks5 { .. } => {
+                                    let s5 = match f {
+                                        FuzzStepFault::SocksRejectRetryable => {
+                                            Socks5HandshakeError::ConnectRejected {
+                                                code: 0x05,
+                                                message: "connection refused",
+                                            }
+                                        }
+                                        FuzzStepFault::SocksRejectFatal => {
+                                            Socks5HandshakeError::Authentication(io::Error::other(
+                                                "auth failed",
+                                            ))
+                                        }
+                                        _ => Socks5HandshakeError::Io(make_io_error(f)),
+                                    };
+                                    ProxyNegotiationError::Socks5(s5)
+                                }
+                            };
+                            ProxyConnectEvent::Negotiated(Err(err))
+                        }
+                    }
+                }
+                ProxyConnectAction::EstablishOrigin { .. } => {
+                    let f = next_fault(&mut fault_idx);
+                    match f {
+                        FuzzStepFault::Ok => ProxyConnectEvent::OriginEstablished(Ok(())),
+                        FuzzStepFault::DeadlineExpired => {
+                            ProxyConnectEvent::StepDeadlineExpired(AioductError::Timeout)
+                        }
+                        _ => ProxyConnectEvent::OriginEstablished(Err(make_aioduct_error(f))),
+                    }
+                }
+                ProxyConnectAction::AbortAttempt { .. } => ProxyConnectEvent::AttemptAborted,
+                ProxyConnectAction::Finish(result) => {
+                    finished = true;
+                    if let Ok(complete) = result {
+                        returned_token = complete.probe_token;
+                    }
+                    break;
+                }
+            };
+        }
+
+        assert!(
+            finished,
+            "ProxyConnectMachine failed to terminate within 256 steps"
+        );
+        drop(returned_token);
+        drop(machine);
+        assert_cache_drained(&core.h2c_probe_cache);
+    }
+}

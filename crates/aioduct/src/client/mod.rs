@@ -33,6 +33,8 @@ pub(crate) use execute_driver::ExecuteDriverMode;
 pub(crate) use execute_machine::ExecuteInput;
 #[cfg(feature = "__fuzz")]
 pub(crate) use h2_peer_settings::fuzz_harness as h2_peer_settings_fuzz_harness;
+#[cfg(feature = "__fuzz")]
+pub(crate) use proxy_connect::proxy_connect_fuzz_harness;
 
 /// A selected candidate whose body has not entered client response processing.
 /// Configured retry decides whether to accept it before decoding or pre-reading.
