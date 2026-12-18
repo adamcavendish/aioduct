@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -11,6 +12,7 @@ use super::{
 };
 
 const DEFAULT_OUTPUT_DIR: &str = "fuzz-coverage";
+const DEFAULT_MAX_HISTORY_ENTRIES: usize = 100;
 const IGNORE_FILENAME_REGEX: &str = r"(^|/)(\.cargo|rustc|fuzz)/";
 
 #[derive(Debug, Clone)]
@@ -20,6 +22,11 @@ pub(crate) struct CoverageArgs {
     pub(crate) corpus_root: Option<PathBuf>,
     pub(crate) output_dir: PathBuf,
     pub(crate) summary_md: Option<PathBuf>,
+    pub(crate) history_json: Option<PathBuf>,
+    pub(crate) commit_sha: Option<String>,
+    pub(crate) commit_message: Option<String>,
+    pub(crate) run_url: Option<String>,
+    pub(crate) timestamp_ms: Option<u64>,
     pub(crate) show_help: bool,
 }
 
@@ -33,9 +40,33 @@ pub(crate) struct CoverageMetric {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct FileCoverageRow {
     pub(crate) path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) html_path: Option<String>,
     pub(crate) lines: CoverageMetric,
     pub(crate) regions: CoverageMetric,
     pub(crate) functions: CoverageMetric,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct CoverageCommit {
+    pub(crate) id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct FuzzCoverageHistoryEntry {
+    pub(crate) date: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) commit: Option<CoverageCommit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) run_url: Option<String>,
+    pub(crate) target_count: usize,
+    pub(crate) total_lines: CoverageMetric,
+    pub(crate) total_regions: CoverageMetric,
+    pub(crate) total_functions: CoverageMetric,
+    #[serde(default)]
+    pub(crate) files: Vec<FileCoverageRow>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -84,6 +115,11 @@ pub(crate) fn parse_coverage_args(
     let mut corpus_root = None;
     let mut output_dir = PathBuf::from(DEFAULT_OUTPUT_DIR);
     let mut summary_md = None;
+    let mut history_json = None;
+    let mut commit_sha = None;
+    let mut commit_message = None;
+    let mut run_url = None;
+    let mut timestamp_ms = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -94,6 +130,11 @@ pub(crate) fn parse_coverage_args(
                     corpus_root: None,
                     output_dir,
                     summary_md: None,
+                    history_json: None,
+                    commit_sha: None,
+                    commit_message: None,
+                    run_url: None,
+                    timestamp_ms: None,
                     show_help: true,
                 });
             }
@@ -120,6 +161,43 @@ pub(crate) fn parse_coverage_args(
             }
             "--output-dir" => output_dir = PathBuf::from(next_non_empty(&mut args, &arg)?),
             "--summary-md" => summary_md = Some(PathBuf::from(next_non_empty(&mut args, &arg)?)),
+            "--history-json" => {
+                history_json = Some(PathBuf::from(next_non_empty(&mut args, &arg)?));
+            }
+            "--commit-sha" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "flag `--commit-sha` requires a value".to_owned())?;
+                let trimmed = value.trim();
+                if !trimmed.is_empty() {
+                    commit_sha = Some(trimmed.to_owned());
+                }
+            }
+            "--commit-message" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "flag `--commit-message` requires a value".to_owned())?;
+                let first_line = value.lines().next().unwrap_or("").trim();
+                if !first_line.is_empty() {
+                    commit_message = Some(first_line.to_owned());
+                }
+            }
+            "--run-url" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "flag `--run-url` requires a value".to_owned())?;
+                let trimmed = value.trim();
+                if !trimmed.is_empty() {
+                    run_url = Some(trimmed.to_owned());
+                }
+            }
+            "--timestamp-ms" => {
+                let raw = next_non_empty(&mut args, &arg)?;
+                let parsed = raw
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid `--timestamp-ms` value `{raw}`"))?;
+                timestamp_ms = Some(parsed);
+            }
             other => {
                 return Err(format!(
                     "unknown argument `{other}` for `fuzz coverage` (run `--help` for usage)"
@@ -134,6 +212,11 @@ pub(crate) fn parse_coverage_args(
         corpus_root,
         output_dir,
         summary_md,
+        history_json,
+        commit_sha,
+        commit_message,
+        run_url,
+        timestamp_ms,
         show_help: false,
     })
 }
@@ -203,7 +286,11 @@ pub(crate) fn run_coverage(cli: CoverageArgs) -> Result<(), String> {
     merge_profdata(&tools.profdata, &profdata_files, &merged_profdata)?;
 
     let export_json = export_llvm_cov_summary(&tools.cov, &merged_profdata, &object_binaries)?;
-    let summary = parse_llvm_cov_summary(&export_json, selected.len())?;
+    let mut summary = parse_llvm_cov_summary(&export_json, selected.len())?;
+
+    let html_dir = cli.output_dir.join("html");
+    render_llvm_cov_html(&tools.cov, &merged_profdata, &object_binaries, &html_dir)?;
+    prune_missing_html_paths(&mut summary.files, &html_dir);
 
     let summary_json_path = cli.output_dir.join("summary.json");
     let serialized = serde_json::to_string_pretty(&summary)
@@ -211,8 +298,10 @@ pub(crate) fn run_coverage(cli: CoverageArgs) -> Result<(), String> {
     fs::write(&summary_json_path, serialized)
         .map_err(|err| format!("failed to write `{}`: {err}", summary_json_path.display()))?;
 
-    let html_dir = cli.output_dir.join("html");
-    render_llvm_cov_html(&tools.cov, &merged_profdata, &object_binaries, &html_dir)?;
+    if let Some(ref history_path) = cli.history_json {
+        let entry = build_history_entry(&summary, &cli);
+        update_coverage_history(history_path, entry, DEFAULT_MAX_HISTORY_ENTRIES)?;
+    }
 
     let markdown = render_coverage_markdown(&summary);
     if let Some(ref summary_md) = cli.summary_md {
@@ -431,6 +520,108 @@ fn normalize_workspace_source_path(filename: &str) -> Option<String> {
     Some(rel.to_owned())
 }
 
+fn llvm_html_report_path(filename: &str) -> Option<String> {
+    let normalized = filename.replace('\\', "/");
+    let trimmed = normalized.trim_start_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(format!("coverage/{trimmed}.html"))
+}
+
+fn prune_missing_html_paths(files: &mut [FileCoverageRow], html_dir: &Path) {
+    for row in files {
+        if let Some(ref rel) = row.html_path
+            && !html_dir.join(rel).is_file()
+        {
+            row.html_path = None;
+        }
+    }
+}
+
+fn current_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+fn build_history_entry(
+    summary: &FuzzCoverageSummary,
+    cli: &CoverageArgs,
+) -> FuzzCoverageHistoryEntry {
+    let commit = cli.commit_sha.as_ref().map(|id| CoverageCommit {
+        id: id.clone(),
+        message: cli.commit_message.clone().unwrap_or_default(),
+    });
+    FuzzCoverageHistoryEntry {
+        date: cli.timestamp_ms.unwrap_or_else(current_epoch_ms),
+        commit,
+        run_url: cli.run_url.clone(),
+        target_count: summary.target_count,
+        total_lines: summary.total_lines.clone(),
+        total_regions: summary.total_regions.clone(),
+        total_functions: summary.total_functions.clone(),
+        files: summary.files.clone(),
+    }
+}
+
+fn update_coverage_history(
+    history_path: &Path,
+    entry: FuzzCoverageHistoryEntry,
+    max_entries: usize,
+) -> Result<Vec<FuzzCoverageHistoryEntry>, String> {
+    let mut entries = if history_path.is_file() {
+        let raw = fs::read_to_string(history_path)
+            .map_err(|err| format!("failed to read `{}`: {err}", history_path.display()))?;
+        if raw.trim().is_empty() {
+            Vec::new()
+        } else {
+            serde_json::from_str::<Vec<FuzzCoverageHistoryEntry>>(&raw).map_err(|err| {
+                format!(
+                    "failed to parse fuzz coverage history `{}`: {err}",
+                    history_path.display()
+                )
+            })?
+        }
+    } else {
+        Vec::new()
+    };
+
+    if let Some(existing) = entries.iter_mut().find(|candidate| {
+        if let (Some(a), Some(b)) = (&candidate.run_url, &entry.run_url) {
+            return a == b;
+        }
+        candidate.date == entry.date
+            && candidate.commit.as_ref().map(|c| c.id.as_str())
+                == entry.commit.as_ref().map(|c| c.id.as_str())
+    }) {
+        *existing = entry;
+    } else {
+        entries.push(entry);
+    }
+
+    entries.sort_by_key(|item| item.date);
+    if max_entries > 0 && entries.len() > max_entries {
+        let drop_count = entries.len() - max_entries;
+        entries.drain(0..drop_count);
+    }
+
+    if let Some(parent) = history_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("failed to create `{}`: {err}", parent.display()))?;
+    }
+
+    let serialized = serde_json::to_string(&entries)
+        .map_err(|err| format!("failed to serialize fuzz coverage history: {err}"))?;
+    fs::write(history_path, serialized)
+        .map_err(|err| format!("failed to write `{}`: {err}", history_path.display()))?;
+
+    Ok(entries)
+}
+
 fn parse_llvm_cov_summary(
     json_str: &str,
     target_count: usize,
@@ -451,6 +642,7 @@ fn parse_llvm_cov_summary(
             }
             Some(FileCoverageRow {
                 path: rel,
+                html_path: llvm_html_report_path(&file.filename),
                 lines: file.summary.lines,
                 regions: file.summary.regions,
                 functions: file.summary.functions,
@@ -594,11 +786,144 @@ release: 1.98.0-nightly
         let summary = parse_llvm_cov_summary(json, 1).unwrap();
         assert_eq!(summary.files.len(), 1);
         assert_eq!(summary.files[0].path, "crates/aioduct/src/sse/mod.rs");
+        assert_eq!(
+            summary.files[0].html_path.as_deref(),
+            Some("coverage/home/runner/work/aioduct/aioduct/crates/aioduct/src/sse/mod.rs.html")
+        );
 
         let md = render_coverage_markdown(&summary);
         assert!(md.contains("## Fuzz Coverage Summary"));
         assert!(md.contains("| `crates/aioduct/src/sse/mod.rs` | 88.0% (88/100) |"));
         assert!(!md.contains("client/mod.rs"));
+    }
+
+    #[test]
+    fn updates_deduplicates_sorts_and_caps_coverage_history() {
+        let guard = TempDirGuard::create("cov-history").unwrap();
+        let history_path = guard.path().join("nested/coverage-data.json");
+
+        let make_entry = |date: u64, sha: &str, url: &str, pct: f64| FuzzCoverageHistoryEntry {
+            date,
+            commit: Some(CoverageCommit {
+                id: sha.to_owned(),
+                message: format!("commit {sha}"),
+            }),
+            run_url: Some(url.to_owned()),
+            target_count: 51,
+            total_lines: CoverageMetric {
+                count: 100,
+                covered: pct as u64,
+                percent: pct,
+            },
+            total_regions: CoverageMetric {
+                count: 100,
+                covered: pct as u64,
+                percent: pct,
+            },
+            total_functions: CoverageMetric {
+                count: 10,
+                covered: 5,
+                percent: 50.0,
+            },
+            files: vec![],
+        };
+
+        let first = update_coverage_history(
+            &history_path,
+            make_entry(2000, "bbb", "https://example.com/runs/2", 42.0),
+            2,
+        )
+        .unwrap();
+        assert_eq!(first.len(), 1);
+
+        // Older entry is inserted in sorted order.
+        let second = update_coverage_history(
+            &history_path,
+            make_entry(1000, "aaa", "https://example.com/runs/1", 35.0),
+            2,
+        )
+        .unwrap();
+        assert_eq!(second.len(), 2);
+        assert_eq!(second[0].date, 1000);
+        assert_eq!(second[1].date, 2000);
+
+        // Same run_url updates in place without duplicating.
+        let deduped = update_coverage_history(
+            &history_path,
+            make_entry(2000, "bbb", "https://example.com/runs/2", 46.0),
+            2,
+        )
+        .unwrap();
+        assert_eq!(deduped.len(), 2);
+        assert_eq!(deduped[1].total_lines.percent, 46.0);
+
+        // Capping drops the oldest entry.
+        let capped = update_coverage_history(
+            &history_path,
+            make_entry(3000, "ccc", "https://example.com/runs/3", 48.0),
+            2,
+        )
+        .unwrap();
+        assert_eq!(capped.len(), 2);
+        assert_eq!(capped[0].date, 2000);
+        assert_eq!(capped[1].date, 3000);
+    }
+
+    #[test]
+    fn prunes_missing_html_paths_and_parses_history_flags() {
+        let parsed = parse_coverage_args(
+            [
+                "--history-json",
+                "fuzz-coverage-history/coverage-data.json",
+                "--commit-sha",
+                "e207fb75d",
+                "--commit-message",
+                "subject line\n\nbody line",
+                "--run-url",
+                "https://github.com/adamcavendish/aioduct/actions/runs/50299230641",
+                "--timestamp-ms",
+                "1797600000000",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.history_json.as_deref(),
+            Some(Path::new("fuzz-coverage-history/coverage-data.json"))
+        );
+        assert_eq!(parsed.commit_sha.as_deref(), Some("e207fb75d"));
+        assert_eq!(parsed.commit_message.as_deref(), Some("subject line"));
+        assert_eq!(parsed.timestamp_ms, Some(1_797_600_000_000));
+
+        let guard = TempDirGuard::create("cov-prune-html").unwrap();
+        let present = guard.path().join("coverage/a.rs.html");
+        fs::create_dir_all(present.parent().unwrap()).unwrap();
+        fs::write(&present, "<html/>").unwrap();
+        let metric = CoverageMetric {
+            count: 10,
+            covered: 5,
+            percent: 50.0,
+        };
+        let mut rows = vec![
+            FileCoverageRow {
+                path: "crates/aioduct/src/a.rs".to_owned(),
+                html_path: Some("coverage/a.rs.html".to_owned()),
+                lines: metric.clone(),
+                regions: metric.clone(),
+                functions: metric.clone(),
+            },
+            FileCoverageRow {
+                path: "crates/aioduct/src/b.rs".to_owned(),
+                html_path: Some("coverage/b.rs.html".to_owned()),
+                lines: metric.clone(),
+                regions: metric.clone(),
+                functions: metric,
+            },
+        ];
+        prune_missing_html_paths(&mut rows, guard.path());
+        assert_eq!(rows[0].html_path.as_deref(), Some("coverage/a.rs.html"));
+        assert_eq!(rows[1].html_path, None);
     }
 
     #[test]

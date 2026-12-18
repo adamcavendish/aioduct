@@ -269,6 +269,9 @@ jobs:
     if: github.event.schedule == '0 4 * * 0' || inputs.run_coverage == true
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      actions: write
+      contents: read
     env:
       CARGO_FUZZ_VERSION: "0.13.2"
       CARGO_INCREMENTAL: "0"
@@ -334,17 +337,43 @@ jobs:
           key: ${{ runner.os }}-fuzz-corpus-v1-shard-5-${{ github.run_id }}
           restore-keys: |
             ${{ runner.os }}-fuzz-corpus-v1-shard-5-
+      - name: Restore fuzz coverage history
+        uses: actions/cache/restore@v6
+        with:
+          path: .fuzz-coverage-cache
+          key: ${{ runner.os }}-fuzz-coverage-history-${{ github.ref_name }}-${{ github.run_id }}
+          restore-keys: |
+            ${{ runner.os }}-fuzz-coverage-history-${{ github.ref_name }}-
       - name: Generate merged LLVM fuzz coverage report
         env:
           FUZZ_TARGETS: ${{ inputs.targets || '' }}
+          FUZZ_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
+          commit_msg="$(git log -1 --pretty=%s)"
+          history_args=()
+          if [ -z "${FUZZ_TARGETS}" ]; then
+            mkdir -p .fuzz-coverage-cache
+            history_args=(
+              --history-json .fuzz-coverage-cache/coverage-data.json
+              --commit-sha "${GITHUB_SHA}"
+              --commit-message "${commit_msg}"
+              --run-url "${FUZZ_RUN_URL}"
+            )
+          fi
           cargo xtask fuzz coverage \
             --corpus-root fuzz/corpus \
             --output-dir fuzz-coverage \
             --summary-md "${GITHUB_STEP_SUMMARY}" \
-            --targets "${FUZZ_TARGETS}"
+            --targets "${FUZZ_TARGETS}" \
+            "${history_args[@]}"
+      - name: Save fuzz coverage history cache for Pages
+        if: inputs.targets == '' && hashFiles('.fuzz-coverage-cache/coverage-data.json') != ''
+        uses: actions/cache/save@v6
+        with:
+          path: .fuzz-coverage-cache
+          key: ${{ runner.os }}-fuzz-coverage-history-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Save fuzz coverage HTML cache for Pages
-        if: hashFiles('fuzz-coverage/html/index.html') != ''
+        if: inputs.targets == '' && hashFiles('fuzz-coverage/html/index.html') != ''
         uses: actions/cache/save@v6
         with:
           path: fuzz-coverage/html
@@ -356,3 +385,8 @@ jobs:
           path: fuzz-coverage/html
           retention-days: 30
           if-no-files-found: warn
+      - name: Trigger Pages deployment
+        if: github.ref_name == 'main' && inputs.targets == '' && hashFiles('fuzz-coverage/html/index.html') != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh workflow run pages.yml --ref main

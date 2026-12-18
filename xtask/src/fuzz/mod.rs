@@ -88,7 +88,9 @@ Usage:
                                  [--title <TITLE>] [--label <LABEL>]
   cargo xtask fuzz coverage [--targets <CSV>] [--corpus-root <PATH>]
                             [--output-dir <PATH>] [--summary-md <PATH>]
-                            [--fuzz-dir <PATH>]
+                            [--history-json <PATH>] [--commit-sha <SHA>]
+                            [--commit-message <MSG>] [--run-url <URL>]
+                            [--timestamp-ms <MS>] [--fuzz-dir <PATH>]
 
 Manage standalone nightly cargo-fuzz targets without inline shell glue:
   list           Discover and verify all fuzz targets and committed seed directories
