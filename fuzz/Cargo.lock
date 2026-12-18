@@ -24,6 +24,7 @@ dependencies = [
  "futures-channel",
  "futures-core",
  "futures-util",
+ "getrandom 0.4.4",
  "h2",
  "http",
  "http-body",

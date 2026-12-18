@@ -61,6 +61,13 @@ pub mod digest_fields {
     };
 }
 
+#[cfg(all(feature = "dns", not(target_arch = "wasm32")))]
+pub mod dns_driver_pool {
+    pub use crate::dns::driver::pool::fuzz_harness::{
+        FuzzFramedMuxOp, FuzzIdleOp, run_framed_mux_sequence, run_sync_and_idle_pool_invariants,
+    };
+}
+
 pub mod dns_endpoint {
     pub use crate::dns::config::fuzz_harness::{
         FuzzDohEndpoint, parse_doh_endpoint_url, parse_tls_server_name,
@@ -95,6 +102,13 @@ pub mod doh_response {
         DOH_MEDIA_TYPE, MAX_DOH_RESPONSE_BYTES, append_bounded_dns_chunk, finalize_doh_reply,
         is_dns_message_content_type, parse_http_age_secs, validate_doh_content_encoding,
         validate_doh_content_length, validate_doh_response_head,
+    };
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub mod endpoint_membership {
+    pub use crate::endpoint_discovery::membership::fuzz_harness::{
+        FuzzAddrSpec, FuzzMembershipOp, FuzzOutcomeSpec, run_membership_sequence,
     };
 }
 

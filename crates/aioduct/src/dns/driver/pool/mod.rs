@@ -25,9 +25,21 @@
 
 #[cfg(feature = "doh")]
 pub(super) mod doh;
-#[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
+#[cfg(any(
+    feature = "tokio",
+    feature = "smol",
+    feature = "compio",
+    test,
+    feature = "__fuzz"
+))]
 pub(super) mod framed;
-#[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
+#[cfg(any(
+    feature = "tokio",
+    feature = "smol",
+    feature = "compio",
+    test,
+    feature = "__fuzz"
+))]
 pub(super) mod sync;
 
 use std::any::TypeId;
@@ -114,7 +126,8 @@ pub(super) enum ConnReuse {
     feature = "tokio",
     feature = "smol",
     feature = "compio",
-    test
+    test,
+    feature = "__fuzz"
 ))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RetryDisposition {
@@ -2215,6 +2228,611 @@ pub(super) async fn async_io_doh_exchange<R: crate::runtime::RuntimeCompletion>(
                 }
                 return Ok(reply);
             }
+        }
+    }
+}
+
+#[cfg(feature = "__fuzz")]
+#[doc(hidden)]
+pub(crate) mod fuzz_harness {
+    use std::cell::Cell;
+    use std::collections::{HashMap, VecDeque};
+    use std::future::Future;
+    use std::io;
+    use std::net::SocketAddr;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll, Waker};
+    use std::time::{Duration, Instant};
+
+    use parking_lot::Mutex;
+
+    use super::framed::{FramedSendOutcome, new_framed_mux};
+    use super::sync::{
+        DialLeaderGuard, DialOutcome, DialSlot, ShutdownSignal, ShutdownSubscription, reply_channel,
+    };
+    use super::{
+        ConnReuse, IdleQueue, RetryDisposition, pop_fresh_idle, push_idle, reply_matches_query_txid,
+    };
+    use crate::dns::driver::transport::{DnsTransport, FramedDnsQuery};
+    use crate::dns::machine::exchange::ExchangeTransportError;
+
+    thread_local! {
+        static DNS_POOL_CLOCK: Cell<Option<Instant>> = const { Cell::new(None) };
+    }
+
+    fn fuzz_now() -> Instant {
+        DNS_POOL_CLOCK.with(|cell| {
+            let current = cell.get().unwrap_or_else(Instant::now);
+            cell.set(Some(current));
+            current
+        })
+    }
+
+    fn reset_clock() {
+        DNS_POOL_CLOCK.with(|cell| cell.set(Some(Instant::now())));
+    }
+
+    fn advance_clock(delta: Duration) {
+        DNS_POOL_CLOCK.with(|cell| {
+            let base = cell.get().unwrap_or_else(Instant::now);
+            if let Some(next) = base.checked_add(delta) {
+                cell.set(Some(next));
+            }
+        });
+    }
+
+    struct FuzzSleep(Instant);
+
+    impl Future for FuzzSleep {
+        type Output = ();
+
+        fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+            if fuzz_now() >= self.0 {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        }
+    }
+
+    struct PipeSide {
+        buf: VecDeque<u8>,
+        closed: bool,
+        read_error: Option<io::ErrorKind>,
+        write_error: Option<io::ErrorKind>,
+        write_zero_once: bool,
+        read_interrupted_once: bool,
+        write_interrupted_once: bool,
+        write_pending_once: bool,
+        max_read_chunk: usize,
+        max_write_chunk: usize,
+    }
+
+    impl PipeSide {
+        fn new() -> Self {
+            Self {
+                buf: VecDeque::new(),
+                closed: false,
+                read_error: None,
+                write_error: None,
+                write_zero_once: false,
+                read_interrupted_once: false,
+                write_interrupted_once: false,
+                write_pending_once: false,
+                max_read_chunk: usize::MAX,
+                max_write_chunk: usize::MAX,
+            }
+        }
+    }
+
+    struct DuplexInner {
+        c2s: Mutex<PipeSide>,
+        s2c: Mutex<PipeSide>,
+    }
+
+    #[derive(Clone)]
+    struct FuzzMemoryDuplex {
+        inner: Arc<DuplexInner>,
+    }
+
+    impl FuzzMemoryDuplex {
+        fn new() -> Self {
+            Self {
+                inner: Arc::new(DuplexInner {
+                    c2s: Mutex::new(PipeSide::new()),
+                    s2c: Mutex::new(PipeSide::new()),
+                }),
+            }
+        }
+
+        fn push_server_bytes(&self, bytes: &[u8]) {
+            self.inner.s2c.lock().buf.extend(bytes);
+        }
+
+        fn close_server(&self) {
+            self.inner.s2c.lock().closed = true;
+        }
+    }
+
+    impl hyper::rt::Read for FuzzMemoryDuplex {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            mut buf: hyper::rt::ReadBufCursor<'_>,
+        ) -> Poll<io::Result<()>> {
+            let mut pipe = self.inner.s2c.lock();
+            if pipe.read_interrupted_once {
+                pipe.read_interrupted_once = false;
+                return Poll::Ready(Err(io::Error::new(io::ErrorKind::Interrupted, "eintr")));
+            }
+            if let Some(kind) = pipe.read_error.take() {
+                return Poll::Ready(Err(io::Error::new(kind, "fuzz read err")));
+            }
+            if !pipe.buf.is_empty() {
+                let max = buf.remaining().min(pipe.buf.len()).min(pipe.max_read_chunk);
+                let mut tmp = vec![0u8; max];
+                for slot in &mut tmp {
+                    if let Some(b) = pipe.buf.pop_front() {
+                        *slot = b;
+                    }
+                }
+                buf.put_slice(&tmp);
+                return Poll::Ready(Ok(()));
+            }
+            if pipe.closed {
+                return Poll::Ready(Ok(()));
+            }
+            Poll::Pending
+        }
+    }
+
+    impl hyper::rt::Write for FuzzMemoryDuplex {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let mut pipe = self.inner.c2s.lock();
+            if pipe.write_pending_once {
+                pipe.write_pending_once = false;
+                return Poll::Pending;
+            }
+            if pipe.write_interrupted_once {
+                pipe.write_interrupted_once = false;
+                return Poll::Ready(Err(io::Error::new(io::ErrorKind::Interrupted, "eintr")));
+            }
+            if pipe.write_zero_once {
+                pipe.write_zero_once = false;
+                return Poll::Ready(Ok(0));
+            }
+            if let Some(kind) = pipe.write_error {
+                return Poll::Ready(Err(io::Error::new(kind, "fuzz write err")));
+            }
+            if pipe.closed {
+                return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed")));
+            }
+            let n = buf.len().min(pipe.max_write_chunk);
+            pipe.buf.extend(&buf[..n]);
+            Poll::Ready(Ok(n))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            let pipe = self.inner.c2s.lock();
+            if let Some(kind) = pipe.write_error {
+                return Poll::Ready(Err(io::Error::new(kind, "fuzz flush err")));
+            }
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.inner.c2s.lock().closed = true;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    struct FuzzDnsTransport;
+
+    impl DnsTransport for FuzzDnsTransport {
+        type Sleep = FuzzSleep;
+        type UdpSocket = ();
+        type TcpStream = FuzzMemoryDuplex;
+        #[cfg(feature = "doh")]
+        type H2Exec = crate::dns::driver::transport::SendInlineExecutor;
+
+        fn now() -> Instant {
+            fuzz_now()
+        }
+
+        fn sleep_until(deadline: Instant) -> Self::Sleep {
+            FuzzSleep(deadline)
+        }
+
+        async fn udp_connect(_server: SocketAddr) -> io::Result<Self::UdpSocket> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "fuzz"))
+        }
+
+        async fn udp_send(
+            _sock: &Self::UdpSocket,
+            packet: Vec<u8>,
+        ) -> (io::Result<usize>, Vec<u8>) {
+            (
+                Err(io::Error::new(io::ErrorKind::Unsupported, "fuzz")),
+                packet,
+            )
+        }
+
+        async fn udp_recv(_sock: &Self::UdpSocket, buf: Vec<u8>) -> (io::Result<usize>, Vec<u8>) {
+            (Err(io::Error::new(io::ErrorKind::Unsupported, "fuzz")), buf)
+        }
+
+        async fn tcp_exchange(
+            _server: SocketAddr,
+            _query: FramedDnsQuery,
+        ) -> Result<Vec<u8>, ExchangeTransportError> {
+            Err(ExchangeTransportError::Unsupported)
+        }
+
+        async fn tcp_connect(_server: SocketAddr) -> io::Result<Self::TcpStream> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "fuzz"))
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    pub enum FuzzFramedMuxOp {
+        SendQuery {
+            txid: u16,
+            reuse: bool,
+            short_malformed: bool,
+        },
+        PollDriver,
+        PollQuery {
+            idx: u8,
+        },
+        CancelQuery {
+            idx: u8,
+        },
+        PushValidReply {
+            txid: u16,
+            extra_len: u8,
+        },
+        PushRawServerBytes(Vec<u8>),
+        InjectFault(u8),
+        CloseServer,
+        AdvanceClock {
+            ms: u64,
+        },
+        TriggerShutdown,
+    }
+
+    fn make_framed_query(txid: u16, short_malformed: bool) -> Option<FramedDnsQuery> {
+        if short_malformed {
+            return FramedDnsQuery::encode(&[0x01]).ok();
+        }
+        let mut wire = vec![0u8; 12];
+        wire[0..2].copy_from_slice(&txid.to_be_bytes());
+        wire[2] = 0x01; // RD
+        FramedDnsQuery::encode(&wire).ok()
+    }
+
+    fn make_framed_reply_bytes(txid: u16, extra_len: u8) -> Vec<u8> {
+        let body_len = 12usize + usize::from(extra_len % 32);
+        let mut frame = Vec::with_capacity(2 + body_len);
+        frame.extend_from_slice(&(body_len as u16).to_be_bytes());
+        frame.extend_from_slice(&txid.to_be_bytes());
+        frame.push(0x81);
+        frame.push(0x80);
+        frame.resize(2 + body_len, 0);
+        frame
+    }
+
+    pub fn run_framed_mux_sequence(
+        idle_timeout_ms: u64,
+        max_in_flight: usize,
+        read_chunk: usize,
+        write_chunk: usize,
+        ops: &[FuzzFramedMuxOp],
+    ) {
+        reset_clock();
+        let duplex = FuzzMemoryDuplex::new();
+        duplex.inner.s2c.lock().max_read_chunk = read_chunk.clamp(1, 64);
+        duplex.inner.c2s.lock().max_write_chunk = write_chunk.clamp(1, 64);
+
+        let shutdown = Arc::new(ShutdownSignal::new());
+        let evict_count = Arc::new(AtomicUsize::new(0));
+        let evict_clone = Arc::clone(&evict_count);
+
+        let evicted_id = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let evicted_id_clone = Arc::clone(&evicted_id);
+
+        let (handle, driver) = new_framed_mux::<FuzzMemoryDuplex, FuzzDnsTransport, _>(
+            duplex.clone(),
+            Duration::from_millis(idle_timeout_ms.clamp(1, 30_000)),
+            max_in_flight.clamp(1, 8),
+            Arc::clone(&shutdown),
+            move |id| {
+                evicted_id_clone.store(id, Ordering::Relaxed);
+                evict_clone.fetch_add(1, Ordering::Relaxed);
+            },
+        );
+        let handle_id = handle.id();
+        assert_ne!(handle_id, 0, "FramedMuxHandle::id must be non-zero");
+        let mut driver_fut = Box::pin(driver.run());
+        let mut driver_done = false;
+        let mut sole_mismatch_deliveries = 0usize;
+        type BoxedQueryFuture = Pin<Box<dyn Future<Output = FramedSendOutcome>>>;
+        let mut queries: Vec<(u16, BoxedQueryFuture)> = Vec::new();
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        let mut verify_reply = |expected_txid: u16,
+                                reply: &[u8],
+                                h: &super::framed::FramedMuxHandle| {
+            let matches_txid =
+                reply.len() >= 2 && u16::from_be_bytes([reply[0], reply[1]]) == expected_txid;
+            if !matches_txid {
+                sole_mismatch_deliveries += 1;
+                assert_eq!(
+                    sole_mismatch_deliveries, 1,
+                    "framed mux delivered more than one mismatched/truncated reply on one connection"
+                );
+                assert!(
+                    !h.is_usable(),
+                    "connection must close and become unusable immediately after sole-waiter mismatched reply"
+                );
+            }
+        };
+
+        for op in ops.iter().take(64) {
+            match op {
+                FuzzFramedMuxOp::SendQuery {
+                    txid,
+                    reuse,
+                    short_malformed,
+                } => {
+                    if queries.len() < 12
+                        && let Some(q) = make_framed_query(*txid, *short_malformed)
+                    {
+                        let h = handle.clone();
+                        let mode = if *reuse {
+                            ConnReuse::Reused
+                        } else {
+                            ConnReuse::Fresh
+                        };
+                        let mut fut: BoxedQueryFuture =
+                            Box::pin(async move { h.send_query(q, mode).await });
+                        match fut.as_mut().poll(&mut cx) {
+                            Poll::Pending => queries.push((*txid, fut)),
+                            Poll::Ready(FramedSendOutcome::Reply(reply)) => {
+                                verify_reply(*txid, &reply, &handle);
+                            }
+                            Poll::Ready(FramedSendOutcome::Failed { error, retry }) => {
+                                if *short_malformed {
+                                    assert_eq!(retry, RetryDisposition::Terminal);
+                                    assert!(matches!(
+                                        error,
+                                        ExchangeTransportError::Framing { .. }
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                FuzzFramedMuxOp::PollDriver => {
+                    if !driver_done && driver_fut.as_mut().poll(&mut cx).is_ready() {
+                        driver_done = true;
+                    }
+                }
+                FuzzFramedMuxOp::PollQuery { idx } => {
+                    if !queries.is_empty() {
+                        let i = usize::from(*idx) % queries.len();
+                        if let Poll::Ready(outcome) = queries[i].1.as_mut().poll(&mut cx) {
+                            let (expected_txid, _) = queries.swap_remove(i);
+                            if let FramedSendOutcome::Reply(reply) = outcome {
+                                verify_reply(expected_txid, &reply, &handle);
+                            }
+                        }
+                    }
+                }
+                FuzzFramedMuxOp::CancelQuery { idx } => {
+                    if !queries.is_empty() {
+                        let i = usize::from(*idx) % queries.len();
+                        drop(queries.swap_remove(i));
+                    }
+                }
+                FuzzFramedMuxOp::PushValidReply { txid, extra_len } => {
+                    duplex.push_server_bytes(&make_framed_reply_bytes(*txid, *extra_len));
+                }
+                FuzzFramedMuxOp::PushRawServerBytes(raw) => {
+                    duplex.push_server_bytes(&raw[..raw.len().min(128)]);
+                }
+                FuzzFramedMuxOp::InjectFault(kind) => match kind % 6 {
+                    0 => duplex.inner.s2c.lock().read_interrupted_once = true,
+                    1 => duplex.inner.c2s.lock().write_interrupted_once = true,
+                    2 => duplex.inner.c2s.lock().write_pending_once = true,
+                    3 => duplex.inner.c2s.lock().write_zero_once = true,
+                    4 => duplex.inner.s2c.lock().read_error = Some(io::ErrorKind::ConnectionReset),
+                    _ => duplex.inner.c2s.lock().write_error = Some(io::ErrorKind::BrokenPipe),
+                },
+                FuzzFramedMuxOp::CloseServer => duplex.close_server(),
+                FuzzFramedMuxOp::AdvanceClock { ms } => {
+                    advance_clock(Duration::from_millis((*ms).min(60_000)));
+                }
+                FuzzFramedMuxOp::TriggerShutdown => shutdown.trigger(),
+            }
+
+            if driver_done {
+                assert!(
+                    !handle.is_usable(),
+                    "handle must not report usable after driver exited"
+                );
+            }
+        }
+
+        // Teardown: trigger shutdown, drive to completion, verify single eviction and no hung queries.
+        shutdown.trigger();
+        if !driver_done {
+            for _ in 0..128 {
+                if driver_fut.as_mut().poll(&mut cx).is_ready() {
+                    driver_done = true;
+                    break;
+                }
+            }
+        }
+        assert!(driver_done, "FramedMuxDriver failed to exit after shutdown");
+        assert_eq!(
+            evict_count.load(Ordering::Relaxed),
+            1,
+            "FramedMuxDriver must invoke on_evict exactly once"
+        );
+        assert_eq!(
+            evicted_id.load(Ordering::Relaxed),
+            handle_id,
+            "FramedMuxDriver must pass its own handle id to on_evict"
+        );
+        assert!(
+            !handle.is_usable(),
+            "handle must be unusable after shutdown"
+        );
+        for (expected_txid, mut fut) in queries {
+            let poll = fut.as_mut().poll(&mut cx);
+            assert!(
+                poll.is_ready(),
+                "query future remained Pending after FramedMuxDriver exited"
+            );
+            if let Poll::Ready(FramedSendOutcome::Reply(reply)) = poll {
+                verify_reply(expected_txid, &reply, &handle);
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub enum FuzzIdleOp {
+        Push { key: u8, conn: u64 },
+        Pop { key: u8 },
+        Advance { ms: u64 },
+    }
+
+    pub fn run_sync_and_idle_pool_invariants(
+        max_idle_per_key: usize,
+        max_buckets: usize,
+        idle_timeout_ms: u64,
+        idle_ops: &[FuzzIdleOp],
+        drop_leader_without_complete: bool,
+        raw_reply: &[u8],
+    ) {
+        reset_clock();
+
+        // 1. Single-flight DialSlot + DialLeaderGuard + ShutdownSignal invariants.
+        let signal = Arc::new(ShutdownSignal::new());
+        let sub = ShutdownSubscription::new(Arc::clone(&signal));
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        assert!(!sub.poll_triggered(&mut cx));
+
+        let slot = Arc::new(DialSlot::new());
+        let cleared = Arc::new(AtomicUsize::new(0));
+        let cleared_clone = Arc::clone(&cleared);
+        let slot_id = slot.id();
+        let guard = DialLeaderGuard::new(Arc::clone(&slot), move |id| {
+            assert_eq!(id, slot_id);
+            cleared_clone.fetch_add(1, Ordering::Relaxed);
+        });
+        let mut f1 = slot.wait();
+        let mut f2 = slot.wait();
+        assert!(Pin::new(&mut f1).poll(&mut cx).is_pending());
+        assert!(Pin::new(&mut f2).poll(&mut cx).is_pending());
+        drop(f2);
+
+        if drop_leader_without_complete {
+            drop(guard);
+            assert_eq!(cleared.load(Ordering::Relaxed), 1);
+            assert!(matches!(
+                Pin::new(&mut f1).poll(&mut cx),
+                Poll::Ready(DialOutcome::LeaderCanceled)
+            ));
+        } else if raw_reply.is_empty() {
+            guard.complete(DialOutcome::Failed(ExchangeTransportError::UnexpectedEof));
+            assert_eq!(cleared.load(Ordering::Relaxed), 1);
+            assert!(matches!(
+                Pin::new(&mut f1).poll(&mut cx),
+                Poll::Ready(DialOutcome::Failed(ExchangeTransportError::UnexpectedEof))
+            ));
+        } else {
+            guard.complete(DialOutcome::Ready);
+            assert_eq!(cleared.load(Ordering::Relaxed), 1);
+            assert!(matches!(
+                Pin::new(&mut f1).poll(&mut cx),
+                Poll::Ready(DialOutcome::Ready)
+            ));
+        }
+
+        // ReplyChannel cancel-before-send safety.
+        let canceled_hits = Arc::new(AtomicUsize::new(0));
+        let ch_hits = Arc::clone(&canceled_hits);
+        let (tx, rx) = reply_channel::<u32, _>(move || {
+            ch_hits.fetch_add(1, Ordering::Relaxed);
+        });
+        drop(rx);
+        assert_eq!(canceled_hits.load(Ordering::Relaxed), 1);
+        assert!(tx.is_canceled());
+        tx.send(42);
+
+        signal.trigger();
+        assert!(sub.poll_triggered(&mut cx));
+        drop(sub);
+
+        // 2. IdleQueue LRU + expiry invariants.
+        let max_idle = max_idle_per_key.min(6);
+        let max_b = max_buckets.clamp(1, 6);
+        let timeout = Duration::from_millis(idle_timeout_ms.clamp(1, 60_000));
+        let mut map: HashMap<u8, IdleQueue<u64>> = HashMap::new();
+        let mut touch: u64 = 0;
+
+        for &op in idle_ops.iter().take(48) {
+            match op {
+                FuzzIdleOp::Push { key, conn } => {
+                    touch = touch.wrapping_add(1);
+                    let mut evicted = Vec::new();
+                    push_idle(
+                        &mut map,
+                        key % 8,
+                        conn,
+                        fuzz_now(),
+                        touch,
+                        max_idle,
+                        max_b,
+                        &mut evicted,
+                    );
+                }
+                FuzzIdleOp::Pop { key } => {
+                    let mut expired = Vec::new();
+                    let _ = pop_fresh_idle(&mut map, &(key % 8), fuzz_now(), timeout, &mut expired);
+                }
+                FuzzIdleOp::Advance { ms } => {
+                    advance_clock(Duration::from_millis(ms.min(120_000)));
+                }
+            }
+            assert!(
+                map.len() <= max_b,
+                "idle map exceeded max_buckets ({} > {max_b})",
+                map.len()
+            );
+            for queue in map.values() {
+                assert!(
+                    queue.conns.len() <= max_idle,
+                    "idle queue exceeded max_idle_per_key ({} > {max_idle})",
+                    queue.conns.len()
+                );
+            }
+        }
+
+        // 3. TXID reply matcher edge-case safety.
+        if let Ok(sample_query) = FramedDnsQuery::encode(&[0x12, 0x34, 0x01, 0x00]) {
+            let matched = reply_matches_query_txid(&sample_query, raw_reply);
+            let expected = raw_reply.len() >= 2 && raw_reply[0] == 0x12 && raw_reply[1] == 0x34;
+            assert_eq!(matched, expected);
         }
     }
 }

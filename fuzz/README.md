@@ -254,6 +254,21 @@ scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
   URIs, denied header names/prefixes, and header/body limits verifying RFC 9110
   §4.2.4 userinfo rejection, invalid-port rejection, case-insensitive scheme
   and host canonicalization, prefix matching, and saturating size limits.
+- `fuzz_endpoint_membership`: fuzzes internal Sans-IO
+  `aioduct::endpoint_discovery::membership` (`Membership`, `Schedule`,
+  `canonical_address`, `ScopeEvidence`) under a deterministic virtual clock
+  with arbitrary discovery rounds, multi-view scopes, IPv4/IPv6/IPv4-mapped
+  IPv6 answers, `NoData`/`NxDomain`/failures, deadlines, and stale-cutoff
+  policies verifying canonical address deduplication, stable member generations,
+  stale-round rejection, `confirmed_empty` pinning, and policy-bounded refresh
+  scheduling.
+- `fuzz_dns_driver_pool`: fuzzes internal Sans-IO `aioduct::dns::driver::pool`
+  (`FramedMuxDriver`, `FramedMuxHandle`, `DialSlot`, `DialLeaderGuard`,
+  `ShutdownSignal`, `ReplyChannel`, and idle LRU cache) over an in-memory
+  chunked/fault-injecting stream and deterministic clock verifying RFC 7766
+  §6.2.1/§7 pipelining and TXID demuxing integrity, cancellation tainting,
+  bounded shutdown eviction, single-flight leader-cancel wakeups, and LRU/TTL
+  bounds.
 
 ## Common commands
 

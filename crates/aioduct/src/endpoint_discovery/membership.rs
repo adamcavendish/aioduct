@@ -435,5 +435,320 @@ impl Membership {
     }
 }
 
+#[cfg(feature = "__fuzz")]
+#[doc(hidden)]
+pub(crate) mod fuzz_harness {
+    use std::cell::Cell;
+    use std::collections::{HashMap, HashSet};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
+    use std::time::{Duration, Instant};
+
+    use super::{Membership, NextRefresh, Publication, RoundId, Schedule, canonical_address};
+    use crate::{
+        AddressFamily, AioductError, ClientSideLoadBalancingConfig, EndpointAnswer,
+        EndpointFamilies, EndpointOutcome, EndpointScope, EndpointSelection, EndpointView,
+    };
+
+    thread_local! {
+        static MEMBERSHIP_CLOCK: Cell<Option<Instant>> = const { Cell::new(None) };
+    }
+
+    fn fuzz_now() -> Instant {
+        MEMBERSHIP_CLOCK.with(|cell| {
+            let current = cell.get().unwrap_or_else(Instant::now);
+            cell.set(Some(current));
+            current
+        })
+    }
+
+    fn reset_clock() {
+        MEMBERSHIP_CLOCK.with(|cell| cell.set(Some(Instant::now())));
+    }
+
+    fn advance_clock(delta: Duration) {
+        MEMBERSHIP_CLOCK.with(|cell| {
+            let base = cell.get().unwrap_or_else(Instant::now);
+            if let Some(next) = base.checked_add(delta) {
+                cell.set(Some(next));
+            }
+        });
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub enum FuzzAddrSpec {
+        V4(u8),
+        V6 { host: u8, flowinfo: u32 },
+        V4MappedV6(u8),
+    }
+
+    impl FuzzAddrSpec {
+        fn into_socket_addr(self) -> SocketAddr {
+            match self {
+                Self::V4(n) => {
+                    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1 + (n % 8))), 443)
+                }
+                Self::V6 { host, flowinfo } => SocketAddr::V6(SocketAddrV6::new(
+                    Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1 + u16::from(host % 8)),
+                    443,
+                    flowinfo,
+                    0,
+                )),
+                Self::V4MappedV6(n) => SocketAddr::V6(SocketAddrV6::new(
+                    Ipv4Addr::new(192, 0, 2, 1 + (n % 8)).to_ipv6_mapped(),
+                    443,
+                    7,
+                    0,
+                )),
+            }
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    pub enum FuzzOutcomeSpec {
+        Addresses(Vec<FuzzAddrSpec>),
+        NoData,
+        NxDomain,
+        FailedTimeout,
+        StreamErrorTimeout,
+    }
+
+    #[derive(Clone, Debug)]
+    pub enum FuzzMembershipOp {
+        BeginRound {
+            requested: EndpointFamilies,
+            deadline_ms: Option<u64>,
+        },
+        Observe {
+            use_stale_round: bool,
+            scope_idx: u8,
+            scope_families: EndpointFamilies,
+            answer_families: EndpointFamilies,
+            valid_until_ms: Option<u64>,
+            outcome: FuzzOutcomeSpec,
+        },
+        FinishRound {
+            use_stale_round: bool,
+        },
+        QueryState,
+        AdvanceClock {
+            ms: u64,
+        },
+    }
+
+    fn assert_membership_invariants(
+        membership: &Membership,
+        schedule: &Schedule,
+        config: &ClientSideLoadBalancingConfig,
+        prev_generations: &HashMap<SocketAddr, u64>,
+        now: Instant,
+    ) {
+        let mut seen_addrs = HashSet::new();
+        let mut seen_gens = HashSet::new();
+        for member in membership.members() {
+            assert_eq!(
+                canonical_address(member.address),
+                member.address,
+                "stored member address must already be canonical: {:?}",
+                member.address
+            );
+            assert!(
+                seen_addrs.insert(member.address),
+                "duplicate member address in view: {:?}",
+                member.address
+            );
+            assert!(
+                member.generation > 0,
+                "member generation must be strictly positive"
+            );
+            assert!(
+                seen_gens.insert(member.generation),
+                "duplicate member generation {}",
+                member.generation
+            );
+            assert!(
+                member.sources.overlaps(EndpointFamilies::Both),
+                "retained member must have at least one confirming family"
+            );
+            if let Some(&prev_gen) = prev_generations.get(&member.address) {
+                assert_eq!(
+                    member.generation, prev_gen,
+                    "retained member {:?} changed generation from {prev_gen} to {}",
+                    member.address, member.generation
+                );
+            }
+        }
+
+        if membership.confirmed_empty() {
+            assert!(
+                membership.members().is_empty(),
+                "confirmed_empty must imply empty members()"
+            );
+            assert!(
+                matches!(membership.selection(), EndpointSelection::Pinned(_)),
+                "confirmed_empty must report EndpointSelection::Pinned"
+            );
+        }
+
+        let admitted: HashSet<SocketAddr> = membership
+            .admissions(config)
+            .map(|(m, _)| m.address)
+            .collect();
+        for eligible in membership.eligible(now, config) {
+            assert!(
+                admitted.contains(&eligible.address),
+                "eligible member {:?} missing from admissions()",
+                eligible.address
+            );
+        }
+
+        let _ = membership.refreshing_members();
+        let next = schedule.next(membership, config, now);
+        if let NextRefresh::Start(families) = next {
+            assert!(
+                membership.policy.contains(families),
+                "NextRefresh::Start({families:?}) violated policy {:?}",
+                membership.policy
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_membership_sequence(
+        family: AddressFamily,
+        local_ip: Option<IpAddr>,
+        refresh_ms: u64,
+        min_refresh_ms: u64,
+        max_stale_ms: Option<u64>,
+        ops: &[FuzzMembershipOp],
+    ) {
+        reset_clock();
+        let Ok(mut membership) = Membership::new(family, local_ip) else {
+            return;
+        };
+
+        let mut config = ClientSideLoadBalancingConfig::default()
+            .refresh_interval(Duration::from_millis(refresh_ms.clamp(1, 60_000)))
+            .min_refresh_interval(Duration::from_millis(min_refresh_ms.clamp(1, 10_000)));
+        if let Some(stale) = max_stale_ms {
+            config = config.max_stale(Duration::from_millis(stale.min(60_000)));
+        }
+
+        let mut schedule = Schedule::default();
+        let views = [
+            EndpointView::new(),
+            EndpointView::new(),
+            EndpointView::default(),
+        ];
+        let fqdns = [
+            Some("svc.example.".to_owned()),
+            Some("alt.example.".to_owned()),
+            None,
+        ];
+
+        let mut active_round: Option<RoundId> = None;
+        let mut stale_round: Option<RoundId> = None;
+
+        for op in ops.iter().take(48) {
+            let prev_gens: HashMap<SocketAddr, u64> = membership
+                .members()
+                .iter()
+                .map(|m| (m.address, m.generation))
+                .collect();
+
+            match op {
+                FuzzMembershipOp::BeginRound {
+                    requested,
+                    deadline_ms,
+                } => {
+                    if let Some(prev) = active_round {
+                        stale_round = Some(prev);
+                    }
+                    let now = fuzz_now();
+                    let deadline = deadline_ms
+                        .and_then(|ms| now.checked_add(Duration::from_millis(ms.min(60_000))));
+                    let id = membership.begin(*requested, deadline);
+                    schedule.last_start = Some(now);
+                    active_round = Some(id);
+                }
+                FuzzMembershipOp::Observe {
+                    use_stale_round,
+                    scope_idx,
+                    scope_families,
+                    answer_families,
+                    valid_until_ms,
+                    outcome,
+                } => {
+                    let target_id = if *use_stale_round {
+                        stale_round.unwrap_or(RoundId(0))
+                    } else {
+                        active_round.unwrap_or(RoundId(0))
+                    };
+                    let now = fuzz_now();
+                    let item = match outcome {
+                        FuzzOutcomeSpec::StreamErrorTimeout => Err(AioductError::Timeout),
+                        other => {
+                            let idx = usize::from(*scope_idx) % views.len();
+                            let scope = EndpointScope {
+                                fqdn: fqdns[idx].clone(),
+                                view: views[idx].clone(),
+                                families: *scope_families,
+                            };
+                            let valid_until = valid_until_ms.and_then(|ms| {
+                                now.checked_add(Duration::from_millis(ms.min(60_000)))
+                            });
+                            let ep_outcome = match other {
+                                FuzzOutcomeSpec::Addresses(specs) => EndpointOutcome::Addresses(
+                                    specs.iter().take(6).map(|s| s.into_socket_addr()).collect(),
+                                ),
+                                FuzzOutcomeSpec::NoData => EndpointOutcome::NoData,
+                                FuzzOutcomeSpec::NxDomain => EndpointOutcome::NxDomain,
+                                FuzzOutcomeSpec::FailedTimeout => {
+                                    EndpointOutcome::Failed(AioductError::Timeout)
+                                }
+                                FuzzOutcomeSpec::StreamErrorTimeout => EndpointOutcome::NoData,
+                            };
+                            Ok(EndpointAnswer {
+                                scope,
+                                families: *answer_families,
+                                outcome: ep_outcome,
+                                valid_until,
+                            })
+                        }
+                    };
+
+                    let pub_res = membership.observe(target_id, now, item);
+                    if *use_stale_round && stale_round != active_round {
+                        assert_eq!(
+                            pub_res,
+                            Publication::Ignored,
+                            "stale round observation must always be ignored"
+                        );
+                    }
+                }
+                FuzzMembershipOp::FinishRound { use_stale_round } => {
+                    let target_id = if *use_stale_round {
+                        stale_round.unwrap_or(RoundId(0))
+                    } else {
+                        active_round.unwrap_or(RoundId(0))
+                    };
+                    let res = membership.finish(target_id);
+                    if *use_stale_round && stale_round != active_round {
+                        assert!(res.is_none(), "finishing a stale round must return None");
+                    } else if let Some(round_result) = res {
+                        schedule.finish(&round_result, fuzz_now());
+                        stale_round = active_round.take();
+                    }
+                }
+                FuzzMembershipOp::QueryState => {}
+                FuzzMembershipOp::AdvanceClock { ms } => {
+                    advance_clock(Duration::from_millis((*ms).min(120_000)));
+                }
+            }
+
+            assert_membership_invariants(&membership, &schedule, &config, &prev_gens, fuzz_now());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;

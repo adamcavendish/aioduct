@@ -10,7 +10,7 @@ cargo-fuzz = true
 [workspace]
 
 [dependencies]
-aioduct = { path = "../crates/aioduct", default-features = false, features = ["__internal-no-runtime", "__fuzz", "json", "charset", "gzip", "deflate", "brotli", "zstd"] }
+aioduct = { path = "../crates/aioduct", default-features = false, features = ["__internal-no-runtime", "__fuzz", "dns", "json", "charset", "gzip", "deflate", "brotli", "zstd"] }
 aioduct-dpdk-net = { path = "../crates/aioduct-dpdk-net" }
 arbitrary = "1"
 atomic-waker = "1"
@@ -316,6 +316,20 @@ bench = false
 [[bin]]
 name = "fuzz_wasmtime_policy"
 path = "fuzz_targets/fuzz_wasmtime_policy.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_endpoint_membership"
+path = "fuzz_targets/fuzz_endpoint_membership.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_dns_driver_pool"
+path = "fuzz_targets/fuzz_dns_driver_pool.rs"
 test = false
 doc = false
 bench = false
