@@ -601,10 +601,10 @@ impl<'a, B> ProxyConnectMachine<'a, B> {
                     h2_peer_settings,
                 }
             }
-            Err(error) => {
-                let classified = self.classify_origin_error(&attempt, has_second, error);
-                self.handle_attempt_error_from_active(attempt, classified)
-            }
+            Err(error) => self.handle_attempt_error_from_active(
+                attempt,
+                normalize_proxy_timeout(ProxyAttemptError::Fatal(error)),
+            ),
         }
     }
 
@@ -650,8 +650,16 @@ impl<'a, B> ProxyConnectMachine<'a, B> {
         } else {
             transitions.first()
         };
-        let classified = if attempt.h2_peer_settings.is_required() {
-            final_transition.classify_adaptive_h2c_setup_error(error)
+        // During an active adaptive h2c probe, proxy negotiation has already
+        // reached the target. Plaintext HTTP/1 origins routinely reject the
+        // HTTP/2 preface by closing or resetting the socket, surfacing
+        // retryable I/O errors such as BrokenPipe or ConnectionReset. Always
+        // fall back to HTTP/1 for this target first (matching direct adaptive
+        // h2c); if the HTTP/1 fallback fails with retryable endpoint I/O, the
+        // `else` branch advances local-target fallback without caching H1.
+        let classified = if !attempt.is_h2c_fallback && attempt.probe_token.is_some() {
+            debug_assert!(attempt.h2_peer_settings.is_required());
+            ProxyAttemptError::AdaptiveH2cRejected(error)
         } else {
             final_transition.classify_target_setup_error(error)
         };

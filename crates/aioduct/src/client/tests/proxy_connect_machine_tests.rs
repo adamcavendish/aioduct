@@ -1746,8 +1746,11 @@ fn proxy_connect_machine_adaptive_h2c_fallback_failures_and_token_raii() {
     ));
     assert_token_released(p7);
 
-    // 4. Adaptive H2c origin failure with retryable endpoint I/O on a local-target hop falls back
-    //    via LocalTarget rather than AdaptiveH2cRejected.
+    // 4. Adaptive H2c origin failure with retryable endpoint I/O on a local-target hop (for
+    //    example an HTTP/1 origin closing or resetting the socket on the HTTP/2 preface) falls
+    //    back to HTTP/1 for the same target first; if that H1 fallback itself fails with
+    //    retryable endpoint I/O, the probe token is released without caching H1 and traversal
+    //    advances to the next locally resolved target t2.
     let socks_h2_plan = make_plan(
         "http://origin.test/path",
         vec![ProxyConfig::socks5("socks5://proxy.test:1080").unwrap()],
@@ -1781,13 +1784,86 @@ fn proxy_connect_machine_adaptive_h2c_fallback_failures_and_token_raii() {
     let _ = machine.step(ProxyConnectEvent::Negotiated(Ok(())));
     assert!(matches!(
         machine.step(ProxyConnectEvent::OriginEstablished(Err(AioductError::Io(
+            io::Error::new(io::ErrorKind::BrokenPipe, "target closed on h2 preface"),
+        )))),
+        ProxyConnectAction::AbortAttempt {
+            error: AioductError::Io(_)
+        }
+    ));
+    // Must fall back to H1 on the same proxy and local target t1 first.
+    assert!(matches!(
+        machine.step(ProxyConnectEvent::AttemptAborted),
+        ProxyConnectAction::DialFirstProxy(ProxyDialTarget::H1Redial(remote)) if remote == p2
+    ));
+    assert!(matches!(
+        machine.step(ProxyConnectEvent::Dialed(Ok(p2))),
+        ProxyConnectAction::NegotiateProxy(ProxyNegotiation::Socks5 { resolved_addr, .. })
+            if resolved_addr == Some(t1.ip())
+    ));
+    // If the H1 fallback attempt to t1 then fails during origin establishment with retryable
+    // endpoint I/O, release the probe token without caching H1 and fall over to t2.
+    assert!(matches!(
+        machine.step(ProxyConnectEvent::Negotiated(Ok(()))),
+        ProxyConnectAction::EstablishOrigin {
+            protocol: ProxyOriginProtocol::Http1,
+            h2_peer_settings: H2PeerSettingsRequirement::NotRequired,
+        }
+    ));
+    assert!(matches!(
+        machine.step(ProxyConnectEvent::OriginEstablished(Err(AioductError::Io(
+            io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "t1 reset during h1 fallback"
+            ),
+        )))),
+        ProxyConnectAction::AbortAttempt {
+            error: AioductError::Io(_)
+        }
+    ));
+    let endpoint_t1 = probe_key.proxy_endpoint(p2, Some(t1), None);
+    assert_eq!(core.h2c_probe_cache.lookup_endpoint(&endpoint_t1), None);
+    assert!(matches!(
+        core.h2c_probe_cache.begin_endpoint_probe(endpoint_t1),
+        H2cProbeAction::Probe(_)
+    ));
+    assert!(matches!(
+        machine.step(ProxyConnectEvent::AttemptAborted),
+        ProxyConnectAction::DialFirstProxy(ProxyDialTarget::FirstProxy(_))
+    ));
+    assert!(matches!(
+        machine.step(ProxyConnectEvent::Dialed(Ok(p2))),
+        ProxyConnectAction::NegotiateProxy(ProxyNegotiation::Socks5 { resolved_addr, .. })
+            if resolved_addr == Some(t2.ip())
+    ));
+
+    // 4b. Standard mode with H2PeerSettingsRequirement::Required (no adaptive H1 fallback) still
+    //     falls over via LocalTarget on retryable endpoint I/O.
+    let mut machine = ProxyConnectMachine::new(
+        &core,
+        ProxyConnectMode::Standard {
+            plan: &socks_h2_plan,
+            h2_peer_settings: H2PeerSettingsRequirement::Required,
+        },
+        None,
+    );
+    let _ = machine.step(ProxyConnectEvent::Start);
+    let _ = machine.step(ProxyConnectEvent::CandidatesResolved(Ok(
+        ProxyConnectCandidates {
+            first_proxy_addrs: vec![p2],
+            first_target_addrs: vec![Some(t1), Some(t2)],
+            second_target_addrs: vec![None],
+        },
+    )));
+    let _ = machine.step(ProxyConnectEvent::Dialed(Ok(p2)));
+    let _ = machine.step(ProxyConnectEvent::Negotiated(Ok(())));
+    assert!(matches!(
+        machine.step(ProxyConnectEvent::OriginEstablished(Err(AioductError::Io(
             io::Error::new(io::ErrorKind::ConnectionReset, "target reset"),
         )))),
         ProxyConnectAction::AbortAttempt {
             error: AioductError::Io(_)
         }
     ));
-    // Must dial fresh (not h1_redial) and try next local target t2.
     assert!(matches!(
         machine.step(ProxyConnectEvent::AttemptAborted),
         ProxyConnectAction::DialFirstProxy(ProxyDialTarget::FirstProxy(_))

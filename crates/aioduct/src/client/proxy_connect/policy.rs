@@ -174,20 +174,6 @@ impl<'a> ProxyHopTransition<'a> {
     pub(super) fn classify_target_setup_error(self, error: AioductError) -> ProxyAttemptError {
         classify_pre_request_target_error(self.local_target_hop(), error)
     }
-
-    pub(super) fn classify_adaptive_h2c_setup_error(
-        self,
-        error: AioductError,
-    ) -> ProxyAttemptError {
-        match self.classify_target_setup_error(error) {
-            error @ (ProxyAttemptError::FirstProxyEndpoint { .. }
-            | ProxyAttemptError::LocalTarget { .. }) => error,
-            ProxyAttemptError::Fatal(error) => ProxyAttemptError::AdaptiveH2cRejected(error),
-            ProxyAttemptError::AdaptiveH2cRejected(error) => {
-                ProxyAttemptError::AdaptiveH2cRejected(error)
-            }
-        }
-    }
 }
 
 pub(super) struct ProxyConnectionTransitions<'a> {
