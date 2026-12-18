@@ -1,6 +1,6 @@
 mod driver;
 mod engine_ref;
-mod retry_machine;
+pub(crate) mod retry_machine;
 
 use std::fmt::Write as _;
 use std::future::Future;

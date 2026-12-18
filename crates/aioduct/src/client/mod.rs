@@ -114,7 +114,7 @@ pub(crate) use replay::{
     BodyReplayability, FinalizedRequestState, FreshConnectionRequired, ReplayReason,
     RequestReplayPolicy, RetryDispatch,
 };
-#[cfg(test)]
+#[cfg(any(test, feature = "__fuzz"))]
 pub(crate) use replay::{FinalizedCacheState, FinalizedRequestSnapshot};
 
 use crate::cache::HttpCache;

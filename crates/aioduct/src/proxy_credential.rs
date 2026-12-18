@@ -155,6 +155,82 @@ fn env_credentials(read: impl Fn(&str) -> Option<String>) -> Option<(String, Str
     Some((user, pass))
 }
 
+#[cfg(feature = "__fuzz")]
+#[doc(hidden)]
+pub(crate) mod fuzz_harness {
+    use base64::engine::{Engine, general_purpose::STANDARD};
+    use http::header::HeaderValue;
+
+    use crate::error::AioductError;
+
+    pub fn validate_basic_credentials(username: &str, password: &str) -> Result<(), AioductError> {
+        super::validate_basic_credentials(username, password)
+    }
+
+    pub fn encode_basic_credentials(
+        username: &str,
+        password: &str,
+    ) -> Result<String, AioductError> {
+        super::encode_basic_credentials(username, password)
+    }
+
+    pub fn basic_auth_header_value(
+        username: &str,
+        password: &str,
+    ) -> Result<HeaderValue, AioductError> {
+        super::basic_auth_header_value(username, password)
+    }
+
+    pub fn check_basic_auth_invariants(username: &str, password: &str) {
+        let has_colon_in_user = username.contains(':');
+        let has_ctl = username.bytes().any(|b| b.is_ascii_control())
+            || password.bytes().any(|b| b.is_ascii_control());
+        let expected_ok = !has_colon_in_user && !has_ctl;
+
+        let val_res = validate_basic_credentials(username, password);
+        let enc_res = encode_basic_credentials(username, password);
+        let hdr_res = basic_auth_header_value(username, password);
+
+        assert_eq!(val_res.is_ok(), expected_ok);
+        assert_eq!(enc_res.is_ok(), expected_ok);
+        assert_eq!(hdr_res.is_ok(), expected_ok);
+
+        if let Ok(encoded) = enc_res {
+            let b64 = encoded.strip_prefix("Basic ");
+            assert!(b64.is_some(), "missing Basic prefix: {encoded}");
+            if let Some(b64) = b64 {
+                let decoded = STANDARD.decode(b64);
+                assert!(decoded.is_ok(), "invalid base64 output");
+                if let Ok(raw) = decoded {
+                    let expected = format!("{username}:{password}");
+                    assert_eq!(raw, expected.as_bytes(), "Basic auth round-trip mismatch");
+                }
+            }
+        }
+        if let Ok(hdr) = hdr_res {
+            assert!(
+                hdr.is_sensitive(),
+                "basic_auth_header_value must mark HeaderValue as sensitive"
+            );
+        }
+        if let Err(err) = val_res {
+            let msg = err.to_string();
+            if username.len() >= 8 {
+                assert!(
+                    !msg.contains(username),
+                    "error message echoed username bytes"
+                );
+            }
+            if password.len() >= 8 {
+                assert!(
+                    !msg.contains(password),
+                    "error message echoed password bytes"
+                );
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
