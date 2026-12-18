@@ -1,0 +1,806 @@
+//! Shared mode-parameterized dispatch helpers for [`HttpEngine`].
+//!
+//! Keeps pooled send classification, first-byte/upload timeout wrapping,
+//! direct/proxy TCP establishment, and fresh connection publishing unified
+//! across [`SendMode`] and [`LocalMode`] while preserving auto-`Send` for
+//! `SendMode` and `!Send` compatibility for `LocalMode`.
+
+use std::future::Future;
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use bytes::Bytes;
+use http::{Request, StatusCode, Uri};
+use http_body::Body as _;
+
+use crate::body::ObserveRequestBodyMode;
+use crate::error::AioductError;
+use crate::h2c_probe::H2cProbeToken;
+use crate::mode::{ExecutionMode, LocalMode, SendMode};
+use crate::observer::{
+    AttemptObserver, ConnectionAcquisitionPhase, ConnectionEstablishmentPhase, Observer,
+    PhaseSkipReason, PoolLookupResult,
+};
+use crate::pool::{ActiveReservation, DialCandidates, PoolKey, PooledConnection, RetryPeers};
+use crate::response::{Response, ResponseBody};
+use crate::runtime::{RuntimeCompletion, RuntimeLocal, RuntimePoll};
+use crate::timeout::{FirstByte, TimeoutBodyMode, UploadProgress};
+
+use super::connect_protocol::ConnectProtocolMode;
+use super::connection_lifecycle::{
+    ConnectionSource, DispatchOutcome, FinishResponseMode, PooledSendError,
+    observe_connection_acquired, observe_transport_retry,
+};
+use super::direct::DirectRoute;
+use super::dispatch_machine::{
+    AdaptiveProxyPlan, FreshSendDecision, PooledSendContext, PooledSendDecision, ProxyPlan,
+    capture_fresh_replay_head, classify_fresh_send_result, classify_pooled_send_result,
+};
+use super::h2_peer_settings::H2PeerSettingsRequirement;
+use super::proxy_connect::ProxyMode;
+use super::replay::{RequestReplayPolicy, StaleReplayBudget};
+use super::request_replay::ReplayableRequestHead;
+use super::{AttemptTimeouts, ConnectionDeadline, DispatchDeadline, HttpEngine, HttpEngineCore};
+
+/// RAII guard for a `LocalMode` H1 exchange: marks `LocalH1Handoff` as awaiting
+/// headers on start and resets it to `Idle` (releasing any parked upgrade
+/// driver) if the send returns `Err`, is cancelled mid-flight, or panics.
+pub(super) struct LocalH1SendGuard(Option<crate::upgrade::LocalH1Handoff>);
+
+impl LocalH1SendGuard {
+    #[inline]
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for LocalH1SendGuard {
+    fn drop(&mut self) {
+        if let Some(handoff) = self.0.take() {
+            let _ = handoff.finish_headers(false);
+        }
+    }
+}
+
+/// Mode-specific transport hooks shared across pooled and fresh dispatch paths.
+///
+/// Async hooks take only a single lifetime (`&mut PooledConnection`) so that
+/// type-erased `Send` futures avoid nested RPITIT lifetime bounds.
+pub(super) trait DispatchTransportMode<R: RuntimeCompletion>:
+    FinishResponseMode<R> + TimeoutBodyMode + ObserveRequestBodyMode
+{
+    type SendGuard;
+
+    fn record_pooled_checkout(
+        core: &HttpEngineCore<Self::BoxBody>,
+        conn: &PooledConnection<Self::BoxBody>,
+        key: &PoolKey,
+        attempt_observer: Option<&AttemptObserver>,
+    ) -> bool;
+
+    fn begin_send(conn: &PooledConnection<Self::BoxBody>) -> Self::SendGuard;
+
+    fn finish_send_ok(guard: &mut Self::SendGuard);
+
+    fn guard_h3_opening(
+        conn: &PooledConnection<Self::BoxBody>,
+        recovery: DispatchDeadline,
+        request: &mut Request<Self::BoxBody>,
+    );
+
+    fn observe_h3_response(
+        core: &HttpEngineCore<Self::BoxBody>,
+        key: &PoolKey,
+        h3_advertised: bool,
+        status: StatusCode,
+    );
+
+    fn should_measure_tcp(
+        core: &HttpEngineCore<Self::BoxBody>,
+        conn: &PooledConnection<Self::BoxBody>,
+    ) -> bool;
+
+    fn share_and_spawn_multiplex(
+        core: &HttpEngineCore<Self::BoxBody>,
+        key: &PoolKey,
+        pooled: PooledConnection<Self::BoxBody>,
+        can_use_pooled_connection: bool,
+    ) -> PooledConnection<Self::BoxBody>;
+
+    fn send_prepared(
+        conn: &mut PooledConnection<Self::BoxBody>,
+        request: Request<Self::BoxBody>,
+        original_uri: Uri,
+        write_timeout: Option<Duration>,
+        measure_tcp: bool,
+    ) -> impl Future<Output = Result<Response<ResponseBody<Self>>, AioductError>>;
+
+    fn try_send_pooled_prepared(
+        conn: &mut PooledConnection<Self::BoxBody>,
+        request: Request<Self::BoxBody>,
+        original_uri: Uri,
+        write_timeout: Option<Duration>,
+        measure_tcp: bool,
+    ) -> impl Future<Output = Result<Response<ResponseBody<Self>>, PooledSendError<Self::BoxBody>>>;
+}
+
+impl<R: RuntimePoll> DispatchTransportMode<R> for SendMode {
+    type SendGuard = ();
+
+    #[inline]
+    fn record_pooled_checkout(
+        core: &HttpEngineCore<Self::BoxBody>,
+        conn: &PooledConnection<Self::BoxBody>,
+        key: &PoolKey,
+        attempt_observer: Option<&AttemptObserver>,
+    ) -> bool {
+        let coalesced = conn.is_coalesced_for(key);
+        if coalesced {
+            core.pool.record_checkout_coalesced_hit();
+            if let Some(observer) = attempt_observer
+                && observer.acquisition_enabled()
+            {
+                observer.pool_lookup(PoolLookupResult::Coalesced);
+            }
+        } else {
+            core.pool.record_checkout_hit();
+        }
+        coalesced
+    }
+
+    #[inline]
+    fn begin_send(_conn: &PooledConnection<Self::BoxBody>) -> Self::SendGuard {}
+
+    #[inline]
+    fn finish_send_ok(_guard: &mut Self::SendGuard) {}
+
+    #[inline]
+    fn guard_h3_opening(
+        conn: &PooledConnection<Self::BoxBody>,
+        recovery: DispatchDeadline,
+        request: &mut Request<Self::BoxBody>,
+    ) {
+        #[cfg(all(feature = "http3", feature = "rustls"))]
+        if conn.is_h3() {
+            recovery.guard_h3_opening(request);
+        }
+        #[cfg(not(all(feature = "http3", feature = "rustls")))]
+        let _ = (conn, recovery, request);
+    }
+
+    #[inline]
+    fn observe_h3_response(
+        core: &HttpEngineCore<Self::BoxBody>,
+        key: &PoolKey,
+        h3_advertised: bool,
+        status: StatusCode,
+    ) {
+        #[cfg(all(feature = "http3", feature = "rustls"))]
+        core.alt_svc_cache
+            .observe_h3_response(key, h3_advertised, status);
+        #[cfg(not(all(feature = "http3", feature = "rustls")))]
+        let _ = (core, key, h3_advertised, status);
+    }
+
+    #[inline]
+    fn should_measure_tcp(
+        core: &HttpEngineCore<Self::BoxBody>,
+        conn: &PooledConnection<Self::BoxBody>,
+    ) -> bool {
+        #[cfg(all(feature = "http3", feature = "rustls"))]
+        {
+            core.h3_endpoint.is_some() && !conn.is_h3()
+        }
+        #[cfg(not(all(feature = "http3", feature = "rustls")))]
+        {
+            let _ = (core, conn);
+            false
+        }
+    }
+
+    #[inline]
+    fn share_and_spawn_multiplex(
+        core: &HttpEngineCore<Self::BoxBody>,
+        key: &PoolKey,
+        pooled: PooledConnection<Self::BoxBody>,
+        can_use_pooled_connection: bool,
+    ) -> PooledConnection<Self::BoxBody> {
+        if can_use_pooled_connection {
+            core.pool.ensure_reaper::<R>();
+        }
+        let (first, notify) = core.share_multiplex(key, pooled, can_use_pooled_connection);
+        R::spawn_send(notify);
+        first
+    }
+
+    #[inline]
+    fn send_prepared(
+        conn: &mut PooledConnection<Self::BoxBody>,
+        request: Request<Self::BoxBody>,
+        original_uri: Uri,
+        write_timeout: Option<Duration>,
+        measure_tcp: bool,
+    ) -> impl Future<Output = Result<Response<ResponseBody<Self>>, AioductError>> {
+        #[cfg(all(feature = "http3", feature = "rustls"))]
+        {
+            let fut = HttpEngineCore::send_on_connection_send::<R>(
+                conn,
+                request,
+                original_uri,
+                write_timeout,
+            );
+            crate::alt_svc::RequestTime::measure(measure_tcp, R::now, fut)
+        }
+        #[cfg(not(all(feature = "http3", feature = "rustls")))]
+        {
+            let _ = (write_timeout, measure_tcp);
+            HttpEngineCore::send_on_connection::<Self>(conn, request, original_uri)
+        }
+    }
+
+    #[inline]
+    fn try_send_pooled_prepared(
+        conn: &mut PooledConnection<Self::BoxBody>,
+        request: Request<Self::BoxBody>,
+        original_uri: Uri,
+        write_timeout: Option<Duration>,
+        measure_tcp: bool,
+    ) -> impl Future<Output = Result<Response<ResponseBody<Self>>, PooledSendError<Self::BoxBody>>>
+    {
+        #[cfg(all(feature = "http3", feature = "rustls"))]
+        {
+            let fut = HttpEngineCore::try_send_on_pooled_connection_send::<R>(
+                conn,
+                request,
+                original_uri,
+                write_timeout,
+            );
+            crate::alt_svc::RequestTime::measure(measure_tcp, R::now, fut)
+        }
+        #[cfg(not(all(feature = "http3", feature = "rustls")))]
+        {
+            let _ = (write_timeout, measure_tcp);
+            HttpEngineCore::try_send_on_pooled_connection::<Self>(conn, request, original_uri)
+        }
+    }
+}
+
+impl<R: RuntimeLocal> DispatchTransportMode<R> for LocalMode {
+    type SendGuard = LocalH1SendGuard;
+
+    #[inline]
+    fn record_pooled_checkout(
+        core: &HttpEngineCore<Self::BoxBody>,
+        _conn: &PooledConnection<Self::BoxBody>,
+        _key: &PoolKey,
+        _attempt_observer: Option<&AttemptObserver>,
+    ) -> bool {
+        core.pool.record_checkout_hit();
+        false
+    }
+
+    #[inline]
+    fn begin_send(conn: &PooledConnection<Self::BoxBody>) -> Self::SendGuard {
+        let handoff = conn.local_h1_handoff.as_ref().map(|handoff| {
+            handoff.request_started();
+            handoff.clone()
+        });
+        LocalH1SendGuard(handoff)
+    }
+
+    #[inline]
+    fn finish_send_ok(guard: &mut Self::SendGuard) {
+        guard.disarm();
+    }
+
+    #[inline]
+    fn guard_h3_opening(
+        _conn: &PooledConnection<Self::BoxBody>,
+        _recovery: DispatchDeadline,
+        _request: &mut Request<Self::BoxBody>,
+    ) {
+    }
+
+    #[inline]
+    fn observe_h3_response(
+        _core: &HttpEngineCore<Self::BoxBody>,
+        _key: &PoolKey,
+        _h3_advertised: bool,
+        _status: StatusCode,
+    ) {
+    }
+
+    #[inline]
+    fn should_measure_tcp(
+        _core: &HttpEngineCore<Self::BoxBody>,
+        _conn: &PooledConnection<Self::BoxBody>,
+    ) -> bool {
+        false
+    }
+
+    #[inline]
+    fn share_and_spawn_multiplex(
+        core: &HttpEngineCore<Self::BoxBody>,
+        key: &PoolKey,
+        pooled: PooledConnection<Self::BoxBody>,
+        can_use_pooled_connection: bool,
+    ) -> PooledConnection<Self::BoxBody> {
+        if can_use_pooled_connection {
+            core.pool.ensure_reaper_local::<R>();
+        }
+        let (first, notify) = core.share_multiplex(key, pooled, can_use_pooled_connection);
+        R::spawn_local(notify);
+        first
+    }
+
+    #[inline]
+    fn send_prepared(
+        conn: &mut PooledConnection<Self::BoxBody>,
+        request: Request<Self::BoxBody>,
+        original_uri: Uri,
+        _write_timeout: Option<Duration>,
+        _measure_tcp: bool,
+    ) -> impl Future<Output = Result<Response<ResponseBody<Self>>, AioductError>> {
+        HttpEngineCore::send_on_connection::<Self>(conn, request, original_uri)
+    }
+
+    #[inline]
+    fn try_send_pooled_prepared(
+        conn: &mut PooledConnection<Self::BoxBody>,
+        request: Request<Self::BoxBody>,
+        original_uri: Uri,
+        _write_timeout: Option<Duration>,
+        _measure_tcp: bool,
+    ) -> impl Future<Output = Result<Response<ResponseBody<Self>>, PooledSendError<Self::BoxBody>>>
+    {
+        HttpEngineCore::try_send_on_pooled_connection::<Self>(conn, request, original_uri)
+    }
+}
+
+/// Inputs for sending on a checked-out pooled connection via
+/// [`HttpEngine::dispatch_pooled_connection`].
+pub(super) struct PooledDispatchContext<'a> {
+    pub(super) original_uri: &'a Uri,
+    pub(super) host: &'a str,
+    pub(super) replay_body: Option<&'a Bytes>,
+    pub(super) timeouts: AttemptTimeouts,
+    pub(super) write_timeout: Option<Duration>,
+    pub(super) first_byte_timeout: Option<&'a FirstByte>,
+    pub(super) sign_stale_retries: bool,
+    pub(super) replay_policy: RequestReplayPolicy,
+    pub(super) can_stale_retry: bool,
+    pub(super) allow_h3_version_fallback: bool,
+    pub(super) h3_advertised: bool,
+    pub(super) auto_h1_owner: Option<&'a PoolKey>,
+    pub(super) recovery: DispatchDeadline,
+    pub(super) attempt_observer: Option<&'a AttemptObserver>,
+    pub(super) budget: &'a mut StaleReplayBudget,
+    pub(super) retry_peers: Option<&'a mut RetryPeers>,
+}
+
+/// Outcome of attempting a single checked-out pooled connection.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Return completed outcomes without heap allocation on the hot path"
+)]
+pub(super) enum PooledDispatchStep<M: ExecutionMode> {
+    Outcome(DispatchOutcome<M::BoxBody, M>),
+    ContinueFresh {
+        pool_key: PoolKey,
+        request: Request<M::BoxBody>,
+        recovery: DispatchDeadline,
+        clear_h3_alt_svc: bool,
+    },
+}
+
+/// Inputs for establishing a fresh direct or proxied TCP connection via
+/// [`HttpEngine::establish_direct_or_proxy_tcp`].
+pub(super) struct EstablishTcpContext<'a> {
+    pub(super) direct: &'a DirectRoute<'a>,
+    pub(super) proxy_plan: Option<&'a ProxyPlan>,
+    pub(super) force_addr: Option<SocketAddr>,
+    pub(super) pre_resolved_addrs: Option<Result<Vec<SocketAddr>, AioductError>>,
+    pub(super) connection_deadline: ConnectionDeadline,
+}
+
+/// Inputs for publishing and sending on a freshly established connection via
+/// [`HttpEngine::publish_and_send_fresh_connection`].
+pub(super) struct FreshSendContext<'a> {
+    pub(super) original_uri: &'a Uri,
+    pub(super) write_timeout: Option<Duration>,
+    pub(super) first_byte_timeout: Option<&'a FirstByte>,
+    pub(super) replay_policy: RequestReplayPolicy,
+    pub(super) can_use_pooled_connection: bool,
+    pub(super) recovery: DispatchDeadline,
+    pub(super) attempt_observer: Option<&'a AttemptObserver>,
+    pub(super) budget: &'a mut StaleReplayBudget,
+    pub(super) retry_peers: Option<&'a mut RetryPeers>,
+}
+
+impl<R: RuntimeCompletion, C, O, M: ExecutionMode> HttpEngine<R, C, O, M> {
+    async fn send_on_connection_with_first_byte_timeout(
+        &self,
+        conn: &mut PooledConnection<M::BoxBody>,
+        request: Request<M::BoxBody>,
+        original_uri: Uri,
+        write_timeout: Option<Duration>,
+        first_byte_timeout: Option<&FirstByte>,
+    ) -> Result<Response<ResponseBody<M>>, AioductError>
+    where
+        M: DispatchTransportMode<R>,
+    {
+        let mut send_guard = M::begin_send(conn);
+        let (request, upload) =
+            UploadProgress::prepare_for_mode::<R, M>(request, conn.version(), write_timeout);
+        let request = match first_byte_timeout {
+            Some(clock) => clock.prepare_for_mode::<M>(request),
+            None => request,
+        };
+        let measure_tcp = M::should_measure_tcp(&self.core, conn);
+        let send = M::send_prepared(conn, request, original_uri, write_timeout, measure_tcp);
+        let result = UploadProgress::watch::<R, _, _>(upload, send).await;
+        if result.is_ok() {
+            M::finish_send_ok(&mut send_guard);
+        }
+        result
+    }
+
+    pub(super) async fn try_send_on_pooled_connection_with_first_byte_timeout(
+        &self,
+        conn: &mut PooledConnection<M::BoxBody>,
+        request: Request<M::BoxBody>,
+        original_uri: Uri,
+        write_timeout: Option<Duration>,
+        first_byte_timeout: Option<&FirstByte>,
+    ) -> Result<Response<ResponseBody<M>>, PooledSendError<M::BoxBody>>
+    where
+        M: DispatchTransportMode<R>,
+    {
+        let mut send_guard = M::begin_send(conn);
+        let (request, upload) =
+            UploadProgress::prepare_for_mode::<R, M>(request, conn.version(), write_timeout);
+        let request = match first_byte_timeout {
+            Some(clock) => clock.prepare_for_mode::<M>(request),
+            None => request,
+        };
+        let measure_tcp = M::should_measure_tcp(&self.core, conn);
+        let send =
+            M::try_send_pooled_prepared(conn, request, original_uri, write_timeout, measure_tcp);
+        let result = UploadProgress::watch::<R, _, _>(upload, send).await;
+        if result.is_ok() {
+            M::finish_send_ok(&mut send_guard);
+        }
+        if matches!(result, Err(PooledSendError::Failed(_)))
+            && let Some(clock) = first_byte_timeout
+        {
+            clock.clear();
+        }
+        result
+    }
+
+    pub(super) async fn publish_and_send_fresh_connection(
+        &self,
+        mut pool_key: PoolKey,
+        mut active_reservation: ActiveReservation<M::BoxBody>,
+        (mut pooled, pending_h1_probe): (PooledConnection<M::BoxBody>, Option<Box<H2cProbeToken>>),
+        request: Request<M::BoxBody>,
+        context: FreshSendContext<'_>,
+    ) -> Result<DispatchOutcome<M::BoxBody, M>, AioductError>
+    where
+        M: DispatchTransportMode<R>,
+    {
+        let FreshSendContext {
+            original_uri,
+            write_timeout,
+            first_byte_timeout,
+            replay_policy,
+            can_use_pooled_connection,
+            recovery,
+            attempt_observer,
+            budget,
+            retry_peers,
+        } = context;
+
+        self.core
+            .pool
+            .attach_tcp(&mut pool_key, &mut pooled, &mut active_reservation);
+
+        // For H2/H3, check in the original connection immediately so concurrent
+        // requests can multiplex onto it, and use a clone for this request.
+        if pooled.is_h2_or_h3() {
+            pooled = M::share_and_spawn_multiplex(
+                &self.core,
+                &pool_key,
+                pooled,
+                can_use_pooled_connection,
+            );
+        }
+        active_reservation.established(&pooled);
+
+        let req_method = request.method().clone();
+        let req_body_empty = request.body().is_end_stream();
+        observe_connection_acquired(&pooled, ConnectionSource::Fresh, attempt_observer);
+        recovery.check()?;
+        budget.sending(&pooled, retry_peers);
+        let saved_request = capture_fresh_replay_head(&pooled, &request, budget, replay_policy);
+        let result = self
+            .send_on_connection_with_first_byte_timeout(
+                &mut pooled,
+                request,
+                original_uri.clone(),
+                write_timeout,
+                first_byte_timeout,
+            )
+            .await;
+        match classify_fresh_send_result(
+            &self.core,
+            &mut pooled,
+            result,
+            saved_request,
+            pending_h1_probe,
+            &mut budget.peers,
+        )? {
+            FreshSendDecision::Response(resp) => Ok(DispatchOutcome::Response(
+                self.finish_response(pool_key, pooled, resp, &req_method, req_body_empty)
+                    .await,
+            )),
+            FreshSendDecision::RecoverH2(h2_recovery) => {
+                Ok(DispatchOutcome::RecoverH2(h2_recovery))
+            }
+        }
+    }
+}
+
+impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O, M> {
+    pub(super) async fn dispatch_pooled_connection(
+        &self,
+        mut pool_key: PoolKey,
+        mut conn: PooledConnection<M::BoxBody>,
+        mut request: Request<M::BoxBody>,
+        context: PooledDispatchContext<'_>,
+    ) -> Result<PooledDispatchStep<M>, AioductError>
+    where
+        M: DispatchTransportMode<R>,
+    {
+        let PooledDispatchContext {
+            original_uri,
+            host,
+            replay_body,
+            timeouts,
+            write_timeout,
+            first_byte_timeout,
+            sign_stale_retries,
+            replay_policy,
+            can_stale_retry,
+            allow_h3_version_fallback,
+            h3_advertised,
+            auto_h1_owner,
+            recovery,
+            attempt_observer,
+            budget,
+            retry_peers,
+        } = context;
+
+        let coalesced = M::record_pooled_checkout(&self.core, &conn, &pool_key, attempt_observer);
+        let saved_request = can_stale_retry.then(|| ReplayableRequestHead::capture(&request));
+        let req_method = request.method().clone();
+        let req_body_empty = request.body().is_end_stream();
+        observe_connection_acquired(&conn, ConnectionSource::Reused, attempt_observer);
+        M::guard_h3_opening(&conn, recovery, &mut request);
+        recovery.check()?;
+        budget.sending(&conn, retry_peers);
+        let send_result = self
+            .try_send_on_pooled_connection_with_first_byte_timeout(
+                &mut conn,
+                request,
+                original_uri.clone(),
+                write_timeout,
+                first_byte_timeout,
+            )
+            .await;
+        let ctx = PooledSendContext {
+            original_uri,
+            host,
+            pool_key: &pool_key,
+            coalesced,
+            allow_h3_version_fallback,
+            replay_policy,
+            timeouts,
+            first_byte_timeout,
+        };
+        match classify_pooled_send_result(
+            &self.core,
+            &mut conn,
+            send_result,
+            saved_request,
+            budget,
+            &ctx,
+        )? {
+            PooledSendDecision::Response(resp) => {
+                M::observe_h3_response(&self.core, &pool_key, h3_advertised, resp.status());
+                if let Some(owner) = auto_h1_owner
+                    && conn.key.as_ref() == Some(owner)
+                {
+                    pool_key = owner.clone();
+                }
+                Ok(PooledDispatchStep::Outcome(DispatchOutcome::Response(
+                    self.finish_response(pool_key, conn, resp, &req_method, req_body_empty)
+                        .await,
+                )))
+            }
+            PooledSendDecision::Retry(prepared) => Ok(PooledDispatchStep::Outcome(
+                DispatchOutcome::Retry(prepared),
+            )),
+            PooledSendDecision::RecoverH2(h2_recovery) => Ok(PooledDispatchStep::Outcome(
+                DispatchOutcome::RecoverH2(h2_recovery),
+            )),
+            PooledSendDecision::ContinueFresh {
+                request: recovered,
+                recovery: next_recovery,
+                clear_h3_alt_svc,
+            } => Ok(PooledDispatchStep::ContinueFresh {
+                pool_key,
+                request: recovered,
+                recovery: next_recovery,
+                clear_h3_alt_svc,
+            }),
+            PooledSendDecision::RebuildAndRetry {
+                saved_request,
+                recovery: next_recovery,
+                return_as_retry,
+                stale_error,
+            } => {
+                drop(conn);
+                observe_transport_retry(&stale_error, budget.reason(), attempt_observer);
+                let rebuilt = self
+                    .rebuild_request(
+                        *saved_request,
+                        replay_body,
+                        original_uri,
+                        attempt_observer,
+                        sign_stale_retries,
+                        next_recovery,
+                    )
+                    .await?;
+                if return_as_retry {
+                    Ok(PooledDispatchStep::Outcome(DispatchOutcome::Retry(rebuilt)))
+                } else {
+                    Ok(PooledDispatchStep::ContinueFresh {
+                        pool_key,
+                        request: rebuilt,
+                        recovery: next_recovery,
+                        clear_h3_alt_svc: false,
+                    })
+                }
+            }
+        }
+    }
+
+    pub(super) async fn establish_direct_or_proxy_tcp(
+        &self,
+        dials: &mut DialCandidates<PooledConnection<M::BoxBody>>,
+        active_reservation: &mut ActiveReservation<M::BoxBody>,
+        context: EstablishTcpContext<'_>,
+    ) -> Result<(PooledConnection<M::BoxBody>, Option<Box<H2cProbeToken>>), AioductError>
+    where
+        M: ProxyMode<R, C>
+            + ConnectProtocolMode<R, M::Stream>
+            + ConnectProtocolMode<R, M::ProxyStream>,
+    {
+        let EstablishTcpContext {
+            direct,
+            proxy_plan,
+            force_addr,
+            pre_resolved_addrs,
+            connection_deadline,
+        } = context;
+        let attempt_observer = direct.observer;
+
+        if let Some(proxy_plan) = proxy_plan {
+            return match proxy_plan {
+                ProxyPlan::AdaptiveH2c(adaptive) => {
+                    let AdaptiveProxyPlan {
+                        h2_plan,
+                        h1_plan,
+                        probe_key,
+                    } = adaptive.as_ref();
+                    let (conn, token) = self
+                        .connect_via_proxy_plan_adaptive_h2c(
+                            dials,
+                            h2_plan,
+                            h1_plan,
+                            force_addr,
+                            probe_key,
+                            attempt_observer,
+                            connection_deadline,
+                        )
+                        .await?;
+                    Ok((conn, token.map(Box::new)))
+                }
+                ProxyPlan::Standard(plan) => {
+                    let conn = self
+                        .connect_via_proxy_plan(
+                            dials,
+                            plan,
+                            force_addr,
+                            H2PeerSettingsRequirement::NotRequired,
+                            attempt_observer,
+                            connection_deadline,
+                        )
+                        .await?;
+                    Ok((conn, None))
+                }
+            };
+        }
+
+        let host = direct.destination.authority().host();
+        let port = direct.destination.effective_port();
+
+        // The initial owner spans DNS, transport and protocol acceptance.
+        // An adaptive fallback creates a separate physical owner below.
+        let connection_observation = self.begin_connection_observation();
+        let establishment = connection_observation
+            .as_ref()
+            .and_then(|owner| owner.establishment_scope());
+        let addrs = if let Some(addr) = force_addr {
+            if let Some(observer) = attempt_observer {
+                observer.acquisition_skipped(
+                    ConnectionAcquisitionPhase::Dns,
+                    PhaseSkipReason::BypassedByConfiguration,
+                );
+            }
+            vec![addr]
+        } else if let Some(resolved) = pre_resolved_addrs {
+            if let Some(establishment) = &establishment {
+                establishment.result(&resolved);
+            }
+            resolved?
+        } else {
+            if let Some(observation) = connection_observation.as_ref() {
+                observation.emit_establishment_phase_started(ConnectionEstablishmentPhase::Dns);
+            }
+            let mut dns_acquisition = attempt_observer
+                .and_then(|observer| observer.acquisition_scope(ConnectionAcquisitionPhase::Dns));
+            let lookup = self.core.resolve_all_authority_on::<R>(
+                host,
+                port,
+                connection_deadline.acquisition_deadline().end,
+            );
+            let resolved = connection_deadline.run::<R, _, _>(lookup).await;
+            if let Some(acquisition) = &mut dns_acquisition {
+                acquisition.result(&resolved);
+            }
+            let addrs = match resolved {
+                Ok(addrs) => addrs,
+                Err(error) => {
+                    if let Some(establishment) = &establishment {
+                        establishment.failed(&error);
+                    }
+                    return Err(error);
+                }
+            };
+            if let Some(observation) = connection_observation.as_ref() {
+                observation.emit_establishment_phase_completed(ConnectionEstablishmentPhase::Dns);
+            }
+            addrs
+        };
+
+        let result = self
+            .ordinary_tcp(
+                direct,
+                dials,
+                active_reservation,
+                connection_deadline,
+                &addrs,
+                connection_observation,
+            )
+            .await;
+        if let Some(establishment) = establishment {
+            establishment.result(&result);
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests;

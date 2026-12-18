@@ -216,7 +216,7 @@ fn sync_h2_conn() -> (
 fn expired_first_byte() -> FirstByte {
     let clock = FirstByte::new(Duration::ZERO);
     let req = make_send_request(Method::GET, "https://example.com/resource");
-    let _prepared = clock.prepare(req, crate::body::box_send_body);
+    let _prepared = clock.prepare_for_mode::<SendMode>(req);
     clock
 }
 

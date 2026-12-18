@@ -160,6 +160,7 @@ impl H2Recovery {
 }
 
 mod h1;
+pub(super) use h1::FinishResponseMode;
 pub(crate) use h1::{H1Body, LocalH1Returns, SendH1Returns};
 
 // A request recovered before serialization can be retried on another protocol.

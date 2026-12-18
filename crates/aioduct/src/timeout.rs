@@ -12,6 +12,39 @@ use pin_project_lite::pin_project;
 mod upload;
 pub(crate) use upload::UploadProgress;
 
+/// Mode-specific body boxing seam for [`FirstByte`] and [`UploadProgress`]
+/// wrappers, keeping `BodyCompletion` and `TrackedUpload` boxing internal to
+/// `timeout`.
+pub(crate) trait TimeoutBodyMode: crate::mode::ExecutionMode {
+    fn box_body_completion(body: BodyCompletion<Self::BoxBody>) -> Self::BoxBody;
+
+    fn box_tracked_upload(body: upload::TrackedUpload<Self::BoxBody>) -> Self::BoxBody;
+}
+
+impl TimeoutBodyMode for crate::mode::SendMode {
+    #[inline]
+    fn box_body_completion(body: BodyCompletion<Self::BoxBody>) -> Self::BoxBody {
+        crate::body::box_send_body(body)
+    }
+
+    #[inline]
+    fn box_tracked_upload(body: upload::TrackedUpload<Self::BoxBody>) -> Self::BoxBody {
+        crate::body::box_send_body(body)
+    }
+}
+
+impl TimeoutBodyMode for crate::mode::LocalMode {
+    #[inline]
+    fn box_body_completion(body: BodyCompletion<Self::BoxBody>) -> Self::BoxBody {
+        Box::pin(body)
+    }
+
+    #[inline]
+    fn box_tracked_upload(body: upload::TrackedUpload<Self::BoxBody>) -> Self::BoxBody {
+        Box::pin(body)
+    }
+}
+
 pin_project! {
     #[project = TimeoutProj]
     pub enum Timeout<F, S> {
@@ -111,7 +144,15 @@ impl FirstByte {
         }
     }
 
-    pub(crate) fn prepare<B: Body>(
+    #[inline]
+    pub(crate) fn prepare_for_mode<M: TimeoutBodyMode>(
+        &self,
+        request: http::Request<M::BoxBody>,
+    ) -> http::Request<M::BoxBody> {
+        self.prepare(request, M::box_body_completion)
+    }
+
+    fn prepare<B: Body>(
         &self,
         request: http::Request<B>,
         wrap: impl FnOnce(BodyCompletion<B>) -> B,
@@ -129,6 +170,11 @@ impl FirstByte {
 
     pub(crate) fn clear(&self) {
         self.active.lock().take();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_active(&self) -> bool {
+        self.active.lock().is_some()
     }
 
     pub(crate) fn deadline(&self) -> Option<Instant> {

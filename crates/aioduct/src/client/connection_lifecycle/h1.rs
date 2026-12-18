@@ -8,14 +8,15 @@ use futures_channel::mpsc;
 use futures_core::Stream;
 use http_body::{Body, Frame, SizeHint};
 
-use super::HttpEngineCore;
 use crate::body::BoxBodySend;
-use crate::client::HttpEngineSend;
-use crate::mode::ExecutionMode;
+use crate::client::HttpEngine;
+use crate::mode::{ExecutionMode, LocalMode, SendMode};
 use crate::pool::{ConnectionPool, PoolKey, PooledConnection};
 use crate::response::{Response, ResponseBody};
-use crate::runtime::RuntimePoll;
 use crate::runtime::task_group::CloseOnDrop;
+use crate::runtime::{RuntimeCompletion, RuntimeLocal, RuntimePoll};
+
+use super::HttpEngineCore;
 
 mod local;
 pub(crate) use local::LocalH1Returns;
@@ -181,7 +182,7 @@ impl<M: ExecutionMode> Body for H1Body<M> {
     }
 }
 
-struct H1Return<B> {
+pub(in crate::client) struct H1Return<B> {
     connection: PooledConnection<B>,
     pool: ConnectionPool<B>,
     after_response: AfterResponse,
@@ -238,7 +239,7 @@ impl<B: 'static> H1Return<B> {
             .map(|group| group.close_on_drop())
     }
 
-    pub(super) fn attach_body<M: ExecutionMode<BoxBody = B>>(
+    fn attach_body<M: ExecutionMode<BoxBody = B>>(
         self,
         response: Response<ResponseBody<M>>,
         deferred: Option<mpsc::UnboundedSender<Self>>,
@@ -327,45 +328,134 @@ impl<B: 'static> HttpEngineCore<B> {
     }
 }
 
-impl<R: RuntimePoll, C, O> HttpEngineSend<R, C, O> {
-    pub(in crate::client) async fn finish_response_send(
-        &self,
-        key: PoolKey,
-        mut conn: PooledConnection<BoxBodySend>,
-        resp: Response,
+/// Mode-specific synchronous hooks for [`HttpEngine::finish_response`].
+pub(in crate::client) trait FinishResponseMode<R: RuntimeCompletion>:
+    ExecutionMode
+{
+    fn ensure_reaper(pool: &ConnectionPool<Self::BoxBody>);
+
+    fn attach_upgrade_handoff(
+        conn: &PooledConnection<Self::BoxBody>,
+        resp: &mut Response<ResponseBody<Self>>,
         method: &http::Method,
-        request_body_empty: bool,
-    ) -> Response {
-        let mut resp = HttpEngineCore::retain_stream_permit(resp, method, &mut conn);
-        if !self.core.no_connection_reuse {
-            self.core.pool.ensure_reaper::<R>();
-        }
+    );
+
+    fn spawn_return_completion(exchange: H1Return<Self::BoxBody>);
+
+    fn h1_return_sender(
+        returns: &Self::H1Returns,
+    ) -> mpsc::UnboundedSender<H1Return<Self::BoxBody>>;
+}
+
+impl<R: RuntimePoll> FinishResponseMode<R> for SendMode {
+    #[inline]
+    fn ensure_reaper(pool: &ConnectionPool<Self::BoxBody>) {
+        pool.ensure_reaper::<R>();
+    }
+
+    #[inline]
+    fn attach_upgrade_handoff(
+        conn: &PooledConnection<Self::BoxBody>,
+        resp: &mut Response<ResponseBody<Self>>,
+        method: &http::Method,
+    ) {
         if conn.is_h1()
-            && HttpEngineCore::<BoxBodySend>::is_handoff(&resp, method)
+            && HttpEngineCore::<Self::BoxBody>::is_handoff(resp, method)
             && let Some(group) = &conn.task_group
         {
-            crate::upgrade::PendingUpgradeSend::attach::<R>(&mut resp, group);
+            crate::upgrade::PendingUpgradeSend::attach::<R>(resp, group);
         }
+    }
+
+    #[inline]
+    fn spawn_return_completion(exchange: H1Return<Self::BoxBody>) {
+        if let Some(pending) = exchange.complete() {
+            R::spawn_send(pending);
+        }
+    }
+
+    #[inline]
+    fn h1_return_sender(
+        returns: &Self::H1Returns,
+    ) -> mpsc::UnboundedSender<H1Return<Self::BoxBody>> {
+        returns.sender::<R>()
+    }
+}
+
+impl<R: RuntimeLocal> FinishResponseMode<R> for LocalMode {
+    #[inline]
+    fn ensure_reaper(pool: &ConnectionPool<Self::BoxBody>) {
+        pool.ensure_reaper_local::<R>();
+    }
+
+    #[inline]
+    fn attach_upgrade_handoff(
+        conn: &PooledConnection<Self::BoxBody>,
+        resp: &mut Response<ResponseBody<Self>>,
+        method: &http::Method,
+    ) {
+        if let Some(handoff) = &conn.local_h1_handoff
+            && let Some(upgrade) =
+                handoff.finish_headers(HttpEngineCore::<Self::BoxBody>::is_handoff(resp, method))
+            && let Some(group) = &conn.task_group
+        {
+            upgrade.attach(resp, group);
+        }
+    }
+
+    #[inline]
+    fn spawn_return_completion(exchange: H1Return<Self::BoxBody>) {
+        if let Some(wait) = exchange.complete() {
+            R::spawn_local(wait);
+        }
+    }
+
+    #[inline]
+    fn h1_return_sender(
+        returns: &Self::H1Returns,
+    ) -> mpsc::UnboundedSender<H1Return<Self::BoxBody>> {
+        returns.sender::<R>()
+    }
+}
+
+impl<R: RuntimeCompletion, C, O, M: ExecutionMode> HttpEngine<R, C, O, M> {
+    pub(in crate::client) async fn finish_response(
+        &self,
+        key: PoolKey,
+        mut conn: PooledConnection<M::BoxBody>,
+        resp: Response<ResponseBody<M>>,
+        method: &http::Method,
+        request_body_empty: bool,
+    ) -> Response<ResponseBody<M>>
+    where
+        M: FinishResponseMode<R>,
+    {
+        let mut resp = HttpEngineCore::retain_stream_permit(resp, method, &mut conn);
+        if !self.core.no_connection_reuse {
+            M::ensure_reaper(&self.core.pool);
+        }
+        M::attach_upgrade_handoff(&conn, &mut resp, method);
         let Some(exchange) = self.core.response_return(key, conn, &resp, method) else {
             return resp;
         };
         if resp.body_mut().is_end_stream() {
-            if let Some(pending) = exchange.complete() {
-                if request_body_empty {
+            if request_body_empty {
+                if let Some(pending) = exchange.complete() {
                     pending.await;
-                } else {
-                    R::spawn_send(pending);
                 }
+            } else {
+                M::spawn_return_completion(exchange);
             }
             return resp;
         }
-        // Polling or dropping a Send response can happen outside this runtime.
-        // Arrange a return path now only when the upload/driver may still
-        // need polling after the response has ended.
+        // Polling or dropping a response can happen outside this runtime in
+        // `SendMode`, or while an upload is still draining. Arrange a return
+        // path now only when the upload/driver may still need polling after
+        // the response has ended.
         let deferred = if exchange.ready_to_finish() {
             None
         } else {
-            Some(self.h1_returns.sender::<R>())
+            Some(M::h1_return_sender(&self.h1_returns))
         };
         exchange.attach_body(resp, deferred, request_body_empty)
     }

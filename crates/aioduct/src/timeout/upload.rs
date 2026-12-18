@@ -16,6 +16,8 @@ use crate::error::AioductError;
 use crate::runtime::RuntimeCompletion;
 use crate::runtime::time::DeadlineSleep;
 
+use super::TimeoutBodyMode;
+
 #[derive(Clone, Copy)]
 enum Progress {
     Uploading(Instant),
@@ -34,7 +36,16 @@ pub(crate) struct UploadProgress {
 }
 
 impl UploadProgress {
-    pub(crate) fn prepare<R: RuntimeCompletion, B: Body>(
+    #[inline]
+    pub(crate) fn prepare_for_mode<R: RuntimeCompletion, M: TimeoutBodyMode>(
+        request: http::Request<M::BoxBody>,
+        version: http::Version,
+        timeout: Option<Duration>,
+    ) -> (http::Request<M::BoxBody>, Option<Arc<Self>>) {
+        Self::prepare::<R, _>(request, version, timeout, M::box_tracked_upload)
+    }
+
+    fn prepare<R: RuntimeCompletion, B: Body>(
         mut request: http::Request<B>,
         version: http::Version,
         timeout: Option<Duration>,
