@@ -17,7 +17,7 @@ use crate::runtime::Resolve;
 #[cfg(feature = "rustls")]
 use crate::tls::TlsVersion;
 
-use super::builder::HttpEngineBuilder;
+use super::HttpEngineBuilder;
 
 impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     /// Set a base URL that relative request URLs resolve against.

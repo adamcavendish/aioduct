@@ -1066,7 +1066,7 @@ pub(crate) mod sealed {
         fn build_engine(
             builder: crate::client::HttpEngineBuilder<R, C, O, Self>,
         ) -> Result<crate::client::HttpEngine<R, C, O, Self>, AioductError> {
-            builder.build_send_inner()
+            builder.build_inner()
         }
 
         #[inline]
@@ -1093,7 +1093,7 @@ pub(crate) mod sealed {
         fn build_engine(
             builder: crate::client::HttpEngineBuilder<R, C, O, Self>,
         ) -> Result<crate::client::HttpEngine<R, C, O, Self>, AioductError> {
-            builder.build_local_inner()
+            builder.build_inner()
         }
 
         #[inline]
