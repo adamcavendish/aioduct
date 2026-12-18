@@ -207,6 +207,11 @@ settings. The first eligible request starts discovery. Clones and blocking
 wrappers share the policy and results. Built-in native resolvers support
 discovery. A custom resolver must implement [`resolve_endpoints`](#endpoint-discovery-for-native-resolvers).
 
+To detect background DNS failures while requests still succeed, subscribe to
+[endpoint events](connection_pool.md#monitoring-endpoint-health) once on the
+client's `Observer`. Managed origins come from the requests automatically.
+The native transport owns these events. WASI guests leave discovery to the host.
+
 The pool selects an eligible address with the fewest outstanding requests,
 rotating among ties. For example, while one backend streams an SSE response,
 short requests can use a less busy backend. See [pool limits and endpoint

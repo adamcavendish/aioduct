@@ -12,8 +12,8 @@ use crate::runtime::endpoint_resolution::evidence::{
     FamilyCoverage, ScopeEvidence, has_address, project_answer,
 };
 use crate::{
-    AddressFamily, AioductError, EndpointAnswer, EndpointFamilies, EndpointOutcome, EndpointScope,
-    EndpointSelection, NoEndpointsReason,
+    AddressFamily, AioductError, EndpointAnswer, EndpointDiscoveryErrorKind, EndpointFamilies,
+    EndpointOutcome, EndpointScope, EndpointSelection, NoEndpointsReason,
 };
 
 /// Stable until the address disappears, even when the resolver reorders it.
@@ -216,6 +216,12 @@ pub(crate) enum Publication {
     Published,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum RefreshStep {
+    Published,
+    Finished { timed_out: bool },
+}
+
 pub(crate) struct RoundResult {
     requested: EndpointFamilies,
     pub(crate) retry: Option<EndpointFamilies>,
@@ -388,6 +394,54 @@ impl Membership {
             round.requested = self.policy;
         }
         Publication::Published
+    }
+
+    // Report only the selected scope. A confirmation can be published
+    // early, but a replacement scope can still supersede a failure. Read
+    // each family's cause before finish folds them into one request error.
+    pub(crate) fn refresh_result(
+        &self,
+        id: RoundId,
+        family: EndpointFamilies,
+        step: RefreshStep,
+    ) -> Option<Result<(), EndpointDiscoveryErrorKind>> {
+        let round = self.round.as_ref()?;
+        if self.id != id {
+            return None;
+        }
+        if round.confirmed.covers(family) {
+            return Some(Ok(()));
+        }
+        let RefreshStep::Finished { timed_out } = step else {
+            return None;
+        };
+        let source = round.scopes.get(round.current.unwrap_or(0));
+        if !round.requested.contains(family)
+            || source.is_some_and(|s| !s.answers.scope.families.contains(family))
+        {
+            return None;
+        }
+        if let Some(answer) = source.and_then(|s| {
+            s.answers
+                .pending
+                .iter()
+                .find(|answer| answer.families.contains(family))
+        }) {
+            return Some(match &answer.outcome {
+                EndpointOutcome::Failed(error) => Err(EndpointDiscoveryErrorKind::classify(error)),
+                // A conflicting or incomplete name-wide denial cannot
+                // establish this family's absence.
+                EndpointOutcome::NxDomain => Err(EndpointDiscoveryErrorKind::Transient),
+                // A cold lookup can buffer a valid empty answer when
+                // another family fails. The service still has no usable view.
+                EndpointOutcome::NoData | EndpointOutcome::Addresses(_) => Ok(()),
+            });
+        }
+        Some(Err(match &round.error {
+            Some(error) => EndpointDiscoveryErrorKind::classify(error),
+            None if timed_out => EndpointDiscoveryErrorKind::Timeout,
+            None => EndpointDiscoveryErrorKind::Transient,
+        }))
     }
 
     pub(crate) fn finish(&mut self, id: RoundId) -> Option<RoundResult> {

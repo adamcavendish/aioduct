@@ -21,6 +21,7 @@ use crate::body::{BoxBodyLocal, BoxBodySend};
 #[cfg(any(test, all(feature = "http3", feature = "rustls")))]
 use crate::endpoint_discovery::membership::Member;
 use crate::endpoint_discovery::membership::{Membership, NextRefresh, RoundId, Schedule};
+use crate::observer::{EndpointEvents, EndpointSink, Observer};
 use crate::pool::{MemberPublisher, PoolKey, PoolOrigin, ProtocolHint};
 use crate::proxy::{ProxyChain, ProxyDispatchRoute, ProxySettings};
 use crate::runtime::executor::Session;
@@ -46,18 +47,21 @@ pub(super) struct Discovery<B, S: AnswerStream> {
     now: fn() -> Instant,
     config: ClientSideLoadBalancingConfig,
     drive: fn(EndpointPlan) -> S,
+    observer: Option<Weak<dyn EndpointSink>>,
     origins: Mutex<HashMap<PoolOrigin, Arc<Origin<B, S>>>>,
 }
 
 impl<B, S: AnswerStream> Discovery<B, S> {
     pub(super) fn new<R: RuntimeCompletion>(
         config: ClientSideLoadBalancingConfig,
+        observer: &Arc<impl Observer>,
         drive: fn(EndpointPlan) -> S,
     ) -> Self {
         Self {
             now: R::now,
             config,
             drive,
+            observer: EndpointEvents::subscribe(observer),
             origins: Mutex::default(),
         }
     }
@@ -73,7 +77,10 @@ impl<B, S: AnswerStream> Discovery<B, S> {
         }
         let origin = Arc::new(Origin {
             now: self.now,
-            publisher: core.pool.member_publisher(key),
+            publisher: core
+                .pool
+                .member_publisher(key)
+                .observe(self.observer.as_ref()),
             config: self.config.clone(),
             family: core.address_family,
             proxy: core.proxy.clone(),
@@ -84,6 +91,7 @@ impl<B, S: AnswerStream> Discovery<B, S> {
             state: Mutex::new(State {
                 table: Membership::new(core.address_family, core.local_address)?,
                 schedule: Schedule::default(),
+                failures: [None; 2],
                 active: 0,
                 drivers: Vec::new(),
                 lookup: None,
@@ -131,6 +139,7 @@ struct Origin<B, S: AnswerStream> {
 struct State<B, S: AnswerStream> {
     table: Membership,
     schedule: Schedule,
+    failures: [Option<EndpointDiscoveryErrorKind>; 2],
     active: usize,
     drivers: Vec<Session>,
     lookup: Option<Lookup<B, S>>,

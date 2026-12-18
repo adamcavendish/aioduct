@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use super::h2_exchange::ExchangeUnavailable;
 use super::{IdleConnection, PoolKey, PoolOrigin, ProxyRoute};
+use crate::observer::EndpointNotification;
 use crate::runtime::task_group::TaskGroup;
 use crate::runtime::transport::{DialTicket, DisposalReceipt};
 
@@ -336,6 +337,7 @@ struct CacheReturn<T> {
 }
 
 struct EffectsInner<T> {
+    endpoint_events: Vec<EndpointNotification>,
     #[cfg(feature = "rustls")]
     alias_checks: Vec<aliases::Check<T>>,
     cache: Vec<CacheReturn<T>>,
@@ -353,6 +355,7 @@ impl<T> Default for EffectsInner<T> {
         Self {
             #[cfg(feature = "rustls")]
             alias_checks: Vec::new(),
+            endpoint_events: Vec::new(),
             cache: Vec::new(),
             close: Vec::new(),
             dispose: Vec::new(),
@@ -506,6 +509,9 @@ impl<T> Effects<T> {
         }
         for waker in inner.wake {
             waker.wake();
+        }
+        for notification in inner.endpoint_events {
+            notification.deliver();
         }
     }
 }
@@ -1774,7 +1780,7 @@ impl<T> Acquire<T> {
                             }
                             _ => waiter.h1_peer,
                         };
-                        Poll::Ready(Ok(state.claim(&self.pool, assignment, peer)))
+                        Poll::Ready(Ok(state.claim(&self.pool, assignment, peer, effects)))
                     } else if waiter.assignment.is_none()
                         && !joining
                         && (!self.queue || (waiter.reuse && at_h1_cap))
@@ -1808,7 +1814,7 @@ impl<T> Acquire<T> {
                 state
                     .members
                     .advance(&self.key, self.balance.as_ref(), self.member);
-                Poll::Ready(Ok(state.claim(&self.pool, assignment, None)))
+                Poll::Ready(Ok(state.claim(&self.pool, assignment, None, effects)))
             } else if joining && !self.join_recovery {
                 Poll::Ready(Err(AcquireError::Isolated))
             } else if self.queue
@@ -1901,35 +1907,39 @@ impl<T> State<T> {
         pool: &Weak<Mutex<State<T>>>,
         assignment: Assignment<T>,
         h1_peer: Option<SocketAddr>,
+        effects: &mut Effects<T>,
     ) -> Acquired<T> {
-        if let Assignment::Stream(id, stream) = assignment {
-            return Acquired::Stream(stream, self.physical[&id].lookup.clone());
-        }
         let id = assignment.id();
-        self.physical
+        let record = self
+            .physical
             .get_mut(&id)
-            .unwrap_or_else(|| unreachable!("assignment must reference a physical record"))
-            .assignee = None;
+            .unwrap_or_else(|| unreachable!("assignment must reference a physical record"));
+        if !matches!(assignment, Assignment::Dial(_))
+            && let Some(member) = record.member
+        {
+            self.members
+                .claimed(&record.lookup, member, self.now, effects);
+        }
+        if !matches!(assignment, Assignment::Stream(..)) {
+            record.assignee = None;
+        }
         match assignment {
-            Assignment::Stream(..) => unreachable!("handled above"),
+            Assignment::Stream(_, stream) => Acquired::Stream(stream, record.lookup.clone()),
             Assignment::Dial(_) => Acquired::Dial(Reservation {
-                recovery: self.physical[&id].member.and_then(|member| {
-                    let key = &self.physical[&id].lookup;
-                    (self.members.eligibility(key, member, self.now())
+                recovery: record.member.and_then(|member| {
+                    (self
+                        .members
+                        .eligibility(&record.lookup, member, (self.now)())
                         == Eligibility::Recovering(id))
                     .then_some(id)
                 }),
-                member: self.physical[&id].member,
+                member: record.member,
                 h1_peer,
                 pool: pool.clone(),
                 id,
                 armed: true,
             }),
             Assignment::Reuse(_) => {
-                let record = self
-                    .physical
-                    .get_mut(&id)
-                    .unwrap_or_else(|| unreachable!("assignment must reference a physical record"));
                 record.phase = if self.native.is_some() {
                     Phase::Attached
                 } else {

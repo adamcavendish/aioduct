@@ -17,7 +17,9 @@ use tokio::select;
 use tokio::sync::mpsc;
 use tokio::time::advance;
 
+use super::observation::Trace;
 use super::policy;
+use aioduct::{EndpointEventKind, EndpointIsolationReason, TransportKind};
 
 struct Outage {
     initial: [SocketAddr; 2],
@@ -84,10 +86,12 @@ async fn tokio_ten_requests_share_one_recovery_while_dns_keeps_returning_servfai
     let available = Arc::new(OnceLock::new());
     let lookups = Arc::new(AtomicUsize::new(0));
     let (tx, mut attempts) = mpsc::unbounded_channel();
+    let trace = Trace::default();
     let client = Client::builder_with_connector(RecoveringConnector {
         available: available.clone(),
         attempts: tx,
     })
+    .observer(trace.clone())
     .resolver(Outage {
         initial,
         lookups: lookups.clone(),
@@ -140,6 +144,33 @@ async fn tokio_ten_requests_share_one_recovery_while_dns_keeps_returning_servfai
     assert_eq!(client.pool_stats().waiters, 0);
     assert_eq!(peer_a.connections() + peer_b.connections(), 1);
     assert_eq!(peer_a.requests() + peer_b.requests(), 10);
+    let changes = trace.endpoints("http://jobs.test:80");
+    let isolated: Vec<_> = changes
+        .iter()
+        .filter_map(|event| match *event {
+            EndpointEventKind::Isolated {
+                endpoint,
+                transport: TransportKind::Tcp,
+                reason: EndpointIsolationReason::Transport,
+            } => Some(endpoint),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(isolated.len(), 2);
+    assert_eq!(isolated[0].address, first);
+    assert_ne!(isolated[1].address, first);
+    let recovered: Vec<_> = changes
+        .iter()
+        .filter(|event| matches!(event, EndpointEventKind::Recovered { .. }))
+        .copied()
+        .collect();
+    assert_eq!(
+        recovered,
+        [EndpointEventKind::Recovered {
+            endpoint: isolated[0],
+            transport: TransportKind::Tcp
+        }]
+    );
 }
 
 #[tokio::test(start_paused = true)]

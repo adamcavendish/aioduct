@@ -116,6 +116,7 @@ impl View {
         }
         Self {
             permits,
+            observation: None,
             after: previous.and_then(|view| view.after),
         }
     }

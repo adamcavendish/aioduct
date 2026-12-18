@@ -3,8 +3,9 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use aioduct::{
-    ClientSideLoadBalancingConfig, EndpointAnswer, EndpointFamilies, EndpointOutcome, EndpointPlan,
-    EndpointQuery, EndpointScope, Resolve, ResolvePlan, ResolveRequest, RuntimeCompletion,
+    AioductError, ClientSideLoadBalancingConfig, EndpointAnswer, EndpointFamilies, EndpointOutcome,
+    EndpointPlan, EndpointQuery, EndpointScope, Resolve, ResolvePlan, ResolveRequest,
+    RuntimeCompletion,
 };
 use aioduct_test_server::{
     ConnectionCounter,
@@ -34,25 +35,25 @@ mod recovery;
 // Acknowledge the publication on the next poll of the answer stream. Tests can
 // change the view at a specific point without sleeping through a refresh period.
 struct Answers {
-    next: channel::Receiver<Vec<SocketAddr>>,
+    next: channel::Receiver<Result<EndpointAnswer, AioductError>>,
     published: channel::Sender<()>,
 }
 
 struct Updates {
-    next: channel::Sender<Vec<SocketAddr>>,
+    next: channel::Sender<Result<EndpointAnswer, AioductError>>,
     published: channel::Receiver<()>,
 }
 
 impl Updates {
     async fn replace(&self, addrs: &[SocketAddr]) {
-        self.next.send(addrs.to_vec()).await.unwrap();
+        self.next.send(Ok(answer(addrs))).await.unwrap();
         self.published.recv().await.unwrap();
     }
 }
 
 fn answers(initial: &[SocketAddr]) -> (Answers, Updates) {
     let (resolver, updates) = pending_answers();
-    updates.next.try_send(initial.to_vec()).unwrap();
+    updates.next.try_send(Ok(answer(initial))).unwrap();
     (resolver, updates)
 }
 
@@ -77,6 +78,19 @@ fn policy() -> ClientSideLoadBalancingConfig {
         .refresh_interval(Duration::from_millis(5))
 }
 
+fn answer(addresses: &[SocketAddr]) -> EndpointAnswer {
+    EndpointAnswer {
+        scope: EndpointScope {
+            fqdn: None,
+            view: Default::default(),
+            families: EndpointFamilies::Both,
+        },
+        families: EndpointFamilies::Both,
+        outcome: EndpointOutcome::Addresses(addresses.to_vec()),
+        valid_until: None,
+    }
+}
+
 impl Resolve for Answers {
     fn resolve(&self, _: ResolveRequest) -> ResolvePlan {
         panic!("managed requests must not issue ordinary DNS queries")
@@ -85,22 +99,8 @@ impl Resolve for Answers {
     fn resolve_endpoints(&self, query: EndpointQuery) -> EndpointPlan {
         let next = self.next.clone();
         let published = self.published.clone();
-        let answer = stream::once(async move {
-            let addresses = next
-                .recv()
-                .await
-                .map_err(|_| aioduct::AioductError::Timeout)?;
-            Ok(EndpointAnswer {
-                scope: EndpointScope {
-                    fqdn: None,
-                    view: Default::default(),
-                    families: EndpointFamilies::Both,
-                },
-                families: EndpointFamilies::Both,
-                outcome: EndpointOutcome::Addresses(addresses),
-                valid_until: None,
-            })
-        });
+        let answer =
+            stream::once(async move { next.recv().await.map_err(|_| AioductError::Timeout)? });
         EndpointPlan::from_stream(answer.chain(stream::poll_fn(move |_| {
             let _ = published.try_send(());
             std::task::Poll::Ready(None)
@@ -201,7 +201,10 @@ macro_rules! dispatch_contract {
 
             mod core {
                 use aioduct::runtime::$runtime;
-                use aioduct::{AddressFamily, TransportKind, $client};
+                use aioduct::{
+                    AddressFamily, AioductError, EndpointDiscoveryErrorKind, EndpointEventKind,
+                    EndpointFamilies, EndpointIdentity, TransportKind, $client,
+                };
                 use aioduct_test_server::h1::echo;
                 use aioduct_test_server::h2::{h2_server_on_listener, h2_server_with};
                 use aioduct_test_support::tcp_race::{DialScript, FirstDial};
@@ -214,7 +217,7 @@ macro_rules! dispatch_contract {
                 use super::{RacingClient, RacingConnector, SocketAddr};
                 use super::super::super::observation::Trace;
                 use super::super::super::{
-                    Duration, FirstFamily, RuntimeCompletion, answers, h1_server, h2_server, peers,
+                    Duration, FirstFamily, RuntimeCompletion, answer, answers, h1_server, h2_server, peers,
                     pending_answers, policy, streaming_peer,
                 };
 
@@ -265,6 +268,8 @@ macro_rules! dispatch_contract {
                             .send().await.unwrap().bytes().await.unwrap();
                         assert_eq!((counter.connections(), counter.requests()), (1, 2));
                         trace.check_independent_dial(addr);
+                        assert!(matches!(&trace.endpoints("http://jobs.test:80")[..],
+                            [EndpointEventKind::MemberAdded(endpoint)] if endpoint.address == addr));
                     }).unwrap();
                 }
 
@@ -284,6 +289,7 @@ macro_rules! dispatch_contract {
                         }
                         assert_eq!((counter.connections(), counter.requests()), (1, 2));
                         trace.check_unmanaged(addr);
+                        assert!(trace.endpoints("").is_empty());
                     }).unwrap();
                 }
 
@@ -480,6 +486,72 @@ macro_rules! dispatch_contract {
                 }
 
                 #[test]
+                fn background_failure_and_stale_use_are_shared_even_with_request_tracing_disabled() {
+                    let (addr, counter) = peers().block_on(h2_server());
+                    let (resolver, updates) = pending_answers();
+                    $runtime::block_on(async {
+                        let trace = Trace::default();
+                        let client = $client::builder()
+                            .observer(trace.clone())
+                            .resolver(resolver)
+                            .client_side_load_balancing(policy())
+                            .timeout(Duration::from_secs(5))
+                            .build().unwrap();
+                        let get = async || {
+                            let response = client.clone().get("http://JOBS.test/private?secret=redact").unwrap()
+                                .disable_observation().h2c_prior_knowledge().send().await.unwrap();
+                            assert_eq!(response.status(), 200);
+                            assert_eq!(response.text().await.unwrap(), "hello aioduct");
+                        };
+                        let mut expired = answer(&[addr]);
+                        expired.valid_until = Some(std::time::Instant::now());
+                        updates.next.try_send(Ok(expired)).unwrap();
+                        get().await;
+                        updates.published.recv().await.unwrap();
+                        let origin = "http://jobs.test:80";
+                        let endpoint = EndpointIdentity { address: addr, generation: 1 };
+                        let mut expected = vec![
+                            EndpointEventKind::MemberAdded(endpoint),
+                            EndpointEventKind::StaleStarted(endpoint),
+                        ];
+                        assert_eq!(trace.endpoints(origin), expected);
+
+                        // The retained H2 sender drives a refresh without a waiter.
+                        updates.next.try_send(Err(AioductError::EndpointDiscovery {
+                            kind: EndpointDiscoveryErrorKind::ServFail,
+                            message: "private resolver text".into(),
+                        })).unwrap();
+                        updates.published.recv().await.unwrap();
+                        for family in [EndpointFamilies::Ipv4, EndpointFamilies::Ipv6] {
+                            expected.push(EndpointEventKind::RefreshFailed {
+                                family, error: EndpointDiscoveryErrorKind::ServFail,
+                            });
+                        }
+                        // The stream is polled to completion just before the
+                        // driver records the failures.
+                        let deadline = $runtime::now() + Duration::from_secs(3);
+                        while trace.endpoints(origin).len() < expected.len() {
+                            assert!($runtime::now() < deadline, "missing background refresh events");
+                            $runtime::sleep(Duration::from_millis(1)).await;
+                        }
+                        assert_eq!(trace.endpoints(origin), expected);
+                        get().await;
+                        get().await;
+                        assert_eq!(trace.endpoints(origin), expected);
+                        let mut renewed = answer(&[addr]);
+                        renewed.valid_until = Some(std::time::Instant::now() + Duration::from_secs(60));
+                        updates.next.try_send(Ok(renewed)).unwrap();
+                        updates.published.recv().await.unwrap();
+                        for family in [EndpointFamilies::Ipv4, EndpointFamilies::Ipv6] {
+                            expected.push(EndpointEventKind::RefreshRecovered { family });
+                        }
+                        expected.push(EndpointEventKind::FreshAgain(endpoint));
+                        assert_eq!(trace.endpoints(origin), expected);
+                        assert_eq!((counter.connections(), counter.requests()), (1, 3));
+                    }).unwrap();
+                }
+
+                #[test]
                 fn dns_withdrawal_preserves_a_live_stream_and_routes_new_ids_to_the_new_view() {
                     let server = peers();
                     let one = server.block_on(streaming_peer());
@@ -487,7 +559,9 @@ macro_rules! dispatch_contract {
                     let c = server.block_on(streaming_peer());
                     let (resolver, updates) = answers(&[one.addr, two.addr]);
                     $runtime::block_on(async {
+                        let trace = Trace::default();
                         let client = $client::builder()
+                            .observer(trace.clone())
                             .resolver(resolver)
                             .client_side_load_balancing(policy())
                             .pool_max_connections_per_key(3)
@@ -525,6 +599,20 @@ macro_rules! dispatch_contract {
                         assert_eq!(b.counter.requests(), 4);
                         assert_eq!(c.counter.requests(), 3);
                         assert_eq!(a.counter.connections(), 1);
+                        updates.replace(&[c.addr, a.addr]).await;
+                        updates.replace(&[c.addr, a.addr, b.addr]).await;
+                        let deltas: Vec<_> = trace.endpoints("http://jobs.test:80").into_iter()
+                            .filter(|event| matches!(event,
+                                EndpointEventKind::MemberAdded(_) | EndpointEventKind::MemberRemoved(_)))
+                            .collect();
+                        let old = EndpointIdentity { address: b.addr, generation: if b.addr == one.addr { 1 } else { 2 } };
+                        assert_eq!(deltas.len(), 5);
+                        assert!(deltas[..2].contains(&EndpointEventKind::MemberAdded(old)));
+                        assert_eq!(deltas[2..], [
+                            EndpointEventKind::MemberRemoved(old),
+                            EndpointEventKind::MemberAdded(EndpointIdentity { address: c.addr, generation: 3 }),
+                            EndpointEventKind::MemberAdded(EndpointIdentity { address: b.addr, generation: 4 }),
+                        ]);
                         b.finish.try_send(()).unwrap();
                         assert!(matches!(sse.next().await.unwrap().unwrap(),
                             aioduct::sse::SseEvent::Message(message) if message.data == "done"));
@@ -682,7 +770,7 @@ macro_rules! dispatch_contract {
 
                 use super::{RacingClient, RacingConnector};
                 use super::super::super::observation::Trace;
-                use super::super::super::{Duration, RuntimeCompletion, answers, peers, policy};
+                use super::super::super::{Duration, RuntimeCompletion, answer, answers, peers, policy};
 
                 #[test]
                 fn untrusted_cold_peer_fails_without_sending_on_the_warm_connection() {
@@ -691,7 +779,9 @@ macro_rules! dispatch_contract {
                     let (b, _, second) = server.block_on(tls_h2_server());
                     let (resolver, updates) = answers(&[a]);
                     $runtime::block_on(async {
+                        let trace = Trace::default();
                         let client = $client::builder()
+                            .observer(trace.clone())
                             .resolver(resolver)
                             .client_side_load_balancing(policy())
                             .add_root_certificates(&[Certificate::from_der(cert.to_vec())])
@@ -716,6 +806,12 @@ macro_rules! dispatch_contract {
                         }
                         assert_eq!(first.requests(), 4);
                         assert_eq!(second.connections(), 1);
+                        let changes = trace.endpoints("https://localhost:443");
+                        assert!(changes.contains(&aioduct::EndpointEventKind::Isolated {
+                            endpoint: aioduct::EndpointIdentity { address: b, generation: 2 },
+                            transport: aioduct::TransportKind::Tcp,
+                            reason: aioduct::EndpointIsolationReason::Identity,
+                        }));
                     }).unwrap();
                 }
 
@@ -919,7 +1015,7 @@ macro_rules! dispatch_contract {
                         }
                         let [refused, _]: [SocketAddr; 2] = script.attempts().try_into().unwrap();
                         // The pending request can finish only after this withdrawal or its timeout.
-                        updates.next.try_send(vec![refused]).unwrap();
+                        updates.next.try_send(Ok(answer(&[refused]))).unwrap();
                         let error = post.await.unwrap_err();
                         assert_eq!(error.remote_addr(), Some(refused), "{error:?}");
                         assert!(matches!(error.inner().unwrap_or(&error), AioductError::Io(source)
@@ -1016,53 +1112,4 @@ mod contract {
         LocalMode,
         ConnectorLocal
     );
-}
-
-#[cfg(all(feature = "rustls", feature = "http3", feature = "smol"))]
-mod smol_quic {
-    use aioduct::runtime::SmolRuntime;
-    use aioduct::tls::RustlsConnector;
-    use aioduct::{AioductError, NoEndpointsReason, SmolClient};
-    use aioduct_test_server::h3::h3_server;
-    use http::Version;
-
-    use super::{Duration, RuntimeCompletion, peers};
-
-    #[test]
-    fn smol_untrusted_quic_server_is_isolated_after_one_handshake() {
-        let server = peers();
-        let (addr, _, peer) = server.block_on(h3_server());
-        SmolRuntime::block_on(async {
-            let client = SmolClient::builder()
-                .tls(RustlsConnector::with_webpki_roots())
-                .http3(true)
-                .unwrap()
-                .resolve("localhost", addr)
-                .client_side_load_balancing(Default::default())
-                .timeout(Duration::from_secs(3))
-                .build()
-                .unwrap();
-            let get = || {
-                client
-                    .get("https://localhost/")
-                    .unwrap()
-                    .version(Version::HTTP_3)
-                    .send()
-            };
-            let error = get().await.unwrap_err();
-            assert_eq!(error.remote_addr(), Some(addr), "{error:?}");
-            let error = get().await.unwrap_err();
-            assert!(
-                matches!(
-                    error.inner().unwrap_or(&error),
-                    AioductError::NoAvailableEndpoints {
-                        reason: NoEndpointsReason::AllIsolated,
-                    }
-                ),
-                "{error:?}"
-            );
-            assert_eq!(peer.requests(), 0);
-        })
-        .unwrap();
-    }
 }

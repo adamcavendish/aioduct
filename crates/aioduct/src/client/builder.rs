@@ -338,7 +338,9 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
         Ok(connector)
     }
 
-    /// Replace the request-level observer used by subsequently built clients.
+    /// Replace the observer used by subsequently built clients. Native clients
+    /// with client-side load balancing also consult [`crate::Observer::endpoint_interest`]
+    /// once at build time.
     ///
     /// The observer type is selected at the builder boundary. It is not
     /// propagated into responses, body streams, SSE streams, or upgrades.

@@ -233,6 +233,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineBuilder<R, C, O, S
             None
         };
 
+        let observer = Arc::new(self.observer);
         let accept_encoding_header = self.accept_encoding.header_value();
         let (default_headers, default_headers_with_accept_encoding, default_headers_has_framing) =
             precompute_default_headers(self.default_headers, accept_encoding_header.as_ref());
@@ -298,14 +299,14 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineBuilder<R, C, O, S
             discovery: self
                 .client_side_load_balancing
                 .map(|config| {
-                    Discovery::new::<R>(config, |plan: EndpointPlan| {
+                    Discovery::new::<R>(config, &observer, |plan: EndpointPlan| {
                         Box::pin(plan.drive::<R>()) as EndpointAnswers
                     })
                 })
                 .map(Arc::new),
             h1_returns: Default::default(),
             connector: self.connector,
-            observer: Arc::new(self.observer),
+            observer,
             #[cfg(feature = "tower")]
             tower_connector: self.tower_connector,
             _phantom: PhantomData,
@@ -377,6 +378,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer>
         #[cfg(feature = "rustls")]
         let tls = self.build_tls()?;
 
+        let observer = Arc::new(self.observer);
         let accept_encoding_header = self.accept_encoding.header_value();
         let (default_headers, default_headers_with_accept_encoding, default_headers_has_framing) =
             precompute_default_headers(self.default_headers, accept_encoding_header.as_ref());
@@ -384,7 +386,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer>
         let discovery = self
             .client_side_load_balancing
             .map(|config| {
-                Discovery::new::<R>(config, |plan: EndpointPlan| {
+                Discovery::new::<R>(config, &observer, |plan: EndpointPlan| {
                     Box::pin(plan.drive::<R>()) as LocalEndpointAnswers
                 })
             })
@@ -453,7 +455,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer>
             discovery,
             h1_returns: Default::default(),
             connector: self.connector,
-            observer: Arc::new(self.observer),
+            observer,
             #[cfg(feature = "tower")]
             tower_connector: self.tower_connector,
             _phantom: PhantomData,

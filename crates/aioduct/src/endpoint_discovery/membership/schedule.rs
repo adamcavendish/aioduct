@@ -34,11 +34,25 @@ impl Membership {
         &'a self,
         config: &ClientSideLoadBalancingConfig,
     ) -> impl Iterator<Item = (&'a Member, Option<Instant>)> + use<'a> {
-        let cutoff = |answer: Confirmation| {
-            config
-                .max_stale
-                .and_then(|max| answer.due(config)?.checked_add(max))
-        };
+        self.deadlines(config, config.max_stale)
+    }
+
+    /// The soft expiry is independent of the optional hard admission cutoff.
+    pub(crate) fn freshness(
+        &self,
+        config: &ClientSideLoadBalancingConfig,
+    ) -> impl Iterator<Item = Option<Instant>> + '_ {
+        self.deadlines(config, Some(Duration::ZERO))
+            .map(|(_, end)| end)
+    }
+
+    fn deadlines<'a>(
+        &'a self,
+        config: &ClientSideLoadBalancingConfig,
+        grace: Option<Duration>,
+    ) -> impl Iterator<Item = (&'a Member, Option<Instant>)> + use<'a> {
+        let cutoff =
+            |answer: Confirmation| grace.and_then(|max| answer.due(config)?.checked_add(max));
         let v4 = self.view.ipv4.map(cutoff);
         let v6 = self.view.ipv6.map(cutoff);
         self.members().iter().filter_map(move |member| {

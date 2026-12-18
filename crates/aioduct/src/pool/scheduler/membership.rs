@@ -3,6 +3,7 @@
 
 mod balance;
 mod isolation;
+mod observation;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -16,18 +17,19 @@ use http::uri::Scheme;
 use super::{
     Acquire, AcquireError, CapacityKey, Effects, HttpUse, Phase, Scheduler, State, WaiterId,
 };
-use crate::AddressFamily;
-use crate::endpoint_discovery::membership::Member;
-use crate::observer::{EndpointIdentity, TransportKind};
+use crate::endpoint_discovery::membership::{Member, Membership};
+use crate::observer::{EndpointEvents, EndpointIdentity, EndpointSink, TransportKind};
 use crate::pool::{
     ConnectionPool, PoolInner, PoolKey, PoolOrigin, PooledConnection, ProtocolHint, ProxyRoute,
     RetiredIdle,
 };
+use crate::{AddressFamily, ClientSideLoadBalancingConfig};
 pub(super) use balance::Candidates;
 use balance::Slot;
 use isolation::Health;
 pub(in crate::pool) use isolation::Recovery;
 pub(super) use isolation::{Eligibility, Failure, FailureSource};
+use observation::Observation;
 
 /// DNS source families can change while the same transport stays eligible.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -236,9 +238,13 @@ impl Permit {
 #[derive(Default)]
 pub(super) struct PoolMembership {
     by_origin: HashMap<PoolOrigin, View>,
+    // Subscription is fixed at build time. Skip the extra origin lookup
+    // entirely on the unobserved claim path.
+    observing: bool,
 }
 
 struct View {
+    observation: Option<Observation>,
     permits: HashMap<PoolMember, Permit>,
     after: Option<u64>,
 }
@@ -471,6 +477,7 @@ impl<T> State<T> {
 pub(crate) struct MemberPublisher<B> {
     pool: Weak<Mutex<PoolInner<B>>>,
     origin: PoolOrigin,
+    events: Option<Arc<EndpointEvents>>,
 }
 
 impl<B> ConnectionPool<B> {
@@ -478,6 +485,7 @@ impl<B> ConnectionPool<B> {
         MemberPublisher {
             pool: Arc::downgrade(&self.inner),
             origin: origin.clone(),
+            events: None,
         }
     }
 
@@ -494,11 +502,43 @@ impl<B> MemberPublisher<B> {
         &self.origin
     }
 
-    /// Serialize publication with checkout and claim. Run the returned effects
-    /// after releasing the discovery lock, including any final pool drop.
+    pub(crate) fn observe(mut self, sink: Option<&Weak<dyn EndpointSink>>) -> Self {
+        self.events = sink.map(|sink| {
+            let origin = format!("{}://{}", self.origin.scheme, self.origin.authority());
+            Arc::new(EndpointEvents::new(sink.clone(), origin))
+        });
+        self
+    }
+
+    pub(crate) fn events(&self) -> Option<&Arc<EndpointEvents>> {
+        self.events.as_ref()
+    }
+
+    pub(crate) fn publish_view(
+        &self,
+        table: &Membership,
+        config: &ClientSideLoadBalancingConfig,
+    ) -> Publication<B> {
+        let observation = self
+            .events()
+            .map(|events| Observation::new(events, table.freshness(config)));
+        self.publish_inner(table.admissions(config), observation)
+    }
+
+    #[cfg(test)]
     pub(crate) fn publish<'a>(
         &self,
         members: impl Iterator<Item = (&'a Member, Option<Instant>)>,
+    ) -> Publication<B> {
+        self.publish_inner(members, None)
+    }
+
+    /// Serialize publication with checkout and claim. Run the returned effects
+    /// after releasing the discovery lock, including any final pool drop.
+    fn publish_inner<'a>(
+        &self,
+        members: impl Iterator<Item = (&'a Member, Option<Instant>)>,
+        mut observation: Option<Observation>,
     ) -> Publication<B> {
         let mut current = HashMap::with_capacity(members.size_hint().0);
         for (member, until) in members {
@@ -524,6 +564,9 @@ impl<B> MemberPublisher<B> {
             let scheduler = &inner.physical;
             let mut state = scheduler.lock_state();
             let previous = state.members.by_origin.get(origin);
+            if let Some(observation) = &mut observation {
+                observation.renew(previous, &current, state.now(), &mut effects);
+            }
             let unchanged = previous.is_some_and(|view| {
                 view.permits.len() == current.len()
                     && current.iter().all(|(id, new)| {
@@ -532,7 +575,15 @@ impl<B> MemberPublisher<B> {
                         })
                     })
             });
-            if !unchanged && (previous.is_some() || !current.is_empty()) {
+            if unchanged {
+                // A renewal can restore freshness even when max_stale is
+                // unlimited and no admission window changes.
+                if let Some(observation) = observation
+                    && let Some(view) = state.members.by_origin.get_mut(origin)
+                {
+                    view.observation = Some(observation);
+                }
+            } else if previous.is_some() || !current.is_empty() {
                 // Renewing an unchanged set must not scan the transport
                 // registry, touch active streams or disturb idle ordering.
                 let mut withdrawn = false;
@@ -547,7 +598,9 @@ impl<B> MemberPublisher<B> {
                 let previous = if current.is_empty() {
                     state.members.by_origin.remove(origin)
                 } else {
-                    let view = View::renew(current, previous, state.members.by_origin.hasher());
+                    let mut view = View::renew(current, previous, state.members.by_origin.hasher());
+                    state.members.observing |= observation.is_some();
+                    view.observation = observation;
                     state.members.by_origin.insert(origin.clone(), view)
                 };
                 // Later candidates wait outside the FIFO. Re-arm their
