@@ -354,3 +354,10 @@ path = "fuzz_targets/fuzz_happy_eyeballs.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_chunk_download"
+path = "fuzz_targets/fuzz_chunk_download.rs"
+test = false
+doc = false
+bench = false

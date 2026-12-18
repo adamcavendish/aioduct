@@ -1,5 +1,8 @@
 mod driver;
 mod engine;
+#[cfg(feature = "__fuzz")]
+#[doc(hidden)]
+pub(crate) mod fuzz_harness;
 mod parallel;
 mod validator;
 
