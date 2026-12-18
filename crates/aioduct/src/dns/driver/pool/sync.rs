@@ -15,7 +15,7 @@ use std::task::{Context, Poll, Waker};
 
 use parking_lot::Mutex;
 
-use crate::dns::machine::exchange::ExchangeTransportError;
+use crate::dns::DnsError;
 
 static NEXT_SLOT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -130,7 +130,7 @@ pub(super) enum DialOutcome {
     #[cfg(feature = "doh")]
     NegotiatedHttp1,
     /// Connection establishment or handshake failed with `error`.
-    Failed(ExchangeTransportError),
+    Failed(DnsError),
     /// The dial leader was cancelled (for example due to a shorter deadline)
     /// before completing; followers should re-check the pool and elect a new
     /// leader if still needed.

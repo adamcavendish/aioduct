@@ -25,9 +25,9 @@ use parking_lot::Mutex;
 
 use super::sync::{ReplySender, ShutdownSignal, ShutdownSubscription, next_pool_id, reply_channel};
 use super::{ConnReuse, RetryDisposition};
+use crate::dns::DnsError;
 use crate::dns::driver::engine::SleepUntil;
 use crate::dns::driver::transport::{DnsTransport, FramedDnsQuery};
-use crate::dns::machine::exchange::ExchangeTransportError;
 use crate::dns::wire::{TCP_LENGTH_PREFIX_LEN, TcpFrameDecode, decode_tcp_frame};
 
 /// Maximum single DNS TCP/DoT frame size: 2-byte length prefix + 65,535-byte
@@ -49,7 +49,7 @@ const MAX_DRIVER_PASSES: usize = 16;
 pub(super) enum FramedSendOutcome {
     Reply(Vec<u8>),
     Failed {
-        error: ExchangeTransportError,
+        error: DnsError,
         retry: RetryDisposition,
     },
 }
@@ -117,10 +117,9 @@ impl FramedMuxHandle {
     ) -> FramedSendOutcome {
         let frame = query.into_bytes();
         if frame.len() < TCP_LENGTH_PREFIX_LEN + 2 {
+            let actual = frame.len().saturating_sub(TCP_LENGTH_PREFIX_LEN);
             return FramedSendOutcome::Failed {
-                error: ExchangeTransportError::Framing {
-                    message: "DNS TCP/DoT query frame is shorter than 2-byte header ID".to_owned(),
-                },
+                error: DnsError::Framing(crate::dns::DnsFramingKind::QueryFrameTooShort { actual }),
                 retry: RetryDisposition::Terminal,
             };
         }
@@ -169,7 +168,7 @@ impl FramedMuxHandle {
             let mut shared = self.shared.lock();
             if shared.closed || shared.orphaned_in_flight > 0 {
                 return FramedSendOutcome::Failed {
-                    error: ExchangeTransportError::UnexpectedEof,
+                    error: DnsError::UnexpectedEof,
                     retry: RetryDisposition::Retryable,
                 };
             }
@@ -189,7 +188,7 @@ impl FramedMuxHandle {
         match reply_rx.await {
             Some(outcome) => outcome,
             None => FramedSendOutcome::Failed {
-                error: ExchangeTransportError::UnexpectedEof,
+                error: DnsError::UnexpectedEof,
                 retry: RetryDisposition::Retryable,
             },
         }
@@ -276,7 +275,7 @@ where
 
 enum CloseReason {
     Graceful,
-    Error(ExchangeTransportError),
+    Error(DnsError),
 }
 
 impl<S, T, E> FramedMuxDriver<S, T, E>
@@ -517,16 +516,15 @@ where
         true
     }
 
-    fn poll_write_and_flush(
-        &mut self,
-        cx: &mut Context<'_>,
-    ) -> Result<bool, ExchangeTransportError> {
+    fn poll_write_and_flush(&mut self, cx: &mut Context<'_>) -> Result<bool, DnsError> {
         let mut progressed = false;
 
         while self.write_pos < self.write_buf.len() {
             match Pin::new(&mut self.stream).poll_write(cx, &self.write_buf[self.write_pos..]) {
                 Poll::Ready(Ok(0)) => {
-                    return Err(ExchangeTransportError::Io {
+                    return Err(DnsError::Io {
+                        kind: io::ErrorKind::WriteZero,
+                        os_code: None,
                         message: "failed to write complete DNS stream frame".to_owned(),
                     });
                 }
@@ -536,9 +534,7 @@ where
                 }
                 Poll::Ready(Err(err)) if err.kind() == io::ErrorKind::Interrupted => continue,
                 Poll::Ready(Err(err)) => {
-                    return Err(ExchangeTransportError::Io {
-                        message: err.to_string(),
-                    });
+                    return Err(crate::dns::driver::transport::map_io_error(err));
                 }
                 Poll::Pending => return Ok(progressed),
             }
@@ -562,9 +558,7 @@ where
                     }
                     Poll::Ready(Err(err)) if err.kind() == io::ErrorKind::Interrupted => continue,
                     Poll::Ready(Err(err)) => {
-                        return Err(ExchangeTransportError::Io {
-                            message: err.to_string(),
-                        });
+                        return Err(crate::dns::driver::transport::map_io_error(err));
                     }
                     Poll::Pending => break,
                 }
@@ -606,7 +600,7 @@ where
                 if self.in_flight.is_empty() && self.deferred.is_empty() {
                     return ReadOutcome::Close(CloseReason::Graceful);
                 }
-                ReadOutcome::Close(CloseReason::Error(ExchangeTransportError::UnexpectedEof))
+                ReadOutcome::Close(CloseReason::Error(DnsError::UnexpectedEof))
             }
             Poll::Ready(Ok(n)) => {
                 self.read_filled += n;
@@ -619,13 +613,7 @@ where
                 if self.in_flight.is_empty() && self.deferred.is_empty() {
                     return ReadOutcome::Close(CloseReason::Graceful);
                 }
-                let transport_err = if err.kind() == io::ErrorKind::UnexpectedEof {
-                    ExchangeTransportError::UnexpectedEof
-                } else {
-                    ExchangeTransportError::Io {
-                        message: err.to_string(),
-                    }
-                };
+                let transport_err = crate::dns::driver::transport::map_read_error(err);
                 ReadOutcome::Close(CloseReason::Error(transport_err))
             }
             Poll::Pending => ReadOutcome::Pending,
@@ -652,9 +640,9 @@ where
                     }
                 }
                 TcpFrameDecode::InvalidLength => {
-                    return Some(CloseReason::Error(ExchangeTransportError::Framing {
-                        message: "DNS stream response carried zero-length frame".to_owned(),
-                    }));
+                    return Some(CloseReason::Error(DnsError::Framing(
+                        crate::dns::DnsFramingKind::ZeroLengthFrame,
+                    )));
                 }
                 TcpFrameDecode::Incomplete { .. } => return None,
             }
@@ -693,7 +681,7 @@ where
         // Frame either truncated below 2 bytes or carried an unknown Message ID.
         if self.in_flight.len() == 1 {
             // Deliver to the sole in-flight waiter so `ExchangeMachine` reports
-            // the exact `MalformedResponse` / `MismatchedResponse`, then close
+            // the exact `MalformedResponse` / `ResponseMismatch`, then close
             // this desynchronized connection instead of reusing it.
             let slot = self.in_flight.remove(0);
             self.complete_in_flight_slot(&slot);
@@ -701,9 +689,14 @@ where
             return Some(CloseReason::Graceful);
         }
 
-        Some(CloseReason::Error(ExchangeTransportError::Framing {
-            message: "DNS stream delivered unsolicited or mismatched pipelined frame".to_owned(),
-        }))
+        let framing_kind = if pkt.len() < 2 {
+            crate::dns::DnsFramingKind::ResponseFrameTooShort { actual: pkt.len() }
+        } else {
+            crate::dns::DnsFramingKind::UnexpectedMessageId {
+                actual: u16::from_be_bytes([pkt[0], pkt[1]]),
+            }
+        };
+        Some(CloseReason::Error(DnsError::Framing(framing_kind)))
     }
 
     fn close_and_evict(&mut self, reason: CloseReason) {
@@ -726,13 +719,10 @@ where
         }
 
         let terminal_err = match reason {
-            CloseReason::Graceful => ExchangeTransportError::UnexpectedEof,
+            CloseReason::Graceful => DnsError::UnexpectedEof,
             CloseReason::Error(err) => err,
         };
-        let is_close_or_io = matches!(
-            terminal_err,
-            ExchangeTransportError::UnexpectedEof | ExchangeTransportError::Io { .. }
-        );
+        let is_close_or_io = super::is_reused_framed_close(&terminal_err);
         let completed_any = self.completed_replies > 0;
 
         // Queries never written to the wire are always safe to retry on a fresh

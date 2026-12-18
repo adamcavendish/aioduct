@@ -1,4 +1,4 @@
-use super::error::WireError;
+use crate::dns::{DnsError, DnsWireKind};
 
 /// Fixed byte length of a DNS message header (RFC 1035 §4.1.1).
 pub(crate) const HEADER_LEN: usize = 12;
@@ -41,17 +41,21 @@ impl Opcode {
         }
     }
 
-    pub(crate) const fn to_u8(self) -> Result<u8, WireError> {
-        let code = match self {
+    pub(crate) const fn raw_u8(self) -> u8 {
+        match self {
             Self::Query => 0,
             Self::IQuery => 1,
             Self::Status => 2,
             Self::Notify => 4,
             Self::Update => 5,
             Self::Unknown(other) => other,
-        };
+        }
+    }
+
+    pub(crate) fn to_u8(self) -> Result<u8, DnsError> {
+        let code = self.raw_u8();
         if code > MAX_OPCODE {
-            return Err(WireError::InvalidOpcode(code));
+            return Err(DnsError::Wire(DnsWireKind::InvalidOpcode(code)));
         }
         Ok(code)
     }
@@ -102,8 +106,8 @@ impl Rcode {
         Self::from_u16(combined)
     }
 
-    pub(crate) const fn to_u16(self) -> Result<u16, WireError> {
-        let code = match self {
+    pub(crate) const fn raw_u16(self) -> u16 {
+        match self {
             Self::NoError => 0,
             Self::FormErr => 1,
             Self::ServFail => 2,
@@ -117,25 +121,23 @@ impl Rcode {
             Self::NotZone => 10,
             Self::BadVers => 16,
             Self::Unknown(other) => other,
-        };
+        }
+    }
+
+    pub(crate) fn to_u16(self) -> Result<u16, DnsError> {
+        let code = self.raw_u16();
         if code > MAX_EXTENDED_RCODE {
-            return Err(WireError::InvalidRcode(code));
+            return Err(DnsError::Wire(DnsWireKind::InvalidRcode(code)));
         }
         Ok(code)
     }
 
-    pub(crate) const fn low_nibble(self) -> Result<u8, WireError> {
-        match self.to_u16() {
-            Ok(code) => Ok((code & 0x0F) as u8),
-            Err(err) => Err(err),
-        }
+    pub(crate) fn low_nibble(self) -> Result<u8, DnsError> {
+        self.to_u16().map(|code| (code & 0x0F) as u8)
     }
 
-    pub(crate) const fn extended_upper(self) -> Result<u8, WireError> {
-        match self.to_u16() {
-            Ok(code) => Ok((code >> 4) as u8),
-            Err(err) => Err(err),
-        }
+    pub(crate) fn extended_upper(self) -> Result<u8, DnsError> {
+        self.to_u16().map(|code| (code >> 4) as u8)
     }
 }
 
@@ -190,7 +192,7 @@ impl Header {
         nscount: u16,
         arcount: u16,
         out: &mut Vec<u8>,
-    ) -> Result<(), WireError> {
+    ) -> Result<(), DnsError> {
         let opcode_bits = u16::from(self.opcode.to_u8()?);
         let rcode_low = u16::from(self.rcode.low_nibble()?);
         let mut flags = (opcode_bits << FLAG_OPCODE_SHIFT) | rcode_low;
@@ -230,11 +232,11 @@ impl Header {
 }
 
 /// Decode the fixed 12-byte DNS header from the start of `bytes`.
-pub(crate) fn decode_header(bytes: &[u8]) -> Result<Header, WireError> {
+pub(crate) fn decode_header(bytes: &[u8]) -> Result<Header, DnsError> {
     if bytes.len() < HEADER_LEN {
-        return Err(WireError::TruncatedHeader {
+        return Err(DnsError::Wire(DnsWireKind::TruncatedHeader {
             actual: bytes.len(),
-        });
+        }));
     }
 
     let id = read_be_u16(bytes, 0)?;
@@ -266,16 +268,28 @@ pub(crate) fn decode_header(bytes: &[u8]) -> Result<Header, WireError> {
     })
 }
 
-pub(super) fn read_be_u16(bytes: &[u8], offset: usize) -> Result<u16, WireError> {
-    let end = offset.checked_add(2).ok_or(WireError::UnexpectedEof)?;
-    let slice = bytes.get(offset..end).ok_or(WireError::UnexpectedEof)?;
-    let arr: [u8; 2] = slice.try_into().map_err(|_| WireError::UnexpectedEof)?;
+pub(super) fn read_be_u16(bytes: &[u8], offset: usize) -> Result<u16, DnsError> {
+    let end = offset
+        .checked_add(2)
+        .ok_or(DnsError::Wire(DnsWireKind::UnexpectedEof))?;
+    let slice = bytes
+        .get(offset..end)
+        .ok_or(DnsError::Wire(DnsWireKind::UnexpectedEof))?;
+    let arr: [u8; 2] = slice
+        .try_into()
+        .map_err(|_| DnsError::Wire(DnsWireKind::UnexpectedEof))?;
     Ok(u16::from_be_bytes(arr))
 }
 
-pub(super) fn read_be_u32(bytes: &[u8], offset: usize) -> Result<u32, WireError> {
-    let end = offset.checked_add(4).ok_or(WireError::UnexpectedEof)?;
-    let slice = bytes.get(offset..end).ok_or(WireError::UnexpectedEof)?;
-    let arr: [u8; 4] = slice.try_into().map_err(|_| WireError::UnexpectedEof)?;
+pub(super) fn read_be_u32(bytes: &[u8], offset: usize) -> Result<u32, DnsError> {
+    let end = offset
+        .checked_add(4)
+        .ok_or(DnsError::Wire(DnsWireKind::UnexpectedEof))?;
+    let slice = bytes
+        .get(offset..end)
+        .ok_or(DnsError::Wire(DnsWireKind::UnexpectedEof))?;
+    let arr: [u8; 4] = slice
+        .try_into()
+        .map_err(|_| DnsError::Wire(DnsWireKind::UnexpectedEof))?;
     Ok(u32::from_be_bytes(arr))
 }

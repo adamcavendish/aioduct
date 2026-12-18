@@ -10,7 +10,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use super::AddressSorter;
 use crate::dns::config::{DnsConfig, LookupSource};
 use crate::dns::hosts::HostsTable;
-use crate::dns::wire::{Name, RecordType, WireError};
+use crate::dns::wire::{Name, RecordType};
+use crate::dns::{DnsError, DnsWireKind};
 use crate::endpoint_discovery::types::{EndpointFamilies, EndpointSelection, EndpointView};
 use crate::{AddressFamily, AioductError};
 
@@ -294,9 +295,11 @@ pub(super) fn push_unique_addr(out: &mut Vec<SocketAddr>, addr: SocketAddr) {
 }
 
 pub(super) fn parse_lookup_name(raw: &str) -> Result<Name, AioductError> {
-    let name = Name::from_ascii(raw).map_err(|err| AioductError::Other(Box::new(err)))?;
+    let name = Name::from_ascii(raw)?;
     if name.is_root() {
-        return Err(AioductError::Other(Box::new(WireError::EmptyName)));
+        return Err(AioductError::Dns(DnsError::Wire(
+            DnsWireKind::RootDomainNotAllowed,
+        )));
     }
     Ok(name.to_lowercase())
 }

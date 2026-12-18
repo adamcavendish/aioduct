@@ -30,10 +30,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   limit. Each subsequent part gets its own retry limit.
 - Support `RequestBuilder::retry(RetryConfig)` uniformly across `SendMode`
   and `LocalMode` clients.
-- Add `AioductError::DnsEntropy(BoxError)` to report OS cryptographic entropy
-  failures during DNS query generation while preserving the underlying OS
-  entropy error as its `Error::source()` / `root_cause()` (`is_dns() == true`,
-  `EndpointDiscoveryErrorKind::Permanent`).
+- Add value-typed `DnsError` (`Clone + Debug + PartialEq + Eq`,
+  `#[non_exhaustive]`) with supporting `DnsSection`,
+  `DnsRdataLengthExpectation`, `DnsWireKind`, `DnsResponseMismatchKind`,
+  `DnsFramingKind`, `DnsTlsKind`, and `DnsHttpKind` payload enums, exposed via
+  `AioductError::Dns` and `AioductError::dns()` (under the `dns` feature on
+  native targets). Covers DNS wire, RFC 5452 / 0x20 response matching, stream
+  framing, TLS/ALPN, DoH HTTP/2 and HTTP/1.1 status/header/body, upstream I/O
+  with `ErrorKind`/`os_code`, RCODE, exhaustion, target/port validation, and OS
+  cryptographic entropy failures (`DnsError::Entropy`) with direct pattern
+  matching in `is_dns()`, `is_timeout()`, `retry`, `wasmtime`, and
+  `EndpointDiscoveryErrorKind::classify`, eliminating `AioductError::DnsEntropy`
+  and internal DNS `AioductError::Other` downcasts.
 - Add `AioductError::DownloadTooLarge { limit_bytes, actual_bytes }`
   (`is_download_too_large()`) and
   `AioductError::ValidatorMismatch { expected, actual }`

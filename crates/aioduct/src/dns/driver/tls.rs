@@ -14,7 +14,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock};
 
 use super::transport::DnsTransport;
-use crate::dns::machine::exchange::ExchangeTransportError;
+use crate::dns::{DnsError, DnsTlsKind};
 use crate::tls::{RustlsConnector, TlsStream};
 
 #[cfg(feature = "dot")]
@@ -148,38 +148,48 @@ fn isolate_dns_client_config(
     Arc::new(cfg)
 }
 
-fn has_rustls_error_source(err: &io::Error) -> bool {
-    let mut cur: Option<&(dyn std::error::Error + 'static)> = err
-        .get_ref()
-        .map(|inner| inner as &(dyn std::error::Error + 'static));
-    while let Some(source) = cur {
-        if source.is::<rustls::Error>() {
-            return true;
-        }
-        cur = source.source();
+pub(super) fn classify_rustls_in_io(err: &io::Error) -> Option<DnsTlsKind> {
+    crate::error::io_error_payload::<rustls::Error>(err).map(classify_rustls_error)
+}
+
+fn classify_rustls_error(err: &rustls::Error) -> DnsTlsKind {
+    match err {
+        rustls::Error::InvalidCertificate(_)
+        | rustls::Error::InvalidCertRevocationList(_)
+        | rustls::Error::NoCertificatesPresented => DnsTlsKind::Certificate,
+        rustls::Error::AlertReceived(rustls::AlertDescription::NoApplicationProtocol)
+        | rustls::Error::NoApplicationProtocol
+        | rustls::Error::PeerMisbehaved(
+            rustls::PeerMisbehaved::SelectedUnofferedApplicationProtocol,
+        ) => DnsTlsKind::AlpnMismatch,
+        rustls::Error::AlertReceived(alert) => DnsTlsKind::PeerAlert(u8::from(*alert)),
+        _ => DnsTlsKind::Handshake,
     }
-    false
 }
 
 /// Classify a TLS handshake `io::Error`, distinguishing genuine TLS/certificate/
 /// ALPN/SNI errors (`Tls`, permanent) from transient TCP peer drops or socket
 /// resets during handshake (`UnexpectedEof` / `Io`, transient).
-fn map_tls_handshake_error(err: io::Error) -> ExchangeTransportError {
-    if has_rustls_error_source(&err)
-        || matches!(
-            err.kind(),
-            io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput
-        )
-    {
-        ExchangeTransportError::Tls {
+fn map_tls_handshake_error(err: io::Error) -> DnsError {
+    if let Some(kind) = classify_rustls_in_io(&err) {
+        DnsError::Tls {
+            kind,
+            message: err.to_string(),
+        }
+    } else if err.kind() == io::ErrorKind::InvalidInput {
+        DnsError::Tls {
+            kind: DnsTlsKind::InvalidInput,
+            message: err.to_string(),
+        }
+    } else if err.kind() == io::ErrorKind::InvalidData {
+        DnsError::Tls {
+            kind: DnsTlsKind::Handshake,
             message: err.to_string(),
         }
     } else if err.kind() == io::ErrorKind::UnexpectedEof {
-        ExchangeTransportError::UnexpectedEof
+        DnsError::UnexpectedEof
     } else {
-        ExchangeTransportError::Io {
-            message: err.to_string(),
-        }
+        DnsError::from_io(&err)
     }
 }
 
@@ -192,13 +202,10 @@ pub(super) async fn connect_dns_tls<T: DnsTransport>(
     server_addr: SocketAddr,
     server_name: rustls::pki_types::ServerName<'static>,
     client_config: Arc<rustls::ClientConfig>,
-) -> Result<TlsStream<T::TcpStream>, ExchangeTransportError> {
-    let tcp_stream =
-        T::tcp_connect(server_addr)
-            .await
-            .map_err(|err| ExchangeTransportError::Connect {
-                message: err.to_string(),
-            })?;
+) -> Result<TlsStream<T::TcpStream>, DnsError> {
+    let tcp_stream = T::tcp_connect(server_addr)
+        .await
+        .map_err(|err| DnsError::connect_io(&err))?;
 
     //= references/rfc/rfc7858.txt#section-3.1
     //# The first data exchange on this TCP
@@ -218,10 +225,11 @@ pub(super) async fn connect_dns_tls<T: DnsTransport>(
 /// Accepts `Some(b"dot")` or `None` (for servers that do not echo ALPN), and
 /// rejects any non-`dot` protocol token.
 #[cfg(feature = "dot")]
-pub(super) fn verify_dot_alpn(alpn: Option<&[u8]>) -> Result<(), ExchangeTransportError> {
+pub(super) fn verify_dot_alpn(alpn: Option<&[u8]>) -> Result<(), DnsError> {
     match alpn {
         None | Some(DOT_ALPN) => Ok(()),
-        Some(other) => Err(ExchangeTransportError::Tls {
+        Some(other) => Err(DnsError::Tls {
+            kind: DnsTlsKind::AlpnMismatch,
             message: format!(
                 "unexpected ALPN protocol `{}` negotiated for DNS-over-TLS",
                 String::from_utf8_lossy(other)
@@ -234,13 +242,12 @@ pub(super) fn verify_dot_alpn(alpn: Option<&[u8]>) -> Result<(), ExchangeTranspo
 /// matching HTTP protocol version (`h2` -> HTTP/2, `http/1.1` or absent ->
 /// HTTP/1.1; any other token is rejected).
 #[cfg(feature = "doh")]
-pub(super) fn verify_doh_alpn(
-    alpn: Option<&[u8]>,
-) -> Result<DohHttpVersion, ExchangeTransportError> {
+pub(super) fn verify_doh_alpn(alpn: Option<&[u8]>) -> Result<DohHttpVersion, DnsError> {
     match alpn {
         Some(H2_ALPN) => Ok(DohHttpVersion::Http2),
         None | Some(HTTP11_ALPN) => Ok(DohHttpVersion::Http1),
-        Some(other) => Err(ExchangeTransportError::Tls {
+        Some(other) => Err(DnsError::Tls {
+            kind: DnsTlsKind::AlpnMismatch,
             message: format!(
                 "unexpected ALPN protocol `{}` negotiated for DNS-over-HTTPS",
                 String::from_utf8_lossy(other)
@@ -351,7 +358,10 @@ mod tests {
         let err = verify_dot_alpn(Some(b"h2")).unwrap_err();
         assert!(matches!(
             err,
-            ExchangeTransportError::Tls { ref message } if message.contains("h2")
+            DnsError::Tls {
+                kind: DnsTlsKind::AlpnMismatch,
+                ..
+            }
         ));
     }
 
@@ -367,7 +377,10 @@ mod tests {
         let err = verify_doh_alpn(Some(b"dot")).unwrap_err();
         assert!(matches!(
             err,
-            ExchangeTransportError::Tls { ref message } if message.contains("dot")
+            DnsError::Tls {
+                kind: DnsTlsKind::AlpnMismatch,
+                ..
+            }
         ));
     }
 
@@ -392,7 +405,7 @@ mod tests {
             Ok(_) => panic!("expected TCP connect failure against closed port"),
             Err(err) => err,
         };
-        assert!(matches!(err, ExchangeTransportError::Connect { .. }));
+        assert!(matches!(err, DnsError::Connect { .. }));
     }
 
     #[test]
@@ -403,37 +416,115 @@ mod tests {
                 io::ErrorKind::UnexpectedEof,
                 "TLS handshake: peer closed connection"
             )),
-            ExchangeTransportError::UnexpectedEof
+            DnsError::UnexpectedEof
         ));
         assert!(matches!(
             map_tls_handshake_error(io::Error::new(
                 io::ErrorKind::ConnectionReset,
                 "connection reset by peer"
             )),
-            ExchangeTransportError::Io { .. }
+            DnsError::Io { .. }
         ));
 
-        // Genuine rustls errors and InvalidData / InvalidInput -> permanent Tls.
+        // Genuine rustls errors and InvalidData / InvalidInput -> permanent Tls with structured kind.
         assert!(matches!(
             map_tls_handshake_error(io::Error::new(
                 io::ErrorKind::InvalidData,
                 rustls::Error::NoApplicationProtocol
             )),
-            ExchangeTransportError::Tls { .. }
+            DnsError::Tls {
+                kind: DnsTlsKind::AlpnMismatch,
+                ..
+            }
+        ));
+        assert!(matches!(
+            map_tls_handshake_error(io::Error::new(
+                io::ErrorKind::InvalidData,
+                rustls::Error::AlertReceived(rustls::AlertDescription::NoApplicationProtocol)
+            )),
+            DnsError::Tls {
+                kind: DnsTlsKind::AlpnMismatch,
+                ..
+            }
+        ));
+        assert!(matches!(
+            map_tls_handshake_error(io::Error::new(
+                io::ErrorKind::InvalidData,
+                rustls::Error::PeerMisbehaved(
+                    rustls::PeerMisbehaved::SelectedUnofferedApplicationProtocol
+                )
+            )),
+            DnsError::Tls {
+                kind: DnsTlsKind::AlpnMismatch,
+                ..
+            }
         ));
         assert!(matches!(
             map_tls_handshake_error(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
-                rustls::Error::NoApplicationProtocol
+                rustls::Error::AlertReceived(rustls::AlertDescription::HandshakeFailure)
             )),
-            ExchangeTransportError::Tls { .. }
+            DnsError::Tls {
+                kind: DnsTlsKind::PeerAlert(40),
+                ..
+            }
         ));
+        assert!(matches!(
+            map_tls_handshake_error(io::Error::new(
+                io::ErrorKind::InvalidData,
+                rustls::Error::InvalidCertificate(rustls::CertificateError::Expired)
+            )),
+            DnsError::Tls {
+                kind: DnsTlsKind::Certificate,
+                ..
+            }
+        ));
+        assert!(matches!(
+            map_tls_handshake_error(io::Error::new(
+                io::ErrorKind::InvalidData,
+                rustls::Error::NoCertificatesPresented
+            )),
+            DnsError::Tls {
+                kind: DnsTlsKind::Certificate,
+                ..
+            }
+        ));
+        // Boxed, Arc-wrapped, Arc<dyn Error>, and nested io::Error rustls payloads are preserved.
+        let boxed = io::Error::other(Box::new(rustls::Error::InvalidCertificate(
+            rustls::CertificateError::UnknownIssuer,
+        )));
+        assert_eq!(classify_rustls_in_io(&boxed), Some(DnsTlsKind::Certificate));
+        let arced = io::Error::other(Arc::new(rustls::Error::AlertReceived(
+            rustls::AlertDescription::BadCertificate,
+        )));
+        assert_eq!(
+            classify_rustls_in_io(&arced),
+            Some(DnsTlsKind::PeerAlert(42))
+        );
+        let shared_dyn: Arc<dyn std::error::Error + Send + Sync> =
+            Arc::new(rustls::Error::NoApplicationProtocol);
+        let dyn_wrapped = io::Error::other(shared_dyn);
+        assert_eq!(
+            classify_rustls_in_io(&dyn_wrapped),
+            Some(DnsTlsKind::AlpnMismatch)
+        );
+        let nested_io = io::Error::other(io::Error::new(
+            io::ErrorKind::InvalidData,
+            rustls::Error::InvalidCertificate(rustls::CertificateError::NotValidForName),
+        ));
+        assert_eq!(
+            classify_rustls_in_io(&nested_io),
+            Some(DnsTlsKind::Certificate)
+        );
         assert!(matches!(
             map_tls_handshake_error(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "invalid DNS server name"
             )),
-            ExchangeTransportError::Tls { .. }
+            DnsError::Tls {
+                kind: DnsTlsKind::InvalidInput,
+                ..
+            }
         ));
 
         // Live loopback peer that accepts TCP and drops immediately before ServerHello -> UnexpectedEof.
@@ -472,10 +563,7 @@ mod tests {
         };
         peer.join().unwrap();
         assert!(
-            matches!(
-                live_err,
-                ExchangeTransportError::UnexpectedEof | ExchangeTransportError::Io { .. }
-            ),
+            matches!(live_err, DnsError::UnexpectedEof | DnsError::Io { .. }),
             "expected transient EOF/Io on abrupt peer close during TLS handshake, got {live_err:?}"
         );
     }

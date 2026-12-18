@@ -16,6 +16,7 @@ fn discovery_preserves_io_kinds_and_only_retries_transient_failures() {
         (ErrorKind::ConnectionReset, true),
         (ErrorKind::InvalidData, false),
         (ErrorKind::PermissionDenied, false),
+        (ErrorKind::AddrNotAvailable, false),
     ] {
         let error = discovery(AioductError::Io(kind.into()));
         assert!(error.is_dns());
@@ -38,111 +39,230 @@ fn discovery_preserves_io_kinds_and_only_retries_transient_failures() {
 #[test]
 fn dns_exchange_errors_are_classified_without_parsing_messages() {
     use crate::EndpointDiscoveryErrorKind::{Io, Permanent, ServFail, Timeout, Transient};
-    use crate::dns::wire::WireError;
+    use crate::dns::{DnsError, DnsHttpKind, DnsWireKind};
 
     let server = "127.0.0.1:53".parse().unwrap();
     let url: http::Uri = "https://infer.test/".parse().unwrap();
 
     for (source, expected, retry, timeout) in [
+        (AioductError::Dns(DnsError::TimedOut), Timeout, true, true),
         (
-            AioductError::Other(Box::new(ExchangeError::TimedOut)),
+            AioductError::Dns(DnsError::AllServersFailed {
+                last_server: server,
+                last_failure: Box::new(DnsError::TimedOut),
+            }),
             Timeout,
             true,
             true,
         ),
         (
-            AioductError::Other(Box::new(ExchangeError::AllServersFailed {
+            AioductError::Dns(DnsError::AllServersFailed {
                 last_server: server,
-                last_failure: ServerFailureKind::TimedOut,
-            })),
-            Timeout,
-            true,
-            true,
-        ),
-        (
-            AioductError::Other(Box::new(ExchangeError::AllServersFailed {
-                last_server: server,
-                last_failure: ServerFailureKind::ServerRcode(Rcode::ServFail),
-            })),
+                last_failure: Box::new(DnsError::ServerRcode {
+                    rcode: Rcode::ServFail.raw_u16(),
+                }),
+            }),
             ServFail,
             true,
             false,
         ),
         (
-            AioductError::Other(Box::new(ExchangeError::AllServersFailed {
+            AioductError::Dns(DnsError::AllServersFailed {
                 last_server: server,
-                last_failure: ServerFailureKind::ServerRcode(Rcode::Refused),
-            })),
+                last_failure: Box::new(DnsError::ServerRcode {
+                    rcode: Rcode::Refused.raw_u16(),
+                }),
+            }),
             Permanent,
             false,
             false,
         ),
         (
-            AioductError::Other(Box::new(ExchangeError::AllServersFailed {
+            AioductError::Dns(DnsError::AllServersFailed {
                 last_server: server,
-                last_failure: ServerFailureKind::Transport(ExchangeTransportError::Connect {
+                last_failure: Box::new(DnsError::Connect {
+                    kind: ErrorKind::ConnectionRefused,
+                    os_code: None,
                     message: "connection refused".to_owned(),
                 }),
-            })),
-            Transient,
+            }),
+            Io(ErrorKind::ConnectionRefused),
             true,
             false,
         ),
         (
-            AioductError::Other(Box::new(ExchangeError::AllServersFailed {
+            AioductError::Dns(DnsError::AllServersFailed {
                 last_server: server,
-                last_failure: ServerFailureKind::Transport(ExchangeTransportError::Io {
+                last_failure: Box::new(DnsError::Io {
+                    kind: ErrorKind::BrokenPipe,
+                    os_code: None,
                     message: "broken pipe".to_owned(),
                 }),
-            })),
-            Transient,
+            }),
+            Io(ErrorKind::BrokenPipe),
             true,
             false,
         ),
         (
-            AioductError::Other(Box::new(ExchangeError::AllServersFailed {
+            AioductError::Dns(DnsError::AllServersFailed {
                 last_server: server,
-                last_failure: ServerFailureKind::Transport(ExchangeTransportError::UnexpectedEof),
-            })),
+                last_failure: Box::new(DnsError::Io {
+                    kind: ErrorKind::WriteZero,
+                    os_code: None,
+                    message: "short write".to_owned(),
+                }),
+            }),
+            Io(ErrorKind::WriteZero),
+            true,
+            false,
+        ),
+        (
+            AioductError::Dns(DnsError::AllServersFailed {
+                last_server: server,
+                last_failure: Box::new(DnsError::Connect {
+                    kind: ErrorKind::TimedOut,
+                    os_code: None,
+                    message: "connect timed out".to_owned(),
+                }),
+            }),
+            Io(ErrorKind::TimedOut),
+            true,
+            true,
+        ),
+        (
+            AioductError::Dns(DnsError::Io {
+                kind: ErrorKind::TimedOut,
+                os_code: None,
+                message: "read timed out".to_owned(),
+            }),
+            Io(ErrorKind::TimedOut),
+            true,
+            true,
+        ),
+        (
+            AioductError::Dns(DnsError::Io {
+                kind: ErrorKind::Other,
+                os_code: None,
+                message: "transient custom transport error".to_owned(),
+            }),
             Transient,
             true,
             false,
         ),
         (
-            AioductError::Other(Box::new(ExchangeError::NoNameServers)),
+            AioductError::Dns(DnsError::Connect {
+                kind: ErrorKind::NetworkDown,
+                os_code: None,
+                message: "network down".to_owned(),
+            }),
+            Io(ErrorKind::NetworkDown),
+            true,
+            false,
+        ),
+        (
+            AioductError::Dns(DnsError::Connect {
+                kind: ErrorKind::AddrNotAvailable,
+                os_code: None,
+                message: "ephemeral port unavailable".to_owned(),
+            }),
+            Transient,
+            true,
+            false,
+        ),
+        (
+            AioductError::Dns(DnsError::Io {
+                kind: ErrorKind::PermissionDenied,
+                os_code: None,
+                message: "permission denied".to_owned(),
+            }),
+            Io(ErrorKind::PermissionDenied),
+            false,
+            false,
+        ),
+        (
+            AioductError::Dns(DnsError::Connect {
+                kind: ErrorKind::InvalidInput,
+                os_code: None,
+                message: "invalid input".to_owned(),
+            }),
+            Io(ErrorKind::InvalidInput),
+            false,
+            false,
+        ),
+        (
+            AioductError::Dns(DnsError::InvalidServerTarget {
+                server: "0.0.0.0:53".parse().unwrap(),
+            }),
             Permanent,
             false,
             false,
         ),
         (
-            AioductError::Other(Box::new(ExchangeError::Encode(WireError::EmptyName))),
+            AioductError::Dns(DnsError::ForbiddenDotPort { port: 53 }),
             Permanent,
             false,
             false,
         ),
         (
-            AioductError::DnsEntropy(Box::new(std::io::Error::new(
-                ErrorKind::Interrupted,
-                "csprng interrupted",
-            ))),
+            AioductError::Dns(DnsError::AllServersFailed {
+                last_server: server,
+                last_failure: Box::new(DnsError::UnexpectedEof),
+            }),
+            Transient,
+            true,
+            false,
+        ),
+        (
+            AioductError::Dns(DnsError::AllServersFailed {
+                last_server: server,
+                last_failure: Box::new(DnsError::Http {
+                    kind: DnsHttpKind::UnexpectedStatus { status: 503 },
+                    message: "service unavailable".to_owned(),
+                }),
+            }),
+            Transient,
+            true,
+            false,
+        ),
+        (
+            AioductError::Dns(DnsError::AllServersFailed {
+                last_server: server,
+                last_failure: Box::new(DnsError::Http {
+                    kind: DnsHttpKind::UnexpectedStatus { status: 400 },
+                    message: "bad request".to_owned(),
+                }),
+            }),
             Permanent,
             false,
             false,
         ),
         (
-            AioductError::DnsEntropy(Box::new(std::io::Error::new(
-                ErrorKind::TimedOut,
-                "csprng timed out",
-            )))
+            AioductError::Dns(DnsError::NoNameServers),
+            Permanent,
+            false,
+            false,
+        ),
+        (
+            AioductError::Dns(DnsError::Wire(DnsWireKind::EmptyName)),
+            Permanent,
+            false,
+            false,
+        ),
+        (
+            AioductError::Dns(DnsError::Entropy {
+                os_code: None,
+                message: "csprng interrupted".to_owned(),
+            }),
+            Permanent,
+            false,
+            false,
+        ),
+        (
+            AioductError::Dns(DnsError::Entropy {
+                os_code: None,
+                message: "csprng timed out".to_owned(),
+            })
             .with_url(url.clone()),
-            Permanent,
-            false,
-            false,
-        ),
-        (
-            AioductError::Other(Box::new(ExchangeError::Entropy(AioductError::DnsEntropy(
-                Box::new(std::io::Error::other("unsupported")),
-            )))),
             Permanent,
             false,
             false,
@@ -166,14 +286,13 @@ fn dns_exchange_errors_are_classified_without_parsing_messages() {
             false,
         ),
         (
-            AioductError::Context {
-                url: Some(Box::new(url.clone())),
-                remote_addr: None,
-                source: Box::new(ExchangeError::AllServersFailed {
-                    last_server: server,
-                    last_failure: ServerFailureKind::ServerRcode(Rcode::ServFail),
+            AioductError::Dns(DnsError::AllServersFailed {
+                last_server: server,
+                last_failure: Box::new(DnsError::ServerRcode {
+                    rcode: Rcode::ServFail.raw_u16(),
                 }),
-            },
+            })
+            .with_url(url.clone()),
             ServFail,
             true,
             false,
@@ -192,13 +311,9 @@ fn dns_exchange_errors_are_classified_without_parsing_messages() {
             false,
         ),
         (
-            AioductError::Context {
-                url: Some(Box::new(url.clone())),
-                remote_addr: None,
-                source: Box::new(
-                    AioductError::Other(Box::new(ExchangeError::TimedOut)).with_url(url.clone()),
-                ),
-            },
+            AioductError::Dns(DnsError::TimedOut)
+                .with_url(url.clone())
+                .with_url(url.clone()),
             Timeout,
             true,
             true,
@@ -268,53 +383,120 @@ fn no_eligible_endpoints_is_not_a_retryable_discovery_failure() {
 
 #[cfg(any(not(target_arch = "wasm32"), feature = "__fuzz"))]
 #[test]
-fn encrypted_dns_transport_errors_classify_tls_permanent_and_http_by_status() {
+fn encrypted_dns_transport_errors_classify_tls_permanent_and_http_by_kind() {
+    use crate::dns::{DnsError, DnsHttpKind, DnsTlsKind};
+
     let server = "127.0.0.1:853".parse().unwrap();
     for (transport_err, expected, retry) in [
         (
-            ExchangeTransportError::Tls {
+            DnsError::Tls {
+                kind: DnsTlsKind::Certificate,
                 message: "certificate verify failed".to_owned(),
             },
             EndpointDiscoveryErrorKind::Permanent,
             false,
         ),
         (
-            ExchangeTransportError::Http {
-                status: Some(503),
+            DnsError::Tls {
+                kind: DnsTlsKind::AlpnMismatch,
+                message: "unexpected ALPN".to_owned(),
+            },
+            EndpointDiscoveryErrorKind::Permanent,
+            false,
+        ),
+        (
+            DnsError::Http {
+                kind: DnsHttpKind::UnexpectedStatus { status: 503 },
                 message: "service unavailable".to_owned(),
             },
             EndpointDiscoveryErrorKind::Transient,
             true,
         ),
         (
-            ExchangeTransportError::Http {
-                status: Some(429),
+            DnsError::Http {
+                kind: DnsHttpKind::UnexpectedStatus { status: 408 },
+                message: "request timeout".to_owned(),
+            },
+            EndpointDiscoveryErrorKind::Transient,
+            true,
+        ),
+        (
+            DnsError::Http {
+                kind: DnsHttpKind::UnexpectedStatus { status: 425 },
+                message: "too early".to_owned(),
+            },
+            EndpointDiscoveryErrorKind::Transient,
+            true,
+        ),
+        (
+            DnsError::Http {
+                kind: DnsHttpKind::UnexpectedStatus { status: 429 },
                 message: "too many requests".to_owned(),
             },
             EndpointDiscoveryErrorKind::Transient,
             true,
         ),
         (
-            ExchangeTransportError::Http {
-                status: Some(400),
+            DnsError::Http {
+                kind: DnsHttpKind::GoAway { reason: Some(0) },
+                message: "server sent GOAWAY".to_owned(),
+            },
+            EndpointDiscoveryErrorKind::Transient,
+            true,
+        ),
+        (
+            DnsError::Http {
+                kind: DnsHttpKind::StreamReset { reason: Some(8) },
+                message: "stream canceled".to_owned(),
+            },
+            EndpointDiscoveryErrorKind::Transient,
+            true,
+        ),
+        (
+            DnsError::Http {
+                kind: DnsHttpKind::Canceled,
+                message: "request canceled".to_owned(),
+            },
+            EndpointDiscoveryErrorKind::Transient,
+            true,
+        ),
+        (
+            DnsError::Http {
+                kind: DnsHttpKind::Transport,
+                message: "http transport error".to_owned(),
+            },
+            EndpointDiscoveryErrorKind::Transient,
+            true,
+        ),
+        (
+            DnsError::Http {
+                kind: DnsHttpKind::UnexpectedStatus { status: 400 },
                 message: "bad request".to_owned(),
             },
             EndpointDiscoveryErrorKind::Permanent,
             false,
         ),
         (
-            ExchangeTransportError::Http {
-                status: None,
+            DnsError::Http {
+                kind: DnsHttpKind::InvalidContentType,
                 message: "wrong content-type".to_owned(),
             },
             EndpointDiscoveryErrorKind::Permanent,
             false,
         ),
+        (
+            DnsError::Http {
+                kind: DnsHttpKind::Protocol,
+                message: "malformed HTTP response".to_owned(),
+            },
+            EndpointDiscoveryErrorKind::Permanent,
+            false,
+        ),
     ] {
-        let source = AioductError::Other(Box::new(ExchangeError::AllServersFailed {
+        let source = AioductError::Dns(DnsError::AllServersFailed {
             last_server: server,
-            last_failure: ServerFailureKind::Transport(transport_err),
-        }));
+            last_failure: Box::new(transport_err),
+        });
         let error = discovery(source);
         assert!(
             matches!(error.inner(), Some(AioductError::EndpointDiscovery { kind, .. }) if *kind == expected),

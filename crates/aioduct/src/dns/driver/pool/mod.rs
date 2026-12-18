@@ -48,6 +48,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
 use std::future::Future;
+use std::io;
 use std::net::SocketAddr;
 #[cfg(feature = "compio")]
 use std::rc::Rc;
@@ -100,13 +101,13 @@ use super::transport::SendInlineExecutor;
 use super::transport::{
     AsyncIoTcpStream, DnsTransport, FramedDnsQuery, framed_dns_exchange, map_connect_error,
 };
+use crate::dns::DnsError;
 #[cfg(feature = "doh")]
 use crate::dns::config::ValidatedDohEndpoint;
 #[cfg(feature = "dot")]
 use crate::dns::config::ValidatedTlsServerName;
 #[cfg(feature = "doh")]
 use crate::dns::doh_response::DohExchangeReply;
-use crate::dns::machine::exchange::ExchangeTransportError;
 use crate::dns::wire::TCP_LENGTH_PREFIX_LEN;
 #[cfg(any(feature = "dot", feature = "doh"))]
 use crate::tls::TlsStream;
@@ -877,13 +878,13 @@ async fn execute_pooled_framed<BucketStream, S, T, DialFn, DialFut, Spawner>(
     shutdown: &Arc<ShutdownSignal>,
     mut dial_fn: DialFn,
     mut spawner: Spawner,
-) -> Result<Vec<u8>, ExchangeTransportError>
+) -> Result<Vec<u8>, DnsError>
 where
     BucketStream: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
     S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
     T: DnsTransport,
     DialFn: FnMut() -> DialFut,
-    DialFut: Future<Output = Result<S, ExchangeTransportError>>,
+    DialFut: Future<Output = Result<S, DnsError>>,
     Spawner: FramedMuxSpawner<BucketStream, S, T>,
 {
     let mut retries: u8 = 0;
@@ -953,14 +954,12 @@ where
 // ── Shared DoH pooled orchestration (Tokio, Smol, Compio) ───────────────────
 
 #[cfg(feature = "doh")]
-fn validate_doh_query_packet_len(packet: &[u8]) -> Result<(), ExchangeTransportError> {
+fn validate_doh_query_packet_len(packet: &[u8]) -> Result<(), DnsError> {
     if packet.len() > MAX_DOH_RESPONSE_BYTES {
-        return Err(ExchangeTransportError::Framing {
-            message: format!(
-                "DoH DNS query payload ({} bytes) exceeds 65535-byte limit",
-                packet.len()
-            ),
-        });
+        return Err(DnsError::Wire(crate::dns::DnsWireKind::MessageTooLarge {
+            len: packet.len(),
+            max: MAX_DOH_RESPONSE_BYTES,
+        }));
     }
     Ok(())
 }
@@ -1148,7 +1147,7 @@ trait DohH2Spawner<T: DnsTransport> {
         key: &DohServerKey,
         config: DnsPoolConfig,
         shutdown: Arc<ShutdownSignal>,
-    ) -> impl Future<Output = Result<PooledH2Handle, ExchangeTransportError>>;
+    ) -> impl Future<Output = Result<PooledH2Handle, DnsError>>;
 }
 
 #[cfg(all(
@@ -1165,7 +1164,7 @@ async fn execute_pooled_doh<T, Spawner>(
     config: DnsPoolConfig,
     shutdown: &Arc<ShutdownSignal>,
     spawner: Spawner,
-) -> Result<DohExchangeReply, ExchangeTransportError>
+) -> Result<DohExchangeReply, DnsError>
 where
     T: DnsTransport,
     Spawner: DohH2Spawner<T>,
@@ -1375,7 +1374,7 @@ impl DohH2Spawner<super::transport::TokioTransport> for TokioDohSpawner {
         key: &DohServerKey,
         config: DnsPoolConfig,
         shutdown: Arc<ShutdownSignal>,
-    ) -> Result<PooledH2Handle, ExchangeTransportError> {
+    ) -> Result<PooledH2Handle, DnsError> {
         let evict_bucket = Arc::clone(bucket);
         let evict_key = key.clone();
         let (h2, driver) = handshake_pooled_h2::<_, _, super::transport::TokioTransport, _>(
@@ -1397,7 +1396,7 @@ pub(super) async fn tokio_tcp_exchange(
     pool: &DnsConnPool,
     server: SocketAddr,
     query: FramedDnsQuery,
-) -> Result<Vec<u8>, ExchangeTransportError> {
+) -> Result<Vec<u8>, DnsError> {
     let Some((handle, bucket)) = pool.tokio_bucket() else {
         return super::transport::TokioTransport::tcp_exchange(server, query).await;
     };
@@ -1429,7 +1428,7 @@ pub(super) async fn tokio_dot_exchange(
     tls_server_name: &ValidatedTlsServerName,
     packet: &[u8],
     tls_config: &DnsTlsConfig,
-) -> Result<Vec<u8>, ExchangeTransportError> {
+) -> Result<Vec<u8>, DnsError> {
     validate_dot_port(server)?;
     let query = FramedDnsQuery::encode(packet)?;
     let Some((handle, bucket)) = pool.tokio_bucket() else {
@@ -1481,7 +1480,7 @@ pub(super) async fn tokio_doh_exchange(
     endpoint: &ValidatedDohEndpoint,
     packet: &[u8],
     tls_config: &DnsTlsConfig,
-) -> Result<DohExchangeReply, ExchangeTransportError> {
+) -> Result<DohExchangeReply, DnsError> {
     validate_doh_query_packet_len(packet)?;
     let Some((handle, bucket)) = pool.tokio_bucket() else {
         return super::doh::exchange_doh::<super::transport::TokioTransport>(
@@ -1550,7 +1549,7 @@ impl DohH2Spawner<super::transport::SmolTransport> for SmolDohSpawner {
         key: &DohServerKey,
         config: DnsPoolConfig,
         shutdown: Arc<ShutdownSignal>,
-    ) -> Result<PooledH2Handle, ExchangeTransportError> {
+    ) -> Result<PooledH2Handle, DnsError> {
         let evict_bucket = Arc::clone(bucket);
         let evict_key = key.clone();
         let (h2, driver) = handshake_pooled_h2::<_, _, super::transport::SmolTransport, _>(
@@ -1572,7 +1571,7 @@ pub(super) async fn smol_tcp_exchange(
     pool: &DnsConnPool,
     server: SocketAddr,
     query: FramedDnsQuery,
-) -> Result<Vec<u8>, ExchangeTransportError> {
+) -> Result<Vec<u8>, DnsError> {
     let key = FramedServerKey {
         addr: server,
         tls_server_name: None,
@@ -1601,7 +1600,7 @@ pub(super) async fn smol_dot_exchange(
     tls_server_name: &ValidatedTlsServerName,
     packet: &[u8],
     tls_config: &DnsTlsConfig,
-) -> Result<Vec<u8>, ExchangeTransportError> {
+) -> Result<Vec<u8>, DnsError> {
     validate_dot_port(server)?;
     let query = FramedDnsQuery::encode(packet)?;
     let key = FramedServerKey {
@@ -1644,7 +1643,7 @@ pub(super) async fn smol_doh_exchange(
     endpoint: &ValidatedDohEndpoint,
     packet: &[u8],
     tls_config: &DnsTlsConfig,
-) -> Result<DohExchangeReply, ExchangeTransportError> {
+) -> Result<DohExchangeReply, DnsError> {
     validate_doh_query_packet_len(packet)?;
     execute_pooled_doh::<super::transport::SmolTransport, _>(
         &pool.smol_bucket,
@@ -1707,7 +1706,7 @@ impl DohH2Spawner<super::transport::CompioTransport> for CompioDohSpawner {
         key: &DohServerKey,
         config: DnsPoolConfig,
         shutdown: Arc<ShutdownSignal>,
-    ) -> Result<PooledH2Handle, ExchangeTransportError> {
+    ) -> Result<PooledH2Handle, DnsError> {
         let evict_bucket = Rc::clone(bucket);
         let evict_key = key.clone();
         let (h2, driver) = handshake_pooled_h2::<_, _, super::transport::CompioTransport, _>(
@@ -1729,7 +1728,7 @@ pub(super) async fn compio_tcp_exchange(
     pool: &DnsConnPool,
     server: SocketAddr,
     query: FramedDnsQuery,
-) -> Result<Vec<u8>, ExchangeTransportError> {
+) -> Result<Vec<u8>, DnsError> {
     let Some(bucket) = compio_bucket(pool) else {
         return super::transport::CompioTransport::tcp_exchange(server, query).await;
     };
@@ -1761,7 +1760,7 @@ pub(super) async fn compio_dot_exchange(
     tls_server_name: &ValidatedTlsServerName,
     packet: &[u8],
     tls_config: &DnsTlsConfig,
-) -> Result<Vec<u8>, ExchangeTransportError> {
+) -> Result<Vec<u8>, DnsError> {
     validate_dot_port(server)?;
     let query = FramedDnsQuery::encode(packet)?;
     let Some(bucket) = compio_bucket(pool) else {
@@ -1813,7 +1812,7 @@ pub(super) async fn compio_doh_exchange(
     endpoint: &ValidatedDohEndpoint,
     packet: &[u8],
     tls_config: &DnsTlsConfig,
-) -> Result<DohExchangeReply, ExchangeTransportError> {
+) -> Result<DohExchangeReply, DnsError> {
     validate_doh_query_packet_len(packet)?;
     let Some(bucket) = compio_bucket(pool) else {
         return super::doh::exchange_doh::<super::transport::CompioTransport>(
@@ -1836,11 +1835,30 @@ pub(super) async fn compio_doh_exchange(
 
 // ── Inline keep-alive reuse for AsyncIoTransport<R> (zero detached tasks) ────
 
-fn is_reused_framed_close(err: &ExchangeTransportError) -> bool {
+/// I/O error kinds that indicate a reused pooled connection was closed or
+/// disrupted by the peer/network and is safe to replace with a fresh dial.
+///
+/// Explicitly excludes permanent/local errors (`PermissionDenied`,
+/// `InvalidInput`), post-handshake TLS errors surfaced as `InvalidData`, and
+/// socket `TimedOut` (which must not silently double an attempt timeout).
+pub(super) fn is_retryable_reused_io_kind(kind: io::ErrorKind) -> bool {
     matches!(
-        err,
-        ExchangeTransportError::UnexpectedEof | ExchangeTransportError::Io { .. }
+        kind,
+        io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::NotConnected
+            | io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::WriteZero
     )
+}
+
+pub(super) fn is_reused_framed_close(err: &DnsError) -> bool {
+    match err {
+        DnsError::UnexpectedEof => true,
+        DnsError::Io { kind, .. } => is_retryable_reused_io_kind(*kind),
+        _ => false,
+    }
 }
 
 /// Returns `true` when `reply` carries at least a 2-octet DNS Message ID that
@@ -1860,7 +1878,7 @@ pub(super) async fn async_io_tcp_exchange<R: crate::runtime::RuntimeCompletion>(
     pool: &DnsConnPool,
     server: SocketAddr,
     query: FramedDnsQuery,
-) -> Result<Vec<u8>, ExchangeTransportError> {
+) -> Result<Vec<u8>, DnsError> {
     let bucket = pool.async_io_bucket::<R>();
     let mut retried = false;
 
@@ -1936,7 +1954,7 @@ pub(super) async fn async_io_dot_exchange<R: crate::runtime::RuntimeCompletion>(
     tls_server_name: &ValidatedTlsServerName,
     packet: &[u8],
     tls_config: &DnsTlsConfig,
-) -> Result<Vec<u8>, ExchangeTransportError> {
+) -> Result<Vec<u8>, DnsError> {
     validate_dot_port(server)?;
     let query = FramedDnsQuery::encode(packet)?;
     let bucket = pool.async_io_bucket::<R>();
@@ -2022,7 +2040,7 @@ pub(super) async fn async_io_doh_exchange<R: crate::runtime::RuntimeCompletion>(
     endpoint: &ValidatedDohEndpoint,
     packet: &[u8],
     tls_config: &DnsTlsConfig,
-) -> Result<DohExchangeReply, ExchangeTransportError> {
+) -> Result<DohExchangeReply, DnsError> {
     validate_doh_query_packet_len(packet)?;
 
     let bucket = pool.async_io_bucket::<R>();
@@ -2175,7 +2193,13 @@ pub(super) async fn async_io_doh_exchange<R: crate::runtime::RuntimeCompletion>(
                 .await
                 {
                     DohSendOutcome::Reply(res) => res,
-                    DohSendOutcome::Failed { error, .. } => return Err(error),
+                    DohSendOutcome::Failed { error, retry, .. } => {
+                        if retry == RetryDisposition::Retryable && !retried {
+                            retried = true;
+                            continue;
+                        }
+                        return Err(error);
+                    }
                 };
                 if let Some(idle) = keep {
                     let mut evicted = Vec::new();
@@ -2206,7 +2230,13 @@ pub(super) async fn async_io_doh_exchange<R: crate::runtime::RuntimeCompletion>(
                 .await
                 {
                     DohSendOutcome::Reply(res) => res,
-                    DohSendOutcome::Failed { error, .. } => return Err(error),
+                    DohSendOutcome::Failed { error, retry, .. } => {
+                        if retry == RetryDisposition::Retryable && !retried {
+                            retried = true;
+                            continue;
+                        }
+                        return Err(error);
+                    }
                 };
                 if let Some(idle) = keep {
                     let mut evicted = Vec::new();
@@ -2255,8 +2285,8 @@ pub(crate) mod fuzz_harness {
     use super::{
         ConnReuse, IdleQueue, RetryDisposition, pop_fresh_idle, push_idle, reply_matches_query_txid,
     };
+    use crate::dns::DnsError;
     use crate::dns::driver::transport::{DnsTransport, FramedDnsQuery};
-    use crate::dns::machine::exchange::ExchangeTransportError;
 
     thread_local! {
         static DNS_POOL_CLOCK: Cell<Option<Instant>> = const { Cell::new(None) };
@@ -2470,8 +2500,8 @@ pub(crate) mod fuzz_harness {
         async fn tcp_exchange(
             _server: SocketAddr,
             _query: FramedDnsQuery,
-        ) -> Result<Vec<u8>, ExchangeTransportError> {
-            Err(ExchangeTransportError::Unsupported)
+        ) -> Result<Vec<u8>, DnsError> {
+            Err(DnsError::UnsupportedTransport)
         }
 
         async fn tcp_connect(_server: SocketAddr) -> io::Result<Self::TcpStream> {
@@ -2612,7 +2642,9 @@ pub(crate) mod fuzz_harness {
                                     assert_eq!(retry, RetryDisposition::Terminal);
                                     assert!(matches!(
                                         error,
-                                        ExchangeTransportError::Framing { .. }
+                                        DnsError::Framing(
+                                            crate::dns::DnsFramingKind::QueryFrameTooShort { .. }
+                                        )
                                     ));
                                 }
                             }
@@ -2753,11 +2785,11 @@ pub(crate) mod fuzz_harness {
                 Poll::Ready(DialOutcome::LeaderCanceled)
             ));
         } else if raw_reply.is_empty() {
-            guard.complete(DialOutcome::Failed(ExchangeTransportError::UnexpectedEof));
+            guard.complete(DialOutcome::Failed(DnsError::UnexpectedEof));
             assert_eq!(cleared.load(Ordering::Relaxed), 1);
             assert!(matches!(
                 Pin::new(&mut f1).poll(&mut cx),
-                Poll::Ready(DialOutcome::Failed(ExchangeTransportError::UnexpectedEof))
+                Poll::Ready(DialOutcome::Failed(DnsError::UnexpectedEof))
             ));
         } else {
             guard.complete(DialOutcome::Ready);

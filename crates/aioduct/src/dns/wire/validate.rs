@@ -1,56 +1,7 @@
-use thiserror::Error;
-
-use super::header::Opcode;
 use super::message::Message;
 use super::name::Name;
-use super::record::{DnsClass, Rdata, Record, RecordType, effective_ttl};
-
-/// Reason a decoded DNS response failed RFC 5452 / DNS 0x20 query matching.
-#[derive(Clone, Debug, PartialEq, Eq, Error)]
-pub(crate) enum ResponseMismatch {
-    /// Reference query was not a single-question DNS query (`QR=0`, `QDCOUNT=1`).
-    #[error("reference DNS message is not a valid single-question query")]
-    InvalidQuery,
-
-    /// Incoming message had `QR=0` instead of `QR=1`.
-    #[error("DNS response does not have QR=1")]
-    NotAResponse,
-
-    /// Response transaction ID did not match the query ID (RFC 5452 §9.1).
-    #[error("DNS response ID 0x{actual:04x} did not match query ID 0x{expected:04x}")]
-    IdMismatch { expected: u16, actual: u16 },
-
-    /// Response opcode did not match the query opcode.
-    #[error("DNS response opcode {actual:?} did not match query opcode {expected:?}")]
-    OpcodeMismatch { expected: Opcode, actual: Opcode },
-
-    /// Response question count did not equal 1.
-    #[error("DNS response question count {actual} did not match expected {expected}")]
-    QuestionCountMismatch { expected: u16, actual: u16 },
-
-    /// Response QNAME did not match the queried domain name even case-insensitively.
-    #[error("DNS response QNAME did not match query QNAME")]
-    QnameMismatch,
-
-    /// Response QNAME matched case-insensitively, but failed exact 0x20 case
-    /// preservation.
-    #[error("DNS response QNAME failed exact 0x20 case matching")]
-    QnameCaseMismatch,
-
-    /// Response QTYPE did not match the query QTYPE (RFC 5452 §9.1).
-    #[error("DNS response QTYPE {actual:?} did not match query QTYPE {expected:?}")]
-    QtypeMismatch {
-        expected: RecordType,
-        actual: RecordType,
-    },
-
-    /// Response QCLASS did not match the query QCLASS (RFC 5452 §9.1).
-    #[error("DNS response QCLASS {actual:?} did not match query QCLASS {expected:?}")]
-    QclassMismatch {
-        expected: DnsClass,
-        actual: DnsClass,
-    },
-}
+use super::record::{Rdata, Record, effective_ttl};
+use crate::dns::{DnsError, DnsResponseMismatchKind};
 
 /// Validate that `response` matches `query` according to RFC 5452 §9.1 and
 /// exact DNS 0x20 QNAME case preservation.
@@ -61,12 +12,16 @@ pub(crate) enum ResponseMismatch {
 pub(crate) fn validate_response_matches_query(
     query: &Message,
     response: &Message,
-) -> Result<(), ResponseMismatch> {
+) -> Result<(), DnsError> {
     if query.header.qr || query.header.qdcount != 1 || query.questions.len() != 1 {
-        return Err(ResponseMismatch::InvalidQuery);
+        return Err(DnsError::ResponseMismatch(
+            DnsResponseMismatchKind::InvalidQuery,
+        ));
     }
     let Some(query_q) = query.questions.first() else {
-        return Err(ResponseMismatch::InvalidQuery);
+        return Err(DnsError::ResponseMismatch(
+            DnsResponseMismatchKind::InvalidQuery,
+        ));
     };
 
     //= references/rfc/rfc5452.txt#section-9.1
@@ -90,56 +45,76 @@ pub(crate) fn validate_response_matches_query(
     //#
     //# A mismatch and the response MUST be considered invalid.
     if !response.header.qr {
-        return Err(ResponseMismatch::NotAResponse);
+        return Err(DnsError::ResponseMismatch(
+            DnsResponseMismatchKind::NotAResponse,
+        ));
     }
     if response.header.id != query.header.id {
-        return Err(ResponseMismatch::IdMismatch {
-            expected: query.header.id,
-            actual: response.header.id,
-        });
+        return Err(DnsError::ResponseMismatch(
+            DnsResponseMismatchKind::IdMismatch {
+                expected: query.header.id,
+                actual: response.header.id,
+            },
+        ));
     }
     if response.header.opcode != query.header.opcode {
-        return Err(ResponseMismatch::OpcodeMismatch {
-            expected: query.header.opcode,
-            actual: response.header.opcode,
-        });
+        return Err(DnsError::ResponseMismatch(
+            DnsResponseMismatchKind::OpcodeMismatch {
+                expected: query.header.opcode.raw_u8(),
+                actual: response.header.opcode.raw_u8(),
+            },
+        ));
     }
     if response.questions.len() != 1 {
-        return Err(ResponseMismatch::QuestionCountMismatch {
-            expected: 1,
-            actual: u16::try_from(response.questions.len()).unwrap_or(u16::MAX),
-        });
+        return Err(DnsError::ResponseMismatch(
+            DnsResponseMismatchKind::QuestionCountMismatch {
+                expected: 1,
+                actual: u16::try_from(response.questions.len()).unwrap_or(u16::MAX),
+            },
+        ));
     }
     if response.header.qdcount != 1 {
-        return Err(ResponseMismatch::QuestionCountMismatch {
-            expected: 1,
-            actual: response.header.qdcount,
-        });
+        return Err(DnsError::ResponseMismatch(
+            DnsResponseMismatchKind::QuestionCountMismatch {
+                expected: 1,
+                actual: response.header.qdcount,
+            },
+        ));
     }
     let Some(resp_q) = response.questions.first() else {
-        return Err(ResponseMismatch::QuestionCountMismatch {
-            expected: 1,
-            actual: 0,
-        });
+        return Err(DnsError::ResponseMismatch(
+            DnsResponseMismatchKind::QuestionCountMismatch {
+                expected: 1,
+                actual: 0,
+            },
+        ));
     };
 
     if !resp_q.qname.eq_ignore_ascii_case(&query_q.qname) {
-        return Err(ResponseMismatch::QnameMismatch);
+        return Err(DnsError::ResponseMismatch(
+            DnsResponseMismatchKind::QnameMismatch,
+        ));
     }
     if !resp_q.qname.eq_exact_case(&query_q.qname) {
-        return Err(ResponseMismatch::QnameCaseMismatch);
+        return Err(DnsError::ResponseMismatch(
+            DnsResponseMismatchKind::QnameCaseMismatch,
+        ));
     }
     if resp_q.qtype != query_q.qtype {
-        return Err(ResponseMismatch::QtypeMismatch {
-            expected: query_q.qtype,
-            actual: resp_q.qtype,
-        });
+        return Err(DnsError::ResponseMismatch(
+            DnsResponseMismatchKind::QtypeMismatch {
+                expected: query_q.qtype.to_u16(),
+                actual: resp_q.qtype.to_u16(),
+            },
+        ));
     }
     if resp_q.qclass != query_q.qclass {
-        return Err(ResponseMismatch::QclassMismatch {
-            expected: query_q.qclass,
-            actual: resp_q.qclass,
-        });
+        return Err(DnsError::ResponseMismatch(
+            DnsResponseMismatchKind::QclassMismatch {
+                expected: query_q.qclass.to_u16(),
+                actual: resp_q.qclass.to_u16(),
+            },
+        ));
     }
 
     Ok(())

@@ -30,12 +30,13 @@ use super::pool::DnsConnPool;
 use super::tls::DnsTlsConfig;
 use super::transport::{DnsTransport, FramedDnsQuery, UDP_RECV_BUF_LEN};
 use crate::AioductError;
+use crate::dns::DnsError;
 use crate::dns::config::NameServer;
 #[cfg(feature = "doh")]
 use crate::dns::config::ValidatedDohEndpoint;
 #[cfg(feature = "dot")]
 use crate::dns::config::ValidatedTlsServerName;
-use crate::dns::machine::exchange::{ExchangeTransportError, QueryTransport, QueryTransportKind};
+use crate::dns::machine::exchange::{QueryTransport, QueryTransportKind};
 use crate::dns::machine::lookup::{
     ExchangeId, LookupAction, LookupEvent, LookupMachine, LookupResult,
 };
@@ -332,7 +333,7 @@ enum ExchangeStepOutcome<T: DnsTransport> {
         id: ExchangeId,
         server: SocketAddr,
         transport: QueryTransportKind,
-        error: ExchangeTransportError,
+        error: DnsError,
     },
 }
 
@@ -380,7 +381,7 @@ async fn run_exchange_step<T: DnsTransport>(step: ExchangeStep<T>) -> ExchangeSt
                 id,
                 server: server.addr,
                 transport: QueryTransportKind::DoT,
-                error: ExchangeTransportError::Unsupported,
+                error: DnsError::UnsupportedTransport,
             },
             #[cfg(feature = "doh")]
             QueryTransport::DoH { endpoint } => {
@@ -391,14 +392,14 @@ async fn run_exchange_step<T: DnsTransport>(step: ExchangeStep<T>) -> ExchangeSt
                 id,
                 server: server.addr,
                 transport: QueryTransportKind::DoH,
-                error: ExchangeTransportError::Unsupported,
+                error: DnsError::UnsupportedTransport,
             },
             QueryTransport::DoQ { .. } | QueryTransport::Mdns => {
                 ExchangeStepOutcome::TransportError {
                     id,
                     server: server.addr,
                     transport: transport.kind(),
-                    error: ExchangeTransportError::Unsupported,
+                    error: DnsError::UnsupportedTransport,
                 }
             }
         },
@@ -458,10 +459,10 @@ async fn recv_udp_resilient<T: DnsTransport>(
 /// (non-unspecified) IP address and a non-zero port before touching OS sockets,
 /// avoiding platform-specific divergence where Unix silently routes `0.0.0.0`
 /// to loopback while Windows returns `WSAEADDRNOTAVAIL`.
-fn validate_server_target(server_addr: SocketAddr) -> Result<(), ExchangeTransportError> {
+fn validate_server_target(server_addr: SocketAddr) -> Result<(), DnsError> {
     if server_addr.port() == 0 || server_addr.ip().to_canonical().is_unspecified() {
-        return Err(ExchangeTransportError::Connect {
-            message: format!("invalid DNS name server target `{server_addr}`"),
+        return Err(DnsError::InvalidServerTarget {
+            server: server_addr,
         });
     }
     Ok(())
@@ -492,9 +493,7 @@ async fn run_udp_start<T: DnsTransport>(
                 id,
                 server: server_addr,
                 transport: QueryTransportKind::Udp,
-                error: ExchangeTransportError::Io {
-                    message: err.to_string(),
-                },
+                error: DnsError::from_io(&err),
             };
         }
         None => return ExchangeStepOutcome::Timeout { id },
@@ -508,7 +507,9 @@ async fn run_udp_start<T: DnsTransport>(
                 id,
                 server: server_addr,
                 transport: QueryTransportKind::Udp,
-                error: ExchangeTransportError::Io {
+                error: DnsError::Io {
+                    kind: io::ErrorKind::WriteZero,
+                    os_code: None,
                     message: "short UDP datagram send".to_owned(),
                 },
             };
@@ -518,9 +519,7 @@ async fn run_udp_start<T: DnsTransport>(
                 id,
                 server: server_addr,
                 transport: QueryTransportKind::Udp,
-                error: ExchangeTransportError::Io {
-                    message: err.to_string(),
-                },
+                error: DnsError::from_io(&err),
             };
         }
         None => return ExchangeStepOutcome::Timeout { id },
@@ -554,9 +553,7 @@ async fn recv_udp_once<T: DnsTransport>(
             id,
             server: server_addr,
             transport: QueryTransportKind::Udp,
-            error: ExchangeTransportError::Io {
-                message: err.to_string(),
-            },
+            error: DnsError::from_io(&err),
         },
         None => ExchangeStepOutcome::Timeout { id },
     }
@@ -1065,14 +1062,11 @@ mod tests {
     }
 
     fn assert_rng_permanent_dns_error(err: &AioductError) {
-        assert!(
-            matches!(err, AioductError::DnsEntropy(_)),
-            "expected direct AioductError::DnsEntropy, got {err:?}"
-        );
+        let expected = DnsError::from_getrandom(getrandom::Error::UNSUPPORTED);
         assert_eq!(
-            err.root_cause().downcast_ref::<getrandom::Error>(),
-            Some(&getrandom::Error::UNSUPPORTED),
-            "RNG error must preserve original getrandom::Error source: {err:?}"
+            err.dns(),
+            Some(&expected),
+            "expected structured AioductError::Dns(DnsError::Entropy), got {err:?}"
         );
         assert!(
             err.to_string().contains("DNS cryptographic RNG failed"),
@@ -1518,7 +1512,7 @@ mod tests {
         async fn tcp_exchange(
             _server: SocketAddr,
             _query: FramedDnsQuery,
-        ) -> Result<Vec<u8>, ExchangeTransportError> {
+        ) -> Result<Vec<u8>, DnsError> {
             std::future::pending().await
         }
 
@@ -1659,7 +1653,7 @@ mod tests {
                         outcome,
                         ExchangeStepOutcome::TransportError {
                             transport: kind,
-                            error: ExchangeTransportError::Unsupported,
+                            error: DnsError::UnsupportedTransport,
                             ..
                         } if kind == expected_kind
                     ),
@@ -1712,7 +1706,7 @@ mod tests {
                         .await,
                         ExchangeStepOutcome::TransportError {
                             transport: QueryTransportKind::DoT,
-                            error: ExchangeTransportError::Connect { .. },
+                            error: DnsError::InvalidServerTarget { .. },
                             ..
                         }
                     ));
@@ -1765,7 +1759,7 @@ mod tests {
                         .await,
                         ExchangeStepOutcome::TransportError {
                             transport: QueryTransportKind::DoH,
-                            error: ExchangeTransportError::Connect { .. },
+                            error: DnsError::InvalidServerTarget { .. },
                             ..
                         }
                     ));
@@ -1850,7 +1844,7 @@ mod tests {
                             future,
                         )),
                         ExchangeStepOutcome::TransportError {
-                            error: ExchangeTransportError::Io { .. },
+                            error: DnsError::Io { .. },
                             ..
                         }
                     ));
@@ -1893,9 +1887,12 @@ mod tests {
                             FakeRuntime::now() + Duration::from_secs(10),
                         )),
                         ExchangeStepOutcome::TransportError {
-                            error: ExchangeTransportError::Io { ref message },
+                            error: DnsError::Io {
+                                kind: io::ErrorKind::WriteZero,
+                                ..
+                            },
                             ..
-                        } if message.contains("short UDP datagram send")
+                        }
                     ));
                 },
             );
@@ -1914,7 +1911,7 @@ mod tests {
                             FakeRuntime::now() + Duration::from_secs(10),
                         )),
                         ExchangeStepOutcome::TransportError {
-                            error: ExchangeTransportError::Io { .. },
+                            error: DnsError::Io { .. },
                             ..
                         }
                     ));
@@ -1962,7 +1959,7 @@ mod tests {
                 },
             );
 
-            // 5. TCP oversized frame (>65535 bytes) yields Framing error, and
+            // 5. TCP oversized frame (>65535 bytes) yields Wire(MessageTooLarge), and
             //    pending TCP exchange hits deadline Timeout.
             assert!(matches!(
                 rt.block_on(run_tcp_exchange::<ScriptedTransport>(
@@ -1973,7 +1970,7 @@ mod tests {
                     Arc::clone(&pool),
                 )),
                 ExchangeStepOutcome::TransportError {
-                    error: ExchangeTransportError::Framing { .. },
+                    error: DnsError::Wire(crate::dns::DnsWireKind::MessageTooLarge { .. }),
                     ..
                 }
             ));
@@ -2314,12 +2311,14 @@ mod tests {
             async fn tcp_exchange(
                 _server: SocketAddr,
                 _query: FramedDnsQuery,
-            ) -> Result<Vec<u8>, ExchangeTransportError> {
+            ) -> Result<Vec<u8>, DnsError> {
                 MOCK_TRANSPORT.with(|cell| {
                     let st = cell.borrow().as_ref().cloned().unwrap();
                     st.tcp_exchanges.fetch_add(1, Ordering::SeqCst);
                 });
-                Err(ExchangeTransportError::Connect {
+                Err(DnsError::Connect {
+                    kind: io::ErrorKind::ConnectionRefused,
+                    os_code: None,
                     message: "mock tcp connect refused".to_owned(),
                 })
             }

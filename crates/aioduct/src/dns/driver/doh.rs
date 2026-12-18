@@ -29,7 +29,7 @@ pub(super) use crate::dns::doh_response::{
 };
 #[cfg(test)]
 use crate::dns::doh_response::{is_dns_message_content_type, parse_http_age_secs};
-use crate::dns::machine::exchange::ExchangeTransportError;
+use crate::dns::{DnsError, DnsHttpKind, DnsWireKind};
 use crate::tls::TlsStream;
 
 /// Bounded HTTP/2 flow-control window for a single-stream RFC 8484 DoH
@@ -67,14 +67,12 @@ pub(super) async fn exchange_doh<T: DnsTransport>(
     endpoint: &ValidatedDohEndpoint,
     packet: &[u8],
     tls_config: &DnsTlsConfig,
-) -> Result<DohExchangeReply, ExchangeTransportError> {
+) -> Result<DohExchangeReply, DnsError> {
     if packet.len() > MAX_DOH_RESPONSE_BYTES {
-        return Err(ExchangeTransportError::Framing {
-            message: format!(
-                "DoH DNS query payload ({} bytes) exceeds 65535-byte limit",
-                packet.len()
-            ),
-        });
+        return Err(DnsError::Wire(DnsWireKind::MessageTooLarge {
+            len: packet.len(),
+            max: MAX_DOH_RESPONSE_BYTES,
+        }));
     }
 
     let tls_stream = connect_dns_tls::<T>(
@@ -97,14 +95,12 @@ pub(super) fn build_doh_request(
     endpoint: &ValidatedDohEndpoint,
     version: DohHttpVersion,
     packet: &[u8],
-) -> Result<http::Request<Full<Bytes>>, ExchangeTransportError> {
+) -> Result<http::Request<Full<Bytes>>, DnsError> {
     if packet.len() > MAX_DOH_RESPONSE_BYTES {
-        return Err(ExchangeTransportError::Framing {
-            message: format!(
-                "DoH DNS query payload ({} bytes) exceeds 65535-byte limit",
-                packet.len()
-            ),
-        });
+        return Err(DnsError::Wire(DnsWireKind::MessageTooLarge {
+            len: packet.len(),
+            max: MAX_DOH_RESPONSE_BYTES,
+        }));
     }
 
     let uri = match version {
@@ -136,8 +132,8 @@ pub(super) fn build_doh_request(
     // identifying HTTP headers from DoH queries.
     builder
         .body(Full::new(Bytes::copy_from_slice(packet)))
-        .map_err(|err| ExchangeTransportError::Http {
-            status: None,
+        .map_err(|err| DnsError::Http {
+            kind: DnsHttpKind::RequestBuild,
             message: format!("failed to construct DoH HTTP request: {err}"),
         })
 }
@@ -145,13 +141,13 @@ pub(super) fn build_doh_request(
 #[derive(Default)]
 pub(super) struct ConnDriveState {
     pub(super) done: bool,
-    pub(super) err: Option<ExchangeTransportError>,
+    pub(super) err: Option<DnsError>,
 }
 
 async fn execute_doh_http1<S>(
     tls_stream: S,
     request: http::Request<Full<Bytes>>,
-) -> Result<DohExchangeReply, ExchangeTransportError>
+) -> Result<DohExchangeReply, DnsError>
 where
     S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
 {
@@ -207,7 +203,7 @@ where
 async fn execute_doh_http2<T: DnsTransport>(
     tls_stream: TlsStream<T::TcpStream>,
     request: http::Request<Full<Bytes>>,
-) -> Result<DohExchangeReply, ExchangeTransportError> {
+) -> Result<DohExchangeReply, DnsError> {
     let exec = T::H2Exec::new();
     let _clear_on_drop = ClearH2ExecOnDrop {
         exec: &exec,
@@ -257,7 +253,7 @@ pub(super) async fn collect_doh_response_body<C, P, E>(
     mut poll_background: P,
     mut background_empty: E,
     response: http::Response<hyper::body::Incoming>,
-) -> Result<DohExchangeReply, ExchangeTransportError>
+) -> Result<DohExchangeReply, DnsError>
 where
     C: Future<Output = Result<(), hyper::Error>>,
     P: FnMut(&mut Context<'_>) -> bool,
@@ -307,13 +303,13 @@ pub(super) async fn drive_connection_step<C, ConnErr, F, O, P, E, M>(
     mut background_empty: E,
     map_conn_err: M,
     foreground: F,
-) -> Result<O, ExchangeTransportError>
+) -> Result<O, DnsError>
 where
     C: Future<Output = Result<(), ConnErr>>,
-    F: Future<Output = Result<O, ExchangeTransportError>>,
+    F: Future<Output = Result<O, DnsError>>,
     P: FnMut(&mut Context<'_>) -> bool,
     E: FnMut() -> bool,
-    M: FnOnce(ConnErr) -> ExchangeTransportError,
+    M: FnOnce(ConnErr) -> DnsError,
 {
     let mut foreground = std::pin::pin!(foreground);
     let mut map_conn_err = Some(map_conn_err);
@@ -355,7 +351,7 @@ where
                 return Poll::Ready(Err(conn_state
                     .err
                     .take()
-                    .unwrap_or(ExchangeTransportError::UnexpectedEof)));
+                    .unwrap_or(DnsError::UnexpectedEof)));
             }
             if !progressed {
                 return Poll::Pending;
@@ -370,35 +366,180 @@ where
     .await
 }
 
-pub(super) fn has_io_error_source(err: &(dyn std::error::Error + 'static)) -> bool {
-    let mut cur = err.source();
+fn downcast_h2_error<'a>(source: &'a (dyn std::error::Error + 'static)) -> Option<&'a h2::Error> {
+    source
+        .downcast_ref::<h2::Error>()
+        .or_else(|| source.downcast_ref::<Box<h2::Error>>().map(Box::as_ref))
+        .or_else(|| {
+            source
+                .downcast_ref::<std::sync::Arc<h2::Error>>()
+                .map(std::sync::Arc::as_ref)
+        })
+}
+
+pub(super) fn find_io_error_source<'a>(
+    err: &'a (dyn std::error::Error + 'static),
+) -> Option<&'a std::io::Error> {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
     while let Some(source) = cur {
-        if source.is::<std::io::Error>() {
-            return true;
+        if let Some(io_err) = source
+            .downcast_ref::<std::io::Error>()
+            .or_else(|| {
+                source
+                    .downcast_ref::<Box<std::io::Error>>()
+                    .map(Box::as_ref)
+            })
+            .or_else(|| {
+                source
+                    .downcast_ref::<std::sync::Arc<std::io::Error>>()
+                    .map(std::sync::Arc::as_ref)
+            })
+        {
+            return Some(io_err);
+        }
+        if let Some(h2_err) = downcast_h2_error(source)
+            && let Some(io_err) = h2_err.get_io()
+        {
+            return Some(io_err);
+        }
+        if let Some(shared) =
+            source.downcast_ref::<std::sync::Arc<dyn std::error::Error + Send + Sync>>()
+        {
+            cur = Some(shared.as_ref());
+            continue;
         }
         cur = source.source();
     }
-    false
+    None
 }
 
-pub(super) fn map_hyper_error(err: hyper::Error) -> ExchangeTransportError {
-    if err.is_incomplete_message() || err.is_closed() || err.is_shutdown() {
-        ExchangeTransportError::UnexpectedEof
-    } else if has_io_error_source(&err)
-        || err.is_canceled()
-        || err.is_body_write_aborted()
-        || (!err.is_parse() && !err.is_user())
+pub(super) fn find_h2_error_source<'a>(
+    err: &'a (dyn std::error::Error + 'static),
+) -> Option<&'a h2::Error> {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(source) = cur {
+        if let Some(h2_err) = downcast_h2_error(source) {
+            return Some(h2_err);
+        }
+        if let Some(shared) =
+            source.downcast_ref::<std::sync::Arc<dyn std::error::Error + Send + Sync>>()
+        {
+            cur = Some(shared.as_ref());
+            continue;
+        }
+        cur = source.source();
+    }
+    None
+}
+
+fn classify_h2_http_kind(h2_err: &h2::Error) -> Option<DnsHttpKind> {
+    if h2_err.is_go_away() {
+        // RFC 9113 §6.8: only remote peer GOAWAY represents graceful server
+        // shutdown; library-initiated GOAWAY signals a peer HTTP/2 protocol
+        // violation (permanent).
+        return Some(if h2_err.is_remote() {
+            DnsHttpKind::GoAway {
+                reason: h2_err.reason().map(u32::from),
+            }
+        } else {
+            DnsHttpKind::Protocol
+        });
+    }
+    if h2_err.is_reset() {
+        // RFC 9113 §8.7: only remote peer RST_STREAM represents a server-side
+        // stream reset; local/library-initiated resets signal a permanent
+        // protocol error.
+        return Some(if h2_err.is_remote() {
+            DnsHttpKind::StreamReset {
+                reason: h2_err.reason().map(u32::from),
+            }
+        } else {
+            DnsHttpKind::Protocol
+        });
+    }
+    if let Some(reason) = h2_err.reason() {
+        // Bare `h2::Error::from(reason)` (`Kind::Reason`) carries no initiator
+        // (for example when hyper strips `GoAway` on parked client requests).
+        // Only `REFUSED_STREAM` preserves a retryable unprocessed-stream
+        // signal; all other bare reasons are permanent HTTP/2 protocol errors.
+        return Some(
+            if !h2_err.is_library() && reason == h2::Reason::REFUSED_STREAM {
+                DnsHttpKind::StreamReset {
+                    reason: Some(u32::from(reason)),
+                }
+            } else {
+                DnsHttpKind::Protocol
+            },
+        );
+    }
+    None
+}
+
+fn format_hyper_cause(err: &hyper::Error, cause: &dyn std::error::Error) -> String {
+    let outer = err.to_string();
+    let inner = cause.to_string();
+    if inner.is_empty() || outer.contains(&inner) {
+        outer
+    } else {
+        format!("{outer}: {inner}")
+    }
+}
+
+fn format_hyper_error(err: &hyper::Error) -> String {
+    match std::error::Error::source(err) {
+        Some(cause) => format_hyper_cause(err, cause),
+        None => err.to_string(),
+    }
+}
+
+pub(super) fn map_hyper_error(err: hyper::Error) -> DnsError {
+    let io_source = find_io_error_source(&err);
+    if let Some(io_err) = io_source
+        && let Some(tls_kind) = super::tls::classify_rustls_in_io(io_err)
     {
-        // Includes HTTP/2 stream resets (`RST_STREAM`), `GOAWAY`, and
-        // connection/body transport aborts so endpoint discovery treats them
-        // as transient rather than permanently failing the name.
-        ExchangeTransportError::Io {
-            message: err.to_string(),
+        return DnsError::Tls {
+            kind: tls_kind,
+            message: format_hyper_cause(&err, io_err),
+        };
+    }
+
+    if let Some(h2_err) = find_h2_error_source(&err)
+        && let Some(kind) = classify_h2_http_kind(h2_err)
+    {
+        return DnsError::Http {
+            kind,
+            message: format_hyper_cause(&err, h2_err),
+        };
+    }
+
+    if err.is_incomplete_message() || err.is_closed() {
+        DnsError::UnexpectedEof
+    } else if let Some(io_err) = io_source {
+        if io_err.kind() == std::io::ErrorKind::UnexpectedEof {
+            DnsError::UnexpectedEof
+        } else {
+            DnsError::Io {
+                kind: io_err.kind(),
+                os_code: io_err.raw_os_error(),
+                message: format_hyper_cause(&err, io_err),
+            }
+        }
+    } else if err.is_shutdown() {
+        DnsError::UnexpectedEof
+    } else if err.is_canceled() || err.is_body_write_aborted() {
+        DnsError::Http {
+            kind: DnsHttpKind::Canceled,
+            message: format_hyper_error(&err),
+        }
+    } else if !err.is_parse() && !err.is_user() {
+        DnsError::Http {
+            kind: DnsHttpKind::Transport,
+            message: format_hyper_error(&err),
         }
     } else {
-        ExchangeTransportError::Http {
-            status: None,
-            message: err.to_string(),
+        DnsError::Http {
+            kind: DnsHttpKind::Protocol,
+            message: format_hyper_error(&err),
         }
     }
 }
@@ -490,10 +631,13 @@ mod tests {
             StatusCode::SERVICE_UNAVAILABLE,
         ] {
             let err = validate_doh_response_head(bad_status, &ok_headers).unwrap_err();
+            assert_eq!(err.http_status(), Some(bad_status.as_u16()));
             assert!(matches!(
                 err,
-                ExchangeTransportError::Http { status: Some(code), .. }
-                    if code == bad_status.as_u16()
+                DnsError::Http {
+                    kind: DnsHttpKind::UnexpectedStatus { status: code },
+                    ..
+                } if code == bad_status.as_u16()
             ));
         }
 
@@ -526,7 +670,14 @@ mod tests {
             HeaderValue::from_static("application/dns-message"),
         );
         zero_cl.insert(http::header::CONTENT_LENGTH, HeaderValue::from_static("0"));
-        assert!(validate_doh_response_head(StatusCode::OK, &zero_cl).is_err());
+        let err = validate_doh_response_head(StatusCode::OK, &zero_cl).unwrap_err();
+        assert!(matches!(
+            err,
+            DnsError::Http {
+                kind: DnsHttpKind::EmptyResponseBody,
+                ..
+            }
+        ));
 
         let mut huge_cl = HeaderMap::new();
         huge_cl.insert(
@@ -537,7 +688,16 @@ mod tests {
             http::header::CONTENT_LENGTH,
             HeaderValue::from_static("65536"),
         );
-        assert!(validate_doh_response_head(StatusCode::OK, &huge_cl).is_err());
+        let err = validate_doh_response_head(StatusCode::OK, &huge_cl).unwrap_err();
+        assert!(matches!(
+            err,
+            DnsError::Http {
+                kind: DnsHttpKind::ResponseTooLarge {
+                    max: MAX_DOH_RESPONSE_BYTES
+                },
+                ..
+            }
+        ));
 
         // 5. Age header parsing per RFC 9111 §5.1: first member of list-based /
         //    repeated values wins, invalid first member is ignored as 0, overflow clamps to u32::MAX.
@@ -638,10 +798,13 @@ mod tests {
                 HeaderValue::from_static(bad_ce),
             );
             let err = validate_doh_response_head(StatusCode::OK, &h).unwrap_err();
+            assert_eq!(err.http_status(), None);
             assert!(matches!(
                 err,
-                ExchangeTransportError::Http { status: Some(200), ref message }
-                    if message.contains("Content-Encoding")
+                DnsError::Http {
+                    kind: DnsHttpKind::UnsupportedContentEncoding,
+                    ..
+                }
             ));
         }
         let mut bad_utf8_ce = HeaderMap::new();
@@ -739,7 +902,13 @@ mod tests {
             )
             .await
             .unwrap_err();
-            assert!(matches!(err_size, ExchangeTransportError::Framing { .. }));
+            assert_eq!(
+                err_size,
+                DnsError::Wire(DnsWireKind::MessageTooLarge {
+                    len: MAX_DOH_RESPONSE_BYTES + 1,
+                    max: MAX_DOH_RESPONSE_BYTES,
+                })
+            );
         });
     }
 
@@ -757,15 +926,15 @@ mod tests {
                 &mut conn_state,
                 |_| false,
                 || true,
-                |e| ExchangeTransportError::Http {
-                    status: None,
+                |e| DnsError::Http {
+                    kind: DnsHttpKind::Protocol,
                     message: e.to_owned(),
                 },
-                std::future::pending::<Result<u8, ExchangeTransportError>>(),
+                std::future::pending::<Result<u8, DnsError>>(),
             )
             .await
             .unwrap_err();
-            assert!(matches!(err, ExchangeTransportError::UnexpectedEof));
+            assert!(matches!(err, DnsError::UnexpectedEof));
             assert!(conn_state.done);
 
             // 2. Connection errors while foreground stays pending -> mapped error.
@@ -776,17 +945,20 @@ mod tests {
                 &mut conn_state,
                 |_| false,
                 || true,
-                |e| ExchangeTransportError::Http {
-                    status: None,
+                |e| DnsError::Http {
+                    kind: DnsHttpKind::Protocol,
                     message: e.to_owned(),
                 },
-                std::future::pending::<Result<u8, ExchangeTransportError>>(),
+                std::future::pending::<Result<u8, DnsError>>(),
             )
             .await
             .unwrap_err();
             assert!(matches!(
                 err,
-                ExchangeTransportError::Http { status: None, ref message } if message == "boom"
+                DnsError::Http {
+                    kind: DnsHttpKind::Protocol,
+                    ref message,
+                } if message == "boom"
             ));
 
             // 3. Connection errors after background delivers foreground result -> foreground wins.
@@ -803,8 +975,8 @@ mod tests {
                     true
                 },
                 || false,
-                |e| ExchangeTransportError::Http {
-                    status: None,
+                |e| DnsError::Http {
+                    kind: DnsHttpKind::Protocol,
                     message: e.to_owned(),
                 },
                 poll_fn(move |_| {
@@ -833,7 +1005,7 @@ mod tests {
                     true
                 },
                 || false,
-                |_| ExchangeTransportError::UnexpectedEof,
+                |_| DnsError::UnexpectedEof,
                 poll_fn(move |_| {
                     if ticks_fg.get() > MAX_INLINE_DRIVE_PASSES + 2 {
                         Poll::Ready(Ok(99u8))
@@ -862,7 +1034,8 @@ mod tests {
                     true
                 },
                 || false,
-                |e| ExchangeTransportError::Io {
+                |e| DnsError::Http {
+                    kind: DnsHttpKind::GoAway { reason: Some(0) },
                     message: e.to_owned(),
                 },
                 poll_fn(move |_| {
@@ -897,16 +1070,20 @@ mod tests {
                     }
                 },
                 || empty_check.get() >= 2,
-                |e| ExchangeTransportError::Io {
+                |e| DnsError::Http {
+                    kind: DnsHttpKind::GoAway { reason: Some(0) },
                     message: e.to_owned(),
                 },
-                std::future::pending::<Result<u8, ExchangeTransportError>>(),
+                std::future::pending::<Result<u8, DnsError>>(),
             )
             .await
             .unwrap_err();
             assert!(matches!(
                 saved_err,
-                ExchangeTransportError::Io { ref message } if message == "goaway-fatal"
+                DnsError::Http {
+                    kind: DnsHttpKind::GoAway { reason: Some(0) },
+                    ref message,
+                } if message == "goaway-fatal"
             ));
 
             // 7. Multi-step preservation: `conn` fails during step 1 (`send_request` still
@@ -926,7 +1103,8 @@ mod tests {
                     true
                 },
                 || false,
-                |e| ExchangeTransportError::Io {
+                |e| DnsError::Http {
+                    kind: DnsHttpKind::GoAway { reason: Some(0) },
                     message: e.to_owned(),
                 },
                 poll_fn(move |_| {
@@ -949,13 +1127,16 @@ mod tests {
                 |_| false,
                 || true,
                 |_| unreachable!("conn is already done and must not be polled again"),
-                std::future::pending::<Result<u8, ExchangeTransportError>>(),
+                std::future::pending::<Result<u8, DnsError>>(),
             )
             .await
             .unwrap_err();
             assert!(matches!(
                 step2_err,
-                ExchangeTransportError::Io { ref message } if message == "goaway-step1"
+                DnsError::Http {
+                    kind: DnsHttpKind::GoAway { reason: Some(0) },
+                    ref message,
+                } if message == "goaway-step1"
             ));
         });
     }
@@ -1058,7 +1239,7 @@ mod tests {
         chunked_peer.join().unwrap();
         assert_eq!(reply.packet.len(), 12);
 
-        // 2. Malformed non-HTTP server bytes map to ExchangeTransportError::Http.
+        // 2. Malformed non-HTTP server bytes map to DnsError::Http.
         let (garbage_addr, garbage_peer) =
             spawn_raw_http_once(b"NOT-HTTP-GARBAGE\r\n\r\n".to_vec());
         let err = smol::block_on(async {
@@ -1071,10 +1252,13 @@ mod tests {
         garbage_peer.join().unwrap();
         assert!(matches!(
             err,
-            ExchangeTransportError::Http { status: None, .. }
+            DnsError::Http {
+                kind: DnsHttpKind::Protocol,
+                ..
+            }
         ));
 
-        // 3. Abrupt EOF mid-headers maps to ExchangeTransportError::UnexpectedEof.
+        // 3. Abrupt EOF mid-headers maps to DnsError::UnexpectedEof.
         let (eof_addr, eof_peer) = spawn_raw_http_once(b"HTTP/1.1 200 OK\r\n".to_vec());
         let err = smol::block_on(async {
             let stream = TestAsyncIoTransport::tcp_connect(eof_addr).await.unwrap();
@@ -1082,9 +1266,9 @@ mod tests {
             execute_doh_http1(stream, req).await.unwrap_err()
         });
         eof_peer.join().unwrap();
-        assert!(matches!(err, ExchangeTransportError::UnexpectedEof));
+        assert!(matches!(err, DnsError::UnexpectedEof));
 
-        // 4. Underlying I/O error maps to ExchangeTransportError::Io via has_io_error_source.
+        // 4. Underlying I/O error maps to DnsError::Io via find_io_error_source.
         let err = smol::block_on(async {
             let req = build_doh_request(&ep, DohHttpVersion::Http1, &query_wire).unwrap();
             execute_doh_http1(
@@ -1096,7 +1280,13 @@ mod tests {
             .await
             .unwrap_err()
         });
-        assert!(matches!(err, ExchangeTransportError::Io { .. }));
+        assert!(matches!(
+            err,
+            DnsError::Io {
+                kind: io::ErrorKind::ConnectionReset,
+                ..
+            }
+        ));
 
         // 5. Oversized HTTP/1.1 response headers (> 16 KiB) are rejected cleanly.
         let mut huge_header_reply =
@@ -1118,7 +1308,10 @@ mod tests {
         huge_hdr_peer.join().unwrap();
         assert!(matches!(
             huge_hdr_err,
-            ExchangeTransportError::Http { status: None, .. }
+            DnsError::Http {
+                kind: DnsHttpKind::Protocol,
+                ..
+            }
         ));
 
         // 6. Many consecutive 1-byte HTTP/1.1 chunks trigger cooperative yielding and still
@@ -1142,7 +1335,7 @@ mod tests {
         tiny_peer.join().unwrap();
         assert_eq!(tiny_reply.packet, expected_payload);
 
-        // 7. HTTP/2 stream reset (`RST_STREAM`) maps to transient ExchangeTransportError::Io.
+        // 7. HTTP/2 stream reset (`RST_STREAM`) maps to transient DnsError::Http(StreamReset).
         let (h2_reset_addr, h2_reset_peer) = {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             listener.set_nonblocking(true).unwrap();
@@ -1221,9 +1414,255 @@ mod tests {
         assert!(
             matches!(
                 h2_err,
-                ExchangeTransportError::Io { .. } | ExchangeTransportError::UnexpectedEof
+                DnsError::Http {
+                    kind: DnsHttpKind::StreamReset { .. }
+                        | DnsHttpKind::GoAway { .. }
+                        | DnsHttpKind::Canceled
+                        | DnsHttpKind::Transport,
+                    ..
+                } | DnsError::UnexpectedEof
             ),
-            "expected H2 stream reset to classify as transient Io/UnexpectedEof, got {h2_err:?}"
+            "expected H2 stream reset to classify as transient HTTP/2 or UnexpectedEof, got {h2_err:?}"
+        );
+    }
+
+    #[test]
+    fn find_io_error_source_unwraps_h2_io_and_map_hyper_error_preserves_tls_and_io_causes() {
+        use std::io;
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        use crate::dns::DnsTlsKind;
+
+        // 1. Real h2::Error wrapping io::Error has source() == None; find_io_error_source
+        //    must reach it via h2::Error::get_io().
+        struct FailingReadIo {
+            kind: io::ErrorKind,
+            msg: &'static str,
+        }
+        impl tokio::io::AsyncRead for FailingReadIo {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Err(io::Error::new(self.kind, self.msg)))
+            }
+        }
+        impl tokio::io::AsyncWrite for FailingReadIo {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        for (kind, msg) in [
+            (io::ErrorKind::TimedOut, "h2 socket timed out"),
+            (io::ErrorKind::InvalidData, "peer TLS alert during H2 read"),
+        ] {
+            let h2_err = smol::block_on(async {
+                let (_client, conn) = h2::client::handshake(FailingReadIo { kind, msg })
+                    .await
+                    .expect("handshake yields connection");
+                conn.await.expect_err("failing read must fail H2 conn")
+            });
+            assert!(
+                std::error::Error::source(&h2_err).is_none(),
+                "h2::Error::source() returns None; get_io() is required"
+            );
+            let found = find_io_error_source(&h2_err).expect("must unwrap h2::Error::get_io()");
+            assert_eq!(found.kind(), kind);
+            let boxed = Box::new(h2_err);
+            assert_eq!(
+                find_io_error_source(&boxed).map(io::Error::kind),
+                Some(kind),
+                "must unwrap Box<h2::Error>::get_io()"
+            );
+            let shared = std::sync::Arc::new(*boxed);
+            assert_eq!(
+                find_io_error_source(&shared).map(io::Error::kind),
+                Some(kind),
+                "must unwrap Arc<h2::Error>::get_io()"
+            );
+        }
+
+        // Bare h2::Error::from(Reason) (Kind::Reason): REFUSED_STREAM preserves
+        // StreamReset(7); protocol/frame-size/internal errors classify as Protocol.
+        let refused_err = h2::Error::from(h2::Reason::REFUSED_STREAM);
+        assert_eq!(
+            find_h2_error_source(&refused_err).and_then(h2::Error::reason),
+            Some(h2::Reason::REFUSED_STREAM)
+        );
+        assert_eq!(
+            classify_h2_http_kind(&refused_err),
+            Some(DnsHttpKind::StreamReset {
+                reason: Some(u32::from(h2::Reason::REFUSED_STREAM)),
+            })
+        );
+        for proto_reason in [
+            h2::Reason::PROTOCOL_ERROR,
+            h2::Reason::FRAME_SIZE_ERROR,
+            h2::Reason::INTERNAL_ERROR,
+        ] {
+            let err = h2::Error::from(proto_reason);
+            assert_eq!(
+                classify_h2_http_kind(&err),
+                Some(DnsHttpKind::Protocol),
+                "bare Kind::Reason({proto_reason:?}) must classify as permanent Protocol"
+            );
+        }
+
+        // 2. HTTP/1.1 post-handshake rustls::Error wrapped in io::Error maps to DnsError::Tls
+        //    with the underlying rustls error detail preserved in `message`.
+        struct TlsAlertReadStream {
+            wrote_request: bool,
+        }
+        impl hyper::rt::Read for TlsAlertReadStream {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: hyper::rt::ReadBufCursor<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    rustls::Error::AlertReceived(rustls::AlertDescription::BadRecordMac),
+                )))
+            }
+        }
+        impl hyper::rt::Write for TlsAlertReadStream {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                self.wrote_request = true;
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let ep = parse_doh_endpoint_url("https://dns.example.test/dns-query").unwrap();
+        let query_wire = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+        let tls_err = smol::block_on(async {
+            let req = build_doh_request(&ep, DohHttpVersion::Http1, &query_wire).unwrap();
+            execute_doh_http1(
+                TlsAlertReadStream {
+                    wrote_request: false,
+                },
+                req,
+            )
+            .await
+            .unwrap_err()
+        });
+        assert!(
+            matches!(
+                tls_err,
+                DnsError::Tls {
+                    kind: DnsTlsKind::PeerAlert(20),
+                    ref message,
+                } if message.contains("BadRecordMac")
+            ),
+            "expected post-handshake TLS PeerAlert(20) with cause text, got {tls_err:?}"
+        );
+
+        // 3. Peer sending malformed HTTP/2 frame triggers library-initiated GOAWAY,
+        //    which must map to permanent DnsHttpKind::Protocol (NOT remote GoAway).
+        struct MalformedH2FrameStream {
+            sent_garbage: bool,
+        }
+        impl hyper::rt::Read for MalformedH2FrameStream {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                mut buf: hyper::rt::ReadBufCursor<'_>,
+            ) -> Poll<io::Result<()>> {
+                if self.sent_garbage {
+                    return Poll::Ready(Ok(()));
+                }
+                self.sent_garbage = true;
+                // Invalid HTTP/2 SETTINGS frame (length 5 is not a multiple of 6 -> FRAME_SIZE_ERROR).
+                let bad_frame: &[u8] = &[
+                    0x00, 0x00, 0x05, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 1, 2, 3, 4, 5,
+                ];
+                buf.put_slice(bad_frame);
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl hyper::rt::Write for MalformedH2FrameStream {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let proto_err = smol::block_on(async {
+            let exec = <super::super::transport::SendInlineExecutor as InlineH2Executor<
+                MalformedH2FrameStream,
+            >>::new();
+            let (mut sender, conn) = hyper::client::conn::http2::Builder::new(exec.clone())
+                .handshake::<_, Full<Bytes>>(MalformedH2FrameStream {
+                    sent_garbage: false,
+                })
+                .await
+                .unwrap();
+            let mut conn = std::pin::pin!(conn);
+            let mut conn_state = ConnDriveState::default();
+            let req = build_doh_request(&ep, DohHttpVersion::Http2, &query_wire).unwrap();
+            let err = drive_connection_step(
+                conn.as_mut(),
+                &mut conn_state,
+                |cx| {
+                    <super::super::transport::SendInlineExecutor as InlineH2Executor<
+                        MalformedH2FrameStream,
+                    >>::poll_tasks(&exec, cx)
+                },
+                || {
+                    <super::super::transport::SendInlineExecutor as InlineH2Executor<
+                        MalformedH2FrameStream,
+                    >>::is_empty(&exec)
+                },
+                map_hyper_error,
+                async { sender.send_request(req).await.map_err(map_hyper_error) },
+            )
+            .await
+            .unwrap_err();
+            <super::super::transport::SendInlineExecutor as InlineH2Executor<
+                MalformedH2FrameStream,
+            >>::clear(&exec);
+            err
+        });
+        assert!(
+            matches!(
+                proto_err,
+                DnsError::Http {
+                    kind: DnsHttpKind::Protocol,
+                    ..
+                }
+            ),
+            "library-initiated H2 protocol GOAWAY must classify as permanent Protocol, got {proto_err:?}"
         );
     }
 }

@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use super::*;
 use crate::EndpointDiscoveryErrorKind;
+use crate::dns::DnsError;
 use crate::dns::cache::{
     CacheEntryMeta, CacheKey, CacheScope, DnsCache, DnsCacheConfig, NegativeEntryInput,
     NegativeKind, PositiveEntryInput,
@@ -13,10 +14,7 @@ use crate::dns::config::{
     CurrentSystemConfig, DomainRoute, LookupSource, NameServer, SystemConfigSnapshot,
 };
 use crate::dns::hosts::HostsTable;
-use crate::dns::machine::exchange::{
-    ExchangeError, ExchangeTransportError, QueryTransport, QueryTransportKind, SeededDnsRng,
-    ServerFailureKind,
-};
+use crate::dns::machine::exchange::{QueryTransport, QueryTransportKind, SeededDnsRng};
 use crate::dns::servers::ServerTracker;
 use crate::dns::wire::{
     DnsClass, Header, Message, Name, Opcode, Rcode, Rdata, Record, RecordType, SoaRecord, WireMode,
@@ -1728,15 +1726,10 @@ fn cname_followup_servfail_preserves_exchange_error_and_classification() {
         EndpointDiscoveryErrorKind::classify(&err),
         EndpointDiscoveryErrorKind::ServFail
     );
-    let AioductError::Other(source) = err else {
-        panic!("expected AioductError::Other, got {err:?}");
-    };
     assert!(matches!(
-        source.downcast_ref::<ExchangeError>(),
-        Some(ExchangeError::AllServersFailed {
-            last_failure: ServerFailureKind::ServerRcode(Rcode::ServFail),
-            ..
-        })
+        err.dns(),
+        Some(DnsError::AllServersFailed { last_failure, .. })
+            if **last_failure == DnsError::ServerRcode { rcode: Rcode::ServFail.raw_u16() }
     ));
 }
 
@@ -1849,7 +1842,7 @@ fn search_candidate_errors_stay_out_of_selected_scope_and_surface_if_all_fail() 
         vec![soa_rr(".", 30, 30)],
     );
     let err = expect_finish_endpoints_err(actions);
-    assert!(matches!(err, AioductError::Other(_)));
+    assert!(matches!(err, AioductError::Dns(_)));
     assert_eq!(
         EndpointDiscoveryErrorKind::classify(&err),
         EndpointDiscoveryErrorKind::ServFail
@@ -1867,7 +1860,7 @@ fn parallel_queries_preserve_family_errors_and_reject_invalid_names_and_no_aaaa_
     assert_eq!(failed.families, EndpointFamilies::Ipv6);
     assert!(matches!(
         failed.outcome,
-        EndpointOutcome::Failed(AioductError::Other(_))
+        EndpointOutcome::Failed(AioductError::Dns(_))
     ));
 
     let actions = env.respond(
@@ -1912,7 +1905,7 @@ fn parallel_queries_preserve_family_errors_and_reject_invalid_names_and_no_aaaa_
         let (_, actions) = env.start_endpoints(endpoint_query(invalid));
         assert!(matches!(
             expect_finish_endpoints_err(actions),
-            AioductError::Other(_)
+            AioductError::Dns(DnsError::Wire(_))
         ));
     }
 }
@@ -2370,7 +2363,7 @@ fn post_completion_spoofed_and_stale_exchange_events_are_safe_noops() {
             id: tcp_query.id,
             server: tcp_query.server.addr,
             transport: QueryTransportKind::Tcp,
-            error: ExchangeTransportError::UnexpectedEof,
+            error: DnsError::UnexpectedEof,
             now: env.now,
         },
         &mut env.cache,
@@ -2666,7 +2659,7 @@ fn failover_config_builders_and_empty_source_edge_cases() {
         AioductError::Io(io) if io.kind() == io::ErrorKind::AddrNotAvailable
     ));
 
-    // Empty name_servers reports ExchangeError::NoNameServers classified as Permanent.
+    // Empty name_servers reports DnsError::NoNameServers classified as Permanent.
     let mut no_ns = TestEnv::new(true).with_servers(Vec::new());
     let mut q = endpoint_query("no-ns.test.");
     q.address_family = AddressFamily::Ipv4Only;
@@ -2830,21 +2823,23 @@ fn rng_failure_aborts_dual_stack_lookup_without_emitting_queries_or_serving_stal
     }
 
     impl DnsRng for LimitedRng {
-        fn next_u16(&mut self) -> Result<u16, AioductError> {
+        fn next_u16(&mut self) -> Result<u16, DnsError> {
             if self.remaining == 0 {
-                return Err(AioductError::DnsEntropy(Box::new(std::io::Error::other(
-                    "csprng unavailable",
-                ))));
+                return Err(DnsError::Entropy {
+                    os_code: None,
+                    message: "csprng unavailable".to_owned(),
+                });
             }
             self.remaining -= 1;
             self.inner.next_u16()
         }
 
-        fn next_u64(&mut self) -> Result<u64, AioductError> {
+        fn next_u64(&mut self) -> Result<u64, DnsError> {
             if self.remaining == 0 {
-                return Err(AioductError::DnsEntropy(Box::new(std::io::Error::other(
-                    "csprng unavailable",
-                ))));
+                return Err(DnsError::Entropy {
+                    os_code: None,
+                    message: "csprng unavailable".to_owned(),
+                });
             }
             self.remaining -= 1;
             self.inner.next_u64()
@@ -2902,16 +2897,15 @@ fn rng_failure_aborts_dual_stack_lookup_without_emitting_queries_or_serving_stal
             _ => None,
         })
         .expect("expected fatal RNG error");
-    assert!(
-        matches!(err, AioductError::DnsEntropy(_)),
-        "expected direct AioductError::DnsEntropy, got {err:?}"
+    assert_eq!(
+        err.dns(),
+        Some(&DnsError::Entropy {
+            os_code: None,
+            message: "csprng unavailable".to_owned(),
+        }),
+        "expected structured AioductError::Dns(DnsError::Entropy), got {err:?}"
     );
     assert!(err.is_dns());
-    assert!(
-        err.root_cause()
-            .downcast_ref::<std::io::Error>()
-            .is_some_and(|io| io.to_string().contains("csprng unavailable"))
-    );
     assert_eq!(
         EndpointDiscoveryErrorKind::classify(&err),
         EndpointDiscoveryErrorKind::Permanent

@@ -13,14 +13,14 @@ use std::time::{Duration, Instant};
 use super::plan::{is_localhost, is_onion, onion_forbidden_error, push_unique_addr};
 use super::{DnssecPolicy, ExchangeId, LookupMachineConfig, MAX_CNAME_HOPS};
 use crate::AioductError;
+use crate::dns::DnsError;
 use crate::dns::cache::{
     CacheEntry, CacheEntryMeta, CacheInsertOutcome, CacheKey, CacheScope, DnsCache,
     NegativeEntryInput, NegativeKind, PositiveEntryInput, select_negative_soa,
 };
 use crate::dns::config::{DnsConfig, NameServer};
 use crate::dns::machine::exchange::{
-    DnsRng, ExchangeAction, ExchangeError, ExchangeEvent, ExchangeMachine, ExchangeResponse,
-    QueryTransport,
+    DnsRng, ExchangeAction, ExchangeEvent, ExchangeMachine, ExchangeResponse, QueryTransport,
 };
 use crate::dns::servers::{ServerTracker, add_duration_clamped};
 use crate::dns::wire::{DnsClass, Name, Rcode, Rdata, Record, RecordType, negative_ttl};
@@ -432,7 +432,11 @@ impl FamilyTask {
             && !crossed_boundary
             && !matches!(rcode, Rcode::NoError | Rcode::NxDomain)
         {
-            return ResponseStep::Settled(FamilySettlement::Failed(unexpected_rcode_error(rcode)));
+            return ResponseStep::Settled(FamilySettlement::Failed(AioductError::Dns(
+                DnsError::ServerRcode {
+                    rcode: rcode.raw_u16(),
+                },
+            )));
         }
 
         // All in-packet hops passed validation: commit them to `ctx.cache` and `self`.
@@ -522,7 +526,11 @@ impl FamilyTask {
                     now,
                 ))
             }
-            other => ResponseStep::Settled(FamilySettlement::Failed(unexpected_rcode_error(other))),
+            other => ResponseStep::Settled(FamilySettlement::Failed(AioductError::Dns(
+                DnsError::ServerRcode {
+                    rcode: other.raw_u16(),
+                },
+            ))),
         }
     }
 
@@ -650,12 +658,12 @@ impl FamilyTask {
 
     fn handle_exchange_error<R: DnsRng + ?Sized>(
         &self,
-        err: ExchangeError,
+        err: DnsError,
         ctx: &mut StepContext<'_, R>,
         now: Instant,
     ) -> FamilyProgress {
-        if let ExchangeError::Entropy(err) = err {
-            return FamilyProgress::Fatal(err);
+        if err.is_entropy() {
+            return FamilyProgress::Fatal(AioductError::Dns(err));
         }
 
         let overall_expired = ctx.deadline.is_some_and(|deadline| now >= deadline);
@@ -670,9 +678,10 @@ impl FamilyTask {
             });
         }
 
-        let mapped = match err {
-            ExchangeError::TimedOut => AioductError::Timeout,
-            other => AioductError::Other(Box::new(other)),
+        let mapped = if overall_expired && matches!(err, DnsError::TimedOut) {
+            AioductError::Timeout
+        } else {
+            AioductError::Dns(err)
         };
         FamilyProgress::Settled(FamilySettlement::Failed(mapped))
     }
@@ -952,8 +961,4 @@ fn missing_soa_error() -> AioductError {
 fn untrusted_negative_error() -> AioductError {
     io::Error::other("DNS negative response came from a server with untrusted negative responses")
         .into()
-}
-
-fn unexpected_rcode_error(rcode: Rcode) -> AioductError {
-    io::Error::other(format!("unexpected DNS response code {rcode:?}")).into()
 }

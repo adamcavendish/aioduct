@@ -269,7 +269,19 @@ pub use client::{HttpEngine, HttpEngineBuilder};
 #[cfg(all(feature = "tower", not(target_arch = "wasm32")))]
 pub use connector::{ConnectInfo, ConnectorService};
 #[cfg(all(feature = "dns", not(target_arch = "wasm32")))]
-pub use dns::{DnsConfig, DnsResolver};
+pub use dns::{
+    DnsConfig, DnsError, DnsFramingKind, DnsHttpKind, DnsRdataLengthExpectation, DnsResolver,
+    DnsResponseMismatchKind, DnsSection, DnsTlsKind, DnsWireKind,
+};
+#[cfg(all(
+    not(all(feature = "dns", not(target_arch = "wasm32"))),
+    any(feature = "__fuzz", all(test, not(target_arch = "wasm32")))
+))]
+#[doc(hidden)]
+pub use dns::{
+    DnsError, DnsFramingKind, DnsHttpKind, DnsRdataLengthExpectation, DnsResponseMismatchKind,
+    DnsSection, DnsTlsKind, DnsWireKind,
+};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use forward::ForwardBuilder;
