@@ -188,6 +188,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn resolve_preserves_bare_and_context_wrapped_dns_errors() {
+        let server: std::net::SocketAddr = "127.0.0.1:53".parse().unwrap();
+        let url: http::Uri = "https://dns-err.test/".parse().unwrap();
+        for make_error in [
+            Box::new(move || {
+                crate::AioductError::Dns(crate::dns::DnsError::AllServersFailed {
+                    last_server: server,
+                    last_failure: Box::new(crate::dns::DnsError::ServerRcode { rcode: 2 }),
+                })
+            }) as Box<dyn Fn() -> crate::AioductError + Send + Sync>,
+            Box::new(move || {
+                crate::AioductError::Dns(crate::dns::DnsError::ServerRcode { rcode: 5 })
+                    .with_url(url.clone())
+            }),
+        ] {
+            let engine = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+                .resolver(move |_request: crate::ResolveRequest| {
+                    let err = make_error();
+                    async move { Err(err) }
+                })
+                .build()
+                .unwrap();
+            let err = engine
+                .core
+                .resolve_all_authority_raw::<TokioRuntime>("dns-err.test", 443)
+                .await
+                .unwrap_err();
+            assert!(err.is_dns(), "expected is_dns(), got {err:?}");
+            assert!(
+                err.dns().is_some(),
+                "expected err.dns() preserved, got {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn resolve_all_authority_on_propagates_deadline_to_request() {
         let seen = Arc::new(Mutex::new(None));
         let captured = seen.clone();

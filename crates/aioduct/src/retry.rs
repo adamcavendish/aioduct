@@ -270,6 +270,14 @@ impl RetryConfig {
 pub(crate) fn is_retryable_error(err: &AioductError) -> bool {
     match err {
         AioductError::EndpointDiscovery { kind, .. } => kind.is_retryable(),
+        #[cfg(any(
+            all(feature = "dns", not(target_arch = "wasm32")),
+            feature = "__fuzz",
+            all(test, not(target_arch = "wasm32"))
+        ))]
+        AioductError::Dns(error) => {
+            crate::EndpointDiscoveryErrorKind::classify_dns(error).is_retryable()
+        }
         AioductError::NoAvailableEndpoints { .. } => false,
         AioductError::Io(_)
         | AioductError::Hyper(_)
@@ -606,13 +614,88 @@ mod tests {
         )));
         assert!(!is_retryable_error(&AioductError::InvalidUrl("bad".into())));
         assert!(!is_retryable_error(&AioductError::Other("misc".into())));
-        let entropy_err = AioductError::DnsEntropy(Box::new(std::io::Error::new(
-            std::io::ErrorKind::Interrupted,
-            "csprng interrupted",
-        )));
-        assert!(!is_retryable_error(&entropy_err));
-        let url: http::Uri = "https://service.example/".parse().unwrap();
-        assert!(!is_retryable_error(&entropy_err.with_url(url)));
+        #[cfg(any(not(target_arch = "wasm32"), feature = "__fuzz"))]
+        {
+            use std::io::ErrorKind;
+
+            use crate::dns::{DnsError, DnsHttpKind, DnsTlsKind, DnsWireKind};
+
+            let server = "127.0.0.1:53".parse().unwrap();
+            let url: http::Uri = "https://service.example/".parse().unwrap();
+
+            for retryable in [
+                DnsError::TimedOut,
+                DnsError::AllServersFailed {
+                    last_server: server,
+                    last_failure: Box::new(DnsError::Connect {
+                        kind: ErrorKind::TimedOut,
+                        os_code: None,
+                        message: "connect timed out".to_owned(),
+                    }),
+                },
+                DnsError::AllServersFailed {
+                    last_server: server,
+                    last_failure: Box::new(DnsError::Io {
+                        kind: ErrorKind::ConnectionReset,
+                        os_code: None,
+                        message: "reset".to_owned(),
+                    }),
+                },
+                DnsError::AllServersFailed {
+                    last_server: server,
+                    last_failure: Box::new(DnsError::ServerRcode { rcode: 2 }),
+                },
+                DnsError::Http {
+                    kind: DnsHttpKind::UnexpectedStatus { status: 503 },
+                    message: "service unavailable".to_owned(),
+                },
+                DnsError::Http {
+                    kind: DnsHttpKind::GoAway { reason: Some(0) },
+                    message: "goaway".to_owned(),
+                },
+            ] {
+                let err = AioductError::Dns(retryable);
+                assert!(is_retryable_error(&err), "expected retryable: {err:?}");
+                assert!(
+                    is_retryable_error(&err.with_url(url.clone())),
+                    "expected wrapped retryable"
+                );
+            }
+
+            for permanent in [
+                DnsError::Entropy {
+                    os_code: None,
+                    message: "csprng interrupted".to_owned(),
+                },
+                DnsError::NoNameServers,
+                DnsError::InvalidServerTarget {
+                    server: "0.0.0.0:53".parse().unwrap(),
+                },
+                DnsError::ForbiddenDotPort { port: 53 },
+                DnsError::Wire(DnsWireKind::EmptyName),
+                DnsError::Tls {
+                    kind: DnsTlsKind::Certificate,
+                    message: "bad cert".to_owned(),
+                },
+                DnsError::ServerRcode { rcode: 5 },
+                DnsError::Io {
+                    kind: ErrorKind::PermissionDenied,
+                    os_code: None,
+                    message: "denied".to_owned(),
+                },
+                DnsError::Http {
+                    kind: DnsHttpKind::UnexpectedStatus { status: 400 },
+                    message: "bad request".to_owned(),
+                },
+            ] {
+                let err = AioductError::Dns(permanent);
+                assert!(!is_retryable_error(&err), "expected permanent: {err:?}");
+                assert!(
+                    !is_retryable_error(&err.with_url(url.clone())),
+                    "expected wrapped permanent"
+                );
+            }
+        }
     }
 
     #[test]

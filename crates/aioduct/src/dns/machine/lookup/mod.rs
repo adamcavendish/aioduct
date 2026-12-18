@@ -42,11 +42,11 @@ use self::plan::{
     onion_forbidden_error, parse_ip_literal, plan_candidates, plan_families, push_unique_addr,
     query_types_for_families, record_family, unavailable_pinned_scope_error,
 };
+use crate::dns::DnsError;
 use crate::dns::cache::DnsCache;
 use crate::dns::config::{CurrentSystemConfig, LookupSource, NameServer};
 use crate::dns::machine::exchange::{
-    DnsRng, ExchangeConfig, ExchangeEvent, ExchangeTransportError, QueryTransport,
-    QueryTransportKind,
+    DnsRng, ExchangeConfig, ExchangeEvent, QueryTransport, QueryTransportKind,
 };
 use crate::dns::servers::ServerTracker;
 use crate::dns::wire::{Name, RecordType};
@@ -207,7 +207,7 @@ pub(crate) enum LookupEvent<'a> {
         id: ExchangeId,
         server: SocketAddr,
         transport: QueryTransportKind,
-        error: ExchangeTransportError,
+        error: DnsError,
         now: Instant,
     },
     /// Overall lookup deadline elapsed at `now`.

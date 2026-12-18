@@ -301,6 +301,163 @@ fn aioduct_error_mapping_uses_wasi_error_codes() {
         map_aioduct_error(crate::AioductError::WriteTimeout),
         ErrorCode::ConnectionWriteTimeout
     ));
+    assert!(matches!(
+        map_aioduct_error(crate::AioductError::Dns(crate::dns::DnsError::TimedOut)),
+        ErrorCode::DnsTimeout
+    ));
+    let url: http::Uri = "https://example.test/".parse().expect("uri should parse");
+    assert!(matches!(
+        map_aioduct_error(
+            crate::AioductError::Dns(crate::dns::DnsError::AllServersFailed {
+                last_server: "127.0.0.1:53".parse().expect("addr should parse"),
+                last_failure: Box::new(crate::dns::DnsError::Connect {
+                    kind: std::io::ErrorKind::TimedOut,
+                    os_code: None,
+                    message: "connect timed out".into(),
+                }),
+            })
+            .with_url(url.clone()),
+        ),
+        ErrorCode::DnsTimeout
+    ));
+    match map_aioduct_error(
+        crate::AioductError::Dns(crate::dns::DnsError::AllServersFailed {
+            last_server: "127.0.0.1:53".parse().expect("addr should parse"),
+            last_failure: Box::new(crate::dns::DnsError::ServerRcode { rcode: 2 }),
+        })
+        .with_url(url.clone()),
+    ) {
+        ErrorCode::DnsError { rcode, info_code } => {
+            assert_eq!(rcode.as_deref(), Some("SERVFAIL"));
+            assert_eq!(info_code, None);
+        }
+        other => panic!("expected DnsError with SERVFAIL and None info_code, got {other:?}"),
+    }
+    assert!(matches!(
+        map_aioduct_error(crate::AioductError::Dns(
+            crate::dns::DnsError::NoNameServers
+        )),
+        ErrorCode::ConfigurationError
+    ));
+    assert!(matches!(
+        map_aioduct_error(crate::AioductError::Dns(
+            crate::dns::DnsError::ForbiddenDotPort { port: 53 }
+        )),
+        ErrorCode::ConfigurationError
+    ));
+    assert!(matches!(
+        map_aioduct_error(crate::AioductError::Dns(
+            crate::dns::DnsError::InvalidServerTarget {
+                server: "0.0.0.0:53".parse().expect("addr should parse"),
+            }
+        )),
+        ErrorCode::ConfigurationError
+    ));
+    assert!(matches!(
+        map_aioduct_error(crate::AioductError::Dns(
+            crate::dns::DnsError::UnsupportedTransport
+        )),
+        ErrorCode::ConfigurationError
+    ));
+    assert!(matches!(
+        map_aioduct_error(crate::AioductError::Dns(crate::dns::DnsError::Io {
+            kind: std::io::ErrorKind::TimedOut,
+            os_code: None,
+            message: "socket timed out".into(),
+        })),
+        ErrorCode::DnsTimeout
+    ));
+    assert!(matches!(
+        map_aioduct_error(crate::AioductError::Dns(crate::dns::DnsError::Tls {
+            kind: crate::dns::DnsTlsKind::Certificate,
+            message: "bad cert".into(),
+        })),
+        ErrorCode::DnsError {
+            rcode: None,
+            info_code: None
+        }
+    ));
+    assert!(matches!(
+        map_aioduct_error(crate::AioductError::Dns(crate::dns::DnsError::Http {
+            kind: crate::dns::DnsHttpKind::UnexpectedStatus { status: 503 },
+            message: "unavailable".into(),
+        })),
+        ErrorCode::DnsError {
+            rcode: None,
+            info_code: None
+        }
+    ));
+    // Nested Context(Context(Dns / EndpointDiscovery)) unwraps accurately.
+    let nested_dns = crate::AioductError::Context {
+        url: Some(Box::new(url.clone())),
+        remote_addr: None,
+        source: Box::new(
+            crate::AioductError::Dns(crate::dns::DnsError::ServerRcode { rcode: 3 })
+                .with_url(url.clone()),
+        ),
+    };
+    match map_aioduct_error(nested_dns) {
+        ErrorCode::DnsError { rcode, info_code } => {
+            assert_eq!(rcode.as_deref(), Some("NXDOMAIN"));
+            assert_eq!(info_code, None);
+        }
+        other => panic!("expected nested DnsError NXDOMAIN, got {other:?}"),
+    }
+    let nested_discovery = crate::AioductError::Context {
+        url: Some(Box::new(url.clone())),
+        remote_addr: None,
+        source: Box::new(
+            crate::AioductError::EndpointDiscovery {
+                kind: crate::EndpointDiscoveryErrorKind::ServFail,
+                message: "servfail".into(),
+            }
+            .with_url(url.clone()),
+        ),
+    };
+    match map_aioduct_error(nested_discovery) {
+        ErrorCode::DnsError { rcode, info_code } => {
+            assert_eq!(rcode.as_deref(), Some("SERVFAIL"));
+            assert_eq!(info_code, None);
+        }
+        other => panic!("expected nested EndpointDiscovery ServFail, got {other:?}"),
+    }
+    assert!(matches!(
+        map_aioduct_error(crate::AioductError::Dns(crate::dns::DnsError::Entropy {
+            os_code: None,
+            message: "rng failed".into(),
+        })),
+        ErrorCode::InternalError(Some(ref detail)) if detail == "dns entropy"
+    ));
+    assert!(matches!(
+        map_aioduct_error(
+            crate::AioductError::EndpointDiscovery {
+                kind: crate::EndpointDiscoveryErrorKind::Timeout,
+                message: "timed out".into(),
+            }
+            .with_url(url.clone()),
+        ),
+        ErrorCode::DnsTimeout
+    ));
+    assert!(matches!(
+        map_aioduct_error(crate::AioductError::EndpointDiscovery {
+            kind: crate::EndpointDiscoveryErrorKind::Io(std::io::ErrorKind::TimedOut),
+            message: "socket timed out".into(),
+        }),
+        ErrorCode::DnsTimeout
+    ));
+    match map_aioduct_error(
+        crate::AioductError::EndpointDiscovery {
+            kind: crate::EndpointDiscoveryErrorKind::ServFail,
+            message: "servfail".into(),
+        }
+        .with_url(url),
+    ) {
+        ErrorCode::DnsError { rcode, info_code } => {
+            assert_eq!(rcode.as_deref(), Some("SERVFAIL"));
+            assert_eq!(info_code, None);
+        }
+        other => panic!("expected EndpointDiscovery ServFail -> DnsError, got {other:?}"),
+    }
 }
 
 #[tokio::test]

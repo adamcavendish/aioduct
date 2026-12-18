@@ -10,19 +10,17 @@ use std::net::SocketAddr;
 
 use super::tls::{DnsTlsConfig, connect_dns_tls, verify_dot_alpn};
 use super::transport::{DnsTransport, FramedDnsQuery, framed_dns_exchange};
+use crate::dns::DnsError;
 use crate::dns::config::{DEFAULT_DNS_PORT, ValidatedTlsServerName};
-use crate::dns::machine::exchange::ExchangeTransportError;
 
 /// Reject cleartext DNS port 53 for DNS-over-TLS per RFC 7858 §3.1.
-pub(super) fn validate_dot_port(server_addr: SocketAddr) -> Result<(), ExchangeTransportError> {
+pub(super) fn validate_dot_port(server_addr: SocketAddr) -> Result<(), DnsError> {
     //= references/rfc/rfc7858.txt#section-3.1
     //# Such another port MUST NOT be
     //# port 53 but MAY be from the "first-come, first-served" port range.
     if server_addr.port() == DEFAULT_DNS_PORT {
-        return Err(ExchangeTransportError::Connect {
-            message: format!(
-                "DNS-over-TLS MUST NOT use plaintext DNS port {DEFAULT_DNS_PORT} (RFC 7858 §3.1)"
-            ),
+        return Err(DnsError::ForbiddenDotPort {
+            port: DEFAULT_DNS_PORT,
         });
     }
     Ok(())
@@ -39,7 +37,7 @@ pub(super) async fn exchange_dot<T: DnsTransport>(
     tls_server_name: &ValidatedTlsServerName,
     packet: &[u8],
     tls_config: &DnsTlsConfig,
-) -> Result<Vec<u8>, ExchangeTransportError> {
+) -> Result<Vec<u8>, DnsError> {
     validate_dot_port(server_addr)?;
 
     //= references/rfc/rfc7858.txt#section-3.3
@@ -87,12 +85,9 @@ mod tests {
             )
             .await
             .unwrap_err();
-            assert!(matches!(
-                err_p53,
-                ExchangeTransportError::Connect { ref message } if message.contains("53")
-            ));
+            assert_eq!(err_p53, DnsError::ForbiddenDotPort { port: 53 });
 
-            // Oversized DNS payload (> 65_535) fails framing before opening a socket.
+            // Oversized DNS payload (> 65_535) fails wire encoding before opening a socket.
             let err_frame = exchange_dot::<TestAsyncIoTransport>(
                 "127.0.0.1:853".parse().unwrap(),
                 &valid_sni,
@@ -101,7 +96,13 @@ mod tests {
             )
             .await
             .unwrap_err();
-            assert!(matches!(err_frame, ExchangeTransportError::Framing { .. }));
+            assert_eq!(
+                err_frame,
+                DnsError::Wire(crate::dns::DnsWireKind::MessageTooLarge {
+                    len: usize::from(u16::MAX) + 1,
+                    max: usize::from(u16::MAX),
+                })
+            );
         });
     }
 }

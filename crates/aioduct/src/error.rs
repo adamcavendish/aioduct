@@ -4,19 +4,6 @@ use std::{error::Error, io, sync::Arc};
 
 use http::Uri;
 
-#[cfg(any(
-    all(feature = "dns", not(target_arch = "wasm32")),
-    feature = "__fuzz",
-    all(test, not(target_arch = "wasm32"))
-))]
-use crate::dns::machine::exchange::ExchangeError;
-#[cfg(any(
-    all(feature = "dns", not(target_arch = "wasm32")),
-    feature = "__fuzz",
-    all(test, not(target_arch = "wasm32"))
-))]
-use crate::dns::wire::WireError;
-
 #[cfg(feature = "http3")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum UnsupportedCapability {
@@ -66,10 +53,6 @@ pub enum AioductError {
     /// A TLS handshake or protocol error.
     #[error("TLS error: {0}")]
     Tls(#[source] BoxError),
-
-    /// Cryptographic entropy required for DNS query generation failed.
-    #[error("DNS cryptographic RNG failed: {0}")]
-    DnsEntropy(#[source] BoxError),
 
     /// The request timed out.
     #[error("request timeout")]
@@ -199,6 +182,18 @@ pub enum AioductError {
     /// A blocking runtime session was entered recursively.
     #[error("nested blocking runtime session")]
     BlockingNestedSession,
+
+    /// A structured DNS resolution, wire, or transport failure.
+    ///
+    /// Available on native targets with the `dns` Cargo feature enabled.
+    #[cfg(any(
+        all(feature = "dns", not(target_arch = "wasm32")),
+        feature = "__fuzz",
+        all(test, not(target_arch = "wasm32"))
+    ))]
+    #[cfg_attr(not(all(feature = "dns", not(target_arch = "wasm32"))), doc(hidden))]
+    #[error(transparent)]
+    Dns(#[from] crate::dns::DnsError),
 
     /// An HTTP Message Signatures error.
     #[error(transparent)]
@@ -474,6 +469,12 @@ impl AioductError {
                 EndpointDiscoveryErrorKind::Timeout
                     | EndpointDiscoveryErrorKind::Io(std::io::ErrorKind::TimedOut)
             ),
+            #[cfg(any(
+                all(feature = "dns", not(target_arch = "wasm32")),
+                feature = "__fuzz",
+                all(test, not(target_arch = "wasm32"))
+            ))]
+            AioductError::Dns(error) => error.is_timeout(),
             AioductError::Timeout
             | AioductError::ConnectTimeout
             | AioductError::ReadTimeout
@@ -544,7 +545,13 @@ impl AioductError {
     /// Returns `true` if the error was caused by a DNS resolution failure.
     pub fn is_dns(&self) -> bool {
         match self {
-            AioductError::EndpointDiscovery { .. } | AioductError::DnsEntropy(_) => true,
+            AioductError::EndpointDiscovery { .. } => true,
+            #[cfg(any(
+                all(feature = "dns", not(target_arch = "wasm32")),
+                feature = "__fuzz",
+                all(test, not(target_arch = "wasm32"))
+            ))]
+            AioductError::Dns(_) => true,
             AioductError::Context { source, .. } => {
                 source
                     .downcast_ref::<AioductError>()
@@ -648,6 +655,22 @@ impl AioductError {
             _ => self
                 .context_source()
                 .and_then(AioductError::pool_limit_kind),
+        }
+    }
+
+    /// Returns the structured DNS failure payload, if this is a DNS failure.
+    ///
+    /// Available on native targets with the `dns` Cargo feature enabled.
+    #[cfg(any(
+        all(feature = "dns", not(target_arch = "wasm32")),
+        feature = "__fuzz",
+        all(test, not(target_arch = "wasm32"))
+    ))]
+    #[cfg_attr(not(all(feature = "dns", not(target_arch = "wasm32"))), doc(hidden))]
+    pub fn dns(&self) -> Option<&crate::dns::DnsError> {
+        match self {
+            AioductError::Dns(error) => Some(error),
+            _ => self.context_source().and_then(AioductError::dns),
         }
     }
 
@@ -861,14 +884,6 @@ fn is_closed_io_error(error: &std::io::Error) -> bool {
 }
 
 fn is_dns_source(source: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
-    #[cfg(any(
-        all(feature = "dns", not(target_arch = "wasm32")),
-        feature = "__fuzz",
-        all(test, not(target_arch = "wasm32"))
-    ))]
-    if source.is::<ExchangeError>() || source.is::<WireError>() {
-        return true;
-    }
     source
         .downcast_ref::<std::io::Error>()
         .is_some_and(is_dns_io_error)
@@ -1303,10 +1318,14 @@ mod tests {
                 .to_string()
                 .contains("tls")
         );
+        #[cfg(any(not(target_arch = "wasm32"), feature = "__fuzz"))]
         assert!(
-            AioductError::DnsEntropy("csprng err".into())
-                .to_string()
-                .contains("DNS cryptographic RNG failed: csprng err")
+            AioductError::Dns(crate::dns::DnsError::Entropy {
+                os_code: None,
+                message: "csprng err".to_owned(),
+            })
+            .to_string()
+            .contains("DNS cryptographic RNG failed: csprng err")
         );
         assert!(
             AioductError::Other("other".into())
@@ -1609,55 +1628,67 @@ mod tests {
     fn is_dns_matches_direct_dns_resolver_errors_and_rejects_unrelated_other() {
         #[cfg(any(not(target_arch = "wasm32"), feature = "__fuzz"))]
         {
-            use crate::dns::machine::exchange::ServerFailureKind;
-            use crate::dns::wire::Rcode;
+            use crate::dns::{DnsError, DnsWireKind};
 
             let url: Uri = "https://service.example/".parse().unwrap();
 
-            let all_servers_failed =
-                AioductError::Other(Box::new(ExchangeError::AllServersFailed {
-                    last_server: "127.0.0.1:53".parse().unwrap(),
-                    last_failure: ServerFailureKind::ServerRcode(Rcode::ServFail),
-                }));
+            let all_servers_failed = AioductError::Dns(DnsError::AllServersFailed {
+                last_server: "127.0.0.1:53".parse().unwrap(),
+                last_failure: Box::new(DnsError::ServerRcode { rcode: 2 }),
+            });
             assert!(all_servers_failed.is_dns());
-            assert!(with_url(all_servers_failed, url.clone()).is_dns());
+            assert!(!all_servers_failed.is_timeout());
+            assert_eq!(all_servers_failed.dns().and_then(DnsError::rcode), Some(2));
+            let wrapped_failed = with_url(all_servers_failed, url.clone());
+            assert!(wrapped_failed.is_dns());
+            assert_eq!(wrapped_failed.dns().and_then(DnsError::rcode), Some(2));
 
-            let no_servers = AioductError::Other(Box::new(ExchangeError::NoNameServers));
+            let dns_timeout = AioductError::Dns(DnsError::TimedOut);
+            assert!(dns_timeout.is_dns());
+            assert!(dns_timeout.is_timeout());
+            assert!(with_url(dns_timeout, url.clone()).is_timeout());
+
+            let no_servers = AioductError::Dns(DnsError::NoNameServers);
             assert!(no_servers.is_dns());
+            assert_eq!(no_servers.dns(), Some(&DnsError::NoNameServers));
 
-            let encode_err =
-                AioductError::Other(Box::new(ExchangeError::Encode(WireError::EmptyName)));
-            assert!(encode_err.is_dns());
-
-            let entropy_err = AioductError::Other(Box::new(ExchangeError::Entropy(
-                AioductError::DnsEntropy(Box::new(OuterLayer { source: InnerLayer })),
-            )));
-            assert!(entropy_err.is_dns());
-            assert!(
-                entropy_err
-                    .root_cause()
-                    .downcast_ref::<InnerLayer>()
-                    .is_some()
-            );
-            assert!(with_url(entropy_err, url.clone()).is_dns());
-
-            let wire_err = AioductError::Other(Box::new(WireError::EmptyName));
+            let wire_err = AioductError::Dns(DnsError::Wire(DnsWireKind::EmptyName));
             assert!(wire_err.is_dns());
+            assert_eq!(
+                wire_err.dns(),
+                Some(&DnsError::Wire(DnsWireKind::EmptyName))
+            );
             assert!(with_url(wire_err, url.clone()).is_dns());
 
-            let direct_context_exchange = AioductError::Context {
-                url: Some(Box::new(url.clone())),
-                remote_addr: None,
-                source: Box::new(ExchangeError::NoNameServers),
-            };
-            assert!(direct_context_exchange.is_dns());
+            let direct_entropy = AioductError::Dns(DnsError::Entropy {
+                os_code: Some(12),
+                message: "csprng unavailable".to_owned(),
+            });
+            assert!(direct_entropy.is_dns());
+            assert!(!direct_entropy.is_timeout());
+            assert!(!direct_entropy.is_connect());
+            assert!(!direct_entropy.is_closed());
+            assert!(
+                direct_entropy
+                    .to_string()
+                    .contains("DNS cryptographic RNG failed: csprng unavailable")
+            );
+            assert!(direct_entropy.dns().is_some_and(DnsError::is_entropy));
 
-            let direct_context_wire = AioductError::Context {
-                url: Some(Box::new(url)),
-                remote_addr: None,
-                source: Box::new(WireError::EmptyName),
-            };
-            assert!(direct_context_wire.is_dns());
+            let wrapped_entropy = with_url(direct_entropy, url);
+            assert!(wrapped_entropy.is_dns());
+            assert!(matches!(
+                wrapped_entropy.inner(),
+                Some(AioductError::Dns(DnsError::Entropy {
+                    os_code: Some(12),
+                    ..
+                }))
+            ));
+            assert!(wrapped_entropy.dns().is_some_and(DnsError::is_entropy));
+            assert_eq!(
+                wrapped_entropy.to_string(),
+                "DNS cryptographic RNG failed: csprng unavailable for url (https://service.example/)"
+            );
         }
 
         let other_dns_io =
@@ -1683,45 +1714,6 @@ mod tests {
             "connection refused",
         )));
         assert!(!unrelated_other_io.is_dns());
-
-        let direct_entropy = AioductError::DnsEntropy(Box::new(OuterLayer { source: InnerLayer }));
-        assert!(direct_entropy.is_dns());
-        assert!(!direct_entropy.is_timeout());
-        assert!(!direct_entropy.is_connect());
-        assert!(!direct_entropy.is_closed());
-        assert!(
-            direct_entropy
-                .to_string()
-                .contains("DNS cryptographic RNG failed")
-        );
-        assert!(
-            direct_entropy
-                .root_cause()
-                .downcast_ref::<InnerLayer>()
-                .is_some()
-        );
-        let url: Uri = "https://service.example/".parse().unwrap();
-        let wrapped_entropy = with_url(direct_entropy, url.clone());
-        assert!(wrapped_entropy.is_dns());
-        assert!(matches!(
-            wrapped_entropy.inner(),
-            Some(AioductError::DnsEntropy(_))
-        ));
-        assert_eq!(
-            wrapped_entropy.to_string(),
-            "DNS cryptographic RNG failed: outer layer: inner cause for url (https://service.example/)"
-        );
-        assert!(
-            wrapped_entropy
-                .root_cause()
-                .downcast_ref::<InnerLayer>()
-                .is_some()
-        );
-        let wrapped_leaf_entropy = with_url(AioductError::DnsEntropy(Box::new(InnerLayer)), url);
-        assert_eq!(
-            wrapped_leaf_entropy.to_string(),
-            "DNS cryptographic RNG failed: inner cause for url (https://service.example/)"
-        );
     }
 
     #[test]

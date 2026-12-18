@@ -6,7 +6,6 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), allow(dead_code))]
 
-mod error;
 mod framing;
 #[cfg(feature = "__fuzz")]
 #[doc(hidden)]
@@ -20,8 +19,6 @@ mod validate;
 #[cfg(test)]
 mod tests;
 
-#[cfg_attr(not(test), allow(unused_imports))]
-pub(crate) use error::{SectionKind, WireError};
 #[cfg_attr(not(test), allow(unused_imports))]
 pub(crate) use framing::{
     TCP_LENGTH_PREFIX_LEN, TcpFrameDecode, decode_tcp_frame, encode_tcp_frame,
@@ -43,4 +40,4 @@ pub(crate) use record::{
     WireMode, effective_ttl,
 };
 #[cfg_attr(not(test), allow(unused_imports))]
-pub(crate) use validate::{ResponseMismatch, negative_ttl, validate_response_matches_query};
+pub(crate) use validate::{negative_ttl, validate_response_matches_query};

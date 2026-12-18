@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::exchange::{
-    ExchangeAction, ExchangeConfig, ExchangeError, ExchangeEvent, ExchangeMachine,
-    ExchangeTransportError, QueryTransport, QueryTransportKind, SeededDnsRng,
+    ExchangeAction, ExchangeConfig, ExchangeEvent, ExchangeMachine, QueryTransport,
+    QueryTransportKind, SeededDnsRng,
 };
 use super::lookup::{
     ExchangeId, LookupAction, LookupEvent, LookupMachine, LookupMachineConfig, LookupResult,
@@ -28,9 +28,10 @@ use crate::dns::hosts::HostsTable;
 use crate::dns::servers::{ServerTracker, add_duration_clamped};
 use crate::dns::wire::{
     DnsClass, Message, Name, Opcode, OptRecord, Question, Rcode, Rdata, Record, RecordType,
-    ResponseMismatch, SoaRecord, TcpFrameDecode, WireMode, decode_message, decode_tcp_frame,
-    effective_ttl, encode_message, encode_message_compressed, validate_response_matches_query,
+    SoaRecord, TcpFrameDecode, WireMode, decode_message, decode_tcp_frame, effective_ttl,
+    encode_message, encode_message_compressed, validate_response_matches_query,
 };
+use crate::dns::{DnsError, DnsResponseMismatchKind};
 use crate::endpoint_discovery::types::{
     EndpointAnswer, EndpointFamilies, EndpointOutcome, EndpointQuery, EndpointScope,
     EndpointSelection, EndpointView, ResolveRequest,
@@ -748,9 +749,7 @@ pub fn check_structured_exchange(input: StructuredExchangeInput) -> Result<(), S
     // Check immediate start invariants.
     if servers.is_empty() {
         match first_action {
-            ExchangeAction::Complete(Err(ExchangeError::NoNameServers))
-                if machine.is_complete() =>
-            {
+            ExchangeAction::Complete(Err(DnsError::NoNameServers)) if machine.is_complete() => {
                 return Ok(());
             }
             other => {
@@ -762,7 +761,7 @@ pub fn check_structured_exchange(input: StructuredExchangeInput) -> Result<(), S
     }
     if overall_deadline.is_some_and(|dl| now >= dl) {
         match first_action {
-            ExchangeAction::Complete(Err(ExchangeError::TimedOut)) if machine.is_complete() => {
+            ExchangeAction::Complete(Err(DnsError::TimedOut)) if machine.is_complete() => {
                 return Ok(());
             }
             other => {
@@ -990,9 +989,9 @@ pub fn check_structured_exchange(input: StructuredExchangeInput) -> Result<(), S
                                         ExchangeEvent::TransportError {
                                             server: cur.server.addr,
                                             transport: cur.transport.kind(),
-                                            error: ExchangeTransportError::Framing {
-                                                message: "invalid tcp frame".to_owned(),
-                                            },
+                                            error: DnsError::Framing(
+                                                crate::dns::DnsFramingKind::ZeroLengthFrame,
+                                            ),
                                             now,
                                         },
                                         &mut tracker,
@@ -2322,7 +2321,9 @@ fn enforce_0x20_for_transport(use_0x20: bool, transport: &QueryTransport) -> boo
 fn response_matches_for_mode(query: &Message, response: &Message, enforce_0x20: bool) -> bool {
     match validate_response_matches_query(query, response) {
         Ok(()) => true,
-        Err(ResponseMismatch::QnameCaseMismatch) if !enforce_0x20 => {
+        Err(DnsError::ResponseMismatch(DnsResponseMismatchKind::QnameCaseMismatch))
+            if !enforce_0x20 =>
+        {
             let Some(qq) = query.questions.first() else {
                 return false;
             };
@@ -3122,26 +3123,29 @@ fn other_transport(kind: QueryTransportKind) -> QueryTransportKind {
     }
 }
 
-fn transport_error_from_u8(kind: u8) -> ExchangeTransportError {
+fn transport_error_from_u8(kind: u8) -> DnsError {
     match kind % 7 {
-        0 => ExchangeTransportError::Connect {
+        0 => DnsError::Connect {
+            kind: std::io::ErrorKind::ConnectionRefused,
+            os_code: None,
             message: "refused".to_owned(),
         },
-        1 => ExchangeTransportError::Io {
+        1 => DnsError::Io {
+            kind: std::io::ErrorKind::ConnectionReset,
+            os_code: None,
             message: "reset".to_owned(),
         },
-        2 => ExchangeTransportError::UnexpectedEof,
-        3 => ExchangeTransportError::Framing {
-            message: "zero length".to_owned(),
-        },
-        4 => ExchangeTransportError::Tls {
+        2 => DnsError::UnexpectedEof,
+        3 => DnsError::Framing(crate::dns::DnsFramingKind::ZeroLengthFrame),
+        4 => DnsError::Tls {
+            kind: crate::dns::DnsTlsKind::Certificate,
             message: "certificate verify failed".to_owned(),
         },
-        5 => ExchangeTransportError::Http {
-            status: Some(503),
+        5 => DnsError::Http {
+            kind: crate::dns::DnsHttpKind::UnexpectedStatus { status: 503 },
             message: "upstream unavailable".to_owned(),
         },
-        _ => ExchangeTransportError::Unsupported,
+        _ => DnsError::UnsupportedTransport,
     }
 }
 

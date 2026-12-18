@@ -1,0 +1,1257 @@
+//! Structured, value-typed DNS error definitions shared across the DNS wire
+//! codec, Sans-IO state machines, and transport drivers.
+
+#![forbid(unsafe_code)]
+
+use std::fmt;
+use std::io::ErrorKind;
+use std::net::SocketAddr;
+
+use thiserror::Error;
+
+/// Logical section of a DNS wire message (RFC 1035 §4.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum DnsSection {
+    /// Question section (`QDCOUNT`).
+    Question,
+    /// Answer section (`ANCOUNT`).
+    Answer,
+    /// Authority section (`NSCOUNT`).
+    Authority,
+    /// Additional section (`ARCOUNT`).
+    Additional,
+}
+
+impl fmt::Display for DnsSection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Question => f.write_str("question"),
+            Self::Answer => f.write_str("answer"),
+            Self::Authority => f.write_str("authority"),
+            Self::Additional => f.write_str("additional"),
+        }
+    }
+}
+
+/// Structured RDATA length requirement violated while decoding a DNS resource
+/// record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum DnsRdataLengthExpectation {
+    /// RDATA must have an exact fixed byte length (such as 4 bytes for `A` or
+    /// 16 bytes for `AAAA`).
+    Exact(usize),
+    /// RDATA must contain a single domain name with no trailing bytes (such as
+    /// `CNAME`).
+    SingleDomainName,
+    /// SOA RDATA must consist of `MNAME`, `RNAME`, and the exact 20-byte timer
+    /// block.
+    SoaTimers,
+    /// EDNS0 OPT RDATA ended before a 4-byte option TLV header completed.
+    OptTlvHeader,
+    /// EDNS0 OPT RDATA ended before an option TLV payload completed.
+    OptTlvPayload {
+        /// Byte length declared in the option's `OPTION-LENGTH` field.
+        expected: usize,
+    },
+}
+
+impl fmt::Display for DnsRdataLengthExpectation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Exact(bytes) => write!(f, "{bytes} bytes"),
+            Self::SingleDomainName => {
+                f.write_str("exact single domain name with no trailing bytes")
+            }
+            Self::SoaTimers => f.write_str("mname + rname + exact 20-byte timers"),
+            Self::OptTlvHeader => f.write_str("4-byte OPT TLV header"),
+            Self::OptTlvPayload { expected } => {
+                write!(f, "complete {expected}-byte OPT TLV option payload")
+            }
+        }
+    }
+}
+
+/// Structured reason a DNS wire message or domain name failed encoding or
+/// decoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum DnsWireKind {
+    /// Wire buffer is shorter than the fixed 12-byte DNS header.
+    TruncatedHeader {
+        /// Actual byte length observed.
+        actual: usize,
+    },
+    /// Wire buffer ended before a declared section finished.
+    TruncatedSection {
+        /// Section that terminated early.
+        section: DnsSection,
+    },
+    /// Wire buffer ended mid-field while decoding a name or record.
+    UnexpectedEof,
+    /// Label length octet carried reserved top bits (`01` or `10`, RFC 1035 §4.1.4).
+    InvalidLabelType {
+        /// Offending label length byte.
+        byte: u8,
+        /// Byte offset within the wire buffer.
+        offset: usize,
+    },
+    /// A single DNS label exceeded 63 octets (RFC 1035 §2.3.4).
+    LabelTooLong {
+        /// Observed label length in bytes.
+        len: usize,
+    },
+    /// Total uncompressed wire domain name exceeded 255 octets (RFC 1035 §2.3.4).
+    NameTooLong {
+        /// Observed uncompressed name length in bytes.
+        len: usize,
+    },
+    /// Text domain name contained an empty label (such as `..` or leading `.`).
+    EmptyLabel,
+    /// Text domain name was empty (root domain must be `"."`).
+    EmptyName,
+    /// Root domain `"."` was supplied where a non-root host name is required.
+    RootDomainNotAllowed,
+    /// Text domain name contained non-ASCII, control, whitespace, or escape characters.
+    InvalidAsciiName,
+    /// Compression pointer referenced an offset past the end of the packet.
+    CompressionPointerOutOfBounds {
+        /// Offset of the compression pointer itself.
+        from: usize,
+        /// Target offset encoded in the pointer.
+        target: usize,
+        /// Total wire packet length in bytes.
+        packet_len: usize,
+    },
+    /// Compression pointer violated backward-only or header-boundary rules.
+    InvalidCompressionPointer {
+        /// Offset of the compression pointer itself.
+        from: usize,
+        /// Invalid target offset encoded in the pointer.
+        target: usize,
+    },
+    /// Compression pointer chain exceeded the maximum allowed hop count.
+    CompressionDepthExceeded {
+        /// Maximum permitted pointer hops.
+        max_hops: usize,
+    },
+    /// Non-truncated DNS message had unparsed trailing octets.
+    TrailingBytes {
+        /// Number of trailing unparsed bytes.
+        remaining: usize,
+    },
+    /// Resource record RDATA length did not match its record format.
+    InvalidRdataLength {
+        /// Numeric DNS record type code (`TYPE`).
+        rtype: u16,
+        /// Structured RDATA length expectation.
+        expected: DnsRdataLengthExpectation,
+        /// Observed RDATA length in bytes.
+        actual: usize,
+    },
+    /// Class-specific RDATA variant was paired with an incompatible DNS class.
+    InvalidClassForRdata {
+        /// Numeric DNS record type code (`TYPE`).
+        rtype: u16,
+        /// Numeric DNS class code (`CLASS`).
+        class: u16,
+    },
+    /// Message contained more than one OPT pseudo-RR (RFC 6891 §6.1.1).
+    MultipleOptRecords,
+    /// OPT pseudo-RR owner name was not the root domain `.` (RFC 6891 §6.1.2).
+    InvalidOptOwnerName,
+    /// OPT pseudo-RR appeared outside the additional section (RFC 6891 §6.1.1).
+    OptOutsideAdditionalSection {
+        /// Section where the OPT pseudo-RR appeared.
+        section: DnsSection,
+    },
+    /// OPT pseudo-RR was placed in `additionals` instead of dedicated EDNS state.
+    OptInAdditionalsList,
+    /// Message encoded an extended RCODE (`>= 16`) without an OPT record.
+    ExtendedRcodeWithoutOpt,
+    /// Header RCODE upper bits conflicted with the OPT extended RCODE byte.
+    ConflictingExtendedRcode {
+        /// Upper RCODE bits derived from the header value.
+        header_upper: u8,
+        /// Extended RCODE byte carried in the OPT pseudo-RR.
+        opt_upper: u8,
+    },
+    /// Opcode value exceeded the 4-bit wire field (`0..=15`).
+    InvalidOpcode(u8),
+    /// RCODE value exceeded the 12-bit extended wire field (`0..=4095`).
+    InvalidRcode(u16),
+    /// EDNS0 Z flags exceeded the 15-bit reserved field (`0..=0x7FFF`).
+    InvalidEdnsFlags(u16),
+    /// Multicast bit-15 flag (`QU` or `cache-flush`) was set in unicast wire mode.
+    MulticastFlagInUnicastMode,
+    /// Class already carried bit 15 in multicast wire mode.
+    MulticastClassBitConflict {
+        /// Raw 16-bit class field that collided with bit 15.
+        raw_class: u16,
+    },
+    /// Question count exceeded the configured safety cap.
+    QuestionLimitExceeded {
+        /// Declared question count.
+        count: usize,
+        /// Maximum permitted question count.
+        max: usize,
+    },
+    /// Total resource record count exceeded the configured safety cap.
+    RecordLimitExceeded {
+        /// Declared resource record count.
+        count: usize,
+        /// Maximum permitted resource record count.
+        max: usize,
+    },
+    /// Wire payload or RDATA exceeded the maximum permitted size.
+    MessageTooLarge {
+        /// Observed byte length.
+        len: usize,
+        /// Maximum permitted byte length.
+        max: usize,
+    },
+    /// Section count exceeded `u16::MAX` during encoding.
+    CountOverflow {
+        /// Section whose entry count overflowed.
+        section: DnsSection,
+        /// Actual entry count.
+        count: usize,
+    },
+    /// Outbound TCP DNS frame payload was empty (RFC 1035 §4.2.2 / RFC 7766
+    /// require a non-zero length prefix).
+    InvalidTcpFrameLength,
+}
+
+impl fmt::Display for DnsWireKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TruncatedHeader { actual } => {
+                write!(f, "DNS header truncated: expected 12 bytes, got {actual}")
+            }
+            Self::TruncatedSection { section } => write!(f, "DNS {section} section truncated"),
+            Self::UnexpectedEof => f.write_str("unexpected end of DNS wire buffer"),
+            Self::InvalidLabelType { byte, offset } => {
+                write!(
+                    f,
+                    "invalid DNS label type byte 0x{byte:02x} at offset {offset}"
+                )
+            }
+            Self::LabelTooLong { len } => {
+                write!(f, "DNS label length {len} exceeds 63-octet limit")
+            }
+            Self::NameTooLong { len } => {
+                write!(f, "DNS wire name length {len} exceeds 255-octet limit")
+            }
+            Self::EmptyLabel => f.write_str("DNS name contains an empty label"),
+            Self::EmptyName => f.write_str("DNS name is empty"),
+            Self::RootDomainNotAllowed => {
+                f.write_str("root domain `.` cannot be resolved as a host name")
+            }
+            Self::InvalidAsciiName => {
+                f.write_str("DNS text name contains an invalid ASCII character")
+            }
+            Self::CompressionPointerOutOfBounds {
+                from,
+                target,
+                packet_len,
+            } => write!(
+                f,
+                "DNS compression pointer at {from} targets out-of-bounds offset {target} (len {packet_len})"
+            ),
+            Self::InvalidCompressionPointer { from, target } => {
+                write!(f, "invalid DNS compression pointer from {from} to {target}")
+            }
+            Self::CompressionDepthExceeded { max_hops } => {
+                write!(f, "DNS compression pointer chain exceeded {max_hops} hops")
+            }
+            Self::TrailingBytes { remaining } => {
+                write!(f, "DNS message contains {remaining} trailing byte(s)")
+            }
+            Self::InvalidRdataLength {
+                rtype,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "invalid RDATA length for TYPE{rtype}: expected {expected}, got {actual}"
+            ),
+            Self::InvalidClassForRdata { rtype, class } => write!(
+                f,
+                "RDATA TYPE{rtype} is only valid for IN class, got CLASS{class}"
+            ),
+            Self::MultipleOptRecords => f.write_str("DNS message contains multiple OPT records"),
+            Self::InvalidOptOwnerName => {
+                f.write_str("OPT record owner name must be the root domain")
+            }
+            Self::OptOutsideAdditionalSection { section } => {
+                write!(f, "OPT record is not permitted in the {section} section")
+            }
+            Self::OptInAdditionalsList => {
+                f.write_str("OPT record must be encoded via Message::edns rather than additionals")
+            }
+            Self::ExtendedRcodeWithoutOpt => {
+                f.write_str("extended RCODE requires an EDNS0 OPT record")
+            }
+            Self::ConflictingExtendedRcode {
+                header_upper,
+                opt_upper,
+            } => write!(
+                f,
+                "conflicting extended RCODE: header carries {header_upper}, OPT carries {opt_upper}"
+            ),
+            Self::InvalidOpcode(code) => write!(f, "DNS opcode {code} exceeds 4-bit field"),
+            Self::InvalidRcode(code) => {
+                write!(f, "DNS RCODE {code} exceeds 12-bit extended field")
+            }
+            Self::InvalidEdnsFlags(flags) => {
+                write!(f, "EDNS0 Z flags 0x{flags:04x} exceed 15-bit field")
+            }
+            Self::MulticastFlagInUnicastMode => {
+                f.write_str("multicast class flag cannot be encoded in unicast wire mode")
+            }
+            Self::MulticastClassBitConflict { raw_class } => write!(
+                f,
+                "raw class 0x{raw_class:04x} conflicts with multicast bit-15 flag"
+            ),
+            Self::QuestionLimitExceeded { count, max } => {
+                write!(f, "DNS question count {count} exceeds maximum {max}")
+            }
+            Self::RecordLimitExceeded { count, max } => {
+                write!(f, "DNS resource record count {count} exceeds maximum {max}")
+            }
+            Self::MessageTooLarge { len, max } => {
+                write!(f, "DNS wire payload length {len} exceeds maximum {max}")
+            }
+            Self::CountOverflow { section, count } => {
+                write!(f, "DNS {section} count {count} exceeds u16::MAX")
+            }
+            Self::InvalidTcpFrameLength => {
+                f.write_str("DNS TCP frame length must be at least 1 byte")
+            }
+        }
+    }
+}
+
+/// Structured reason a decoded DNS response failed RFC 5452 / DNS 0x20 query
+/// matching.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum DnsResponseMismatchKind {
+    /// Reference query was not a single-question DNS query (`QR=0`, `QDCOUNT=1`).
+    InvalidQuery,
+    /// Incoming message had `QR=0` instead of `QR=1`.
+    NotAResponse,
+    /// Response transaction ID did not match the query ID (RFC 5452 §9.1).
+    IdMismatch {
+        /// Query transaction ID.
+        expected: u16,
+        /// Response transaction ID.
+        actual: u16,
+    },
+    /// Response opcode did not match the query opcode.
+    OpcodeMismatch {
+        /// Query opcode numeric value.
+        expected: u8,
+        /// Response opcode numeric value.
+        actual: u8,
+    },
+    /// Response question count did not equal the expected count (`1`).
+    QuestionCountMismatch {
+        /// Expected question count.
+        expected: u16,
+        /// Observed response question count.
+        actual: u16,
+    },
+    /// Response QNAME did not match the queried domain name even case-insensitively.
+    QnameMismatch,
+    /// Response QNAME matched case-insensitively, but failed exact DNS 0x20 case preservation.
+    QnameCaseMismatch,
+    /// Response QTYPE did not match the query QTYPE (RFC 5452 §9.1).
+    QtypeMismatch {
+        /// Query QTYPE numeric code.
+        expected: u16,
+        /// Response QTYPE numeric code.
+        actual: u16,
+    },
+    /// Response QCLASS did not match the query QCLASS (RFC 5452 §9.1).
+    QclassMismatch {
+        /// Query QCLASS numeric code.
+        expected: u16,
+        /// Response QCLASS numeric code.
+        actual: u16,
+    },
+}
+
+impl fmt::Display for DnsResponseMismatchKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidQuery => {
+                f.write_str("reference DNS message is not a valid single-question query")
+            }
+            Self::NotAResponse => f.write_str("DNS response does not have QR=1"),
+            Self::IdMismatch { expected, actual } => write!(
+                f,
+                "DNS response ID 0x{actual:04x} did not match query ID 0x{expected:04x}"
+            ),
+            Self::OpcodeMismatch { expected, actual } => write!(
+                f,
+                "DNS response opcode {actual} did not match query opcode {expected}"
+            ),
+            Self::QuestionCountMismatch { expected, actual } => write!(
+                f,
+                "DNS response question count {actual} did not match expected {expected}"
+            ),
+            Self::QnameMismatch => f.write_str("DNS response QNAME did not match query QNAME"),
+            Self::QnameCaseMismatch => {
+                f.write_str("DNS response QNAME failed exact 0x20 case matching")
+            }
+            Self::QtypeMismatch { expected, actual } => write!(
+                f,
+                "DNS response QTYPE {actual} did not match query QTYPE {expected}"
+            ),
+            Self::QclassMismatch { expected, actual } => write!(
+                f,
+                "DNS response QCLASS {actual} did not match query QCLASS {expected}"
+            ),
+        }
+    }
+}
+
+/// Structured stream framing violation on a TCP or DoT DNS connection
+/// (RFC 1035 §4.2.2 / RFC 7766 / RFC 7858).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum DnsFramingKind {
+    /// Incoming TCP or DoT DNS response frame carried a zero-byte length prefix.
+    ZeroLengthFrame,
+    /// Outbound TCP or DoT DNS query frame was shorter than the 2-byte
+    /// transaction ID header.
+    QueryFrameTooShort {
+        /// Actual byte length of the outbound frame payload.
+        actual: usize,
+    },
+    /// Pipelined TCP or DoT response frame was shorter than the 2-byte
+    /// transaction ID header.
+    ResponseFrameTooShort {
+        /// Actual byte length of the incoming frame payload.
+        actual: usize,
+    },
+    /// Pipelined TCP or DoT response frame carried a transaction ID that did
+    /// not match any in-flight query on the connection.
+    UnexpectedMessageId {
+        /// Observed 16-bit DNS transaction ID.
+        actual: u16,
+    },
+}
+
+impl fmt::Display for DnsFramingKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ZeroLengthFrame => f.write_str("DNS stream response carried zero-length frame"),
+            Self::QueryFrameTooShort { actual } => write!(
+                f,
+                "DNS stream query frame length {actual} is shorter than 2-byte header ID"
+            ),
+            Self::ResponseFrameTooShort { actual } => write!(
+                f,
+                "DNS stream response frame length {actual} is shorter than 2-byte header ID"
+            ),
+            Self::UnexpectedMessageId { actual } => write!(
+                f,
+                "DNS stream response frame carried unexpected transaction ID 0x{actual:04x}"
+            ),
+        }
+    }
+}
+
+/// Structured reason a DNS-over-TLS or DNS-over-HTTPS TLS session failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum DnsTlsKind {
+    /// Peer TLS certificate verification failed.
+    Certificate,
+    /// Peer terminated the handshake or session with a TLS alert description code.
+    PeerAlert(u8),
+    /// Negotiated ALPN protocol did not satisfy the DoT or DoH requirement.
+    AlpnMismatch,
+    /// TLS configuration or handshake received invalid input (such as an invalid SNI).
+    InvalidInput,
+    /// Other TLS handshake or protocol failure.
+    Handshake,
+}
+
+impl fmt::Display for DnsTlsKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Certificate => f.write_str("certificate"),
+            Self::PeerAlert(code) => write!(f, "peer alert ({code})"),
+            Self::AlpnMismatch => f.write_str("ALPN mismatch"),
+            Self::InvalidInput => f.write_str("invalid input"),
+            Self::Handshake => f.write_str("handshake"),
+        }
+    }
+}
+
+/// Structured reason a DNS-over-HTTPS HTTP exchange failed (RFC 8484).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum DnsHttpKind {
+    /// DoH server returned a non-200 HTTP status code (RFC 8484 §4.2.1).
+    UnexpectedStatus {
+        /// HTTP response status code.
+        status: u16,
+    },
+    /// DoH response omitted or carried a non-`application/dns-message`
+    /// `Content-Type` header (RFC 8484 §5.4).
+    InvalidContentType,
+    /// DoH response used an unsupported `Content-Encoding`.
+    UnsupportedContentEncoding,
+    /// DoH response carried a malformed or conflicting `Content-Length` header
+    /// (RFC 9112 §6.3).
+    InvalidContentLength,
+    /// DoH response body exceeded the 65,535-byte DNS wire message limit
+    /// (RFC 8484 §6).
+    ResponseTooLarge {
+        /// Maximum permitted response body length in bytes.
+        max: usize,
+    },
+    /// DoH response body was empty.
+    EmptyResponseBody,
+    /// Failed to construct the DoH HTTP request.
+    RequestBuild,
+    /// HTTP/2 connection received `GOAWAY` from the DoH server.
+    GoAway {
+        /// HTTP/2 error code carried in `GOAWAY`, when available.
+        reason: Option<u32>,
+    },
+    /// HTTP/2 stream was reset (`RST_STREAM`) by the DoH server.
+    StreamReset {
+        /// HTTP/2 error code carried in `RST_STREAM`, when available.
+        reason: Option<u32>,
+    },
+    /// HTTP exchange was canceled or body upload was aborted before completion.
+    Canceled,
+    /// Transient HTTP transport failure without an underlying `std::io::Error`.
+    Transport,
+    /// Malformed HTTP response or other non-retryable HTTP protocol error.
+    Protocol,
+}
+
+impl fmt::Display for DnsHttpKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnexpectedStatus { status } => write!(f, "unexpected HTTP status {status}"),
+            Self::InvalidContentType => f.write_str("invalid Content-Type"),
+            Self::UnsupportedContentEncoding => f.write_str("unsupported Content-Encoding"),
+            Self::InvalidContentLength => f.write_str("invalid Content-Length"),
+            Self::ResponseTooLarge { max } => {
+                write!(f, "response body exceeded {max}-byte limit")
+            }
+            Self::EmptyResponseBody => f.write_str("empty response body"),
+            Self::RequestBuild => f.write_str("request construction error"),
+            Self::GoAway { reason: Some(code) } => write!(f, "HTTP/2 GOAWAY (code {code})"),
+            Self::GoAway { reason: None } => f.write_str("HTTP/2 GOAWAY"),
+            Self::StreamReset { reason: Some(code) } => {
+                write!(f, "HTTP/2 stream reset (code {code})")
+            }
+            Self::StreamReset { reason: None } => f.write_str("HTTP/2 stream reset"),
+            Self::Canceled => f.write_str("request canceled"),
+            Self::Transport => f.write_str("HTTP transport error"),
+            Self::Protocol => f.write_str("HTTP protocol error"),
+        }
+    }
+}
+
+/// Structured DNS failure payload reachable through [`crate::AioductError::Dns`]
+/// and [`crate::AioductError::dns`].
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+#[non_exhaustive]
+pub enum DnsError {
+    /// No upstream DNS name servers were configured.
+    #[error("no upstream DNS name servers configured")]
+    NoNameServers,
+
+    /// Overall DNS exchange deadline expired or every upstream attempt timed out.
+    #[error("DNS exchange timed out")]
+    TimedOut,
+
+    /// Cryptographic entropy required for query IDs or DNS 0x20 QNAME case bits failed.
+    #[error("DNS cryptographic RNG failed: {message}")]
+    Entropy {
+        /// Raw OS error code reported by `getrandom`, when available.
+        os_code: Option<i32>,
+        /// Diagnostic error message.
+        message: String,
+    },
+
+    /// Upstream DNS name server address was invalid (unspecified IP or port zero).
+    #[error("invalid DNS name server target `{server}`")]
+    InvalidServerTarget {
+        /// Rejected upstream socket address.
+        server: SocketAddr,
+    },
+
+    /// DNS-over-TLS attempted to use a forbidden plaintext DNS port (RFC 7858 §3.1).
+    #[error("DNS-over-TLS must not use plaintext DNS port {port} (RFC 7858 §3.1)")]
+    ForbiddenDotPort {
+        /// Forbidden plaintext DNS port number (such as `53`).
+        port: u16,
+    },
+
+    /// DNS name validation, wire encoding, or wire decoding failed.
+    #[error("DNS wire error: {0}")]
+    Wire(DnsWireKind),
+
+    /// Upstream transport delivered a malformed DNS wire response.
+    #[error("malformed DNS wire response: {0}")]
+    MalformedResponse(DnsWireKind),
+
+    /// Upstream response did not match the active DNS query (RFC 5452 / DNS 0x20).
+    #[error("mismatched DNS response: {0}")]
+    ResponseMismatch(DnsResponseMismatchKind),
+
+    /// Upstream server returned an error DNS RCODE (`SERVFAIL`, `REFUSED`, etc.).
+    #[error("DNS server returned {}", DisplayRcode(*.rcode))]
+    ServerRcode {
+        /// 12-bit extended DNS RCODE value (for example `2` for `SERVFAIL`).
+        rcode: u16,
+    },
+
+    /// Upstream server set `TC=1` on a stream/reliable DNS transport (TCP, DoT, or DoH).
+    #[error("truncated DNS response over stream transport")]
+    TruncatedTcpResponse,
+
+    /// Failed to connect to an upstream DNS server.
+    #[error("DNS transport connect error: {message}")]
+    Connect {
+        /// Underlying OS/standard I/O error kind.
+        kind: ErrorKind,
+        /// Raw OS error code, when available.
+        os_code: Option<i32>,
+        /// Diagnostic error message.
+        message: String,
+    },
+
+    /// Underlying socket or stream I/O failure during an upstream DNS exchange.
+    #[error("DNS transport I/O error: {message}")]
+    Io {
+        /// Underlying OS/standard I/O error kind.
+        kind: ErrorKind,
+        /// Raw OS error code, when available.
+        os_code: Option<i32>,
+        /// Diagnostic error message.
+        message: String,
+    },
+
+    /// Upstream peer closed a stream connection before returning a complete DNS message.
+    #[error("DNS upstream closed stream prematurely")]
+    UnexpectedEof,
+
+    /// Stream framing violation on a TCP or DoT DNS connection.
+    #[error("DNS stream framing error: {0}")]
+    Framing(DnsFramingKind),
+
+    /// TLS handshake, certificate verification, or ALPN negotiation failure for DoT/DoH.
+    #[error("DNS over TLS/HTTPS {kind} error: {message}")]
+    Tls {
+        /// Structured TLS failure category.
+        kind: DnsTlsKind,
+        /// Diagnostic error message.
+        message: String,
+    },
+
+    /// HTTP protocol or transport error on a DNS-over-HTTPS exchange.
+    #[error("DNS over HTTPS {kind}: {message}")]
+    Http {
+        /// Structured DoH HTTP failure category.
+        kind: DnsHttpKind,
+        /// Diagnostic error message.
+        message: String,
+    },
+
+    /// Requested DNS transport protocol is unsupported by the active driver.
+    #[error("DNS transport protocol is unsupported")]
+    UnsupportedTransport,
+
+    /// All upstream DNS server attempts failed without a usable response.
+    #[error("all upstream DNS servers failed (last server {last_server}: {last_failure})")]
+    AllServersFailed {
+        /// Last upstream server attempted.
+        last_server: SocketAddr,
+        /// Structured failure observed on `last_server`.
+        last_failure: Box<DnsError>,
+    },
+}
+
+impl DnsError {
+    /// Iteratively unwrap any nested [`DnsError::AllServersFailed`] layers to
+    /// reach the underlying leaf failure without unbounded recursion.
+    pub(crate) fn leaf_failure(&self) -> &Self {
+        let mut current = self;
+        while let Self::AllServersFailed { last_failure, .. } = current {
+            current = last_failure.as_ref();
+        }
+        current
+    }
+
+    /// Returns `true` if this DNS error represents a timeout (either directly,
+    /// via an `ErrorKind::TimedOut` transport error, or as the final server
+    /// failure in [`DnsError::AllServersFailed`]).
+    pub fn is_timeout(&self) -> bool {
+        matches!(
+            self.leaf_failure(),
+            Self::TimedOut
+                | Self::Connect {
+                    kind: ErrorKind::TimedOut,
+                    ..
+                }
+                | Self::Io {
+                    kind: ErrorKind::TimedOut,
+                    ..
+                }
+        )
+    }
+
+    /// Returns `true` if cryptographic entropy generation failed (including
+    /// when wrapped in [`DnsError::AllServersFailed`]).
+    pub fn is_entropy(&self) -> bool {
+        matches!(self.leaf_failure(), Self::Entropy { .. })
+    }
+
+    /// Returns the DNS RCODE if an upstream server returned an error RCODE
+    /// (unwrapping any [`DnsError::AllServersFailed`] layers).
+    pub fn rcode(&self) -> Option<u16> {
+        match self.leaf_failure() {
+            Self::ServerRcode { rcode } => Some(*rcode),
+            _ => None,
+        }
+    }
+
+    /// Returns the DoH HTTP status code when this failure stems from an
+    /// unexpected HTTP response status (`DnsHttpKind::UnexpectedStatus`),
+    /// unwrapping any [`DnsError::AllServersFailed`] layers.
+    pub fn http_status(&self) -> Option<u16> {
+        match self.leaf_failure() {
+            Self::Http {
+                kind: DnsHttpKind::UnexpectedStatus { status },
+                ..
+            } => Some(*status),
+            _ => None,
+        }
+    }
+
+    /// Returns the structured DoH HTTP failure kind when this is a DoH HTTP
+    /// failure (unwrapping any [`DnsError::AllServersFailed`] layers).
+    pub fn http_kind(&self) -> Option<DnsHttpKind> {
+        match self.leaf_failure() {
+            Self::Http { kind, .. } => Some(*kind),
+            _ => None,
+        }
+    }
+
+    /// Returns the structured TLS failure kind when this is a DoT/DoH TLS
+    /// failure (unwrapping any [`DnsError::AllServersFailed`] layers).
+    pub fn tls_kind(&self) -> Option<DnsTlsKind> {
+        match self.leaf_failure() {
+            Self::Tls { kind, .. } => Some(*kind),
+            _ => None,
+        }
+    }
+
+    /// Returns the underlying `std::io::ErrorKind` when known (unwrapping any
+    /// [`DnsError::AllServersFailed`] layers).
+    pub fn io_kind(&self) -> Option<ErrorKind> {
+        match self.leaf_failure() {
+            Self::Connect { kind, .. } | Self::Io { kind, .. } => Some(*kind),
+            _ => None,
+        }
+    }
+
+    /// Returns the raw OS error code when known (`Entropy`, `Connect`, or `Io`,
+    /// unwrapping any [`DnsError::AllServersFailed`] layers).
+    pub fn os_code(&self) -> Option<i32> {
+        match self.leaf_failure() {
+            Self::Entropy { os_code, .. }
+            | Self::Connect { os_code, .. }
+            | Self::Io { os_code, .. } => *os_code,
+            _ => None,
+        }
+    }
+
+    /// Returns the last upstream server address attempted on the outermost
+    /// [`DnsError::AllServersFailed`] layer, if any.
+    pub fn last_server(&self) -> Option<SocketAddr> {
+        match self {
+            Self::AllServersFailed { last_server, .. } => Some(*last_server),
+            _ => None,
+        }
+    }
+
+    /// Returns the immediate failure recorded on the outermost
+    /// [`DnsError::AllServersFailed`] layer, if any.
+    pub fn last_failure(&self) -> Option<&DnsError> {
+        match self {
+            Self::AllServersFailed { last_failure, .. } => Some(last_failure.as_ref()),
+            _ => None,
+        }
+    }
+
+    /// Extract a value-typed [`DnsError::Connect`] from a `std::io::Error`.
+    #[cfg(all(feature = "dns", not(target_arch = "wasm32")))]
+    pub(crate) fn connect_io(err: &std::io::Error) -> Self {
+        Self::Connect {
+            kind: err.kind(),
+            os_code: err.raw_os_error(),
+            message: err.to_string(),
+        }
+    }
+
+    /// Extract a value-typed [`DnsError::Io`] from a `std::io::Error`.
+    #[cfg(all(feature = "dns", not(target_arch = "wasm32")))]
+    pub(crate) fn from_io(err: &std::io::Error) -> Self {
+        Self::Io {
+            kind: err.kind(),
+            os_code: err.raw_os_error(),
+            message: err.to_string(),
+        }
+    }
+
+    /// Extract a value-typed [`DnsError::Entropy`] from a `getrandom::Error`.
+    #[cfg(all(feature = "dns", not(target_arch = "wasm32")))]
+    pub(crate) fn from_getrandom(err: getrandom::Error) -> Self {
+        Self::Entropy {
+            os_code: err.raw_os_error(),
+            message: err.to_string(),
+        }
+    }
+}
+
+/// Canonical IANA mnemonic for standard DNS RCODEs (RFC 1035 / 2136 / 2845 / 6891 / 7873).
+pub(crate) fn rcode_name(rcode: u16) -> Option<&'static str> {
+    match rcode {
+        0 => Some("NOERROR"),
+        1 => Some("FORMERR"),
+        2 => Some("SERVFAIL"),
+        3 => Some("NXDOMAIN"),
+        4 => Some("NOTIMP"),
+        5 => Some("REFUSED"),
+        6 => Some("YXDOMAIN"),
+        7 => Some("YXRRSET"),
+        8 => Some("NXRRSET"),
+        9 => Some("NOTAUTH"),
+        10 => Some("NOTZONE"),
+        16 => Some("BADVERS"),
+        17 => Some("BADKEY"),
+        18 => Some("BADTIME"),
+        19 => Some("BADMODE"),
+        20 => Some("BADNAME"),
+        21 => Some("BADALG"),
+        22 => Some("BADTRUNC"),
+        23 => Some("BADCOOKIE"),
+        _ => None,
+    }
+}
+
+struct DisplayRcode(u16);
+
+impl fmt::Display for DisplayRcode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match rcode_name(self.0) {
+            Some(name) => write!(f, "{name} ({})", self.0),
+            None => write!(f, "RCODE {}", self.0),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::ErrorKind;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    use super::{
+        DnsError, DnsFramingKind, DnsHttpKind, DnsRdataLengthExpectation, DnsResponseMismatchKind,
+        DnsSection, DnsTlsKind, DnsWireKind, rcode_name,
+    };
+
+    fn assert_pairwise_distinct_clone_and_display<T>(samples: &[T])
+    where
+        T: Clone + std::fmt::Debug + PartialEq + Eq + std::fmt::Display,
+    {
+        for (i, a) in samples.iter().enumerate() {
+            assert_eq!(
+                a.clone(),
+                *a,
+                "clone must equal original at index {i}: {a:?}"
+            );
+            assert!(
+                !a.to_string().is_empty(),
+                "Display must be non-empty at index {i}: {a:?}"
+            );
+            for (j, b) in samples.iter().enumerate() {
+                if i == j {
+                    assert_eq!(a, b);
+                } else {
+                    assert_ne!(
+                        a, b,
+                        "distinct samples at indices {i} and {j} must compare unequal: {a:?} vs {b:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn supporting_dns_payload_enums_have_exact_clone_eq_and_display() {
+        assert_pairwise_distinct_clone_and_display(&[
+            DnsSection::Question,
+            DnsSection::Answer,
+            DnsSection::Authority,
+            DnsSection::Additional,
+        ]);
+
+        assert_pairwise_distinct_clone_and_display(&[
+            DnsRdataLengthExpectation::Exact(4),
+            DnsRdataLengthExpectation::Exact(16),
+            DnsRdataLengthExpectation::SingleDomainName,
+            DnsRdataLengthExpectation::SoaTimers,
+            DnsRdataLengthExpectation::OptTlvHeader,
+            DnsRdataLengthExpectation::OptTlvPayload { expected: 8 },
+            DnsRdataLengthExpectation::OptTlvPayload { expected: 12 },
+        ]);
+
+        assert_pairwise_distinct_clone_and_display(&[
+            DnsWireKind::TruncatedHeader { actual: 4 },
+            DnsWireKind::TruncatedSection {
+                section: DnsSection::Answer,
+            },
+            DnsWireKind::TruncatedSection {
+                section: DnsSection::Authority,
+            },
+            DnsWireKind::UnexpectedEof,
+            DnsWireKind::InvalidLabelType {
+                byte: 0x40,
+                offset: 12,
+            },
+            DnsWireKind::LabelTooLong { len: 64 },
+            DnsWireKind::NameTooLong { len: 256 },
+            DnsWireKind::EmptyLabel,
+            DnsWireKind::EmptyName,
+            DnsWireKind::RootDomainNotAllowed,
+            DnsWireKind::InvalidAsciiName,
+            DnsWireKind::CompressionPointerOutOfBounds {
+                from: 20,
+                target: 99,
+                packet_len: 32,
+            },
+            DnsWireKind::InvalidCompressionPointer {
+                from: 20,
+                target: 20,
+            },
+            DnsWireKind::CompressionDepthExceeded { max_hops: 16 },
+            DnsWireKind::TrailingBytes { remaining: 3 },
+            DnsWireKind::InvalidRdataLength {
+                rtype: 1,
+                expected: DnsRdataLengthExpectation::Exact(4),
+                actual: 3,
+            },
+            DnsWireKind::InvalidRdataLength {
+                rtype: 28,
+                expected: DnsRdataLengthExpectation::Exact(16),
+                actual: 3,
+            },
+            DnsWireKind::InvalidClassForRdata { rtype: 1, class: 3 },
+            DnsWireKind::MultipleOptRecords,
+            DnsWireKind::InvalidOptOwnerName,
+            DnsWireKind::OptOutsideAdditionalSection {
+                section: DnsSection::Answer,
+            },
+            DnsWireKind::OptInAdditionalsList,
+            DnsWireKind::ExtendedRcodeWithoutOpt,
+            DnsWireKind::ConflictingExtendedRcode {
+                header_upper: 1,
+                opt_upper: 2,
+            },
+            DnsWireKind::InvalidOpcode(16),
+            DnsWireKind::InvalidRcode(4096),
+            DnsWireKind::InvalidEdnsFlags(0x8000),
+            DnsWireKind::MulticastFlagInUnicastMode,
+            DnsWireKind::MulticastClassBitConflict { raw_class: 0x8001 },
+            DnsWireKind::QuestionLimitExceeded { count: 9, max: 8 },
+            DnsWireKind::RecordLimitExceeded {
+                count: 513,
+                max: 512,
+            },
+            DnsWireKind::MessageTooLarge {
+                len: 65_536,
+                max: 65_535,
+            },
+            DnsWireKind::CountOverflow {
+                section: DnsSection::Additional,
+                count: 70_000,
+            },
+            DnsWireKind::InvalidTcpFrameLength,
+        ]);
+
+        assert_pairwise_distinct_clone_and_display(&[
+            DnsResponseMismatchKind::InvalidQuery,
+            DnsResponseMismatchKind::NotAResponse,
+            DnsResponseMismatchKind::IdMismatch {
+                expected: 1,
+                actual: 2,
+            },
+            DnsResponseMismatchKind::OpcodeMismatch {
+                expected: 0,
+                actual: 1,
+            },
+            DnsResponseMismatchKind::QuestionCountMismatch {
+                expected: 1,
+                actual: 0,
+            },
+            DnsResponseMismatchKind::QnameMismatch,
+            DnsResponseMismatchKind::QnameCaseMismatch,
+            DnsResponseMismatchKind::QtypeMismatch {
+                expected: 1,
+                actual: 28,
+            },
+            DnsResponseMismatchKind::QclassMismatch {
+                expected: 1,
+                actual: 3,
+            },
+        ]);
+
+        assert_pairwise_distinct_clone_and_display(&[
+            DnsFramingKind::ZeroLengthFrame,
+            DnsFramingKind::QueryFrameTooShort { actual: 1 },
+            DnsFramingKind::QueryFrameTooShort { actual: 0 },
+            DnsFramingKind::ResponseFrameTooShort { actual: 1 },
+            DnsFramingKind::ResponseFrameTooShort { actual: 0 },
+            DnsFramingKind::UnexpectedMessageId { actual: 0x1234 },
+            DnsFramingKind::UnexpectedMessageId { actual: 0x5678 },
+        ]);
+
+        assert_pairwise_distinct_clone_and_display(&[
+            DnsTlsKind::Certificate,
+            DnsTlsKind::PeerAlert(40),
+            DnsTlsKind::PeerAlert(42),
+            DnsTlsKind::AlpnMismatch,
+            DnsTlsKind::InvalidInput,
+            DnsTlsKind::Handshake,
+        ]);
+
+        assert_pairwise_distinct_clone_and_display(&[
+            DnsHttpKind::UnexpectedStatus { status: 400 },
+            DnsHttpKind::UnexpectedStatus { status: 503 },
+            DnsHttpKind::InvalidContentType,
+            DnsHttpKind::UnsupportedContentEncoding,
+            DnsHttpKind::InvalidContentLength,
+            DnsHttpKind::ResponseTooLarge { max: 65_535 },
+            DnsHttpKind::EmptyResponseBody,
+            DnsHttpKind::RequestBuild,
+            DnsHttpKind::GoAway { reason: Some(0) },
+            DnsHttpKind::GoAway { reason: None },
+            DnsHttpKind::StreamReset { reason: Some(8) },
+            DnsHttpKind::StreamReset { reason: None },
+            DnsHttpKind::Canceled,
+            DnsHttpKind::Transport,
+            DnsHttpKind::Protocol,
+        ]);
+    }
+
+    #[test]
+    fn dns_error_variants_and_accessors_are_value_typed_and_iterative() {
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53);
+        let alt_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 853);
+
+        let all_variants = [
+            DnsError::NoNameServers,
+            DnsError::TimedOut,
+            DnsError::Entropy {
+                os_code: Some(12),
+                message: "os rng failed".to_owned(),
+            },
+            DnsError::Entropy {
+                os_code: None,
+                message: "os rng failed".to_owned(),
+            },
+            DnsError::InvalidServerTarget {
+                server: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 53),
+            },
+            DnsError::ForbiddenDotPort { port: 53 },
+            DnsError::Wire(DnsWireKind::TruncatedSection {
+                section: DnsSection::Answer,
+            }),
+            DnsError::MalformedResponse(DnsWireKind::TruncatedSection {
+                section: DnsSection::Answer,
+            }),
+            DnsError::ResponseMismatch(DnsResponseMismatchKind::IdMismatch {
+                expected: 1,
+                actual: 2,
+            }),
+            DnsError::ServerRcode { rcode: 2 },
+            DnsError::ServerRcode { rcode: 5 },
+            DnsError::TruncatedTcpResponse,
+            DnsError::Connect {
+                kind: ErrorKind::ConnectionRefused,
+                os_code: Some(61),
+                message: "refused".to_owned(),
+            },
+            DnsError::Connect {
+                kind: ErrorKind::ConnectionReset,
+                os_code: Some(61),
+                message: "refused".to_owned(),
+            },
+            DnsError::Io {
+                kind: ErrorKind::TimedOut,
+                os_code: None,
+                message: "timed out".to_owned(),
+            },
+            DnsError::UnexpectedEof,
+            DnsError::Framing(DnsFramingKind::ZeroLengthFrame),
+            DnsError::Tls {
+                kind: DnsTlsKind::Certificate,
+                message: "cert failed".to_owned(),
+            },
+            DnsError::Tls {
+                kind: DnsTlsKind::AlpnMismatch,
+                message: "cert failed".to_owned(),
+            },
+            DnsError::Http {
+                kind: DnsHttpKind::UnexpectedStatus { status: 503 },
+                message: "unavailable".to_owned(),
+            },
+            DnsError::Http {
+                kind: DnsHttpKind::InvalidContentType,
+                message: "unavailable".to_owned(),
+            },
+            DnsError::UnsupportedTransport,
+            DnsError::AllServersFailed {
+                last_server: addr,
+                last_failure: Box::new(DnsError::ServerRcode { rcode: 2 }),
+            },
+            DnsError::AllServersFailed {
+                last_server: alt_addr,
+                last_failure: Box::new(DnsError::ServerRcode { rcode: 2 }),
+            },
+        ];
+        assert_pairwise_distinct_clone_and_display(&all_variants);
+
+        // Direct and wrapped accessors.
+        let servfail = DnsError::AllServersFailed {
+            last_server: addr,
+            last_failure: Box::new(DnsError::ServerRcode { rcode: 2 }),
+        };
+        assert_eq!(servfail.rcode(), Some(2));
+        assert_eq!(servfail.last_server(), Some(addr));
+        assert_eq!(
+            servfail.last_failure(),
+            Some(&DnsError::ServerRcode { rcode: 2 })
+        );
+        assert!(!servfail.is_timeout());
+        assert!(!servfail.is_entropy());
+        assert_eq!(servfail.http_status(), None);
+        assert_eq!(servfail.http_kind(), None);
+        assert_eq!(servfail.tls_kind(), None);
+        assert_eq!(servfail.io_kind(), None);
+        assert_eq!(servfail.os_code(), None);
+        assert!(std::error::Error::source(&servfail).is_none());
+        assert!(servfail.to_string().contains("SERVFAIL (2)"));
+        assert_eq!(DnsError::TimedOut.last_server(), None);
+        assert_eq!(DnsError::TimedOut.last_failure(), None);
+
+        // RCODE names include RFC 2136 / RFC 6891 codes.
+        for (code, expected) in [
+            (0, Some("NOERROR")),
+            (1, Some("FORMERR")),
+            (2, Some("SERVFAIL")),
+            (3, Some("NXDOMAIN")),
+            (4, Some("NOTIMP")),
+            (5, Some("REFUSED")),
+            (6, Some("YXDOMAIN")),
+            (7, Some("YXRRSET")),
+            (8, Some("NXRRSET")),
+            (9, Some("NOTAUTH")),
+            (10, Some("NOTZONE")),
+            (16, Some("BADVERS")),
+            (17, Some("BADKEY")),
+            (18, Some("BADTIME")),
+            (19, Some("BADMODE")),
+            (20, Some("BADNAME")),
+            (21, Some("BADALG")),
+            (22, Some("BADTRUNC")),
+            (23, Some("BADCOOKIE")),
+            (42, None),
+        ] {
+            assert_eq!(rcode_name(code), expected);
+            let rendered = DnsError::ServerRcode { rcode: code }.to_string();
+            if let Some(name) = expected {
+                assert!(rendered.contains(name), "{rendered}");
+            } else {
+                assert!(rendered.contains("RCODE 42"), "{rendered}");
+            }
+        }
+
+        // Timeout & OS code & TLS/HTTP accessors through AllServersFailed.
+        let io_timeout = DnsError::AllServersFailed {
+            last_server: addr,
+            last_failure: Box::new(DnsError::Connect {
+                kind: ErrorKind::TimedOut,
+                os_code: Some(60),
+                message: "connect timed out".to_owned(),
+            }),
+        };
+        assert!(io_timeout.is_timeout());
+        assert_eq!(io_timeout.io_kind(), Some(ErrorKind::TimedOut));
+        assert_eq!(io_timeout.os_code(), Some(60));
+
+        let doh_503 = DnsError::AllServersFailed {
+            last_server: addr,
+            last_failure: Box::new(DnsError::Http {
+                kind: DnsHttpKind::UnexpectedStatus { status: 503 },
+                message: "unavailable".to_owned(),
+            }),
+        };
+        assert_eq!(doh_503.http_status(), Some(503));
+        assert_eq!(
+            doh_503.http_kind(),
+            Some(DnsHttpKind::UnexpectedStatus { status: 503 })
+        );
+
+        let doh_ct = DnsError::Http {
+            kind: DnsHttpKind::InvalidContentType,
+            message: "wrong content-type".to_owned(),
+        };
+        assert_eq!(doh_ct.http_status(), None);
+        assert_eq!(doh_ct.http_kind(), Some(DnsHttpKind::InvalidContentType));
+
+        let tls_alert = DnsError::AllServersFailed {
+            last_server: alt_addr,
+            last_failure: Box::new(DnsError::Tls {
+                kind: DnsTlsKind::PeerAlert(40),
+                message: "handshake failure".to_owned(),
+            }),
+        };
+        assert_eq!(tls_alert.tls_kind(), Some(DnsTlsKind::PeerAlert(40)));
+
+        let wrapped_entropy = DnsError::AllServersFailed {
+            last_server: addr,
+            last_failure: Box::new(DnsError::Entropy {
+                os_code: Some(12),
+                message: "rng".to_owned(),
+            }),
+        };
+        assert!(wrapped_entropy.is_entropy());
+        assert_eq!(wrapped_entropy.os_code(), Some(12));
+
+        // Iterative leaf_failure handles deep nesting without recursion blowup.
+        let mut deep = DnsError::TimedOut;
+        for _ in 0..256 {
+            deep = DnsError::AllServersFailed {
+                last_server: addr,
+                last_failure: Box::new(deep),
+            };
+        }
+        assert!(deep.is_timeout());
+        assert_eq!(deep.leaf_failure(), &DnsError::TimedOut);
+    }
+}

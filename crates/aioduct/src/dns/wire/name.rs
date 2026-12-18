@@ -1,8 +1,8 @@
 use std::fmt::{self, Write as _};
 use std::hash::{Hash, Hasher};
 
-use super::error::WireError;
 use super::header::HEADER_LEN;
+use crate::dns::{DnsError, DnsWireKind};
 
 /// Maximum length of a single DNS label in octets (RFC 1035 §2.3.4).
 pub(crate) const MAX_LABEL_LEN: usize = 63;
@@ -42,15 +42,15 @@ impl Name {
     /// Preserves original ASCII letter case for 0x20 query encoding. Rejects
     /// empty input, non-ASCII characters, empty labels (`..`, leading `.`),
     /// labels exceeding 63 octets, and total wire names exceeding 255 octets.
-    pub(crate) fn from_ascii(input: &str) -> Result<Self, WireError> {
+    pub(crate) fn from_ascii(input: &str) -> Result<Self, DnsError> {
         if input.is_empty() {
-            return Err(WireError::EmptyName);
+            return Err(DnsError::Wire(DnsWireKind::EmptyName));
         }
         if !input
             .bytes()
             .all(|byte| (0x21..=0x7E).contains(&byte) && byte != b'\\')
         {
-            return Err(WireError::InvalidAsciiName);
+            return Err(DnsError::Wire(DnsWireKind::InvalidAsciiName));
         }
         if input == "." {
             return Ok(Self::root());
@@ -58,7 +58,7 @@ impl Name {
 
         let trimmed = input.strip_suffix('.').unwrap_or(input);
         if trimmed.is_empty() {
-            return Err(WireError::EmptyLabel);
+            return Err(DnsError::Wire(DnsWireKind::EmptyLabel));
         }
 
         let mut buf = [0u8; MAX_NAME_WIRE_LEN];
@@ -66,7 +66,7 @@ impl Name {
         for label in trimmed.split('.') {
             let bytes = label.as_bytes();
             if bytes.is_empty() {
-                return Err(WireError::EmptyLabel);
+                return Err(DnsError::Wire(DnsWireKind::EmptyLabel));
             }
             len = push_wire_label(&mut buf, len, bytes)?;
         }
@@ -80,12 +80,12 @@ impl Name {
     /// length `1..=63` and the full wire encoding must not exceed 255 octets.
     pub(crate) fn from_labels<'a>(
         labels: impl IntoIterator<Item = &'a [u8]>,
-    ) -> Result<Self, WireError> {
+    ) -> Result<Self, DnsError> {
         let mut buf = [0u8; MAX_NAME_WIRE_LEN];
         let mut len = 0usize;
         for label in labels {
             if label.is_empty() {
-                return Err(WireError::EmptyLabel);
+                return Err(DnsError::Wire(DnsWireKind::EmptyLabel));
             }
             len = push_wire_label(&mut buf, len, label)?;
         }
@@ -108,10 +108,10 @@ impl Name {
         packet: &[u8],
         offset: usize,
         max_end: usize,
-    ) -> Result<(Self, usize), WireError> {
+    ) -> Result<(Self, usize), DnsError> {
         let max_end = max_end.min(packet.len());
         if offset >= max_end {
-            return Err(WireError::UnexpectedEof);
+            return Err(DnsError::Wire(DnsWireKind::UnexpectedEof));
         }
 
         let mut buf = [0u8; MAX_NAME_WIRE_LEN];
@@ -125,7 +125,7 @@ impl Name {
 
         loop {
             if cursor >= upper_bound {
-                return Err(WireError::UnexpectedEof);
+                return Err(DnsError::Wire(DnsWireKind::UnexpectedEof));
             }
             let len_byte = packet[cursor];
             match len_byte & LABEL_TYPE_MASK {
@@ -140,9 +140,9 @@ impl Name {
                     let data_start = cursor + 1;
                     let data_end = data_start
                         .checked_add(label_len)
-                        .ok_or(WireError::UnexpectedEof)?;
+                        .ok_or(DnsError::Wire(DnsWireKind::UnexpectedEof))?;
                     if data_end > upper_bound {
-                        return Err(WireError::UnexpectedEof);
+                        return Err(DnsError::Wire(DnsWireKind::UnexpectedEof));
                     }
 
                     out_len = push_wire_label(&mut buf, out_len, &packet[data_start..data_end])?;
@@ -154,33 +154,35 @@ impl Name {
                     //# although this will reduce datagram capacity, and may cause truncation.
                     //# However all programs are required to understand arriving messages that
                     //# contain pointers.
-                    let ptr_end = cursor.checked_add(2).ok_or(WireError::UnexpectedEof)?;
+                    let ptr_end = cursor
+                        .checked_add(2)
+                        .ok_or(DnsError::Wire(DnsWireKind::UnexpectedEof))?;
                     if ptr_end > upper_bound {
-                        return Err(WireError::UnexpectedEof);
+                        return Err(DnsError::Wire(DnsWireKind::UnexpectedEof));
                     }
                     let second = packet[cursor + 1];
                     let target =
                         (usize::from(len_byte & !LABEL_TYPE_MASK) << 8) | usize::from(second);
 
                     if target >= packet.len() {
-                        return Err(WireError::CompressionPointerOutOfBounds {
+                        return Err(DnsError::Wire(DnsWireKind::CompressionPointerOutOfBounds {
                             from: cursor,
                             target,
                             packet_len: packet.len(),
-                        });
+                        }));
                     }
                     if target < HEADER_LEN || target >= ptr_limit {
-                        return Err(WireError::InvalidCompressionPointer {
+                        return Err(DnsError::Wire(DnsWireKind::InvalidCompressionPointer {
                             from: cursor,
                             target,
-                        });
+                        }));
                     }
 
                     hops += 1;
                     if hops > MAX_COMPRESSION_HOPS {
-                        return Err(WireError::CompressionDepthExceeded {
+                        return Err(DnsError::Wire(DnsWireKind::CompressionDepthExceeded {
                             max_hops: MAX_COMPRESSION_HOPS,
-                        });
+                        }));
                     }
 
                     if consumed_end.is_none() {
@@ -191,10 +193,10 @@ impl Name {
                     cursor = target;
                 }
                 _ => {
-                    return Err(WireError::InvalidLabelType {
+                    return Err(DnsError::Wire(DnsWireKind::InvalidLabelType {
                         byte: len_byte,
                         offset: cursor,
-                    });
+                    }));
                 }
             }
         }
@@ -424,30 +426,31 @@ fn push_wire_label(
     buf: &mut [u8; MAX_NAME_WIRE_LEN],
     current_len: usize,
     label: &[u8],
-) -> Result<usize, WireError> {
+) -> Result<usize, DnsError> {
     //= references/rfc/rfc1035.txt#section-3.1
     //# The
     //# high order two bits of every length octet must be zero, and the
     //# remaining six bits of the length field limit the label to 63 octets or
     //# less.
     if label.len() > MAX_LABEL_LEN {
-        return Err(WireError::LabelTooLong { len: label.len() });
+        return Err(DnsError::Wire(DnsWireKind::LabelTooLong {
+            len: label.len(),
+        }));
     }
 
     //= references/rfc/rfc1035.txt#section-3.1
     //# To simplify implementations, the total length of a domain name (i.e.,
     //# label octets and label length octets) is restricted to 255 octets or
     //# less.
-    let needed_with_root =
-        current_len
-            .checked_add(1 + label.len() + 1)
-            .ok_or(WireError::NameTooLong {
-                len: MAX_NAME_WIRE_LEN + 1,
-            })?;
+    let needed_with_root = current_len
+        .checked_add(1 + label.len() + 1)
+        .ok_or(DnsError::Wire(DnsWireKind::NameTooLong {
+            len: MAX_NAME_WIRE_LEN + 1,
+        }))?;
     if needed_with_root > MAX_NAME_WIRE_LEN {
-        return Err(WireError::NameTooLong {
+        return Err(DnsError::Wire(DnsWireKind::NameTooLong {
             len: needed_with_root,
-        });
+        }));
     }
 
     buf[current_len] = label.len() as u8;
@@ -457,9 +460,9 @@ fn push_wire_label(
     Ok(data_end)
 }
 
-fn finalize_wire_name(buf: &mut [u8; MAX_NAME_WIRE_LEN], len: usize) -> Result<Name, WireError> {
+fn finalize_wire_name(buf: &mut [u8; MAX_NAME_WIRE_LEN], len: usize) -> Result<Name, DnsError> {
     if len >= MAX_NAME_WIRE_LEN {
-        return Err(WireError::NameTooLong { len: len + 1 });
+        return Err(DnsError::Wire(DnsWireKind::NameTooLong { len: len + 1 }));
     }
     buf[len] = 0;
     let total = len + 1;

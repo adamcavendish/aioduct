@@ -297,8 +297,8 @@ impl ConnectionDeadline {
             })
             .await?;
         // If an inner operation with the same monotonic deadline returned a
-        // generic Timeout just as this budget elapsed, preserve the phase error.
-        if matches!(result, Err(AioductError::Timeout)) {
+        // timeout just as this budget elapsed, preserve the phase error.
+        if result.as_ref().is_err_and(AioductError::is_timeout) {
             self.acquisition_deadline().check()?;
         }
         result
@@ -481,6 +481,59 @@ mod tests {
                 assert_eq!(FakeRuntime::now(), start + Duration::from_millis(200));
             });
             assert_eq!(rt.pending_timers(), 0);
+        });
+    }
+
+    #[test]
+    fn run_preserves_inner_dns_timeout_with_remaining_budget_and_upgrades_on_expiry() {
+        use std::io::ErrorKind;
+
+        use crate::dns::DnsError;
+        use crate::runtime::fake::FakeRuntime;
+
+        FakeRuntime::enter(|rt| {
+            let start = FakeRuntime::now();
+
+            // 1. Inner DNS timeout returned while outer connect budget still has remaining time
+            //    is preserved as AioductError::Dns(...) instead of ConnectTimeout.
+            let deadline =
+                AttemptTimeouts::for_runtime::<FakeRuntime>(Some(Duration::from_millis(500)), None)
+                    .start_connection();
+            let preserved = rt.block_on(deadline.run::<FakeRuntime, _, ()>(async {
+                FakeRuntime::sleep(Duration::from_millis(50)).await;
+                Err(AioductError::Dns(DnsError::TimedOut))
+            }));
+            assert!(matches!(
+                preserved,
+                Err(AioductError::Dns(DnsError::TimedOut))
+            ));
+            assert_eq!(FakeRuntime::now(), start + Duration::from_millis(50));
+
+            // 2. Inner DNS Connect(TimedOut) completing at exact outer connect deadline expiry
+            //    is promoted to the phase timeout (ConnectTimeout).
+            let exact_connect =
+                AttemptTimeouts::for_runtime::<FakeRuntime>(Some(Duration::from_millis(100)), None)
+                    .start_connection();
+            let upgraded = rt.block_on(exact_connect.run::<FakeRuntime, _, ()>(async {
+                rt.advance(Duration::from_millis(100));
+                Err(AioductError::Dns(DnsError::Connect {
+                    kind: ErrorKind::TimedOut,
+                    os_code: None,
+                    message: "connect timed out".to_owned(),
+                }))
+            }));
+            assert!(matches!(upgraded, Err(AioductError::ConnectTimeout)));
+
+            // 3. Inner DNS timeout completing at exact outer request deadline expiry
+            //    is promoted to AioductError::Timeout.
+            let exact_request =
+                AttemptTimeouts::for_runtime::<FakeRuntime>(None, Some(Duration::from_millis(100)))
+                    .start_connection();
+            let upgraded_req = rt.block_on(exact_request.run::<FakeRuntime, _, ()>(async {
+                rt.advance(Duration::from_millis(100));
+                Err(AioductError::Dns(DnsError::TimedOut))
+            }));
+            assert!(matches!(upgraded_req, Err(AioductError::Timeout)));
         });
     }
 

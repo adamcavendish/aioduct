@@ -18,6 +18,7 @@ pub(crate) mod config;
 pub(crate) mod doh_response;
 #[cfg(all(feature = "dns", not(target_arch = "wasm32")))]
 pub(crate) mod driver;
+pub(crate) mod error;
 pub(crate) mod hosts;
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod machine;
@@ -30,5 +31,9 @@ pub(crate) mod wire;
 
 #[cfg(all(feature = "dns", not(target_arch = "wasm32")))]
 pub use config::{DnsConfig, DomainRoute, LookupSource, NameServer};
+pub use error::{
+    DnsError, DnsFramingKind, DnsHttpKind, DnsRdataLengthExpectation, DnsResponseMismatchKind,
+    DnsSection, DnsTlsKind, DnsWireKind,
+};
 #[cfg(all(feature = "dns", not(target_arch = "wasm32")))]
 pub use resolver::DnsResolver;

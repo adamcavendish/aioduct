@@ -20,13 +20,13 @@ use std::time::Instant;
 use super::pool::DnsConnPool;
 #[cfg(any(feature = "dot", feature = "doh"))]
 use super::tls::DnsTlsConfig;
+use crate::dns::DnsError;
 #[cfg(feature = "doh")]
 use crate::dns::config::ValidatedDohEndpoint;
 #[cfg(feature = "dot")]
 use crate::dns::config::ValidatedTlsServerName;
 #[cfg(feature = "doh")]
 use crate::dns::doh_response::DohExchangeReply;
-use crate::dns::machine::exchange::ExchangeTransportError;
 use crate::dns::wire::{TCP_LENGTH_PREFIX_LEN, TcpFrameDecode, decode_tcp_frame, encode_tcp_frame};
 
 /// Maximum UDP datagram receive buffer capacity in octets (covers EDNS0 replies
@@ -429,7 +429,7 @@ pub(super) trait DnsTransport: 'static {
     fn tcp_exchange(
         server: SocketAddr,
         query: FramedDnsQuery,
-    ) -> impl Future<Output = Result<Vec<u8>, ExchangeTransportError>>;
+    ) -> impl Future<Output = Result<Vec<u8>, DnsError>>;
 
     /// Establish a TCP connection to `server` with `TCP_NODELAY` enabled for
     /// TCP, DoT, or DoH exchanges.
@@ -442,7 +442,7 @@ pub(super) trait DnsTransport: 'static {
         _pool: &DnsConnPool,
         server: SocketAddr,
         query: FramedDnsQuery,
-    ) -> impl Future<Output = Result<Vec<u8>, ExchangeTransportError>>
+    ) -> impl Future<Output = Result<Vec<u8>, DnsError>>
     where
         Self: Sized,
     {
@@ -459,7 +459,7 @@ pub(super) trait DnsTransport: 'static {
         tls_server_name: &ValidatedTlsServerName,
         packet: &[u8],
         tls_config: &DnsTlsConfig,
-    ) -> impl Future<Output = Result<Vec<u8>, ExchangeTransportError>>
+    ) -> impl Future<Output = Result<Vec<u8>, DnsError>>
     where
         Self: Sized,
     {
@@ -476,7 +476,7 @@ pub(super) trait DnsTransport: 'static {
         endpoint: &ValidatedDohEndpoint,
         packet: &[u8],
         tls_config: &DnsTlsConfig,
-    ) -> impl Future<Output = Result<DohExchangeReply, ExchangeTransportError>>
+    ) -> impl Future<Output = Result<DohExchangeReply, DnsError>>
     where
         Self: Sized,
     {
@@ -521,32 +521,38 @@ fn udp_ephemeral_bind_addr(server: SocketAddr) -> SocketAddr {
     }
 }
 
-pub(super) fn map_connect_error(err: io::Error) -> ExchangeTransportError {
-    ExchangeTransportError::Connect {
-        message: err.to_string(),
-    }
+pub(super) fn map_connect_error(err: io::Error) -> DnsError {
+    DnsError::connect_io(&err)
 }
 
-fn map_io_error(err: io::Error) -> ExchangeTransportError {
-    ExchangeTransportError::Io {
-        message: err.to_string(),
-    }
-}
-
-fn map_read_error(err: io::Error) -> ExchangeTransportError {
-    if err.kind() == io::ErrorKind::UnexpectedEof {
-        ExchangeTransportError::UnexpectedEof
-    } else {
-        ExchangeTransportError::Io {
+pub(super) fn map_io_error(err: io::Error) -> DnsError {
+    #[cfg(any(feature = "dot", feature = "doh"))]
+    if let Some(kind) = super::tls::classify_rustls_in_io(&err) {
+        return DnsError::Tls {
+            kind,
             message: err.to_string(),
-        }
+        };
+    }
+    DnsError::from_io(&err)
+}
+
+pub(super) fn map_read_error(err: io::Error) -> DnsError {
+    #[cfg(any(feature = "dot", feature = "doh"))]
+    if let Some(kind) = super::tls::classify_rustls_in_io(&err) {
+        return DnsError::Tls {
+            kind,
+            message: err.to_string(),
+        };
+    }
+    if err.kind() == io::ErrorKind::UnexpectedEof {
+        DnsError::UnexpectedEof
+    } else {
+        DnsError::from_io(&err)
     }
 }
 
-fn zero_length_frame_error() -> ExchangeTransportError {
-    ExchangeTransportError::Framing {
-        message: "DNS stream response carried zero-length frame".to_owned(),
-    }
+fn zero_length_frame_error() -> DnsError {
+    DnsError::Framing(crate::dns::DnsFramingKind::ZeroLengthFrame)
 }
 
 /// Pre-encoded 2-byte length-prefixed DNS-over-TCP/DoT query frame backed by
@@ -557,12 +563,8 @@ pub(super) struct FramedDnsQuery(Vec<u8>);
 impl FramedDnsQuery {
     /// Validate and encode a raw DNS wire query with its 2-byte big-endian
     /// length prefix before opening any socket.
-    pub(super) fn encode(packet: &[u8]) -> Result<Self, ExchangeTransportError> {
-        encode_tcp_frame(packet)
-            .map(Self)
-            .map_err(|err| ExchangeTransportError::Framing {
-                message: err.to_string(),
-            })
+    pub(super) fn encode(packet: &[u8]) -> Result<Self, DnsError> {
+        encode_tcp_frame(packet).map(Self)
     }
 
     pub(super) fn as_bytes(&self) -> &[u8] {
@@ -592,7 +594,7 @@ impl FramedDnsQuery {
 pub(super) async fn framed_dns_exchange<S>(
     stream: &mut S,
     query: &FramedDnsQuery,
-) -> Result<Vec<u8>, ExchangeTransportError>
+) -> Result<Vec<u8>, DnsError>
 where
     S: hyper::rt::Read + hyper::rt::Write + Unpin,
 {
@@ -620,7 +622,7 @@ where
                     .await
                     .map_err(map_read_error)?;
                 if n == 0 {
-                    return Err(ExchangeTransportError::UnexpectedEof);
+                    return Err(DnsError::UnexpectedEof);
                 }
                 filled += n;
             }
@@ -727,10 +729,7 @@ impl DnsTransport for TokioTransport {
         (res, buf)
     }
 
-    async fn tcp_exchange(
-        server: SocketAddr,
-        query: FramedDnsQuery,
-    ) -> Result<Vec<u8>, ExchangeTransportError> {
+    async fn tcp_exchange(server: SocketAddr, query: FramedDnsQuery) -> Result<Vec<u8>, DnsError> {
         let stream = tokio::net::TcpStream::connect(server)
             .await
             .map_err(map_connect_error)?;
@@ -749,7 +748,7 @@ impl DnsTransport for TokioTransport {
         pool: &DnsConnPool,
         server: SocketAddr,
         query: FramedDnsQuery,
-    ) -> impl Future<Output = Result<Vec<u8>, ExchangeTransportError>> {
+    ) -> impl Future<Output = Result<Vec<u8>, DnsError>> {
         super::pool::tokio_tcp_exchange(pool, server, query)
     }
 
@@ -760,7 +759,7 @@ impl DnsTransport for TokioTransport {
         tls_server_name: &ValidatedTlsServerName,
         packet: &[u8],
         tls_config: &DnsTlsConfig,
-    ) -> impl Future<Output = Result<Vec<u8>, ExchangeTransportError>> {
+    ) -> impl Future<Output = Result<Vec<u8>, DnsError>> {
         super::pool::tokio_dot_exchange(pool, server, tls_server_name, packet, tls_config)
     }
 
@@ -771,7 +770,7 @@ impl DnsTransport for TokioTransport {
         endpoint: &ValidatedDohEndpoint,
         packet: &[u8],
         tls_config: &DnsTlsConfig,
-    ) -> impl Future<Output = Result<DohExchangeReply, ExchangeTransportError>> {
+    ) -> impl Future<Output = Result<DohExchangeReply, DnsError>> {
         super::pool::tokio_doh_exchange(pool, server, endpoint, packet, tls_config)
     }
 }
@@ -817,10 +816,7 @@ impl DnsTransport for SmolTransport {
         (res, buf)
     }
 
-    async fn tcp_exchange(
-        server: SocketAddr,
-        query: FramedDnsQuery,
-    ) -> Result<Vec<u8>, ExchangeTransportError> {
+    async fn tcp_exchange(server: SocketAddr, query: FramedDnsQuery) -> Result<Vec<u8>, DnsError> {
         let stream = smol::net::TcpStream::connect(server)
             .await
             .map_err(map_connect_error)?;
@@ -839,7 +835,7 @@ impl DnsTransport for SmolTransport {
         pool: &DnsConnPool,
         server: SocketAddr,
         query: FramedDnsQuery,
-    ) -> impl Future<Output = Result<Vec<u8>, ExchangeTransportError>> {
+    ) -> impl Future<Output = Result<Vec<u8>, DnsError>> {
         super::pool::smol_tcp_exchange(pool, server, query)
     }
 
@@ -850,7 +846,7 @@ impl DnsTransport for SmolTransport {
         tls_server_name: &ValidatedTlsServerName,
         packet: &[u8],
         tls_config: &DnsTlsConfig,
-    ) -> impl Future<Output = Result<Vec<u8>, ExchangeTransportError>> {
+    ) -> impl Future<Output = Result<Vec<u8>, DnsError>> {
         super::pool::smol_dot_exchange(pool, server, tls_server_name, packet, tls_config)
     }
 
@@ -861,7 +857,7 @@ impl DnsTransport for SmolTransport {
         endpoint: &ValidatedDohEndpoint,
         packet: &[u8],
         tls_config: &DnsTlsConfig,
-    ) -> impl Future<Output = Result<DohExchangeReply, ExchangeTransportError>> {
+    ) -> impl Future<Output = Result<DohExchangeReply, DnsError>> {
         super::pool::smol_doh_exchange(pool, server, endpoint, packet, tls_config)
     }
 }
@@ -909,10 +905,7 @@ impl DnsTransport for CompioTransport {
         (res.0, res.1)
     }
 
-    async fn tcp_exchange(
-        server: SocketAddr,
-        query: FramedDnsQuery,
-    ) -> Result<Vec<u8>, ExchangeTransportError> {
+    async fn tcp_exchange(server: SocketAddr, query: FramedDnsQuery) -> Result<Vec<u8>, DnsError> {
         let mut stream = compio_net::TcpStream::connect(server)
             .await
             .map_err(map_connect_error)?;
@@ -951,7 +944,7 @@ impl DnsTransport for CompioTransport {
         pool: &DnsConnPool,
         server: SocketAddr,
         query: FramedDnsQuery,
-    ) -> impl Future<Output = Result<Vec<u8>, ExchangeTransportError>> {
+    ) -> impl Future<Output = Result<Vec<u8>, DnsError>> {
         super::pool::compio_tcp_exchange(pool, server, query)
     }
 
@@ -962,7 +955,7 @@ impl DnsTransport for CompioTransport {
         tls_server_name: &ValidatedTlsServerName,
         packet: &[u8],
         tls_config: &DnsTlsConfig,
-    ) -> impl Future<Output = Result<Vec<u8>, ExchangeTransportError>> {
+    ) -> impl Future<Output = Result<Vec<u8>, DnsError>> {
         super::pool::compio_dot_exchange(pool, server, tls_server_name, packet, tls_config)
     }
 
@@ -973,7 +966,7 @@ impl DnsTransport for CompioTransport {
         endpoint: &ValidatedDohEndpoint,
         packet: &[u8],
         tls_config: &DnsTlsConfig,
-    ) -> impl Future<Output = Result<DohExchangeReply, ExchangeTransportError>> {
+    ) -> impl Future<Output = Result<DohExchangeReply, DnsError>> {
         super::pool::compio_doh_exchange(pool, server, endpoint, packet, tls_config)
     }
 }
@@ -1017,10 +1010,7 @@ impl<R: crate::runtime::RuntimeCompletion> DnsTransport for AsyncIoTransport<R> 
         (res, buf)
     }
 
-    async fn tcp_exchange(
-        server: SocketAddr,
-        query: FramedDnsQuery,
-    ) -> Result<Vec<u8>, ExchangeTransportError> {
+    async fn tcp_exchange(server: SocketAddr, query: FramedDnsQuery) -> Result<Vec<u8>, DnsError> {
         let stream = async_io::Async::<std::net::TcpStream>::connect(server)
             .await
             .map_err(map_connect_error)?;
@@ -1039,7 +1029,7 @@ impl<R: crate::runtime::RuntimeCompletion> DnsTransport for AsyncIoTransport<R> 
         pool: &DnsConnPool,
         server: SocketAddr,
         query: FramedDnsQuery,
-    ) -> impl Future<Output = Result<Vec<u8>, ExchangeTransportError>> {
+    ) -> impl Future<Output = Result<Vec<u8>, DnsError>> {
         super::pool::async_io_tcp_exchange::<R>(pool, server, query)
     }
 
@@ -1050,7 +1040,7 @@ impl<R: crate::runtime::RuntimeCompletion> DnsTransport for AsyncIoTransport<R> 
         tls_server_name: &ValidatedTlsServerName,
         packet: &[u8],
         tls_config: &DnsTlsConfig,
-    ) -> impl Future<Output = Result<Vec<u8>, ExchangeTransportError>> {
+    ) -> impl Future<Output = Result<Vec<u8>, DnsError>> {
         super::pool::async_io_dot_exchange::<R>(pool, server, tls_server_name, packet, tls_config)
     }
 
@@ -1061,7 +1051,7 @@ impl<R: crate::runtime::RuntimeCompletion> DnsTransport for AsyncIoTransport<R> 
         endpoint: &ValidatedDohEndpoint,
         packet: &[u8],
         tls_config: &DnsTlsConfig,
-    ) -> impl Future<Output = Result<DohExchangeReply, ExchangeTransportError>> {
+    ) -> impl Future<Output = Result<DohExchangeReply, DnsError>> {
         super::pool::async_io_doh_exchange::<R>(pool, server, endpoint, packet, tls_config)
     }
 }
@@ -1278,9 +1268,11 @@ mod tests {
 
             let err = rt.block_on(fut).unwrap_err();
             assert!(
-                matches!(err, crate::AioductError::Timeout),
-                "expected Timeout from internal 5s DNS timer, got {err:?}"
+                matches!(err, crate::AioductError::Dns(DnsError::TimedOut)),
+                "expected DnsError::TimedOut from internal 5s DNS timer, got {err:?}"
             );
+            assert!(err.is_timeout());
+            assert!(err.is_dns());
             assert_eq!(FakeRuntime::now(), resolve_start + Duration::from_secs(5));
             assert_eq!(rt.pending_timers(), 0);
 
@@ -1311,9 +1303,12 @@ mod tests {
                 matches!(
                     next_item,
                     Some(Ok(ref answer))
-                        if matches!(answer.outcome, EndpointOutcome::Failed(crate::AioductError::Timeout))
+                        if matches!(
+                            answer.outcome,
+                            EndpointOutcome::Failed(crate::AioductError::Dns(DnsError::TimedOut))
+                        )
                 ),
-                "expected Failed(Timeout) answer from internal 5s endpoint discovery DNS timer, got {next_item:?}"
+                "expected Failed(DnsError::TimedOut) answer from internal 5s endpoint discovery DNS timer, got {next_item:?}"
             );
             assert!(rt.block_on(stream.as_mut().next()).is_none());
             assert_eq!(FakeRuntime::now(), endpoints_start + Duration::from_secs(5));
@@ -1325,24 +1320,48 @@ mod tests {
     fn error_mappers_classify_transport_errors() {
         let connect_err =
             map_connect_error(io::Error::new(io::ErrorKind::ConnectionRefused, "refused"));
-        assert!(matches!(
-            connect_err,
-            ExchangeTransportError::Connect { .. }
-        ));
+        assert!(matches!(connect_err, DnsError::Connect { .. }));
 
         let io_err = map_io_error(io::Error::new(io::ErrorKind::BrokenPipe, "broken"));
-        assert!(matches!(io_err, ExchangeTransportError::Io { .. }));
+        assert!(matches!(io_err, DnsError::Io { .. }));
 
         assert_eq!(
             map_read_error(io::Error::new(io::ErrorKind::UnexpectedEof, "eof")),
-            ExchangeTransportError::UnexpectedEof
+            DnsError::UnexpectedEof
         );
         let reset_err = map_read_error(io::Error::new(io::ErrorKind::ConnectionReset, "reset"));
-        assert!(matches!(reset_err, ExchangeTransportError::Io { .. }));
+        assert!(matches!(reset_err, DnsError::Io { .. }));
+
+        #[cfg(any(feature = "dot", feature = "doh"))]
+        {
+            use crate::dns::DnsTlsKind;
+            let tls_write_err = map_io_error(io::Error::new(
+                io::ErrorKind::InvalidData,
+                rustls::Error::AlertReceived(rustls::AlertDescription::CloseNotify),
+            ));
+            assert!(matches!(
+                tls_write_err,
+                DnsError::Tls {
+                    kind: DnsTlsKind::PeerAlert(0),
+                    ..
+                }
+            ));
+            let tls_read_err = map_read_error(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                rustls::Error::InvalidCertificate(rustls::CertificateError::Expired),
+            ));
+            assert!(matches!(
+                tls_read_err,
+                DnsError::Tls {
+                    kind: DnsTlsKind::Certificate,
+                    ..
+                }
+            ));
+        }
     }
 
     async fn verify_tcp_connect_refused_and_early_eof<T: DnsTransport>() {
-        // Closed TCP port yields `ExchangeTransportError::Connect`.
+        // Closed TCP port yields `DnsError::Connect`.
         let closed_addr = {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             listener.local_addr().unwrap()
@@ -1352,12 +1371,12 @@ mod tests {
                 .await
                 .unwrap_err();
         assert!(
-            matches!(connect_err, ExchangeTransportError::Connect { .. }),
+            matches!(connect_err, DnsError::Connect { .. }),
             "expected Connect error on closed port, got {connect_err:?}"
         );
 
         // Peer that accepts, reads the request, and immediately closes before
-        // sending the 2-byte frame length yields `ExchangeTransportError::UnexpectedEof`.
+        // sending the 2-byte frame length yields `DnsError::UnexpectedEof`.
         let eof_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let eof_addr = eof_listener.local_addr().unwrap();
         let eof_peer = std::thread::spawn(move || {
@@ -1371,10 +1390,7 @@ mod tests {
             .unwrap_err();
         eof_peer.join().unwrap();
         assert!(
-            matches!(
-                eof_err,
-                ExchangeTransportError::UnexpectedEof | ExchangeTransportError::Io { .. }
-            ),
+            matches!(eof_err, DnsError::UnexpectedEof | DnsError::Io { .. }),
             "expected UnexpectedEof/Io on early close, got {eof_err:?}"
         );
     }
@@ -1403,10 +1419,7 @@ mod tests {
             .unwrap_err();
             rst_peer.join().unwrap();
             assert!(
-                matches!(
-                    rst_err,
-                    ExchangeTransportError::Io { .. } | ExchangeTransportError::UnexpectedEof
-                ),
+                matches!(rst_err, DnsError::Io { .. } | DnsError::UnexpectedEof),
                 "expected Io/UnexpectedEof on RST peer, got {rst_err:?}"
             );
         });
@@ -1969,14 +1982,19 @@ mod tests {
     fn framed_dns_exchange_writes_single_frame_flushes_and_handles_split_header_short_reads() {
         // Empty and >65535-byte queries are rejected before touching any stream;
         // exact 1-byte and 65535-byte boundary frames encode cleanly.
-        assert!(matches!(
-            FramedDnsQuery::encode(&[]),
-            Err(ExchangeTransportError::Framing { .. })
-        ));
-        assert!(matches!(
-            FramedDnsQuery::encode(&vec![0u8; usize::from(u16::MAX) + 1]),
-            Err(ExchangeTransportError::Framing { .. })
-        ));
+        assert_eq!(
+            FramedDnsQuery::encode(&[]).err(),
+            Some(DnsError::Wire(
+                crate::dns::DnsWireKind::InvalidTcpFrameLength
+            ))
+        );
+        assert_eq!(
+            FramedDnsQuery::encode(&vec![0u8; usize::from(u16::MAX) + 1]).err(),
+            Some(DnsError::Wire(crate::dns::DnsWireKind::MessageTooLarge {
+                len: usize::from(u16::MAX) + 1,
+                max: usize::from(u16::MAX),
+            }))
+        );
         assert_eq!(
             FramedDnsQuery::encode(&[0x42]).unwrap().as_bytes(),
             &[0x00, 0x01, 0x42]
@@ -2046,7 +2064,10 @@ mod tests {
             let err_zero = framed_dns_exchange(&mut zero_len, &query)
                 .await
                 .unwrap_err();
-            assert!(matches!(err_zero, ExchangeTransportError::Framing { .. }));
+            assert_eq!(
+                err_zero,
+                DnsError::Framing(crate::dns::DnsFramingKind::ZeroLengthFrame)
+            );
             assert_eq!(zero_len.remaining_unread_bytes(), vec![0xFF, 0xEE]);
 
             // 2. Truncated header (0 bytes and 1 byte) and truncated body -> UnexpectedEof.
@@ -2060,7 +2081,7 @@ mod tests {
                     framed_dns_exchange(&mut eof_stream, &query)
                         .await
                         .unwrap_err(),
-                    ExchangeTransportError::UnexpectedEof
+                    DnsError::UnexpectedEof
                 );
             }
 
@@ -2071,7 +2092,7 @@ mod tests {
                 framed_dns_exchange(&mut write_zero, &query)
                     .await
                     .unwrap_err(),
-                ExchangeTransportError::Io { .. }
+                DnsError::Io { .. }
             ));
 
             let mut write_err = ScriptedHyperStream::new([]);
@@ -2082,7 +2103,7 @@ mod tests {
                 framed_dns_exchange(&mut write_err, &query)
                     .await
                     .unwrap_err(),
-                ExchangeTransportError::Io { .. }
+                DnsError::Io { .. }
             ));
 
             let mut flush_err = ScriptedHyperStream::new([]);
@@ -2093,7 +2114,7 @@ mod tests {
                 framed_dns_exchange(&mut flush_err, &query)
                     .await
                     .unwrap_err(),
-                ExchangeTransportError::Io { .. }
+                DnsError::Io { .. }
             ));
 
             let mut read_err = ScriptedHyperStream::new([Err(io::Error::new(
@@ -2104,7 +2125,7 @@ mod tests {
                 framed_dns_exchange(&mut read_err, &query)
                     .await
                     .unwrap_err(),
-                ExchangeTransportError::Io { .. }
+                DnsError::Io { .. }
             ));
         });
     }

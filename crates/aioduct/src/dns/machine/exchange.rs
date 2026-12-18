@@ -17,18 +17,16 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use thiserror::Error;
-
 use crate::dns::config::{
     LookupOptions, NameServer, NameServerProtocol, ValidatedDohEndpoint, ValidatedTlsServerName,
 };
 use crate::dns::servers::{ServerTracker, add_duration_clamped};
 use crate::dns::wire::{
     DEFAULT_EDNS_UDP_PAYLOAD_SIZE, DnsClass, Message, Name, OptRecord, QueryOptions, Rcode,
-    RecordType, ResponseMismatch, WireError, WireMode, build_query, decode_message, encode_message,
+    RecordType, WireMode, build_query, decode_message, encode_message,
     validate_response_matches_query,
 };
-use crate::error::AioductError;
+use crate::dns::{DnsError, DnsResponseMismatchKind};
 
 /// Randomness source for DNS transaction IDs and DNS 0x20 QNAME case bits.
 ///
@@ -36,9 +34,9 @@ use crate::error::AioductError;
 /// Miri runs use [`SeededDnsRng`].
 pub(crate) trait DnsRng {
     /// Generate a 16-bit random value (used for DNS transaction IDs).
-    fn next_u16(&mut self) -> Result<u16, AioductError>;
+    fn next_u16(&mut self) -> Result<u16, DnsError>;
     /// Generate a 64-bit random value (used for DNS 0x20 case entropy).
-    fn next_u64(&mut self) -> Result<u64, AioductError>;
+    fn next_u64(&mut self) -> Result<u64, DnsError>;
 }
 
 /// Pure-`std` deterministic SplitMix64 PRNG for reproducible tests and Miri
@@ -67,11 +65,11 @@ impl SeededDnsRng {
 }
 
 impl DnsRng for SeededDnsRng {
-    fn next_u16(&mut self) -> Result<u16, AioductError> {
+    fn next_u16(&mut self) -> Result<u16, DnsError> {
         Ok((self.next_raw_u64() >> 48) as u16)
     }
 
-    fn next_u64(&mut self) -> Result<u64, AioductError> {
+    fn next_u64(&mut self) -> Result<u64, DnsError> {
         Ok(self.next_raw_u64())
     }
 }
@@ -81,7 +79,7 @@ impl DnsRng for SeededDnsRng {
 pub(crate) fn randomize_name_case(
     name: &Name,
     rng: &mut (impl DnsRng + ?Sized),
-) -> Result<Name, AioductError> {
+) -> Result<Name, DnsError> {
     let alpha_count: usize = name
         .labels()
         .flat_map(|label| label.iter())
@@ -266,87 +264,6 @@ impl QueryTransportKind {
     }
 }
 
-/// Transport-layer failure reported by a driver for an in-flight DNS query.
-#[derive(Clone, Debug, PartialEq, Eq, Error)]
-pub(crate) enum ExchangeTransportError {
-    /// Failed to connect to the upstream server.
-    #[error("DNS transport connect error: {message}")]
-    Connect { message: String },
-    /// Underlying socket or stream I/O failure.
-    #[error("DNS transport I/O error: {message}")]
-    Io { message: String },
-    /// Peer closed the stream before returning a complete DNS message.
-    #[error("DNS upstream closed stream prematurely")]
-    UnexpectedEof,
-    /// Stream framing failure (such as a zero-length TCP DNS frame).
-    #[error("DNS stream framing error: {message}")]
-    Framing { message: String },
-    /// TLS handshake, certificate verification, or ALPN negotiation failure.
-    #[error("DNS over TLS/HTTPS handshake error: {message}")]
-    Tls { message: String },
-    /// HTTP protocol error on a DNS-over-HTTPS exchange (non-200 status,
-    /// invalid `Content-Type`, oversized body, or HTTP transport error).
-    #[error("DNS over HTTPS protocol error: {message}")]
-    Http {
-        status: Option<u16>,
-        message: String,
-    },
-    /// Requested transport protocol is unsupported by the active driver.
-    #[error("DNS transport protocol is unsupported")]
-    Unsupported,
-}
-
-/// Reason a single upstream server attempt failed.
-#[derive(Clone, Debug, PartialEq, Eq, Error)]
-pub(crate) enum ServerFailureKind {
-    /// Attempt deadline elapsed without a matching response.
-    #[error("attempt timed out")]
-    TimedOut,
-    /// Driver reported a transport-layer failure.
-    #[error("{0}")]
-    Transport(#[from] ExchangeTransportError),
-    /// Upstream server returned an error RCODE (`SERVFAIL`, `REFUSED`, etc.).
-    #[error("server returned RCODE {0:?}")]
-    ServerRcode(Rcode),
-    /// Connected stream transport delivered a corrupt DNS wire message.
-    #[error("malformed DNS wire response: {0}")]
-    MalformedResponse(#[from] WireError),
-    /// Connected stream transport delivered a response that did not match the
-    /// active query.
-    #[error("mismatched DNS response: {0}")]
-    MismatchedResponse(#[from] ResponseMismatch),
-    /// Upstream server set `TC=1` on a TCP/stream response.
-    #[error("truncated DNS response over stream transport")]
-    TruncatedTcpResponse,
-}
-
-/// Terminal error produced when an [`ExchangeMachine`] fails to obtain a
-/// usable DNS response.
-#[derive(Debug, Error)]
-pub(crate) enum ExchangeError {
-    /// No upstream name servers were provided.
-    #[error("no upstream DNS name servers configured")]
-    NoNameServers,
-    /// Overall query deadline expired or all upstream attempts timed out.
-    #[error("DNS exchange timed out")]
-    TimedOut,
-    /// Outbound DNS wire query encoding failed.
-    #[error("failed to encode DNS query: {0}")]
-    Encode(#[from] WireError),
-    /// Cryptographic entropy required for query transaction IDs or DNS 0x20
-    /// QNAME case bits could not be generated.
-    #[error(transparent)]
-    Entropy(AioductError),
-    /// All upstream server attempts failed without a usable response.
-    #[error("all upstream DNS servers failed (last server {last_server}: {last_failure})")]
-    AllServersFailed {
-        /// Last upstream server attempted.
-        last_server: SocketAddr,
-        /// Failure reason observed on `last_server`.
-        last_failure: ServerFailureKind,
-    },
-}
-
 /// Validated response produced by a completed [`ExchangeMachine`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ExchangeResponse {
@@ -365,7 +282,7 @@ pub(crate) struct ExchangeResponse {
 
 /// Action emitted by [`ExchangeMachine::start`] or
 /// [`ExchangeMachine::handle_event`].
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ExchangeAction {
     /// Transmit raw DNS wire `packet` (unframed; stream drivers apply 2-byte
     /// TCP length framing) to `server` via `transport`, waiting until
@@ -377,7 +294,7 @@ pub(crate) enum ExchangeAction {
         deadline: Instant,
     },
     /// The exchange reached a terminal result.
-    Complete(Result<ExchangeResponse, ExchangeError>),
+    Complete(Result<ExchangeResponse, DnsError>),
 }
 
 /// I/O or timer event fed into [`ExchangeMachine::handle_event`].
@@ -405,7 +322,7 @@ pub(crate) enum ExchangeEvent<'a> {
     TransportError {
         server: SocketAddr,
         transport: QueryTransportKind,
-        error: ExchangeTransportError,
+        error: DnsError,
         now: Instant,
     },
 }
@@ -454,7 +371,7 @@ pub(crate) struct ExchangeMachine {
     max_rounds: usize,
     cursor: usize,
     fallback_negative: Option<ExchangeResponse>,
-    last_failure: Option<(SocketAddr, ServerFailureKind)>,
+    last_failure: Option<(SocketAddr, DnsError)>,
     any_non_timeout_failure: bool,
     had_timeout_failure: bool,
 }
@@ -506,13 +423,13 @@ impl ExchangeMachine {
         now: Instant,
     ) -> ExchangeAction {
         if !matches!(self.state, MachineState::Idle) {
-            return ExchangeAction::Complete(Err(ExchangeError::TimedOut));
+            return ExchangeAction::Complete(Err(DnsError::TimedOut));
         }
         if self.servers.is_empty() {
-            return self.finish_err(ExchangeError::NoNameServers);
+            return self.finish_err(DnsError::NoNameServers);
         }
         if self.is_deadline_expired(now) {
-            return self.finish_err(ExchangeError::TimedOut);
+            return self.finish_err(DnsError::TimedOut);
         }
 
         self.server_order = tracker.select_order(&self.servers, self.config.options.rotate, now);
@@ -541,7 +458,7 @@ impl ExchangeMachine {
                 let server_idx = attempt.server_idx;
                 let server_addr = self.servers[server_idx].addr;
                 tracker.record_failure(&self.servers[server_idx], now);
-                self.record_attempt_failure(server_addr, ServerFailureKind::TimedOut);
+                self.record_attempt_failure(server_addr, DnsError::TimedOut);
                 Some(self.dispatch_next_server(tracker, rng, now))
             }
             ExchangeEvent::TransportError {
@@ -559,7 +476,7 @@ impl ExchangeMachine {
                     return None;
                 }
                 tracker.record_failure(&self.servers[server_idx], now);
-                self.record_attempt_failure(expected_addr, ServerFailureKind::Transport(error));
+                self.record_attempt_failure(expected_addr, error);
                 Some(self.dispatch_next_server(tracker, rng, now))
             }
             ExchangeEvent::Response {
@@ -639,10 +556,11 @@ impl ExchangeMachine {
                     return None;
                 }
                 tracker.record_failure(&self.servers[server_idx], now);
-                self.record_attempt_failure(
-                    expected_addr,
-                    ServerFailureKind::MalformedResponse(wire_err),
-                );
+                let failure = match wire_err {
+                    DnsError::Wire(kind) => DnsError::MalformedResponse(kind),
+                    other => other,
+                };
+                self.record_attempt_failure(expected_addr, failure);
                 return Some(self.dispatch_next_server(tracker, rng, now));
             }
         };
@@ -662,10 +580,7 @@ impl ExchangeMachine {
                 return None;
             }
             tracker.record_failure(&self.servers[server_idx], now);
-            self.record_attempt_failure(
-                expected_addr,
-                ServerFailureKind::MismatchedResponse(mismatch),
-            );
+            self.record_attempt_failure(expected_addr, mismatch);
             return Some(self.dispatch_next_server(tracker, rng, now));
         }
 
@@ -710,7 +625,12 @@ impl ExchangeMachine {
         // Server-side error RCODEs fail this attempt and advance to the next server.
         if !matches!(rcode, Rcode::NoError | Rcode::NxDomain) {
             tracker.record_failure(&self.servers[server_idx], now);
-            self.record_attempt_failure(expected_addr, ServerFailureKind::ServerRcode(rcode));
+            self.record_attempt_failure(
+                expected_addr,
+                DnsError::ServerRcode {
+                    rcode: rcode.raw_u16(),
+                },
+            );
             return Some(self.dispatch_next_server(tracker, rng, now));
         }
 
@@ -744,7 +664,7 @@ impl ExchangeMachine {
             }
             if active_transport.is_stream() || tcp_fallback_used {
                 tracker.record_failure(&self.servers[server_idx], now);
-                self.record_attempt_failure(expected_addr, ServerFailureKind::TruncatedTcpResponse);
+                self.record_attempt_failure(expected_addr, DnsError::TruncatedTcpResponse);
                 return Some(self.dispatch_next_server(tracker, rng, now));
             }
         }
@@ -872,12 +792,12 @@ impl ExchangeMachine {
         } else {
             let txid = match rng.next_u16() {
                 Ok(id) => id,
-                Err(err) => return self.finish_err(ExchangeError::Entropy(err)),
+                Err(err) => return self.finish_err(err),
             };
             let qname = if self.config.use_0x20 {
                 match randomize_name_case(&self.name, rng) {
                     Ok(name) => name,
-                    Err(err) => return self.finish_err(ExchangeError::Entropy(err)),
+                    Err(err) => return self.finish_err(err),
                 }
             } else {
                 self.name.clone()
@@ -888,7 +808,7 @@ impl ExchangeMachine {
         let query = build_query(txid, qname, self.qtype, self.qclass, &query_options);
         let packet = match encode_message(&query, self.config.wire_mode) {
             Ok(packet) => packet,
-            Err(err) => return self.finish_err(ExchangeError::Encode(err)),
+            Err(err) => return self.finish_err(err),
         };
 
         let bounded_deadline = clamp_deadline(plan.attempt_deadline.max(now), self.deadline);
@@ -917,13 +837,13 @@ impl ExchangeMachine {
         self.deadline.is_some_and(|deadline| now >= deadline)
     }
 
-    fn record_attempt_failure(&mut self, server: SocketAddr, kind: ServerFailureKind) {
-        if matches!(kind, ServerFailureKind::TimedOut) {
+    fn record_attempt_failure(&mut self, server: SocketAddr, failure: DnsError) {
+        if matches!(failure, DnsError::TimedOut) {
             self.had_timeout_failure = true;
         } else {
             self.any_non_timeout_failure = true;
         }
-        self.last_failure = Some((server, kind));
+        self.last_failure = Some((server, failure));
     }
 
     fn finish_ok(&mut self, response: ExchangeResponse) -> ExchangeAction {
@@ -931,7 +851,7 @@ impl ExchangeMachine {
         ExchangeAction::Complete(Ok(response))
     }
 
-    fn finish_err(&mut self, err: ExchangeError) -> ExchangeAction {
+    fn finish_err(&mut self, err: DnsError) -> ExchangeAction {
         self.state = MachineState::Completed;
         ExchangeAction::Complete(Err(err))
     }
@@ -940,22 +860,22 @@ impl ExchangeMachine {
         if let Some(fallback) = self.fallback_negative.take() {
             return self.finish_ok(fallback);
         }
-        self.finish_err(ExchangeError::TimedOut)
+        self.finish_err(DnsError::TimedOut)
     }
 
     fn finish_exhausted(&mut self) -> ExchangeAction {
         self.state = MachineState::Completed;
         if !self.any_non_timeout_failure && self.had_timeout_failure {
-            return ExchangeAction::Complete(Err(ExchangeError::TimedOut));
+            return ExchangeAction::Complete(Err(DnsError::TimedOut));
         }
         match self.last_failure.take() {
             Some((last_server, last_failure)) => {
-                ExchangeAction::Complete(Err(ExchangeError::AllServersFailed {
+                ExchangeAction::Complete(Err(DnsError::AllServersFailed {
                     last_server,
-                    last_failure,
+                    last_failure: Box::new(last_failure),
                 }))
             }
-            None => ExchangeAction::Complete(Err(ExchangeError::NoNameServers)),
+            None => ExchangeAction::Complete(Err(DnsError::NoNameServers)),
         }
     }
 }
@@ -976,30 +896,40 @@ fn validate_exchange_response(
     query: &Message,
     response: &Message,
     enforce_0x20: bool,
-) -> Result<(), ResponseMismatch> {
+) -> Result<(), DnsError> {
     match validate_response_matches_query(query, response) {
         Ok(()) => Ok(()),
-        Err(ResponseMismatch::QnameCaseMismatch) if !enforce_0x20 => {
+        Err(DnsError::ResponseMismatch(DnsResponseMismatchKind::QnameCaseMismatch))
+            if !enforce_0x20 =>
+        {
             let Some(query_q) = query.questions.first() else {
-                return Err(ResponseMismatch::InvalidQuery);
+                return Err(DnsError::ResponseMismatch(
+                    DnsResponseMismatchKind::InvalidQuery,
+                ));
             };
             let Some(resp_q) = response.questions.first() else {
-                return Err(ResponseMismatch::QuestionCountMismatch {
-                    expected: 1,
-                    actual: 0,
-                });
+                return Err(DnsError::ResponseMismatch(
+                    DnsResponseMismatchKind::QuestionCountMismatch {
+                        expected: 1,
+                        actual: 0,
+                    },
+                ));
             };
             if resp_q.qtype != query_q.qtype {
-                return Err(ResponseMismatch::QtypeMismatch {
-                    expected: query_q.qtype,
-                    actual: resp_q.qtype,
-                });
+                return Err(DnsError::ResponseMismatch(
+                    DnsResponseMismatchKind::QtypeMismatch {
+                        expected: query_q.qtype.to_u16(),
+                        actual: resp_q.qtype.to_u16(),
+                    },
+                ));
             }
             if resp_q.qclass != query_q.qclass {
-                return Err(ResponseMismatch::QclassMismatch {
-                    expected: query_q.qclass,
-                    actual: resp_q.qclass,
-                });
+                return Err(DnsError::ResponseMismatch(
+                    DnsResponseMismatchKind::QclassMismatch {
+                        expected: query_q.qclass.to_u16(),
+                        actual: resp_q.qclass.to_u16(),
+                    },
+                ));
             }
             Ok(())
         }
@@ -1114,7 +1044,7 @@ mod tests {
         }
     }
 
-    fn expect_complete(action: ExchangeAction) -> Result<ExchangeResponse, ExchangeError> {
+    fn expect_complete(action: ExchangeAction) -> Result<ExchangeResponse, DnsError> {
         match action {
             ExchangeAction::Complete(result) => result,
             ExchangeAction::SendQuery {
@@ -1535,14 +1465,12 @@ mod tests {
                 .unwrap(),
         )
         .unwrap_err();
-        assert!(
-            matches!(
-                err,
-                ExchangeError::AllServersFailed {
-                    last_server,
-                    last_failure: ServerFailureKind::TruncatedTcpResponse,
-                } if last_server == s2.addr
-            ),
+        assert_eq!(
+            err,
+            DnsError::AllServersFailed {
+                last_server: s2.addr,
+                last_failure: Box::new(DnsError::TruncatedTcpResponse),
+            },
             "expected TruncatedTcpResponse from {}, got {err:?}",
             s2.addr
         );
@@ -1725,14 +1653,14 @@ mod tests {
                 .unwrap(),
         )
         .unwrap_err();
-        assert!(
-            matches!(
-                err,
-                ExchangeError::AllServersFailed {
-                    last_server,
-                    last_failure: ServerFailureKind::ServerRcode(Rcode::FormErr),
-                } if last_server == s1.addr
-            ),
+        assert_eq!(
+            err,
+            DnsError::AllServersFailed {
+                last_server: s1.addr,
+                last_failure: Box::new(DnsError::ServerRcode {
+                    rcode: Rcode::FormErr.raw_u16(),
+                }),
+            },
             "expected FormErr from {}, got {err:?}",
             s1.addr
         );
@@ -2097,10 +2025,14 @@ mod tests {
         .unwrap_err();
         assert!(matches!(
             err,
-            ExchangeError::AllServersFailed {
+            DnsError::AllServersFailed {
                 last_server,
-                last_failure: ServerFailureKind::MismatchedResponse(ResponseMismatch::IdMismatch { .. }),
+                ref last_failure,
             } if last_server == s2.addr
+                && matches!(
+                    last_failure.as_ref(),
+                    DnsError::ResponseMismatch(DnsResponseMismatchKind::IdMismatch { .. })
+                )
         ));
         assert!(tracker.is_backed_off(&s2, t0 + Duration::from_millis(20)));
     }
@@ -2191,7 +2123,9 @@ mod tests {
                     ExchangeEvent::TransportError {
                         server: s1.addr,
                         transport: QueryTransportKind::Udp,
-                        error: ExchangeTransportError::Io {
+                        error: DnsError::Io {
+                            kind: std::io::ErrorKind::ConnectionReset,
+                            os_code: None,
                             message: "stale".to_owned(),
                         },
                         now: t0 + Duration::from_secs(5) + Duration::from_millis(5),
@@ -2273,7 +2207,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(
-            matches!(err, ExchangeError::TimedOut),
+            matches!(err, DnsError::TimedOut),
             "expected TimedOut, got {err:?}"
         );
     }
@@ -2304,7 +2238,9 @@ mod tests {
                     ExchangeEvent::TransportError {
                         server: s1.addr,
                         transport: QueryTransportKind::Udp,
-                        error: ExchangeTransportError::Connect {
+                        error: DnsError::Connect {
+                            kind: std::io::ErrorKind::NetworkUnreachable,
+                            os_code: None,
                             message: "network unreachable".to_owned(),
                         },
                         now: t0 + Duration::from_millis(5),
@@ -2318,15 +2254,68 @@ mod tests {
         assert!(
             matches!(
                 err,
-                ExchangeError::AllServersFailed {
+                DnsError::AllServersFailed {
                     last_server,
-                    last_failure: ServerFailureKind::Transport(ExchangeTransportError::Connect {
-                        ref message,
-                    }),
-                } if last_server == s1.addr && message == "network unreachable"
+                    ref last_failure,
+                } if last_server == s1.addr
+                    && matches!(
+                        last_failure.as_ref(),
+                        DnsError::Connect {
+                            kind: std::io::ErrorKind::NetworkUnreachable,
+                            message,
+                            ..
+                        } if message == "network unreachable"
+                    )
             ),
             "expected Connect error from {}, got {err:?}",
             s1.addr
+        );
+    }
+
+    #[test]
+    fn os_socket_timeout_transport_error_preserves_all_servers_failed_and_io_kind() {
+        let s1 = ns_udp("192.0.2.71:53");
+        let mut tracker = ServerTracker::new();
+        let mut rng = SeededDnsRng::new(0x7171);
+        let t0 = Instant::now();
+        let mut cfg = ExchangeConfig::default();
+        cfg.options.attempts = 1;
+
+        let mut machine = ExchangeMachine::new(
+            example_name(),
+            RecordType::A,
+            DnsClass::In,
+            vec![s1.clone()],
+            cfg,
+            None,
+        );
+        let _ = expect_send(machine.start(&mut tracker, &mut rng, t0));
+        let err = expect_complete(
+            machine
+                .handle_event(
+                    ExchangeEvent::TransportError {
+                        server: s1.addr,
+                        transport: QueryTransportKind::Udp,
+                        error: DnsError::Connect {
+                            kind: std::io::ErrorKind::TimedOut,
+                            os_code: Some(60),
+                            message: "connect timed out".to_owned(),
+                        },
+                        now: t0 + Duration::from_millis(5),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .unwrap(),
+        )
+        .unwrap_err();
+        assert_eq!(err.last_server(), Some(s1.addr));
+        assert!(err.is_timeout());
+        assert_eq!(err.io_kind(), Some(std::io::ErrorKind::TimedOut));
+        assert_eq!(err.os_code(), Some(60));
+        assert_eq!(
+            crate::EndpointDiscoveryErrorKind::classify_dns(&err),
+            crate::EndpointDiscoveryErrorKind::Io(std::io::ErrorKind::TimedOut)
         );
     }
 
@@ -2349,7 +2338,7 @@ mod tests {
         );
         assert!(matches!(
             expect_complete(expired.start(&mut tracker, &mut rng, t0)),
-            Err(ExchangeError::TimedOut)
+            Err(DnsError::TimedOut)
         ));
         assert!(expired.is_complete());
 
@@ -2378,7 +2367,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(
-            matches!(err, ExchangeError::TimedOut),
+            matches!(err, DnsError::TimedOut),
             "expected TimedOut, got {err:?}"
         );
     }
@@ -2708,7 +2697,7 @@ mod tests {
                     ExchangeEvent::TransportError {
                         server: servers[0].addr,
                         transport: QueryTransportKind::DoT,
-                        error: ExchangeTransportError::Unsupported,
+                        error: DnsError::UnsupportedTransport,
                         now: t0 + Duration::from_millis(1),
                     },
                     &mut tracker,
@@ -2724,7 +2713,7 @@ mod tests {
                     ExchangeEvent::TransportError {
                         server: servers[1].addr,
                         transport: QueryTransportKind::DoH,
-                        error: ExchangeTransportError::Unsupported,
+                        error: DnsError::UnsupportedTransport,
                         now: t0 + Duration::from_millis(2),
                     },
                     &mut tracker,
@@ -2803,7 +2792,7 @@ mod tests {
         );
         assert!(matches!(
             expect_complete(empty.start(&mut tracker, &mut rng, t0)),
-            Err(ExchangeError::NoNameServers)
+            Err(DnsError::NoNameServers)
         ));
         assert!(empty.is_complete());
 
@@ -2839,7 +2828,7 @@ mod tests {
                     ExchangeEvent::TransportError {
                         server: "1.1.1.1:53".parse().unwrap(),
                         transport: QueryTransportKind::Udp,
-                        error: ExchangeTransportError::UnexpectedEof,
+                        error: DnsError::UnexpectedEof,
                         now: t0 + Duration::from_secs(1),
                     },
                     &mut tracker,
@@ -3027,9 +3016,7 @@ mod tests {
                     ExchangeEvent::TransportError {
                         server: s1.addr,
                         transport: QueryTransportKind::Tcp,
-                        error: ExchangeTransportError::Framing {
-                            message: "zero-length TCP DNS frame".to_owned(),
-                        },
+                        error: DnsError::Framing(crate::dns::DnsFramingKind::ZeroLengthFrame),
                         now: t0 + Duration::from_millis(5),
                     },
                     &mut tracker,
@@ -3057,14 +3044,14 @@ mod tests {
                 .unwrap(),
         )
         .unwrap_err();
-        assert!(
-            matches!(
-                err,
-                ExchangeError::AllServersFailed {
-                    last_server,
-                    last_failure: ServerFailureKind::ServerRcode(Rcode::FormErr),
-                } if last_server == s2.addr
-            ),
+        assert_eq!(
+            err,
+            DnsError::AllServersFailed {
+                last_server: s2.addr,
+                last_failure: Box::new(DnsError::ServerRcode {
+                    rcode: Rcode::FormErr.raw_u16(),
+                }),
+            },
             "expected FormErr from {}, got {err:?}",
             s2.addr
         );
@@ -3205,7 +3192,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(
-            matches!(err1, ExchangeError::TimedOut),
+            matches!(err1, DnsError::TimedOut),
             "expected TimedOut, got {err1:?}"
         );
 
@@ -3223,7 +3210,7 @@ mod tests {
                 ExchangeEvent::TransportError {
                     server: s1.addr,
                     transport: QueryTransportKind::Udp,
-                    error: ExchangeTransportError::UnexpectedEof,
+                    error: DnsError::UnexpectedEof,
                     now: overall,
                 },
                 &mut tracker,
@@ -3233,7 +3220,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(
-            matches!(err2, ExchangeError::TimedOut),
+            matches!(err2, DnsError::TimedOut),
             "expected TimedOut, got {err2:?}"
         );
     }
@@ -3571,14 +3558,14 @@ mod tests {
         assert_eq!(case_resp.message.answers.len(), 1);
 
         // Wrong TXID (!= 0), wrong QNAME, wrong QTYPE, and wrong QCLASS still fail on DoH.
-        type MismatchCase = (fn(&mut Message), fn(&ResponseMismatch) -> bool);
+        type MismatchCase = (fn(&mut Message), fn(&DnsResponseMismatchKind) -> bool);
         let doh_mismatch_cases: [MismatchCase; 4] = [
             (
                 |m| m.header.id = 0x1234,
                 |mm| {
                     matches!(
                         mm,
-                        ResponseMismatch::IdMismatch {
+                        DnsResponseMismatchKind::IdMismatch {
                             expected: 0,
                             actual: 0x1234
                         }
@@ -3587,16 +3574,16 @@ mod tests {
             ),
             (
                 |m| m.questions[0].qname = Name::from_ascii("other.example.com.").unwrap(),
-                |mm| matches!(mm, ResponseMismatch::QnameMismatch),
+                |mm| matches!(mm, DnsResponseMismatchKind::QnameMismatch),
             ),
             (
                 |m| m.questions[0].qtype = RecordType::Aaaa,
                 |mm| {
                     matches!(
                         mm,
-                        ResponseMismatch::QtypeMismatch {
-                            expected: RecordType::A,
-                            actual: RecordType::Aaaa,
+                        DnsResponseMismatchKind::QtypeMismatch {
+                            expected: 1,
+                            actual: 28,
                         }
                     )
                 },
@@ -3606,9 +3593,9 @@ mod tests {
                 |mm| {
                     matches!(
                         mm,
-                        ResponseMismatch::QclassMismatch {
-                            expected: DnsClass::In,
-                            actual: DnsClass::Ch,
+                        DnsResponseMismatchKind::QclassMismatch {
+                            expected: 1,
+                            actual: 3,
                         }
                     )
                 },
@@ -3646,11 +3633,8 @@ mod tests {
             .unwrap_err();
             assert!(
                 matches!(
-                    err,
-                    ExchangeError::AllServersFailed {
-                        last_failure: ServerFailureKind::MismatchedResponse(ref mm),
-                        ..
-                    } if expect_kind(mm)
+                    err.last_failure(),
+                    Some(DnsError::ResponseMismatch(mm)) if expect_kind(mm)
                 ),
                 "unexpected DoH mismatch error: {err:?}"
             );
@@ -3689,24 +3673,24 @@ mod tests {
         cfg.options.attempts = 1;
         let mut rng = SeededDnsRng::new(0x00D0_7033);
 
-        type MismatchCase = (fn(&mut Message), fn(&ResponseMismatch) -> bool);
+        type MismatchCase = (fn(&mut Message), fn(&DnsResponseMismatchKind) -> bool);
         let dot_mismatch_cases: [MismatchCase; 4] = [
             (
                 |m| m.header.id = m.header.id.wrapping_add(1),
-                |mm| matches!(mm, ResponseMismatch::IdMismatch { .. }),
+                |mm| matches!(mm, DnsResponseMismatchKind::IdMismatch { .. }),
             ),
             (
                 |m| m.questions[0].qname = Name::from_ascii("spoofed.example.com.").unwrap(),
-                |mm| matches!(mm, ResponseMismatch::QnameMismatch),
+                |mm| matches!(mm, DnsResponseMismatchKind::QnameMismatch),
             ),
             (
                 |m| m.questions[0].qtype = RecordType::Aaaa,
                 |mm| {
                     matches!(
                         mm,
-                        ResponseMismatch::QtypeMismatch {
-                            expected: RecordType::A,
-                            actual: RecordType::Aaaa,
+                        DnsResponseMismatchKind::QtypeMismatch {
+                            expected: 1,
+                            actual: 28,
                         }
                     )
                 },
@@ -3716,16 +3700,16 @@ mod tests {
                 |mm| {
                     matches!(
                         mm,
-                        ResponseMismatch::QclassMismatch {
-                            expected: DnsClass::In,
-                            actual: DnsClass::Ch,
+                        DnsResponseMismatchKind::QclassMismatch {
+                            expected: 1,
+                            actual: 3,
                         }
                     )
                 },
             ),
         ];
         for (mutate, expect_kind) in dot_mismatch_cases {
-            // 1. Single-server DoT surfaces exact ServerFailureKind::MismatchedResponse and backs off.
+            // 1. Single-server DoT surfaces exact DnsError::ResponseMismatch and backs off.
             let mut tracker_single = ServerTracker::new();
             let mut single = ExchangeMachine::new(
                 example_name(),
@@ -3757,13 +3741,11 @@ mod tests {
             )
             .unwrap_err();
             assert!(
-                matches!(
-                    err,
-                    ExchangeError::AllServersFailed {
-                        last_server,
-                        last_failure: ServerFailureKind::MismatchedResponse(ref mm),
-                    } if last_server == dot_primary.addr && expect_kind(mm)
-                ),
+                err.last_server() == Some(dot_primary.addr)
+                    && matches!(
+                        err.last_failure(),
+                        Some(DnsError::ResponseMismatch(mm)) if expect_kind(mm)
+                    ),
                 "unexpected DoT mismatch error: {err:?}"
             );
             assert!(tracker_single.is_backed_off(&dot_primary, t0 + Duration::from_millis(5)));
@@ -3884,13 +3866,13 @@ mod tests {
                 .unwrap(),
         )
         .unwrap_err();
-        assert!(matches!(
+        assert_eq!(
             err,
-            ExchangeError::AllServersFailed {
-                last_server,
-                last_failure: ServerFailureKind::TruncatedTcpResponse,
-            } if last_server == doh.addr
-        ));
+            DnsError::AllServersFailed {
+                last_server: doh.addr,
+                last_failure: Box::new(DnsError::TruncatedTcpResponse),
+            }
+        );
 
         // Tls and Http transport errors trigger failover and record backoff cleanly.
         let mut tracker2 = ServerTracker::new();
@@ -3908,7 +3890,8 @@ mod tests {
                 ExchangeEvent::TransportError {
                     server: dot.addr,
                     transport: QueryTransportKind::DoT,
-                    error: ExchangeTransportError::Tls {
+                    error: DnsError::Tls {
+                        kind: crate::dns::DnsTlsKind::Certificate,
                         message: "certificate verify failed".to_owned(),
                     },
                     now: t0 + Duration::from_millis(4),
@@ -3927,8 +3910,8 @@ mod tests {
                 ExchangeEvent::TransportError {
                     server: doh.addr,
                     transport: QueryTransportKind::DoH,
-                    error: ExchangeTransportError::Http {
-                        status: Some(503),
+                    error: DnsError::Http {
+                        kind: crate::dns::DnsHttpKind::UnexpectedStatus { status: 503 },
                         message: "upstream unavailable".to_owned(),
                     },
                     now: t0 + Duration::from_millis(9),
@@ -3939,16 +3922,17 @@ mod tests {
             .unwrap(),
         )
         .unwrap_err();
-        assert!(matches!(
-            err2,
-            ExchangeError::AllServersFailed {
-                last_server,
-                last_failure: ServerFailureKind::Transport(ExchangeTransportError::Http {
-                    status: Some(503),
-                    ..
-                }),
-            } if last_server == doh.addr
-        ));
+        assert!(
+            err2.last_server() == Some(doh.addr)
+                && err2.http_status() == Some(503)
+                && matches!(
+                    err2.last_failure(),
+                    Some(DnsError::Http {
+                        kind: crate::dns::DnsHttpKind::UnexpectedStatus { status: 503 },
+                        ..
+                    })
+                )
+        );
     }
 
     #[test]
@@ -3958,21 +3942,23 @@ mod tests {
         }
 
         impl DnsRng for FailingRng {
-            fn next_u16(&mut self) -> Result<u16, AioductError> {
+            fn next_u16(&mut self) -> Result<u16, DnsError> {
                 if self.remaining == 0 {
-                    return Err(AioductError::DnsEntropy(Box::new(std::io::Error::other(
-                        "entropy exhausted",
-                    ))));
+                    return Err(DnsError::Entropy {
+                        os_code: None,
+                        message: "entropy exhausted".to_owned(),
+                    });
                 }
                 self.remaining -= 1;
                 Ok(0x1234)
             }
 
-            fn next_u64(&mut self) -> Result<u64, AioductError> {
+            fn next_u64(&mut self) -> Result<u64, DnsError> {
                 if self.remaining == 0 {
-                    return Err(AioductError::DnsEntropy(Box::new(std::io::Error::other(
-                        "entropy exhausted",
-                    ))));
+                    return Err(DnsError::Entropy {
+                        os_code: None,
+                        message: "entropy exhausted".to_owned(),
+                    });
                 }
                 self.remaining -= 1;
                 Ok(0x0123_4567_89ab_cdef)
@@ -3993,13 +3979,13 @@ mod tests {
             None,
         );
         let err1 = expect_complete(m1.start(&mut tracker, &mut rng_txid_fail, t0)).unwrap_err();
-        match err1 {
-            ExchangeError::Entropy(inner) => {
-                assert!(matches!(inner, AioductError::DnsEntropy(_)));
-                assert!(inner.to_string().contains("entropy exhausted"));
+        assert_eq!(
+            err1,
+            DnsError::Entropy {
+                os_code: None,
+                message: "entropy exhausted".to_owned(),
             }
-            other => panic!("expected ExchangeError::Entropy, got {other:?}"),
-        }
+        );
         assert!(m1.is_complete());
 
         // Fail on 0x20 QNAME draw after TXID succeeds (`remaining = 1`).
@@ -4013,13 +3999,13 @@ mod tests {
             None,
         );
         let err2 = expect_complete(m2.start(&mut tracker, &mut rng_0x20_fail, t0)).unwrap_err();
-        match err2 {
-            ExchangeError::Entropy(inner) => {
-                assert!(matches!(inner, AioductError::DnsEntropy(_)));
-                assert!(inner.to_string().contains("entropy exhausted"));
+        assert_eq!(
+            err2,
+            DnsError::Entropy {
+                os_code: None,
+                message: "entropy exhausted".to_owned(),
             }
-            other => panic!("expected ExchangeError::Entropy, got {other:?}"),
-        }
+        );
         assert!(m2.is_complete());
 
         // DoQ (RFC 9250 §4.2.1) sets ID = 0 and skips 0x20, requiring zero RNG draws.

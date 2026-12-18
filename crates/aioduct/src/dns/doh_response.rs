@@ -9,7 +9,7 @@
 
 use crate::cache::headers::parse_age_header;
 use crate::decompress::parse_content_encodings;
-use crate::dns::machine::exchange::ExchangeTransportError;
+use crate::dns::{DnsError, DnsHttpKind};
 use crate::http_field::{is_token, parse_quoted_string_strict};
 use crate::message_framing::parse_content_length;
 
@@ -40,15 +40,17 @@ pub(crate) struct DohExchangeReply {
 pub(crate) fn validate_doh_response_head(
     status: http::StatusCode,
     headers: &http::HeaderMap,
-) -> Result<u32, ExchangeTransportError> {
+) -> Result<u32, DnsError> {
     //= references/rfc/rfc8484.txt#section-3
     //# A DoH client MUST NOT use a different URI simply because it was
     //# discovered outside of the client's configuration (such as through
     //# HTTP/2 server push) or because a server offers an unsolicited
     //# response that appears to be a valid answer to a DNS query.
     if status != http::StatusCode::OK {
-        return Err(ExchangeTransportError::Http {
-            status: Some(status.as_u16()),
+        return Err(DnsError::Http {
+            kind: DnsHttpKind::UnexpectedStatus {
+                status: status.as_u16(),
+            },
             message: format!(
                 "DoH server returned non-200 HTTP status {}",
                 status.as_u16()
@@ -60,16 +62,16 @@ pub(crate) fn validate_doh_response_head(
     //# In order to maximize interoperability, DoH clients and DoH servers
     //# MUST support the "application/dns-message" media type.
     if !has_valid_dns_message_content_type(headers) {
-        return Err(ExchangeTransportError::Http {
-            status: Some(status.as_u16()),
+        return Err(DnsError::Http {
+            kind: DnsHttpKind::InvalidContentType,
             message: format!(
                 "DoH response missing or unexpected Content-Type (expected `{DOH_MEDIA_TYPE}`)"
             ),
         });
     }
 
-    validate_doh_content_encoding(status, headers)?;
-    validate_doh_content_length(status, headers)?;
+    validate_doh_content_encoding(headers)?;
+    validate_doh_content_length(headers)?;
 
     //= references/rfc/rfc8484.txt#section-8.2
     //# HTTP cookies SHOULD
@@ -83,46 +85,40 @@ pub(crate) fn validate_doh_response_head(
     Ok(parse_http_age_secs(headers))
 }
 
-pub(crate) fn validate_doh_content_encoding(
-    status: http::StatusCode,
-    headers: &http::HeaderMap,
-) -> Result<(), ExchangeTransportError> {
+pub(crate) fn validate_doh_content_encoding(headers: &http::HeaderMap) -> Result<(), DnsError> {
     // Reuse crate-root RFC 9110 §5.6.1.2 / §8.4 Content-Encoding parser (strict
     // HTTP OWS `SP`/`HTAB`, empty-element ignoring, `"identity"` filtering). Any
     // non-UTF-8 byte produces U+FFFD, which is never empty or `"identity"` and
     // is rejected alongside non-`identity` codings.
     if let Some(coding) = parse_content_encodings(headers).into_iter().next() {
-        return Err(ExchangeTransportError::Http {
-            status: Some(status.as_u16()),
+        return Err(DnsError::Http {
+            kind: DnsHttpKind::UnsupportedContentEncoding,
             message: format!("DoH response used unsupported Content-Encoding `{coding}`"),
         });
     }
     Ok(())
 }
 
-pub(crate) fn validate_doh_content_length(
-    status: http::StatusCode,
-    headers: &http::HeaderMap,
-) -> Result<(), ExchangeTransportError> {
+pub(crate) fn validate_doh_content_length(headers: &http::HeaderMap) -> Result<(), DnsError> {
     // Reuse crate-root RFC 9112 §6.3 Content-Length parser (strict HTTP OWS,
     // ASCII digits, u64 overflow rejection, identical-list normalization, and
     // conflict rejection), then enforce RFC 8484 §6 bounds (1..=65535 bytes).
-    let expected = parse_content_length(headers, "DoH response").map_err(|err| {
-        ExchangeTransportError::Http {
-            status: Some(status.as_u16()),
-            message: err.to_string(),
-        }
+    let expected = parse_content_length(headers, "DoH response").map_err(|err| DnsError::Http {
+        kind: DnsHttpKind::InvalidContentLength,
+        message: err.to_string(),
     })?;
     if let Some(cl) = expected {
         if cl == 0 {
-            return Err(ExchangeTransportError::Http {
-                status: Some(status.as_u16()),
+            return Err(DnsError::Http {
+                kind: DnsHttpKind::EmptyResponseBody,
                 message: "DoH response declared zero-byte Content-Length".to_owned(),
             });
         }
         if cl > MAX_DOH_RESPONSE_BYTES as u64 {
-            return Err(ExchangeTransportError::Http {
-                status: Some(status.as_u16()),
+            return Err(DnsError::Http {
+                kind: DnsHttpKind::ResponseTooLarge {
+                    max: MAX_DOH_RESPONSE_BYTES,
+                },
                 message: format!(
                     "DoH response Content-Length ({cl}) exceeds {MAX_DOH_RESPONSE_BYTES}-byte DNS message limit"
                 ),
@@ -223,16 +219,15 @@ pub(crate) fn parse_http_age_secs(headers: &http::HeaderMap) -> u32 {
     parse_age_header(headers).map_or(0, |age| u32::try_from(age.as_secs()).unwrap_or(u32::MAX))
 }
 
-pub(crate) fn append_bounded_dns_chunk(
-    wire: &mut Vec<u8>,
-    chunk: &[u8],
-) -> Result<(), ExchangeTransportError> {
+pub(crate) fn append_bounded_dns_chunk(wire: &mut Vec<u8>, chunk: &[u8]) -> Result<(), DnsError> {
     //= references/rfc/rfc8484.txt#section-6
     //# This media type
     //# restricts the maximum size of the DNS message to 65535 bytes.
     if wire.len().saturating_add(chunk.len()) > MAX_DOH_RESPONSE_BYTES {
-        return Err(ExchangeTransportError::Http {
-            status: Some(http::StatusCode::OK.as_u16()),
+        return Err(DnsError::Http {
+            kind: DnsHttpKind::ResponseTooLarge {
+                max: MAX_DOH_RESPONSE_BYTES,
+            },
             message: format!(
                 "DoH response body exceeds {MAX_DOH_RESPONSE_BYTES}-byte DNS message limit (RFC 8484 §6)"
             ),
@@ -245,10 +240,10 @@ pub(crate) fn append_bounded_dns_chunk(
 pub(crate) fn finalize_doh_reply(
     wire: Vec<u8>,
     age_secs: u32,
-) -> Result<DohExchangeReply, ExchangeTransportError> {
+) -> Result<DohExchangeReply, DnsError> {
     if wire.is_empty() {
-        return Err(ExchangeTransportError::Http {
-            status: Some(http::StatusCode::OK.as_u16()),
+        return Err(DnsError::Http {
+            kind: DnsHttpKind::EmptyResponseBody,
             message: "DoH server returned empty response body".to_owned(),
         });
     }
@@ -262,16 +257,13 @@ pub(crate) fn finalize_doh_reply(
 #[doc(hidden)]
 #[allow(missing_docs)]
 pub(crate) mod fuzz_harness {
-    use crate::dns::machine::exchange::ExchangeTransportError;
+    use crate::dns::DnsError;
 
     pub const DOH_MEDIA_TYPE: &str = super::DOH_MEDIA_TYPE;
     pub const MAX_DOH_RESPONSE_BYTES: usize = super::MAX_DOH_RESPONSE_BYTES;
 
-    fn map_err(err: ExchangeTransportError) -> (Option<u16>, String) {
-        match err {
-            ExchangeTransportError::Http { status, message } => (status, message),
-            other => (None, other.to_string()),
-        }
+    fn map_err(err: DnsError) -> (Option<u16>, String) {
+        (err.http_status(), err.to_string())
     }
 
     pub fn is_dns_message_content_type(header_value: &str) -> bool {
@@ -286,17 +278,17 @@ pub(crate) mod fuzz_harness {
     }
 
     pub fn validate_doh_content_encoding(
-        status: http::StatusCode,
+        _status: http::StatusCode,
         headers: &http::HeaderMap,
     ) -> Result<(), (Option<u16>, String)> {
-        super::validate_doh_content_encoding(status, headers).map_err(map_err)
+        super::validate_doh_content_encoding(headers).map_err(map_err)
     }
 
     pub fn validate_doh_content_length(
-        status: http::StatusCode,
+        _status: http::StatusCode,
         headers: &http::HeaderMap,
     ) -> Result<(), (Option<u16>, String)> {
-        super::validate_doh_content_length(status, headers).map_err(map_err)
+        super::validate_doh_content_length(headers).map_err(map_err)
     }
 
     pub fn parse_http_age_secs(headers: &http::HeaderMap) -> u32 {

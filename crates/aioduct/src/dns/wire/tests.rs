@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use super::*;
+use crate::dns::{DnsError, DnsResponseMismatchKind, DnsSection, DnsWireKind};
 
 fn sample_soa(owner: &str, ttl: u32, minimum: u32) -> Record {
     Record::new(
@@ -78,20 +79,20 @@ fn header_rejects_truncated_and_out_of_range_fields() {
     for len in 0..HEADER_LEN {
         assert_eq!(
             decode_header(&vec![0u8; len]),
-            Err(WireError::TruncatedHeader { actual: len })
+            Err(DnsError::Wire(DnsWireKind::TruncatedHeader { actual: len }))
         );
     }
 
     assert_eq!(Opcode::Unknown(15).to_u8(), Ok(15));
     assert_eq!(
         Opcode::Unknown(16).to_u8(),
-        Err(WireError::InvalidOpcode(16))
+        Err(DnsError::Wire(DnsWireKind::InvalidOpcode(16)))
     );
 
     assert_eq!(Rcode::Unknown(0x0FFF).to_u16(), Ok(0x0FFF));
     assert_eq!(
         Rcode::Unknown(0x1000).to_u16(),
-        Err(WireError::InvalidRcode(0x1000))
+        Err(DnsError::Wire(DnsWireKind::InvalidRcode(0x1000)))
     );
 }
 
@@ -108,11 +109,11 @@ fn name_size_boundaries_63_and_255_enforced() {
     assert!(Name::from_ascii(&label_63).is_ok());
     assert_eq!(
         Name::from_ascii(&label_64),
-        Err(WireError::LabelTooLong { len: 64 })
+        Err(DnsError::Wire(DnsWireKind::LabelTooLong { len: 64 }))
     );
     assert_eq!(
         Name::from_labels([label_64.as_bytes()]),
-        Err(WireError::LabelTooLong { len: 64 })
+        Err(DnsError::Wire(DnsWireKind::LabelTooLong { len: 64 }))
     );
 
     //= references/rfc/rfc1035.txt#section-3.1
@@ -130,7 +131,7 @@ fn name_size_boundaries_63_and_255_enforced() {
     assert_eq!(parsed_255.to_fqdn(), max_255);
     assert_eq!(
         Name::from_ascii(&over_256),
-        Err(WireError::NameTooLong { len: 256 })
+        Err(DnsError::Wire(DnsWireKind::NameTooLong { len: 256 }))
     );
 
     // Wire decoding must enforce the 255-byte limit even across compression pointers.
@@ -158,34 +159,52 @@ fn name_size_boundaries_63_and_255_enforced() {
     pkt.extend_from_slice(&[0xC0, HEADER_LEN as u8]);
     assert_eq!(
         Name::decode_wire(&pkt, start_256, pkt.len()),
-        Err(WireError::NameTooLong { len: 256 })
+        Err(DnsError::Wire(DnsWireKind::NameTooLong { len: 256 }))
     );
 }
 
 #[test]
 fn name_text_validation_and_binary_labels() {
-    assert_eq!(Name::from_ascii(""), Err(WireError::EmptyName));
-    assert_eq!(Name::from_ascii(".."), Err(WireError::EmptyLabel));
-    assert_eq!(Name::from_ascii(".example.com"), Err(WireError::EmptyLabel));
-    assert_eq!(Name::from_ascii("a..b"), Err(WireError::EmptyLabel));
-    assert_eq!(Name::from_ascii("a.b.."), Err(WireError::EmptyLabel));
+    assert_eq!(
+        Name::from_ascii(""),
+        Err(DnsError::Wire(DnsWireKind::EmptyName))
+    );
+    assert_eq!(
+        Name::from_ascii(".."),
+        Err(DnsError::Wire(DnsWireKind::EmptyLabel))
+    );
+    assert_eq!(
+        Name::from_ascii(".example.com"),
+        Err(DnsError::Wire(DnsWireKind::EmptyLabel))
+    );
+    assert_eq!(
+        Name::from_ascii("a..b"),
+        Err(DnsError::Wire(DnsWireKind::EmptyLabel))
+    );
+    assert_eq!(
+        Name::from_ascii("a.b.."),
+        Err(DnsError::Wire(DnsWireKind::EmptyLabel))
+    );
     assert_eq!(
         Name::from_ascii("ex\u{00e4}mple.com"),
-        Err(WireError::InvalidAsciiName)
+        Err(DnsError::Wire(DnsWireKind::InvalidAsciiName))
     );
     assert_eq!(
         Name::from_ascii("bad host.com"),
-        Err(WireError::InvalidAsciiName)
+        Err(DnsError::Wire(DnsWireKind::InvalidAsciiName))
     );
     assert_eq!(
         Name::from_ascii("bad\\host.com"),
-        Err(WireError::InvalidAsciiName)
+        Err(DnsError::Wire(DnsWireKind::InvalidAsciiName))
     );
     assert_eq!(
         Name::from_ascii("bad\0host.com"),
-        Err(WireError::InvalidAsciiName)
+        Err(DnsError::Wire(DnsWireKind::InvalidAsciiName))
     );
-    assert_eq!(Name::from_labels([&b""[..]]), Err(WireError::EmptyLabel));
+    assert_eq!(
+        Name::from_labels([&b""[..]]),
+        Err(DnsError::Wire(DnsWireKind::EmptyLabel))
+    );
 
     let root = Name::from_ascii(".").unwrap();
     assert!(root.is_root());
@@ -341,10 +360,10 @@ fn compression_pointer_valid_cross_section_and_malicious_cases() {
     self_loop.extend_from_slice(&[0xC0, 0x0C]);
     assert_eq!(
         Name::decode_wire(&self_loop, HEADER_LEN, self_loop.len()),
-        Err(WireError::InvalidCompressionPointer {
+        Err(DnsError::Wire(DnsWireKind::InvalidCompressionPointer {
             from: HEADER_LEN,
             target: HEADER_LEN,
-        })
+        }))
     );
 
     // Forward pointer at offset 12 -> 14.
@@ -352,10 +371,10 @@ fn compression_pointer_valid_cross_section_and_malicious_cases() {
     forward.extend_from_slice(&[0xC0, 0x0E, 0x00]);
     assert_eq!(
         Name::decode_wire(&forward, HEADER_LEN, forward.len()),
-        Err(WireError::InvalidCompressionPointer {
+        Err(DnsError::Wire(DnsWireKind::InvalidCompressionPointer {
             from: HEADER_LEN,
             target: HEADER_LEN + 2,
-        })
+        }))
     );
 
     // Two-node cycle: offset 12 -> 14, offset 14 -> 12.
@@ -363,10 +382,10 @@ fn compression_pointer_valid_cross_section_and_malicious_cases() {
     cycle.extend_from_slice(&[0xC0, 0x0E, 0xC0, 0x0C]);
     assert_eq!(
         Name::decode_wire(&cycle, HEADER_LEN + 2, cycle.len()),
-        Err(WireError::InvalidCompressionPointer {
+        Err(DnsError::Wire(DnsWireKind::InvalidCompressionPointer {
             from: HEADER_LEN,
             target: HEADER_LEN + 2,
-        })
+        }))
     );
 
     // Label-interior backward jump loop: [0x04, 0xC0, 0x0C, 'a', 'b', 0xC0, 0x0D].
@@ -374,10 +393,10 @@ fn compression_pointer_valid_cross_section_and_malicious_cases() {
     interior_loop.extend_from_slice(&[0x04, 0xC0, 0x0C, b'a', b'b', 0xC0, 0x0D]);
     assert_eq!(
         Name::decode_wire(&interior_loop, HEADER_LEN, interior_loop.len()),
-        Err(WireError::InvalidCompressionPointer {
+        Err(DnsError::Wire(DnsWireKind::InvalidCompressionPointer {
             from: HEADER_LEN + 5,
             target: HEADER_LEN + 1,
-        })
+        }))
     );
 
     // Pointer into 12-byte header (offset 0 and offset 11).
@@ -385,10 +404,10 @@ fn compression_pointer_valid_cross_section_and_malicious_cases() {
     header_ptr.extend_from_slice(&[0xC0, 0x00]);
     assert_eq!(
         Name::decode_wire(&header_ptr, HEADER_LEN, header_ptr.len()),
-        Err(WireError::InvalidCompressionPointer {
+        Err(DnsError::Wire(DnsWireKind::InvalidCompressionPointer {
             from: HEADER_LEN,
             target: 0,
-        })
+        }))
     );
 
     // Out-of-bounds pointer.
@@ -396,11 +415,11 @@ fn compression_pointer_valid_cross_section_and_malicious_cases() {
     oob.extend_from_slice(&[0xC0, 0xFF]);
     assert_eq!(
         Name::decode_wire(&oob, HEADER_LEN, oob.len()),
-        Err(WireError::CompressionPointerOutOfBounds {
+        Err(DnsError::Wire(DnsWireKind::CompressionPointerOutOfBounds {
             from: HEADER_LEN,
             target: 0xFF,
             packet_len: oob.len(),
-        })
+        }))
     );
 
     // Reserved label types (01 and 10 top bits).
@@ -409,10 +428,10 @@ fn compression_pointer_valid_cross_section_and_malicious_cases() {
         reserved.push(bad);
         assert_eq!(
             Name::decode_wire(&reserved, HEADER_LEN, reserved.len()),
-            Err(WireError::InvalidLabelType {
+            Err(DnsError::Wire(DnsWireKind::InvalidLabelType {
                 byte: bad,
                 offset: HEADER_LEN,
-            })
+            }))
         );
     }
 
@@ -428,9 +447,9 @@ fn compression_pointer_valid_cross_section_and_malicious_cases() {
     }
     assert_eq!(
         Name::decode_wire(&deep_chain, prev_offset, deep_chain.len()),
-        Err(WireError::CompressionDepthExceeded {
+        Err(DnsError::Wire(DnsWireKind::CompressionDepthExceeded {
             max_hops: MAX_COMPRESSION_HOPS,
-        })
+        }))
     );
 
     // Truncated 1-byte pointer at end of buffer.
@@ -438,7 +457,7 @@ fn compression_pointer_valid_cross_section_and_malicious_cases() {
     trunc_ptr.push(0xC0);
     assert_eq!(
         Name::decode_wire(&trunc_ptr, HEADER_LEN, trunc_ptr.len()),
-        Err(WireError::UnexpectedEof)
+        Err(DnsError::Wire(DnsWireKind::UnexpectedEof))
     );
 }
 
@@ -522,7 +541,7 @@ fn wire_mode_unicast_vs_multicast_bit15_isolation() {
     );
     assert_eq!(
         encode_message(&multicast, WireMode::Unicast),
-        Err(WireError::MulticastFlagInUnicastMode)
+        Err(DnsError::Wire(DnsWireKind::MulticastFlagInUnicastMode))
     );
 }
 
@@ -547,8 +566,8 @@ fn rdata_validation_a_aaaa_cname_soa_unknown_and_ttl_msb() {
         wire.extend(std::iter::repeat_n(0u8, bad_len));
         assert!(matches!(
             decode_message(&wire, WireMode::Unicast),
-            Err(WireError::InvalidRdataLength { rtype: err_t, actual, .. })
-                if err_t == rtype && actual == bad_len
+            Err(DnsError::Wire(DnsWireKind::InvalidRdataLength { rtype: err_t, actual, .. }))
+                if err_t == rtype.to_u16() && actual == bad_len
         ));
     }
 
@@ -566,11 +585,11 @@ fn rdata_validation_a_aaaa_cname_soa_unknown_and_ttl_msb() {
     cname_trailing.extend_from_slice(&[0x00, 0xFF]);
     assert!(matches!(
         decode_message(&cname_trailing, WireMode::Unicast),
-        Err(WireError::InvalidRdataLength {
-            rtype: RecordType::Cname,
+        Err(DnsError::Wire(DnsWireKind::InvalidRdataLength {
+            rtype: 5,
             actual: 2,
             ..
-        })
+        }))
     ));
 
     // Reject CNAME RDATA label that attempts to read past rdlength into the next record.
@@ -588,9 +607,9 @@ fn rdata_validation_a_aaaa_cname_soa_unknown_and_ttl_msb() {
         .extend_from_slice(b"bcde\x00\x00\x01\x00\x01\x00\x00\x00\x01\x00\x04\x01\x02\x03\x04");
     assert_eq!(
         decode_message(&cname_overflow, WireMode::Unicast),
-        Err(WireError::TruncatedSection {
-            section: SectionKind::Answer,
-        })
+        Err(DnsError::Wire(DnsWireKind::TruncatedSection {
+            section: DnsSection::Answer,
+        }))
     );
 
     // Reject SOA with trailing byte inside RDATA.
@@ -605,11 +624,11 @@ fn rdata_validation_a_aaaa_cname_soa_unknown_and_ttl_msb() {
     soa_trailing.extend_from_slice(&[0u8; 21]);
     assert!(matches!(
         decode_message(&soa_trailing, WireMode::Unicast),
-        Err(WireError::InvalidRdataLength {
-            rtype: RecordType::Soa,
+        Err(DnsError::Wire(DnsWireKind::InvalidRdataLength {
+            rtype: 6,
             actual: 23,
             ..
-        })
+        }))
     ));
 
     //= references/rfc/rfc3597.txt#section-3
@@ -785,7 +804,7 @@ fn edns0_opt_single_record_extended_rcode_options_and_payload_floor() {
     assert_eq!(no_opt_extended.rcode(), Rcode::Unknown(0x0ABC));
     assert_eq!(
         encode_message(&no_opt_extended, WireMode::Unicast),
-        Err(WireError::ExtendedRcodeWithoutOpt)
+        Err(DnsError::Wire(DnsWireKind::ExtendedRcodeWithoutOpt))
     );
 
     // OPT may appear before other Additional RRs (RFC 6891 §6.1.1).
@@ -840,7 +859,7 @@ fn edns0_opt_single_record_extended_rcode_options_and_payload_floor() {
     }
     assert_eq!(
         decode_message(&two_opts, WireMode::Unicast),
-        Err(WireError::MultipleOptRecords)
+        Err(DnsError::Wire(DnsWireKind::MultipleOptRecords))
     );
 
     // Non-root OPT owner name must fail.
@@ -855,7 +874,7 @@ fn edns0_opt_single_record_extended_rcode_options_and_payload_floor() {
     non_root_opt.extend_from_slice(&0u16.to_be_bytes());
     assert_eq!(
         decode_message(&non_root_opt, WireMode::Unicast),
-        Err(WireError::InvalidOptOwnerName)
+        Err(DnsError::Wire(DnsWireKind::InvalidOptOwnerName))
     );
 
     // OPT in Answer section must fail.
@@ -869,9 +888,9 @@ fn edns0_opt_single_record_extended_rcode_options_and_payload_floor() {
     opt_in_answer.extend_from_slice(&0u16.to_be_bytes());
     assert_eq!(
         decode_message(&opt_in_answer, WireMode::Unicast),
-        Err(WireError::OptOutsideAdditionalSection {
-            section: SectionKind::Answer,
-        })
+        Err(DnsError::Wire(DnsWireKind::OptOutsideAdditionalSection {
+            section: DnsSection::Answer,
+        }))
     );
 
     // Truncated OPT TLV option payload must fail.
@@ -885,10 +904,10 @@ fn edns0_opt_single_record_extended_rcode_options_and_payload_floor() {
     bad_opt_tlv.extend_from_slice(&[0x00, 0x0A, 0x00, 0x04, 0xFF]); // claims 4 bytes, has 1
     assert!(matches!(
         decode_message(&bad_opt_tlv, WireMode::Unicast),
-        Err(WireError::InvalidRdataLength {
-            rtype: RecordType::Opt,
+        Err(DnsError::Wire(DnsWireKind::InvalidRdataLength {
+            rtype: 41,
             ..
-        })
+        }))
     ));
 }
 
@@ -903,7 +922,7 @@ fn trailing_bytes_tc_handling_and_dos_caps() {
     wire.push(0xAD);
     assert_eq!(
         decode_message(&wire, WireMode::Unicast),
-        Err(WireError::TrailingBytes { remaining: 2 })
+        Err(DnsError::Wire(DnsWireKind::TrailingBytes { remaining: 2 }))
     );
 
     // Same message with TC=1 permits trailing bytes while all declared sections remain intact.
@@ -919,9 +938,9 @@ fn trailing_bytes_tc_handling_and_dos_caps() {
     trunc_record.pop();
     assert_eq!(
         decode_message(&trunc_record, WireMode::Unicast),
-        Err(WireError::TruncatedSection {
-            section: SectionKind::Additional,
-        })
+        Err(DnsError::Wire(DnsWireKind::TruncatedSection {
+            section: DnsSection::Additional,
+        }))
     );
 
     // Forged section count DoS caps.
@@ -929,20 +948,20 @@ fn trailing_bytes_tc_handling_and_dos_caps() {
     qd_bomb[4..6].copy_from_slice(&((MAX_MESSAGE_QUESTIONS as u16) + 1).to_be_bytes());
     assert_eq!(
         decode_message(&qd_bomb, WireMode::Unicast),
-        Err(WireError::QuestionLimitExceeded {
+        Err(DnsError::Wire(DnsWireKind::QuestionLimitExceeded {
             count: MAX_MESSAGE_QUESTIONS + 1,
             max: MAX_MESSAGE_QUESTIONS,
-        })
+        }))
     );
 
     let mut rr_bomb = vec![0u8; HEADER_LEN];
     rr_bomb[6..8].copy_from_slice(&((MAX_MESSAGE_RECORDS as u16) + 1).to_be_bytes());
     assert_eq!(
         decode_message(&rr_bomb, WireMode::Unicast),
-        Err(WireError::RecordLimitExceeded {
+        Err(DnsError::Wire(DnsWireKind::RecordLimitExceeded {
             count: MAX_MESSAGE_RECORDS + 1,
             max: MAX_MESSAGE_RECORDS,
-        })
+        }))
     );
 }
 
@@ -991,7 +1010,9 @@ fn query_encoder_and_rfc5452_response_matching() {
     not_resp.header.qr = false;
     assert_eq!(
         validate_response_matches_query(&query, &not_resp),
-        Err(ResponseMismatch::NotAResponse)
+        Err(DnsError::ResponseMismatch(
+            DnsResponseMismatchKind::NotAResponse
+        ))
     );
 
     // ID mismatch rejected.
@@ -999,10 +1020,12 @@ fn query_encoder_and_rfc5452_response_matching() {
     bad_id.header.id = 0x4243;
     assert_eq!(
         validate_response_matches_query(&query, &bad_id),
-        Err(ResponseMismatch::IdMismatch {
-            expected: 0x4242,
-            actual: 0x4243,
-        })
+        Err(DnsError::ResponseMismatch(
+            DnsResponseMismatchKind::IdMismatch {
+                expected: 0x4242,
+                actual: 0x4243,
+            }
+        ))
     );
 
     // Opcode mismatch rejected.
@@ -1010,10 +1033,12 @@ fn query_encoder_and_rfc5452_response_matching() {
     bad_opcode.header.opcode = Opcode::Status;
     assert_eq!(
         validate_response_matches_query(&query, &bad_opcode),
-        Err(ResponseMismatch::OpcodeMismatch {
-            expected: Opcode::Query,
-            actual: Opcode::Status,
-        })
+        Err(DnsError::ResponseMismatch(
+            DnsResponseMismatchKind::OpcodeMismatch {
+                expected: Opcode::Query.raw_u8(),
+                actual: Opcode::Status.raw_u8(),
+            }
+        ))
     );
 
     // QDCOUNT != 1 and mismatched questions.len() rejected with accurate actual count.
@@ -1022,37 +1047,45 @@ fn query_encoder_and_rfc5452_response_matching() {
     zero_qd.questions.clear();
     assert_eq!(
         validate_response_matches_query(&query, &zero_qd),
-        Err(ResponseMismatch::QuestionCountMismatch {
-            expected: 1,
-            actual: 0,
-        })
+        Err(DnsError::ResponseMismatch(
+            DnsResponseMismatchKind::QuestionCountMismatch {
+                expected: 1,
+                actual: 0,
+            }
+        ))
     );
 
     let mut stale_qdcount = valid_resp.clone();
     stale_qdcount.questions.clear();
     assert_eq!(
         validate_response_matches_query(&query, &stale_qdcount),
-        Err(ResponseMismatch::QuestionCountMismatch {
-            expected: 1,
-            actual: 0,
-        })
+        Err(DnsError::ResponseMismatch(
+            DnsResponseMismatchKind::QuestionCountMismatch {
+                expected: 1,
+                actual: 0,
+            }
+        ))
     );
 
     let mut header_two_qd = valid_resp.clone();
     header_two_qd.header.qdcount = 2;
     assert_eq!(
         validate_response_matches_query(&query, &header_two_qd),
-        Err(ResponseMismatch::QuestionCountMismatch {
-            expected: 1,
-            actual: 2,
-        })
+        Err(DnsError::ResponseMismatch(
+            DnsResponseMismatchKind::QuestionCountMismatch {
+                expected: 1,
+                actual: 2,
+            }
+        ))
     );
 
     let mut bad_query_qdcount = query.clone();
     bad_query_qdcount.header.qdcount = 0;
     assert_eq!(
         validate_response_matches_query(&bad_query_qdcount, &valid_resp),
-        Err(ResponseMismatch::InvalidQuery)
+        Err(DnsError::ResponseMismatch(
+            DnsResponseMismatchKind::InvalidQuery
+        ))
     );
 
     // 0x20 case mismatch distinguished from wrong domain name.
@@ -1060,14 +1093,18 @@ fn query_encoder_and_rfc5452_response_matching() {
     bad_case.questions[0].qname = Name::from_ascii("api.example.com.").unwrap();
     assert_eq!(
         validate_response_matches_query(&query, &bad_case),
-        Err(ResponseMismatch::QnameCaseMismatch)
+        Err(DnsError::ResponseMismatch(
+            DnsResponseMismatchKind::QnameCaseMismatch
+        ))
     );
 
     let mut wrong_name = valid_resp.clone();
     wrong_name.questions[0].qname = Name::from_ascii("other.example.com.").unwrap();
     assert_eq!(
         validate_response_matches_query(&query, &wrong_name),
-        Err(ResponseMismatch::QnameMismatch)
+        Err(DnsError::ResponseMismatch(
+            DnsResponseMismatchKind::QnameMismatch
+        ))
     );
 
     // QTYPE mismatch rejected.
@@ -1075,10 +1112,12 @@ fn query_encoder_and_rfc5452_response_matching() {
     bad_qtype.questions[0].qtype = RecordType::A;
     assert_eq!(
         validate_response_matches_query(&query, &bad_qtype),
-        Err(ResponseMismatch::QtypeMismatch {
-            expected: RecordType::Aaaa,
-            actual: RecordType::A,
-        })
+        Err(DnsError::ResponseMismatch(
+            DnsResponseMismatchKind::QtypeMismatch {
+                expected: RecordType::Aaaa.to_u16(),
+                actual: RecordType::A.to_u16(),
+            }
+        ))
     );
 
     // QCLASS mismatch rejected.
@@ -1086,16 +1125,20 @@ fn query_encoder_and_rfc5452_response_matching() {
     bad_qclass.questions[0].qclass = DnsClass::Ch;
     assert_eq!(
         validate_response_matches_query(&query, &bad_qclass),
-        Err(ResponseMismatch::QclassMismatch {
-            expected: DnsClass::In,
-            actual: DnsClass::Ch,
-        })
+        Err(DnsError::ResponseMismatch(
+            DnsResponseMismatchKind::QclassMismatch {
+                expected: DnsClass::In.to_u16(),
+                actual: DnsClass::Ch.to_u16(),
+            }
+        ))
     );
 
     // Passing a response as the query argument returns InvalidQuery.
     assert_eq!(
         validate_response_matches_query(&valid_resp, &valid_resp),
-        Err(ResponseMismatch::InvalidQuery)
+        Err(DnsError::ResponseMismatch(
+            DnsResponseMismatchKind::InvalidQuery
+        ))
     );
 }
 
@@ -1199,14 +1242,17 @@ fn tcp_framing_encode_decode_partial_multi_frame_and_zero_length() {
     )
     .unwrap();
 
-    assert_eq!(encode_tcp_frame(&[]), Err(WireError::InvalidTcpFrameLength));
+    assert_eq!(
+        encode_tcp_frame(&[]),
+        Err(DnsError::Wire(DnsWireKind::InvalidTcpFrameLength))
+    );
     let oversized = vec![0u8; MAX_DNS_MESSAGE_LEN + 1];
     assert_eq!(
         encode_tcp_frame(&oversized),
-        Err(WireError::MessageTooLarge {
+        Err(DnsError::Wire(DnsWireKind::MessageTooLarge {
             len: MAX_DNS_MESSAGE_LEN + 1,
             max: MAX_DNS_MESSAGE_LEN,
-        })
+        }))
     );
 
     let frame1 = encode_tcp_frame(&msg1).unwrap();
@@ -1287,10 +1333,10 @@ fn encode_guards_and_enum_round_trips() {
     };
     assert_eq!(
         encode_message(&bad_class_msg, WireMode::Unicast),
-        Err(WireError::InvalidClassForRdata {
-            rtype: RecordType::A,
-            class: DnsClass::Ch,
-        })
+        Err(DnsError::Wire(DnsWireKind::InvalidClassForRdata {
+            rtype: RecordType::A.to_u16(),
+            class: DnsClass::Ch.to_u16(),
+        }))
     );
 
     // Reject OPT placed in additionals list instead of Message::edns, or in authority.
@@ -1312,7 +1358,7 @@ fn encode_guards_and_enum_round_trips() {
     };
     assert_eq!(
         encode_message(&opt_in_add, WireMode::Unicast),
-        Err(WireError::OptInAdditionalsList)
+        Err(DnsError::Wire(DnsWireKind::OptInAdditionalsList))
     );
 
     // Reject OPT in Authority section on decode.
@@ -1327,9 +1373,9 @@ fn encode_guards_and_enum_round_trips() {
     opt_in_auth.extend_from_slice(&0u16.to_be_bytes());
     assert_eq!(
         decode_message(&opt_in_auth, WireMode::Unicast),
-        Err(WireError::OptOutsideAdditionalSection {
-            section: SectionKind::Authority,
-        })
+        Err(DnsError::Wire(DnsWireKind::OptOutsideAdditionalSection {
+            section: DnsSection::Authority,
+        }))
     );
 
     // Reject conflicting extended RCODE between header and OPT, and out-of-range EDNS Z flags.
@@ -1346,10 +1392,10 @@ fn encode_guards_and_enum_round_trips() {
     };
     assert_eq!(
         encode_message(&conflict_msg, WireMode::Unicast),
-        Err(WireError::ConflictingExtendedRcode {
+        Err(DnsError::Wire(DnsWireKind::ConflictingExtendedRcode {
             header_upper: 0x02,
             opt_upper: 0x01,
-        })
+        }))
     );
 
     let mut bad_z_opt = OptRecord::new(1232);
@@ -1364,7 +1410,7 @@ fn encode_guards_and_enum_round_trips() {
     };
     assert_eq!(
         encode_message(&bad_z_msg, WireMode::Unicast),
-        Err(WireError::InvalidEdnsFlags(0x8000))
+        Err(DnsError::Wire(DnsWireKind::InvalidEdnsFlags(0x8000)))
     );
 
     // Reject bit-15 raw class in multicast encode mode.
@@ -1384,17 +1430,19 @@ fn encode_guards_and_enum_round_trips() {
     };
     assert_eq!(
         encode_message(&mcast_conflict_msg, WireMode::Multicast),
-        Err(WireError::MulticastClassBitConflict { raw_class: 0x8001 })
+        Err(DnsError::Wire(DnsWireKind::MulticastClassBitConflict {
+            raw_class: 0x8001
+        }))
     );
 
     // Reject decoding messages larger than MAX_DNS_MESSAGE_LEN.
     let oversized = vec![0u8; MAX_DNS_MESSAGE_LEN + 1];
     assert_eq!(
         decode_message(&oversized, WireMode::Unicast),
-        Err(WireError::MessageTooLarge {
+        Err(DnsError::Wire(DnsWireKind::MessageTooLarge {
             len: MAX_DNS_MESSAGE_LEN + 1,
             max: MAX_DNS_MESSAGE_LEN,
-        })
+        }))
     );
 
     // Pointer to root 0x00 and overlapping jumped label checks.
@@ -1414,7 +1462,7 @@ fn encode_guards_and_enum_round_trips() {
     overlap.extend_from_slice(&[0xC0, HEADER_LEN as u8, 0, 0, 0, 0, 0, 0, 0, 0]);
     assert_eq!(
         Name::decode_wire(&overlap, ptr_pos, overlap.len()),
-        Err(WireError::UnexpectedEof)
+        Err(DnsError::Wire(DnsWireKind::UnexpectedEof))
     );
 
     // Verify all named RecordType, DnsClass, Opcode, and Rcode codes round-trip.
@@ -1539,7 +1587,9 @@ fn fuzz_harness_replays_all_committed_seeds_and_structured_checks() {
     let s6 = std::fs::read(seeds_dir.join("06_malformed_pointer_loop.bin")).unwrap();
     assert!(matches!(
         decode_message(&s6, WireMode::Unicast),
-        Err(WireError::InvalidCompressionPointer { .. })
+        Err(DnsError::Wire(
+            DnsWireKind::InvalidCompressionPointer { .. }
+        ))
     ));
 
     super::fuzz_harness::check_name_from_ascii("wWw.ExAmPlE.CoM.").unwrap();

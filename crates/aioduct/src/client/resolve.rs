@@ -116,6 +116,12 @@ impl<B> HttpEngineCore<B> {
                 .await
                 .map_err(|e| match e {
                     AioductError::Unsupported(_) => e,
+                    #[cfg(any(
+                        all(feature = "dns", not(target_arch = "wasm32")),
+                        feature = "__fuzz",
+                        all(test, not(target_arch = "wasm32"))
+                    ))]
+                    e if e.dns().is_some() => e,
                     e if e.is_timeout() => e,
                     other => {
                         AioductError::InvalidUrl(format!("cannot resolve {host}:{port}: {other}"))

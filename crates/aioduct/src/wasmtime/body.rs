@@ -49,6 +49,13 @@ pub(crate) fn map_aioduct_error(error: crate::AioductError) -> ErrorCode {
             ErrorCode::ConnectionLimitReached
         }
         crate::AioductError::Io(error) => io_error_code(&error),
+        crate::AioductError::EndpointDiscovery { kind, .. } => endpoint_discovery_error_code(kind),
+        #[cfg(any(
+            all(feature = "dns", not(target_arch = "wasm32")),
+            feature = "__fuzz",
+            all(test, not(target_arch = "wasm32"))
+        ))]
+        crate::AioductError::Dns(error) => dns_error_code(&error),
         crate::AioductError::Other(source) => {
             if let Some(code) = request_trailer_policy_error_code_from_error(source.as_ref()) {
                 code
@@ -63,6 +70,19 @@ pub(crate) fn map_aioduct_error(error: crate::AioductError) -> ErrorCode {
         crate::AioductError::Context { source, .. } => {
             if let Some(error) = source.downcast_ref::<std::io::Error>() {
                 io_error_code(error)
+            } else if let Some(inner) = source.downcast_ref::<crate::AioductError>() {
+                #[cfg(any(
+                    all(feature = "dns", not(target_arch = "wasm32")),
+                    feature = "__fuzz",
+                    all(test, not(target_arch = "wasm32"))
+                ))]
+                if let Some(dns_err) = inner.dns() {
+                    return dns_error_code(dns_err);
+                }
+                if let Some(kind) = endpoint_discovery_kind(inner) {
+                    return endpoint_discovery_error_code(kind);
+                }
+                ErrorCode::DestinationUnavailable
             } else {
                 ErrorCode::DestinationUnavailable
             }
@@ -79,6 +99,18 @@ pub(crate) fn timeout_code_from_aioduct_error(error: &crate::AioductError) -> Op
         }
         crate::AioductError::ReadTimeout => Some(ErrorCode::ConnectionReadTimeout),
         crate::AioductError::WriteTimeout => Some(ErrorCode::ConnectionWriteTimeout),
+        crate::AioductError::EndpointDiscovery {
+            kind:
+                crate::EndpointDiscoveryErrorKind::Timeout
+                | crate::EndpointDiscoveryErrorKind::Io(std::io::ErrorKind::TimedOut),
+            ..
+        } => Some(ErrorCode::DnsTimeout),
+        #[cfg(any(
+            all(feature = "dns", not(target_arch = "wasm32")),
+            feature = "__fuzz",
+            all(test, not(target_arch = "wasm32"))
+        ))]
+        crate::AioductError::Dns(error) if error.is_timeout() => Some(ErrorCode::DnsTimeout),
         crate::AioductError::Hyper(error) => timeout_code_from_error(error),
         crate::AioductError::Other(source) => timeout_code_from_error(source.as_ref()),
         crate::AioductError::Context { source, .. } => timeout_code_from_error(source.as_ref()),
@@ -102,6 +134,84 @@ fn timeout_code_from_error(error: &(dyn StdError + 'static)) -> Option<ErrorCode
         current = error.source();
     }
     None
+}
+
+fn endpoint_discovery_kind(
+    error: &crate::AioductError,
+) -> Option<crate::EndpointDiscoveryErrorKind> {
+    let mut current = Some(error);
+    while let Some(err) = current {
+        if let crate::AioductError::EndpointDiscovery { kind, .. } = err {
+            return Some(*kind);
+        }
+        current = err.inner();
+    }
+    None
+}
+
+fn endpoint_discovery_error_code(kind: crate::EndpointDiscoveryErrorKind) -> ErrorCode {
+    match kind {
+        crate::EndpointDiscoveryErrorKind::Timeout
+        | crate::EndpointDiscoveryErrorKind::Io(std::io::ErrorKind::TimedOut) => {
+            ErrorCode::DnsTimeout
+        }
+        crate::EndpointDiscoveryErrorKind::ServFail => ErrorCode::DnsError {
+            rcode: Some("SERVFAIL".to_owned()),
+            info_code: None,
+        },
+        crate::EndpointDiscoveryErrorKind::Io(_)
+        | crate::EndpointDiscoveryErrorKind::Transient
+        | crate::EndpointDiscoveryErrorKind::Permanent => ErrorCode::DnsError {
+            rcode: None,
+            info_code: None,
+        },
+    }
+}
+
+#[cfg(any(
+    all(feature = "dns", not(target_arch = "wasm32")),
+    feature = "__fuzz",
+    all(test, not(target_arch = "wasm32"))
+))]
+fn dns_error_code(error: &crate::dns::DnsError) -> ErrorCode {
+    use crate::dns::DnsError;
+
+    match error.leaf_failure() {
+        DnsError::TimedOut
+        | DnsError::Connect {
+            kind: std::io::ErrorKind::TimedOut,
+            ..
+        }
+        | DnsError::Io {
+            kind: std::io::ErrorKind::TimedOut,
+            ..
+        } => ErrorCode::DnsTimeout,
+        DnsError::NoNameServers
+        | DnsError::InvalidServerTarget { .. }
+        | DnsError::ForbiddenDotPort { .. }
+        | DnsError::UnsupportedTransport => ErrorCode::ConfigurationError,
+        DnsError::Entropy { .. } => ErrorCode::InternalError(Some("dns entropy".to_owned())),
+        DnsError::ServerRcode { rcode } => ErrorCode::DnsError {
+            rcode: crate::dns::error::rcode_name(*rcode).map(str::to_owned),
+            // WASI `dns-error-payload.info-code` is the RFC 8914 Extended DNS
+            // Error registry, NOT the numeric DNS RCODE.
+            info_code: None,
+        },
+        DnsError::Wire(_)
+        | DnsError::MalformedResponse(_)
+        | DnsError::ResponseMismatch(_)
+        | DnsError::TruncatedTcpResponse
+        | DnsError::Connect { .. }
+        | DnsError::Io { .. }
+        | DnsError::UnexpectedEof
+        | DnsError::Framing(_)
+        | DnsError::Tls { .. }
+        | DnsError::Http { .. }
+        | DnsError::AllServersFailed { .. } => ErrorCode::DnsError {
+            rcode: None,
+            info_code: None,
+        },
+    }
 }
 
 fn io_error_code(error: &std::io::Error) -> ErrorCode {

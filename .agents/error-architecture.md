@@ -72,17 +72,14 @@ structured value types rather than extending these legacy items:
 
 - **Legacy `AioductError` shapes (retiring):** `AioductError::Other`,
   `pub type BoxError`, foreign-error variants (`Http(http::Error)`,
-  `Hyper(hyper::Error)`, raw `Io(std::io::Error)`, `Tls(BoxError)`,
-  `DnsEntropy(BoxError)`), `TlsPemBundle(TlsPemBundleError)` / `tls_pem_bundle()`
-  (being absorbed into `TlsError`), erased `Context { source: BoxError }`, and
-  the `Clone` shadow `BuilderError`.
+  `Hyper(hyper::Error)`, raw `Io(std::io::Error)`, `Tls(BoxError)`),
+  `TlsPemBundle(TlsPemBundleError)` / `tls_pem_bundle()` (being absorbed into
+  `TlsError`), erased `Context { source: BoxError }`, and the `Clone` shadow
+  `BuilderError`.
 - **Legacy cross-module `downcast_ref` tunnels (retiring):** boxing internal
   errors into `AioductError::Other` or `io::Error::other` for downstream
-  recovery (`ExchangeError` and `WireError` checked in `error.rs`,
-  `ExchangeError` downcast in `endpoint_discovery.rs`, plus internal DNS
-  `ExchangeTransportError`, `ResponseMismatch`, and `ServerFailureKind`;
-  `DriverExit`, `ConnectionFailure`, `H3DispatchError`, and single-variant
-  `UploadFrameError` in `h3_transport`; `WasiOutgoingBodyError`,
+  recovery (`DriverExit`, `ConnectionFailure`, `H3DispatchError`, and
+  single-variant `UploadFrameError` in `h3_transport`; `WasiOutgoingBodyError`,
   `RequestBodyLimitExceeded`, and `RequestTrailerPolicyError` in `wasmtime`;
   `DecodedSizeExceeded` in `decompress`).
 - **Legacy standalone non-`AioductError` public returns (retiring):**

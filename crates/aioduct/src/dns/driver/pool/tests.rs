@@ -31,8 +31,8 @@ use super::{
 };
 #[cfg(feature = "doh")]
 use super::{DialWaitPolicy, H2ConnAction, IdleH1Policy, doh::DohSendOutcome};
+use crate::dns::DnsError;
 use crate::dns::driver::transport::{DnsTransport, FramedDnsQuery};
-use crate::dns::machine::exchange::ExchangeTransportError;
 use crate::runtime::fake::{FakeLocalRuntime, FakeRuntime, FakeSleep};
 use crate::runtime::{RuntimeCompletion, RuntimeLocal, RuntimePoll};
 
@@ -359,8 +359,8 @@ impl DnsTransport for FakeDnsTransport {
     async fn tcp_exchange(
         _server: SocketAddr,
         _query: FramedDnsQuery,
-    ) -> Result<Vec<u8>, ExchangeTransportError> {
-        Err(ExchangeTransportError::Unsupported)
+    ) -> Result<Vec<u8>, DnsError> {
+        Err(DnsError::UnsupportedTransport)
     }
 
     async fn tcp_connect(_server: SocketAddr) -> io::Result<Self::TcpStream> {
@@ -476,7 +476,7 @@ fn expect_framed_reply(outcome: FramedSendOutcome) -> Vec<u8> {
     }
 }
 
-fn expect_framed_failed(outcome: FramedSendOutcome) -> (ExchangeTransportError, RetryDisposition) {
+fn expect_framed_failed(outcome: FramedSendOutcome) -> (DnsError, RetryDisposition) {
     match outcome {
         FramedSendOutcome::Failed { error, retry } => (error, retry),
         FramedSendOutcome::Reply(pkt) => {
@@ -503,9 +503,7 @@ fn expect_doh_reply<T>(outcome: DohSendOutcome<T>) -> T {
 }
 
 #[cfg(feature = "doh")]
-fn expect_doh_failed<T>(
-    outcome: DohSendOutcome<T>,
-) -> (ExchangeTransportError, RetryDisposition, H2ConnAction) {
+fn expect_doh_failed<T>(outcome: DohSendOutcome<T>) -> (DnsError, RetryDisposition, H2ConnAction) {
     match outcome {
         DohSendOutcome::Failed {
             error,
@@ -626,13 +624,15 @@ fn sync_primitives_cover_shutdown_dial_slot_and_reply_channel() {
         let slot3 = Arc::new(DialSlot::new());
         let guard3 = DialLeaderGuard::new(Arc::clone(&slot3), |_| {});
         let waiter3 = slot3.wait();
-        guard3.complete(DialOutcome::Failed(ExchangeTransportError::Connect {
+        guard3.complete(DialOutcome::Failed(DnsError::Connect {
+            kind: io::ErrorKind::ConnectionRefused,
+            os_code: None,
             message: "refused".to_owned(),
         }));
         let failed = rt.block_on(waiter3);
         assert!(matches!(
             failed,
-            DialOutcome::Failed(ExchangeTransportError::Connect { .. })
+            DialOutcome::Failed(DnsError::Connect { .. })
         ));
 
         // 1c. ReplySender / ReplyReceiver: send before/after poll, sender drop, receiver cancel.
@@ -693,7 +693,7 @@ fn framed_mux_pipelining_out_of_order_txid_collision_and_backpressure() {
             make_query_packet(0x1111, 3),
             make_query_packet(0x3333, 4),
         ];
-        type IndexedReply = (usize, Result<Vec<u8>, ExchangeTransportError>);
+        type IndexedReply = (usize, Result<Vec<u8>, DnsError>);
         let results: Arc<Mutex<Vec<IndexedReply>>> = Arc::new(Mutex::new(Vec::new()));
 
         for (idx, pkt) in queries.into_iter().enumerate() {
@@ -1155,7 +1155,10 @@ fn framed_mux_error_classification_retry_vs_no_masking_and_bucket_lru() {
             rt.run_until_stalled();
             let (error, retry) = expect_framed_failed(res.lock().take().unwrap());
             assert_eq!(retry, RetryDisposition::Terminal);
-            assert!(matches!(error, ExchangeTransportError::Framing { .. }));
+            assert_eq!(
+                error,
+                DnsError::Framing(crate::dns::DnsFramingKind::ZeroLengthFrame)
+            );
         }
 
         // 5b. Fresh conn TruncatedMidFrameEof -> UnexpectedEof, Terminal.
@@ -1181,7 +1184,7 @@ fn framed_mux_error_classification_retry_vs_no_masking_and_bucket_lru() {
             rt.run_until_stalled();
             let (error, retry) = expect_framed_failed(res.lock().take().unwrap());
             assert_eq!(retry, RetryDisposition::Terminal);
-            assert!(matches!(error, ExchangeTransportError::UnexpectedEof));
+            assert!(matches!(error, DnsError::UnexpectedEof));
         }
 
         // 5c. Sole in-flight wrong-TXID frame is delivered to caller for ExchangeMachine
@@ -1241,7 +1244,50 @@ fn framed_mux_error_classification_retry_vs_no_masking_and_bucket_lru() {
             for slot in [&r1, &r2] {
                 let (error, retry) = expect_framed_failed(slot.lock().take().unwrap());
                 assert_eq!(retry, RetryDisposition::Terminal);
-                assert!(matches!(error, ExchangeTransportError::Framing { .. }));
+                assert_eq!(
+                    error,
+                    DnsError::Framing(crate::dns::DnsFramingKind::UnexpectedMessageId {
+                        actual: 0x8888,
+                    })
+                );
+            }
+        }
+
+        // 5d-2. Multi in-flight truncated (< 2-byte) frame fails with ResponseFrameTooShort.
+        {
+            let (client, server) = MemoryDuplex::pair();
+            let (handle, driver) = new_framed_mux::<MemoryDuplex, FakeDnsTransport, _>(
+                client,
+                Duration::from_secs(10),
+                4,
+                Arc::clone(&shutdown),
+                |_| {},
+            );
+            FakeRuntime::spawn_send(driver.run());
+            let r1 = Arc::new(Mutex::new(None));
+            let r2 = Arc::new(Mutex::new(None));
+            let (r1_bg, r2_bg) = (Arc::clone(&r1), Arc::clone(&r2));
+            let (h1, h2) = (handle.clone(), handle.clone());
+            FakeRuntime::spawn_send(async move {
+                let q = FramedDnsQuery::encode(&make_query_packet(0x2006, 1)).unwrap();
+                *r1_bg.lock() = Some(h1.send_query(q, ConnReuse::Fresh).await);
+            });
+            FakeRuntime::spawn_send(async move {
+                let q = FramedDnsQuery::encode(&make_query_packet(0x2007, 2)).unwrap();
+                *r2_bg.lock() = Some(h2.send_query(q, ConnReuse::Reused).await);
+            });
+            rt.run_until_stalled();
+            server.push_from_peer(&[0x00, 0x01, 0xAA]);
+            rt.run_until_stalled();
+            for slot in [&r1, &r2] {
+                let (error, retry) = expect_framed_failed(slot.lock().take().unwrap());
+                assert_eq!(retry, RetryDisposition::Terminal);
+                assert_eq!(
+                    error,
+                    DnsError::Framing(crate::dns::DnsFramingKind::ResponseFrameTooShort {
+                        actual: 1,
+                    })
+                );
             }
         }
 
@@ -1298,7 +1344,41 @@ fn framed_mux_error_classification_retry_vs_no_masking_and_bucket_lru() {
                 RetryDisposition::Retryable,
                 "reused connection IO error (mode {mode}) should be retryable"
             );
-            assert!(matches!(error, ExchangeTransportError::Io { .. }));
+            assert!(matches!(error, DnsError::Io { .. }));
+        }
+
+        // 5f-2. Reused connection permanent / timeout I/O errors are NOT retried.
+        for bad_kind in [
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::InvalidInput,
+            io::ErrorKind::InvalidData,
+            io::ErrorKind::TimedOut,
+        ] {
+            let (client, server) = MemoryDuplex::pair();
+            let (handle, driver) = new_framed_mux::<MemoryDuplex, FakeDnsTransport, _>(
+                client,
+                Duration::from_secs(10),
+                4,
+                Arc::clone(&shutdown),
+                |_| {},
+            );
+            FakeRuntime::spawn_send(driver.run());
+            let res = Arc::new(Mutex::new(None));
+            let res_bg = Arc::clone(&res);
+            FakeRuntime::spawn_send(async move {
+                let q = FramedDnsQuery::encode(&make_query_packet(0x2020, 1)).unwrap();
+                *res_bg.lock() = Some(handle.send_query(q, ConnReuse::Reused).await);
+            });
+            rt.run_until_stalled();
+            server.inject_read_error(bad_kind);
+            rt.run_until_stalled();
+            let (error, retry) = expect_framed_failed(res.lock().take().unwrap());
+            assert_eq!(
+                retry,
+                RetryDisposition::Terminal,
+                "reused connection error kind {bad_kind:?} must not be transparently retried"
+            );
+            assert_eq!(error.io_kind(), Some(bad_kind));
         }
 
         // 5g. FramedDnsQuery shorter than 2-byte header rejected immediately.
@@ -1315,7 +1395,10 @@ fn framed_mux_error_classification_retry_vs_no_masking_and_bucket_lru() {
             let (error, retry) =
                 expect_framed_failed(rt.block_on(handle.send_query(tiny, ConnReuse::Fresh)));
             assert_eq!(retry, RetryDisposition::Terminal);
-            assert!(matches!(error, ExchangeTransportError::Framing { .. }));
+            assert_eq!(
+                error,
+                DnsError::Framing(crate::dns::DnsFramingKind::QueryFrameTooShort { actual: 1 })
+            );
         }
 
         // 5h. Bounded LRU bucket capacity (`max_server_buckets = 2`).
@@ -1377,6 +1460,20 @@ fn framed_mux_error_classification_retry_vs_no_masking_and_bucket_lru() {
 // ── 6. DoH pool unit tests (H1 keep-alive, Inline H2, Spawned H2 + GOAWAY) ──
 
 #[cfg(feature = "doh")]
+#[derive(Clone, Copy)]
+struct FakeHyperExec;
+
+#[cfg(feature = "doh")]
+impl<F> hyper::rt::Executor<F> for FakeHyperExec
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    fn execute(&self, fut: F) {
+        FakeRuntime::spawn_send(fut);
+    }
+}
+
+#[cfg(feature = "doh")]
 #[test]
 fn doh_pool_h1_keepalive_inline_h2_and_spawned_h2_virtual_clock_and_goaway() {
     use std::convert::Infallible;
@@ -1391,18 +1488,6 @@ fn doh_pool_h1_keepalive_inline_h2_and_spawned_h2_virtual_clock_and_goaway() {
     };
     use crate::dns::config::parse_doh_endpoint_url;
     use crate::dns::driver::transport::SendInlineExecutor;
-
-    #[derive(Clone, Copy)]
-    struct FakeHyperExec;
-
-    impl<F> hyper::rt::Executor<F> for FakeHyperExec
-    where
-        F: Future<Output = ()> + Send + 'static,
-    {
-        fn execute(&self, fut: F) {
-            FakeRuntime::spawn_send(fut);
-        }
-    }
 
     let endpoint = parse_doh_endpoint_url("https://dns.example.test/dns-query").unwrap();
     let key = DohServerKey::from_endpoint("127.0.0.1:443".parse().unwrap(), &endpoint);
@@ -1698,7 +1783,7 @@ fn doh_pool_h1_keepalive_inline_h2_and_spawned_h2_virtual_clock_and_goaway() {
     // 6e. DoH error branches across H2, H1, and Inline H2:
     //     oversized query (build_doh_request), closed handle ready(), non-200 status,
     //     empty body, single-stream RST_STREAM (mid-body & headers), REFUSED_STREAM,
-    //     handshake_inline_h2 EOF, reused-closed H1/Inline H2 retry_eligible, and
+    //     handshake_inline_h2 EOF, reused-closed H1/Inline H2 `RetryDisposition::Retryable`, and
     //     run_h2_driver ShutdownSignal eviction.
     FakeRuntime::enter(|rt| {
         use bytes::Bytes;
@@ -2140,7 +2225,7 @@ fn framed_mux_large_frame_burst_yield_dial_races_and_bucket_capacity() {
         rt.run_until_stalled();
         assert!(!handle.is_usable());
 
-        // 7b. UnexpectedEof read error while in-flight maps to ExchangeTransportError::UnexpectedEof.
+        // 7b. UnexpectedEof read error while in-flight maps to DnsError::UnexpectedEof.
         let (c_eof, s_eof) = MemoryDuplex::pair();
         let (h_eof, d_eof) = new_framed_mux::<MemoryDuplex, FakeDnsTransport, _>(
             c_eof,
@@ -2161,7 +2246,7 @@ fn framed_mux_large_frame_burst_yield_dial_races_and_bucket_capacity() {
         s_eof.inject_read_error(io::ErrorKind::UnexpectedEof);
         rt.run_until_stalled();
         let (error, retry) = expect_framed_failed(eof_res.lock().take().unwrap());
-        assert!(matches!(error, ExchangeTransportError::UnexpectedEof));
+        assert!(matches!(error, DnsError::UnexpectedEof));
         assert_eq!(retry, RetryDisposition::Terminal);
 
         // 7c. Dial failure broadcast, leader cancellation handoff, and
@@ -2202,7 +2287,9 @@ fn framed_mux_large_frame_burst_yield_dial_races_and_bucket_capacity() {
                                     }
                                 })
                                 .await;
-                                Err(ExchangeTransportError::Connect {
+                                Err(DnsError::Connect {
+                                    kind: io::ErrorKind::ConnectionRefused,
+                                    os_code: None,
                                     message: "dial refused".to_owned(),
                                 })
                             }
@@ -2221,7 +2308,7 @@ fn framed_mux_large_frame_burst_yield_dial_races_and_bucket_capacity() {
         assert!(
             failed
                 .iter()
-                .all(|r| matches!(r, Err(ExchangeTransportError::Connect { .. })))
+                .all(|r| matches!(r, Err(DnsError::Connect { .. })))
         );
         drop(failed);
 
@@ -2255,7 +2342,7 @@ fn framed_mux_large_frame_burst_yield_dial_races_and_bucket_capacity() {
                     let leader_dials_bg = Arc::clone(&leader_dials_bg);
                     async move {
                         leader_dials_bg.fetch_add(1, Ordering::SeqCst);
-                        std::future::pending::<Result<MemoryDuplex, ExchangeTransportError>>().await
+                        std::future::pending::<Result<MemoryDuplex, DnsError>>().await
                     }
                 },
                 FakeSendSpawner,
@@ -2387,7 +2474,7 @@ fn framed_mux_large_frame_burst_yield_dial_races_and_bucket_capacity() {
                 ConnReuse::Reused,
             )));
             assert_eq!(retry, RetryDisposition::Retryable);
-            assert!(matches!(error, ExchangeTransportError::Io { .. }));
+            assert!(matches!(error, DnsError::Io { .. }));
 
             // Large write (> 64 KiB across two 36 KiB queries) triggers write_buf shrink_to.
             let (c_big, s_big) = MemoryDuplex::pair();
@@ -2429,12 +2516,12 @@ fn framed_mux_large_frame_burst_yield_dial_races_and_bucket_capacity() {
             let _ = expect_framed_reply(r2.lock().take().unwrap());
 
             // Genuine two-stage unpooled fallback (`retries == 1`):
-            // 1) Pre-seeded LIVE handle checks out as `was_reused_conn == true`;
+            // 1) Pre-seeded LIVE handle checks out as `ConnReuse::Reused`;
             //    both queries hit its wire, then peer EOF closes it -> both fail
-            //    with `retry_eligible == true` and advance `retries` from 0 -> 1.
+            //    with `RetryDisposition::Retryable` and advance `retries` from 0 -> 1.
             // 2) Dial 0 (re-pooled close-after-one server) answers `pkt_a`
             //    (`completed_replies == 1`) then EOF -> `pkt_b` fails with
-            //    `retry_eligible == true` while `retries == 1`, executing the
+            //    `RetryDisposition::Retryable` while `retries == 1`, executing the
             //    dedicated unpooled dial 1 (which is NOT installed in the bucket)!
             let fb_bucket = Arc::new(Mutex::new(RuntimeBucket::<MemoryDuplex>::new()));
             let fb_key = server_key(6309);
@@ -2586,8 +2673,8 @@ fn doh_refused_stream_unpolled_drop_idle_race_and_multi_idle_retry() {
         let endpoint = parse_doh_endpoint_url("https://dns.test/dns-query").unwrap();
         let exec = crate::runtime::executor::poll_executor::<FakeRuntime>();
 
-        // 1. Real h2::Reason::REFUSED_STREAM returns retry_eligible = true, evict_h2 = false,
-        //    and leaves the multiplexed H2 connection healthy for the retry!
+        // 1. Real h2::Reason::REFUSED_STREAM returns `RetryDisposition::Retryable` and
+        //    `H2ConnAction::Keep`, leaving the multiplexed H2 connection healthy for the retry!
         let (c_ref, s_ref) = MemoryDuplex::pair();
         let req_count = Arc::new(AtomicUsize::new(0));
         let req_count_srv = Arc::clone(&req_count);
@@ -2946,4 +3033,250 @@ fn async_io_tcp_multi_idle_stale_retry_and_txid_mismatch_eviction() {
     };
     smol::block_on(rt_future);
     server_thread.join().unwrap();
+}
+
+#[cfg(feature = "doh")]
+#[test]
+fn reused_doh_error_policy_restricts_stream_reset_and_io_kinds() {
+    use super::doh::{
+        DohRequestPhase, H2ConnState, classify_h2_error, handshake_pooled_h2,
+        is_retryable_doh_error, send_doh_h2_request,
+    };
+    use crate::dns::config::parse_doh_endpoint_url;
+    use crate::dns::{DnsError, DnsHttpKind, DnsTlsKind};
+
+    // 1. Direct `is_retryable_doh_error` policy:
+    //    - Remote GOAWAY and REFUSED_STREAM retry on both Fresh and Reused (RFC 9113 §§6.8, 8.7).
+    for reuse in [ConnReuse::Fresh, ConnReuse::Reused] {
+        assert!(is_retryable_doh_error(
+            &DnsError::Http {
+                kind: DnsHttpKind::StreamReset {
+                    reason: Some(u32::from(h2::Reason::REFUSED_STREAM)),
+                },
+                message: "refused".to_owned(),
+            },
+            reuse,
+        ));
+        assert!(is_retryable_doh_error(
+            &DnsError::Http {
+                kind: DnsHttpKind::GoAway { reason: Some(0) },
+                message: "goaway".to_owned(),
+            },
+            reuse,
+        ));
+    }
+    // Non-REFUSED_STREAM resets and Protocol errors never retry.
+    for reuse in [ConnReuse::Fresh, ConnReuse::Reused] {
+        assert!(!is_retryable_doh_error(
+            &DnsError::Http {
+                kind: DnsHttpKind::StreamReset {
+                    reason: Some(u32::from(h2::Reason::INTERNAL_ERROR)),
+                },
+                message: "internal".to_owned(),
+            },
+            reuse,
+        ));
+        assert!(!is_retryable_doh_error(
+            &DnsError::Http {
+                kind: DnsHttpKind::StreamReset { reason: None },
+                message: "unknown".to_owned(),
+            },
+            reuse,
+        ));
+        assert!(!is_retryable_doh_error(
+            &DnsError::Http {
+                kind: DnsHttpKind::Protocol,
+                message: "protocol violation".to_owned(),
+            },
+            reuse,
+        ));
+    }
+    // Stale-connection EOF / disruption I/O / Canceled / Transport retry only on Reused.
+    assert!(is_retryable_doh_error(
+        &DnsError::UnexpectedEof,
+        ConnReuse::Reused
+    ));
+    assert!(!is_retryable_doh_error(
+        &DnsError::UnexpectedEof,
+        ConnReuse::Fresh
+    ));
+    assert!(is_retryable_doh_error(
+        &DnsError::Io {
+            kind: io::ErrorKind::ConnectionReset,
+            os_code: None,
+            message: "reset".to_owned(),
+        },
+        ConnReuse::Reused,
+    ));
+    assert!(!is_retryable_doh_error(
+        &DnsError::Io {
+            kind: io::ErrorKind::ConnectionReset,
+            os_code: None,
+            message: "reset".to_owned(),
+        },
+        ConnReuse::Fresh,
+    ));
+    for non_retryable_kind in [
+        io::ErrorKind::InvalidData,
+        io::ErrorKind::PermissionDenied,
+        io::ErrorKind::InvalidInput,
+        io::ErrorKind::TimedOut,
+    ] {
+        assert!(
+            !is_retryable_doh_error(
+                &DnsError::Io {
+                    kind: non_retryable_kind,
+                    os_code: None,
+                    message: "non-retryable".to_owned(),
+                },
+                ConnReuse::Reused,
+            ),
+            "reused DoH must not retry {non_retryable_kind:?}"
+        );
+    }
+    assert!(!is_retryable_doh_error(
+        &DnsError::Tls {
+            kind: DnsTlsKind::PeerAlert(40),
+            message: "alert".to_owned(),
+        },
+        ConnReuse::Reused,
+    ));
+
+    // 2. Live H2 error classification through `send_doh_h2_request` and `classify_h2_error`:
+    //    a) Post-header body error with zero body bytes received must be Terminal (not Retryable).
+    //    b) Socket ConnectionReset under H2ConnState::Open must Evict and Retry (Reused) before headers.
+    //    c) Socket InvalidData / TimedOut under H2ConnState::Open must Evict and NOT Retry (Terminal).
+    FakeRuntime::enter(|rt| {
+        let endpoint = parse_doh_endpoint_url("https://dns.test/dns-query").unwrap();
+
+        // 2a. Post-header empty-body reset -> Terminal (server already sent 200 OK headers
+        //     and flushed them to the client before sending RST_STREAM(REFUSED_STREAM) with
+        //     zero body bytes).
+        let (c_post, s_post) = MemoryDuplex::pair();
+        let send_reset_sig = Arc::new(ShutdownSignal::new());
+        let send_reset_srv = Arc::clone(&send_reset_sig);
+        FakeRuntime::spawn_send(async move {
+            let mut server = h2::server::handshake(TokioDuplex(s_post)).await.unwrap();
+            if let Some(Ok((_req, mut respond))) = server.accept().await {
+                let resp = http::Response::builder()
+                    .status(http::StatusCode::OK)
+                    .header(http::header::CONTENT_TYPE, "application/dns-message")
+                    .body(())
+                    .unwrap();
+                let mut send_stream = respond.send_response(resp, false).unwrap();
+                // Drive the h2 connection so HEADERS flush onto the duplex before resetting.
+                let sub = ShutdownSubscription::new(send_reset_srv);
+                std::future::poll_fn(|cx| {
+                    let _ = server.poll_accept(cx);
+                    if sub.poll_triggered(cx) {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                })
+                .await;
+                send_stream.send_reset(h2::Reason::REFUSED_STREAM);
+            }
+            // Drive the h2 server connection so RST_STREAM flushes to the peer.
+            let _ = server.accept().await;
+        });
+        let shutdown = Arc::new(ShutdownSignal::new());
+        let (handle, driver) = rt
+            .block_on(handshake_pooled_h2::<_, _, FakeDnsTransport, _>(
+                c_post,
+                FakeHyperExec,
+                Duration::from_secs(30),
+                Arc::clone(&shutdown),
+                |_| {},
+            ))
+            .unwrap();
+        FakeRuntime::spawn_send(driver);
+        let post_outcome = Arc::new(Mutex::new(None));
+        let post_outcome_bg = Arc::clone(&post_outcome);
+        let endpoint_bg = endpoint.clone();
+        FakeRuntime::spawn_send(async move {
+            let res = send_doh_h2_request::<FakeDnsTransport>(
+                &handle,
+                &endpoint_bg,
+                &make_query_packet(0x7101, 1),
+                ConnReuse::Reused,
+            )
+            .await;
+            *post_outcome_bg.lock() = Some(res);
+        });
+        // Flush request + 200 OK HEADERS so client parks in `AfterHeaders` body read.
+        rt.run_until_stalled();
+        assert!(
+            post_outcome.lock().is_none(),
+            "client should be awaiting body frames after receiving 200 OK headers"
+        );
+        send_reset_sig.trigger();
+        rt.run_until_stalled();
+        match post_outcome
+            .lock()
+            .take()
+            .expect("client should complete after RST_STREAM")
+        {
+            DohSendOutcome::Failed { retry, .. } => {
+                assert_eq!(
+                    retry,
+                    RetryDisposition::Terminal,
+                    "post-header body reset with empty wire must never retry"
+                );
+            }
+            other => panic!("expected post-header reset failure, got {other:?}"),
+        }
+        shutdown.trigger();
+        rt.run_until_stalled();
+
+        // 2b & 2c. Direct classify_h2_error under H2ConnState::Open with real hyper::Error
+        //          wrapping ConnectionReset vs InvalidData vs TimedOut.
+        for (io_kind, expected_retry) in [
+            (io::ErrorKind::ConnectionReset, RetryDisposition::Retryable),
+            (io::ErrorKind::InvalidData, RetryDisposition::Terminal),
+            (io::ErrorKind::TimedOut, RetryDisposition::Terminal),
+        ] {
+            let (c_io, s_io) = MemoryDuplex::pair();
+            let s_io_ctrl = s_io.clone();
+            FakeRuntime::spawn_send(async move {
+                let mut server = h2::server::handshake(TokioDuplex(s_io)).await.unwrap();
+                if let Some(Ok((_req, _respond))) = server.accept().await {
+                    // Inject a read error on the client's rx pipe (`s_io.tx`) while the
+                    // client request is in-flight waiting for response headers.
+                    s_io_ctrl.inject_read_error(io_kind);
+                }
+            });
+            let (mut sender, conn) = rt
+                .block_on(
+                    hyper::client::conn::http2::Builder::new(FakeHyperExec)
+                        .handshake::<_, http_body_util::Full<bytes::Bytes>>(c_io),
+                )
+                .unwrap();
+            FakeRuntime::spawn_send(async move {
+                let _ = conn.await;
+            });
+            let req = crate::dns::driver::doh::build_doh_request(
+                &endpoint,
+                crate::dns::driver::tls::DohHttpVersion::Http2,
+                &make_query_packet(0x7102, 2),
+            )
+            .unwrap();
+            let hyper_err = rt.block_on(sender.send_request(req)).unwrap_err();
+            let disp = classify_h2_error(
+                &hyper_err,
+                H2ConnState::Open,
+                ConnReuse::Reused,
+                DohRequestPhase::BeforeHeaders,
+            );
+            assert_eq!(
+                disp.conn,
+                H2ConnAction::Evict,
+                "fatal H2 io error ({io_kind:?}) under Open race must evict"
+            );
+            assert_eq!(
+                disp.retry, expected_retry,
+                "unexpected retry disposition for H2 io error ({io_kind:?}): {hyper_err:?}"
+            );
+        }
+    });
 }

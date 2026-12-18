@@ -37,6 +37,7 @@ use super::H2ConnAction;
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
 use super::sync::{ShutdownSignal, ShutdownSubscription, next_pool_id};
 use super::{ConnReuse, RetryDisposition};
+use crate::dns::DnsError;
 use crate::dns::config::ValidatedDohEndpoint;
 use crate::dns::doh_response::DohExchangeReply;
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
@@ -49,12 +50,13 @@ use crate::dns::driver::doh::{
     collect_doh_response_body, drive_connection_step, map_hyper_error,
 };
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
-use crate::dns::driver::doh::{MAX_CONSECUTIVE_DOH_BODY_FRAMES, has_io_error_source};
+use crate::dns::driver::doh::{
+    MAX_CONSECUTIVE_DOH_BODY_FRAMES, find_h2_error_source, find_io_error_source,
+};
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
 use crate::dns::driver::engine::SleepUntil;
 use crate::dns::driver::tls::DohHttpVersion;
 use crate::dns::driver::transport::{DnsTransport, InlineH2Executor};
-use crate::dns::machine::exchange::ExchangeTransportError;
 
 /// Multiplexed HTTP/2 connection flow-control window (1 MiB) so up to 16
 /// concurrent full-size DNS replies never stall on connection-level credit
@@ -86,7 +88,7 @@ impl DohServerKey {
 pub(super) enum DohSendOutcome<T> {
     Reply(T),
     Failed {
-        error: ExchangeTransportError,
+        error: DnsError,
         retry: RetryDisposition,
         #[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
         h2_conn: H2ConnAction,
@@ -94,7 +96,7 @@ pub(super) enum DohSendOutcome<T> {
 }
 
 impl<T> DohSendOutcome<T> {
-    fn failed(error: ExchangeTransportError, retry: RetryDisposition) -> Self {
+    fn failed(error: DnsError, retry: RetryDisposition) -> Self {
         Self::Failed {
             error,
             retry,
@@ -104,11 +106,7 @@ impl<T> DohSendOutcome<T> {
     }
 
     #[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
-    fn failed_h2(
-        error: ExchangeTransportError,
-        retry: RetryDisposition,
-        h2_conn: H2ConnAction,
-    ) -> Self {
+    fn failed_h2(error: DnsError, retry: RetryDisposition, h2_conn: H2ConnAction) -> Self {
         Self::Failed {
             error,
             retry,
@@ -221,7 +219,7 @@ pub(super) async fn handshake_pooled_h2<S, E, T, Evict>(
     idle_timeout: Duration,
     shutdown: Arc<ShutdownSignal>,
     on_evict: Evict,
-) -> Result<(PooledH2Handle, impl Future<Output = ()> + 'static), ExchangeTransportError>
+) -> Result<(PooledH2Handle, impl Future<Output = ()> + 'static), DnsError>
 where
     S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
     E: hyper::rt::bounds::Http2ClientConnExec<Full<Bytes>, S> + Clone + Unpin + 'static,
@@ -388,95 +386,119 @@ where
     }
 }
 
-/// Extract an underlying `h2::Error` from a `hyper::Error` source chain, if any.
-#[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
-fn h2_error<'a>(err: &'a (dyn std::error::Error + 'static)) -> Option<&'a h2::Error> {
-    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
-    while let Some(source) = cur {
-        if let Some(h2_err) = source.downcast_ref::<h2::Error>() {
-            return Some(h2_err);
-        }
-        cur = source.source();
-    }
-    None
-}
-
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum H2ConnState {
+pub(super) enum H2ConnState {
     Open,
     Closed,
 }
 
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ResponseBodyState {
-    Empty,
-    Partial,
+pub(super) enum DohRequestPhase {
+    BeforeHeaders,
+    AfterHeaders,
 }
 
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct H2ErrorDisposition {
-    retry: RetryDisposition,
-    conn: H2ConnAction,
+pub(super) struct H2ErrorDisposition {
+    pub(super) retry: RetryDisposition,
+    pub(super) conn: H2ConnAction,
 }
 
 /// Classify whether a `hyper::Error` from a pooled HTTP/2 DoH request should
 /// evict the shared H2 connection and/or allow a transparent one-shot retry.
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
-fn classify_h2_error(
+pub(super) fn classify_h2_error(
     err: &hyper::Error,
     conn_state: H2ConnState,
     reuse: ConnReuse,
-    body_state: ResponseBodyState,
+    phase: DohRequestPhase,
 ) -> H2ErrorDisposition {
     let conn_action = match conn_state {
         H2ConnState::Closed => H2ConnAction::Evict,
         H2ConnState::Open => H2ConnAction::Keep,
     };
-    let retry_if_empty = match body_state {
-        ResponseBodyState::Empty => RetryDisposition::Retryable,
-        ResponseBodyState::Partial => RetryDisposition::Terminal,
+    let retry_before_headers = match phase {
+        DohRequestPhase::BeforeHeaders => RetryDisposition::Retryable,
+        DohRequestPhase::AfterHeaders => RetryDisposition::Terminal,
     };
 
-    if let Some(h2_err) = h2_error(err) {
+    if let Some(h2_err) = find_h2_error_source(err) {
         if h2_err.is_go_away() {
-            // RFC 9113 §6.8: peer sent GOAWAY; retire this connection
-            // immediately and retry safely on a fresh connection when no
-            // response bytes were consumed yet.
+            // RFC 9113 §6.8: only remote peer GOAWAY guarantees unprocessed
+            // streams; library-initiated GOAWAY indicates a peer HTTP/2
+            // protocol violation and must never be retried.
             return H2ErrorDisposition {
-                retry: retry_if_empty,
+                retry: if h2_err.is_remote() {
+                    retry_before_headers
+                } else {
+                    RetryDisposition::Terminal
+                },
                 conn: H2ConnAction::Evict,
             };
         }
-        if h2_err.reason() == Some(h2::Reason::REFUSED_STREAM) {
-            // RFC 9113 §8.7: REFUSED_STREAM guarantees zero server processing.
+        if h2_err.is_reset() {
+            // RFC 9113 §8.7: only remote REFUSED_STREAM guarantees zero server
+            // processing; other single-stream resets stay Terminal while
+            // keeping the parent multiplexed connection healthy.
+            let retry = if h2_err.is_remote() && h2_err.reason() == Some(h2::Reason::REFUSED_STREAM)
+            {
+                retry_before_headers
+            } else {
+                RetryDisposition::Terminal
+            };
             return H2ErrorDisposition {
-                retry: retry_if_empty,
+                retry,
                 conn: conn_action,
             };
         }
-        if h2_err.is_reset() {
-            // Single-stream RST_STREAM (other than REFUSED_STREAM): keep the
-            // parent multiplexed connection healthy for sibling streams.
+        if h2_err.reason().is_some() {
+            // Bare `h2::Error::from(reason)` (`Kind::Reason`) arises on fatal
+            // H2 client readiness errors; evict the connection and only retry
+            // non-library REFUSED_STREAM before headers.
+            let retry =
+                if !h2_err.is_library() && h2_err.reason() == Some(h2::Reason::REFUSED_STREAM) {
+                    retry_before_headers
+                } else {
+                    RetryDisposition::Terminal
+                };
             return H2ErrorDisposition {
-                retry: RetryDisposition::Terminal,
-                conn: conn_action,
+                retry,
+                conn: H2ConnAction::Evict,
             };
         }
     }
-    let is_close_or_transport = err.is_closed()
+
+    let io_source = find_io_error_source(err);
+    let is_non_parse_transport = !err.is_parse() && !err.is_user();
+    let is_close_or_transport = match io_source {
+        Some(io_err) => {
+            crate::dns::driver::tls::classify_rustls_in_io(io_err).is_none()
+                && super::is_retryable_reused_io_kind(io_err.kind())
+        }
+        None => {
+            err.is_closed()
+                || err.is_canceled()
+                || err.is_incomplete_message()
+                || err.is_shutdown()
+                || is_non_parse_transport
+        }
+    };
+    let conn = if conn_state == H2ConnState::Closed
+        || err.is_closed()
+        || err.is_shutdown()
         || err.is_canceled()
         || err.is_incomplete_message()
-        || err.is_shutdown()
-        || has_io_error_source(err);
-    let conn = if conn_state == H2ConnState::Closed || err.is_closed() || err.is_shutdown() {
+        || io_source.is_some()
+        || is_non_parse_transport
+    {
         H2ConnAction::Evict
     } else {
         H2ConnAction::Keep
     };
-    let retry = if body_state == ResponseBodyState::Empty
+    let retry = if phase == DohRequestPhase::BeforeHeaders
         && conn == H2ConnAction::Evict
         && is_close_or_transport
         && reuse == ConnReuse::Reused
@@ -511,11 +533,17 @@ pub(super) async fn send_doh_h2_request<T: DnsTransport>(
     let mut sender = handle.sender.clone();
 
     if let Err(err) = sender.ready().await {
-        let retry = match reuse {
-            ConnReuse::Reused => RetryDisposition::Retryable,
-            ConnReuse::Fresh => RetryDisposition::Terminal,
-        };
-        return DohSendOutcome::failed_h2(map_hyper_error(err), retry, H2ConnAction::Evict);
+        let disposition = classify_h2_error(
+            &err,
+            H2ConnState::Closed,
+            reuse,
+            DohRequestPhase::BeforeHeaders,
+        );
+        return DohSendOutcome::failed_h2(
+            map_hyper_error(err),
+            disposition.retry,
+            H2ConnAction::Evict,
+        );
     }
 
     let response = match sender.send_request(request).await {
@@ -526,7 +554,8 @@ pub(super) async fn send_doh_h2_request<T: DnsTransport>(
             } else {
                 H2ConnState::Open
             };
-            let disposition = classify_h2_error(&err, conn_state, reuse, ResponseBodyState::Empty);
+            let disposition =
+                classify_h2_error(&err, conn_state, reuse, DohRequestPhase::BeforeHeaders);
             return DohSendOutcome::failed_h2(
                 map_hyper_error(err),
                 disposition.retry,
@@ -562,12 +591,10 @@ pub(super) async fn send_doh_h2_request<T: DnsTransport>(
                 } else {
                     H2ConnState::Open
                 };
-                let body_state = if wire.is_empty() {
-                    ResponseBodyState::Empty
-                } else {
-                    ResponseBodyState::Partial
-                };
-                let disposition = classify_h2_error(&err, conn_state, reuse, body_state);
+                // Response headers (`200 OK`) were already received, so the
+                // server processed the request; classify solely for eviction.
+                let disposition =
+                    classify_h2_error(&err, conn_state, reuse, DohRequestPhase::AfterHeaders);
                 return DohSendOutcome::failed_h2(
                     map_hyper_error(err),
                     disposition.retry,
@@ -626,7 +653,7 @@ where
 pub(super) async fn handshake_h1_conn<S>(
     tls_stream: S,
     now: Instant,
-) -> Result<IdleH1Conn<S>, ExchangeTransportError>
+) -> Result<IdleH1Conn<S>, DnsError>
 where
     S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
 {
@@ -682,10 +709,15 @@ where
         })
         .await;
         if conn_state.done || !h1.sender.is_ready() {
-            return DohSendOutcome::failed(
-                probe_err.unwrap_or(ExchangeTransportError::UnexpectedEof),
-                RetryDisposition::Retryable,
-            );
+            let retry = if probe_err
+                .as_ref()
+                .is_none_or(|err| is_retryable_doh_error(err, reuse))
+            {
+                RetryDisposition::Retryable
+            } else {
+                RetryDisposition::Terminal
+            };
+            return DohSendOutcome::failed(probe_err.unwrap_or(DnsError::UnexpectedEof), retry);
         }
     }
 
@@ -707,11 +739,7 @@ where
     {
         Ok(response) => response,
         Err(error) => {
-            let retry = if reuse == ConnReuse::Reused
-                && matches!(
-                    error,
-                    ExchangeTransportError::UnexpectedEof | ExchangeTransportError::Io { .. }
-                ) {
+            let retry = if is_retryable_doh_error(&error, reuse) {
                 RetryDisposition::Retryable
             } else {
                 RetryDisposition::Terminal
@@ -838,7 +866,7 @@ where
 pub(super) async fn handshake_inline_h2<S, E>(
     tls_stream: S,
     now: Instant,
-) -> Result<IdleInlineH2Conn<S, E>, ExchangeTransportError>
+) -> Result<IdleInlineH2Conn<S, E>, DnsError>
 where
     S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
     E: InlineH2Executor<S>,
@@ -899,11 +927,7 @@ where
     {
         Ok(response) => response,
         Err(error) => {
-            let retry = if reuse == ConnReuse::Reused
-                && matches!(
-                    error,
-                    ExchangeTransportError::UnexpectedEof | ExchangeTransportError::Io { .. }
-                ) {
+            let retry = if is_retryable_doh_error(&error, reuse) {
                 RetryDisposition::Retryable
             } else {
                 RetryDisposition::Terminal
@@ -933,4 +957,28 @@ where
     };
 
     DohSendOutcome::Reply((reply, keep))
+}
+
+pub(super) fn is_retryable_doh_error(error: &DnsError, reuse: ConnReuse) -> bool {
+    match error {
+        // RFC 9113 §§6.8 & 8.7: remote peer GOAWAY and REFUSED_STREAM guarantee
+        // the server did not process the stream, even on a freshly dialed conn.
+        DnsError::Http {
+            kind: crate::dns::DnsHttpKind::GoAway { .. },
+            ..
+        } => true,
+        DnsError::Http {
+            kind: crate::dns::DnsHttpKind::StreamReset { reason: Some(code) },
+            ..
+        } if *code == u32::from(h2::Reason::REFUSED_STREAM) => true,
+        DnsError::UnexpectedEof => reuse == ConnReuse::Reused,
+        DnsError::Io { kind, .. } => {
+            reuse == ConnReuse::Reused && super::is_retryable_reused_io_kind(*kind)
+        }
+        DnsError::Http {
+            kind: crate::dns::DnsHttpKind::Canceled | crate::dns::DnsHttpKind::Transport,
+            ..
+        } => reuse == ConnReuse::Reused,
+        _ => false,
+    }
 }

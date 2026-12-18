@@ -2,7 +2,6 @@
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-use super::error::WireError;
 use super::framing::{TCP_LENGTH_PREFIX_LEN, TcpFrameDecode, decode_tcp_frame, encode_tcp_frame};
 use super::header::{HEADER_LEN, Opcode, decode_header};
 use super::message::{
@@ -14,7 +13,8 @@ use super::record::{
     DnsClass, EdnsOption, OptRecord, Question, Rdata, Record, RecordType, SoaRecord, WireMode,
     effective_ttl,
 };
-use super::validate::{ResponseMismatch, negative_ttl, validate_response_matches_query};
+use super::validate::{negative_ttl, validate_response_matches_query};
+use crate::dns::{DnsError, DnsResponseMismatchKind, DnsWireKind};
 
 /// Structured fuzz input for DNS wire round-trip and invariant checks.
 #[derive(Clone, Debug)]
@@ -317,7 +317,9 @@ pub fn check_structured_roundtrip(input: StructuredWireInput) -> Result<(), Stri
     flipped_id.header.id = flipped_id.header.id.wrapping_add(1);
     if !matches!(
         validate_response_matches_query(&query, &flipped_id),
-        Err(ResponseMismatch::IdMismatch { .. })
+        Err(DnsError::ResponseMismatch(
+            DnsResponseMismatchKind::IdMismatch { .. },
+        ))
     ) {
         return Err("ID mismatch was not rejected".to_owned());
     }
@@ -326,7 +328,9 @@ pub fn check_structured_roundtrip(input: StructuredWireInput) -> Result<(), Stri
     flipped_opcode.header.opcode = Opcode::Status;
     if !matches!(
         validate_response_matches_query(&query, &flipped_opcode),
-        Err(ResponseMismatch::OpcodeMismatch { .. })
+        Err(DnsError::ResponseMismatch(
+            DnsResponseMismatchKind::OpcodeMismatch { .. },
+        ))
     ) {
         return Err("Opcode mismatch was not rejected".to_owned());
     }
@@ -341,7 +345,9 @@ pub fn check_structured_roundtrip(input: StructuredWireInput) -> Result<(), Stri
         let mut bad_case = dec_comp.clone();
         bad_case.questions[0].qname = flipped_case_name;
         if validate_response_matches_query(&query, &bad_case)
-            != Err(ResponseMismatch::QnameCaseMismatch)
+            != Err(DnsError::ResponseMismatch(
+                DnsResponseMismatchKind::QnameCaseMismatch,
+            ))
         {
             return Err("0x20 case mismatch was not distinguished".to_owned());
         }
@@ -379,7 +385,7 @@ fn verify_decoded_message(msg: &Message, mode: WireMode) -> Result<(), String> {
             encode_message(msg, mode)
         };
         match encoded {
-            Err(WireError::MessageTooLarge { .. }) => continue,
+            Err(DnsError::Wire(DnsWireKind::MessageTooLarge { .. })) => continue,
             Err(err) => {
                 return Err(format!(
                     "re-encoding decoded message (compress={compress}, mode={mode:?}) failed: {err}"

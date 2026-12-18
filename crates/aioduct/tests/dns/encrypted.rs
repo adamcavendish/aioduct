@@ -410,12 +410,13 @@ macro_rules! dot_contract_mod {
                         .await
                         .unwrap_err();
                     assert!(
-                        !matches!(err, AioductError::Timeout),
+                        !err.is_timeout(),
                         "untrusted CA must fail immediately on TLS error, got {err:?}"
                     );
-                    assert!(
-                        err.to_string().contains("handshake"),
-                        "expected TLS handshake failure details, got {err}"
+                    assert_eq!(
+                        err.dns().and_then(aioduct::DnsError::tls_kind),
+                        Some(aioduct::DnsTlsKind::Certificate),
+                        "expected TLS certificate error for untrusted CA, got {err:?}"
                     );
                     assert_dot_no_cleartext_oracle(
                         server.accepted_connections(),
@@ -444,12 +445,13 @@ macro_rules! dot_contract_mod {
                         .await
                         .unwrap_err();
                     assert!(
-                        !matches!(wrong_sni_err, AioductError::Timeout),
+                        !wrong_sni_err.is_timeout(),
                         "wrong SNI must fail immediately on TLS verification, got {wrong_sni_err:?}"
                     );
-                    assert!(
-                        wrong_sni_err.to_string().contains("handshake"),
-                        "expected TLS handshake error for wrong SNI, got {wrong_sni_err}"
+                    assert_eq!(
+                        wrong_sni_err.dns().and_then(aioduct::DnsError::tls_kind),
+                        Some(aioduct::DnsTlsKind::Certificate),
+                        "expected TLS certificate error for wrong SNI, got {wrong_sni_err:?}"
                     );
                     assert_eq!(server.queries().len(), 0);
                     assert_eq!(server.cleartext_connections(), 0);
@@ -475,14 +477,13 @@ macro_rules! dot_contract_mod {
                         .await
                         .unwrap_err();
                     assert!(
-                        !matches!(wrong_alpn_err, AioductError::Timeout),
+                        !wrong_alpn_err.is_timeout(),
                         "wrong ALPN must fail immediately, got {wrong_alpn_err:?}"
                     );
-                    let wrong_alpn_msg = wrong_alpn_err.to_string();
-                    assert!(
-                        wrong_alpn_msg.contains("NoApplicationProtocol")
-                            || (wrong_alpn_msg.contains("ALPN") && wrong_alpn_msg.contains("h2")),
-                        "expected ALPN rejection (`NoApplicationProtocol` or `ALPN`/`h2`), got {wrong_alpn_msg}"
+                    assert_eq!(
+                        wrong_alpn_err.dns().and_then(aioduct::DnsError::tls_kind),
+                        Some(aioduct::DnsTlsKind::AlpnMismatch),
+                        "expected ALPN mismatch error, got {wrong_alpn_err:?}"
                     );
                     assert_eq!(wrong_alpn.queries().len(), 0);
 
@@ -557,7 +558,7 @@ macro_rules! dot_contract_mod {
                     .await
                     .unwrap_err();
                     assert!(
-                        !matches!(zero_err, AioductError::Timeout),
+                        !zero_err.is_timeout(),
                         "zero-length DoT frame must fail immediately, got {zero_err:?}"
                     );
                     assert!(
@@ -587,7 +588,7 @@ macro_rules! dot_contract_mod {
                     .await
                     .unwrap_err();
                     assert!(
-                        !matches!(eof_err, AioductError::Timeout),
+                        !eof_err.is_timeout(),
                         "mid-frame DoT EOF must fail immediately, got {eof_err:?}"
                     );
                     assert!(
@@ -643,7 +644,12 @@ macro_rules! dot_contract_mod {
                     .drive::<$runtime>()
                     .await
                     .unwrap_err();
-                    assert!(matches!(reply_err, AioductError::Timeout));
+                    assert!(matches!(
+                        reply_err,
+                        AioductError::Dns(aioduct::DnsError::TimedOut)
+                    ));
+                    assert!(reply_err.is_timeout());
+                    assert!(reply_err.is_dns());
                     assert!(reply_start.elapsed() < Duration::from_secs(5));
                     assert!(
                         stalled_reply.queries().len() > reply_queries_before,
@@ -1257,12 +1263,13 @@ macro_rules! doh_contract_mod {
                         .await
                         .unwrap_err();
                     assert!(
-                        !matches!(err, AioductError::Timeout),
+                        !err.is_timeout(),
                         "untrusted CA must fail immediately on TLS error, got {err:?}"
                     );
-                    assert!(
-                        err.to_string().contains("handshake"),
-                        "expected TLS handshake failure details, got {err}"
+                    assert_eq!(
+                        err.dns().and_then(aioduct::DnsError::tls_kind),
+                        Some(aioduct::DnsTlsKind::Certificate),
+                        "expected TLS certificate error for untrusted CA, got {err:?}"
                     );
                     assert!(server.accepted_connections() >= 1);
                     assert_eq!(server.cleartext_connections(), 0);
@@ -1290,12 +1297,13 @@ macro_rules! doh_contract_mod {
                         .await
                         .unwrap_err();
                     assert!(
-                        !matches!(wrong_sni_err, AioductError::Timeout),
+                        !wrong_sni_err.is_timeout(),
                         "wrong SNI must fail immediately on TLS verification, got {wrong_sni_err:?}"
                     );
-                    assert!(
-                        wrong_sni_err.to_string().contains("handshake"),
-                        "expected TLS handshake error for wrong SNI, got {wrong_sni_err}"
+                    assert_eq!(
+                        wrong_sni_err.dns().and_then(aioduct::DnsError::tls_kind),
+                        Some(aioduct::DnsTlsKind::Certificate),
+                        "expected TLS certificate error for wrong SNI, got {wrong_sni_err:?}"
                     );
                     assert!(server.requests().is_empty());
 
@@ -1321,14 +1329,13 @@ macro_rules! doh_contract_mod {
                         .await
                         .unwrap_err();
                     assert!(
-                        !matches!(bad_alpn_err, AioductError::Timeout),
+                        !bad_alpn_err.is_timeout(),
                         "wrong DoH ALPN must fail immediately, got {bad_alpn_err:?}"
                     );
-                    let bad_alpn_msg = bad_alpn_err.to_string();
-                    assert!(
-                        bad_alpn_msg.contains("NoApplicationProtocol")
-                            || (bad_alpn_msg.contains("ALPN") && bad_alpn_msg.contains("dot")),
-                        "expected ALPN rejection (`NoApplicationProtocol` or `ALPN`/`dot`), got {bad_alpn_msg}"
+                    assert_eq!(
+                        bad_alpn_err.dns().and_then(aioduct::DnsError::tls_kind),
+                        Some(aioduct::DnsTlsKind::AlpnMismatch),
+                        "expected ALPN mismatch error, got {bad_alpn_err:?}"
                     );
                     assert!(wrong_alpn.requests().is_empty());
 
@@ -1354,7 +1361,7 @@ macro_rules! doh_contract_mod {
                         .await
                         .unwrap_err();
                     assert!(
-                        !matches!(redir_err, AioductError::Timeout),
+                        !redir_err.is_timeout(),
                         "302 redirect must fail immediately, got {redir_err:?}"
                     );
                     assert!(
@@ -1461,7 +1468,7 @@ macro_rules! doh_contract_mod {
                             .await
                             .unwrap_err();
                         assert!(
-                            !matches!(err, AioductError::Timeout),
+                            !err.is_timeout(),
                             "DoH hardening case {host} must fail immediately, got {err:?}"
                         );
                         assert!(
@@ -1480,7 +1487,7 @@ macro_rules! doh_contract_mod {
                         .await
                         .unwrap_err();
                     assert!(
-                        !matches!(h2_stream_err, AioductError::Timeout),
+                        !h2_stream_err.is_timeout(),
                         "oversized H2 stream must fail immediately, got {h2_stream_err:?}"
                     );
                     assert!(
@@ -1966,7 +1973,7 @@ macro_rules! doh_contract_mod {
                         .await
                         .unwrap_err();
                     assert!(
-                        !matches!(rst_err, AioductError::Timeout),
+                        !rst_err.is_timeout(),
                         "single-stream RST_STREAM must fail immediately, got {rst_err:?}"
                     );
 
