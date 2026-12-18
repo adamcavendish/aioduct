@@ -38,7 +38,7 @@ use crate::error::AioductError;
 use crate::message_signatures::{MessageSignatureHeaders, PreparedAutomaticMessageSignature};
 use crate::mode::{ExecutionMode, SendMode};
 use crate::observer::{ResponseDisposition, ResponseSource};
-use crate::pool::{ProtocolHint, RejectedAlias};
+use crate::pool::{ProtocolHint, RejectedAlias, RetryPeers};
 use crate::redirect::RedirectPolicy;
 use crate::response::{Response, ResponseBody};
 
@@ -114,6 +114,7 @@ pub(crate) struct ExecuteInput<'a, M: ExecutionMode = SendMode> {
     pub(crate) automatic_content_digest: bool,
     pub(crate) original_fragment: Option<String>,
     pub(crate) finalized_request: Option<&'a Mutex<FinalizedRequestState>>,
+    pub(crate) retry_peers: Option<&'a mut RetryPeers>,
 }
 
 /// A finalized single-hop dispatch prepared by [`ExecuteMachine`].
@@ -274,6 +275,7 @@ pub(super) struct ExecuteMachine<'a, B, M: ExecutionMode = SendMode> {
     automatic_content_digest: bool,
     original_fragment: Option<String>,
     finalized_request: Option<&'a Mutex<FinalizedRequestState>>,
+    retry_peers: Option<&'a mut RetryPeers>,
     site_for_cookies: Option<Box<str>>,
     current_uri: Uri,
     current_method: Method,
@@ -311,6 +313,7 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
             automatic_content_digest,
             mut original_fragment,
             finalized_request,
+            retry_peers,
         } = input;
 
         let (
@@ -444,6 +447,7 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
             automatic_content_digest,
             original_fragment,
             finalized_request,
+            retry_peers: retry_peers.filter(|_| core.client_side_load_balancing),
             site_for_cookies,
             current_uri,
             current_method,
@@ -463,8 +467,12 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
         }
     }
 
-    /// Current hop's effective URI for transport dispatch.
-    #[inline]
+    /// Only a configured replay of the finalized hop inherits its history.
+    pub(super) fn dispatch_target(&mut self) -> (&Uri, Option<&mut RetryPeers>) {
+        (&self.current_uri, self.retry_peers.as_deref_mut())
+    }
+
+    #[cfg(test)]
     pub(super) fn current_uri(&self) -> &Uri {
         &self.current_uri
     }
@@ -585,6 +593,11 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
                 self.force_addr =
                     self.core
                         .redirected_force_addr(&self.current_uri, &next_uri, self.force_addr);
+                // A redirect selects a new target, even if the two origins
+                // happen to resolve to the same address and generation.
+                if let Some(peers) = self.retry_peers.as_deref_mut() {
+                    *peers = RetryPeers::default();
+                }
                 self.current_uri = next_uri;
                 self.current_method = next_method;
                 self.current_body = next_body.map(RequestBody::Buffered);

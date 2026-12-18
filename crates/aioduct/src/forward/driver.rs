@@ -151,6 +151,7 @@ where
                     sign_final_request,
                     body_replayability,
                     attempt_observer.as_ref(),
+                    None,
                 )
                 .await;
             if let (Err(error), Some(observer)) = (&execution, &attempt_observer) {
@@ -320,6 +321,7 @@ where
                 sign_final_request,
                 body_replayability,
                 attempt_observer.as_ref(),
+                None,
             ));
             let execution = match &first_byte {
                 Some(clock) => race_deadline(dispatch.as_mut(), clock.expired::<R>())

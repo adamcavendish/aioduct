@@ -116,6 +116,7 @@ fn base_input<'a>(method: Method, uri: &str) -> ExecuteInput<'a> {
         automatic_content_digest: false,
         original_fragment: None,
         finalized_request: None,
+        retry_peers: None,
     }
 }
 

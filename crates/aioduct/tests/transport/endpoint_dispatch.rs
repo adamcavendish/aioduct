@@ -18,6 +18,7 @@ use http_body_util::StreamBody;
 use hyper::body::Frame;
 use smol::channel;
 
+mod configured_retry;
 #[cfg(all(feature = "tokio", feature = "http3", feature = "rustls"))]
 mod h3;
 #[cfg(all(

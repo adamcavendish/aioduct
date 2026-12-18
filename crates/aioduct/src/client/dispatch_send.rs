@@ -36,7 +36,7 @@ use crate::h3_transport::{
 };
 use crate::mode::SendMode;
 use crate::observer::{self, AttemptObserver, Observer};
-use crate::pool::{PoolKey, PooledConnection, ProtocolHint, TcpAdmission, TcpReuse};
+use crate::pool::{PoolKey, PooledConnection, ProtocolHint, RetryPeers, TcpAdmission, TcpReuse};
 use crate::response::Response;
 use crate::runtime::{ConnectorSend, RuntimePoll};
 use crate::timeout::{FirstByte, UploadProgress};
@@ -70,6 +70,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
         sign_stale_retries: bool,
         body_replayability: BodyReplayability,
         attempt_observer: Option<&AttemptObserver>,
+        retry_peers: Option<&mut RetryPeers>,
     ) -> Result<Response, AioductError> {
         HttpEngineCore::<BoxBodySend>::start_observed_attempt(&mut request, original_uri);
         request = observe_request_source(request, attempt_observer);
@@ -87,7 +88,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                 clock.expired::<R>().await;
             }
         });
-        let mut budget = StaleReplayBudget::default();
+        let mut budget = StaleReplayBudget::for_dispatch(retry_peers);
         loop {
             let outcome = {
                 let mut dispatch = pin!(self.dispatch_request(
@@ -207,7 +208,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
         sign_stale_retries: bool,
         body_replayability: BodyReplayability,
         attempt_observer: Option<&AttemptObserver>,
-        stale_replay_budget: &mut StaleReplayBudget,
+        stale_replay_budget: &mut StaleReplayBudget<'_>,
     ) -> Result<DispatchOutcome<BoxBodySend>, AioductError> {
         let fresh_connection_required = request
             .extensions()
@@ -633,6 +634,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                 recovery.guard_h3_opening(&mut request);
             }
             recovery.check()?;
+            stale_replay_budget.sending(&conn);
             let send_result = self
                 .try_send_on_pooled_connection_with_first_byte_timeout(
                     &mut conn,
@@ -936,6 +938,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                 let req_body_empty = request.body().is_end_stream();
                 observe_connection_acquired(&pooled, attempt_observer);
                 recovery.guard_h3_opening(&mut request);
+                stale_replay_budget.sending(&pooled);
                 let result = self
                     .try_send_on_pooled_connection_with_first_byte_timeout(
                         &mut pooled,
@@ -1359,6 +1362,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
         let req_body_empty = request.body().is_end_stream();
         observe_connection_acquired(&pooled, attempt_observer);
         recovery.check()?;
+        stale_replay_budget.sending(&pooled);
         let saved_request =
             capture_fresh_replay_head(&pooled, &request, stale_replay_budget, replay_policy);
         let result = self

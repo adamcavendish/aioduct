@@ -125,6 +125,21 @@ Once submitted, the usual method, body and budget rules apply.
 A resolver without endpoint discovery returns `Unsupported`. The default
 classifier stops there and `stale-if-error` cannot hide that error.
 
+### Endpoint selection on retry
+
+With [client-side load balancing](runtime.md#endpoint-discovery-and-client-side-load-balancing)
+enabled, a retry prefers an eligible address that has not served this
+request hop yet. For example, if A returns 503 with `Retry-After: 2` and
+the policy permits another attempt, the client waits two seconds before
+trying B. A 503 alone does not isolate A. If B has no available capacity
+and the pool cannot dial, the retry may still use A.
+
+The pool remembers the actual senders, including any used during
+[transport recovery](request_dispatch.md#endpoint-selection-during-transport-recovery).
+TCP and QUIC keep separate preferences. DNS withdrawal and re-addition give
+an address a new generation. A forced address stays pinned. Switching peers
+does not add attempts, override a classifier or relax body replay rules.
+
 ## Custom Classifier
 
 For policies the built-in rules do not cover, attach a classifier with
@@ -179,10 +194,10 @@ errors and timeout retries use the configured exponential backoff.
 
 ## Policy Boundaries
 
-Retries are scoped to the request builder that enabled the policy. A retryable
-final response after redirects causes the whole request operation to be tried
-again, including any redirect hops needed to reach the final target. Redirect
-limits and timeout limits still apply normally on every attempt.
+A configured retry replays the finalized request for the hop that failed.
+After a redirect this means the effective target and method of that hop.
+Following a new redirect clears the endpoint history. Independent requests
+on the same client never inherit it.
 
 Ordinary configured retries get a fresh `timeout()` per attempt, so backoff and
 later attempts can extend total time. A coalesced 421 recovery shares the deadline

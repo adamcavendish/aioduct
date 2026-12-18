@@ -109,22 +109,61 @@ impl TriedMembers {
     }
 }
 
-/// Soft preferences for one direct dispatch. The dispatch fixes the origin,
-/// but an advertised QUIC route can give way to TCP. The replay owner, FIFO
-/// ticket and dial race share a snapshot only after a managed send fails.
+/// Endpoint history for configured retries of the same finalized hop.
+/// Keep the most recent selection inline until a retry is actually approved.
+#[derive(Debug, Default)]
+pub(crate) struct RetryPeers {
+    previous: RecoveryPeers,
+    last: Option<(PoolMember, TransportKind)>,
+}
+
+impl RetryPeers {
+    pub(crate) fn previous(&self) -> RecoveryPeers {
+        self.previous.clone()
+    }
+
+    pub(crate) fn sending<B>(&mut self, conn: &PooledConnection<B>, prior: &mut RecoveryPeers) {
+        // Digest can send again within one configured attempt. Keep the
+        // challenge sender for later retries without steering authentication
+        // away from it. Transport recovery already recorded its sender.
+        if let Some(last) = self.last {
+            prior.insert(last);
+            self.previous = prior.clone();
+        }
+        self.last = peer(conn);
+    }
+
+    pub(crate) fn advance(&mut self) {
+        if let Some(peer) = self.last.take() {
+            self.previous.insert(peer);
+        }
+    }
+}
+
+fn peer<B>(conn: &PooledConnection<B>) -> Option<(PoolMember, TransportKind)> {
+    let member = conn.member?;
+    let transport = if conn.version() == Version::HTTP_3 {
+        TransportKind::Quic
+    } else {
+        TransportKind::Tcp
+    };
+    Some((member, transport))
+}
+
+/// Soft preferences for the same direct route. The replay owner, FIFO ticket
+/// and dial race share the history only when there is an earlier attempt.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RecoveryPeers(Option<Arc<[(PoolMember, TransportKind)]>>);
 
 impl RecoveryPeers {
     pub(crate) fn record<B>(&mut self, conn: &PooledConnection<B>) {
-        let Some(member) = conn.member else { return };
-        let transport = if conn.version() == Version::HTTP_3 {
-            TransportKind::Quic
-        } else {
-            TransportKind::Tcp
-        };
+        if let Some(peer) = peer(conn) {
+            self.insert(peer);
+        }
+    }
+
+    fn insert(&mut self, peer: (PoolMember, TransportKind)) {
         let previous = self.0.as_deref().unwrap_or_default();
-        let peer = (member, transport);
         if !previous.contains(&peer) {
             self.0 = Some(previous.iter().copied().chain([peer]).collect());
         }

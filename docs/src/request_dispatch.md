@@ -92,9 +92,11 @@ original connection. The pool still checks DNS membership, isolation and
 connection eligibility. An address removed and added again starts a new
 generation. TCP and QUIC track their choices separately.
 
-The preference ends with this transport recovery. It does not authorize
-another replay, change [configured retries](retry.md), or carry over to
-the next request. [Replay safety](#replay-safety)
+If [configured retries](retry.md#endpoint-selection-on-retry) allow a later
+attempt, the pool remembers the addresses used during transport recovery
+for that same request hop. A redirect or an independent request starts
+with no preference. Endpoint availability never grants permission to
+[replay a request](#replay-safety).
 
 ## One-Shot Bodies and Pooling
 

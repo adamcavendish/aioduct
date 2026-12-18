@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use http_body_util::Full;
+use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper::{Request, Response};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -66,13 +67,24 @@ pub async fn h1_server() -> (SocketAddr, ConnectionCounter) {
 
 pub async fn h1_server_with<F, Fut>(handler: F) -> (SocketAddr, ConnectionCounter)
 where
-    F: Fn(Request<hyper::body::Incoming>) -> Fut + Send + Clone + 'static,
+    F: Fn(Request<Incoming>) -> Fut + Send + Clone + 'static,
+    Fut: Future<Output = Result<Response<Full<Bytes>>, Infallible>> + Send,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    h1_server_on_listener(listener, handler).await
+}
+
+/// Serve HTTP/1.1 on a caller-selected loopback address.
+pub async fn h1_server_on_listener<F, Fut>(
+    listener: TcpListener,
+    handler: F,
+) -> (SocketAddr, ConnectionCounter)
+where
+    F: Fn(Request<Incoming>) -> Fut + Send + Clone + 'static,
     Fut: Future<Output = Result<Response<Full<Bytes>>, Infallible>> + Send,
 {
     let counter = ConnectionCounter::new();
     let counter2 = counter.clone();
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
 
     tokio::spawn(async move {

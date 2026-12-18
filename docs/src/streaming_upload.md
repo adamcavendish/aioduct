@@ -11,7 +11,10 @@ Internally, request bodies are represented as `RequestBody<M = SendMode>`, which
   - `StreamingBody::new(body)` boxes any `Send` `http_body::Body<Data = Bytes>` whose error converts into `AioductError` (including `Infallible`, `std::io::Error`, `hyper::Error`, and `AioductError`) for `SendMode` runtimes (`TokioClient`, `SmolClient`).
   - `StreamingBody::local(body)` boxes any thread-local (`!Send`) `http_body::Body<Data = Bytes>` for `LocalMode` runtimes (`CompioClient`). `CompioClient::body_stream` also accepts `StreamingBody<SendMode>` via `From` / `.into_local()`.
 
-Buffered bodies can be retried and redirected automatically. Streaming bodies are consumed on first use — retries and 307/308 redirects that preserve the body will send an empty body on subsequent attempts.
+Buffered bodies can be replayed when the [retry policy](retry.md) or a
+redirect permits it. A configured retry cannot resend a consumed streaming
+body. Following a 307 or 308 redirect that requires replaying a one-shot
+body returns `AioductError::Redirect`.
 
 Use `write_timeout()` to limit gaps in upload progress. On native HTTP/1.1
 and HTTP/2, a stalled body source or an engine that stops accepting body

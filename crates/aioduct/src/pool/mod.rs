@@ -16,7 +16,7 @@ pub(crate) use tcp_wait::{TcpAdmission, TcpFailover, TcpReuse};
 mod scheduler;
 pub(crate) use scheduler::{
     BalancedDial, Candidate, DialCandidates, DialObservation, MemberPublisher, PhysicalId,
-    RecoveryPeers,
+    RecoveryPeers, RetryPeers,
 };
 
 pub(crate) use connection::{ActiveStreamPermit, HttpConnection, PooledConnection};

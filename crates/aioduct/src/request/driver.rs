@@ -16,6 +16,7 @@ use crate::observer::{
     AttemptObserver, CleanupState, Observer, RequestAttemptCounter, RequestInfo,
     RequestObservationHandle, ResponseDisposition, RetryReason,
 };
+use crate::pool::RetryPeers;
 use crate::response::{Response, ResponseBody};
 use crate::retry::RetryConfig;
 use crate::runtime::time::DeadlineSleep;
@@ -222,6 +223,7 @@ impl<'a, R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> RequestBuilder<
                 automatic_content_digest: options.automatic_content_digest,
                 original_fragment: self.fragment,
                 finalized_request: None,
+                retry_peers: None,
             },
             options.write_timeout,
             counter.as_ref(),
@@ -255,6 +257,7 @@ impl<'a, R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> RequestBuilder<
     {
         let options = self.effective_options();
         let first_attempt = part_attempt.as_deref().copied().unwrap_or(0);
+        let mut peers = RetryPeers::default();
         let mut machine = RetryMachine::<M>::with_clock(
             R::now,
             &self.method,
@@ -289,6 +292,7 @@ impl<'a, R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> RequestBuilder<
                     automatic_content_digest: options.automatic_content_digest,
                     original_fragment: self.fragment.clone(),
                     finalized_request: Some(machine.finalized_request()),
+                    retry_peers: Some(&mut peers),
                 },
                 options.write_timeout,
                 counter.as_ref(),
@@ -306,6 +310,8 @@ impl<'a, R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> RequestBuilder<
             {
                 return final_result;
             }
+            // Only RetryMachine can authorize a new attempt.
+            peers.advance();
         }
     }
 }
