@@ -24,3 +24,8 @@ mod tokio_cases;
     any(feature = "tokio", feature = "smol", feature = "compio")
 ))]
 mod tower_candidates;
+#[cfg(all(
+    feature = "wasmtime",
+    any(feature = "tokio", feature = "smol", feature = "compio")
+))]
+mod wasmtime_host;
