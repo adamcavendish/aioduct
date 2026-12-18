@@ -18,6 +18,7 @@ use tokio_rustls::TlsAcceptor;
 
 use crate::ConnectionCounter;
 use crate::TokioExec;
+use crate::h1::ErasedH1Handler;
 
 pub struct TlsCert {
     pub cert_der: CertificateDer<'static>,
@@ -176,6 +177,12 @@ where
     F: Fn(Request<hyper::body::Incoming>) -> Fut + Send + Clone + 'static,
     Fut: Future<Output = Result<Response<Full<Bytes>>, Infallible>> + Send + 'static,
 {
+    tls_h2_server_erased(ErasedH1Handler::new(handler)).await
+}
+
+async fn tls_h2_server_erased(
+    handler: ErasedH1Handler,
+) -> (SocketAddr, CertificateDer<'static>, ConnectionCounter) {
     let cert = generate_self_signed(&["localhost"]);
     let counter = ConnectionCounter::new();
     let counter2 = counter.clone();
@@ -208,8 +215,7 @@ where
                         io,
                         service_fn(move |req| {
                             counter3.inc_requests();
-                            let handler = handler.clone();
-                            async move { handler(req).await }
+                            handler.call(req)
                         }),
                     )
                     .await;
@@ -228,8 +234,15 @@ where
     F: Fn(Request<hyper::body::Incoming>) -> Fut + Send + Clone + 'static,
     Fut: Future<Output = Result<Response<Full<Bytes>>, Infallible>> + Send + 'static,
 {
+    tls_server_erased(alpn, ErasedH1Handler::new(handler)).await
+}
+
+pub(crate) async fn tls_server_erased(
+    alpn: &[&[u8]],
+    handler: ErasedH1Handler,
+) -> (SocketAddr, CertificateDer<'static>, ConnectionCounter) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    tls_server_on_listener(listener, alpn, handler).await
+    tls_server_on_listener_erased(listener, alpn, handler).await
 }
 
 pub async fn tls_server_on_listener<F, Fut>(
@@ -241,6 +254,14 @@ where
     F: Fn(Request<hyper::body::Incoming>) -> Fut + Send + Clone + 'static,
     Fut: Future<Output = Result<Response<Full<Bytes>>, Infallible>> + Send + 'static,
 {
+    tls_server_on_listener_erased(listener, alpn, ErasedH1Handler::new(handler)).await
+}
+
+async fn tls_server_on_listener_erased(
+    listener: TcpListener,
+    alpn: &[&[u8]],
+    handler: ErasedH1Handler,
+) -> (SocketAddr, CertificateDer<'static>, ConnectionCounter) {
     let cert = generate_self_signed(&["localhost"]);
     let counter = ConnectionCounter::new();
     let counter2 = counter.clone();
@@ -274,8 +295,7 @@ where
                             io,
                             service_fn(move |req| {
                                 counter3.inc_requests();
-                                let handler = handler.clone();
-                                async move { handler(req).await }
+                                handler.call(req)
                             }),
                         )
                         .await;
@@ -285,8 +305,7 @@ where
                             io,
                             service_fn(move |req| {
                                 counter3.inc_requests();
-                                let handler = handler.clone();
-                                async move { handler(req).await }
+                                handler.call(req)
                             }),
                         )
                         .await;
