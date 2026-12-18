@@ -1581,6 +1581,171 @@ macro_rules! dns_contract_suite {
                     assert_future::<ResolvePlanFuture<$runtime>>();
                     assert_unpin::<EndpointPlanStream<$runtime>>();
                 }
+
+                #[test]
+                fn tcp_persistent_pipelining_out_of_order_reuse_and_close_after_one_recovery() {
+                    let aaaa_gate = ReplyGate::new();
+                    let aaaa_gate_bg = aaaa_gate.clone();
+                    let server = MockDnsServer::spawn(move |q| match (q.qname_lower.as_str(), q.qtype) {
+                        ("ooo.tcp.test.", TYPE_AAAA) => {
+                            MockReply::noerror(vec![MockRecord::Aaaa {
+                                name: "ooo.tcp.test.".to_owned(),
+                                ttl: 60,
+                                ip: "2001:db8::71".parse::<Ipv6Addr>().unwrap(),
+                            }])
+                            .with_gate(aaaa_gate_bg.clone())
+                        }
+                        ("ooo.tcp.test.", TYPE_A) => MockReply::noerror(vec![MockRecord::A {
+                            name: "ooo.tcp.test.".to_owned(),
+                            ttl: 60,
+                            ip: Ipv4Addr::new(192, 0, 2, 71),
+                        }]),
+                        ("hop1.tcp.test.", TYPE_A) => MockReply::noerror(vec![MockRecord::Cname {
+                            name: "hop1.tcp.test.".to_owned(),
+                            ttl: 60,
+                            target: "hop2.tcp.test.".to_owned(),
+                        }]),
+                        ("hop2.tcp.test.", TYPE_A) => MockReply::noerror(vec![MockRecord::A {
+                            name: "hop2.tcp.test.".to_owned(),
+                            ttl: 60,
+                            ip: Ipv4Addr::new(192, 0, 2, 72),
+                        }]),
+                        ("followup.tcp.test.", TYPE_A) => MockReply::noerror(vec![MockRecord::A {
+                            name: "followup.tcp.test.".to_owned(),
+                            ttl: 60,
+                            ip: Ipv4Addr::new(192, 0, 2, 73),
+                        }]),
+                        _ => MockReply::nxdomain_with_soa("tcp.test.", 30),
+                    });
+
+                    let resolver = DnsResolver::from_config(
+                        DnsConfig::from_name_servers([NameServer::tcp(server.addr()).unwrap()])
+                            .with_lookup_order([LookupSource::Dns])
+                            .with_timeout(Duration::from_secs(3))
+                            .with_attempts(1)
+                            .with_cache_max_entries(0),
+                    );
+
+                    $runtime::block_on(async {
+                        // 1. Out-of-order pipelined dual-stack discovery over 1 TCP connection.
+                        let mut stream = resolver
+                            .resolve_endpoints(endpoint_query("ooo.tcp.test."))
+                            .drive::<$runtime>();
+                        let first = stream.next().await.unwrap().unwrap();
+                        assert!(matches!(
+                            first.outcome,
+                            EndpointOutcome::Addresses(ref addrs)
+                                if addrs == &["192.0.2.71:8443".parse::<SocketAddr>().unwrap()]
+                        ));
+                        let wait_deadline = Instant::now() + Duration::from_secs(3);
+                        while server.query_count() < 2 && Instant::now() < wait_deadline {
+                            $runtime::sleep(Duration::from_millis(5)).await;
+                        }
+                        assert!(server.query_count() >= 2);
+                        aaaa_gate.open();
+                        let second = stream.next().await.unwrap().unwrap();
+                        assert!(matches!(
+                            second.outcome,
+                            EndpointOutcome::Addresses(ref addrs)
+                                if addrs == &["[2001:db8::71]:8443".parse::<SocketAddr>().unwrap()]
+                        ));
+                        assert!(stream.next().await.is_none());
+
+                        // 2. Two-hop split CNAME chain + follow-up reuse the exact same TCP conn.
+                        let hop = resolver
+                            .resolve(
+                                ResolveRequest::new("hop1.tcp.test.", 443)
+                                    .with_address_family(AddressFamily::Ipv4Only),
+                            )
+                            .drive::<$runtime>()
+                            .await
+                            .unwrap();
+                        assert_eq!(hop, vec!["192.0.2.72:443".parse::<SocketAddr>().unwrap()]);
+
+                        let followup = resolver
+                            .resolve(
+                                ResolveRequest::new("followup.tcp.test.", 443)
+                                    .with_address_family(AddressFamily::Ipv4Only),
+                            )
+                            .drive::<$runtime>()
+                            .await
+                            .unwrap();
+                        assert_eq!(
+                            followup,
+                            vec!["192.0.2.73:443".parse::<SocketAddr>().unwrap()]
+                        );
+                        assert_eq!(
+                            server.accepted_tcp_connections(),
+                            1,
+                            "dual-stack pipelining, split CNAME hops, and follow-up TCP queries must reuse 1 connection"
+                        );
+
+                        // 3. Legacy close-after-one-query TCP server (RFC 7766 §6.2.4) recovers
+                        //    transparently for concurrent dual-stack + follow-up lookups.
+                        //= references/rfc/rfc7766.txt#section-6.2.4
+                        //= type=test
+                        //# DNS clients SHOULD retry unanswered queries if the connection closes
+                        //# before receiving all outstanding responses.
+                        let one_shot = MockDnsServer::spawn_close_after_one(|q| {
+                            match (q.qname_lower.as_str(), q.qtype) {
+                                ("dual.oneshot.tcp.", TYPE_A) => {
+                                    MockReply::noerror(vec![MockRecord::A {
+                                        name: "dual.oneshot.tcp.".to_owned(),
+                                        ttl: 60,
+                                        ip: Ipv4Addr::new(192, 0, 2, 74),
+                                    }])
+                                }
+                                ("dual.oneshot.tcp.", TYPE_AAAA) => {
+                                    MockReply::noerror(vec![MockRecord::Aaaa {
+                                        name: "dual.oneshot.tcp.".to_owned(),
+                                        ttl: 60,
+                                        ip: "2001:db8::74".parse::<Ipv6Addr>().unwrap(),
+                                    }])
+                                }
+                                ("next.oneshot.tcp.", TYPE_A) => {
+                                    MockReply::noerror(vec![MockRecord::A {
+                                        name: "next.oneshot.tcp.".to_owned(),
+                                        ttl: 60,
+                                        ip: Ipv4Addr::new(192, 0, 2, 75),
+                                    }])
+                                }
+                                _ => MockReply::nxdomain_with_soa("oneshot.tcp.", 30),
+                            }
+                        });
+                        let one_shot_resolver = DnsResolver::from_config(
+                            DnsConfig::from_name_servers([NameServer::tcp(one_shot.addr()).unwrap()])
+                                .with_lookup_order([LookupSource::Dns])
+                                .with_timeout(Duration::from_secs(3))
+                                .with_attempts(1)
+                                .with_cache_max_entries(0),
+                        );
+                        let dual = one_shot_resolver
+                            .resolve(
+                                ResolveRequest::new("dual.oneshot.tcp.", 443)
+                                    .with_address_family(AddressFamily::PreferIpv4),
+                            )
+                            .drive::<$runtime>()
+                            .await
+                            .unwrap();
+                        assert_eq!(
+                            dual,
+                            vec![
+                                "192.0.2.74:443".parse::<SocketAddr>().unwrap(),
+                                "[2001:db8::74]:443".parse::<SocketAddr>().unwrap(),
+                            ]
+                        );
+                        let next = one_shot_resolver
+                            .resolve(
+                                ResolveRequest::new("next.oneshot.tcp.", 443)
+                                    .with_address_family(AddressFamily::Ipv4Only),
+                            )
+                            .drive::<$runtime>()
+                            .await
+                            .unwrap();
+                        assert_eq!(next, vec!["192.0.2.75:443".parse::<SocketAddr>().unwrap()]);
+                    })
+                    .unwrap();
+                }
             }
         }
     };
@@ -1911,20 +2076,61 @@ mod custom_runtime_async_io {
         .with_attempts(1)
         .with_cache_max_entries(0);
 
-        // SendMode custom runtime uses AsyncIoTransport (Send carrier).
+        // SendMode custom runtime uses AsyncIoTransport (Send carrier) and reuses
+        // sequential idle TCP connections without background tasks.
         CustomSendRuntime::block_on(async {
-            let addrs = resolver
-                .resolve(
-                    ResolveRequest::new("tcp.custom.test.", 443)
-                        .with_address_family(AddressFamily::Ipv4Only),
-                )
-                .drive::<CustomSendRuntime>()
-                .await
-                .unwrap();
+            for _ in 0..2 {
+                let addrs = resolver
+                    .resolve(
+                        ResolveRequest::new("tcp.custom.test.", 443)
+                            .with_address_family(AddressFamily::Ipv4Only),
+                    )
+                    .drive::<CustomSendRuntime>()
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    addrs,
+                    vec!["192.0.2.151:443".parse::<SocketAddr>().unwrap()]
+                );
+            }
             assert_eq!(
-                addrs,
-                vec!["192.0.2.151:443".parse::<SocketAddr>().unwrap()]
+                server.accepted_tcp_connections(),
+                1,
+                "sequential AsyncIoTransport TCP lookups on one custom runtime must reuse 1 TCP connection"
             );
+
+            let oneshot_tcp = MockDnsServer::spawn_close_after_one(|q| {
+                match (q.qname_lower.as_str(), q.qtype) {
+                    ("retry.custom.tcp.", TYPE_A) => MockReply::noerror(vec![MockRecord::A {
+                        name: "retry.custom.tcp.".to_owned(),
+                        ttl: 30,
+                        ip: Ipv4Addr::new(192, 0, 2, 154),
+                    }]),
+                    _ => MockReply::nxdomain_with_soa("custom.tcp.", 30),
+                }
+            });
+            let oneshot_resolver = DnsResolver::from_config(
+                aioduct::dns::DnsConfig::from_name_servers([aioduct::dns::NameServer::tcp(
+                    oneshot_tcp.addr(),
+                )
+                .unwrap()])
+                .with_lookup_order([aioduct::dns::LookupSource::Dns])
+                .with_timeout(Duration::from_secs(2))
+                .with_attempts(1)
+                .with_cache_max_entries(0),
+            );
+            for _ in 0..2 {
+                let addrs = oneshot_resolver
+                    .resolve(
+                        ResolveRequest::new("retry.custom.tcp.", 443)
+                            .with_address_family(AddressFamily::Ipv4Only),
+                    )
+                    .drive::<CustomSendRuntime>()
+                    .await
+                    .unwrap();
+                assert_eq!(addrs, vec!["192.0.2.154:443".parse::<SocketAddr>().unwrap()]);
+            }
+            assert_eq!(oneshot_tcp.accepted_tcp_connections(), 2);
 
             let zero = DnsResolver::from_config(tcp_failover_cfg.clone())
                 .resolve(

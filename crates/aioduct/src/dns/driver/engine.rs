@@ -2,9 +2,12 @@
 //!
 //! Drives both ordinary lookups (`ResolveRequest`) and streaming endpoint
 //! discovery (`EndpointQuery`) through one inline, structured-concurrency loop
-//! with zero detached background tasks and zero internal `dyn Future` erasure.
-//! `rustc` automatically derives `Send` for poll-based transports (`tokio`,
-//! `smol`, `async-io`) and `!Send` for completion-based transports (`compio`).
+//! with zero internal `dyn Future` erasure. UDP exchanges and custom-runtime
+//! fallback exchanges run with zero detached background tasks, while pooled
+//! TCP, DoT, and DoH HTTP/2 connections on built-in runtimes delegate to
+//! runtime-scoped drivers inside [`super::pool`]. `rustc` automatically
+//! derives `Send` for poll-based transports (`tokio`, `smol`, `async-io`) and
+//! `!Send` for completion-based transports (`compio`).
 
 #![forbid(unsafe_code)]
 
@@ -22,10 +25,7 @@ use parking_lot::Mutex;
 use pin_project_lite::pin_project;
 
 use super::GetrandomDnsRng;
-#[cfg(feature = "doh")]
-use super::doh::exchange_doh;
-#[cfg(feature = "dot")]
-use super::dot::exchange_dot;
+use super::pool::DnsConnPool;
 #[cfg(any(feature = "dot", feature = "doh"))]
 use super::tls::DnsTlsConfig;
 use super::transport::{DnsTransport, FramedDnsQuery, UDP_RECV_BUF_LEN};
@@ -66,8 +66,9 @@ pub(super) async fn run_resolve<T: DnsTransport>(
 
 /// Drive one streaming endpoint discovery lookup inline on transport `T`.
 ///
-/// The returned stream is always `Unpin`, carries zero detached background
-/// tasks, drops all active UDP/TCP sockets immediately on drop, and
+/// The returned stream is always `Unpin`, drops active UDP and unpooled
+/// exchange sockets immediately on drop (while pooled TCP/DoT/DoH connections
+/// remain managed by [`DnsConnPool`] for reuse or idle/shutdown eviction), and
 /// automatically derives `Send` whenever `T`'s sockets and futures are `Send`.
 pub(super) fn drive_endpoints<T: DnsTransport>(
     state: Arc<DnsResolverState>,
@@ -200,7 +201,7 @@ where
 pin_project! {
     /// Sleep until an absolute monotonic `end` on transport `T`, re-arming if
     /// `T::sleep` wakes early.
-    struct SleepUntil<T: DnsTransport> {
+    pub(super) struct SleepUntil<T: DnsTransport> {
         end: Instant,
         #[pin]
         sleep: Option<T::Sleep>,
@@ -208,7 +209,7 @@ pin_project! {
 }
 
 impl<T: DnsTransport> SleepUntil<T> {
-    const fn new(end: Instant) -> Self {
+    pub(super) const fn new(end: Instant) -> Self {
         Self { end, sleep: None }
     }
 }
@@ -286,6 +287,7 @@ enum ExchangeStep<T: DnsTransport> {
         transport: QueryTransport,
         packet: Vec<u8>,
         deadline: Instant,
+        pool: Arc<DnsConnPool>,
         #[cfg(any(feature = "dot", feature = "doh"))]
         tls: Arc<DnsTlsConfig>,
     },
@@ -352,14 +354,26 @@ async fn run_exchange_step<T: DnsTransport>(step: ExchangeStep<T>) -> ExchangeSt
             transport,
             packet,
             deadline,
+            pool,
             #[cfg(any(feature = "dot", feature = "doh"))]
             tls,
         } => match transport {
             QueryTransport::Udp => run_udp_start::<T>(id, server.addr, packet, deadline).await,
-            QueryTransport::Tcp => run_tcp_exchange::<T>(id, server.addr, packet, deadline).await,
+            QueryTransport::Tcp => {
+                run_tcp_exchange::<T>(id, server.addr, packet, deadline, pool).await
+            }
             #[cfg(feature = "dot")]
             QueryTransport::DoT { tls_server_name } => {
-                run_dot_exchange::<T>(id, server.addr, tls_server_name, packet, deadline, tls).await
+                run_dot_exchange::<T>(
+                    id,
+                    server.addr,
+                    tls_server_name,
+                    packet,
+                    deadline,
+                    tls,
+                    pool,
+                )
+                .await
             }
             #[cfg(not(feature = "dot"))]
             QueryTransport::DoT { .. } => ExchangeStepOutcome::TransportError {
@@ -370,7 +384,7 @@ async fn run_exchange_step<T: DnsTransport>(step: ExchangeStep<T>) -> ExchangeSt
             },
             #[cfg(feature = "doh")]
             QueryTransport::DoH { endpoint } => {
-                run_doh_exchange::<T>(id, server.addr, endpoint, packet, deadline, tls).await
+                run_doh_exchange::<T>(id, server.addr, endpoint, packet, deadline, tls, pool).await
             }
             #[cfg(not(feature = "doh"))]
             QueryTransport::DoH { .. } => ExchangeStepOutcome::TransportError {
@@ -553,6 +567,7 @@ async fn run_tcp_exchange<T: DnsTransport>(
     server_addr: SocketAddr,
     packet: Vec<u8>,
     deadline: Instant,
+    pool: Arc<DnsConnPool>,
 ) -> ExchangeStepOutcome<T> {
     if T::now() >= deadline {
         return ExchangeStepOutcome::Timeout { id };
@@ -578,7 +593,9 @@ async fn run_tcp_exchange<T: DnsTransport>(
         }
     };
 
-    match race_until_deadline::<T, _>(deadline, T::tcp_exchange(server_addr, query)).await {
+    match race_until_deadline::<T, _>(deadline, T::pooled_tcp_exchange(&pool, server_addr, query))
+        .await
+    {
         Some(Ok(response)) => ExchangeStepOutcome::StreamPacket {
             id,
             from: server_addr,
@@ -603,6 +620,7 @@ async fn run_dot_exchange<T: DnsTransport>(
     packet: Vec<u8>,
     deadline: Instant,
     tls: Arc<DnsTlsConfig>,
+    pool: Arc<DnsConnPool>,
 ) -> ExchangeStepOutcome<T> {
     if T::now() >= deadline {
         return ExchangeStepOutcome::Timeout { id };
@@ -618,7 +636,7 @@ async fn run_dot_exchange<T: DnsTransport>(
 
     match race_until_deadline::<T, _>(
         deadline,
-        exchange_dot::<T>(server_addr, &tls_server_name, &packet, &tls),
+        T::pooled_dot_exchange(&pool, server_addr, &tls_server_name, &packet, &tls),
     )
     .await
     {
@@ -646,6 +664,7 @@ async fn run_doh_exchange<T: DnsTransport>(
     packet: Vec<u8>,
     deadline: Instant,
     tls: Arc<DnsTlsConfig>,
+    pool: Arc<DnsConnPool>,
 ) -> ExchangeStepOutcome<T> {
     if T::now() >= deadline {
         return ExchangeStepOutcome::Timeout { id };
@@ -661,7 +680,7 @@ async fn run_doh_exchange<T: DnsTransport>(
 
     match race_until_deadline::<T, _>(
         deadline,
-        exchange_doh::<T>(server_addr, &endpoint, &packet, &tls),
+        T::pooled_doh_exchange(&pool, server_addr, &endpoint, &packet, &tls),
     )
     .await
     {
@@ -779,6 +798,7 @@ async fn drive_lookup_machine_with_rng<T: DnsTransport>(
                             transport,
                             packet,
                             deadline,
+                            pool: Arc::clone(&state.pool),
                             #[cfg(any(feature = "dot", feature = "doh"))]
                             tls: Arc::clone(&state.tls),
                         })),
@@ -1038,6 +1058,7 @@ mod tests {
             cache: SharedDnsCache::new(DnsCacheConfig::default().with_max_entries(0)),
             tracker: SharedServerTracker::new(),
             machine_config: LookupMachineConfig::default(),
+            pool: Arc::new(DnsConnPool::new()),
             #[cfg(any(feature = "dot", feature = "doh"))]
             tls: Arc::new(DnsTlsConfig::default_lazy()),
         })
@@ -1163,6 +1184,7 @@ mod tests {
                 cache: SharedDnsCache::new(DnsCacheConfig::default().with_max_entries(0)),
                 tracker: SharedServerTracker::new(),
                 machine_config: LookupMachineConfig::default(),
+                pool: Arc::new(DnsConnPool::new()),
                 #[cfg(any(feature = "dot", feature = "doh"))]
                 tls: Arc::new(DnsTlsConfig::default_lazy()),
             });
@@ -1210,6 +1232,7 @@ mod tests {
             cache: SharedDnsCache::new(DnsCacheConfig::default().with_max_entries(0)),
             tracker: SharedServerTracker::new(),
             machine_config: LookupMachineConfig::default(),
+            pool: Arc::new(DnsConnPool::new()),
             #[cfg(any(feature = "dot", feature = "doh"))]
             tls: Arc::new(DnsTlsConfig::default_lazy()),
         });
@@ -1294,6 +1317,7 @@ mod tests {
             cache: SharedDnsCache::new(DnsCacheConfig::default().with_max_entries(0)),
             tracker: SharedServerTracker::new(),
             machine_config: LookupMachineConfig::default(),
+            pool: Arc::new(DnsConnPool::new()),
             #[cfg(any(feature = "dot", feature = "doh"))]
             tls: Arc::new(DnsTlsConfig::default_lazy()),
         });
@@ -1403,7 +1427,6 @@ mod tests {
     impl DnsTransport for ScriptedTransport {
         type UdpSocket = ScriptedUdpSocket;
         type Sleep = ScriptedSleep;
-        #[cfg(any(feature = "dot", feature = "doh"))]
         type TcpStream = super::super::transport::AsyncIoTcpStream;
         #[cfg(feature = "doh")]
         type H2Exec = super::super::transport::SendInlineExecutor;
@@ -1499,7 +1522,6 @@ mod tests {
             std::future::pending().await
         }
 
-        #[cfg(any(feature = "dot", feature = "doh"))]
         async fn tcp_connect(_server: SocketAddr) -> io::Result<Self::TcpStream> {
             std::future::pending().await
         }
@@ -1617,6 +1639,7 @@ mod tests {
             },
             QueryTransport::Mdns,
         ];
+        let pool = Arc::new(DnsConnPool::new());
         smol::block_on(async {
             for transport in transports {
                 let expected_kind = transport.kind();
@@ -1628,6 +1651,7 @@ mod tests {
                     deadline,
                     #[cfg(any(feature = "dot", feature = "doh"))]
                     tls: Arc::new(DnsTlsConfig::default_lazy()),
+                    pool: Arc::clone(&pool),
                 })
                 .await;
                 assert!(
@@ -1655,6 +1679,7 @@ mod tests {
             let invalid: SocketAddr = "0.0.0.0:8853".parse().unwrap();
             let past = FakeRuntime::now() - Duration::from_millis(5);
             let tls = Arc::new(DnsTlsConfig::default_lazy());
+            let pool = Arc::new(DnsConnPool::new());
 
             rt.block_on(async {
                 #[cfg(feature = "dot")]
@@ -1669,6 +1694,7 @@ mod tests {
                             vec![0u8; 12],
                             past,
                             Arc::clone(&tls),
+                            Arc::clone(&pool),
                         )
                         .await,
                         ExchangeStepOutcome::Timeout { .. }
@@ -1681,6 +1707,7 @@ mod tests {
                             vec![0u8; 12],
                             FakeRuntime::now() + Duration::from_secs(2),
                             Arc::clone(&tls),
+                            Arc::clone(&pool),
                         )
                         .await,
                         ExchangeStepOutcome::TransportError {
@@ -1698,6 +1725,7 @@ mod tests {
                             vec![0u8; 12],
                             dot_deadline,
                             Arc::clone(&tls),
+                            Arc::clone(&pool),
                         )
                         .await,
                         ExchangeStepOutcome::Timeout { .. }
@@ -1719,6 +1747,7 @@ mod tests {
                             vec![0u8; 12],
                             past,
                             Arc::clone(&tls),
+                            Arc::clone(&pool),
                         )
                         .await,
                         ExchangeStepOutcome::Timeout { .. }
@@ -1731,6 +1760,7 @@ mod tests {
                             vec![0u8; 12],
                             FakeRuntime::now() + Duration::from_secs(2),
                             Arc::clone(&tls),
+                            Arc::clone(&pool),
                         )
                         .await,
                         ExchangeStepOutcome::TransportError {
@@ -1748,6 +1778,7 @@ mod tests {
                             vec![0u8; 12],
                             doh_deadline,
                             Arc::clone(&tls),
+                            Arc::clone(&pool),
                         )
                         .await,
                         ExchangeStepOutcome::Timeout { .. }
@@ -1764,6 +1795,7 @@ mod tests {
         let id = sample_exchange_id();
         let addr: SocketAddr = "127.0.0.1:5353".parse().unwrap();
 
+        let pool = Arc::new(DnsConnPool::new());
         // 1. Past deadlines short-circuit immediately on real TestAsyncIoTransport too.
         smol::block_on(async {
             let wall_past = Instant::now() - Duration::from_millis(5);
@@ -1772,7 +1804,14 @@ mod tests {
                 ExchangeStepOutcome::Timeout { .. }
             ));
             assert!(matches!(
-                run_tcp_exchange::<TestAsyncIoTransport>(id, addr, vec![1, 2, 3], wall_past).await,
+                run_tcp_exchange::<TestAsyncIoTransport>(
+                    id,
+                    addr,
+                    vec![1, 2, 3],
+                    wall_past,
+                    Arc::clone(&pool),
+                )
+                .await,
                 ExchangeStepOutcome::Timeout { .. }
             ));
         });
@@ -1931,6 +1970,7 @@ mod tests {
                     addr,
                     vec![0u8; usize::from(u16::MAX) + 1],
                     FakeRuntime::now() + Duration::from_secs(10),
+                    Arc::clone(&pool),
                 )),
                 ExchangeStepOutcome::TransportError {
                     error: ExchangeTransportError::Framing { .. },
@@ -1944,6 +1984,7 @@ mod tests {
                     addr,
                     vec![1, 2, 3, 4],
                     tcp_deadline,
+                    Arc::clone(&pool),
                 )),
                 ExchangeStepOutcome::Timeout { .. }
             ));
@@ -2227,7 +2268,6 @@ mod tests {
         impl DnsTransport for MockReplyTransport {
             type UdpSocket = MockUdpSocket;
             type Sleep = FakeSleep;
-            #[cfg(any(feature = "dot", feature = "doh"))]
             type TcpStream = super::super::transport::AsyncIoTcpStream;
             #[cfg(feature = "doh")]
             type H2Exec = super::super::transport::SendInlineExecutor;
@@ -2284,7 +2324,6 @@ mod tests {
                 })
             }
 
-            #[cfg(any(feature = "dot", feature = "doh"))]
             async fn tcp_connect(_server: SocketAddr) -> io::Result<Self::TcpStream> {
                 #[cfg(feature = "doh")]
                 MOCK_TRANSPORT.with(|cell| {
@@ -2333,6 +2372,7 @@ mod tests {
                 cache: SharedDnsCache::new(DnsCacheConfig::default().with_max_entries(16)),
                 tracker: SharedServerTracker::new(),
                 machine_config: LookupMachineConfig::default(),
+                pool: Arc::new(DnsConnPool::new()),
                 #[cfg(any(feature = "dot", feature = "doh"))]
                 tls: Arc::new(DnsTlsConfig::default_lazy()),
             });
@@ -2431,6 +2471,7 @@ mod tests {
                         cache: SharedDnsCache::new(DnsCacheConfig::default().with_max_entries(0)),
                         tracker: SharedServerTracker::new(),
                         machine_config: LookupMachineConfig::default(),
+                        pool: Arc::new(DnsConnPool::new()),
                         tls: Arc::new(DnsTlsConfig::default_lazy()),
                     });
                     let doh_res = rt.block_on(drive_lookup_machine_with_rng::<MockReplyTransport>(
@@ -2573,6 +2614,7 @@ mod tests {
             cache: SharedDnsCache::new(DnsCacheConfig::default().with_max_entries(0)),
             tracker: SharedServerTracker::new(),
             machine_config: LookupMachineConfig::default(),
+            pool: Arc::new(DnsConnPool::new()),
             #[cfg(any(feature = "dot", feature = "doh"))]
             tls: Arc::new(DnsTlsConfig::default_lazy()),
         });

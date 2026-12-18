@@ -119,8 +119,10 @@ pulling in Tokio:
   stable `EndpointView`, per-query UDP source port randomization and 0x20
   transaction matching (RFC 5452 §9.1), automatic TCP fallback on truncation
   (`TC=1`), EDNS0 downgrade retry on `FORMERR`/`BADVERS`, and inline structured
-  concurrency that releases sockets immediately when a lookup future or
-  discovery stream is dropped.
+  concurrency that releases UDP and unpooled exchange sockets immediately when
+  a lookup future or discovery stream is dropped (while pooled TCP, DoT, and
+  DoH connections remain managed per runtime scope and close on idle timeout or
+  resolver/runtime drop).
 - On `TokioRuntime`, `SmolRuntime`, and `CompioRuntime`, `DnsResolver` drives
   each runtime's native UDP and TCP sockets directly (`Send` on poll runtimes,
   `!Send` on `CompioRuntime`). Custom or wrapper `RuntimeCompletion`
@@ -137,11 +139,17 @@ pulling in Tokio:
   clients) without pulling in Tokio. Use `HttpEngineBuilder::dns_over_tls` /
   `dns_over_https` for default WebPKI roots, or construct `NameServer::dot` /
   `NameServer::doh` with `DnsResolver::with_tls(RustlsConnector)` for custom
-  ports, DoH paths, or trust roots (calling `with_tls` clears the cache and
-  server tracker and rotates `EndpointView`). DoT uses ALPN `"dot"` and forbids port 53;
-  DoH uses `POST` with `application/dns-message` over HTTP/2 (with HTTP/1.1
-  fallback) inline with zero detached background tasks, honors HTTP `Age`
-  headers on DNS TTLs, ignores cookies, and never falls back to plaintext DNS.
+  ports, DoH paths, or trust roots (calling `with_tls` clears the cache,
+  server tracker, and connection pool, and rotates `EndpointView`). DoT uses
+  ALPN `"dot"` and forbids port 53; DoH uses `POST` with
+  `application/dns-message` over HTTP/2 (with HTTP/1.1 fallback), honors HTTP
+  `Age` headers on DNS TTLs, ignores cookies, and never falls back to plaintext
+  DNS. Built-in native runtimes (`TokioRuntime`, `SmolRuntime`, `CompioRuntime`)
+  pool persistent multiplexed DoH HTTP/2 connections and pipelined TCP/DoT
+  connections per upstream server and runtime scope (retiring connections on
+  idle timeout, `GOAWAY`, or resolver/runtime drop), while HTTP/1.1 DoH and
+  custom `RuntimeCompletion` runtimes reuse idle connections sequentially with
+  zero background tasks.
 
 ### RuntimePoll (Send-capable runtimes)
 
@@ -306,9 +314,12 @@ new system discovery calls wait for capacity or their deadline. An OS failure
 or timeout provides no evidence that the endpoint set is empty.
 
 `DnsResolver` and custom asynchronous resolvers keep their own execution model.
-`DnsResolver` runs inline on the caller's runtime with no detached background
-tasks, while custom resolvers that start independent tasks must manage their
-own cancellation and concurrency limits.
+`DnsResolver` drives lookup state machines inline on the caller's runtime —
+with zero background tasks for UDP, HTTP/1.1 DoH, and custom
+`RuntimeCompletion` runtimes, and runtime-scoped pooled connection drivers for
+TCP/DoT pipelining and DoH HTTP/2 multiplexing on built-in runtimes — while
+custom resolvers that start independent tasks must manage their own
+cancellation and concurrency limits.
 
 ### Migrating a resolver to 0.3
 

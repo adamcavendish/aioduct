@@ -1,4 +1,5 @@
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
@@ -310,6 +311,7 @@ impl QueryRecorder {
 pub(crate) struct MockDnsServer {
     addr: SocketAddr,
     recorder: Arc<QueryRecorder>,
+    accepted_tcp_connections: Arc<AtomicUsize>,
     stop: Option<oneshot::Sender<()>>,
     thread: Option<thread::JoinHandle<()>>,
 }
@@ -318,9 +320,23 @@ impl MockDnsServer {
     pub(crate) fn spawn(
         handler: impl Fn(&ParsedQuery) -> MockReply + Send + Sync + 'static,
     ) -> Self {
+        Self::spawn_inner(false, Arc::new(handler))
+    }
+
+    pub(crate) fn spawn_close_after_one(
+        handler: impl Fn(&ParsedQuery) -> MockReply + Send + Sync + 'static,
+    ) -> Self {
+        Self::spawn_inner(true, Arc::new(handler))
+    }
+
+    fn spawn_inner(
+        close_after_one: bool,
+        handler: Arc<dyn Fn(&ParsedQuery) -> MockReply + Send + Sync>,
+    ) -> Self {
         let recorder = Arc::new(QueryRecorder::new());
         let server_recorder = Arc::clone(&recorder);
-        let handler = Arc::new(handler);
+        let accepted_tcp_connections = Arc::new(AtomicUsize::new(0));
+        let accepted_tcp_bg = Arc::clone(&accepted_tcp_connections);
 
         let (ready_tx, ready_rx) = mpsc::channel();
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
@@ -367,80 +383,119 @@ impl MockDnsServer {
                     }
                 });
 
-                // TCP server task (RFC 1035 §4.2.2 2-byte length framing)
+                // TCP server task (RFC 1035 §4.2.2 2-byte length framing + RFC 7766 pipelining)
                 let tcp_handler = Arc::clone(&handler);
                 let tcp_recorder = Arc::clone(&server_recorder);
+                let tcp_accepted = Arc::clone(&accepted_tcp_bg);
                 let tcp_loop = tokio::spawn(async move {
                     loop {
-                        let Ok((mut stream, peer)) = tcp_listener.accept().await else {
+                        let Ok((stream, peer)) = tcp_listener.accept().await else {
                             break;
                         };
                         let _ = stream.set_nodelay(true);
+                        tcp_accepted.fetch_add(1, Ordering::SeqCst);
                         let handler = Arc::clone(&tcp_handler);
                         let recorder = Arc::clone(&tcp_recorder);
                         tokio::spawn(async move {
-                            let mut len_buf = [0u8; 2];
-                            if stream.read_exact(&mut len_buf).await.is_err() {
-                                return;
-                            }
-                            let frame_len = usize::from(u16::from_be_bytes(len_buf));
-                            if frame_len == 0 {
-                                return;
-                            }
-                            let mut body = vec![0u8; frame_len];
-                            if stream.read_exact(&mut body).await.is_err() {
-                                return;
-                            }
-                            let Some(query) = parse_query(&body, TransportKind::Tcp, peer) else {
-                                return;
-                            };
-                            recorder.record(query.clone());
-                            let reply = (handler)(&query);
-                            if reply.drop_silently {
-                                // Keep connection open until peer times out or closes.
-                                let mut sink = [0u8; 16];
-                                let _ = stream.read(&mut sink).await;
-                                return;
-                            }
-                            if let Some(gate) = &reply.gate {
-                                gate.wait().await;
-                            }
-                            let wire = reply.encode(&query, None, None);
-                            let prefix = (wire.len() as u16).to_be_bytes();
-                            match reply.tcp_delivery {
-                                TcpDelivery::SingleWrite => {
-                                    let mut framed = Vec::with_capacity(2 + wire.len());
-                                    framed.extend_from_slice(&prefix);
-                                    framed.extend_from_slice(&wire);
-                                    let _ = stream.write_all(&framed).await;
-                                    let _ = stream.flush().await;
+                            let (mut reader, writer) = tokio::io::split(stream);
+                            let writer = Arc::new(tokio::sync::Mutex::new(Some(writer)));
+                            let (abort_tx, mut abort_rx) = watch::channel(false);
+
+                            loop {
+                                let mut len_buf = [0u8; 2];
+                                let read_len = tokio::select! {
+                                    biased;
+                                    _ = abort_rx.wait_for(|v| *v) => break,
+                                    res = reader.read_exact(&mut len_buf) => res,
+                                };
+                                if read_len.is_err() {
+                                    break;
                                 }
-                                TcpDelivery::SplitHeaderAndChunks => {
-                                    // Split the 2-byte length prefix across two TCP writes, then
-                                    // drip the payload in small chunks to force multi-read loops.
-                                    let _ = stream.write_all(&prefix[..1]).await;
-                                    let _ = stream.flush().await;
-                                    tokio::time::sleep(Duration::from_millis(2)).await;
-                                    let _ = stream.write_all(&prefix[1..]).await;
-                                    let _ = stream.flush().await;
-                                    for chunk in wire.chunks(7) {
-                                        tokio::time::sleep(Duration::from_millis(1)).await;
-                                        let _ = stream.write_all(chunk).await;
-                                        let _ = stream.flush().await;
+                                let frame_len = usize::from(u16::from_be_bytes(len_buf));
+                                if frame_len == 0 {
+                                    break;
+                                }
+                                let mut body = vec![0u8; frame_len];
+                                let read_body = tokio::select! {
+                                    biased;
+                                    _ = abort_rx.wait_for(|v| *v) => break,
+                                    res = reader.read_exact(&mut body) => res,
+                                };
+                                if read_body.is_err() {
+                                    break;
+                                }
+                                let Some(query) = parse_query(&body, TransportKind::Tcp, peer)
+                                else {
+                                    break;
+                                };
+                                recorder.record(query.clone());
+                                let reply = (handler)(&query);
+                                let writer_task = Arc::clone(&writer);
+                                let abort_task = abort_tx.clone();
+                                let handle = tokio::spawn(async move {
+                                    if reply.drop_silently {
+                                        return;
                                     }
+                                    if let Some(gate) = &reply.gate {
+                                        gate.wait().await;
+                                    }
+                                    let wire = reply.encode(&query, None, None);
+                                    let prefix = (wire.len() as u16).to_be_bytes();
+                                    let mut guard = writer_task.lock().await;
+                                    let Some(stream) = guard.as_mut() else {
+                                        return;
+                                    };
+                                    let close_after = match reply.tcp_delivery {
+                                        TcpDelivery::SingleWrite => {
+                                            let mut framed = Vec::with_capacity(2 + wire.len());
+                                            framed.extend_from_slice(&prefix);
+                                            framed.extend_from_slice(&wire);
+                                            let _ = stream.write_all(&framed).await;
+                                            let _ = stream.flush().await;
+                                            close_after_one
+                                        }
+                                        TcpDelivery::SplitHeaderAndChunks => {
+                                            let _ = stream.write_all(&prefix[..1]).await;
+                                            let _ = stream.flush().await;
+                                            tokio::time::sleep(Duration::from_millis(2)).await;
+                                            let _ = stream.write_all(&prefix[1..]).await;
+                                            let _ = stream.flush().await;
+                                            for chunk in wire.chunks(7) {
+                                                tokio::time::sleep(Duration::from_millis(1)).await;
+                                                let _ = stream.write_all(chunk).await;
+                                                let _ = stream.flush().await;
+                                            }
+                                            close_after_one
+                                        }
+                                        TcpDelivery::TruncatedMidFrameEof => {
+                                            let half = (wire.len() / 2).max(1);
+                                            let mut partial = Vec::with_capacity(2 + half);
+                                            partial.extend_from_slice(&prefix);
+                                            partial.extend_from_slice(&wire[..half]);
+                                            let _ = stream.write_all(&partial).await;
+                                            let _ = stream.flush().await;
+                                            true
+                                        }
+                                        TcpDelivery::ZeroLengthFrame => {
+                                            let _ = stream.write_all(&[0u8, 0u8]).await;
+                                            let _ = stream.flush().await;
+                                            true
+                                        }
+                                    };
+                                    if close_after {
+                                        if let Some(mut w) = guard.take() {
+                                            let _ = w.shutdown().await;
+                                        }
+                                        let _ = abort_task.send_replace(true);
+                                    }
+                                });
+                                if close_after_one {
+                                    let _ = handle.await;
+                                    break;
                                 }
-                                TcpDelivery::TruncatedMidFrameEof => {
-                                    let half = (wire.len() / 2).max(1);
-                                    let mut partial = Vec::with_capacity(2 + half);
-                                    partial.extend_from_slice(&prefix);
-                                    partial.extend_from_slice(&wire[..half]);
-                                    let _ = stream.write_all(&partial).await;
-                                    let _ = stream.flush().await;
-                                }
-                                TcpDelivery::ZeroLengthFrame => {
-                                    let _ = stream.write_all(&[0u8, 0u8]).await;
-                                    let _ = stream.flush().await;
-                                }
+                            }
+                            if let Some(mut w) = writer.lock().await.take() {
+                                let _ = w.shutdown().await;
                             }
                         });
                     }
@@ -456,6 +511,7 @@ impl MockDnsServer {
         Self {
             addr,
             recorder,
+            accepted_tcp_connections,
             stop: Some(stop_tx),
             thread: Some(thread),
         }
@@ -471,6 +527,10 @@ impl MockDnsServer {
 
     pub(crate) fn query_count(&self) -> usize {
         self.recorder.count()
+    }
+
+    pub(crate) fn accepted_tcp_connections(&self) -> usize {
+        self.accepted_tcp_connections.load(Ordering::SeqCst)
     }
 }
 

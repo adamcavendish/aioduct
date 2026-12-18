@@ -1,0 +1,2949 @@
+//! Deterministic virtual-clock unit tests for DNS persistent and multiplexed
+//! connection pooling (`sync`, `framed`, `doh`, and `pool/mod`).
+//!
+//! Uses pure in-memory [`MemoryDuplex`] streams driven by [`FakeRuntime`] and
+//! [`FakeLocalRuntime`] so idle timeouts, TXID collision deferral, out-of-order
+//! pipelining, cancellation tainting, HTTP/2 GOAWAY/REFUSED_STREAM, and LRU
+//! bucket eviction run deterministically in 0 ms wall time (including under
+//! Miri).
+
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::future::Future;
+use std::io;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
+
+use super::framed::{FramedSendOutcome, new_framed_mux};
+use super::sync::{
+    DialLeaderGuard, DialOutcome, DialSlot, ShutdownSignal, ShutdownSubscription, reply_channel,
+};
+use super::{
+    ConnReuse, DnsConnPool, DnsPoolConfig, FramedMuxSpawner, FramedServerKey, RetryDisposition,
+    RuntimeBucket, execute_pooled_framed, pop_fresh_idle, push_idle, reply_matches_query_txid,
+};
+#[cfg(feature = "doh")]
+use super::{DialWaitPolicy, H2ConnAction, IdleH1Policy, doh::DohSendOutcome};
+use crate::dns::driver::transport::{DnsTransport, FramedDnsQuery};
+use crate::dns::machine::exchange::ExchangeTransportError;
+use crate::runtime::fake::{FakeLocalRuntime, FakeRuntime, FakeSleep};
+use crate::runtime::{RuntimeCompletion, RuntimeLocal, RuntimePoll};
+
+// ── In-memory bidirectional stream implementing hyper::rt::{Read, Write} ────
+
+struct PipeSide {
+    buf: VecDeque<u8>,
+    closed: bool,
+    read_error: Option<io::ErrorKind>,
+    write_error: Option<io::ErrorKind>,
+    write_zero_once: bool,
+    read_interrupted_once: bool,
+    write_interrupted_once: bool,
+    write_pending_once: bool,
+    flush_pending_once: bool,
+    flush_interrupted_once: bool,
+    flush_error: Option<io::ErrorKind>,
+    max_read_chunk: usize,
+    max_write_chunk: usize,
+    read_waker: Option<Waker>,
+}
+
+impl PipeSide {
+    fn new() -> Self {
+        Self {
+            buf: VecDeque::new(),
+            closed: false,
+            read_error: None,
+            write_error: None,
+            write_zero_once: false,
+            read_interrupted_once: false,
+            write_interrupted_once: false,
+            write_pending_once: false,
+            flush_pending_once: false,
+            flush_interrupted_once: false,
+            flush_error: None,
+            max_read_chunk: usize::MAX,
+            max_write_chunk: usize::MAX,
+            read_waker: None,
+        }
+    }
+}
+
+struct DuplexInner {
+    c2s: Mutex<PipeSide>,
+    s2c: Mutex<PipeSide>,
+}
+
+/// Pure-Rust in-memory bidirectional byte stream implementing
+/// `hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static`.
+#[derive(Clone)]
+struct MemoryDuplex {
+    inner: Arc<DuplexInner>,
+    is_client: bool,
+}
+
+impl MemoryDuplex {
+    fn pair() -> (Self, Self) {
+        let inner = Arc::new(DuplexInner {
+            c2s: Mutex::new(PipeSide::new()),
+            s2c: Mutex::new(PipeSide::new()),
+        });
+        (
+            Self {
+                inner: Arc::clone(&inner),
+                is_client: true,
+            },
+            Self {
+                inner,
+                is_client: false,
+            },
+        )
+    }
+
+    fn rx(&self) -> &Mutex<PipeSide> {
+        if self.is_client {
+            &self.inner.s2c
+        } else {
+            &self.inner.c2s
+        }
+    }
+
+    fn tx(&self) -> &Mutex<PipeSide> {
+        if self.is_client {
+            &self.inner.c2s
+        } else {
+            &self.inner.s2c
+        }
+    }
+
+    fn push_from_peer(&self, bytes: &[u8]) {
+        let waker = {
+            let mut pipe = self.tx().lock();
+            pipe.buf.extend(bytes);
+            pipe.read_waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    fn close_from_peer(&self) {
+        let waker = {
+            let mut pipe = self.tx().lock();
+            pipe.closed = true;
+            pipe.read_waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    fn inject_read_error(&self, kind: io::ErrorKind) {
+        let waker = {
+            let mut pipe = self.tx().lock();
+            pipe.read_error = Some(kind);
+            pipe.read_waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    fn inject_write_error(&self, kind: io::ErrorKind) {
+        self.tx().lock().write_error = Some(kind);
+    }
+
+    fn inject_write_zero_once(&self) {
+        self.tx().lock().write_zero_once = true;
+    }
+
+    fn inject_interrupted_once(&self) {
+        self.rx().lock().read_interrupted_once = true;
+        self.tx().lock().write_interrupted_once = true;
+        self.tx().lock().flush_interrupted_once = true;
+    }
+
+    fn inject_write_and_flush_pending_once(&self) {
+        self.tx().lock().write_pending_once = true;
+        self.tx().lock().flush_pending_once = true;
+    }
+
+    fn inject_flush_error(&self, kind: io::ErrorKind) {
+        self.tx().lock().flush_error = Some(kind);
+    }
+
+    fn set_chunk_limits(&self, max_read: usize, max_write: usize) {
+        self.rx().lock().max_read_chunk = max_read.max(1);
+        self.tx().lock().max_write_chunk = max_write.max(1);
+    }
+
+    fn take_written_bytes(&self) -> Vec<u8> {
+        let mut pipe = self.rx().lock();
+        pipe.buf.drain(..).collect()
+    }
+}
+
+async fn poll_once<F: Future>(mut fut: Pin<&mut F>) -> Poll<F::Output> {
+    std::future::poll_fn(|cx| Poll::Ready(fut.as_mut().poll(cx))).await
+}
+
+impl hyper::rt::Read for MemoryDuplex {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        mut buf: hyper::rt::ReadBufCursor<'_>,
+    ) -> Poll<io::Result<()>> {
+        let mut pipe = self.rx().lock();
+        if pipe.read_interrupted_once {
+            pipe.read_interrupted_once = false;
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "injected EINTR read",
+            )));
+        }
+        if let Some(kind) = pipe.read_error.take() {
+            return Poll::Ready(Err(io::Error::new(kind, "injected read error")));
+        }
+        if !pipe.buf.is_empty() {
+            let max = buf.remaining().min(pipe.buf.len()).min(pipe.max_read_chunk);
+            let mut tmp = vec![0u8; max];
+            for slot in &mut tmp {
+                if let Some(b) = pipe.buf.pop_front() {
+                    *slot = b;
+                }
+            }
+            buf.put_slice(&tmp);
+            return Poll::Ready(Ok(()));
+        }
+        if pipe.closed {
+            return Poll::Ready(Ok(()));
+        }
+        pipe.read_waker = Some(cx.waker().clone());
+        Poll::Pending
+    }
+}
+
+impl hyper::rt::Write for MemoryDuplex {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let waker = {
+            let mut pipe = self.tx().lock();
+            if pipe.write_pending_once {
+                pipe.write_pending_once = false;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            if pipe.write_interrupted_once {
+                pipe.write_interrupted_once = false;
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "injected EINTR write",
+                )));
+            }
+            if pipe.write_zero_once {
+                pipe.write_zero_once = false;
+                return Poll::Ready(Ok(0));
+            }
+            if let Some(kind) = pipe.write_error {
+                return Poll::Ready(Err(io::Error::new(kind, "injected write error")));
+            }
+            if pipe.closed {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "peer closed write pipe",
+                )));
+            }
+            let n = buf.len().min(pipe.max_write_chunk);
+            pipe.buf.extend(&buf[..n]);
+            let waker = pipe.read_waker.take();
+            (n, waker)
+        };
+        if let Some(w) = waker.1 {
+            w.wake();
+        }
+        Poll::Ready(Ok(waker.0))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let mut pipe = self.tx().lock();
+        if pipe.flush_pending_once {
+            pipe.flush_pending_once = false;
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        if pipe.flush_interrupted_once {
+            pipe.flush_interrupted_once = false;
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "injected EINTR flush",
+            )));
+        }
+        if let Some(kind) = pipe.flush_error.take() {
+            return Poll::Ready(Err(io::Error::new(kind, "injected flush error")));
+        }
+        if let Some(kind) = pipe.write_error {
+            return Poll::Ready(Err(io::Error::new(kind, "injected flush error")));
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let waker = {
+            let mut pipe = self.tx().lock();
+            pipe.closed = true;
+            pipe.read_waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+// ── FakeDnsTransport backed by FakeRuntime virtual clock ─────────────────────
+
+struct FakeDnsTransport;
+
+impl DnsTransport for FakeDnsTransport {
+    type Sleep = FakeSleep;
+    type UdpSocket = ();
+    type TcpStream = MemoryDuplex;
+    #[cfg(feature = "doh")]
+    type H2Exec = crate::dns::driver::transport::SendInlineExecutor;
+
+    fn now() -> Instant {
+        FakeRuntime::now()
+    }
+
+    fn sleep_until(deadline: Instant) -> Self::Sleep {
+        FakeRuntime::sleep_until(deadline)
+    }
+
+    async fn udp_connect(_server: SocketAddr) -> io::Result<Self::UdpSocket> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "unused in pool tests",
+        ))
+    }
+
+    async fn udp_send(_sock: &Self::UdpSocket, packet: Vec<u8>) -> (io::Result<usize>, Vec<u8>) {
+        (
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "unused in pool tests",
+            )),
+            packet,
+        )
+    }
+
+    async fn udp_recv(_sock: &Self::UdpSocket, buf: Vec<u8>) -> (io::Result<usize>, Vec<u8>) {
+        (
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "unused in pool tests",
+            )),
+            buf,
+        )
+    }
+
+    async fn tcp_exchange(
+        _server: SocketAddr,
+        _query: FramedDnsQuery,
+    ) -> Result<Vec<u8>, ExchangeTransportError> {
+        Err(ExchangeTransportError::Unsupported)
+    }
+
+    async fn tcp_connect(_server: SocketAddr) -> io::Result<Self::TcpStream> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "unused in pool tests",
+        ))
+    }
+}
+
+struct FakeSendSpawner;
+
+impl FramedMuxSpawner<MemoryDuplex, MemoryDuplex, FakeDnsTransport> for FakeSendSpawner {
+    type Bucket = Arc<Mutex<RuntimeBucket<MemoryDuplex>>>;
+
+    fn install_and_spawn(
+        &mut self,
+        stream: MemoryDuplex,
+        bucket: &Self::Bucket,
+        key: &FramedServerKey,
+        idle_timeout: Duration,
+        config: DnsPoolConfig,
+        shutdown: Arc<ShutdownSignal>,
+    ) -> super::framed::FramedMuxHandle {
+        let evict_bucket = Arc::clone(bucket);
+        let evict_key = key.clone();
+        let (handle, driver) = new_framed_mux::<MemoryDuplex, FakeDnsTransport, _>(
+            stream,
+            idle_timeout,
+            config.max_in_flight_per_conn,
+            shutdown,
+            move |conn_id| super::evict_framed_id(&evict_bucket, &evict_key, conn_id),
+        );
+        super::install_framed_handle(bucket, key, handle.clone(), config);
+        FakeRuntime::spawn_send(driver.run());
+        handle
+    }
+}
+
+struct FakeLocalSpawner;
+
+impl FramedMuxSpawner<MemoryDuplex, MemoryDuplex, FakeDnsTransport> for FakeLocalSpawner {
+    type Bucket = Rc<RefCell<RuntimeBucket<MemoryDuplex>>>;
+
+    fn install_and_spawn(
+        &mut self,
+        stream: MemoryDuplex,
+        bucket: &Self::Bucket,
+        key: &FramedServerKey,
+        idle_timeout: Duration,
+        config: DnsPoolConfig,
+        shutdown: Arc<ShutdownSignal>,
+    ) -> super::framed::FramedMuxHandle {
+        let evict_bucket = Rc::clone(bucket);
+        let evict_key = key.clone();
+        let (handle, driver) = new_framed_mux::<MemoryDuplex, FakeDnsTransport, _>(
+            stream,
+            idle_timeout,
+            config.max_in_flight_per_conn,
+            shutdown,
+            move |conn_id| super::evict_framed_id(&evict_bucket, &evict_key, conn_id),
+        );
+        super::install_framed_handle(bucket, key, handle.clone(), config);
+        FakeLocalRuntime::spawn_local(driver.run());
+        handle
+    }
+}
+
+/// Build a valid 12-byte DNS query packet carrying `txid` and `tag`.
+fn make_query_packet(txid: u16, tag: u8) -> Vec<u8> {
+    let mut pkt = vec![0u8; 12];
+    pkt[0..2].copy_from_slice(&txid.to_be_bytes());
+    pkt[2] = 0x01; // RD
+    pkt[11] = tag;
+    pkt
+}
+
+/// Wrap a raw DNS packet in a 2-byte RFC 1035 §4.2.2 TCP length prefix.
+fn frame_packet(pkt: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(2 + pkt.len());
+    out.extend_from_slice(&(pkt.len() as u16).to_be_bytes());
+    out.extend_from_slice(pkt);
+    out
+}
+
+/// Extract all complete 2-byte length-prefixed frames from a byte buffer.
+fn decode_all_frames(buf: &mut Vec<u8>) -> Vec<Vec<u8>> {
+    let mut frames = Vec::new();
+    while buf.len() >= 2 {
+        let len = usize::from(u16::from_be_bytes([buf[0], buf[1]]));
+        if buf.len() < 2 + len {
+            break;
+        }
+        frames.push(buf[2..2 + len].to_vec());
+        buf.drain(..2 + len);
+    }
+    frames
+}
+
+fn server_key(port: u16) -> FramedServerKey {
+    FramedServerKey {
+        addr: SocketAddr::from(([127, 0, 0, 1], port)),
+        tls_server_name: None,
+    }
+}
+
+fn expect_framed_reply(outcome: FramedSendOutcome) -> Vec<u8> {
+    match outcome {
+        FramedSendOutcome::Reply(pkt) => pkt,
+        FramedSendOutcome::Failed { error, retry } => {
+            panic!("expected FramedSendOutcome::Reply, got Failed({error:?}, {retry:?})")
+        }
+    }
+}
+
+fn expect_framed_failed(outcome: FramedSendOutcome) -> (ExchangeTransportError, RetryDisposition) {
+    match outcome {
+        FramedSendOutcome::Failed { error, retry } => (error, retry),
+        FramedSendOutcome::Reply(pkt) => {
+            panic!(
+                "expected FramedSendOutcome::Failed, got Reply({} bytes)",
+                pkt.len()
+            )
+        }
+    }
+}
+
+#[cfg(feature = "doh")]
+fn expect_doh_reply<T>(outcome: DohSendOutcome<T>) -> T {
+    match outcome {
+        DohSendOutcome::Reply(val) => val,
+        DohSendOutcome::Failed {
+            error,
+            retry,
+            h2_conn,
+        } => {
+            panic!("expected DohSendOutcome::Reply, got Failed({error:?}, {retry:?}, {h2_conn:?})")
+        }
+    }
+}
+
+#[cfg(feature = "doh")]
+fn expect_doh_failed<T>(
+    outcome: DohSendOutcome<T>,
+) -> (ExchangeTransportError, RetryDisposition, H2ConnAction) {
+    match outcome {
+        DohSendOutcome::Failed {
+            error,
+            retry,
+            h2_conn,
+        } => (error, retry, h2_conn),
+        DohSendOutcome::Reply(_) => panic!("expected DohSendOutcome::Failed, got Reply"),
+    }
+}
+
+// ── 1. Synchronization primitives (ShutdownSignal, DialSlot, ReplyChannel) ───
+
+#[test]
+fn sync_primitives_cover_shutdown_dial_slot_and_reply_channel() {
+    FakeRuntime::enter(|rt| {
+        // 1a. ShutdownSignal: wait before trigger, wait after trigger, early drop.
+        let sig = Arc::new(ShutdownSignal::new());
+        assert!(!sig.is_triggered());
+        let sub_live = ShutdownSubscription::new(Arc::clone(&sig));
+        let sub_dropped = ShutdownSubscription::new(Arc::clone(&sig));
+        let woken = Arc::new(AtomicBool::new(false));
+        let woken_bg = Arc::clone(&woken);
+        FakeRuntime::spawn_send(async move {
+            std::future::poll_fn(|cx| {
+                if sub_live.poll_triggered(cx) {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await;
+            woken_bg.store(true, Ordering::SeqCst);
+        });
+        let dropped_slot = Arc::new(Mutex::new(Some(sub_dropped)));
+        let dropped_slot_bg = Arc::clone(&dropped_slot);
+        FakeRuntime::spawn_send(async move {
+            let sub = dropped_slot_bg.lock().take().unwrap();
+            let mut fut = std::pin::pin!(std::future::poll_fn(|cx| {
+                if sub.poll_triggered(cx) {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            }));
+            // Poll once to register waiter, then drop early.
+            let _ = poll_once(fut.as_mut()).await;
+        });
+        rt.run_until_stalled();
+        assert!(!woken.load(Ordering::SeqCst));
+        sig.trigger();
+        assert!(sig.is_triggered());
+        rt.run_until_stalled();
+        assert!(woken.load(Ordering::SeqCst));
+        // Second trigger is an idempotent no-op.
+        sig.trigger();
+        // Subscribing after trigger returns Ready immediately.
+        let sub_after = ShutdownSubscription::new(Arc::clone(&sig));
+        rt.block_on(std::future::poll_fn(|cx| {
+            assert!(sub_after.poll_triggered(cx));
+            Poll::Ready(())
+        }));
+
+        // 1b. DialSlot: coalesced Ready, broadcast Failed, leader drop -> LeaderCanceled,
+        //     and early follower drop cleanup.
+        let cleared = Arc::new(AtomicUsize::new(0));
+        let slot1 = Arc::new(DialSlot::new());
+        let cleared_bg = Arc::clone(&cleared);
+        let guard1 = DialLeaderGuard::new(Arc::clone(&slot1), move |_| {
+            cleared_bg.fetch_add(1, Ordering::SeqCst);
+        });
+        let f1 = slot1.wait();
+        let f2 = slot1.wait();
+        let early_waiter = slot1.wait();
+        let outcomes = Arc::new(Mutex::new(Vec::new()));
+        let outcomes_1 = Arc::clone(&outcomes);
+        let outcomes_2 = Arc::clone(&outcomes);
+        FakeRuntime::spawn_send(async move {
+            let outcome = f1.await;
+            outcomes_1.lock().push(outcome);
+        });
+        FakeRuntime::spawn_send(async move {
+            let outcome = f2.await;
+            outcomes_2.lock().push(outcome);
+        });
+        FakeRuntime::spawn_send(async move {
+            let mut fut = std::pin::pin!(early_waiter);
+            let _ = poll_once(fut.as_mut()).await;
+        });
+        rt.run_until_stalled();
+        guard1.complete(DialOutcome::Ready);
+        rt.run_until_stalled();
+        assert_eq!(cleared.load(Ordering::SeqCst), 1);
+        let collected = outcomes.lock().clone();
+        assert_eq!(collected.len(), 2);
+        assert!(collected.iter().all(|o| matches!(o, DialOutcome::Ready)));
+
+        // Leader dropped without calling `complete` clears bucket and wakes with LeaderCanceled.
+        let slot2 = Arc::new(DialSlot::new());
+        let cleared2 = Arc::new(AtomicBool::new(false));
+        let cleared2_bg = Arc::clone(&cleared2);
+        let guard2 = DialLeaderGuard::new(Arc::clone(&slot2), move |_| {
+            cleared2_bg.store(true, Ordering::SeqCst);
+        });
+        let waiter2 = slot2.wait();
+        let got_canceled = Arc::new(AtomicBool::new(false));
+        let got_canceled_bg = Arc::clone(&got_canceled);
+        FakeRuntime::spawn_send(async move {
+            assert!(matches!(waiter2.await, DialOutcome::LeaderCanceled));
+            got_canceled_bg.store(true, Ordering::SeqCst);
+        });
+        rt.run_until_stalled();
+        drop(guard2);
+        rt.run_until_stalled();
+        assert!(cleared2.load(Ordering::SeqCst));
+        assert!(got_canceled.load(Ordering::SeqCst));
+
+        // DialOutcome::Failed broadcast.
+        let slot3 = Arc::new(DialSlot::new());
+        let guard3 = DialLeaderGuard::new(Arc::clone(&slot3), |_| {});
+        let waiter3 = slot3.wait();
+        guard3.complete(DialOutcome::Failed(ExchangeTransportError::Connect {
+            message: "refused".to_owned(),
+        }));
+        let failed = rt.block_on(waiter3);
+        assert!(matches!(
+            failed,
+            DialOutcome::Failed(ExchangeTransportError::Connect { .. })
+        ));
+
+        // 1c. ReplySender / ReplyReceiver: send before/after poll, sender drop, receiver cancel.
+        let (tx, rx) = reply_channel(|| {});
+        assert!(!tx.is_canceled());
+        tx.send(42u32);
+        assert_eq!(rt.block_on(rx), Some(42));
+
+        let (tx_drop, rx_drop) = reply_channel::<u32, _>(|| {});
+        let drop_res = Arc::new(Mutex::new(None));
+        let drop_res_bg = Arc::clone(&drop_res);
+        FakeRuntime::spawn_send(async move {
+            *drop_res_bg.lock() = Some(rx_drop.await);
+        });
+        rt.run_until_stalled();
+        drop(tx_drop);
+        rt.run_until_stalled();
+        assert_eq!(*drop_res.lock(), Some(None));
+
+        let canceled_hook = Arc::new(AtomicBool::new(false));
+        let hook_bg = Arc::clone(&canceled_hook);
+        let (tx_cancel, rx_cancel) = reply_channel::<u32, _>(move || {
+            hook_bg.store(true, Ordering::SeqCst);
+        });
+        drop(rx_cancel);
+        assert!(tx_cancel.is_canceled());
+        assert!(canceled_hook.load(Ordering::SeqCst));
+        tx_cancel.send(99);
+    });
+}
+
+// ── 2. FramedMux pipelining, out-of-order demux, TXID collision & backpressure ─
+
+#[test]
+fn framed_mux_pipelining_out_of_order_txid_collision_and_backpressure() {
+    FakeRuntime::enter(|rt| {
+        let bucket = Arc::new(Mutex::new(RuntimeBucket::<MemoryDuplex>::new()));
+        let shutdown = Arc::new(ShutdownSignal::new());
+        let config = DnsPoolConfig {
+            max_in_flight_per_conn: 2,
+            ..DnsPoolConfig::default()
+        };
+        let key = server_key(5301);
+
+        let dials = Arc::new(AtomicUsize::new(0));
+        let server_side = Arc::new(Mutex::new(None::<MemoryDuplex>));
+        let dial_server = Arc::clone(&server_side);
+        let dial_count = Arc::clone(&dials);
+
+        // Submit 4 concurrent queries:
+        // - Q1 (TXID 0x1111, tag 1)
+        // - Q2 (TXID 0x2222, tag 2)
+        // - Q3 (TXID 0x1111, tag 3) -> COLLIDES with Q1 (RFC 7766 §6.2.1!)
+        // - Q4 (TXID 0x3333, tag 4) -> deferred by max_in_flight = 2 backpressure!
+        let queries = [
+            make_query_packet(0x1111, 1),
+            make_query_packet(0x2222, 2),
+            make_query_packet(0x1111, 3),
+            make_query_packet(0x3333, 4),
+        ];
+        type IndexedReply = (usize, Result<Vec<u8>, ExchangeTransportError>);
+        let results: Arc<Mutex<Vec<IndexedReply>>> = Arc::new(Mutex::new(Vec::new()));
+
+        for (idx, pkt) in queries.into_iter().enumerate() {
+            let bucket = Arc::clone(&bucket);
+            let shutdown = Arc::clone(&shutdown);
+            let key = key.clone();
+            let dial_server = Arc::clone(&dial_server);
+            let dial_count = Arc::clone(&dial_count);
+            let results = Arc::clone(&results);
+            FakeRuntime::spawn_send(async move {
+                let query = FramedDnsQuery::encode(&pkt).unwrap();
+                let res =
+                    execute_pooled_framed::<MemoryDuplex, MemoryDuplex, FakeDnsTransport, _, _, _>(
+                        &bucket,
+                        key,
+                        query,
+                        Duration::from_secs(10),
+                        config,
+                        &shutdown,
+                        || {
+                            let dial_server = Arc::clone(&dial_server);
+                            let dial_count = Arc::clone(&dial_count);
+                            async move {
+                                dial_count.fetch_add(1, Ordering::SeqCst);
+                                let (client, server) = MemoryDuplex::pair();
+                                client.inject_interrupted_once();
+                                client.set_chunk_limits(5, 5);
+                                *dial_server.lock() = Some(server);
+                                Ok(client)
+                            }
+                        },
+                        FakeSendSpawner,
+                    )
+                    .await;
+                results.lock().push((idx, res));
+            });
+        }
+
+        rt.run_until_stalled();
+        assert_eq!(
+            dials.load(Ordering::SeqCst),
+            1,
+            "all 4 concurrent callers must coalesce onto 1 dial"
+        );
+
+        let srv = server_side.lock().clone().expect("server accepted dial");
+        let mut wire_buf = srv.take_written_bytes();
+        let batch1 = decode_all_frames(&mut wire_buf);
+        //= references/rfc/rfc7766.txt#section-6.2.1
+        //= type=test
+        //# When sending multiple queries over a TCP connection, clients MUST NOT
+        //# reuse the DNS Message ID of an in-flight query on that connection in
+        //# order to avoid Message ID collisions.  This is especially important
+        //# if the server could be performing out-of-order processing (see
+        //# Section 7).
+        //= references/rfc/rfc7766.txt#section-6.2.1.1
+        //= type=test
+        //# In order to achieve performance on par with UDP, DNS clients SHOULD
+        //# pipeline their queries.  When a DNS client sends multiple queries to
+        //# a server, it SHOULD NOT wait for an outstanding reply before sending
+        //# the next query.
+        //= references/rfc/rfc7766.txt#section-6.2.2
+        //= type=test
+        //# To mitigate the risk of unintentional server overload, DNS clients
+        //# MUST take care to minimize the number of concurrent TCP connections
+        //# made to any individual server.  It is RECOMMENDED that for any given
+        //# client/server interaction there SHOULD be no more than one connection
+        //# for regular queries, one for zone transfers, and one for each
+        //# protocol that is being used on top of TCP (for example, if the
+        //# resolver was using TLS).
+        //= references/rfc/rfc7766.txt#section-7
+        //= type=test
+        //# Since pipelined responses can arrive out of order, clients MUST match
+        //# responses to outstanding queries on the same TCP connection using the
+        //# Message ID.  If the response contains a question section, the client
+        //# MUST match the QNAME, QCLASS, and QTYPE fields.
+        // Because max_in_flight == 2, ONLY 2 frames are on the wire initially,
+        // and their TXIDs MUST be distinct (never two 0x1111 concurrently!).
+        assert_eq!(batch1.len(), 2, "max_in_flight=2 must cap wire concurrency");
+        let tx0 = u16::from_be_bytes([batch1[0][0], batch1[0][1]]);
+        let tx1 = u16::from_be_bytes([batch1[1][0], batch1[1][1]]);
+        assert_ne!(
+            tx0, tx1,
+            "RFC 7766 §6.2.1: colliding 16-bit TXIDs must never be in flight simultaneously"
+        );
+
+        // Reply OUT OF ORDER: answer batch1[1] first, then batch1[0]!
+        srv.push_from_peer(&frame_packet(&batch1[1]));
+        rt.run_until_stalled();
+        assert_eq!(results.lock().len(), 1);
+
+        // Answering one slot allows one deferred query (with non-colliding TXID) onto the wire.
+        wire_buf.extend(srv.take_written_bytes());
+        let batch2 = decode_all_frames(&mut wire_buf);
+        assert_eq!(batch2.len(), 1);
+        let tx2 = u16::from_be_bytes([batch2[0][0], batch2[0][1]]);
+        // `batch1[0]` is still in flight; its TXID must NOT collide with `tx2`!
+        assert_ne!(tx2, tx0);
+
+        // Now reply to `batch1[0]` -> frees TXID `tx0` so the colliding query finally goes out!
+        srv.push_from_peer(&frame_packet(&batch1[0]));
+        rt.run_until_stalled();
+
+        wire_buf.extend(srv.take_written_bytes());
+        let batch3 = decode_all_frames(&mut wire_buf);
+        assert_eq!(batch3.len(), 1);
+
+        // Reply to remaining two frames out of order.
+        srv.push_from_peer(&frame_packet(&batch3[0]));
+        srv.push_from_peer(&frame_packet(&batch2[0]));
+        rt.run_until_stalled();
+
+        let done = results.lock();
+        assert_eq!(done.len(), 4);
+        for (idx, res) in done.iter() {
+            let reply = res.as_ref().expect("all 4 queries succeed");
+            assert_eq!(
+                reply[11],
+                (*idx + 1) as u8,
+                "each caller must receive its exact tag despite out-of-order and colliding TXIDs"
+            );
+        }
+
+        shutdown.trigger();
+        rt.run_until_stalled();
+        assert_eq!(rt.pending_tasks(), 0);
+    });
+
+    // Also verify the `!Send` local orchestration path under `FakeLocalRuntime`.
+    FakeLocalRuntime::enter(|rt| {
+        let bucket = Rc::new(RefCell::new(RuntimeBucket::<MemoryDuplex>::new()));
+        let shutdown = Arc::new(ShutdownSignal::new());
+        let config = DnsPoolConfig::default();
+        let key = server_key(5302);
+        let (client_end, server_end) = MemoryDuplex::pair();
+        let client_cell = Rc::new(RefCell::new(Some(client_end)));
+        let dials = Rc::new(AtomicUsize::new(0));
+        let done = Rc::new(RefCell::new(Vec::new()));
+
+        for tag in 1u8..=2 {
+            let bucket = Rc::clone(&bucket);
+            let shutdown = Arc::clone(&shutdown);
+            let key = key.clone();
+            let client_cell = Rc::clone(&client_cell);
+            let dials = Rc::clone(&dials);
+            let done = Rc::clone(&done);
+            FakeLocalRuntime::spawn_local(async move {
+                let query =
+                    FramedDnsQuery::encode(&make_query_packet(0x4000 + u16::from(tag), tag))
+                        .unwrap();
+                let res =
+                    execute_pooled_framed::<MemoryDuplex, MemoryDuplex, FakeDnsTransport, _, _, _>(
+                        &bucket,
+                        key,
+                        query,
+                        Duration::from_secs(10),
+                        config,
+                        &shutdown,
+                        || {
+                            let client_cell = Rc::clone(&client_cell);
+                            let dials = Rc::clone(&dials);
+                            async move {
+                                dials.fetch_add(1, Ordering::SeqCst);
+                                Ok(client_cell.borrow_mut().take().unwrap())
+                            }
+                        },
+                        FakeLocalSpawner,
+                    )
+                    .await
+                    .unwrap();
+                done.borrow_mut().push(res);
+            });
+        }
+
+        rt.run_until_stalled();
+        assert_eq!(dials.load(Ordering::SeqCst), 1);
+        let mut buf = server_end.take_written_bytes();
+        let frames = decode_all_frames(&mut buf);
+        assert_eq!(frames.len(), 2);
+        // Reply in reverse order.
+        server_end.push_from_peer(&frame_packet(&frames[1]));
+        server_end.push_from_peer(&frame_packet(&frames[0]));
+        rt.run_until_stalled();
+        assert_eq!(done.borrow().len(), 2);
+
+        shutdown.trigger();
+        rt.run_until_stalled();
+        assert_eq!(rt.pending_tasks(), 0);
+    });
+}
+
+// ── 3. Cancellation: pre-wire deferred, sibling-alive, and all-orphaned ──────
+
+#[test]
+fn framed_mux_cancellation_before_wire_with_sibling_and_all_orphaned_eviction() {
+    FakeRuntime::enter(|rt| {
+        let shutdown = Arc::new(ShutdownSignal::new());
+        let evicted = Arc::new(AtomicBool::new(false));
+        let evicted_bg = Arc::clone(&evicted);
+        let (client, server) = MemoryDuplex::pair();
+        let (handle, driver) = new_framed_mux::<MemoryDuplex, FakeDnsTransport, _>(
+            client,
+            Duration::from_secs(10),
+            4,
+            Arc::clone(&shutdown),
+            move |_| evicted_bg.store(true, Ordering::SeqCst),
+        );
+        FakeRuntime::spawn_send(driver.run());
+
+        // Step A: Submit Q1 (TXID 0xAAAA) and colliding Q_deferred (TXID 0xAAAA),
+        // then cancel Q_deferred BEFORE it hits the wire -> connection stays usable!
+        let h_q1 = handle.clone();
+        let q1_res = Arc::new(Mutex::new(None));
+        let q1_res_bg = Arc::clone(&q1_res);
+        FakeRuntime::spawn_send(async move {
+            let q = FramedDnsQuery::encode(&make_query_packet(0xAAAA, 1)).unwrap();
+            *q1_res_bg.lock() = Some(h_q1.send_query(q, ConnReuse::Fresh).await);
+        });
+        rt.run_until_stalled();
+
+        // Now send Q_deferred (same TXID 0xAAAA) inside a poll-once block so it
+        // enters `deferred` and immediately drops.
+        let h_def = handle.clone();
+        FakeRuntime::spawn_send(async move {
+            let q = FramedDnsQuery::encode(&make_query_packet(0xAAAA, 2)).unwrap();
+            let mut fut = std::pin::pin!(h_def.send_query(q, ConnReuse::Reused));
+            let _ = poll_once(fut.as_mut()).await;
+        });
+        rt.run_until_stalled();
+        assert!(
+            handle.is_usable(),
+            "canceling a query before wire admission must NOT taint the connection"
+        );
+
+        // Step B: Submit sibling Q2 (TXID 0xBBBB), then cancel Q_orphan (TXID 0xCCCC)
+        // AFTER Q_orphan is written to the wire while Q2 is still live!
+        let h_q2 = handle.clone();
+        let q2_res = Arc::new(Mutex::new(None));
+        let q2_res_bg = Arc::clone(&q2_res);
+        FakeRuntime::spawn_send(async move {
+            let q = FramedDnsQuery::encode(&make_query_packet(0xBBBB, 3)).unwrap();
+            *q2_res_bg.lock() = Some(h_q2.send_query(q, ConnReuse::Reused).await);
+        });
+        rt.run_until_stalled();
+
+        // Keep Q_orphan's future alive across one `run_until_stalled` so it hits the wire,
+        // then drop it via an explicit signal.
+        let drop_orphan = Arc::new(ShutdownSignal::new());
+        let drop_orphan_bg = Arc::clone(&drop_orphan);
+        let h_orphan = handle.clone();
+        FakeRuntime::spawn_send(async move {
+            let q = FramedDnsQuery::encode(&make_query_packet(0xCCCC, 4)).unwrap();
+            let sub = ShutdownSubscription::new(drop_orphan_bg);
+            let mut send_fut = std::pin::pin!(h_orphan.send_query(q, ConnReuse::Reused));
+            std::future::poll_fn(|cx| {
+                if sub.poll_triggered(cx) {
+                    return Poll::Ready(());
+                }
+                let _ = send_fut.as_mut().poll(cx);
+                Poll::Pending
+            })
+            .await;
+        });
+        rt.run_until_stalled();
+
+        let mut wire = server.take_written_bytes();
+        let frames = decode_all_frames(&mut wire);
+        assert_eq!(
+            frames.len(),
+            3,
+            "Q1, Q2, Q_orphan written (canceled Q_deferred never written)"
+        );
+
+        // Drop Q_orphan while Q1 & Q2 are still live!
+        drop_orphan.trigger();
+        rt.run_until_stalled();
+        assert!(
+            !handle.is_usable(),
+            "orphaned wire query synchronously marks handle non-usable for new callers"
+        );
+        assert!(
+            !evicted.load(Ordering::SeqCst),
+            "live siblings Q1 & Q2 must NOT be disrupted when Q_orphan cancels"
+        );
+
+        // Deliver Q_orphan's late reply -> orphaned_in_flight drops back to 0!
+        server.push_from_peer(&frame_packet(&frames[2]));
+        rt.run_until_stalled();
+        assert!(
+            handle.is_usable(),
+            "receiving late orphaned reply clears taint and restores usability"
+        );
+
+        // Deliver Q1 and Q2 replies -> both siblings succeed cleanly!
+        server.push_from_peer(&frame_packet(&frames[0]));
+        server.push_from_peer(&frame_packet(&frames[1]));
+        rt.run_until_stalled();
+        let _ = expect_framed_reply(q1_res.lock().take().unwrap());
+        let _ = expect_framed_reply(q2_res.lock().take().unwrap());
+
+        // Step C: Now cancel the SOLE in-flight query (simulating blackholed server):
+        // handle flips non-usable synchronously AND driver immediately closes & evicts!
+        let drop_sole = Arc::new(ShutdownSignal::new());
+        let drop_sole_bg = Arc::clone(&drop_sole);
+        let h_sole = handle.clone();
+        FakeRuntime::spawn_send(async move {
+            let q = FramedDnsQuery::encode(&make_query_packet(0xDDDD, 5)).unwrap();
+            let sub = ShutdownSubscription::new(drop_sole_bg);
+            let mut send_fut = std::pin::pin!(h_sole.send_query(q, ConnReuse::Reused));
+            std::future::poll_fn(|cx| {
+                if sub.poll_triggered(cx) {
+                    return Poll::Ready(());
+                }
+                let _ = send_fut.as_mut().poll(cx);
+                Poll::Pending
+            })
+            .await;
+        });
+        rt.run_until_stalled();
+        drop_sole.trigger();
+        rt.run_until_stalled();
+        assert!(!handle.is_usable());
+        assert!(
+            evicted.load(Ordering::SeqCst),
+            "sole orphaned in-flight query must close and evict immediately"
+        );
+        assert_eq!(rt.pending_tasks(), 0);
+    });
+}
+
+// ── 4. Virtual-clock idle timeout (RFC 7766 §6.2.3), shutdown & peer FIN ─────
+
+#[test]
+fn framed_mux_virtual_clock_idle_timeout_shutdown_and_peer_eof() {
+    FakeRuntime::enter(|rt| {
+        let shutdown = Arc::new(ShutdownSignal::new());
+        let evicted = Arc::new(AtomicBool::new(false));
+        let evicted_bg = Arc::clone(&evicted);
+        let (client, server) = MemoryDuplex::pair();
+        let idle_timeout = Duration::from_secs(10);
+        let (handle, driver) = new_framed_mux::<MemoryDuplex, FakeDnsTransport, _>(
+            client,
+            idle_timeout,
+            4,
+            Arc::clone(&shutdown),
+            move |_| evicted_bg.store(true, Ordering::SeqCst),
+        );
+        FakeRuntime::spawn_send(driver.run());
+
+        // Complete query 1 at t = 0.
+        let h1 = handle.clone();
+        let r1 = Arc::new(Mutex::new(None));
+        let r1_bg = Arc::clone(&r1);
+        FakeRuntime::spawn_send(async move {
+            let q = FramedDnsQuery::encode(&make_query_packet(0x1001, 1)).unwrap();
+            *r1_bg.lock() = Some(h1.send_query(q, ConnReuse::Fresh).await);
+        });
+        rt.run_until_stalled();
+        let mut buf = server.take_written_bytes();
+        let frames = decode_all_frames(&mut buf);
+        server.push_from_peer(&frame_packet(&frames[0]));
+        rt.run_until_stalled();
+        let _ = expect_framed_reply(r1.lock().take().unwrap());
+
+        // Advance to idle_timeout - 1 ms -> connection MUST still be alive!
+        rt.advance_and_drive(Duration::from_millis(9_999));
+        assert!(handle.is_usable());
+        assert!(!evicted.load(Ordering::SeqCst));
+
+        // Send query 2 -> resets idle timer!
+        let h2 = handle.clone();
+        let r2 = Arc::new(Mutex::new(None));
+        let r2_bg = Arc::clone(&r2);
+        FakeRuntime::spawn_send(async move {
+            let q = FramedDnsQuery::encode(&make_query_packet(0x1002, 2)).unwrap();
+            *r2_bg.lock() = Some(h2.send_query(q, ConnReuse::Reused).await);
+        });
+        rt.run_until_stalled();
+        let mut buf2 = server.take_written_bytes();
+        let frames2 = decode_all_frames(&mut buf2);
+        server.push_from_peer(&frame_packet(&frames2[0]));
+        rt.run_until_stalled();
+        let _ = expect_framed_reply(r2.lock().take().unwrap());
+
+        // Advance 5s (past original t=10s deadline, but only 5s after query 2) -> STILL alive!
+        rt.advance_and_drive(Duration::from_secs(5));
+        assert!(handle.is_usable());
+        assert!(!evicted.load(Ordering::SeqCst));
+
+        // Advance another 5s (now 10s idle after query 2) -> evicted cleanly at exact virtual deadline!
+        //= references/rfc/rfc7766.txt#section-6.2.3
+        //= type=test
+        //# To mitigate the risk of unintentional server overload, DNS clients
+        //# MUST take care to minimise the idle time of established DNS-over-TCP
+        //# sessions made to any individual server.  DNS clients SHOULD close the
+        //# TCP connection of an idle session, unless an idle timeout has been
+        //# established using some other signalling mechanism, for example,
+        //# [edns-tcp-keepalive].
+        rt.advance_and_drive(Duration::from_secs(5));
+        assert!(!handle.is_usable());
+        assert!(evicted.load(Ordering::SeqCst));
+        assert_eq!(rt.pending_tasks(), 0);
+
+        // Sending on closed handle returns RetryDisposition::Retryable.
+        let (_, closed_retry) = expect_framed_failed(rt.block_on(handle.send_query(
+            FramedDnsQuery::encode(&make_query_packet(0x1003, 3)).unwrap(),
+            ConnReuse::Reused,
+        )));
+        assert_eq!(closed_retry, RetryDisposition::Retryable);
+
+        // Peer idle FIN evicts cleanly without error.
+        let evicted_eof = Arc::new(AtomicBool::new(false));
+        let evicted_eof_bg = Arc::clone(&evicted_eof);
+        let (client2, server2) = MemoryDuplex::pair();
+        let (handle2, driver2) = new_framed_mux::<MemoryDuplex, FakeDnsTransport, _>(
+            client2,
+            Duration::from_secs(10),
+            4,
+            Arc::clone(&shutdown),
+            move |_| evicted_eof_bg.store(true, Ordering::SeqCst),
+        );
+        FakeRuntime::spawn_send(driver2.run());
+        rt.run_until_stalled();
+        assert!(handle2.is_usable());
+        server2.close_from_peer();
+        rt.run_until_stalled();
+        assert!(!handle2.is_usable());
+        assert!(evicted_eof.load(Ordering::SeqCst));
+        assert_eq!(rt.pending_tasks(), 0);
+    });
+}
+
+// ── 5. Error classification, retry eligibility, framing, write errors & LRU ──
+
+#[test]
+fn framed_mux_error_classification_retry_vs_no_masking_and_bucket_lru() {
+    FakeRuntime::enter(|rt| {
+        let shutdown = Arc::new(ShutdownSignal::new());
+
+        // 5a. Fresh conn ZeroLengthFrame -> Framing, Terminal (no masking).
+        {
+            let (client, server) = MemoryDuplex::pair();
+            let (handle, driver) = new_framed_mux::<MemoryDuplex, FakeDnsTransport, _>(
+                client,
+                Duration::from_secs(10),
+                4,
+                Arc::clone(&shutdown),
+                |_| {},
+            );
+            FakeRuntime::spawn_send(driver.run());
+            let res = Arc::new(Mutex::new(None));
+            let res_bg = Arc::clone(&res);
+            FakeRuntime::spawn_send(async move {
+                let q = FramedDnsQuery::encode(&make_query_packet(0x2001, 1)).unwrap();
+                *res_bg.lock() = Some(handle.send_query(q, ConnReuse::Fresh).await);
+            });
+            rt.run_until_stalled();
+            server.push_from_peer(&[0x00, 0x00]);
+            rt.run_until_stalled();
+            let (error, retry) = expect_framed_failed(res.lock().take().unwrap());
+            assert_eq!(retry, RetryDisposition::Terminal);
+            assert!(matches!(error, ExchangeTransportError::Framing { .. }));
+        }
+
+        // 5b. Fresh conn TruncatedMidFrameEof -> UnexpectedEof, Terminal.
+        {
+            let (client, server) = MemoryDuplex::pair();
+            let (handle, driver) = new_framed_mux::<MemoryDuplex, FakeDnsTransport, _>(
+                client,
+                Duration::from_secs(10),
+                4,
+                Arc::clone(&shutdown),
+                |_| {},
+            );
+            FakeRuntime::spawn_send(driver.run());
+            let res = Arc::new(Mutex::new(None));
+            let res_bg = Arc::clone(&res);
+            FakeRuntime::spawn_send(async move {
+                let q = FramedDnsQuery::encode(&make_query_packet(0x2002, 1)).unwrap();
+                *res_bg.lock() = Some(handle.send_query(q, ConnReuse::Fresh).await);
+            });
+            rt.run_until_stalled();
+            server.push_from_peer(&[0x00, 0x10, 0x20, 0x02]);
+            server.close_from_peer();
+            rt.run_until_stalled();
+            let (error, retry) = expect_framed_failed(res.lock().take().unwrap());
+            assert_eq!(retry, RetryDisposition::Terminal);
+            assert!(matches!(error, ExchangeTransportError::UnexpectedEof));
+        }
+
+        // 5c. Sole in-flight wrong-TXID frame is delivered to caller for ExchangeMachine
+        //     validation, then connection closes.
+        {
+            let (client, server) = MemoryDuplex::pair();
+            let evicted = Arc::new(AtomicBool::new(false));
+            let evicted_bg = Arc::clone(&evicted);
+            let (handle, driver) = new_framed_mux::<MemoryDuplex, FakeDnsTransport, _>(
+                client,
+                Duration::from_secs(10),
+                4,
+                Arc::clone(&shutdown),
+                move |_| evicted_bg.store(true, Ordering::SeqCst),
+            );
+            FakeRuntime::spawn_send(driver.run());
+            let res = Arc::new(Mutex::new(None));
+            let res_bg = Arc::clone(&res);
+            FakeRuntime::spawn_send(async move {
+                let q = FramedDnsQuery::encode(&make_query_packet(0x2003, 1)).unwrap();
+                *res_bg.lock() = Some(handle.send_query(q, ConnReuse::Fresh).await);
+            });
+            rt.run_until_stalled();
+            let wrong = make_query_packet(0x9999, 7);
+            server.push_from_peer(&frame_packet(&wrong));
+            rt.run_until_stalled();
+            assert_eq!(expect_framed_reply(res.lock().take().unwrap()), wrong);
+            assert!(evicted.load(Ordering::SeqCst));
+        }
+
+        // 5d. Multi in-flight unknown TXID frame fails with Framing and closes.
+        {
+            let (client, server) = MemoryDuplex::pair();
+            let (handle, driver) = new_framed_mux::<MemoryDuplex, FakeDnsTransport, _>(
+                client,
+                Duration::from_secs(10),
+                4,
+                Arc::clone(&shutdown),
+                |_| {},
+            );
+            FakeRuntime::spawn_send(driver.run());
+            let r1 = Arc::new(Mutex::new(None));
+            let r2 = Arc::new(Mutex::new(None));
+            let (r1_bg, r2_bg) = (Arc::clone(&r1), Arc::clone(&r2));
+            let (h1, h2) = (handle.clone(), handle.clone());
+            FakeRuntime::spawn_send(async move {
+                let q = FramedDnsQuery::encode(&make_query_packet(0x2004, 1)).unwrap();
+                *r1_bg.lock() = Some(h1.send_query(q, ConnReuse::Fresh).await);
+            });
+            FakeRuntime::spawn_send(async move {
+                let q = FramedDnsQuery::encode(&make_query_packet(0x2005, 2)).unwrap();
+                *r2_bg.lock() = Some(h2.send_query(q, ConnReuse::Reused).await);
+            });
+            rt.run_until_stalled();
+            server.push_from_peer(&frame_packet(&make_query_packet(0x8888, 9)));
+            rt.run_until_stalled();
+            for slot in [&r1, &r2] {
+                let (error, retry) = expect_framed_failed(slot.lock().take().unwrap());
+                assert_eq!(retry, RetryDisposition::Terminal);
+                assert!(matches!(error, ExchangeTransportError::Framing { .. }));
+            }
+        }
+
+        // 5e. Unsolicited frame on idle connection evicts cleanly.
+        {
+            let (client, server) = MemoryDuplex::pair();
+            let evicted = Arc::new(AtomicBool::new(false));
+            let evicted_bg = Arc::clone(&evicted);
+            let (_handle, driver) = new_framed_mux::<MemoryDuplex, FakeDnsTransport, _>(
+                client,
+                Duration::from_secs(10),
+                4,
+                Arc::clone(&shutdown),
+                move |_| evicted_bg.store(true, Ordering::SeqCst),
+            );
+            FakeRuntime::spawn_send(driver.run());
+            rt.run_until_stalled();
+            server.push_from_peer(&frame_packet(&make_query_packet(0x7777, 1)));
+            rt.run_until_stalled();
+            assert!(evicted.load(Ordering::SeqCst));
+        }
+
+        // 5f. Write zero + read/write IO error paths.
+        for mode in 0..3u8 {
+            let (client, server) = MemoryDuplex::pair();
+            match mode {
+                0 => client.inject_write_zero_once(),
+                1 => client.inject_write_error(io::ErrorKind::BrokenPipe),
+                _ => {}
+            }
+            let (handle, driver) = new_framed_mux::<MemoryDuplex, FakeDnsTransport, _>(
+                client,
+                Duration::from_secs(10),
+                4,
+                Arc::clone(&shutdown),
+                |_| {},
+            );
+            FakeRuntime::spawn_send(driver.run());
+            let res = Arc::new(Mutex::new(None));
+            let res_bg = Arc::clone(&res);
+            FakeRuntime::spawn_send(async move {
+                let q = FramedDnsQuery::encode(&make_query_packet(0x2010 + u16::from(mode), 1))
+                    .unwrap();
+                *res_bg.lock() = Some(handle.send_query(q, ConnReuse::Reused).await);
+            });
+            rt.run_until_stalled();
+            if mode == 2 {
+                server.inject_read_error(io::ErrorKind::ConnectionReset);
+                rt.run_until_stalled();
+            }
+            let (error, retry) = expect_framed_failed(res.lock().take().unwrap());
+            assert_eq!(
+                retry,
+                RetryDisposition::Retryable,
+                "reused connection IO error (mode {mode}) should be retryable"
+            );
+            assert!(matches!(error, ExchangeTransportError::Io { .. }));
+        }
+
+        // 5g. FramedDnsQuery shorter than 2-byte header rejected immediately.
+        {
+            let (client, _server) = MemoryDuplex::pair();
+            let (handle, _driver) = new_framed_mux::<MemoryDuplex, FakeDnsTransport, _>(
+                client,
+                Duration::from_secs(10),
+                4,
+                Arc::clone(&shutdown),
+                |_| {},
+            );
+            let tiny = FramedDnsQuery::encode(&[0xAA]).unwrap();
+            let (error, retry) =
+                expect_framed_failed(rt.block_on(handle.send_query(tiny, ConnReuse::Fresh)));
+            assert_eq!(retry, RetryDisposition::Terminal);
+            assert!(matches!(error, ExchangeTransportError::Framing { .. }));
+        }
+
+        // 5h. Bounded LRU bucket capacity (`max_server_buckets = 2`).
+        {
+            let mut map = std::collections::HashMap::new();
+            let mut evicted = Vec::new();
+            let now = FakeRuntime::now();
+            push_idle(&mut map, 1u8, "a", now, 1, 2, 2, &mut evicted);
+            push_idle(&mut map, 1u8, "b", now, 2, 2, 2, &mut evicted);
+            push_idle(&mut map, 1u8, "c", now, 3, 2, 2, &mut evicted); // drops oldest "a"
+            assert_eq!(evicted, vec!["a"]);
+            push_idle(&mut map, 2u8, "d", now, 4, 2, 2, &mut evicted);
+            push_idle(&mut map, 3u8, "e", now, 5, 2, 2, &mut evicted); // LRU evicts key 1 ("b","c")
+            assert_eq!(map.len(), 2);
+            assert!(!map.contains_key(&1));
+            assert!(evicted.contains(&"b") && evicted.contains(&"c"));
+
+            // max_idle_per_key == 0 evicts immediately.
+            evicted.clear();
+            push_idle(&mut map, 4u8, "z", now, 6, 0, 2, &mut evicted);
+            assert_eq!(evicted, vec!["z"]);
+
+            // Virtual-clock expiry in pop_fresh_idle.
+            let mut expired = Vec::new();
+            assert_eq!(
+                pop_fresh_idle(
+                    &mut map,
+                    &2,
+                    now + Duration::from_secs(5),
+                    Duration::from_secs(10),
+                    &mut expired
+                ),
+                Some("d")
+            );
+            assert!(expired.is_empty());
+            assert_eq!(
+                pop_fresh_idle(
+                    &mut map,
+                    &3,
+                    now + Duration::from_secs(15),
+                    Duration::from_secs(10),
+                    &mut expired
+                ),
+                None
+            );
+            assert_eq!(expired, vec!["e"]);
+        }
+
+        // 5i. DnsConnPool::with_config + drop triggers shutdown cleanly.
+        let pool = DnsConnPool::with_config(DnsPoolConfig::default());
+        assert!(!pool.shutdown.is_triggered());
+        let sig = Arc::clone(&pool.shutdown);
+        drop(pool);
+        assert!(sig.is_triggered());
+        assert_eq!(rt.pending_tasks(), 0);
+    });
+}
+
+// ── 6. DoH pool unit tests (H1 keep-alive, Inline H2, Spawned H2 + GOAWAY) ──
+
+#[cfg(feature = "doh")]
+#[test]
+fn doh_pool_h1_keepalive_inline_h2_and_spawned_h2_virtual_clock_and_goaway() {
+    use std::convert::Infallible;
+
+    use http::{Request, Response, StatusCode};
+    use http_body_util::{BodyExt, Full};
+    use hyper::service::service_fn;
+
+    use super::doh::{
+        DohServerKey, execute_doh_h1_reusable, execute_doh_inline_h2_reusable, handshake_h1_conn,
+        handshake_inline_h2, handshake_pooled_h2, send_doh_h2_request,
+    };
+    use crate::dns::config::parse_doh_endpoint_url;
+    use crate::dns::driver::transport::SendInlineExecutor;
+
+    #[derive(Clone, Copy)]
+    struct FakeHyperExec;
+
+    impl<F> hyper::rt::Executor<F> for FakeHyperExec
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        fn execute(&self, fut: F) {
+            FakeRuntime::spawn_send(fut);
+        }
+    }
+
+    let endpoint = parse_doh_endpoint_url("https://dns.example.test/dns-query").unwrap();
+    let key = DohServerKey::from_endpoint("127.0.0.1:443".parse().unwrap(), &endpoint);
+    assert_eq!(key.authority.as_ref(), "dns.example.test");
+
+    // 6a. HTTP/1.1 keep-alive reuse, Connection: close, and idle timeout check.
+    FakeRuntime::enter(|rt| {
+        let (client, server) = MemoryDuplex::pair();
+        let req_count = Arc::new(AtomicUsize::new(0));
+        let req_count_srv = Arc::clone(&req_count);
+        FakeRuntime::spawn_send(async move {
+            let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                let req_count_srv = Arc::clone(&req_count_srv);
+                async move {
+                    let body = req.into_body().collect().await.unwrap().to_bytes();
+                    let n = req_count_srv.fetch_add(1, Ordering::SeqCst);
+                    let mut builder = Response::builder()
+                        .status(StatusCode::OK)
+                        .header(http::header::CONTENT_TYPE, "application/dns-message");
+                    if n == 1 {
+                        builder = builder.header(http::header::CONNECTION, "close");
+                    }
+                    Ok::<_, Infallible>(builder.body(Full::new(body)).unwrap())
+                }
+            });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(server, svc)
+                .await;
+        });
+
+        let h1 = rt
+            .block_on(handshake_h1_conn(client, FakeRuntime::now()))
+            .unwrap();
+        assert!(!h1.is_expired(FakeRuntime::now(), Duration::from_secs(30)));
+
+        // Query 1: kept alive!
+        let pkt1 = make_query_packet(0x5001, 1);
+        let (reply1, kept1) =
+            expect_doh_reply(rt.block_on(execute_doh_h1_reusable::<_, FakeDnsTransport>(
+                h1,
+                &endpoint,
+                &pkt1,
+                ConnReuse::Fresh,
+            )));
+        assert_eq!(reply1.packet, pkt1);
+        let kept1 = kept1.expect("H1 connection without Connection: close stays reusable");
+        assert!(kept1.is_expired(
+            FakeRuntime::now() + Duration::from_secs(31),
+            Duration::from_secs(30)
+        ));
+
+        // Query 2: server sends `Connection: close` -> returned `keep` is None!
+        let pkt2 = make_query_packet(0x5002, 2);
+        let (reply2, kept2) =
+            expect_doh_reply(rt.block_on(execute_doh_h1_reusable::<_, FakeDnsTransport>(
+                kept1,
+                &endpoint,
+                &pkt2,
+                ConnReuse::Reused,
+            )));
+        assert_eq!(reply2.packet, pkt2);
+        assert!(kept2.is_none(), "Connection: close must discard H1 socket");
+        assert_eq!(req_count.load(Ordering::SeqCst), 2);
+    });
+
+    // 6b. Inline HTTP/2 keep-alive reuse + virtual-clock idle expiry + Drop cleanup.
+    FakeRuntime::enter(|rt| {
+        let (client, server) = MemoryDuplex::pair();
+        FakeRuntime::spawn_send(async move {
+            let svc = service_fn(move |req: Request<hyper::body::Incoming>| async move {
+                let body = req.into_body().collect().await.unwrap().to_bytes();
+                Ok::<_, Infallible>(
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(http::header::CONTENT_TYPE, "application/dns-message")
+                        .body(Full::new(body))
+                        .unwrap(),
+                )
+            });
+            let _ = hyper::server::conn::http2::Builder::new(FakeHyperExec)
+                .serve_connection(server, svc)
+                .await;
+        });
+
+        let inline_h2 = rt
+            .block_on(handshake_inline_h2::<_, SendInlineExecutor>(
+                client,
+                FakeRuntime::now(),
+            ))
+            .unwrap();
+        let pkt1 = make_query_packet(0x5101, 1);
+        let (reply1, kept1) =
+            expect_doh_reply(rt.block_on(
+                execute_doh_inline_h2_reusable::<_, _, FakeDnsTransport>(
+                    inline_h2,
+                    &endpoint,
+                    &pkt1,
+                    ConnReuse::Fresh,
+                ),
+            ));
+        assert_eq!(reply1.packet, pkt1);
+        let kept1 = kept1.expect("inline H2 connection stays reusable");
+        assert!(kept1.is_usable(FakeRuntime::now(), Duration::from_secs(30)));
+        assert!(!kept1.is_usable(
+            FakeRuntime::now() + Duration::from_secs(31),
+            Duration::from_secs(30)
+        ));
+
+        let pkt2 = make_query_packet(0x5102, 2);
+        let (reply2, kept2) =
+            expect_doh_reply(rt.block_on(
+                execute_doh_inline_h2_reusable::<_, _, FakeDnsTransport>(
+                    kept1,
+                    &endpoint,
+                    &pkt2,
+                    ConnReuse::Reused,
+                ),
+            ));
+        assert_eq!(reply2.packet, pkt2);
+        drop(kept2);
+        rt.run_until_stalled();
+    });
+
+    // 6c. Spawned HTTP/2 driver: virtual-clock idle timeout eviction (0 ms real wait).
+    FakeRuntime::enter(|rt| {
+        let (client, server) = MemoryDuplex::pair();
+        let shutdown = Arc::new(ShutdownSignal::new());
+        let evicted = Arc::new(AtomicBool::new(false));
+        let evicted_bg = Arc::clone(&evicted);
+
+        FakeRuntime::spawn_send(async move {
+            let svc = service_fn(move |req: Request<hyper::body::Incoming>| async move {
+                let body = req.into_body().collect().await.unwrap().to_bytes();
+                Ok::<_, Infallible>(
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(http::header::CONTENT_TYPE, "application/dns-message")
+                        .body(Full::new(body))
+                        .unwrap(),
+                )
+            });
+            let _ = hyper::server::conn::http2::Builder::new(FakeHyperExec)
+                .serve_connection(server, svc)
+                .await;
+        });
+
+        let (handle, driver) = rt
+            .block_on(handshake_pooled_h2::<_, _, FakeDnsTransport, _>(
+                client,
+                FakeHyperExec,
+                Duration::from_secs(30),
+                Arc::clone(&shutdown),
+                move |_| evicted_bg.store(true, Ordering::SeqCst),
+            ))
+            .unwrap();
+        FakeRuntime::spawn_send(driver);
+
+        let pkt = make_query_packet(0x5201, 1);
+        let reply = expect_doh_reply(rt.block_on(send_doh_h2_request::<FakeDnsTransport>(
+            &handle,
+            &endpoint,
+            &pkt,
+            ConnReuse::Fresh,
+        )));
+        assert_eq!(reply.packet, pkt);
+        assert!(handle.is_usable());
+
+        // Advance 29.999s -> still alive.
+        rt.advance_and_drive(Duration::from_millis(29_999));
+        assert!(!evicted.load(Ordering::SeqCst));
+        assert!(handle.is_usable());
+
+        // Advance final 1ms -> idle timeout evicts and tears down cleanly!
+        rt.advance_and_drive(Duration::from_millis(1));
+        assert!(evicted.load(Ordering::SeqCst));
+    });
+
+    // 6d. Spawned HTTP/2 driver: server GOAWAY evicts handle immediately while
+    //     draining an already-accepted stream.
+    FakeRuntime::enter(|rt| {
+        let (client, server) = MemoryDuplex::pair();
+        let shutdown = Arc::new(ShutdownSignal::new());
+        let evicted = Arc::new(AtomicBool::new(false));
+        let evicted_bg = Arc::clone(&evicted);
+        let send_goaway = Arc::new(ShutdownSignal::new());
+        let send_goaway_srv = Arc::clone(&send_goaway);
+        let release_reply = Arc::new(ShutdownSignal::new());
+        let release_reply_srv = Arc::clone(&release_reply);
+        let arrived = Arc::new(AtomicBool::new(false));
+        let arrived_srv = Arc::clone(&arrived);
+
+        FakeRuntime::spawn_send(async move {
+            let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                let arrived_srv = Arc::clone(&arrived_srv);
+                let release_reply_srv = Arc::clone(&release_reply_srv);
+                async move {
+                    let body = req.into_body().collect().await.unwrap().to_bytes();
+                    arrived_srv.store(true, Ordering::SeqCst);
+                    let sub = ShutdownSubscription::new(release_reply_srv);
+                    std::future::poll_fn(|cx| {
+                        if sub.poll_triggered(cx) {
+                            Poll::Ready(())
+                        } else {
+                            Poll::Pending
+                        }
+                    })
+                    .await;
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(http::header::CONTENT_TYPE, "application/dns-message")
+                            .body(Full::new(body))
+                            .unwrap(),
+                    )
+                }
+            });
+            let mut conn = std::pin::pin!(
+                hyper::server::conn::http2::Builder::new(FakeHyperExec)
+                    .serve_connection(server, svc)
+            );
+            let goaway_sub = ShutdownSubscription::new(send_goaway_srv);
+            let mut goaway_sent = false;
+            let _ = std::future::poll_fn(|cx| {
+                if !goaway_sent && goaway_sub.poll_triggered(cx) {
+                    conn.as_mut().graceful_shutdown();
+                    goaway_sent = true;
+                }
+                conn.as_mut().poll(cx)
+            })
+            .await;
+        });
+
+        let (handle, driver) = rt
+            .block_on(handshake_pooled_h2::<_, _, FakeDnsTransport, _>(
+                client,
+                FakeHyperExec,
+                Duration::from_secs(30),
+                Arc::clone(&shutdown),
+                move |_| evicted_bg.store(true, Ordering::SeqCst),
+            ))
+            .unwrap();
+        FakeRuntime::spawn_send(driver);
+
+        let pkt = make_query_packet(0x5301, 1);
+        let h_req = handle.clone();
+        let ep_req = endpoint.clone();
+        let pkt_req = pkt.clone();
+        let inflight_res = Arc::new(Mutex::new(None));
+        let inflight_res_bg = Arc::clone(&inflight_res);
+        FakeRuntime::spawn_send(async move {
+            *inflight_res_bg.lock() = Some(
+                send_doh_h2_request::<FakeDnsTransport>(
+                    &h_req,
+                    &ep_req,
+                    &pkt_req,
+                    ConnReuse::Fresh,
+                )
+                .await,
+            );
+        });
+        rt.run_until_stalled();
+        assert!(arrived.load(Ordering::SeqCst));
+
+        // Trigger server GOAWAY while stream #1 is still open!
+        send_goaway.trigger();
+        rt.run_until_stalled();
+
+        // A new concurrent request submitted while the server is draining MUST
+        // observe `H2ConnAction::Evict` and `RetryDisposition::Retryable`
+        // immediately so the pool evicts Conn #1 and retries on a fresh
+        // connection without disturbing stream #1.
+        let pkt2 = make_query_packet(0x5302, 2);
+        let (_, rejected_retry, rejected_conn) = expect_doh_failed(rt.block_on(
+            send_doh_h2_request::<FakeDnsTransport>(&handle, &endpoint, &pkt2, ConnReuse::Reused),
+        ));
+        assert_eq!(rejected_conn, H2ConnAction::Evict);
+        assert_eq!(rejected_retry, RetryDisposition::Retryable);
+        rt.run_until_stalled();
+        assert!(
+            evicted.load(Ordering::SeqCst),
+            "GOAWAY must evict the handle from the pool before the in-flight stream ends"
+        );
+        assert!(!handle.is_usable());
+
+        // Release the in-flight response -> accepted stream STILL finishes cleanly!
+        release_reply.trigger();
+        rt.run_until_stalled();
+        let reply = expect_doh_reply(inflight_res.lock().take().unwrap());
+        assert_eq!(reply.packet, pkt);
+        assert_eq!(rt.pending_tasks(), 0);
+    });
+
+    // 6e. DoH error branches across H2, H1, and Inline H2:
+    //     oversized query (build_doh_request), closed handle ready(), non-200 status,
+    //     empty body, single-stream RST_STREAM (mid-body & headers), REFUSED_STREAM,
+    //     handshake_inline_h2 EOF, reused-closed H1/Inline H2 retry_eligible, and
+    //     run_h2_driver ShutdownSignal eviction.
+    FakeRuntime::enter(|rt| {
+        use bytes::Bytes;
+        use http_body_util::StreamBody;
+        use hyper::body::Frame;
+
+        // Oversized packet rejected before touching network on H2, H1, and inline H2.
+        let oversized = vec![0u8; 65_536];
+
+        // 1) Spawned H2 error branches + ShutdownSignal immediate eviction.
+        let (client, server) = MemoryDuplex::pair();
+        let shutdown = Arc::new(ShutdownSignal::new());
+        let evicted = Arc::new(AtomicBool::new(false));
+        let evicted_bg = Arc::clone(&evicted);
+        let req_idx = Arc::new(AtomicUsize::new(0));
+        let req_idx_srv = Arc::clone(&req_idx);
+        FakeRuntime::spawn_send(async move {
+            let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                let req_idx_srv = Arc::clone(&req_idx_srv);
+                async move {
+                    let _ = req.into_body().collect().await;
+                    let idx = req_idx_srv.fetch_add(1, Ordering::SeqCst);
+                    match idx {
+                        0 => Ok::<_, io::Error>(
+                            Response::builder()
+                                .status(StatusCode::SERVICE_UNAVAILABLE)
+                                .header(http::header::CONTENT_TYPE, "application/dns-message")
+                                .body(
+                                    Full::new(Bytes::from_static(&[0u8; 12]))
+                                        .map_err(|never| match never {})
+                                        .boxed(),
+                                )
+                                .unwrap(),
+                        ),
+                        1 => Ok(Response::builder()
+                            .status(StatusCode::OK)
+                            .header(http::header::CONTENT_TYPE, "application/dns-message")
+                            .body(
+                                Full::new(Bytes::new())
+                                    .map_err(|never| match never {})
+                                    .boxed(),
+                            )
+                            .unwrap()),
+                        2 => Err(io::Error::new(
+                            io::ErrorKind::ConnectionReset,
+                            "single stream reset",
+                        )),
+                        3 => {
+                            // Emit one chunk then fail mid-body -> triggers mid-body frame error.
+                            let stream = futures_util::stream::iter([
+                                Ok(Frame::data(Bytes::from_static(&[1, 2, 3, 4]))),
+                                Err(io::Error::new(
+                                    io::ErrorKind::ConnectionReset,
+                                    "mid-body reset",
+                                )),
+                            ]);
+                            Ok(Response::builder()
+                                .status(StatusCode::OK)
+                                .header(http::header::CONTENT_TYPE, "application/dns-message")
+                                .body(StreamBody::new(stream).boxed())
+                                .unwrap())
+                        }
+                        _ => {
+                            // Oversized streamed body (> 65535 bytes) triggers append_bounded_dns_chunk err.
+                            let big = vec![0xABu8; 70_000];
+                            Ok(Response::builder()
+                                .status(StatusCode::OK)
+                                .header(http::header::CONTENT_TYPE, "application/dns-message")
+                                .body(
+                                    Full::new(Bytes::from(big))
+                                        .map_err(|never| match never {})
+                                        .boxed(),
+                                )
+                                .unwrap())
+                        }
+                    }
+                }
+            });
+            let _ = hyper::server::conn::http2::Builder::new(FakeHyperExec)
+                .serve_connection(server, svc)
+                .await;
+        });
+
+        let (handle, driver) = rt
+            .block_on(handshake_pooled_h2::<_, _, FakeDnsTransport, _>(
+                client,
+                FakeHyperExec,
+                Duration::from_secs(30),
+                Arc::clone(&shutdown),
+                move |_| evicted_bg.store(true, Ordering::SeqCst),
+            ))
+            .unwrap();
+        FakeRuntime::spawn_send(driver);
+
+        // Oversized packet rejected without evicting.
+        let (_, big_retry, big_conn) =
+            expect_doh_failed(rt.block_on(send_doh_h2_request::<FakeDnsTransport>(
+                &handle,
+                &endpoint,
+                &oversized,
+                ConnReuse::Reused,
+            )));
+        assert_eq!(
+            (big_retry, big_conn),
+            (RetryDisposition::Terminal, H2ConnAction::Keep)
+        );
+
+        // HTTP 503 rejected without evicting.
+        let (_, s503_retry, s503_conn) =
+            expect_doh_failed(rt.block_on(send_doh_h2_request::<FakeDnsTransport>(
+                &handle,
+                &endpoint,
+                &make_query_packet(0x5401, 1),
+                ConnReuse::Reused,
+            )));
+        assert_eq!(
+            (s503_retry, s503_conn),
+            (RetryDisposition::Terminal, H2ConnAction::Keep)
+        );
+
+        // Empty body rejected without evicting.
+        let (_, empty_retry, empty_conn) =
+            expect_doh_failed(rt.block_on(send_doh_h2_request::<FakeDnsTransport>(
+                &handle,
+                &endpoint,
+                &make_query_packet(0x5402, 2),
+                ConnReuse::Reused,
+            )));
+        assert_eq!(
+            (empty_retry, empty_conn),
+            (RetryDisposition::Terminal, H2ConnAction::Keep)
+        );
+
+        // Single-stream reset before headers keeps H2 connection healthy (`H2ConnAction::Keep`).
+        let (_, rst_retry, rst_conn) =
+            expect_doh_failed(rt.block_on(send_doh_h2_request::<FakeDnsTransport>(
+                &handle,
+                &endpoint,
+                &make_query_packet(0x5403, 3),
+                ConnReuse::Reused,
+            )));
+        assert_eq!(
+            (rst_retry, rst_conn),
+            (RetryDisposition::Terminal, H2ConnAction::Keep)
+        );
+        assert!(handle.is_usable());
+
+        // Mid-body reset with partial data (`ResponseBodyState::Partial` -> `Terminal`).
+        let (_, mid_retry, _) =
+            expect_doh_failed(rt.block_on(send_doh_h2_request::<FakeDnsTransport>(
+                &handle,
+                &endpoint,
+                &make_query_packet(0x5404, 4),
+                ConnReuse::Reused,
+            )));
+        assert_eq!(mid_retry, RetryDisposition::Terminal);
+
+        // Oversized response body (> 65535 bytes).
+        let (_, resp_big_retry, resp_big_conn) =
+            expect_doh_failed(rt.block_on(send_doh_h2_request::<FakeDnsTransport>(
+                &handle,
+                &endpoint,
+                &make_query_packet(0x5405, 5),
+                ConnReuse::Reused,
+            )));
+        assert_eq!(
+            (resp_big_retry, resp_big_conn),
+            (RetryDisposition::Terminal, H2ConnAction::Keep)
+        );
+
+        // ShutdownSignal immediately evicts and tears down the H2 driver.
+        shutdown.trigger();
+        rt.run_until_stalled();
+        assert!(evicted.load(Ordering::SeqCst));
+
+        // Sending on closed handle fails inside `sender.ready().await`:
+        // retry disposition follows `ConnReuse` (`Retryable` for Reused, `Terminal` for Fresh).
+        let (_, closed_reused_retry, closed_reused_conn) =
+            expect_doh_failed(rt.block_on(send_doh_h2_request::<FakeDnsTransport>(
+                &handle,
+                &endpoint,
+                &make_query_packet(0x5406, 6),
+                ConnReuse::Reused,
+            )));
+        assert_eq!(
+            (closed_reused_retry, closed_reused_conn),
+            (RetryDisposition::Retryable, H2ConnAction::Evict)
+        );
+
+        let (_, closed_fresh_retry, closed_fresh_conn) =
+            expect_doh_failed(rt.block_on(send_doh_h2_request::<FakeDnsTransport>(
+                &handle,
+                &endpoint,
+                &make_query_packet(0x5407, 7),
+                ConnReuse::Fresh,
+            )));
+        assert_eq!(
+            (closed_fresh_retry, closed_fresh_conn),
+            (RetryDisposition::Terminal, H2ConnAction::Evict)
+        );
+
+        // 2) H1 oversized query + reused closed socket retryable + HTTP 503.
+        let (h1_client, h1_server) = MemoryDuplex::pair();
+        let h1 = rt
+            .block_on(handshake_h1_conn(h1_client, FakeRuntime::now()))
+            .unwrap();
+        let (_, h1_big_retry, _) =
+            expect_doh_failed(rt.block_on(execute_doh_h1_reusable::<_, FakeDnsTransport>(
+                h1,
+                &endpoint,
+                &oversized,
+                ConnReuse::Fresh,
+            )));
+        assert_eq!(h1_big_retry, RetryDisposition::Terminal);
+        drop(h1_server);
+
+        let (h1_c2, h1_s2) = MemoryDuplex::pair();
+        let h1_2 = rt
+            .block_on(handshake_h1_conn(h1_c2, FakeRuntime::now()))
+            .unwrap();
+        h1_s2.close_from_peer();
+        let (_, h1_eof_retry, _) =
+            expect_doh_failed(rt.block_on(execute_doh_h1_reusable::<_, FakeDnsTransport>(
+                h1_2,
+                &endpoint,
+                &make_query_packet(0x5410, 1),
+                ConnReuse::Reused,
+            )));
+        assert_eq!(h1_eof_retry, RetryDisposition::Retryable);
+
+        // 3) Inline H2 handshake write-error cleanup + oversized query + reused closed socket + HTTP 503.
+        let (ih2_bad_c, _ih2_bad_s) = MemoryDuplex::pair();
+        ih2_bad_c.inject_write_error(io::ErrorKind::BrokenPipe);
+        let ih2_bad_res = rt.block_on(handshake_inline_h2::<_, SendInlineExecutor>(
+            ih2_bad_c,
+            FakeRuntime::now(),
+        ));
+        assert!(
+            ih2_bad_res.is_err(),
+            "inline H2 handshake must propagate write errors and clear its executor"
+        );
+
+        let (ih2_c, ih2_s) = MemoryDuplex::pair();
+        let ih2_req_idx = Arc::new(AtomicUsize::new(0));
+        let ih2_req_idx_srv = Arc::clone(&ih2_req_idx);
+        FakeRuntime::spawn_send(async move {
+            let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                let ih2_req_idx_srv = Arc::clone(&ih2_req_idx_srv);
+                async move {
+                    let _ = req.into_body().collect().await;
+                    let idx = ih2_req_idx_srv.fetch_add(1, Ordering::SeqCst);
+                    if idx == 0 {
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::SERVICE_UNAVAILABLE)
+                                .header(http::header::CONTENT_TYPE, "application/dns-message")
+                                .body(Full::new(Bytes::from_static(&[0u8; 12])))
+                                .unwrap(),
+                        )
+                    } else {
+                        Ok(Response::builder()
+                            .status(StatusCode::OK)
+                            .header(http::header::CONTENT_TYPE, "application/dns-message")
+                            .body(Full::new(Bytes::new()))
+                            .unwrap())
+                    }
+                }
+            });
+            let _ = hyper::server::conn::http2::Builder::new(FakeHyperExec)
+                .serve_connection(ih2_s, svc)
+                .await;
+        });
+
+        let ih2 = rt
+            .block_on(handshake_inline_h2::<_, SendInlineExecutor>(
+                ih2_c,
+                FakeRuntime::now(),
+            ))
+            .unwrap();
+        // Oversized packet rejected without touching wire.
+        let (_, ih2_big_retry, _) = expect_doh_failed(rt.block_on(
+            execute_doh_inline_h2_reusable::<_, _, FakeDnsTransport>(
+                ih2,
+                &endpoint,
+                &oversized,
+                ConnReuse::Fresh,
+            ),
+        ));
+        assert_eq!(ih2_big_retry, RetryDisposition::Terminal);
+
+        // Fresh inline H2 where peer closes right after handshake -> reused socket EOF is retryable.
+        let (ih2_c2, ih2_s2) = MemoryDuplex::pair();
+        let ih2_s2_close = ih2_s2.clone();
+        FakeRuntime::spawn_send(async move {
+            let svc = service_fn(move |_req: Request<hyper::body::Incoming>| async move {
+                Ok::<_, Infallible>(
+                    Response::builder()
+                        .status(StatusCode::SERVICE_UNAVAILABLE)
+                        .body(Full::new(Bytes::new()))
+                        .unwrap(),
+                )
+            });
+            let _ = hyper::server::conn::http2::Builder::new(FakeHyperExec)
+                .serve_connection(ih2_s2, svc)
+                .await;
+        });
+        let ih2_2 = rt
+            .block_on(handshake_inline_h2::<_, SendInlineExecutor>(
+                ih2_c2,
+                FakeRuntime::now(),
+            ))
+            .unwrap();
+        // First query hits HTTP 503 -> non-retryable, discards conn; test closed EOF on a third conn.
+        let (_, ih2_503_retry, _) = expect_doh_failed(rt.block_on(
+            execute_doh_inline_h2_reusable::<_, _, FakeDnsTransport>(
+                ih2_2,
+                &endpoint,
+                &make_query_packet(0x5419, 1),
+                ConnReuse::Fresh,
+            ),
+        ));
+        assert_eq!(ih2_503_retry, RetryDisposition::Terminal);
+        ih2_s2_close.close_from_peer();
+
+        let (ih2_c3, ih2_s3) = MemoryDuplex::pair();
+        let ih2_s3_close = ih2_s3.clone();
+        let close_gate = Arc::new(ShutdownSignal::new());
+        let close_gate_srv = Arc::clone(&close_gate);
+        FakeRuntime::spawn_send(async move {
+            let svc = service_fn(move |_req: Request<hyper::body::Incoming>| async move {
+                Ok::<_, Infallible>(
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .body(Full::new(Bytes::new()))
+                        .unwrap(),
+                )
+            });
+            let mut conn = std::pin::pin!(
+                hyper::server::conn::http2::Builder::new(FakeHyperExec)
+                    .serve_connection(ih2_s3, svc)
+            );
+            let sub = ShutdownSubscription::new(close_gate_srv);
+            let _ = std::future::poll_fn(|cx| {
+                if sub.poll_triggered(cx) {
+                    return Poll::Ready(());
+                }
+                let _ = conn.as_mut().poll(cx);
+                Poll::Pending
+            })
+            .await;
+        });
+        let ih2_3 = rt
+            .block_on(handshake_inline_h2::<_, SendInlineExecutor>(
+                ih2_c3,
+                FakeRuntime::now(),
+            ))
+            .unwrap();
+        close_gate.trigger();
+        ih2_s3_close.close_from_peer();
+        rt.run_until_stalled();
+        let (_, ih2_eof_retry, _) = expect_doh_failed(rt.block_on(
+            execute_doh_inline_h2_reusable::<_, _, FakeDnsTransport>(
+                ih2_3,
+                &endpoint,
+                &make_query_packet(0x5420, 1),
+                ConnReuse::Reused,
+            ),
+        ));
+        assert_eq!(ih2_eof_retry, RetryDisposition::Retryable);
+    });
+}
+
+// ── 7. Large-frame buffer resize, burst yield, dial races, and bucket LRU ────
+
+#[test]
+fn framed_mux_large_frame_burst_yield_dial_races_and_bucket_capacity() {
+    FakeRuntime::enter(|rt| {
+        let shutdown = Arc::new(ShutdownSignal::new());
+
+        // 7a. Large response (> 4096 bytes) grows and shrinks read_buf cleanly,
+        //     write_buf > 64 KiB shrinks, write/flush Pending & EINTR recover,
+        //     and 20-query burst hits MAX_DRIVER_PASSES cooperative yield.
+        let (client, server) = MemoryDuplex::pair();
+        client.set_chunk_limits(512, 512);
+        client.inject_interrupted_once();
+        client.inject_write_and_flush_pending_once();
+        let (handle, driver) = new_framed_mux::<MemoryDuplex, FakeDnsTransport, _>(
+            client,
+            Duration::from_secs(10),
+            32,
+            Arc::clone(&shutdown),
+            |_| {},
+        );
+        FakeRuntime::spawn_send(driver.run());
+
+        let mut slots = Vec::new();
+        for i in 0..20u16 {
+            let h = handle.clone();
+            let slot = Arc::new(Mutex::new(None));
+            let slot_bg = Arc::clone(&slot);
+            FakeRuntime::spawn_send(async move {
+                let q = FramedDnsQuery::encode(&make_query_packet(0x6000 + i, i as u8)).unwrap();
+                let reuse = if i == 0 {
+                    ConnReuse::Fresh
+                } else {
+                    ConnReuse::Reused
+                };
+                let res = h.send_query(q, reuse).await;
+                *slot_bg.lock() = Some(res);
+            });
+            slots.push(slot);
+        }
+        rt.run_until_stalled();
+
+        let mut wire = server.take_written_bytes();
+        let sent = decode_all_frames(&mut wire);
+        assert_eq!(sent.len(), 20);
+        // Reply to query 0 with a 6000-byte payload (> INITIAL_READ_BUF_BYTES = 4096)
+        // and the rest with normal 12-byte replies.
+        for (i, pkt) in sent.iter().enumerate() {
+            let mut reply = pkt.clone();
+            if i == 0 {
+                reply.resize(6000, 0x5A);
+            }
+            server.push_from_peer(&frame_packet(&reply));
+        }
+        rt.run_until_stalled();
+        for (i, slot) in slots.iter().enumerate() {
+            let reply = expect_framed_reply(slot.lock().take().unwrap());
+            if i == 0 {
+                assert_eq!(reply.len(), 6000);
+            } else {
+                assert_eq!(reply.len(), 12);
+            }
+        }
+
+        // Idle read error (UnexpectedEof) closes & evicts cleanly.
+        server.inject_read_error(io::ErrorKind::UnexpectedEof);
+        rt.run_until_stalled();
+        assert!(!handle.is_usable());
+
+        // 7b. UnexpectedEof read error while in-flight maps to ExchangeTransportError::UnexpectedEof.
+        let (c_eof, s_eof) = MemoryDuplex::pair();
+        let (h_eof, d_eof) = new_framed_mux::<MemoryDuplex, FakeDnsTransport, _>(
+            c_eof,
+            Duration::from_secs(10),
+            4,
+            Arc::clone(&shutdown),
+            |_| {},
+        );
+        FakeRuntime::spawn_send(d_eof.run());
+        let eof_res = Arc::new(Mutex::new(None));
+        let eof_res_bg = Arc::clone(&eof_res);
+        FakeRuntime::spawn_send(async move {
+            let q = FramedDnsQuery::encode(&make_query_packet(0x6100, 1)).unwrap();
+            let res = h_eof.send_query(q, ConnReuse::Fresh).await;
+            *eof_res_bg.lock() = Some(res);
+        });
+        rt.run_until_stalled();
+        s_eof.inject_read_error(io::ErrorKind::UnexpectedEof);
+        rt.run_until_stalled();
+        let (error, retry) = expect_framed_failed(eof_res.lock().take().unwrap());
+        assert!(matches!(error, ExchangeTransportError::UnexpectedEof));
+        assert_eq!(retry, RetryDisposition::Terminal);
+
+        // 7c. Dial failure broadcast, leader cancellation handoff, and
+        //     `RuntimeBucket` LRU eviction in `execute_pooled_framed`.
+        let bucket = Arc::new(Mutex::new(RuntimeBucket::<MemoryDuplex>::new()));
+        let small_cfg = DnsPoolConfig {
+            max_server_buckets: 2,
+            ..DnsPoolConfig::default()
+        };
+        let fail_key = server_key(6201);
+        let dial_gate = Arc::new(ShutdownSignal::new());
+        let fail_results = Arc::new(Mutex::new(Vec::new()));
+        for tag in 1u8..=2 {
+            let bucket = Arc::clone(&bucket);
+            let shutdown = Arc::clone(&shutdown);
+            let fail_key = fail_key.clone();
+            let dial_gate = Arc::clone(&dial_gate);
+            let fail_results = Arc::clone(&fail_results);
+            FakeRuntime::spawn_send(async move {
+                let q = FramedDnsQuery::encode(&make_query_packet(0x6200 + u16::from(tag), tag))
+                    .unwrap();
+                let res =
+                    execute_pooled_framed::<MemoryDuplex, MemoryDuplex, FakeDnsTransport, _, _, _>(
+                        &bucket,
+                        fail_key,
+                        q,
+                        Duration::from_secs(10),
+                        small_cfg,
+                        &shutdown,
+                        || {
+                            let sub = ShutdownSubscription::new(Arc::clone(&dial_gate));
+                            async move {
+                                std::future::poll_fn(|cx| {
+                                    if sub.poll_triggered(cx) {
+                                        Poll::Ready(())
+                                    } else {
+                                        Poll::Pending
+                                    }
+                                })
+                                .await;
+                                Err(ExchangeTransportError::Connect {
+                                    message: "dial refused".to_owned(),
+                                })
+                            }
+                        },
+                        FakeSendSpawner,
+                    )
+                    .await;
+                fail_results.lock().push(res);
+            });
+        }
+        rt.run_until_stalled();
+        dial_gate.trigger();
+        rt.run_until_stalled();
+        let failed = fail_results.lock();
+        assert_eq!(failed.len(), 2);
+        assert!(
+            failed
+                .iter()
+                .all(|r| matches!(r, Err(ExchangeTransportError::Connect { .. })))
+        );
+        drop(failed);
+
+        // Leader cancellation handoff: cancel leader mid-dial; follower wakes
+        // with `DialOutcome::LeaderCanceled`, dials fresh, and succeeds.
+        {
+            let lc_bucket = Arc::new(Mutex::new(RuntimeBucket::<MemoryDuplex>::new()));
+            let lc_key = server_key(6299);
+            let pkt_l = make_query_packet(0x6290, 90);
+            let pkt_f = make_query_packet(0x6291, 91);
+            let leader_dials = Arc::new(AtomicUsize::new(0));
+            let leader_dials_bg = Arc::clone(&leader_dials);
+            let follower_res = Arc::new(Mutex::new(None));
+            let follower_res_bg = Arc::clone(&follower_res);
+
+            let mut leader_fut = Box::pin(execute_pooled_framed::<
+                MemoryDuplex,
+                MemoryDuplex,
+                FakeDnsTransport,
+                _,
+                _,
+                _,
+            >(
+                &lc_bucket,
+                lc_key.clone(),
+                FramedDnsQuery::encode(&pkt_l).unwrap(),
+                Duration::from_secs(10),
+                DnsPoolConfig::default(),
+                &shutdown,
+                move || {
+                    let leader_dials_bg = Arc::clone(&leader_dials_bg);
+                    async move {
+                        leader_dials_bg.fetch_add(1, Ordering::SeqCst);
+                        std::future::pending::<Result<MemoryDuplex, ExchangeTransportError>>().await
+                    }
+                },
+                FakeSendSpawner,
+            ));
+            assert!(rt.block_on(poll_once(leader_fut.as_mut())).is_pending());
+            assert_eq!(leader_dials.load(Ordering::SeqCst), 1);
+
+            let lc_bucket_f = Arc::clone(&lc_bucket);
+            let sh_f = Arc::clone(&shutdown);
+            let lc_key_f = lc_key.clone();
+            let pkt_f_bg = pkt_f.clone();
+            FakeRuntime::spawn_send(async move {
+                let res =
+                    execute_pooled_framed::<MemoryDuplex, MemoryDuplex, FakeDnsTransport, _, _, _>(
+                        &lc_bucket_f,
+                        lc_key_f,
+                        FramedDnsQuery::encode(&pkt_f_bg).unwrap(),
+                        Duration::from_secs(10),
+                        DnsPoolConfig::default(),
+                        &sh_f,
+                        || {
+                            let pkt_f_bg = pkt_f_bg.clone();
+                            async move {
+                                let (c, s) = MemoryDuplex::pair();
+                                s.push_from_peer(&frame_packet(&pkt_f_bg));
+                                Ok(c)
+                            }
+                        },
+                        FakeSendSpawner,
+                    )
+                    .await;
+                *follower_res_bg.lock() = Some(res);
+            });
+            rt.run_until_stalled();
+            assert!(follower_res.lock().is_none());
+
+            drop(leader_fut);
+            rt.run_until_stalled();
+            assert_eq!(follower_res.lock().take().unwrap().unwrap()[11], 91);
+        }
+
+        // Eviction of dead handle + LRU bucket capacity enforcement.
+        let retry_key = server_key(6202);
+        let dial_num = Arc::new(AtomicUsize::new(0));
+        let dial_num_bg = Arc::clone(&dial_num);
+        let retry_bucket = Arc::clone(&bucket);
+        let retry_shutdown = Arc::clone(&shutdown);
+        let retry_res = Arc::new(Mutex::new(None));
+        let retry_res_bg = Arc::clone(&retry_res);
+        let (stale_c, stale_s) = MemoryDuplex::pair();
+        stale_s.close_from_peer();
+        let (stale_h, stale_d) = new_framed_mux::<MemoryDuplex, FakeDnsTransport, _>(
+            stale_c,
+            Duration::from_secs(10),
+            4,
+            Arc::clone(&shutdown),
+            |_| {},
+        );
+        drop(stale_d);
+        super::install_framed_handle(&retry_bucket, &retry_key, stale_h, small_cfg);
+        for extra_port in [6203u16, 6204u16] {
+            let (ec, _es) = MemoryDuplex::pair();
+            let (eh, _ed) = new_framed_mux::<MemoryDuplex, FakeDnsTransport, _>(
+                ec,
+                Duration::from_secs(10),
+                4,
+                Arc::clone(&shutdown),
+                |_| {},
+            );
+            super::install_framed_handle(&retry_bucket, &server_key(extra_port), eh, small_cfg);
+            let _ = super::acquire_framed_from_bucket(
+                &retry_bucket,
+                &server_key(extra_port + 10),
+                small_cfg,
+            );
+        }
+
+        FakeRuntime::spawn_send(async move {
+            let pkt = make_query_packet(0x6222, 42);
+            let q = FramedDnsQuery::encode(&pkt).unwrap();
+            let res =
+                execute_pooled_framed::<MemoryDuplex, MemoryDuplex, FakeDnsTransport, _, _, _>(
+                    &retry_bucket,
+                    retry_key,
+                    q,
+                    Duration::from_secs(10),
+                    small_cfg,
+                    &retry_shutdown,
+                    || {
+                        let dial_num_bg = Arc::clone(&dial_num_bg);
+                        let pkt = pkt.clone();
+                        async move {
+                            let _ = dial_num_bg.fetch_add(1, Ordering::SeqCst);
+                            let (c, s) = MemoryDuplex::pair();
+                            s.push_from_peer(&frame_packet(&pkt));
+                            Ok(c)
+                        }
+                    },
+                    FakeSendSpawner,
+                )
+                .await;
+            *retry_res_bg.lock() = Some(res);
+        });
+        rt.run_until_stalled();
+        assert_eq!(retry_res.lock().take().unwrap().unwrap()[11], 42);
+        assert_eq!(dial_num.load(Ordering::SeqCst), 1);
+        assert!(bucket.lock().framed.len() <= small_cfg.max_server_buckets);
+
+        shutdown.trigger();
+        rt.run_until_stalled();
+        assert_eq!(rt.pending_tasks(), 0);
+
+        // 7d. Flush error on framed stream + >64 KiB write_buf shrink + genuine
+        //     2-stage unpooled `retries == 1` fallback on `execute_pooled_framed`.
+        {
+            let sh = Arc::new(ShutdownSignal::new());
+            let (c_fl, _s_fl) = MemoryDuplex::pair();
+            c_fl.inject_flush_error(io::ErrorKind::BrokenPipe);
+            let (h_fl, d_fl) = new_framed_mux::<MemoryDuplex, FakeDnsTransport, _>(
+                c_fl,
+                Duration::from_secs(10),
+                4,
+                Arc::clone(&sh),
+                |_| {},
+            );
+            FakeRuntime::spawn_send(d_fl.run());
+            let (error, retry) = expect_framed_failed(rt.block_on(h_fl.send_query(
+                FramedDnsQuery::encode(&make_query_packet(0x6301, 1)).unwrap(),
+                ConnReuse::Reused,
+            )));
+            assert_eq!(retry, RetryDisposition::Retryable);
+            assert!(matches!(error, ExchangeTransportError::Io { .. }));
+
+            // Large write (> 64 KiB across two 36 KiB queries) triggers write_buf shrink_to.
+            let (c_big, s_big) = MemoryDuplex::pair();
+            let (h_big, d_big) = new_framed_mux::<MemoryDuplex, FakeDnsTransport, _>(
+                c_big,
+                Duration::from_secs(10),
+                4,
+                Arc::clone(&sh),
+                |_| {},
+            );
+            FakeRuntime::spawn_send(d_big.run());
+            let mut big1 = make_query_packet(0x6302, 1);
+            big1.resize(36_000, 0x11);
+            let mut big2 = make_query_packet(0x6303, 2);
+            big2.resize(36_000, 0x22);
+            let (h1, h2) = (h_big.clone(), h_big.clone());
+            let (r1, r2) = (Arc::new(Mutex::new(None)), Arc::new(Mutex::new(None)));
+            let (r1_bg, r2_bg) = (Arc::clone(&r1), Arc::clone(&r2));
+            FakeRuntime::spawn_send(async move {
+                let res = h1
+                    .send_query(FramedDnsQuery::encode(&big1).unwrap(), ConnReuse::Fresh)
+                    .await;
+                *r1_bg.lock() = Some(res);
+            });
+            FakeRuntime::spawn_send(async move {
+                let res = h2
+                    .send_query(FramedDnsQuery::encode(&big2).unwrap(), ConnReuse::Reused)
+                    .await;
+                *r2_bg.lock() = Some(res);
+            });
+            rt.run_until_stalled();
+            let mut wbuf = s_big.take_written_bytes();
+            let sent = decode_all_frames(&mut wbuf);
+            assert_eq!(sent.len(), 2);
+            s_big.push_from_peer(&frame_packet(&make_query_packet(0x6302, 1)));
+            s_big.push_from_peer(&frame_packet(&make_query_packet(0x6303, 2)));
+            rt.run_until_stalled();
+            let _ = expect_framed_reply(r1.lock().take().unwrap());
+            let _ = expect_framed_reply(r2.lock().take().unwrap());
+
+            // Genuine two-stage unpooled fallback (`retries == 1`):
+            // 1) Pre-seeded LIVE handle checks out as `was_reused_conn == true`;
+            //    both queries hit its wire, then peer EOF closes it -> both fail
+            //    with `retry_eligible == true` and advance `retries` from 0 -> 1.
+            // 2) Dial 0 (re-pooled close-after-one server) answers `pkt_a`
+            //    (`completed_replies == 1`) then EOF -> `pkt_b` fails with
+            //    `retry_eligible == true` while `retries == 1`, executing the
+            //    dedicated unpooled dial 1 (which is NOT installed in the bucket)!
+            let fb_bucket = Arc::new(Mutex::new(RuntimeBucket::<MemoryDuplex>::new()));
+            let fb_key = server_key(6309);
+            let (sc, ss) = MemoryDuplex::pair();
+            let evict_b = Arc::clone(&fb_bucket);
+            let evict_k = fb_key.clone();
+            let (sh_live, sd_live) = new_framed_mux::<MemoryDuplex, FakeDnsTransport, _>(
+                sc,
+                Duration::from_secs(10),
+                4,
+                Arc::clone(&sh),
+                move |id| super::evict_framed_id(&evict_b, &evict_k, id),
+            );
+            super::install_framed_handle(&fb_bucket, &fb_key, sh_live, DnsPoolConfig::default());
+            FakeRuntime::spawn_send(sd_live.run());
+
+            let pkt_a = make_query_packet(0x6310, 10);
+            let pkt_b = make_query_packet(0x6311, 11);
+            let dial_seq = Arc::new(AtomicUsize::new(0));
+            let res_a = Arc::new(Mutex::new(None));
+            let res_b = Arc::new(Mutex::new(None));
+            for (pkt, out_slot) in [
+                (pkt_a.clone(), Arc::clone(&res_a)),
+                (pkt_b.clone(), Arc::clone(&res_b)),
+            ] {
+                let fb_bucket = Arc::clone(&fb_bucket);
+                let sh = Arc::clone(&sh);
+                let fb_key = fb_key.clone();
+                let dial_seq = Arc::clone(&dial_seq);
+                let pkt_a = pkt_a.clone();
+                let pkt_b = pkt_b.clone();
+                FakeRuntime::spawn_send(async move {
+                    let q = FramedDnsQuery::encode(&pkt).unwrap();
+                    let r = execute_pooled_framed::<
+                        MemoryDuplex,
+                        MemoryDuplex,
+                        FakeDnsTransport,
+                        _,
+                        _,
+                        _,
+                    >(
+                        &fb_bucket,
+                        fb_key,
+                        q,
+                        Duration::from_secs(10),
+                        DnsPoolConfig::default(),
+                        &sh,
+                        || {
+                            let dial_seq = Arc::clone(&dial_seq);
+                            let pkt_a = pkt_a.clone();
+                            let pkt_b = pkt_b.clone();
+                            async move {
+                                let n = dial_seq.fetch_add(1, Ordering::SeqCst);
+                                let (c, s) = MemoryDuplex::pair();
+                                if n == 0 {
+                                    // Close-after-one: answer ONLY pkt_a then EOF!
+                                    s.push_from_peer(&frame_packet(&pkt_a));
+                                    s.close_from_peer();
+                                } else {
+                                    // Dedicated unpooled retry answers pkt_b!
+                                    s.push_from_peer(&frame_packet(&pkt_b));
+                                }
+                                Ok(c)
+                            }
+                        },
+                        FakeSendSpawner,
+                    )
+                    .await;
+                    *out_slot.lock() = Some(r);
+                });
+            }
+            // Both queries are now in flight on the pre-seeded live handle; 0 dials yet!
+            rt.run_until_stalled();
+            assert_eq!(dial_seq.load(Ordering::SeqCst), 0);
+            let mut pre_buf = ss.take_written_bytes();
+            assert_eq!(decode_all_frames(&mut pre_buf).len(), 2);
+
+            // Peer closes stale conn -> both retry (`retries == 1`) -> dial 0 answers pkt_a
+            // and closes -> pkt_b triggers dedicated unpooled fallback (dial 1)!
+            ss.close_from_peer();
+            rt.run_until_stalled();
+            assert_eq!(res_a.lock().take().unwrap().unwrap()[11], 10);
+            assert_eq!(res_b.lock().take().unwrap().unwrap()[11], 11);
+            assert_eq!(dial_seq.load(Ordering::SeqCst), 2);
+            assert!(
+                fb_bucket
+                    .lock()
+                    .framed
+                    .get(&fb_key)
+                    .is_some_and(|e| e.conn.is_none()),
+                "dial 1 must run unpooled via retries == 1 fallback rather than installing into bucket"
+            );
+
+            sh.trigger();
+            rt.run_until_stalled();
+        }
+    });
+}
+
+#[cfg(feature = "doh")]
+struct TokioDuplex(MemoryDuplex);
+
+#[cfg(feature = "doh")]
+impl tokio::io::AsyncRead for TokioDuplex {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let mut tmp = vec![0u8; buf.remaining().min(4096)];
+        let mut rbuf = hyper::rt::ReadBuf::new(&mut tmp);
+        match hyper::rt::Read::poll_read(Pin::new(&mut self.0), cx, rbuf.unfilled()) {
+            Poll::Ready(Ok(())) => {
+                buf.put_slice(rbuf.filled());
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+#[cfg(feature = "doh")]
+impl tokio::io::AsyncWrite for TokioDuplex {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        hyper::rt::Write::poll_write(Pin::new(&mut self.0), cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        hyper::rt::Write::poll_flush(Pin::new(&mut self.0), cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        hyper::rt::Write::poll_shutdown(Pin::new(&mut self.0), cx)
+    }
+}
+
+#[cfg(feature = "doh")]
+#[test]
+fn doh_refused_stream_unpolled_drop_idle_race_and_multi_idle_retry() {
+    use super::doh::{DohServerKey, handshake_h1_conn, handshake_pooled_h2, send_doh_h2_request};
+    use crate::dns::config::parse_doh_endpoint_url;
+
+    FakeRuntime::enter(|rt| {
+        let endpoint = parse_doh_endpoint_url("https://dns.test/dns-query").unwrap();
+        let exec = crate::runtime::executor::poll_executor::<FakeRuntime>();
+
+        // 1. Real h2::Reason::REFUSED_STREAM returns retry_eligible = true, evict_h2 = false,
+        //    and leaves the multiplexed H2 connection healthy for the retry!
+        let (c_ref, s_ref) = MemoryDuplex::pair();
+        let req_count = Arc::new(AtomicUsize::new(0));
+        let req_count_srv = Arc::clone(&req_count);
+        FakeRuntime::spawn_send(async move {
+            let mut server = h2::server::handshake(TokioDuplex(s_ref)).await.unwrap();
+            while let Some(Ok((_req, mut respond))) = server.accept().await {
+                let idx = req_count_srv.fetch_add(1, Ordering::SeqCst);
+                if idx == 0 {
+                    respond.send_reset(h2::Reason::REFUSED_STREAM);
+                } else {
+                    let resp = http::Response::builder()
+                        .status(http::StatusCode::OK)
+                        .header(http::header::CONTENT_TYPE, "application/dns-message")
+                        .body(())
+                        .unwrap();
+                    let mut send = respond.send_response(resp, false).unwrap();
+                    send.send_data(bytes::Bytes::from(make_query_packet(0x5501, 77)), true)
+                        .unwrap();
+                }
+            }
+        });
+
+        let sh = Arc::new(ShutdownSignal::new());
+        let evicted = Arc::new(AtomicBool::new(false));
+        let evicted_bg = Arc::clone(&evicted);
+        let (handle, driver) = rt
+            .block_on(handshake_pooled_h2::<_, _, FakeDnsTransport, _>(
+                c_ref,
+                exec,
+                Duration::from_secs(30),
+                Arc::clone(&sh),
+                move |_| evicted_bg.store(true, Ordering::SeqCst),
+            ))
+            .unwrap();
+        FakeRuntime::spawn_send(driver);
+
+        let (_, refused_retry, refused_conn) =
+            expect_doh_failed(rt.block_on(send_doh_h2_request::<FakeDnsTransport>(
+                &handle,
+                &endpoint,
+                &make_query_packet(0x5501, 1),
+                ConnReuse::Fresh,
+            )));
+        assert_eq!(
+            refused_retry,
+            RetryDisposition::Retryable,
+            "RFC 9113 §8.7 REFUSED_STREAM must be retryable even on fresh connections"
+        );
+        assert_eq!(
+            refused_conn,
+            H2ConnAction::Keep,
+            "single-stream REFUSED_STREAM must keep healthy H2 connection pooled"
+        );
+        assert!(handle.is_usable());
+
+        let retried_ok = expect_doh_reply(rt.block_on(send_doh_h2_request::<FakeDnsTransport>(
+            &handle,
+            &endpoint,
+            &make_query_packet(0x5501, 2),
+            ConnReuse::Reused,
+        )));
+        assert_eq!(retried_ok.packet[11], 77);
+        assert_eq!(req_count.load(Ordering::SeqCst), 2);
+        sh.trigger();
+        rt.run_until_stalled();
+        assert!(evicted.load(Ordering::SeqCst));
+
+        // 2. Dropping an unpolled `run_h2_driver` future (State 0) must still run `on_evict`!
+        let (c_drop, _s_drop) = MemoryDuplex::pair();
+        let unpolled_evicted = Arc::new(AtomicBool::new(false));
+        let unpolled_evicted_bg = Arc::clone(&unpolled_evicted);
+        let sh2 = Arc::new(ShutdownSignal::new());
+        let (_h_drop, unpolled_driver) = rt
+            .block_on(handshake_pooled_h2::<_, _, FakeDnsTransport, _>(
+                c_drop,
+                exec,
+                Duration::from_secs(30),
+                Arc::clone(&sh2),
+                move |_| unpolled_evicted_bg.store(true, Ordering::SeqCst),
+            ))
+            .unwrap();
+        drop(unpolled_driver);
+        assert!(
+            unpolled_evicted.load(Ordering::SeqCst),
+            "dropping run_h2_driver before its first poll must still invoke on_evict"
+        );
+
+        // 3. `run_h2_driver` idle-expiry race window: when a caller enters
+        //    `ActiveStreamGuard` right as `on_evict` runs, `run_h2_driver`
+        //    re-checks `raced_active > 0`, enters `evicted_for_idle = true`,
+        //    keeps driving `conn` until that active stream completes, and then
+        //    exits cleanly without waiting for `ShutdownSignal`.
+        let (c_race, s_race) = MemoryDuplex::pair();
+        let stream_gate = Arc::new(ShutdownSignal::new());
+        let stream_gate_srv = Arc::clone(&stream_gate);
+        FakeRuntime::spawn_send(async move {
+            let mut server = h2::server::handshake(TokioDuplex(s_race)).await.unwrap();
+            while let Some(Ok((_req, mut respond))) = server.accept().await {
+                let sub = ShutdownSubscription::new(Arc::clone(&stream_gate_srv));
+                std::future::poll_fn(|cx| {
+                    if sub.poll_triggered(cx) {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                })
+                .await;
+                let resp = http::Response::builder()
+                    .status(http::StatusCode::OK)
+                    .header(http::header::CONTENT_TYPE, "application/dns-message")
+                    .body(())
+                    .unwrap();
+                let mut send = respond.send_response(resp, false).unwrap();
+                send.send_data(bytes::Bytes::from(make_query_packet(0x5502, 88)), true)
+                    .unwrap();
+            }
+        });
+        let sh_race = Arc::new(ShutdownSignal::new());
+        let race_handle_slot: Arc<Mutex<Option<super::doh::PooledH2Handle>>> =
+            Arc::new(Mutex::new(None));
+        let race_handle_for_evict = Arc::clone(&race_handle_slot);
+        let race_reply = Arc::new(Mutex::new(None));
+        let race_reply_bg = Arc::clone(&race_reply);
+        let endpoint_race = endpoint.clone();
+        let (h_race, d_race) = rt
+            .block_on(handshake_pooled_h2::<_, _, FakeDnsTransport, _>(
+                c_race,
+                exec,
+                Duration::from_secs(5),
+                Arc::clone(&sh_race),
+                move |_| {
+                    if let Some(h) = race_handle_for_evict.lock().take() {
+                        let ep = endpoint_race.clone();
+                        let reply_out = Arc::clone(&race_reply_bg);
+                        let mut fut = Box::pin(async move {
+                            let res = send_doh_h2_request::<FakeDnsTransport>(
+                                &h,
+                                &ep,
+                                &make_query_packet(0x5502, 2),
+                                ConnReuse::Reused,
+                            )
+                            .await;
+                            *reply_out.lock() = Some(res);
+                        });
+                        // Poll once synchronously inside `on_evict` so
+                        // `ActiveStreamGuard::enter` increments `active_streams`
+                        // to 1 BEFORE `evict_guard.evict_now()` returns,
+                        // deterministically exercising `raced_active > 0` and
+                        // the `evicted_for_idle` drain loop.
+                        let mut cx = Context::from_waker(Waker::noop());
+                        assert!(fut.as_mut().poll(&mut cx).is_pending());
+                        FakeRuntime::spawn_send(fut);
+                    }
+                },
+            ))
+            .unwrap();
+        *race_handle_slot.lock() = Some(h_race);
+        let driver_done = Arc::new(AtomicBool::new(false));
+        let driver_done_bg = Arc::clone(&driver_done);
+        FakeRuntime::spawn_send(async move {
+            d_race.await;
+            driver_done_bg.store(true, Ordering::SeqCst);
+        });
+        rt.run_until_stalled();
+        rt.advance(Duration::from_secs(5));
+        rt.run_until_stalled();
+        assert!(
+            !driver_done.load(Ordering::SeqCst),
+            "run_h2_driver must stay alive in `evicted_for_idle` while raced stream is active"
+        );
+        assert!(race_reply.lock().is_none());
+
+        stream_gate.trigger();
+        rt.run_until_stalled();
+        let reply = expect_doh_reply(
+            race_reply
+                .lock()
+                .take()
+                .expect("raced active stream must complete"),
+        );
+        assert_eq!(reply.packet[11], 88);
+        assert!(
+            driver_done.load(Ordering::SeqCst),
+            "run_h2_driver must exit immediately once `evicted_for_idle` active streams hit 0"
+        );
+        sh_race.trigger();
+        rt.run_until_stalled();
+
+        // 4. `acquire_doh_from_bucket`, `install_h2_handle`, `evict_h2_id`,
+        //    `clear_doh_dial`, `IdleH1Conn::is_expired`, and `ensure_doh_capacity`.
+        let bucket = Arc::new(Mutex::new(RuntimeBucket::<MemoryDuplex>::new()));
+        let cfg = DnsPoolConfig::default();
+        let ep1 = parse_doh_endpoint_url("https://a.doh.test/dns-query").unwrap();
+        let ep2 = parse_doh_endpoint_url("https://b.doh.test/dns-query").unwrap();
+        let ep3 = parse_doh_endpoint_url("https://c.doh.test/dns-query").unwrap();
+        let k1 = DohServerKey::from_endpoint("127.0.0.1:443".parse().unwrap(), &ep1);
+        let k2 = DohServerKey::from_endpoint("127.0.0.1:444".parse().unwrap(), &ep2);
+        let k3 = DohServerKey::from_endpoint("127.0.0.1:445".parse().unwrap(), &ep3);
+
+        let (c_h1, _s_h1) = MemoryDuplex::pair();
+        let h1_a = rt
+            .block_on(handshake_h1_conn(c_h1, FakeRuntime::now()))
+            .unwrap();
+        assert!(!h1_a.is_expired(FakeRuntime::now(), cfg.encrypted_idle_timeout));
+        drop(h1_a);
+
+        let decision = super::acquire_doh_from_bucket(
+            &bucket,
+            &k1,
+            FakeRuntime::now(),
+            cfg,
+            DialWaitPolicy::WaitForInFlightDial,
+            IdleH1Policy::AllowIdle,
+        );
+        let super::DohAcquire::LeadDial(slot) = decision else {
+            panic!("expected LeadDial on empty bucket");
+        };
+        super::clear_doh_dial(&bucket, &k1, slot.id());
+
+        super::install_h2_handle(&bucket, &k1, handle.clone(), cfg);
+        let decision2 = super::acquire_doh_from_bucket(
+            &bucket,
+            &k1,
+            FakeRuntime::now(),
+            cfg,
+            DialWaitPolicy::BypassInFlightDial,
+            IdleH1Policy::DialFresh,
+        );
+        assert!(matches!(decision2, super::DohAcquire::LeadDial(_)));
+        super::evict_h2_id(&bucket, &k1, handle.id());
+
+        let mut cap_bucket = RuntimeBucket::<MemoryDuplex>::new();
+        cap_bucket.doh.insert(k1, super::DohEntry::default());
+        cap_bucket.doh.insert(k2, super::DohEntry::default());
+        let evicted_entry = cap_bucket.ensure_doh_capacity(&k3, 2);
+        assert!(evicted_entry.is_some());
+        assert_eq!(cap_bucket.doh.len(), 1);
+    });
+}
+
+#[test]
+fn async_io_tcp_multi_idle_stale_retry_and_txid_mismatch_eviction() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+
+    // 1. Unit check for `reply_matches_query_txid`.
+    let q = FramedDnsQuery::encode(&make_query_packet(0xABCD, 1)).unwrap();
+    assert!(reply_matches_query_txid(&q, &make_query_packet(0xABCD, 9)));
+    assert!(!reply_matches_query_txid(&q, &make_query_packet(0x1234, 9)));
+    assert!(!reply_matches_query_txid(&q, &[0xAB]));
+    assert!(!reply_matches_query_txid(&q, &[]));
+
+    // 2. Real loopback server verifying:
+    //    - Multi-idle stale bypass (`>= 2` peer-closed idle sockets -> single retry
+    //      skips stale socket #1 and dials fresh socket #3).
+    //    - Mismatched-TXID reply returns reply for diagnostics AND drops socket #3
+    //      instead of returning it to `tcp_idle`.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let accepted_srv = Arc::clone(&accepted);
+    let server_thread = std::thread::spawn(move || {
+        // Accept BOTH initial sockets before replying to or closing either so
+        // `join(q1, q2)` deterministically parks 2 distinct sockets in `tcp_idle`.
+        let (mut s1, _) = listener.accept().unwrap();
+        accepted_srv.fetch_add(1, Ordering::SeqCst);
+        let (mut s2, _) = listener.accept().unwrap();
+        accepted_srv.fetch_add(1, Ordering::SeqCst);
+        for stream in [&mut s1, &mut s2] {
+            let mut len_buf = [0u8; 2];
+            stream.read_exact(&mut len_buf).unwrap();
+            let len = usize::from(u16::from_be_bytes(len_buf));
+            let mut pkt = vec![0u8; len];
+            stream.read_exact(&mut pkt).unwrap();
+            stream.write_all(&frame_packet(&pkt)).unwrap();
+        }
+        drop((s1, s2));
+
+        let (mut stream, _) = listener.accept().unwrap();
+        accepted_srv.fetch_add(1, Ordering::SeqCst);
+        let mut len_buf = [0u8; 2];
+        stream.read_exact(&mut len_buf).unwrap();
+        let len = usize::from(u16::from_be_bytes(len_buf));
+        let mut pkt = vec![0u8; len];
+        stream.read_exact(&mut pkt).unwrap();
+        let mut bad = pkt.clone();
+        bad[0] ^= 0xFF;
+        bad[1] ^= 0xFF;
+        stream.write_all(&frame_packet(&bad)).unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        accepted_srv.fetch_add(1, Ordering::SeqCst);
+        let mut len_buf = [0u8; 2];
+        stream.read_exact(&mut len_buf).unwrap();
+        let len = usize::from(u16::from_be_bytes(len_buf));
+        let mut pkt = vec![0u8; len];
+        stream.read_exact(&mut pkt).unwrap();
+        stream.write_all(&frame_packet(&pkt)).unwrap();
+    });
+
+    struct LoopbackTestRuntime;
+    impl RuntimeCompletion for LoopbackTestRuntime {
+        type Mode = crate::SendMode;
+        type Sleep = std::future::Ready<()>;
+        fn now() -> Instant {
+            Instant::now()
+        }
+        fn sleep(_duration: Duration) -> Self::Sleep {
+            std::future::ready(())
+        }
+        fn sleep_until(_deadline: Instant) -> Self::Sleep {
+            std::future::ready(())
+        }
+        fn block_on<F: Future>(future: F) -> Result<F::Output, crate::AioductError> {
+            Ok(smol::block_on(future))
+        }
+    }
+
+    let pool = DnsConnPool::new();
+    let rt_future = async {
+        let q1 = FramedDnsQuery::encode(&make_query_packet(0x7001, 1)).unwrap();
+        let q2 = FramedDnsQuery::encode(&make_query_packet(0x7002, 2)).unwrap();
+        let (r1, r2) = futures_util::future::join(
+            super::async_io_tcp_exchange::<LoopbackTestRuntime>(&pool, addr, q1),
+            super::async_io_tcp_exchange::<LoopbackTestRuntime>(&pool, addr, q2),
+        )
+        .await;
+        assert_eq!(r1.unwrap()[11], 1);
+        assert_eq!(r2.unwrap()[11], 2);
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
+        {
+            let b = pool.async_io_bucket::<LoopbackTestRuntime>();
+            assert_eq!(b.lock().tcp_idle.get(&addr).unwrap().conns.len(), 2);
+        }
+
+        let q3 = FramedDnsQuery::encode(&make_query_packet(0x7003, 3)).unwrap();
+        let r3 = super::async_io_tcp_exchange::<LoopbackTestRuntime>(&pool, addr, q3)
+            .await
+            .unwrap();
+        assert_eq!(u16::from_be_bytes([r3[0], r3[1]]), 0x7003 ^ 0xFFFF);
+        assert_eq!(accepted.load(Ordering::SeqCst), 3);
+        {
+            let b = pool.async_io_bucket::<LoopbackTestRuntime>();
+            assert_eq!(
+                b.lock().tcp_idle.get(&addr).unwrap().conns.len(),
+                1,
+                "desynchronized socket #3 must be dropped instead of re-pooled"
+            );
+        }
+
+        let q4 = FramedDnsQuery::encode(&make_query_packet(0x7004, 4)).unwrap();
+        let r4 = super::async_io_tcp_exchange::<LoopbackTestRuntime>(&pool, addr, q4)
+            .await
+            .unwrap();
+        assert_eq!(r4[11], 4);
+        assert_eq!(accepted.load(Ordering::SeqCst), 4);
+    };
+    smol::block_on(rt_future);
+    server_thread.join().unwrap();
+}

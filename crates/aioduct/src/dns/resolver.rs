@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use super::cache::{DnsCache, DnsCacheConfig, SharedDnsCache};
 use super::config::{DnsConfig, SystemConfigSnapshot};
+use super::driver::pool::DnsConnPool;
 #[cfg(any(feature = "dot", feature = "doh"))]
 use super::driver::tls::DnsTlsConfig;
 use super::machine::lookup::LookupMachineConfig;
@@ -19,12 +20,15 @@ use crate::runtime::{EndpointPlan, EndpointQuery, Resolve, ResolvePlan, ResolveR
 /// Shared synchronous state owned by [`DnsResolver`] and referenced by
 /// [`ResolvePlan`] / [`EndpointPlan`] while a lookup is driven on a runtime.
 ///
-/// Always `Send + Sync + 'static`: holds zero sockets and zero runtime handles.
+/// Always `Send + Sync + 'static`: holds no runtime handles; pooled TCP, DoT,
+/// and DoH connections live inside [`DnsConnPool`] scoped to the resolver and
+/// calling runtime and are torn down automatically on resolver or runtime drop.
 pub(crate) struct DnsResolverState {
     pub(crate) system_config: SystemConfig,
     pub(crate) cache: SharedDnsCache,
     pub(crate) tracker: SharedServerTracker,
     pub(crate) machine_config: LookupMachineConfig,
+    pub(crate) pool: Arc<DnsConnPool>,
     #[cfg(any(feature = "dot", feature = "doh"))]
     pub(crate) tls: Arc<DnsTlsConfig>,
 }
@@ -47,21 +51,41 @@ impl DnsResolverState {
 /// positive/negative caching, split-DNS routing, and streaming endpoint
 /// discovery.
 ///
-/// `DnsResolver` holds no runtime handles or open sockets and is always
-/// `Clone + Send + Sync + 'static`. The same resolver instance can be used on
+/// `DnsResolver` holds no runtime handles and is always
+/// `Clone + Send + Sync + 'static`. Pooled TCP, DoT, and DoH connections are
+/// managed internally per resolver and calling runtime scope and torn down on
+/// resolver or runtime drop. The same resolver instance can be used on
 /// `TokioClient`, `SmolClient`, `CompioClient`, blocking clients, or driven
 /// directly via [`ResolvePlan::drive`] and [`EndpointPlan::drive`].
 ///
-/// # Runtime Transport Selection
+/// # Runtime Transport Selection and Connection Reuse
 ///
 /// On built-in runtimes (`TokioRuntime`, `SmolRuntime`, and `CompioRuntime`),
 /// `DnsResolver` uses each runtime's native UDP and TCP sockets directly
-/// (`Send` on `TokioRuntime`/`SmolRuntime`, `!Send` on `CompioRuntime`).
+/// (`Send` on `TokioRuntime`/`SmolRuntime`, `!Send` on `CompioRuntime`) and
+/// pools persistent connections per runtime scope:
+/// - **DoH (RFC 8484 §5.2)**: HTTP/2 connections coalesce concurrent cold
+///   dials and multiplex concurrent `AAAA`/`A` queries, CNAME hops, and
+///   follow-up lookups over one TLS session, automatically retiring on
+///   `GOAWAY` or idle timeout; HTTP/1.1 DoH connections reuse keep-alive
+///   sessions sequentially.
+/// - **DoT (RFC 7858 §3.4) and TCP (RFC 7766 §6.2 / §7)**: pipelined
+///   connections coalesce concurrent cold dials, enforce in-flight Message ID
+///   uniqueness, demultiplex out-of-order responses, and transparently retry
+///   once on a fresh connection when a reused or pipelined peer closes early.
+/// - **Runtime isolation**: `TokioRuntime` buckets are scoped by Tokio runtime
+///   ID and `CompioRuntime` buckets live in thread-local runtime-scoped
+///   storage, so distinct `Blocking*Client` sessions or runtimes sharing one
+///   `DnsResolver` never cross-pollinate or stall, and dropping a runtime or
+///   resolver tears down its pooled connections promptly.
+///
 /// Custom or wrapper [`RuntimeCompletion`](crate::runtime::RuntimeCompletion)
 /// implementations (including newtype wrappers around a built-in runtime) fall
 /// back to an internal `async-io` socket adapter that performs UDP and TCP I/O
 /// via `async-io` while driving all clocks, deadlines, and timers through
-/// `R::now` and `R::sleep_until`.
+/// `R::now` and `R::sleep_until`. Because `RuntimeCompletion` does not require
+/// a task spawner, the fallback adapter reuses idle TCP, DoT, and DoH
+/// connections sequentially without spawning detached background tasks.
 #[derive(Clone)]
 pub struct DnsResolver {
     state: Arc<DnsResolverState>,
@@ -108,6 +132,7 @@ impl DnsResolver {
             cache,
             tracker,
             machine_config: LookupMachineConfig::default(),
+            pool: Arc::new(DnsConnPool::new()),
             #[cfg(any(feature = "dot", feature = "doh"))]
             tls: Arc::new(DnsTlsConfig::default_lazy()),
         });
@@ -123,12 +148,13 @@ impl DnsResolver {
     /// `h2`/`http/1.1` for DoH) are derived automatically from `connector`.
     ///
     /// Works identically on both [`DnsResolver::from_config`] and
-    /// [`DnsResolver::from_system`]. Always resets the DNS cache and
-    /// server-health tracker, rotates [`EndpointView`](crate::EndpointView)
-    /// (and isolates topology generation), and allocates independent state if
-    /// this resolver was previously cloned so cached answers, failure
-    /// penalties, and endpoint discovery views never leak across TLS trust
-    /// configurations.
+    /// [`DnsResolver::from_system`]. Always resets the DNS cache,
+    /// server-health tracker, and internal connection pool, rotates
+    /// [`EndpointView`](crate::EndpointView) (and isolates topology
+    /// generation), and allocates independent state if this resolver was
+    /// previously cloned so cached answers, pooled encrypted connections,
+    /// failure penalties, and endpoint discovery views never leak across TLS
+    /// trust configurations.
     #[cfg(any(feature = "dot", feature = "doh"))]
     #[must_use = "returns the modified DnsResolver without mutating in place"]
     pub fn with_tls(self, connector: crate::tls::RustlsConnector) -> Self {
@@ -139,6 +165,7 @@ impl DnsResolver {
                 owned.cache.clear();
                 owned.cache.sync_generation(0);
                 owned.tracker = SharedServerTracker::new();
+                owned.pool = Arc::new(DnsConnPool::new());
                 owned.tls = tls;
                 Arc::new(owned)
             }
@@ -156,6 +183,7 @@ impl DnsResolver {
                     ),
                     tracker: SharedServerTracker::new(),
                     machine_config: shared.machine_config.clone(),
+                    pool: Arc::new(DnsConnPool::new()),
                     tls,
                 })
             }
@@ -260,14 +288,16 @@ mod tests {
             base_view
         );
         assert_eq!(cloned_with_tls.state.system_config.current().generation, 0);
-        // Original retains prior cache, tracker, and EndpointView state.
+        // Original retains prior cache, tracker, pool, and EndpointView state.
         assert_eq!(base.state.cache.len(), 1);
         assert!(is_backed_off(&base));
         assert_eq!(base.state.system_config.current().view, base_view);
+        assert!(!Arc::ptr_eq(&cloned_with_tls.state.pool, &base.state.pool));
 
-        // 2. Unique/owned Static Arc path: also resets cache/tracker and rotates EndpointView.
+        // 2. Unique/owned Static Arc path: also resets cache/tracker/pool and rotates EndpointView.
         let unique = DnsResolver::from_config(DnsConfig::from_name_servers([server.clone()]));
         let unique_view = unique.state.system_config.current().view;
+        let unique_pool = Arc::clone(&unique.state.pool);
         unique.state.cache.insert_positive(key, input, now);
         unique.state.tracker.record_failure(&server, now);
         assert_eq!(unique.state.cache.len(), 1);
@@ -276,12 +306,13 @@ mod tests {
         let updated = unique.with_tls(crate::tls::RustlsConnector::with_webpki_roots());
         assert_eq!(updated.state.cache.len(), 0);
         assert!(!is_backed_off(&updated));
+        assert!(!Arc::ptr_eq(&updated.state.pool, &unique_pool));
         assert_ne!(updated.state.system_config.current().view, unique_view);
         assert_eq!(updated.state.system_config.current().generation, 0);
         assert!(format!("{updated:?}").contains("192.0.2.1:53"));
 
         // 3. Dynamic (`from_system`) path: cloned and owned `with_tls` both
-        //    rotate EndpointView and isolate the new resolver's view.
+        //    rotate EndpointView and isolate the new resolver's view and pool.
         #[cfg(any(
             target_os = "macos",
             target_os = "linux",
@@ -294,15 +325,19 @@ mod tests {
         {
             let sys_base = DnsResolver::from_system().unwrap();
             let sys_base_view = sys_base.state.system_config.current().view;
+            let sys_base_pool = Arc::clone(&sys_base.state.pool);
             let sys_cloned = sys_base
                 .clone()
                 .with_tls(crate::tls::RustlsConnector::with_webpki_roots());
             assert_ne!(sys_cloned.state.system_config.current().view, sys_base_view);
+            assert!(!Arc::ptr_eq(&sys_cloned.state.pool, &sys_base_pool));
             assert_eq!(sys_cloned.state.system_config.current().generation, 0);
             assert_eq!(sys_base.state.system_config.current().view, sys_base_view);
 
             let sys_owned = sys_base.with_tls(crate::tls::RustlsConnector::with_webpki_roots());
             assert_ne!(sys_owned.state.system_config.current().view, sys_base_view);
+            assert!(!Arc::ptr_eq(&sys_owned.state.pool, &sys_base_pool));
+            assert!(!Arc::ptr_eq(&sys_owned.state.pool, &sys_cloned.state.pool));
             assert_ne!(
                 sys_owned.state.system_config.current().view,
                 sys_cloned.state.system_config.current().view

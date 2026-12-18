@@ -36,25 +36,25 @@ use crate::tls::TlsStream;
 /// exchange: fits a full 65,535-byte DNS reply plus one overflow detection byte
 /// in a single RTT while bounding pre-head `DATA` buffering and `h2`'s empty
 /// `DATA` frame budget.
-const DOH_HTTP2_WINDOW_BYTES: u32 = 65_536;
+pub(super) const DOH_HTTP2_WINDOW_BYTES: u32 = 65_536;
 
 /// Bounded HTTP/2 outbound write buffer for a single DNS query (<= 65,535 B).
-const DOH_HTTP2_MAX_SEND_BUF_BYTES: usize = 65_536;
+pub(super) const DOH_HTTP2_MAX_SEND_BUF_BYTES: usize = 65_536;
 
 /// Bounded HTTP/1.1 response header block cap matching HTTP/2's 16 KiB default
 /// `SETTINGS_MAX_HEADER_LIST_SIZE`.
-const DOH_HTTP1_MAX_HEADER_BYTES: usize = 16 * 1024;
+pub(super) const DOH_HTTP1_MAX_HEADER_BYTES: usize = 16 * 1024;
 
 /// Bounded HTTP/1.1 read buffer cap (16 KiB headers + 64 KiB DNS payload).
-const DOH_HTTP1_MAX_BUF_BYTES: usize = 80 * 1024;
+pub(super) const DOH_HTTP1_MAX_BUF_BYTES: usize = 80 * 1024;
 
 /// Maximum consecutive body frames processed before yielding cooperatively to
 /// the executor so 1-byte-chunk floods cannot starve `RaceDeadline` or sibling
 /// tasks on single-threaded executors (`CompioRuntime`, `SmolRuntime`,
 /// `AsyncIoTransport`).
-const MAX_CONSECUTIVE_DOH_BODY_FRAMES: usize = 64;
+pub(super) const MAX_CONSECUTIVE_DOH_BODY_FRAMES: usize = 64;
 
-const MAX_INLINE_DRIVE_PASSES: usize = 8;
+pub(super) const MAX_INLINE_DRIVE_PASSES: usize = 8;
 
 /// Execute one RFC 8484 DNS-over-HTTPS exchange over transport `T` using a
 /// pre-validated [`ValidatedDohEndpoint`].
@@ -93,11 +93,20 @@ pub(super) async fn exchange_doh<T: DnsTransport>(
     }
 }
 
-fn build_doh_request(
+pub(super) fn build_doh_request(
     endpoint: &ValidatedDohEndpoint,
     version: DohHttpVersion,
     packet: &[u8],
 ) -> Result<http::Request<Full<Bytes>>, ExchangeTransportError> {
+    if packet.len() > MAX_DOH_RESPONSE_BYTES {
+        return Err(ExchangeTransportError::Framing {
+            message: format!(
+                "DoH DNS query payload ({} bytes) exceeds 65535-byte limit",
+                packet.len()
+            ),
+        });
+    }
+
     let uri = match version {
         DohHttpVersion::Http1 => endpoint.http1_uri.clone(),
         DohHttpVersion::Http2 => endpoint.http2_uri.clone(),
@@ -134,9 +143,9 @@ fn build_doh_request(
 }
 
 #[derive(Default)]
-struct ConnDriveState {
-    done: bool,
-    err: Option<ExchangeTransportError>,
+pub(super) struct ConnDriveState {
+    pub(super) done: bool,
+    pub(super) err: Option<ExchangeTransportError>,
 }
 
 async fn execute_doh_http1<S>(
@@ -242,7 +251,7 @@ async fn execute_doh_http2<T: DnsTransport>(
     .await
 }
 
-async fn collect_doh_response_body<C, P, E>(
+pub(super) async fn collect_doh_response_body<C, P, E>(
     mut conn: Pin<&mut C>,
     conn_state: &mut ConnDriveState,
     mut poll_background: P,
@@ -291,7 +300,7 @@ where
     finalize_doh_reply(wire, age_secs)
 }
 
-async fn drive_connection_step<C, ConnErr, F, O, P, E, M>(
+pub(super) async fn drive_connection_step<C, ConnErr, F, O, P, E, M>(
     mut conn: Pin<&mut C>,
     conn_state: &mut ConnDriveState,
     mut poll_background: P,
@@ -361,7 +370,7 @@ where
     .await
 }
 
-fn has_io_error_source(err: &(dyn std::error::Error + 'static)) -> bool {
+pub(super) fn has_io_error_source(err: &(dyn std::error::Error + 'static)) -> bool {
     let mut cur = err.source();
     while let Some(source) = cur {
         if source.is::<std::io::Error>() {
@@ -372,7 +381,7 @@ fn has_io_error_source(err: &(dyn std::error::Error + 'static)) -> bool {
     false
 }
 
-fn map_hyper_error(err: hyper::Error) -> ExchangeTransportError {
+pub(super) fn map_hyper_error(err: hyper::Error) -> ExchangeTransportError {
     if err.is_incomplete_message() || err.is_closed() || err.is_shutdown() {
         ExchangeTransportError::UnexpectedEof
     } else if has_io_error_source(&err)

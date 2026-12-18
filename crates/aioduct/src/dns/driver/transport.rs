@@ -17,6 +17,15 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Instant;
 
+use super::pool::DnsConnPool;
+#[cfg(any(feature = "dot", feature = "doh"))]
+use super::tls::DnsTlsConfig;
+#[cfg(feature = "doh")]
+use crate::dns::config::ValidatedDohEndpoint;
+#[cfg(feature = "dot")]
+use crate::dns::config::ValidatedTlsServerName;
+#[cfg(feature = "doh")]
+use crate::dns::doh_response::DohExchangeReply;
 use crate::dns::machine::exchange::ExchangeTransportError;
 use crate::dns::wire::{TCP_LENGTH_PREFIX_LEN, TcpFrameDecode, decode_tcp_frame, encode_tcp_frame};
 
@@ -379,8 +388,8 @@ pub(super) trait DnsTransport: 'static {
     type UdpSocket: 'static;
     /// Runtime-native sleep future.
     type Sleep: Future<Output = ()>;
-    /// Runtime-native TCP stream adapter for TLS-backed DNS transports (DoT/DoH).
-    #[cfg(any(feature = "dot", feature = "doh"))]
+    /// Runtime-native TCP stream adapter for stream DNS transports (TCP, DoT,
+    /// DoH).
     type TcpStream: hyper::rt::Read + hyper::rt::Write + Unpin + 'static;
     /// Inline single-exchange HTTP/2 executor (zero detached background tasks).
     #[cfg(feature = "doh")]
@@ -423,9 +432,56 @@ pub(super) trait DnsTransport: 'static {
     ) -> impl Future<Output = Result<Vec<u8>, ExchangeTransportError>>;
 
     /// Establish a TCP connection to `server` with `TCP_NODELAY` enabled for
-    /// DoT or DoH TLS handshakes.
-    #[cfg(any(feature = "dot", feature = "doh"))]
+    /// TCP, DoT, or DoH exchanges.
     fn tcp_connect(server: SocketAddr) -> impl Future<Output = io::Result<Self::TcpStream>>;
+
+    /// Execute one DNS-over-TCP exchange using `pool` when supported by this
+    /// transport, falling back to an unpooled single-shot TCP exchange by
+    /// default.
+    fn pooled_tcp_exchange(
+        _pool: &DnsConnPool,
+        server: SocketAddr,
+        query: FramedDnsQuery,
+    ) -> impl Future<Output = Result<Vec<u8>, ExchangeTransportError>>
+    where
+        Self: Sized,
+    {
+        Self::tcp_exchange(server, query)
+    }
+
+    /// Execute one DNS-over-TLS exchange using `pool` when supported by this
+    /// transport, falling back to an unpooled single-shot DoT exchange by
+    /// default.
+    #[cfg(feature = "dot")]
+    fn pooled_dot_exchange(
+        _pool: &DnsConnPool,
+        server: SocketAddr,
+        tls_server_name: &ValidatedTlsServerName,
+        packet: &[u8],
+        tls_config: &DnsTlsConfig,
+    ) -> impl Future<Output = Result<Vec<u8>, ExchangeTransportError>>
+    where
+        Self: Sized,
+    {
+        super::dot::exchange_dot::<Self>(server, tls_server_name, packet, tls_config)
+    }
+
+    /// Execute one DNS-over-HTTPS exchange using `pool` when supported by this
+    /// transport, falling back to an unpooled single-shot DoH exchange by
+    /// default.
+    #[cfg(feature = "doh")]
+    fn pooled_doh_exchange(
+        _pool: &DnsConnPool,
+        server: SocketAddr,
+        endpoint: &ValidatedDohEndpoint,
+        packet: &[u8],
+        tls_config: &DnsTlsConfig,
+    ) -> impl Future<Output = Result<DohExchangeReply, ExchangeTransportError>>
+    where
+        Self: Sized,
+    {
+        super::doh::exchange_doh::<Self>(server, endpoint, packet, tls_config)
+    }
 }
 
 /// Bind address requesting an ephemeral local port on the appropriate IP family
@@ -465,7 +521,7 @@ fn udp_ephemeral_bind_addr(server: SocketAddr) -> SocketAddr {
     }
 }
 
-fn map_connect_error(err: io::Error) -> ExchangeTransportError {
+pub(super) fn map_connect_error(err: io::Error) -> ExchangeTransportError {
     ExchangeTransportError::Connect {
         message: err.to_string(),
     }
@@ -495,6 +551,7 @@ fn zero_length_frame_error() -> ExchangeTransportError {
 
 /// Pre-encoded 2-byte length-prefixed DNS-over-TCP/DoT query frame backed by
 /// [`encode_tcp_frame`] (RFC 1035 §4.2.2, RFC 7766 §8, RFC 7858 §3.3).
+#[derive(Clone)]
 pub(super) struct FramedDnsQuery(Vec<u8>);
 
 impl FramedDnsQuery {
@@ -512,7 +569,7 @@ impl FramedDnsQuery {
         &self.0
     }
 
-    #[cfg(feature = "compio")]
+    #[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
     pub(super) fn into_bytes(self) -> Vec<u8> {
         self.0
     }
@@ -632,7 +689,6 @@ pub(super) struct TokioTransport;
 impl DnsTransport for TokioTransport {
     type UdpSocket = tokio::net::UdpSocket;
     type Sleep = crate::runtime::tokio_rt::TokioSleep;
-    #[cfg(any(feature = "dot", feature = "doh"))]
     type TcpStream = crate::runtime::tokio_rt::TokioIo<tokio::net::TcpStream>;
     #[cfg(feature = "doh")]
     type H2Exec = SendInlineExecutor;
@@ -677,11 +733,40 @@ impl DnsTransport for TokioTransport {
         framed_dns_exchange(&mut io, &query).await
     }
 
-    #[cfg(any(feature = "dot", feature = "doh"))]
     async fn tcp_connect(server: SocketAddr) -> io::Result<Self::TcpStream> {
         let stream = tokio::net::TcpStream::connect(server).await?;
         let _ = stream.set_nodelay(true);
         Ok(crate::runtime::tokio_rt::TokioIo::new(stream))
+    }
+
+    fn pooled_tcp_exchange(
+        pool: &DnsConnPool,
+        server: SocketAddr,
+        query: FramedDnsQuery,
+    ) -> impl Future<Output = Result<Vec<u8>, ExchangeTransportError>> {
+        super::pool::tokio_tcp_exchange(pool, server, query)
+    }
+
+    #[cfg(feature = "dot")]
+    fn pooled_dot_exchange(
+        pool: &DnsConnPool,
+        server: SocketAddr,
+        tls_server_name: &ValidatedTlsServerName,
+        packet: &[u8],
+        tls_config: &DnsTlsConfig,
+    ) -> impl Future<Output = Result<Vec<u8>, ExchangeTransportError>> {
+        super::pool::tokio_dot_exchange(pool, server, tls_server_name, packet, tls_config)
+    }
+
+    #[cfg(feature = "doh")]
+    fn pooled_doh_exchange(
+        pool: &DnsConnPool,
+        server: SocketAddr,
+        endpoint: &ValidatedDohEndpoint,
+        packet: &[u8],
+        tls_config: &DnsTlsConfig,
+    ) -> impl Future<Output = Result<DohExchangeReply, ExchangeTransportError>> {
+        super::pool::tokio_doh_exchange(pool, server, endpoint, packet, tls_config)
     }
 }
 
@@ -694,7 +779,6 @@ pub(super) struct SmolTransport;
 impl DnsTransport for SmolTransport {
     type UdpSocket = smol::net::UdpSocket;
     type Sleep = crate::runtime::smol_rt::SmolSleep;
-    #[cfg(any(feature = "dot", feature = "doh"))]
     type TcpStream = crate::runtime::smol_rt::SmolIo<smol::net::TcpStream>;
     #[cfg(feature = "doh")]
     type H2Exec = SendInlineExecutor;
@@ -739,11 +823,40 @@ impl DnsTransport for SmolTransport {
         framed_dns_exchange(&mut io, &query).await
     }
 
-    #[cfg(any(feature = "dot", feature = "doh"))]
     async fn tcp_connect(server: SocketAddr) -> io::Result<Self::TcpStream> {
         let stream = smol::net::TcpStream::connect(server).await?;
         let _ = stream.set_nodelay(true);
         Ok(crate::runtime::smol_rt::SmolIo::new(stream))
+    }
+
+    fn pooled_tcp_exchange(
+        pool: &DnsConnPool,
+        server: SocketAddr,
+        query: FramedDnsQuery,
+    ) -> impl Future<Output = Result<Vec<u8>, ExchangeTransportError>> {
+        super::pool::smol_tcp_exchange(pool, server, query)
+    }
+
+    #[cfg(feature = "dot")]
+    fn pooled_dot_exchange(
+        pool: &DnsConnPool,
+        server: SocketAddr,
+        tls_server_name: &ValidatedTlsServerName,
+        packet: &[u8],
+        tls_config: &DnsTlsConfig,
+    ) -> impl Future<Output = Result<Vec<u8>, ExchangeTransportError>> {
+        super::pool::smol_dot_exchange(pool, server, tls_server_name, packet, tls_config)
+    }
+
+    #[cfg(feature = "doh")]
+    fn pooled_doh_exchange(
+        pool: &DnsConnPool,
+        server: SocketAddr,
+        endpoint: &ValidatedDohEndpoint,
+        packet: &[u8],
+        tls_config: &DnsTlsConfig,
+    ) -> impl Future<Output = Result<DohExchangeReply, ExchangeTransportError>> {
+        super::pool::smol_doh_exchange(pool, server, endpoint, packet, tls_config)
     }
 }
 
@@ -756,7 +869,6 @@ pub(super) struct CompioTransport;
 impl DnsTransport for CompioTransport {
     type UdpSocket = compio_net::UdpSocket;
     type Sleep = crate::runtime::compio_rt::CompioSleep;
-    #[cfg(any(feature = "dot", feature = "doh"))]
     type TcpStream = crate::runtime::compio_rt::CompioIo<
         compio_runtime::fd::PollFd<compio_net::SocketWithState>,
     >;
@@ -822,12 +934,41 @@ impl DnsTransport for CompioTransport {
         Ok(payload_res.1.into_vec())
     }
 
-    #[cfg(any(feature = "dot", feature = "doh"))]
     async fn tcp_connect(server: SocketAddr) -> io::Result<Self::TcpStream> {
         let stream = compio_net::TcpStream::connect(server).await?;
         let _ = stream.set_nodelay(true);
         let poll_fd = stream.into_poll_fd()?;
         Ok(crate::runtime::compio_rt::CompioIo::new(poll_fd))
+    }
+
+    fn pooled_tcp_exchange(
+        pool: &DnsConnPool,
+        server: SocketAddr,
+        query: FramedDnsQuery,
+    ) -> impl Future<Output = Result<Vec<u8>, ExchangeTransportError>> {
+        super::pool::compio_tcp_exchange(pool, server, query)
+    }
+
+    #[cfg(feature = "dot")]
+    fn pooled_dot_exchange(
+        pool: &DnsConnPool,
+        server: SocketAddr,
+        tls_server_name: &ValidatedTlsServerName,
+        packet: &[u8],
+        tls_config: &DnsTlsConfig,
+    ) -> impl Future<Output = Result<Vec<u8>, ExchangeTransportError>> {
+        super::pool::compio_dot_exchange(pool, server, tls_server_name, packet, tls_config)
+    }
+
+    #[cfg(feature = "doh")]
+    fn pooled_doh_exchange(
+        pool: &DnsConnPool,
+        server: SocketAddr,
+        endpoint: &ValidatedDohEndpoint,
+        packet: &[u8],
+        tls_config: &DnsTlsConfig,
+    ) -> impl Future<Output = Result<DohExchangeReply, ExchangeTransportError>> {
+        super::pool::compio_doh_exchange(pool, server, endpoint, packet, tls_config)
     }
 }
 
@@ -838,7 +979,6 @@ pub(super) struct AsyncIoTransport<R>(PhantomData<fn() -> R>);
 impl<R: crate::runtime::RuntimeCompletion> DnsTransport for AsyncIoTransport<R> {
     type UdpSocket = async_io::Async<std::net::UdpSocket>;
     type Sleep = R::Sleep;
-    #[cfg(any(feature = "dot", feature = "doh"))]
     type TcpStream = AsyncIoTcpStream;
     #[cfg(feature = "doh")]
     type H2Exec = SendInlineExecutor;
@@ -883,11 +1023,40 @@ impl<R: crate::runtime::RuntimeCompletion> DnsTransport for AsyncIoTransport<R> 
         framed_dns_exchange(&mut io, &query).await
     }
 
-    #[cfg(any(feature = "dot", feature = "doh"))]
     async fn tcp_connect(server: SocketAddr) -> io::Result<Self::TcpStream> {
         let stream = async_io::Async::<std::net::TcpStream>::connect(server).await?;
         let _ = stream.get_ref().set_nodelay(true);
         Ok(AsyncIoTcpStream(stream))
+    }
+
+    fn pooled_tcp_exchange(
+        pool: &DnsConnPool,
+        server: SocketAddr,
+        query: FramedDnsQuery,
+    ) -> impl Future<Output = Result<Vec<u8>, ExchangeTransportError>> {
+        super::pool::async_io_tcp_exchange::<R>(pool, server, query)
+    }
+
+    #[cfg(feature = "dot")]
+    fn pooled_dot_exchange(
+        pool: &DnsConnPool,
+        server: SocketAddr,
+        tls_server_name: &ValidatedTlsServerName,
+        packet: &[u8],
+        tls_config: &DnsTlsConfig,
+    ) -> impl Future<Output = Result<Vec<u8>, ExchangeTransportError>> {
+        super::pool::async_io_dot_exchange::<R>(pool, server, tls_server_name, packet, tls_config)
+    }
+
+    #[cfg(feature = "doh")]
+    fn pooled_doh_exchange(
+        pool: &DnsConnPool,
+        server: SocketAddr,
+        endpoint: &ValidatedDohEndpoint,
+        packet: &[u8],
+        tls_config: &DnsTlsConfig,
+    ) -> impl Future<Output = Result<DohExchangeReply, ExchangeTransportError>> {
+        super::pool::async_io_doh_exchange::<R>(pool, server, endpoint, packet, tls_config)
     }
 }
 

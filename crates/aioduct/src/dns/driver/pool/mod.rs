@@ -1,0 +1,2223 @@
+//! Driver-layer persistent and multiplexed DNS connection pool.
+//!
+//! Strictly isolated inside `dns::driver` with zero changes to pure Sans-IO
+//! state machines (`ExchangeMachine`, `LookupMachine`, `wire`, `cache`):
+//! - **Built-in runtimes (`TokioRuntime`, `SmolRuntime`, `CompioRuntime`)**:
+//!   single-flight dial coalescing plus runtime-scoped background connection
+//!   drivers delivering RFC 8484 §5.2 DoH HTTP/2 multiplexing, HTTP/1.1 DoH
+//!   keep-alive, and RFC 7766 §6.2 / §7 & RFC 7858 §3.4 pipelined DoT and TCP
+//!   connection reuse.
+//!   - `TokioRuntime` buckets are scoped by `tokio::runtime::Id` with a
+//!     per-runtime drop sentinel so distinct `BlockingTokioClient` sessions or
+//!     Tokio runtimes never cross-pollinate or hang.
+//!   - `SmolRuntime` uses a resolver-owned `Send + Sync` bucket torn down
+//!     immediately via [`ShutdownSignal`] when [`DnsConnPool`] drops.
+//!   - `CompioRuntime` (`!Send`) uses a thread-local bucket keyed by
+//!     `(resolver_id, runtime_waker)` with a per-runtime drop sentinel so
+//!     `!Send` sockets stay strictly on their owning `compio_runtime::Runtime`
+//!     and drop synchronously when that runtime drops.
+//! - **Custom `RuntimeCompletion` runtimes (`AsyncIoTransport<R>`)**:
+//!   zero-background-task idle keep-alive reuse for TCP, DoT, DoH HTTP/1.1,
+//!   and inline DoH HTTP/2 keyed by `TypeId::of::<R>()` with idle expiration
+//!   measured strictly on `R::now()`.
+
+#![forbid(unsafe_code)]
+
+#[cfg(feature = "doh")]
+pub(super) mod doh;
+#[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
+pub(super) mod framed;
+#[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
+pub(super) mod sync;
+
+use std::any::TypeId;
+#[cfg(feature = "compio")]
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
+#[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
+use std::future::Future;
+use std::net::SocketAddr;
+#[cfg(feature = "compio")]
+use std::rc::Rc;
+use std::sync::Arc;
+#[cfg(feature = "tokio")]
+use std::sync::Weak;
+#[cfg(feature = "compio")]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature = "compio")]
+use std::task::Waker;
+use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
+
+#[cfg(all(
+    feature = "doh",
+    any(feature = "tokio", feature = "smol", feature = "compio", test)
+))]
+use self::doh::PooledH2Handle;
+#[cfg(feature = "doh")]
+use self::doh::{
+    DohSendOutcome, DohServerKey, IdleH1Conn, IdleInlineH2Conn, execute_doh_h1_reusable,
+    execute_doh_inline_h2_reusable, handshake_h1_conn, handshake_inline_h2,
+};
+#[cfg(all(
+    feature = "doh",
+    any(feature = "tokio", feature = "smol", feature = "compio")
+))]
+use self::doh::{handshake_pooled_h2, send_doh_h2_request};
+#[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
+use self::framed::new_framed_mux;
+#[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
+use self::framed::{FramedMuxHandle, FramedSendOutcome};
+#[cfg(feature = "compio")]
+use self::sync::next_pool_id;
+#[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
+use self::sync::{DialLeaderGuard, DialOutcome, DialSlot, ShutdownSignal};
+#[cfg(feature = "doh")]
+use super::doh::MAX_DOH_RESPONSE_BYTES;
+#[cfg(feature = "dot")]
+use super::dot::validate_dot_port;
+#[cfg(feature = "dot")]
+use super::tls::verify_dot_alpn;
+#[cfg(any(feature = "dot", feature = "doh"))]
+use super::tls::{DnsTlsConfig, connect_dns_tls};
+#[cfg(feature = "doh")]
+use super::tls::{DohHttpVersion, verify_doh_alpn};
+#[cfg(feature = "doh")]
+use super::transport::SendInlineExecutor;
+use super::transport::{
+    AsyncIoTcpStream, DnsTransport, FramedDnsQuery, framed_dns_exchange, map_connect_error,
+};
+#[cfg(feature = "doh")]
+use crate::dns::config::ValidatedDohEndpoint;
+#[cfg(feature = "dot")]
+use crate::dns::config::ValidatedTlsServerName;
+#[cfg(feature = "doh")]
+use crate::dns::doh_response::DohExchangeReply;
+use crate::dns::machine::exchange::ExchangeTransportError;
+use crate::dns::wire::TCP_LENGTH_PREFIX_LEN;
+#[cfg(any(feature = "dot", feature = "doh"))]
+use crate::tls::TlsStream;
+
+/// Whether a pooled exchange is using a freshly dialed connection or a
+/// reused/coalesced connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ConnReuse {
+    Fresh,
+    Reused,
+}
+
+/// Whether a failed pooled exchange attempt may be retried transparently on a
+/// fresh connection.
+#[cfg(any(
+    feature = "doh",
+    feature = "tokio",
+    feature = "smol",
+    feature = "compio",
+    test
+))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RetryDisposition {
+    Retryable,
+    Terminal,
+}
+
+/// Pool eviction action for a multiplexed HTTP/2 DoH connection after a
+/// request failure.
+#[cfg(all(
+    feature = "doh",
+    any(feature = "tokio", feature = "smol", feature = "compio", test)
+))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum H2ConnAction {
+    Keep,
+    Evict,
+}
+
+/// Whether a DoH checkout should coalesce onto an in-flight dial or start a
+/// fresh dial immediately (after observing an HTTP/1.1 peer).
+#[cfg(all(
+    feature = "doh",
+    any(feature = "tokio", feature = "smol", feature = "compio", test)
+))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DialWaitPolicy {
+    WaitForInFlightDial,
+    BypassInFlightDial,
+}
+
+/// Whether a DoH checkout may reuse an idle HTTP/1.1 keep-alive connection or
+/// must bypass idle H1 sockets to dial fresh on retry.
+#[cfg(all(
+    feature = "doh",
+    any(feature = "tokio", feature = "smol", feature = "compio", test)
+))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum IdleH1Policy {
+    AllowIdle,
+    DialFresh,
+}
+
+/// Pool lookup key for persistent TCP (`tls_server_name == None`) and DoT
+/// (`tls_server_name == Some(sni)`) connections.
+#[cfg(any(
+    feature = "dot",
+    feature = "tokio",
+    feature = "smol",
+    feature = "compio",
+    test
+))]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct FramedServerKey {
+    pub(super) addr: SocketAddr,
+    pub(super) tls_server_name: Option<Arc<str>>,
+}
+
+#[cfg(feature = "tokio")]
+type TokioStream = crate::runtime::tokio_rt::TokioIo<tokio::net::TcpStream>;
+#[cfg(feature = "smol")]
+type SmolStream = crate::runtime::smol_rt::SmolIo<smol::net::TcpStream>;
+#[cfg(feature = "compio")]
+type CompioStream =
+    crate::runtime::compio_rt::CompioIo<compio_runtime::fd::PollFd<compio_net::SocketWithState>>;
+
+/// Internal tuning bounds for [`DnsConnPool`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DnsPoolConfig {
+    /// Idle timeout for plain DNS-over-TCP connections (RFC 7766 §6.2.3).
+    pub(crate) tcp_idle_timeout: Duration,
+    /// Idle timeout for encrypted DoT / DoH connections (RFC 7858 §3.4 / RFC 8484 §5.2).
+    #[cfg(any(feature = "dot", feature = "doh"))]
+    pub(crate) encrypted_idle_timeout: Duration,
+    /// Maximum concurrent pipelined in-flight queries per TCP or DoT connection.
+    #[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
+    pub(crate) max_in_flight_per_conn: usize,
+    /// Maximum idle non-multiplexed connections cached per server key.
+    pub(crate) max_idle_per_key: usize,
+    /// Maximum distinct server keys cached per runtime bucket.
+    pub(crate) max_server_buckets: usize,
+}
+
+impl Default for DnsPoolConfig {
+    fn default() -> Self {
+        Self::default_config()
+    }
+}
+
+impl DnsPoolConfig {
+    pub(crate) const fn default_config() -> Self {
+        Self {
+            tcp_idle_timeout: Duration::from_secs(10),
+            #[cfg(any(feature = "dot", feature = "doh"))]
+            encrypted_idle_timeout: Duration::from_secs(30),
+            #[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
+            max_in_flight_per_conn: 64,
+            max_idle_per_key: 4,
+            max_server_buckets: 64,
+        }
+    }
+}
+
+// ── Per-runtime connection bucket (shared by Tokio, Smol, and Compio) ────────
+
+#[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
+struct FramedEntry {
+    conn: Option<FramedMuxHandle>,
+    dial: Option<Arc<DialSlot>>,
+    last_touched: u64,
+}
+
+#[cfg(all(
+    feature = "doh",
+    any(feature = "tokio", feature = "smol", feature = "compio", test)
+))]
+struct DohEntry<S>
+where
+    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+{
+    h2: Option<PooledH2Handle>,
+    h1_idle: VecDeque<IdleH1Conn<TlsStream<S>>>,
+    dial: Option<Arc<DialSlot>>,
+    last_touched: u64,
+}
+
+#[cfg(all(
+    feature = "doh",
+    any(feature = "tokio", feature = "smol", feature = "compio", test)
+))]
+impl<S> Default for DohEntry<S>
+where
+    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+{
+    fn default() -> Self {
+        Self {
+            h2: None,
+            h1_idle: VecDeque::new(),
+            dial: None,
+            last_touched: 0,
+        }
+    }
+}
+
+#[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
+pub(super) struct RuntimeBucket<S>
+where
+    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+{
+    framed: HashMap<FramedServerKey, FramedEntry>,
+    #[cfg(feature = "doh")]
+    doh: HashMap<DohServerKey, DohEntry<S>>,
+    touch_seq: u64,
+    #[cfg(not(feature = "doh"))]
+    _stream: std::marker::PhantomData<fn() -> S>,
+}
+
+#[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
+impl<S> RuntimeBucket<S>
+where
+    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+{
+    pub(super) fn new() -> Self {
+        Self {
+            framed: HashMap::new(),
+            #[cfg(feature = "doh")]
+            doh: HashMap::new(),
+            touch_seq: 0,
+            #[cfg(not(feature = "doh"))]
+            _stream: std::marker::PhantomData,
+        }
+    }
+
+    fn next_touch(&mut self) -> u64 {
+        self.touch_seq = self.touch_seq.wrapping_add(1);
+        self.touch_seq
+    }
+
+    fn ensure_framed_capacity(&mut self, key: &FramedServerKey, max_buckets: usize) {
+        if self.framed.contains_key(key) || self.framed.len() < max_buckets.max(1) {
+            return;
+        }
+        // Prefer evicting an idle/closed entry without an active dial; fall
+        // back to the least-recently-touched entry if all buckets are busy.
+        let evict_key = self
+            .framed
+            .iter()
+            .filter(|(_, e)| e.dial.is_none() && e.conn.as_ref().is_none_or(|c| !c.is_usable()))
+            .min_by_key(|(_, e)| e.last_touched)
+            .or_else(|| self.framed.iter().min_by_key(|(_, e)| e.last_touched))
+            .map(|(k, _)| k.clone());
+        if let Some(k) = evict_key {
+            self.framed.remove(&k);
+        }
+    }
+
+    #[cfg(feature = "doh")]
+    fn ensure_doh_capacity(
+        &mut self,
+        key: &DohServerKey,
+        max_buckets: usize,
+    ) -> Option<DohEntry<S>> {
+        if self.doh.contains_key(key) || self.doh.len() < max_buckets.max(1) {
+            return None;
+        }
+        let evict_key = self
+            .doh
+            .iter()
+            .filter(|(_, e)| e.dial.is_none() && e.h2.as_ref().is_none_or(|h| !h.is_usable()))
+            .min_by_key(|(_, e)| e.last_touched)
+            .or_else(|| self.doh.iter().min_by_key(|(_, e)| e.last_touched))
+            .map(|(k, _)| k.clone());
+        evict_key.and_then(|k| self.doh.remove(&k))
+    }
+}
+
+/// Abstract lock/cell accessor unifying `Arc<Mutex<RuntimeBucket<S>>>`
+/// (`Send` runtimes) and `Rc<RefCell<RuntimeBucket<S>>>` (`!Send` Compio).
+#[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
+pub(super) trait BucketAccess<S>: 'static
+where
+    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+{
+    fn with_bucket<R>(&self, f: impl FnOnce(&mut RuntimeBucket<S>) -> R) -> R;
+    fn clone_access(&self) -> Self;
+}
+
+#[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
+impl<S> BucketAccess<S> for Arc<Mutex<RuntimeBucket<S>>>
+where
+    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+{
+    fn with_bucket<R>(&self, f: impl FnOnce(&mut RuntimeBucket<S>) -> R) -> R {
+        let mut guard = self.lock();
+        f(&mut guard)
+    }
+
+    fn clone_access(&self) -> Self {
+        Arc::clone(self)
+    }
+}
+
+#[cfg(any(feature = "compio", test))]
+impl<S> BucketAccess<S> for std::rc::Rc<std::cell::RefCell<RuntimeBucket<S>>>
+where
+    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+{
+    fn with_bucket<R>(&self, f: impl FnOnce(&mut RuntimeBucket<S>) -> R) -> R {
+        let mut guard = self.borrow_mut();
+        f(&mut guard)
+    }
+
+    fn clone_access(&self) -> Self {
+        std::rc::Rc::clone(self)
+    }
+}
+
+/// Installs a new [`FramedMuxHandle`] into its runtime bucket and spawns its
+/// [`FramedMuxDriver`] onto the owning runtime (installing BEFORE spawning so
+/// immediate driver exit can never race ahead of bucket insertion).
+#[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
+trait FramedMuxSpawner<BucketStream, S, T>
+where
+    BucketStream: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    T: DnsTransport,
+{
+    type Bucket: BucketAccess<BucketStream>;
+
+    fn install_and_spawn(
+        &mut self,
+        stream: S,
+        bucket: &Self::Bucket,
+        key: &FramedServerKey,
+        idle_timeout: Duration,
+        config: DnsPoolConfig,
+        shutdown: Arc<ShutdownSignal>,
+    ) -> FramedMuxHandle;
+}
+
+// ── Inline keep-alive bucket for custom RuntimeCompletion runtimes ───────────
+
+struct IdleQueue<C> {
+    conns: VecDeque<(C, Instant)>,
+    last_touched: u64,
+}
+
+impl<C> Default for IdleQueue<C> {
+    fn default() -> Self {
+        Self {
+            conns: VecDeque::new(),
+            last_touched: 0,
+        }
+    }
+}
+
+struct InlineKeepAliveBucket<S>
+where
+    S: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
+{
+    tcp_idle: HashMap<SocketAddr, IdleQueue<S>>,
+    #[cfg(feature = "dot")]
+    dot_idle: HashMap<FramedServerKey, IdleQueue<TlsStream<S>>>,
+    #[cfg(feature = "doh")]
+    doh_h1_idle: HashMap<DohServerKey, IdleQueue<IdleH1Conn<TlsStream<S>>>>,
+    #[cfg(feature = "doh")]
+    doh_h2_idle:
+        HashMap<DohServerKey, IdleQueue<IdleInlineH2Conn<TlsStream<S>, SendInlineExecutor>>>,
+    touch_seq: u64,
+}
+
+impl<S> InlineKeepAliveBucket<S>
+where
+    S: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
+{
+    fn new() -> Self {
+        Self {
+            tcp_idle: HashMap::new(),
+            #[cfg(feature = "dot")]
+            dot_idle: HashMap::new(),
+            #[cfg(feature = "doh")]
+            doh_h1_idle: HashMap::new(),
+            #[cfg(feature = "doh")]
+            doh_h2_idle: HashMap::new(),
+            touch_seq: 0,
+        }
+    }
+
+    fn next_touch(&mut self) -> u64 {
+        self.touch_seq = self.touch_seq.wrapping_add(1);
+        self.touch_seq
+    }
+}
+
+fn pop_fresh_idle<K, C>(
+    map: &mut HashMap<K, IdleQueue<C>>,
+    key: &K,
+    now: Instant,
+    idle_timeout: Duration,
+    expired_out: &mut Vec<C>,
+) -> Option<C>
+where
+    K: Eq + std::hash::Hash,
+{
+    let queue = map.get_mut(key)?;
+    while let Some((conn, last_used)) = queue.conns.pop_back() {
+        if now.saturating_duration_since(last_used) < idle_timeout {
+            return Some(conn);
+        }
+        expired_out.push(conn);
+    }
+    map.remove(key);
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_idle<K, C>(
+    map: &mut HashMap<K, IdleQueue<C>>,
+    key: K,
+    conn: C,
+    now: Instant,
+    touch: u64,
+    max_idle_per_key: usize,
+    max_buckets: usize,
+    evicted_out: &mut Vec<C>,
+) where
+    K: Eq + std::hash::Hash + Clone,
+{
+    if max_idle_per_key == 0 {
+        evicted_out.push(conn);
+        return;
+    }
+    if !map.contains_key(&key)
+        && map.len() >= max_buckets.max(1)
+        && let Some(oldest_key) = map
+            .iter()
+            .min_by_key(|(_, q)| q.last_touched)
+            .map(|(k, _)| k.clone())
+        && let Some(mut evicted_q) = map.remove(&oldest_key)
+    {
+        evicted_out.extend(evicted_q.conns.drain(..).map(|(c, _)| c));
+    }
+    let queue = map.entry(key).or_default();
+    queue.last_touched = touch;
+    while queue.conns.len() >= max_idle_per_key {
+        if let Some((old, _)) = queue.conns.pop_front() {
+            evicted_out.push(old);
+        }
+    }
+    queue.conns.push_back((conn, now));
+}
+
+// ── Per-resolver DnsConnPool (Send + Sync + 'static) ─────────────────────────
+
+#[cfg(feature = "tokio")]
+type TokioBucketsMap = HashMap<tokio::runtime::Id, Arc<Mutex<RuntimeBucket<TokioStream>>>>;
+
+/// Resolver-owned connection pool shared across lookups on [`DnsResolver`].
+///
+/// Always `Send + Sync + 'static`: holds runtime-isolated buckets for `Send`
+/// transports and coordinates `!Send` `CompioRuntime` thread-local cleanup via
+/// `resolver_id`, `closed`, and `shutdown`.
+pub(crate) struct DnsConnPool {
+    #[cfg(feature = "compio")]
+    resolver_id: u64,
+    #[cfg(feature = "compio")]
+    closed: Arc<AtomicBool>,
+    #[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
+    shutdown: Arc<ShutdownSignal>,
+    config: DnsPoolConfig,
+    #[cfg(feature = "tokio")]
+    tokio_buckets: Arc<Mutex<TokioBucketsMap>>,
+    #[cfg(feature = "smol")]
+    smol_bucket: Arc<Mutex<RuntimeBucket<SmolStream>>>,
+    async_io_buckets: Mutex<HashMap<TypeId, Arc<Mutex<InlineKeepAliveBucket<AsyncIoTcpStream>>>>>,
+}
+
+impl DnsConnPool {
+    /// Construct a fresh DNS connection pool with RFC-aligned default limits.
+    pub(crate) fn new() -> Self {
+        Self::with_config(DnsPoolConfig::default_config())
+    }
+
+    pub(crate) fn with_config(config: DnsPoolConfig) -> Self {
+        Self {
+            #[cfg(feature = "compio")]
+            resolver_id: next_pool_id(),
+            #[cfg(feature = "compio")]
+            closed: Arc::new(AtomicBool::new(false)),
+            #[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
+            shutdown: Arc::new(ShutdownSignal::new()),
+            config,
+            #[cfg(feature = "tokio")]
+            tokio_buckets: Arc::new(Mutex::new(HashMap::new())),
+            #[cfg(feature = "smol")]
+            smol_bucket: Arc::new(Mutex::new(RuntimeBucket::new())),
+            async_io_buckets: Mutex::new(HashMap::new()),
+        }
+    }
+
+    #[cfg(feature = "tokio")]
+    fn tokio_bucket(
+        &self,
+    ) -> Option<(
+        tokio::runtime::Handle,
+        Arc<Mutex<RuntimeBucket<TokioStream>>>,
+    )> {
+        let handle = tokio::runtime::Handle::try_current().ok()?;
+        let rt_id = handle.id();
+        let (bucket, is_new) = {
+            let mut map = self.tokio_buckets.lock();
+            if let Some(existing) = map.get(&rt_id) {
+                (Arc::clone(existing), false)
+            } else {
+                let fresh = Arc::new(Mutex::new(RuntimeBucket::new()));
+                map.insert(rt_id, Arc::clone(&fresh));
+                (fresh, true)
+            }
+        };
+        if is_new {
+            // Spawn one lightweight sentinel on this Tokio runtime so when the
+            // runtime drops (for example a `BlockingTokioClient` session), its
+            // bucket is synchronously evicted and all idle sockets are closed.
+            // Construct `TokioBucketSentinel` outside `async move` so it lives
+            // in State 0 and runs `Drop` even if the spawned task is dropped
+            // before its first poll.
+            struct TokioBucketSentinel {
+                weak_map: Weak<Mutex<TokioBucketsMap>>,
+                rt_id: tokio::runtime::Id,
+            }
+            impl Drop for TokioBucketSentinel {
+                fn drop(&mut self) {
+                    let removed = self
+                        .weak_map
+                        .upgrade()
+                        .and_then(|map| map.lock().remove(&self.rt_id));
+                    drop(removed);
+                }
+            }
+            let sentinel = TokioBucketSentinel {
+                weak_map: Arc::downgrade(&self.tokio_buckets),
+                rt_id,
+            };
+            let sub = sync::ShutdownSubscription::new(Arc::clone(&self.shutdown));
+            handle.spawn(async move {
+                let _sentinel = sentinel;
+                std::future::poll_fn(|cx| {
+                    if sub.poll_triggered(cx) {
+                        std::task::Poll::Ready(())
+                    } else {
+                        std::task::Poll::Pending
+                    }
+                })
+                .await;
+            });
+        }
+        Some((handle, bucket))
+    }
+
+    fn async_io_bucket<R: 'static>(&self) -> Arc<Mutex<InlineKeepAliveBucket<AsyncIoTcpStream>>> {
+        let type_id = TypeId::of::<R>();
+        let mut map = self.async_io_buckets.lock();
+        Arc::clone(
+            map.entry(type_id)
+                .or_insert_with(|| Arc::new(Mutex::new(InlineKeepAliveBucket::new()))),
+        )
+    }
+}
+
+impl Drop for DnsConnPool {
+    fn drop(&mut self) {
+        #[cfg(feature = "compio")]
+        self.closed.store(true, Ordering::Release);
+        #[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
+        self.shutdown.trigger();
+        #[cfg(feature = "tokio")]
+        {
+            let drained = std::mem::take(&mut *self.tokio_buckets.lock());
+            drop(drained);
+        }
+        #[cfg(feature = "smol")]
+        {
+            let drained = std::mem::replace(&mut *self.smol_bucket.lock(), RuntimeBucket::new());
+            drop(drained);
+        }
+        let drained_async_io = std::mem::take(&mut *self.async_io_buckets.lock());
+        drop(drained_async_io);
+    }
+}
+
+// ── Compio thread-local !Send pool ───────────────────────────────────────────
+
+#[cfg(feature = "compio")]
+struct CompioPoolEntry {
+    resolver_id: u64,
+    resolver_closed: Arc<AtomicBool>,
+    runtime_waker: Waker,
+    bucket: Rc<RefCell<RuntimeBucket<CompioStream>>>,
+}
+
+#[cfg(feature = "compio")]
+thread_local! {
+    static COMPIO_POOLS: RefCell<Vec<CompioPoolEntry>> = const { RefCell::new(Vec::new()) };
+}
+
+#[cfg(feature = "compio")]
+fn compio_bucket(pool: &DnsConnPool) -> Option<Rc<RefCell<RuntimeBucket<CompioStream>>>> {
+    let current_waker = compio_runtime::Runtime::try_with_current(|rt| rt.waker()).ok()?;
+    let resolver_id = pool.resolver_id;
+
+    let (bucket, is_new, pruned) = COMPIO_POOLS.with(|cell| {
+        let mut entries = cell.borrow_mut();
+        let mut pruned = Vec::new();
+        let mut idx = 0;
+        while idx < entries.len() {
+            if entries[idx].resolver_closed.load(Ordering::Acquire) {
+                pruned.push(entries.swap_remove(idx));
+            } else {
+                idx += 1;
+            }
+        }
+        if let Some(found) = entries
+            .iter()
+            .find(|e| e.resolver_id == resolver_id && e.runtime_waker.will_wake(&current_waker))
+        {
+            return (Rc::clone(&found.bucket), false, pruned);
+        }
+        let fresh = Rc::new(RefCell::new(RuntimeBucket::new()));
+        entries.push(CompioPoolEntry {
+            resolver_id,
+            resolver_closed: Arc::clone(&pool.closed),
+            runtime_waker: current_waker.clone(),
+            bucket: Rc::clone(&fresh),
+        });
+        (fresh, true, pruned)
+    });
+    drop(pruned);
+
+    if is_new {
+        // Spawn one lightweight sentinel on the current Compio runtime.
+        // Because neither `CompioPoolEntry` nor this sentinel holds a
+        // `compio_runtime::Runtime` clone, `Runtime::drop` clears the executor
+        // synchronously and drops this sentinel on this exact thread, removing
+        // all buckets and sockets belonging to this runtime immediately.
+        // Construct `CompioBucketSentinel` outside `async move` so it lives in
+        // State 0 and runs `Drop` even if the spawned task is dropped unpolled.
+        struct CompioBucketSentinel {
+            resolver_id: u64,
+            runtime_waker: Waker,
+        }
+        impl Drop for CompioBucketSentinel {
+            fn drop(&mut self) {
+                let removed = COMPIO_POOLS
+                    .try_with(|cell| {
+                        let Ok(mut entries) = cell.try_borrow_mut() else {
+                            return None;
+                        };
+                        let pos = entries.iter().position(|e| {
+                            e.resolver_id == self.resolver_id
+                                && e.runtime_waker.will_wake(&self.runtime_waker)
+                        })?;
+                        Some(entries.swap_remove(pos))
+                    })
+                    .ok()
+                    .flatten();
+                drop(removed);
+            }
+        }
+        let sentinel = CompioBucketSentinel {
+            resolver_id,
+            runtime_waker: current_waker,
+        };
+        let sub = sync::ShutdownSubscription::new(Arc::clone(&pool.shutdown));
+        compio_runtime::spawn(async move {
+            let _sentinel = sentinel;
+            std::future::poll_fn(|cx| {
+                if sub.poll_triggered(cx) {
+                    std::task::Poll::Ready(())
+                } else {
+                    std::task::Poll::Pending
+                }
+            })
+            .await;
+        })
+        .detach();
+    }
+
+    Some(bucket)
+}
+
+// ── Shared framed TCP/DoT helpers (deduplicated across Tokio/Smol/Compio) ───
+
+#[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
+enum FramedAcquire {
+    UseHandle(FramedMuxHandle),
+    WaitDial(Arc<DialSlot>),
+    LeadDial(Arc<DialSlot>),
+}
+
+#[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
+fn acquire_framed_from_bucket<BucketStream, B>(
+    bucket: &B,
+    key: &FramedServerKey,
+    config: DnsPoolConfig,
+) -> FramedAcquire
+where
+    BucketStream: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    B: BucketAccess<BucketStream>,
+{
+    bucket.with_bucket(|b| {
+        let touch = b.next_touch();
+        b.ensure_framed_capacity(key, config.max_server_buckets);
+        let entry = b.framed.entry(key.clone()).or_insert(FramedEntry {
+            conn: None,
+            dial: None,
+            last_touched: touch,
+        });
+        entry.last_touched = touch;
+
+        if let Some(handle) = &entry.conn {
+            if handle.is_usable() {
+                return FramedAcquire::UseHandle(handle.clone());
+            }
+            entry.conn = None;
+        }
+        if let Some(dial) = &entry.dial {
+            return FramedAcquire::WaitDial(Arc::clone(dial));
+        }
+        //= references/rfc/rfc7766.txt#section-6.2.2
+        //# To mitigate the risk of unintentional server overload, DNS clients
+        //# MUST take care to minimize the number of concurrent TCP connections
+        //# made to any individual server.  It is RECOMMENDED that for any given
+        //# client/server interaction there SHOULD be no more than one connection
+        //# for regular queries, one for zone transfers, and one for each
+        //# protocol that is being used on top of TCP (for example, if the
+        //# resolver was using TLS).
+        let slot = Arc::new(DialSlot::new());
+        entry.dial = Some(Arc::clone(&slot));
+        FramedAcquire::LeadDial(slot)
+    })
+}
+
+#[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
+fn clear_framed_dial<BucketStream, B>(bucket: &B, key: &FramedServerKey, slot_id: u64)
+where
+    BucketStream: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    B: BucketAccess<BucketStream>,
+{
+    bucket.with_bucket(|b| {
+        if let Some(entry) = b.framed.get_mut(key)
+            && entry.dial.as_ref().is_some_and(|d| d.id() == slot_id)
+        {
+            entry.dial = None;
+        }
+    });
+}
+
+#[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
+fn evict_framed_id<BucketStream, B>(bucket: &B, key: &FramedServerKey, conn_id: u64)
+where
+    BucketStream: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    B: BucketAccess<BucketStream>,
+{
+    bucket.with_bucket(|b| {
+        if let Some(entry) = b.framed.get_mut(key)
+            && entry.conn.as_ref().is_some_and(|c| c.id() == conn_id)
+        {
+            entry.conn = None;
+        }
+    });
+}
+
+#[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
+fn install_framed_handle<BucketStream, B>(
+    bucket: &B,
+    key: &FramedServerKey,
+    handle: FramedMuxHandle,
+    config: DnsPoolConfig,
+) where
+    BucketStream: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    B: BucketAccess<BucketStream>,
+{
+    bucket.with_bucket(|b| {
+        let touch = b.next_touch();
+        b.ensure_framed_capacity(key, config.max_server_buckets);
+        let entry = b.framed.entry(key.clone()).or_insert(FramedEntry {
+            conn: None,
+            dial: None,
+            last_touched: touch,
+        });
+        entry.last_touched = touch;
+        entry.conn = Some(handle);
+    });
+}
+
+/// Execute one TCP or DoT exchange over a pooled [`RuntimeBucket`] across
+/// `Send` (`TokioRuntime`, `SmolRuntime`, `FakeRuntime`) and `!Send`
+/// (`CompioRuntime`, `FakeLocalRuntime`) runtimes.
+#[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
+#[allow(clippy::too_many_arguments)]
+async fn execute_pooled_framed<BucketStream, S, T, DialFn, DialFut, Spawner>(
+    bucket: &Spawner::Bucket,
+    key: FramedServerKey,
+    query: FramedDnsQuery,
+    idle_timeout: Duration,
+    config: DnsPoolConfig,
+    shutdown: &Arc<ShutdownSignal>,
+    mut dial_fn: DialFn,
+    mut spawner: Spawner,
+) -> Result<Vec<u8>, ExchangeTransportError>
+where
+    BucketStream: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    T: DnsTransport,
+    DialFn: FnMut() -> DialFut,
+    DialFut: Future<Output = Result<S, ExchangeTransportError>>,
+    Spawner: FramedMuxSpawner<BucketStream, S, T>,
+{
+    let mut retries: u8 = 0;
+
+    loop {
+        let (handle, reuse) = match acquire_framed_from_bucket(bucket, &key, config) {
+            FramedAcquire::UseHandle(handle) => (handle, ConnReuse::Reused),
+            FramedAcquire::WaitDial(slot) => match slot.wait().await {
+                DialOutcome::Ready | DialOutcome::LeaderCanceled => continue,
+                #[cfg(feature = "doh")]
+                DialOutcome::NegotiatedHttp1 => continue,
+                DialOutcome::Failed(err) => return Err(err),
+            },
+            FramedAcquire::LeadDial(slot) => {
+                let clear_bucket = bucket.clone_access();
+                let clear_key = key.clone();
+                let guard = DialLeaderGuard::new(slot, move |slot_id| {
+                    clear_framed_dial(&clear_bucket, &clear_key, slot_id);
+                });
+
+                let stream = match dial_fn().await {
+                    Ok(stream) => stream,
+                    Err(err) => {
+                        guard.complete(DialOutcome::Failed(err.clone()));
+                        return Err(err);
+                    }
+                };
+
+                let handle = spawner.install_and_spawn(
+                    stream,
+                    bucket,
+                    &key,
+                    idle_timeout,
+                    config,
+                    Arc::clone(shutdown),
+                );
+                guard.complete(DialOutcome::Ready);
+                (handle, ConnReuse::Fresh)
+            }
+        };
+
+        match handle.send_query(query.clone(), reuse).await {
+            FramedSendOutcome::Reply(reply) => return Ok(reply),
+            FramedSendOutcome::Failed { error, retry } => {
+                evict_framed_id(bucket, &key, handle.id());
+                if retry == RetryDisposition::Retryable {
+                    if retries == 0 {
+                        retries = 1;
+                        continue;
+                    }
+                    if retries == 1 {
+                        // Second retry-eligible close (e.g. stale idle close
+                        // followed by a legacy close-after-one server closing
+                        // after answering a pipelined sibling): run one
+                        // dedicated unpooled exchange so concurrent callers
+                        // against close-after-one servers never starve each other.
+                        let mut stream = dial_fn().await?;
+                        return framed_dns_exchange(&mut stream, &query).await;
+                    }
+                }
+                return Err(error);
+            }
+        }
+    }
+}
+
+// ── Shared DoH pooled orchestration (Tokio, Smol, Compio) ───────────────────
+
+#[cfg(feature = "doh")]
+fn validate_doh_query_packet_len(packet: &[u8]) -> Result<(), ExchangeTransportError> {
+    if packet.len() > MAX_DOH_RESPONSE_BYTES {
+        return Err(ExchangeTransportError::Framing {
+            message: format!(
+                "DoH DNS query payload ({} bytes) exceeds 65535-byte limit",
+                packet.len()
+            ),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(all(
+    feature = "doh",
+    any(feature = "tokio", feature = "smol", feature = "compio", test)
+))]
+enum DohAcquire<S>
+where
+    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+{
+    UseH2(PooledH2Handle),
+    UseIdleH1(IdleH1Conn<TlsStream<S>>),
+    WaitDial(Arc<DialSlot>),
+    LeadDial(Arc<DialSlot>),
+}
+
+#[cfg(all(
+    feature = "doh",
+    any(feature = "tokio", feature = "smol", feature = "compio", test)
+))]
+fn acquire_doh_from_bucket<S, B>(
+    bucket: &B,
+    key: &DohServerKey,
+    now: Instant,
+    config: DnsPoolConfig,
+    dial_wait: DialWaitPolicy,
+    idle_h1: IdleH1Policy,
+) -> DohAcquire<S>
+where
+    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    B: BucketAccess<S>,
+{
+    let mut expired = Vec::new();
+    let mut evicted_entry = None;
+    let decision = bucket.with_bucket(|b| {
+        let touch = b.next_touch();
+        evicted_entry = b.ensure_doh_capacity(key, config.max_server_buckets);
+        let entry = b.doh.entry(key.clone()).or_default();
+        entry.last_touched = touch;
+
+        if let Some(h2) = &entry.h2 {
+            if h2.is_usable() {
+                return DohAcquire::UseH2(h2.clone());
+            }
+            entry.h2 = None;
+        }
+        if idle_h1 == IdleH1Policy::AllowIdle {
+            while let Some(h1) = entry.h1_idle.pop_back() {
+                if !h1.is_expired(now, config.encrypted_idle_timeout) {
+                    return DohAcquire::UseIdleH1(h1);
+                }
+                expired.push(h1);
+            }
+        }
+        if dial_wait == DialWaitPolicy::WaitForInFlightDial
+            && let Some(dial) = &entry.dial
+        {
+            return DohAcquire::WaitDial(Arc::clone(dial));
+        }
+        let slot = Arc::new(DialSlot::new());
+        if entry.dial.is_none() {
+            entry.dial = Some(Arc::clone(&slot));
+        }
+        DohAcquire::LeadDial(slot)
+    });
+    drop(expired);
+    drop(evicted_entry);
+    decision
+}
+
+#[cfg(all(
+    feature = "doh",
+    any(feature = "tokio", feature = "smol", feature = "compio")
+))]
+fn park_idle_h1<S, B>(
+    bucket: &B,
+    key: &DohServerKey,
+    h1: IdleH1Conn<TlsStream<S>>,
+    config: DnsPoolConfig,
+) where
+    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    B: BucketAccess<S>,
+{
+    if config.max_idle_per_key == 0 {
+        drop(h1);
+        return;
+    }
+    let mut evicted = Vec::new();
+    let mut evicted_entry = None;
+    bucket.with_bucket(|b| {
+        let touch = b.next_touch();
+        evicted_entry = b.ensure_doh_capacity(key, config.max_server_buckets);
+        let entry = b.doh.entry(key.clone()).or_default();
+        entry.last_touched = touch;
+        while entry.h1_idle.len() >= config.max_idle_per_key {
+            if let Some(old) = entry.h1_idle.pop_front() {
+                evicted.push(old);
+            }
+        }
+        entry.h1_idle.push_back(h1);
+    });
+    drop(evicted);
+    drop(evicted_entry);
+}
+
+#[cfg(all(
+    feature = "doh",
+    any(feature = "tokio", feature = "smol", feature = "compio", test)
+))]
+fn evict_h2_id<S, B>(bucket: &B, key: &DohServerKey, conn_id: u64)
+where
+    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    B: BucketAccess<S>,
+{
+    bucket.with_bucket(|b| {
+        if let Some(entry) = b.doh.get_mut(key)
+            && entry.h2.as_ref().is_some_and(|h| h.id() == conn_id)
+        {
+            entry.h2 = None;
+        }
+    });
+}
+
+#[cfg(all(
+    feature = "doh",
+    any(feature = "tokio", feature = "smol", feature = "compio", test)
+))]
+fn install_h2_handle<S, B>(
+    bucket: &B,
+    key: &DohServerKey,
+    h2: PooledH2Handle,
+    config: DnsPoolConfig,
+) where
+    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    B: BucketAccess<S>,
+{
+    let mut evicted_entry = None;
+    bucket.with_bucket(|b| {
+        let touch = b.next_touch();
+        evicted_entry = b.ensure_doh_capacity(key, config.max_server_buckets);
+        let entry = b.doh.entry(key.clone()).or_default();
+        entry.last_touched = touch;
+        entry.h2 = Some(h2);
+    });
+    drop(evicted_entry);
+}
+
+#[cfg(all(
+    feature = "doh",
+    any(feature = "tokio", feature = "smol", feature = "compio", test)
+))]
+fn clear_doh_dial<S, B>(bucket: &B, key: &DohServerKey, slot_id: u64)
+where
+    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    B: BucketAccess<S>,
+{
+    bucket.with_bucket(|b| {
+        if let Some(entry) = b.doh.get_mut(key)
+            && entry.dial.as_ref().is_some_and(|d| d.id() == slot_id)
+        {
+            entry.dial = None;
+        }
+    });
+}
+
+/// Runtime-specific HTTP/2 handshake, bucket installation, and background
+/// driver spawner used by [`execute_pooled_doh`].
+///
+/// Implementations MUST install the resulting [`PooledH2Handle`] into `bucket`
+/// BEFORE spawning the background driver so immediate driver exit cannot race
+/// ahead of handle insertion.
+#[cfg(all(
+    feature = "doh",
+    any(feature = "tokio", feature = "smol", feature = "compio")
+))]
+trait DohH2Spawner<T: DnsTransport> {
+    type Bucket: BucketAccess<T::TcpStream>;
+
+    fn handshake_install_and_spawn(
+        &self,
+        tls_stream: TlsStream<T::TcpStream>,
+        bucket: &Self::Bucket,
+        key: &DohServerKey,
+        config: DnsPoolConfig,
+        shutdown: Arc<ShutdownSignal>,
+    ) -> impl Future<Output = Result<PooledH2Handle, ExchangeTransportError>>;
+}
+
+#[cfg(all(
+    feature = "doh",
+    any(feature = "tokio", feature = "smol", feature = "compio")
+))]
+#[allow(clippy::too_many_arguments)]
+async fn execute_pooled_doh<T, Spawner>(
+    bucket: &Spawner::Bucket,
+    server_addr: SocketAddr,
+    endpoint: &ValidatedDohEndpoint,
+    packet: &[u8],
+    tls_config: &DnsTlsConfig,
+    config: DnsPoolConfig,
+    shutdown: &Arc<ShutdownSignal>,
+    spawner: Spawner,
+) -> Result<DohExchangeReply, ExchangeTransportError>
+where
+    T: DnsTransport,
+    Spawner: DohH2Spawner<T>,
+{
+    validate_doh_query_packet_len(packet)?;
+
+    let key = DohServerKey::from_endpoint(server_addr, endpoint);
+    let mut retried = false;
+    let mut dial_wait = DialWaitPolicy::WaitForInFlightDial;
+
+    loop {
+        let idle_h1 = if retried {
+            IdleH1Policy::DialFresh
+        } else {
+            IdleH1Policy::AllowIdle
+        };
+        match acquire_doh_from_bucket(bucket, &key, T::now(), config, dial_wait, idle_h1) {
+            DohAcquire::UseH2(h2) => {
+                match send_doh_h2_request::<T>(&h2, endpoint, packet, ConnReuse::Reused).await {
+                    DohSendOutcome::Reply(reply) => return Ok(reply),
+                    DohSendOutcome::Failed {
+                        error,
+                        retry,
+                        h2_conn,
+                    } => {
+                        if h2_conn == H2ConnAction::Evict {
+                            evict_h2_id(bucket, &key, h2.id());
+                        }
+                        if retry == RetryDisposition::Retryable && !retried {
+                            retried = true;
+                            dial_wait = DialWaitPolicy::WaitForInFlightDial;
+                            continue;
+                        }
+                        return Err(error);
+                    }
+                }
+            }
+            DohAcquire::UseIdleH1(h1) => {
+                match execute_doh_h1_reusable::<_, T>(h1, endpoint, packet, ConnReuse::Reused).await
+                {
+                    DohSendOutcome::Reply((reply, keep)) => {
+                        if let Some(idle) = keep {
+                            park_idle_h1(bucket, &key, idle, config);
+                        }
+                        return Ok(reply);
+                    }
+                    DohSendOutcome::Failed { error, retry, .. } => {
+                        if retry == RetryDisposition::Retryable && !retried {
+                            retried = true;
+                            continue;
+                        }
+                        return Err(error);
+                    }
+                }
+            }
+            DohAcquire::WaitDial(slot) => match slot.wait().await {
+                DialOutcome::Ready | DialOutcome::LeaderCanceled => continue,
+                DialOutcome::NegotiatedHttp1 => {
+                    dial_wait = DialWaitPolicy::BypassInFlightDial;
+                    continue;
+                }
+                DialOutcome::Failed(err) => return Err(err),
+            },
+            DohAcquire::LeadDial(slot) => {
+                let clear_bucket = bucket.clone_access();
+                let clear_key = key.clone();
+                let guard = DialLeaderGuard::new(slot, move |slot_id| {
+                    clear_doh_dial(&clear_bucket, &clear_key, slot_id);
+                });
+
+                let tls_stream = match connect_dns_tls::<T>(
+                    server_addr,
+                    endpoint.tls_server_name.to_pki_server_name(),
+                    tls_config.doh_client_config(),
+                )
+                .await
+                {
+                    Ok(stream) => stream,
+                    Err(err) => {
+                        guard.complete(DialOutcome::Failed(err.clone()));
+                        return Err(err);
+                    }
+                };
+
+                let version = match verify_doh_alpn(tls_stream.tls_connection().alpn_protocol()) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        guard.complete(DialOutcome::Failed(err.clone()));
+                        return Err(err);
+                    }
+                };
+
+                match version {
+                    DohHttpVersion::Http2 => {
+                        let h2 = match spawner
+                            .handshake_install_and_spawn(
+                                tls_stream,
+                                bucket,
+                                &key,
+                                config,
+                                Arc::clone(shutdown),
+                            )
+                            .await
+                        {
+                            Ok(handle) => handle,
+                            Err(err) => {
+                                guard.complete(DialOutcome::Failed(err.clone()));
+                                return Err(err);
+                            }
+                        };
+
+                        guard.complete(DialOutcome::Ready);
+
+                        match send_doh_h2_request::<T>(&h2, endpoint, packet, ConnReuse::Fresh)
+                            .await
+                        {
+                            DohSendOutcome::Reply(reply) => return Ok(reply),
+                            DohSendOutcome::Failed {
+                                error,
+                                retry,
+                                h2_conn,
+                            } => {
+                                if h2_conn == H2ConnAction::Evict {
+                                    evict_h2_id(bucket, &key, h2.id());
+                                }
+                                if retry == RetryDisposition::Retryable && !retried {
+                                    retried = true;
+                                    dial_wait = DialWaitPolicy::WaitForInFlightDial;
+                                    continue;
+                                }
+                                return Err(error);
+                            }
+                        }
+                    }
+                    DohHttpVersion::Http1 => {
+                        guard.complete(DialOutcome::NegotiatedHttp1);
+                        let h1 = handshake_h1_conn(tls_stream, T::now()).await?;
+                        let (reply, keep) = match execute_doh_h1_reusable::<_, T>(
+                            h1,
+                            endpoint,
+                            packet,
+                            ConnReuse::Fresh,
+                        )
+                        .await
+                        {
+                            DohSendOutcome::Reply(res) => res,
+                            DohSendOutcome::Failed { error, .. } => return Err(error),
+                        };
+                        if let Some(idle) = keep {
+                            park_idle_h1(bucket, &key, idle, config);
+                        }
+                        return Ok(reply);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ── Per-runtime Spawner adapters & public-internal entrypoints ───────────────
+
+#[cfg(feature = "tokio")]
+struct TokioFramedSpawner(tokio::runtime::Handle);
+
+#[cfg(feature = "tokio")]
+impl<S> FramedMuxSpawner<TokioStream, S, super::transport::TokioTransport> for TokioFramedSpawner
+where
+    S: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
+{
+    type Bucket = Arc<Mutex<RuntimeBucket<TokioStream>>>;
+
+    fn install_and_spawn(
+        &mut self,
+        stream: S,
+        bucket: &Self::Bucket,
+        key: &FramedServerKey,
+        idle_timeout: Duration,
+        config: DnsPoolConfig,
+        shutdown: Arc<ShutdownSignal>,
+    ) -> FramedMuxHandle {
+        let evict_bucket = Arc::clone(bucket);
+        let evict_key = key.clone();
+        let (handle, driver) = new_framed_mux::<S, super::transport::TokioTransport, _>(
+            stream,
+            idle_timeout,
+            config.max_in_flight_per_conn,
+            shutdown,
+            move |conn_id| evict_framed_id(&evict_bucket, &evict_key, conn_id),
+        );
+        install_framed_handle(bucket, key, handle.clone(), config);
+        self.0.spawn(driver.run());
+        handle
+    }
+}
+
+#[cfg(all(feature = "tokio", feature = "doh"))]
+struct TokioDohSpawner(tokio::runtime::Handle);
+
+#[cfg(all(feature = "tokio", feature = "doh"))]
+impl DohH2Spawner<super::transport::TokioTransport> for TokioDohSpawner {
+    type Bucket = Arc<Mutex<RuntimeBucket<TokioStream>>>;
+
+    async fn handshake_install_and_spawn(
+        &self,
+        tls_stream: TlsStream<TokioStream>,
+        bucket: &Self::Bucket,
+        key: &DohServerKey,
+        config: DnsPoolConfig,
+        shutdown: Arc<ShutdownSignal>,
+    ) -> Result<PooledH2Handle, ExchangeTransportError> {
+        let evict_bucket = Arc::clone(bucket);
+        let evict_key = key.clone();
+        let (h2, driver) = handshake_pooled_h2::<_, _, super::transport::TokioTransport, _>(
+            tls_stream,
+            crate::runtime::executor::poll_executor::<crate::runtime::TokioRuntime>(),
+            config.encrypted_idle_timeout,
+            shutdown,
+            move |conn_id| evict_h2_id(&evict_bucket, &evict_key, conn_id),
+        )
+        .await?;
+        install_h2_handle(bucket, key, h2.clone(), config);
+        self.0.spawn(driver);
+        Ok(h2)
+    }
+}
+
+#[cfg(feature = "tokio")]
+pub(super) async fn tokio_tcp_exchange(
+    pool: &DnsConnPool,
+    server: SocketAddr,
+    query: FramedDnsQuery,
+) -> Result<Vec<u8>, ExchangeTransportError> {
+    let Some((handle, bucket)) = pool.tokio_bucket() else {
+        return super::transport::TokioTransport::tcp_exchange(server, query).await;
+    };
+    let key = FramedServerKey {
+        addr: server,
+        tls_server_name: None,
+    };
+    execute_pooled_framed::<TokioStream, TokioStream, super::transport::TokioTransport, _, _, _>(
+        &bucket,
+        key,
+        query,
+        pool.config.tcp_idle_timeout,
+        pool.config,
+        &pool.shutdown,
+        || async move {
+            super::transport::TokioTransport::tcp_connect(server)
+                .await
+                .map_err(map_connect_error)
+        },
+        TokioFramedSpawner(handle),
+    )
+    .await
+}
+
+#[cfg(all(feature = "tokio", feature = "dot"))]
+pub(super) async fn tokio_dot_exchange(
+    pool: &DnsConnPool,
+    server: SocketAddr,
+    tls_server_name: &ValidatedTlsServerName,
+    packet: &[u8],
+    tls_config: &DnsTlsConfig,
+) -> Result<Vec<u8>, ExchangeTransportError> {
+    validate_dot_port(server)?;
+    let query = FramedDnsQuery::encode(packet)?;
+    let Some((handle, bucket)) = pool.tokio_bucket() else {
+        return super::dot::exchange_dot::<super::transport::TokioTransport>(
+            server,
+            tls_server_name,
+            packet,
+            tls_config,
+        )
+        .await;
+    };
+    let key = FramedServerKey {
+        addr: server,
+        tls_server_name: Some(Arc::from(tls_server_name.as_str())),
+    };
+    execute_pooled_framed::<
+        TokioStream,
+        TlsStream<TokioStream>,
+        super::transport::TokioTransport,
+        _,
+        _,
+        _,
+    >(
+        &bucket,
+        key,
+        query,
+        pool.config.encrypted_idle_timeout,
+        pool.config,
+        &pool.shutdown,
+        || async move {
+            let stream = connect_dns_tls::<super::transport::TokioTransport>(
+                server,
+                tls_server_name.to_pki_server_name(),
+                tls_config.dot_client_config(),
+            )
+            .await?;
+            verify_dot_alpn(stream.tls_connection().alpn_protocol())?;
+            Ok(stream)
+        },
+        TokioFramedSpawner(handle),
+    )
+    .await
+}
+
+#[cfg(all(feature = "tokio", feature = "doh"))]
+pub(super) async fn tokio_doh_exchange(
+    pool: &DnsConnPool,
+    server: SocketAddr,
+    endpoint: &ValidatedDohEndpoint,
+    packet: &[u8],
+    tls_config: &DnsTlsConfig,
+) -> Result<DohExchangeReply, ExchangeTransportError> {
+    validate_doh_query_packet_len(packet)?;
+    let Some((handle, bucket)) = pool.tokio_bucket() else {
+        return super::doh::exchange_doh::<super::transport::TokioTransport>(
+            server, endpoint, packet, tls_config,
+        )
+        .await;
+    };
+    execute_pooled_doh::<super::transport::TokioTransport, _>(
+        &bucket,
+        server,
+        endpoint,
+        packet,
+        tls_config,
+        pool.config,
+        &pool.shutdown,
+        TokioDohSpawner(handle),
+    )
+    .await
+}
+
+#[cfg(feature = "smol")]
+struct SmolFramedSpawner;
+
+#[cfg(feature = "smol")]
+impl<S> FramedMuxSpawner<SmolStream, S, super::transport::SmolTransport> for SmolFramedSpawner
+where
+    S: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
+{
+    type Bucket = Arc<Mutex<RuntimeBucket<SmolStream>>>;
+
+    fn install_and_spawn(
+        &mut self,
+        stream: S,
+        bucket: &Self::Bucket,
+        key: &FramedServerKey,
+        idle_timeout: Duration,
+        config: DnsPoolConfig,
+        shutdown: Arc<ShutdownSignal>,
+    ) -> FramedMuxHandle {
+        let evict_bucket = Arc::clone(bucket);
+        let evict_key = key.clone();
+        let (handle, driver) = new_framed_mux::<S, super::transport::SmolTransport, _>(
+            stream,
+            idle_timeout,
+            config.max_in_flight_per_conn,
+            shutdown,
+            move |conn_id| evict_framed_id(&evict_bucket, &evict_key, conn_id),
+        );
+        install_framed_handle(bucket, key, handle.clone(), config);
+        smol::spawn(driver.run()).detach();
+        handle
+    }
+}
+
+#[cfg(all(feature = "smol", feature = "doh"))]
+struct SmolDohSpawner;
+
+#[cfg(all(feature = "smol", feature = "doh"))]
+impl DohH2Spawner<super::transport::SmolTransport> for SmolDohSpawner {
+    type Bucket = Arc<Mutex<RuntimeBucket<SmolStream>>>;
+
+    async fn handshake_install_and_spawn(
+        &self,
+        tls_stream: TlsStream<SmolStream>,
+        bucket: &Self::Bucket,
+        key: &DohServerKey,
+        config: DnsPoolConfig,
+        shutdown: Arc<ShutdownSignal>,
+    ) -> Result<PooledH2Handle, ExchangeTransportError> {
+        let evict_bucket = Arc::clone(bucket);
+        let evict_key = key.clone();
+        let (h2, driver) = handshake_pooled_h2::<_, _, super::transport::SmolTransport, _>(
+            tls_stream,
+            crate::runtime::executor::poll_executor::<crate::runtime::SmolRuntime>(),
+            config.encrypted_idle_timeout,
+            shutdown,
+            move |conn_id| evict_h2_id(&evict_bucket, &evict_key, conn_id),
+        )
+        .await?;
+        install_h2_handle(bucket, key, h2.clone(), config);
+        smol::spawn(driver).detach();
+        Ok(h2)
+    }
+}
+
+#[cfg(feature = "smol")]
+pub(super) async fn smol_tcp_exchange(
+    pool: &DnsConnPool,
+    server: SocketAddr,
+    query: FramedDnsQuery,
+) -> Result<Vec<u8>, ExchangeTransportError> {
+    let key = FramedServerKey {
+        addr: server,
+        tls_server_name: None,
+    };
+    execute_pooled_framed::<SmolStream, SmolStream, super::transport::SmolTransport, _, _, _>(
+        &pool.smol_bucket,
+        key,
+        query,
+        pool.config.tcp_idle_timeout,
+        pool.config,
+        &pool.shutdown,
+        || async move {
+            super::transport::SmolTransport::tcp_connect(server)
+                .await
+                .map_err(map_connect_error)
+        },
+        SmolFramedSpawner,
+    )
+    .await
+}
+
+#[cfg(all(feature = "smol", feature = "dot"))]
+pub(super) async fn smol_dot_exchange(
+    pool: &DnsConnPool,
+    server: SocketAddr,
+    tls_server_name: &ValidatedTlsServerName,
+    packet: &[u8],
+    tls_config: &DnsTlsConfig,
+) -> Result<Vec<u8>, ExchangeTransportError> {
+    validate_dot_port(server)?;
+    let query = FramedDnsQuery::encode(packet)?;
+    let key = FramedServerKey {
+        addr: server,
+        tls_server_name: Some(Arc::from(tls_server_name.as_str())),
+    };
+    execute_pooled_framed::<
+        SmolStream,
+        TlsStream<SmolStream>,
+        super::transport::SmolTransport,
+        _,
+        _,
+        _,
+    >(
+        &pool.smol_bucket,
+        key,
+        query,
+        pool.config.encrypted_idle_timeout,
+        pool.config,
+        &pool.shutdown,
+        || async move {
+            let stream = connect_dns_tls::<super::transport::SmolTransport>(
+                server,
+                tls_server_name.to_pki_server_name(),
+                tls_config.dot_client_config(),
+            )
+            .await?;
+            verify_dot_alpn(stream.tls_connection().alpn_protocol())?;
+            Ok(stream)
+        },
+        SmolFramedSpawner,
+    )
+    .await
+}
+
+#[cfg(all(feature = "smol", feature = "doh"))]
+pub(super) async fn smol_doh_exchange(
+    pool: &DnsConnPool,
+    server: SocketAddr,
+    endpoint: &ValidatedDohEndpoint,
+    packet: &[u8],
+    tls_config: &DnsTlsConfig,
+) -> Result<DohExchangeReply, ExchangeTransportError> {
+    validate_doh_query_packet_len(packet)?;
+    execute_pooled_doh::<super::transport::SmolTransport, _>(
+        &pool.smol_bucket,
+        server,
+        endpoint,
+        packet,
+        tls_config,
+        pool.config,
+        &pool.shutdown,
+        SmolDohSpawner,
+    )
+    .await
+}
+
+#[cfg(feature = "compio")]
+struct CompioFramedSpawner;
+
+#[cfg(feature = "compio")]
+impl<S> FramedMuxSpawner<CompioStream, S, super::transport::CompioTransport> for CompioFramedSpawner
+where
+    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+{
+    type Bucket = Rc<RefCell<RuntimeBucket<CompioStream>>>;
+
+    fn install_and_spawn(
+        &mut self,
+        stream: S,
+        bucket: &Self::Bucket,
+        key: &FramedServerKey,
+        idle_timeout: Duration,
+        config: DnsPoolConfig,
+        shutdown: Arc<ShutdownSignal>,
+    ) -> FramedMuxHandle {
+        let evict_bucket = Rc::clone(bucket);
+        let evict_key = key.clone();
+        let (handle, driver) = new_framed_mux::<S, super::transport::CompioTransport, _>(
+            stream,
+            idle_timeout,
+            config.max_in_flight_per_conn,
+            shutdown,
+            move |conn_id| evict_framed_id(&evict_bucket, &evict_key, conn_id),
+        );
+        install_framed_handle(bucket, key, handle.clone(), config);
+        compio_runtime::spawn(driver.run()).detach();
+        handle
+    }
+}
+
+#[cfg(all(feature = "compio", feature = "doh"))]
+struct CompioDohSpawner;
+
+#[cfg(all(feature = "compio", feature = "doh"))]
+impl DohH2Spawner<super::transport::CompioTransport> for CompioDohSpawner {
+    type Bucket = Rc<RefCell<RuntimeBucket<CompioStream>>>;
+
+    async fn handshake_install_and_spawn(
+        &self,
+        tls_stream: TlsStream<CompioStream>,
+        bucket: &Self::Bucket,
+        key: &DohServerKey,
+        config: DnsPoolConfig,
+        shutdown: Arc<ShutdownSignal>,
+    ) -> Result<PooledH2Handle, ExchangeTransportError> {
+        let evict_bucket = Rc::clone(bucket);
+        let evict_key = key.clone();
+        let (h2, driver) = handshake_pooled_h2::<_, _, super::transport::CompioTransport, _>(
+            tls_stream,
+            crate::runtime::executor::completion_executor::<crate::runtime::CompioRuntime>(),
+            config.encrypted_idle_timeout,
+            shutdown,
+            move |conn_id| evict_h2_id(&evict_bucket, &evict_key, conn_id),
+        )
+        .await?;
+        install_h2_handle(bucket, key, h2.clone(), config);
+        compio_runtime::spawn(driver).detach();
+        Ok(h2)
+    }
+}
+
+#[cfg(feature = "compio")]
+pub(super) async fn compio_tcp_exchange(
+    pool: &DnsConnPool,
+    server: SocketAddr,
+    query: FramedDnsQuery,
+) -> Result<Vec<u8>, ExchangeTransportError> {
+    let Some(bucket) = compio_bucket(pool) else {
+        return super::transport::CompioTransport::tcp_exchange(server, query).await;
+    };
+    let key = FramedServerKey {
+        addr: server,
+        tls_server_name: None,
+    };
+    execute_pooled_framed::<CompioStream, CompioStream, super::transport::CompioTransport, _, _, _>(
+        &bucket,
+        key,
+        query,
+        pool.config.tcp_idle_timeout,
+        pool.config,
+        &pool.shutdown,
+        || async move {
+            super::transport::CompioTransport::tcp_connect(server)
+                .await
+                .map_err(map_connect_error)
+        },
+        CompioFramedSpawner,
+    )
+    .await
+}
+
+#[cfg(all(feature = "compio", feature = "dot"))]
+pub(super) async fn compio_dot_exchange(
+    pool: &DnsConnPool,
+    server: SocketAddr,
+    tls_server_name: &ValidatedTlsServerName,
+    packet: &[u8],
+    tls_config: &DnsTlsConfig,
+) -> Result<Vec<u8>, ExchangeTransportError> {
+    validate_dot_port(server)?;
+    let query = FramedDnsQuery::encode(packet)?;
+    let Some(bucket) = compio_bucket(pool) else {
+        return super::dot::exchange_dot::<super::transport::CompioTransport>(
+            server,
+            tls_server_name,
+            packet,
+            tls_config,
+        )
+        .await;
+    };
+    let key = FramedServerKey {
+        addr: server,
+        tls_server_name: Some(Arc::from(tls_server_name.as_str())),
+    };
+    execute_pooled_framed::<
+        CompioStream,
+        TlsStream<CompioStream>,
+        super::transport::CompioTransport,
+        _,
+        _,
+        _,
+    >(
+        &bucket,
+        key,
+        query,
+        pool.config.encrypted_idle_timeout,
+        pool.config,
+        &pool.shutdown,
+        || async move {
+            let stream = connect_dns_tls::<super::transport::CompioTransport>(
+                server,
+                tls_server_name.to_pki_server_name(),
+                tls_config.dot_client_config(),
+            )
+            .await?;
+            verify_dot_alpn(stream.tls_connection().alpn_protocol())?;
+            Ok(stream)
+        },
+        CompioFramedSpawner,
+    )
+    .await
+}
+
+#[cfg(all(feature = "compio", feature = "doh"))]
+pub(super) async fn compio_doh_exchange(
+    pool: &DnsConnPool,
+    server: SocketAddr,
+    endpoint: &ValidatedDohEndpoint,
+    packet: &[u8],
+    tls_config: &DnsTlsConfig,
+) -> Result<DohExchangeReply, ExchangeTransportError> {
+    validate_doh_query_packet_len(packet)?;
+    let Some(bucket) = compio_bucket(pool) else {
+        return super::doh::exchange_doh::<super::transport::CompioTransport>(
+            server, endpoint, packet, tls_config,
+        )
+        .await;
+    };
+    execute_pooled_doh::<super::transport::CompioTransport, _>(
+        &bucket,
+        server,
+        endpoint,
+        packet,
+        tls_config,
+        pool.config,
+        &pool.shutdown,
+        CompioDohSpawner,
+    )
+    .await
+}
+
+// ── Inline keep-alive reuse for AsyncIoTransport<R> (zero detached tasks) ────
+
+fn is_reused_framed_close(err: &ExchangeTransportError) -> bool {
+    matches!(
+        err,
+        ExchangeTransportError::UnexpectedEof | ExchangeTransportError::Io { .. }
+    )
+}
+
+/// Returns `true` when `reply` carries at least a 2-octet DNS Message ID that
+/// matches `query`'s encoded Message ID. Truncated or mismatched responses
+/// indicate a desynchronized peer stream that must be dropped rather than
+/// returned to the idle pool (while still delivering `reply` to
+/// `ExchangeMachine` for exact diagnostic classification).
+fn reply_matches_query_txid(query: &FramedDnsQuery, reply: &[u8]) -> bool {
+    reply.len() >= 2
+        && query
+            .as_bytes()
+            .get(TCP_LENGTH_PREFIX_LEN..TCP_LENGTH_PREFIX_LEN + 2)
+            == Some(&reply[..2])
+}
+
+pub(super) async fn async_io_tcp_exchange<R: crate::runtime::RuntimeCompletion>(
+    pool: &DnsConnPool,
+    server: SocketAddr,
+    query: FramedDnsQuery,
+) -> Result<Vec<u8>, ExchangeTransportError> {
+    let bucket = pool.async_io_bucket::<R>();
+    let mut retried = false;
+
+    loop {
+        let reused = if retried {
+            None
+        } else {
+            let mut expired = Vec::new();
+            let popped = {
+                let mut b = bucket.lock();
+                pop_fresh_idle(
+                    &mut b.tcp_idle,
+                    &server,
+                    R::now(),
+                    pool.config.tcp_idle_timeout,
+                    &mut expired,
+                )
+            };
+            drop(expired);
+            popped
+        };
+
+        let (mut stream, reuse) = match reused {
+            Some(stream) => (stream, ConnReuse::Reused),
+            None => (
+                super::transport::AsyncIoTransport::<R>::tcp_connect(server)
+                    .await
+                    .map_err(map_connect_error)?,
+                ConnReuse::Fresh,
+            ),
+        };
+
+        match framed_dns_exchange(&mut stream, &query).await {
+            Ok(reply) => {
+                if reply_matches_query_txid(&query, &reply) {
+                    let mut evicted = Vec::new();
+                    {
+                        let mut b = bucket.lock();
+                        let touch = b.next_touch();
+                        push_idle(
+                            &mut b.tcp_idle,
+                            server,
+                            stream,
+                            R::now(),
+                            touch,
+                            pool.config.max_idle_per_key,
+                            pool.config.max_server_buckets,
+                            &mut evicted,
+                        );
+                    }
+                    drop(evicted);
+                } else {
+                    drop(stream);
+                }
+                return Ok(reply);
+            }
+            Err(err) => {
+                drop(stream);
+                if reuse == ConnReuse::Reused && is_reused_framed_close(&err) && !retried {
+                    retried = true;
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "dot")]
+pub(super) async fn async_io_dot_exchange<R: crate::runtime::RuntimeCompletion>(
+    pool: &DnsConnPool,
+    server: SocketAddr,
+    tls_server_name: &ValidatedTlsServerName,
+    packet: &[u8],
+    tls_config: &DnsTlsConfig,
+) -> Result<Vec<u8>, ExchangeTransportError> {
+    validate_dot_port(server)?;
+    let query = FramedDnsQuery::encode(packet)?;
+    let bucket = pool.async_io_bucket::<R>();
+    let key = FramedServerKey {
+        addr: server,
+        tls_server_name: Some(Arc::from(tls_server_name.as_str())),
+    };
+    let mut retried = false;
+
+    loop {
+        let reused = if retried {
+            None
+        } else {
+            let mut expired = Vec::new();
+            let popped = {
+                let mut b = bucket.lock();
+                pop_fresh_idle(
+                    &mut b.dot_idle,
+                    &key,
+                    R::now(),
+                    pool.config.encrypted_idle_timeout,
+                    &mut expired,
+                )
+            };
+            drop(expired);
+            popped
+        };
+
+        let (mut stream, reuse) = match reused {
+            Some(stream) => (stream, ConnReuse::Reused),
+            None => {
+                let stream = connect_dns_tls::<super::transport::AsyncIoTransport<R>>(
+                    server,
+                    tls_server_name.to_pki_server_name(),
+                    tls_config.dot_client_config(),
+                )
+                .await?;
+                verify_dot_alpn(stream.tls_connection().alpn_protocol())?;
+                (stream, ConnReuse::Fresh)
+            }
+        };
+
+        match framed_dns_exchange(&mut stream, &query).await {
+            Ok(reply) => {
+                if reply_matches_query_txid(&query, &reply) {
+                    let mut evicted = Vec::new();
+                    {
+                        let mut b = bucket.lock();
+                        let touch = b.next_touch();
+                        push_idle(
+                            &mut b.dot_idle,
+                            key,
+                            stream,
+                            R::now(),
+                            touch,
+                            pool.config.max_idle_per_key,
+                            pool.config.max_server_buckets,
+                            &mut evicted,
+                        );
+                    }
+                    drop(evicted);
+                } else {
+                    drop(stream);
+                }
+                return Ok(reply);
+            }
+            Err(err) => {
+                drop(stream);
+                if reuse == ConnReuse::Reused && is_reused_framed_close(&err) && !retried {
+                    retried = true;
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "doh")]
+pub(super) async fn async_io_doh_exchange<R: crate::runtime::RuntimeCompletion>(
+    pool: &DnsConnPool,
+    server: SocketAddr,
+    endpoint: &ValidatedDohEndpoint,
+    packet: &[u8],
+    tls_config: &DnsTlsConfig,
+) -> Result<DohExchangeReply, ExchangeTransportError> {
+    validate_doh_query_packet_len(packet)?;
+
+    let bucket = pool.async_io_bucket::<R>();
+    let key = DohServerKey::from_endpoint(server, endpoint);
+    let mut retried = false;
+
+    loop {
+        if !retried {
+            // 1. Prefer a reusable inline H2 connection if one is idle.
+            let reused_h2 = {
+                let mut expired = Vec::new();
+                let now = R::now();
+                let popped = {
+                    let mut b = bucket.lock();
+                    if let Some(queue) = b.doh_h2_idle.get_mut(&key) {
+                        let mut found = None;
+                        while let Some((conn, _)) = queue.conns.pop_back() {
+                            if conn.is_usable(now, pool.config.encrypted_idle_timeout) {
+                                found = Some(conn);
+                                break;
+                            }
+                            expired.push(conn);
+                        }
+                        if queue.conns.is_empty() {
+                            b.doh_h2_idle.remove(&key);
+                        }
+                        found
+                    } else {
+                        None
+                    }
+                };
+                drop(expired);
+                popped
+            };
+
+            if let Some(h2) = reused_h2 {
+                match execute_doh_inline_h2_reusable::<_, _, super::transport::AsyncIoTransport<R>>(
+                    h2,
+                    endpoint,
+                    packet,
+                    ConnReuse::Reused,
+                )
+                .await
+                {
+                    DohSendOutcome::Reply((reply, keep)) => {
+                        if let Some(idle) = keep {
+                            let mut evicted = Vec::new();
+                            {
+                                let mut b = bucket.lock();
+                                let touch = b.next_touch();
+                                push_idle(
+                                    &mut b.doh_h2_idle,
+                                    key,
+                                    idle,
+                                    R::now(),
+                                    touch,
+                                    pool.config.max_idle_per_key,
+                                    pool.config.max_server_buckets,
+                                    &mut evicted,
+                                );
+                            }
+                            drop(evicted);
+                        }
+                        return Ok(reply);
+                    }
+                    DohSendOutcome::Failed { error, retry, .. } => {
+                        if retry == RetryDisposition::Retryable {
+                            retried = true;
+                            continue;
+                        }
+                        return Err(error);
+                    }
+                }
+            }
+
+            // 2. Otherwise try an idle H1 keep-alive connection.
+            let reused_h1 = {
+                let mut expired = Vec::new();
+                let popped = {
+                    let mut b = bucket.lock();
+                    pop_fresh_idle(
+                        &mut b.doh_h1_idle,
+                        &key,
+                        R::now(),
+                        pool.config.encrypted_idle_timeout,
+                        &mut expired,
+                    )
+                };
+                drop(expired);
+                popped
+            };
+
+            if let Some(h1) = reused_h1 {
+                match execute_doh_h1_reusable::<_, super::transport::AsyncIoTransport<R>>(
+                    h1,
+                    endpoint,
+                    packet,
+                    ConnReuse::Reused,
+                )
+                .await
+                {
+                    DohSendOutcome::Reply((reply, keep)) => {
+                        if let Some(idle) = keep {
+                            let mut evicted = Vec::new();
+                            {
+                                let mut b = bucket.lock();
+                                let touch = b.next_touch();
+                                push_idle(
+                                    &mut b.doh_h1_idle,
+                                    key,
+                                    idle,
+                                    R::now(),
+                                    touch,
+                                    pool.config.max_idle_per_key,
+                                    pool.config.max_server_buckets,
+                                    &mut evicted,
+                                );
+                            }
+                            drop(evicted);
+                        }
+                        return Ok(reply);
+                    }
+                    DohSendOutcome::Failed { error, retry, .. } => {
+                        if retry == RetryDisposition::Retryable {
+                            retried = true;
+                            continue;
+                        }
+                        return Err(error);
+                    }
+                }
+            }
+        }
+
+        // 3. Dial fresh TLS + negotiate ALPN.
+        let tls_stream = connect_dns_tls::<super::transport::AsyncIoTransport<R>>(
+            server,
+            endpoint.tls_server_name.to_pki_server_name(),
+            tls_config.doh_client_config(),
+        )
+        .await?;
+        let version = verify_doh_alpn(tls_stream.tls_connection().alpn_protocol())?;
+        match version {
+            DohHttpVersion::Http2 => {
+                let h2 = handshake_inline_h2::<_, SendInlineExecutor>(tls_stream, R::now()).await?;
+                let (reply, keep) = match execute_doh_inline_h2_reusable::<
+                    _,
+                    _,
+                    super::transport::AsyncIoTransport<R>,
+                >(h2, endpoint, packet, ConnReuse::Fresh)
+                .await
+                {
+                    DohSendOutcome::Reply(res) => res,
+                    DohSendOutcome::Failed { error, .. } => return Err(error),
+                };
+                if let Some(idle) = keep {
+                    let mut evicted = Vec::new();
+                    {
+                        let mut b = bucket.lock();
+                        let touch = b.next_touch();
+                        push_idle(
+                            &mut b.doh_h2_idle,
+                            key,
+                            idle,
+                            R::now(),
+                            touch,
+                            pool.config.max_idle_per_key,
+                            pool.config.max_server_buckets,
+                            &mut evicted,
+                        );
+                    }
+                    drop(evicted);
+                }
+                return Ok(reply);
+            }
+            DohHttpVersion::Http1 => {
+                let h1 = handshake_h1_conn(tls_stream, R::now()).await?;
+                let (reply, keep) = match execute_doh_h1_reusable::<
+                    _,
+                    super::transport::AsyncIoTransport<R>,
+                >(h1, endpoint, packet, ConnReuse::Fresh)
+                .await
+                {
+                    DohSendOutcome::Reply(res) => res,
+                    DohSendOutcome::Failed { error, .. } => return Err(error),
+                };
+                if let Some(idle) = keep {
+                    let mut evicted = Vec::new();
+                    {
+                        let mut b = bucket.lock();
+                        let touch = b.next_touch();
+                        push_idle(
+                            &mut b.doh_h1_idle,
+                            key,
+                            idle,
+                            R::now(),
+                            touch,
+                            pool.config.max_idle_per_key,
+                            pool.config.max_server_buckets,
+                            &mut evicted,
+                        );
+                    }
+                    drop(evicted);
+                }
+                return Ok(reply);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

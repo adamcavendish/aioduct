@@ -13,6 +13,21 @@ use super::transport::{DnsTransport, FramedDnsQuery, framed_dns_exchange};
 use crate::dns::config::{DEFAULT_DNS_PORT, ValidatedTlsServerName};
 use crate::dns::machine::exchange::ExchangeTransportError;
 
+/// Reject cleartext DNS port 53 for DNS-over-TLS per RFC 7858 §3.1.
+pub(super) fn validate_dot_port(server_addr: SocketAddr) -> Result<(), ExchangeTransportError> {
+    //= references/rfc/rfc7858.txt#section-3.1
+    //# Such another port MUST NOT be
+    //# port 53 but MAY be from the "first-come, first-served" port range.
+    if server_addr.port() == DEFAULT_DNS_PORT {
+        return Err(ExchangeTransportError::Connect {
+            message: format!(
+                "DNS-over-TLS MUST NOT use plaintext DNS port {DEFAULT_DNS_PORT} (RFC 7858 §3.1)"
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Execute one RFC 7858 DNS-over-TLS exchange over transport `T` using a
 /// pre-validated [`ValidatedTlsServerName`].
 ///
@@ -25,16 +40,7 @@ pub(super) async fn exchange_dot<T: DnsTransport>(
     packet: &[u8],
     tls_config: &DnsTlsConfig,
 ) -> Result<Vec<u8>, ExchangeTransportError> {
-    //= references/rfc/rfc7858.txt#section-3.1
-    //# Such another port MUST NOT be
-    //# port 53 but MAY be from the "first-come, first-served" port range.
-    if server_addr.port() == DEFAULT_DNS_PORT {
-        return Err(ExchangeTransportError::Connect {
-            message: format!(
-                "DNS-over-TLS MUST NOT use plaintext DNS port {DEFAULT_DNS_PORT} (RFC 7858 §3.1)"
-            ),
-        });
-    }
+    validate_dot_port(server_addr)?;
 
     //= references/rfc/rfc7858.txt#section-3.3
     //# All messages (requests and responses) in the established TLS session
