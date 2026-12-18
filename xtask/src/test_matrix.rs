@@ -79,6 +79,23 @@ pub(crate) enum Capability {
 }
 
 impl Capability {
+    const ALL: [Self; 14] = [
+        Self::Core,
+        Self::Tls,
+        Self::Blocking,
+        Self::Http3,
+        Self::Dns,
+        Self::Dot,
+        Self::Doh,
+        Self::Json,
+        Self::Gzip,
+        Self::Brotli,
+        Self::Zstd,
+        Self::Deflate,
+        Self::Tower,
+        Self::Wasmtime,
+    ];
+
     const fn as_str(self) -> &'static str {
         match self {
             Self::Core => "core",
@@ -707,6 +724,23 @@ fn verify_matrix(
         }
     }
 
+    for capability in Capability::ALL {
+        if capability == Capability::Core || !capability.is_enabled(&config.features) {
+            continue;
+        }
+        let feature_label = capability.required_features().join("+");
+        for runtime in &enabled_runtimes {
+            if !capability.supports(*runtime) {
+                continue;
+            }
+            if index.count_capability(*runtime, capability) == 0 {
+                violations.push(format!(
+                    "no runnable `contract::{runtime}::{capability}::*` tests discovered while `{feature_label}` is enabled"
+                ));
+            }
+        }
+    }
+
     if Capability::Tls.is_enabled(&config.features) {
         let tls_suite_key = config.suite_key("tls");
         let has_tls_suite = discovered_suites.contains(&tls_suite_key);
@@ -716,11 +750,6 @@ fn verify_matrix(
             ));
         }
         for runtime in &enabled_runtimes {
-            if index.count_capability(*runtime, Capability::Tls) == 0 {
-                violations.push(format!(
-                    "no runnable `contract::{runtime}::tls::*` tests discovered while `rustls` is enabled"
-                ));
-            }
             if has_tls_suite && index.count_for(&tls_suite_key, *runtime, Capability::Tls) == 0 {
                 violations.push(format!(
                     "{tls_suite_key}: no runnable `contract::{runtime}::tls::*` tests discovered while `rustls` is enabled"
@@ -738,11 +767,6 @@ fn verify_matrix(
             ));
         }
         for runtime in &enabled_runtimes {
-            if index.count_capability(*runtime, Capability::Dns) == 0 {
-                violations.push(format!(
-                    "no runnable `contract::{runtime}::dns::*` tests discovered while `dns` is enabled"
-                ));
-            }
             if has_dns_suite && index.count_for(&dns_suite_key, *runtime, Capability::Dns) == 0 {
                 violations.push(format!(
                     "{dns_suite_key}: no runnable `contract::{runtime}::dns::*` tests discovered while `dns` is enabled"
@@ -1041,10 +1065,35 @@ mod tests {
                 testcase(false),
             );
         };
+
+        let empty = verify_matrix(&list, &config).unwrap_err();
+        assert_eq!(empty.len(), 2, "{empty:?}");
+        assert!(
+            empty
+                .iter()
+                .any(|msg| msg.contains("contract::tokio::http3::*"))
+        );
+        assert!(
+            empty
+                .iter()
+                .any(|msg| msg.contains("contract::smol::http3::*"))
+        );
+        assert!(!empty.iter().any(|msg| msg.contains("compio")));
+
         add(&mut list, "tokio");
         let missing = verify_matrix(&list, &config).unwrap_err();
-        assert_eq!(missing.len(), 1, "{missing:?}");
-        assert!(missing[0].contains("runtime `smol` is missing scenarios"));
+        assert!(
+            missing
+                .iter()
+                .any(|msg| msg.contains("runtime `smol` is missing scenarios")),
+            "{missing:?}"
+        );
+        assert!(
+            missing
+                .iter()
+                .any(|msg| msg.contains("contract::smol::http3::*")),
+            "{missing:?}"
+        );
 
         add(&mut list, "smol");
         verify_matrix(&list, &config).unwrap();
@@ -1052,6 +1101,56 @@ mod tests {
         let unsupported = verify_matrix(&list, &config).unwrap_err();
         assert_eq!(unsupported.len(), 1, "{unsupported:?}");
         assert!(unsupported[0].contains("contract::compio::http3::rejection"));
+    }
+
+    #[test]
+    fn enforces_every_enabled_non_core_capability_bucket() {
+        for capability in Capability::ALL {
+            if matches!(
+                capability,
+                Capability::Core
+                    | Capability::Tls
+                    | Capability::Dns
+                    | Capability::Dot
+                    | Capability::Doh
+            ) {
+                continue;
+            }
+            let mut config = all_runtimes_config();
+            for feature in capability.required_features() {
+                config.features.insert((*feature).to_owned());
+            }
+
+            let empty_violations = verify_matrix(&valid_full_list(), &config).unwrap_err();
+            let expected_runtimes: Vec<Runtime> = Runtime::ALL
+                .into_iter()
+                .filter(|rt| capability.supports(*rt))
+                .collect();
+            assert_eq!(
+                empty_violations.len(),
+                expected_runtimes.len(),
+                "capability `{capability}` produced unexpected violations: {empty_violations:?}"
+            );
+            for runtime in &expected_runtimes {
+                assert!(
+                    empty_violations
+                        .iter()
+                        .any(|msg| msg.contains(&format!("contract::{runtime}::{capability}::*"))),
+                    "missing violation for `{runtime}` / `{capability}` in {empty_violations:?}"
+                );
+            }
+
+            let mut populated = valid_full_list();
+            let transport = populated.rust_suites.get_mut("aioduct::transport").unwrap();
+            for runtime in &expected_runtimes {
+                transport.testcases.insert(
+                    format!("contract::{runtime}::{capability}::smoke"),
+                    testcase(false),
+                );
+            }
+            verify_matrix(&populated, &config)
+                .unwrap_or_else(|err| panic!("populated `{capability}` should pass, got {err:?}"));
+        }
     }
 
     #[test]
@@ -1149,7 +1248,10 @@ mod tests {
                 ),
                 (
                     "aioduct::transport".to_owned(),
-                    suite(&[("dns_tests::contract::smol::core::localhost", false)]),
+                    suite(&[
+                        ("dns_tests::contract::smol::core::localhost", false),
+                        ("wasmtime_host::contract::smol::wasmtime::forward", false),
+                    ]),
                 ),
                 (
                     "aioduct::smol_integration".to_owned(),
@@ -1169,8 +1271,21 @@ mod tests {
 
     #[test]
     fn catches_tokio_feature_leak_via_baseline_comparison() {
-        let baseline_config = all_runtimes_config();
-        let (baseline_index, _) = verify_matrix(&valid_full_list(), &baseline_config).unwrap();
+        let mut baseline_config = all_runtimes_config();
+        baseline_config.features.insert("wasmtime".to_owned());
+        let mut baseline_list = valid_full_list();
+        for runtime in ["tokio", "smol", "compio"] {
+            baseline_list
+                .rust_suites
+                .get_mut("aioduct::transport")
+                .unwrap()
+                .testcases
+                .insert(
+                    format!("wasmtime_host::contract::{runtime}::wasmtime::forward"),
+                    testcase(false),
+                );
+        }
+        let (baseline_index, _) = verify_matrix(&baseline_list, &baseline_config).unwrap();
 
         let isolated_config = CheckConfig {
             package: "aioduct".to_owned(),
@@ -1206,7 +1321,10 @@ mod tests {
                 ),
                 (
                     "aioduct::transport".to_owned(),
-                    suite(&[("dns_tests::contract::smol::core::localhost", false)]),
+                    suite(&[
+                        ("dns_tests::contract::smol::core::localhost", false),
+                        ("wasmtime_host::contract::smol::wasmtime::forward", false),
+                    ]),
                 ),
                 (
                     "aioduct::smol_integration".to_owned(),
@@ -1417,15 +1535,28 @@ mod tests {
                             "transport::dns_tests::contract::compio::core::localhost",
                             false,
                         ),
+                        (
+                            "transport::wasmtime_host::contract::tokio::wasmtime::forward",
+                            false,
+                        ),
+                        (
+                            "transport::wasmtime_host::contract::smol::wasmtime::forward",
+                            false,
+                        ),
+                        (
+                            "transport::wasmtime_host::contract::compio::wasmtime::forward",
+                            false,
+                        ),
                     ]),
                 ),
             ]),
         };
 
-        let config = all_runtimes_config();
+        let mut config = all_runtimes_config();
+        config.features.insert("wasmtime".to_owned());
         let (baseline_index, summary) = verify_matrix(&bundled, &config).unwrap();
-        assert_eq!(summary.total_contract_tests, 15);
-        assert_eq!(summary.groups, 5);
+        assert_eq!(summary.total_contract_tests, 18);
+        assert_eq!(summary.groups, 6);
 
         let isolated_config = CheckConfig {
             package: "aioduct".to_owned(),
@@ -1466,6 +1597,10 @@ mod tests {
                             "transport::dns_tests::contract::smol::core::localhost",
                             false,
                         ),
+                        (
+                            "transport::wasmtime_host::contract::smol::wasmtime::forward",
+                            false,
+                        ),
                     ]),
                 ),
                 (
@@ -1478,7 +1613,7 @@ mod tests {
         assert_eq!(
             verify_against_baseline(&isolated_index, &isolated_config, &baseline_index, &config)
                 .unwrap(),
-            5
+            6
         );
 
         let mut missing_smol_module = isolated_bundled;
