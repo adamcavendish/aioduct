@@ -2,13 +2,17 @@ mod coalescing;
 /// Connection pool module with types for managing idle connections.
 pub(crate) mod connection;
 pub(crate) use coalescing::RejectedAlias;
+#[cfg(feature = "__fuzz")]
+pub(crate) use coalescing::fuzz_harness as coalescing_fuzz_harness;
 #[cfg(feature = "rustls")]
 pub(crate) use coalescing::{AliasAdmission, AliasResolution, AliasRoute};
 mod h2_exchange;
 mod tcp_wait;
 use h2_exchange::ExchangeBudget;
-#[cfg(all(feature = "http3", feature = "rustls"))]
+#[cfg(any(all(feature = "http3", feature = "rustls"), feature = "__fuzz"))]
 pub(crate) use h2_exchange::H3Lease;
+#[cfg(feature = "__fuzz")]
+pub(crate) use h2_exchange::fuzz_harness as h2_exchange_fuzz_harness;
 pub(crate) use h2_exchange::{H2Body, H2Response};
 pub(crate) use tcp_wait::{TcpAdmission, TcpFailover, TcpReuse};
 
@@ -301,12 +305,12 @@ impl PoolOrigin {
         }
     }
 
-    #[cfg(any(feature = "rustls", test, feature = "__bench"))]
+    #[cfg(any(feature = "rustls", test, feature = "__bench", feature = "__fuzz"))]
     pub(super) fn host_str(&self) -> Cow<'_, str> {
         self.host.as_cow()
     }
 
-    #[cfg(any(feature = "rustls", test, feature = "__bench"))]
+    #[cfg(any(feature = "rustls", test, feature = "__bench", feature = "__fuzz"))]
     pub(super) fn is_ip(&self) -> bool {
         matches!(self.host, PoolHost::Ip(_))
     }
@@ -518,7 +522,7 @@ impl PoolKey {
     }
 
     /// Create a pool key with a protocol hint and direct route.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "__fuzz"))]
     pub(crate) fn with_hint(scheme: Scheme, authority: Authority, protocol: ProtocolHint) -> Self {
         Self {
             origin: PoolOrigin::new(scheme, &authority),
@@ -1219,7 +1223,7 @@ impl<B: 'static> ConnectionPool<B> {
     ///
     /// This is useful for unit tests that don't need the reaper and may not
     /// have a full async runtime available.
-    #[cfg(any(test, feature = "__bench"))]
+    #[cfg(any(test, feature = "__bench", feature = "__fuzz"))]
     pub(crate) fn without_reaper(self) -> Self {
         self.reaper_spawned.store(true, Ordering::Relaxed);
         self
@@ -1724,6 +1728,164 @@ impl<B: 'static> ConnectionPool<B> {
         {
             R::spawn_local(self.reaper::<R>());
         }
+    }
+}
+
+#[cfg(feature = "__fuzz")]
+pub(super) mod fuzz_mock {
+    use std::collections::VecDeque;
+    use std::future::Future;
+    use std::io;
+    use std::pin::{Pin, pin};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Poll, Waker};
+    use std::time::Instant;
+
+    use super::{H2Body, PooledConnection};
+    use crate::body::BoxBodySend;
+
+    struct MockIo {
+        read_buf: VecDeque<u8>,
+        closed: Arc<AtomicBool>,
+    }
+
+    impl hyper::rt::Read for MockIo {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            mut buf: hyper::rt::ReadBufCursor<'_>,
+        ) -> Poll<io::Result<()>> {
+            if self.closed.load(Ordering::Acquire) {
+                return Poll::Ready(Ok(()));
+            }
+            if self.read_buf.is_empty() {
+                return Poll::Pending;
+            }
+            let remaining = buf.remaining();
+            let mut copied = 0usize;
+            while copied < remaining {
+                let Some(byte) = self.read_buf.pop_front() else {
+                    break;
+                };
+                buf.put_slice(&[byte]);
+                copied += 1;
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl hyper::rt::Write for MockIo {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if self.closed.load(Ordering::Acquire) {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "mock transport closed",
+                )));
+            }
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct NoopExecutor;
+
+    impl<F: Future + Send + 'static> hyper::rt::Executor<F> for NoopExecutor {
+        fn execute(&self, _fut: F) {}
+    }
+
+    pub(super) struct MockDriver {
+        closed: Arc<AtomicBool>,
+        conn: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+    }
+
+    impl MockDriver {
+        pub(super) fn poll_step(&mut self) {
+            if let Some(conn) = self.conn.as_mut() {
+                let mut cx = Context::from_waker(Waker::noop());
+                if conn.as_mut().poll(&mut cx).is_ready() {
+                    self.conn = None;
+                }
+            }
+        }
+
+        pub(super) fn close(&mut self) {
+            self.closed.store(true, Ordering::Release);
+            self.poll_step();
+            self.conn = None;
+        }
+    }
+
+    pub(super) fn make_h1_conn(
+        created_at: Instant,
+    ) -> Option<(PooledConnection<BoxBodySend>, MockDriver)> {
+        let closed = Arc::new(AtomicBool::new(false));
+        let io = MockIo {
+            read_buf: VecDeque::new(),
+            closed: Arc::clone(&closed),
+        };
+        let mut handshake = pin!(hyper::client::conn::http1::handshake::<_, BoxBodySend>(io));
+        let mut cx = Context::from_waker(Waker::noop());
+        let Poll::Ready(Ok((sender, conn))) = handshake.as_mut().poll(&mut cx) else {
+            return None;
+        };
+        let mut driver = MockDriver {
+            closed,
+            conn: Some(Box::pin(async move {
+                let _ = conn.await;
+            })),
+        };
+        driver.poll_step();
+        let pooled = PooledConnection::new_h1_with_observation(sender, None, created_at);
+        Some((pooled, driver))
+    }
+
+    pub(super) fn make_h2_conn(
+        created_at: Instant,
+    ) -> Option<(PooledConnection<BoxBodySend>, MockDriver)> {
+        let closed = Arc::new(AtomicBool::new(false));
+        // Empty server SETTINGS frame followed by SETTINGS ACK so h2 completes
+        // its synchronous handshake and reports `SendRequest::is_ready() == true`.
+        let mut read_buf = VecDeque::with_capacity(18);
+        read_buf.extend([
+            0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, // SETTINGS
+            0x00, 0x00, 0x00, 0x04, 0x01, 0x00, 0x00, 0x00, 0x00, // SETTINGS ACK
+        ]);
+        let io = MockIo {
+            read_buf,
+            closed: Arc::clone(&closed),
+        };
+        let mut handshake = pin!(hyper::client::conn::http2::handshake::<
+            _,
+            _,
+            H2Body<BoxBodySend>,
+        >(NoopExecutor, io));
+        let mut cx = Context::from_waker(Waker::noop());
+        let Poll::Ready(Ok((sender, conn))) = handshake.as_mut().poll(&mut cx) else {
+            return None;
+        };
+        let mut driver = MockDriver {
+            closed,
+            conn: Some(Box::pin(async move {
+                let _ = conn.await;
+            })),
+        };
+        driver.poll_step();
+        driver.poll_step();
+        let pooled = PooledConnection::new_h2_with_observation(sender, None, created_at);
+        Some((pooled, driver))
     }
 }
 

@@ -47,6 +47,8 @@ on:
       - "crates/aioduct/src/http_field.rs"
       - "crates/aioduct/src/message_framing.rs"
       - "crates/aioduct/src/multipart.rs"
+      - "crates/aioduct/src/pool/coalescing.rs"
+      - "crates/aioduct/src/pool/h2_exchange.rs"
       - "crates/aioduct/src/pool/scheduler.rs"
       - "crates/aioduct/src/pool/scheduler/**"
       - "crates/aioduct/src/problem.rs"

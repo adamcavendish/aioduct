@@ -171,7 +171,7 @@ impl<B: 'static> ConnectionPool<B> {
                     }
                     match &mut conn.active_stream_permit {
                         Some(ActiveStreamPermit::H2(lease)) => lease.refund_offer(),
-                        #[cfg(all(feature = "http3", feature = "rustls"))]
+                        #[cfg(any(all(feature = "http3", feature = "rustls"), feature = "__fuzz"))]
                         Some(ActiveStreamPermit::H3(lease)) => lease.refund_offer(),
                         _ => {}
                     }

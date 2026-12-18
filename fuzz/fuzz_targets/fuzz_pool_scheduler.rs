@@ -1,15 +1,16 @@
 #![no_main]
 
 use aioduct::__fuzz::pool_scheduler::{
-    FuzzSchedulerLimits, FuzzSchedulerOp, run_scheduler_sequence,
+    FuzzNativeLimits, FuzzNativeOp, FuzzSchedulerLimits, FuzzSchedulerOp,
+    run_native_scheduler_sequence, run_scheduler_sequence,
 };
 use arbitrary::Unstructured;
 use libfuzzer_sys::fuzz_target;
 
-fn next_op(u: &mut Unstructured<'_>) -> FuzzSchedulerOp {
-    match u.int_in_range(0..=13).unwrap_or(0) {
+fn next_scheduler_op(u: &mut Unstructured<'_>) -> FuzzSchedulerOp {
+    match u.int_in_range(0..=18).unwrap_or(0) {
         0 => {
-            let key_idx = u.int_in_range(0..=2).unwrap_or(0);
+            let key_idx = u.int_in_range(0..=5).unwrap_or(0);
             let deadline_ms = match u.int_in_range(0..=3).unwrap_or(0) {
                 0 => None,
                 1 => Some(0),
@@ -44,7 +45,7 @@ fn next_op(u: &mut Unstructured<'_>) -> FuzzSchedulerOp {
             rekey_idx: u
                 .arbitrary::<bool>()
                 .unwrap_or(false)
-                .then(|| u.int_in_range(0..=2).unwrap_or(0)),
+                .then(|| u.int_in_range(0..=5).unwrap_or(0)),
         },
         8 => FuzzSchedulerOp::DropLease {
             idx: u.arbitrary().unwrap_or(0),
@@ -61,7 +62,139 @@ fn next_op(u: &mut Unstructured<'_>) -> FuzzSchedulerOp {
         12 => FuzzSchedulerOp::RetireActive {
             idx: u.arbitrary().unwrap_or(0),
         },
+        13 => FuzzSchedulerOp::WaitForDiscovery {
+            key_idx: u.int_in_range(0..=5).unwrap_or(0),
+            deadline_ms: u
+                .arbitrary::<bool>()
+                .unwrap_or(false)
+                .then(|| u.int_in_range(0..=5_000).unwrap_or(200)),
+        },
+        14 => FuzzSchedulerOp::DropDiscovery {
+            idx: u.arbitrary().unwrap_or(0),
+        },
+        15 => FuzzSchedulerOp::ListenDeadline {
+            stop: u.arbitrary().unwrap_or(false),
+        },
+        16 => FuzzSchedulerOp::CommitH1 {
+            idx: u.arbitrary().unwrap_or(0),
+        },
+        17 => FuzzSchedulerOp::UnconfirmedDisposal {
+            idx: u.arbitrary().unwrap_or(0),
+        },
         _ => FuzzSchedulerOp::Close,
+    }
+}
+
+fn next_native_op(u: &mut Unstructured<'_>) -> FuzzNativeOp {
+    match u.int_in_range(0..=21).unwrap_or(0) {
+        0 => FuzzNativeOp::PublishMembers {
+            origin_idx: u.arbitrary().unwrap_or(0),
+            addr_mask: u.arbitrary().unwrap_or(0x0F),
+            bump_gen_mask: u.arbitrary().unwrap_or(0),
+            until_ms: u
+                .arbitrary::<bool>()
+                .unwrap_or(false)
+                .then(|| u.int_in_range(0..=10_000).unwrap_or(1_000)),
+        },
+        1 => FuzzNativeOp::AcquireNative {
+            origin_idx: u.arbitrary().unwrap_or(0),
+            hint_idx: u.arbitrary().unwrap_or(0),
+            reuse: u.arbitrary().unwrap_or(true),
+            queue: u.arbitrary().unwrap_or(true),
+            balanced: u.arbitrary().unwrap_or(true),
+            family_idx: u.arbitrary().unwrap_or(0),
+            member_slot: u
+                .arbitrary::<bool>()
+                .unwrap_or(false)
+                .then(|| u.arbitrary().unwrap_or(0)),
+            deadline_ms: match u.int_in_range(0..=3).unwrap_or(0) {
+                0 => None,
+                1 => Some(0),
+                2 => Some(100),
+                _ => Some(u.int_in_range(1..=10_000).unwrap_or(500)),
+            },
+        },
+        2 => FuzzNativeOp::PollWaiter {
+            idx: u.arbitrary().unwrap_or(0),
+        },
+        3 => FuzzNativeOp::DropWaiter {
+            idx: u.arbitrary().unwrap_or(0),
+        },
+        4 => FuzzNativeOp::StartAndAttach {
+            res_idx: u.arbitrary().unwrap_or(0),
+            is_h2: u.arbitrary().unwrap_or(false),
+            reusable: u.arbitrary().unwrap_or(true),
+            commit_h1: u.arbitrary().unwrap_or(false),
+            wrong_addr: u.arbitrary().unwrap_or(false),
+        },
+        5 => FuzzNativeOp::DropReservation {
+            idx: u.arbitrary().unwrap_or(0),
+        },
+        6 => FuzzNativeOp::CheckoutCache {
+            origin_idx: u.arbitrary().unwrap_or(0),
+            hint_idx: u.arbitrary().unwrap_or(0),
+            h1_fallback: u.arbitrary().unwrap_or(false),
+        },
+        7 => FuzzNativeOp::CheckinOrDropConn {
+            idx: u.arbitrary().unwrap_or(0),
+            action: u.arbitrary().unwrap_or(0),
+        },
+        8 => FuzzNativeOp::DropStreamPermit {
+            idx: u.arbitrary().unwrap_or(0),
+        },
+        9 => FuzzNativeOp::ReportFailure {
+            origin_idx: u.arbitrary().unwrap_or(0),
+            hint_idx: u.arbitrary().unwrap_or(0),
+            target_idx: u.arbitrary().unwrap_or(0),
+            by_candidate: u.arbitrary().unwrap_or(false),
+            identity_failure: u.arbitrary().unwrap_or(false),
+        },
+        10 => FuzzNativeOp::FinishRecovery {
+            idx: u.arbitrary().unwrap_or(0),
+            won: u.arbitrary().unwrap_or(true),
+        },
+        11 => FuzzNativeOp::FinishNegotiation {
+            origin_idx: u.arbitrary().unwrap_or(0),
+            hint_idx: u.arbitrary().unwrap_or(0),
+            comp_idx: u.arbitrary().unwrap_or(0),
+            h1_peer: u.arbitrary().unwrap_or(false),
+        },
+        12 => FuzzNativeOp::CloseDriver {
+            idx: u.arbitrary().unwrap_or(0),
+        },
+        13 => FuzzNativeOp::IoDisposed {
+            idx: u.arbitrary().unwrap_or(0),
+        },
+        14 => FuzzNativeOp::TasksDisposed {
+            idx: u.arbitrary().unwrap_or(0),
+        },
+        15 => FuzzNativeOp::RetireActive {
+            idx: u.arbitrary().unwrap_or(0),
+        },
+        16 => FuzzNativeOp::AdvanceAndReap {
+            advance_ms: u.int_in_range(0..=15_000).unwrap_or(250),
+        },
+        17 => FuzzNativeOp::TakeSpareAndOfferH1 {
+            origin_idx: u.arbitrary().unwrap_or(0),
+            hint_idx: u.arbitrary().unwrap_or(0),
+        },
+        18 => FuzzNativeOp::WaitForDiscovery {
+            origin_idx: u.arbitrary().unwrap_or(0),
+            deadline_ms: u
+                .arbitrary::<bool>()
+                .unwrap_or(false)
+                .then(|| u.int_in_range(0..=5_000).unwrap_or(250)),
+        },
+        19 => FuzzNativeOp::DropDiscovery {
+            idx: u.arbitrary().unwrap_or(0),
+        },
+        20 => FuzzNativeOp::DialOrderProbe {
+            origin_idx: u.arbitrary().unwrap_or(0),
+            hint_idx: u.arbitrary().unwrap_or(0),
+            family_idx: u.arbitrary().unwrap_or(0),
+            fresh: u.arbitrary().unwrap_or(false),
+        },
+        _ => FuzzNativeOp::SnapshotInventory,
     }
 }
 
@@ -70,23 +203,57 @@ fuzz_target!(|data: &[u8]| {
         return;
     }
 
-    let mut u = Unstructured::new(data);
-    let limits = FuzzSchedulerLimits {
-        connections: u.int_in_range(0..=4).unwrap_or(1),
-        idle: u.int_in_range(0..=4).unwrap_or(1),
-        waiters: u.int_in_range(0..=6).unwrap_or(2),
-        idle_timeout_ms: u.int_in_range(1..=10_000).unwrap_or(1_000),
-        lifetime_ms: u
-            .arbitrary::<bool>()
-            .unwrap_or(false)
-            .then(|| u.int_in_range(1..=10_000).unwrap_or(2_000)),
-    };
+    let mode = data[0] % 3;
+    let mut u = Unstructured::new(&data[1..]);
 
-    let op_count = u.int_in_range(1..=48).unwrap_or(8);
-    let mut ops = Vec::with_capacity(op_count);
-    for _ in 0..op_count {
-        ops.push(next_op(&mut u));
+    if mode == 0 {
+        let limits = FuzzSchedulerLimits {
+            connections: u.int_in_range(0..=4).unwrap_or(1),
+            idle: u.int_in_range(0..=4).unwrap_or(1),
+            waiters: u.int_in_range(0..=6).unwrap_or(2),
+            idle_timeout_ms: u.int_in_range(1..=10_000).unwrap_or(1_000),
+            lifetime_ms: u
+                .arbitrary::<bool>()
+                .unwrap_or(false)
+                .then(|| u.int_in_range(1..=10_000).unwrap_or(2_000)),
+        };
+
+        let op_count = u.int_in_range(1..=48).unwrap_or(8);
+        let mut ops = Vec::with_capacity(op_count);
+        for _ in 0..op_count {
+            ops.push(next_scheduler_op(&mut u));
+        }
+
+        run_scheduler_sequence(limits, &ops);
+    } else {
+        let limits = FuzzNativeLimits {
+            max_connections: u
+                .arbitrary::<bool>()
+                .unwrap_or(true)
+                .then(|| u.int_in_range(1..=4).unwrap_or(2)),
+            max_idle: u.int_in_range(0..=4).unwrap_or(2),
+            max_waiters: u.int_in_range(1..=6).unwrap_or(4),
+            expand_to: u.int_in_range(1..=3).unwrap_or(1),
+            stream_limit: u.int_in_range(1..=4).unwrap_or(2),
+            idle_timeout_ms: u.int_in_range(25..=10_000).unwrap_or(1_000),
+            lifetime_ms: u
+                .arbitrary::<bool>()
+                .unwrap_or(false)
+                .then(|| u.int_in_range(25..=10_000).unwrap_or(2_000)),
+            wait_timeout_ms: match u.int_in_range(0..=3).unwrap_or(0) {
+                0 => None,
+                1 => Some(0),
+                2 => Some(250),
+                _ => Some(u.int_in_range(50..=5_000).unwrap_or(1_000)),
+            },
+        };
+
+        let op_count = u.int_in_range(1..=48).unwrap_or(12);
+        let mut ops = Vec::with_capacity(op_count);
+        for _ in 0..op_count {
+            ops.push(next_native_op(&mut u));
+        }
+
+        run_native_scheduler_sequence(limits, &ops);
     }
-
-    run_scheduler_sequence(limits, &ops);
 });

@@ -368,3 +368,10 @@ path = "fuzz_targets/fuzz_bandwidth_and_h3_admission.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_pool_coalescing_and_h2_exchange"
+path = "fuzz_targets/fuzz_pool_coalescing_and_h2_exchange.rs"
+test = false
+doc = false
+bench = false

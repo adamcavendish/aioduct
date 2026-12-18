@@ -30,7 +30,7 @@ mod membership;
 mod supervisor;
 mod tcp;
 
-#[cfg(any(feature = "rustls", test, feature = "__bench"))]
+#[cfg(any(feature = "rustls", test, feature = "__bench", feature = "__fuzz"))]
 pub(super) use cache::AliasCheckout;
 pub(super) use cache::{CacheCheckout, CacheMetadata, CachePolicy, CheckinResult, SpareDemand};
 pub(super) use membership::Recovery;
@@ -166,7 +166,7 @@ struct CapacityUsage {
 pub(super) struct MemberLoad(Arc<AtomicUsize>);
 
 impl MemberLoad {
-    fn outstanding(&self) -> usize {
+    pub(super) fn outstanding(&self) -> usize {
         self.0.load(Ordering::Relaxed)
     }
 
@@ -287,9 +287,9 @@ pub(super) struct State<T> {
     native: Option<NativeAdmission<T>>,
     // The single native sender cache. A physical record owns a sender only
     // during an exclusive handoff, never a second copy of an H2/H3 sender.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "__fuzz"))]
     pub(super) cached: HashMap<PoolKey, VecDeque<IdleConnection<T>>>,
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "__fuzz")))]
     cached: HashMap<PoolKey, VecDeque<IdleConnection<T>>>,
     recycled_queue: Option<VecDeque<IdleConnection<T>>>,
     members: membership::PoolMembership,
@@ -523,7 +523,7 @@ impl<T> Scheduler<T> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "__fuzz"))]
     pub(super) fn lock(&self) -> MutexGuard<'_, State<T>> {
         self.lock_state()
     }
@@ -2194,17 +2194,19 @@ impl<T> Completion<T> {
             if let Some(record) = state.physical.get_mut(&self.id) {
                 match disposed {
                     Disposed::Unconfirmed => {
-                        record.io = IoDisposal::Unconfirmed;
-                        let capacity = record.capacity.clone();
-                        if mem::take(&mut record.reclaiming) {
-                            // This slot stays charged indefinitely. It can no
-                            // longer satisfy a waiter for a future dial.
-                            if let Some(usage) = state.counts.get_mut(&capacity) {
-                                usage.reclaiming -= 1;
+                        if record.io == IoDisposal::Pending {
+                            record.io = IoDisposal::Unconfirmed;
+                            let capacity = record.capacity.clone();
+                            if mem::take(&mut record.reclaiming) {
+                                // This slot stays charged indefinitely. It can no
+                                // longer satisfy a waiter for a future dial.
+                                if let Some(usage) = state.counts.get_mut(&capacity) {
+                                    usage.reclaiming -= 1;
+                                }
+                                state.wake_for_spare(capacity.clone(), &mut effects);
                             }
-                            state.wake_for_spare(capacity.clone(), &mut effects);
+                            effects.extend_notify(state.dial_capacity.remove(&capacity));
                         }
-                        effects.extend_notify(state.dial_capacity.remove(&capacity));
                     }
                     Disposed::Setup => record.setup_owned = false,
                     Disposed::Io => {
@@ -2291,7 +2293,10 @@ impl<T> Drop for Lease<T> {
 #[doc(hidden)]
 pub(crate) mod fuzz_harness {
     use std::cell::Cell;
+    use std::collections::{HashSet, VecDeque};
     use std::future::Future;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+    use std::num::NonZeroUsize;
     use std::pin::Pin;
     use std::task::{Context, Poll, Waker};
     use std::time::{Duration, Instant};
@@ -2299,10 +2304,20 @@ pub(crate) mod fuzz_harness {
     use http::uri::{Authority, Scheme};
 
     use super::{
-        Acquire, AcquireError, Acquired, Candidate, Completion, Lease, Limits, Phase, Reservation,
-        Scheduler,
+        Acquire, AcquireError, Acquired, Balance, Candidate, Candidates, Completion, Disposed,
+        Effects, Failure, FailureSource, Lease, Limits, Phase, PhysicalId, PoolMember, Recovery,
+        RecoveryPeers, Reservation, Scheduler, TriedMembers,
     };
-    use crate::pool::PoolKey;
+    use crate::AddressFamily;
+    use crate::body::BoxBodySend;
+    use crate::endpoint_discovery::membership::Member;
+    use crate::pool::fuzz_mock::{MockDriver, make_h1_conn, make_h2_conn};
+    use crate::pool::scheduler::SpareDemand;
+    use crate::pool::{
+        ActiveStreamPermit, ConnectionPool, PoolKey, PoolOrigin, PooledConnection, ProtocolHint,
+        TcpReuse,
+    };
+    use crate::runtime::endpoint_resolution::evidence::FamilyCoverage;
 
     thread_local! {
         static SCHEDULER_CLOCK: Cell<Option<Instant>> = const { Cell::new(None) };
@@ -2381,20 +2396,149 @@ pub(crate) mod fuzz_harness {
         RetireActive {
             idx: u8,
         },
+        WaitForDiscovery {
+            key_idx: u8,
+            deadline_ms: Option<u64>,
+        },
+        DropDiscovery {
+            idx: u8,
+        },
+        ListenDeadline {
+            stop: bool,
+        },
+        CommitH1 {
+            idx: u8,
+        },
+        UnconfirmedDisposal {
+            idx: u8,
+        },
         Close,
     }
+
+    #[derive(Clone, Copy, Debug)]
+    pub struct FuzzNativeLimits {
+        pub max_connections: Option<u8>,
+        pub max_idle: u8,
+        pub max_waiters: u8,
+        pub expand_to: u8,
+        pub stream_limit: u8,
+        pub idle_timeout_ms: u64,
+        pub lifetime_ms: Option<u64>,
+        pub wait_timeout_ms: Option<u64>,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub enum FuzzNativeOp {
+        PublishMembers {
+            origin_idx: u8,
+            addr_mask: u8,
+            bump_gen_mask: u8,
+            until_ms: Option<u64>,
+        },
+        AcquireNative {
+            origin_idx: u8,
+            hint_idx: u8,
+            reuse: bool,
+            queue: bool,
+            balanced: bool,
+            family_idx: u8,
+            member_slot: Option<u8>,
+            deadline_ms: Option<u64>,
+        },
+        PollWaiter {
+            idx: u8,
+        },
+        DropWaiter {
+            idx: u8,
+        },
+        StartAndAttach {
+            res_idx: u8,
+            is_h2: bool,
+            reusable: bool,
+            commit_h1: bool,
+            wrong_addr: bool,
+        },
+        DropReservation {
+            idx: u8,
+        },
+        CheckoutCache {
+            origin_idx: u8,
+            hint_idx: u8,
+            h1_fallback: bool,
+        },
+        CheckinOrDropConn {
+            idx: u8,
+            action: u8,
+        },
+        DropStreamPermit {
+            idx: u8,
+        },
+        ReportFailure {
+            origin_idx: u8,
+            hint_idx: u8,
+            target_idx: u8,
+            by_candidate: bool,
+            identity_failure: bool,
+        },
+        FinishRecovery {
+            idx: u8,
+            won: bool,
+        },
+        FinishNegotiation {
+            origin_idx: u8,
+            hint_idx: u8,
+            comp_idx: u8,
+            h1_peer: bool,
+        },
+        CloseDriver {
+            idx: u8,
+        },
+        IoDisposed {
+            idx: u8,
+        },
+        TasksDisposed {
+            idx: u8,
+        },
+        RetireActive {
+            idx: u8,
+        },
+        AdvanceAndReap {
+            advance_ms: u64,
+        },
+        TakeSpareAndOfferH1 {
+            origin_idx: u8,
+            hint_idx: u8,
+        },
+        WaitForDiscovery {
+            origin_idx: u8,
+            deadline_ms: Option<u64>,
+        },
+        DropDiscovery {
+            idx: u8,
+        },
+        DialOrderProbe {
+            origin_idx: u8,
+            hint_idx: u8,
+            family_idx: u8,
+            fresh: bool,
+        },
+        SnapshotInventory,
+    }
+
+    trait HeldGuard {}
+    impl<T: ?Sized> HeldGuard for T {}
 
     fn poll_once<F: Future + Unpin>(future: &mut F) -> Poll<F::Output> {
         Pin::new(future).poll(&mut Context::from_waker(Waker::noop()))
     }
 
-    fn finish_completion(completion: &Completion<u64>) {
+    fn finish_completion<T>(completion: &Completion<T>) {
         completion.io_disposed();
         let mut fut = Box::pin(completion.tasks_disposed());
         let _ = fut.as_mut().poll(&mut Context::from_waker(Waker::noop()));
     }
 
-    fn assert_invariants(pool: &Scheduler<u64>, max_connections: usize, max_waiters: usize) {
+    fn assert_invariants<T>(pool: &Scheduler<T>, max_connections: usize, max_waiters: usize) {
         let state = pool.0.lock().unwrap_or_else(|e| e.into_inner());
         let total_charged: usize = state.counts.values().map(|usage| usage.total).sum();
         assert_eq!(
@@ -2434,6 +2578,12 @@ pub(crate) mod fuzz_harness {
                 );
             }
         }
+        let queued_total: usize = state.waiting.values().map(VecDeque::len).sum();
+        assert_eq!(
+            queued_total,
+            state.waiters.len(),
+            "waiting index length must equal waiters table length"
+        );
         for ids in state.idle.values() {
             for id in ids {
                 if let Some(record) = state.physical.get(id) {
@@ -2468,15 +2618,32 @@ pub(crate) mod fuzz_harness {
 
         let keys = [
             PoolKey::new(Scheme::HTTP, Authority::from_static("alpha.example:80")),
+            PoolKey::with_hint(
+                Scheme::HTTP,
+                Authority::from_static("alpha.example:80"),
+                ProtocolHint::Http1,
+            ),
             PoolKey::new(Scheme::HTTP, Authority::from_static("beta.example:80")),
             PoolKey::new(Scheme::HTTPS, Authority::from_static("gamma.example:443")),
+            PoolKey::with_hint(
+                Scheme::HTTPS,
+                Authority::from_static("gamma.example:443"),
+                ProtocolHint::Http2,
+            ),
+            PoolKey::with_hint(
+                Scheme::HTTP,
+                Authority::from_static("alpha.example:80"),
+                ProtocolHint::AdaptiveH2c,
+            ),
         ];
 
-        let mut waiters: Vec<Acquire<u64>> = Vec::new();
-        let mut reservations: Vec<Reservation<u64>> = Vec::new();
-        let mut candidates: Vec<Candidate<u64>> = Vec::new();
+        let mut waiters: Vec<(Acquire<u64>, usize)> = Vec::new();
+        let mut discovery_guards: Vec<Box<dyn HeldGuard>> = Vec::new();
+        let mut reservations: Vec<(Reservation<u64>, usize)> = Vec::new();
+        let mut candidates: Vec<(Candidate<u64>, usize)> = Vec::new();
         let mut leases: Vec<(Lease<u64>, usize)> = Vec::new();
         let mut completions: Vec<Completion<u64>> = Vec::new();
+        let mut unconfirmed_ids: HashSet<PhysicalId> = HashSet::new();
         let mut next_value: u64 = 1;
         let mut closed = false;
 
@@ -2495,10 +2662,10 @@ pub(crate) mod fuzz_harness {
                         Poll::Pending => {
                             assert!(!closed, "acquire must not pend after scheduler.close()");
                             if waiters.len() < 16 {
-                                waiters.push(acq);
+                                waiters.push((acq, k_idx));
                             }
                         }
-                        Poll::Ready(Ok(Acquired::Dial(res))) => reservations.push(res),
+                        Poll::Ready(Ok(Acquired::Dial(res))) => reservations.push((res, k_idx)),
                         Poll::Ready(Ok(Acquired::Reuse(lease))) => leases.push((lease, k_idx)),
                         Poll::Ready(Ok(Acquired::Stream(_, _))) => {}
                         Poll::Ready(Err(err)) => {
@@ -2515,13 +2682,14 @@ pub(crate) mod fuzz_harness {
                 FuzzSchedulerOp::PollWaiter { idx } => {
                     if !waiters.is_empty() {
                         let i = usize::from(idx) % waiters.len();
-                        match poll_once(&mut waiters[i]) {
+                        let k_idx = waiters[i].1;
+                        match poll_once(&mut waiters[i].0) {
                             Poll::Pending => {}
                             Poll::Ready(res) => {
                                 drop(waiters.swap_remove(i));
                                 match res {
-                                    Ok(Acquired::Dial(r)) => reservations.push(r),
-                                    Ok(Acquired::Reuse(lease)) => leases.push((lease, 0)),
+                                    Ok(Acquired::Dial(r)) => reservations.push((r, k_idx)),
+                                    Ok(Acquired::Reuse(lease)) => leases.push((lease, k_idx)),
                                     Ok(Acquired::Stream(_, _)) | Err(_) => {}
                                 }
                             }
@@ -2537,10 +2705,10 @@ pub(crate) mod fuzz_harness {
                 FuzzSchedulerOp::StartReservation { idx } => {
                     if !reservations.is_empty() {
                         let i = usize::from(idx) % reservations.len();
-                        let res = reservations.swap_remove(i);
+                        let (res, k_idx) = reservations.swap_remove(i);
                         if let Ok(cand) = res.start() {
                             completions.push(cand.completion());
-                            candidates.push(cand);
+                            candidates.push((cand, k_idx));
                         }
                     }
                 }
@@ -2553,11 +2721,11 @@ pub(crate) mod fuzz_harness {
                 FuzzSchedulerOp::EstablishCandidate { idx } => {
                     if !candidates.is_empty() {
                         let i = usize::from(idx) % candidates.len();
-                        let cand = candidates.swap_remove(i);
+                        let (cand, k_idx) = candidates.swap_remove(i);
                         let val = next_value;
                         next_value = next_value.saturating_add(1);
                         if let Ok(lease) = cand.establish(val) {
-                            leases.push((lease, usize::from(idx) % keys.len()));
+                            leases.push((lease, k_idx));
                         }
                     }
                 }
@@ -2608,6 +2776,56 @@ pub(crate) mod fuzz_harness {
                         pool.retire(completions[i].id);
                     }
                 }
+                FuzzSchedulerOp::WaitForDiscovery {
+                    key_idx,
+                    deadline_ms,
+                } => {
+                    let k_idx = usize::from(key_idx) % keys.len();
+                    let deadline = deadline_ms.and_then(|ms| {
+                        fuzz_now().checked_add(Duration::from_millis(ms.min(60_000)))
+                    });
+                    if let Some(guard) = pool.wait_for_discovery(keys[k_idx].clone(), deadline)
+                        && discovery_guards.len() < 16
+                    {
+                        discovery_guards.push(Box::new(guard));
+                    }
+                }
+                FuzzSchedulerOp::DropDiscovery { idx } => {
+                    if !discovery_guards.is_empty() {
+                        let i = usize::from(idx) % discovery_guards.len();
+                        drop(discovery_guards.swap_remove(i));
+                    }
+                }
+                FuzzSchedulerOp::ListenDeadline { stop } => {
+                    if stop {
+                        pool.stop_deadline_watch();
+                    } else {
+                        let (_next, _listener) = pool.listen_for_deadline();
+                    }
+                }
+                FuzzSchedulerOp::CommitH1 { idx } => {
+                    if !candidates.is_empty() {
+                        let i = usize::from(idx) % candidates.len();
+                        candidates[i].0.commit_h1();
+                    }
+                }
+                FuzzSchedulerOp::UnconfirmedDisposal { idx } => {
+                    if !completions.is_empty() {
+                        let i = usize::from(idx) % completions.len();
+                        let id = completions[i].id;
+                        let present_and_pending = {
+                            let state = pool.0.lock().unwrap_or_else(|e| e.into_inner());
+                            state
+                                .physical
+                                .get(&id)
+                                .is_some_and(|r| r.io == super::IoDisposal::Pending)
+                        };
+                        if present_and_pending {
+                            completions[i].report(Disposed::Unconfirmed);
+                            unconfirmed_ids.insert(id);
+                        }
+                    }
+                }
                 FuzzSchedulerOp::Close => {
                     closed = true;
                     pool.close();
@@ -2618,8 +2836,10 @@ pub(crate) mod fuzz_harness {
         }
 
         // Teardown: drop all handles, close pool, dispose all started completions,
-        // and verify zero leaked physical slots or waiters.
+        // and verify zero leaked physical slots or waiters (accounting for any
+        // intentionally unconfirmed I/O disposals).
         waiters.clear();
+        discovery_guards.clear();
         reservations.clear();
         candidates.clear();
         leases.clear();
@@ -2629,21 +2849,705 @@ pub(crate) mod fuzz_harness {
         }
 
         let state = pool.0.lock().unwrap_or_else(|e| e.into_inner());
+        let expected_remaining = unconfirmed_ids
+            .iter()
+            .filter(|id| state.physical.contains_key(id))
+            .count();
+        assert_eq!(
+            state.physical.len(),
+            expected_remaining,
+            "scheduler retained unexpected physical records after full disposal"
+        );
         let total_charged: usize = state.counts.values().map(|usage| usage.total).sum();
         assert_eq!(
-            total_charged, 0,
-            "scheduler leaked {total_charged} charged slots after full disposal"
-        );
-        assert!(
-            state.physical.is_empty(),
-            "scheduler retained {} physical records after full disposal",
-            state.physical.len()
+            total_charged, expected_remaining,
+            "scheduler leaked charged slots after full disposal"
         );
         assert!(
             state.waiters.is_empty(),
             "scheduler retained {} waiters after full teardown",
             state.waiters.len()
         );
+        assert!(
+            state.discovery.is_empty(),
+            "scheduler retained {} discovery waits after full teardown",
+            state.discovery.len()
+        );
+    }
+
+    const NATIVE_ORIGINS: [(bool, &str, u16); 3] = [
+        (true, "svc-a.pool.test", 443),
+        (false, "svc-b.pool.test", 80),
+        (true, "svc-c.pool.test", 443),
+    ];
+
+    fn native_origin(idx: u8) -> (Scheme, Authority, PoolOrigin) {
+        let (is_https, host, port) = NATIVE_ORIGINS[usize::from(idx) % NATIVE_ORIGINS.len()];
+        let scheme = if is_https {
+            Scheme::HTTPS
+        } else {
+            Scheme::HTTP
+        };
+        let authority_str = format!("{host}:{port}");
+        let authority = authority_str
+            .parse::<Authority>()
+            .unwrap_or_else(|_| Authority::from_static("svc-a.pool.test:443"));
+        let origin = PoolOrigin::new(scheme.clone(), &authority);
+        (scheme, authority, origin)
+    }
+
+    fn protocol_hint_for(idx: u8) -> ProtocolHint {
+        match idx % 6 {
+            0 => ProtocolHint::Auto,
+            1 => ProtocolHint::AutoHttp1,
+            2 => ProtocolHint::Http1,
+            3 => ProtocolHint::Http2,
+            4 => ProtocolHint::H2c,
+            _ => ProtocolHint::AdaptiveH2c,
+        }
+    }
+
+    fn family_for(idx: u8) -> AddressFamily {
+        match idx % 5 {
+            0 => AddressFamily::Any,
+            1 => AddressFamily::PreferIpv4,
+            2 => AddressFamily::PreferIpv6,
+            3 => AddressFamily::Ipv4Only,
+            _ => AddressFamily::Ipv6Only,
+        }
+    }
+
+    fn member_addrs(port: u16) -> [SocketAddr; 4] {
+        [
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)), port),
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port),
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 2)), port),
+        ]
+    }
+
+    fn native_key(origin_idx: u8, hint_idx: u8) -> PoolKey {
+        let (scheme, authority, _) = native_origin(origin_idx);
+        PoolKey::with_hint(scheme, authority, protocol_hint_for(hint_idx))
+    }
+
+    fn assert_native_invariants(
+        pool: &ConnectionPool<BoxBodySend>,
+        max_connections: usize,
+        max_waiters: usize,
+    ) {
+        let scheduler = {
+            let inner = pool.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.physical.clone()
+        };
+        assert_invariants(&scheduler, max_connections, max_waiters);
+
+        let stats = pool.snapshot();
+        let sum_connections: usize = stats.hosts.iter().map(|h| h.connections).sum();
+        let sum_reusable: usize = stats.hosts.iter().map(|h| h.reusable_connections).sum();
+        let sum_in_flight: usize = stats.hosts.iter().map(|h| h.in_flight_requests).sum();
+        let sum_draining: usize = stats.hosts.iter().map(|h| h.draining_connections).sum();
+        let sum_waiters: usize = stats.hosts.iter().map(|h| h.waiters).sum();
+
+        assert_eq!(stats.connections, sum_connections);
+        assert_eq!(stats.reusable_connections, sum_reusable);
+        assert_eq!(stats.in_flight_requests, sum_in_flight);
+        assert_eq!(stats.draining_connections, sum_draining);
+        assert_eq!(stats.waiters, sum_waiters);
+        assert!(
+            stats.reusable_connections <= stats.connections,
+            "reusable {} exceeded connections {}",
+            stats.reusable_connections,
+            stats.connections
+        );
+        assert!(
+            stats.draining_connections <= stats.connections,
+            "draining {} exceeded connections {}",
+            stats.draining_connections,
+            stats.connections
+        );
+        if max_waiters > 0 {
+            assert!(
+                stats.waiters <= max_waiters,
+                "snapshot waiters {} exceeded max_waiters {}",
+                stats.waiters,
+                max_waiters
+            );
+        }
+    }
+
+    pub fn run_native_scheduler_sequence(limits: FuzzNativeLimits, ops: &[FuzzNativeOp]) {
+        reset_clock();
+
+        let max_connections = limits
+            .max_connections
+            .and_then(|c| NonZeroUsize::new(usize::from(c).clamp(1, 6)));
+        let max_conn_raw = max_connections.map_or(0, NonZeroUsize::get);
+        let max_idle = usize::from(limits.max_idle).min(6);
+        let max_waiters = usize::from(limits.max_waiters).clamp(1, 8);
+        let expand_to = usize::from(limits.expand_to).clamp(1, 4);
+        let stream_limit = NonZeroUsize::new(usize::from(limits.stream_limit).clamp(1, 4));
+        let idle_timeout = Duration::from_millis(limits.idle_timeout_ms.clamp(25, 30_000));
+        let wait_timeout = limits
+            .wait_timeout_ms
+            .map(|ms| Duration::from_millis(ms.min(30_000)));
+
+        let mut pool = ConnectionPool::<BoxBodySend>::new_with_clock(fuzz_now)
+            .without_reaper()
+            .with_max_idle_per_host(max_idle)
+            .with_idle_timeout(idle_timeout)
+            .with_max_active_per_host(max_connections)
+            .with_max_active_streams_per_connection(stream_limit);
+        if let Some(life) = limits.lifetime_ms {
+            pool = pool.with_max_lifetime(Duration::from_millis(life.clamp(25, 30_000)));
+        }
+        let Ok(pool) = pool.with_tcp_wait(wait_timeout, expand_to, max_waiters, |_| {}) else {
+            return;
+        };
+
+        let scheduler = {
+            let inner = pool.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.physical.clone()
+        };
+
+        // Track monotonic generations per (origin_idx, addr_slot).
+        let mut generations = [[1u64; 4]; 3];
+        let mut active_members: [Vec<Member>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+
+        let mut waiters: Vec<(Acquire<PooledConnection<BoxBodySend>>, PoolKey)> = Vec::new();
+        let mut reservations: Vec<(Reservation<PooledConnection<BoxBodySend>>, PoolKey)> =
+            Vec::new();
+        let mut checked_out: Vec<(PooledConnection<BoxBodySend>, PoolKey)> = Vec::new();
+        let mut stream_permits: Vec<ActiveStreamPermit> = Vec::new();
+        let mut completions: Vec<Completion<PooledConnection<BoxBodySend>>> = Vec::new();
+        let mut recoveries: Vec<Recovery> = Vec::new();
+        let mut drivers: Vec<MockDriver> = Vec::new();
+        let mut exchange_trackers: Vec<Pin<Box<dyn Future<Output = ()>>>> = Vec::new();
+        let mut discovery_guards: Vec<Box<dyn HeldGuard>> = Vec::new();
+
+        let adopt_checked_out = |pool: &ConnectionPool<BoxBodySend>,
+                                 mut conn: PooledConnection<BoxBodySend>,
+                                 owner: PoolKey| {
+            let mut inner = pool.inner.lock().unwrap_or_else(|e| e.into_inner());
+            *inner.active.entry(owner.clone()).or_default() += 1;
+            conn.pool = inner.this.clone();
+            conn.key = Some(owner.clone());
+            drop(inner);
+            (conn, owner)
+        };
+
+        let poll_trackers = |trackers: &mut Vec<Pin<Box<dyn Future<Output = ()>>>>| {
+            let mut cx = Context::from_waker(Waker::noop());
+            trackers.retain_mut(|fut| fut.as_mut().poll(&mut cx).is_pending());
+        };
+
+        for &op in ops.iter().take(64) {
+            match op {
+                FuzzNativeOp::PublishMembers {
+                    origin_idx,
+                    addr_mask,
+                    bump_gen_mask,
+                    until_ms,
+                } => {
+                    let o_idx = usize::from(origin_idx) % NATIVE_ORIGINS.len();
+                    let (_, _, origin) = native_origin(origin_idx);
+                    let port = NATIVE_ORIGINS[o_idx].2;
+                    let addrs = member_addrs(port);
+                    let until = until_ms.and_then(|ms| {
+                        fuzz_now().checked_add(Duration::from_millis(ms.min(30_000)))
+                    });
+                    let mut members = Vec::new();
+                    for slot in 0..4usize {
+                        if (bump_gen_mask & (1u8 << slot)) != 0 {
+                            generations[o_idx][slot] = generations[o_idx][slot].saturating_add(1);
+                        }
+                        if (addr_mask & (1u8 << slot)) != 0 {
+                            members.push(Member {
+                                address: addrs[slot],
+                                generation: generations[o_idx][slot],
+                                sources: FamilyCoverage::default(),
+                            });
+                        }
+                    }
+                    pool.member_publisher(&origin)
+                        .publish(members.iter().map(|m| (m, until)))
+                        .run();
+                    active_members[o_idx] = members;
+                    poll_trackers(&mut exchange_trackers);
+                }
+                FuzzNativeOp::AcquireNative {
+                    origin_idx,
+                    hint_idx,
+                    reuse,
+                    queue,
+                    balanced,
+                    family_idx,
+                    member_slot,
+                    deadline_ms,
+                } => {
+                    let o_idx = usize::from(origin_idx) % NATIVE_ORIGINS.len();
+                    let key = native_key(origin_idx, hint_idx);
+                    let deadline = deadline_ms.and_then(|ms| {
+                        fuzz_now().checked_add(Duration::from_millis(ms.min(30_000)))
+                    });
+                    let mut acq = scheduler.acquire_tcp(key.clone(), reuse, deadline, queue);
+                    if balanced {
+                        let mut recovery_peers = RecoveryPeers::default();
+                        if let Some((conn, _)) = checked_out.first() {
+                            recovery_peers.record(conn);
+                        }
+                        acq.balance = Some(Balance {
+                            recovery_peers,
+                            family: family_for(family_idx),
+                            tried: TriedMembers::default(),
+                        });
+                    } else if let Some(slot) = member_slot
+                        && !active_members[o_idx].is_empty()
+                    {
+                        let m =
+                            active_members[o_idx][usize::from(slot) % active_members[o_idx].len()];
+                        acq.member = Some(PoolMember::from(&m));
+                    }
+                    match poll_once(&mut acq) {
+                        Poll::Pending => {
+                            if waiters.len() < 12 {
+                                waiters.push((acq, key));
+                            }
+                        }
+                        Poll::Ready(Ok(Acquired::Dial(res))) => {
+                            if let (Some(recovery_id), Some(member)) = (res.recovery, res.member) {
+                                recoveries.push(Recovery {
+                                    key: key.clone(),
+                                    member,
+                                    id: recovery_id,
+                                });
+                            }
+                            reservations.push((res, key));
+                        }
+                        Poll::Ready(Ok(Acquired::Reuse(lease))) => {
+                            let (conn, owner) = lease.into_attached();
+                            checked_out.push(adopt_checked_out(&pool, conn, owner));
+                        }
+                        Poll::Ready(Ok(Acquired::Stream(conn, owner))) => {
+                            checked_out.push(adopt_checked_out(&pool, conn, owner));
+                        }
+                        Poll::Ready(Err(_)) => {}
+                    }
+                }
+                FuzzNativeOp::PollWaiter { idx } => {
+                    if !waiters.is_empty() {
+                        let i = usize::from(idx) % waiters.len();
+                        let key = waiters[i].1.clone();
+                        match poll_once(&mut waiters[i].0) {
+                            Poll::Pending => {}
+                            Poll::Ready(res) => {
+                                drop(waiters.swap_remove(i));
+                                match res {
+                                    Ok(Acquired::Dial(r)) => {
+                                        if let (Some(recovery_id), Some(member)) =
+                                            (r.recovery, r.member)
+                                        {
+                                            recoveries.push(Recovery {
+                                                key: key.clone(),
+                                                member,
+                                                id: recovery_id,
+                                            });
+                                        }
+                                        reservations.push((r, key));
+                                    }
+                                    Ok(Acquired::Reuse(lease)) => {
+                                        let (conn, owner) = lease.into_attached();
+                                        checked_out.push(adopt_checked_out(&pool, conn, owner));
+                                    }
+                                    Ok(Acquired::Stream(conn, owner)) => {
+                                        checked_out.push(adopt_checked_out(&pool, conn, owner));
+                                    }
+                                    Err(_) => {}
+                                }
+                            }
+                        }
+                    }
+                }
+                FuzzNativeOp::DropWaiter { idx } => {
+                    if !waiters.is_empty() {
+                        let i = usize::from(idx) % waiters.len();
+                        drop(waiters.swap_remove(i));
+                    }
+                }
+                FuzzNativeOp::StartAndAttach {
+                    res_idx,
+                    is_h2,
+                    reusable,
+                    commit_h1,
+                    wrong_addr,
+                } => {
+                    if !reservations.is_empty() {
+                        let i = usize::from(res_idx) % reservations.len();
+                        let (res, key) = reservations.swap_remove(i);
+                        let member = res.member;
+                        let Ok(cand) = res.start() else {
+                            continue;
+                        };
+                        let completion = cand.completion();
+                        let phys_id = cand.physical_id();
+                        let group = cand.group();
+                        completions.push(completion);
+                        if commit_h1 {
+                            cand.commit_h1();
+                        }
+                        let created = fuzz_now();
+                        let built = if is_h2 && !commit_h1 {
+                            make_h2_conn(created)
+                        } else {
+                            make_h1_conn(created)
+                        };
+                        let Some((mut conn, driver)) = built else {
+                            continue;
+                        };
+                        let fallback_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443);
+                        let mismatch_addr =
+                            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 99)), 443);
+                        conn.remote_addr = Some(if wrong_addr {
+                            mismatch_addr
+                        } else {
+                            member.map_or(fallback_addr, |m| m.address)
+                        });
+                        conn.task_group = Some(group);
+                        if !cand.attach(&mut conn) {
+                            drop(conn);
+                            let mut d = driver;
+                            d.close();
+                            continue;
+                        }
+                        drivers.push(driver);
+                        if conn.is_h2_or_h3() {
+                            let tracker = pool.track_exchanges(&key, &mut conn, reusable);
+                            if let Some(first_permit) = conn.take_active_stream_permit() {
+                                stream_permits.push(first_permit);
+                            }
+                            exchange_trackers.push(Box::pin(tracker));
+                            pool.checkin(key.clone(), conn);
+                            scheduler.finish_negotiation(&key, phys_id, member, None);
+                            poll_trackers(&mut exchange_trackers);
+                        } else {
+                            let mut effects = Effects::default();
+                            let h1_key = key.h1_reuse_key().map_or(key.clone(), |k| k.into_owned());
+                            scheduler.attach_h1(phys_id, &h1_key, &mut effects);
+                            effects.run();
+                            scheduler.finish_negotiation(&key, phys_id, member, conn.remote_addr);
+                            checked_out.push(adopt_checked_out(&pool, conn, h1_key));
+                        }
+                    }
+                }
+                FuzzNativeOp::DropReservation { idx } => {
+                    if !reservations.is_empty() {
+                        let i = usize::from(idx) % reservations.len();
+                        drop(reservations.swap_remove(i));
+                    }
+                }
+                FuzzNativeOp::CheckoutCache {
+                    origin_idx,
+                    hint_idx,
+                    h1_fallback,
+                } => {
+                    let key = native_key(origin_idx, hint_idx);
+                    let got = if h1_fallback {
+                        let auto = native_key(origin_idx, 0);
+                        pool.checkout_tcp(&key, TcpReuse::Http1Fallback(&auto))
+                    } else {
+                        pool.checkout(&key)
+                    };
+                    if let Some(conn) = got {
+                        let owner = conn.key.clone().unwrap_or(key);
+                        checked_out.push((conn, owner));
+                    }
+                }
+                FuzzNativeOp::CheckinOrDropConn { idx, action } => {
+                    if !checked_out.is_empty() {
+                        let i = usize::from(idx) % checked_out.len();
+                        match action % 4 {
+                            0 => {
+                                let (conn, key) = checked_out.swap_remove(i);
+                                if conn.is_h1() {
+                                    pool.checkin(key, conn);
+                                } else {
+                                    drop(conn);
+                                }
+                            }
+                            1 => {
+                                let (mut conn, _) = checked_out.swap_remove(i);
+                                conn.detach_h1_for_upgrade();
+                                drop(conn);
+                            }
+                            2 => {
+                                checked_out[i].0.retire_multiplex_transport();
+                            }
+                            _ => {
+                                drop(checked_out.swap_remove(i));
+                            }
+                        }
+                        poll_trackers(&mut exchange_trackers);
+                    }
+                }
+                FuzzNativeOp::DropStreamPermit { idx } => {
+                    if !stream_permits.is_empty() {
+                        let i = usize::from(idx) % stream_permits.len();
+                        drop(stream_permits.swap_remove(i));
+                        poll_trackers(&mut exchange_trackers);
+                    }
+                }
+                FuzzNativeOp::ReportFailure {
+                    origin_idx,
+                    hint_idx,
+                    target_idx,
+                    by_candidate,
+                    identity_failure,
+                } => {
+                    let o_idx = usize::from(origin_idx) % NATIVE_ORIGINS.len();
+                    let key = native_key(origin_idx, hint_idx);
+                    let cause = if identity_failure {
+                        Failure::Identity
+                    } else {
+                        Failure::Transport
+                    };
+                    if by_candidate && !completions.is_empty() {
+                        let i = usize::from(target_idx) % completions.len();
+                        let id = completions[i].id;
+                        scheduler.failed(&key, FailureSource::Candidate(id), Some(id), cause);
+                    } else if !active_members[o_idx].is_empty() {
+                        let i = usize::from(target_idx) % active_members[o_idx].len();
+                        let member = PoolMember::from(&active_members[o_idx][i]);
+                        let owner = recoveries
+                            .iter()
+                            .find(|r| r.member == member && r.key == key)
+                            .map(|r| r.id);
+                        scheduler.failed(&key, FailureSource::Member(member), owner, cause);
+                    }
+                    poll_trackers(&mut exchange_trackers);
+                }
+                FuzzNativeOp::FinishRecovery { idx, won } => {
+                    if !recoveries.is_empty() {
+                        let i = usize::from(idx) % recoveries.len();
+                        let rec = recoveries.swap_remove(i);
+                        let winner = won.then_some(rec.member);
+                        scheduler.finish_recovery(&rec, winner);
+                    }
+                }
+                FuzzNativeOp::FinishNegotiation {
+                    origin_idx,
+                    hint_idx,
+                    comp_idx,
+                    h1_peer,
+                } => {
+                    if !completions.is_empty() {
+                        let key = native_key(origin_idx, hint_idx);
+                        let i = usize::from(comp_idx) % completions.len();
+                        let id = completions[i].id;
+                        let peer = h1_peer
+                            .then_some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443));
+                        scheduler.finish_negotiation(&key, id, None, peer);
+                    }
+                }
+                FuzzNativeOp::CloseDriver { idx } => {
+                    if !drivers.is_empty() {
+                        let i = usize::from(idx) % drivers.len();
+                        drivers[i].close();
+                    }
+                }
+                FuzzNativeOp::IoDisposed { idx } => {
+                    if !completions.is_empty() {
+                        let i = usize::from(idx) % completions.len();
+                        completions[i].io_disposed();
+                    }
+                }
+                FuzzNativeOp::TasksDisposed { idx } => {
+                    if !completions.is_empty() {
+                        let i = usize::from(idx) % completions.len();
+                        let mut fut = Box::pin(completions[i].tasks_disposed());
+                        let _ = fut.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+                    }
+                }
+                FuzzNativeOp::RetireActive { idx } => {
+                    if !completions.is_empty() {
+                        let i = usize::from(idx) % completions.len();
+                        scheduler.retire(completions[i].id);
+                        poll_trackers(&mut exchange_trackers);
+                    }
+                }
+                FuzzNativeOp::AdvanceAndReap { advance_ms } => {
+                    advance_clock(Duration::from_millis(advance_ms.min(60_000)));
+                    let now = fuzz_now();
+                    let mut retired = Vec::new();
+                    {
+                        let mut guard = pool.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        ConnectionPool::prune_expired(&mut guard, &pool.counters, &mut retired);
+                    }
+                    for entry in retired {
+                        entry.dispose();
+                    }
+                    scheduler.expire(now);
+                    scheduler.expire_waiters(now);
+                    poll_trackers(&mut exchange_trackers);
+                }
+                FuzzNativeOp::TakeSpareAndOfferH1 {
+                    origin_idx,
+                    hint_idx,
+                } => {
+                    let key = native_key(origin_idx, hint_idx);
+                    let mut retired = Vec::new();
+                    let mut effects = Effects::default();
+                    let spare = {
+                        let mut guard = pool.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        ConnectionPool::offer_cached_h1(
+                            &mut guard,
+                            &key,
+                            &mut retired,
+                            &mut effects,
+                        );
+                        ConnectionPool::take_spare(&mut guard, &key, SpareDemand::Queued)
+                    };
+                    effects.run();
+                    for entry in retired {
+                        entry.dispose();
+                    }
+                    if let Some(entry) = spare {
+                        entry.dispose();
+                    }
+                    let (_, _, origin) = native_origin(origin_idx);
+                    let _ = pool.discovery_activity()(&origin, fuzz_now());
+                }
+                FuzzNativeOp::WaitForDiscovery {
+                    origin_idx,
+                    deadline_ms,
+                } => {
+                    let key = native_key(origin_idx, 0);
+                    let deadline = deadline_ms.and_then(|ms| {
+                        fuzz_now().checked_add(Duration::from_millis(ms.min(30_000)))
+                    });
+                    if let Ok(guard) = pool.wait_for_discovery(key, deadline)
+                        && discovery_guards.len() < 12
+                    {
+                        discovery_guards.push(Box::new(guard));
+                    }
+                }
+                FuzzNativeOp::DropDiscovery { idx } => {
+                    if !discovery_guards.is_empty() {
+                        let i = usize::from(idx) % discovery_guards.len();
+                        drop(discovery_guards.swap_remove(i));
+                    }
+                }
+                FuzzNativeOp::DialOrderProbe {
+                    origin_idx,
+                    hint_idx,
+                    family_idx,
+                    fresh,
+                } => {
+                    let o_idx = usize::from(origin_idx) % NATIVE_ORIGINS.len();
+                    if let Some(first) = active_members[o_idx].first() {
+                        let key = native_key(origin_idx, hint_idx);
+                        let balance = Balance {
+                            recovery_peers: RecoveryPeers::default(),
+                            family: family_for(family_idx),
+                            tried: TriedMembers::default(),
+                        };
+                        let candidates = if fresh {
+                            Candidates::Fresh
+                        } else {
+                            Candidates::All
+                        };
+                        let mut state = scheduler.lock_state();
+                        let (order, _warm) = state.dial_order(
+                            &key,
+                            PoolMember::from(first),
+                            candidates,
+                            Some(&balance),
+                            |_| true,
+                        );
+                        assert!(!order.is_empty(), "dial_order must always lead with first");
+                        assert_eq!(order[0], PoolMember::from(first));
+                    }
+                }
+                FuzzNativeOp::SnapshotInventory => {
+                    assert_native_invariants(&pool, max_conn_raw, max_waiters);
+                }
+            }
+
+            assert_invariants(&scheduler, max_conn_raw, max_waiters);
+        }
+
+        // Teardown: drop all waiters, discovery tickets, permits, checked-out conns,
+        // reservations, close mock drivers, prune cache, close scheduler, and complete
+        // all disposals.
+        waiters.clear();
+        discovery_guards.clear();
+        reservations.clear();
+        stream_permits.clear();
+        checked_out.clear();
+        recoveries.clear();
+        for driver in &mut drivers {
+            driver.close();
+        }
+        advance_clock(Duration::from_secs(120));
+        let mut retired = Vec::new();
+        {
+            let mut guard = pool.inner.lock().unwrap_or_else(|e| e.into_inner());
+            ConnectionPool::prune_expired(&mut guard, &pool.counters, &mut retired);
+        }
+        for entry in retired {
+            entry.dispose();
+        }
+        scheduler.close();
+        poll_trackers(&mut exchange_trackers);
+        exchange_trackers.clear();
+        for completion in &completions {
+            finish_completion(completion);
+        }
+
+        let state = scheduler.0.lock().unwrap_or_else(|e| e.into_inner());
+        let total_charged: usize = state.counts.values().map(|usage| usage.total).sum();
+        assert_eq!(
+            total_charged, 0,
+            "native scheduler leaked {total_charged} charged slots after teardown"
+        );
+        assert!(
+            state.physical.is_empty(),
+            "native scheduler retained {} physical records after teardown",
+            state.physical.len()
+        );
+        assert!(
+            state.waiters.is_empty(),
+            "native scheduler retained {} waiters after teardown",
+            state.waiters.len()
+        );
+        assert!(
+            state.discovery.is_empty(),
+            "native scheduler retained {} discovery tickets after teardown",
+            state.discovery.len()
+        );
+        assert!(
+            state.cached.is_empty(),
+            "native scheduler retained {} cached keys after teardown",
+            state.cached.len()
+        );
+        drop(state);
+
+        let inner = pool.inner.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            inner.active.is_empty(),
+            "native pool leaked active counts after teardown: {:?}",
+            inner.active
+        );
+        assert!(
+            inner.san_index.is_empty(),
+            "native pool leaked san_index entries after teardown"
+        );
+        drop(inner);
+
+        let stats = pool.snapshot();
+        assert_eq!(stats.connections, 0);
+        assert_eq!(stats.reusable_connections, 0);
+        assert_eq!(stats.in_flight_requests, 0);
+        assert_eq!(stats.waiters, 0);
     }
 }
 
