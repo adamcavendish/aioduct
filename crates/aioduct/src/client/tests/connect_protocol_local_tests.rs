@@ -46,7 +46,7 @@ mod compio_tests {
 
             let io = CompioIo::new(client_tcp);
             let engine = make_local_engine();
-            let result = engine.connect_h1_local(io).await;
+            let result = engine.connect_h1(io).await;
             assert!(result.is_ok());
             let pooled = result.unwrap();
             assert!(matches!(pooled.conn, crate::pool::HttpConnection::H1(_)));
@@ -87,7 +87,7 @@ mod compio_tests {
 
             let io = CompioIo::new(client_tcp);
             let engine = make_local_engine();
-            let result = engine.connect_h2_prior_knowledge_local(io).await;
+            let result = engine.connect_h2_prior_knowledge(io).await;
             assert!(result.is_ok());
             let pooled = result.unwrap();
             assert!(matches!(pooled.conn, crate::pool::HttpConnection::H2(_)));
@@ -123,7 +123,7 @@ mod compio_tests {
 
             let io = CompioIo::new(client_tcp);
             let engine = make_local_engine();
-            let result = engine.connect_plaintext_local_with_hint(io, false).await;
+            let result = engine.connect_plaintext_with_hint(io, false).await;
             assert!(result.is_ok());
             let pooled = result.unwrap();
             assert!(matches!(pooled.conn, crate::pool::HttpConnection::H1(_)));
@@ -164,7 +164,7 @@ mod compio_tests {
 
             let io = CompioIo::new(client_tcp);
             let engine = make_local_engine();
-            let result = engine.connect_plaintext_local_with_hint(io, true).await;
+            let result = engine.connect_plaintext_with_hint(io, true).await;
             assert!(result.is_ok());
             let pooled = result.unwrap();
             assert!(matches!(pooled.conn, crate::pool::HttpConnection::H2(_)));
@@ -205,8 +205,8 @@ mod compio_tests {
 
             let io = CompioIo::new(client_tcp);
             let engine = make_h2_local_engine();
-            // http2_prior_knowledge is true, so connect_plaintext_local uses h2
-            let result = engine.connect_plaintext_local_with_hint(io, true).await;
+            // http2_prior_knowledge is true, so connect_plaintext_with_hint uses h2
+            let result = engine.connect_plaintext_with_hint(io, true).await;
             assert!(result.is_ok());
             let pooled = result.unwrap();
             assert!(matches!(pooled.conn, crate::pool::HttpConnection::H2(_)));
@@ -230,7 +230,7 @@ mod compio_tests {
 
             let io = CompioIo::new(client_tcp);
             let engine = make_local_engine();
-            let result = engine.connect_h1_local(io).await;
+            let result = engine.connect_h1(io).await;
             // h1 handshake does not require server response — it just creates the sender
             assert!(result.is_ok());
         });
@@ -256,7 +256,7 @@ mod compio_tests {
 
             let io = CompioIo::new(client_tcp);
             let engine = make_local_engine();
-            let result = engine.connect_h2_prior_knowledge_local(io).await;
+            let result = engine.connect_h2_prior_knowledge(io).await;
             match result {
                 Ok(pooled) => {
                     // Handshake "succeeded" but the connection is dead.
@@ -298,7 +298,7 @@ mod compio_tests {
             )
             .await
             .unwrap();
-            let result = engine.connect_tls_local(stream, "example.com").await;
+            let result = engine.connect_tls(stream, "example.com").await;
             // TLS handshake should fail on a non-TLS stream
             assert!(result.is_err());
 

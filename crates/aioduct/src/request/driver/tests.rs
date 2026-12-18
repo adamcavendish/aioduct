@@ -4,9 +4,9 @@ use std::io;
 use std::net::SocketAddr;
 use std::ops::ControlFlow;
 use std::pin::{Pin, pin};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, Wake, Waker};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -1147,36 +1147,6 @@ where
     }
 }
 
-struct FlagWaker(AtomicBool);
-
-impl Wake for FlagWaker {
-    fn wake(self: Arc<Self>) {
-        self.0.store(true, Ordering::Release);
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.0.store(true, Ordering::Release);
-    }
-}
-
-fn drive_until_stalled<F: Future>(rt: &FakeHandle, mut fut: Pin<&mut F>) -> Poll<F::Output> {
-    let flag = Arc::new(FlagWaker(AtomicBool::new(true)));
-    let waker = Waker::from(flag.clone());
-    let mut cx = Context::from_waker(&waker);
-    for _ in 0..32 {
-        if flag.0.swap(false, Ordering::AcqRel)
-            && let Poll::Ready(output) = fut.as_mut().poll(&mut cx)
-        {
-            return Poll::Ready(output);
-        }
-        rt.run_until_stalled();
-        if !flag.0.load(Ordering::Acquire) {
-            return Poll::Pending;
-        }
-    }
-    panic!("future exceeded 32 wakeups without stalling or completing");
-}
-
 #[test]
 fn unified_request_driver_preserves_send_and_accepts_local_modes() {
     fn assert_send<F: Future + Send>(_fut: F) {}
@@ -1316,10 +1286,10 @@ fn send_inner_without_retry_applies_virtual_timeout_and_wraps_url_in_both_modes(
                     .timeout(Duration::from_millis(50))
                     .send_inner(None)
             );
-            assert!(drive_until_stalled(rt, fut.as_mut()).is_pending());
+            assert!(rt.poll_until_stalled(fut.as_mut()).is_pending());
             assert_eq!(*h.dials.lock().unwrap(), vec![forced]);
             rt.advance(Duration::from_millis(50));
-            let Poll::Ready(Err(err)) = drive_until_stalled(rt, fut.as_mut()) else {
+            let Poll::Ready(Err(err)) = rt.poll_until_stalled(fut.as_mut()) else {
                 panic!("expected timeout error");
             };
             err
@@ -1376,15 +1346,15 @@ fn send_inner_with_retry_advances_part_attempt_and_backoff_in_both_modes() {
                     .send_inner(Some(&mut part_attempt))
             );
             // Attempt 1 fails immediately -> schedules backoff 1.
-            assert!(drive_until_stalled(rt, fut.as_mut()).is_pending());
+            assert!(rt.poll_until_stalled(fut.as_mut()).is_pending());
             assert_eq!(h.dials.lock().unwrap().len(), 1);
             // Backoff 1 expires -> attempt 2 fails -> schedules backoff 2.
             assert_eq!(rt.advance_to_next_timer(), Some(BACKOFF));
-            assert!(drive_until_stalled(rt, fut.as_mut()).is_pending());
+            assert!(rt.poll_until_stalled(fut.as_mut()).is_pending());
             assert_eq!(h.dials.lock().unwrap().len(), 2);
             // Backoff 2 expires -> attempt 3 exhausts retries.
             assert_eq!(rt.advance_to_next_timer(), Some(BACKOFF));
-            let Poll::Ready(Err(err)) = drive_until_stalled(rt, fut.as_mut()) else {
+            let Poll::Ready(Err(err)) = rt.poll_until_stalled(fut.as_mut()) else {
                 panic!("expected exhausted retry error");
             };
             err
@@ -1443,10 +1413,10 @@ fn send_inner_with_retry_advances_part_attempt_and_backoff_in_both_modes() {
                     .retry(retry)
                     .send_inner(Some(&mut resumed_attempt))
             );
-            assert!(drive_until_stalled(rt, fut.as_mut()).is_pending());
+            assert!(rt.poll_until_stalled(fut.as_mut()).is_pending());
             assert_eq!(h.dials.lock().unwrap().len(), 1);
             assert_eq!(rt.advance_to_next_timer(), Some(BACKOFF));
-            let Poll::Ready(Err(err)) = drive_until_stalled(rt, fut.as_mut()) else {
+            let Poll::Ready(Err(err)) = rt.poll_until_stalled(fut.as_mut()) else {
                 panic!("expected exhausted resumed retry error");
             };
             err
@@ -1762,7 +1732,7 @@ fn send_inner_drop_mid_backoff_and_mid_dispatch_preserve_cancellation_order_in_b
                     .retry(retry)
                     .send_inner(None)
             );
-            assert!(drive_until_stalled(rt, fut.as_mut()).is_pending());
+            assert!(rt.poll_until_stalled(fut.as_mut()).is_pending());
             assert_eq!(h.dials.lock().unwrap().len(), 1);
             assert_eq!(rt.pending_timers(), 1);
         }
@@ -1801,7 +1771,7 @@ fn send_inner_drop_mid_backoff_and_mid_dispatch_preserve_cancellation_order_in_b
                     .force_addr(forced)
                     .send_inner(None)
             );
-            assert!(drive_until_stalled(rt, fut.as_mut()).is_pending());
+            assert!(rt.poll_until_stalled(fut.as_mut()).is_pending());
             assert_eq!(*h.dials.lock().unwrap(), vec![forced]);
         }
         rt.run_until_stalled();

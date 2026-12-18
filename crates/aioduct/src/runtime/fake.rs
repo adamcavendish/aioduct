@@ -33,7 +33,7 @@ const MAX_STALLED_POLLS: usize = 10_000;
 const MAX_STALLED_POLLS: usize = 256;
 
 /// Upper bound on root/timer advancement iterations inside
-/// [`FakeHandle::block_on`].
+/// [`FakeHandle::block_on`] and [`FakeHandle::poll_until_stalled`].
 #[cfg(not(miri))]
 const MAX_BLOCK_ON_STEPS: usize = 10_000;
 #[cfg(miri)]
@@ -553,6 +553,40 @@ impl FakeHandle {
         self.ctx.tasks.borrow().len()
     }
 
+    /// Poll `future` and run spawned tasks until `future` completes or stalls
+    /// without advancing virtual time.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `future` self-wakes more than [`MAX_BLOCK_ON_STEPS`] times
+    /// without completing or stalling.
+    pub(crate) fn poll_until_stalled<F: Future>(&self, mut future: Pin<&mut F>) -> Poll<F::Output> {
+        let root_ready = Arc::new(AtomicBool::new(true));
+        let root_waker = Waker::from(Arc::new(RootWaker(Arc::clone(&root_ready))));
+        let mut cx = Context::from_waker(&root_waker);
+
+        for _ in 0..MAX_BLOCK_ON_STEPS {
+            if root_ready.swap(false, Ordering::AcqRel)
+                && let Poll::Ready(output) = future.as_mut().poll(&mut cx)
+            {
+                return Poll::Ready(output);
+            }
+
+            self.ctx.run_until_stalled();
+
+            if !root_ready.load(Ordering::Acquire) {
+                return Poll::Pending;
+            }
+        }
+
+        panic!(
+            "FakeHandle::poll_until_stalled exceeded {MAX_BLOCK_ON_STEPS} steps \
+             (possible infinite self-wake loop; pending tasks: {}, pending timers: {})",
+            self.pending_tasks(),
+            self.pending_timers(),
+        );
+    }
+
     /// Drive `future` to completion on the current thread's deterministic
     /// executor, auto-advancing virtual time to the next pending timer whenever
     /// all tasks stall.
@@ -1029,6 +1063,39 @@ mod tests {
                 cx.waker().wake_by_ref();
                 Poll::Pending::<()>
             }));
+        });
+    }
+
+    #[test]
+    fn poll_until_stalled_stalls_without_advancing_time_and_resumes_on_wake() {
+        FakeRuntime::enter(|rt| {
+            let (tx, rx) = futures_channel::oneshot::channel::<u32>();
+            FakeRuntime::spawn_send(async move {
+                FakeRuntime::sleep(Duration::from_millis(25)).await;
+                let _ = tx.send(42);
+            });
+            let mut fut = pin!(rx);
+
+            assert!(rt.poll_until_stalled(fut.as_mut()).is_pending());
+            assert_eq!(rt.elapsed(), Duration::ZERO);
+            assert_eq!(rt.pending_timers(), 1);
+
+            rt.advance(Duration::from_millis(25));
+            assert_eq!(rt.poll_until_stalled(fut.as_mut()), Poll::Ready(Ok(42)));
+            assert_eq!(rt.pending_timers(), 0);
+            assert_eq!(rt.pending_tasks(), 0);
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "FakeHandle::poll_until_stalled exceeded")]
+    fn poll_until_stalled_guards_against_infinite_self_wake_loop() {
+        FakeRuntime::enter(|rt| {
+            let mut fut = pin!(poll_fn(|cx| {
+                cx.waker().wake_by_ref();
+                Poll::Pending::<()>
+            }));
+            let _ = rt.poll_until_stalled(fut.as_mut());
         });
     }
 

@@ -1,27 +1,35 @@
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use hyper::client::conn::http1;
+use bytes::Bytes;
+use http_body::Body;
+use hyper::client::conn::{http1, http2};
+use hyper::rt::bounds::Http2ClientConnExec;
 use hyper::rt::{Read, Write};
 
 use crate::body::{BoxBodyLocal, BoxBodySend};
 use crate::error::AioductError;
-use crate::mode::ExecutionMode;
+use crate::http2::Http2Config;
+use crate::mode::{ExecutionMode, LocalMode, SendMode};
 #[cfg(feature = "rustls")]
 use crate::observer::ConnectionEstablishmentPhase;
 use crate::observer::transport::{ObservedIo, TransportObservation};
 use crate::observer::{ConnectionObservationOwner, Observer};
-use crate::pool::{PooledConnection, ProtocolHint};
-use crate::runtime::executor::{completion_executor, poll_executor};
-use crate::runtime::task_group::TaskGroup;
-use crate::runtime::{ConnectorLocal, ConnectorSend, RuntimeLocal, RuntimePoll};
+use crate::pool::connection::ConnectionMetrics;
+use crate::pool::{H2Body, PooledConnection, ProtocolHint};
+use crate::runtime::executor::{
+    CompletionExecutor, PollExecutor, completion_executor, poll_executor,
+};
+use crate::runtime::task_group::{GroupExecutor, H2DriverGuard, TaskGroup};
+use crate::runtime::{RuntimeCompletion, RuntimeLocal, RuntimePoll};
 #[cfg(feature = "rustls")]
-use crate::tls::{RustlsConnector, TlsConnect, TlsConnectLocal, TlsStream};
+use crate::tls::{RustlsConnector, TlsStream};
 use crate::upgrade::LocalH1Handoff;
 
+use super::super::HttpEngine;
 use super::super::connection_lifecycle::observe_h2_closed;
-use super::super::h2_peer_settings::{H2PeerSettingsRequirement, observe_h2_frames};
-use super::super::{HttpEngine, HttpEngineLocal, HttpEngineSend};
+use super::super::h2_peer_settings::{H2PeerIo, H2PeerSettingsRequirement, observe_h2_frames};
 use super::configure_h2_builder;
 #[cfg(not(feature = "rustls"))]
 use super::tls_feature_missing_error;
@@ -89,6 +97,407 @@ fn tls_feature_missing_observed(observation: Option<&ConnectionObservationOwner>
     fail_establishment(observation, tls_feature_missing_error())
 }
 
+fn mark_h1_established<B>(
+    pooled: &mut PooledConnection<B>,
+    transport: Option<&TransportObservation>,
+) {
+    pooled.observe_established();
+    if let Some(transport) = transport {
+        transport.established();
+    }
+}
+
+async fn drive_h2_connection<S, B, E>(
+    conn: http2::Connection<H2PeerIo<S>, H2Body<B>, GroupExecutor<E>>,
+    exit: H2DriverGuard,
+    metrics: Arc<ConnectionMetrics>,
+) where
+    S: Read + Write + Unpin + 'static,
+    B: Body<Data = Bytes, Error = AioductError> + Unpin + 'static,
+    E: Clone + Unpin + 'static,
+    GroupExecutor<E>: Http2ClientConnExec<H2Body<B>, H2PeerIo<S>>,
+{
+    let error = conn.await.err().map(AioductError::from);
+    observe_h2_closed(exit, &metrics, error);
+}
+
+/// Private synchronous mode operations used inside the shared H1/H2 handshake
+/// futures so internal protocol helpers never stack nested RPITIT layers.
+trait ProtocolDriverOps<R: RuntimeCompletion, S>: ExecutionMode
+where
+    S: Read + Write + Unpin + 'static,
+{
+    type H2Executor: Clone + Unpin + 'static;
+
+    fn h2_executor() -> Self::H2Executor;
+
+    fn spawn_h1(
+        pooled: &mut PooledConnection<Self::BoxBody>,
+        conn: http1::Connection<S, Self::BoxBody>,
+        transport: Option<TransportObservation>,
+        group: &TaskGroup,
+    );
+
+    fn spawn_h2(
+        conn: http2::Connection<
+            H2PeerIo<S>,
+            H2Body<Self::BoxBody>,
+            GroupExecutor<Self::H2Executor>,
+        >,
+        exit: H2DriverGuard,
+        metrics: Arc<ConnectionMetrics>,
+        group: &TaskGroup,
+    ) where
+        GroupExecutor<Self::H2Executor>: Http2ClientConnExec<H2Body<Self::BoxBody>, H2PeerIo<S>>;
+}
+
+impl<R, S> ProtocolDriverOps<R, S> for SendMode
+where
+    R: RuntimePoll,
+    S: Read + Write + Send + Unpin + 'static,
+{
+    type H2Executor = PollExecutor<R>;
+
+    #[inline]
+    fn h2_executor() -> Self::H2Executor {
+        poll_executor::<R>()
+    }
+
+    fn spawn_h1(
+        pooled: &mut PooledConnection<BoxBodySend>,
+        conn: http1::Connection<S, BoxBodySend>,
+        transport: Option<TransportObservation>,
+        group: &TaskGroup,
+    ) {
+        mark_h1_established(pooled, transport.as_ref());
+        let driver = group.track(async move {
+            let error = conn.with_upgrades().await.err().map(AioductError::from);
+            if let Some(transport) = transport {
+                transport.driver_ended(error);
+            }
+        });
+        if let Some(driver) = driver {
+            R::spawn_send(driver);
+        }
+    }
+
+    fn spawn_h2(
+        conn: http2::Connection<H2PeerIo<S>, H2Body<BoxBodySend>, GroupExecutor<PollExecutor<R>>>,
+        exit: H2DriverGuard,
+        metrics: Arc<ConnectionMetrics>,
+        group: &TaskGroup,
+    ) {
+        if let Some(driver) = group.track(drive_h2_connection(conn, exit, metrics)) {
+            R::spawn_send(driver);
+        }
+    }
+}
+
+impl<R, S> ProtocolDriverOps<R, S> for LocalMode
+where
+    R: RuntimeLocal,
+    S: Read + Write + Unpin + 'static,
+{
+    type H2Executor = CompletionExecutor<R>;
+
+    #[inline]
+    fn h2_executor() -> Self::H2Executor {
+        completion_executor::<R>()
+    }
+
+    fn spawn_h1(
+        pooled: &mut PooledConnection<BoxBodyLocal>,
+        conn: http1::Connection<S, BoxBodyLocal>,
+        transport: Option<TransportObservation>,
+        group: &TaskGroup,
+    ) {
+        let handoff = LocalH1Handoff::default();
+        pooled.local_h1_handoff = Some(handoff.clone());
+        mark_h1_established(pooled, transport.as_ref());
+        let driver = group.track(async move {
+            match conn.without_shutdown().await {
+                Ok(parts) => {
+                    if let Some(transport) = transport {
+                        transport.driver_ended(None);
+                    }
+                    handoff.deliver(parts).await;
+                }
+                Err(error) => {
+                    if let Some(transport) = transport {
+                        transport.driver_ended(Some(AioductError::from(error)));
+                    }
+                }
+            }
+        });
+        if let Some(driver) = driver {
+            R::spawn_local(driver);
+        }
+    }
+
+    fn spawn_h2(
+        conn: http2::Connection<
+            H2PeerIo<S>,
+            H2Body<BoxBodyLocal>,
+            GroupExecutor<CompletionExecutor<R>>,
+        >,
+        exit: H2DriverGuard,
+        metrics: Arc<ConnectionMetrics>,
+        group: &TaskGroup,
+    ) {
+        if let Some(driver) = group.track(drive_h2_connection(conn, exit, metrics)) {
+            R::spawn_local(driver);
+        }
+    }
+}
+
+async fn handshake_h1_shared<R, M, S>(
+    stream: S,
+    observation: Option<ConnectionObservationOwner>,
+    transport: Option<TransportObservation>,
+    group: TaskGroup,
+) -> Result<PooledConnection<M::BoxBody>, AioductError>
+where
+    R: RuntimeCompletion,
+    S: Read + Write + Unpin + 'static,
+    M: ProtocolDriverOps<R, S>,
+{
+    let close_guard = group.close_on_drop();
+    let (sender, conn) = match http1::handshake(stream).await {
+        Ok(value) => value,
+        Err(error) => {
+            return Err(fail_group_establishment(&group, observation.as_ref(), error.into()).await);
+        }
+    };
+    let mut pooled = PooledConnection::new_h1_with_observation(sender, observation, R::now());
+    M::spawn_h1(&mut pooled, conn, transport, &group);
+    pooled.task_group = Some(group);
+    close_guard.disarm();
+    Ok(pooled)
+}
+
+async fn connect_h1_observed_shared<R, M, S>(
+    stream: S,
+    observation: Option<ConnectionObservationOwner>,
+    group: TaskGroup,
+) -> Result<PooledConnection<M::BoxBody>, AioductError>
+where
+    R: RuntimeCompletion,
+    S: Read + Write + Unpin + 'static,
+    M: ProtocolDriverOps<R, S> + ProtocolDriverOps<R, ObservedIo<S>>,
+{
+    if let Some(transport) = observation.as_ref().and_then(TransportObservation::new) {
+        let stream = ObservedIo::new(stream, transport.clone());
+        handshake_h1_shared::<R, M, ObservedIo<S>>(stream, observation, Some(transport), group)
+            .await
+    } else {
+        handshake_h1_shared::<R, M, S>(stream, observation, None, group).await
+    }
+}
+
+async fn handshake_h2_shared<R, M, S>(
+    http2: Option<&Http2Config>,
+    stream: S,
+    observation: Option<ConnectionObservationOwner>,
+    settings: H2PeerSettingsRequirement,
+    group: TaskGroup,
+) -> Result<PooledConnection<M::BoxBody>, AioductError>
+where
+    R: RuntimeCompletion,
+    S: Read + Write + Unpin + 'static,
+    M: ProtocolDriverOps<R, S>,
+    GroupExecutor<M::H2Executor>: Http2ClientConnExec<H2Body<M::BoxBody>, H2PeerIo<S>>,
+{
+    let close_guard = group.close_on_drop();
+    let builder = configure_h2_builder(group.executor(M::h2_executor()), http2);
+    let exit = group.register_h2_driver();
+    let (stream, confirmation) = observe_h2_frames(stream, http2, settings, exit.state());
+    let (sender, mut conn) = match builder.handshake(stream).await {
+        Ok(value) => value,
+        Err(error) => {
+            return Err(fail_group_establishment(&group, observation.as_ref(), error.into()).await);
+        }
+    };
+    if let Some(confirmation) = confirmation {
+        // Poll the driver locally until the policy-required SETTINGS preface
+        // arrives. No association or lifecycle is published before acceptance.
+        if let Err(error) = confirmation.accept_with_driver::<R, _>(&mut conn).await {
+            drop(conn);
+            return Err(fail_group_establishment(&group, observation.as_ref(), error).await);
+        }
+    }
+
+    let mut pooled = PooledConnection::new_h2_with_observation(sender, observation, R::now());
+    pooled.observe_established();
+    let metrics = Arc::clone(&pooled.metrics);
+    M::spawn_h2(conn, exit, metrics, &group);
+    pooled.task_group = Some(group);
+    close_guard.disarm();
+    Ok(pooled)
+}
+
+#[cfg(feature = "rustls")]
+async fn handshake_negotiated_protocol<R, M, T>(
+    http2: Option<&Http2Config>,
+    protocol: NegotiatedTlsProtocol,
+    stream: T,
+    observation: Option<ConnectionObservationOwner>,
+    group: TaskGroup,
+) -> Result<PooledConnection<M::BoxBody>, AioductError>
+where
+    R: RuntimeCompletion,
+    T: Read + Write + Unpin + 'static,
+    M: ProtocolDriverOps<R, T> + ProtocolDriverOps<R, ObservedIo<T>>,
+    GroupExecutor<<M as ProtocolDriverOps<R, T>>::H2Executor>:
+        Http2ClientConnExec<H2Body<M::BoxBody>, H2PeerIo<T>>,
+{
+    match protocol {
+        NegotiatedTlsProtocol::Http2 => {
+            handshake_h2_shared::<R, M, T>(
+                http2,
+                stream,
+                observation,
+                H2PeerSettingsRequirement::NotRequired,
+                group,
+            )
+            .await
+        }
+        NegotiatedTlsProtocol::Http1 => {
+            connect_h1_observed_shared::<R, M, T>(stream, observation, group).await
+        }
+    }
+}
+
+/// Mode-specific HTTP/1, HTTP/2, and TLS protocol establishment hooks for
+/// [`HttpEngine`].
+///
+/// Implemented for [`SendMode`] (`R: RuntimePoll`, `S: Send`) and
+/// [`LocalMode`] (`R: RuntimeLocal`, `!Send` streams allowed).
+pub(crate) trait ConnectProtocolMode<R: RuntimeCompletion, S>: ExecutionMode
+where
+    S: Read + Write + Unpin + 'static,
+{
+    #[cfg(feature = "rustls")]
+    const CAPTURE_PEER_CHAIN: bool;
+
+    fn handshake_h1_with_observation(
+        stream: S,
+        observation: Option<ConnectionObservationOwner>,
+        group: TaskGroup,
+    ) -> impl Future<Output = Result<PooledConnection<Self::BoxBody>, AioductError>>;
+
+    fn handshake_h2_with_observation(
+        http2: Option<&Http2Config>,
+        stream: S,
+        observation: Option<ConnectionObservationOwner>,
+        settings: H2PeerSettingsRequirement,
+        group: TaskGroup,
+    ) -> impl Future<Output = Result<PooledConnection<Self::BoxBody>, AioductError>>;
+
+    #[cfg(feature = "rustls")]
+    fn handshake_tls_stream(
+        http2: Option<&Http2Config>,
+        protocol: NegotiatedTlsProtocol,
+        tls_stream: TlsStream<S>,
+        observation: Option<ConnectionObservationOwner>,
+        group: TaskGroup,
+    ) -> impl Future<Output = Result<PooledConnection<Self::BoxBody>, AioductError>>;
+}
+
+impl<R, S> ConnectProtocolMode<R, S> for SendMode
+where
+    R: RuntimePoll,
+    S: Read + Write + Send + Unpin + 'static,
+{
+    #[cfg(feature = "rustls")]
+    const CAPTURE_PEER_CHAIN: bool = true;
+
+    #[inline]
+    fn handshake_h1_with_observation(
+        stream: S,
+        observation: Option<ConnectionObservationOwner>,
+        group: TaskGroup,
+    ) -> impl Future<Output = Result<PooledConnection<Self::BoxBody>, AioductError>> {
+        connect_h1_observed_shared::<R, Self, S>(stream, observation, group)
+    }
+
+    #[inline]
+    fn handshake_h2_with_observation(
+        http2: Option<&Http2Config>,
+        stream: S,
+        observation: Option<ConnectionObservationOwner>,
+        settings: H2PeerSettingsRequirement,
+        group: TaskGroup,
+    ) -> impl Future<Output = Result<PooledConnection<Self::BoxBody>, AioductError>> {
+        handshake_h2_shared::<R, Self, S>(http2, stream, observation, settings, group)
+    }
+
+    #[cfg(feature = "rustls")]
+    #[inline]
+    fn handshake_tls_stream(
+        http2: Option<&Http2Config>,
+        protocol: NegotiatedTlsProtocol,
+        tls_stream: TlsStream<S>,
+        observation: Option<ConnectionObservationOwner>,
+        group: TaskGroup,
+    ) -> impl Future<Output = Result<PooledConnection<Self::BoxBody>, AioductError>> {
+        handshake_negotiated_protocol::<R, Self, TlsStream<S>>(
+            http2,
+            protocol,
+            tls_stream,
+            observation,
+            group,
+        )
+    }
+}
+
+impl<R, S> ConnectProtocolMode<R, S> for LocalMode
+where
+    R: RuntimeLocal,
+    S: Read + Write + Unpin + 'static,
+{
+    // LocalMode does not perform HTTP/2 connection coalescing.
+    #[cfg(feature = "rustls")]
+    const CAPTURE_PEER_CHAIN: bool = false;
+
+    #[inline]
+    fn handshake_h1_with_observation(
+        stream: S,
+        observation: Option<ConnectionObservationOwner>,
+        group: TaskGroup,
+    ) -> impl Future<Output = Result<PooledConnection<Self::BoxBody>, AioductError>> {
+        connect_h1_observed_shared::<R, Self, S>(stream, observation, group)
+    }
+
+    #[inline]
+    fn handshake_h2_with_observation(
+        http2: Option<&Http2Config>,
+        stream: S,
+        observation: Option<ConnectionObservationOwner>,
+        settings: H2PeerSettingsRequirement,
+        group: TaskGroup,
+    ) -> impl Future<Output = Result<PooledConnection<Self::BoxBody>, AioductError>> {
+        handshake_h2_shared::<R, Self, S>(http2, stream, observation, settings, group)
+    }
+
+    #[cfg(feature = "rustls")]
+    #[inline]
+    fn handshake_tls_stream(
+        http2: Option<&Http2Config>,
+        protocol: NegotiatedTlsProtocol,
+        tls_stream: TlsStream<S>,
+        observation: Option<ConnectionObservationOwner>,
+        group: TaskGroup,
+    ) -> impl Future<Output = Result<PooledConnection<Self::BoxBody>, AioductError>> {
+        handshake_negotiated_protocol::<R, Self, TlsStream<S>>(
+            http2,
+            protocol,
+            tls_stream,
+            observation,
+            group,
+        )
+    }
+}
+
 impl<R, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O, M> {
     pub(in crate::client) fn begin_connection_observation(
         &self,
@@ -97,17 +506,16 @@ impl<R, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O, M> {
     }
 }
 
-// ── SendMode (RuntimePoll + ConnectorSend) ───────────────────────────────────
-
-impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
-    #[cfg(all(test, feature = "tokio"))]
+impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O, M> {
+    #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
     pub(in crate::client) async fn connect_plaintext_with_hint<S>(
         &self,
         stream: S,
         force_h2c: bool,
-    ) -> Result<PooledConnection<BoxBodySend>, AioductError>
+    ) -> Result<PooledConnection<M::BoxBody>, AioductError>
     where
-        S: Read + Write + Send + Unpin + 'static,
+        S: Read + Write + Unpin + 'static,
+        M: ConnectProtocolMode<R, S>,
     {
         self.connect_plaintext_with_hint_observed(
             stream,
@@ -118,19 +526,17 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
         .await
     }
 
-    #[cfg(any(
-        all(test, feature = "tokio"),
-        all(unix, any(feature = "tokio", feature = "smol"))
-    ))]
+    #[cfg(any(test, all(unix, any(feature = "tokio", feature = "smol"))))]
     pub(in crate::client) async fn connect_plaintext_with_hint_observed<S>(
         &self,
         stream: S,
         force_h2c: bool,
         observation: Option<ConnectionObservationOwner>,
         group: TaskGroup,
-    ) -> Result<PooledConnection<BoxBodySend>, AioductError>
+    ) -> Result<PooledConnection<M::BoxBody>, AioductError>
     where
-        S: Read + Write + Send + Unpin + 'static,
+        S: Read + Write + Unpin + 'static,
+        M: ConnectProtocolMode<R, S>,
     {
         if force_h2c {
             self.connect_h2_prior_knowledge_with_observation(stream, observation, group)
@@ -141,13 +547,14 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
         }
     }
 
-    #[cfg(all(test, feature = "tokio"))]
+    #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
     pub(crate) async fn connect_h1<S>(
         &self,
         stream: S,
-    ) -> Result<PooledConnection<BoxBodySend>, AioductError>
+    ) -> Result<PooledConnection<M::BoxBody>, AioductError>
     where
-        S: Read + Write + Send + Unpin + 'static,
+        S: Read + Write + Unpin + 'static,
+        M: ConnectProtocolMode<R, S>,
     {
         self.connect_h1_with_observation(
             stream,
@@ -157,69 +564,28 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
         .await
     }
 
-    pub(crate) async fn connect_h1_with_observation<S>(
+    #[inline]
+    pub(crate) fn connect_h1_with_observation<S>(
         &self,
         stream: S,
         observation: Option<ConnectionObservationOwner>,
         group: TaskGroup,
-    ) -> Result<PooledConnection<BoxBodySend>, AioductError>
+    ) -> impl Future<Output = Result<PooledConnection<M::BoxBody>, AioductError>>
     where
-        S: Read + Write + Send + Unpin + 'static,
+        S: Read + Write + Unpin + 'static,
+        M: ConnectProtocolMode<R, S>,
     {
-        if let Some(transport) = observation.as_ref().and_then(TransportObservation::new) {
-            let stream = ObservedIo::new(stream, transport.clone());
-            self.handshake_h1(stream, observation, Some(transport), group)
-                .await
-        } else {
-            self.handshake_h1(stream, observation, None, group).await
-        }
+        M::handshake_h1_with_observation(stream, observation, group)
     }
 
-    async fn handshake_h1<S>(
-        &self,
-        stream: S,
-        observation: Option<ConnectionObservationOwner>,
-        transport: Option<TransportObservation>,
-        group: TaskGroup,
-    ) -> Result<PooledConnection<BoxBodySend>, AioductError>
-    where
-        S: Read + Write + Send + Unpin + 'static,
-    {
-        let close_guard = group.close_on_drop();
-        let (sender, conn) = match http1::handshake(stream).await {
-            Ok(value) => value,
-            Err(error) => {
-                return Err(
-                    fail_group_establishment(&group, observation.as_ref(), error.into()).await,
-                );
-            }
-        };
-        let mut pooled = PooledConnection::new_h1_with_observation(sender, observation, R::now());
-        pooled.observe_established();
-        if let Some(transport) = &transport {
-            transport.established();
-        }
-        let driver = group.track(async move {
-            let error = conn.with_upgrades().await.err().map(AioductError::from);
-            if let Some(transport) = transport {
-                transport.driver_ended(error);
-            }
-        });
-        if let Some(driver) = driver {
-            R::spawn_send(driver);
-        }
-        pooled.task_group = Some(group);
-        close_guard.disarm();
-        Ok(pooled)
-    }
-
-    #[cfg(all(test, feature = "tokio"))]
+    #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
     pub(in crate::client) async fn connect_h2_prior_knowledge<S>(
         &self,
         stream: S,
-    ) -> Result<PooledConnection<BoxBodySend>, AioductError>
+    ) -> Result<PooledConnection<M::BoxBody>, AioductError>
     where
-        S: Read + Write + Send + Unpin + 'static,
+        S: Read + Write + Unpin + 'static,
+        M: ConnectProtocolMode<R, S>,
     {
         self.connect_h2_prior_knowledge_with_observation(
             stream,
@@ -229,14 +595,21 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
         .await
     }
 
-    pub(crate) async fn connect_h2_prior_knowledge_with_observation<S>(
+    #[cfg(any(
+        test,
+        all(feature = "__bench", feature = "tokio"),
+        all(unix, any(feature = "tokio", feature = "smol"))
+    ))]
+    #[inline]
+    pub(crate) fn connect_h2_prior_knowledge_with_observation<S>(
         &self,
         stream: S,
         observation: Option<ConnectionObservationOwner>,
         group: TaskGroup,
-    ) -> Result<PooledConnection<BoxBodySend>, AioductError>
+    ) -> impl Future<Output = Result<PooledConnection<M::BoxBody>, AioductError>>
     where
-        S: Read + Write + Send + Unpin + 'static,
+        S: Read + Write + Unpin + 'static,
+        M: ConnectProtocolMode<R, S>,
     {
         self.handshake_h2(
             stream,
@@ -244,67 +617,40 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
             H2PeerSettingsRequirement::NotRequired,
             group,
         )
-        .await
     }
 
-    pub(in crate::client) async fn handshake_h2<S>(
+    #[inline]
+    pub(in crate::client) fn handshake_h2<S>(
         &self,
         stream: S,
         observation: Option<ConnectionObservationOwner>,
         settings: H2PeerSettingsRequirement,
         group: TaskGroup,
-    ) -> Result<PooledConnection<BoxBodySend>, AioductError>
+    ) -> impl Future<Output = Result<PooledConnection<M::BoxBody>, AioductError>>
     where
-        S: Read + Write + Send + Unpin + 'static,
+        S: Read + Write + Unpin + 'static,
+        M: ConnectProtocolMode<R, S>,
     {
-        let close_guard = group.close_on_drop();
-        let builder = configure_h2_builder(
-            group.executor(poll_executor::<R>()),
+        M::handshake_h2_with_observation(
             self.core.http2.as_ref(),
-        );
-        let exit = group.register_h2_driver();
-        let (stream, confirmation) =
-            observe_h2_frames(stream, self.core.http2.as_ref(), settings, exit.state());
-        let (sender, mut conn) = match builder.handshake(stream).await {
-            Ok(value) => value,
-            Err(error) => {
-                return Err(
-                    fail_group_establishment(&group, observation.as_ref(), error.into()).await,
-                );
-            }
-        };
-        if let Some(confirmation) = confirmation {
-            // Poll the driver locally until the policy-required SETTINGS preface
-            // arrives. No association or lifecycle is published before acceptance.
-            if let Err(error) = confirmation.accept_with_driver::<R, _>(&mut conn).await {
-                drop(conn);
-                return Err(fail_group_establishment(&group, observation.as_ref(), error).await);
-            }
-        }
-
-        let mut pooled = PooledConnection::new_h2_with_observation(sender, observation, R::now());
-        pooled.observe_established();
-        let metrics = Arc::clone(&pooled.metrics);
-        let driver = group.track(async move {
-            let error = conn.await.err().map(AioductError::from);
-            observe_h2_closed(exit, &metrics, error);
-        });
-        if let Some(driver) = driver {
-            R::spawn_send(driver);
-        }
-        pooled.task_group = Some(group);
-        close_guard.disarm();
-        Ok(pooled)
+            stream,
+            observation,
+            settings,
+            group,
+        )
     }
 
-    pub(crate) async fn connect_h2_prior_knowledge_confirmed_with_observation<S>(
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn connect_h2_prior_knowledge_confirmed_with_observation<S>(
         &self,
         stream: S,
         observation: Option<ConnectionObservationOwner>,
         group: TaskGroup,
-    ) -> Result<PooledConnection<BoxBodySend>, AioductError>
+    ) -> impl Future<Output = Result<PooledConnection<M::BoxBody>, AioductError>>
     where
-        S: Read + Write + Send + Unpin + 'static,
+        S: Read + Write + Unpin + 'static,
+        M: ConnectProtocolMode<R, S>,
     {
         self.handshake_h2(
             stream,
@@ -312,17 +658,17 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
             H2PeerSettingsRequirement::Required,
             group,
         )
-        .await
     }
 
-    #[cfg(all(test, feature = "rustls", feature = "tokio"))]
+    #[cfg(all(test, feature = "rustls", any(feature = "tokio", feature = "compio")))]
     pub(in crate::client) async fn connect_tls<S>(
         &self,
         tcp_stream: S,
         host: &str,
-    ) -> Result<PooledConnection<BoxBodySend>, AioductError>
+    ) -> Result<PooledConnection<M::BoxBody>, AioductError>
     where
-        S: Read + Write + Send + Unpin + 'static,
+        S: Read + Write + Unpin + 'static,
+        M: ConnectProtocolMode<R, S>,
     {
         self.connect_tls_with_hint_observed_with_owner(
             tcp_stream,
@@ -344,9 +690,10 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
         observation: Option<ConnectionObservationOwner>,
         group: TaskGroup,
         on_tls_complete: F,
-    ) -> Result<PooledConnection<BoxBodySend>, AioductError>
+    ) -> Result<PooledConnection<M::BoxBody>, AioductError>
     where
-        S: Read + Write + Send + Unpin + 'static,
+        S: Read + Write + Unpin + 'static,
+        M: ConnectProtocolMode<R, S>,
         F: FnOnce(&TlsStream<S>, Duration),
     {
         if let Some(observation) = observation.as_ref() {
@@ -357,27 +704,29 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
         #[cfg(feature = "tracing")]
         tracing::trace!(host = host, "tls.handshake.start");
 
-        let tls_start = R::now();
         let tls_connector = prepare_tls_connector_observed(
             self.core.tls.as_deref(),
             protocol_hint,
             observation.as_ref(),
         )?;
 
-        let tls_stream =
-            <RustlsConnector as TlsConnect<S>>::connect(&tls_connector, host, tcp_stream)
-                .await
-                .map_err(|error| {
-                    #[cfg(feature = "tracing")]
-                    tracing::trace!(host = host, error = %error, "tls.handshake.error");
-                    fail_establishment(observation.as_ref(), AioductError::Tls(Box::new(error)))
-                })?;
+        let tls_start = R::now();
+        let tls_stream = tls_connector
+            .connect_stream(host, tcp_stream)
+            .await
+            .map_err(|error| {
+                #[cfg(feature = "tracing")]
+                tracing::trace!(host = host, error = %error, "tls.handshake.error");
+                fail_establishment(observation.as_ref(), AioductError::Tls(Box::new(error)))
+            })?;
 
         let tls_duration = R::now().saturating_duration_since(tls_start);
-        on_tls_complete(&tls_stream, tls_duration);
 
-        let peer_chain_capture =
-            peer_chain_capture_policy(self.core.connection_coalescing, self.core.tls.as_deref());
+        let peer_chain_capture = if M::CAPTURE_PEER_CHAIN {
+            peer_chain_capture_policy(self.core.connection_coalescing, self.core.tls.as_deref())
+        } else {
+            PeerChainCapture::Skip
+        };
         let completed = finish_tls_handshake_observed(
             &tls_stream,
             host,
@@ -386,22 +735,16 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
             peer_chain_capture,
             observation.as_ref(),
         )?;
+        on_tls_complete(&tls_stream, tls_duration);
 
-        let mut pooled = match completed.protocol {
-            NegotiatedTlsProtocol::Http2 => {
-                self.handshake_h2(
-                    tls_stream,
-                    observation,
-                    H2PeerSettingsRequirement::NotRequired,
-                    group,
-                )
-                .await?
-            }
-            NegotiatedTlsProtocol::Http1 => {
-                self.connect_h1_with_observation(tls_stream, observation, group)
-                    .await?
-            }
-        };
+        let mut pooled = M::handshake_tls_stream(
+            self.core.http2.as_ref(),
+            completed.protocol,
+            tls_stream,
+            observation,
+            group,
+        )
+        .await?;
         attach_tls_metadata(&mut pooled, completed);
         Ok(pooled)
     }
@@ -415,335 +758,10 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
         observation: Option<ConnectionObservationOwner>,
         _group: TaskGroup,
         _on_tls_complete: F,
-    ) -> Result<PooledConnection<BoxBodySend>, AioductError>
-    where
-        S: Read + Write + Send + Unpin + 'static,
-        F: FnOnce(&(), Duration),
-    {
-        Err(tls_feature_missing_observed(observation.as_ref()))
-    }
-}
-
-// ── LocalMode (RuntimeLocal + ConnectorLocal) ────────────────────────────────
-
-impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> HttpEngineLocal<R, C, O> {
-    #[cfg(all(test, feature = "compio"))]
-    pub(in crate::client) async fn connect_plaintext_local_with_hint<S>(
-        &self,
-        stream: S,
-        force_h2c: bool,
-    ) -> Result<PooledConnection<BoxBodyLocal>, AioductError>
+    ) -> Result<PooledConnection<M::BoxBody>, AioductError>
     where
         S: Read + Write + Unpin + 'static,
-    {
-        let observation = self.begin_connection_observation();
-        if force_h2c {
-            self.connect_h2_prior_knowledge_local_with_observation(
-                stream,
-                observation,
-                TaskGroup::default(),
-            )
-            .await
-        } else {
-            self.connect_h1_local_with_observation(stream, observation, TaskGroup::default())
-                .await
-        }
-    }
-
-    #[cfg(all(test, feature = "compio"))]
-    pub(in crate::client) async fn connect_h1_local<S>(
-        &self,
-        stream: S,
-    ) -> Result<PooledConnection<BoxBodyLocal>, AioductError>
-    where
-        S: Read + Write + Unpin + 'static,
-    {
-        self.connect_h1_local_with_observation(
-            stream,
-            self.begin_connection_observation(),
-            TaskGroup::default(),
-        )
-        .await
-    }
-
-    pub(crate) async fn connect_h1_local_with_observation<S>(
-        &self,
-        stream: S,
-        observation: Option<ConnectionObservationOwner>,
-        group: TaskGroup,
-    ) -> Result<PooledConnection<BoxBodyLocal>, AioductError>
-    where
-        S: Read + Write + Unpin + 'static,
-    {
-        if let Some(transport) = observation.as_ref().and_then(TransportObservation::new) {
-            let stream = ObservedIo::new(stream, transport.clone());
-            self.handshake_h1_local(stream, observation, Some(transport), group)
-                .await
-        } else {
-            self.handshake_h1_local(stream, observation, None, group)
-                .await
-        }
-    }
-
-    async fn handshake_h1_local<S>(
-        &self,
-        stream: S,
-        observation: Option<ConnectionObservationOwner>,
-        transport: Option<TransportObservation>,
-        group: TaskGroup,
-    ) -> Result<PooledConnection<BoxBodyLocal>, AioductError>
-    where
-        S: Read + Write + Unpin + 'static,
-    {
-        let close_guard = group.close_on_drop();
-        let (sender, conn) = match http1::handshake(stream).await {
-            Ok(value) => value,
-            Err(error) => {
-                return Err(
-                    fail_group_establishment(&group, observation.as_ref(), error.into()).await,
-                );
-            }
-        };
-
-        let handoff = LocalH1Handoff::default();
-        let mut pooled = PooledConnection::new_h1_with_observation(sender, observation, R::now());
-        pooled.local_h1_handoff = Some(handoff.clone());
-        pooled.observe_established();
-        if let Some(transport) = &transport {
-            transport.established();
-        }
-
-        let driver = group.track(async move {
-            match conn.without_shutdown().await {
-                Ok(parts) => {
-                    if let Some(transport) = transport {
-                        transport.driver_ended(None);
-                    }
-                    handoff.deliver(parts).await;
-                }
-                Err(error) => {
-                    if let Some(transport) = transport {
-                        transport.driver_ended(Some(AioductError::from(error)));
-                    }
-                }
-            }
-        });
-        if let Some(driver) = driver {
-            R::spawn_local(driver);
-        }
-        pooled.task_group = Some(group);
-        close_guard.disarm();
-
-        Ok(pooled)
-    }
-
-    #[cfg(all(test, feature = "compio"))]
-    pub(in crate::client) async fn connect_h2_prior_knowledge_local<S>(
-        &self,
-        stream: S,
-    ) -> Result<PooledConnection<BoxBodyLocal>, AioductError>
-    where
-        S: Read + Write + Unpin + 'static,
-    {
-        self.connect_h2_prior_knowledge_local_with_observation(
-            stream,
-            self.begin_connection_observation(),
-            TaskGroup::default(),
-        )
-        .await
-    }
-
-    pub(in crate::client) async fn connect_h2_prior_knowledge_local_with_observation<S>(
-        &self,
-        stream: S,
-        observation: Option<ConnectionObservationOwner>,
-        group: TaskGroup,
-    ) -> Result<PooledConnection<BoxBodyLocal>, AioductError>
-    where
-        S: Read + Write + Unpin + 'static,
-    {
-        self.handshake_h2_local(
-            stream,
-            observation,
-            H2PeerSettingsRequirement::NotRequired,
-            group,
-        )
-        .await
-    }
-
-    pub(in crate::client) async fn handshake_h2_local<S>(
-        &self,
-        stream: S,
-        observation: Option<ConnectionObservationOwner>,
-        settings: H2PeerSettingsRequirement,
-        group: TaskGroup,
-    ) -> Result<PooledConnection<BoxBodyLocal>, AioductError>
-    where
-        S: Read + Write + Unpin + 'static,
-    {
-        let close_guard = group.close_on_drop();
-        let builder = configure_h2_builder(
-            group.executor(completion_executor::<R>()),
-            self.core.http2.as_ref(),
-        );
-        let exit = group.register_h2_driver();
-        let (stream, confirmation) =
-            observe_h2_frames(stream, self.core.http2.as_ref(), settings, exit.state());
-        let (sender, mut conn) = match builder.handshake(stream).await {
-            Ok(value) => value,
-            Err(error) => {
-                return Err(
-                    fail_group_establishment(&group, observation.as_ref(), error.into()).await,
-                );
-            }
-        };
-        if let Some(confirmation) = confirmation {
-            // Poll the driver locally until the policy-required SETTINGS preface
-            // arrives. No association or lifecycle is published before acceptance.
-            if let Err(error) = confirmation.accept_with_driver::<R, _>(&mut conn).await {
-                drop(conn);
-                return Err(fail_group_establishment(&group, observation.as_ref(), error).await);
-            }
-        }
-
-        let mut pooled = PooledConnection::new_h2_with_observation(sender, observation, R::now());
-        pooled.observe_established();
-        let metrics = Arc::clone(&pooled.metrics);
-        let driver = group.track(async move {
-            let error = conn.await.err().map(AioductError::from);
-            observe_h2_closed(exit, &metrics, error);
-        });
-        if let Some(driver) = driver {
-            R::spawn_local(driver);
-        }
-        pooled.task_group = Some(group);
-        close_guard.disarm();
-        Ok(pooled)
-    }
-
-    pub(crate) async fn connect_h2_prior_knowledge_local_confirmed_with_observation<S>(
-        &self,
-        stream: S,
-        observation: Option<ConnectionObservationOwner>,
-        group: TaskGroup,
-    ) -> Result<PooledConnection<BoxBodyLocal>, AioductError>
-    where
-        S: Read + Write + Unpin + 'static,
-    {
-        self.handshake_h2_local(
-            stream,
-            observation,
-            H2PeerSettingsRequirement::Required,
-            group,
-        )
-        .await
-    }
-
-    #[cfg(all(test, feature = "rustls", feature = "compio"))]
-    pub(in crate::client) async fn connect_tls_local<S>(
-        &self,
-        tcp_stream: S,
-        host: &str,
-    ) -> Result<PooledConnection<BoxBodyLocal>, AioductError>
-    where
-        S: Read + Write + Unpin + 'static,
-    {
-        self.connect_tls_local_with_hint_observed_with_owner(
-            tcp_stream,
-            host,
-            ProtocolHint::Auto,
-            self.begin_connection_observation(),
-            TaskGroup::default(),
-            |_, _| {},
-        )
-        .await
-    }
-
-    #[cfg(feature = "rustls")]
-    pub(in crate::client) async fn connect_tls_local_with_hint_observed_with_owner<S, F>(
-        &self,
-        tcp_stream: S,
-        host: &str,
-        protocol_hint: ProtocolHint,
-        observation: Option<ConnectionObservationOwner>,
-        group: TaskGroup,
-        on_tls_complete: F,
-    ) -> Result<PooledConnection<BoxBodyLocal>, AioductError>
-    where
-        S: Read + Write + Unpin + 'static,
-        F: FnOnce(&TlsStream<S>, Duration),
-    {
-        if let Some(observation) = observation.as_ref() {
-            observation
-                .emit_establishment_phase_started(ConnectionEstablishmentPhase::TlsHandshake);
-        }
-
-        #[cfg(feature = "tracing")]
-        tracing::trace!(host = host, "tls.handshake.start");
-
-        let tls_start = R::now();
-        let tls_connector = prepare_tls_connector_observed(
-            self.core.tls.as_deref(),
-            protocol_hint,
-            observation.as_ref(),
-        )?;
-
-        let tls_stream = <RustlsConnector as TlsConnectLocal<S>>::connect_local(
-            &tls_connector,
-            host,
-            tcp_stream,
-        )
-        .await
-        .map_err(|error| {
-            #[cfg(feature = "tracing")]
-            tracing::trace!(host = host, error = %error, "tls.handshake.error");
-            fail_establishment(observation.as_ref(), AioductError::Tls(Box::new(error)))
-        })?;
-
-        let tls_duration = R::now().saturating_duration_since(tls_start);
-        on_tls_complete(&tls_stream, tls_duration);
-
-        // LocalMode does not perform HTTP/2 connection coalescing.
-        let completed = finish_tls_handshake_observed(
-            &tls_stream,
-            host,
-            protocol_hint,
-            tls_duration,
-            PeerChainCapture::Skip,
-            observation.as_ref(),
-        )?;
-
-        let mut pooled = match completed.protocol {
-            NegotiatedTlsProtocol::Http2 => {
-                self.handshake_h2_local(
-                    tls_stream,
-                    observation,
-                    H2PeerSettingsRequirement::NotRequired,
-                    group,
-                )
-                .await?
-            }
-            NegotiatedTlsProtocol::Http1 => {
-                self.connect_h1_local_with_observation(tls_stream, observation, group)
-                    .await?
-            }
-        };
-        attach_tls_metadata(&mut pooled, completed);
-        Ok(pooled)
-    }
-
-    #[cfg(not(feature = "rustls"))]
-    pub(in crate::client) async fn connect_tls_local_with_hint_observed_with_owner<S, F>(
-        &self,
-        _tcp_stream: S,
-        _host: &str,
-        _protocol_hint: ProtocolHint,
-        observation: Option<ConnectionObservationOwner>,
-        _group: TaskGroup,
-        _on_tls_complete: F,
-    ) -> Result<PooledConnection<BoxBodyLocal>, AioductError>
-    where
-        S: Read + Write + Unpin + 'static,
+        M: ConnectProtocolMode<R, S>,
         F: FnOnce(&(), Duration),
     {
         Err(tls_feature_missing_observed(observation.as_ref()))
@@ -806,11 +824,17 @@ mod tests {
                 ConnectionObservationEvent::EstablishmentFailed { error, .. } => {
                     format!("failed:{error}")
                 }
+                ConnectionObservationEvent::EstablishmentCancelled { .. } => "cancelled".to_owned(),
                 ConnectionObservationEvent::Established {
                     connection,
                     version,
                     ..
                 } => format!("established:{connection:?}:{version:?}"),
+                ConnectionObservationEvent::Closed { error, .. } => match error {
+                    Some(error) => format!("closed:err:{error}"),
+                    None => "closed:ok".to_owned(),
+                },
+                ConnectionObservationEvent::Detached { .. } => "detached".to_owned(),
                 other => format!("other:{other:?}"),
             };
             self.events.lock().unwrap().push(label);
@@ -1104,6 +1128,1469 @@ mod tests {
                 )
                 .is_err()
             );
+        }
+    }
+
+    mod unified {
+        use std::collections::VecDeque;
+        use std::future::Future;
+        use std::io;
+        use std::marker::PhantomData;
+        use std::net::SocketAddr;
+        use std::pin::{Pin, pin};
+        use std::rc::Rc;
+        use std::sync::{Arc, Mutex};
+        use std::task::{Context, Poll, Waker};
+        use std::time::Duration;
+
+        use hyper::rt::{Read, ReadBufCursor, Write};
+
+        use crate::client::{HttpEngine, HttpEngineBuilder};
+        use crate::error::AioductError;
+        use crate::http2::Http2Config;
+        use crate::mode::{EngineMode, LocalMode, SendMode};
+        use crate::observer::{ConnectionObservationOwner, Interest, Observer};
+        use crate::pool::{HttpConnection, ProtocolHint};
+        use crate::runtime::fake::{FakeHandle, FakeLocalRuntime, FakeRuntime};
+        use crate::runtime::task_group::TaskGroup;
+        use crate::runtime::transport::TransportLifetime;
+        use crate::runtime::{
+            ConnectorLocal, ConnectorSend, RuntimeCompletion, RuntimeLocal, RuntimePoll,
+            SocketConfig,
+        };
+
+        use super::super::{ConnectProtocolMode, H2PeerSettingsRequirement};
+        use super::RecordingObserver;
+
+        fn is_ready_now<F: Future>(fut: F) -> bool {
+            let mut cx = Context::from_waker(Waker::noop());
+            pin!(fut).poll(&mut cx).is_ready()
+        }
+
+        #[derive(Default)]
+        struct PipeHalf {
+            buf: VecDeque<u8>,
+            write_closed: bool,
+            read_closed: bool,
+            read_waker: Option<Waker>,
+        }
+
+        struct MemoryDuplex {
+            incoming: Arc<Mutex<PipeHalf>>,
+            outgoing: Arc<Mutex<PipeHalf>>,
+        }
+
+        impl MemoryDuplex {
+            fn pair() -> (Self, Self) {
+                let a_to_b = Arc::new(Mutex::new(PipeHalf::default()));
+                let b_to_a = Arc::new(Mutex::new(PipeHalf::default()));
+                (
+                    Self {
+                        incoming: Arc::clone(&b_to_a),
+                        outgoing: Arc::clone(&a_to_b),
+                    },
+                    Self {
+                        incoming: a_to_b,
+                        outgoing: b_to_a,
+                    },
+                )
+            }
+
+            async fn read_chunk(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                std::future::poll_fn(|cx| {
+                    let mut incoming = self.incoming.lock().unwrap();
+                    if incoming.buf.is_empty() {
+                        if incoming.write_closed {
+                            return Poll::Ready(Ok(0));
+                        }
+                        incoming.read_waker = Some(cx.waker().clone());
+                        return Poll::Pending;
+                    }
+                    let n = buf.len().min(incoming.buf.len());
+                    for slot in &mut buf[..n] {
+                        *slot = incoming.buf.pop_front().unwrap();
+                    }
+                    Poll::Ready(Ok(n))
+                })
+                .await
+            }
+
+            async fn write_all_bytes(&mut self, mut data: &[u8]) -> io::Result<()> {
+                while !data.is_empty() {
+                    let n = std::future::poll_fn(|cx| Pin::new(&mut *self).poll_write(cx, data))
+                        .await?;
+                    data = &data[n..];
+                }
+                Ok(())
+            }
+
+            #[cfg(feature = "rustls")]
+            fn close_peer_handle(&self) -> impl FnOnce() + Send + use<> {
+                let incoming = Arc::clone(&self.incoming);
+                let outgoing = Arc::clone(&self.outgoing);
+                move || {
+                    let waker = {
+                        let mut inc = incoming.lock().unwrap();
+                        inc.write_closed = true;
+                        inc.read_waker.take()
+                    };
+                    {
+                        let mut out = outgoing.lock().unwrap();
+                        out.read_closed = true;
+                    }
+                    if let Some(waker) = waker {
+                        waker.wake();
+                    }
+                }
+            }
+        }
+
+        impl Drop for MemoryDuplex {
+            fn drop(&mut self) {
+                let waker = {
+                    let mut outgoing = self
+                        .outgoing
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    outgoing.write_closed = true;
+                    outgoing.read_waker.take()
+                };
+                let _incoming_waker = {
+                    let mut incoming = self
+                        .incoming
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    incoming.read_closed = true;
+                    incoming.read_waker.take()
+                };
+                if let Some(waker) = waker {
+                    waker.wake();
+                }
+            }
+        }
+
+        impl Read for MemoryDuplex {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                mut buf: ReadBufCursor<'_>,
+            ) -> Poll<io::Result<()>> {
+                let mut incoming = self.incoming.lock().unwrap();
+                if incoming.buf.is_empty() {
+                    if incoming.write_closed {
+                        return Poll::Ready(Ok(()));
+                    }
+                    incoming.read_waker = Some(cx.waker().clone());
+                    return Poll::Pending;
+                }
+                let n = buf.remaining().min(incoming.buf.len());
+                let mut tmp = [0u8; 4096];
+                let n = n.min(tmp.len());
+                for slot in &mut tmp[..n] {
+                    *slot = incoming.buf.pop_front().unwrap();
+                }
+                buf.put_slice(&tmp[..n]);
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        impl Write for MemoryDuplex {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                let waker = {
+                    let mut outgoing = self.outgoing.lock().unwrap();
+                    if outgoing.write_closed || outgoing.read_closed {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "memory duplex peer closed",
+                        )));
+                    }
+                    outgoing.buf.extend(buf);
+                    outgoing.read_waker.take()
+                };
+                if let Some(waker) = waker {
+                    waker.wake();
+                }
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                let waker = {
+                    let mut outgoing = self.outgoing.lock().unwrap();
+                    outgoing.write_closed = true;
+                    outgoing.read_waker.take()
+                };
+                if let Some(waker) = waker {
+                    waker.wake();
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        impl SocketConfig for MemoryDuplex {
+            fn set_keepalive(
+                &self,
+                _time: Duration,
+                _interval: Option<Duration>,
+                _retries: Option<u32>,
+            ) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct LocalStream<S> {
+            inner: S,
+            _not_send: PhantomData<Rc<()>>,
+        }
+
+        impl<S> LocalStream<S> {
+            fn new(inner: S) -> Self {
+                Self {
+                    inner,
+                    _not_send: PhantomData,
+                }
+            }
+        }
+
+        impl<S: Read + Unpin> Read for LocalStream<S> {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: ReadBufCursor<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_read(cx, buf)
+            }
+        }
+
+        impl<S: Write + Unpin> Write for LocalStream<S> {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Pin::new(&mut self.inner).poll_write(cx, buf)
+            }
+
+            fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_flush(cx)
+            }
+
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_shutdown(cx)
+            }
+        }
+
+        #[derive(Clone, Default)]
+        struct NoopConnector;
+
+        impl NoopConnector {
+            fn unsupported(lifetime: TransportLifetime) -> io::Result<MemoryDuplex> {
+                lifetime.finish(Ok(()));
+                Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "noop test connector",
+                ))
+            }
+        }
+
+        impl ConnectorSend for NoopConnector {
+            type Stream = MemoryDuplex;
+
+            async fn connect(
+                &self,
+                _addr: SocketAddr,
+                lifetime: TransportLifetime,
+            ) -> io::Result<Self::Stream> {
+                Self::unsupported(lifetime)
+            }
+        }
+
+        impl ConnectorLocal for NoopConnector {
+            type Stream = MemoryDuplex;
+
+            async fn connect(
+                &self,
+                _addr: SocketAddr,
+                lifetime: TransportLifetime,
+            ) -> io::Result<Self::Stream> {
+                Self::unsupported(lifetime)
+            }
+        }
+
+        type TestEngine<R, M> = HttpEngine<R, NoopConnector, RecordingObserver, M>;
+        type RecordedEvents = Arc<Mutex<Vec<String>>>;
+
+        fn build_engine<R, M>(interest: Interest) -> (TestEngine<R, M>, RecordedEvents)
+        where
+            M: EngineMode<R, NoopConnector, RecordingObserver>,
+        {
+            let (observer, events) = RecordingObserver::new(interest);
+            let builder = HttpEngineBuilder::<R, _, _, M>::new(NoopConnector).observer(observer);
+            (builder.build().unwrap(), events)
+        }
+
+        #[test]
+        fn unified_connect_protocol_driver_preserves_send_and_accepts_local_modes() {
+            fn assert_send<F: Future + Send>(_fut: F) {}
+            fn assert_future<F: Future>(_fut: F) {}
+
+            #[allow(dead_code)]
+            fn check_send_mode<R, C, O, S>(
+                engine: &HttpEngine<R, C, O, SendMode>,
+                streams: [S; 6],
+                obs: Option<ConnectionObservationOwner>,
+                group: TaskGroup,
+            ) where
+                R: RuntimePoll,
+                C: ConnectorSend,
+                O: Observer,
+                S: Read + Write + Send + Unpin + 'static,
+            {
+                let [s1, s2, s3, s4, s5, s6] = streams;
+                assert_send(engine.connect_h1_with_observation(s1, obs.clone(), group.clone()));
+                assert_send(engine.handshake_h2(
+                    s2,
+                    obs.clone(),
+                    H2PeerSettingsRequirement::NotRequired,
+                    group.clone(),
+                ));
+                assert_send(engine.connect_h2_prior_knowledge_with_observation(
+                    s3,
+                    obs.clone(),
+                    group.clone(),
+                ));
+                assert_send(
+                    engine.connect_h2_prior_knowledge_confirmed_with_observation(
+                        s4,
+                        obs.clone(),
+                        group.clone(),
+                    ),
+                );
+                assert_send(engine.connect_plaintext_with_hint_observed(
+                    s5,
+                    false,
+                    obs.clone(),
+                    group.clone(),
+                ));
+                assert_send(engine.connect_tls_with_hint_observed_with_owner(
+                    s6,
+                    "example.test",
+                    ProtocolHint::Auto,
+                    obs,
+                    group,
+                    |_, _| {},
+                ));
+            }
+
+            #[allow(dead_code)]
+            fn check_local_mode<R, C, O, S>(
+                engine: &HttpEngine<R, C, O, LocalMode>,
+                streams: [LocalStream<S>; 6],
+                obs: Option<ConnectionObservationOwner>,
+                group: TaskGroup,
+            ) where
+                R: RuntimeLocal,
+                C: ConnectorLocal + Clone,
+                O: Observer,
+                S: Read + Write + Unpin + 'static,
+            {
+                let [s1, s2, s3, s4, s5, s6] = streams;
+                assert_future(engine.connect_h1_with_observation(s1, obs.clone(), group.clone()));
+                assert_future(engine.handshake_h2(
+                    s2,
+                    obs.clone(),
+                    H2PeerSettingsRequirement::NotRequired,
+                    group.clone(),
+                ));
+                assert_future(engine.connect_h2_prior_knowledge_with_observation(
+                    s3,
+                    obs.clone(),
+                    group.clone(),
+                ));
+                assert_future(
+                    engine.connect_h2_prior_knowledge_confirmed_with_observation(
+                        s4,
+                        obs.clone(),
+                        group.clone(),
+                    ),
+                );
+                assert_future(engine.connect_plaintext_with_hint_observed(
+                    s5,
+                    true,
+                    obs.clone(),
+                    group.clone(),
+                ));
+                assert_future(engine.connect_tls_with_hint_observed_with_owner(
+                    s6,
+                    "example.test",
+                    ProtocolHint::Auto,
+                    obs,
+                    group,
+                    |_, _| {},
+                ));
+            }
+
+            #[cfg(feature = "rustls")]
+            #[allow(dead_code)]
+            fn check_tls_connect_stream<S: Read + Write + Send + Unpin>(
+                connector: &crate::tls::RustlsConnector,
+                send_stream: S,
+                local_stream: LocalStream<S>,
+            ) {
+                assert_send(connector.connect_stream("example.test", send_stream));
+                assert_future(connector.connect_stream("example.test", local_stream));
+            }
+        }
+
+        #[test]
+        fn connect_h1_with_observation_tracks_lifecycle_handoff_and_teardown_in_both_modes() {
+            fn run<R, M, S>(
+                rt: &FakeHandle,
+                wrap: impl Fn(MemoryDuplex) -> S,
+                expect_local_handoff: bool,
+            ) where
+                R: RuntimeCompletion,
+                S: Read + Write + Unpin + 'static,
+                M: EngineMode<R, NoopConnector, RecordingObserver> + ConnectProtocolMode<R, S>,
+            {
+                let (engine, events) = build_engine::<R, M>(
+                    Interest::CONNECTION_ESTABLISHMENT | Interest::CONNECTION_LIFECYCLE,
+                );
+
+                // 1. Cancelling a live H1 driver via `group.close()` drops `ObservedIo`
+                //    before `transport.driver_ended`, emitting `Detached`.
+                let (client_io, _server_io) = MemoryDuplex::pair();
+                let obs = engine.begin_connection_observation();
+                let group = TaskGroup::default();
+
+                let pooled = rt
+                    .block_on(engine.connect_h1_with_observation(
+                        wrap(client_io),
+                        obs,
+                        group.clone(),
+                    ))
+                    .expect("H1 handshake must succeed");
+                assert!(matches!(pooled.conn, HttpConnection::H1(_)));
+                assert_eq!(pooled.local_h1_handoff.is_some(), expect_local_handoff);
+                {
+                    let recorded = events.lock().unwrap();
+                    assert_eq!(recorded.len(), 1, "unexpected events: {recorded:?}");
+                    assert!(
+                        recorded[0].starts_with("established:")
+                            && recorded[0].ends_with(":HTTP/1.1"),
+                        "expected H1 Established event, got {recorded:?}"
+                    );
+                }
+
+                group.close();
+                rt.block_on(group.drained());
+                drop(pooled);
+                {
+                    let recorded = events.lock().unwrap();
+                    assert_eq!(
+                        recorded.len(),
+                        2,
+                        "expected cancel teardown event, got {recorded:?}"
+                    );
+                    assert_eq!(recorded[1], "detached");
+                }
+
+                // 2. Dropping the sender while the peer is still open lets Hyper shut down
+                //    cleanly (`Ok`), invoking `transport.driver_ended(None)` -> `Closed(None)`.
+                events.lock().unwrap().clear();
+                let (client_io, _server_io) = MemoryDuplex::pair();
+                let obs = engine.begin_connection_observation();
+                let group = TaskGroup::default();
+                let pooled = rt
+                    .block_on(engine.connect_h1_with_observation(
+                        wrap(client_io),
+                        obs,
+                        group.clone(),
+                    ))
+                    .expect("H1 handshake must succeed");
+                drop(pooled);
+                rt.run_until_stalled();
+                group.close();
+                rt.block_on(group.drained());
+                {
+                    let recorded = events.lock().unwrap();
+                    assert_eq!(recorded.len(), 2, "expected clean close, got {recorded:?}");
+                    assert!(
+                        recorded[0].starts_with("established:")
+                            && recorded[0].ends_with(":HTTP/1.1"),
+                        "unexpected events: {recorded:?}"
+                    );
+                    assert_eq!(recorded[1], "closed:ok");
+                }
+
+                // 3. Peer EOF while idle ends the H1 driver with an error, invoking
+                //    `transport.driver_ended(Some(err))` -> `Closed(Some(err))`.
+                events.lock().unwrap().clear();
+                let (client_io, server_io) = MemoryDuplex::pair();
+                let obs = engine.begin_connection_observation();
+                let group = TaskGroup::default();
+                let pooled = rt
+                    .block_on(engine.connect_h1_with_observation(
+                        wrap(client_io),
+                        obs,
+                        group.clone(),
+                    ))
+                    .expect("H1 handshake must succeed");
+                drop(server_io);
+                rt.run_until_stalled();
+                drop(pooled);
+                group.close();
+                rt.block_on(group.drained());
+                {
+                    let recorded = events.lock().unwrap();
+                    assert_eq!(
+                        recorded.len(),
+                        2,
+                        "expected error-driven close, got {recorded:?}"
+                    );
+                    assert!(
+                        recorded[0].starts_with("established:")
+                            && recorded[0].ends_with(":HTTP/1.1"),
+                        "unexpected events: {recorded:?}"
+                    );
+                    assert!(
+                        recorded[1].starts_with("closed:err:"),
+                        "expected Closed(Some(err)), got {recorded:?}"
+                    );
+                }
+
+                // 4. `observation == None` exercises the unwrapped `handshake_h1_shared` branch
+                //    and `connect_plaintext_with_hint_observed(..., force_h2c)` routing.
+                events.lock().unwrap().clear();
+                let (client_io, _server_io) = MemoryDuplex::pair();
+                let group = TaskGroup::default();
+                let pooled = rt
+                    .block_on(engine.connect_plaintext_with_hint_observed(
+                        wrap(client_io),
+                        false,
+                        None,
+                        group.clone(),
+                    ))
+                    .expect("unobserved plaintext H1 handshake must succeed");
+                assert!(matches!(pooled.conn, HttpConnection::H1(_)));
+                assert_eq!(pooled.local_h1_handoff.is_some(), expect_local_handoff);
+                assert!(events.lock().unwrap().is_empty());
+                group.close();
+                rt.block_on(group.drained());
+                drop(pooled);
+
+                let (client_io, _server_io) = MemoryDuplex::pair();
+                let group = TaskGroup::default();
+                let pooled = rt
+                    .block_on(engine.connect_plaintext_with_hint_observed(
+                        wrap(client_io),
+                        true,
+                        None,
+                        group.clone(),
+                    ))
+                    .expect("unobserved plaintext H2 handshake must succeed");
+                assert!(matches!(pooled.conn, HttpConnection::H2(_)));
+                assert!(events.lock().unwrap().is_empty());
+                group.close();
+                rt.block_on(group.drained());
+                drop(pooled);
+            }
+
+            FakeRuntime::enter(|rt| {
+                run::<FakeRuntime, SendMode, MemoryDuplex>(rt, |s| s, false);
+                rt.run_until_stalled();
+                assert_eq!(rt.pending_timers(), 0);
+                assert_eq!(rt.pending_tasks(), 0);
+            });
+            FakeLocalRuntime::enter(|rt| {
+                run::<FakeLocalRuntime, LocalMode, LocalStream<MemoryDuplex>>(
+                    rt,
+                    LocalStream::new,
+                    true,
+                );
+                rt.run_until_stalled();
+                assert_eq!(rt.pending_timers(), 0);
+                assert_eq!(rt.pending_tasks(), 0);
+            });
+        }
+
+        #[test]
+        fn connect_h2_prior_knowledge_handles_confirmed_settings_and_early_eof_in_both_modes() {
+            // Empty HTTP/2 SETTINGS frame (length=0, type=0x04, flags=0, stream=0).
+            const SERVER_SETTINGS_FRAME: &[u8] = &[0, 0, 0, 4, 0, 0, 0, 0, 0];
+            const SETTINGS_DELAY: Duration = Duration::from_millis(15);
+            const CONFIRMATION_TIMEOUT: Duration = Duration::from_millis(200);
+
+            async fn run_delayed_settings_peer<R: RuntimeCompletion>(mut server_io: MemoryDuplex) {
+                R::sleep(SETTINGS_DELAY).await;
+                if server_io
+                    .write_all_bytes(SERVER_SETTINGS_FRAME)
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let mut buf = [0u8; 1024];
+                while server_io.read_chunk(&mut buf).await.unwrap_or(0) > 0 {}
+            }
+
+            fn run<R, M, S>(
+                rt: &FakeHandle,
+                wrap: impl Fn(MemoryDuplex) -> S,
+                spawn_delayed_settings: impl Fn(MemoryDuplex),
+                spawn_silent_peer: impl Fn(MemoryDuplex),
+                spawn_preface_then_close_peer: impl Fn(MemoryDuplex),
+            ) where
+                R: RuntimeCompletion,
+                S: Read + Write + Unpin + 'static,
+                M: EngineMode<R, NoopConnector, RecordingObserver> + ConnectProtocolMode<R, S>,
+            {
+                let (observer, events) = RecordingObserver::new(
+                    Interest::CONNECTION_ESTABLISHMENT | Interest::CONNECTION_LIFECYCLE,
+                );
+                let engine = HttpEngineBuilder::<R, _, _, M>::new(NoopConnector)
+                    .observer(observer)
+                    .http2(Http2Config::new().max_concurrent_reset_streams(7))
+                    .build()
+                    .unwrap();
+
+                // 1. Confirmed H2 prior-knowledge stays pending until server SETTINGS arrives,
+                //    emitting zero events before acceptance, `Established(HTTP/2.0)` after,
+                //    and `Closed` when `drive_h2_connection` exits naturally on sender drop.
+                let (client_io, server_io) = MemoryDuplex::pair();
+                spawn_delayed_settings(server_io);
+                let obs = engine.begin_connection_observation();
+                let group = TaskGroup::default();
+                let pooled = {
+                    let mut fut = pin!(
+                        engine.connect_h2_prior_knowledge_confirmed_with_observation(
+                            wrap(client_io),
+                            obs,
+                            group.clone(),
+                        )
+                    );
+                    assert!(
+                        rt.poll_until_stalled(fut.as_mut()).is_pending(),
+                        "confirmed H2 must wait for peer SETTINGS before completing"
+                    );
+                    assert!(
+                        events.lock().unwrap().is_empty(),
+                        "Established must not emit before peer SETTINGS arrives"
+                    );
+                    rt.advance(SETTINGS_DELAY);
+                    let Poll::Ready(result) = rt.poll_until_stalled(fut.as_mut()) else {
+                        panic!("confirmed H2 should complete once peer SETTINGS arrives");
+                    };
+                    result.expect("confirmed H2 handshake should accept server SETTINGS")
+                };
+                assert!(matches!(pooled.conn, HttpConnection::H2(_)));
+                {
+                    let recorded = events.lock().unwrap();
+                    assert_eq!(recorded.len(), 1);
+                    assert!(
+                        recorded[0].starts_with("established:")
+                            && recorded[0].ends_with(":HTTP/2.0"),
+                        "unexpected events: {recorded:?}"
+                    );
+                }
+                drop(pooled);
+                rt.run_until_stalled();
+                group.close();
+                rt.block_on(group.drained());
+                {
+                    let recorded = events.lock().unwrap();
+                    assert_eq!(
+                        recorded.len(),
+                        2,
+                        "expected H2 lifecycle close event, got {recorded:?}"
+                    );
+                    assert_eq!(recorded[1], "closed:ok");
+                }
+
+                // 2. Unconfirmed H2 prior-knowledge establishes immediately without server SETTINGS.
+                events.lock().unwrap().clear();
+                let (client_io, server_io) = MemoryDuplex::pair();
+                spawn_silent_peer(server_io);
+                let obs = engine.begin_connection_observation();
+                let group = TaskGroup::default();
+                let pooled = rt
+                    .block_on(engine.connect_h2_prior_knowledge_with_observation(
+                        wrap(client_io),
+                        obs,
+                        group.clone(),
+                    ))
+                    .expect("unconfirmed H2 handshake should succeed");
+                assert!(matches!(pooled.conn, HttpConnection::H2(_)));
+                {
+                    let recorded = events.lock().unwrap();
+                    assert_eq!(recorded.len(), 1, "unexpected events: {recorded:?}");
+                    assert!(
+                        recorded[0].starts_with("established:")
+                            && recorded[0].ends_with(":HTTP/2.0"),
+                        "expected H2 Established event, got {recorded:?}"
+                    );
+                }
+                group.close();
+                rt.block_on(group.drained());
+                drop(pooled);
+
+                // 3a. Immediate peer drop fails `builder.handshake` directly with Hyper error,
+                //     closes/drains `group`, and emits EstablishmentFailed.
+                events.lock().unwrap().clear();
+                let (client_io, server_io) = MemoryDuplex::pair();
+                drop(server_io);
+                let obs = engine.begin_connection_observation();
+                let group = TaskGroup::default();
+                let err = rt
+                    .block_on(
+                        engine.connect_h2_prior_knowledge_confirmed_with_observation(
+                            wrap(client_io),
+                            obs,
+                            group.clone(),
+                        ),
+                    )
+                    .err()
+                    .expect("immediate peer drop must fail H2 handshake");
+                assert!(
+                    matches!(err, AioductError::Hyper(_)),
+                    "expected immediate Hyper H2 handshake error, got {err:?}"
+                );
+                assert!(group.is_closing(), "failed handshake must close TaskGroup");
+                assert!(
+                    is_ready_now(group.drained()),
+                    "failed handshake must already have drained TaskGroup"
+                );
+                {
+                    let recorded = events.lock().unwrap();
+                    assert_eq!(recorded.len(), 1);
+                    assert!(
+                        recorded[0].starts_with("failed:"),
+                        "expected EstablishmentFailed, got {recorded:?}"
+                    );
+                }
+
+                // 3b. Peer that accepts the client preface and closes before sending SETTINGS
+                //     fails during `confirmation.accept_with_driver`, closes/drains `group`,
+                //     and emits EstablishmentFailed.
+                events.lock().unwrap().clear();
+                let (client_io, server_io) = MemoryDuplex::pair();
+                spawn_preface_then_close_peer(server_io);
+                let obs = engine.begin_connection_observation();
+                let group = TaskGroup::default();
+                let err = rt
+                    .block_on(
+                        engine.connect_h2_prior_knowledge_confirmed_with_observation(
+                            wrap(client_io),
+                            obs,
+                            group.clone(),
+                        ),
+                    )
+                    .err()
+                    .expect("EOF after client preface must fail SETTINGS confirmation");
+                assert!(
+                    matches!(err, AioductError::Hyper(_))
+                        || matches!(err, AioductError::Other(ref msg) if msg.to_string().contains("SETTINGS")),
+                    "unexpected post-preface early-EOF H2 error: {err:?}"
+                );
+                assert!(
+                    group.is_closing(),
+                    "failed confirmation must close TaskGroup"
+                );
+                assert!(
+                    is_ready_now(group.drained()),
+                    "failed confirmation must already have drained TaskGroup"
+                );
+                {
+                    let recorded = events.lock().unwrap();
+                    assert_eq!(recorded.len(), 1);
+                    assert!(
+                        recorded[0].starts_with("failed:"),
+                        "expected EstablishmentFailed, got {recorded:?}"
+                    );
+                }
+
+                // 4. Silent open peer triggers `CONFIRMATION_TIMEOUT` on the runtime virtual clock.
+                events.lock().unwrap().clear();
+                let (client_io, server_io) = MemoryDuplex::pair();
+                spawn_silent_peer(server_io);
+                let obs = engine.begin_connection_observation();
+                let group = TaskGroup::default();
+                let err = {
+                    let mut fut = pin!(
+                        engine.connect_h2_prior_knowledge_confirmed_with_observation(
+                            wrap(client_io),
+                            obs,
+                            group.clone(),
+                        )
+                    );
+                    assert!(rt.poll_until_stalled(fut.as_mut()).is_pending());
+                    assert_eq!(rt.pending_timers(), 1);
+                    rt.advance(CONFIRMATION_TIMEOUT);
+                    let Poll::Ready(Err(err)) = rt.poll_until_stalled(fut.as_mut()) else {
+                        panic!("silent peer must fail confirmed H2 after CONFIRMATION_TIMEOUT");
+                    };
+                    err
+                };
+                assert!(
+                    matches!(err, AioductError::Other(ref msg) if msg.to_string().contains("SETTINGS")),
+                    "expected SETTINGS timeout error, got {err:?}"
+                );
+                assert!(group.is_closing());
+                assert!(is_ready_now(group.drained()));
+                {
+                    let recorded = events.lock().unwrap();
+                    assert_eq!(recorded.len(), 1);
+                    assert!(
+                        recorded[0].starts_with("failed:") && recorded[0].contains("SETTINGS"),
+                        "unexpected events: {recorded:?}"
+                    );
+                }
+
+                // 5. Dropping a pending confirmed H2 handshake closes `group`, releases
+                //    `H2DriverGuard`, cancels the confirmation timer, and lets an outer
+                //    `EstablishmentScope` emit `EstablishmentCancelled`.
+                events.lock().unwrap().clear();
+                let (client_io, server_io) = MemoryDuplex::pair();
+                spawn_silent_peer(server_io);
+                let obs = engine.begin_connection_observation().unwrap();
+                let scope = obs.establishment_scope().unwrap();
+                let group = TaskGroup::default();
+                {
+                    let mut fut = pin!(
+                        engine.connect_h2_prior_knowledge_confirmed_with_observation(
+                            wrap(client_io),
+                            Some(obs),
+                            group.clone(),
+                        )
+                    );
+                    assert!(rt.poll_until_stalled(fut.as_mut()).is_pending());
+                    assert_eq!(rt.pending_timers(), 1);
+                }
+                drop(scope);
+                rt.run_until_stalled();
+                assert!(
+                    group.is_closing(),
+                    "cancelled handshake must close TaskGroup"
+                );
+                assert!(is_ready_now(group.drained()));
+                let h2_driver = group.h2_driver().expect("H2 driver must be registered");
+                assert!(
+                    is_ready_now(h2_driver.wait()),
+                    "dropped H2DriverGuard must unblock driver.wait()"
+                );
+                assert_eq!(rt.pending_timers(), 0);
+                assert_eq!(*events.lock().unwrap(), vec!["cancelled"]);
+            }
+
+            FakeRuntime::enter(|rt| {
+                run::<FakeRuntime, SendMode, MemoryDuplex>(
+                    rt,
+                    |s| s,
+                    |io| FakeRuntime::spawn_send(run_delayed_settings_peer::<FakeRuntime>(io)),
+                    |mut io| {
+                        FakeRuntime::spawn_send(async move {
+                            let mut buf = [0u8; 1024];
+                            while io.read_chunk(&mut buf).await.unwrap_or(0) > 0 {}
+                        });
+                    },
+                    |mut io| {
+                        FakeRuntime::spawn_send(async move {
+                            let mut buf = [0u8; 64];
+                            let _ = io.read_chunk(&mut buf).await;
+                        });
+                    },
+                );
+                rt.run_until_stalled();
+                assert_eq!(rt.pending_timers(), 0);
+                assert_eq!(rt.pending_tasks(), 0);
+            });
+            FakeLocalRuntime::enter(|rt| {
+                run::<FakeLocalRuntime, LocalMode, LocalStream<MemoryDuplex>>(
+                    rt,
+                    LocalStream::new,
+                    |io| {
+                        FakeLocalRuntime::spawn_local(
+                            run_delayed_settings_peer::<FakeLocalRuntime>(io),
+                        );
+                    },
+                    |mut io| {
+                        FakeLocalRuntime::spawn_local(async move {
+                            let mut buf = [0u8; 1024];
+                            while io.read_chunk(&mut buf).await.unwrap_or(0) > 0 {}
+                        });
+                    },
+                    |mut io| {
+                        FakeLocalRuntime::spawn_local(async move {
+                            let mut buf = [0u8; 64];
+                            let _ = io.read_chunk(&mut buf).await;
+                        });
+                    },
+                );
+                rt.run_until_stalled();
+                assert_eq!(rt.pending_timers(), 0);
+                assert_eq!(rt.pending_tasks(), 0);
+            });
+        }
+
+        #[cfg(not(feature = "rustls"))]
+        #[test]
+        fn connect_tls_reports_missing_rustls_feature_in_both_modes() {
+            async fn run<R, M, S>(wrap: impl FnOnce(MemoryDuplex) -> S)
+            where
+                R: RuntimeCompletion,
+                S: Read + Write + Unpin + 'static,
+                M: EngineMode<R, NoopConnector, RecordingObserver> + ConnectProtocolMode<R, S>,
+            {
+                let (engine, events) = build_engine::<R, M>(Interest::CONNECTION_ESTABLISHMENT);
+                let (client_io, _server_io) = MemoryDuplex::pair();
+                let obs = engine.begin_connection_observation();
+                let mut callback_called = false;
+                let err = engine
+                    .connect_tls_with_hint_observed_with_owner(
+                        wrap(client_io),
+                        "localhost",
+                        ProtocolHint::Auto,
+                        obs,
+                        TaskGroup::default(),
+                        |_, _| callback_called = true,
+                    )
+                    .await
+                    .err()
+                    .expect("missing rustls feature must fail TLS connect");
+                assert!(!callback_called);
+                assert!(matches!(err, AioductError::Tls(_)));
+                assert!(err.to_string().contains("rustls"));
+                let recorded = events.lock().unwrap();
+                assert_eq!(recorded.len(), 1);
+                assert!(recorded[0].starts_with("failed:") && recorded[0].contains("rustls"));
+            }
+
+            FakeRuntime::enter(|rt| {
+                rt.block_on(run::<FakeRuntime, SendMode, MemoryDuplex>(|s| s));
+            });
+            FakeLocalRuntime::enter(|rt| {
+                rt.block_on(
+                    run::<FakeLocalRuntime, LocalMode, LocalStream<MemoryDuplex>>(LocalStream::new),
+                );
+            });
+        }
+
+        #[cfg(feature = "rustls")]
+        #[test]
+        fn connect_tls_uses_runtime_clock_dispatches_alpn_and_respects_mode_peer_chain_policy() {
+            use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+            use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+            use rustls::{ServerConfig, ServerConnection};
+
+            use crate::tls::{Certificate, RustlsConnector, crypto_provider};
+
+            fn build_ca_and_leaf() -> (Certificate, CertificateDer<'static>, PrivateKeyDer<'static>)
+            {
+                let mut ca_params = CertificateParams::new(Vec::new()).unwrap();
+                ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+                let ca_key = KeyPair::generate().unwrap();
+                let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+                let ca_issuer = Issuer::from_params(&ca_params, &ca_key);
+
+                let mut leaf_params = CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+                leaf_params.is_ca = IsCa::NoCa;
+                let leaf_key = KeyPair::generate().unwrap();
+                let leaf_cert = leaf_params.signed_by(&leaf_key, &ca_issuer).unwrap();
+
+                (
+                    Certificate::from_der(ca_cert.der().to_vec()),
+                    CertificateDer::from(leaf_cert.der().to_vec()),
+                    PrivateKeyDer::Pkcs8(leaf_key.serialize_der().into()),
+                )
+            }
+
+            async fn drive_tls_server<R: RuntimeCompletion>(
+                mut server_io: MemoryDuplex,
+                server_cfg: Arc<ServerConfig>,
+                handshake_delay: Duration,
+            ) {
+                let mut server = ServerConnection::new(server_cfg).unwrap();
+                let mut read_buf = [0u8; 4096];
+                let mut write_buf = Vec::new();
+                let mut slept = false;
+
+                loop {
+                    while server.wants_write() {
+                        write_buf.clear();
+                        let _ = server.write_tls(&mut write_buf);
+                        if write_buf.is_empty()
+                            || server_io.write_all_bytes(&write_buf).await.is_err()
+                        {
+                            return;
+                        }
+                    }
+
+                    let Ok(n) = server_io.read_chunk(&mut read_buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let mut slice = &read_buf[..n];
+                    let mut plaintext_drain = [0u8; 1024];
+                    while !slice.is_empty() {
+                        match server.read_tls(&mut slice) {
+                            Ok(0) => return,
+                            Ok(_) => {}
+                            Err(_) => return,
+                        }
+                        if server.process_new_packets().is_err() {
+                            while server.wants_write() {
+                                write_buf.clear();
+                                let _ = server.write_tls(&mut write_buf);
+                                if write_buf.is_empty()
+                                    || server_io.write_all_bytes(&write_buf).await.is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            return;
+                        }
+                        // Drain any decrypted application data so rustls's deframer buffer
+                        // cannot stall `read_tls`.
+                        while matches!(
+                            std::io::Read::read(&mut server.reader(), &mut plaintext_drain),
+                            Ok(read) if read > 0
+                        ) {}
+                    }
+                    // Sleep on the runtime's virtual clock after ClientHello arrives
+                    // so `R::now()` measures an exact deterministic TLS duration.
+                    if !slept {
+                        slept = true;
+                        R::sleep(handshake_delay).await;
+                    }
+                }
+            }
+
+            #[derive(Clone)]
+            struct TlsFixture {
+                ca_cert: Certificate,
+                leaf_cert: CertificateDer<'static>,
+                leaf_key_der: Vec<u8>,
+            }
+
+            impl TlsFixture {
+                fn server_config(&self, alpn: &[&[u8]]) -> Arc<ServerConfig> {
+                    let mut cfg = ServerConfig::builder_with_provider(crypto_provider())
+                        .with_safe_default_protocol_versions()
+                        .unwrap()
+                        .with_no_client_auth()
+                        .with_single_cert(
+                            vec![self.leaf_cert.clone()],
+                            PrivateKeyDer::Pkcs8(self.leaf_key_der.clone().into()),
+                        )
+                        .unwrap();
+                    cfg.alpn_protocols = alpn.iter().map(|proto| proto.to_vec()).collect();
+                    Arc::new(cfg)
+                }
+            }
+
+            let (ca_cert, leaf_cert, leaf_key) = build_ca_and_leaf();
+            let fixture = TlsFixture {
+                ca_cert,
+                leaf_cert,
+                leaf_key_der: leaf_key.secret_der().to_vec(),
+            };
+
+            fn run<R, M, S>(
+                rt: &FakeHandle,
+                fixture: TlsFixture,
+                wrap: impl Fn(MemoryDuplex) -> S,
+                spawn_tls_peer: impl Fn(MemoryDuplex, Arc<ServerConfig>, Duration),
+                spawn_raw_peer: impl Fn(MemoryDuplex, &'static [u8]),
+                expect_peer_chain_for_h2: bool,
+                expect_local_handoff_for_h1: bool,
+            ) where
+                R: RuntimeCompletion,
+                S: Read + Write + Unpin + 'static,
+                M: EngineMode<R, NoopConnector, RecordingObserver> + ConnectProtocolMode<R, S>,
+            {
+                let connector =
+                    RustlsConnector::with_extra_roots(std::slice::from_ref(&fixture.ca_cert));
+                assert!(connector.can_verify_coalesced());
+                let (observer, events) = RecordingObserver::new(
+                    Interest::CONNECTION_ESTABLISHMENT | Interest::CONNECTION_LIFECYCLE,
+                );
+                let mut engine = HttpEngineBuilder::<R, _, _, M>::new(NoopConnector)
+                    .observer(observer)
+                    .tls(connector)
+                    .build()
+                    .unwrap();
+                // Force coalescing on in `engine.core` (bypassing `LocalMode`'s builder default)
+                // to prove `LocalMode` skips `peer_chain` via `CAPTURE_PEER_CHAIN`.
+                engine.core.connection_coalescing = true;
+                assert!(engine.core.connection_coalescing);
+
+                // 1. Negotiated H2: virtual clock duration, ALPN dispatch, and mode peer_chain policy.
+                let h2_delay = Duration::from_millis(37);
+                let (client_io, server_io) = MemoryDuplex::pair();
+                spawn_tls_peer(server_io, fixture.server_config(&[b"h2"]), h2_delay);
+
+                let obs = engine.begin_connection_observation();
+                let group = TaskGroup::default();
+                let mut callback_dur = None;
+                let mut callback_alpn = None;
+                let pooled = rt
+                    .block_on(engine.connect_tls_with_hint_observed_with_owner(
+                        wrap(client_io),
+                        "localhost",
+                        ProtocolHint::Auto,
+                        obs,
+                        group.clone(),
+                        |stream, dur| {
+                            events
+                                .lock()
+                                .unwrap()
+                                .push("callback:TlsHandshake".to_owned());
+                            callback_alpn = stream
+                                .tls_connection()
+                                .alpn_protocol()
+                                .map(ToOwned::to_owned);
+                            callback_dur = Some(dur);
+                        },
+                    ))
+                    .expect("TLS+H2 handshake should succeed");
+                assert!(matches!(pooled.conn, HttpConnection::H2(_)));
+                assert_eq!(callback_alpn.as_deref(), Some(b"h2".as_slice()));
+                assert_eq!(callback_dur, Some(h2_delay));
+                assert_eq!(pooled.tls_handshake_duration, Some(h2_delay));
+                assert!(pooled.tls_info.is_some());
+                assert_eq!(pooled.peer_chain.is_some(), expect_peer_chain_for_h2);
+                {
+                    let recorded = events.lock().unwrap();
+                    assert_eq!(recorded.len(), 4, "unexpected events: {recorded:?}");
+                    assert_eq!(recorded[0], "started:TlsHandshake");
+                    assert_eq!(recorded[1], "completed:TlsHandshake");
+                    assert_eq!(recorded[2], "callback:TlsHandshake");
+                    assert!(
+                        recorded[3].starts_with("established:")
+                            && recorded[3].ends_with(":HTTP/2.0"),
+                        "unexpected established event: {recorded:?}"
+                    );
+                }
+                group.close();
+                rt.block_on(group.drained());
+                drop(pooled);
+
+                // 2. Negotiated HTTP/1.1 with `Interest::CONNECTION_LIFECYCLE`: exercises
+                //    `ObservedIo<TlsStream<S>>`, virtual clock duration, H1 handoff, and teardown.
+                events.lock().unwrap().clear();
+                let h1_delay = Duration::from_millis(19);
+                let (client_io, server_io) = MemoryDuplex::pair();
+                spawn_tls_peer(server_io, fixture.server_config(&[b"http/1.1"]), h1_delay);
+
+                let obs = engine.begin_connection_observation();
+                let group = TaskGroup::default();
+                let mut callback_dur = None;
+                let mut callback_alpn = None;
+                let pooled = rt
+                    .block_on(engine.connect_tls_with_hint_observed_with_owner(
+                        wrap(client_io),
+                        "localhost",
+                        ProtocolHint::Auto,
+                        obs,
+                        group.clone(),
+                        |stream, dur| {
+                            events
+                                .lock()
+                                .unwrap()
+                                .push("callback:TlsHandshake".to_owned());
+                            callback_alpn = stream
+                                .tls_connection()
+                                .alpn_protocol()
+                                .map(ToOwned::to_owned);
+                            callback_dur = Some(dur);
+                        },
+                    ))
+                    .expect("TLS+H1 handshake should succeed");
+                assert!(matches!(pooled.conn, HttpConnection::H1(_)));
+                assert_eq!(callback_alpn.as_deref(), Some(b"http/1.1".as_slice()));
+                assert_eq!(callback_dur, Some(h1_delay));
+                assert_eq!(pooled.tls_handshake_duration, Some(h1_delay));
+                assert!(pooled.tls_info.is_some());
+                assert!(pooled.peer_chain.is_none());
+                assert_eq!(
+                    pooled.local_h1_handoff.is_some(),
+                    expect_local_handoff_for_h1
+                );
+                {
+                    let recorded = events.lock().unwrap();
+                    assert_eq!(recorded.len(), 4, "unexpected events: {recorded:?}");
+                    assert_eq!(recorded[0], "started:TlsHandshake");
+                    assert_eq!(recorded[1], "completed:TlsHandshake");
+                    assert_eq!(recorded[2], "callback:TlsHandshake");
+                    assert!(
+                        recorded[3].starts_with("established:")
+                            && recorded[3].ends_with(":HTTP/1.1"),
+                        "unexpected established event: {recorded:?}"
+                    );
+                }
+                drop(pooled);
+                rt.run_until_stalled();
+                group.close();
+                rt.block_on(group.drained());
+                {
+                    let recorded = events.lock().unwrap();
+                    assert_eq!(
+                        recorded.len(),
+                        5,
+                        "expected TLS+H1 ObservedIo close event, got {recorded:?}"
+                    );
+                    assert_eq!(recorded[4], "closed:ok");
+                }
+
+                // 3. Plaintext garbage fails TLS handshake with InvalidData (peer stays open
+                //    so BrokenPipe cannot mask the TLS error) and emits EstablishmentFailed only.
+                events.lock().unwrap().clear();
+                let (client_io, server_io) = MemoryDuplex::pair();
+                spawn_raw_peer(server_io, b"not a tls record");
+                let obs = engine.begin_connection_observation();
+                let mut callback_called = false;
+                let err = rt
+                    .block_on(engine.connect_tls_with_hint_observed_with_owner(
+                        wrap(client_io),
+                        "localhost",
+                        ProtocolHint::Auto,
+                        obs,
+                        TaskGroup::default(),
+                        |_, _| callback_called = true,
+                    ))
+                    .err()
+                    .expect("garbage bytes must fail TLS handshake");
+                assert!(!callback_called);
+                assert!(
+                    matches!(
+                        err,
+                        AioductError::Tls(ref source)
+                            if source
+                                .downcast_ref::<io::Error>()
+                                .is_some_and(|e| e.kind() == io::ErrorKind::InvalidData)
+                    ),
+                    "expected TLS InvalidData error, got {err:?}"
+                );
+                {
+                    let recorded = events.lock().unwrap();
+                    assert_eq!(recorded.len(), 2, "unexpected events: {recorded:?}");
+                    assert_eq!(recorded[0], "started:TlsHandshake");
+                    assert!(recorded[1].starts_with("failed:"));
+                }
+
+                // 4. Required H2 ALPN rejected against a no-ALPN server fails with Unsupported
+                //    and suppresses BOTH `on_tls_complete` and `PhaseCompleted(TlsHandshake)`.
+                events.lock().unwrap().clear();
+                let (client_io, server_io) = MemoryDuplex::pair();
+                spawn_tls_peer(server_io, fixture.server_config(&[]), Duration::ZERO);
+                let obs = engine.begin_connection_observation();
+                let mut callback_called = false;
+                let err = rt
+                    .block_on(engine.connect_tls_with_hint_observed_with_owner(
+                        wrap(client_io),
+                        "localhost",
+                        ProtocolHint::Http2,
+                        obs,
+                        TaskGroup::default(),
+                        |_, _| callback_called = true,
+                    ))
+                    .err()
+                    .expect("required H2 must reject no-ALPN server");
+                assert!(
+                    !callback_called,
+                    "on_tls_complete must not fire when ALPN validation rejects the handshake"
+                );
+                assert!(
+                    matches!(err, AioductError::Unsupported(ref msg) if msg.contains("HTTP/2")),
+                    "expected Unsupported HTTP/2 ALPN error, got {err:?}"
+                );
+                {
+                    let recorded = events.lock().unwrap();
+                    assert_eq!(recorded.len(), 2, "unexpected events: {recorded:?}");
+                    assert_eq!(recorded[0], "started:TlsHandshake");
+                    assert!(recorded[1].starts_with("failed:") && recorded[1].contains("HTTP/2"));
+                }
+
+                // 5. Dropping a pending TLS handshake while the peer sleeps cancels cleanly,
+                //    drops the client stream, skips `on_tls_complete`, and lets an outer
+                //    `EstablishmentScope` emit `EstablishmentCancelled`.
+                events.lock().unwrap().clear();
+                let (client_io, server_io) = MemoryDuplex::pair();
+                spawn_tls_peer(
+                    server_io,
+                    fixture.server_config(&[b"http/1.1"]),
+                    Duration::from_millis(50),
+                );
+                let obs = engine.begin_connection_observation().unwrap();
+                let scope = obs.establishment_scope().unwrap();
+                let mut callback_called = false;
+                {
+                    let mut fut = pin!(engine.connect_tls_with_hint_observed_with_owner(
+                        wrap(client_io),
+                        "localhost",
+                        ProtocolHint::Auto,
+                        Some(obs),
+                        TaskGroup::default(),
+                        |_, _| callback_called = true,
+                    ));
+                    assert!(rt.poll_until_stalled(fut.as_mut()).is_pending());
+                    assert_eq!(rt.pending_timers(), 1);
+                }
+                drop(scope);
+                assert!(!callback_called);
+                // Advance past the server's sleep so the peer task observes BrokenPipe on
+                // its ServerHello write and exits cleanly.
+                rt.advance(Duration::from_millis(50));
+                rt.run_until_stalled();
+                assert_eq!(rt.pending_timers(), 0);
+                assert_eq!(rt.pending_tasks(), 0);
+                assert_eq!(
+                    *events.lock().unwrap(),
+                    vec!["started:TlsHandshake", "cancelled"]
+                );
+
+                // 6. Peer closes inside `on_tls_complete`: `TlsStream::poll_write` buffers the
+                //    24-byte H2 client preface and defers the underlying BrokenPipe error, so
+                //    `handshake_tls_stream` completes (`Established(HTTP/2.0)`) and spawns the
+                //    H2 driver; once polled, the driver surfaces the deferred transport error,
+                //    exits `group`, and emits `Closed(Some(err))` even while `pooled` is alive.
+                events.lock().unwrap().clear();
+                let (client_io, server_io) = MemoryDuplex::pair();
+                let close_peer = client_io.close_peer_handle();
+                spawn_tls_peer(server_io, fixture.server_config(&[b"h2"]), Duration::ZERO);
+                let obs = engine.begin_connection_observation();
+                let group = TaskGroup::default();
+                let pooled = rt
+                    .block_on(engine.connect_tls_with_hint_observed_with_owner(
+                        wrap(client_io),
+                        "localhost",
+                        ProtocolHint::Auto,
+                        obs,
+                        group.clone(),
+                        |_, _| {
+                            events
+                                .lock()
+                                .unwrap()
+                                .push("callback:TlsHandshake".to_owned());
+                            close_peer();
+                        },
+                    ))
+                    .expect("TlsStream defers single-write BrokenPipe on H2 client preface");
+                assert!(matches!(pooled.conn, HttpConnection::H2(_)));
+                rt.run_until_stalled();
+                let h2_driver = group.h2_driver().expect("H2 driver must be registered");
+                assert!(
+                    is_ready_now(h2_driver.wait()),
+                    "spawned H2 driver must exit on deferred BrokenPipe"
+                );
+                group.close();
+                assert!(is_ready_now(group.drained()));
+                {
+                    let recorded = events.lock().unwrap();
+                    assert_eq!(recorded.len(), 5, "unexpected events: {recorded:?}");
+                    assert_eq!(recorded[0], "started:TlsHandshake");
+                    assert_eq!(recorded[1], "completed:TlsHandshake");
+                    assert_eq!(recorded[2], "callback:TlsHandshake");
+                    assert!(
+                        recorded[3].starts_with("established:")
+                            && recorded[3].ends_with(":HTTP/2.0"),
+                        "unexpected established event: {recorded:?}"
+                    );
+                    assert!(
+                        recorded[4].starts_with("closed:err:"),
+                        "expected H2 driver close error on deferred BrokenPipe, got {recorded:?}"
+                    );
+                }
+                drop(pooled);
+
+                // 7. Missing TLS connector emits `[started:TlsHandshake, failed:...]` without callback.
+                events.lock().unwrap().clear();
+                engine.core.tls = None;
+                let (client_io, _server_io) = MemoryDuplex::pair();
+                let obs = engine.begin_connection_observation();
+                let mut callback_called = false;
+                let err = rt
+                    .block_on(engine.connect_tls_with_hint_observed_with_owner(
+                        wrap(client_io),
+                        "localhost",
+                        ProtocolHint::Auto,
+                        obs,
+                        TaskGroup::default(),
+                        |_, _| callback_called = true,
+                    ))
+                    .err()
+                    .expect("missing TLS connector must fail");
+                assert!(!callback_called);
+                assert!(matches!(err, AioductError::Tls(_)));
+                {
+                    let recorded = events.lock().unwrap();
+                    assert_eq!(recorded.len(), 2, "unexpected events: {recorded:?}");
+                    assert_eq!(recorded[0], "started:TlsHandshake");
+                    assert!(
+                        recorded[1].starts_with("failed:")
+                            && recorded[1].contains("no TLS connector configured")
+                    );
+                }
+            }
+
+            FakeRuntime::enter(|rt| {
+                run::<FakeRuntime, SendMode, MemoryDuplex>(
+                    rt,
+                    fixture.clone(),
+                    |s| s,
+                    |io, cfg, delay| {
+                        FakeRuntime::spawn_send(drive_tls_server::<FakeRuntime>(io, cfg, delay))
+                    },
+                    |mut io, bytes| {
+                        FakeRuntime::spawn_send(async move {
+                            let _ = io.write_all_bytes(bytes).await;
+                            let mut buf = [0u8; 256];
+                            while io.read_chunk(&mut buf).await.unwrap_or(0) > 0 {}
+                        });
+                    },
+                    true,
+                    false,
+                );
+                rt.run_until_stalled();
+                assert_eq!(rt.pending_timers(), 0);
+                assert_eq!(rt.pending_tasks(), 0);
+            });
+            FakeLocalRuntime::enter(|rt| {
+                run::<FakeLocalRuntime, LocalMode, LocalStream<MemoryDuplex>>(
+                    rt,
+                    fixture,
+                    LocalStream::new,
+                    |io, cfg, delay| {
+                        FakeLocalRuntime::spawn_local(drive_tls_server::<FakeLocalRuntime>(
+                            io, cfg, delay,
+                        ));
+                    },
+                    |mut io, bytes| {
+                        FakeLocalRuntime::spawn_local(async move {
+                            let _ = io.write_all_bytes(bytes).await;
+                            let mut buf = [0u8; 256];
+                            while io.read_chunk(&mut buf).await.unwrap_or(0) > 0 {}
+                        });
+                    },
+                    false,
+                    true,
+                );
+                rt.run_until_stalled();
+                assert_eq!(rt.pending_timers(), 0);
+                assert_eq!(rt.pending_tasks(), 0);
+            });
         }
     }
 }

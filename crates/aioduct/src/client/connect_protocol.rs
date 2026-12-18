@@ -1,7 +1,9 @@
 //! Sans-IO protocol selection, TLS/ALPN policy, and handshake helpers shared
-//! by the `SendMode` and `LocalMode` protocol-connect drivers in `driver`.
+//! by the unified protocol-connect driver in `driver`.
 
 mod driver;
+
+pub(super) use driver::ConnectProtocolMode;
 
 #[cfg(feature = "rustls")]
 use std::sync::Arc;
@@ -42,7 +44,7 @@ fn alpn_protocols_for_hint(protocol_hint: ProtocolHint) -> Option<Vec<Vec<u8>>> 
 
 #[cfg(feature = "rustls")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum NegotiatedTlsProtocol {
+pub(crate) enum NegotiatedTlsProtocol {
     Http1,
     Http2,
 }

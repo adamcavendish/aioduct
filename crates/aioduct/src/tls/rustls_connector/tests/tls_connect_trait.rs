@@ -10,14 +10,18 @@ async fn tls_connect_trait_handshake_completes() {
     let mut server_stream = TokioIo::new(server_io);
     let connector = RustlsConnector::danger_accept_invalid_certs();
 
-    let (client_result, _) = tokio::join!(
+    // Pass a short-lived local `String` and drop it before awaiting to pin
+    // that `TlsConnect::connect` only captures `&self` in its returned future.
+    let client_fut = {
+        let host = String::from("localhost");
         <RustlsConnector as TlsConnect<TokioIo<tokio::io::DuplexStream>>>::connect(
             &connector,
-            "localhost",
+            &host,
             TokioIo::new(client_io),
-        ),
-        do_server_handshake(srv_cfg, &mut server_stream),
-    );
+        )
+    };
+    let (client_result, _) =
+        tokio::join!(client_fut, do_server_handshake(srv_cfg, &mut server_stream));
 
     let tls_stream = client_result.expect("TlsConnect::connect should complete handshake");
     assert!(

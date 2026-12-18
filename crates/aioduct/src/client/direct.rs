@@ -8,6 +8,7 @@ use std::pin::pin;
 use http::Uri;
 use http::uri::Scheme;
 
+use super::connect_protocol::ConnectProtocolMode;
 use super::connection_lifecycle::{observe_pool_lookup_result, observe_pool_lookup_start};
 use super::dispatch_machine::{
     DirectConnectAction, DirectConnectEvent, DirectConnectMachine, DirectDialTarget,
@@ -18,7 +19,7 @@ use super::tcp_dial::TcpMode;
 use super::{ConnectionDeadline, DispatchDeadline, HttpEngine, HttpEngineCore};
 use crate::AioductError;
 use crate::h2c_probe::{H2cProbeKey, H2cProbeToken};
-use crate::mode::{ExecutionMode, LocalMode, SendMode};
+use crate::mode::ExecutionMode;
 use crate::observer::{
     AcquisitionPhases, AttemptObserver, ConnectionAcquisitionPhase, ConnectionEstablishmentPhase,
     ConnectionObservationOwner, Observer,
@@ -28,9 +29,7 @@ use crate::pool::{
     RecoveryPeers, TcpAdmission, TcpFailover, TcpReuse,
 };
 use crate::proxy::ProxyDestination;
-use crate::runtime::{
-    ConnectorLocal, ConnectorSend, RuntimeCompletion, RuntimeLocal, RuntimePoll, SocketConfig,
-};
+use crate::runtime::{RuntimeCompletion, SocketConfig};
 
 /// Apply configured TCP socket options (interface binding, keepalive, fast open)
 /// to a newly dialed direct TCP stream, attaching `remote_addr` on failure.
@@ -43,99 +42,6 @@ where
     S: SocketConfig,
 {
     configure_proxy_socket(core, stream).map_err(|error| error.with_remote_addr(remote_addr))
-}
-
-pub(super) trait DirectMode<R, C, O>: TcpMode<R, C> {
-    async fn establish(
-        engine: &HttpEngine<R, C, O, Self>,
-        protocol: DirectOriginProtocol<'_>,
-        stream: Self::Stream,
-        candidate: &Candidate<PooledConnection<Self::BoxBody>>,
-        observation: Option<ConnectionObservationOwner>,
-        phases: &mut AcquisitionPhases<'_>,
-    ) -> Result<PooledConnection<Self::BoxBody>, AioductError>;
-}
-
-impl<R: RuntimePoll, C: ConnectorSend, O: Observer> DirectMode<R, C, O> for SendMode {
-    async fn establish(
-        engine: &HttpEngine<R, C, O, Self>,
-        protocol: DirectOriginProtocol<'_>,
-        stream: C::Stream,
-        candidate: &Candidate<PooledConnection<Self::BoxBody>>,
-        observation: Option<ConnectionObservationOwner>,
-        phases: &mut AcquisitionPhases<'_>,
-    ) -> Result<PooledConnection<Self::BoxBody>, AioductError> {
-        let group = candidate.group();
-        match protocol {
-            DirectOriginProtocol::Tls {
-                server_name,
-                protocol_hint,
-            } => {
-                phases.start(ConnectionAcquisitionPhase::TlsHandshake);
-                engine
-                    .connect_tls_with_hint_observed_with_owner(
-                        stream,
-                        server_name,
-                        protocol_hint,
-                        observation,
-                        group,
-                        |_, _| phases.complete(),
-                    )
-                    .await
-            }
-            DirectOriginProtocol::Http1 { .. } => {
-                engine
-                    .connect_h1_with_observation(stream, observation, group)
-                    .await
-            }
-            DirectOriginProtocol::Http2 { settings } => {
-                engine
-                    .handshake_h2(stream, observation, settings, group)
-                    .await
-            }
-        }
-    }
-}
-
-impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> DirectMode<R, C, O> for LocalMode {
-    async fn establish(
-        engine: &HttpEngine<R, C, O, Self>,
-        protocol: DirectOriginProtocol<'_>,
-        stream: C::Stream,
-        candidate: &Candidate<PooledConnection<Self::BoxBody>>,
-        observation: Option<ConnectionObservationOwner>,
-        phases: &mut AcquisitionPhases<'_>,
-    ) -> Result<PooledConnection<Self::BoxBody>, AioductError> {
-        let group = candidate.group();
-        match protocol {
-            DirectOriginProtocol::Tls {
-                server_name,
-                protocol_hint,
-            } => {
-                phases.start(ConnectionAcquisitionPhase::TlsHandshake);
-                engine
-                    .connect_tls_local_with_hint_observed_with_owner(
-                        stream,
-                        server_name,
-                        protocol_hint,
-                        observation,
-                        group,
-                        |_, _| phases.complete(),
-                    )
-                    .await
-            }
-            DirectOriginProtocol::Http1 { .. } => {
-                engine
-                    .connect_h1_local_with_observation(stream, observation, group)
-                    .await
-            }
-            DirectOriginProtocol::Http2 { settings } => {
-                engine
-                    .handshake_h2_local(stream, observation, settings, group)
-                    .await
-            }
-        }
-    }
 }
 
 pub(super) struct DirectRoute<'a> {
@@ -180,6 +86,45 @@ enum Setup<B> {
 }
 
 impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O, M> {
+    async fn establish_direct_protocol(
+        &self,
+        protocol: DirectOriginProtocol<'_>,
+        stream: M::Stream,
+        candidate: &Candidate<PooledConnection<M::BoxBody>>,
+        observation: Option<ConnectionObservationOwner>,
+        phases: &mut AcquisitionPhases<'_>,
+    ) -> Result<PooledConnection<M::BoxBody>, AioductError>
+    where
+        M: TcpMode<R, C> + ConnectProtocolMode<R, M::Stream>,
+    {
+        let group = candidate.group();
+        match protocol {
+            DirectOriginProtocol::Tls {
+                server_name,
+                protocol_hint,
+            } => {
+                phases.start(ConnectionAcquisitionPhase::TlsHandshake);
+                self.connect_tls_with_hint_observed_with_owner(
+                    stream,
+                    server_name,
+                    protocol_hint,
+                    observation,
+                    group,
+                    |_, _| phases.complete(),
+                )
+                .await
+            }
+            DirectOriginProtocol::Http1 { .. } => {
+                self.connect_h1_with_observation(stream, observation, group)
+                    .await
+            }
+            DirectOriginProtocol::Http2 { settings } => {
+                self.handshake_h2(stream, observation, settings, group)
+                    .await
+            }
+        }
+    }
+
     /// Discovery and pool admission use the same origin for TCP and QUIC.
     /// The route key selects the transport's own physical capacity.
     pub(super) async fn balanced_admission(
@@ -190,10 +135,7 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
         deadline: &mut ConnectionDeadline,
         failover: Option<&mut TcpFailover>,
         peers: &RecoveryPeers,
-    ) -> Result<TcpAdmission<M::BoxBody>, AioductError>
-    where
-        M: DirectMode<R, C, O>,
-    {
+    ) -> Result<TcpAdmission<M::BoxBody>, AioductError> {
         let family = self.core.address_family;
         #[cfg(all(feature = "http3", feature = "rustls"))]
         let family = match (&key.h3_endpoint, &self.core.h3_endpoint) {
@@ -236,7 +178,7 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
         discover: impl Fn(DispatchDeadline) -> F,
     ) -> Result<(A, BalancedConnection<M::BoxBody>), AioductError>
     where
-        M: DirectMode<R, C, O>,
+        M: TcpMode<R, C> + ConnectProtocolMode<R, M::Stream>,
         F: Future<Output = Result<Option<A>, AioductError>>,
     {
         let mut failover = TcpFailover::default();
@@ -311,7 +253,7 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
         observation: Option<ConnectionObservationOwner>,
     ) -> Result<Established<M::BoxBody>, AioductError>
     where
-        M: DirectMode<R, C, O>,
+        M: TcpMode<R, C> + ConnectProtocolMode<R, M::Stream>,
     {
         match self
             .setup_tcp(route, dials, active, deadline, addrs, observation)
@@ -332,7 +274,7 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
         mut observation: Option<ConnectionObservationOwner>,
     ) -> Result<Setup<M::BoxBody>, AioductError>
     where
-        M: DirectMode<R, C, O>,
+        M: TcpMode<R, C> + ConnectProtocolMode<R, M::Stream>,
     {
         deadline.check()?;
         // A queued follower can commit to H1 only on its selected generation.
@@ -414,8 +356,7 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
                     candidate.commit_h1();
                 }
                 let id = candidate.physical_id();
-                let handshake = M::establish(
-                    self,
+                let handshake = self.establish_direct_protocol(
                     protocol,
                     stream,
                     &candidate,
@@ -652,6 +593,105 @@ mod tests {
                 .expect_err("bind_device failure must propagate");
             assert_eq!(err.remote_addr(), Some(remote));
             assert_eq!(bad_bind.bind_device_calls.borrow().as_slice(), &["eth0"]);
+        }
+    }
+
+    #[test]
+    fn unified_direct_driver_preserves_send_and_accepts_local_modes() {
+        use std::future::Future;
+
+        use crate::client::{ConnectionDeadline, DispatchDeadline, HttpEngine};
+        use crate::mode::{LocalMode, SendMode};
+        use crate::observer::{AcquisitionPhases, ConnectionObservationOwner, Observer};
+        use crate::pool::{
+            ActiveReservation, Candidate, DialCandidates, PoolKey, PooledConnection, RecoveryPeers,
+        };
+        use crate::runtime::{ConnectorLocal, ConnectorSend, RuntimeLocal, RuntimePoll};
+
+        use super::super::dispatch_machine::DirectOriginProtocol;
+        use super::DirectRoute;
+
+        fn assert_send<F: Future + Send>(_fut: F) {}
+        fn assert_future<F: Future>(_fut: F) {}
+
+        #[allow(dead_code, clippy::too_many_arguments)]
+        fn check_send_mode<R, C, O, F>(
+            engine: &HttpEngine<R, C, O, SendMode>,
+            route: &DirectRoute<'_>,
+            key: &PoolKey,
+            dials: &mut DialCandidates<PooledConnection<crate::body::BoxBodySend>>,
+            active: &mut ActiveReservation<crate::body::BoxBodySend>,
+            deadline: ConnectionDeadline,
+            peers: &RecoveryPeers,
+            addrs: &[SocketAddr],
+            protocol: DirectOriginProtocol<'_>,
+            stream: C::Stream,
+            candidate: &Candidate<PooledConnection<crate::body::BoxBodySend>>,
+            observation: Option<ConnectionObservationOwner>,
+            phases: &mut AcquisitionPhases<'_>,
+            discover: impl Fn(DispatchDeadline) -> F + Send + Sync,
+        ) where
+            R: RuntimePoll,
+            C: ConnectorSend,
+            O: Observer,
+            F: Future<Output = Result<Option<()>, crate::AioductError>> + Send,
+        {
+            assert_send(engine.balanced_tcp(route, key, true, deadline, peers, discover));
+            assert_send(engine.ordinary_tcp(
+                route,
+                dials,
+                active,
+                deadline,
+                addrs,
+                observation.clone(),
+            ));
+            assert_send(engine.establish_direct_protocol(
+                protocol,
+                stream,
+                candidate,
+                observation,
+                phases,
+            ));
+        }
+
+        #[allow(dead_code, clippy::too_many_arguments)]
+        fn check_local_mode<R, C, O, F>(
+            engine: &HttpEngine<R, C, O, LocalMode>,
+            route: &DirectRoute<'_>,
+            key: &PoolKey,
+            dials: &mut DialCandidates<PooledConnection<crate::body::BoxBodyLocal>>,
+            active: &mut ActiveReservation<crate::body::BoxBodyLocal>,
+            deadline: ConnectionDeadline,
+            peers: &RecoveryPeers,
+            addrs: &[SocketAddr],
+            protocol: DirectOriginProtocol<'_>,
+            stream: C::Stream,
+            candidate: &Candidate<PooledConnection<crate::body::BoxBodyLocal>>,
+            observation: Option<ConnectionObservationOwner>,
+            phases: &mut AcquisitionPhases<'_>,
+            discover: impl Fn(DispatchDeadline) -> F,
+        ) where
+            R: RuntimeLocal,
+            C: ConnectorLocal + Clone,
+            O: Observer,
+            F: Future<Output = Result<Option<()>, crate::AioductError>>,
+        {
+            assert_future(engine.balanced_tcp(route, key, true, deadline, peers, discover));
+            assert_future(engine.ordinary_tcp(
+                route,
+                dials,
+                active,
+                deadline,
+                addrs,
+                observation.clone(),
+            ));
+            assert_future(engine.establish_direct_protocol(
+                protocol,
+                stream,
+                candidate,
+                observation,
+                phases,
+            ));
         }
     }
 }

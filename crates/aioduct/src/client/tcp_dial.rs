@@ -6,6 +6,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 
 use http::Uri;
+use hyper::rt::{Read, Write};
 
 use super::{ConnectionDeadline, HttpEngine};
 use crate::AioductError;
@@ -17,10 +18,13 @@ use crate::pool::{
     ActiveReservation, BalancedDial, Candidate, DialCandidates, DialObservation, PooledConnection,
 };
 use crate::runtime::transport::{DialTicket, connect_local, connect_send};
-use crate::runtime::{ConnectorLocal, ConnectorSend, RuntimeCompletion, RuntimeLocal, RuntimePoll};
+use crate::runtime::{
+    ConnectorLocal, ConnectorSend, RuntimeCompletion, RuntimeLocal, RuntimePoll, SocketConfig,
+};
 
+/// Mode-specific TCP dialing and disposal hooks for [`HttpEngine`].
 pub(crate) trait TcpMode<R, C>: ExecutionMode {
-    type Stream: crate::runtime::SocketConfig;
+    type Stream: Read + Write + SocketConfig + Unpin + 'static;
 
     fn spawn_disposal(observe: DialObservation<PooledConnection<Self::BoxBody>>);
 
