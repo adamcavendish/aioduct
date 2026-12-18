@@ -316,8 +316,13 @@ async fn parked_recovery<R: RuntimePoll, C: crate::runtime::ConnectorSend + Defa
 
     let (early, late) = if can_pause {
         (Duration::from_millis(350), Duration::from_millis(900))
+    } else if first == FirstExpiry::Pool {
+        // Staggering `next` splits `early` in half; each half must comfortably
+        // outlast loopback QUIC draining (~3 * PTO with 25 ms max_ack_delay)
+        // and the replacement handshake under parallel test load.
+        (Duration::from_millis(440), Duration::from_millis(800))
     } else {
-        (Duration::from_millis(200), Duration::from_millis(500))
+        (Duration::from_millis(250), Duration::from_millis(550))
     };
 
     let server = endpoint(Arc::new(quinn::TokioRuntime), 16, 1);
