@@ -577,19 +577,24 @@ async fn exact_h1_recovery_dispatches_one_shot_body_fresh_once() {
     .unwrap();
     let attempt_observer = observation.attempt_observer().unwrap();
     let response = engine
-        .execute_single_with_hint_send(
+        .execute_single(
             request,
-            &uri,
-            ProtocolHint::Auto,
-            None,
-            crate::client::AttemptTimeouts::new(Some(std::time::Duration::from_secs(5)), None),
-            None,
-            Some(std::time::Duration::from_secs(5)),
-            None,
-            false,
-            BodyReplayability::OneShot,
-            Some(&attempt_observer),
-            None,
+            crate::client::ExecuteSingleContext {
+                original_uri: &uri,
+                protocol_hint: ProtocolHint::Auto,
+                replay_body: None,
+                timeouts: crate::client::AttemptTimeouts::new(
+                    Some(std::time::Duration::from_secs(5)),
+                    None,
+                ),
+                write_timeout: None,
+                first_byte_timeout: Some(std::time::Duration::from_secs(5)),
+                force_addr: None,
+                sign_stale_retries: false,
+                body_replayability: BodyReplayability::OneShot,
+                attempt_observer: Some(&attempt_observer),
+                retry_peers: None,
+            },
         )
         .await
         .unwrap();

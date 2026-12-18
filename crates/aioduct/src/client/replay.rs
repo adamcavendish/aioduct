@@ -567,29 +567,28 @@ pub(crate) struct RequestReplayPolicy {
 /// Dispatch has several pooled and fresh-connection branches. Claiming one
 /// shared budget keeps all of them subject to the same one-replay invariant.
 #[derive(Debug, Default)]
-pub(crate) struct StaleReplayBudget<'a> {
-    configured: Option<&'a mut RetryPeers>,
+pub(crate) struct StaleReplayBudget {
     pub(super) peers: RecoveryPeers,
     reason: Option<ReplayReason>,
     h2_request_returned: bool,
 }
 
-impl<'a> StaleReplayBudget<'a> {
-    pub(super) fn for_dispatch(configured: Option<&'a mut RetryPeers>) -> Self {
+impl StaleReplayBudget {
+    pub(super) fn for_dispatch(configured: Option<&RetryPeers>) -> Self {
         Self {
-            peers: configured
-                .as_deref()
-                .map(RetryPeers::previous)
-                .unwrap_or_default(),
-            configured,
+            peers: configured.map(RetryPeers::previous).unwrap_or_default(),
             ..Self::default()
         }
     }
 
     /// Record the actual sender before awaiting I/O. An outer timeout can
     /// cancel this dispatch without returning a response or an address.
-    pub(super) fn sending<B>(&mut self, conn: &PooledConnection<B>) {
-        if let Some(configured) = self.configured.as_deref_mut() {
+    pub(super) fn sending<B>(
+        &mut self,
+        conn: &PooledConnection<B>,
+        configured: Option<&mut RetryPeers>,
+    ) {
+        if let Some(configured) = configured {
             configured.sending(conn, &mut self.peers);
         }
     }

@@ -3,12 +3,22 @@ mod alias;
 #[cfg(all(feature = "http3", feature = "rustls"))]
 mod h3;
 
-use std::pin::pin;
 use std::time::Duration;
 
-use bytes::Bytes;
 use http::{Request, Uri};
 use http_body::Body as _;
+
+use crate::body::BoxBodySend;
+use crate::error::AioductError;
+#[cfg(all(feature = "http3", feature = "rustls"))]
+use crate::h3_transport::{
+    Endpoints, H3Acquisition, H3ReplayEvidence, permits_tcp_fallback, replay_evidence,
+};
+use crate::observer::{self, AttemptObserver, Observer};
+use crate::pool::{PoolKey, PooledConnection, ProtocolHint, TcpAdmission, TcpReuse};
+use crate::response::Response;
+use crate::runtime::{ConnectorSend, RuntimePoll};
+use crate::timeout::{FirstByte, UploadProgress};
 
 use super::connection_lifecycle::{
     ConnectionSource, DispatchOutcome, PooledSendError, observe_connection_acquired,
@@ -20,160 +30,15 @@ use super::dispatch_machine::{
     PooledSendContext, PooledSendDecision, ProxyPlan, capture_fresh_replay_head,
     classify_fresh_send_result, classify_pooled_send_result,
 };
+use super::execute_driver::DispatchRequestContext;
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use super::replay::ReplayReason;
-use super::replay::StaleReplayBudget;
-use super::request_replay::{ReplayableRequestHead, replay_request};
-use super::{
-    AttemptTimeouts, BodyReplayability, ConnectionDeadline, DispatchDeadline,
-    FreshConnectionRequired, HttpEngineCore, HttpEngineSend,
-};
-use crate::body::BoxBodySend;
-use crate::error::AioductError;
-#[cfg(all(feature = "http3", feature = "rustls"))]
-use crate::h3_transport::{
-    Endpoints, H3Acquisition, H3ReplayEvidence, permits_tcp_fallback, replay_evidence,
-};
-use crate::mode::SendMode;
-use crate::observer::{self, AttemptObserver, Observer};
-use crate::pool::{PoolKey, PooledConnection, ProtocolHint, RetryPeers, TcpAdmission, TcpReuse};
-use crate::response::Response;
-use crate::runtime::{ConnectorSend, RuntimePoll};
-use crate::timeout::{FirstByte, UploadProgress};
+use super::request_replay::ReplayableRequestHead;
+use super::{ConnectionDeadline, FreshConnectionRequired, HttpEngineCore, HttpEngineSend};
 
 // ── Send path (RuntimePoll + ConnectorSend) ──────────────────────────────────
 
-fn observe_request_source(
-    request: Request<BoxBodySend>,
-    observer: Option<&AttemptObserver>,
-) -> Request<BoxBodySend> {
-    match observer.filter(|observer| observer.request_body_enabled()) {
-        Some(observer) => {
-            request.map(|body| crate::body::observe_request_body_send(body, observer.clone()))
-        }
-        None => request,
-    }
-}
-
 impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn execute_single_with_hint_send(
-        &self,
-        mut request: Request<BoxBodySend>,
-        original_uri: &Uri,
-        protocol: ProtocolHint,
-        replay_body: Option<Bytes>,
-        timeouts: AttemptTimeouts,
-        write_timeout: Option<Duration>,
-        first_byte_timeout: Option<Duration>,
-        force_addr: Option<std::net::SocketAddr>,
-        sign_stale_retries: bool,
-        body_replayability: BodyReplayability,
-        attempt_observer: Option<&AttemptObserver>,
-        retry_peers: Option<&mut RetryPeers>,
-    ) -> Result<Response, AioductError> {
-        HttpEngineCore::<BoxBodySend>::start_observed_attempt(&mut request, original_uri);
-        request = observe_request_source(request, attempt_observer);
-        if let Some(ref limiter) = self.core.rate_limiter {
-            let admission = attempt_observer.and_then(|observer| observer.rate_limit());
-            limiter.acquire::<R>().await;
-            if let Some(admission) = admission {
-                admission.admitted();
-            }
-        }
-
-        let first_byte = first_byte_timeout.map(FirstByte::for_runtime::<R>);
-        let mut timer = pin!(async {
-            if let Some(clock) = &first_byte {
-                clock.expired::<R>().await;
-            }
-        });
-        let mut budget = StaleReplayBudget::for_dispatch(retry_peers);
-        loop {
-            let outcome = {
-                let mut dispatch = pin!(self.dispatch_request(
-                    request,
-                    original_uri,
-                    protocol,
-                    &replay_body,
-                    timeouts,
-                    write_timeout,
-                    first_byte.as_ref(),
-                    force_addr,
-                    sign_stale_retries,
-                    body_replayability,
-                    attempt_observer,
-                    &mut budget,
-                ));
-                if first_byte.is_some() {
-                    crate::timeout::race_deadline(dispatch.as_mut(), timer.as_mut())
-                        .await
-                        .ok_or(AioductError::ReadTimeout)??
-                } else {
-                    dispatch.await?
-                }
-            };
-            match outcome {
-                DispatchOutcome::Response(response) => return Ok(response),
-                DispatchOutcome::Retry(prepared) => request = prepared,
-                DispatchOutcome::RecoverH2(recovery) => {
-                    let (head, deadline) = recovery.claim(
-                        &mut budget,
-                        &self.core.pool,
-                        body_replayability,
-                        timeouts,
-                        first_byte.as_ref(),
-                        |error, reason| {
-                            if let Some(observer) = attempt_observer {
-                                observer.transport_retry(error, reason);
-                            }
-                        },
-                    )?;
-                    let mut rebuild = pin!(self.rebuild_request_send(
-                        head,
-                        &replay_body,
-                        original_uri,
-                        attempt_observer,
-                        sign_stale_retries,
-                        deadline,
-                    ));
-                    request = if first_byte.is_some() {
-                        crate::timeout::race_deadline(rebuild.as_mut(), timer.as_mut())
-                            .await
-                            .ok_or(AioductError::ReadTimeout)??
-                    } else {
-                        rebuild.await?
-                    };
-                }
-            }
-        }
-    }
-
-    async fn rebuild_request_send(
-        &self,
-        head: ReplayableRequestHead,
-        body: &Option<Bytes>,
-        original_uri: &Uri,
-        attempt_observer: Option<&AttemptObserver>,
-        sign: bool,
-        deadline: DispatchDeadline,
-    ) -> Result<Request<BoxBodySend>, AioductError> {
-        let mut request = replay_request::<SendMode>(head, body);
-        HttpEngineCore::<BoxBodySend>::start_observed_attempt(&mut request, original_uri);
-        request = observe_request_source(request, attempt_observer);
-        if sign
-            && let Some(signature) = self
-                .core
-                .prepare_final_request_signature(original_uri, &mut request)?
-        {
-            deadline
-                .before_dispatch(signature.sign_send())
-                .await??
-                .insert_into(request.headers_mut())?;
-        }
-        Ok(request)
-    }
-
     fn record_pooled_checkout(
         &self,
         conn: &PooledConnection<BoxBodySend>,
@@ -194,22 +59,25 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
         coalesced
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn dispatch_request(
+    pub(super) async fn dispatch_request(
         &self,
         mut request: Request<BoxBodySend>,
-        original_uri: &Uri,
-        protocol: ProtocolHint,
-        replay_body: &Option<Bytes>,
-        timeouts: AttemptTimeouts,
-        write_timeout: Option<Duration>,
-        first_byte_timeout: Option<&FirstByte>,
-        force_addr: Option<std::net::SocketAddr>,
-        sign_stale_retries: bool,
-        body_replayability: BodyReplayability,
-        attempt_observer: Option<&AttemptObserver>,
-        stale_replay_budget: &mut StaleReplayBudget<'_>,
+        context: DispatchRequestContext<'_>,
     ) -> Result<DispatchOutcome<BoxBodySend>, AioductError> {
+        let DispatchRequestContext {
+            original_uri,
+            protocol_hint: protocol,
+            replay_body,
+            timeouts,
+            write_timeout,
+            first_byte_timeout,
+            force_addr,
+            sign_stale_retries,
+            body_replayability,
+            attempt_observer,
+            budget: stale_replay_budget,
+            mut retry_peers,
+        } = context;
         let fresh_connection_required = request
             .extensions()
             .get::<FreshConnectionRequired>()
@@ -570,7 +438,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                             self.begin_connection_observation(),
                             current,
                         );
-                        pin!(connect).await
+                        std::pin::pin!(connect).await
                     }
                 };
                 match result {
@@ -634,7 +502,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                 recovery.guard_h3_opening(&mut request);
             }
             recovery.check()?;
-            stale_replay_budget.sending(&conn);
+            stale_replay_budget.sending(&conn, retry_peers.as_deref_mut());
             let send_result = self
                 .try_send_on_pooled_connection_with_first_byte_timeout(
                     &mut conn,
@@ -722,7 +590,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                     );
                     recovery = next_recovery;
                     request = self
-                        .rebuild_request_send(
+                        .rebuild_request(
                             *saved_request,
                             replay_body,
                             original_uri,
@@ -909,7 +777,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                     connection_observation,
                     || route_is_current(&pool_key),
                 );
-                acquired_h3 = match pin!(connect).await {
+                acquired_h3 = match std::pin::pin!(connect).await {
                     Ok(Some(acquired)) => Some(acquired),
                     Ok(None) => {
                         return Ok(h3::reroute(
@@ -944,7 +812,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                 let req_body_empty = request.body().is_end_stream();
                 observe_connection_acquired(&pooled, source, attempt_observer);
                 recovery.guard_h3_opening(&mut request);
-                stale_replay_budget.sending(&pooled);
+                stale_replay_budget.sending(&pooled, retry_peers.as_deref_mut());
                 let result = self
                     .try_send_on_pooled_connection_with_first_byte_timeout(
                         &mut pooled,
@@ -1007,7 +875,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                 };
                 observe_transport_retry(&error, stale_replay_budget.reason(), attempt_observer);
                 request = self
-                    .rebuild_request_send(
+                    .rebuild_request(
                         saved_request,
                         replay_body,
                         original_uri,
@@ -1122,7 +990,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                     );
                     recovery = next_recovery;
                     request = self
-                        .rebuild_request_send(
+                        .rebuild_request(
                             *saved_request,
                             replay_body,
                             original_uri,
@@ -1373,7 +1241,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
         let req_body_empty = request.body().is_end_stream();
         observe_connection_acquired(&pooled, ConnectionSource::Fresh, attempt_observer);
         recovery.check()?;
-        stale_replay_budget.sending(&pooled);
+        stale_replay_budget.sending(&pooled, retry_peers);
         let saved_request =
             capture_fresh_replay_head(&pooled, &request, stale_replay_budget, replay_policy);
         let result = self

@@ -414,20 +414,37 @@ where
     }
 }
 
+/// Mode-specific body-observation seam that boxes [`ObservedRequestBody`] into
+/// `SendMode`'s `Send` box or `LocalMode`'s `!Send` box while keeping
+/// [`ObservedRequestBody`] private to `body`.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn observe_request_body_send(
-    body: BoxBodySend,
-    observer: crate::observer::AttemptObserver,
-) -> BoxBodySend {
-    Box::pin(ObservedRequestBody::new(body, observer))
+pub(crate) trait ObserveRequestBodyMode: ExecutionMode {
+    fn observe_request_body(
+        body: Self::BoxBody,
+        observer: crate::observer::AttemptObserver,
+    ) -> Self::BoxBody;
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn observe_request_body_local(
-    body: BoxBodyLocal,
-    observer: crate::observer::AttemptObserver,
-) -> BoxBodyLocal {
-    Box::pin(ObservedRequestBody::new(body, observer))
+impl ObserveRequestBodyMode for SendMode {
+    #[inline]
+    fn observe_request_body(
+        body: Self::BoxBody,
+        observer: crate::observer::AttemptObserver,
+    ) -> Self::BoxBody {
+        Box::pin(ObservedRequestBody::new(body, observer))
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ObserveRequestBodyMode for LocalMode {
+    #[inline]
+    fn observe_request_body(
+        body: Self::BoxBody,
+        observer: crate::observer::AttemptObserver,
+    ) -> Self::BoxBody {
+        Box::pin(ObservedRequestBody::new(body, observer))
+    }
 }
 
 // ── Request body enum ────────────────────────────────────────────────────────
