@@ -347,3 +347,10 @@ path = "fuzz_targets/fuzz_client_dispatch_machine.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_happy_eyeballs"
+path = "fuzz_targets/fuzz_happy_eyeballs.rs"
+test = false
+doc = false
+bench = false

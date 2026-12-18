@@ -169,6 +169,16 @@ pub mod h3_uni_stream {
     };
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod happy_eyeballs {
+    pub use crate::happy_eyeballs::fuzz_harness::{
+        FuzzAddrSpec, FuzzAdmissionSpec, FuzzAttemptOutcome, FuzzCandidateSpec, FuzzDialMode,
+        FuzzParallelGate, FuzzSupervisedCandidateSpec, check_interleave,
+        check_pending_tcp_and_attempt_start, run_race_candidates_scenario,
+        run_race_supervised_scenario,
+    };
+}
+
 pub mod http_date {
     #[cfg(not(target_arch = "wasm32"))]
     pub use crate::http_date::fuzz_harness::format_imf_fixdate;

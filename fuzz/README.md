@@ -287,6 +287,14 @@ scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
   HTTP/3 rejection, fail-closed expired recovery deadlines, TLS enforcement on
   HTTPS origins, zero leaked `H2cProbeCache` probe tokens, and coalesced `421`
   `RejectedAlias` attachment.
+- `fuzz_happy_eyeballs`: fuzzes internal Sans-IO `aioduct::happy_eyeballs`
+  (`interleave`, `race_candidates`, `race`, `race_while`, `AttemptStart`,
+  `PendingTcp`, `Attempt`, `Admission`, and supervised `DialTicket` disposal)
+  under a deterministic virtual-clock runtime verifying RFC 8305 §4 canonical
+  IPv4/IPv6/IPv4-mapped interleaving, RFC 8305 §5 immediate start, 250 ms
+  stagger while pending, 10 ms minimum spacing on fast failure, `allow_parallel`
+  gating, observer lifecycle ordering, and zero leaked handles/timers/sockets
+  across normal wins, all-fail, route withdrawal, and mid-flight cancellation.
 
 ## Common commands
 
