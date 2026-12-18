@@ -1,0 +1,1385 @@
+use std::cell::Cell;
+use std::future::Future;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+#[cfg(unix)]
+use std::path::PathBuf;
+use std::pin::{Pin, pin};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+
+use futures_util::StreamExt;
+use http::Uri;
+use http::header::{
+    ACCEPT_ENCODING, CONTENT_LENGTH, HeaderMap, HeaderName, HeaderValue, STRICT_TRANSPORT_SECURITY,
+    USER_AGENT,
+};
+use http::uri::{Authority, Scheme};
+use hyper::rt::{Read, ReadBufCursor, Write};
+
+use crate::address_family::AddressFamily;
+use crate::auto_tune::AutoTuneConfig;
+use crate::cache::HttpCache;
+use crate::client::AttemptTimeouts;
+use crate::client_side_load_balancing::ClientSideLoadBalancingConfig;
+use crate::cookie::CookieJar;
+use crate::error::AioductError;
+use crate::h2c_probe::{H2cProbeAction, H2cProbeKey};
+use crate::hsts::HstsStore;
+use crate::http2::Http2Config;
+use crate::message_signatures::MessageSignatureConfig;
+use crate::mode::{EngineMode, LocalMode, SendMode};
+use crate::netrc::Netrc;
+use crate::observer::{
+    Interest, NoopConnectionObservation, NoopObserver, NoopRequestObservation, Observer,
+    RequestInfo,
+};
+#[cfg(all(feature = "http3", feature = "rustls"))]
+use crate::pool::PoolOrigin;
+use crate::pool::{PoolKey, ProtocolHint, ProxyRoute};
+use crate::proxy::{ProxyChain, ProxyConfig, ProxySettings};
+use crate::redirect::RedirectPolicy;
+use crate::retry::RetryConfig;
+use crate::runtime::fake::{FakeHandle, FakeLocalRuntime, FakeRuntime};
+use crate::runtime::{
+    ConnectorLocal, ConnectorSend, EndpointOutcome, EndpointQuery, EndpointSelection, Resolve,
+    ResolvePlan, ResolveRequest, RuntimeCompletion, SocketConfig, StaticResolver,
+    TransportLifetime,
+};
+use crate::throttle::RateLimiter;
+
+use super::{BuildEngineMode, HttpEngine, HttpEngineBuilder};
+
+struct NoopStream;
+
+impl Read for NoopStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        _: ReadBufCursor<'_>,
+    ) -> Poll<io::Result<()>> {
+        unreachable!("NoopStream is never read")
+    }
+}
+
+impl Write for NoopStream {
+    fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, _: &[u8]) -> Poll<io::Result<usize>> {
+        unreachable!("NoopStream is never written")
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        unreachable!("NoopStream is never flushed")
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        unreachable!("NoopStream is never shut down")
+    }
+}
+
+impl SocketConfig for NoopStream {
+    fn set_keepalive(&self, _: Duration, _: Option<Duration>, _: Option<u32>) -> io::Result<()> {
+        unreachable!("NoopStream does not configure sockets")
+    }
+}
+
+#[derive(Clone, Default)]
+struct NoopSendConnector;
+
+impl ConnectorSend for NoopSendConnector {
+    type Stream = NoopStream;
+
+    async fn connect(&self, _: SocketAddr, _: TransportLifetime) -> io::Result<Self::Stream> {
+        unreachable!("NoopSendConnector does not dial")
+    }
+}
+
+#[derive(Clone)]
+struct LocalNoopConnector {
+    tag: Rc<Cell<usize>>,
+}
+
+impl Default for LocalNoopConnector {
+    fn default() -> Self {
+        Self {
+            tag: Rc::new(Cell::new(0)),
+        }
+    }
+}
+
+impl ConnectorLocal for LocalNoopConnector {
+    type Stream = NoopStream;
+
+    async fn connect(&self, _: SocketAddr, _: TransportLifetime) -> io::Result<Self::Stream> {
+        unreachable!("LocalNoopConnector does not dial")
+    }
+}
+
+#[derive(Clone, Default)]
+struct CountingObserver {
+    hits: Arc<AtomicUsize>,
+}
+
+impl Observer for CountingObserver {
+    type Context = ();
+    type Observation = NoopRequestObservation;
+    type ConnectionObservation = NoopConnectionObservation;
+
+    fn begin(&self, _: RequestInfo<'_>, _: Option<Self::Context>) -> (Interest, Self::Observation) {
+        unreachable!("builder tests do not begin requests")
+    }
+
+    fn begin_connection(&self) -> (Interest, Self::ConnectionObservation) {
+        self.hits.fetch_add(1, Ordering::SeqCst);
+        (Interest::EMPTY, NoopConnectionObservation)
+    }
+}
+
+trait FakeBuilderTestRuntime: RuntimeCompletion + Sized {
+    type Connector: Clone + Default;
+
+    fn enter<T>(f: impl FnOnce(&FakeHandle) -> T) -> T;
+}
+
+impl FakeBuilderTestRuntime for FakeRuntime {
+    type Connector = NoopSendConnector;
+
+    fn enter<T>(f: impl FnOnce(&FakeHandle) -> T) -> T {
+        FakeRuntime::enter(f)
+    }
+}
+
+impl FakeBuilderTestRuntime for FakeLocalRuntime {
+    type Connector = LocalNoopConnector;
+
+    fn enter<T>(f: impl FnOnce(&FakeHandle) -> T) -> T {
+        FakeLocalRuntime::enter(f)
+    }
+}
+
+fn build_via_public_api<R, C, O, M>(
+    builder: HttpEngineBuilder<R, C, O, M>,
+) -> Result<HttpEngine<R, C, O, M>, AioductError>
+where
+    M: EngineMode<R, C, O>,
+{
+    builder.build()
+}
+
+#[cfg(feature = "tower")]
+#[derive(Clone, Default)]
+struct PassthroughLayer;
+
+#[cfg(feature = "tower")]
+#[derive(Clone)]
+struct PassthroughService<S>(S);
+
+#[cfg(feature = "tower")]
+impl<S> tower_layer::Layer<S> for PassthroughLayer {
+    type Service = PassthroughService<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        PassthroughService(inner)
+    }
+}
+
+#[cfg(feature = "tower")]
+impl<S> tower_service::Service<crate::connector::ConnectInfo> for PassthroughService<S>
+where
+    S: tower_service::Service<crate::connector::ConnectInfo>,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = S::Future;
+
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        unreachable!("PassthroughService is never polled in builder tests")
+    }
+
+    fn call(&mut self, _: crate::connector::ConnectInfo) -> Self::Future {
+        unreachable!("PassthroughService is never called in builder tests")
+    }
+}
+
+#[cfg(all(
+    feature = "http3",
+    feature = "rustls",
+    any(feature = "tokio", feature = "smol")
+))]
+struct FailingH3SocketFactory {
+    observed_locals: std::sync::Mutex<Vec<IpAddr>>,
+}
+
+#[cfg(all(
+    feature = "http3",
+    feature = "rustls",
+    any(feature = "tokio", feature = "smol")
+))]
+impl FailingH3SocketFactory {
+    fn new() -> Self {
+        Self {
+            observed_locals: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[cfg(all(
+    feature = "http3",
+    feature = "rustls",
+    any(feature = "tokio", feature = "smol")
+))]
+impl crate::h3_transport::H3UdpSocketFactory for FailingH3SocketFactory {
+    fn bind_shared(&self, local: IpAddr) -> io::Result<Arc<dyn quinn::AsyncUdpSocket>> {
+        self.observed_locals
+            .lock()
+            .expect("factory mutex")
+            .push(local);
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "stub H3 UDP socket bind denied",
+        ))
+    }
+
+    fn bind_exclusive(
+        &self,
+        _: IpAddr,
+        _: SocketAddr,
+    ) -> io::Result<Arc<dyn quinn::AsyncUdpSocket>> {
+        unreachable!("shared-endpoint test never binds exclusive UDP sockets")
+    }
+}
+
+// ── 1. SendMode Send proof and LocalMode acceptance ──────────────────────────
+
+#[test]
+fn builder_and_engine_preserve_send_and_accept_local_modes() {
+    fn assert_send<T: Send>(value: &T) -> &T {
+        value
+    }
+
+    #[cfg(feature = "rustls")]
+    crate::tls::install_default_crypto_provider();
+
+    let send_builder =
+        HttpEngineBuilder::<FakeRuntime, NoopSendConnector, NoopObserver, SendMode>::new(
+            NoopSendConnector,
+        )
+        .observer(CountingObserver::default());
+    let _ = assert_send(&send_builder);
+    let send_engine = send_builder.build().expect("SendMode build");
+    let _ = assert_send(&send_engine);
+    #[cfg(feature = "tower")]
+    assert!(send_engine.tower_connector.is_none());
+
+    let local_connector = LocalNoopConnector::default();
+    local_connector.tag.set(42);
+    let local_builder =
+        HttpEngineBuilder::<FakeLocalRuntime, LocalNoopConnector, NoopObserver, LocalMode>::new(
+            local_connector,
+        )
+        .observer(CountingObserver::default());
+    let local_engine = local_builder.build().expect("LocalMode build");
+    assert_eq!(local_engine.connector.tag.get(), 42);
+    #[cfg(feature = "tower")]
+    assert!(local_engine.tower_connector.is_none());
+
+    // Direct `build_inner` works uniformly for both modes as well.
+    let send_direct =
+        HttpEngineBuilder::<FakeRuntime, NoopSendConnector, NoopObserver, SendMode>::new(
+            NoopSendConnector,
+        )
+        .build_inner()
+        .expect("SendMode build_inner");
+    let _ = assert_send(&send_direct);
+
+    let local_direct =
+        HttpEngineBuilder::<FakeLocalRuntime, LocalNoopConnector, NoopObserver, LocalMode>::new(
+            LocalNoopConnector::default(),
+        )
+        .build_inner()
+        .expect("LocalMode build_inner");
+    assert!(!local_direct.core.connection_coalescing);
+}
+
+// ── 2. Validation and error precedence parity ────────────────────────────────
+
+#[test]
+fn build_inner_enforces_validation_and_error_precedence_in_both_modes() {
+    #[cfg(feature = "rustls")]
+    crate::tls::install_default_crypto_provider();
+
+    fn run<R, M>()
+    where
+        R: FakeBuilderTestRuntime,
+        M: EngineMode<R, R::Connector, NoopObserver>,
+    {
+        // Deferred builder_error takes precedence over load-balancing & pool validation.
+        let err = build_via_public_api(
+            HttpEngineBuilder::<R, R::Connector, NoopObserver, M>::new(R::Connector::default())
+                .user_agent("invalid\r\nagent")
+                .client_side_load_balancing(
+                    ClientSideLoadBalancingConfig::default().refresh_interval(Duration::ZERO),
+                )
+                .pool_max_in_flight_requests_per_connection(0)
+                .pool_http2_expand_to(0),
+        )
+        .expect_err("deferred builder_error must fail first");
+        assert!(
+            matches!(err, AioductError::InvalidHeader(_)),
+            "expected InvalidHeader from deferred builder_error, got {err:?}"
+        );
+
+        // Client-side load balancing validation runs in build_resolver() before pool limits.
+        let err = build_via_public_api(
+            HttpEngineBuilder::<R, R::Connector, NoopObserver, M>::new(R::Connector::default())
+                .client_side_load_balancing(
+                    ClientSideLoadBalancingConfig::default().refresh_interval(Duration::ZERO),
+                )
+                .pool_max_in_flight_requests_per_connection(0),
+        )
+        .expect_err("invalid load balancing config must fail before pool limits");
+        assert!(
+            matches!(
+                err,
+                AioductError::ZeroLimit {
+                    field: "client_side_load_balancing.refresh_interval"
+                }
+            ),
+            "expected load balancing refresh_interval ZeroLimit before pool limits, got {err:?}"
+        );
+
+        // Zero exchange limit runs before pool_http2_expand_to validation.
+        let err = build_via_public_api(
+            HttpEngineBuilder::<R, R::Connector, NoopObserver, M>::new(R::Connector::default())
+                .pool_max_in_flight_requests_per_connection(0)
+                .pool_http2_expand_to(0),
+        )
+        .expect_err("zero max in-flight requests must fail before pool_http2_expand_to");
+        assert!(
+            matches!(
+                err,
+                AioductError::ZeroLimit {
+                    field: "pool_max_in_flight_requests_per_connection"
+                }
+            ),
+            "unexpected error: {err:?}"
+        );
+
+        // Zero pool_http2_expand_to fails with exact field name.
+        let err = build_via_public_api(
+            HttpEngineBuilder::<R, R::Connector, NoopObserver, M>::new(R::Connector::default())
+                .pool_http2_expand_to(0),
+        )
+        .expect_err("zero pool_http2_expand_to must fail");
+        assert!(
+            matches!(
+                err,
+                AioductError::ZeroLimit {
+                    field: "pool_http2_expand_to"
+                }
+            ),
+            "unexpected error: {err:?}"
+        );
+
+        // Final setter value wins: overwriting zero limits with positive values succeeds.
+        let engine = build_via_public_api(
+            HttpEngineBuilder::<R, R::Connector, NoopObserver, M>::new(R::Connector::default())
+                .pool_max_in_flight_requests_per_connection(0)
+                .pool_max_in_flight_requests_per_connection(4)
+                .pool_http2_expand_to(0)
+                .pool_http2_expand_to(2),
+        )
+        .expect("overwriting zero pool limits with positive values must succeed");
+        assert_eq!(
+            engine.core.pool.exchange_limit(http::Version::HTTP_2).get(),
+            4
+        );
+    }
+
+    run::<FakeRuntime, SendMode>();
+    run::<FakeLocalRuntime, LocalMode>();
+
+    // SendMode unix_socket + client_side_load_balancing is rejected in build_resolver().
+    #[cfg(unix)]
+    {
+        let err = HttpEngineBuilder::<FakeRuntime, NoopSendConnector, NoopObserver, SendMode>::new(
+            NoopSendConnector,
+        )
+        .unix_socket("/tmp/aioduct-builder-test.sock")
+        .client_side_load_balancing(ClientSideLoadBalancingConfig::default())
+        .build()
+        .expect_err("unix socket + load balancing must be unsupported");
+        assert!(
+            matches!(err, AioductError::Unsupported(ref msg) if msg.contains("Unix socket")),
+            "expected Unix socket Unsupported error, got {err:?}"
+        );
+    }
+
+    // SendMode HTTP/3 validation & precedence.
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    {
+        // http3(true) and alt_svc_h3(true) require explicit .tls(...) first.
+        let err = HttpEngineBuilder::<FakeRuntime, NoopSendConnector, NoopObserver, SendMode>::new(
+            NoopSendConnector,
+        )
+        .http3(true)
+        .expect_err("http3(true) without tls must fail");
+        assert!(
+            matches!(err, AioductError::Other(ref msg) if msg.to_string().contains("requires a TLS connector")),
+            "unexpected http3(true) error: {err:?}"
+        );
+
+        let err = HttpEngineBuilder::<FakeRuntime, NoopSendConnector, NoopObserver, SendMode>::new(
+            NoopSendConnector,
+        )
+        .alt_svc_h3(true)
+        .expect_err("alt_svc_h3(true) without tls must fail");
+        assert!(
+            matches!(err, AioductError::Other(ref msg) if msg.to_string().contains("requires a TLS connector")),
+            "unexpected alt_svc_h3(true) error: {err:?}"
+        );
+
+        // Deferred builder_error takes precedence over h3_zero_rtt.
+        let err = HttpEngineBuilder::<FakeRuntime, NoopSendConnector, NoopObserver, SendMode>::new(
+            NoopSendConnector,
+        )
+        .user_agent("invalid\r\nagent")
+        .h3_zero_rtt(true)
+        .build()
+        .expect_err("deferred builder_error must precede h3_zero_rtt");
+        assert!(matches!(err, AioductError::InvalidHeader(_)));
+
+        // h3_zero_rtt takes precedence over both build_resolver and build_pool errors.
+        let zero_rtt_builder =
+            HttpEngineBuilder::<FakeRuntime, NoopSendConnector, NoopObserver, SendMode>::new(
+                NoopSendConnector,
+            )
+            .h3_zero_rtt(true)
+            .client_side_load_balancing(
+                ClientSideLoadBalancingConfig::default().refresh_interval(Duration::ZERO),
+            )
+            .pool_max_in_flight_requests_per_connection(0);
+        #[cfg(unix)]
+        let zero_rtt_builder = zero_rtt_builder.unix_socket("/tmp/aioduct-h3-precedence.sock");
+        let err = zero_rtt_builder
+            .build()
+            .expect_err("h3_zero_rtt must precede resolver and pool validation");
+        assert!(
+            matches!(err, AioductError::Unsupported(ref msg) if msg.contains("0-RTT")),
+            "expected HTTP/3 0-RTT Unsupported error, got {err:?}"
+        );
+
+        // Disabling h3_zero_rtt clears the error.
+        let ok = HttpEngineBuilder::<FakeRuntime, NoopSendConnector, NoopObserver, SendMode>::new(
+            NoopSendConnector,
+        )
+        .h3_zero_rtt(true)
+        .h3_zero_rtt(false)
+        .build();
+        assert!(ok.is_ok(), "disabling h3_zero_rtt should succeed: {ok:?}");
+
+        // Direct internal invariant: SendMode::build_h3_endpoint rejects enabled=true without TLS.
+        let err =
+            <SendMode as BuildEngineMode<FakeRuntime>>::build_h3_endpoint(super::H3BuildInputs {
+                enabled: true,
+                tls: None,
+                local_address: None,
+                has_max_connections_per_key: false,
+                h3_config: None,
+                h3_udp_socket_factory: None,
+            });
+        assert!(
+            matches!(err, Err(AioductError::Other(ref msg)) if msg.to_string().contains("HTTP/3 requires TLS")),
+            "expected HTTP/3 requires TLS error"
+        );
+    }
+}
+
+// ── 3. Mode-specific invariants (coalescing, unix_socket, HTTP/3) ───────────
+
+#[test]
+fn build_inner_enforces_mode_invariants_for_coalescing_unix_socket_and_h3() {
+    #[cfg(feature = "rustls")]
+    crate::tls::install_default_crypto_provider();
+
+    // SendMode: connection_coalescing defaults to true and can be toggled to false.
+    let send_default =
+        HttpEngineBuilder::<FakeRuntime, NoopSendConnector, NoopObserver, SendMode>::new(
+            NoopSendConnector,
+        )
+        .build()
+        .expect("send default build");
+    assert!(send_default.core.connection_coalescing);
+    #[cfg(unix)]
+    assert!(send_default.core.unix_socket.is_none());
+
+    let send_custom =
+        HttpEngineBuilder::<FakeRuntime, NoopSendConnector, NoopObserver, SendMode>::new(
+            NoopSendConnector,
+        )
+        .connection_coalescing(false);
+    #[cfg(unix)]
+    let send_custom = send_custom.unix_socket("/tmp/aioduct-send-mode.sock");
+    let send_custom = send_custom.build().expect("send custom build");
+    assert!(!send_custom.core.connection_coalescing);
+    #[cfg(unix)]
+    assert_eq!(
+        send_custom.core.unix_socket,
+        Some(PathBuf::from("/tmp/aioduct-send-mode.sock"))
+    );
+
+    // SendMode HTTP/3 wiring across poll runtimes (Tokio and smol).
+    #[cfg(all(
+        feature = "http3",
+        feature = "rustls",
+        any(feature = "tokio", feature = "smol")
+    ))]
+    {
+        fn check_h3_wiring<R: crate::runtime::RuntimePoll>(
+            run_in_context: impl FnOnce(Box<dyn FnOnce()>),
+        ) {
+            let tls = crate::tls::RustlsConnector::with_webpki_roots();
+
+            // http3(true) with custom Http3Config + finite pool (no OS UDP bind).
+            let h3_preferred =
+                HttpEngineBuilder::<R, NoopSendConnector, NoopObserver, SendMode>::new(
+                    NoopSendConnector,
+                )
+                .tls(tls.clone())
+                .pool_max_connections_per_key(1)
+                .http3(true)
+                .expect("http3(true) with tls")
+                .http3_config(crate::http3::Http3Config::new().stream_receive_window(64 * 1024))
+                .build()
+                .expect("http3 build with finite pool");
+            assert!(h3_preferred.core.h3_endpoint.is_some());
+            assert!(h3_preferred.core.prefer_h3);
+
+            // alt_svc_h3(false) while prefer_h3 is true retains h3_enabled and prefer_h3.
+            let h3_retain = HttpEngineBuilder::<R, NoopSendConnector, NoopObserver, SendMode>::new(
+                NoopSendConnector,
+            )
+            .tls(tls.clone())
+            .pool_max_connections_per_key(1)
+            .http3(true)
+            .expect("http3(true)")
+            .alt_svc_h3(false)
+            .expect("alt_svc_h3(false) with prefer_h3=true")
+            .build()
+            .expect("http3 retained build");
+            assert!(h3_retain.core.h3_endpoint.is_some());
+            assert!(h3_retain.core.prefer_h3);
+
+            // alt_svc_h3(true) enables endpoint without setting prefer_h3.
+            let h3_alt_svc =
+                HttpEngineBuilder::<R, NoopSendConnector, NoopObserver, SendMode>::new(
+                    NoopSendConnector,
+                )
+                .tls(tls.clone())
+                .pool_max_connections_per_key(1)
+                .alt_svc_h3(true)
+                .expect("alt_svc_h3(true) with tls")
+                .build()
+                .expect("alt_svc_h3 build with finite pool");
+            assert!(h3_alt_svc.core.h3_endpoint.is_some());
+            assert!(!h3_alt_svc.core.prefer_h3);
+
+            // alt_svc_h3(false) when prefer_h3 is false disables h3_enabled.
+            let h3_alt_cleared =
+                HttpEngineBuilder::<R, NoopSendConnector, NoopObserver, SendMode>::new(
+                    NoopSendConnector,
+                )
+                .tls(tls.clone())
+                .alt_svc_h3(true)
+                .expect("alt_svc_h3(true)")
+                .alt_svc_h3(false)
+                .expect("alt_svc_h3(false)")
+                .build()
+                .expect("alt_svc_h3 cleared build");
+            assert!(h3_alt_cleared.core.h3_endpoint.is_none());
+            assert!(!h3_alt_cleared.core.prefer_h3);
+
+            // http3(false) clears both h3_enabled and prefer_h3.
+            let h3_off = HttpEngineBuilder::<R, NoopSendConnector, NoopObserver, SendMode>::new(
+                NoopSendConnector,
+            )
+            .tls(tls.clone())
+            .http3(true)
+            .expect("http3(true)")
+            .http3(false)
+            .expect("http3(false)")
+            .build()
+            .expect("http3(false) build");
+            assert!(h3_off.core.h3_endpoint.is_none());
+            assert!(!h3_off.core.prefer_h3);
+
+            // Shared endpoint path exercises h3_udp_socket_factory and propagates
+            // Endpoints::new_with / M::build_h3_endpoint errors out of build_inner.
+            let factory = Arc::new(FailingH3SocketFactory::new());
+            let factory_ref = Arc::clone(&factory);
+            run_in_context(Box::new(move || {
+                let err = HttpEngineBuilder::<R, NoopSendConnector, NoopObserver, SendMode>::new(
+                    NoopSendConnector,
+                )
+                .tls(tls)
+                .local_address(IpAddr::V4(Ipv4Addr::LOCALHOST))
+                .h3_udp_socket_factory(factory_ref)
+                .http3(true)
+                .expect("http3(true) with tls")
+                .build()
+                .expect_err("failing H3 UDP socket factory must propagate error");
+                assert!(
+                    matches!(err, AioductError::Io(ref io_err) if io_err.kind() == io::ErrorKind::PermissionDenied),
+                    "expected PermissionDenied Io error from custom H3 socket factory, got {err:?}"
+                );
+            }));
+            assert_eq!(
+                *factory.observed_locals.lock().expect("factory mutex"),
+                vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]
+            );
+        }
+
+        #[cfg(feature = "tokio")]
+        check_h3_wiring::<crate::runtime::TokioRuntime>(|f| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("current-thread tokio runtime");
+            let _guard = rt.enter();
+            f();
+        });
+
+        #[cfg(feature = "smol")]
+        check_h3_wiring::<crate::runtime::SmolRuntime>(|f| f());
+    }
+
+    // LocalMode: defaults start with builder.connection_coalescing == true,
+    // yet LocalMode::build_inner MUST force connection_coalescing == false,
+    // unix_socket == None (before build_resolver so load balancing still succeeds),
+    // and H3 fields disabled even if set internally.
+    let local_builder =
+        HttpEngineBuilder::<FakeLocalRuntime, LocalNoopConnector, NoopObserver, LocalMode>::new(
+            LocalNoopConnector::default(),
+        )
+        .client_side_load_balancing(ClientSideLoadBalancingConfig::default());
+    assert!(
+        local_builder.connection_coalescing,
+        "builder struct default starts true before LocalMode normalization"
+    );
+    #[cfg(unix)]
+    let local_builder = {
+        let mut builder = local_builder;
+        builder.unix_socket = Some(PathBuf::from("/tmp/should-be-cleared.sock"));
+        builder
+    };
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    let local_builder = {
+        let mut builder = local_builder;
+        builder.h3_enabled = true;
+        builder.prefer_h3 = true;
+        builder.h3_zero_rtt = true;
+        builder
+    };
+    let local_engine = local_builder
+        .build()
+        .expect("LocalMode must normalize unix_socket before resolver validation");
+    assert!(!local_engine.core.connection_coalescing);
+    assert!(local_engine.core.client_side_load_balancing);
+    assert!(local_engine.discovery.is_some());
+    #[cfg(unix)]
+    assert!(local_engine.core.unix_socket.is_none());
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    {
+        assert!(local_engine.core.h3_endpoint.is_none());
+        assert!(!local_engine.core.prefer_h3);
+    }
+}
+
+// ── 4. Shared core assembly, reuse pool config & virtual clock binding ───────
+
+#[test]
+fn build_inner_assembles_shared_core_and_binds_virtual_clocks_in_both_modes() {
+    #[cfg(feature = "rustls")]
+    crate::tls::install_default_crypto_provider();
+
+    fn run<R, M>(
+        configure_mode_extras: impl FnOnce(
+            HttpEngineBuilder<R, R::Connector, CountingObserver, M>,
+        )
+            -> HttpEngineBuilder<R, R::Connector, CountingObserver, M>,
+    ) where
+        R: FakeBuilderTestRuntime,
+        M: EngineMode<R, R::Connector, CountingObserver>,
+    {
+        R::enter(|rt| {
+            let observer = CountingObserver::default();
+            observer.hits.store(7, Ordering::SeqCst);
+
+            let mut custom_default_headers = HeaderMap::new();
+            custom_default_headers.insert(CONTENT_LENGTH, HeaderValue::from_static("12"));
+
+            let base_builder =
+                HttpEngineBuilder::<R, R::Connector, NoopObserver, M>::new(R::Connector::default())
+                    .base_url("https://api.example.test/v1/")
+                    .expect("valid base_url")
+                    .address_family(AddressFamily::Ipv4Only)
+                    .redirect_policy(RedirectPolicy::limited(3))
+                    .timeout(Duration::from_secs(15))
+                    .connect_timeout(Duration::from_secs(4))
+                    .read_timeout(Duration::from_secs(6))
+                    .write_timeout(Duration::from_secs(8))
+                    .tcp_keepalive(Duration::from_secs(30))
+                    .tcp_keepalive_interval(Duration::from_secs(5))
+                    .tcp_keepalive_retries(3)
+                    .local_address(IpAddr::V4(Ipv4Addr::LOCALHOST))
+                    .https_only(true)
+                    .referer(true)
+                    .no_connection_reuse()
+                    .tcp_fast_open(true)
+                    .no_decompression()
+                    .default_headers(custom_default_headers)
+                    .retry(RetryConfig::default())
+                    .cookie_jar(CookieJar::new())
+                    .proxy_settings(ProxySettings::all(
+                        ProxyConfig::http("http://127.0.0.1:8080").expect("proxy"),
+                    ))
+                    .proxy_chain(ProxyChain::new(vec![
+                        ProxyConfig::http("http://127.0.0.1:8081").expect("chain proxy"),
+                    ]))
+                    .auto_tune(AutoTuneConfig::default())
+                    .http2(Http2Config::default())
+                    .netrc(Netrc::parse(""))
+                    .rate_limiter(RateLimiter::new(10, Duration::from_secs(1)))
+                    .max_download_speed(1024)
+                    .digest_auth("user", "pass")
+                    .automatic_content_digest(true)
+                    .sensitive_header(HeaderName::from_static("x-secret"))
+                    .cache(HttpCache::new())
+                    .hsts(HstsStore::new())
+                    .h2c_probe_ttl(Duration::from_secs(5));
+            #[cfg(target_os = "linux")]
+            let base_builder = base_builder.interface("lo");
+            let base_builder = base_builder.observer(observer);
+
+            let engine = configure_mode_extras(base_builder)
+                .build()
+                .expect("configured engine build");
+
+            assert_eq!(
+                engine.core.base_url.as_deref().map(url::Url::as_str),
+                Some("https://api.example.test/v1/")
+            );
+            assert_eq!(engine.core.address_family, AddressFamily::Ipv4Only);
+            assert!(
+                matches!(engine.core.redirect_policy, RedirectPolicy::Limited(3)),
+                "unexpected redirect_policy: {:?}",
+                engine.core.redirect_policy
+            );
+            assert_eq!(engine.core.timeout, Some(Duration::from_secs(15)));
+            assert_eq!(engine.core.connect_timeout, Some(Duration::from_secs(4)));
+            assert_eq!(engine.core.read_timeout, Some(Duration::from_secs(6)));
+            assert_eq!(engine.core.write_timeout, Some(Duration::from_secs(8)));
+            assert_eq!(engine.core.tcp_keepalive, Some(Duration::from_secs(30)));
+            assert_eq!(
+                engine.core.tcp_keepalive_interval,
+                Some(Duration::from_secs(5))
+            );
+            assert_eq!(engine.core.tcp_keepalive_retries, Some(3));
+            assert_eq!(
+                engine.core.local_address,
+                Some(IpAddr::V4(Ipv4Addr::LOCALHOST))
+            );
+            #[cfg(target_os = "linux")]
+            assert_eq!(engine.core.interface.as_deref(), Some("lo"));
+            assert!(engine.core.https_only);
+            assert!(engine.core.referer);
+            assert!(engine.core.no_connection_reuse);
+            assert_eq!(engine.core.pool.idle_timeout(), Duration::ZERO);
+            assert_eq!(engine.core.pool.max_lifetime(), None);
+            assert!(engine.core.tcp_fast_open);
+            assert!(engine.core.accept_encoding_header.is_none());
+            assert!(engine.core.default_headers_has_framing);
+            assert_eq!(
+                engine.core.default_headers.get(CONTENT_LENGTH),
+                Some(&HeaderValue::from_static("12"))
+            );
+            assert!(engine.core.default_headers.get(USER_AGENT).is_some());
+            assert_eq!(
+                engine
+                    .core
+                    .default_headers_with_accept_encoding
+                    .get(CONTENT_LENGTH),
+                Some(&HeaderValue::from_static("12"))
+            );
+            assert!(
+                engine
+                    .core
+                    .default_headers_with_accept_encoding
+                    .get(ACCEPT_ENCODING)
+                    .is_none()
+            );
+            assert!(engine.core.retry.is_some());
+            assert!(engine.core.cookie_jar.is_some());
+            assert!(engine.core.proxy.is_some());
+            assert!(engine.core.proxy_chain.is_some());
+            assert!(engine.core.auto_tune.is_some());
+            assert!(engine.core.http2.is_some());
+            assert!(engine.core.netrc.is_some());
+            assert!(engine.core.rate_limiter.is_some());
+            assert!(engine.core.bandwidth_limiter.is_some());
+            assert!(engine.core.digest_auth.is_some());
+            assert!(engine.core.message_signature.is_some());
+            assert!(engine.core.automatic_content_digest);
+            assert!(
+                engine
+                    .core
+                    .sensitive_headers
+                    .contains(&HeaderName::from_static("x-secret"))
+            );
+            assert_eq!(engine.observer.hits.load(Ordering::SeqCst), 7);
+            let _ = engine.observer.begin_connection();
+            assert_eq!(engine.observer.hits.load(Ordering::SeqCst), 8);
+            #[cfg(feature = "tower")]
+            assert!(engine.tower_connector.is_some());
+
+            // Verify virtual clock binding across cache, HSTS, h2c probe cache, and Alt-Svc cache.
+            let cache = engine.core.cache.as_ref().expect("cache present");
+            let t0 = cache.now();
+
+            let hsts = engine.core.hsts.as_ref().expect("hsts present");
+            let mut hsts_headers = HeaderMap::new();
+            hsts_headers.insert(
+                STRICT_TRANSPORT_SECURITY,
+                HeaderValue::from_static("max-age=5"),
+            );
+            hsts.store_from_response("example.test", &hsts_headers);
+            assert!(hsts.should_upgrade("example.test"));
+
+            let endpoint = H2cProbeKey::new(
+                Scheme::HTTP,
+                Authority::from_static("example.test"),
+                ProxyRoute::Direct,
+                None,
+            )
+            .endpoint(SocketAddr::from(([127, 0, 0, 1], 80)));
+            match engine
+                .core
+                .h2c_probe_cache
+                .begin_endpoint_probe(endpoint.clone())
+            {
+                H2cProbeAction::Probe(token) => {
+                    engine.core.h2c_probe_cache.confirm_h2c_endpoint(*token);
+                }
+                _ => panic!("expected H2cProbeAction::Probe"),
+            }
+            assert_eq!(
+                engine.core.h2c_probe_cache.lookup_endpoint(&endpoint),
+                Some(true)
+            );
+
+            #[cfg(all(feature = "http3", feature = "rustls"))]
+            let alt_origin =
+                PoolOrigin::new(Scheme::HTTPS, &Authority::from_static("example.test"));
+            #[cfg(all(feature = "http3", feature = "rustls"))]
+            {
+                let mut entries = std::collections::VecDeque::new();
+                entries.push_back(crate::alt_svc::AltSvcEntry {
+                    protocol: http::Version::HTTP_3,
+                    host: None,
+                    port: 443,
+                    max_age: Duration::from_secs(5),
+                    recorded_at: R::now(),
+                });
+                engine
+                    .core
+                    .alt_svc_cache
+                    .insert(alt_origin.clone(), entries);
+                assert_eq!(
+                    engine.core.alt_svc_cache.lookup_h3(&alt_origin),
+                    Some((None, 443))
+                );
+            }
+
+            rt.advance(Duration::from_secs(6));
+
+            assert_eq!(cache.now().duration_since(t0), Duration::from_secs(6));
+            assert!(
+                !hsts.should_upgrade("example.test"),
+                "HSTS entry must expire on bound runtime virtual clock"
+            );
+            assert_eq!(
+                engine.core.h2c_probe_cache.lookup_endpoint(&endpoint),
+                None,
+                "h2c probe entry must expire on bound runtime virtual clock"
+            );
+            #[cfg(all(feature = "http3", feature = "rustls"))]
+            assert_eq!(
+                engine.core.alt_svc_cache.lookup_h3(&alt_origin),
+                None,
+                "Alt-Svc entry must expire on bound runtime virtual clock"
+            );
+
+            // Reuse-enabled pool configuration (pool_max_lifetime, pool_idle_timeout,
+            // non-zero exchange limit, and default 300s h2c_probe_cache clock binding).
+            let reuse_engine =
+                HttpEngineBuilder::<R, R::Connector, NoopObserver, M>::new(R::Connector::default())
+                    .pool_idle_timeout(Duration::from_secs(45))
+                    .pool_max_lifetime(Duration::from_secs(120))
+                    .pool_max_idle_connections_per_key(4)
+                    .pool_max_in_flight_requests_per_connection(6)
+                    .observer(CountingObserver::default())
+                    .build()
+                    .expect("reuse-enabled engine build");
+            assert!(!reuse_engine.core.no_connection_reuse);
+            assert!(!reuse_engine.core.default_headers_has_framing);
+            assert_eq!(
+                reuse_engine.core.pool.idle_timeout(),
+                Duration::from_secs(45)
+            );
+            assert_eq!(
+                reuse_engine.core.pool.max_lifetime(),
+                Some(Duration::from_secs(120))
+            );
+            assert_eq!(
+                reuse_engine
+                    .core
+                    .pool
+                    .exchange_limit(http::Version::HTTP_2)
+                    .get(),
+                6
+            );
+
+            // Default h2c_probe_ttl (None -> 300s) binds to R::now.
+            let default_probe_ep = H2cProbeKey::new(
+                Scheme::HTTP,
+                Authority::from_static("default-ttl.test"),
+                ProxyRoute::Direct,
+                None,
+            )
+            .endpoint(SocketAddr::from(([127, 0, 0, 1], 80)));
+            match reuse_engine
+                .core
+                .h2c_probe_cache
+                .begin_endpoint_probe(default_probe_ep.clone())
+            {
+                H2cProbeAction::Probe(token) => {
+                    reuse_engine
+                        .core
+                        .h2c_probe_cache
+                        .confirm_h2c_endpoint(*token);
+                }
+                _ => panic!("expected H2cProbeAction::Probe"),
+            }
+            rt.advance(Duration::from_secs(299));
+            assert_eq!(
+                reuse_engine
+                    .core
+                    .h2c_probe_cache
+                    .lookup_endpoint(&default_probe_ep),
+                Some(true)
+            );
+            rt.advance(Duration::from_secs(2));
+            assert_eq!(
+                reuse_engine
+                    .core
+                    .h2c_probe_cache
+                    .lookup_endpoint(&default_probe_ep),
+                None
+            );
+        });
+    }
+
+    run::<FakeRuntime, SendMode>(|builder| {
+        let config = MessageSignatureConfig::new("sig1").expect("valid label");
+        let builder = builder.message_signature_async(config, |_base| async { Ok(vec![1, 2, 3]) });
+        #[cfg(feature = "tower")]
+        {
+            builder.connector_layer(PassthroughLayer)
+        }
+        #[cfg(not(feature = "tower"))]
+        {
+            builder
+        }
+    });
+
+    run::<FakeLocalRuntime, LocalMode>(|builder| {
+        let config = MessageSignatureConfig::new("sig1").expect("valid label");
+        let builder = builder.message_signature_async(config, |_base| {
+            let local_only = Rc::new(Cell::new(1usize));
+            async move { Ok(vec![local_only.get() as u8]) }
+        });
+        #[cfg(feature = "tower")]
+        {
+            builder.connector_layer(PassthroughLayer)
+        }
+        #[cfg(not(feature = "tower"))]
+        {
+            builder
+        }
+    });
+}
+
+// ── 5. Pool reaper wiring parity on contention ───────────────────────────────
+
+#[test]
+fn build_inner_wires_mode_pool_reaper_on_contention_in_both_modes() {
+    #[cfg(feature = "rustls")]
+    crate::tls::install_default_crypto_provider();
+
+    fn run<R, M>()
+    where
+        R: FakeBuilderTestRuntime,
+        M: EngineMode<R, R::Connector, NoopObserver>,
+    {
+        let engine = build_via_public_api(
+            HttpEngineBuilder::<R, R::Connector, NoopObserver, M>::new(R::Connector::default())
+                .pool_max_connections_per_key(1)
+                .pool_connection_wait_timeout(Duration::from_secs(5)),
+        )
+        .expect("pool wait builder");
+
+        let key = PoolKey::with_hint(
+            Scheme::HTTP,
+            Authority::from_static("reaper.test"),
+            ProtocolHint::Http1,
+        );
+
+        R::enter(|rt| {
+            assert_eq!(rt.spawned_count(), 0);
+            assert_eq!(engine.pool_stats().waiters, 0);
+            assert!(!engine.core.pool.is_reaper_spawned());
+
+            // Hold the single physical slot.
+            let mut deadline1 = AttemptTimeouts::for_runtime::<R>(None, None).start_connection();
+            let mut first = pin!(engine.core.pool.acquire_fresh_dial::<R>(
+                &key,
+                &mut deadline1,
+                None
+            ));
+            let Poll::Ready(Ok(_held)) = rt.poll_until_stalled(first.as_mut()) else {
+                panic!("expected immediate first reservation");
+            };
+            assert_eq!(rt.spawned_count(), 0);
+            assert!(!engine.core.pool.is_reaper_spawned());
+
+            // Second waiter contends on the finite slot and triggers M::start_reaper().
+            let mut deadline2 = AttemptTimeouts::for_runtime::<R>(None, None).start_connection();
+            let mut waiter = pin!(engine.core.pool.acquire_fresh_dial::<R>(
+                &key,
+                &mut deadline2,
+                None
+            ));
+            assert!(matches!(
+                rt.poll_until_stalled(waiter.as_mut()),
+                Poll::Pending
+            ));
+            assert!(
+                engine.core.pool.is_reaper_spawned(),
+                "contended pool wait must spawn the mode-specific reaper"
+            );
+            assert_eq!(rt.spawned_count(), 1);
+            assert_eq!(engine.pool_stats().waiters, 1);
+
+            // Negative control: before wait_timeout elapses, waiter stays queued.
+            rt.advance(Duration::from_secs(4));
+            rt.run_until_stalled();
+            assert_eq!(engine.pool_stats().waiters, 1);
+
+            // Advancing past pool_wait_timeout lets the spawned reaper itself sweep
+            // and evict the waiter BEFORE `waiter` is polled again.
+            rt.advance(Duration::from_secs(2));
+            rt.run_until_stalled();
+            assert_eq!(
+                engine.pool_stats().waiters,
+                0,
+                "spawned mode reaper must expire the queued waiter before re-polling"
+            );
+
+            assert!(matches!(
+                rt.poll_until_stalled(waiter.as_mut()),
+                Poll::Ready(Err(AioductError::PoolWaitTimeout))
+            ));
+        });
+    }
+
+    run::<FakeRuntime, SendMode>();
+    run::<FakeLocalRuntime, LocalMode>();
+}
+
+// ── 6. Endpoint discovery plan driver and static/default resolver wiring ─────
+
+#[test]
+fn build_inner_wires_endpoint_discovery_and_static_resolver_in_both_modes() {
+    #[cfg(feature = "rustls")]
+    crate::tls::install_default_crypto_provider();
+
+    struct StaticFallbackResolver(SocketAddr);
+
+    impl Resolve for StaticFallbackResolver {
+        fn resolve(&self, _request: ResolveRequest) -> ResolvePlan {
+            let addr = self.0;
+            ResolvePlan::from_future(async move { Ok(vec![addr]) })
+        }
+    }
+
+    let override_addr: SocketAddr = "127.0.0.1:8081".parse().expect("valid addr");
+    let fallback_addr: SocketAddr = "127.0.0.1:8082".parse().expect("valid addr");
+
+    fn check_resolver_and_plan<R, M>(override_addr: SocketAddr, fallback_addr: SocketAddr)
+    where
+        R: FakeBuilderTestRuntime,
+        M: BuildEngineMode<R> + EngineMode<R, R::Connector, NoopObserver>,
+    {
+        // Without client_side_load_balancing: discovery is None, flag is false, and
+        // default reuse pool settings (90s idle timeout, no max lifetime) apply.
+        let plain = build_via_public_api(
+            HttpEngineBuilder::<R, R::Connector, NoopObserver, M>::new(R::Connector::default()),
+        )
+        .expect("plain build");
+        assert!(!plain.core.client_side_load_balancing);
+        assert!(plain.discovery.is_none());
+        assert_eq!(plain.core.pool.idle_timeout(), Duration::from_secs(90));
+        assert_eq!(plain.core.pool.max_lifetime(), None);
+
+        // With client_side_load_balancing + static resolve + fallback resolver:
+        let engine = build_via_public_api(
+            HttpEngineBuilder::<R, R::Connector, NoopObserver, M>::new(R::Connector::default())
+                .resolver(StaticFallbackResolver(fallback_addr))
+                .resolve("override.test", override_addr)
+                .client_side_load_balancing(ClientSideLoadBalancingConfig::default()),
+        )
+        .expect("discovery build");
+
+        assert!(engine.core.client_side_load_balancing);
+        assert!(engine.discovery.is_some());
+        let resolver = engine.core.resolver.as_ref().expect("resolver present");
+
+        R::enter(|rt| {
+            // Static override takes precedence over fallback in resolve().
+            let mut override_fut = pin!(
+                resolver
+                    .resolve(ResolveRequest::new("override.test", 80))
+                    .drive::<R>()
+            );
+            let resolved = match rt.poll_until_stalled(override_fut.as_mut()) {
+                Poll::Ready(Ok(addrs)) => addrs,
+                other => panic!("expected static override resolution, got {other:?}"),
+            };
+            assert_eq!(resolved, vec![override_addr]);
+
+            // Unmatched host delegates to fallback resolver.
+            let mut fallback_fut = pin!(
+                resolver
+                    .resolve(ResolveRequest::new("fallback.test", 80))
+                    .drive::<R>()
+            );
+            let resolved = match rt.poll_until_stalled(fallback_fut.as_mut()) {
+                Poll::Ready(Ok(addrs)) => addrs,
+                other => panic!("expected fallback resolution, got {other:?}"),
+            };
+            assert_eq!(resolved, vec![fallback_addr]);
+
+            // M::drive_endpoint_plan drives an EndpointPlan into M::DiscoveryAnswers.
+            let plan = resolver.resolve_endpoints(EndpointQuery {
+                host: "override.test".to_owned(),
+                port: 80,
+                address_family: AddressFamily::Any,
+                selection: EndpointSelection::Initial,
+                deadline: None,
+            });
+            let mut answers = M::drive_endpoint_plan(plan);
+            let mut next = pin!(answers.next());
+            let answer = match rt.poll_until_stalled(next.as_mut()) {
+                Poll::Ready(Some(Ok(answer))) => answer,
+                other => panic!("expected EndpointAnswer from drive_endpoint_plan, got {other:?}"),
+            };
+            match answer.outcome {
+                EndpointOutcome::Addresses(addrs) => assert_eq!(addrs, vec![override_addr]),
+                other => panic!("expected EndpointOutcome::Addresses, got {other:?}"),
+            }
+        });
+    }
+
+    check_resolver_and_plan::<FakeRuntime, SendMode>(override_addr, fallback_addr);
+    check_resolver_and_plan::<FakeLocalRuntime, LocalMode>(override_addr, fallback_addr);
+
+    // End-to-end verification that build_inner wired `M::drive_endpoint_plan` into
+    // `engine.discovery` in both SendMode and LocalMode via `engine.discover(...)`.
+    let uri = Uri::from_static("http://override.test/");
+
+    let send_engine =
+        HttpEngineBuilder::<FakeRuntime, NoopSendConnector, NoopObserver, SendMode>::new(
+            NoopSendConnector,
+        )
+        .resolve("override.test", override_addr)
+        .client_side_load_balancing(ClientSideLoadBalancingConfig::default())
+        .build()
+        .expect("send discovery engine");
+    FakeRuntime::enter(|rt| {
+        let mut fut = pin!(send_engine.discover(
+            &uri,
+            AttemptTimeouts::for_runtime::<FakeRuntime>(None, None).request_deadline(),
+        ));
+        let Poll::Ready(Ok(Some(activity))) = rt.poll_until_stalled(fut.as_mut()) else {
+            panic!("expected Some(Activity) from send discovery");
+        };
+        let discovered: Vec<SocketAddr> =
+            activity.with_members(|members| members.map(|member| member.address).collect());
+        assert_eq!(discovered, vec![override_addr]);
+    });
+
+    let local_engine =
+        HttpEngineBuilder::<FakeLocalRuntime, LocalNoopConnector, NoopObserver, LocalMode>::new(
+            LocalNoopConnector::default(),
+        )
+        .resolve("override.test", override_addr)
+        .client_side_load_balancing(ClientSideLoadBalancingConfig::default())
+        .build()
+        .expect("local discovery engine");
+    FakeLocalRuntime::enter(|rt| {
+        let mut fut = pin!(local_engine.discover(
+            &uri,
+            AttemptTimeouts::for_runtime::<FakeLocalRuntime>(None, None).request_deadline(),
+        ));
+        let Poll::Ready(Ok(Some(activity))) = rt.poll_until_stalled(fut.as_mut()) else {
+            panic!("expected Some(Activity) from local discovery");
+        };
+        let discovered: Vec<SocketAddr> =
+            activity.with_members(|members| members.map(|member| member.address).collect());
+        assert_eq!(discovered, vec![override_addr]);
+    });
+}
+
+#[test]
+fn custom_runtime_supplies_the_default_and_static_fallback() {
+    struct CustomRuntime;
+
+    impl RuntimeCompletion for CustomRuntime {
+        type Mode = SendMode;
+        type Sleep = <FakeRuntime as RuntimeCompletion>::Sleep;
+
+        fn now() -> Instant {
+            FakeRuntime::now()
+        }
+
+        fn sleep(duration: Duration) -> Self::Sleep {
+            FakeRuntime::sleep(duration)
+        }
+
+        fn sleep_until(deadline: Instant) -> Self::Sleep {
+            FakeRuntime::sleep_until(deadline)
+        }
+
+        fn block_on<F: Future>(future: F) -> Result<F::Output, AioductError> {
+            FakeRuntime::block_on(future)
+        }
+
+        fn default_resolver() -> Option<Arc<dyn Resolve>> {
+            let mut resolver = StaticResolver::new(None);
+            resolver.add(
+                "runtime.test".into(),
+                vec!["127.0.0.1:81".parse().expect("valid addr")],
+            );
+            Some(Arc::new(resolver))
+        }
+    }
+
+    FakeRuntime::enter(|rt| {
+        let builder = HttpEngineBuilder::<CustomRuntime, ()>::new;
+        for mut config in [
+            builder(()),
+            builder(()).resolve("other.test", "127.0.0.1:82".parse().expect("valid addr")),
+        ] {
+            let resolver = config
+                .build_resolver()
+                .expect("build_resolver")
+                .expect("default resolver present");
+            let mut fut = pin!(
+                resolver
+                    .resolve(ResolveRequest::new("runtime.test", 80))
+                    .drive::<CustomRuntime>()
+            );
+            let addresses = match rt.poll_until_stalled(fut.as_mut()) {
+                Poll::Ready(Ok(addrs)) => addrs,
+                other => panic!("expected runtime default resolver address, got {other:?}"),
+            };
+            assert_eq!(addresses[0].port(), 81);
+        }
+    });
+}
+
+// ── 7. TLS configuration parity across modes ─────────────────────────────────
+
+#[cfg(feature = "rustls")]
+#[test]
+fn build_inner_configures_tls_variants_and_errors_in_both_modes() {
+    crate::tls::install_default_crypto_provider();
+
+    fn run<R, M>()
+    where
+        R: FakeBuilderTestRuntime,
+        M: EngineMode<R, R::Connector, NoopObserver>,
+    {
+        // Default builder builds webpki TLS with SNI enabled.
+        let default_engine =
+            build_via_public_api(HttpEngineBuilder::<R, R::Connector, NoopObserver, M>::new(
+                R::Connector::default(),
+            ))
+            .expect("default tls build");
+        let default_tls = default_engine.core.tls.as_ref().expect("default tls");
+        assert!(default_tls.config().enable_sni);
+
+        // Explicit .tls(...) passes through the caller's connector directly without
+        // replacing its ClientConfig.
+        let mut custom_tls = crate::tls::RustlsConnector::with_webpki_roots();
+        custom_tls.config_mut().alpn_protocols = vec![b"custom-test-proto".to_vec()];
+        let passthrough_engine = build_via_public_api(
+            HttpEngineBuilder::<R, R::Connector, NoopObserver, M>::new(R::Connector::default())
+                .tls(custom_tls.clone()),
+        )
+        .expect("passthrough tls build");
+        let passthrough_tls = passthrough_engine.core.tls.as_ref().expect("tls present");
+        assert!(Arc::ptr_eq(passthrough_tls.config(), custom_tls.config()));
+        assert_eq!(
+            passthrough_tls.config().alpn_protocols,
+            vec![b"custom-test-proto".to_vec()]
+        );
+
+        // .tls_sni(false) disables SNI on a cloned config while preserving custom ALPN
+        // and leaving the caller's original connector unmutated.
+        let sni_off = build_via_public_api(
+            HttpEngineBuilder::<R, R::Connector, NoopObserver, M>::new(R::Connector::default())
+                .tls(custom_tls.clone())
+                .tls_sni(false),
+        )
+        .expect("tls_sni(false) build");
+        let sni_off_tls = sni_off.core.tls.as_ref().expect("tls present");
+        assert!(!sni_off_tls.config().enable_sni);
+        assert!(!Arc::ptr_eq(sni_off_tls.config(), custom_tls.config()));
+        assert_eq!(
+            sni_off_tls.config().alpn_protocols,
+            vec![b"custom-test-proto".to_vec()]
+        );
+        assert!(custom_tls.config().enable_sni);
+
+        // Inverted TLS version range fails cleanly in both modes.
+        let err = build_via_public_api(
+            HttpEngineBuilder::<R, R::Connector, NoopObserver, M>::new(R::Connector::default())
+                .min_tls_version(crate::tls::TlsVersion::Tls1_3)
+                .max_tls_version(crate::tls::TlsVersion::Tls1_2),
+        )
+        .expect_err("inverted TLS version bounds must fail");
+        assert!(
+            matches!(
+                err,
+                AioductError::Other(ref msg)
+                    if msg.to_string().contains("no TLS versions match")
+            ),
+            "expected TLS version constraint error, got {err:?}"
+        );
+    }
+
+    run::<FakeRuntime, SendMode>();
+    run::<FakeLocalRuntime, LocalMode>();
+}

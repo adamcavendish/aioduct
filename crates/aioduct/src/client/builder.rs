@@ -1,3 +1,8 @@
+mod mode_setters;
+mod setters;
+#[cfg(test)]
+mod tests;
+
 use std::collections::HashSet;
 use std::marker::PhantomData;
 use std::net::IpAddr;
@@ -14,104 +19,243 @@ use crate::cache::HttpCache;
 use crate::client_side_load_balancing::ClientSideLoadBalancingConfig;
 use crate::cookie::CookieJar;
 use crate::error::{AioductError, BuilderError};
+use crate::h2c_probe::H2cProbeCache;
 use crate::http2::Http2Config;
-use crate::mode::{EngineMode, ExecutionMode, SendMode};
+use crate::mode::{EngineMode, ExecutionMode, LocalMode, SendMode};
+use crate::observer::Observer;
+use crate::pool::ConnectionPool;
 use crate::proxy::{ProxyChain, ProxySettings};
 use crate::redirect::RedirectPolicy;
 use crate::retry::RetryConfig;
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
 use crate::runtime::system_resolver;
-use crate::runtime::{Resolve, RuntimeCompletion, StaticResolver};
+use crate::runtime::{
+    EndpointAnswers, EndpointPlan, LocalEndpointAnswers, Resolve, RuntimeCompletion, RuntimeLocal,
+    RuntimePoll, StaticResolver,
+};
 #[cfg(feature = "rustls")]
 use crate::tls::TlsVersion;
 
-use super::DEFAULT_USER_AGENT;
+use super::discovery::Discovery;
+use super::{DEFAULT_USER_AGENT, HttpEngine, HttpEngineCore, precompute_default_headers};
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+pub(crate) struct H3BuildInputs<'a> {
+    enabled: bool,
+    tls: Option<&'a crate::tls::RustlsConnector>,
+    local_address: Option<IpAddr>,
+    has_max_connections_per_key: bool,
+    h3_config: Option<&'a crate::http3::Http3Config>,
+    h3_udp_socket_factory: Option<Arc<dyn crate::h3_transport::H3UdpSocketFactory>>,
+}
+
+/// Mode-specific assembly hooks used by [`HttpEngineBuilder::build_inner`].
+pub(crate) trait BuildEngineMode<R: RuntimeCompletion>: ExecutionMode {
+    fn start_reaper() -> fn(&ConnectionPool<Self::BoxBody>);
+
+    fn drive_endpoint_plan(plan: EndpointPlan) -> Self::DiscoveryAnswers;
+
+    #[cfg(unix)]
+    fn resolve_unix_socket(unix_socket: Option<PathBuf>) -> Option<PathBuf>;
+
+    fn resolve_connection_coalescing(enabled: bool) -> bool;
+
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    fn validate_h3_zero_rtt(h3_zero_rtt: bool) -> Result<(), AioductError>;
+
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    fn build_h3_endpoint(
+        inputs: H3BuildInputs<'_>,
+    ) -> Result<Option<crate::h3_transport::Endpoints>, AioductError>;
+
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    fn resolve_prefer_h3(prefer_h3: bool) -> bool;
+}
+
+impl<R: RuntimePoll> BuildEngineMode<R> for SendMode {
+    #[inline]
+    fn start_reaper() -> fn(&ConnectionPool<Self::BoxBody>) {
+        ConnectionPool::ensure_reaper::<R>
+    }
+
+    fn drive_endpoint_plan(plan: EndpointPlan) -> Self::DiscoveryAnswers {
+        Box::pin(plan.drive::<R>()) as EndpointAnswers
+    }
+
+    #[cfg(unix)]
+    #[inline]
+    fn resolve_unix_socket(unix_socket: Option<PathBuf>) -> Option<PathBuf> {
+        unix_socket
+    }
+
+    #[inline]
+    fn resolve_connection_coalescing(enabled: bool) -> bool {
+        enabled
+    }
+
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    fn validate_h3_zero_rtt(h3_zero_rtt: bool) -> Result<(), AioductError> {
+        if h3_zero_rtt {
+            return Err(AioductError::Unsupported(
+                "HTTP/3 0-RTT is not supported: peer settings and early-data rejection cannot yet be validated"
+                    .to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    fn build_h3_endpoint(
+        inputs: H3BuildInputs<'_>,
+    ) -> Result<Option<crate::h3_transport::Endpoints>, AioductError> {
+        if !inputs.enabled {
+            return Ok(None);
+        }
+        let tls = inputs
+            .tls
+            .ok_or_else(|| AioductError::Other("HTTP/3 requires TLS".into()))?;
+        Ok(Some(crate::h3_transport::Endpoints::new_with::<R>(
+            tls.config().clone(),
+            inputs.local_address,
+            inputs.has_max_connections_per_key,
+            inputs.h3_config,
+            inputs.h3_udp_socket_factory,
+        )?))
+    }
+
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    #[inline]
+    fn resolve_prefer_h3(prefer_h3: bool) -> bool {
+        prefer_h3
+    }
+}
+
+impl<R: RuntimeLocal> BuildEngineMode<R> for LocalMode {
+    #[inline]
+    fn start_reaper() -> fn(&ConnectionPool<Self::BoxBody>) {
+        ConnectionPool::ensure_reaper_local::<R>
+    }
+
+    fn drive_endpoint_plan(plan: EndpointPlan) -> Self::DiscoveryAnswers {
+        Box::pin(plan.drive::<R>()) as LocalEndpointAnswers
+    }
+
+    #[cfg(unix)]
+    #[inline]
+    fn resolve_unix_socket(_unix_socket: Option<PathBuf>) -> Option<PathBuf> {
+        None
+    }
+
+    #[inline]
+    fn resolve_connection_coalescing(_enabled: bool) -> bool {
+        false
+    }
+
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    #[inline]
+    fn validate_h3_zero_rtt(_h3_zero_rtt: bool) -> Result<(), AioductError> {
+        Ok(())
+    }
+
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    #[inline]
+    fn build_h3_endpoint(
+        _inputs: H3BuildInputs<'_>,
+    ) -> Result<Option<crate::h3_transport::Endpoints>, AioductError> {
+        Ok(None)
+    }
+
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    #[inline]
+    fn resolve_prefer_h3(_prefer_h3: bool) -> bool {
+        false
+    }
+}
 
 /// Builder for configuring an [`HttpEngine`](super::HttpEngine).
 #[must_use = "a HttpEngineBuilder does nothing unless you call `.build()`"]
 pub struct HttpEngineBuilder<R, C, O = crate::observer::NoopObserver, M: ExecutionMode = SendMode> {
-    pub(super) connector: C,
-    pub(super) base_url: Option<Arc<url::Url>>,
-    pub(super) address_family: crate::address_family::AddressFamily,
-    pub(super) pool_idle_timeout: Duration,
-    pub(super) pool_max_lifetime: Option<Duration>,
-    pub(super) pool_max_idle_connections_per_key: usize,
-    pub(super) pool_wait_timeout: Option<Duration>,
-    pub(super) pool_http2_expand_to: usize,
-    pub(super) pool_max_waiters: usize,
-    pub(super) pool_max_connections_per_key: Option<NonZeroUsize>,
-    pub(super) pool_max_in_flight_requests_per_connection: Option<usize>,
-    pub(super) no_connection_reuse: bool,
-    pub(super) tcp_fast_open: bool,
-    pub(super) redirect_policy: RedirectPolicy,
-    pub(super) timeout: Option<Duration>,
-    pub(super) connect_timeout: Option<Duration>,
-    pub(super) read_timeout: Option<Duration>,
-    pub(super) write_timeout: Option<Duration>,
-    pub(super) tcp_keepalive: Option<Duration>,
-    pub(super) tcp_keepalive_interval: Option<Duration>,
-    pub(super) tcp_keepalive_retries: Option<u32>,
-    pub(super) local_address: Option<IpAddr>,
+    connector: C,
+    base_url: Option<Arc<url::Url>>,
+    address_family: crate::address_family::AddressFamily,
+    pool_idle_timeout: Duration,
+    pool_max_lifetime: Option<Duration>,
+    pool_max_idle_connections_per_key: usize,
+    pool_wait_timeout: Option<Duration>,
+    pool_http2_expand_to: usize,
+    pool_max_waiters: usize,
+    pool_max_connections_per_key: Option<NonZeroUsize>,
+    pool_max_in_flight_requests_per_connection: Option<usize>,
+    no_connection_reuse: bool,
+    tcp_fast_open: bool,
+    redirect_policy: RedirectPolicy,
+    timeout: Option<Duration>,
+    connect_timeout: Option<Duration>,
+    read_timeout: Option<Duration>,
+    write_timeout: Option<Duration>,
+    tcp_keepalive: Option<Duration>,
+    tcp_keepalive_interval: Option<Duration>,
+    tcp_keepalive_retries: Option<u32>,
+    local_address: Option<IpAddr>,
     #[cfg(target_os = "linux")]
-    pub(super) interface: Option<String>,
+    interface: Option<String>,
     #[cfg(unix)]
-    pub(super) unix_socket: Option<PathBuf>,
-    pub(super) https_only: bool,
-    pub(super) referer: bool,
-    pub(super) accept_encoding: crate::decompress::AcceptEncoding,
-    pub(super) default_headers: HeaderMap,
-    pub(super) retry: Option<RetryConfig>,
-    pub(super) cookie_jar: Option<CookieJar>,
-    pub(super) proxy: Option<ProxySettings>,
-    pub(super) proxy_chain: Option<ProxyChain>,
-    pub(super) client_side_load_balancing: Option<ClientSideLoadBalancingConfig>,
-    pub(super) resolver: Option<Arc<dyn Resolve>>,
-    pub(super) static_resolves:
-        Option<std::collections::HashMap<String, Vec<std::net::SocketAddr>>>,
-    pub(super) auto_tune: Option<AutoTuneConfig>,
-    pub(super) http2: Option<Http2Config>,
-    pub(super) netrc: Option<crate::netrc::Netrc>,
-    pub(super) rate_limiter: Option<crate::throttle::RateLimiter>,
-    pub(super) bandwidth_limiter: Option<crate::bandwidth::BandwidthLimiter>,
-    pub(super) digest_auth: Option<crate::digest_auth::DigestAuth>,
-    pub(super) message_signature: Option<crate::message_signatures::AutomaticMessageSignature>,
-    pub(super) automatic_content_digest: bool,
-    pub(super) cache: Option<HttpCache>,
-    pub(super) hsts: Option<crate::hsts::HstsStore>,
-    pub(super) h2c_probe_ttl: Option<Duration>,
-    pub(super) connection_coalescing: bool,
-    pub(super) sensitive_headers: HashSet<HeaderName>,
-    pub(super) observer: O,
+    unix_socket: Option<PathBuf>,
+    https_only: bool,
+    referer: bool,
+    accept_encoding: crate::decompress::AcceptEncoding,
+    default_headers: HeaderMap,
+    retry: Option<RetryConfig>,
+    cookie_jar: Option<CookieJar>,
+    proxy: Option<ProxySettings>,
+    proxy_chain: Option<ProxyChain>,
+    client_side_load_balancing: Option<ClientSideLoadBalancingConfig>,
+    resolver: Option<Arc<dyn Resolve>>,
+    static_resolves: Option<std::collections::HashMap<String, Vec<std::net::SocketAddr>>>,
+    auto_tune: Option<AutoTuneConfig>,
+    http2: Option<Http2Config>,
+    netrc: Option<crate::netrc::Netrc>,
+    rate_limiter: Option<crate::throttle::RateLimiter>,
+    bandwidth_limiter: Option<crate::bandwidth::BandwidthLimiter>,
+    digest_auth: Option<crate::digest_auth::DigestAuth>,
+    message_signature: Option<crate::message_signatures::AutomaticMessageSignature>,
+    automatic_content_digest: bool,
+    cache: Option<HttpCache>,
+    hsts: Option<crate::hsts::HstsStore>,
+    h2c_probe_ttl: Option<Duration>,
+    connection_coalescing: bool,
+    sensitive_headers: HashSet<HeaderName>,
+    observer: O,
     #[cfg(feature = "tower")]
-    pub(super) tower_connector: Option<M::TowerConnectorSlot>,
+    tower_connector: Option<M::TowerConnectorSlot>,
     #[cfg(feature = "rustls")]
-    pub(super) tls: Option<Arc<crate::tls::RustlsConnector>>,
+    tls: Option<Arc<crate::tls::RustlsConnector>>,
     #[cfg(feature = "rustls")]
-    pub(super) min_tls_version: Option<TlsVersion>,
+    min_tls_version: Option<TlsVersion>,
     #[cfg(feature = "rustls")]
-    pub(super) max_tls_version: Option<TlsVersion>,
+    max_tls_version: Option<TlsVersion>,
     #[cfg(feature = "rustls")]
-    pub(super) tls_sni: Option<bool>,
+    tls_sni: Option<bool>,
     #[cfg(feature = "rustls")]
-    pub(super) extra_root_certs: Vec<crate::tls::Certificate>,
+    extra_root_certs: Vec<crate::tls::Certificate>,
     #[cfg(feature = "rustls")]
-    pub(super) client_identity: Option<crate::tls::Identity>,
+    client_identity: Option<crate::tls::Identity>,
     #[cfg(feature = "rustls")]
-    pub(super) crls: Vec<crate::tls::CertificateRevocationList>,
+    crls: Vec<crate::tls::CertificateRevocationList>,
     #[cfg(feature = "rustls")]
-    pub(super) danger_accept_invalid_hostnames: bool,
+    danger_accept_invalid_hostnames: bool,
     #[cfg(all(feature = "http3", feature = "rustls"))]
-    pub(super) h3_enabled: bool,
+    h3_enabled: bool,
     #[cfg(all(feature = "http3", feature = "rustls"))]
-    pub(super) prefer_h3: bool,
+    prefer_h3: bool,
     #[cfg(all(feature = "http3", feature = "rustls"))]
-    pub(super) h3_zero_rtt: bool,
+    h3_zero_rtt: bool,
     #[cfg(all(feature = "http3", feature = "rustls"))]
-    pub(super) h3_config: Option<crate::http3::Http3Config>,
+    h3_config: Option<crate::http3::Http3Config>,
     #[cfg(all(feature = "http3", feature = "rustls"))]
-    pub(super) h3_udp_socket_factory: Option<Arc<dyn crate::h3_transport::H3UdpSocketFactory>>,
-    pub(super) builder_error: Option<BuilderError>,
-    pub(super) _phantom: PhantomData<(R, C, M::ModeMarker)>,
+    h3_udp_socket_factory: Option<Arc<dyn crate::h3_transport::H3UdpSocketFactory>>,
+    builder_error: Option<BuilderError>,
+    _phantom: PhantomData<(R, C, M::ModeMarker)>,
 }
 
 impl<R, C, M: ExecutionMode> HttpEngineBuilder<R, C, crate::observer::NoopObserver, M> {
@@ -207,7 +351,7 @@ impl<R, C, M: ExecutionMode> HttpEngineBuilder<R, C, crate::observer::NoopObserv
 }
 
 impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
-    pub(super) fn build_resolver(&mut self) -> Result<Option<Arc<dyn Resolve>>, AioductError>
+    fn build_resolver(&mut self) -> Result<Option<Arc<dyn Resolve>>, AioductError>
     where
         R: RuntimeCompletion,
     {
@@ -239,7 +383,7 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
         Ok(resolver)
     }
 
-    pub(super) fn pool_exchange_limit(&self) -> Result<Option<NonZeroUsize>, AioductError> {
+    fn pool_exchange_limit(&self) -> Result<Option<NonZeroUsize>, AioductError> {
         self.pool_max_in_flight_requests_per_connection
             .map(|max| {
                 NonZeroUsize::new(max).ok_or(AioductError::ZeroLimit {
@@ -249,10 +393,38 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
             .transpose()
     }
 
+    fn build_pool(
+        &self,
+        start_reaper: fn(&ConnectionPool<M::BoxBody>),
+    ) -> Result<ConnectionPool<M::BoxBody>, AioductError>
+    where
+        R: RuntimeCompletion,
+    {
+        let exchange_limit = self.pool_exchange_limit()?;
+        let pool = if self.no_connection_reuse {
+            ConnectionPool::new_with_clock(R::now).without_connection_reuse()
+        } else {
+            let pool = ConnectionPool::new_with_clock(R::now)
+                .with_max_idle_per_host(self.pool_max_idle_connections_per_key)
+                .with_idle_timeout(self.pool_idle_timeout);
+            if let Some(max_lifetime) = self.pool_max_lifetime {
+                pool.with_max_lifetime(max_lifetime)
+            } else {
+                pool
+            }
+        };
+        pool.with_max_active_streams_per_connection(exchange_limit)
+            .with_max_active_per_host(self.pool_max_connections_per_key)
+            .with_tcp_wait(
+                self.pool_wait_timeout,
+                self.pool_http2_expand_to,
+                self.pool_max_waiters,
+                start_reaper,
+            )
+    }
+
     #[cfg(feature = "rustls")]
-    pub(super) fn build_tls(
-        &mut self,
-    ) -> Result<Option<Arc<crate::tls::RustlsConnector>>, AioductError> {
+    fn build_tls(&mut self) -> Result<Option<Arc<crate::tls::RustlsConnector>>, AioductError> {
         let has_version_constraints =
             self.min_tls_version.is_some() || self.max_tls_version.is_some();
         let has_extra_config = !self.extra_root_certs.is_empty() || self.client_identity.is_some();
@@ -428,12 +600,123 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
             _phantom: PhantomData,
         }
     }
+
     /// Build the configured [`HttpEngine`](super::HttpEngine).
-    pub fn build(self) -> Result<super::HttpEngine<R, C, O, M>, AioductError>
+    pub fn build(self) -> Result<HttpEngine<R, C, O, M>, AioductError>
     where
         M: EngineMode<R, C, O>,
     {
         M::build_engine(self)
+    }
+
+    pub(crate) fn build_inner(mut self) -> Result<HttpEngine<R, C, O, M>, AioductError>
+    where
+        R: RuntimeCompletion,
+        O: Observer,
+        M: BuildEngineMode<R>,
+    {
+        if let Some(error) = self.builder_error.take() {
+            return Err(error.into_error());
+        }
+        #[cfg(all(feature = "http3", feature = "rustls"))]
+        M::validate_h3_zero_rtt(self.h3_zero_rtt)?;
+        #[cfg(unix)]
+        {
+            self.unix_socket = M::resolve_unix_socket(self.unix_socket.take());
+        }
+
+        let resolver = self.build_resolver()?;
+        let pool = self.build_pool(M::start_reaper())?;
+
+        #[cfg(feature = "rustls")]
+        let tls = self.build_tls()?;
+
+        #[cfg(all(feature = "http3", feature = "rustls"))]
+        let h3_endpoint = M::build_h3_endpoint(H3BuildInputs {
+            enabled: self.h3_enabled,
+            tls: tls.as_deref(),
+            local_address: self.local_address,
+            has_max_connections_per_key: self.pool_max_connections_per_key.is_some(),
+            h3_config: self.h3_config.as_ref(),
+            h3_udp_socket_factory: self.h3_udp_socket_factory,
+        })?;
+
+        let accept_encoding_header = self.accept_encoding.header_value();
+        let (default_headers, default_headers_with_accept_encoding, default_headers_has_framing) =
+            precompute_default_headers(self.default_headers, accept_encoding_header.as_ref());
+
+        let discovery = self
+            .client_side_load_balancing
+            .map(|config| Discovery::new::<R>(config, M::drive_endpoint_plan))
+            .map(Arc::new);
+        let has_discovery = discovery.is_some();
+
+        Ok(HttpEngine {
+            core: HttpEngineCore {
+                pool,
+                base_url: self.base_url,
+                address_family: self.address_family,
+                redirect_policy: self.redirect_policy,
+                timeout: self.timeout,
+                connect_timeout: self.connect_timeout,
+                read_timeout: self.read_timeout,
+                write_timeout: self.write_timeout,
+                tcp_keepalive: self.tcp_keepalive,
+                tcp_keepalive_interval: self.tcp_keepalive_interval,
+                tcp_keepalive_retries: self.tcp_keepalive_retries,
+                local_address: self.local_address,
+                #[cfg(target_os = "linux")]
+                interface: self.interface,
+                #[cfg(unix)]
+                unix_socket: self.unix_socket,
+                https_only: self.https_only,
+                referer: self.referer,
+                no_connection_reuse: self.no_connection_reuse,
+                tcp_fast_open: self.tcp_fast_open,
+                accept_encoding_header,
+                accept_encoding: self.accept_encoding,
+                default_headers,
+                default_headers_with_accept_encoding,
+                default_headers_has_framing,
+                retry: self.retry,
+                cookie_jar: self.cookie_jar,
+                proxy: self.proxy,
+                proxy_chain: self.proxy_chain,
+                client_side_load_balancing: has_discovery,
+                resolver,
+                auto_tune: self.auto_tune,
+                http2: self.http2,
+                netrc: self.netrc,
+                rate_limiter: self.rate_limiter,
+                bandwidth_limiter: self.bandwidth_limiter,
+                digest_auth: self.digest_auth,
+                message_signature: self.message_signature,
+                automatic_content_digest: self.automatic_content_digest,
+                cache: self.cache.inspect(|cache| cache.bind_clock::<R>()),
+                hsts: self.hsts.inspect(|store| store.bind_clock::<R>()),
+                h2c_probe_cache: self
+                    .h2c_probe_ttl
+                    .map(|ttl| H2cProbeCache::with_ttl_and_clock(ttl, R::now))
+                    .unwrap_or_else(|| H2cProbeCache::new_with_clock(R::now)),
+                connection_coalescing: M::resolve_connection_coalescing(self.connection_coalescing),
+                sensitive_headers: self.sensitive_headers,
+                #[cfg(feature = "rustls")]
+                tls,
+                #[cfg(all(feature = "http3", feature = "rustls"))]
+                h3_endpoint,
+                #[cfg(all(feature = "http3", feature = "rustls"))]
+                prefer_h3: M::resolve_prefer_h3(self.prefer_h3),
+                #[cfg(all(feature = "http3", feature = "rustls"))]
+                alt_svc_cache: crate::alt_svc::AltSvcCache::new_with_clock(R::now),
+            },
+            discovery,
+            h1_returns: Default::default(),
+            connector: self.connector,
+            observer: Arc::new(self.observer),
+            #[cfg(feature = "tower")]
+            tower_connector: self.tower_connector,
+            _phantom: PhantomData,
+        })
     }
 }
 

@@ -1,7 +1,5 @@
 mod auto_tune;
 mod builder;
-mod builder_build;
-mod builder_setters;
 mod connect_handshake;
 mod connect_protocol;
 mod connection_deadline;

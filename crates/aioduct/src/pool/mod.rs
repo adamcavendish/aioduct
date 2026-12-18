@@ -1226,7 +1226,7 @@ impl<B: 'static> ConnectionPool<B> {
     }
 
     /// Returns the configured idle timeout for this pool.
-    #[cfg(all(test, feature = "tokio"))]
+    #[cfg(test)]
     pub(crate) fn idle_timeout(&self) -> Duration {
         self.inner
             .lock()
@@ -1235,7 +1235,7 @@ impl<B: 'static> ConnectionPool<B> {
     }
 
     /// Returns the configured maximum connection lifetime for this pool.
-    #[cfg(all(test, feature = "tokio"))]
+    #[cfg(test)]
     pub(crate) fn max_lifetime(&self) -> Option<Duration> {
         self.inner
             .lock()
