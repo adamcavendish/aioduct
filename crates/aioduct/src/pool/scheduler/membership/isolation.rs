@@ -40,7 +40,7 @@ pub(in crate::pool::scheduler) enum Eligibility {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::pool::scheduler) enum Failure {
     Transport,
-    #[cfg(any(feature = "rustls", test))]
+    #[cfg(any(feature = "rustls", test, feature = "__fuzz"))]
     Identity,
 }
 
@@ -204,7 +204,7 @@ impl<T> Scheduler<T> {
 
 pub(in crate::pool::scheduler) enum FailureSource {
     Candidate(PhysicalId),
-    #[cfg(all(test, feature = "tokio"))]
+    #[cfg(any(all(test, feature = "tokio"), feature = "__fuzz"))]
     Member(PoolMember),
 }
 
@@ -227,7 +227,7 @@ impl<B> Scheduler<PooledConnection<B>> {
                     .get(&id)
                     .filter(|record| !record.withdrawn)
                     .and_then(|record| record.member),
-                #[cfg(all(test, feature = "tokio"))]
+                #[cfg(any(all(test, feature = "tokio"), feature = "__fuzz"))]
                 FailureSource::Member(member) => Some(member),
             };
             if let Some(member) = member

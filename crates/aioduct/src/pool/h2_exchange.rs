@@ -60,7 +60,7 @@ pub(super) enum ExchangeUnavailable {
 enum Release {
     Reusable,
     Abandoned,
-    #[cfg(all(feature = "http3", feature = "rustls"))]
+    #[cfg(any(all(feature = "http3", feature = "rustls"), feature = "__fuzz"))]
     AwaitingRetirement,
 }
 
@@ -146,7 +146,7 @@ impl ExchangeBudget {
     }
 
     fn lease(self: &Arc<Self>) -> ActiveStreamPermit {
-        #[cfg(all(feature = "http3", feature = "rustls"))]
+        #[cfg(any(all(feature = "http3", feature = "rustls"), feature = "__fuzz"))]
         if self.protocol == http::Version::HTTP_3 {
             return ActiveStreamPermit::H3(Arc::new(H3Lease {
                 budget: self.clone(),
@@ -281,7 +281,7 @@ impl ExchangeBudget {
         match release {
             Release::Reusable => state.charged -= 1,
             Release::Abandoned => state.abandoned = true,
-            #[cfg(all(feature = "http3", feature = "rustls"))]
+            #[cfg(any(all(feature = "http3", feature = "rustls"), feature = "__fuzz"))]
             Release::AwaitingRetirement => {}
         }
         if state.live == 0 {
@@ -329,14 +329,14 @@ impl ExchangeBudget {
 
 /// The reservation is reversible until Quinn allocates a request stream.
 /// The header wait, upload and receive owners hold the charge through handoff.
-#[cfg(all(feature = "http3", feature = "rustls"))]
+#[cfg(any(all(feature = "http3", feature = "rustls"), feature = "__fuzz"))]
 pub(crate) struct H3Lease {
     budget: Arc<ExchangeBudget>,
     state: std::sync::atomic::AtomicU8,
     refund: Option<ReleaseEffects>,
 }
 
-#[cfg(all(feature = "http3", feature = "rustls"))]
+#[cfg(any(all(feature = "http3", feature = "rustls"), feature = "__fuzz"))]
 impl H3Lease {
     const OPENED: u8 = 1;
     const UPLOAD_FINISHED: u8 = 2;
@@ -370,7 +370,7 @@ impl H3Lease {
     }
 }
 
-#[cfg(all(feature = "http3", feature = "rustls"))]
+#[cfg(any(all(feature = "http3", feature = "rustls"), feature = "__fuzz"))]
 impl Drop for H3Lease {
     fn drop(&mut self) {
         if let Some(effects) = self.refund.take() {
@@ -591,5 +591,787 @@ impl H2Lease {
                 inner: Some((body, self)),
             }))
         }
+    }
+}
+
+#[cfg(feature = "__fuzz")]
+#[doc(hidden)]
+pub(crate) mod fuzz_harness {
+    use std::cell::Cell;
+    use std::collections::VecDeque;
+    use std::future::Future;
+    use std::num::NonZeroUsize;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::task::{Context, Poll, Waker};
+    use std::time::{Duration, Instant};
+
+    use bytes::{Buf, Bytes};
+    use http::{HeaderMap, HeaderValue, Version};
+    use http_body::{Body, Frame, SizeHint};
+
+    use super::{ExchangeBudget, ExchangeUnavailable, H2Body, H2Lease, H3Lease, UploadData};
+    use crate::AioductError;
+    use crate::mode::SendMode;
+    use crate::pool::connection::ActiveStreamPermit;
+    use crate::pool::scheduler::MemberLoad;
+    use crate::response::ResponseBody;
+    use crate::runtime::task_group::TaskGroup;
+
+    thread_local! {
+        static EXCHANGE_CLOCK: Cell<Option<Instant>> = const { Cell::new(None) };
+    }
+
+    fn fuzz_now() -> Instant {
+        EXCHANGE_CLOCK.with(|cell| {
+            let current = cell.get().unwrap_or_else(Instant::now);
+            cell.set(Some(current));
+            current
+        })
+    }
+
+    fn reset_clock() {
+        EXCHANGE_CLOCK.with(|cell| cell.set(Some(Instant::now())));
+    }
+
+    fn advance_clock(delta: Duration) {
+        EXCHANGE_CLOCK.with(|cell| {
+            let base = cell.get().unwrap_or_else(Instant::now);
+            if let Some(next) = base.checked_add(delta) {
+                cell.set(Some(next));
+            }
+        });
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub struct FuzzExchangeConfig {
+        pub is_h3: bool,
+        pub limit: u8,
+        pub idle_timeout_ms: u32,
+        pub lifetime_ms: Option<u32>,
+        pub handoff_only: bool,
+        pub track_member_load: bool,
+        pub register_h2_driver: bool,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub enum FuzzExchangeOp {
+        Reserve {
+            ticket: Option<u16>,
+        },
+        ReserveChecked,
+        AdvanceHandoffSeq {
+            bump: u8,
+        },
+        H2Submit {
+            idx: u8,
+            chunks: u8,
+            fail_at_end: bool,
+            untracked_probe: bool,
+        },
+        H2PollBody {
+            idx: u8,
+            advance_bytes: u8,
+        },
+        H2IntoInner {
+            idx: u8,
+        },
+        DropUploadData {
+            idx: u8,
+        },
+        H2Complete {
+            idx: u8,
+        },
+        H2Receive {
+            idx: u8,
+            frames: u8,
+            end_with_trailers: bool,
+            end_with_error: bool,
+            initially_empty: bool,
+        },
+        PollH2Response {
+            idx: u8,
+        },
+        DropH2Response {
+            idx: u8,
+        },
+        DropH2Body {
+            idx: u8,
+        },
+        DropH2Lease {
+            idx: u8,
+        },
+        RefundOffer {
+            idx: u8,
+        },
+        H3Opened {
+            idx: u8,
+        },
+        H3UploadFinished {
+            idx: u8,
+        },
+        H3ResponseFinished {
+            idx: u8,
+        },
+        DropH3Lease {
+            idx: u8,
+        },
+        Withdraw,
+        CloseIfUnused,
+        StopH2DriverAdmission,
+        ReconcileQueries,
+        PollChangeFuture,
+        AdvanceClock {
+            delta_ms: u32,
+        },
+    }
+
+    enum ScriptItem {
+        Pending,
+        Data(Bytes),
+        Trailers,
+        Error,
+    }
+
+    struct ScriptBody {
+        items: VecDeque<ScriptItem>,
+        end_on_empty: bool,
+    }
+
+    impl ScriptBody {
+        fn for_upload(chunks: u8, fail_at_end: bool) -> Self {
+            let mut items = VecDeque::new();
+            let count = usize::from(chunks % 5);
+            for i in 0..count {
+                if i % 2 == 1 {
+                    items.push_back(ScriptItem::Pending);
+                }
+                items.push_back(ScriptItem::Data(Bytes::from(vec![b'a' + (i as u8); i + 2])));
+            }
+            if fail_at_end {
+                items.push_back(ScriptItem::Error);
+            }
+            Self {
+                items,
+                end_on_empty: true,
+            }
+        }
+
+        fn for_response(
+            frames: u8,
+            end_with_trailers: bool,
+            end_with_error: bool,
+            initially_empty: bool,
+        ) -> Self {
+            if initially_empty {
+                return Self {
+                    items: VecDeque::new(),
+                    end_on_empty: true,
+                };
+            }
+            let mut items = VecDeque::new();
+            let count = usize::from(frames % 4);
+            for i in 0..count {
+                if i % 2 == 1 {
+                    items.push_back(ScriptItem::Pending);
+                }
+                items.push_back(ScriptItem::Data(Bytes::from(vec![b'r' + (i as u8); i + 1])));
+            }
+            if end_with_error {
+                items.push_back(ScriptItem::Error);
+            } else if end_with_trailers {
+                items.push_back(ScriptItem::Trailers);
+            }
+            Self {
+                items,
+                end_on_empty: count == 0 && !end_with_trailers && !end_with_error,
+            }
+        }
+    }
+
+    impl Body for ScriptBody {
+        type Data = Bytes;
+        type Error = AioductError;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+            let Some(item) = self.items.pop_front() else {
+                self.end_on_empty = true;
+                return Poll::Ready(None);
+            };
+            match item {
+                ScriptItem::Pending => Poll::Pending,
+                ScriptItem::Data(bytes) => {
+                    if self.items.is_empty() {
+                        self.end_on_empty = true;
+                    }
+                    Poll::Ready(Some(Ok(Frame::data(bytes))))
+                }
+                ScriptItem::Trailers => {
+                    let mut map = HeaderMap::new();
+                    map.insert("x-trailer", HeaderValue::from_static("done"));
+                    self.end_on_empty = true;
+                    Poll::Ready(Some(Ok(Frame::trailers(map))))
+                }
+                ScriptItem::Error => {
+                    self.end_on_empty = false;
+                    Poll::Ready(Some(Err(AioductError::Unsupported(
+                        "scripted stream error".to_owned(),
+                    ))))
+                }
+            }
+        }
+
+        fn is_end_stream(&self) -> bool {
+            self.items.is_empty() && self.end_on_empty
+        }
+
+        fn size_hint(&self) -> SizeHint {
+            let mut lower = 0u64;
+            for item in &self.items {
+                if let ScriptItem::Data(bytes) = item {
+                    lower = lower.saturating_add(bytes.len() as u64);
+                }
+            }
+            let mut hint = SizeHint::new();
+            hint.set_lower(lower);
+            hint
+        }
+    }
+
+    struct TrackedH2Lease {
+        lease: H2Lease,
+        ever_submitted: bool,
+        refunded: bool,
+    }
+
+    struct TrackedH3Lease {
+        lease: Arc<H3Lease>,
+        opened: bool,
+        upload_finished: bool,
+        response_finished: bool,
+        refunded: bool,
+    }
+
+    struct TrackedResponse {
+        body: ResponseBody<SendMode>,
+        had_submitted_lease: bool,
+        completed_cleanly: bool,
+    }
+
+    fn assert_budget_invariants(
+        budget: &Arc<ExchangeBudget>,
+        limit: usize,
+        member_load: Option<&MemberLoad>,
+    ) {
+        let (charged_inv, accepting_inv, spare_inv) = budget.inventory();
+        let state = budget.state.lock();
+        assert!(
+            state.live <= state.charged,
+            "live {} exceeded charged {}",
+            state.live,
+            state.charged
+        );
+        assert!(
+            state.charged <= limit,
+            "charged {} exceeded limit {}",
+            state.charged,
+            limit
+        );
+        assert_eq!(charged_inv, state.charged);
+        let eligible = budget.eligible(&state);
+        assert_eq!(accepting_inv, eligible);
+        let expected_spare =
+            eligible && state.charged < limit && (state.live != 0 || budget.handoff_only.is_none());
+        assert_eq!(spare_inv, expected_spare);
+
+        if let Some(load) = member_load {
+            assert_eq!(
+                load.outstanding(),
+                state.live,
+                "MemberLoad outstanding must match ExchangeBudget live count"
+            );
+        }
+
+        let is_full = state.charged == limit;
+        let idle_expected = state.live == 0 && state.accepting;
+        drop(state);
+
+        assert_eq!(budget.accepting(), eligible);
+        assert_eq!(budget.idle_since().is_some(), idle_expected);
+        if is_full {
+            assert!(
+                budget.availability(Some(0)).is_err(),
+                "full budget must reject availability checks"
+            );
+        }
+    }
+
+    pub fn run_exchange_sequence(config: FuzzExchangeConfig, ops: &[FuzzExchangeOp]) {
+        reset_clock();
+        let limit_val = usize::from(config.limit).clamp(1, 8);
+        let Some(limit) = NonZeroUsize::new(limit_val) else {
+            return;
+        };
+        let protocol = if config.is_h3 {
+            Version::HTTP_3
+        } else {
+            Version::HTTP_2
+        };
+        let idle_timeout =
+            Duration::from_millis(u64::from(config.idle_timeout_ms).clamp(1, 30_000));
+        let expires = config.lifetime_ms.and_then(|ms| {
+            fuzz_now().checked_add(Duration::from_millis(u64::from(ms).clamp(1, 30_000)))
+        });
+        let handoff_seq = config.handoff_only.then(|| Arc::new(AtomicU64::new(1)));
+        let group = TaskGroup::default();
+        let h2_driver_guard =
+            (!config.is_h3 && config.register_h2_driver).then(|| group.register_h2_driver());
+
+        let (budget, initial_permit) = ExchangeBudget::new(
+            protocol,
+            fuzz_now,
+            group.clone(),
+            limit,
+            expires,
+            idle_timeout,
+            handoff_seq.clone(),
+        );
+
+        let member_load = if config.track_member_load {
+            let load = MemberLoad::default();
+            budget.track_member(load.clone());
+            Some(load)
+        } else {
+            None
+        };
+
+        let mut h2_leases: Vec<TrackedH2Lease> = Vec::new();
+        let mut h3_leases: Vec<TrackedH3Lease> = Vec::new();
+        let mut h2_bodies: Vec<H2Body<ScriptBody>> = Vec::new();
+        let mut upload_chunks: Vec<UploadData> = Vec::new();
+        let mut responses: Vec<TrackedResponse> = Vec::new();
+        let mut change_fut: Pin<Box<dyn Future<Output = ()> + '_>> = Box::pin(budget.change());
+
+        // Track permanently retained charges (H2 abandoned, H3 opened).
+        let mut expected_permanent_charges: usize = 0;
+        let mut any_abandoned = false;
+
+        match initial_permit {
+            ActiveStreamPermit::H2(lease) => h2_leases.push(TrackedH2Lease {
+                lease,
+                ever_submitted: false,
+                refunded: false,
+            }),
+            ActiveStreamPermit::H3(lease) => h3_leases.push(TrackedH3Lease {
+                lease,
+                opened: false,
+                upload_finished: false,
+                response_finished: false,
+                refunded: false,
+            }),
+            ActiveStreamPermit::Legacy { .. } => {}
+        }
+
+        assert_budget_invariants(&budget, limit_val, member_load.as_ref());
+
+        for &op in ops.iter().take(64) {
+            match op {
+                FuzzExchangeOp::Reserve { ticket } => {
+                    let ticket = ticket.map(u64::from);
+                    let avail = budget.availability(ticket);
+                    let res = budget.reserve(ticket);
+                    match (&avail, &res) {
+                        (Ok(()), Ok(_)) => {}
+                        (Err(ExchangeUnavailable::Full), Err(ExchangeUnavailable::Full)) => {}
+                        (
+                            Err(ExchangeUnavailable::Ineligible),
+                            Err(ExchangeUnavailable::Ineligible),
+                        ) => {}
+                        _ => {
+                            assert!(
+                                avail.is_ok() == res.is_ok(),
+                                "availability() and reserve() disagreed under single-threaded clock"
+                            );
+                        }
+                    }
+                    if let Ok(permit) = res {
+                        match permit {
+                            ActiveStreamPermit::H2(lease) => h2_leases.push(TrackedH2Lease {
+                                lease,
+                                ever_submitted: false,
+                                refunded: false,
+                            }),
+                            ActiveStreamPermit::H3(lease) => h3_leases.push(TrackedH3Lease {
+                                lease,
+                                opened: false,
+                                upload_finished: false,
+                                response_finished: false,
+                                refunded: false,
+                            }),
+                            ActiveStreamPermit::Legacy { .. } => {}
+                        }
+                    }
+                }
+                FuzzExchangeOp::ReserveChecked => {
+                    // `reserve_checked` is only valid on non-member budgets (`cache.rs`).
+                    if member_load.is_none()
+                        && let Some(permit) =
+                            budget.reserve_checked(fuzz_now(), idle_timeout, expires)
+                    {
+                        match permit {
+                            ActiveStreamPermit::H2(lease) => h2_leases.push(TrackedH2Lease {
+                                lease,
+                                ever_submitted: false,
+                                refunded: false,
+                            }),
+                            ActiveStreamPermit::H3(lease) => h3_leases.push(TrackedH3Lease {
+                                lease,
+                                opened: false,
+                                upload_finished: false,
+                                response_finished: false,
+                                refunded: false,
+                            }),
+                            ActiveStreamPermit::Legacy { .. } => {}
+                        }
+                    }
+                }
+                FuzzExchangeOp::AdvanceHandoffSeq { bump } => {
+                    if let Some(seq) = &handoff_seq {
+                        seq.fetch_add(u64::from(bump % 5 + 1), Ordering::Release);
+                    }
+                }
+                FuzzExchangeOp::H2Submit {
+                    idx,
+                    chunks,
+                    fail_at_end,
+                    untracked_probe,
+                } => {
+                    if untracked_probe {
+                        let mut untracked =
+                            H2Body::untracked(ScriptBody::for_upload(chunks, fail_at_end));
+                        let _ = untracked.is_end_stream();
+                        let _ = untracked.size_hint();
+                        let mut cx = Context::from_waker(Waker::noop());
+                        if let Poll::Ready(Some(Ok(frame))) =
+                            Pin::new(&mut untracked).poll_frame(&mut cx)
+                            && let Ok(mut data) = frame.into_data()
+                        {
+                            let rem = data.remaining();
+                            let chunk_len = data.chunk().len();
+                            assert_eq!(rem, chunk_len);
+                            data.advance(rem.min(1));
+                        }
+                        let _inner = untracked.into_inner();
+                    }
+                    if !h2_leases.is_empty() {
+                        let i = usize::from(idx) % h2_leases.len();
+                        if !h2_leases[i].refunded {
+                            let body = h2_leases[i]
+                                .lease
+                                .submit(ScriptBody::for_upload(chunks, fail_at_end));
+                            h2_leases[i].ever_submitted = true;
+                            h2_bodies.push(body);
+                        }
+                    }
+                }
+                FuzzExchangeOp::H2PollBody { idx, advance_bytes } => {
+                    if !h2_bodies.is_empty() {
+                        let i = usize::from(idx) % h2_bodies.len();
+                        let _ = h2_bodies[i].is_end_stream();
+                        let _ = h2_bodies[i].size_hint();
+                        let mut cx = Context::from_waker(Waker::noop());
+                        match Pin::new(&mut h2_bodies[i]).poll_frame(&mut cx) {
+                            Poll::Ready(Some(Ok(frame))) => {
+                                if let Ok(mut data) = frame.into_data() {
+                                    let step = usize::from(advance_bytes).min(data.remaining());
+                                    if step > 0 {
+                                        let before = data.remaining();
+                                        let _ = data.chunk();
+                                        data.advance(step);
+                                        assert_eq!(data.remaining(), before - step);
+                                    }
+                                    upload_chunks.push(data);
+                                }
+                            }
+                            Poll::Ready(None) | Poll::Ready(Some(Err(_))) => {
+                                drop(h2_bodies.swap_remove(i));
+                            }
+                            Poll::Pending => {}
+                        }
+                    }
+                }
+                FuzzExchangeOp::H2IntoInner { idx } => {
+                    if !h2_bodies.is_empty() {
+                        let i = usize::from(idx) % h2_bodies.len();
+                        let body = h2_bodies.swap_remove(i);
+                        let _inner = body.into_inner();
+                    }
+                }
+                FuzzExchangeOp::DropUploadData { idx } => {
+                    if !upload_chunks.is_empty() {
+                        let i = usize::from(idx) % upload_chunks.len();
+                        drop(upload_chunks.swap_remove(i));
+                    }
+                }
+                FuzzExchangeOp::H2Complete { idx } => {
+                    if !h2_leases.is_empty() {
+                        let i = usize::from(idx) % h2_leases.len();
+                        if !h2_leases[i].refunded {
+                            h2_leases[i].lease.complete();
+                        }
+                    }
+                }
+                FuzzExchangeOp::H2Receive {
+                    idx,
+                    frames,
+                    end_with_trailers,
+                    end_with_error,
+                    initially_empty,
+                } => {
+                    if !h2_leases.is_empty() {
+                        let i = usize::from(idx) % h2_leases.len();
+                        if !h2_leases[i].refunded {
+                            let tracked = h2_leases.swap_remove(i);
+                            let was_submitted = tracked.lease.submitted;
+                            let script = ScriptBody::for_response(
+                                frames,
+                                end_with_trailers,
+                                end_with_error,
+                                initially_empty,
+                            );
+                            let is_empty_now = script.is_end_stream();
+                            let resp_body = ResponseBody::<SendMode>::from_boxed(Box::pin(script));
+                            let wrapped = tracked.lease.receive(resp_body);
+                            let _ = wrapped.is_end_stream();
+                            let _ = wrapped.size_hint();
+                            responses.push(TrackedResponse {
+                                body: wrapped,
+                                had_submitted_lease: was_submitted,
+                                completed_cleanly: is_empty_now,
+                            });
+                        }
+                    }
+                }
+                FuzzExchangeOp::PollH2Response { idx } => {
+                    if !responses.is_empty() {
+                        let i = usize::from(idx) % responses.len();
+                        let mut cx = Context::from_waker(Waker::noop());
+                        match Pin::new(&mut responses[i].body).poll_frame(&mut cx) {
+                            Poll::Ready(None) => {
+                                responses[i].completed_cleanly = true;
+                                drop(responses.swap_remove(i));
+                            }
+                            Poll::Ready(Some(Ok(frame))) => {
+                                if frame.is_trailers() || responses[i].body.is_end_stream() {
+                                    responses[i].completed_cleanly = true;
+                                }
+                            }
+                            Poll::Ready(Some(Err(_))) => {
+                                if responses[i].had_submitted_lease
+                                    && !responses[i].completed_cleanly
+                                {
+                                    expected_permanent_charges += 1;
+                                    any_abandoned = true;
+                                }
+                                drop(responses.swap_remove(i));
+                            }
+                            Poll::Pending => {}
+                        }
+                    }
+                }
+                FuzzExchangeOp::DropH2Response { idx } => {
+                    if !responses.is_empty() {
+                        let i = usize::from(idx) % responses.len();
+                        let resp = responses.swap_remove(i);
+                        let end_now = resp.body.is_end_stream();
+                        if resp.had_submitted_lease && !resp.completed_cleanly && !end_now {
+                            expected_permanent_charges += 1;
+                            any_abandoned = true;
+                        }
+                        drop(resp);
+                    }
+                }
+                FuzzExchangeOp::DropH2Body { idx } => {
+                    if !h2_bodies.is_empty() {
+                        let i = usize::from(idx) % h2_bodies.len();
+                        drop(h2_bodies.swap_remove(i));
+                    }
+                }
+                FuzzExchangeOp::DropH2Lease { idx } => {
+                    if !h2_leases.is_empty() {
+                        let i = usize::from(idx) % h2_leases.len();
+                        let tracked = h2_leases.swap_remove(i);
+                        if tracked.lease.submitted {
+                            expected_permanent_charges += 1;
+                            any_abandoned = true;
+                        }
+                        drop(tracked);
+                    }
+                }
+                FuzzExchangeOp::RefundOffer { idx } => {
+                    if !config.is_h3 && !h2_leases.is_empty() {
+                        let i = usize::from(idx) % h2_leases.len();
+                        if !h2_leases[i].ever_submitted && !h2_leases[i].refunded {
+                            h2_leases[i].lease.refund_offer();
+                            h2_leases[i].refunded = true;
+                            drop(h2_leases.swap_remove(i));
+                        }
+                    } else if config.is_h3 && !h3_leases.is_empty() {
+                        let i = usize::from(idx) % h3_leases.len();
+                        if !h3_leases[i].opened
+                            && !h3_leases[i].upload_finished
+                            && !h3_leases[i].response_finished
+                            && !h3_leases[i].refunded
+                        {
+                            h3_leases[i].lease.refund_offer();
+                            h3_leases[i].refunded = true;
+                            drop(h3_leases.swap_remove(i));
+                        }
+                    }
+                }
+                FuzzExchangeOp::H3Opened { idx } => {
+                    if !h3_leases.is_empty() {
+                        let i = usize::from(idx) % h3_leases.len();
+                        if !h3_leases[i].refunded {
+                            h3_leases[i].lease.opened();
+                            h3_leases[i].opened = true;
+                        }
+                    }
+                }
+                FuzzExchangeOp::H3UploadFinished { idx } => {
+                    if !h3_leases.is_empty() {
+                        let i = usize::from(idx) % h3_leases.len();
+                        if !h3_leases[i].refunded {
+                            h3_leases[i].lease.upload_finished();
+                            h3_leases[i].upload_finished = true;
+                        }
+                    }
+                }
+                FuzzExchangeOp::H3ResponseFinished { idx } => {
+                    if !h3_leases.is_empty() {
+                        let i = usize::from(idx) % h3_leases.len();
+                        if !h3_leases[i].refunded {
+                            h3_leases[i].lease.response_finished();
+                            h3_leases[i].response_finished = true;
+                        }
+                    }
+                }
+                FuzzExchangeOp::DropH3Lease { idx } => {
+                    if !h3_leases.is_empty() {
+                        let i = usize::from(idx) % h3_leases.len();
+                        let tracked = h3_leases.swap_remove(i);
+                        if !tracked.refunded && tracked.opened {
+                            expected_permanent_charges += 1;
+                            if !(tracked.upload_finished && tracked.response_finished) {
+                                any_abandoned = true;
+                            }
+                        }
+                        drop(tracked);
+                    }
+                }
+                FuzzExchangeOp::Withdraw => {
+                    budget.withdraw();
+                    assert!(
+                        !budget.accepting(),
+                        "withdrawn ExchangeBudget must immediately stop accepting"
+                    );
+                }
+                FuzzExchangeOp::CloseIfUnused => {
+                    budget.close_if_unused();
+                }
+                FuzzExchangeOp::StopH2DriverAdmission => {
+                    if let Some(driver) = &budget.h2_driver {
+                        driver.stop_admission();
+                        assert!(
+                            !budget.accepting(),
+                            "draining H2DriverState must immediately stop admission"
+                        );
+                    }
+                }
+                FuzzExchangeOp::ReconcileQueries => {
+                    let _ = budget.idle_since_and_mark_reconcile();
+                    budget.mark_reconcile_on_idle();
+                    budget.clear_reconcile_on_idle();
+                }
+                FuzzExchangeOp::PollChangeFuture => {
+                    let mut cx = Context::from_waker(Waker::noop());
+                    if change_fut.as_mut().poll(&mut cx).is_ready() {
+                        change_fut = Box::pin(budget.change());
+                    }
+                }
+                FuzzExchangeOp::AdvanceClock { delta_ms } => {
+                    advance_clock(Duration::from_millis(u64::from(delta_ms.min(60_000))));
+                }
+            }
+
+            assert_budget_invariants(&budget, limit_val, member_load.as_ref());
+        }
+
+        // Teardown: drop every remaining response, lease, body, and buffered chunk.
+        for resp in responses.drain(..) {
+            let end_now = resp.body.is_end_stream();
+            if resp.had_submitted_lease && !resp.completed_cleanly && !end_now {
+                expected_permanent_charges += 1;
+                any_abandoned = true;
+            }
+            drop(resp);
+        }
+        for tracked in h2_leases.drain(..) {
+            if tracked.lease.submitted {
+                expected_permanent_charges += 1;
+                any_abandoned = true;
+            }
+            drop(tracked);
+        }
+        for tracked in h3_leases.drain(..) {
+            if !tracked.refunded && tracked.opened {
+                expected_permanent_charges += 1;
+                if !(tracked.upload_finished && tracked.response_finished) {
+                    any_abandoned = true;
+                }
+            }
+            drop(tracked);
+        }
+        h2_bodies.clear();
+        upload_chunks.clear();
+        drop(change_fut);
+        drop(h2_driver_guard);
+
+        let state = budget.state.lock();
+        assert_eq!(
+            state.live, 0,
+            "ExchangeBudget leaked {} live exchanges after teardown",
+            state.live
+        );
+        assert_eq!(
+            state.charged, expected_permanent_charges,
+            "ExchangeBudget charged {} did not match expected permanent charges {}",
+            state.charged, expected_permanent_charges
+        );
+        if let Some(load) = &member_load {
+            assert_eq!(
+                load.outstanding(),
+                0,
+                "MemberLoad leaked outstanding count after teardown"
+            );
+        }
+        if any_abandoned || (config.is_h3 && expected_permanent_charges == limit_val) {
+            assert!(
+                !state.accepting,
+                "abandoned or exhausted budget must stop accepting once live == 0"
+            );
+            assert!(
+                group.is_closing(),
+                "abandoned or exhausted budget must retire TaskGroup once live == 0"
+            );
+        }
+        drop(state);
+        budget.withdraw();
+        budget.close_if_unused();
+        assert!(group.is_closing());
     }
 }

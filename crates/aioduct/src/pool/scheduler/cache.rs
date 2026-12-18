@@ -4,7 +4,7 @@
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::mem;
-#[cfg(any(feature = "rustls", test, feature = "__bench"))]
+#[cfg(any(feature = "rustls", test, feature = "__bench", feature = "__fuzz"))]
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::sync::atomic::Ordering;
@@ -16,7 +16,7 @@ use http::Version;
 use super::{Assignment, CapacityKey, Effects, H1Offer, PhysicalId, PoolMember, Scheduler, State};
 #[cfg(feature = "rustls")]
 use crate::pool::coalescing::AliasRoute;
-#[cfg(any(feature = "rustls", test, feature = "__bench"))]
+#[cfg(any(feature = "rustls", test, feature = "__bench", feature = "__fuzz"))]
 use crate::pool::coalescing::{
     AliasCandidate, RejectedAlias, Rejections, san_lookup_name, wildcard_san_suffix,
 };
@@ -46,7 +46,7 @@ pub(super) fn recycle_queue<T>(mut queue: VecDeque<T>, recycled: &mut Option<Vec
     }
 }
 
-#[cfg(any(feature = "rustls", test, feature = "__bench"))]
+#[cfg(any(feature = "rustls", test, feature = "__bench", feature = "__fuzz"))]
 fn with_wildcard_name<R>(
     origin: &PoolOrigin,
     lookup: &str,
@@ -185,7 +185,7 @@ pub(in crate::pool) enum CheckinResult<B> {
     },
 }
 
-#[cfg(any(feature = "rustls", test, feature = "__bench"))]
+#[cfg(any(feature = "rustls", test, feature = "__bench", feature = "__fuzz"))]
 pub(in crate::pool) struct AliasCheckout<'a, B, L> {
     pub(in crate::pool) target: &'a PoolKey,
     pub(in crate::pool) now: Instant,
@@ -762,7 +762,7 @@ impl<B: 'static> Scheduler<PooledConnection<B>> {
         eligible(&host) || with_wildcard_name(&target.origin, &host, eligible).unwrap_or(false)
     }
 
-    #[cfg(any(feature = "rustls", test, feature = "__bench"))]
+    #[cfg(any(feature = "rustls", test, feature = "__bench", feature = "__fuzz"))]
     pub(in crate::pool) fn collect_alias_candidates(
         &self,
         target: &PoolKey,
@@ -811,7 +811,7 @@ impl<B: 'static> Scheduler<PooledConnection<B>> {
         candidates
     }
 
-    #[cfg(any(feature = "rustls", test, feature = "__bench"))]
+    #[cfg(any(feature = "rustls", test, feature = "__bench", feature = "__fuzz"))]
     pub(in crate::pool) fn checkout_alias_candidate<L>(
         &self,
         candidate: &AliasCandidate,

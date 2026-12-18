@@ -236,11 +236,17 @@ scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
   credential isolation, destination userinfo rejection, and `AdaptiveH2c`
   downgrade invariants.
 - `fuzz_pool_scheduler`: fuzzes internal Sans-IO `aioduct::pool::scheduler`
-  (`Scheduler`, `Reservation`, `Candidate`, `Lease`, `Completion`) under a
-  deterministic virtual clock with arbitrary acquire, poll, cancel, dial,
-  establish, checkin/rekey, expire, retire, disposal, and close sequences
-  verifying physical capacity accounting parity, `connections`/`waiters` bounds,
-  idle queue integrity, and zero leaked slots after teardown.
+  (`Scheduler`, `Reservation`, `Candidate`, `Lease`, `Completion`) and native
+  `ConnectionPool` scheduling (`scheduler/cache.rs`, `scheduler/membership.rs`,
+  `scheduler/membership/balance.rs`, `scheduler/membership/isolation.rs`,
+  `scheduler/inventory.rs`, and `scheduler/tcp.rs`) under a deterministic
+  virtual clock with arbitrary acquire, poll, cancel, dial, establish,
+  H1/H2 cache checkout/checkin/rekey, idle/lifetime expiry, LRU eviction,
+  multi-member DNS discovery updates, weighted load balancing, passive
+  isolation/backoff/recovery, spare reclamation, inventory snapshots, disposal,
+  and close sequences verifying physical capacity accounting parity,
+  `connections`/`waiters` bounds, idle queue integrity, and zero leaked slots
+  after teardown.
 - `fuzz_proxy_connect_and_h2c_probe`: fuzzes internal Sans-IO
   `aioduct::client::proxy_connect` (`ProxyConnectMachine` and policy
   classifiers), `aioduct::h2c_probe` (`H2cProbeCache`), and `aioduct::throttle`
@@ -316,6 +322,16 @@ scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
   interleavings verifying exact rate conservation, positive wait rounding,
   byte-for-byte data and trailer preservation, zero leaked timers/listeners, and
   RFC 9114 §5.2 post-GOAWAY admission blocking.
+- `fuzz_pool_coalescing_and_h2_exchange`: fuzzes internal
+  `aioduct::pool::coalescing` (RFC 9110 §§4.3.4–4.3.5 / RFC 9113 §9.1.1
+  `san_lookup_name`, `wildcard_san_suffix`, `PoolKey::matches_alias_route`,
+  `Rejections` 256-entry LRU eviction and per-request `RejectedAlias` exclusion
+  preservation, and end-to-end `ConnectionPool` SAN-index accounting) and
+  `aioduct::pool::h2_exchange` (`ExchangeBudget`, `H2Lease`, `H3Lease`,
+  `H2Body`, `UploadData`, and `H2Response`) under a deterministic virtual clock
+  verifying IP-ID vs. DNS-ID wildcard isolation, concurrent stream cap
+  enforcement, `H2Body`/`H2Response` early drop and cancellation accounting,
+  and zero leaked live permits or SAN index entries after teardown.
 
 ## Common commands
 

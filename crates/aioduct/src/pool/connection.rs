@@ -155,7 +155,7 @@ pub(crate) enum ActiveStreamPermit {
         _checkout: LegacyPermit,
     },
     H2(super::h2_exchange::H2Lease),
-    #[cfg(all(feature = "http3", feature = "rustls"))]
+    #[cfg(any(all(feature = "http3", feature = "rustls"), feature = "__fuzz"))]
     H3(Arc<super::H3Lease>),
 }
 

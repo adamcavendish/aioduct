@@ -238,9 +238,25 @@ pub mod multipart {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+pub mod pool_coalescing {
+    pub use crate::pool::coalescing_fuzz_harness::{
+        FuzzCoalescingOp, FuzzRejectionOp, check_san_and_wildcard_invariants,
+        run_coalescing_pool_sequence, run_rejections_sequence,
+    };
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub mod pool_h2_exchange {
+    pub use crate::pool::h2_exchange_fuzz_harness::{
+        FuzzExchangeConfig, FuzzExchangeOp, run_exchange_sequence,
+    };
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub mod pool_scheduler {
     pub use crate::pool::scheduler_fuzz_harness::{
-        FuzzSchedulerLimits, FuzzSchedulerOp, run_scheduler_sequence,
+        FuzzNativeLimits, FuzzNativeOp, FuzzSchedulerLimits, FuzzSchedulerOp,
+        run_native_scheduler_sequence, run_scheduler_sequence,
     };
 }
 

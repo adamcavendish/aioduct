@@ -1,11 +1,11 @@
 //! Cross-origin checkout and connection-scoped HTTP 421 exclusions.
 
-#[cfg(any(feature = "rustls", test, feature = "__bench"))]
+#[cfg(any(feature = "rustls", test, feature = "__bench", feature = "__fuzz"))]
 use std::borrow::Cow;
 use std::collections::VecDeque;
 #[cfg(feature = "rustls")]
 use std::iter::once;
-#[cfg(any(feature = "rustls", test, feature = "__bench"))]
+#[cfg(any(feature = "rustls", test, feature = "__bench", feature = "__fuzz"))]
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -16,10 +16,10 @@ use rustls::pki_types::CertificateDer;
 
 #[cfg(feature = "rustls")]
 use super::PoolInner;
-#[cfg(any(feature = "rustls", test, feature = "__bench"))]
+#[cfg(any(feature = "rustls", test, feature = "__bench", feature = "__fuzz"))]
 use super::scheduler::{AliasCheckout, Effects};
 use super::{ConnectionPool, PoolKey, PoolOrigin, PooledConnection};
-#[cfg(any(test, feature = "__bench"))]
+#[cfg(any(test, feature = "__bench", feature = "__fuzz"))]
 use super::{ProtocolHint, ProxyRoute};
 use crate::observer::ConnectionAssociation;
 #[cfg(feature = "rustls")]
@@ -76,7 +76,7 @@ pub(crate) struct AliasRoute<'a> {
 //# A reference identity of type IP-ID matches if the address is
 //# identical to an iPAddress value of the subjectAltName extension of
 //# the certificate.
-#[cfg(any(feature = "rustls", test, feature = "__bench"))]
+#[cfg(any(feature = "rustls", test, feature = "__bench", feature = "__fuzz"))]
 pub(super) fn san_lookup_name(origin: &PoolOrigin) -> Cow<'_, str> {
     let host = origin.host_str();
     if origin.is_ip() {
@@ -104,7 +104,7 @@ pub(super) fn san_lookup_name(origin: &PoolOrigin) -> Cow<'_, str> {
 //# host is a literal IP address (Section 4.3.5), the reference identity
 //# is an IP-ID, otherwise the host is a name and the reference identity
 //# is a DNS-ID.
-#[cfg(any(feature = "rustls", test, feature = "__bench"))]
+#[cfg(any(feature = "rustls", test, feature = "__bench", feature = "__fuzz"))]
 pub(super) fn wildcard_san_suffix<'a>(origin: &PoolOrigin, lookup: &'a str) -> Option<&'a str> {
     if origin.is_ip() {
         return None;
@@ -137,7 +137,7 @@ impl PoolKey {
 pub(super) struct Rejections(VecDeque<Arc<RejectedAlias>>);
 
 impl Rejections {
-    #[cfg(any(feature = "rustls", test, feature = "__bench"))]
+    #[cfg(any(feature = "rustls", test, feature = "__bench", feature = "__fuzz"))]
     pub(super) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -173,7 +173,7 @@ impl Rejections {
     }
 }
 
-#[cfg(any(feature = "rustls", test, feature = "__bench"))]
+#[cfg(any(feature = "rustls", test, feature = "__bench", feature = "__fuzz"))]
 pub(super) struct AliasCandidate {
     pub(super) key: PoolKey,
     pub(super) connection: ConnectionAssociation,
@@ -181,7 +181,7 @@ pub(super) struct AliasCandidate {
     pub(super) chain: Option<Arc<[CertificateDer<'static>]>>,
 }
 
-#[cfg(any(feature = "rustls", test, feature = "__bench"))]
+#[cfg(any(feature = "rustls", test, feature = "__bench", feature = "__fuzz"))]
 impl PoolKey {
     pub(super) fn matches_alias_route(&self, target: &Self, alternate: bool) -> bool {
         self.origin != target.origin
@@ -194,7 +194,7 @@ impl PoolKey {
     }
 }
 
-#[cfg(any(feature = "rustls", test, feature = "__bench"))]
+#[cfg(any(feature = "rustls", test, feature = "__bench", feature = "__fuzz"))]
 impl<B> PooledConnection<B> {
     pub(super) fn matches_alias_transport(
         &self,
@@ -303,7 +303,7 @@ impl<B: 'static> ConnectionPool<B> {
     }
 
     // Pool mechanics tests and the synthetic benchmark supply their own SANs.
-    #[cfg(any(test, feature = "__bench"))]
+    #[cfg(any(test, feature = "__bench", feature = "__fuzz"))]
     pub(crate) fn checkout_coalesced(
         &self,
         host: &str,
@@ -325,7 +325,7 @@ impl<B: 'static> ConnectionPool<B> {
         self.checkout_alias(&target, &[addr], false, None, |_| true)
     }
 
-    #[cfg(any(feature = "rustls", test, feature = "__bench"))]
+    #[cfg(any(feature = "rustls", test, feature = "__bench", feature = "__fuzz"))]
     fn checkout_alias(
         &self,
         target: &PoolKey,
@@ -392,6 +392,790 @@ impl<B: 'static> ConnectionPool<B> {
             }
         }
         None
+    }
+}
+
+#[cfg(feature = "__fuzz")]
+#[doc(hidden)]
+pub(crate) mod fuzz_harness {
+    use std::cell::Cell;
+    use std::collections::{HashMap, VecDeque};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+    use std::num::NonZeroUsize;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use http::uri::{Authority, Scheme};
+
+    use super::{
+        MAX_REJECTED_ALIASES, RejectedAlias, Rejections, san_lookup_name, wildcard_san_suffix,
+    };
+    use crate::body::BoxBodySend;
+    use crate::endpoint_discovery::membership::Member;
+    use crate::observer::ConnectionAssociation;
+    use crate::pool::fuzz_mock::{MockDriver, make_h1_conn, make_h2_conn};
+    use crate::pool::scheduler::PoolMember;
+    use crate::pool::{
+        ConnectionPool, PoolKey, PoolOrigin, PooledConnection, ProtocolHint, ProxyRoute,
+    };
+    use crate::proxy::ProxyConfig;
+    use crate::runtime::endpoint_resolution::evidence::FamilyCoverage;
+
+    thread_local! {
+        static COALESCING_CLOCK: Cell<Option<Instant>> = const { Cell::new(None) };
+    }
+
+    fn fuzz_now() -> Instant {
+        COALESCING_CLOCK.with(|cell| {
+            let current = cell.get().unwrap_or_else(Instant::now);
+            cell.set(Some(current));
+            current
+        })
+    }
+
+    fn reset_clock() {
+        COALESCING_CLOCK.with(|cell| cell.set(Some(Instant::now())));
+    }
+
+    fn advance_clock(delta: Duration) {
+        COALESCING_CLOCK.with(|cell| {
+            let base = cell.get().unwrap_or_else(Instant::now);
+            if let Some(next) = base.checked_add(delta) {
+                cell.set(Some(next));
+            }
+        });
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub enum FuzzRejectionOp {
+        Insert {
+            conn_idx: u8,
+            host_idx: u16,
+        },
+        Contains {
+            conn_idx: u8,
+            host_idx: u16,
+        },
+        InsertBurst {
+            conn_idx: u8,
+            start_host: u16,
+            count: u8,
+        },
+        ForTest {
+            host_idx: u8,
+        },
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub enum FuzzCoalescingOp {
+        CheckinH2 {
+            owner_idx: u8,
+            addr_idx: u8,
+            san_mask: u8,
+            proxied: bool,
+            forced_addr: bool,
+            with_member: bool,
+            http_scheme: bool,
+        },
+        CheckinH1 {
+            owner_idx: u8,
+            addr_idx: u8,
+            san_mask: u8,
+        },
+        CheckoutCoalesced {
+            target_idx: u8,
+            addr_idx: u8,
+            proxied: bool,
+        },
+        CheckoutAlias {
+            target_idx: u8,
+            addr_mask: u8,
+            alternate: bool,
+            excluded_idx: Option<u8>,
+            verify_accept: bool,
+            reject_mid_verify: bool,
+            proxied: bool,
+            forced_addr: bool,
+            http_scheme: bool,
+        },
+        RejectAlias {
+            checked_out_idx: u8,
+            target_idx: u8,
+        },
+        DropCheckedOut {
+            idx: u8,
+        },
+        CloseDriver {
+            idx: u8,
+        },
+        RetireMultiplex {
+            idx: u8,
+        },
+        AdvanceAndPrune {
+            advance_ms: u32,
+        },
+    }
+
+    fn proxied_route() -> ProxyRoute {
+        ProxyConfig::http("http://proxy.coalesce.test:8080")
+            .ok()
+            .map_or(ProxyRoute::DIRECT, |cfg| {
+                ProxyRoute::proxied(cfg.route_identity())
+            })
+    }
+
+    pub fn check_san_and_wildcard_invariants(
+        raw_host: &str,
+        scheme_is_https: bool,
+        port: Option<u16>,
+        alternate: bool,
+    ) {
+        let scheme = if scheme_is_https {
+            Scheme::HTTPS
+        } else {
+            Scheme::HTTP
+        };
+        let origin = PoolOrigin::from_parts(scheme.clone(), raw_host, port);
+        let host_str = origin.host_str();
+        let lookup = san_lookup_name(&origin);
+        let wildcard = wildcard_san_suffix(&origin, &lookup);
+
+        // RFC 9110 §4.3.5: literal IPs are IP-IDs and never strip trailing dots
+        // or synthesize DNS wildcard suffixes.
+        if origin.is_ip() {
+            assert_eq!(lookup.as_ref(), host_str.as_ref());
+            assert!(
+                wildcard.is_none(),
+                "IP literal `{raw_host}` must never produce a wildcard SAN suffix"
+            );
+        } else {
+            if let Some(trimmed) = host_str.strip_suffix('.')
+                && !trimmed.is_empty()
+                && !trimmed.ends_with('.')
+            {
+                assert_eq!(lookup.as_ref(), trimmed);
+                assert!(!lookup.ends_with('.'));
+            } else {
+                assert_eq!(lookup.as_ref(), host_str.as_ref());
+            }
+
+            if let Some(suffix) = wildcard {
+                assert!(
+                    lookup.contains('.'),
+                    "wildcard suffix `{suffix}` requires a dot in `{lookup}`"
+                );
+                if let Some((left, rest)) = lookup.split_once('.') {
+                    assert_eq!(rest, suffix);
+                    assert!(!left.is_empty());
+                    assert_ne!(left, "*");
+                    assert!(!suffix.starts_with('.'));
+                    assert!(!suffix.ends_with('.'));
+                    assert!(
+                        suffix.contains('.'),
+                        "wildcard suffix `{suffix}` must contain at least two labels"
+                    );
+                }
+            }
+
+            // Re-running lookup on an already-normalized non-trailing-dot lookup
+            // must be idempotent.
+            if !lookup.ends_with('.') {
+                let reorigin = PoolOrigin::from_parts(scheme.clone(), &lookup, port);
+                if !reorigin.is_ip() {
+                    let relookup = san_lookup_name(&reorigin);
+                    assert_eq!(relookup.as_ref(), lookup.as_ref());
+                    assert_eq!(wildcard_san_suffix(&reorigin, &relookup), wildcard);
+                }
+            }
+        }
+
+        // ASCII case-insensitivity for DNS hosts and IPv6 hex digits.
+        let upper = raw_host.to_ascii_uppercase();
+        let upper_origin = PoolOrigin::from_parts(scheme.clone(), &upper, port);
+        assert_eq!(upper_origin, origin);
+        assert_eq!(san_lookup_name(&upper_origin), lookup);
+        assert_eq!(
+            wildcard_san_suffix(&upper_origin, &san_lookup_name(&upper_origin)),
+            wildcard
+        );
+
+        // Route isolation invariants for `PoolKey::matches_alias_route`.
+        let owner_key = PoolKey {
+            origin: origin.clone(),
+            protocol: ProtocolHint::Auto,
+            proxy_route: ProxyRoute::DIRECT,
+            forced_addr: None,
+            h3_endpoint: None,
+        };
+        // Coalescing is strictly cross-origin: identical origin must return false.
+        assert!(!owner_key.matches_alias_route(&owner_key, alternate));
+
+        let peer_origin = PoolOrigin::from_parts(scheme.clone(), "peer.coalesce.test", port);
+        let peer_key = PoolKey {
+            origin: peer_origin,
+            protocol: ProtocolHint::Http2,
+            proxy_route: ProxyRoute::DIRECT,
+            forced_addr: None,
+            h3_endpoint: None,
+        };
+        assert_eq!(
+            owner_key.matches_alias_route(&peer_key, alternate),
+            peer_key.matches_alias_route(&owner_key, alternate)
+        );
+        assert_eq!(
+            owner_key.matches_alias_route(&peer_key, alternate),
+            owner_key.origin != peer_key.origin
+        );
+
+        // Different scheme must never coalesce.
+        let other_scheme = if scheme == Scheme::HTTPS {
+            Scheme::HTTP
+        } else {
+            Scheme::HTTPS
+        };
+        let other_scheme_key = PoolKey {
+            origin: PoolOrigin::from_parts(other_scheme, "peer.coalesce.test", port),
+            ..peer_key.clone()
+        };
+        assert!(!owner_key.matches_alias_route(&other_scheme_key, alternate));
+
+        // Different proxy route must never coalesce.
+        let proxied_key = PoolKey {
+            proxy_route: proxied_route(),
+            ..peer_key.clone()
+        };
+        assert!(!owner_key.matches_alias_route(&proxied_key, alternate));
+
+        // Forced transport addresses must never coalesce from either side.
+        let forced_key = PoolKey {
+            forced_addr: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443)),
+            ..peer_key.clone()
+        };
+        assert!(!owner_key.matches_alias_route(&forced_key, alternate));
+        assert!(!forced_key.matches_alias_route(&owner_key, alternate));
+
+        // H3 vs non-H3 endpoints must not coalesce; alternate=true requires identical H3 endpoint.
+        let h3_a = PoolKey {
+            h3_endpoint: Some(("edge-a.test".to_owned(), 443)),
+            ..owner_key.clone()
+        };
+        let h3_b = PoolKey {
+            h3_endpoint: Some(("edge-b.test".to_owned(), 443)),
+            ..peer_key.clone()
+        };
+        assert!(!owner_key.matches_alias_route(&h3_b, alternate));
+        assert!(!h3_a.matches_alias_route(&peer_key, alternate));
+        if h3_a.origin != h3_b.origin {
+            assert!(!h3_a.matches_alias_route(&h3_b, true));
+            assert!(h3_a.matches_alias_route(&h3_b, false));
+            let h3_same = PoolKey {
+                h3_endpoint: Some(("edge-a.test".to_owned(), 443)),
+                ..peer_key
+            };
+            assert!(h3_a.matches_alias_route(&h3_same, true));
+        }
+    }
+
+    pub fn run_rejections_sequence(ops: &[FuzzRejectionOp]) {
+        let mut rejections = Rejections::default();
+        let mut model: VecDeque<(usize, u16)> = VecDeque::new();
+        let conns: [ConnectionAssociation; 4] =
+            std::array::from_fn(|_| ConnectionAssociation::allocate());
+        let make_origin = |host_idx: u16| {
+            PoolOrigin::from_parts(Scheme::HTTPS, &format!("h{host_idx}.example"), Some(443))
+        };
+
+        let model_contains = |model: &mut VecDeque<(usize, u16)>, key: (usize, u16)| -> bool {
+            let Some(pos) = model.iter().position(|&item| item == key) else {
+                return false;
+            };
+            if let Some(hit) = model.remove(pos) {
+                model.push_back(hit);
+            }
+            true
+        };
+
+        let model_insert = |model: &mut VecDeque<(usize, u16)>, key: (usize, u16)| {
+            if !model_contains(model, key) {
+                if model.len() == MAX_REJECTED_ALIASES {
+                    model.pop_front();
+                }
+                model.push_back(key);
+            }
+        };
+
+        for &op in ops.iter().take(64) {
+            match op {
+                FuzzRejectionOp::Insert { conn_idx, host_idx } => {
+                    let c = usize::from(conn_idx) % conns.len();
+                    let h = host_idx % 320;
+                    let origin = make_origin(h);
+                    let alias = Arc::new(RejectedAlias {
+                        connection: conns[c],
+                        origin: origin.clone(),
+                    });
+                    rejections.insert(alias);
+                    model_insert(&mut model, (c, h));
+                    assert!(
+                        rejections.contains(conns[c], &origin),
+                        "freshly inserted rejection must be present"
+                    );
+                    assert!(model_contains(&mut model, (c, h)));
+                }
+                FuzzRejectionOp::Contains { conn_idx, host_idx } => {
+                    let c = usize::from(conn_idx) % conns.len();
+                    let h = host_idx % 320;
+                    let origin = make_origin(h);
+                    let actual = rejections.contains(conns[c], &origin);
+                    let expected = model_contains(&mut model, (c, h));
+                    assert_eq!(
+                        actual, expected,
+                        "Rejections LRU diverged from reference model"
+                    );
+                }
+                FuzzRejectionOp::InsertBurst {
+                    conn_idx,
+                    start_host,
+                    count,
+                } => {
+                    let c = usize::from(conn_idx) % conns.len();
+                    let n = usize::from(count).min(270);
+                    for offset in 0..n {
+                        let h = start_host.wrapping_add(offset as u16) % 512;
+                        let origin = make_origin(h);
+                        let alias = Arc::new(RejectedAlias {
+                            connection: conns[c],
+                            origin,
+                        });
+                        rejections.insert(alias);
+                        model_insert(&mut model, (c, h));
+                    }
+                }
+                FuzzRejectionOp::ForTest { host_idx } => {
+                    let host = match host_idx % 4 {
+                        0 => "a.example",
+                        1 => "127.0.0.1",
+                        2 => "sub.example.",
+                        _ => "UPPER.EXAMPLE",
+                    };
+                    let alias = Arc::new(RejectedAlias::for_test(host));
+                    let conn = alias.connection;
+                    let origin = alias.origin.clone();
+                    let mut scratch = Rejections::default();
+                    assert!(scratch.is_empty());
+                    scratch.insert(alias);
+                    assert!(!scratch.is_empty());
+                    assert!(scratch.contains(conn, &origin));
+                }
+            }
+
+            assert_eq!(rejections.is_empty(), model.is_empty());
+            assert_eq!(rejections.0.len(), model.len());
+            assert!(
+                rejections.0.len() <= MAX_REJECTED_ALIASES,
+                "rejection history exceeded MAX_REJECTED_ALIASES"
+            );
+        }
+    }
+
+    const OWNERS: [&str; 6] = [
+        "a.sub.pool.test:443",
+        "b.sub.pool.test:443",
+        "c.pool.test:443",
+        "127.0.0.1:443",
+        "[::1]:443",
+        "a.sub.pool.test.:443",
+    ];
+
+    const TARGETS: [&str; 9] = [
+        "b.sub.pool.test",
+        "ONE.SUB.POOL.TEST",
+        "two.sub.pool.test.",
+        "sub.pool.test",
+        "deep.one.sub.pool.test",
+        "127.0.0.1",
+        "::1",
+        "127.0.0.2",
+        "other.pool.test",
+    ];
+
+    const SAN_CANDIDATES: [&str; 8] = [
+        "b.sub.pool.test",
+        "*.sub.pool.test",
+        "127.0.0.1",
+        "::1",
+        "*.0.0.1",
+        "*.pool.test",
+        "other.pool.test",
+        "a.sub.pool.test",
+    ];
+
+    fn addr_for(idx: u8) -> SocketAddr {
+        match idx % 4 {
+            0 => SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443),
+            1 => SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)), 443),
+            2 => SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 443),
+            _ => SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8443),
+        }
+    }
+
+    fn key_from_spec(
+        host_port: &str,
+        http_scheme: bool,
+        proxied: bool,
+        forced_addr: Option<SocketAddr>,
+    ) -> Option<PoolKey> {
+        let scheme = if http_scheme {
+            Scheme::HTTP
+        } else {
+            Scheme::HTTPS
+        };
+        let authority: Authority = host_port.parse().ok()?;
+        let route = if proxied {
+            proxied_route()
+        } else {
+            ProxyRoute::DIRECT
+        };
+        let mut key = PoolKey::with_hint_and_route(scheme, authority, ProtocolHint::Auto, route);
+        key.forced_addr = forced_addr;
+        Some(key)
+    }
+
+    fn target_key_from_spec(
+        host: &str,
+        port: u16,
+        http_scheme: bool,
+        proxied: bool,
+        forced_addr: Option<SocketAddr>,
+    ) -> Option<PoolKey> {
+        let authority = if host.contains(':') {
+            format!("[{host}]:{port}")
+        } else {
+            format!("{host}:{port}")
+        };
+        key_from_spec(&authority, http_scheme, proxied, forced_addr)
+    }
+
+    fn sans_from_mask(mask: u8) -> Arc<[String]> {
+        let mut out = Vec::new();
+        for (bit, &san) in SAN_CANDIDATES.iter().enumerate() {
+            if (mask & (1u8 << bit)) != 0 {
+                out.push(san.to_owned());
+            }
+        }
+        Arc::from(out)
+    }
+
+    fn assert_pool_san_invariants(pool: &ConnectionPool<BoxBodySend>) {
+        let inner = pool.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut expected: HashMap<String, HashMap<PoolKey, usize>> = HashMap::new();
+        let cached_snapshot = {
+            let state = inner.physical.lock();
+            let mut entries = Vec::new();
+            for (key, queue) in &state.cached {
+                for entry in queue {
+                    if entry.connection.member.is_none() && entry.connection.is_h2_or_h3() {
+                        entries.push((key.clone(), entry.connection.sans.clone()));
+                    }
+                }
+            }
+            entries
+        };
+        for (key, sans) in cached_snapshot {
+            for san in sans.iter() {
+                *expected
+                    .entry(san.clone())
+                    .or_default()
+                    .entry(key.clone())
+                    .or_default() += 1;
+            }
+        }
+        assert_eq!(
+            inner.san_index, expected,
+            "san_index diverged from cached non-member multiplexed connections"
+        );
+    }
+
+    pub fn run_coalescing_pool_sequence(
+        max_idle: usize,
+        idle_timeout_ms: u64,
+        lifetime_ms: Option<u64>,
+        ops: &[FuzzCoalescingOp],
+    ) {
+        reset_clock();
+        let mut pool = ConnectionPool::<BoxBodySend>::new_with_clock(fuzz_now)
+            .without_reaper()
+            .with_max_idle_per_host(max_idle.clamp(1, 6))
+            .with_idle_timeout(Duration::from_millis(idle_timeout_ms.clamp(50, 30_000)))
+            .with_max_active_streams_per_connection(NonZeroUsize::new(4));
+        if let Some(life) = lifetime_ms {
+            pool = pool.with_max_lifetime(Duration::from_millis(life.clamp(50, 30_000)));
+        }
+
+        let mut drivers: Vec<MockDriver> = Vec::new();
+        let mut checked_out: Vec<PooledConnection<BoxBodySend>> = Vec::new();
+        let mut rejected_tokens: Vec<(Arc<RejectedAlias>, PoolKey)> = Vec::new();
+
+        for &op in ops.iter().take(48) {
+            match op {
+                FuzzCoalescingOp::CheckinH2 {
+                    owner_idx,
+                    addr_idx,
+                    san_mask,
+                    proxied,
+                    forced_addr,
+                    with_member,
+                    http_scheme,
+                } => {
+                    let owner_host = OWNERS[usize::from(owner_idx) % OWNERS.len()];
+                    let addr = addr_for(addr_idx);
+                    let Some(owner) = key_from_spec(
+                        owner_host,
+                        http_scheme,
+                        proxied,
+                        forced_addr.then_some(addr),
+                    ) else {
+                        continue;
+                    };
+                    let Some((mut conn, driver)) = make_h2_conn(fuzz_now()) else {
+                        continue;
+                    };
+                    conn.remote_addr = Some(addr);
+                    conn.sans = sans_from_mask(san_mask);
+                    if with_member {
+                        conn.member = Some(PoolMember::from(&Member {
+                            address: addr,
+                            generation: 1,
+                            sources: FamilyCoverage::default(),
+                        }));
+                    }
+                    drivers.push(driver);
+                    pool.checkin(owner, conn);
+                }
+                FuzzCoalescingOp::CheckinH1 {
+                    owner_idx,
+                    addr_idx,
+                    san_mask,
+                } => {
+                    let owner_host = OWNERS[usize::from(owner_idx) % OWNERS.len()];
+                    let addr = addr_for(addr_idx);
+                    let Some(owner) = key_from_spec(owner_host, false, false, None) else {
+                        continue;
+                    };
+                    let Some((mut conn, driver)) = make_h1_conn(fuzz_now()) else {
+                        continue;
+                    };
+                    conn.remote_addr = Some(addr);
+                    conn.sans = sans_from_mask(san_mask);
+                    drivers.push(driver);
+                    pool.checkin(owner, conn);
+                }
+                FuzzCoalescingOp::CheckoutCoalesced {
+                    target_idx,
+                    addr_idx,
+                    proxied,
+                } => {
+                    let target_host = TARGETS[usize::from(target_idx) % TARGETS.len()];
+                    let addr = addr_for(addr_idx);
+                    let route = if proxied {
+                        proxied_route()
+                    } else {
+                        ProxyRoute::DIRECT
+                    };
+                    if let Some(conn) = pool.checkout_coalesced(target_host, addr, &route) {
+                        assert!(conn.is_h2_or_h3(), "H1 connection must never coalesce");
+                        assert!(
+                            conn.member.is_none(),
+                            "member connection must never coalesce"
+                        );
+                        assert_eq!(conn.remote_addr, Some(addr));
+                        let target_origin =
+                            PoolOrigin::from_parts(Scheme::HTTPS, target_host, Some(addr.port()));
+                        if let Some(owner_key) = &conn.key {
+                            assert_ne!(owner_key.origin, target_origin);
+                            assert_eq!(owner_key.proxy_route, route);
+                        }
+                        if target_origin.is_ip() {
+                            let ip_str = target_origin.host_str();
+                            assert!(
+                                conn.sans.iter().any(|san| san == ip_str.as_ref()),
+                                "IP target `{target_host}` coalesced without exact IP SAN"
+                            );
+                        }
+                        checked_out.push(conn);
+                    }
+                }
+                FuzzCoalescingOp::CheckoutAlias {
+                    target_idx,
+                    addr_mask,
+                    alternate,
+                    excluded_idx,
+                    verify_accept,
+                    reject_mid_verify,
+                    proxied,
+                    forced_addr,
+                    http_scheme,
+                } => {
+                    let target_host = TARGETS[usize::from(target_idx) % TARGETS.len()];
+                    let mut addrs = Vec::new();
+                    for i in 0..4u8 {
+                        if (addr_mask & (1u8 << i)) != 0 {
+                            addrs.push(addr_for(i));
+                        }
+                    }
+                    if addrs.is_empty() {
+                        addrs.push(addr_for(0));
+                    }
+                    let port = addrs[0].port();
+                    let Some(target) = target_key_from_spec(
+                        target_host,
+                        port,
+                        http_scheme,
+                        proxied,
+                        forced_addr.then_some(addrs[0]),
+                    ) else {
+                        continue;
+                    };
+                    let excluded = excluded_idx.and_then(|idx| {
+                        if rejected_tokens.is_empty() {
+                            None
+                        } else {
+                            let i = usize::from(idx) % rejected_tokens.len();
+                            Some(rejected_tokens[i].0.as_ref())
+                        }
+                    });
+                    let mid_reject_conn = if reject_mid_verify && !checked_out.is_empty() {
+                        Some(&checked_out[0])
+                    } else {
+                        None
+                    };
+                    let result =
+                        pool.checkout_alias(&target, &addrs, alternate, excluded, |_cand| {
+                            if let Some(c) = mid_reject_conn {
+                                let _ = pool.reject_alias(c, &target);
+                            }
+                            verify_accept
+                        });
+                    if !verify_accept || forced_addr {
+                        assert!(
+                            result.is_none(),
+                            "rejected verifier or forced_addr must never yield a coalesced stream"
+                        );
+                    }
+                    if let Some(conn) = result {
+                        assert!(conn.is_h2_or_h3());
+                        assert!(conn.member.is_none());
+                        assert!(conn.remote_addr.is_some_and(|a| addrs.contains(&a)));
+                        if let Some(ex) = excluded {
+                            assert!(
+                                !(ex.origin == target.origin
+                                    && ex.connection == conn.metrics.association()),
+                                "explicitly excluded RejectedAlias must never be returned"
+                            );
+                        }
+                        checked_out.push(conn);
+                    }
+                }
+                FuzzCoalescingOp::RejectAlias {
+                    checked_out_idx,
+                    target_idx,
+                } => {
+                    if !checked_out.is_empty() {
+                        let i = usize::from(checked_out_idx) % checked_out.len();
+                        let target_host = TARGETS[usize::from(target_idx) % TARGETS.len()];
+                        if let Some(target) =
+                            target_key_from_spec(target_host, 443, false, false, None)
+                        {
+                            let token = pool.reject_alias(&checked_out[i], &target);
+                            if rejected_tokens.len() < 16 {
+                                rejected_tokens.push((token, target));
+                            }
+                        }
+                    }
+                }
+                FuzzCoalescingOp::DropCheckedOut { idx } => {
+                    if !checked_out.is_empty() {
+                        let i = usize::from(idx) % checked_out.len();
+                        drop(checked_out.swap_remove(i));
+                    }
+                }
+                FuzzCoalescingOp::CloseDriver { idx } => {
+                    if !drivers.is_empty() {
+                        let i = usize::from(idx) % drivers.len();
+                        drivers[i].close();
+                    }
+                }
+                FuzzCoalescingOp::RetireMultiplex { idx } => {
+                    if !checked_out.is_empty() {
+                        let i = usize::from(idx) % checked_out.len();
+                        checked_out[i].retire_multiplex_transport();
+                    }
+                }
+                FuzzCoalescingOp::AdvanceAndPrune { advance_ms } => {
+                    advance_clock(Duration::from_millis(u64::from(advance_ms.min(60_000))));
+                    let mut retired = Vec::new();
+                    {
+                        let mut guard = pool.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        ConnectionPool::prune_expired(&mut guard, &pool.counters, &mut retired);
+                    }
+                    for entry in retired {
+                        entry.dispose();
+                    }
+                }
+            }
+
+            assert_pool_san_invariants(&pool);
+        }
+
+        // Verify explicit per-request exclusion survives LRU eviction of Rejections.
+        if let Some((token, target)) = rejected_tokens.first()
+            && let Some(first_conn) = checked_out.first()
+        {
+            for n in 0..=MAX_REJECTED_ALIASES {
+                if let Some(dummy) =
+                    target_key_from_spec(&format!("evict-{n}.pool.test"), 443, false, false, None)
+                {
+                    let _ = pool.reject_alias(first_conn, &dummy);
+                }
+            }
+            let addrs = [addr_for(0), addr_for(1), addr_for(2), addr_for(3)];
+            if let Some(conn) =
+                pool.checkout_alias(target, &addrs, false, Some(token.as_ref()), |_| true)
+            {
+                assert!(
+                    !(token.origin == target.origin
+                        && token.connection == conn.metrics.association()),
+                    "request-scoped exclusion must survive Rejections LRU eviction"
+                );
+            }
+        }
+
+        // Teardown: drop all checked-out handles, close all drivers, advance past
+        // expiry, prune, and verify zero leaked active counts or SAN index entries.
+        checked_out.clear();
+        for driver in &mut drivers {
+            driver.close();
+        }
+        advance_clock(Duration::from_secs(120));
+        let mut retired = Vec::new();
+        {
+            let mut guard = pool.inner.lock().unwrap_or_else(|e| e.into_inner());
+            ConnectionPool::prune_expired(&mut guard, &pool.counters, &mut retired);
+        }
+        for entry in retired {
+            entry.dispose();
+        }
+
+        let inner = pool.inner.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            inner.active.is_empty(),
+            "leaked active counts after coalescing teardown: {:?}",
+            inner.active
+        );
+        assert!(
+            inner.san_index.is_empty(),
+            "leaked san_index entries after coalescing teardown"
+        );
     }
 }
 

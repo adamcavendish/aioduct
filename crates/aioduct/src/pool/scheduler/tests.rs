@@ -838,3 +838,16 @@ fn discovery_and_fifo_waiters_compete_for_one_budget_and_release_on_drop_or_expi
     let _replacement = pool.wait_for_discovery(key.clone(), None).unwrap();
     assert!(pool.wait_for_discovery(key.clone(), None).is_none());
 }
+
+#[test]
+fn unconfirmed_report_after_io_disposed_does_not_leak_physical_slot() {
+    let pool = pool::<()>(1, 1, 1);
+    let key = key("example.test");
+    let candidate = reserve(&pool, &key).start().unwrap();
+    let completion = candidate.completion();
+    drop(candidate);
+    completion.io_disposed();
+    completion.report(Disposed::Unconfirmed);
+    assert!(poll(&mut Box::pin(completion.tasks_disposed())).is_ready());
+    assert_eq!(charged(&pool), 0);
+}
