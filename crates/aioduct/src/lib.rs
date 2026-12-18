@@ -180,6 +180,11 @@ pub(crate) mod wasmtime;
     feature = "__fuzz"
 ))]
 mod alt_svc;
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(all(feature = "http3", feature = "rustls"), feature = "__fuzz", test)
+))]
+mod h3_admission;
 #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
 /// HTTP/3 transport layer using QUIC.
 pub mod h3_transport;

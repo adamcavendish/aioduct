@@ -4,6 +4,16 @@ pub mod alt_svc {
     };
 }
 
+pub mod bandwidth {
+    pub use crate::bandwidth::fuzz_harness::{
+        FuzzBandwidthLimiterOp, run_bandwidth_limiter_sequence,
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    pub use crate::bandwidth::fuzz_harness::{
+        FuzzBodyFrameSpec, FuzzBodyPollOp, run_bandwidth_body_sequence,
+    };
+}
+
 pub mod cache_control {
     pub use crate::cache::fuzz_harness::{
         CacheDirectives, cache_timing, can_store_request, is_response_cacheable,
@@ -169,6 +179,13 @@ pub mod h2_peer_settings {
 #[cfg(not(target_arch = "wasm32"))]
 pub mod h2c_probe {
     pub use crate::h2c_probe::fuzz_harness::{FuzzH2cOp, run_h2c_probe_sequence};
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub mod h3_admission {
+    pub use crate::h3_admission::fuzz_harness::{
+        FuzzH3AdmissionOp, check_h3_error_code_and_request_validation, run_h3_admission_sequence,
+    };
 }
 
 pub mod h3_uni_stream {
