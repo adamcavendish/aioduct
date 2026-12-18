@@ -8,7 +8,7 @@ use rustls::pki_types::CertificateDer;
 
 use super::stream::{TlsStream, poll_flush_retry, read_tls, write_tls};
 use super::verifier::{NoHostnameVerifier, NoVerifier};
-use crate::tls::{Certificate, Identity, TlsConnect, TlsConnectLocal, crypto_provider};
+use crate::tls::{Certificate, Identity, TlsConnect, crypto_provider};
 
 const MAX_ALPN_PROTOCOL_LEN: usize = u8::MAX as usize;
 const MAX_ALPN_LIST_ENCODED_LEN: usize = u16::MAX as usize;
@@ -428,19 +428,6 @@ fn new_client_connection(
     new_client_connection_with_server_name(config, dns_name, reject_ech)
 }
 
-async fn connect_stream<S>(
-    config: Arc<rustls::ClientConfig>,
-    server_name: String,
-    stream: S,
-    reject_ech: bool,
-) -> io::Result<TlsStream<S>>
-where
-    S: hyper::rt::Read + hyper::rt::Write + Unpin,
-{
-    let dns_name = super::super::parse_server_name(&server_name)?;
-    connect_stream_with_server_name(config, dns_name, stream, reject_ech).await
-}
-
 async fn connect_stream_with_server_name<S>(
     config: Arc<rustls::ClientConfig>,
     server_name: rustls::pki_types::ServerName<'static>,
@@ -511,12 +498,29 @@ where
         stream: S,
     ) -> Pin<Box<dyn std::future::Future<Output = io::Result<Self::Stream>> + Send + '_>> {
         let server_name = server_name.to_owned();
-        let config = Arc::clone(&self.config);
-        Box::pin(connect_stream(config, server_name, stream, false))
+        Box::pin(async move { self.connect_stream(&server_name, stream).await })
     }
 }
 
 impl RustlsConnector {
+    /// Perform an async TLS handshake over `stream` without requiring `S: Send`
+    /// or boxing the returned future.
+    ///
+    /// The returned future is `Send` whenever `S: Send`, allowing both
+    /// [`crate::SendMode`] and [`crate::LocalMode`] protocol drivers to share
+    /// one handshake path.
+    pub(crate) async fn connect_stream<S>(
+        &self,
+        server_name: &str,
+        stream: S,
+    ) -> io::Result<TlsStream<S>>
+    where
+        S: hyper::rt::Read + hyper::rt::Write + Unpin,
+    {
+        let dns_name = super::super::parse_server_name(server_name)?;
+        connect_stream_with_server_name(Arc::clone(&self.config), dns_name, stream, false).await
+    }
+
     /// Perform an async TLS handshake over `stream` using an explicit
     /// `rustls::ClientConfig` and a pre-validated `ServerName` without
     /// requiring `S: Send`.
@@ -551,22 +555,5 @@ impl RustlsConnector {
     {
         let dns_name = super::super::parse_server_name(server_name)?;
         connect_stream_with_server_name(Arc::clone(&self.config), dns_name, stream, true).await
-    }
-}
-
-impl<S> TlsConnectLocal<S> for RustlsConnector
-where
-    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
-{
-    type Stream = TlsStream<S>;
-
-    fn connect_local(
-        &self,
-        server_name: &str,
-        stream: S,
-    ) -> Pin<Box<dyn std::future::Future<Output = io::Result<Self::Stream>> + '_>> {
-        let server_name = server_name.to_owned();
-        let config = Arc::clone(&self.config);
-        Box::pin(connect_stream(config, server_name, stream, false))
     }
 }

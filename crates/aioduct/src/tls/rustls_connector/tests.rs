@@ -2,13 +2,57 @@ use super::*;
 
 use std::io;
 use std::io::{Read as StdRead, Write as StdWrite};
+use std::marker::PhantomData;
 use std::pin::Pin;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use crate::runtime::tokio_rt::TokioIo;
 use crate::tls::{TlsConnect, crypto_provider};
 use hyper::rt::{self, Read, Write};
+
+struct LocalIo<S> {
+    inner: S,
+    _not_send: PhantomData<Rc<()>>,
+}
+
+impl<S> LocalIo<S> {
+    fn new(inner: S) -> Self {
+        Self {
+            inner,
+            _not_send: PhantomData,
+        }
+    }
+}
+
+impl<S: Read + Unpin> Read for LocalIo<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: hyper::rt::ReadBufCursor<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: Write + Unpin> Write for LocalIo<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
 
 fn install_crypto_provider() {
     crate::tls::install_default_crypto_provider();
@@ -1327,20 +1371,16 @@ fn with_identity_versioned_with_extra_certs() {
     );
 }
 
-// ---- TlsConnect with compio (TlsConnectLocal) ----
+// ---- RustlsConnector::connect_stream (!Send stream support) ----
 
-#[cfg(feature = "compio")]
 #[tokio::test]
-async fn tls_connect_local_invalid_server_name() {
+async fn connect_stream_rejects_invalid_server_name_for_local_stream() {
     install_crypto_provider();
     let connector = RustlsConnector::danger_accept_invalid_certs();
     let (client_io, _server_io) = tokio::io::duplex(8192);
+    let local_stream = LocalIo::new(TokioIo::new(client_io));
 
-    // TlsConnectLocal with invalid server name
-    let result = <RustlsConnector as super::super::TlsConnectLocal<
-        TokioIo<tokio::io::DuplexStream>,
-    >>::connect_local(&connector, "", TokioIo::new(client_io))
-    .await;
+    let result = connector.connect_stream("", local_stream).await;
 
     assert!(result.is_err(), "empty server name should fail");
     let err = result.err().unwrap();

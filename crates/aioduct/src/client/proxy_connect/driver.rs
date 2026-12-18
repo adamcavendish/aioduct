@@ -22,6 +22,7 @@ use crate::socks5::socks5_handshake_async;
 use crate::tls::TlsStream;
 
 use super::super::connect_handshake::do_connect_handshake;
+use super::super::connect_protocol::ConnectProtocolMode;
 use super::super::connection_deadline::{ConnectionDeadline, ProxyStepResult};
 use super::super::h2_peer_settings::H2PeerSettingsRequirement;
 use super::super::proxy_stream::{ProxyStreamLocal, ProxyStreamSend};
@@ -183,26 +184,17 @@ fn finish_proxy_connection<B>(
     Ok((connection, complete.probe_token))
 }
 
-pub(in crate::client) trait ProxyMode<R, C, O>: TcpMode<R, C> {
+/// Mode-specific proxy stream wrapping hooks for [`HttpEngine`].
+pub(in crate::client) trait ProxyMode<R, C>: TcpMode<R, C> {
     type ProxyStream: Read + Write + Unpin + 'static;
 
     fn wrap_stream(stream: Self::Stream) -> Self::ProxyStream;
 
     #[cfg(feature = "rustls")]
     fn wrap_tls_stream(stream: TlsStream<Self::ProxyStream>) -> Self::ProxyStream;
-
-    async fn establish_origin(
-        engine: &HttpEngine<R, C, O, Self>,
-        group: TaskGroup,
-        stream: Self::ProxyStream,
-        protocol: ProxyOriginProtocol<'_>,
-        h2_peer_settings: H2PeerSettingsRequirement,
-        connection_observation: Option<ConnectionObservationOwner>,
-        acquisition: &mut AcquisitionPhases<'_>,
-    ) -> Result<PooledConnection<Self::BoxBody>, AioductError>;
 }
 
-impl<R: RuntimePoll, C: ConnectorSend, O: Observer> ProxyMode<R, C, O> for SendMode {
+impl<R: RuntimePoll, C: ConnectorSend> ProxyMode<R, C> for SendMode {
     type ProxyStream = ProxyStreamSend;
 
     fn wrap_stream(stream: C::Stream) -> Self::ProxyStream {
@@ -213,61 +205,9 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> ProxyMode<R, C, O> for SendM
     fn wrap_tls_stream(stream: TlsStream<Self::ProxyStream>) -> Self::ProxyStream {
         ProxyStreamSend::new(stream)
     }
-
-    async fn establish_origin(
-        engine: &HttpEngine<R, C, O, Self>,
-        group: TaskGroup,
-        stream: Self::ProxyStream,
-        protocol: ProxyOriginProtocol<'_>,
-        h2_peer_settings: H2PeerSettingsRequirement,
-        connection_observation: Option<ConnectionObservationOwner>,
-        acquisition: &mut AcquisitionPhases<'_>,
-    ) -> Result<PooledConnection<Self::BoxBody>, AioductError> {
-        match protocol {
-            ProxyOriginProtocol::Tls {
-                server_name,
-                protocol_hint,
-            } => {
-                acquisition.start(ConnectionAcquisitionPhase::TlsHandshake);
-                engine
-                    .connect_tls_with_hint_observed_with_owner(
-                        stream,
-                        server_name,
-                        protocol_hint,
-                        connection_observation,
-                        group,
-                        |_, _| acquisition.complete(),
-                    )
-                    .await
-            }
-            ProxyOriginProtocol::Http1 => {
-                engine
-                    .connect_h1_with_observation(stream, connection_observation, group)
-                    .await
-            }
-            ProxyOriginProtocol::Http2 if h2_peer_settings.is_required() => {
-                engine
-                    .connect_h2_prior_knowledge_confirmed_with_observation(
-                        stream,
-                        connection_observation,
-                        group,
-                    )
-                    .await
-            }
-            ProxyOriginProtocol::Http2 => {
-                engine
-                    .connect_h2_prior_knowledge_with_observation(
-                        stream,
-                        connection_observation,
-                        group,
-                    )
-                    .await
-            }
-        }
-    }
 }
 
-impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> ProxyMode<R, C, O> for LocalMode {
+impl<R: RuntimeLocal, C: ConnectorLocal + Clone> ProxyMode<R, C> for LocalMode {
     type ProxyStream = ProxyStreamLocal;
 
     fn wrap_stream(stream: C::Stream) -> Self::ProxyStream {
@@ -277,58 +217,6 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> ProxyMode<R, C, O>
     #[cfg(feature = "rustls")]
     fn wrap_tls_stream(stream: TlsStream<Self::ProxyStream>) -> Self::ProxyStream {
         ProxyStreamLocal::new(stream)
-    }
-
-    async fn establish_origin(
-        engine: &HttpEngine<R, C, O, Self>,
-        group: TaskGroup,
-        stream: Self::ProxyStream,
-        protocol: ProxyOriginProtocol<'_>,
-        h2_peer_settings: H2PeerSettingsRequirement,
-        connection_observation: Option<ConnectionObservationOwner>,
-        acquisition: &mut AcquisitionPhases<'_>,
-    ) -> Result<PooledConnection<Self::BoxBody>, AioductError> {
-        match protocol {
-            ProxyOriginProtocol::Tls {
-                server_name,
-                protocol_hint,
-            } => {
-                acquisition.start(ConnectionAcquisitionPhase::TlsHandshake);
-                engine
-                    .connect_tls_local_with_hint_observed_with_owner(
-                        stream,
-                        server_name,
-                        protocol_hint,
-                        connection_observation,
-                        group,
-                        |_, _| acquisition.complete(),
-                    )
-                    .await
-            }
-            ProxyOriginProtocol::Http1 => {
-                engine
-                    .connect_h1_local_with_observation(stream, connection_observation, group)
-                    .await
-            }
-            ProxyOriginProtocol::Http2 if h2_peer_settings.is_required() => {
-                engine
-                    .connect_h2_prior_knowledge_local_confirmed_with_observation(
-                        stream,
-                        connection_observation,
-                        group,
-                    )
-                    .await
-            }
-            ProxyOriginProtocol::Http2 => {
-                engine
-                    .connect_h2_prior_knowledge_local_with_observation(
-                        stream,
-                        connection_observation,
-                        group,
-                    )
-                    .await
-            }
-        }
     }
 }
 
@@ -376,6 +264,45 @@ impl<R: RuntimeCompletion, C, O, M: ExecutionMode> HttpEngine<R, C, O, M> {
 }
 
 impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O, M> {
+    async fn establish_proxy_origin(
+        &self,
+        group: TaskGroup,
+        stream: M::ProxyStream,
+        protocol: ProxyOriginProtocol<'_>,
+        h2_peer_settings: H2PeerSettingsRequirement,
+        connection_observation: Option<ConnectionObservationOwner>,
+        acquisition: &mut AcquisitionPhases<'_>,
+    ) -> Result<PooledConnection<M::BoxBody>, AioductError>
+    where
+        M: ProxyMode<R, C> + ConnectProtocolMode<R, M::ProxyStream>,
+    {
+        match protocol {
+            ProxyOriginProtocol::Tls {
+                server_name,
+                protocol_hint,
+            } => {
+                acquisition.start(ConnectionAcquisitionPhase::TlsHandshake);
+                self.connect_tls_with_hint_observed_with_owner(
+                    stream,
+                    server_name,
+                    protocol_hint,
+                    connection_observation,
+                    group,
+                    |_, _| acquisition.complete(),
+                )
+                .await
+            }
+            ProxyOriginProtocol::Http1 => {
+                self.connect_h1_with_observation(stream, connection_observation, group)
+                    .await
+            }
+            ProxyOriginProtocol::Http2 => {
+                self.handshake_h2(stream, connection_observation, h2_peer_settings, group)
+                    .await
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(in crate::client) async fn connect_via_proxy_plan_adaptive_h2c(
         &self,
@@ -388,7 +315,7 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
         deadline: ConnectionDeadline,
     ) -> Result<(PooledConnection<M::BoxBody>, Option<H2cProbeToken>), AioductError>
     where
-        M: ProxyMode<R, C, O>,
+        M: ProxyMode<R, C> + ConnectProtocolMode<R, M::ProxyStream>,
     {
         self.drive_proxy_connect(
             dials,
@@ -414,7 +341,7 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
         deadline: ConnectionDeadline,
     ) -> Result<PooledConnection<M::BoxBody>, AioductError>
     where
-        M: ProxyMode<R, C, O>,
+        M: ProxyMode<R, C> + ConnectProtocolMode<R, M::ProxyStream>,
     {
         let (connection, _) = self
             .drive_proxy_connect(
@@ -440,7 +367,7 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
         deadline: ConnectionDeadline,
     ) -> Result<(PooledConnection<M::BoxBody>, Option<H2cProbeToken>), AioductError>
     where
-        M: ProxyMode<R, C, O>,
+        M: ProxyMode<R, C> + ConnectProtocolMode<R, M::ProxyStream>,
     {
         let mut machine = ProxyConnectMachine::new(&self.core, mode, tls_missing_error());
         let mut event = ProxyConnectEvent::Start;
@@ -633,8 +560,7 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
                     let group = candidate.group();
                     let observation = current_observation.take();
                     let step = deadline
-                        .run_proxy_step::<R, _, _, _>(M::establish_origin(
-                            self,
+                        .run_proxy_step::<R, _, _, _>(self.establish_proxy_origin(
                             group,
                             stream,
                             protocol,

@@ -4,9 +4,6 @@ use crate::tls::rustls_connector::config::ensure_handshake_wants_read;
 
 use std::time::Duration;
 
-#[cfg(feature = "compio")]
-use crate::tls::TlsConnectLocal;
-
 #[test]
 fn handshake_read_guard_rejects_stalled_state() {
     ensure_handshake_wants_read(true).expect("read readiness makes progress");
@@ -75,7 +72,6 @@ async fn handshake_bounds_persistent_interrupted_flushes() {
     }
 }
 
-#[cfg(feature = "compio")]
 #[tokio::test]
 async fn local_handshake_resumes_after_write_backpressure() {
     install_crypto_provider();
@@ -86,7 +82,7 @@ async fn local_handshake_resumes_after_write_backpressure() {
     let control = WriteControl::default();
     control.set_write_budget(Some(1));
     control.interrupt_flushes(2);
-    let io = WriteBudgetIo::new(TokioIo::new(client_io), control.clone());
+    let io = LocalIo::new(WriteBudgetIo::new(TokioIo::new(client_io), control.clone()));
     let connector = RustlsConnector::danger_accept_invalid_certs();
 
     let release_control = control.clone();
@@ -101,7 +97,7 @@ async fn local_handshake_resumes_after_write_backpressure() {
     };
 
     let (client_result, _, ()) = tokio::join!(
-        connector.connect_local("localhost", io),
+        connector.connect_stream("localhost", io),
         do_server_handshake(srv_cfg, &mut server_stream),
         release,
     );

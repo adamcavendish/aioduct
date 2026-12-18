@@ -188,7 +188,7 @@ where
         )
         .await?;
     client
-        .connect_h1_local_with_observation(stream, None, group)
+        .connect_h1_with_observation(stream, None, group)
         .await
 }
 
