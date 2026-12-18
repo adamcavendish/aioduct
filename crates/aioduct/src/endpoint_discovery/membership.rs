@@ -3,7 +3,10 @@
 
 #![forbid(unsafe_code)]
 
+mod refresh;
 mod schedule;
+
+pub(crate) use refresh::{RefreshFailures, RefreshStep};
 pub(crate) use schedule::{NextRefresh, Schedule};
 
 use std::collections::HashMap;

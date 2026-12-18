@@ -12,7 +12,8 @@ use super::{
 };
 use crate::clock::MonoClock;
 use crate::core::time::MonoTime;
-use crate::endpoint_discovery::membership::{NextRefresh, Publication, RoundId};
+use crate::endpoint_discovery::membership::{NextRefresh, Publication, RefreshStep, RoundId};
+use crate::observer::{EndpointEvents, EndpointNotification};
 use crate::runtime::RuntimeCompletion;
 use crate::runtime::executor::{Session, yield_once};
 use crate::runtime::time::RaceDeadline;
@@ -153,13 +154,16 @@ impl<B, S: AnswerStream> Future for Resolution<B, S> {
             }
             // Publish every confirmed view, including empty views and updates
             // with no waiting batch. A warm caller cannot observe it earlier.
-            let publication = origin
-                .publisher
-                .publish(state.table.admissions(&origin.config));
+            let notifications =
+                state.refresh_events(origin.publisher.events(), this.id, RefreshStep::Published);
+            let publication = origin.publisher.publish_view(&state.table, &origin.config);
             let waiting = state
                 .current(&origin.config, now)
                 .and_then(|outcome| state.waiting.take().map(|batch| (batch, outcome)));
             drop(state);
+            for event in notifications {
+                event.deliver();
+            }
             publication.run();
             if let Some((batch, outcome)) = waiting {
                 batch.complete(outcome);
@@ -308,9 +312,15 @@ impl<B, S: AnswerStream> Origin<B, S> {
         if state.closed {
             return;
         }
+        let timed_out = matches!(error, Some(AioductError::Timeout));
         if let Some(error) = error {
             state.table.observe(id, clock.now(), Err(error));
         }
+        let notifications = state.refresh_events(
+            self.publisher.events(),
+            id,
+            RefreshStep::Finished { timed_out },
+        );
         let Some(result) = state.table.finish(id) else {
             return;
         };
@@ -322,22 +332,23 @@ impl<B, S: AnswerStream> Origin<B, S> {
             ..
         } = &mut *state;
         schedule.finish(&result, now, || jitter_rng.next_u64());
-        let Some(batch) = &state.waiting else {
-            return;
-        };
-        let current = state.current(&self.config, now);
+        let current = state
+            .waiting
+            .as_ref()
+            .and_then(|_| state.current(&self.config, now));
         let failure = result.failure.as_ref().map(AioductError::unwrap_context);
-        if batch.round != Some(id)
-            && current.is_none()
-            && !matches!(failure, Some(AioductError::Unsupported(_)))
-        {
-            // An earlier answer expired during this round. Keep the batch and
-            // its tickets for a round that can refresh the expired family.
-            return;
-        }
-        let waiting = state.waiting.take();
+        // An earlier answer can expire during this round. Keep that batch
+        // for a lookup covering the expired family, but still report events.
+        let waiting = state.waiting.take_if(|batch| {
+            batch.round == Some(id)
+                || current.is_some()
+                || matches!(failure, Some(AioductError::Unsupported(_)))
+        });
         let stale = !state.table.members().is_empty();
         drop(state);
+        for event in notifications {
+            event.deliver();
+        }
         if let Some(batch) = waiting {
             let outcome = match (current, failure) {
                 (_, Some(AioductError::Unsupported(reason))) => Outcome::Rejected(reason.clone()),
@@ -367,6 +378,25 @@ impl Batch {
 }
 
 impl<B, S: AnswerStream> State<B, S> {
+    // Confirmation can unblock callers before the other family completes.
+    // Wait for the final scope selection before declaring a failure.
+    fn refresh_events(
+        &mut self,
+        events: Option<&Arc<EndpointEvents>>,
+        id: RoundId,
+        step: RefreshStep,
+    ) -> Vec<EndpointNotification> {
+        let Some(events) = events else {
+            return Vec::new();
+        };
+        self.failures
+            .update(&self.table, id, step)
+            .into_iter()
+            .flatten()
+            .map(|kind| events.record(kind))
+            .collect()
+    }
+
     // A runtime can discard a task at any poll. Release its stream and
     // notify waiters outside the lock if no other session can drive it.
     fn unregister(&mut self, session: Session) -> (Option<Batch>, Option<Lookup<B, S>>) {

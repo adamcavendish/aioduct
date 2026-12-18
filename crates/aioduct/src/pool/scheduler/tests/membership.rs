@@ -6,7 +6,7 @@ use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::task::{Context, Waker};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use http::uri::Scheme;
@@ -14,12 +14,19 @@ use http::uri::Scheme;
 use super::{Acquire, Acquired, Scheduler, WakeCount, poll, take};
 use crate::body::{BoxBodyLocal, BoxBodySend};
 use crate::client::AttemptTimeouts;
-use crate::endpoint_discovery::membership::Member;
-use crate::pool::{ConnectionPool, PoolKey, ProtocolHint, RecoveryPeers, TcpAdmission, TcpReuse};
-use crate::runtime::RuntimeCompletion;
-use crate::runtime::fake::{FakeLocalRuntime, FakeRuntime};
+use crate::endpoint_discovery::membership::{Member, Membership};
+use crate::observer::{EndpointEventKind, EndpointRecorder, EndpointSubscription, TimingPrecision};
+use crate::pool::fuzz_mock::{MockDriver, make_h1_conn, make_h2_conn};
+use crate::pool::{
+    ConnectionPool, PoolKey, PooledConnection, ProtocolHint, RecoveryPeers, TcpAdmission, TcpReuse,
+};
+use crate::runtime::fake::{FakeHandle, FakeLocalRuntime, FakeRuntime};
+use crate::runtime::{RuntimeCompletion, RuntimePoll};
 use crate::timeout::race_deadline;
-use crate::{AddressFamily, AioductError, NoEndpointsReason};
+use crate::{
+    AddressFamily, AioductError, ClientSideLoadBalancingConfig, EndpointAnswer, EndpointFamilies,
+    EndpointIdentity, EndpointOutcome, EndpointScope, NoEndpointsReason,
+};
 
 fn key() -> PoolKey {
     PoolKey::new(Scheme::HTTPS, "service.test".parse().unwrap())
@@ -338,6 +345,199 @@ async fn redial_expiry<R: RuntimeCompletion, B: 'static>(pool: &ConnectionPool<B
     assert!(matches!(result, Some(Err(e)) if e.kind() == io::ErrorKind::AddrNotAvailable));
     assert!(pool.now() >= until);
     assert_eq!(pool.snapshot().connections, 1);
+}
+
+fn observe_members(
+    pool: &ConnectionPool<BoxBodySend>,
+    key: &PoolKey,
+    members: &[Member],
+    ttl: Duration,
+    config: &ClientSideLoadBalancingConfig,
+) -> Arc<EndpointRecorder> {
+    let inner = Arc::downgrade(&pool.inner);
+    let observer = Arc::new(EndpointRecorder::checking(move || {
+        let pool = inner.upgrade().unwrap();
+        let guard = pool
+            .try_lock()
+            .expect("pool lock held by endpoint callback");
+        assert!(
+            guard.physical.0.try_lock().is_ok(),
+            "scheduler lock held by endpoint callback"
+        );
+    }));
+    let publisher = pool
+        .member_publisher(&key.origin)
+        .observe(EndpointSubscription::new(&observer, TimingPrecision::Coarse).as_ref());
+    let mut table = Membership::new(AddressFamily::Any, None).unwrap();
+    let round = table.begin(EndpointFamilies::Both, None);
+    table.observe(
+        round,
+        pool.now(),
+        Ok(EndpointAnswer {
+            scope: EndpointScope {
+                fqdn: None,
+                view: Default::default(),
+                families: EndpointFamilies::Both,
+            },
+            families: EndpointFamilies::Both,
+            outcome: EndpointOutcome::Addresses(members.iter().map(|m| m.address).collect()),
+            ttl: Some(ttl),
+        }),
+    );
+    publisher.publish_view(&table, config).run();
+    assert_eq!(observer.take().len(), members.len());
+    observer
+}
+
+fn open_observed_sender(
+    rt: &FakeHandle,
+    pool: &ConnectionPool<BoxBodySend>,
+    key: &PoolKey,
+    a: Member,
+) -> (PooledConnection<BoxBodySend>, MockDriver) {
+    let TcpAdmission::Dial(dials, mut active) = rt
+        .block_on(balanced::<FakeRuntime, _>(
+            pool,
+            key,
+            AddressFamily::Any,
+            true,
+        ))
+        .unwrap()
+    else {
+        panic!("expected a fresh connection")
+    };
+    let (candidate, _ticket, _receipt) = rt.block_on(dials.start::<FakeRuntime>()).unwrap();
+    let (mut conn, driver) = if key.protocol == ProtocolHint::Http1 {
+        make_h1_conn(pool.now())
+    } else {
+        make_h2_conn(pool.now())
+    }
+    .unwrap();
+    conn.remote_addr = Some(a.address);
+    conn.task_group = Some(candidate.group());
+    assert!(candidate.attach(&mut conn));
+    pool.attach_active_reservation(&mut conn, &mut active);
+    let first = if conn.is_h1() {
+        conn
+    } else {
+        FakeRuntime::spawn_send(pool.track_exchanges(key, &mut conn, true));
+        recovery::publish(pool, key, conn)
+    };
+    active.established(&first);
+    (first, driver)
+}
+
+#[test]
+fn reuse_reports_staleness_at_the_final_eligibility_sample() {
+    FakeRuntime::enter(|rt| {
+        let ttl = Duration::from_secs(2);
+        let config = ClientSideLoadBalancingConfig::default().max_stale(Duration::from_secs(10));
+        for protocol in [ProtocolHint::Http1, ProtocolHint::Auto] {
+            for queued in [false, true] {
+                for (claim_ms, pool_ms, expected) in [(1999, 2000, false), (2000, 1999, true)] {
+                    let pool = ConnectionPool::<BoxBodySend>::for_runtime::<FakeRuntime>()
+                        .with_max_active_per_host(NonZeroUsize::new(1))
+                        .with_max_active_streams_per_connection(NonZeroUsize::new(1))
+                        .with_tcp_wait(Some(Duration::from_secs(30)), 1, 8, |_| {})
+                        .unwrap();
+                    let mut key = key();
+                    key.protocol = protocol;
+                    let a = member(1, 1);
+                    let start = pool.now();
+                    let observer = observe_members(&pool, &key, &[a], ttl, &config);
+                    let (first, mut driver) = open_observed_sender(rt, &pool, &key, a);
+                    let physical = pool.inner.lock().unwrap().physical.clone();
+                    let mut request = ticket(&physical, &key, &a);
+                    if queued {
+                        assert!(poll(&mut request).is_pending());
+                    }
+                    if first.is_h1() {
+                        pool.checkin(key.clone(), first);
+                    } else {
+                        drop(first);
+                    }
+                    rt.run_until_stalled();
+                    assert!(observer.take().is_empty());
+
+                    // Put the pool clock on the other side of the soft deadline.
+                    // Only the final sample supplied to the poll may decide stale use.
+                    rt.advance(Duration::from_millis(pool_ms));
+                    let claim_at = start.plus(Duration::from_millis(claim_ms));
+                    let mut initial = Some(start);
+                    let result = request
+                        .poll_with_clock(&mut Context::from_waker(Waker::noop()), || {
+                            initial.take().unwrap_or(claim_at)
+                        });
+                    assert!(matches!(
+                        result,
+                        Poll::Ready(Ok(Acquired::Reuse(_) | Acquired::Stream(..)))
+                    ));
+                    let events = observer.take();
+                    if expected {
+                        assert!(matches!(&events[..], [EndpointEventKind::StaleStarted(_)]));
+                    } else {
+                        assert!(events.is_empty(), "{events:?}");
+                    }
+                    drop(result);
+                    driver.close();
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn stale_use_begins_on_claim_after_a_queued_offer() {
+    FakeRuntime::enter(|rt| {
+        for protocol in [ProtocolHint::Http1, ProtocolHint::Auto] {
+            let pool = ConnectionPool::<BoxBodySend>::for_runtime::<FakeRuntime>()
+                .with_max_active_per_host(NonZeroUsize::new(1))
+                .with_max_active_streams_per_connection(NonZeroUsize::new(1))
+                .with_tcp_wait(Some(Duration::from_secs(30)), 1, 8, |_| {})
+                .unwrap();
+            let mut key = key();
+            key.protocol = protocol;
+            let a = member(1, 1);
+            let observer = observe_members(
+                &pool,
+                &key,
+                &[a],
+                Duration::from_secs(2),
+                &ClientSideLoadBalancingConfig::default(),
+            );
+            let next = || balanced::<FakeRuntime, _>(&pool, &key, AddressFamily::Any, true);
+            let (first, mut driver) = open_observed_sender(rt, &pool, &key, a);
+            let physical = first.physical_id;
+            let release = |conn: PooledConnection<BoxBodySend>| {
+                if conn.is_h1() {
+                    pool.checkin(key.clone(), conn);
+                } else {
+                    drop(conn);
+                }
+                rt.run_until_stalled();
+            };
+            let mut request = Box::pin(next());
+            assert!(rt.poll_until_stalled(request.as_mut()).is_pending());
+            rt.advance(Duration::from_secs(3));
+            release(first);
+            assert!(observer.take().is_empty());
+            let TcpAdmission::Reuse(second) = rt.block_on(request).unwrap() else {
+                panic!("expected the queued offer")
+            };
+            assert_eq!(second.physical_id, physical);
+            assert_eq!(
+                observer.take(),
+                [EndpointEventKind::StaleStarted(EndpointIdentity {
+                    address: a.address,
+                    generation: a.generation,
+                })]
+            );
+            release(second);
+            assert!(matches!(rt.block_on(next()), Ok(TcpAdmission::Reuse(_))));
+            assert!(observer.take().is_empty());
+            driver.close();
+        }
+    });
 }
 
 #[test]

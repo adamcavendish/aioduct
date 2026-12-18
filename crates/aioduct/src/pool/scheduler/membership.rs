@@ -3,6 +3,7 @@
 
 mod balance;
 mod isolation;
+mod observation;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -15,19 +16,22 @@ use http::uri::Scheme;
 use super::{
     Acquire, AcquireRejection, CapacityKey, Effects, HttpUse, Phase, Scheduler, State, WaiterId,
 };
-use crate::AddressFamily;
 use crate::core::time::MonoTime;
-use crate::endpoint_discovery::membership::Member;
-use crate::observer::{EndpointIdentity, TransportKind};
+use crate::endpoint_discovery::membership::{Member, Membership};
+use crate::observer::{
+    EndpointEventKind, EndpointEvents, EndpointIdentity, EndpointSubscription, TransportKind,
+};
 use crate::pool::{
     ConnectionPool, PoolKey, PoolOrigin, PoolShared, PooledConnection, ProtocolHint, ProxyRoute,
     RetiredIdle,
 };
+use crate::{AddressFamily, ClientSideLoadBalancingConfig};
 pub(super) use balance::Candidates;
 use balance::Slot;
 use isolation::Health;
 pub(in crate::pool) use isolation::Recovery;
 pub(super) use isolation::{Eligibility, Failure, FailureSource};
+use observation::ObservedMember;
 
 /// DNS source families can change while the same transport stays eligible.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -251,14 +255,95 @@ impl Permit {
 #[derive(Default)]
 pub(super) struct PoolMembership {
     by_origin: HashMap<PoolOrigin, View>,
+    // Subscription is fixed at build time. Skip the extra origin lookup
+    // entirely on the unobserved claim path.
+    pub(super) observing: bool,
 }
 
 struct View {
+    observation: Option<Observation>,
     permits: HashMap<PoolMember, Permit>,
     after: Option<u64>,
 }
 
+// Only subscribed views retain the publication order and the event sink.
+struct Observation {
+    events: Arc<EndpointEvents>,
+    members: Vec<ObservedMember>,
+}
+
+impl Observation {
+    fn renew<T>(
+        &mut self,
+        previous: Option<&View>,
+        current: &HashMap<PoolMember, Permit>,
+        now: MonoTime,
+        effects: &mut Effects<T>,
+    ) {
+        // The maps are lookup indexes only. Number removals in the previous
+        // publication order, then additions and recoveries in the new order.
+        let prior =
+            previous.and_then(|view| Some((&view.permits, &view.observation.as_ref()?.members)));
+        if let Some((_, members)) = prior {
+            for old in members {
+                if !current.contains_key(&old.member) {
+                    effects.push_endpoint(
+                        self.events
+                            .record(EndpointEventKind::MemberRemoved(old.member.into())),
+                    );
+                }
+            }
+        }
+        for next in &mut self.members {
+            let old = prior.and_then(|(permits, members)| {
+                let position = permits.get(&next.member)?.position;
+                Some(&members[position])
+            });
+            if let Some(change) = next.renew(old, now) {
+                effects.push_endpoint(self.events.record(change));
+            }
+        }
+    }
+}
+
 impl PoolMembership {
+    // An assignment, a dial reservation and an eligibility check can all be
+    // revoked. Only a claimed sender or the winner of setup reaches here.
+    pub(in crate::pool::scheduler) fn claimed<T>(
+        &mut self,
+        key: &PoolKey,
+        member: PoolMember,
+        claimed_at: MonoTime,
+        effects: &mut Effects<T>,
+    ) {
+        if self.observing
+            && let Some(view) = self.by_origin.get_mut(&key.origin)
+            && let Some(observation) = &mut view.observation
+            && let Some(permit) = view.permits.get(&member)
+            && let Some(change) = observation.members[permit.position].claim(claimed_at)
+        {
+            effects.push_endpoint(observation.events.record(change));
+        }
+    }
+
+    pub(super) fn observe_health<T>(
+        &self,
+        key: &PoolKey,
+        effects: &mut Effects<T>,
+        change: impl FnOnce(TransportKind) -> EndpointEventKind,
+    ) {
+        if self.observing
+            && let Some(observation) = self.view(key).and_then(|view| view.observation.as_ref())
+        {
+            let transport = if key.h3_endpoint.is_some() {
+                TransportKind::Quic
+            } else {
+                TransportKind::Tcp
+            };
+            effects.push_endpoint(observation.events.record(change(transport)));
+        }
+    }
+
     fn view(&self, key: &PoolKey) -> Option<&View> {
         if key.proxy_route != ProxyRoute::DIRECT || key.forced_addr.is_some() {
             return None;
@@ -486,6 +571,7 @@ impl<T> State<T> {
 pub(crate) struct MemberPublisher<B> {
     pool: Weak<PoolShared<B>>,
     origin: PoolOrigin,
+    events: Option<Arc<EndpointEvents>>,
 }
 
 impl<B> ConnectionPool<B> {
@@ -493,6 +579,7 @@ impl<B> ConnectionPool<B> {
         MemberPublisher {
             pool: Arc::downgrade(&self.inner),
             origin: origin.clone(),
+            events: None,
         }
     }
 
@@ -509,11 +596,47 @@ impl<B> MemberPublisher<B> {
         &self.origin
     }
 
-    /// Serialize publication with checkout and claim. Run the returned effects
-    /// after releasing the discovery lock, including any final pool drop.
+    pub(crate) fn observe(mut self, subscription: Option<&EndpointSubscription>) -> Self {
+        self.events = subscription.map(|subscription| {
+            let origin = format!("{}://{}", self.origin.scheme, self.origin.authority());
+            Arc::new(EndpointEvents::new(subscription.clone(), origin))
+        });
+        self
+    }
+
+    pub(crate) fn events(&self) -> Option<&Arc<EndpointEvents>> {
+        self.events.as_ref()
+    }
+
+    pub(crate) fn publish_view(
+        &self,
+        table: &Membership,
+        config: &ClientSideLoadBalancingConfig,
+    ) -> Publication<B> {
+        let observation = self.events().map(|events| Observation {
+            events: events.clone(),
+            members: table
+                .freshness(config)
+                .map(|(member, due)| ObservedMember::new(member.into(), due))
+                .collect(),
+        });
+        self.publish_inner(table.admissions(config), observation)
+    }
+
+    #[cfg(any(test, feature = "__fuzz"))]
     pub(crate) fn publish<'a>(
         &self,
         members: impl Iterator<Item = (&'a Member, Option<MonoTime>)>,
+    ) -> Publication<B> {
+        self.publish_inner(members, None)
+    }
+
+    /// Serialize publication with checkout and claim. Run the returned effects
+    /// after releasing the discovery lock, including any final pool drop.
+    fn publish_inner<'a>(
+        &self,
+        members: impl Iterator<Item = (&'a Member, Option<MonoTime>)>,
+        mut observation: Option<Observation>,
     ) -> Publication<B> {
         if self.pool.strong_count() == 0 {
             return Publication::empty();
@@ -542,6 +665,9 @@ impl<B> MemberPublisher<B> {
             let scheduler = &inner.physical;
             let mut state = scheduler.lock_state();
             let previous = state.members.by_origin.get(origin);
+            if let Some(observation) = &mut observation {
+                observation.renew(previous, &current, state.now(), &mut effects);
+            }
             let unchanged = previous.is_some_and(|view| {
                 view.permits.len() == current.len()
                     && current.iter().all(|(id, new)| {
@@ -550,7 +676,15 @@ impl<B> MemberPublisher<B> {
                         })
                     })
             });
-            if !unchanged && (previous.is_some() || !current.is_empty()) {
+            if unchanged {
+                // A renewal can restore freshness even when max_stale is
+                // unlimited and no admission window changes.
+                if let Some(observation) = observation
+                    && let Some(view) = state.members.by_origin.get_mut(origin)
+                {
+                    view.observation = Some(observation);
+                }
+            } else if previous.is_some() || !current.is_empty() {
                 // Renewing an unchanged set must not scan the transport
                 // registry, touch active streams or disturb idle ordering.
                 let mut withdrawn = false;
@@ -565,7 +699,9 @@ impl<B> MemberPublisher<B> {
                 let previous = if current.is_empty() {
                     state.members.by_origin.remove(origin)
                 } else {
-                    let view = View::renew(current, previous, state.members.by_origin.hasher());
+                    let mut view = View::renew(current, previous, state.members.by_origin.hasher());
+                    state.members.observing |= observation.is_some();
+                    view.observation = observation;
                     state.members.by_origin.insert(origin.clone(), view)
                 };
                 // Later candidates wait outside the FIFO. Re-arm their

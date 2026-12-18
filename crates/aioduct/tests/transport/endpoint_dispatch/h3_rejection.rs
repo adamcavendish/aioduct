@@ -4,12 +4,15 @@ use std::time::Duration;
 
 use aioduct::tls::RustlsConnector;
 use aioduct::{
-    AddressFamily, Certificate, EngineMode, Http3Config, HttpEngine, NoopObserver,
+    AddressFamily, AioductError, Certificate, EndpointEventKind, EndpointIdentity,
+    EndpointIsolationReason, EngineMode, Http3Config, HttpEngine, NoEndpointsReason, NoopObserver,
     RuntimeCompletion, TransportKind,
 };
-use aioduct_test_server::h3::{Code, h3_server_on_socket, h3_server_streaming_on_socket};
+use aioduct_test_server::h3::{
+    Code, h3_server, h3_server_on_socket, h3_server_streaming_on_socket,
+};
 use bytes::Bytes;
-use http::{Response, StatusCode};
+use http::{Response, StatusCode, Version};
 
 use super::observation::Trace;
 use super::peers;
@@ -21,6 +24,15 @@ mod contract {
                 mod http3 {
                     use aioduct::runtime::{$module, $runtime};
                     use aioduct::$mode;
+
+                    #[test]
+                    fn untrusted_quic_server_is_isolated_after_one_handshake() {
+                        super::super::super::check_isolation::<
+                            $runtime,
+                            $module::TcpConnector,
+                            $mode,
+                        >();
+                    }
 
                     #[test]
                     fn rejection_prefers_another_member() {
@@ -125,4 +137,62 @@ where
         })
         .unwrap();
     }
+}
+
+fn check_isolation<R, C, M>()
+where
+    R: RuntimeCompletion,
+    C: Default,
+    M: EngineMode<R, C, Trace>,
+{
+    let server = peers();
+    let (addr, _, peer) = server.block_on(h3_server());
+    R::block_on(async {
+        let trace = Trace::default();
+        let client = HttpEngine::<R, C, NoopObserver, M>::builder()
+            .observer(trace.clone())
+            .tls(RustlsConnector::with_webpki_roots())
+            .http3(true)
+            .resolve("localhost", addr)
+            .client_side_load_balancing(Default::default())
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+        let get = || {
+            client
+                .get("https://localhost/")
+                .unwrap()
+                .version(Version::HTTP_3)
+                .send()
+        };
+        let error = get().await.unwrap_err();
+        assert_eq!(error.remote_addr(), Some(addr), "{error:?}");
+        let error = get().await.unwrap_err();
+        assert!(
+            matches!(
+                error.inner().unwrap_or(&error),
+                AioductError::NoAvailableEndpoints {
+                    reason: NoEndpointsReason::AllIsolated,
+                }
+            ),
+            "{error:?}"
+        );
+        assert_eq!(peer.requests(), 0);
+        let endpoint = EndpointIdentity {
+            address: addr,
+            generation: 1,
+        };
+        assert_eq!(
+            trace.endpoints("https://localhost:443"),
+            [
+                EndpointEventKind::MemberAdded(endpoint),
+                EndpointEventKind::Isolated {
+                    endpoint,
+                    transport: TransportKind::Quic,
+                    reason: EndpointIsolationReason::Identity,
+                }
+            ]
+        );
+    })
+    .unwrap();
 }

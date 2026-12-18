@@ -875,7 +875,7 @@ impl<B> PoolShared<B> {
         self.inner.lock()
     }
 
-    #[cfg(all(test, feature = "tokio"))]
+    #[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
     pub(crate) fn try_lock(&self) -> std::sync::TryLockResult<MutexGuard<'_, PoolInner<B>>> {
         self.inner.try_lock()
     }
@@ -1921,7 +1921,10 @@ impl<B: 'static> ConnectionPool<B> {
     }
 }
 
-#[cfg(feature = "__fuzz")]
+#[cfg(any(
+    feature = "__fuzz",
+    all(test, any(feature = "tokio", feature = "smol", feature = "compio"))
+))]
 pub(super) mod fuzz_mock {
     use std::collections::VecDeque;
     use std::future::Future;

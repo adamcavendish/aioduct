@@ -25,7 +25,9 @@ use crate::h2c_probe::H2cProbeCache;
 use crate::hsts::HstsStore;
 use crate::http2::Http2Config;
 use crate::mode::{EngineMode, ExecutionMode, LocalMode, SendMode};
-use crate::observer::{ConnectionObserverFactory, NoopObserver, Observer, TimingPrecision};
+use crate::observer::{
+    ConnectionObserverFactory, EndpointSubscription, NoopObserver, Observer, TimingPrecision,
+};
 use crate::pool::ConnectionPool;
 use crate::proxy::{ProxyChain, ProxySettings};
 use crate::redirect::RedirectPolicy;
@@ -564,6 +566,7 @@ impl<R, C, M: ExecutionMode> HttpEngineBuilderInner<R, C, M> {
         mut self,
         timing_precision: TimingPrecision,
         connection_observer: Option<Arc<dyn ConnectionObserverFactory>>,
+        endpoint_subscription: Option<EndpointSubscription>,
     ) -> Result<HttpEngineInner<R, C, M>, AioductError>
     where
         R: RuntimeCompletion,
@@ -695,9 +698,14 @@ impl<R, C, M: ExecutionMode> HttpEngineBuilderInner<R, C, M> {
         let (default_headers, default_headers_with_accept_encoding, default_headers_has_framing) =
             precompute_default_headers(self.default_headers, accept_encoding_header.as_ref());
 
-        let discovery = self
-            .client_side_load_balancing
-            .map(|config| Discovery::new(clock.clone(), config, M::drive_endpoint_plan));
+        let discovery = self.client_side_load_balancing.map(|config| {
+            Discovery::new(
+                clock.clone(),
+                config,
+                endpoint_subscription,
+                M::drive_endpoint_plan,
+            )
+        });
         let has_discovery = discovery.is_some();
 
         let h2c_probe_cache = self
@@ -783,7 +791,9 @@ impl<R, C, M: ExecutionMode> HttpEngineBuilderInner<R, C, M> {
 }
 
 impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
-    /// Replace the request-level observer used by subsequently built clients.
+    /// Replace the observer used by subsequently built clients. Native clients
+    /// with client-side load balancing also consult [`crate::Observer::endpoint_interest`]
+    /// once at build time.
     ///
     /// The observer type is selected at the builder boundary. It is not
     /// propagated into responses, body streams, SSE streams, or upgrades.
@@ -816,10 +826,16 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
         let connection_observer = (std::any::TypeId::of::<O>()
             != std::any::TypeId::of::<NoopObserver>())
         .then(|| Arc::clone(&observer) as Arc<dyn ConnectionObserverFactory>);
-        let inner = Arc::new(
-            self.inner
-                .build_inner(timing_precision, connection_observer)?,
-        );
+        let endpoint_subscription = self
+            .inner
+            .client_side_load_balancing
+            .as_ref()
+            .and_then(|_| EndpointSubscription::new(&observer, timing_precision));
+        let inner = Arc::new(self.inner.build_inner(
+            timing_precision,
+            connection_observer,
+            endpoint_subscription,
+        )?);
         Ok(HttpEngine { inner, observer })
     }
 }

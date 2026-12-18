@@ -557,7 +557,13 @@ impl<T> DialCandidates<T> {
         state
             .members
             .advance(&self.key, self.reuse_balance().as_deref(), Some(member));
-        Some(state.claim(&Arc::downgrade(&self.pool.0), assignment, None))
+        Some(state.claim(
+            &Arc::downgrade(&self.pool.0),
+            assignment,
+            None,
+            now,
+            effects,
+        ))
     }
 
     fn claim_warm(

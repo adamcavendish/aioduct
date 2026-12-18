@@ -19,8 +19,8 @@ use aioduct::{
     AddressFamily, AttemptEvent, BackoffState, ChannelDetachReason, ChannelHandoffInfo,
     ChannelHandoffMode, ChannelIoEvent, ChannelIoOperation, CleanupState,
     ConnectionAcquisitionEvent, ConnectionAcquisitionPhase, ConnectionAcquisitionResource,
-    ConnectionEstablishmentPhase, ConnectionObservation, ConnectionObservationEvent, Interest,
-    PhaseSkipReason, PoolLookupResult, RateLimitState, RequestBodyEvent, RequestFinish,
+    ConnectionEstablishmentPhase, ConnectionObservation, ConnectionObservationEvent, EndpointEvent,
+    Interest, PhaseSkipReason, PoolLookupResult, RateLimitState, RequestBodyEvent, RequestFinish,
     RequestFinishReason, RequestInfo, RequestObservation, RequestStart, ResponseBodyEvent,
     ResponseChannelHandoffEvent, ResponseDisposition, ResponseHeaders, ResponseInfo,
     ResponseSource, ResponseSseEvent, RetryConfig, RetryReason, SseStatisticsSnapshot, TokioClient,
@@ -154,6 +154,21 @@ impl aioduct::Observer for CompleteObserver {
                 theme: self.theme,
             },
         )
+    }
+
+    fn endpoint_interest(&self) -> Interest {
+        if self.theme.trace {
+            Interest::ENDPOINT_DISCOVERY
+        } else {
+            Interest::EMPTY
+        }
+    }
+
+    fn on_endpoint_event(&self, event: &EndpointEvent<'_>) {
+        println!(
+            "  endpoint │ {} #{} {:?}",
+            event.origin, event.sequence, event.kind
+        );
     }
 
     fn begin_connection(&self) -> (Interest, Self::ConnectionObservation) {
