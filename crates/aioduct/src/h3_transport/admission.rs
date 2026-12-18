@@ -1,92 +1,33 @@
 //! Order the first request byte against the driver's observation of GOAWAY.
 //! Submitted streams can continue writing while the connection drains.
 
-use event_listener::{Event, EventListener};
-use h3::error::{ConnectionError, StreamError};
-use parking_lot::Mutex;
-use std::future::Future as _;
-use std::pin::Pin;
-use std::sync::Arc;
 use std::task::{Context, Poll};
 
-#[derive(Clone)]
-enum Closed {
-    Goaway,
-    Terminal(ConnectionError),
-}
+use h3::error::{ConnectionError, StreamError};
 
-#[derive(Default)]
-struct State {
-    closed: Mutex<Option<Closed>>,
-    changed: Event,
-}
+use crate::h3_admission::{AdmissionCore, AdmissionRejection, OpeningCore};
 
 #[derive(Clone, Default)]
-pub(super) struct Admission(Arc<State>);
+pub(super) struct Admission(AdmissionCore<ConnectionError>);
 
 impl Admission {
     pub(super) async fn closed(self) {
-        // The driver can see GOAWAY before the pool starts its watcher.
-        let listener = self.0.changed.listen();
-        if self.0.closed.lock().is_some() {
-            return;
-        }
-        listener.await;
+        self.0.closed().await;
     }
 
     pub(super) fn opening(&self) -> Opening {
-        Opening {
-            admission: self.clone(),
-            listener: None,
-        }
+        Opening(self.0.opening())
     }
 
     pub(super) fn drive(
         &self,
         poll: impl FnOnce() -> (Poll<ConnectionError>, bool),
     ) -> Poll<ConnectionError> {
-        //= references/rfc/rfc9114.txt#section-5.2
-        //# Receiving a GOAWAY containing a larger identifier than previously
-        //# received MUST be treated as a connection error of type H3_ID_ERROR.
-        //
-        //= references/rfc/rfc9114.txt#section-7.2.4
-        //# If an endpoint receives a second SETTINGS
-        //# frame on the control stream, the endpoint MUST respond with a
-        //# connection error of type H3_FRAME_UNEXPECTED.
-        //
-        //= references/rfc/rfc9114.txt#section-7.2.4.1
-        //# Setting identifiers that were defined in [HTTP/2] where there is no
-        //# corresponding HTTP/3 setting have also been reserved
-        //# (Section 11.2.2).  These reserved settings MUST NOT be sent, and
-        //# their receipt MUST be treated as a connection error of type
-        //# H3_SETTINGS_ERROR.
-        //
-        //= references/rfc/rfc9114.txt#section-7.2.5
-        //# If a PUSH_PROMISE frame is received on the control stream, the client
-        //# MUST respond with a connection error of type H3_FRAME_UNEXPECTED.
-        //
-        //= references/rfc/rfc9114.txt#section-7.2.6
-        //# A client MUST treat receipt of a GOAWAY frame containing a stream ID
-        //# of any other type as a connection error of type H3_ID_ERROR.
-        let mut closed = self.0.closed.lock();
-        let (result, goaway) = poll();
-        if closed.is_none() {
-            *closed = match &result {
-                Poll::Ready(cause) => Some(Closed::Terminal(cause.clone())),
-                Poll::Pending if goaway => Some(Closed::Goaway),
-                Poll::Pending => return result,
-            };
-            drop(closed);
-            self.0.changed.notify(usize::MAX);
-        }
-        result
+        self.0.drive(poll)
     }
 }
 
-pub(super) struct Opening {
-    admission: Admission,
-    listener: Option<EventListener>,
-}
+pub(super) struct Opening(OpeningCore<ConnectionError>);
 
 impl Opening {
     /// The action is one byte-free open or the first QUIC write poll. A waiter
@@ -96,34 +37,20 @@ impl Opening {
         cx: &mut Context<'_>,
         action: impl FnOnce(&mut Context<'_>) -> Poll<T>,
     ) -> Result<Poll<T>, StreamError> {
-        let state = &self.admission.0;
-        let closed = state.closed.lock();
-        //= references/rfc/rfc9114.txt#section-5.2
-        //# Endpoints MUST NOT initiate new requests or promise new pushes on the
-        //# connection after receipt of a GOAWAY frame from the peer.  Clients
-        //# MAY establish a new connection to send additional requests.
-        match &*closed {
-            Some(Closed::Goaway) => return Err(StreamError::RemoteClosing),
-            Some(Closed::Terminal(cause)) => {
-                return Err(StreamError::ConnectionError(cause.clone()));
-            }
-            None => {}
-        }
-        let result = action(cx);
-        if result.is_pending() {
-            let listener = self.listener.get_or_insert_with(|| state.changed.listen());
-            let _ = Pin::new(listener).poll(cx);
-        } else {
-            self.listener = None;
-        }
-        Ok(result)
+        self.0
+            .poll(cx, action)
+            .map_err(|rejection| match rejection {
+                AdmissionRejection::Goaway => StreamError::RemoteClosing,
+                AdmissionRejection::Terminal(cause) => StreamError::ConnectionError(cause),
+            })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::task::Waker;
+
+    use super::*;
 
     //= references/rfc/rfc9114.txt#section-5.2
     //= type=test
@@ -147,9 +74,9 @@ mod tests {
             let mut cancelled = admission.opening();
             park(&mut cancelled);
             park(&mut cancelled);
-            assert_eq!(admission.0.changed.total_listeners(), 2);
+            assert_eq!(admission.0.total_listeners(), 2);
             drop(cancelled);
-            assert_eq!(admission.0.changed.total_listeners(), 1);
+            assert_eq!(admission.0.total_listeners(), 1);
         }
         assert!(admission.drive(|| (Poll::Pending, true)).is_pending());
         assert!(matches!(
@@ -157,6 +84,6 @@ mod tests {
             Err(StreamError::RemoteClosing)
         ));
         drop(survivor);
-        assert_eq!(admission.0.changed.total_listeners(), 0);
+        assert_eq!(admission.0.total_listeners(), 0);
     }
 }

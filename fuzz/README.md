@@ -306,6 +306,16 @@ scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
   prefix subrange continuation, `200`/`203` replacement, omitted
   `Content-Encoding` inheritance, `max_bytes` caps, retry recovery,
   byte-exact reassembly, and `OutputGuard` rollback on error or cancellation.
+- `fuzz_bandwidth_and_h3_admission`: fuzzes `aioduct::bandwidth`
+  (`BandwidthLimiter`, `BandwidthBody`) under deterministic synthetic clocks and
+  `aioduct::h3_admission` (`AdmissionCore`, `OpeningCore`, RFC 9114 §8
+  error-code classification, and RFC 9114 §§3.1.2/4.2/4.3.1 request-head
+  validation) with arbitrary rates (`0`, `1`, small, >1 GB/s, `u64::MAX`),
+  data/empty/trailer/pending/error body frame streams, shared-bucket contention,
+  early drops, and arbitrary stream-open/submission/GOAWAY/terminal-close
+  interleavings verifying exact rate conservation, positive wait rounding,
+  byte-for-byte data and trailer preservation, zero leaked timers/listeners, and
+  RFC 9114 §5.2 post-GOAWAY admission blocking.
 
 ## Common commands
 

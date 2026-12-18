@@ -84,14 +84,20 @@ impl BandwidthLimiter {
 
     /// Returns the duration to wait before bytes become available.
     pub fn wait_duration(&self, bytes_needed: u64) -> Duration {
-        self.refill_at(crate::clock::monotonic_nanos());
+        self.wait_duration_at(bytes_needed, crate::clock::monotonic_nanos())
+    }
+
+    fn wait_duration_at(&self, bytes_needed: u64, now: u64) -> Duration {
+        self.refill_at(now);
         let available = self.inner.tokens.load(Ordering::Relaxed);
         if available >= bytes_needed {
             return Duration::ZERO;
         }
         let deficit = bytes_needed - available;
-        let bps = self.inner.bytes_per_sec.max(1) as u128;
-        let nanos = (deficit as u128 * 1_000_000_000u128 / bps).min(u64::MAX as u128) as u64;
+        let bps = u128::from(self.inner.bytes_per_sec.max(1));
+        let nanos = (u128::from(deficit) * 1_000_000_000u128)
+            .div_ceil(bps)
+            .min(u128::from(u64::MAX)) as u64;
         Duration::from_nanos(nanos)
     }
 
@@ -158,6 +164,676 @@ impl std::fmt::Debug for BandwidthLimiter {
             .field("available", &self.inner.tokens.load(Ordering::Relaxed))
             .finish()
     }
+}
+
+#[cfg(feature = "__fuzz")]
+#[doc(hidden)]
+pub(crate) mod fuzz_harness {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    use super::BandwidthLimiter;
+
+    #[derive(Clone, Copy, Debug)]
+    pub enum FuzzBandwidthLimiterOp {
+        TryConsume(u64),
+        TryConsumeViaClone(u64),
+        WaitDuration(u64),
+        WaitAndVerifyProgress(u64),
+        BodyRefillDelay(u64),
+        AdvanceNanos(u64),
+    }
+
+    /// Drives `BandwidthLimiter` across edge rates (`1..=u64::MAX`) under a
+    /// deterministic synthetic clock, verifying token bounds, exact rate
+    /// conservation, single-timestamp anti-minting, and bounded wait/refill math.
+    pub fn run_bandwidth_limiter_sequence(bytes_per_sec: u64, ops: &[FuzzBandwidthLimiterOp]) {
+        if bytes_per_sec == 0 {
+            return;
+        }
+
+        let limiter = BandwidthLimiter::new(bytes_per_sec);
+        let shared_clone = limiter.clone();
+        let start_ns = limiter.inner.last_refill_ns.load(Ordering::Acquire);
+        let mut now_ns = start_ns;
+        let mut prev_last_ns = start_ns;
+        let mut total_granted: u128 = 0;
+
+        for &op in ops.iter().take(96) {
+            match op {
+                FuzzBandwidthLimiterOp::TryConsume(n) => {
+                    let granted = limiter.try_consume_at(n, now_ns);
+                    assert!(
+                        granted <= n && granted <= bytes_per_sec,
+                        "granted ({granted}) exceeded request ({n}) or capacity ({bytes_per_sec})"
+                    );
+                    total_granted = total_granted.saturating_add(u128::from(granted));
+                    if granted < n {
+                        assert_eq!(
+                            limiter.try_consume_at(1, now_ns),
+                            0,
+                            "partial grant must leave zero bytes available at the same timestamp"
+                        );
+                    }
+                }
+                FuzzBandwidthLimiterOp::TryConsumeViaClone(n) => {
+                    let granted = shared_clone.try_consume_at(n, now_ns);
+                    assert!(
+                        granted <= n && granted <= bytes_per_sec,
+                        "clone granted ({granted}) exceeded request ({n}) or capacity ({bytes_per_sec})"
+                    );
+                    total_granted = total_granted.saturating_add(u128::from(granted));
+                    if granted < n {
+                        assert_eq!(
+                            limiter.try_consume_at(1, now_ns),
+                            0,
+                            "clone partial grant must share bucket state with original"
+                        );
+                    }
+                }
+                FuzzBandwidthLimiterOp::WaitDuration(bytes_needed) => {
+                    let wait = limiter.wait_duration_at(bytes_needed, now_ns);
+                    let available = limiter.inner.tokens.load(Ordering::Relaxed);
+                    if available >= bytes_needed {
+                        assert_eq!(wait, Duration::ZERO);
+                    } else {
+                        assert!(
+                            wait >= Duration::from_nanos(1),
+                            "deficient wait_duration({bytes_needed}) must be positive (available={available}, rate={bytes_per_sec})"
+                        );
+                        if bytes_needed <= bytes_per_sec {
+                            assert!(
+                                wait <= Duration::from_secs(1),
+                                "wait for <= 1s burst ({bytes_needed}/{bytes_per_sec}) exceeded 1s: {wait:?}"
+                            );
+                        }
+                    }
+                }
+                FuzzBandwidthLimiterOp::WaitAndVerifyProgress(bytes_needed) => {
+                    let wait = limiter.wait_duration_at(bytes_needed, now_ns);
+                    let available = limiter.inner.tokens.load(Ordering::Relaxed);
+                    if available < bytes_needed {
+                        assert!(wait >= Duration::from_nanos(1));
+                        let wait_ns = wait.as_nanos().min(u128::from(u64::MAX)) as u64;
+                        if bytes_needed <= bytes_per_sec
+                            && let Some(next_now) = now_ns.checked_add(wait_ns)
+                        {
+                            now_ns = next_now;
+                            let got = limiter.try_consume_at(bytes_needed, now_ns);
+                            assert_eq!(
+                                got, bytes_needed,
+                                "advancing by wait_duration({bytes_needed})={wait:?} must refill needed bytes at rate={bytes_per_sec}"
+                            );
+                            total_granted = total_granted.saturating_add(u128::from(got));
+                        }
+                    }
+                }
+                FuzzBandwidthLimiterOp::BodyRefillDelay(remaining) => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        let delay = limiter.body_refill_delay(remaining);
+                        if remaining == 0 {
+                            assert_eq!(delay, Duration::ZERO);
+                        } else {
+                            assert!(
+                                delay >= Duration::from_nanos(1) && delay <= Duration::from_secs(1),
+                                "body_refill_delay({remaining}) out of [1ns, 1s] for rate={bytes_per_sec}: {delay:?}"
+                            );
+                        }
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        let _ = remaining;
+                    }
+                }
+                FuzzBandwidthLimiterOp::AdvanceNanos(delta) => {
+                    now_ns = now_ns.saturating_add(delta);
+                }
+            }
+
+            let available = limiter.inner.tokens.load(Ordering::Relaxed);
+            assert!(
+                available <= bytes_per_sec,
+                "tokens ({available}) exceeded burst capacity ({bytes_per_sec})"
+            );
+            let last = limiter.inner.last_refill_ns.load(Ordering::Acquire);
+            assert!(
+                last >= prev_last_ns && last <= now_ns,
+                "last_refill_ns ({last}) out of monotonic range [{prev_last_ns}, {now_ns}]"
+            );
+            prev_last_ns = last;
+
+            let elapsed_ns = u128::from(now_ns - start_ns);
+            let max_allowed = u128::from(bytes_per_sec).saturating_add(
+                elapsed_ns.saturating_mul(u128::from(bytes_per_sec)) / 1_000_000_000,
+            );
+            assert!(
+                total_granted <= max_allowed,
+                "token conservation violated: total_granted={total_granted} > max_allowed={max_allowed} (elapsed_ns={elapsed_ns}, rate={bytes_per_sec})"
+            );
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    mod body_fuzz {
+        use std::cell::RefCell;
+        use std::collections::VecDeque;
+        use std::future::Future;
+        use std::pin::{Pin, pin};
+        use std::task::{Context, Poll, Waker};
+        use std::time::{Duration, Instant};
+
+        use bytes::Bytes;
+        use http::HeaderMap;
+        use http::header::{HeaderName, HeaderValue};
+        use http_body::{Body, Frame, SizeHint};
+
+        use crate::bandwidth::{BandwidthBody, BandwidthLimiter};
+        use crate::error::AioductError;
+        use crate::mode::SendMode;
+        use crate::runtime::RuntimeCompletion;
+
+        const MAX_VIRTUAL_ELAPSED_NS: u64 = 1_000_000_000_000_000;
+
+        #[derive(Clone, Debug)]
+        pub enum FuzzBodyFrameSpec {
+            Data(Vec<u8>),
+            Trailers(Vec<(String, String)>),
+            PendingOnce,
+            Error,
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        pub enum FuzzBodyPollOp {
+            Poll,
+            AdvanceNanos(u64),
+            AdvanceToNextTimer,
+            CompetingConsume(u64),
+            DropEarly,
+        }
+
+        struct FuzzClockState {
+            base: Instant,
+            elapsed_ns: u64,
+            active_timers: usize,
+            next_deadline_ns: Option<u64>,
+        }
+
+        thread_local! {
+            static FUZZ_CLOCK: RefCell<Option<FuzzClockState>> = const { RefCell::new(None) };
+        }
+
+        struct ClockGuard;
+
+        impl ClockGuard {
+            fn enter() -> Self {
+                FUZZ_CLOCK.with(|slot| {
+                    *slot.borrow_mut() = Some(FuzzClockState {
+                        base: Instant::now(),
+                        elapsed_ns: 0,
+                        active_timers: 0,
+                        next_deadline_ns: None,
+                    });
+                });
+                Self
+            }
+
+            fn advance(&self, delta_ns: u64) {
+                FUZZ_CLOCK.with(|slot| {
+                    if let Some(state) = slot.borrow_mut().as_mut() {
+                        state.elapsed_ns = state
+                            .elapsed_ns
+                            .saturating_add(delta_ns)
+                            .min(MAX_VIRTUAL_ELAPSED_NS);
+                    }
+                });
+            }
+
+            fn advance_to_next_timer(&self) -> bool {
+                FUZZ_CLOCK.with(|slot| {
+                    if let Some(state) = slot.borrow_mut().as_mut()
+                        && let Some(deadline) = state.next_deadline_ns.take()
+                    {
+                        let target = deadline.min(MAX_VIRTUAL_ELAPSED_NS);
+                        if target > state.elapsed_ns {
+                            state.elapsed_ns = target;
+                            return true;
+                        }
+                    }
+                    false
+                })
+            }
+
+            fn active_timers(&self) -> usize {
+                FUZZ_CLOCK.with(|slot| slot.borrow().as_ref().map_or(0, |s| s.active_timers))
+            }
+        }
+
+        impl Drop for ClockGuard {
+            fn drop(&mut self) {
+                FUZZ_CLOCK.with(|slot| {
+                    *slot.borrow_mut() = None;
+                });
+            }
+        }
+
+        struct FuzzSleep {
+            deadline_ns: u64,
+        }
+
+        impl FuzzSleep {
+            fn new(deadline_ns: u64) -> Self {
+                FUZZ_CLOCK.with(|slot| {
+                    if let Some(state) = slot.borrow_mut().as_mut() {
+                        state.active_timers = state.active_timers.saturating_add(1);
+                    }
+                });
+                Self { deadline_ns }
+            }
+        }
+
+        impl Drop for FuzzSleep {
+            fn drop(&mut self) {
+                FUZZ_CLOCK.with(|slot| {
+                    if let Some(state) = slot.borrow_mut().as_mut() {
+                        state.active_timers = state.active_timers.saturating_sub(1);
+                    }
+                });
+            }
+        }
+
+        impl Future for FuzzSleep {
+            type Output = ();
+
+            fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+                FUZZ_CLOCK.with(|slot| {
+                    let mut borrow = slot.borrow_mut();
+                    let Some(state) = borrow.as_mut() else {
+                        return Poll::Ready(());
+                    };
+                    if state.elapsed_ns >= self.deadline_ns {
+                        Poll::Ready(())
+                    } else {
+                        state.next_deadline_ns = Some(
+                            state
+                                .next_deadline_ns
+                                .map_or(self.deadline_ns, |cur| cur.min(self.deadline_ns)),
+                        );
+                        Poll::Pending
+                    }
+                })
+            }
+        }
+
+        struct FuzzBandwidthRuntime;
+
+        impl RuntimeCompletion for FuzzBandwidthRuntime {
+            type Mode = SendMode;
+            type Sleep = FuzzSleep;
+
+            fn now() -> Instant {
+                FUZZ_CLOCK.with(|slot| {
+                    if let Some(state) = slot.borrow().as_ref() {
+                        state
+                            .base
+                            .checked_add(Duration::from_nanos(state.elapsed_ns))
+                            .unwrap_or(state.base)
+                    } else {
+                        Instant::now()
+                    }
+                })
+            }
+
+            fn sleep(duration: Duration) -> Self::Sleep {
+                let deadline_ns = FUZZ_CLOCK.with(|slot| {
+                    let elapsed = slot.borrow().as_ref().map_or(0, |s| s.elapsed_ns);
+                    let delta = duration.as_nanos().min(u128::from(u64::MAX)) as u64;
+                    elapsed.saturating_add(delta)
+                });
+                FuzzSleep::new(deadline_ns)
+            }
+
+            fn sleep_until(deadline: Instant) -> Self::Sleep {
+                let deadline_ns = FUZZ_CLOCK.with(|slot| {
+                    if let Some(state) = slot.borrow().as_ref() {
+                        deadline
+                            .saturating_duration_since(state.base)
+                            .as_nanos()
+                            .min(u128::from(u64::MAX)) as u64
+                    } else {
+                        0
+                    }
+                });
+                FuzzSleep::new(deadline_ns)
+            }
+
+            fn block_on<F: Future>(_future: F) -> Result<F::Output, AioductError> {
+                Err(AioductError::Unsupported(
+                    "FuzzBandwidthRuntime does not support block_on".to_owned(),
+                ))
+            }
+        }
+
+        enum ScriptEvent {
+            Data(Bytes),
+            Trailers(HeaderMap),
+            PendingOnce,
+            Error,
+        }
+
+        struct FuzzScriptBody {
+            events: VecDeque<ScriptEvent>,
+            remaining_data: u64,
+            exact_hint: bool,
+            errored: bool,
+        }
+
+        impl Body for FuzzScriptBody {
+            type Data = Bytes;
+            type Error = AioductError;
+
+            fn poll_frame(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+                if self.errored {
+                    return Poll::Ready(None);
+                }
+                let Some(event) = self.events.pop_front() else {
+                    return Poll::Ready(None);
+                };
+                match event {
+                    ScriptEvent::Data(bytes) => {
+                        self.remaining_data =
+                            self.remaining_data.saturating_sub(bytes.len() as u64);
+                        Poll::Ready(Some(Ok(Frame::data(bytes))))
+                    }
+                    ScriptEvent::Trailers(map) => Poll::Ready(Some(Ok(Frame::trailers(map)))),
+                    ScriptEvent::PendingOnce => Poll::Pending,
+                    ScriptEvent::Error => {
+                        self.errored = true;
+                        Poll::Ready(Some(Err(AioductError::Timeout)))
+                    }
+                }
+            }
+
+            fn is_end_stream(&self) -> bool {
+                self.errored || self.events.is_empty()
+            }
+
+            fn size_hint(&self) -> SizeHint {
+                if self.exact_hint {
+                    SizeHint::with_exact(self.remaining_data)
+                } else {
+                    let mut hint = SizeHint::new();
+                    hint.set_lower(self.remaining_data / 2);
+                    hint
+                }
+            }
+        }
+
+        /// Drives `BandwidthBody` over an arbitrary sequence of data frames,
+        /// empty frames, trailer frames, pending polls, errors, competing bucket
+        /// consumers, and early drops under a deterministic virtual clock.
+        pub fn run_bandwidth_body_sequence(
+            bytes_per_sec: u64,
+            exact_hint: bool,
+            initial_drain: u64,
+            frames: &[FuzzBodyFrameSpec],
+            ops: &[FuzzBodyPollOp],
+        ) {
+            if bytes_per_sec == 0 {
+                return;
+            }
+            const MAX_TOTAL_BYTES: usize = 512;
+
+            let clock = ClockGuard::enter();
+            let mut events = VecDeque::new();
+            let mut expected_data = Vec::new();
+            let mut expected_trailers: Vec<HeaderMap> = Vec::new();
+            let mut expected_error = false;
+            let mut remaining_budget = MAX_TOTAL_BYTES;
+
+            for spec in frames.iter().take(24) {
+                match spec {
+                    FuzzBodyFrameSpec::Data(bytes) => {
+                        let take = bytes.len().min(remaining_budget);
+                        let slice = &bytes[..take];
+                        remaining_budget = remaining_budget.saturating_sub(take);
+                        if !expected_error {
+                            expected_data.extend_from_slice(slice);
+                        }
+                        events.push_back(ScriptEvent::Data(Bytes::copy_from_slice(slice)));
+                    }
+                    FuzzBodyFrameSpec::Trailers(pairs) => {
+                        let mut map = HeaderMap::new();
+                        for (k, v) in pairs.iter().take(4) {
+                            if let (Ok(name), Ok(val)) = (
+                                HeaderName::from_bytes(k.as_bytes()),
+                                HeaderValue::from_bytes(v.as_bytes()),
+                            ) {
+                                map.append(name, val);
+                            }
+                        }
+                        if !expected_error {
+                            expected_trailers.push(map.clone());
+                        }
+                        events.push_back(ScriptEvent::Trailers(map));
+                    }
+                    FuzzBodyFrameSpec::PendingOnce => {
+                        events.push_back(ScriptEvent::PendingOnce);
+                    }
+                    FuzzBodyFrameSpec::Error => {
+                        expected_error = true;
+                        events.push_back(ScriptEvent::Error);
+                        break;
+                    }
+                }
+            }
+
+            let total_data_before_error = expected_data.len() as u64;
+            let inner = FuzzScriptBody {
+                events,
+                remaining_data: total_data_before_error,
+                exact_hint,
+                errored: false,
+            };
+
+            let limiter = BandwidthLimiter::new(bytes_per_sec);
+            let mut body = Some(Box::pin(BandwidthBody::<
+                FuzzScriptBody,
+                FuzzBandwidthRuntime,
+            >::new(inner, limiter.clone())));
+            if initial_drain > 0 {
+                let _ = limiter.try_consume_on::<FuzzBandwidthRuntime>(initial_drain);
+            }
+
+            let mut cx = Context::from_waker(Waker::noop());
+            let mut collected_data = Vec::new();
+            let mut collected_trailers = Vec::new();
+            let mut saw_error = false;
+            let mut saw_eof = false;
+            let mut dropped_early = false;
+
+            let check_hint = |b: &BandwidthBody<FuzzScriptBody, FuzzBandwidthRuntime>,
+                              delivered: usize,
+                              errored: bool| {
+                let expected_rem = total_data_before_error.saturating_sub(delivered as u64);
+                let hint = b.size_hint();
+                if exact_hint && !errored {
+                    assert_eq!(
+                        hint.exact(),
+                        Some(expected_rem),
+                        "exact size_hint mismatch (delivered={delivered}, total={total_data_before_error})"
+                    );
+                } else if !errored {
+                    assert!(
+                        hint.lower() <= expected_rem,
+                        "lower size_hint ({}) exceeded remaining bytes ({expected_rem})",
+                        hint.lower()
+                    );
+                }
+                if expected_rem > 0 && !errored {
+                    assert!(
+                        !b.is_end_stream(),
+                        "is_end_stream() must be false while {expected_rem} data bytes remain"
+                    );
+                }
+            };
+
+            for &op in ops.iter().take(64) {
+                if saw_eof || saw_error || dropped_early {
+                    break;
+                }
+                match op {
+                    FuzzBodyPollOp::Poll => {
+                        if let Some(ref mut pinned) = body {
+                            check_hint(pinned.as_ref().get_ref(), collected_data.len(), saw_error);
+                            match pinned.as_mut().poll_frame(&mut cx) {
+                                Poll::Pending => {}
+                                Poll::Ready(Some(Ok(frame))) => match frame.into_data() {
+                                    Ok(chunk) => {
+                                        assert!(
+                                            (chunk.len() as u64) <= bytes_per_sec,
+                                            "emitted chunk ({}) exceeded bytes_per_sec ({bytes_per_sec})",
+                                            chunk.len()
+                                        );
+                                        collected_data.extend_from_slice(&chunk);
+                                    }
+                                    Err(frame) => {
+                                        if let Ok(trailers) = frame.into_trailers() {
+                                            collected_trailers.push(trailers);
+                                        }
+                                    }
+                                },
+                                Poll::Ready(Some(Err(_))) => {
+                                    saw_error = true;
+                                }
+                                Poll::Ready(None) => {
+                                    saw_eof = true;
+                                }
+                            }
+                        }
+                    }
+                    FuzzBodyPollOp::AdvanceNanos(delta) => {
+                        clock.advance(delta.min(2_000_000_000));
+                    }
+                    FuzzBodyPollOp::AdvanceToNextTimer => {
+                        let _ = clock.advance_to_next_timer();
+                    }
+                    FuzzBodyPollOp::CompetingConsume(n) => {
+                        let _ = limiter.try_consume_on::<FuzzBandwidthRuntime>(n);
+                    }
+                    FuzzBodyPollOp::DropEarly => {
+                        body = None;
+                        dropped_early = true;
+                        assert_eq!(
+                            clock.active_timers(),
+                            0,
+                            "early BandwidthBody drop leaked active timer(s)"
+                        );
+                    }
+                }
+            }
+
+            // Drain any remaining frames to completion to prove bounded progress
+            // and exact byte-for-byte data + trailer preservation.
+            if !dropped_early {
+                let mut steps = 0usize;
+                const MAX_DRAIN_STEPS: usize = 4096;
+                while !saw_eof && !saw_error {
+                    steps += 1;
+                    assert!(
+                        steps <= MAX_DRAIN_STEPS,
+                        "BandwidthBody failed to make bounded progress (rate={bytes_per_sec}, delivered={}/{total_data_before_error})",
+                        collected_data.len()
+                    );
+                    if let Some(ref mut pinned) = body {
+                        check_hint(pinned.as_ref().get_ref(), collected_data.len(), saw_error);
+                        match pinned.as_mut().poll_frame(&mut cx) {
+                            Poll::Pending => {
+                                if !clock.advance_to_next_timer() {
+                                    // Inner `PendingOnce` frame: next poll immediately yields.
+                                    clock.advance(1_000_000);
+                                }
+                            }
+                            Poll::Ready(Some(Ok(frame))) => match frame.into_data() {
+                                Ok(chunk) => {
+                                    assert!(
+                                        (chunk.len() as u64) <= bytes_per_sec,
+                                        "emitted chunk ({}) exceeded bytes_per_sec ({bytes_per_sec})",
+                                        chunk.len()
+                                    );
+                                    collected_data.extend_from_slice(&chunk);
+                                }
+                                Err(frame) => {
+                                    if let Ok(trailers) = frame.into_trailers() {
+                                        collected_trailers.push(trailers);
+                                    }
+                                }
+                            },
+                            Poll::Ready(Some(Err(_))) => {
+                                saw_error = true;
+                            }
+                            Poll::Ready(None) => {
+                                saw_eof = true;
+                            }
+                        }
+                    } else {
+                        break;
+                    }
+                }
+
+                assert_eq!(
+                    collected_data, expected_data,
+                    "BandwidthBody corrupted or lost data bytes"
+                );
+                assert_eq!(
+                    collected_trailers, expected_trailers,
+                    "BandwidthBody corrupted or reordered trailer frames"
+                );
+                assert_eq!(
+                    saw_error, expected_error,
+                    "BandwidthBody error propagation mismatch"
+                );
+                if saw_eof && let Some(ref pinned) = body {
+                    assert!(
+                        pinned.is_end_stream(),
+                        "is_end_stream() must be true at EOF"
+                    );
+                    if exact_hint {
+                        assert_eq!(pinned.size_hint().exact(), Some(0));
+                    }
+                }
+            }
+
+            // Also smoke-test pinning directly on the stack with a zero-length frame.
+            {
+                let empty_inner = FuzzScriptBody {
+                    events: VecDeque::from([ScriptEvent::Data(Bytes::new())]),
+                    remaining_data: 0,
+                    exact_hint: true,
+                    errored: false,
+                };
+                let mut empty_body =
+                    pin!(BandwidthBody::<FuzzScriptBody, FuzzBandwidthRuntime>::new(
+                        empty_inner,
+                        limiter,
+                    ));
+                let _ = empty_body.as_mut().poll_frame(&mut cx);
+            }
+
+            drop(body);
+            assert_eq!(
+                clock.active_timers(),
+                0,
+                "BandwidthBody leaked active timer(s) after drop"
+            );
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub use body_fuzz::{FuzzBodyFrameSpec, FuzzBodyPollOp, run_bandwidth_body_sequence};
 }
 
 #[cfg(test)]
@@ -341,6 +1017,34 @@ mod tests {
             advance(Duration::from_nanos(2));
             assert_eq!(bw.try_consume(10), 3);
             assert_eq!(bw.try_consume(10), 0);
+        });
+    }
+
+    #[test]
+    fn wait_duration_rounds_up_so_waiting_refills_needed_bytes() {
+        with_virtual_clock(|advance| {
+            // Non-dividing rate: 1 byte at 3 B/s requires ceil(1e9 / 3) = 333_333_334 ns.
+            // Floor division (333_333_333 ns) refills 0 bytes.
+            let bw_slow = BandwidthLimiter::new(3);
+            assert_eq!(bw_slow.try_consume(3), 3);
+            let wait_slow = bw_slow.wait_duration(1);
+            assert_eq!(wait_slow, Duration::from_nanos(333_333_334));
+            advance(wait_slow);
+            assert_eq!(bw_slow.try_consume(1), 1);
+
+            // Above 1 GB/s: a 1-byte deficit must still report >= 1 ns instead of ZERO.
+            let bw_fast = BandwidthLimiter::new(2_000_000_000);
+            assert_eq!(bw_fast.try_consume(2_000_000_000), 2_000_000_000);
+            let wait_fast = bw_fast.wait_duration(1);
+            assert_eq!(wait_fast, Duration::from_nanos(1));
+            advance(wait_fast);
+            assert_eq!(bw_fast.try_consume(1), 1);
+
+            // Extreme u64::MAX rate and u64::MAX deficit never overflow.
+            let bw_max = BandwidthLimiter::new(u64::MAX);
+            assert_eq!(bw_max.try_consume(u64::MAX), u64::MAX);
+            assert_eq!(bw_max.wait_duration(1), Duration::from_nanos(1));
+            assert_eq!(bw_max.wait_duration(u64::MAX), Duration::from_secs(1));
         });
     }
 

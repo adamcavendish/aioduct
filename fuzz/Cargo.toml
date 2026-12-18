@@ -361,3 +361,10 @@ path = "fuzz_targets/fuzz_chunk_download.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_bandwidth_and_h3_admission"
+path = "fuzz_targets/fuzz_bandwidth_and_h3_admission.rs"
+test = false
+doc = false
+bench = false

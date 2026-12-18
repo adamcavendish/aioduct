@@ -145,19 +145,7 @@ impl H3DispatchError {
 }
 
 fn is_recognized_h3_failure(code: u64) -> bool {
-    use h3::error::Code;
-
-    //= references/rfc/rfc9114.txt#section-8
-    //# Because new error codes can be defined without negotiation (see
-    //# Section 9), use of an error code in an unexpected context or receipt
-    //# of an unknown error code MUST be treated as equivalent to
-    //# H3_NO_ERROR.  However, closing a stream can have other effects
-    //# regardless of the error code; for example, see Section 4.1.
-    // These are the HTTP/3, QPACK and datagram error codes recognized by h3.
-    (Code::H3_GENERAL_PROTOCOL_ERROR.value()..=Code::H3_VERSION_FALLBACK.value()).contains(&code)
-        || (Code::QPACK_DECOMPRESSION_FAILED.value()..=Code::QPACK_DECODER_STREAM_ERROR.value())
-            .contains(&code)
-        || code == Code::H3_DATAGRAM_ERROR.value()
+    crate::h3_admission::is_recognized_h3_failure_code(code)
 }
 
 pub(super) fn is_h3_no_error_equivalent(cause: &h3::error::ConnectionError) -> bool {
@@ -176,94 +164,12 @@ pub(super) fn is_h3_no_error_equivalent(cause: &h3::error::ConnectionError) -> b
 }
 
 fn validate_h3_request(request: &Request<BoxBodySend>) -> Result<Option<u64>, AioductError> {
-    if request.method() == http::Method::CONNECT {
-        return Err(AioductError::Unsupported(
-            "HTTP/3 CONNECT is not supported".to_owned(),
-        ));
-    }
-
-    //= references/rfc/rfc9114.txt#section-3.1.2
-    //# Prior to making requests for an origin whose scheme is not "https",
-    //# the client MUST ensure the server is willing to serve that scheme.
-    if let Some(scheme) = request.uri().scheme()
-        && !scheme.as_str().eq_ignore_ascii_case("https")
-    {
-        return Err(AioductError::Unsupported(
-            "HTTP/3 requires an HTTPS origin".to_owned(),
-        ));
-    }
-
-    //= references/rfc/rfc9114.txt#section-4.3.1
-    //# This pseudo-header field MUST NOT be empty for "http" or "https"
-    //# URIs; "http" or "https" URIs that do not contain a path component
-    //# MUST include a value of / (ASCII 0x2f).  An OPTIONS request that
-    //# does not include a path component includes the value * (ASCII
-    //# 0x2a) for the :path pseudo-header field; see Section 7.1 of
-    //# [HTTP].
-    if request.uri().path() == "*" && request.method() != http::Method::OPTIONS {
-        return Err(AioductError::InvalidUrl(
-            "HTTP/3 asterisk-form :path is valid only for OPTIONS".to_owned(),
-        ));
-    }
-
-    //= references/rfc/rfc9114.txt#section-4.3.1
-    //# The authority MUST NOT include the
-    //# deprecated userinfo subcomponent for URIs of scheme "http" or
-    //# "https".
-    //
-    //= references/rfc/rfc9114.txt#section-4.3.1
-    //# If the :scheme pseudo-header field identifies a scheme that has a
-    //# mandatory authority component (including "http" and "https"), the
-    //# request MUST contain either an :authority pseudo-header field or a
-    //# Host header field.  If these fields are present, they MUST NOT be
-    //# empty.  If both fields are present, they MUST contain the same value.
-    let mut hosts = request.headers().get_all(http::header::HOST).iter();
-    match (request.uri().authority(), hosts.next()) {
-        (None, None) => {
-            return Err(AioductError::InvalidHeader(
-                "HTTP/3 request requires an authority or Host field".to_owned(),
-            ));
-        }
-        (Some(authority), _) if authority.as_str().contains('@') => {
-            return Err(AioductError::InvalidUrl(
-                "HTTP/3 :authority must not contain userinfo".to_owned(),
-            ));
-        }
-        (_, Some(host)) if host.is_empty() || hosts.next().is_some() => {
-            return Err(AioductError::InvalidHeader(
-                "HTTP/3 Host must be a single nonempty field".to_owned(),
-            ));
-        }
-        (None, Some(host)) if host.as_bytes().contains(&b'@') => {
-            return Err(AioductError::InvalidUrl(
-                "HTTP/3 :authority must not contain userinfo".to_owned(),
-            ));
-        }
-        (Some(authority), Some(host)) if authority.as_str().as_bytes() != host.as_bytes() => {
-            return Err(AioductError::InvalidHeader(
-                "HTTP/3 authority and Host field disagree".to_owned(),
-            ));
-        }
-        _ => {}
-    }
-
-    crate::h2_h3_field_policy::H2H3FieldPolicy::new(
-        crate::h2_h3_field_policy::FieldProtocol::Http3,
-        crate::h2_h3_field_policy::FieldDirection::Request,
+    crate::h3_admission::validate_h3_request_head(
+        request.method(),
+        request.uri(),
+        request.headers(),
+        http_body::Body::size_hint(request.body()).exact(),
     )
-    .validate_headers(request.headers())?;
-
-    let expected_length =
-        crate::message_framing::parse_content_length(request.headers(), "HTTP/3 request")?;
-    if let Some(expected) = expected_length
-        && let Some(exact) = http_body::Body::size_hint(request.body()).exact()
-        && exact != expected
-    {
-        return Err(AioductError::InvalidHeader(format!(
-            "HTTP/3 request body length {exact} does not match Content-Length {expected}"
-        )));
-    }
-    Ok(expected_length)
 }
 
 impl std::fmt::Display for H3DispatchError {
@@ -1257,5 +1163,31 @@ mod tests {
             );
         }
         assert!(!is_h3_no_error_equivalent(&ConnectionError::Timeout));
+    }
+
+    #[test]
+    fn h3_admission_error_code_constants_match_upstream_h3_codes() {
+        use h3::error::Code;
+
+        assert_eq!(
+            crate::h3_admission::H3_GENERAL_PROTOCOL_ERROR_CODE,
+            Code::H3_GENERAL_PROTOCOL_ERROR.value()
+        );
+        assert_eq!(
+            crate::h3_admission::H3_VERSION_FALLBACK_CODE,
+            Code::H3_VERSION_FALLBACK.value()
+        );
+        assert_eq!(
+            crate::h3_admission::QPACK_DECOMPRESSION_FAILED_CODE,
+            Code::QPACK_DECOMPRESSION_FAILED.value()
+        );
+        assert_eq!(
+            crate::h3_admission::QPACK_DECODER_STREAM_ERROR_CODE,
+            Code::QPACK_DECODER_STREAM_ERROR.value()
+        );
+        assert_eq!(
+            crate::h3_admission::H3_DATAGRAM_ERROR_CODE,
+            Code::H3_DATAGRAM_ERROR.value()
+        );
     }
 }
