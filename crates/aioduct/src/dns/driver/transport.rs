@@ -569,7 +569,13 @@ impl FramedDnsQuery {
         &self.0
     }
 
-    #[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
+    #[cfg(any(
+        feature = "tokio",
+        feature = "smol",
+        feature = "compio",
+        test,
+        feature = "__fuzz"
+    ))]
     pub(super) fn into_bytes(self) -> Vec<u8> {
         self.0
     }
