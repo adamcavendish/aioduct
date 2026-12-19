@@ -187,13 +187,19 @@ impl Http3Config {
 
     pub(crate) fn apply(&self, transport: &mut quinn::TransportConfig) -> Result<(), AioductError> {
         if let Some(bytes) = self.stream_receive_window {
-            let value = quinn::VarInt::try_from(bytes)
-                .map_err(|error| AioductError::Other(Box::new(error)))?;
+            let value = quinn::VarInt::try_from(bytes).map_err(|error| {
+                AioductError::Unsupported(format!(
+                    "HTTP/3 stream_receive_window exceeds QUIC VarInt range: {error}"
+                ))
+            })?;
             transport.stream_receive_window(value);
         }
         if let Some(bytes) = self.receive_window {
-            let value = quinn::VarInt::try_from(bytes)
-                .map_err(|error| AioductError::Other(Box::new(error)))?;
+            let value = quinn::VarInt::try_from(bytes).map_err(|error| {
+                AioductError::Unsupported(format!(
+                    "HTTP/3 receive_window exceeds QUIC VarInt range: {error}"
+                ))
+            })?;
             transport.receive_window(value);
         }
         if let Some(bytes) = self.send_window {
@@ -210,8 +216,11 @@ impl Http3Config {
         if let Some(timeout) = self.max_idle_timeout {
             let idle = timeout
                 .map(|duration| {
-                    quinn::IdleTimeout::try_from(duration)
-                        .map_err(|error| AioductError::Other(Box::new(error)))
+                    quinn::IdleTimeout::try_from(duration).map_err(|error| {
+                        AioductError::Unsupported(format!(
+                            "HTTP/3 max_idle_timeout exceeds QUIC VarInt range: {error}"
+                        ))
+                    })
                 })
                 .transpose()?;
             transport.max_idle_timeout(idle);

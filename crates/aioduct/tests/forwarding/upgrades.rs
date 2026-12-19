@@ -431,7 +431,7 @@ async fn forward_rejects_unsolicited_incomplete_and_mismatched_h1_switches() {
         assert!(
             matches!(
                 error,
-                aioduct::AioductError::InvalidHeader(_) | aioduct::AioductError::Hyper(_)
+                aioduct::AioductError::InvalidHeader(_) | aioduct::AioductError::HttpProtocol(_)
             ),
             "unexpected error for {response_headers:?}: {error}"
         );

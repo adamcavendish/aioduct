@@ -4,10 +4,10 @@ use std::sync::Arc;
 use http::Uri;
 use http::header::PROXY_AUTHORIZATION;
 
-use crate::error::{AioductError, BuilderError};
+use crate::error::AioductError;
 use crate::proxy_credential::CredentialResolver;
 
-use super::{NoProxy, ProxyAuth, ProxyConfig};
+use super::{NoProxy, ProxyAuth, ProxyConfig, ProxyError};
 
 /// Proxy settings with separate HTTP/HTTPS proxies and bypass rules.
 #[derive(Clone, Default)]
@@ -17,8 +17,8 @@ pub struct ProxySettings {
     pub(crate) no_proxy: NoProxy,
     pub(crate) custom: Option<Arc<dyn CustomProxy>>,
     pub(crate) credential_resolver: Option<Arc<dyn CredentialResolver>>,
-    http_proxy_error: Option<BuilderError>,
-    https_proxy_error: Option<BuilderError>,
+    http_proxy_error: Option<ProxyError>,
+    https_proxy_error: Option<ProxyError>,
 }
 
 impl std::fmt::Debug for ProxySettings {
@@ -147,7 +147,7 @@ impl ProxySettings {
             self.http_proxy_error.as_ref()
         };
         if let Some(error) = error.cloned() {
-            return Err(error.into_error());
+            return Err(error.into());
         }
         Ok(())
     }
@@ -222,8 +222,8 @@ fn credential_resolver_key(proxy: &ProxyConfig) -> Option<String> {
 }
 
 fn capture_env_proxy(
-    result: Result<Option<ProxyConfig>, BuilderError>,
-) -> (Option<ProxyConfig>, Option<BuilderError>) {
+    result: Result<Option<ProxyConfig>, ProxyError>,
+) -> (Option<ProxyConfig>, Option<ProxyError>) {
     match result {
         Ok(proxy) => (proxy, None),
         Err(error) => (None, Some(error)),
@@ -237,24 +237,26 @@ fn uses_https_proxy(uri: &Uri) -> bool {
 
 pub(super) fn env_proxy(
     read: impl Fn(&str) -> Result<String, std::env::VarError>,
-    upper: &str,
-    lower: &str,
-) -> Result<Option<ProxyConfig>, BuilderError> {
+    upper: &'static str,
+    lower: &'static str,
+) -> Result<Option<ProxyConfig>, ProxyError> {
     let (name, value) = match read(upper) {
         Ok(value) => (upper, value),
         Err(std::env::VarError::NotPresent) => match read(lower) {
             Ok(value) => (lower, value),
             Err(std::env::VarError::NotPresent) => return Ok(None),
             Err(std::env::VarError::NotUnicode(_)) => {
-                return Err(BuilderError::invalid_url(format!(
-                    "proxy environment variable {lower} is not valid Unicode"
-                )));
+                return Err(ProxyError::InvalidEnvironmentVariable {
+                    name: lower,
+                    message: "value is not valid Unicode".to_owned(),
+                });
             }
         },
         Err(std::env::VarError::NotUnicode(_)) => {
-            return Err(BuilderError::invalid_url(format!(
-                "proxy environment variable {upper} is not valid Unicode"
-            )));
+            return Err(ProxyError::InvalidEnvironmentVariable {
+                name: upper,
+                message: "value is not valid Unicode".to_owned(),
+            });
         }
     };
     if value.is_empty() {
@@ -262,14 +264,9 @@ pub(super) fn env_proxy(
     }
     ProxyConfig::try_detect_from_url(&value)
         .map(Some)
-        .map_err(|error| {
-            let detail = match error {
-                AioductError::InvalidUrl(message) => message,
-                error => error.to_string(),
-            };
-            BuilderError::invalid_url(format!(
-                "invalid proxy environment variable {name}: {detail}"
-            ))
+        .map_err(|error| ProxyError::InvalidEnvironmentVariable {
+            name,
+            message: error.to_string(),
         })
 }
 

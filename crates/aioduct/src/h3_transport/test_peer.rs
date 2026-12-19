@@ -6,7 +6,8 @@ use std::time::Duration;
 use aioduct_test_server::tls::TlsCert;
 use bytes::Bytes;
 
-use super::driver::DriverExit;
+use super::driver::DriverTermination;
+use super::error::from_driver_termination;
 use crate::AioductError;
 
 fn localhost_cert() -> &'static TlsCert {
@@ -15,8 +16,9 @@ fn localhost_cert() -> &'static TlsCert {
 }
 
 pub(crate) fn udp_endpoint_loss() -> AioductError {
-    let exit = DriverExit::Io(Arc::new(ErrorKind::HostUnreachable.into()));
-    AioductError::Other(Box::new(Arc::new(DriverExit::EndpointLost(Arc::new(exit)))))
+    let exit = DriverTermination::Io(Arc::new(ErrorKind::HostUnreachable.into()));
+    let lost = DriverTermination::EndpointLost(Arc::new(exit));
+    AioductError::HttpProtocol(from_driver_termination(&lost))
 }
 
 pub(crate) fn endpoint(

@@ -1,11 +1,19 @@
 use std::pin::Pin;
 
-use crate::error::AioductError;
-use crate::proxy::ProxyConfig;
+use http::StatusCode;
+
+use crate::error::{AioductError, classify_proxy_handshake_io_error};
+use crate::proxy::{ProxyConfig, ProxyConnectResponseKind, ProxyError};
 
 const MAX_CONNECT_RESPONSE_HEAD: usize = 8192;
 const MAX_CONNECT_RESPONSE_HEADERS: usize = 64;
 const MAX_CONNECT_INFORMATIONAL_RESPONSES: usize = 16;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParsedConnectResponse {
+    pub(crate) status: StatusCode,
+    pub(crate) proxy_authenticate: Vec<String>,
+}
 
 /// Perform an HTTP CONNECT handshake through `stream` to `target`.
 ///
@@ -23,6 +31,8 @@ pub(crate) async fn do_connect_handshake<S>(
 where
     S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
 {
+    let protocol = proxy.scheme.protocol();
+
     //= references/rfc/rfc9110.txt#section-9.3.6
     //# CONNECT uses a special form of request target, unique to this method,
     //# consisting of only the host and port number of the tunnel
@@ -35,12 +45,11 @@ where
         connect_msg.push_str(&format!("Proxy-Authorization: {auth_value}\r\n"));
     }
     for (name, value) in &proxy.connect_headers {
-        let value_str = value.to_str().map_err(|e| {
-            AioductError::InvalidHeader(format!(
-                "proxy CONNECT header `{}` is not valid HTTP/1 text: {e}",
-                name.as_str()
-            ))
-        })?;
+        let value_str = value
+            .to_str()
+            .map_err(|_| ProxyError::NonTextualConnectHeader {
+                header: Some(name.as_str().to_owned()),
+            })?;
         connect_msg.push_str(&format!("{}: {value_str}\r\n", name.as_str()));
     }
     connect_msg.push_str("\r\n");
@@ -50,12 +59,15 @@ where
     while written < buf.len() {
         let n = std::future::poll_fn(|cx| Pin::new(&mut stream).poll_write(cx, &buf[written..]))
             .await
-            .map_err(AioductError::from)?;
+            .map_err(|error| classify_proxy_handshake_io_error(protocol, error))?;
         if n == 0 {
-            return Err(AioductError::Io(std::io::Error::new(
-                std::io::ErrorKind::WriteZero,
-                "proxy closed connection during CONNECT handshake",
-            )));
+            return Err(ProxyError::Io {
+                protocol,
+                kind: std::io::ErrorKind::WriteZero,
+                os_code: None,
+                message: "proxy closed connection during CONNECT handshake".to_owned(),
+            }
+            .into());
         }
         written += n;
     }
@@ -65,7 +77,7 @@ where
     // start reading the CONNECT response.
     std::future::poll_fn(|cx| Pin::new(&mut stream).poll_flush(cx))
         .await
-        .map_err(AioductError::from)?;
+        .map_err(|error| classify_proxy_handshake_io_error(protocol, error))?;
 
     let mut informational_responses = 0;
     loop {
@@ -75,25 +87,32 @@ where
             let mut read_buf = hyper::rt::ReadBuf::new(&mut one);
             std::future::poll_fn(|cx| Pin::new(&mut stream).poll_read(cx, read_buf.unfilled()))
                 .await
-                .map_err(AioductError::from)?;
+                .map_err(|error| classify_proxy_handshake_io_error(protocol, error))?;
 
             if read_buf.filled().is_empty() {
-                return Err(AioductError::Io(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "proxy closed connection during CONNECT handshake",
-                )));
+                return Err(ProxyError::Io {
+                    protocol,
+                    kind: std::io::ErrorKind::UnexpectedEof,
+                    os_code: None,
+                    message: "proxy closed connection during CONNECT handshake".to_owned(),
+                }
+                .into());
             }
             let prev = resp_buf.last().copied();
             let byte = one[0];
             if (byte == b'\n' && prev != Some(b'\r')) || (prev == Some(b'\r') && byte != b'\n') {
-                return Err(AioductError::Other(
-                    "malformed CONNECT response: lines must use CRLF framing".into(),
-                ));
+                return Err(ProxyError::ConnectResponse(
+                    ProxyConnectResponseKind::NonCrlfLineEnding,
+                )
+                .into());
             }
             resp_buf.push(byte);
 
             if resp_buf.len() > MAX_CONNECT_RESPONSE_HEAD {
-                return Err(AioductError::Other("CONNECT response too large".into()));
+                return Err(ProxyError::ConnectResponse(
+                    ProxyConnectResponseKind::ResponseTooLarge,
+                )
+                .into());
             }
 
             if resp_buf.len() >= 4 && resp_buf[resp_buf.len() - 4..] == *b"\r\n\r\n" {
@@ -101,19 +120,21 @@ where
             }
         }
 
-        let status_code = parse_connect_response(&resp_buf)?;
-        if status_code == 101 {
-            return Err(AioductError::Other(
-                "CONNECT proxy switched protocols with status 101 before establishing a tunnel"
-                    .into(),
-            ));
+        let parsed = parse_connect_response_details(&resp_buf)?;
+        let status_code = parsed.status.as_u16();
+        if parsed.status == StatusCode::SWITCHING_PROTOCOLS {
+            return Err(ProxyError::ConnectResponse(
+                ProxyConnectResponseKind::UnexpectedSwitchingProtocols,
+            )
+            .into());
         }
         if (100..=199).contains(&status_code) {
             informational_responses += 1;
             if informational_responses > MAX_CONNECT_INFORMATIONAL_RESPONSES {
-                return Err(AioductError::Other(
-                    "too many informational CONNECT responses".into(),
-                ));
+                return Err(ProxyError::ConnectResponse(
+                    ProxyConnectResponseKind::TooManyInformationalResponses,
+                )
+                .into());
             }
             continue;
         }
@@ -131,29 +152,31 @@ where
         //# ignore any Content-Length or Transfer-Encoding header fields received
         //# in a successful response to CONNECT.
         if !(200..=299).contains(&status_code) {
-            return Err(AioductError::Other(
-                format!("CONNECT tunnel failed with status {status_code}").into(),
-            ));
+            return Err(ProxyError::ConnectRejected {
+                status: parsed.status,
+                proxy_authenticate: parsed.proxy_authenticate,
+            }
+            .into());
         }
         return Ok(stream);
     }
 }
 
-pub(crate) fn parse_connect_response(response_head: &[u8]) -> Result<u16, AioductError> {
+pub(crate) fn parse_connect_response_details(
+    response_head: &[u8],
+) -> Result<ParsedConnectResponse, ProxyError> {
     //= references/rfc/rfc9112.txt#section-2.2
     //# A sender MUST NOT generate a bare CR (a CR character not immediately
     //# followed by LF) within any protocol elements other than the content.
     //# A recipient of such a bare CR MUST consider that element to be
     //# invalid or replace each bare CR with SP before processing the element
     //# or forwarding the message.
-    if !response_head.ends_with(b"\r\n\r\n")
-        || response_head.iter().enumerate().any(|(index, byte)| {
-            (*byte == b'\n' && (index == 0 || response_head[index - 1] != b'\r'))
-                || (*byte == b'\r' && response_head.get(index + 1).copied() != Some(b'\n'))
-        })
-    {
-        return Err(AioductError::Other(
-            "malformed CONNECT response: lines must use CRLF framing".into(),
+    if response_head.iter().enumerate().any(|(index, byte)| {
+        (*byte == b'\n' && (index == 0 || response_head[index - 1] != b'\r'))
+            || (*byte == b'\r' && response_head.get(index + 1).copied() != Some(b'\n'))
+    }) {
+        return Err(ProxyError::ConnectResponse(
+            ProxyConnectResponseKind::NonCrlfLineEnding,
         ));
     }
 
@@ -164,14 +187,31 @@ pub(crate) fn parse_connect_response(response_head: &[u8]) -> Result<u16, Aioduc
     //# status code.
     //#
     //#   status-line = HTTP-version SP status-code SP [ reason-phrase ]
-    // Reject leading CRLF, leading whitespace, or any non-HTTP/1.x prefix
-    // before invoking `httparse`: `httparse::Response::parse` calls
+    // Reject leading CRLF, leading whitespace, or non-HTTP/1.x status-line
+    // prefixes before invoking `httparse`: `httparse::Response::parse` calls
     // `skip_empty_lines`, which RFC 9112 §2.2 permits only for servers reading
     // a request-line, never for clients reading a response status-line.
     if !(response_head.starts_with(b"HTTP/1.0 ") || response_head.starts_with(b"HTTP/1.1 ")) {
-        return Err(AioductError::Other(
-            "malformed CONNECT response: status-line must start with HTTP/1.0 or HTTP/1.1 followed by SP"
-                .into(),
+        if response_head.len() >= 9
+            && response_head.starts_with(b"HTTP/")
+            && response_head[5].is_ascii_digit()
+            && response_head[6] == b'.'
+            && response_head[7].is_ascii_digit()
+            && response_head[8] == b' '
+        {
+            return Err(ProxyError::ConnectResponse(
+                ProxyConnectResponseKind::UnsupportedHttpVersion,
+            ));
+        }
+        if !response_head.contains(&b'\r')
+            && (b"HTTP/1.0 ".starts_with(response_head) || b"HTTP/1.1 ".starts_with(response_head))
+        {
+            return Err(ProxyError::ConnectResponse(
+                ProxyConnectResponseKind::IncompleteResponse,
+            ));
+        }
+        return Err(ProxyError::ConnectResponse(
+            ProxyConnectResponseKind::InvalidStatusLine,
         ));
     }
 
@@ -185,30 +225,66 @@ pub(crate) fn parse_connect_response(response_head: &[u8]) -> Result<u16, Aioduc
     let mut headers = [httparse::EMPTY_HEADER; MAX_CONNECT_RESPONSE_HEADERS];
     let mut response = httparse::Response::new(&mut headers);
     let parsed = response.parse(response_head).map_err(|error| {
-        AioductError::Other(format!("malformed CONNECT response: {error}").into())
+        let kind = match error {
+            httparse::Error::TooManyHeaders => ProxyConnectResponseKind::TooManyHeaders,
+            httparse::Error::Version => ProxyConnectResponseKind::UnsupportedHttpVersion,
+            httparse::Error::Status => ProxyConnectResponseKind::InvalidStatusLine,
+            _ => ProxyConnectResponseKind::MalformedHeaders,
+        };
+        ProxyError::ConnectResponse(kind)
     })?;
 
     match parsed {
         httparse::Status::Complete(length) if length == response_head.len() => {}
         httparse::Status::Complete(_) => {
-            return Err(AioductError::Other(
-                "malformed CONNECT response: bytes follow the header section".into(),
+            return Err(ProxyError::ConnectResponse(
+                ProxyConnectResponseKind::TrailingBytes,
             ));
         }
         httparse::Status::Partial => {
-            return Err(AioductError::Other("incomplete CONNECT response".into()));
+            return Err(ProxyError::ConnectResponse(
+                ProxyConnectResponseKind::IncompleteResponse,
+            ));
         }
     }
 
     if !matches!(response.version, Some(0 | 1)) {
-        return Err(AioductError::Other(
-            "CONNECT proxy must respond with HTTP/1.0 or HTTP/1.1".into(),
+        return Err(ProxyError::ConnectResponse(
+            ProxyConnectResponseKind::UnsupportedHttpVersion,
         ));
     }
 
-    response
-        .code
-        .ok_or_else(|| AioductError::Other("CONNECT response is missing a status code".into()))
+    let raw_code = response.code.ok_or(ProxyError::ConnectResponse(
+        ProxyConnectResponseKind::InvalidStatusLine,
+    ))?;
+    let status = StatusCode::from_u16(raw_code)
+        .map_err(|_| ProxyError::ConnectResponse(ProxyConnectResponseKind::InvalidStatusLine))?;
+
+    let mut proxy_authenticate = Vec::new();
+    if status == StatusCode::PROXY_AUTHENTICATION_REQUIRED {
+        for header in response.headers.iter() {
+            if header.name.eq_ignore_ascii_case("proxy-authenticate")
+                && let Ok(value) = std::str::from_utf8(header.value)
+            {
+                let trimmed = value.trim_matches([' ', '\t']);
+                if !trimmed.is_empty() {
+                    proxy_authenticate.push(trimmed.to_owned());
+                }
+            }
+        }
+    }
+
+    Ok(ParsedConnectResponse {
+        status,
+        proxy_authenticate,
+    })
+}
+
+#[cfg(any(test, feature = "__fuzz"))]
+pub(crate) fn parse_connect_response(response_head: &[u8]) -> Result<u16, AioductError> {
+    parse_connect_response_details(response_head)
+        .map(|parsed| parsed.status.as_u16())
+        .map_err(AioductError::from)
 }
 
 #[cfg(feature = "__fuzz")]

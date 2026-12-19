@@ -744,7 +744,8 @@ fn test_compio_forward_local_rejects_h2_head_and_205_payloads_before_handoff() {
             assert!(
                 matches!(
                     error,
-                    aioduct::AioductError::Hyper(_) | aioduct::AioductError::InvalidHeader(_)
+                    aioduct::AioductError::HttpProtocol(_)
+                        | aioduct::AioductError::InvalidHeader(_)
                 ),
                 "unexpected Local {method} {status} error: {error}"
             );

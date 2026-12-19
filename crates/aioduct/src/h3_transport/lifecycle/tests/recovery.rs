@@ -3,12 +3,12 @@ use std::sync::atomic::AtomicUsize;
 use futures_util::StreamExt as _;
 
 use super::*;
-use crate::h3_transport::driver::DriverExit;
-use crate::h3_transport::lifecycle::connection_error_source;
+use crate::h3_transport::driver::DriverTermination;
 use crate::h3_transport::test_peer::accept_sse;
 use crate::h3_transport::{
-    H3ReplayEvidence, connection_is_unusable, is_endpoint_failure, replay_evidence,
+    H3ReplayEvidence, H3SendOutcome, connection_is_unusable, is_endpoint_failure, replay_evidence,
 };
+use crate::{HttpProtocolError, HttpProtocolVersion, QuicCloseKind};
 
 mod cancel;
 mod deadline;
@@ -101,25 +101,30 @@ async fn oversized_request<R: RuntimePoll>(runtime: Arc<dyn quinn::Runtime>) {
         "x-large",
         http::HeaderValue::from_str(&"a".repeat(2048)).unwrap(),
     );
-    let (back, original) = oneshot::channel();
-    let error = within::<R, _>(crate::h3_transport::send_request::<R, _>(
+    let outcome = within::<R, _>(crate::h3_transport::send_request_pooled::<R, _>(
         sender,
         req,
         uri.clone(),
         None,
         None,
-        Some(back),
         || panic!("oversized HEADERS were sent"),
     ))
     .await
-    .unwrap_err();
+    .err()
+    .unwrap();
+    let H3SendOutcome::Failed(error) = outcome else {
+        panic!("oversized HEADERS must not recover the one-shot body");
+    };
     assert!(
-        matches!(error.root_cause().downcast_ref(), Some(
-        h3::error::StreamError::HeaderTooBig { actual_size, max_size: 1024, .. }
-    ) if *actual_size > 1024),
+        matches!(
+            error.http_protocol(),
+            Some(HttpProtocolError::HeaderTooLarge {
+                version: Some(HttpProtocolVersion::Http3),
+                message,
+            }) if message.contains("1024")
+        ),
         "{error:?}"
     );
-    assert!(original.await.is_err());
     assert_eq!(polls.load(Ordering::SeqCst), 0);
     assert_eq!(sender.request_streams.active(), 0);
     assert!(!connection_is_unusable(&error));
@@ -178,22 +183,22 @@ async fn goaway<R: RuntimePoll>(runtime: Arc<dyn quinn::Runtime>, open_credit: u
     for _ in 0..3 {
         let polls = Arc::new(AtomicUsize::new(0));
         let identity = Arc::new(());
-        let (back, original) = oneshot::channel();
-        let opening = crate::h3_transport::send_request::<R, _>(
+        let opening = crate::h3_transport::send_request_pooled::<R, _>(
             sender,
             request(&uri, identity.clone(), polls.clone()),
             uri.clone(),
             None,
             None,
-            Some(back),
             || panic!("no HEADERS sent"),
         );
         let uri = uri.clone();
         openings.push(async move {
-            let error = opening.await.unwrap_err();
+            let H3SendOutcome::Recovered { error, request } = opening.await.err().unwrap() else {
+                panic!("GOAWAY before first byte must recover the exact request");
+            };
             assert!(connection_is_unusable(&error));
             assert!(!is_endpoint_failure(&error));
-            assert_original(*original.await.unwrap(), &uri, &identity, &polls).await;
+            assert_original(*request, &uri, &identity, &polls).await;
         });
     }
     assert!(futures_util::poll!(openings.next()).is_pending());
@@ -204,20 +209,23 @@ async fn goaway<R: RuntimePoll>(runtime: Arc<dyn quinn::Runtime>, open_credit: u
     // A send starting after the driver has processed GOAWAY takes h3's
     // method-scoped early return and likewise preserves the exact request.
     let polls = Arc::new(AtomicUsize::new(0));
-    let (back, original) = oneshot::channel();
-    let error = crate::h3_transport::send_request::<R, _>(
-        sender,
-        request(&uri, identity.clone(), polls.clone()),
-        uri.clone(),
-        None,
-        None,
-        Some(back),
-        || panic!("late HEADERS"),
-    )
-    .await
-    .unwrap_err();
+    let H3SendOutcome::Recovered { error, request } =
+        crate::h3_transport::send_request_pooled::<R, _>(
+            sender,
+            request(&uri, identity.clone(), polls.clone()),
+            uri.clone(),
+            None,
+            None,
+            || panic!("late HEADERS"),
+        )
+        .await
+        .err()
+        .unwrap()
+    else {
+        panic!("late GOAWAY send must recover the exact request");
+    };
     assert!(connection_is_unusable(&error));
-    assert_original(*original.await.unwrap(), &uri, &identity, &polls).await;
+    assert_original(*request, &uri, &identity, &polls).await;
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -247,29 +255,25 @@ async fn partial_headers<R: RuntimePoll>(runtime: Arc<dyn quinn::Runtime>, end: 
     let b_identity = Arc::new(());
     let a_polls = Arc::new(AtomicUsize::new(0));
     let b_polls = Arc::new(AtomicUsize::new(0));
-    let (back_a, a) = oneshot::channel();
-    let (back_b, b) = oneshot::channel();
     let mut large = request(&uri, a_identity.clone(), a_polls.clone());
     large.headers_mut().insert(
         "x-large",
         http::HeaderValue::from_str(&"q".repeat(32768)).unwrap(),
     );
-    let mut opening_a = Box::pin(crate::h3_transport::send_request::<R, _>(
+    let mut opening_a = Box::pin(crate::h3_transport::send_request_pooled::<R, _>(
         sender,
         large,
         uri.clone(),
         None,
         None,
-        Some(back_a),
         || panic!("incomplete HEADERS"),
     ));
-    let mut opening_b = Box::pin(crate::h3_transport::send_request::<R, _>(
+    let mut opening_b = Box::pin(crate::h3_transport::send_request_pooled::<R, _>(
         sender,
         request(&unsent_uri, b_identity.clone(), b_polls.clone()),
         unsent_uri.clone(),
         None,
         None,
-        Some(back_b),
         || panic!("B not sent"),
     ));
     assert!(futures_util::poll!(&mut opening_a).is_pending());
@@ -285,28 +289,31 @@ async fn partial_headers<R: RuntimePoll>(runtime: Arc<dyn quinn::Runtime>, end: 
         let code = quinn::VarInt::from_u64(stream_error.value()).unwrap();
         recv.stop(code).unwrap();
         send.reset(code).unwrap();
-        let error = within::<R, _>(opening_a).await.unwrap_err();
-        assert!(!connection_is_unusable(&error));
-        assert!(!is_endpoint_failure(&error));
+        let outcome = within::<R, _>(opening_a).await.err().unwrap();
         if stream_error == rejected {
+            let H3SendOutcome::Recovered { error, request } = outcome else {
+                panic!("H3_REQUEST_REJECTED must recover the exact request");
+            };
+            assert!(!connection_is_unusable(&error));
+            assert!(!is_endpoint_failure(&error));
             assert_eq!(
                 replay_evidence(&error),
                 Some(H3ReplayEvidence::ProvenUnprocessed)
             );
-            assert_original(*a.await.unwrap(), &uri, &a_identity, &a_polls).await;
+            assert_original(*request, &uri, &a_identity, &a_polls).await;
         } else {
+            let H3SendOutcome::Failed(error) = outcome else {
+                panic!("version fallback cannot return this one-shot POST");
+            };
+            assert!(!connection_is_unusable(&error));
+            assert!(!is_endpoint_failure(&error));
             assert_eq!(
                 replay_evidence(&error),
                 Some(H3ReplayEvidence::VersionFallback)
             );
-            assert!(
-                a.await.is_err(),
-                "version fallback cannot return this one-shot POST"
-            );
             assert_eq!(a_polls.load(Ordering::SeqCst), 0);
         }
         drop(opening_b);
-        assert!(b.await.is_err());
         assert_eq!(b_polls.load(Ordering::SeqCst), 0);
     } else {
         let code = quinn::VarInt::from_u64(rejected.value()).unwrap();
@@ -319,57 +326,74 @@ async fn partial_headers<R: RuntimePoll>(runtime: Arc<dyn quinn::Runtime>, end: 
         } else {
             peer.close(code, b"connection-wide");
         }
-        let (a_error, b_error) =
+        let (a_outcome, b_outcome) =
             within::<R, _>(futures_util::future::join(opening_a, opening_b)).await;
-        let errors = [a_error.unwrap_err(), b_error.unwrap_err()];
+        let H3SendOutcome::Failed(a_error) = a_outcome.err().unwrap() else {
+            panic!("one accepted HEADERS byte forbids zero-write recovery");
+        };
+        let H3SendOutcome::Recovered {
+            error: b_error,
+            request: b_request,
+        } = b_outcome.err().unwrap()
+        else {
+            panic!("unsent B must recover its exact request");
+        };
+        let errors = [a_error, b_error];
         for error in &errors {
             assert!(connection_is_unusable(error));
             assert!(is_endpoint_failure(error));
             assert_eq!(replay_evidence(error), Some(H3ReplayEvidence::Ambiguous));
         }
-        assert!(
-            a.await.is_err(),
-            "one accepted HEADERS byte forbids zero-write recovery"
-        );
-        assert_original(*b.await.unwrap(), &unsent_uri, &b_identity, &b_polls).await;
+        assert_original(*b_request, &unsent_uri, &b_identity, &b_polls).await;
         assert_eq!(a_polls.load(Ordering::SeqCst), 0);
         within::<R, _>(lifecycle.tasks.drained()).await;
         assert!(!pooled.is_ready());
         let outcome = within::<R, _>(lifecycle.quinn.terminated()).await;
-        let DriverExit::Finished(Some(exit)) = &*outcome else {
+        let DriverTermination::Finished(Some(exit)) = &*outcome else {
             panic!("unexpected driver outcome: {outcome:?}");
         };
         let cause = lifecycle.cause().unwrap();
-        let roots = [
-            errors[0].root_cause(),
-            errors[1].root_cause(),
-            connection_error_source(&cause),
+        let protocols = [
+            errors[0].http_protocol().unwrap(),
+            errors[1].http_protocol().unwrap(),
+            &cause,
         ];
         match (end, exit) {
             (OpeningEnd::IdleTimeout, quinn::ConnectionError::TimedOut) => {
-                for root in roots {
+                for proto in protocols {
                     assert!(
                         matches!(
-                            root.downcast_ref(),
-                            Some(h3::error::ConnectionError::Timeout)
+                            proto,
+                            HttpProtocolError::Timeout {
+                                version: Some(HttpProtocolVersion::Http3),
+                                ..
+                            }
                         ),
-                        "{root:?}"
+                        "{proto:?}"
                     );
                 }
             }
             // A late packet can elicit a stateless reset once the peer has
             // discarded its idle connection (RFC 9000 §§10.1, 10.3).
             (OpeningEnd::IdleTimeout, quinn::ConnectionError::Reset) => {
-                for root in roots {
-                    assert_eq!(root.downcast_ref(), Some(exit), "{root:?}");
+                for proto in protocols {
+                    assert!(
+                        matches!(
+                            proto,
+                            HttpProtocolError::QuicClosed {
+                                kind: QuicCloseKind::Reset,
+                                ..
+                            }
+                        ),
+                        "{proto:?}"
+                    );
                 }
             }
             (OpeningEnd::ConnectionClose, quinn::ConnectionError::ApplicationClosed(close)) => {
                 assert_eq!(close.error_code, code);
                 assert_eq!(close.reason, b"connection-wide"[..]);
-                for root in roots {
-                    let cause = root.downcast_ref().unwrap_or_else(|| panic!("{root:?}"));
-                    peer_close::assert_application_close(cause, code);
+                for proto in protocols {
+                    peer_close::assert_application_close(proto, code);
                 }
             }
             _ => panic!("unexpected QUIC close: {exit:?}"),

@@ -475,23 +475,8 @@ impl<B: 'static> HttpEngineCore<B> {
     }
 
     pub(super) fn is_stale_connection_error(err: &AioductError) -> bool {
-        match err {
-            AioductError::Hyper(e) => {
-                if e.is_canceled() || e.is_closed() || e.is_incomplete_message() {
-                    return true;
-                }
-
-                use std::error::Error as _;
-                if let Some(io_err) = e.source().and_then(|s| s.downcast_ref::<std::io::Error>()) {
-                    return matches!(
-                        io_err.kind(),
-                        std::io::ErrorKind::ConnectionReset
-                            | std::io::ErrorKind::BrokenPipe
-                            | std::io::ErrorKind::ConnectionAborted
-                    );
-                }
-                false
-            }
+        match err.unwrap_context() {
+            AioductError::HttpProtocol(protocol) => protocol.is_stale_h1_h2_connection(),
             AioductError::Io(e) => matches!(
                 e.kind(),
                 std::io::ErrorKind::ConnectionReset
@@ -529,11 +514,12 @@ impl<B: 'static> HttpEngineCore<B> {
     }
 
     pub(super) fn is_h2_goaway(conn: &PooledConnection<B>, error: &AioductError) -> bool {
-        let (HttpConnection::H2(sender), AioductError::Hyper(hyper)) = (&conn.conn, error) else {
+        let (HttpConnection::H2(sender), Some(protocol)) = (&conn.conn, error.http_protocol())
+        else {
             return false;
         };
-        remote_h2_error(error).is_some_and(h2::Error::is_go_away)
-            || (h2_disconnect(hyper, sender.is_closed())
+        protocol.is_remote_h2_goaway()
+            || (protocol.is_h2_disconnect(sender.is_closed())
                 && conn
                     .task_group
                     .as_ref()
@@ -543,8 +529,9 @@ impl<B: 'static> HttpEngineCore<B> {
 
     pub(super) fn is_h2_refusal(conn: &PooledConnection<B>, error: &AioductError) -> bool {
         matches!(conn.conn, HttpConnection::H2(_))
-            && remote_h2_error(error)
-                .is_some_and(|e| e.is_reset() && e.reason() == Some(h2::Reason::REFUSED_STREAM))
+            && error
+                .http_protocol()
+                .is_some_and(crate::HttpProtocolError::is_remote_h2_refused_stream)
     }
 
     pub(super) fn should_evict_after_send_failure(
@@ -558,7 +545,7 @@ impl<B: 'static> HttpEngineCore<B> {
         if matches!(conn.conn, HttpConnection::H3(_)) {
             return crate::h3_transport::connection_is_unusable(err);
         }
-        if matches!(err.inner().unwrap_or(err), AioductError::Tls(_)) {
+        if err.is_tls() {
             return true;
         }
         Self::stale_replay_reason(conn, err).is_some()
@@ -638,6 +625,7 @@ impl<B: 'static> HttpEngineCore<B> {
                 let resp = match sender.send_request(request).await {
                     Ok(response) => response,
                     Err(error) => {
+                        let error = AioductError::from(error);
                         if let Some(exit) = h2_disconnect_driver(
                             &error,
                             sender.is_closed(),
@@ -645,7 +633,7 @@ impl<B: 'static> HttpEngineCore<B> {
                         ) {
                             exit.wait().await;
                         }
-                        return Err(AioductError::from(error));
+                        return Err(error);
                     }
                 };
                 if let Err(error) = validate_h2_connect_tunnel_response(&request_method, &resp) {
@@ -779,7 +767,7 @@ impl<B: 'static> HttpEngineCore<B> {
                     }
                     Err(mut error) => {
                         let request = error.take_message();
-                        let error = error.into_error();
+                        let error = AioductError::from(error.into_error());
                         if request.is_none()
                             && let Some(exit) = h2_disconnect_driver(
                                 &error,
@@ -789,7 +777,6 @@ impl<B: 'static> HttpEngineCore<B> {
                         {
                             exit.wait().await;
                         }
-                        let error = AioductError::from(error);
                         match request {
                             Some(request) => {
                                 if let Some(crate::pool::ActiveStreamPermit::H2(lease)) =
@@ -853,7 +840,9 @@ impl HttpEngineCore<crate::body::BoxBodySend> {
         if !matches!(conn.conn, HttpConnection::H3(_)) {
             return Self::send_on_connection(conn, request, url).await;
         }
-        Self::send_h3::<R>(conn, request, url, write_timeout, None).await
+        Self::send_h3::<R>(conn, request, url, write_timeout, false)
+            .await
+            .map_err(PooledSendError::into_error)
     }
 
     async fn send_h3<R: crate::runtime::RuntimePoll>(
@@ -861,29 +850,31 @@ impl HttpEngineCore<crate::body::BoxBodySend> {
         mut request: http::Request<crate::body::BoxBodySend>,
         url: Uri,
         write_timeout: Option<std::time::Duration>,
-        return_to: Option<crate::h3_transport::ReturnRequest>,
-    ) -> Result<Response, AioductError> {
-        Self::finalize_deferred_request_headers(&mut request, conn)?;
-        let _ = Self::prepare_request_target_for_connection(&mut request, conn, &url)?;
+        enable_recovery: bool,
+    ) -> Result<Response, PooledSendError<crate::body::BoxBodySend>> {
+        Self::finalize_deferred_request_headers(&mut request, conn)
+            .map_err(PooledSendError::Failed)?;
+        let _ = Self::prepare_request_target_for_connection(&mut request, conn, &url)
+            .map_err(PooledSendError::Failed)?;
 
         // Validate the final wire authority before h3 builds HEADERS. h3 0.0.8
         // turns a local authority/Host conflict into a connection-wide error.
         let mut hosts = request.headers().get_all(http::header::HOST).iter();
         match (request.uri().authority(), hosts.next()) {
             (None, None) => {
-                return Err(AioductError::InvalidHeader(
+                return Err(PooledSendError::Failed(AioductError::InvalidHeader(
                     "HTTP/3 request requires an authority or Host field".to_owned(),
-                ));
+                )));
             }
             (_, Some(host)) if host.is_empty() || hosts.next().is_some() => {
-                return Err(AioductError::InvalidHeader(
+                return Err(PooledSendError::Failed(AioductError::InvalidHeader(
                     "HTTP/3 Host must be a single nonempty field".to_owned(),
-                ));
+                )));
             }
             (Some(authority), Some(host)) if authority.as_str().as_bytes() != host.as_bytes() => {
-                return Err(AioductError::InvalidHeader(
+                return Err(PooledSendError::Failed(AioductError::InvalidHeader(
                     "HTTP/3 authority and Host field disagree".to_owned(),
-                ));
+                )));
             }
             _ => {}
         }
@@ -916,16 +907,34 @@ impl HttpEngineCore<crate::body::BoxBodySend> {
         let HttpConnection::H3(sender) = &mut conn.conn else {
             unreachable!("HTTP/3 connection changed during dispatch")
         };
-        let result = crate::h3_transport::send_request::<R, _>(
-            sender,
-            request,
-            url,
-            write_timeout,
-            lease,
-            return_to,
-            move || metrics.record_request(body_size),
-        )
-        .await;
+        let result = if enable_recovery {
+            crate::h3_transport::send_request_pooled::<R, _>(
+                sender,
+                request,
+                url,
+                write_timeout,
+                lease,
+                move || metrics.record_request(body_size),
+            )
+            .await
+            .map_err(|outcome| match outcome {
+                crate::h3_transport::H3SendOutcome::Recovered { error, request } => {
+                    PooledSendError::Recovered { error, request }
+                }
+                crate::h3_transport::H3SendOutcome::Failed(error) => PooledSendError::Failed(error),
+            })
+        } else {
+            crate::h3_transport::send_request::<R, _>(
+                sender,
+                request,
+                url,
+                write_timeout,
+                lease,
+                move || metrics.record_request(body_size),
+            )
+            .await
+            .map_err(PooledSendError::Failed)
+        };
 
         if let Ok(ref response) = result
             && let Some(length) = response.content_length()
@@ -951,18 +960,7 @@ impl HttpEngineCore<crate::body::BoxBodySend> {
         R: crate::runtime::RuntimePoll,
     {
         if matches!(conn.conn, HttpConnection::H3(_)) {
-            let (return_to, recovered) = futures_channel::oneshot::channel();
-            return match Self::send_h3::<R>(conn, request, url, write_timeout, Some(return_to))
-                .await
-            {
-                Ok(response) => Ok(response),
-                Err(error) => match recovered.await {
-                    Ok(request) if crate::h3_transport::allows_returned_request(&error) => {
-                        Err(PooledSendError::Recovered { error, request })
-                    }
-                    _ => Err(PooledSendError::Failed(error)),
-                },
-            };
+            return Self::send_h3::<R>(conn, request, url, write_timeout, true).await;
         }
         Self::try_send_on_pooled_connection(conn, request, url).await
     }
@@ -1273,36 +1271,15 @@ fn prepare_h2_or_h3_request_target<B>(
     Ok(())
 }
 
-fn h2_disconnect(error: &hyper::Error, closed: bool) -> bool {
-    use std::error::Error as _;
-    if error.is_user() {
-        // Hyper's dropped dispatch callback is a user error with an opaque
-        // cause. An upload error carries our typed Body::Error instead.
-        return closed
-            && error
-                .source()
-                .is_some_and(|cause| !cause.is::<AioductError>());
-    }
-    (closed && (error.is_closed() || error.is_canceled() || error.is_incomplete_message()))
-        || error
-            .source()
-            .and_then(|cause| cause.downcast_ref::<std::io::Error>())
-            .is_some_and(|cause| {
-                matches!(
-                    cause.kind(),
-                    std::io::ErrorKind::BrokenPipe
-                        | std::io::ErrorKind::ConnectionReset
-                        | std::io::ErrorKind::ConnectionAborted
-                )
-            })
-}
-
 fn h2_disconnect_driver(
-    error: &hyper::Error,
+    error: &AioductError,
     closed: bool,
     group: Option<&crate::runtime::task_group::TaskGroup>,
 ) -> Option<std::sync::Arc<crate::runtime::task_group::H2DriverState>> {
-    if h2_disconnect(error, closed) {
+    if error
+        .http_protocol()
+        .is_some_and(|protocol| protocol.is_h2_disconnect(closed))
+    {
         group?.h2_driver()
     } else {
         None
@@ -1317,24 +1294,10 @@ pub(super) fn observe_h2_closed(
     exit.finish(
         error
             .as_ref()
-            .and_then(remote_h2_error)
-            .is_some_and(h2::Error::is_go_away),
+            .and_then(AioductError::http_protocol)
+            .is_some_and(crate::HttpProtocolError::is_remote_h2_goaway),
     );
     metrics.observe_closed(error);
-}
-
-fn remote_h2_error(err: &AioductError) -> Option<&h2::Error> {
-    let AioductError::Hyper(error) = err else {
-        return None;
-    };
-    if error.is_user() {
-        return None;
-    }
-    // Hyper exposes the h2 transport cause directly. An upload may carry an
-    // unrelated h2 error of its own, which cannot authorize request replay.
-    std::error::Error::source(error)?
-        .downcast_ref::<h2::Error>()
-        .filter(|cause| cause.is_remote())
 }
 
 #[cfg(test)]

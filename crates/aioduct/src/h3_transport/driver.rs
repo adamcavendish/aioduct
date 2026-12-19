@@ -16,34 +16,11 @@ use event_listener::Event;
 type Task = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 #[derive(Debug)]
-pub(crate) enum DriverExit {
+pub(crate) enum DriverTermination {
     Finished(Option<quinn::ConnectionError>),
     Io(Arc<io::Error>),
     EndpointLost(Arc<Self>),
     Stopped,
-}
-
-impl std::fmt::Display for DriverExit {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Finished(Some(reason)) => write!(f, "QUIC connection closed: {reason}"),
-            Self::Finished(None) => f.write_str("QUIC driver finished"),
-            Self::Io(error) => write!(f, "QUIC driver I/O error: {error}"),
-            Self::EndpointLost(error) => write!(f, "QUIC endpoint driver stopped: {error}"),
-            Self::Stopped => f.write_str("QUIC driver stopped before completion"),
-        }
-    }
-}
-
-impl std::error::Error for DriverExit {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Finished(Some(reason)) => Some(reason),
-            Self::Io(error) => Some(error.as_ref()),
-            Self::EndpointLost(error) => Some(error.as_ref()),
-            _ => None,
-        }
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -54,7 +31,7 @@ struct State {
     endpoint: Option<Driver>,
     connection: OnceLock<Weak<quinn::Connection>>,
     close_reason: OnceLock<quinn::ConnectionError>,
-    exit: OnceLock<Arc<DriverExit>>,
+    exit: OnceLock<Arc<DriverTermination>>,
     disposed: AtomicBool,
     handles_gone: AtomicBool,
     changed: Event,
@@ -83,23 +60,23 @@ impl Driver {
         }
     }
 
-    pub(crate) fn outcome(&self) -> Option<Arc<DriverExit>> {
+    pub(crate) fn outcome(&self) -> Option<Arc<DriverTermination>> {
         if let Some(exit) = self.0.exit.get() {
             return Some(exit.clone());
         }
         let endpoint = self.0.endpoint.as_ref()?.0.exit.get()?;
-        if matches!(**endpoint, DriverExit::Finished(_)) {
+        if matches!(**endpoint, DriverTermination::Finished(_)) {
             return None;
         }
         Some(
             self.0
                 .exit
-                .get_or_init(|| Arc::new(DriverExit::EndpointLost(endpoint.clone())))
+                .get_or_init(|| Arc::new(DriverTermination::EndpointLost(endpoint.clone())))
                 .clone(),
         )
     }
 
-    pub(crate) async fn terminated(&self) -> Arc<DriverExit> {
+    pub(crate) async fn terminated(&self) -> Arc<DriverTermination> {
         loop {
             if let Some(exit) = self.outcome() {
                 return exit;
@@ -135,10 +112,15 @@ impl Driver {
         }
     }
 
-    fn record(&self, exit: DriverExit) {
+    fn record(&self, exit: DriverTermination) {
         // Quinn may still hold a transport lock here. Persist before it wakes
         // ordinary stream waiters, and notify observers after the driver poll.
         let _ = self.0.exit.set(Arc::new(exit));
+    }
+
+    #[cfg(test)]
+    pub(super) fn record_for_test(&self, exit: DriverTermination) {
+        self.record(exit);
     }
 
     fn finished(&self) {
@@ -150,7 +132,7 @@ impl Driver {
                 .and_then(Weak::upgrade)
                 .and_then(|c| c.close_reason())
                 .or_else(|| self.0.close_reason.get().cloned());
-            self.record(DriverExit::Finished(reason));
+            self.record(DriverTermination::Finished(reason));
         }
     }
 }
@@ -205,7 +187,7 @@ impl SocketOperation {
                 return error;
             }
             let error = Arc::new(error);
-            driver.record(DriverExit::Io(error.clone()));
+            driver.record(DriverTermination::Io(error.clone()));
             match error.raw_os_error() {
                 Some(errno) => io::Error::from_raw_os_error(errno),
                 None => io::Error::new(error.kind(), error),
@@ -251,7 +233,7 @@ impl Drop for DriverTask {
     fn drop(&mut self) {
         if self.future.is_some() {
             if self.driver.outcome().is_none() {
-                self.driver.record(DriverExit::Stopped);
+                self.driver.record(DriverTermination::Stopped);
             }
             self.dispose();
         }

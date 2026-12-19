@@ -153,10 +153,11 @@ impl ClientEndpoint {
         let driver = self.driver.connection();
         let raw = self.runtime.construct(&driver, || {
             self.raw.connect(addr, name).map_err(|error| {
-                self.driver.outcome().map_or_else(
-                    || crate::AioductError::Other(Box::new(error)),
-                    |exit| crate::AioductError::Other(Box::new(exit)),
-                )
+                let protocol = self.driver.outcome().map_or_else(
+                    || super::error::from_quinn_connect_error(error),
+                    |exit| super::error::from_driver_termination(&exit),
+                );
+                crate::AioductError::HttpProtocol(protocol)
             })
         })?;
         let owner = Arc::new(HandleOwner {
@@ -679,8 +680,11 @@ mod tests {
         let error = super::super::finish_connect(connecting).await.unwrap_err();
         assert!(
             matches!(
-                error.root_cause().downcast_ref::<quinn::ConnectionError>(),
-                Some(quinn::ConnectionError::TimedOut)
+                error.http_protocol(),
+                Some(crate::HttpProtocolError::Timeout {
+                    version: Some(crate::HttpProtocolVersion::Http3),
+                    ..
+                })
             ),
             "{error:?}"
         );
@@ -715,7 +719,7 @@ mod tests {
             disposed.await.unwrap();
             assert!(matches!(
                 driver.outcome().as_deref(),
-                Some(super::super::driver::DriverExit::Finished(_))
+                Some(super::super::driver::DriverTermination::Finished(_))
             ));
         };
         crate::timeout::race_deadline(cleanup, R::sleep(Duration::from_secs(5)))

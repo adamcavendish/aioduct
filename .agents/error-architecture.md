@@ -71,17 +71,12 @@ Keep edits to adjacent code clean by routing new failure paths through
 structured value types rather than extending these legacy items:
 
 - **Legacy `AioductError` shapes (retiring):** `AioductError::Other`,
-  `pub type BoxError`, foreign-error variants (`Http(http::Error)`,
-  `Hyper(hyper::Error)`, raw `Io(std::io::Error)`), erased
-  `Context { source: BoxError }`, and the `Clone` shadow `BuilderError`.
-- **Legacy cross-module `downcast_ref` tunnels (retiring):** boxing internal
-  errors into `AioductError::Other` or `io::Error::other` for downstream
-  recovery (`DriverExit`, `ConnectionFailure`, `H3DispatchError`, and
-  single-variant `UploadFrameError` in `h3_transport`).
+  `pub type BoxError`, remaining foreign-error variants (`Http(http::Error)`,
+  raw `Io(std::io::Error)`), erased `Context { source: BoxError }`, and the
+  `Clone` shadow `BuilderError`.
 - **Legacy misnamed control-flow enums (retiring):** non-`std::error::Error`
-  internal enums named `*Error` (`Socks4HandshakeError`,
-  `Socks5HandshakeError`, `ProxyNegotiationError`, `ProxyAttemptError`,
-  `PooledSendError`, `AcquireError`, single-variant `StructuredFieldError`).
+  internal enums named `*Error` (`PooledSendError`, `AcquireError`,
+  single-variant `StructuredFieldError`).
 
 ## Review checklist
 

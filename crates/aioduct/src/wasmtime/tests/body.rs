@@ -758,3 +758,195 @@ async fn wasi_h2_streaming_body_error_limit_and_trailer_rejections_preserve_erro
         "requests must have negotiated HTTP/2 over TLS"
     );
 }
+
+#[test]
+fn map_aioduct_error_maps_proxy_and_http_protocol_variants() {
+    use crate::proxy::{ProxyError, ProxyProtocol, Socks5AuthFailure, Socks5ReplyCode};
+    use crate::{HttpProtocolError, HttpProtocolVersion};
+
+    assert!(matches!(
+        map_aioduct_error(crate::AioductError::Proxy(ProxyError::EmptyChain)),
+        ErrorCode::ConfigurationError
+    ));
+    assert!(matches!(
+        map_aioduct_error(crate::AioductError::Proxy(ProxyError::ConnectRejected {
+            status: http::StatusCode::PROXY_AUTHENTICATION_REQUIRED,
+            proxy_authenticate: Vec::new(),
+        })),
+        ErrorCode::HttpRequestDenied
+    ));
+    assert!(matches!(
+        map_aioduct_error(crate::AioductError::Proxy(ProxyError::Socks5Auth(
+            Socks5AuthFailure::CredentialsRejected { status: 1 },
+        ))),
+        ErrorCode::HttpRequestDenied
+    ));
+    assert!(matches!(
+        map_aioduct_error(crate::AioductError::Proxy(ProxyError::Socks5Rejected {
+            code: Socks5ReplyCode::ConnectionRefused,
+        })),
+        ErrorCode::ConnectionRefused
+    ));
+    assert!(matches!(
+        map_aioduct_error(crate::AioductError::Proxy(ProxyError::Io {
+            protocol: ProxyProtocol::Http,
+            kind: std::io::ErrorKind::TimedOut,
+            os_code: None,
+            message: "timed out".to_owned(),
+        })),
+        ErrorCode::ConnectionTimeout
+    ));
+    assert!(matches!(
+        map_aioduct_error(crate::AioductError::HttpProtocol(
+            HttpProtocolError::Timeout {
+                version: Some(HttpProtocolVersion::Http3),
+                message: "idle timeout".to_owned(),
+            }
+        )),
+        ErrorCode::ConnectionTimeout
+    ));
+    assert!(matches!(
+        map_aioduct_error(crate::AioductError::HttpProtocol(
+            HttpProtocolError::Parse {
+                message: "invalid header".to_owned(),
+            }
+        )),
+        ErrorCode::HttpProtocolError
+    ));
+    assert!(matches!(
+        map_aioduct_error(crate::AioductError::HttpProtocol(HttpProtocolError::Io {
+            kind: std::io::ErrorKind::ConnectionRefused,
+            os_code: None,
+            message: "refused".to_owned(),
+        })),
+        ErrorCode::ConnectionRefused
+    ));
+    assert!(matches!(
+        map_aioduct_error(crate::AioductError::HttpProtocol(
+            HttpProtocolError::QuicDriver {
+                kind: crate::QuicDriverErrorKind::Io {
+                    kind: std::io::ErrorKind::ConnectionReset,
+                    os_code: None,
+                },
+                endpoint_lost: true,
+                message: "udp reset".to_owned(),
+            }
+        )),
+        ErrorCode::ConnectionTerminated
+    ));
+    assert!(matches!(
+        map_aioduct_error(crate::AioductError::HttpProtocol(
+            HttpProtocolError::QuicTransport {
+                origin: crate::PeerOrigin::Remote,
+                error_code: HttpProtocolError::QUIC_CONNECTION_REFUSED,
+                frame_type: None,
+                reason: "refused".to_owned(),
+            }
+        )),
+        ErrorCode::ConnectionRefused
+    ));
+    assert!(matches!(
+        map_aioduct_error(crate::AioductError::HttpProtocol(
+            HttpProtocolError::QuicTransport {
+                origin: crate::PeerOrigin::Local,
+                error_code: 0x100 + 42,
+                frame_type: None,
+                reason: "bad cert".to_owned(),
+            }
+        )),
+        ErrorCode::TlsCertificateError
+    ));
+    assert!(matches!(
+        map_aioduct_error(crate::AioductError::HttpProtocol(
+            HttpProtocolError::QuicTransport {
+                origin: crate::PeerOrigin::Local,
+                error_code: 0x100 + 120,
+                frame_type: None,
+                reason: "no alpn".to_owned(),
+            }
+        )),
+        ErrorCode::TlsProtocolError
+    ));
+    assert!(matches!(
+        map_aioduct_error(crate::AioductError::HttpProtocol(
+            HttpProtocolError::QuicTransport {
+                origin: crate::PeerOrigin::Remote,
+                error_code: 0x100 + 40,
+                frame_type: None,
+                reason: "handshake failure".to_owned(),
+            }
+        )),
+        ErrorCode::TlsAlertReceived {
+            alert_id: Some(40),
+            alert_message: Some(ref msg),
+        } if msg == "handshake failure"
+    ));
+    assert!(matches!(
+        map_aioduct_error(crate::AioductError::HttpProtocol(
+            HttpProtocolError::IncompleteMessage {
+                message: "eof".to_owned(),
+            }
+        )),
+        ErrorCode::HttpResponseIncomplete
+    ));
+    assert!(matches!(
+        map_aioduct_error(crate::AioductError::HttpProtocol(
+            HttpProtocolError::HeaderTooLarge {
+                version: Some(HttpProtocolVersion::Http3),
+                message: "too large".to_owned(),
+            }
+        )),
+        ErrorCode::HttpResponseHeaderSectionSize(None)
+    ));
+    assert!(matches!(
+        map_aioduct_error(crate::AioductError::HttpProtocol(
+            HttpProtocolError::UpgradeUnavailable {
+                message: "no upgrade".to_owned(),
+            }
+        )),
+        ErrorCode::HttpUpgradeFailed
+    ));
+    assert!(matches!(
+        map_aioduct_error(crate::AioductError::HttpProtocol(
+            HttpProtocolError::ConnectionClosed {
+                message: "closed".to_owned(),
+            }
+        )),
+        ErrorCode::ConnectionTerminated
+    ));
+    assert!(matches!(
+        map_aioduct_error(crate::AioductError::HttpProtocol(
+            HttpProtocolError::QuicConnect {
+                kind: crate::QuicConnectErrorKind::InvalidServerName,
+                message: "bad name".to_owned(),
+            }
+        )),
+        ErrorCode::ConfigurationError
+    ));
+    assert!(matches!(
+        map_aioduct_error(crate::AioductError::HttpProtocol(
+            HttpProtocolError::QuicConnect {
+                kind: crate::QuicConnectErrorKind::CidsExhausted,
+                message: "cids exhausted".to_owned(),
+            }
+        )),
+        ErrorCode::ConnectionLimitReached
+    ));
+
+    // RequestBody and BodyWriteAborted consult the side-channel RequestBodyErrorSlot.
+    for error in [
+        crate::AioductError::HttpProtocol(HttpProtocolError::RequestBody {
+            message: "body failed".to_owned(),
+        }),
+        crate::AioductError::HttpProtocol(HttpProtocolError::BodyWriteAborted {
+            message: "write aborted".to_owned(),
+        }),
+    ] {
+        let slot = RequestBodyErrorSlot::new();
+        slot.record(ErrorCode::HttpRequestBodySize(Some(16)));
+        assert!(matches!(
+            map_forward_error_with_slot(error, &slot, false, || {}),
+            ErrorCode::HttpRequestBodySize(Some(16))
+        ));
+    }
+}

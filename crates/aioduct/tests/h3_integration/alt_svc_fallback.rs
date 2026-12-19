@@ -320,10 +320,12 @@ async fn check_late_h3_close(restore_first: bool, warm: bool, physical_limit: us
     let error = held.await.unwrap_err();
     assert!(
         matches!(
-            error.root_cause().downcast_ref(),
-            Some(h3::error::ConnectionError::Remote(
-                h3::quic::ConnectionErrorIncoming::ApplicationClose { error_code }
-            )) if *error_code == u64::from(code)
+            error.http_protocol(),
+            Some(aioduct::HttpProtocolError::Http3Connection {
+                origin: aioduct::PeerOrigin::Remote,
+                code: Some(error_code),
+                ..
+            }) if *error_code == u64::from(code)
         ),
         "{error:?}"
     );
@@ -673,18 +675,22 @@ async fn version_fallback_requires_both_an_idempotent_method_and_a_reproducible_
             match scope {
                 FallbackScope::Stream => assert!(
                     matches!(
-                        error.root_cause().downcast_ref(),
-                        Some(h3::error::StreamError::RemoteTerminate { code, .. })
-                            if *code == h3::error::Code::H3_VERSION_FALLBACK
+                        error.http_protocol(),
+                        Some(aioduct::HttpProtocolError::Http3StreamReset {
+                            code: aioduct::HttpProtocolError::H3_VERSION_FALLBACK,
+                            ..
+                        })
                     ),
                     "{error:?}"
                 ),
                 FallbackScope::Connection => assert!(
                     matches!(
-                        error.root_cause().downcast_ref(),
-                        Some(h3::error::ConnectionError::Remote(
-                            h3::quic::ConnectionErrorIncoming::ApplicationClose { error_code }
-                        )) if *error_code == h3::error::Code::H3_VERSION_FALLBACK.value()
+                        error.http_protocol(),
+                        Some(aioduct::HttpProtocolError::Http3Connection {
+                            origin: aioduct::PeerOrigin::Remote,
+                            code: Some(aioduct::HttpProtocolError::H3_VERSION_FALLBACK),
+                            ..
+                        })
                     ),
                     "{error:?}"
                 ),
@@ -774,9 +780,12 @@ async fn explicit_and_automatic_requests_share_the_selected_h3_connection_at_cap
         let tcp_requests = if explicit {
             let error = fallback.unwrap_err();
             assert!(
-                matches!(error.root_cause().downcast_ref(),
-                    Some(h3::error::StreamError::RemoteTerminate { code, .. })
-                        if *code == h3::error::Code::H3_VERSION_FALLBACK
+                matches!(
+                    error.http_protocol(),
+                    Some(aioduct::HttpProtocolError::Http3StreamReset {
+                        code: aioduct::HttpProtocolError::H3_VERSION_FALLBACK,
+                        ..
+                    })
                 ),
                 "{error:?}"
             );
@@ -1373,21 +1382,27 @@ async fn version_fallback_is_terminal_when_http3_is_required() {
         } else {
             let error = result.unwrap_err();
             assert!(
-                matches!(error.root_cause().downcast_ref(),
-                    Some(h3::error::StreamError::RemoteTerminate { code, .. })
-                        if *code == h3::error::Code::H3_VERSION_FALLBACK
+                matches!(
+                    error.http_protocol(),
+                    Some(aioduct::HttpProtocolError::Http3StreamReset {
+                        code: aioduct::HttpProtocolError::H3_VERSION_FALLBACK,
+                        ..
+                    })
                 ),
                 "{error:?}"
             );
         }
     }
-    for cause in [strict.root_cause(), forwarded.root_cause()] {
+    for error in [&strict, &forwarded] {
         assert!(
-            matches!(cause.downcast_ref(),
-                Some(h3::error::StreamError::RemoteTerminate { code, .. })
-                    if *code == h3::error::Code::H3_VERSION_FALLBACK
+            matches!(
+                error.http_protocol(),
+                Some(aioduct::HttpProtocolError::Http3StreamReset {
+                    code: aioduct::HttpProtocolError::H3_VERSION_FALLBACK,
+                    ..
+                })
             ),
-            "{cause:?}"
+            "{error:?}"
         );
     }
     assert_eq!((h3.requests(), tcp.requests()), (7, 1));
@@ -1504,10 +1519,13 @@ async fn peer_close_codes_reach_the_caller_and_preserve_the_advertisement() {
                 .await
                 .unwrap_err();
             assert!(
-                matches!(error.root_cause().downcast_ref(),
-                    Some(h3::error::ConnectionError::Remote(
-                        h3::quic::ConnectionErrorIncoming::ApplicationClose { error_code }
-                    )) if *error_code == u64::from(code)
+                matches!(
+                    error.http_protocol(),
+                    Some(aioduct::HttpProtocolError::Http3Connection {
+                        origin: aioduct::PeerOrigin::Remote,
+                        code: Some(error_code),
+                        ..
+                    }) if *error_code == u64::from(code)
                 ),
                 "{error:?}"
             );

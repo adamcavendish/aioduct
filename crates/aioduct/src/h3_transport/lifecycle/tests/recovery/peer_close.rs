@@ -1,14 +1,19 @@
 use super::*;
 use crate::h3_transport::quinn_adapter::{Connection, Unsent};
+use crate::{HttpProtocolError, PeerOrigin};
 use futures_util::stream::FuturesUnordered;
 use h3::ConnectionState as _;
-use h3::error::{ConnectionError, StreamError};
+use h3::error::StreamError;
 
-pub(super) fn assert_application_close(cause: &ConnectionError, code: quinn::VarInt) {
+pub(super) fn assert_application_close(cause: &HttpProtocolError, code: quinn::VarInt) {
     assert!(
-        matches!(cause,
-            ConnectionError::Remote(h3::quic::ConnectionErrorIncoming::ApplicationClose { error_code })
-                if *error_code == code.into_inner()
+        matches!(
+            cause,
+            HttpProtocolError::Http3Connection {
+                origin: PeerOrigin::Remote,
+                code: Some(error_code),
+                ..
+            } if *error_code == code.into_inner()
         ),
         "{cause:?}"
     );
@@ -69,19 +74,22 @@ pub(super) async fn unsent_before_driver<R: RuntimePoll>(
     let Err(StreamError::Undefined(source)) = b_result else {
         panic!("B must receive the adapter's zero-write evidence");
     };
-    let Unsent(StreamError::ConnectionError(cause)) = *source.downcast::<Unsent>().unwrap() else {
-        panic!("B's evidence must carry the peer close");
-    };
+    let Unsent(cause) = *source.downcast::<Unsent>().unwrap();
     assert_application_close(&cause, code);
 
     // Only a wake can make the parked driver runnable. A has not recorded
     // its ordinary connection error, so the driver must observe QUIC closure.
-    let cause = within::<R, _>(driver_task.next()).await.unwrap();
+    let cause = crate::h3_transport::error::from_h3_connection_error(
+        within::<R, _>(driver_task.next()).await.unwrap(),
+    );
     assert_application_close(&cause, code);
     let Err(StreamError::ConnectionError(cause)) = within::<R, _>(started).await else {
         panic!("A must receive an ordinary connection error after writing HEADERS");
     };
-    assert_application_close(&cause, code);
+    assert_application_close(
+        &crate::h3_transport::error::from_h3_connection_error(cause),
+        code,
+    );
     assert!(peer.accept_bi().await.is_err());
     assert_eq!(streams.active(), 0);
 }

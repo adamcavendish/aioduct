@@ -710,4 +710,124 @@ mod tokio_tests {
             );
         });
     }
+
+    #[tokio::test]
+    async fn do_connect_handshake_407_preserves_proxy_authenticate_without_leaking_in_display() {
+        let raw = concat!(
+            "HTTP/1.1 407 Proxy Authentication Required\r\n",
+            "Proxy-Authenticate: Basic realm=\"corp-secret-realm\"\r\n",
+            "Proxy-Authenticate: Bearer realm=\"edge-gateway\"\r\n",
+            "\r\n"
+        );
+        let error = handshake_with_response(raw.as_bytes().to_vec())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.proxy(),
+            Some(&crate::proxy::ProxyError::ConnectRejected {
+                status: http::StatusCode::PROXY_AUTHENTICATION_REQUIRED,
+                proxy_authenticate: vec![
+                    "Basic realm=\"corp-secret-realm\"".to_owned(),
+                    "Bearer realm=\"edge-gateway\"".to_owned(),
+                ],
+            })
+        );
+        let rendered = error.to_string();
+        let debug = format!("{error:?}");
+        assert!(rendered.contains("407"), "{rendered}");
+        assert!(
+            !rendered.contains("corp-secret-realm") && !rendered.contains("edge-gateway"),
+            "Display must not dump raw Proxy-Authenticate headers: {rendered}"
+        );
+        assert!(
+            !debug.contains("corp-secret-realm")
+                && !debug.contains("edge-gateway")
+                && debug.contains("[redacted; 2 challenge(s)]"),
+            "Debug must redact Proxy-Authenticate headers: {debug}"
+        );
+
+        let forbidden = concat!(
+            "HTTP/1.1 403 Forbidden\r\n",
+            "Proxy-Authenticate: Basic realm=\"ignored\"\r\n",
+            "\r\n"
+        );
+        let error = handshake_with_response(forbidden.as_bytes().to_vec())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.proxy(),
+            Some(&crate::proxy::ProxyError::ConnectRejected {
+                status: http::StatusCode::FORBIDDEN,
+                proxy_authenticate: Vec::new(),
+            })
+        );
+    }
+
+    #[test]
+    fn parse_connect_response_details_distinguishes_all_framing_error_kinds_and_ows() {
+        use crate::client::connect_handshake::parse_connect_response_details;
+        use crate::proxy::{ProxyConnectResponseKind, ProxyError};
+
+        assert_eq!(
+            parse_connect_response_details(b"HTTP/1.1 200 OK\n\n").unwrap_err(),
+            ProxyError::ConnectResponse(ProxyConnectResponseKind::NonCrlfLineEnding)
+        );
+        assert_eq!(
+            parse_connect_response_details(b"HTTP/2.0 200 OK\r\n\r\n").unwrap_err(),
+            ProxyError::ConnectResponse(ProxyConnectResponseKind::UnsupportedHttpVersion)
+        );
+        assert_eq!(
+            parse_connect_response_details(b"HTTP/1.2 200 OK\r\n\r\n").unwrap_err(),
+            ProxyError::ConnectResponse(ProxyConnectResponseKind::UnsupportedHttpVersion)
+        );
+        assert_eq!(
+            parse_connect_response_details(b"HTTP/0.9 200 OK\r\n\r\n").unwrap_err(),
+            ProxyError::ConnectResponse(ProxyConnectResponseKind::UnsupportedHttpVersion)
+        );
+        assert_eq!(
+            parse_connect_response_details(b"HTTP/1.1 200 OK\r\nX-Test: 1\r\n").unwrap_err(),
+            ProxyError::ConnectResponse(ProxyConnectResponseKind::IncompleteResponse)
+        );
+        assert_eq!(
+            parse_connect_response_details(b"HTTP/1.1").unwrap_err(),
+            ProxyError::ConnectResponse(ProxyConnectResponseKind::IncompleteResponse)
+        );
+        assert_eq!(
+            parse_connect_response_details(b"HTTP/1.1 200 OK\r\n\r\nextra").unwrap_err(),
+            ProxyError::ConnectResponse(ProxyConnectResponseKind::TrailingBytes)
+        );
+        assert_eq!(
+            parse_connect_response_details(b"\r\nHTTP/1.1 200 OK\r\n\r\n").unwrap_err(),
+            ProxyError::ConnectResponse(ProxyConnectResponseKind::InvalidStatusLine)
+        );
+        assert_eq!(
+            parse_connect_response_details(b"HTTP/1.1 200 OK\r\nBad Header: 1\r\n\r\n")
+                .unwrap_err(),
+            ProxyError::ConnectResponse(ProxyConnectResponseKind::MalformedHeaders)
+        );
+
+        let mut too_many = b"HTTP/1.1 200 OK\r\n".to_vec();
+        for i in 0..65 {
+            too_many.extend_from_slice(format!("X-H-{i}: v\r\n").as_bytes());
+        }
+        too_many.extend_from_slice(b"\r\n");
+        assert_eq!(
+            parse_connect_response_details(&too_many).unwrap_err(),
+            ProxyError::ConnectResponse(ProxyConnectResponseKind::TooManyHeaders)
+        );
+
+        // RFC 9110 §5.6.3 OWS trimming (SP/HTAB only), empty values ignored,
+        // and non-UTF-8 obs-text Proxy-Authenticate values omitted cleanly.
+        let mut raw_407 = b"HTTP/1.1 407 Proxy Authentication Required\r\n".to_vec();
+        raw_407.extend_from_slice(b"Proxy-Authenticate: \t  Basic realm=\"a\"  \t\r\n");
+        raw_407.extend_from_slice(b"Proxy-Authenticate:   \t  \r\n");
+        raw_407.extend_from_slice(b"Proxy-Authenticate: Basic realm=\"bad\xff\"\r\n");
+        raw_407.extend_from_slice(b"\r\n");
+        let parsed = parse_connect_response_details(&raw_407).unwrap();
+        assert_eq!(
+            parsed.status,
+            http::StatusCode::PROXY_AUTHENTICATION_REQUIRED
+        );
+        assert_eq!(parsed.proxy_authenticate, vec!["Basic realm=\"a\""]);
+    }
 }

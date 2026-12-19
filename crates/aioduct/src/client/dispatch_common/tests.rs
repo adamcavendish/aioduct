@@ -1345,7 +1345,7 @@ fn pooled_send_clears_first_byte_on_failed_error_while_fresh_send_preserves_it_i
             Some(&fresh_fb),
         ));
         assert!(
-            matches!(fresh_res, Err(AioductError::Hyper(_))),
+            matches!(fresh_res, Err(AioductError::HttpProtocol(_))),
             "expected Hyper EOF error, got {:?}",
             fresh_res.err()
         );
@@ -1961,7 +1961,7 @@ fn dispatch_pooled_connection_handles_response_continue_rebuild_retry_and_recove
                 )
                 .err()
                 .expect("non-replayable POST EOF must propagate error");
-            assert!(matches!(err, AioductError::Hyper(_)), "got {err:?}");
+            assert!(matches!(err, AioductError::HttpProtocol(_)), "got {err:?}");
             assert_eq!(engine.pool_stats().stale_reuse_retries, 0);
         }
     }
@@ -2936,7 +2936,7 @@ fn publish_and_send_fresh_connection_shares_h2_multiplex_and_finishes_h1_in_both
                 ))
                 .err()
                 .expect("fresh H1 EOF must propagate error");
-            assert!(matches!(err, AioductError::Hyper(_)), "got {err:?}");
+            assert!(matches!(err, AioductError::HttpProtocol(_)), "got {err:?}");
             assert!(engine.core.pool.checkout(&key).is_none());
         }
     }
@@ -3234,7 +3234,7 @@ fn dispatch_common_cancellation_and_local_handoff_error_cleanup_in_both_modes() 
                 None,
                 None,
             ));
-            assert!(matches!(fresh_err, Err(AioductError::Hyper(_))));
+            assert!(matches!(fresh_err, Err(AioductError::HttpProtocol(_))));
             if let Some(handoff) = &fresh_conn.local_h1_handoff {
                 assert!(
                     handoff.is_idle(),

@@ -407,6 +407,19 @@ async fn main() -> Result<(), aioduct::AioductError> {
 }
 ```
 
+## Proxy Errors
+
+Proxy configuration, HTTP `CONNECT`, and SOCKS4/SOCKS5 failures surface as
+`AioductError::Proxy(ProxyError)` (`Clone + Debug + PartialEq + Eq`,
+`#[non_exhaustive]`). Use `error.proxy()` or `error.is_proxy()` to inspect the
+structured failure (even when wrapped in `AioductError::Context`), including
+HTTP `CONNECT` status codes and `Proxy-Authenticate` challenges on `407`
+responses (`ProxyError::ConnectRejected { status, proxy_authenticate }`),
+SOCKS4/SOCKS5 reply codes (`Socks4ReplyCode`, `Socks5ReplyCode`), SOCKS5
+authentication errors (`Socks5AuthFailure`), and underlying proxy I/O kinds
+(`ProxyError::Io`). TLS failures during an HTTPS proxy handshake continue to
+surface as `AioductError::Tls(TlsError)`.
+
 ## CLI Proxy Support
 
 The `aioduct http` and `aioduct download` subcommands support all proxy

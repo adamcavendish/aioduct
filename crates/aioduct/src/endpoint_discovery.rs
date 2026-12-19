@@ -36,6 +36,22 @@ impl EndpointDiscoveryErrorKind {
                 crate::tls::TlsError::Io { kind, .. } => Self::Io(*kind),
                 _ => Self::Permanent,
             },
+            AioductError::HttpProtocol(protocol) => {
+                if let Some(kind) = protocol.io_kind() {
+                    Self::Io(kind)
+                } else if protocol.is_timeout() {
+                    Self::Timeout
+                } else if protocol.is_retryable() {
+                    Self::Transient
+                } else {
+                    Self::Permanent
+                }
+            }
+            AioductError::Proxy(proxy) => match proxy {
+                crate::proxy::ProxyError::Io { kind, .. } => Self::Io(*kind),
+                other if other.is_retryable() => Self::Transient,
+                _ => Self::Permanent,
+            },
             AioductError::Other(cause) => Self::classify_boxed_source(cause.as_ref()),
             AioductError::EndpointDiscovery { kind, .. } => *kind,
             #[cfg(any(

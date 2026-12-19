@@ -214,11 +214,10 @@ fn concurrent_terminal_error_keeps_original_cause() {
     let registry = owners.clone();
     let (test, _) = body(move || {
         registry.close(cause());
-        Poll::Ready(Some(Err(closed_error(Cause::Remote(
-            h3::quic::ConnectionErrorIncoming::Undefined(Arc::new(
-                quinn::ConnectionError::LocallyClosed,
-            )),
-        )))))
+        Poll::Ready(Some(Err(closed_error(HttpProtocolError::QuicClosed {
+            kind: crate::QuicCloseKind::LocallyClosed,
+            message: "closed".to_owned(),
+        }))))
     });
     let mut body = owners.register(test);
     assert_closed(&mut body);

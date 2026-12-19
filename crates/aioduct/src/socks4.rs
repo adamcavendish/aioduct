@@ -5,7 +5,8 @@ use std::net::Ipv4Addr;
 #[cfg(test)]
 use std::net::TcpStream;
 
-use crate::proxy::ProxyAuth;
+use crate::error::{AioductError, classify_proxy_handshake_io_error};
+use crate::proxy::{ProxyAuth, ProxyError, ProxyProtocol, Socks4ReplyCode, SocksProtocolKind};
 
 const SOCKS4_VERSION: u8 = 0x04;
 const CMD_CONNECT: u8 = 0x01;
@@ -13,16 +14,9 @@ const REPLY_VERSION: u8 = 0x00;
 const REPLY_GRANTED: u8 = 0x5A;
 const REPLY_LEN: usize = 8;
 
-fn encode_socks4_request(
-    addr: Ipv4Addr,
-    port: u16,
-    userid: &[u8],
-) -> Result<Vec<u8>, Socks4HandshakeError> {
+fn encode_socks4_request(addr: Ipv4Addr, port: u16, userid: &[u8]) -> Result<Vec<u8>, ProxyError> {
     if userid.contains(&0) {
-        return Err(Socks4HandshakeError::Protocol(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "SOCKS4: user ID cannot contain NUL bytes",
-        )));
+        return Err(ProxyError::Socks4UserIdContainsNul);
     }
 
     let mut request = Vec::with_capacity(9 + userid.len());
@@ -34,16 +28,12 @@ fn encode_socks4_request(
     Ok(request)
 }
 
-fn encode_socks4a_request(
-    host: &str,
-    port: u16,
-    userid: &[u8],
-) -> Result<Vec<u8>, Socks4HandshakeError> {
-    if userid.contains(&0) || host.as_bytes().contains(&0) {
-        return Err(Socks4HandshakeError::Protocol(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "SOCKS4: user ID and hostname cannot contain NUL bytes",
-        )));
+fn encode_socks4a_request(host: &str, port: u16, userid: &[u8]) -> Result<Vec<u8>, ProxyError> {
+    if userid.contains(&0) {
+        return Err(ProxyError::Socks4UserIdContainsNul);
+    }
+    if host.as_bytes().contains(&0) {
+        return Err(ProxyError::Socks4HostnameContainsNul);
     }
 
     // SOCKS4a: set DSTIP to 0.0.0.1 to signal domain-based addressing.
@@ -58,63 +48,32 @@ fn encode_socks4a_request(
     Ok(request)
 }
 
-fn parse_socks4_reply(reply: &[u8]) -> Result<(u16, Ipv4Addr), Socks4HandshakeError> {
+fn parse_socks4_reply(
+    protocol: ProxyProtocol,
+    reply: &[u8],
+) -> Result<(u16, Ipv4Addr), ProxyError> {
     if reply.len() < REPLY_LEN {
-        return Err(Socks4HandshakeError::Io(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "SOCKS4: proxy closed connection",
-        )));
+        return Err(ProxyError::Io {
+            protocol,
+            kind: io::ErrorKind::UnexpectedEof,
+            os_code: None,
+            message: "SOCKS4: proxy closed connection".to_owned(),
+        });
     }
     if reply[0] != REPLY_VERSION {
-        return Err(Socks4HandshakeError::Protocol(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("SOCKS4: unexpected reply version {}", reply[0]),
-        )));
+        return Err(ProxyError::SocksProtocol(
+            SocksProtocolKind::UnexpectedSocks4ReplyVersion { version: reply[0] },
+        ));
     }
     if reply[1] != REPLY_GRANTED {
-        let message = match reply[1] {
-            0x5B => "request rejected or failed",
-            0x5C => "cannot connect to identd on the client",
-            0x5D => "client's identd reported different user-id",
-            _ => "unknown error",
-        };
-        return Err(Socks4HandshakeError::ConnectRejected {
-            code: reply[1],
-            message,
+        return Err(ProxyError::Socks4Rejected {
+            code: Socks4ReplyCode::from_byte(reply[1]),
         });
     }
 
     let port = u16::from_be_bytes([reply[2], reply[3]]);
     let ip = Ipv4Addr::new(reply[4], reply[5], reply[6], reply[7]);
     Ok((port, ip))
-}
-
-#[derive(Debug)]
-pub(crate) enum Socks4HandshakeError {
-    Io(io::Error),
-    Protocol(io::Error),
-    ConnectRejected { code: u8, message: &'static str },
-}
-
-impl Socks4HandshakeError {
-    pub(crate) fn is_target_connect_failure(&self) -> bool {
-        matches!(self, Self::ConnectRejected { code: 0x5B, .. })
-    }
-
-    pub(crate) fn into_io(self) -> io::Error {
-        match self {
-            Self::Io(error) | Self::Protocol(error) => error,
-            Self::ConnectRejected { code, message } => {
-                io::Error::other(format!("SOCKS4: {message} (code 0x{code:02X})"))
-            }
-        }
-    }
-}
-
-impl From<io::Error> for Socks4HandshakeError {
-    fn from(error: io::Error) -> Self {
-        Self::Io(error)
-    }
 }
 
 /// SOCKS4a handshake: connects through a SOCKS4 proxy using domain name resolution on the proxy.
@@ -124,14 +83,18 @@ pub(crate) fn socks4a_handshake(
     host: &str,
     port: u16,
     auth: Option<&ProxyAuth>,
-) -> io::Result<()> {
+) -> Result<(), AioductError> {
     let userid = auth.map(|a| a.username.as_bytes()).unwrap_or(b"");
-    let msg = encode_socks4a_request(host, port, userid).map_err(Socks4HandshakeError::into_io)?;
-    stream.write_all(&msg)?;
+    let msg = encode_socks4a_request(host, port, userid)?;
+    stream
+        .write_all(&msg)
+        .map_err(|error| classify_proxy_handshake_io_error(ProxyProtocol::Socks4a, error))?;
 
     let mut reply = [0u8; REPLY_LEN];
-    stream.read_exact(&mut reply)?;
-    let _ = parse_socks4_reply(&reply).map_err(Socks4HandshakeError::into_io)?;
+    stream
+        .read_exact(&mut reply)
+        .map_err(|error| classify_proxy_handshake_io_error(ProxyProtocol::Socks4a, error))?;
+    let _ = parse_socks4_reply(ProxyProtocol::Socks4a, &reply)?;
 
     Ok(())
 }
@@ -182,16 +145,21 @@ async fn read_exact_async<S: hyper::rt::Read + Unpin>(
 
 async fn finish_handshake_async<S>(
     stream: &mut S,
+    protocol: ProxyProtocol,
     request: &[u8],
-) -> Result<(), Socks4HandshakeError>
+) -> Result<(), AioductError>
 where
     S: hyper::rt::Read + hyper::rt::Write + Unpin,
 {
-    write_all_async(stream, request).await?;
+    write_all_async(stream, request)
+        .await
+        .map_err(|error| classify_proxy_handshake_io_error(protocol, error))?;
 
     let mut reply = [0u8; REPLY_LEN];
-    read_exact_async(stream, &mut reply).await?;
-    let _ = parse_socks4_reply(&reply)?;
+    read_exact_async(stream, &mut reply)
+        .await
+        .map_err(|error| classify_proxy_handshake_io_error(protocol, error))?;
+    let _ = parse_socks4_reply(protocol, &reply)?;
 
     Ok(())
 }
@@ -202,13 +170,13 @@ pub(crate) async fn socks4_handshake_async<S>(
     addr: Ipv4Addr,
     port: u16,
     auth: Option<&ProxyAuth>,
-) -> Result<(), Socks4HandshakeError>
+) -> Result<(), AioductError>
 where
     S: hyper::rt::Read + hyper::rt::Write + Unpin,
 {
     let userid = auth.map(|auth| auth.username.as_bytes()).unwrap_or(b"");
     let request = encode_socks4_request(addr, port, userid)?;
-    finish_handshake_async(stream, &request).await
+    finish_handshake_async(stream, ProxyProtocol::Socks4, &request).await
 }
 
 /// Async SOCKS4a handshake using proxy-side hostname resolution.
@@ -217,13 +185,13 @@ pub(crate) async fn socks4a_handshake_async<S>(
     host: &str,
     port: u16,
     auth: Option<&ProxyAuth>,
-) -> Result<(), Socks4HandshakeError>
+) -> Result<(), AioductError>
 where
     S: hyper::rt::Read + hyper::rt::Write + Unpin,
 {
     let userid = auth.map(|auth| auth.username.as_bytes()).unwrap_or(b"");
     let request = encode_socks4a_request(host, port, userid)?;
-    finish_handshake_async(stream, &request).await
+    finish_handshake_async(stream, ProxyProtocol::Socks4a, &request).await
 }
 
 #[cfg(test)]
@@ -239,33 +207,32 @@ mod tests {
     #[test]
     fn identd_and_protocol_failures_are_not_retryable_targets() {
         assert!(
-            Socks4HandshakeError::ConnectRejected {
-                code: 0x5B,
-                message: "request rejected or failed",
+            ProxyError::Socks4Rejected {
+                code: Socks4ReplyCode::from_byte(0x5B),
             }
             .is_target_connect_failure()
         );
         for code in [0x5C, 0x5D, 0xFF] {
             assert!(
-                !Socks4HandshakeError::ConnectRejected {
-                    code,
-                    message: "fatal rejection",
+                !ProxyError::Socks4Rejected {
+                    code: Socks4ReplyCode::from_byte(code),
                 }
                 .is_target_connect_failure()
             );
         }
         assert!(
-            !Socks4HandshakeError::Protocol(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "malformed reply",
-            ))
+            !ProxyError::SocksProtocol(SocksProtocolKind::UnexpectedSocks4ReplyVersion {
+                version: 0x04
+            })
             .is_target_connect_failure()
         );
         assert!(
-            !Socks4HandshakeError::Io(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "transport closed",
-            ))
+            !ProxyError::Io {
+                protocol: ProxyProtocol::Socks4,
+                kind: io::ErrorKind::UnexpectedEof,
+                os_code: None,
+                message: "transport closed".to_owned(),
+            }
             .is_target_connect_failure()
         );
     }
@@ -422,7 +389,10 @@ mod tests {
             },
             |client| {
                 let err = socks4a_handshake(client, "example.com", 80, None).unwrap_err();
-                assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+                assert_eq!(
+                    err.proxy().and_then(ProxyError::io_kind),
+                    Some(io::ErrorKind::UnexpectedEof)
+                );
             },
         );
     }
@@ -496,7 +466,10 @@ mod tests {
             },
             |client| {
                 let err = socks4a_handshake(client, "example.com", 80, None).unwrap_err();
-                assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+                assert_eq!(
+                    err.proxy().and_then(ProxyError::io_kind),
+                    Some(io::ErrorKind::UnexpectedEof)
+                );
             },
         );
     }
@@ -530,24 +503,36 @@ mod tests {
             "handshake should have timed out quickly, took {elapsed:?}"
         );
         assert!(
-            err.kind() == io::ErrorKind::WouldBlock || err.kind() == io::ErrorKind::TimedOut,
+            matches!(
+                err.proxy().and_then(ProxyError::io_kind),
+                Some(io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
+            ),
             "expected timeout error, got: {err:?}"
         );
     }
 
     #[test]
     fn parse_reply_validates_version_length_and_bound_endpoint() {
-        let (port, ip) = parse_socks4_reply(&[0x00, 0x5A, 0x01, 0xBB, 203, 0, 113, 9]).unwrap();
+        let (port, ip) = parse_socks4_reply(
+            ProxyProtocol::Socks4,
+            &[0x00, 0x5A, 0x01, 0xBB, 203, 0, 113, 9],
+        )
+        .unwrap();
         assert_eq!(port, 443);
         assert_eq!(ip, Ipv4Addr::new(203, 0, 113, 9));
 
         assert!(matches!(
-            parse_socks4_reply(&[0x00, 0x5A, 0x00]),
-            Err(Socks4HandshakeError::Io(ref e)) if e.kind() == io::ErrorKind::UnexpectedEof
+            parse_socks4_reply(ProxyProtocol::Socks4, &[0x00, 0x5A, 0x00]),
+            Err(ProxyError::Io {
+                kind: io::ErrorKind::UnexpectedEof,
+                ..
+            })
         ));
         assert!(matches!(
-            parse_socks4_reply(&[0x04, 0x5A, 0, 0, 0, 0, 0, 0]),
-            Err(Socks4HandshakeError::Protocol(_))
+            parse_socks4_reply(ProxyProtocol::Socks4, &[0x04, 0x5A, 0, 0, 0, 0, 0, 0]),
+            Err(ProxyError::SocksProtocol(
+                SocksProtocolKind::UnexpectedSocks4ReplyVersion { version: 0x04 }
+            ))
         ));
     }
 
@@ -563,13 +548,24 @@ mod tests {
             },
             |client| {
                 let err = socks4a_handshake(client, "example.com", 80, None).unwrap_err();
-                assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+                assert_eq!(
+                    err.proxy(),
+                    Some(&ProxyError::SocksProtocol(
+                        SocksProtocolKind::UnexpectedSocks4ReplyVersion { version: 0x04 }
+                    ))
+                );
                 assert!(err.to_string().contains("unexpected reply version"));
             },
         );
 
-        assert!(encode_socks4_request(Ipv4Addr::LOCALHOST, 80, b"a\0b").is_err());
-        assert!(encode_socks4a_request("bad\0host", 80, b"user").is_err());
+        assert_eq!(
+            encode_socks4_request(Ipv4Addr::LOCALHOST, 80, b"a\0b"),
+            Err(ProxyError::Socks4UserIdContainsNul)
+        );
+        assert_eq!(
+            encode_socks4a_request("bad\0host", 80, b"user"),
+            Err(ProxyError::Socks4HostnameContainsNul)
+        );
     }
 }
 
@@ -579,8 +575,10 @@ mod tests {
 pub(crate) mod fuzz_harness {
     use std::net::Ipv4Addr;
 
+    use crate::proxy::{ProxyError, ProxyProtocol};
+
     use super::{
-        CMD_CONNECT, SOCKS4_VERSION, Socks4HandshakeError, encode_socks4_request as encode_v4,
+        CMD_CONNECT, SOCKS4_VERSION, encode_socks4_request as encode_v4,
         encode_socks4a_request as encode_v4a, parse_socks4_reply as parse_reply,
     };
 
@@ -591,15 +589,16 @@ pub(crate) mod fuzz_harness {
         ConnectRejected { code: u8, retryable: bool },
     }
 
-    impl From<Socks4HandshakeError> for FuzzSocks4ErrorKind {
-        fn from(error: Socks4HandshakeError) -> Self {
+    impl From<ProxyError> for FuzzSocks4ErrorKind {
+        fn from(error: ProxyError) -> Self {
             let retryable = error.is_target_connect_failure();
             match error {
-                Socks4HandshakeError::Io(_) => Self::Io,
-                Socks4HandshakeError::Protocol(_) => Self::Protocol,
-                Socks4HandshakeError::ConnectRejected { code, .. } => {
-                    Self::ConnectRejected { code, retryable }
-                }
+                ProxyError::Io { .. } => Self::Io,
+                ProxyError::Socks4Rejected { code } => Self::ConnectRejected {
+                    code: code.code(),
+                    retryable,
+                },
+                _ => Self::Protocol,
             }
         }
     }
@@ -621,7 +620,7 @@ pub(crate) mod fuzz_harness {
     }
 
     pub fn parse_socks4_reply(reply: &[u8]) -> Result<(u16, Ipv4Addr), FuzzSocks4ErrorKind> {
-        parse_reply(reply).map_err(FuzzSocks4ErrorKind::from)
+        parse_reply(ProxyProtocol::Socks4, reply).map_err(FuzzSocks4ErrorKind::from)
     }
 
     #[derive(Clone, Debug, PartialEq, Eq)]

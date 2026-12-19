@@ -4,7 +4,8 @@ use std::net::SocketAddr;
 use std::sync::Mutex;
 use std::time::Instant;
 
-use crate::h3_transport::driver::DriverExit;
+use crate::h3_transport::driver::DriverTermination;
+use crate::{HttpProtocolError, PeerOrigin, QuicDriverErrorKind};
 use futures_util::task::AtomicWaker;
 use quinn::{AsyncTimer, AsyncUdpSocket, UdpPoller};
 
@@ -230,47 +231,84 @@ impl Failure {
         }
     }
 
-    fn check(self, error: &(dyn std::error::Error + 'static)) {
-        if matches!(self, Self::WriteIo | Self::ReadIo) {
-            let mut cause = Some(error);
-            let socket = loop {
-                let current = cause.expect("missing native socket error");
-                if let Some(socket) = current.downcast_ref::<io::Error>() {
-                    break socket;
-                }
-                cause = current.source();
-            };
-            assert_socket_fault(socket);
-        }
-        let mut source = Some(error);
-        while let Some(error) = source {
-            let outcome = error
-                .downcast_ref::<DriverExit>()
-                .or_else(|| error.downcast_ref::<Arc<DriverExit>>().map(AsRef::as_ref));
-            if let Some(outcome) = outcome {
-                match (self, outcome) {
-                    (Self::ConnectionDrop, DriverExit::Stopped) => return,
-                    (Self::WriteIo, DriverExit::Io(error)) => {
-                        assert_socket_fault(error);
-                        return;
-                    }
-                    (Self::EndpointDrop, DriverExit::EndpointLost(cause)) => {
-                        assert!(matches!(&**cause, DriverExit::Stopped));
-                        return;
-                    }
-                    (Self::ReadIo, DriverExit::EndpointLost(cause)) => {
-                        let DriverExit::Io(error) = &**cause else {
-                            panic!("{cause:?}")
-                        };
-                        assert_socket_fault(error);
-                        return;
-                    }
-                    _ => panic!("expected {self:?}, found {outcome:?}"),
-                }
+    fn check(self, error: &crate::AioductError) {
+        let protocol = error
+            .http_protocol()
+            .unwrap_or_else(|| panic!("expected HttpProtocolError for {self:?}, got {error:?}"));
+        self.check_protocol(protocol);
+    }
+
+    fn check_protocol(self, protocol: &HttpProtocolError) {
+        match (self, protocol) {
+            (
+                Self::ConnectionDrop,
+                HttpProtocolError::QuicDriver {
+                    kind: QuicDriverErrorKind::Stopped,
+                    endpoint_lost: false,
+                    ..
+                },
+            ) => {}
+            (
+                Self::WriteIo,
+                HttpProtocolError::QuicDriver {
+                    kind:
+                        QuicDriverErrorKind::Io {
+                            kind: io::ErrorKind::PermissionDenied,
+                            ..
+                        },
+                    endpoint_lost: false,
+                    message,
+                },
+            ) => {
+                assert!(
+                    message.contains("injected H3 transport socket failure"),
+                    "unexpected message: {message}"
+                );
             }
-            source = error.source();
+            (
+                Self::EndpointDrop,
+                HttpProtocolError::QuicDriver {
+                    kind: QuicDriverErrorKind::Stopped,
+                    endpoint_lost: true,
+                    ..
+                },
+            ) => {}
+            (
+                Self::ReadIo,
+                HttpProtocolError::QuicDriver {
+                    kind:
+                        QuicDriverErrorKind::Io {
+                            kind: io::ErrorKind::PermissionDenied,
+                            ..
+                        },
+                    endpoint_lost: true,
+                    message,
+                },
+            ) => {
+                assert!(
+                    message.contains("injected H3 transport socket failure"),
+                    "unexpected message: {message}"
+                );
+            }
+            _ => panic!("expected {self:?}, found {protocol:?}"),
         }
-        panic!("missing typed {self:?}: {error:?}");
+    }
+
+    fn check_termination(self, outcome: &DriverTermination) {
+        match (self, outcome) {
+            (Self::ConnectionDrop, DriverTermination::Stopped) => {}
+            (Self::WriteIo, DriverTermination::Io(error)) => assert_socket_fault(error),
+            (Self::EndpointDrop, DriverTermination::EndpointLost(cause)) => {
+                assert!(matches!(&**cause, DriverTermination::Stopped));
+            }
+            (Self::ReadIo, DriverTermination::EndpointLost(cause)) => {
+                let DriverTermination::Io(error) = &**cause else {
+                    panic!("{cause:?}")
+                };
+                assert_socket_fault(error);
+            }
+            _ => panic!("expected {self:?}, found {outcome:?}"),
+        }
     }
 }
 
@@ -370,9 +408,7 @@ async fn exchange_failure<R: RuntimePoll>(
     assert!(dropped.load(Ordering::SeqCst));
     assert_eq!(lifecycle.responses.active(), 0);
     assert_eq!(lifecycle.requests.active(), 0);
-    failure.check(super::super::connection_error_source(
-        &lifecycle.cause().unwrap(),
-    ));
+    failure.check_protocol(&lifecycle.cause().unwrap());
     if let Some(sse) = sse.as_mut() {
         let error = within::<R, _>(sse.next()).await.unwrap().unwrap_err();
         failure.check(&error);
@@ -600,24 +636,26 @@ async fn scenarios<R: RuntimePoll>(runtime: Arc<dyn quinn::Runtime>) {
         let write = controlled.writes.lock().unwrap()[0].clone();
         *write.writes.lock().unwrap() = WriteGate::Paused;
         lifecycle.terminate(
-            h3::error::ConnectionError::Remote(
-                h3::quic::ConnectionErrorIncoming::ApplicationClose { error_code: 0x100 },
-            ),
+            HttpProtocolError::Http3Connection {
+                origin: PeerOrigin::Remote,
+                code: Some(0x100),
+                message: "normal H3 shutdown".to_owned(),
+            },
             &retained,
         );
         write.trigger();
         let outcome = within::<R, _>(lifecycle.quinn.terminated()).await;
-        Failure::WriteIo.check(&*outcome);
+        Failure::WriteIo.check_termination(&outcome);
         within::<R, _>(lifecycle.tasks.drained()).await;
-        assert!(lifecycle.cause().unwrap().is_h3_no_error());
+        assert!(lifecycle.cause().unwrap().is_h3_no_error_equivalent());
         // A stream-specific rejection remains replay evidence even after loss.
-        let rejection = crate::h3_transport::request::h3_error(
+        let rejection = crate::h3_transport::request::prefer_driver_stream_error(
             crate::h3_transport::request::H3Operation::ReceiveResponse,
             h3::error::StreamError::RemoteTerminate {
                 code: h3::error::Code::H3_REQUEST_REJECTED,
             },
+            &lifecycle,
         );
-        let rejection = crate::h3_transport::request::prefer_driver_error(rejection, &lifecycle);
         assert_eq!(
             crate::h3_transport::replay_evidence(&rejection),
             Some(crate::h3_transport::H3ReplayEvidence::ProvenUnprocessed)
@@ -799,10 +837,10 @@ async fn endpoint_loss_wins_even_after_quinn_records_dropped_endpoint_driver() {
         );
         let outcome = within::<TokioRuntime, _>(driver.terminated()).await;
         let setup_cause = super::super::setup_driver_cause(outcome, quinn_handle.close_reason());
-        failure.check(super::super::connection_error_source(&setup_cause));
+        failure.check_protocol(&setup_cause);
         let preferred =
             super::super::prefer_quinn_cause(super::super::transport_cause(closed), &driver);
-        failure.check(super::super::connection_error_source(&preferred));
+        failure.check_protocol(&preferred);
         let connect_err = within::<TokioRuntime, _>(connect_h3::<TokioRuntime>(connection, None))
             .await
             .err()
@@ -835,7 +873,7 @@ async fn dropping_pool_senders_closes_normally<R: RuntimePoll>(inner: Arc<dyn qu
     within::<R, _>(receipt.disposed()).await;
     assert!(matches!(
         receipt.outcome().as_deref(),
-        Some(DriverExit::Finished(_))
+        Some(DriverTermination::Finished(_))
     ));
     assert!(poller.poller_owner.lock().unwrap().upgrade().is_none());
 }
@@ -899,10 +937,10 @@ async fn exclusive_socket_disposal_preserves_abnormal_driver_outcome() {
         let outcome = within::<TokioRuntime, _>(driver.terminated()).await;
         if index == 0 {
             assert!(
-                matches!(&*outcome, DriverExit::EndpointLost(cause) if matches!(**cause, DriverExit::Stopped))
+                matches!(&*outcome, DriverTermination::EndpointLost(cause) if matches!(**cause, DriverTermination::Stopped))
             );
         } else {
-            assert!(matches!(*outcome, DriverExit::Stopped));
+            assert!(matches!(*outcome, DriverTermination::Stopped));
         }
         let mut disposal = std::pin::pin!(endpoint.dispose(Some(&driver)));
         assert!(futures_util::poll!(&mut disposal).is_pending());
@@ -1120,7 +1158,7 @@ async fn retirement_with_buffered_upload<R: RuntimePoll>(runtime: Arc<dyn quinn:
             assert_eq!(received, tail);
             group.drained().await;
         }
-        assert!(lifecycle.cause().unwrap().is_h3_no_error());
+        assert!(lifecycle.cause().unwrap().is_h3_no_error_equivalent());
         let closed = peer.closed().await;
         assert!(
             matches!(closed, quinn::ConnectionError::ApplicationClosed(ref reason)

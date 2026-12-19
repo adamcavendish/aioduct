@@ -30,6 +30,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   limit. Each subsequent part gets its own retry limit.
 - Support `RequestBuilder::retry(RetryConfig)` uniformly across `SendMode`
   and `LocalMode` clients.
+- Add portable value-typed `ProxyError` (`Clone + Debug + PartialEq + Eq`,
+  `#[non_exhaustive]`) with supporting `ProxyProtocol`, `Socks4ReplyCode`,
+  `Socks5ReplyCode`, `Socks5AuthFailure`, `ProxyConnectResponseKind`, and
+  `SocksProtocolKind` enums carried by `AioductError::Proxy(ProxyError)` with
+  `AioductError::proxy()` and `AioductError::is_proxy()`, replacing
+  `Socks4HandshakeError`, `Socks5HandshakeError`, `ProxyNegotiationError`,
+  `ProxyAttemptError`, and proxy `AioductError::Other` tunnels while preserving
+  HTTP `CONNECT` `407` `Proxy-Authenticate` challenges and routing wrapped
+  `rustls::Error` during HTTPS proxy handshakes to `AioductError::Tls`.
+- Add portable value-typed `HttpProtocolError` (`Clone + Debug + PartialEq + Eq`,
+  `#[non_exhaustive]`) with supporting `HttpProtocolVersion`,
+  `Http2Initiator`, `PeerOrigin`, `QuicConnectErrorKind`, `QuicCloseKind`, and
+  `QuicDriverErrorKind` enums carried by
+  `AioductError::HttpProtocol(HttpProtocolError)` with
+  `AioductError::http_protocol()` and `AioductError::is_http_protocol()`,
+  replacing `AioductError::Hyper(hyper::Error)` and `h3_transport` `Other`/
+  `downcast_ref` tunnels (`DriverExit`, `ConnectionFailure`, `H3DispatchError`,
+  `UploadFrameError`, raw `quinn::ConnectError`/`quinn::ConnectionError`).
 - Add portable value-typed `TlsError` (`Clone + Debug + PartialEq + Eq`,
   `#[non_exhaustive]`) carried by `AioductError::Tls(TlsError)` with
   `AioductError::tls()` and `AioductError::is_tls()`, absorbing

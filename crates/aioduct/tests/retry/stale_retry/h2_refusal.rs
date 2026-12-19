@@ -166,15 +166,15 @@ impl Peer {
     }
 }
 
-fn is_peer_reset(error: &(dyn std::error::Error + 'static), reason: h2::Reason) -> bool {
-    let mut cause = Some(error);
-    while let Some(error) = cause {
-        if let Some(e) = error.downcast_ref::<h2::Error>() {
-            return e.is_remote() && e.is_reset() && e.reason() == Some(reason);
-        }
-        cause = error.source();
-    }
-    false
+fn is_peer_reset(error: &aioduct::AioductError, reason: h2::Reason) -> bool {
+    matches!(
+        error.http_protocol(),
+        Some(aioduct::HttpProtocolError::Http2Reset {
+            initiator: aioduct::Http2Initiator::Remote,
+            reason_code: Some(code),
+            ..
+        }) if *code == u32::from(reason)
+    )
 }
 
 macro_rules! client {
@@ -628,19 +628,16 @@ impl aioduct::ConnectionObservation for ReceivedGoaway {
         if let aioduct::ConnectionObservationEvent::Closed {
             error: Some(error), ..
         } = event
+            && matches!(
+                error.http_protocol(),
+                Some(aioduct::HttpProtocolError::Http2GoAway {
+                    initiator: aioduct::Http2Initiator::Remote,
+                    reason_code: Some(code),
+                    ..
+                }) if *code == u32::from(h2::Reason::INTERNAL_ERROR)
+            )
         {
-            let mut cause = Some(*error as &(dyn std::error::Error + 'static));
-            while let Some(error) = cause {
-                if let Some(h2) = error.downcast_ref::<h2::Error>()
-                    && h2.is_remote()
-                    && h2.is_go_away()
-                    && h2.reason() == Some(h2::Reason::INTERNAL_ERROR)
-                {
-                    self.0.notify_one();
-                    break;
-                }
-                cause = error.source();
-            }
+            self.0.notify_one();
         }
     }
 }

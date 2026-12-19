@@ -10,8 +10,8 @@ use super::super::HttpEngineCore;
 use super::super::h2_peer_settings::H2PeerSettingsRequirement;
 use super::super::proxy_connect::{
     ProxyConnectAction, ProxyConnectCandidates, ProxyConnectComplete, ProxyConnectEvent,
-    ProxyConnectMachine, ProxyConnectMode, ProxyDialTarget, ProxyNegotiation,
-    ProxyNegotiationError, ProxyOriginProtocol, TlsBackendAvailability,
+    ProxyConnectMachine, ProxyConnectMode, ProxyDialTarget, ProxyNegotiation, ProxyOriginProtocol,
+    TlsBackendAvailability,
 };
 use crate::address_family::AddressFamily;
 use crate::body::BoxBodySend;
@@ -19,10 +19,12 @@ use crate::decompress::AcceptEncoding;
 use crate::error::AioductError;
 use crate::h2c_probe::{H2cProbeAction, H2cProbeCache, H2cProbeKey};
 use crate::pool::{ConnectionPool, ProtocolHint, ProxyRoute};
-use crate::proxy::{ProxyChain, ProxyConfig, ProxyDispatchRoute, ProxyEstablishmentPlan};
+use crate::proxy::{
+    ProxyChain, ProxyConfig, ProxyDispatchRoute, ProxyError, ProxyEstablishmentPlan, ProxyProtocol,
+    Socks4ReplyCode, Socks5ReplyCode, SocksProtocolKind,
+};
 use crate::redirect::RedirectPolicy;
-use crate::socks4::Socks4HandshakeError;
-use crate::socks5::{Socks5Dns, Socks5HandshakeError};
+use crate::socks5::Socks5Dns;
 
 fn addr(value: &str) -> SocketAddr {
     value.parse().unwrap()
@@ -446,13 +448,19 @@ fn proxy_connect_machine_first_proxy_endpoint_fallback_retries_remaining_addrs()
     ));
 
     // Retryable endpoint I/O error on p1 -> AbortAttempt, then dial only [p2].
-    let reset = io::Error::new(io::ErrorKind::ConnectionReset, "proxy 1 reset");
+    let reset = ProxyError::Io {
+        protocol: ProxyProtocol::Http,
+        kind: io::ErrorKind::ConnectionReset,
+        os_code: None,
+        message: "proxy 1 reset".to_owned(),
+    };
     assert!(matches!(
-        machine.step(ProxyConnectEvent::Negotiated(Err(
-            ProxyNegotiationError::HttpConnect(AioductError::Io(reset))
-        ))),
+        machine.step(ProxyConnectEvent::Negotiated(Err(reset.into()))),
         ProxyConnectAction::AbortAttempt {
-            error: AioductError::Io(_)
+            error: AioductError::Proxy(ProxyError::Io {
+                kind: io::ErrorKind::ConnectionReset,
+                ..
+            })
         }
     ));
     assert!(matches!(
@@ -467,11 +475,16 @@ fn proxy_connect_machine_first_proxy_endpoint_fallback_retries_remaining_addrs()
     ));
     assert!(matches!(
         machine.step(ProxyConnectEvent::Negotiated(Err(
-            ProxyNegotiationError::HttpConnect(AioductError::Other(
-                "407 Proxy Auth Required".into()
-            ))
+            ProxyError::ConnectRejected {
+                status: http::StatusCode::PROXY_AUTHENTICATION_REQUIRED,
+                proxy_authenticate: Vec::new(),
+            }
+            .into()
         ))),
-        ProxyConnectAction::Finish(Err(AioductError::Other(_)))
+        ProxyConnectAction::Finish(Err(AioductError::Proxy(ProxyError::ConnectRejected {
+            status,
+            ..
+        }))) if status == http::StatusCode::PROXY_AUTHENTICATION_REQUIRED
     ));
 }
 
@@ -535,13 +548,15 @@ fn proxy_connect_machine_local_target_traversal_honors_hop_scoped_fallback() {
     ));
     assert!(matches!(
         machine.step(ProxyConnectEvent::Negotiated(Err(
-            ProxyNegotiationError::Socks5(Socks5HandshakeError::ConnectRejected {
-                code: 0x05,
-                message: "connection refused",
-            })
+            ProxyError::Socks5Rejected {
+                code: Socks5ReplyCode::ConnectionRefused,
+            }
+            .into()
         ))),
         ProxyConnectAction::AbortAttempt {
-            error: AioductError::Io(_)
+            error: AioductError::Proxy(ProxyError::Socks5Rejected {
+                code: Socks5ReplyCode::ConnectionRefused,
+            })
         }
     ));
 
@@ -557,10 +572,10 @@ fn proxy_connect_machine_local_target_traversal_honors_hop_scoped_fallback() {
     ));
     assert!(matches!(
         machine.step(ProxyConnectEvent::Negotiated(Err(
-            ProxyNegotiationError::Socks5(Socks5HandshakeError::ConnectRejected {
-                code: 0x04,
-                message: "host unreachable",
-            })
+            ProxyError::Socks5Rejected {
+                code: Socks5ReplyCode::HostUnreachable,
+            }
+            .into()
         ))),
         ProxyConnectAction::AbortAttempt { .. }
     ));
@@ -953,7 +968,7 @@ fn proxy_connect_machine_deadline_expiry_and_inner_timeout_normalization() {
     // 3. Stepping again after Finish yields an explicit invalid-transition error.
     assert!(matches!(
         machine.step(ProxyConnectEvent::Start),
-        ProxyConnectAction::Finish(Err(AioductError::Other(_)))
+        ProxyConnectAction::Finish(Err(AioductError::Proxy(ProxyError::Internal { .. })))
     ));
 }
 
@@ -1004,13 +1019,15 @@ fn proxy_connect_machine_socks4_and_socks4a_error_and_address_handling() {
     ));
     assert!(matches!(
         machine.step(ProxyConnectEvent::Negotiated(Err(
-            ProxyNegotiationError::Socks4(Socks4HandshakeError::ConnectRejected {
-                code: 0x5B,
-                message: "request rejected or failed",
-            })
+            ProxyError::Socks4Rejected {
+                code: Socks4ReplyCode::RequestRejectedOrFailed,
+            }
+            .into()
         ))),
         ProxyConnectAction::AbortAttempt {
-            error: AioductError::Io(_)
+            error: AioductError::Proxy(ProxyError::Socks4Rejected {
+                code: Socks4ReplyCode::RequestRejectedOrFailed,
+            })
         }
     ));
     assert!(matches!(
@@ -1027,14 +1044,18 @@ fn proxy_connect_machine_socks4_and_socks4a_error_and_address_handling() {
         }) if SocketAddr::V4(address) == t2
     ));
     assert!(matches!(
-        machine.step(ProxyConnectEvent::Negotiated(Err(
-            ProxyNegotiationError::Socks4(Socks4HandshakeError::Io(io::Error::new(
-                io::ErrorKind::ConnectionReset,
-                "first proxy reset",
-            )))
-        ))),
+        machine.step(ProxyConnectEvent::Negotiated(Err(ProxyError::Io {
+            protocol: ProxyProtocol::Socks4,
+            kind: io::ErrorKind::ConnectionReset,
+            os_code: None,
+            message: "first proxy reset".to_owned(),
+        }
+        .into()))),
         ProxyConnectAction::AbortAttempt {
-            error: AioductError::Io(_)
+            error: AioductError::Proxy(ProxyError::Io {
+                kind: io::ErrorKind::ConnectionReset,
+                ..
+            })
         }
     ));
     assert!(matches!(
@@ -1050,12 +1071,14 @@ fn proxy_connect_machine_socks4_and_socks4a_error_and_address_handling() {
     ));
     assert!(matches!(
         machine.step(ProxyConnectEvent::Negotiated(Err(
-            ProxyNegotiationError::Socks4(Socks4HandshakeError::ConnectRejected {
-                code: 0x5C,
-                message: "identd unreachable",
-            })
+            ProxyError::Socks4Rejected {
+                code: Socks4ReplyCode::IdentdUnreachable,
+            }
+            .into()
         ))),
-        ProxyConnectAction::Finish(Err(AioductError::Other(_)))
+        ProxyConnectAction::Finish(Err(AioductError::Proxy(ProxyError::Socks4Rejected {
+            code: Socks4ReplyCode::IdentdUnreachable,
+        })))
     ));
 
     // SOCKS4 protocol error is Fatal even with remaining targets.
@@ -1078,12 +1101,12 @@ fn proxy_connect_machine_socks4_and_socks4a_error_and_address_handling() {
     let _ = machine.step(ProxyConnectEvent::Dialed(Ok(p1)));
     assert!(matches!(
         machine.step(ProxyConnectEvent::Negotiated(Err(
-            ProxyNegotiationError::Socks4(Socks4HandshakeError::Protocol(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid reply version",
-            )))
+            ProxyError::SocksProtocol(SocksProtocolKind::UnexpectedSocks4ReplyVersion {
+                version: 0x04,
+            })
+            .into()
         ))),
-        ProxyConnectAction::Finish(Err(AioductError::Other(_)))
+        ProxyConnectAction::Finish(Err(AioductError::Proxy(ProxyError::SocksProtocol(_))))
     ));
 
     // 2. SOCKS4a: remote DNS emits Socks4aRemote and treats 0x5B as Fatal.
@@ -1118,12 +1141,14 @@ fn proxy_connect_machine_socks4_and_socks4a_error_and_address_handling() {
     ));
     assert!(matches!(
         machine.step(ProxyConnectEvent::Negotiated(Err(
-            ProxyNegotiationError::Socks4(Socks4HandshakeError::ConnectRejected {
-                code: 0x5B,
-                message: "request rejected or failed",
-            })
+            ProxyError::Socks4Rejected {
+                code: Socks4ReplyCode::RequestRejectedOrFailed,
+            }
+            .into()
         ))),
-        ProxyConnectAction::Finish(Err(AioductError::Io(_)))
+        ProxyConnectAction::Finish(Err(AioductError::Proxy(ProxyError::Socks4Rejected {
+            code: Socks4ReplyCode::RequestRejectedOrFailed,
+        })))
     ));
 
     // 3. SOCKS4a with forced IPv4 uses Socks4Local; forced IPv6 returns Fatal(Unsupported).
@@ -1171,7 +1196,9 @@ fn proxy_connect_machine_socks4_and_socks4a_error_and_address_handling() {
     )));
     assert!(matches!(
         machine.step(ProxyConnectEvent::Dialed(Ok(p1))),
-        ProxyConnectAction::Finish(Err(AioductError::Unsupported(_)))
+        ProxyConnectAction::Finish(Err(AioductError::Proxy(
+            ProxyError::Socks4Ipv6TargetUnsupported { force_addr: true }
+        )))
     ));
 }
 
@@ -1420,14 +1447,17 @@ fn proxy_connect_machine_exhaustion_early_exits_and_second_hop_attribution() {
     )));
     let _ = machine.step(ProxyConnectEvent::Dialed(Ok(p1)));
     assert!(matches!(
-        machine.step(ProxyConnectEvent::Negotiated(Err(
-            ProxyNegotiationError::HttpConnect(AioductError::Io(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "last proxy broken pipe",
-            )))
-        ))),
-        ProxyConnectAction::Finish(Err(AioductError::Io(ref err)))
-            if err.kind() == io::ErrorKind::BrokenPipe
+        machine.step(ProxyConnectEvent::Negotiated(Err(ProxyError::Io {
+            protocol: ProxyProtocol::Http,
+            kind: io::ErrorKind::BrokenPipe,
+            os_code: None,
+            message: "last proxy broken pipe".to_owned(),
+        }
+        .into()))),
+        ProxyConnectAction::Finish(Err(AioductError::Proxy(ProxyError::Io {
+            kind: io::ErrorKind::BrokenPipe,
+            ..
+        })))
     ));
 
     // 3. 2-hop target exhaustion returns the last LocalTarget error.
@@ -1459,14 +1489,18 @@ fn proxy_connect_machine_exhaustion_early_exits_and_second_hop_attribution() {
     let _ = machine.step(ProxyConnectEvent::Negotiated(Ok(())));
     // SecondProxyNegotiate retryable I/O retries t1b because hop 0 used a local target.
     assert!(matches!(
-        machine.step(ProxyConnectEvent::Negotiated(Err(
-            ProxyNegotiationError::Socks5(Socks5HandshakeError::Io(io::Error::new(
-                io::ErrorKind::ConnectionReset,
-                "second hop reset on t1a",
-            )))
-        ))),
+        machine.step(ProxyConnectEvent::Negotiated(Err(ProxyError::Io {
+            protocol: ProxyProtocol::Socks5,
+            kind: io::ErrorKind::ConnectionReset,
+            os_code: None,
+            message: "second hop reset on t1a".to_owned(),
+        }
+        .into()))),
         ProxyConnectAction::AbortAttempt {
-            error: AioductError::Io(_)
+            error: AioductError::Proxy(ProxyError::Io {
+                kind: io::ErrorKind::ConnectionReset,
+                ..
+            })
         }
     ));
     assert!(matches!(
@@ -1481,13 +1515,14 @@ fn proxy_connect_machine_exhaustion_early_exits_and_second_hop_attribution() {
     let _ = machine.step(ProxyConnectEvent::Negotiated(Ok(())));
     assert!(matches!(
         machine.step(ProxyConnectEvent::Negotiated(Err(
-            ProxyNegotiationError::Socks5(Socks5HandshakeError::ConnectRejected {
-                code: 0x05,
-                message: "connection refused on final target",
-            })
+            ProxyError::Socks5Rejected {
+                code: Socks5ReplyCode::ConnectionRefused,
+            }
+            .into()
         ))),
-        ProxyConnectAction::Finish(Err(AioductError::Io(ref err)))
-            if err.to_string().contains("connection refused on final target")
+        ProxyConnectAction::Finish(Err(AioductError::Proxy(ProxyError::Socks5Rejected {
+            code: Socks5ReplyCode::ConnectionRefused,
+        })))
     ));
 
     // 4. SecondProxyNegotiate retryable I/O is Fatal when hop 0 did not use a local target (HTTP).
@@ -1518,14 +1553,17 @@ fn proxy_connect_machine_exhaustion_early_exits_and_second_hop_attribution() {
     let _ = machine.step(ProxyConnectEvent::Dialed(Ok(p1)));
     let _ = machine.step(ProxyConnectEvent::Negotiated(Ok(())));
     assert!(matches!(
-        machine.step(ProxyConnectEvent::Negotiated(Err(
-            ProxyNegotiationError::Socks5(Socks5HandshakeError::Io(io::Error::new(
-                io::ErrorKind::ConnectionReset,
-                "second hop reset over http hop 0",
-            )))
-        ))),
-        ProxyConnectAction::Finish(Err(AioductError::Io(ref err)))
-            if err.kind() == io::ErrorKind::ConnectionReset
+        machine.step(ProxyConnectEvent::Negotiated(Err(ProxyError::Io {
+            protocol: ProxyProtocol::Socks5,
+            kind: io::ErrorKind::ConnectionReset,
+            os_code: None,
+            message: "second hop reset over http hop 0".to_owned(),
+        }
+        .into()))),
+        ProxyConnectAction::Finish(Err(AioductError::Proxy(ProxyError::Io {
+            kind: io::ErrorKind::ConnectionReset,
+            ..
+        })))
     ));
 }
 
@@ -1637,10 +1675,16 @@ fn proxy_connect_machine_adaptive_h2c_fallback_failures_and_token_raii() {
     let _ = machine.step(ProxyConnectEvent::Dialed(Ok(p3)));
     assert!(matches!(
         machine.step(ProxyConnectEvent::Negotiated(Err(
-            ProxyNegotiationError::HttpConnect(AioductError::Other("403 forbidden".into()))
+            ProxyError::ConnectRejected {
+                status: http::StatusCode::FORBIDDEN,
+                proxy_authenticate: Vec::new(),
+            }
+            .into()
         ))),
-        ProxyConnectAction::Finish(Err(AioductError::Other(ref err)))
-            if err.to_string() == "403 forbidden"
+        ProxyConnectAction::Finish(Err(AioductError::Proxy(ProxyError::ConnectRejected {
+            status,
+            ..
+        }))) if status == http::StatusCode::FORBIDDEN
     ));
     assert_token_released(p3);
 
@@ -1716,12 +1760,13 @@ fn proxy_connect_machine_adaptive_h2c_fallback_failures_and_token_raii() {
     )));
     let _ = machine.step(ProxyConnectEvent::Dialed(Ok(p6)));
     assert!(matches!(
-        machine.step(ProxyConnectEvent::Negotiated(Err(
-            ProxyNegotiationError::HttpConnect(AioductError::Io(io::Error::new(
-                io::ErrorKind::ConnectionReset,
-                "p6 reset",
-            )))
-        ))),
+        machine.step(ProxyConnectEvent::Negotiated(Err(ProxyError::Io {
+            protocol: ProxyProtocol::Http,
+            kind: io::ErrorKind::ConnectionReset,
+            os_code: None,
+            message: "p6 reset".to_owned(),
+        }
+        .into()))),
         ProxyConnectAction::AbortAttempt { .. }
     ));
     assert_token_released(p6);
@@ -1752,8 +1797,8 @@ fn proxy_connect_machine_adaptive_h2c_fallback_failures_and_token_raii() {
     let _ = machine.step(ProxyConnectEvent::AttemptAborted);
     assert!(matches!(
         machine.step(ProxyConnectEvent::Dialed(Ok(p2))),
-        ProxyConnectAction::Finish(Err(AioductError::Other(ref err)))
-            if err.to_string().contains("unexpected proxy address")
+        ProxyConnectAction::Finish(Err(AioductError::Proxy(ProxyError::Internal { message })))
+            if message.contains("unexpected proxy address")
     ));
     assert_token_released(p7);
 

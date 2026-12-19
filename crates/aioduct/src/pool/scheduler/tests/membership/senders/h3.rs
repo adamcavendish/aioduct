@@ -188,17 +188,9 @@ async fn send(mut conn: Connection, path: &str, body: RequestBody) -> Response {
     let HttpConnection::H3(sender) = &mut conn.conn else {
         panic!("expected H3")
     };
-    h3_transport::send_request::<TokioRuntime, _>(
-        sender,
-        request,
-        uri,
-        None,
-        Some(lease),
-        None,
-        || {},
-    )
-    .await
-    .unwrap()
+    h3_transport::send_request::<TokioRuntime, _>(sender, request, uri, None, Some(lease), || {})
+        .await
+        .unwrap()
 }
 
 async fn until(condition: impl Fn() -> bool) {

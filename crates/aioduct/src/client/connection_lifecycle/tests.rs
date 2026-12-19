@@ -129,7 +129,7 @@ async fn is_stale_hyper_parse_error_not_stale() {
 
     let result = sender.send_request(req).await;
     if let Err(hyper_err) = result {
-        let err = AioductError::Hyper(hyper_err);
+        let err = AioductError::from(hyper_err);
         // Parse errors should NOT be treated as stale connection errors
         assert!(
             !Core::is_stale_connection_error_pub(&err),
@@ -327,7 +327,7 @@ async fn is_stale_hyper_with_io_source_connection_reset() {
 
     let result = sender.send_request(req).await;
     if let Err(hyper_err) = result {
-        let err = AioductError::Hyper(hyper_err);
+        let err = AioductError::from(hyper_err);
         // Check that the error IS stale (connection reset wrapped in hyper)
         // OR the hyper error manifests as canceled/closed (implementation detail).
         // Either way, it should be detected as stale.

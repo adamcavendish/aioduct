@@ -32,8 +32,7 @@ use super::super::tcp_dial::TcpMode;
 use super::super::{HttpEngine, HttpEngineCore};
 use super::machine::{
     ProxyConnectAction, ProxyConnectCandidates, ProxyConnectComplete, ProxyConnectEvent,
-    ProxyConnectMachine, ProxyConnectMode, ProxyDialTarget, ProxyNegotiationError,
-    TlsBackendAvailability,
+    ProxyConnectMachine, ProxyConnectMode, ProxyDialTarget, TlsBackendAvailability,
 };
 use super::policy::{
     HopTargetResolutionPlan, ProxyNegotiation, ProxyOriginProtocol, ProxyTargetResolution,
@@ -112,7 +111,7 @@ async fn resolve_target<R: RuntimeCompletion, B: 'static>(
             let addrs = core
                 .resolve_all_authority_on::<R>(hop.target.host(), hop.target.port(), deadline)
                 .await?;
-            filter_resolved_target_addrs(scheme, hop.target, &addrs)
+            filter_resolved_target_addrs(scheme, &addrs)
         }
     }
 }
@@ -122,7 +121,7 @@ async fn resolve_target<R: RuntimeCompletion, B: 'static>(
 async fn negotiate_proxy_stream<S>(
     mut stream: S,
     negotiation: ProxyNegotiation<'_>,
-) -> Result<S, ProxyNegotiationError>
+) -> Result<S, AioductError>
 where
     S: Read + Write + Unpin + 'static,
 {
@@ -130,19 +129,13 @@ where
         ProxyNegotiation::HttpConnect {
             proxy,
             connect_target,
-        } => do_connect_handshake(stream, proxy, connect_target.as_ref())
-            .await
-            .map_err(ProxyNegotiationError::HttpConnect),
+        } => do_connect_handshake(stream, proxy, connect_target.as_ref()).await,
         ProxyNegotiation::Socks4Local { address, auth, .. } => {
-            socks4_handshake_async(&mut stream, *address.ip(), address.port(), auth)
-                .await
-                .map_err(ProxyNegotiationError::Socks4)?;
+            socks4_handshake_async(&mut stream, *address.ip(), address.port(), auth).await?;
             Ok(stream)
         }
         ProxyNegotiation::Socks4aRemote { host, port, auth } => {
-            socks4a_handshake_async(&mut stream, host, port, auth)
-                .await
-                .map_err(ProxyNegotiationError::Socks4)?;
+            socks4a_handshake_async(&mut stream, host, port, auth).await?;
             Ok(stream)
         }
         ProxyNegotiation::Socks5 {
@@ -153,9 +146,7 @@ where
             resolved_addr,
             ..
         } => {
-            socks5_handshake_async(&mut stream, host, port, auth, dns, resolved_addr)
-                .await
-                .map_err(ProxyNegotiationError::Socks5)?;
+            socks5_handshake_async(&mut stream, host, port, auth, dns, resolved_addr).await?;
             Ok(stream)
         }
     }
@@ -168,15 +159,17 @@ fn finish_proxy_connection<B>(
 ) -> Result<(PooledConnection<B>, Option<H2cProbeToken>), AioductError> {
     let (Some(mut connection), Some(candidate)) = (established_connection, current_candidate)
     else {
-        return Err(AioductError::Other(
-            "proxy connection unexpectedly missing at completion".into(),
-        ));
+        return Err(crate::proxy::ProxyError::Internal {
+            message: "proxy connection unexpectedly missing at completion",
+        }
+        .into());
     };
     connection.remote_addr = Some(complete.remote_addr);
     if !candidate.attach(&mut connection) {
-        return Err(AioductError::Other(
-            "proxy connection candidate could not be attached".into(),
-        ));
+        return Err(crate::proxy::ProxyError::Internal {
+            message: "proxy connection candidate could not be attached",
+        }
+        .into());
     }
     Ok((connection, complete.probe_token))
 }
@@ -451,9 +444,11 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
                 }
                 ProxyConnectAction::WrapProxyTls { server_name } => {
                     let Some(stream) = current_stream.take() else {
-                        event = ProxyConnectEvent::ProxyTls(Err(AioductError::Other(
-                            "proxy stream unexpectedly missing before TLS handshake".into(),
-                        )));
+                        event =
+                            ProxyConnectEvent::ProxyTls(Err(crate::proxy::ProxyError::Internal {
+                                message: "proxy stream unexpectedly missing before TLS handshake",
+                            }
+                            .into()));
                         continue;
                     };
                     #[cfg(feature = "rustls")]
@@ -505,9 +500,10 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
                 ProxyConnectAction::NegotiateProxy(negotiation) => {
                     let Some(stream) = current_stream.take() else {
                         event = ProxyConnectEvent::Negotiated(Err(
-                            ProxyNegotiationError::HttpConnect(AioductError::Other(
-                                "proxy stream unexpectedly missing before negotiation".into(),
-                            )),
+                            crate::proxy::ProxyError::Internal {
+                                message: "proxy stream unexpectedly missing before negotiation",
+                            }
+                            .into(),
                         ));
                         continue;
                     };
@@ -548,10 +544,12 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
                     let (Some(stream), Some(candidate)) =
                         (current_stream.take(), current_candidate.as_ref())
                     else {
-                        event = ProxyConnectEvent::OriginEstablished(Err(AioductError::Other(
-                            "proxy stream or candidate unexpectedly missing before origin setup"
-                                .into(),
-                        )));
+                        event = ProxyConnectEvent::OriginEstablished(Err(
+                            crate::proxy::ProxyError::Internal {
+                                message: "proxy stream or candidate unexpectedly missing before origin setup",
+                            }
+                            .into(),
+                        ));
                         continue;
                     };
                     let group = candidate.group();
@@ -818,11 +816,9 @@ mod tests {
                 .err()
                 .expect("missing connection and candidate must fail");
                 assert!(matches!(
-                    err,
-                    AioductError::Other(ref source)
-                        if source
-                            .to_string()
-                            .contains("proxy connection unexpectedly missing at completion")
+                    err.proxy(),
+                    Some(crate::proxy::ProxyError::Internal { message })
+                        if message.contains("proxy connection unexpectedly missing at completion")
                 ));
                 assert!(!cache.can_follow_h1(&endpoint));
 
@@ -841,11 +837,9 @@ mod tests {
                 .err()
                 .expect("missing connection must fail");
                 assert!(matches!(
-                    err,
-                    AioductError::Other(ref source)
-                        if source
-                            .to_string()
-                            .contains("proxy connection unexpectedly missing at completion")
+                    err.proxy(),
+                    Some(crate::proxy::ProxyError::Internal { message })
+                        if message.contains("proxy connection unexpectedly missing at completion")
                 ));
                 assert!(err_group.is_closing());
 
@@ -861,11 +855,9 @@ mod tests {
                 .err()
                 .expect("missing candidate must fail");
                 assert!(matches!(
-                    err,
-                    AioductError::Other(ref source)
-                        if source
-                            .to_string()
-                            .contains("proxy connection unexpectedly missing at completion")
+                    err.proxy(),
+                    Some(crate::proxy::ProxyError::Internal { message })
+                        if message.contains("proxy connection unexpectedly missing at completion")
                 ));
 
                 // (Some(connection), Some(candidate)) when pool has been dropped -> attach fails
@@ -890,11 +882,9 @@ mod tests {
                 .err()
                 .expect("unattachable candidate must fail");
                 assert!(matches!(
-                    err,
-                    AioductError::Other(ref source)
-                        if source
-                            .to_string()
-                            .contains("proxy connection candidate could not be attached")
+                    err.proxy(),
+                    Some(crate::proxy::ProxyError::Internal { message })
+                        if message.contains("proxy connection candidate could not be attached")
                 ));
                 assert!(orphan_group.is_closing());
 
@@ -1077,10 +1067,15 @@ mod tests {
                 .await
                 .err()
                 .expect("IPv6 force_addr on final SOCKS4 hop must fail");
-                assert!(matches!(err, AioductError::Unsupported(_)));
+                assert_eq!(
+                    err.proxy(),
+                    Some(&crate::proxy::ProxyError::Socks4Ipv6TargetUnsupported {
+                        force_addr: true
+                    })
+                );
                 assert!(queries.lock().unwrap().is_empty());
 
-                // Hop-0 SOCKS4 with IPv6-only hop-1 proxy returns AddrNotAvailable and
+                // Hop-0 SOCKS4 with IPv6-only hop-1 proxy returns NoUsableTargetAddress and
                 // short-circuits before querying origin.example.
                 queries.lock().unwrap().clear();
                 let chained_v6_only_hop2 = proxy_plan(vec![
@@ -1096,11 +1091,12 @@ mod tests {
                 .await
                 .err()
                 .expect("IPv6-only hop-1 target for SOCKS4 must fail");
-                assert!(matches!(
-                    err,
-                    AioductError::Io(ref io_err)
-                        if io_err.kind() == io::ErrorKind::AddrNotAvailable
-                ));
+                assert_eq!(
+                    err.proxy(),
+                    Some(&crate::proxy::ProxyError::NoUsableTargetAddress {
+                        protocol: crate::proxy::ProxyProtocol::Socks4,
+                    })
+                );
                 assert_eq!(
                     *queries.lock().unwrap(),
                     vec![

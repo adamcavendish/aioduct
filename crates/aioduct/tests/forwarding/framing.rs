@@ -468,7 +468,10 @@ async fn forwarded_h2_stream_enforces_post_hook_content_length_at_body_end() {
             .await
             .unwrap_err();
 
-        assert!(matches!(error, aioduct::AioductError::Hyper(_)), "{error}");
+        assert!(
+            matches!(error, aioduct::AioductError::HttpProtocol(_)),
+            "{error}"
+        );
         tokio::task::yield_now().await;
         assert!(
             !accepted.load(Ordering::SeqCst),
@@ -697,7 +700,7 @@ async fn h1_response_rejects_non_chunked_transfer_codings_before_handoff() {
     assert!(
         matches!(
             error,
-            aioduct::AioductError::InvalidHeader(_) | aioduct::AioductError::Hyper(_)
+            aioduct::AioductError::InvalidHeader(_) | aioduct::AioductError::HttpProtocol(_)
         ),
         "{error}"
     );
@@ -874,7 +877,7 @@ async fn forward_h2_rejects_head_and_205_payloads_before_handoff() {
         assert!(
             matches!(
                 error,
-                aioduct::AioductError::Hyper(_) | aioduct::AioductError::InvalidHeader(_)
+                aioduct::AioductError::HttpProtocol(_) | aioduct::AioductError::InvalidHeader(_)
             ),
             "unexpected {method} {status} error: {error}"
         );
@@ -1068,7 +1071,7 @@ async fn forward_h2_rejects_forbidden_response_content_lengths_before_handoff() 
         assert!(
             matches!(
                 error,
-                aioduct::AioductError::InvalidHeader(_) | aioduct::AioductError::Hyper(_)
+                aioduct::AioductError::InvalidHeader(_) | aioduct::AioductError::HttpProtocol(_)
             ),
             "{error}"
         );

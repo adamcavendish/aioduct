@@ -419,7 +419,11 @@ pub(crate) async fn on_upgrade_local(
                 .map(|io| RawUpgraded::<LocalMode>::from_hyper(io, None))
                 .map_err(AioductError::from)
         }
-        None => Err(AioductError::Other("no upgrade handle available".into())),
+        None => Err(AioductError::HttpProtocol(
+            crate::HttpProtocolError::UpgradeUnavailable {
+                message: "no upgrade handle available".to_owned(),
+            },
+        )),
     };
     finish_upgrade_handoff(response, handoff, result)
 }

@@ -308,7 +308,13 @@ mod tests {
                 ProxyDispatchRoute::resolve(&uri, None, Some(&settings), ProtocolHint::Auto, None)
                     .unwrap_err();
             assert!(
-                matches!(&error, AioductError::InvalidUrl(message) if message.contains("HTTP_PROXY")),
+                matches!(
+                    error.proxy(),
+                    Some(crate::proxy::ProxyError::InvalidEnvironmentVariable {
+                        name: "HTTP_PROXY",
+                        ..
+                    })
+                ),
                 "unexpected route error for {value}: {error}"
             );
         }

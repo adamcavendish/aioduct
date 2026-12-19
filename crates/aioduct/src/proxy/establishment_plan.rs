@@ -102,12 +102,14 @@ impl ProxyEstablishmentPlan {
         protocol_hint: ProtocolHint,
     ) -> Result<Self, AioductError> {
         match proxies.len() {
-            0 => return Err(AioductError::Other("empty proxy chain".into())),
+            0 => return Err(super::ProxyError::EmptyChain.into()),
             1 | 2 => {}
             count => {
-                return Err(AioductError::Unsupported(format!(
-                    "proxy chains longer than 2 hops are not supported (got {count})"
-                )));
+                return Err(super::ProxyError::ChainTooLong {
+                    hops: count,
+                    max_hops: 2,
+                }
+                .into());
             }
         }
         if protocol_hint == ProtocolHint::Http3 {
@@ -136,10 +138,9 @@ impl ProxyEstablishmentPlan {
             if matches!(hop.scheme(), ProxyScheme::Socks4 | ProxyScheme::Socks4a)
                 && matches!(target.host().parse::<IpAddr>(), Ok(IpAddr::V6(_)))
             {
-                return Err(AioductError::Unsupported(format!(
-                    "SOCKS4 cannot connect to IPv6 destination {}",
-                    target.connect_target()
-                )));
+                return Err(
+                    super::ProxyError::Socks4Ipv6TargetUnsupported { force_addr: false }.into(),
+                );
             }
         }
 
@@ -204,15 +205,16 @@ impl ProxyEstablishmentPlan {
             match force_addr {
                 Some(force_addr) if force_addr.is_ipv4() => {}
                 Some(_) => {
-                    return Err(AioductError::Unsupported(
-                        "SOCKS4 cannot connect to an IPv6 force_addr".to_owned(),
-                    ));
+                    return Err(super::ProxyError::Socks4Ipv6TargetUnsupported {
+                        force_addr: true,
+                    }
+                    .into());
                 }
                 None if matches!(self.origin.host().parse::<IpAddr>(), Ok(IpAddr::V6(_))) => {
-                    return Err(AioductError::Unsupported(format!(
-                        "SOCKS4 cannot connect to IPv6 destination {}",
-                        self.origin.connect_target()
-                    )));
+                    return Err(super::ProxyError::Socks4Ipv6TargetUnsupported {
+                        force_addr: false,
+                    }
+                    .into());
                 }
                 None => {}
             }
@@ -223,10 +225,11 @@ impl ProxyEstablishmentPlan {
 
 fn validate_socks5_remote_target(target: &ProxyEndpoint) -> Result<(), AioductError> {
     if target.host().parse::<IpAddr>().is_err() && target.host().len() > u8::MAX as usize {
-        return Err(AioductError::InvalidUrl(format!(
-            "SOCKS5 remote target name exceeds 255 bytes: {}",
-            target.connect_target()
-        )));
+        return Err(super::ProxyError::TargetHostnameTooLong {
+            len: target.host().len(),
+            max_len: usize::from(u8::MAX),
+        }
+        .into());
     }
     Ok(())
 }

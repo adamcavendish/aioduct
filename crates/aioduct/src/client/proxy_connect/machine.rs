@@ -12,15 +12,13 @@ use crate::client::HttpEngineCore;
 use crate::client::h2_peer_settings::H2PeerSettingsRequirement;
 use crate::error::AioductError;
 use crate::h2c_probe::{H2cProbeAction, H2cProbeKey, H2cProbeToken};
-use crate::proxy::ProxyEstablishmentPlan;
-use crate::socks4::Socks4HandshakeError;
-use crate::socks5::Socks5HandshakeError;
+use crate::proxy::{ProxyError, ProxyEstablishmentPlan};
 
 use super::policy::{
-    ProxyAttemptError, ProxyConnectionTransitions, ProxyEndpointFailureOwner, ProxyHopTransition,
-    ProxyHopTransport, ProxyNegotiation, ProxyOriginProtocol, ProxyTargetAttempt,
-    ProxyTargetTraversal, classify_first_proxy_endpoint_error, classify_pre_request_endpoint_error,
-    classify_socks4_error, classify_socks5_error,
+    ProxyAttemptDisposition, ProxyConnectionTransitions, ProxyEndpointFailureOwner,
+    ProxyHopTransition, ProxyHopTransport, ProxyNegotiation, ProxyOriginProtocol,
+    ProxyTargetAttempt, ProxyTargetTraversal, classify_first_proxy_endpoint_error,
+    classify_negotiation_error,
 };
 
 /// Resolved candidate addresses fed into [`ProxyConnectMachine`] after candidate DNS.
@@ -43,13 +41,6 @@ pub(in crate::client) enum ProxyConnectMode<'a> {
         h1_plan: &'a ProxyEstablishmentPlan,
         probe_key: &'a H2cProbeKey,
     },
-}
-
-/// Raw negotiation error reported back by the async proxy handshake driver.
-pub(in crate::client) enum ProxyNegotiationError {
-    HttpConnect(AioductError),
-    Socks4(Socks4HandshakeError),
-    Socks5(Socks5HandshakeError),
 }
 
 /// Successful terminal output of [`ProxyConnectMachine`].
@@ -99,7 +90,7 @@ pub(in crate::client) enum ProxyConnectEvent {
     Dialed(Result<SocketAddr, AioductError>),
     CommittedH1,
     ProxyTls(Result<(), AioductError>),
-    Negotiated(Result<(), ProxyNegotiationError>),
+    Negotiated(Result<(), AioductError>),
     OriginEstablished(Result<(), AioductError>),
     /// The shared [`ConnectionDeadline`](crate::client::connection_deadline::ConnectionDeadline)
     /// expired while running a proxy stream step (`WrapProxyTls`, `NegotiateProxy`,
@@ -244,7 +235,8 @@ impl<'a, B> ProxyConnectMachine<'a, B> {
                 | Phase::SecondProxyNegotiate { attempt, .. }
                 | Phase::EstablishingOrigin { attempt, .. },
                 ProxyConnectEvent::StepDeadlineExpired(error),
-            ) => self.handle_attempt_error_from_active(attempt, ProxyAttemptError::Fatal(error)),
+            ) => self
+                .handle_attempt_error_from_active(attempt, ProxyAttemptDisposition::Fatal(error)),
             (
                 Phase::FirstProxyNegotiate {
                     attempt,
@@ -256,9 +248,9 @@ impl<'a, B> ProxyConnectMachine<'a, B> {
                 Err(error) => {
                     let owner = Some(ProxyEndpointFailureOwner::FirstProxy(attempt.remote_addr));
                     let classified = normalize_proxy_timeout(classify_negotiation_error(
-                        error,
                         target_fallback_hop,
                         owner,
+                        error,
                     ));
                     self.handle_attempt_error_from_active(attempt, classified)
                 }
@@ -286,9 +278,9 @@ impl<'a, B> ProxyConnectMachine<'a, B> {
                 Ok(()) => self.start_origin_establishment(attempt, true),
                 Err(error) => {
                     let classified = normalize_proxy_timeout(classify_negotiation_error(
-                        error,
                         target_fallback_hop,
                         endpoint_failure_hop.map(ProxyEndpointFailureOwner::LocalTarget),
+                        error,
                     ));
                     self.handle_attempt_error_from_active(attempt, classified)
                 }
@@ -315,9 +307,10 @@ impl<'a, B> ProxyConnectMachine<'a, B> {
                     ProxyConnectAction::DialFirstProxy(ProxyDialTarget::H1Redial(remote_addr))
                 }
             },
-            _ => self.finish(Err(AioductError::Other(
-                "invalid proxy connect state machine transition".into(),
-            ))),
+            _ => self.finish(Err(ProxyError::Internal {
+                message: "invalid proxy connect state machine transition",
+            }
+            .into())),
         }
     }
 
@@ -375,9 +368,10 @@ impl<'a, B> ProxyConnectMachine<'a, B> {
 
     fn start_next_target(&mut self) -> ProxyConnectAction<'_> {
         let Some(traversal) = self.traversal.as_mut() else {
-            return self.finish(Err(AioductError::Other(
-                "proxy target traversal unexpectedly missing".into(),
-            )));
+            return self.finish(Err(ProxyError::Internal {
+                message: "proxy target traversal unexpectedly missing",
+            }
+            .into()));
         };
         if let Some(targets) = traversal.next() {
             self.current_targets = Some(targets);
@@ -387,7 +381,12 @@ impl<'a, B> ProxyConnectMachine<'a, B> {
             ))
         } else {
             let error = self.traversal.take().map_or_else(
-                || AioductError::Other("proxy target fallback exhausted".into()),
+                || {
+                    ProxyError::Internal {
+                        message: "proxy target fallback exhausted",
+                    }
+                    .into()
+                },
                 ProxyTargetTraversal::into_exhausted_error,
             );
             self.finish(Err(error))
@@ -408,9 +407,10 @@ impl<'a, B> ProxyConnectMachine<'a, B> {
                 {
                     if remote_addr != expected_addr {
                         drop(probe_token);
-                        return self.finish(Err(AioductError::Other(
-                            "adaptive h2c fallback dial returned unexpected proxy address".into(),
-                        )));
+                        return self.finish(Err(ProxyError::Internal {
+                            message: "adaptive h2c fallback dial returned unexpected proxy address",
+                        }
+                        .into()));
                     }
                     let attempt = ActiveAttempt {
                         remote_addr,
@@ -437,9 +437,10 @@ impl<'a, B> ProxyConnectMachine<'a, B> {
                     }
                     ProxyConnectMode::AdaptiveH2c { probe_key, .. } => {
                         let Some(targets) = self.current_targets else {
-                            return self.finish(Err(AioductError::Other(
-                                "proxy target attempt unexpectedly missing".into(),
-                            )));
+                            return self.finish(Err(ProxyError::Internal {
+                                message: "proxy target attempt unexpectedly missing",
+                            }
+                            .into()));
                         };
                         let endpoint_key = probe_key.proxy_endpoint(
                             remote_addr,
@@ -480,7 +481,7 @@ impl<'a, B> ProxyConnectMachine<'a, B> {
                 {
                     drop(probe_token);
                     match classify_first_proxy_endpoint_error(remote_addr, error) {
-                        ProxyAttemptError::FirstProxyEndpoint {
+                        ProxyAttemptDisposition::FirstProxyEndpoint {
                             remote_addr,
                             source,
                         } => {
@@ -514,9 +515,10 @@ impl<'a, B> ProxyConnectMachine<'a, B> {
 
     fn start_first_proxy_negotiation(&mut self, attempt: ActiveAttempt) -> ProxyConnectAction<'_> {
         let Some(transitions) = self.transitions_for(attempt.plan_variant) else {
-            return self.finish(Err(AioductError::Other(
-                "proxy target attempt unexpectedly missing".into(),
-            )));
+            return self.finish(Err(ProxyError::Internal {
+                message: "proxy target attempt unexpectedly missing",
+            }
+            .into()));
         };
         let first = transitions.first();
         match first.negotiation() {
@@ -539,9 +541,10 @@ impl<'a, B> ProxyConnectMachine<'a, B> {
         attempt: ActiveAttempt,
     ) -> ProxyConnectAction<'_> {
         let Some(transitions) = self.transitions_for(attempt.plan_variant) else {
-            return self.finish(Err(AioductError::Other(
-                "proxy target attempt unexpectedly missing".into(),
-            )));
+            return self.finish(Err(ProxyError::Internal {
+                message: "proxy target attempt unexpectedly missing",
+            }
+            .into()));
         };
         let Some(second) = transitions.second() else {
             return self.start_origin_establishment(attempt, false);
@@ -557,9 +560,10 @@ impl<'a, B> ProxyConnectMachine<'a, B> {
 
     fn start_second_proxy_negotiation(&mut self, attempt: ActiveAttempt) -> ProxyConnectAction<'_> {
         let Some(transitions) = self.transitions_for(attempt.plan_variant) else {
-            return self.finish(Err(AioductError::Other(
-                "proxy target attempt unexpectedly missing".into(),
-            )));
+            return self.finish(Err(ProxyError::Internal {
+                message: "proxy target attempt unexpectedly missing",
+            }
+            .into()));
         };
         let first = transitions.first();
         let Some(second) = transitions.second() else {
@@ -602,7 +606,7 @@ impl<'a, B> ProxyConnectMachine<'a, B> {
             }
             Err(error) => self.handle_attempt_error_from_active(
                 attempt,
-                normalize_proxy_timeout(ProxyAttemptError::Fatal(error)),
+                normalize_proxy_timeout(ProxyAttemptDisposition::Fatal(error)),
             ),
         }
     }
@@ -640,9 +644,9 @@ impl<'a, B> ProxyConnectMachine<'a, B> {
         attempt: &ActiveAttempt,
         has_second: bool,
         error: AioductError,
-    ) -> ProxyAttemptError {
+    ) -> ProxyAttemptDisposition {
         let Some(transitions) = self.transitions_for(attempt.plan_variant) else {
-            return normalize_proxy_timeout(ProxyAttemptError::Fatal(error));
+            return normalize_proxy_timeout(ProxyAttemptDisposition::Fatal(error));
         };
         let final_transition: ProxyHopTransition<'a> = if has_second {
             transitions.second().unwrap_or_else(|| transitions.first())
@@ -658,7 +662,7 @@ impl<'a, B> ProxyConnectMachine<'a, B> {
         // `else` branch advances local-target fallback without caching H1.
         let classified = if !attempt.is_h2c_fallback && attempt.probe_token.is_some() {
             debug_assert!(attempt.h2_peer_settings.is_required());
-            ProxyAttemptError::AdaptiveH2cRejected(error)
+            ProxyAttemptDisposition::AdaptiveH2cRejected(error)
         } else {
             final_transition.classify_target_setup_error(error)
         };
@@ -668,9 +672,9 @@ impl<'a, B> ProxyConnectMachine<'a, B> {
     fn handle_attempt_error_from_active(
         &mut self,
         attempt: ActiveAttempt,
-        attempt_error: ProxyAttemptError,
+        attempt_error: ProxyAttemptDisposition,
     ) -> ProxyConnectAction<'_> {
-        if let ProxyAttemptError::AdaptiveH2cRejected(error) = attempt_error {
+        if let ProxyAttemptDisposition::AdaptiveH2cRejected(error) = attempt_error {
             if !attempt.is_h2c_fallback
                 && let Some(mut probe_token) = attempt.probe_token
             {
@@ -700,9 +704,12 @@ impl<'a, B> ProxyConnectMachine<'a, B> {
             && self.remaining_first_proxy_addrs.len() != previous_len
     }
 
-    fn handle_attempt_error(&mut self, attempt_error: ProxyAttemptError) -> ProxyConnectAction<'_> {
+    fn handle_attempt_error(
+        &mut self,
+        attempt_error: ProxyAttemptDisposition,
+    ) -> ProxyConnectAction<'_> {
         match attempt_error {
-            ProxyAttemptError::FirstProxyEndpoint {
+            ProxyAttemptDisposition::FirstProxyEndpoint {
                 remote_addr,
                 source,
             } => {
@@ -723,7 +730,10 @@ impl<'a, B> ProxyConnectMachine<'a, B> {
                 }
                 if let Some(next_targets) = traversal.next() {
                     let abort_error = traversal.take_last_error().unwrap_or_else(|| {
-                        AioductError::Other("proxy target attempt failed".into())
+                        ProxyError::Internal {
+                            message: "proxy target attempt failed",
+                        }
+                        .into()
                     });
                     self.current_targets = Some(next_targets);
                     self.phase = Phase::AbortingAttempt {
@@ -732,7 +742,12 @@ impl<'a, B> ProxyConnectMachine<'a, B> {
                     ProxyConnectAction::AbortAttempt { error: abort_error }
                 } else {
                     let error = self.traversal.take().map_or_else(
-                        || AioductError::Other("proxy target fallback exhausted".into()),
+                        || {
+                            ProxyError::Internal {
+                                message: "proxy target fallback exhausted",
+                            }
+                            .into()
+                        },
                         ProxyTargetTraversal::into_exhausted_error,
                     );
                     self.finish(Err(error))
@@ -795,29 +810,11 @@ fn negotiation_target_fallback_hop(negotiation: &ProxyNegotiation<'_>) -> Option
     }
 }
 
-fn classify_negotiation_error(
-    error: ProxyNegotiationError,
-    target_fallback_hop: Option<usize>,
-    endpoint_failure_owner: Option<ProxyEndpointFailureOwner>,
-) -> ProxyAttemptError {
-    match error {
-        ProxyNegotiationError::HttpConnect(error) => {
-            classify_pre_request_endpoint_error(endpoint_failure_owner, error)
-        }
-        ProxyNegotiationError::Socks4(error) => {
-            classify_socks4_error(target_fallback_hop, endpoint_failure_owner, error)
-        }
-        ProxyNegotiationError::Socks5(error) => {
-            classify_socks5_error(target_fallback_hop, endpoint_failure_owner, error)
-        }
-    }
-}
-
-fn normalize_proxy_timeout(error: ProxyAttemptError) -> ProxyAttemptError {
-    if matches!(error.error(), AioductError::Timeout) {
+fn normalize_proxy_timeout(disposition: ProxyAttemptDisposition) -> ProxyAttemptDisposition {
+    if matches!(disposition.error(), AioductError::Timeout) {
         AioductError::ConnectTimeout.into()
     } else {
-        error
+        disposition
     }
 }
 
@@ -834,20 +831,20 @@ pub(crate) mod fuzz_harness {
 
     use super::{
         ProxyConnectAction, ProxyConnectCandidates, ProxyConnectEvent, ProxyConnectMachine,
-        ProxyConnectMode, ProxyDialTarget, ProxyNegotiation, ProxyNegotiationError,
-        TlsBackendAvailability,
+        ProxyConnectMode, ProxyDialTarget, ProxyNegotiation, TlsBackendAvailability,
     };
     use crate::address_family::AddressFamily;
     use crate::client::HttpEngineCore;
     use crate::client::h2_peer_settings::H2PeerSettingsRequirement;
     use crate::decompress::AcceptEncoding;
-    use crate::error::AioductError;
+    use crate::error::{AioductError, classify_proxy_handshake_io_error};
     use crate::h2c_probe::{H2cProbeCache, H2cProbeKey, fuzz_harness::assert_cache_drained};
     use crate::pool::{ConnectionPool, ProtocolHint, ProxyRoute};
-    use crate::proxy::{ProxyChain, ProxyConfig, ProxyDispatchRoute};
+    use crate::proxy::{
+        ProxyChain, ProxyConfig, ProxyDispatchRoute, ProxyError, ProxyProtocol, Socks4ReplyCode,
+        Socks5AuthFailure, Socks5ReplyCode,
+    };
     use crate::redirect::RedirectPolicy;
-    use crate::socks4::Socks4HandshakeError;
-    use crate::socks5::Socks5HandshakeError;
 
     #[derive(Clone, Copy, Debug)]
     pub enum FuzzProxyHopKind {
@@ -914,9 +911,11 @@ pub(crate) mod fuzz_harness {
             FuzzStepFault::TlsError => AioductError::Tls(crate::tls::TlsError::Handshake {
                 message: "fuzz tls".to_owned(),
             }),
-            FuzzStepFault::HttpConnectAuth => {
-                AioductError::Status(http::StatusCode::PROXY_AUTHENTICATION_REQUIRED)
+            FuzzStepFault::HttpConnectAuth => ProxyError::ConnectRejected {
+                status: http::StatusCode::PROXY_AUTHENTICATION_REQUIRED,
+                proxy_authenticate: Vec::new(),
             }
+            .into(),
             _ => AioductError::InvalidUrl("fuzz fatal".into()),
         }
     }
@@ -1190,45 +1189,55 @@ pub(crate) mod fuzz_harness {
                         }
                         _ => {
                             let err = match neg {
-                                ProxyNegotiation::HttpConnect { .. } => {
-                                    ProxyNegotiationError::HttpConnect(make_aioduct_error(f))
-                                }
+                                ProxyNegotiation::HttpConnect { proxy, .. } => match f {
+                                    FuzzStepFault::HttpConnectAuth => ProxyError::ConnectRejected {
+                                        status: http::StatusCode::PROXY_AUTHENTICATION_REQUIRED,
+                                        proxy_authenticate: Vec::new(),
+                                    }
+                                    .into(),
+                                    FuzzStepFault::IoReset
+                                    | FuzzStepFault::IoRefused
+                                    | FuzzStepFault::IoBrokenPipe => {
+                                        classify_proxy_handshake_io_error(
+                                            proxy.scheme.protocol(),
+                                            make_io_error(f),
+                                        )
+                                    }
+                                    _ => make_aioduct_error(f),
+                                },
                                 ProxyNegotiation::Socks4Local { .. }
-                                | ProxyNegotiation::Socks4aRemote { .. } => {
-                                    let s4 = match f {
-                                        FuzzStepFault::SocksRejectRetryable => {
-                                            Socks4HandshakeError::ConnectRejected {
-                                                code: 0x5B,
-                                                message: "rejected",
-                                            }
+                                | ProxyNegotiation::Socks4aRemote { .. } => match f {
+                                    FuzzStepFault::SocksRejectRetryable => {
+                                        ProxyError::Socks4Rejected {
+                                            code: Socks4ReplyCode::RequestRejectedOrFailed,
                                         }
-                                        FuzzStepFault::SocksRejectFatal => {
-                                            Socks4HandshakeError::ConnectRejected {
-                                                code: 0x5C,
-                                                message: "identd failed",
-                                            }
+                                        .into()
+                                    }
+                                    FuzzStepFault::SocksRejectFatal => ProxyError::Socks4Rejected {
+                                        code: Socks4ReplyCode::IdentdUnreachable,
+                                    }
+                                    .into(),
+                                    _ => classify_proxy_handshake_io_error(
+                                        ProxyProtocol::Socks4,
+                                        make_io_error(f),
+                                    ),
+                                },
+                                ProxyNegotiation::Socks5 { .. } => match f {
+                                    FuzzStepFault::SocksRejectRetryable => {
+                                        ProxyError::Socks5Rejected {
+                                            code: Socks5ReplyCode::ConnectionRefused,
                                         }
-                                        _ => Socks4HandshakeError::Io(make_io_error(f)),
-                                    };
-                                    ProxyNegotiationError::Socks4(s4)
-                                }
-                                ProxyNegotiation::Socks5 { .. } => {
-                                    let s5 = match f {
-                                        FuzzStepFault::SocksRejectRetryable => {
-                                            Socks5HandshakeError::ConnectRejected {
-                                                code: 0x05,
-                                                message: "connection refused",
-                                            }
-                                        }
-                                        FuzzStepFault::SocksRejectFatal => {
-                                            Socks5HandshakeError::Authentication(io::Error::other(
-                                                "auth failed",
-                                            ))
-                                        }
-                                        _ => Socks5HandshakeError::Io(make_io_error(f)),
-                                    };
-                                    ProxyNegotiationError::Socks5(s5)
-                                }
+                                        .into()
+                                    }
+                                    FuzzStepFault::SocksRejectFatal => ProxyError::Socks5Auth(
+                                        Socks5AuthFailure::CredentialsRejected { status: 0x01 },
+                                    )
+                                    .into(),
+                                    _ => classify_proxy_handshake_io_error(
+                                        ProxyProtocol::Socks5,
+                                        make_io_error(f),
+                                    ),
+                                },
                             };
                             ProxyConnectEvent::Negotiated(Err(err))
                         }

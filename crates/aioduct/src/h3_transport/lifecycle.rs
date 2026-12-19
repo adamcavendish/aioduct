@@ -10,11 +10,13 @@ use std::sync::{Arc, Mutex};
 
 use quinn::ConnectionError as QuinnConnectionError;
 
-use super::driver::{Driver, DriverExit};
+use super::driver::{Driver, DriverTermination};
 use super::endpoint::Connection;
+use super::error::{from_driver_termination, from_quinn_connection_error};
 use super::handshake::driver_can_explain;
 use crate::pool::connection::ConnectionMetrics;
 use crate::runtime::task_group::TaskGroup;
+use crate::{HttpProtocolError, PeerOrigin, QuicCloseKind, QuicDriverErrorKind};
 
 /// Shared state for the driver, pooled senders and exchanges on one H3 connection.
 pub(super) struct Lifecycle {
@@ -24,7 +26,7 @@ pub(super) struct Lifecycle {
     // This receipt retains no transport owners. Keep it separate from the H3
     // trigger: QUIC can encounter a later I/O failure while closing.
     pub(super) quinn: Driver,
-    cause: Mutex<Option<h3::error::ConnectionError>>,
+    cause: Mutex<Option<HttpProtocolError>>,
 }
 
 impl Lifecycle {
@@ -38,7 +40,7 @@ impl Lifecycle {
         }
     }
 
-    pub(super) fn cause(&self) -> Option<h3::error::ConnectionError> {
+    pub(super) fn cause(&self) -> Option<HttpProtocolError> {
         self.cause
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -47,19 +49,17 @@ impl Lifecycle {
 
     fn terminate(
         &self,
-        cause: h3::error::ConnectionError,
+        cause: HttpProtocolError,
         connection: &quinn::Connection,
-    ) -> h3::error::ConnectionError {
+    ) -> HttpProtocolError {
         let cause = prefer_quinn_cause(cause, &self.quinn);
         // The exclusive endpoint can close QUIC before the H3 driver receives
         // group cancellation. Both orders represent the same pool retirement.
         let cause = match &cause {
-            h3::error::ConnectionError::Remote(h3::quic::ConnectionErrorIncoming::Undefined(e))
-                if matches!(e.downcast_ref(), Some(QuinnConnectionError::LocallyClosed))
-                    && self.tasks.retired_by_pool() =>
-            {
-                pool_retired()
-            }
+            HttpProtocolError::QuicClosed {
+                kind: QuicCloseKind::LocallyClosed,
+                ..
+            } if self.tasks.retired_by_pool() => pool_retired(),
             _ => cause,
         };
         let cause = {
@@ -77,7 +77,7 @@ impl Lifecycle {
             //# An endpoint that completes a
             //# graceful shutdown SHOULD use the H3_NO_ERROR error code when closing
             //# the connection.
-            let code = if super::request::is_h3_no_error_equivalent(&cause) {
+            let code = if cause.is_h3_no_error_equivalent() {
                 0x100
             } else {
                 0x102
@@ -113,11 +113,10 @@ pub(super) struct DriverOutcome {
 }
 
 impl DriverOutcome {
-    pub(super) fn finish(mut self, cause: h3::error::ConnectionError) {
+    pub(super) fn finish(mut self, cause: HttpProtocolError) {
         let cause = self.lifecycle.terminate(cause, &self.connection);
         if let Some(metrics) = self.metrics.take() {
-            let error = (!super::request::is_h3_no_error_equivalent(&cause))
-                .then(|| connection_error(cause));
+            let error = (!cause.is_h3_no_error_equivalent()).then(|| connection_error(cause));
             metrics.observe_closed(error);
         }
     }
@@ -138,43 +137,14 @@ impl Drop for DriverOutcome {
             });
             let cause = self.lifecycle.terminate(cause, &self.connection);
             metrics.observe_closed(
-                (!super::request::is_h3_no_error_equivalent(&cause))
-                    .then(|| connection_error(cause)),
+                (!cause.is_h3_no_error_equivalent()).then(|| connection_error(cause)),
             );
         }
     }
 }
 
-// Upstream h3's Error implementation has no source(). Keep its protocol value
-// for Display/classification while exposing the original typed transport cause.
-#[derive(Debug)]
-pub(super) struct ConnectionFailure(pub(super) h3::error::ConnectionError);
-
-impl std::fmt::Display for ConnectionFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
-impl std::error::Error for ConnectionFailure {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(connection_error_source(&self.0))
-    }
-}
-
-pub(super) fn connection_error(cause: h3::error::ConnectionError) -> crate::AioductError {
-    crate::AioductError::Other(Box::new(ConnectionFailure(cause)))
-}
-
-pub(super) fn connection_error_source(
-    cause: &h3::error::ConnectionError,
-) -> &(dyn std::error::Error + 'static) {
-    match cause {
-        h3::error::ConnectionError::Remote(h3::quic::ConnectionErrorIncoming::Undefined(
-            source,
-        )) => &**source,
-        cause => cause,
-    }
+pub(super) fn connection_error(cause: HttpProtocolError) -> crate::AioductError {
+    crate::AioductError::HttpProtocol(cause)
 }
 
 /// Watch the transport driver even when ordinary QUIC operations never wake.
@@ -182,10 +152,10 @@ pub(super) fn connection_error_source(
 pub(super) async fn until_quinn_ends<F: Future>(
     driver: &Driver,
     future: F,
-) -> Result<F::Output, Arc<DriverExit>> {
+) -> Result<F::Output, Arc<DriverTermination>> {
     use futures_util::future::{Either, select};
     match select(pin!(driver.terminated()), pin!(future)).await {
-        Either::Left((exit, pending)) if matches!(*exit, DriverExit::Finished(None)) => {
+        Either::Left((exit, pending)) if matches!(*exit, DriverTermination::Finished(None)) => {
             // A handshake can fail before a public Connection was available.
             // Quinn's Connecting then carries the actual protocol close reason.
             Ok(pending.await)
@@ -198,9 +168,9 @@ pub(super) async fn until_quinn_ends<F: Future>(
 /// The driver can wake before H3 polls a transport close already recorded
 /// by Quinn. A concurrent socket failure must not mask a fatal close.
 pub(super) fn setup_driver_cause(
-    outcome: Arc<DriverExit>,
+    outcome: Arc<DriverTermination>,
     reason: Option<QuinnConnectionError>,
-) -> h3::error::ConnectionError {
+) -> HttpProtocolError {
     if let Some(reason) = reason
         && !driver_can_explain(&reason, &outcome)
     {
@@ -209,65 +179,77 @@ pub(super) fn setup_driver_cause(
     quinn_cause(outcome)
 }
 
-pub(super) fn quinn_cause(outcome: Arc<DriverExit>) -> h3::error::ConnectionError {
-    match &*outcome {
-        DriverExit::Finished(Some(error)) => transport_cause(error.clone()),
-        _ => h3::error::ConnectionError::Remote(h3::quic::ConnectionErrorIncoming::Undefined(
-            outcome,
-        )),
+pub(super) fn quinn_cause(outcome: Arc<DriverTermination>) -> HttpProtocolError {
+    from_driver_termination(&outcome)
+}
+
+pub(super) fn transport_cause(error: QuinnConnectionError) -> HttpProtocolError {
+    from_quinn_connection_error(error)
+}
+
+fn pool_retired() -> HttpProtocolError {
+    HttpProtocolError::Http3Connection {
+        origin: PeerOrigin::Local,
+        code: Some(HttpProtocolError::H3_NO_ERROR),
+        message: "connection retired by the pool".to_owned(),
     }
 }
 
-pub(super) fn transport_cause(error: QuinnConnectionError) -> h3::error::ConnectionError {
-    match super::quinn_adapter::convert_connection_error(error) {
-        h3::quic::ConnectionErrorIncoming::Timeout => h3::error::ConnectionError::Timeout,
-        cause => h3::error::ConnectionError::Remote(cause),
-    }
-}
-
-fn pool_retired() -> h3::error::ConnectionError {
-    h3::error::ConnectionError::Local {
-        error: h3::error::internal_error::InternalConnectionError::new(
-            h3::error::Code::H3_NO_ERROR,
-            "connection retired by the pool".into(),
-        )
-        .into(),
-    }
-}
-
-pub(super) fn failed_driver_cause(driver: &Driver) -> Option<h3::error::ConnectionError> {
+fn failed_driver_cause(driver: &Driver) -> Option<HttpProtocolError> {
     let outcome = driver.outcome()?;
-    if matches!(&*outcome, DriverExit::Finished(_)) {
+    if matches!(&*outcome, DriverTermination::Finished(_)) {
         return None;
     }
     Some(quinn_cause(outcome))
 }
 
-pub(super) fn prefer_quinn_cause(
-    cause: h3::error::ConnectionError,
-    driver: &Driver,
-) -> h3::error::ConnectionError {
+fn driver_can_explain_close_cause(cause: &HttpProtocolError, exit: &DriverTermination) -> bool {
+    // Match Quinn's synthesized local close notification when the endpoint
+    // channel drops, plus local/reset/refused closes — never replace an
+    // HTTP/3 protocol error, idle timeout, or peer application close.
+    if let (
+        HttpProtocolError::QuicTransport {
+            origin: PeerOrigin::Local,
+            error_code: HttpProtocolError::QUIC_INTERNAL_ERROR,
+            frame_type: None,
+            reason,
+        },
+        DriverTermination::EndpointLost(_),
+    ) = (cause, exit)
+        && reason == "endpoint driver future was dropped"
+    {
+        return true;
+    }
+    matches!(
+        cause,
+        HttpProtocolError::QuicClosed {
+            kind: QuicCloseKind::LocallyClosed | QuicCloseKind::Reset,
+            ..
+        } | HttpProtocolError::QuicTransport {
+            error_code: HttpProtocolError::QUIC_CONNECTION_REFUSED,
+            ..
+        }
+    )
+}
+
+pub(super) fn prefer_quinn_cause(cause: HttpProtocolError, driver: &Driver) -> HttpProtocolError {
     // Replace a Quinn close notification, not a distinct HTTP/3 protocol error,
     // timeout or peer application close that preceded a later driver failure.
-    if let h3::error::ConnectionError::Remote(h3::quic::ConnectionErrorIncoming::Undefined(source)) =
-        &cause
-        && let Some(reason) = source.downcast_ref::<QuinnConnectionError>()
-        && let Some(exit) = driver.outcome()
-        && !matches!(*exit, DriverExit::Finished(_))
-        && driver_can_explain(reason, &exit)
+    if let Some(exit) = driver.outcome()
+        && !matches!(*exit, DriverTermination::Finished(_))
+        && driver_can_explain_close_cause(&cause, &exit)
     {
         return quinn_cause(exit);
     }
     cause
 }
 
-pub(super) fn driver_lost() -> h3::error::ConnectionError {
-    h3::error::ConnectionError::Remote(h3::quic::ConnectionErrorIncoming::Undefined(Arc::new(
-        std::io::Error::new(
-            std::io::ErrorKind::ConnectionAborted,
-            "HTTP/3 driver stopped before reporting a connection outcome",
-        ),
-    )))
+pub(super) fn driver_lost() -> HttpProtocolError {
+    HttpProtocolError::QuicDriver {
+        kind: QuicDriverErrorKind::Stopped,
+        endpoint_lost: false,
+        message: "HTTP/3 driver stopped before reporting a connection outcome".to_owned(),
+    }
 }
 
 /// Cancelled or failed H3 setup must explicitly close its QUIC connection,

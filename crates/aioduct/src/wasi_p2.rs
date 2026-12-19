@@ -875,10 +875,11 @@ fn map_wasi_http_error(code: wasi::http::types::ErrorCode) -> AioductError {
             std::io::ErrorKind::ConnectionReset,
             "WASI connection terminated",
         )),
-        ErrorCode::HttpResponseIncomplete => AioductError::Io(std::io::Error::new(
-            std::io::ErrorKind::UnexpectedEof,
-            "WASI HTTP response incomplete",
-        )),
+        ErrorCode::HttpResponseIncomplete => {
+            AioductError::HttpProtocol(crate::HttpProtocolError::IncompleteMessage {
+                message: "WASI HTTP response incomplete".to_owned(),
+            })
+        }
         ErrorCode::TlsProtocolError => AioductError::Tls(crate::tls::TlsError::Handshake {
             message: "WASI TLS protocol error".to_owned(),
         }),
@@ -906,7 +907,27 @@ fn map_wasi_http_error(code: wasi::http::types::ErrorCode) -> AioductError {
         | ErrorCode::HttpRequestTrailerSize(_)
         | ErrorCode::HttpResponseTrailerSectionSize(_)
         | ErrorCode::HttpResponseTrailerSize(_) => {
-            AioductError::InvalidHeader(format!("WASI HTTP header error: {code:?}"))
+            AioductError::HttpProtocol(crate::HttpProtocolError::HeaderTooLarge {
+                version: None,
+                message: format!("WASI HTTP header size limit exceeded: {code:?}"),
+            })
+        }
+        ErrorCode::HttpProtocolError => {
+            AioductError::HttpProtocol(crate::HttpProtocolError::Protocol {
+                version: None,
+                message: "WASI HTTP protocol error".to_owned(),
+            })
+        }
+        ErrorCode::HttpUpgradeFailed => {
+            AioductError::HttpProtocol(crate::HttpProtocolError::UpgradeUnavailable {
+                message: "WASI HTTP upgrade failed".to_owned(),
+            })
+        }
+        ErrorCode::HttpResponseTransferCoding(_) | ErrorCode::HttpResponseContentCoding(_) => {
+            AioductError::HttpProtocol(crate::HttpProtocolError::Protocol {
+                version: None,
+                message: format!("WASI HTTP coding error: {code:?}"),
+            })
         }
         other => AioductError::Other(format!("WASI HTTP error: {other:?}").into()),
     }
@@ -2262,10 +2283,14 @@ mod tests {
             map_wasi_http_error(ErrorCode::ConnectionTerminated),
             AioductError::Io(ref e) if e.kind() == std::io::ErrorKind::ConnectionReset
         ));
+        let incomplete = map_wasi_http_error(ErrorCode::HttpResponseIncomplete);
         assert!(matches!(
-            map_wasi_http_error(ErrorCode::HttpResponseIncomplete),
-            AioductError::Io(ref e) if e.kind() == std::io::ErrorKind::UnexpectedEof
+            incomplete,
+            AioductError::HttpProtocol(crate::HttpProtocolError::IncompleteMessage { .. })
         ));
+        assert!(incomplete.is_http_protocol());
+        assert!(incomplete.is_closed());
+        assert!(!incomplete.is_connect());
         assert!(matches!(
             map_wasi_http_error(ErrorCode::TlsCertificateError),
             AioductError::Tls(crate::tls::TlsError::Certificate { .. })
@@ -2295,13 +2320,29 @@ mod tests {
                 actual_bytes: None
             }
         ));
+        let header_too_large =
+            map_wasi_http_error(ErrorCode::HttpResponseHeaderSectionSize(Some(8192)));
         assert!(matches!(
-            map_wasi_http_error(ErrorCode::HttpResponseHeaderSectionSize(Some(8192))),
-            AioductError::InvalidHeader(_)
+            header_too_large,
+            AioductError::HttpProtocol(crate::HttpProtocolError::HeaderTooLarge {
+                version: None,
+                ..
+            })
         ));
+        assert!(header_too_large.is_http_protocol());
         assert!(matches!(
             map_wasi_http_error(ErrorCode::HttpProtocolError),
-            AioductError::Other(_)
+            AioductError::HttpProtocol(crate::HttpProtocolError::Protocol { version: None, .. })
+        ));
+        assert!(matches!(
+            map_wasi_http_error(ErrorCode::HttpUpgradeFailed),
+            AioductError::HttpProtocol(crate::HttpProtocolError::UpgradeUnavailable { .. })
+        ));
+        assert!(matches!(
+            map_wasi_http_error(ErrorCode::HttpResponseTransferCoding(Some(
+                "chunked".to_owned()
+            ))),
+            AioductError::HttpProtocol(crate::HttpProtocolError::Protocol { version: None, .. })
         ));
     }
 

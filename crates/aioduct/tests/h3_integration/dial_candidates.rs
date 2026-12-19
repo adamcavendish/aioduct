@@ -135,8 +135,13 @@ async fn shared_endpoint_releases_a_synchronously_rejected_candidate() {
         .await
         .unwrap_err();
     assert!(
-        matches!(error.root_cause().downcast_ref::<quinn::ConnectError>(),
-            Some(quinn::ConnectError::InvalidRemoteAddress(rejected)) if *rejected == addr),
+        matches!(
+            error.http_protocol(),
+            Some(aioduct::HttpProtocolError::QuicConnect {
+                kind: aioduct::QuicConnectErrorKind::InvalidRemoteAddress,
+                message,
+            }) if message.contains(&addr.to_string())
+        ),
         "{error:?}"
     );
     tokio::time::timeout(Duration::from_secs(2), async {

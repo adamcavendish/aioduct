@@ -434,6 +434,6 @@ async fn unpolled_driver_loss_is_persistent_and_explicitly_closes_quic() {
         unreachable!()
     };
     let cause = sender.lifecycle.cause().unwrap();
-    assert!(!cause.is_h3_no_error());
+    assert!(!cause.is_h3_no_error_equivalent());
     assert!(cause.to_string().contains("driver stopped"));
 }

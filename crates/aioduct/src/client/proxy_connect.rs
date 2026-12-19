@@ -10,8 +10,7 @@ pub(crate) use machine::fuzz_harness as proxy_connect_fuzz_harness;
 #[cfg(test)]
 pub(super) use machine::{
     ProxyConnectAction, ProxyConnectCandidates, ProxyConnectComplete, ProxyConnectEvent,
-    ProxyConnectMachine, ProxyConnectMode, ProxyDialTarget, ProxyNegotiationError,
-    TlsBackendAvailability,
+    ProxyConnectMachine, ProxyConnectMode, ProxyDialTarget, TlsBackendAvailability,
 };
 #[cfg(test)]
 pub(super) use policy::{ProxyNegotiation, ProxyOriginProtocol};
