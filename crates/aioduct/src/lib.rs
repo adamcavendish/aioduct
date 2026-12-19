@@ -51,7 +51,6 @@ pub mod body;
 pub use auto_tune::AutoTuneConfig;
 /// HTTP response caching with conditional validation.
 pub mod cache;
-mod chunk_download_error;
 mod client_side_load_balancing;
 mod clock;
 /// `Content-Range` header parsing (RFC 9110 §14.4).
@@ -83,7 +82,6 @@ pub mod hsts;
 pub mod http2;
 mod http_date;
 mod http_field;
-mod http_protocol_error;
 /// Link header parsing (RFC 8288).
 pub mod link;
 mod message_framing;

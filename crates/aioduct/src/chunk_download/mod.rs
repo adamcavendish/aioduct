@@ -28,7 +28,7 @@ use crate::observer::NoopObserver;
 use crate::response::Response;
 use crate::retry::RetryConfig;
 
-pub use crate::chunk_download_error::{
+pub use crate::error::{
     ChunkDownloadError, ChunkWorkerFailureKind, ContentRangeErrorKind, ValidatorHeader,
     ValidatorMismatchKind,
 };

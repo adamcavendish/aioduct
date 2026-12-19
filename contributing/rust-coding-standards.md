@@ -174,7 +174,7 @@ and [matching non-exhaustive enums](https://google.github.io/styleguide/rustguid
 ```rust
 use crate::error::{AioductError, PoolLimitKind};
 
-// Extend `AioductError` in `crates/aioduct/src/error.rs` instead of defining a
+// Extend `AioductError` in `crates/aioduct/src/error/mod.rs` instead of defining a
 // separate public error type, and return `Result<T, AioductError>` directly:
 pub fn check_pool_capacity(active: usize, limit: usize) -> Result<(), AioductError> {
     if active >= limit {
