@@ -644,7 +644,7 @@ where
     // TODO(http3-trailers): validate trailer fields, ordering, timeout, and
     // cancellation end to end before sending trailers through upstream h3.
     while let Some(frame) = body.as_mut().frame().await {
-        let frame = frame.map_err(crate::http_protocol_error::isolate_request_body_error)?;
+        let frame = frame.map_err(crate::error::http_protocol::isolate_request_body_error)?;
         match frame.into_data() {
             Ok(data) => {
                 if !data.is_empty() {
@@ -888,7 +888,7 @@ mod tests {
 
     #[test]
     fn h3_request_body_errors_are_isolated_from_downstream_connection_health() {
-        use crate::http_protocol_error::isolate_request_body_error;
+        use crate::error::http_protocol::isolate_request_body_error;
 
         for upstream in [
             AioductError::HttpProtocol(HttpProtocolError::Http3Connection {

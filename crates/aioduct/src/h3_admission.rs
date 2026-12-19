@@ -151,25 +151,24 @@ impl<E: Clone> OpeningCore<E> {
 /// RFC 9114 §8 / RFC 9204 / RFC 9297 HTTP/3 application error code constants.
 #[cfg(any(test, feature = "__fuzz"))]
 pub(crate) const H3_GENERAL_PROTOCOL_ERROR_CODE: u64 =
-    crate::http_protocol_error::HttpProtocolError::H3_GENERAL_PROTOCOL_ERROR;
+    crate::error::HttpProtocolError::H3_GENERAL_PROTOCOL_ERROR;
 #[cfg(any(test, feature = "__fuzz"))]
 pub(crate) const H3_VERSION_FALLBACK_CODE: u64 =
-    crate::http_protocol_error::HttpProtocolError::H3_VERSION_FALLBACK;
+    crate::error::HttpProtocolError::H3_VERSION_FALLBACK;
 #[cfg(any(test, feature = "__fuzz"))]
 pub(crate) const QPACK_DECOMPRESSION_FAILED_CODE: u64 =
-    crate::http_protocol_error::HttpProtocolError::QPACK_DECOMPRESSION_FAILED;
+    crate::error::HttpProtocolError::QPACK_DECOMPRESSION_FAILED;
 #[cfg(any(test, feature = "__fuzz"))]
 pub(crate) const QPACK_DECODER_STREAM_ERROR_CODE: u64 =
-    crate::http_protocol_error::HttpProtocolError::QPACK_DECODER_STREAM_ERROR;
+    crate::error::HttpProtocolError::QPACK_DECODER_STREAM_ERROR;
 #[cfg(any(test, feature = "__fuzz"))]
-pub(crate) const H3_DATAGRAM_ERROR_CODE: u64 =
-    crate::http_protocol_error::HttpProtocolError::H3_DATAGRAM_ERROR;
+pub(crate) const H3_DATAGRAM_ERROR_CODE: u64 = crate::error::HttpProtocolError::H3_DATAGRAM_ERROR;
 
 /// Returns `true` when `code` is a recognized HTTP/3, QPACK, or HTTP Datagram
 /// failure error code. Unknown and reserved (GREASE) codes return `false` and
 /// are treated as equivalent to `H3_NO_ERROR` per RFC 9114 §8.
 pub(crate) fn is_recognized_h3_failure_code(code: u64) -> bool {
-    crate::http_protocol_error::is_recognized_h3_failure_code(code)
+    crate::error::http_protocol::is_recognized_h3_failure_code(code)
 }
 
 /// Validates an HTTP/3 request head (method, URI, headers, and optional exact
