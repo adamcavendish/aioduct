@@ -1,11 +1,11 @@
 use std::future::Future;
+use std::io::ErrorKind;
 #[cfg(feature = "gzip")]
 use std::io::Write;
-use std::io::{self, ErrorKind};
 use std::net::SocketAddr;
 use std::sync::Mutex;
 
-use aioduct::{AioductError, ChunkSink};
+use aioduct::{AioductError, ChunkSink, IoError};
 use aioduct_test_server::raw::{raw_server, raw_streaming_server};
 use bytes::Bytes;
 #[cfg(feature = "gzip")]
@@ -60,7 +60,7 @@ struct FailingWriteSink;
 
 impl ChunkSink for FailingWriteSink {
     fn write_at(&self, _offset: u64, _data: Bytes) -> Result<(), AioductError> {
-        Err(AioductError::Io(io::Error::new(
+        Err(AioductError::Io(IoError::new(
             ErrorKind::BrokenPipe,
             "simulated disk write failure",
         )))
@@ -71,7 +71,7 @@ struct FailingPrepareSink;
 
 impl ChunkSink for FailingPrepareSink {
     fn prepare(&self, _total_size: Option<u64>) -> Result<(), AioductError> {
-        Err(AioductError::Io(io::Error::new(
+        Err(AioductError::Io(IoError::new(
             ErrorKind::PermissionDenied,
             "simulated sink prepare failure",
         )))
@@ -167,8 +167,9 @@ macro_rules! chunk_download_contract {
                 use aioduct::runtime::RuntimeCompletion;
                 use aioduct::$client as Client;
                 use aioduct::{
-                    AioductError, ChunkDownload, ChunkEngineProvider, ExecutionMode, HttpCache,
-                    HttpEngine, NoopObserver, Probe, RetryBudget, RetryConfig, Validator,
+                    AioductError, ChunkDownload, ChunkDownloadError, ChunkEngineProvider,
+                    ExecutionMode, HttpCache, HttpEngine, NoopObserver, Probe, RetryBudget,
+                    RetryConfig, Validator, ValidatorHeader, ValidatorMismatchKind,
                 };
                 use aioduct_test_server::h1::{H1Server, hello};
                 use bytes::Bytes;
@@ -1059,10 +1060,14 @@ macro_rules! chunk_download_contract {
                             .unwrap_err();
                         assert!(matches!(
                             err.inner().unwrap_or(&err),
-                            AioductError::ValidatorMismatch {
-                                expected,
-                                actual: None,
-                            } if expected == "\"v1\""
+                            AioductError::ChunkDownload(
+                                ChunkDownloadError::ValidatorMismatch {
+                                    header: ValidatorHeader::Etag,
+                                    kind: ValidatorMismatchKind::Missing,
+                                    expected,
+                                    actual: None,
+                                }
+                            ) if expected == "\"v1\""
                         ));
                     })
                     .unwrap();
@@ -1793,8 +1798,8 @@ macro_rules! chunk_download_contract {
                                 err,
                                 AioductError::Context { ref source, .. }
                                     if matches!(
-                                        source.downcast_ref::<AioductError>(),
-                                        Some(AioductError::Io(_) | AioductError::HttpProtocol(_))
+                                        source.as_ref(),
+                                        AioductError::Io(_) | AioductError::HttpProtocol(_)
                                     )
                             ),
                             "unexpected error: {err:?}"

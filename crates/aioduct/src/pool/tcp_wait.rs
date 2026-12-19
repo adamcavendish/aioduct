@@ -16,8 +16,8 @@ use http::uri::Scheme;
 
 use super::h2_exchange::ExchangeUnavailable;
 use super::scheduler::{
-    AcquireError, Acquired, Balance, Effects, NativeAdmission, PoolMember, Recovery, RecoveryPeers,
-    SpareDemand, TriedMembers,
+    AcquireRejection, Acquired, Balance, Effects, NativeAdmission, PoolMember, Recovery,
+    RecoveryPeers, SpareDemand, TriedMembers,
 };
 use super::{
     ActiveReservation, ActiveStreamPermit, ConnectionPool, DialCandidates, PoolKey,
@@ -355,7 +355,7 @@ impl<B: 'static> ConnectionPool<B> {
                     Poll::Pending if initial || managed_h3 || key.h3_endpoint.is_none() => {
                         retired.extend(Self::take_spare(&mut inner, key, SpareDemand::Queued));
                     }
-                    Poll::Ready(Err(AcquireError::Capacity | AcquireError::QueueFull))
+                    Poll::Ready(Err(AcquireRejection::Capacity | AcquireRejection::QueueFull))
                         if managed_h3 =>
                     {
                         retired.extend(Self::take_spare(&mut inner, key, SpareDemand::StaleH3));
@@ -452,7 +452,7 @@ impl<B: 'static> ConnectionPool<B> {
                     && sleep.poll(cx).is_ready()
                 {
                     if end == deadline {
-                        return Poll::Ready(Err(AcquireError::Timeout));
+                        return Poll::Ready(Err(AcquireRejection::Timeout));
                     }
                     wake_at = None;
                     timer.as_mut().set(None);
@@ -479,39 +479,41 @@ impl<B: 'static> ConnectionPool<B> {
             }
         }
         .map_err(|error| match error {
-            AcquireError::Capacity => AioductError::PoolLimit {
+            AcquireRejection::Capacity => AioductError::PoolLimit {
                 kind: PoolLimitKind::MaxConnectionsPerKey,
                 limit,
             },
-            AcquireError::Http2Busy => AioductError::PoolLimit {
+            AcquireRejection::Http2Busy => AioductError::PoolLimit {
                 kind: PoolLimitKind::Http2Busy,
                 limit: None,
             },
-            AcquireError::QueueFull => AioductError::PoolLimit {
+            AcquireRejection::QueueFull => AioductError::PoolLimit {
                 kind: PoolLimitKind::MaxWaiters,
                 limit: Some(self.max_waiters),
             },
-            AcquireError::Timeout => admission.timeout_error(),
-            AcquireError::IncompatibleFamily => AioductError::NoAvailableEndpoints {
+            AcquireRejection::Timeout => admission.timeout_error(),
+            AcquireRejection::IncompatibleFamily => AioductError::NoAvailableEndpoints {
                 reason: NoEndpointsReason::AddressFamilyMismatch,
             },
             // Withdrawals can consume the last permitted redial without
             // a transport failure. No address remains for this acquisition.
-            AcquireError::Exhausted => failover.and_then(|state| state.error.take()).map_or_else(
-                || io::Error::from(io::ErrorKind::AddrNotAvailable).into(),
-                |failure| *failure,
-            ),
-            AcquireError::Isolated => AioductError::NoAvailableEndpoints {
+            AcquireRejection::Exhausted => {
+                failover.and_then(|state| state.error.take()).map_or_else(
+                    || io::Error::from(io::ErrorKind::AddrNotAvailable).into(),
+                    |failure| *failure,
+                )
+            }
+            AcquireRejection::Isolated => AioductError::NoAvailableEndpoints {
                 reason: NoEndpointsReason::AllIsolated,
             },
-            AcquireError::Stale => AioductError::NoAvailableEndpoints {
+            AcquireRejection::Stale => AioductError::NoAvailableEndpoints {
                 reason: NoEndpointsReason::MaxStaleExceeded,
             },
-            AcquireError::Withdrawn if balanced => AioductError::NoAvailableEndpoints {
+            AcquireRejection::Withdrawn if balanced => AioductError::NoAvailableEndpoints {
                 reason: NoEndpointsReason::ConfirmedEmpty,
             },
-            AcquireError::Withdrawn => io::Error::from(io::ErrorKind::AddrNotAvailable).into(),
-            AcquireError::Closed => io::Error::other("connection pool is closed").into(),
+            AcquireRejection::Withdrawn => io::Error::from(io::ErrorKind::AddrNotAvailable).into(),
+            AcquireRejection::Closed => io::Error::other("connection pool is closed").into(),
         });
         if let Some(phase) = &mut phase {
             phase.result(&result);

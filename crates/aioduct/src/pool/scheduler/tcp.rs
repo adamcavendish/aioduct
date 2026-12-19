@@ -19,9 +19,9 @@ use parking_lot::Mutex;
 #[cfg(test)]
 use super::Assignment;
 use super::{
-    Acquire, AcquireError, Balance, Candidate, CapacityKey, DialObservation, DialProtocol, Effects,
-    IoDisposal, Lease, NativeAdmission, Phase, PhysicalId, PoolMember, Reservation, Scheduler,
-    State,
+    Acquire, AcquireRejection, Balance, Candidate, CapacityKey, DialObservation, DialProtocol,
+    Effects, IoDisposal, Lease, NativeAdmission, Phase, PhysicalId, PoolMember, Reservation,
+    Scheduler, State,
 };
 use crate::AioductError;
 use crate::error::PoolLimitKind;
@@ -582,9 +582,9 @@ impl<T> DialCandidates<T> {
             .await?
             .begin()
             .map_err(|error| match error {
-                AcquireError::Withdrawn | AcquireError::Stale | AcquireError::Isolated => {
-                    io::Error::from(io::ErrorKind::AddrNotAvailable)
-                }
+                AcquireRejection::Withdrawn
+                | AcquireRejection::Stale
+                | AcquireRejection::Isolated => io::Error::from(io::ErrorKind::AddrNotAvailable),
                 _ => io::Error::other("connection pool is closed"),
             })
     }

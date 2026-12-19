@@ -5,7 +5,7 @@ type Core = HttpEngineCore<BoxBodySend>;
 
 #[test]
 fn is_stale_io_connection_reset() {
-    let err = AioductError::Io(std::io::Error::new(
+    let err = AioductError::Io(crate::IoError::new(
         std::io::ErrorKind::ConnectionReset,
         "reset by peer",
     ));
@@ -14,7 +14,7 @@ fn is_stale_io_connection_reset() {
 
 #[test]
 fn is_stale_io_broken_pipe() {
-    let err = AioductError::Io(std::io::Error::new(
+    let err = AioductError::Io(crate::IoError::new(
         std::io::ErrorKind::BrokenPipe,
         "broken pipe",
     ));
@@ -23,7 +23,7 @@ fn is_stale_io_broken_pipe() {
 
 #[test]
 fn is_stale_io_connection_aborted() {
-    let err = AioductError::Io(std::io::Error::new(
+    let err = AioductError::Io(crate::IoError::new(
         std::io::ErrorKind::ConnectionAborted,
         "connection aborted",
     ));
@@ -32,7 +32,7 @@ fn is_stale_io_connection_aborted() {
 
 #[test]
 fn is_stale_io_other_kind_not_stale() {
-    let err = AioductError::Io(std::io::Error::new(
+    let err = AioductError::Io(crate::IoError::new(
         std::io::ErrorKind::TimedOut,
         "timed out",
     ));
@@ -41,7 +41,7 @@ fn is_stale_io_other_kind_not_stale() {
 
 #[test]
 fn is_stale_io_permission_denied_not_stale() {
-    let err = AioductError::Io(std::io::Error::new(
+    let err = AioductError::Io(crate::IoError::new(
         std::io::ErrorKind::PermissionDenied,
         "permission denied",
     ));
@@ -93,8 +93,10 @@ fn is_stale_tls_not_stale() {
 }
 
 #[test]
-fn is_stale_other_not_stale() {
-    let err = AioductError::Other("misc error".into());
+fn is_stale_body_stream_not_stale() {
+    let err = AioductError::BodyStream {
+        message: "misc error".into(),
+    };
     assert!(!Core::is_stale_connection_error_pub(&err));
 }
 
@@ -1026,7 +1028,8 @@ mod observer_helpers {
             make_attempt_observer(Interest::ATTEMPT);
         let counter = attempt_handle.attempt_counter().unwrap();
         assert_eq!(counter.started(), 1);
-        let stale_err = AioductError::Io(io::Error::new(io::ErrorKind::ConnectionReset, "stale"));
+        let stale_err =
+            AioductError::Io(crate::IoError::new(io::ErrorKind::ConnectionReset, "stale"));
         observe_transport_retry(
             &stale_err,
             Some(ReplayReason::AmbiguousTransportFailure),

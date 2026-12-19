@@ -111,7 +111,7 @@ impl<'a, R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> RequestBuilder<
     {
         let url = self.uri.clone();
         if let Some(error) = self.builder_error.take() {
-            return Err(error.into_error().with_url(url));
+            return Err(error.with_url(url));
         }
         let client = self.client.try_clone_for_lifetime();
         let mut observation = if self.observation_disabled {

@@ -292,7 +292,7 @@ pub(super) fn from_quinn_stopped_error(error: quinn::StoppedError) -> HttpProtoc
 /// Returns `true` when an `io::Error` carries a wrapped TLS or QUIC protocol error
 /// (for example from a custom `H3UdpSocketFactory`). Such errors must never be
 /// downgraded to a retryable UDP socket error.
-pub(super) fn io_error_embeds_protocol_error(error: &io::Error) -> bool {
+pub(crate) fn io_error_embeds_protocol_error(error: &io::Error) -> bool {
     io_error_contains::<RustlsError>(error)
         || io_error_contains::<QuinnConnectionError>(error)
         || contains_quinn_payload(error, QuinnConnectionError::TransportError)

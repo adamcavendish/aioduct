@@ -28,7 +28,7 @@ use crate::timeout::{FirstByte, TimeoutBodyMode, UploadProgress};
 
 use super::connect_protocol::ConnectProtocolMode;
 use super::connection_lifecycle::{
-    ConnectionSource, DispatchOutcome, FinishResponseMode, PooledSendError,
+    ConnectionSource, DispatchOutcome, FinishResponseMode, PooledSendOutcome,
     observe_connection_acquired, observe_transport_retry,
 };
 use super::direct::DirectRoute;
@@ -121,7 +121,7 @@ pub(super) trait DispatchTransportMode<R: RuntimeCompletion>:
         original_uri: Uri,
         write_timeout: Option<Duration>,
         measure_tcp: bool,
-    ) -> impl Future<Output = Result<Response<ResponseBody<Self>>, PooledSendError<Self::BoxBody>>>;
+    ) -> impl Future<Output = Result<Response<ResponseBody<Self>>, PooledSendOutcome<Self::BoxBody>>>;
 }
 
 impl<R: RuntimePoll> DispatchTransportMode<R> for SendMode {
@@ -245,7 +245,7 @@ impl<R: RuntimePoll> DispatchTransportMode<R> for SendMode {
         original_uri: Uri,
         write_timeout: Option<Duration>,
         measure_tcp: bool,
-    ) -> impl Future<Output = Result<Response<ResponseBody<Self>>, PooledSendError<Self::BoxBody>>>
+    ) -> impl Future<Output = Result<Response<ResponseBody<Self>>, PooledSendOutcome<Self::BoxBody>>>
     {
         #[cfg(all(feature = "http3", feature = "rustls"))]
         {
@@ -351,7 +351,7 @@ impl<R: RuntimeLocal> DispatchTransportMode<R> for LocalMode {
         original_uri: Uri,
         _write_timeout: Option<Duration>,
         _measure_tcp: bool,
-    ) -> impl Future<Output = Result<Response<ResponseBody<Self>>, PooledSendError<Self::BoxBody>>>
+    ) -> impl Future<Output = Result<Response<ResponseBody<Self>>, PooledSendOutcome<Self::BoxBody>>>
     {
         HttpEngineCore::try_send_on_pooled_connection::<Self>(conn, request, original_uri)
     }
@@ -452,7 +452,7 @@ impl<R: RuntimeCompletion, C, O, M: ExecutionMode> HttpEngine<R, C, O, M> {
         original_uri: Uri,
         write_timeout: Option<Duration>,
         first_byte_timeout: Option<&FirstByte>,
-    ) -> Result<Response<ResponseBody<M>>, PooledSendError<M::BoxBody>>
+    ) -> Result<Response<ResponseBody<M>>, PooledSendOutcome<M::BoxBody>>
     where
         M: DispatchTransportMode<R>,
     {
@@ -470,7 +470,7 @@ impl<R: RuntimeCompletion, C, O, M: ExecutionMode> HttpEngine<R, C, O, M> {
         if result.is_ok() {
             M::finish_send_ok(&mut send_guard);
         }
-        if matches!(result, Err(PooledSendError::Failed(_)))
+        if matches!(result, Err(PooledSendOutcome::Failed(_)))
             && let Some(clock) = first_byte_timeout
         {
             clock.clear();

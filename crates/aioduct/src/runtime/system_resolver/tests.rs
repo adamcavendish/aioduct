@@ -11,7 +11,7 @@ fn empty_system_address_list_is_an_error() {
     let empty: &[SocketAddr] = &[];
     let error = lookup_all(empty).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::AddrNotAvailable);
-    assert!(AioductError::Io(error).is_dns());
+    assert!(AioductError::from(error).is_dns());
 }
 
 #[test]

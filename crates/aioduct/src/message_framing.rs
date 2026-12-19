@@ -352,7 +352,7 @@ where
                     }
                     Err(_) => {
                         *this.terminal = true;
-                        Poll::Ready(Some(Err(AioductError::Other(
+                        Poll::Ready(Some(Err(AioductError::Unsupported(
                             "unsupported request body frame".into(),
                         ))))
                     }

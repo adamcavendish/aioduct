@@ -666,7 +666,7 @@ mod tests {
     async fn cancelling_an_already_returned_hyper_request_preserves_the_421_budget() {
         use crate::body::BoxBodySend;
         use crate::client::HttpEngineCore;
-        use crate::client::connection_lifecycle::PooledSendError;
+        use crate::client::connection_lifecycle::PooledSendOutcome;
         use crate::runtime::tokio_rt::{TokioIo, TokioRuntime};
         use http_body_util::BodyExt;
 
@@ -713,7 +713,7 @@ mod tests {
             assert!(token.dispatch.is_submitted());
             drop(driver); // Hyper returns the enqueued request without opening a stream.
             if poll_result {
-                let Err(PooledSendError::Recovered { request, .. }) = send.await else {
+                let Err(PooledSendOutcome::Recovered { request, .. }) = send.await else {
                     panic!("expected the original upload back")
                 };
                 assert_eq!(

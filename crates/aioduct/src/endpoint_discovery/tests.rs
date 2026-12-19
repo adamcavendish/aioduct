@@ -268,19 +268,19 @@ fn dns_exchange_errors_are_classified_without_parsing_messages() {
             false,
         ),
         (
-            AioductError::Other(Box::new(std::io::Error::new(
+            AioductError::Io(crate::error::IoError::new(
                 ErrorKind::TimedOut,
                 "DNS socket timed out",
-            ))),
+            )),
             Io(ErrorKind::TimedOut),
             true,
             true,
         ),
         (
-            AioductError::Other(Box::new(std::io::Error::new(
+            AioductError::Io(crate::error::IoError::new(
                 ErrorKind::PermissionDenied,
                 "DNS query denied",
-            ))),
+            )),
             Io(ErrorKind::PermissionDenied),
             false,
             false,
@@ -301,10 +301,10 @@ fn dns_exchange_errors_are_classified_without_parsing_messages() {
             AioductError::Context {
                 url: Some(Box::new(url.clone())),
                 remote_addr: None,
-                source: Box::new(std::io::Error::new(
+                source: Box::new(AioductError::Io(crate::error::IoError::new(
                     ErrorKind::ConnectionReset,
                     "DNS connection reset",
-                )),
+                ))),
             },
             Io(ErrorKind::ConnectionReset),
             true,
@@ -330,16 +330,14 @@ fn dns_exchange_errors_are_classified_without_parsing_messages() {
         assert!(error.is_dns(), "{error:?}");
     }
 
-    #[derive(Debug, thiserror::Error)]
-    #[error("custom resolver failure")]
-    struct CustomResolverError;
-
     for source in [
-        AioductError::Other(Box::new(CustomResolverError)),
+        AioductError::Unsupported("custom resolver failure".to_owned()),
         AioductError::Context {
             url: Some(Box::new(url)),
             remote_addr: None,
-            source: Box::new(CustomResolverError),
+            source: Box::new(AioductError::Unsupported(
+                "custom resolver failure".to_owned(),
+            )),
         },
     ] {
         assert!(!source.is_dns(), "{source:?}");

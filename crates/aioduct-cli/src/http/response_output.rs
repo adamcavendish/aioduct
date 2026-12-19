@@ -135,7 +135,7 @@ impl ResponseOutput for TuiOutput {
                 if !self.silent || self.show_error {
                     eprintln!("aioduct http: failed to write {filename}: {e}");
                 }
-                aioduct::AioductError::Io(e)
+                aioduct::AioductError::from(e)
             })?;
             if !self.silent {
                 eprintln!("Saved to {filename}");
@@ -145,7 +145,7 @@ impl ResponseOutput for TuiOutput {
                 if !self.silent || self.show_error {
                     eprintln!("aioduct http: failed to write {}: {e}", path.display());
                 }
-                aioduct::AioductError::Io(e)
+                aioduct::AioductError::from(e)
             })?;
         }
 

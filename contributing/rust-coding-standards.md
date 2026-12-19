@@ -157,21 +157,19 @@ and [matching non-exhaustive enums](https://google.github.io/styleguide/rustguid
   `impl std::error::Error`—embedding `AioductError` when carrying a failure.
   Only when a foreign trait signature requires `std::error::Error` (such as
   `h3::quic::StreamErrorIncoming::Unknown` or `std::io::Write` inside
-  decompression), keep a minimal file-private adapter marker and convert it to
-  a structured `AioductError` before leaving that file.
+  decompression), keep a minimal file- or module-private `thiserror::Error`
+  adapter marker and convert it to a structured `AioductError` before leaving
+  that subsystem.
 - **Use `thiserror` across non-test workspace crates.** Derive
   `thiserror::Error` in `aioduct`, `aioduct-cli`, `aioduct-dpdk`, and
-  `aioduct-dpdk-net` instead of hand-writing `Display` and `std::error::Error`.
+  `aioduct-dpdk-net` instead of hand-writing `Display` and `std::error::Error`
+  (with the sole exception of recursive `AioductError` itself, which implements
+  `Display` and `std::error::Error` explicitly so `Context`'s
+  `Box<AioductError>` dereferences to `&AioductError` in `Error::source()`).
 - **Never panic in library code.** `aioduct` denies `clippy::unwrap_used`,
   `clippy::expect_used`, and `clippy::panic`. Reserve panics strictly for
   violated programmer invariants the type system cannot express (such as
   invalid static builder constants), and document them under `# Panics`.
-
-*Transitional note:* While existing modules converge onto the value-typed
-`AioductError` model, legacy foreign-error and `BoxError` shapes still exist in
-`crates/aioduct/src/error.rs` and adjacent modules. New error types, variants,
-and call sites must follow the value-typed rules above without adding new
-legacy `Other`, `BoxError`, or `downcast_ref` paths.
 
 ```rust
 use crate::error::{AioductError, PoolLimitKind};

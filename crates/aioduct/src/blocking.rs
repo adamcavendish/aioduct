@@ -1045,10 +1045,11 @@ mod tests {
             }
             async fn text(self) -> Result<String, AioductError> {
                 String::from_utf8(self.payload.to_vec())
-                    .map_err(|e| AioductError::Other(Box::new(e)))
+                    .map_err(|e| AioductError::from_utf8_decode_error(&e.utf8_error()))
             }
             async fn json<T: serde::de::DeserializeOwned>(self) -> Result<T, AioductError> {
-                serde_json::from_slice(&self.payload).map_err(|e| AioductError::Other(Box::new(e)))
+                serde_json::from_slice(&self.payload)
+                    .map_err(|e| AioductError::from_serde_json_decode_error(&e))
             }
             fn into_bytes_stream(self) -> Self::ByteStream {
                 EmptyByteStream

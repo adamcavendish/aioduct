@@ -20,7 +20,7 @@ use crate::runtime::task_group::TaskGroup;
 mod admission;
 mod driver;
 mod endpoint;
-mod error;
+pub(crate) mod error;
 mod handshake;
 #[cfg(all(test, feature = "tokio"))]
 pub(crate) use endpoint::ClientEndpoint;

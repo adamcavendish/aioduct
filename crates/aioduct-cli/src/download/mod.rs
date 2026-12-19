@@ -28,6 +28,36 @@ use cli::Cli;
 use engine::DownloadEngine;
 use progress::ProgressTracker;
 
+#[derive(Debug, thiserror::Error)]
+pub(super) enum DownloadError {
+    #[error(transparent)]
+    Http(#[from] aioduct::AioductError),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error("server did not report content length")]
+    MissingContentLength,
+    #[error("output file validation failed: {0}")]
+    OutputValidation(String),
+    #[error("download worker task failed: {0}")]
+    WorkerJoin(#[from] tokio::task::JoinError),
+    #[error("download incomplete")]
+    Incomplete,
+    #[error("cancelled")]
+    Cancelled,
+    #[error("invalid range request: {0}")]
+    InvalidRange(String),
+    #[error("range request returned {0}; expected 206 Partial Content")]
+    UnexpectedStatus(http::StatusCode),
+    #[error("stall detected: {bps:.0} B/s over {secs:.0}s")]
+    StallDetected { bps: f64, secs: f64 },
+    #[error("read timeout: no data received for 30s")]
+    ReadTimeout,
+    #[error("range response ended early: expected {expected} bytes, got {actual}")]
+    TruncatedRange { expected: u64, actual: usize },
+    #[error("{0}")]
+    InvalidContentRange(String),
+}
+
 struct ExpandedUri {
     url: String,
     known_size: Option<u64>,

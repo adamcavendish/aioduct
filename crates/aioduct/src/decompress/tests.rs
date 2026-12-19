@@ -326,10 +326,19 @@ async fn maybe_decompress_corrupt_deflate_returns_error() {
     let ae = AcceptEncoding::default();
     let result_body = maybe_decompress::<crate::mode::SendMode>(&mut headers, body, &ae);
 
-    let result = result_body.collect().await;
+    let err = result_body.collect().await.unwrap_err();
     assert!(
-        result.is_err(),
-        "corrupt deflate data should produce an error"
+        matches!(
+            err,
+            crate::AioductError::BodyDecode {
+                kind: crate::BodyDecodeKind::Decompress {
+                    encoding: crate::DecompressEncoding::Deflate,
+                    ..
+                },
+                ..
+            }
+        ),
+        "corrupt deflate data should produce BodyDecode(Deflate), got {err:?}"
     );
 }
 
@@ -350,10 +359,19 @@ async fn maybe_decompress_corrupt_brotli_returns_error() {
     let ae = AcceptEncoding::default();
     let result_body = maybe_decompress::<crate::mode::SendMode>(&mut headers, body, &ae);
 
-    let result = result_body.collect().await;
+    let err = result_body.collect().await.unwrap_err();
     assert!(
-        result.is_err(),
-        "corrupt brotli data should produce an error"
+        matches!(
+            err,
+            crate::AioductError::BodyDecode {
+                kind: crate::BodyDecodeKind::Decompress {
+                    encoding: crate::DecompressEncoding::Brotli,
+                    ..
+                },
+                ..
+            }
+        ),
+        "corrupt brotli data should produce BodyDecode(Brotli), got {err:?}"
     );
 }
 
@@ -446,7 +464,10 @@ async fn maybe_decompress_upstream_body_error() {
             if !self.errored {
                 self.errored = true;
                 Poll::Ready(Some(Err(crate::error::AioductError::Io(
-                    std::io::Error::new(std::io::ErrorKind::BrokenPipe, "simulated upstream error"),
+                    crate::error::IoError::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "simulated upstream error",
+                    ),
                 ))))
             } else {
                 Poll::Ready(None)
@@ -509,8 +530,20 @@ async fn maybe_decompress_corrupt_gzip_returns_error() {
     let ae = AcceptEncoding::default();
     let result_body = maybe_decompress::<crate::mode::SendMode>(&mut headers, body, &ae);
 
-    let result = result_body.collect().await;
-    assert!(result.is_err(), "corrupt gzip data should produce an error");
+    let err = result_body.collect().await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            crate::AioductError::BodyDecode {
+                kind: crate::BodyDecodeKind::Decompress {
+                    encoding: crate::DecompressEncoding::Gzip,
+                    ..
+                },
+                ..
+            }
+        ),
+        "corrupt gzip data should produce BodyDecode(Gzip), got {err:?}"
+    );
 }
 
 //= references/rfc/rfc9110.txt#section-8.4
@@ -951,8 +984,17 @@ fn decompress_bytes_truncated_zstd_errors() {
     let err =
         decompress_bytes(truncated, &["zstd".to_owned()], &AcceptEncoding::default()).unwrap_err();
     assert!(
-        !err.to_string().is_empty(),
-        "truncated zstd stream must return an error"
+        matches!(
+            err,
+            crate::AioductError::BodyDecode {
+                kind: crate::BodyDecodeKind::Decompress {
+                    encoding: crate::DecompressEncoding::Zstd,
+                    ..
+                },
+                ..
+            }
+        ),
+        "truncated zstd stream must produce BodyDecode(Zstd), got {err:?}"
     );
 }
 
@@ -994,9 +1036,19 @@ async fn maybe_decompress_truncated_zstd_errors() {
 
     let result_body =
         maybe_decompress::<crate::mode::SendMode>(&mut headers, body, &AcceptEncoding::default());
+    let err = result_body.collect().await.unwrap_err();
     assert!(
-        result_body.collect().await.is_err(),
-        "truncated streaming zstd body must return an error"
+        matches!(
+            err,
+            crate::AioductError::BodyDecode {
+                kind: crate::BodyDecodeKind::Decompress {
+                    encoding: crate::DecompressEncoding::Zstd,
+                    ..
+                },
+                ..
+            }
+        ),
+        "truncated streaming zstd body must produce BodyDecode(Zstd), got {err:?}"
     );
 }
 
@@ -1236,9 +1288,37 @@ async fn maybe_decompress_flushes_all_data_before_trailers_and_fails_on_truncati
         trunc_body,
         &AcceptEncoding::default(),
     );
+    let trunc_err = trunc_result.collect().await.unwrap_err();
     assert!(
-        trunc_result.collect().await.is_err(),
-        "truncated gzip stream followed by trailers must error"
+        matches!(
+            trunc_err,
+            crate::AioductError::BodyDecode {
+                kind: crate::BodyDecodeKind::Decompress {
+                    encoding: crate::DecompressEncoding::Gzip,
+                    ..
+                },
+                ..
+            }
+        ),
+        "truncated gzip stream followed by trailers must error with BodyDecode(Gzip), got {trunc_err:?}"
+    );
+}
+
+#[cfg(any(
+    feature = "gzip",
+    feature = "deflate",
+    feature = "brotli",
+    feature = "zstd"
+))]
+#[test]
+fn nested_io_error_wrapping_decoded_size_exceeded_maps_to_typed_variant() {
+    let nested = std::io::Error::other(std::io::Error::other(DecodedSizeExceeded {
+        limit_bytes: 4096,
+    }));
+    assert_eq!(io_error_decoded_size_limit(&nested), Some(4096));
+    assert_eq!(
+        crate::AioductError::from(nested),
+        crate::AioductError::DecodedSizeExceeded { limit_bytes: 4096 }
     );
 }
 

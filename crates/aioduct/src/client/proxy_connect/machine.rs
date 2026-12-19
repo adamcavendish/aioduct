@@ -904,7 +904,7 @@ pub(crate) mod fuzz_harness {
     fn make_aioduct_error(fault: FuzzStepFault) -> AioductError {
         match fault {
             FuzzStepFault::IoReset | FuzzStepFault::IoRefused | FuzzStepFault::IoBrokenPipe => {
-                AioductError::Io(make_io_error(fault))
+                AioductError::from(make_io_error(fault))
             }
             FuzzStepFault::Timeout => AioductError::Timeout,
             FuzzStepFault::ConnectTimeout => AioductError::ConnectTimeout,

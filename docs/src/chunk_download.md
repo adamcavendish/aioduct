@@ -114,7 +114,8 @@ The last call to `.chunks(n)` or `.chunk_bytes(size)` selects the sizing mode. T
 - `AioductError::ZeroLimit { field }` — the final `chunks`, `chunk_bytes` or `concurrency` value was zero. All four terminal download methods reject it before sending a request, calling `ChunkSink::prepare`, or modifying the output buffer.
 - `AioductError::DownloadTooLarge { limit_bytes, actual_bytes }` (`err.is_download_too_large()`) — download exceeded `.max_bytes(limit)`.
 - `AioductError::Redirect` — a `206` targets a different final URI than the probe.
-- `AioductError::ValidatorMismatch { expected, actual }` (`err.is_validator_mismatch()`) — a `206` part returned a mismatched validator or omitted the expected strong `ETag`.
+- `AioductError::ChunkDownload(ChunkDownloadError::ValidatorMismatch { header, kind, expected, actual })` (`err.is_validator_mismatch()`) — a `206` part returned a mismatched validator or omitted the expected strong `ETag`.
+- `AioductError::ChunkDownload(_)` (`err.is_chunk_download()`, `err.chunk_download()`) — structured range-download framing, `Content-Range`, worker, or opt-in `ChunkDownloadError::Sink` failures (`ChunkSink` errors propagate verbatim as `AioductError`, so custom sinks may return `AioductError::Io` or `ChunkDownloadError::Sink`).
 - `AioductError::Status(StatusCode)` (`err.is_status()`) — terminal non-2xx HTTP status (e.g., on fallback `GET`, `Probe::Get`, or non-retryable part failure).
 
 ## Server Requirements

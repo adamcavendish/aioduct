@@ -51,6 +51,7 @@ pub mod body;
 pub use auto_tune::AutoTuneConfig;
 /// HTTP response caching with conditional validation.
 pub mod cache;
+mod chunk_download_error;
 mod client_side_load_balancing;
 mod clock;
 /// `Content-Range` header parsing (RFC 9110 §14.4).
@@ -211,10 +212,14 @@ pub use digest_fields::{
     sha256_content_digest_value_from_digest,
 };
 pub use error::{
-    AioductError, EndpointDiscoveryErrorKind, Http2Initiator, HttpProtocolError,
-    HttpProtocolVersion, NoEndpointsReason, PeerOrigin, PoolLimitKind, QuicCloseKind,
-    QuicConnectErrorKind, QuicDriverErrorKind,
+    AioductError, BodyDecodeKind, BodyEncodeKind, ChunkDownloadError, ChunkWorkerFailureKind,
+    ContentRangeErrorKind, DecompressEncoding, EndpointDiscoveryErrorKind, Http2Initiator,
+    HttpProtocolError, HttpProtocolVersion, IoError, JsonErrorCategory, NoEndpointsReason,
+    PeerOrigin, PoolLimitKind, QuicCloseKind, QuicConnectErrorKind, QuicDriverErrorKind,
+    ValidatorHeader, ValidatorMismatchKind,
 };
+#[cfg(feature = "wasi-p2")]
+pub use error::{WasiError, WasiRequestOption, WasiResourceOperation};
 pub use forwarded::ForwardedElement;
 pub use hsts::HstsStore;
 pub use http2::Http2Config;

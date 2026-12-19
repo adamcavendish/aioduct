@@ -50,7 +50,7 @@ impl RuntimeCompletion for CompioRuntime {
     }
 
     fn block_on<F: Future>(future: F) -> Result<F::Output, crate::error::AioductError> {
-        let rt = compio_runtime::Runtime::new().map_err(crate::error::AioductError::Io)?;
+        let rt = compio_runtime::Runtime::new().map_err(crate::error::AioductError::from)?;
         Ok(rt.block_on(future))
     }
 }
@@ -59,7 +59,7 @@ impl BlockingRuntime for CompioRuntime {
     type Session = CompioBlockingSession;
 
     fn new_session() -> Result<Self::Session, crate::error::AioductError> {
-        let runtime = compio_runtime::Runtime::new().map_err(crate::error::AioductError::Io)?;
+        let runtime = compio_runtime::Runtime::new().map_err(crate::error::AioductError::from)?;
         Ok(CompioBlockingSession(std::rc::Rc::new((
             runtime,
             std::cell::RefCell::new(()),

@@ -12,7 +12,23 @@ use super::headers::trim_ows;
 // Non-network configuration, capability, and local errors are not origin failures.
 pub(crate) fn allows_stale_on_error(error: &AioductError) -> bool {
     match error.unwrap_context() {
-        AioductError::Unsupported(_) => false,
+        AioductError::Unsupported(_)
+        | AioductError::InvalidMethod(_)
+        | AioductError::BodyEncode { .. }
+        | AioductError::BodyStream { .. }
+        | AioductError::ChunkDownload(_)
+        | AioductError::Internal { .. } => false,
+        #[cfg(all(feature = "wasmtime", not(target_arch = "wasm32")))]
+        AioductError::WasiHost(_) => false,
+        #[cfg(feature = "wasi-p2")]
+        AioductError::Wasi(
+            crate::wasi_p2::WasiError::ConfigurationError
+            | crate::wasi_p2::WasiError::RequestOptionUnsupported { .. }
+            | crate::wasi_p2::WasiError::ResourceHandle { .. }
+            | crate::wasi_p2::WasiError::RequestDenied
+            | crate::wasi_p2::WasiError::RequestLengthRequired
+            | crate::wasi_p2::WasiError::RequestBodySizeExceeded { .. },
+        ) => false,
         AioductError::Tls(tls) => tls.is_connection_failure(),
         AioductError::Proxy(proxy) => proxy.is_connection_failure(),
         AioductError::HttpProtocol(protocol) => !matches!(

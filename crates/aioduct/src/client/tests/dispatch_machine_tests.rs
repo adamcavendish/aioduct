@@ -14,7 +14,7 @@ use http::uri::{Authority, Scheme};
 use http::{HeaderMap, Method, Request, StatusCode, Uri, Version};
 use http_body_util::{BodyExt, Empty, Full};
 
-use super::super::connection_lifecycle::PooledSendError;
+use super::super::connection_lifecycle::PooledSendOutcome;
 use super::super::dispatch_machine::{
     DirectConnectAction, DirectConnectComplete, DirectConnectEvent, DirectConnectMachine,
     DirectDialTarget, DirectOriginProtocol, DispatchMode, DispatchRouteInput, DispatchRoutePlan,
@@ -481,7 +481,7 @@ fn direct_connect_machine_https_and_plaintext_transitions() {
     // Stepping after Finish yields invalid-transition error without panicking.
     assert!(matches!(
         machine.step(DirectConnectEvent::Start),
-        DirectConnectAction::Finish(Err(AioductError::Other(_)))
+        DirectConnectAction::Finish(Err(AioductError::Internal { .. }))
     ));
 }
 
@@ -558,7 +558,10 @@ fn direct_connect_machine_adaptive_h2c_confirm_reject_fallback_and_cached_use_h1
     ));
     assert!(matches!(
         machine.step(DirectConnectEvent::ProtocolEstablished(Err(
-            AioductError::Other("h2c rejected".into())
+            AioductError::HttpProtocol(crate::HttpProtocolError::Protocol {
+                version: None,
+                message: "h2c rejected".to_owned(),
+            })
         ))),
         DirectConnectAction::DialTcp(DirectDialTarget::H1Redial(target)) if target == a2
     ));
@@ -635,7 +638,10 @@ fn direct_connect_machine_adaptive_h2c_confirm_reject_fallback_and_cached_use_h1
     ));
     assert!(matches!(
         machine.step(DirectConnectEvent::ProtocolEstablished(Err(
-            AioductError::Other("h2c rejected".into())
+            AioductError::HttpProtocol(crate::HttpProtocolError::Protocol {
+                version: None,
+                message: "h2c rejected".to_owned(),
+            })
         ))),
         DirectConnectAction::DialTcp(DirectDialTarget::H1Redial(target)) if target == a3
     ));
@@ -672,7 +678,10 @@ fn direct_connect_machine_adaptive_h2c_confirm_reject_fallback_and_cached_use_h1
     ));
     assert!(matches!(
         machine.step(DirectConnectEvent::ProtocolEstablished(Err(
-            AioductError::Other("h2c rejected".into())
+            AioductError::HttpProtocol(crate::HttpProtocolError::Protocol {
+                version: None,
+                message: "h2c rejected".to_owned(),
+            })
         ))),
         DirectConnectAction::DialTcp(DirectDialTarget::H1Redial(target)) if target == a4
     ));
@@ -710,7 +719,7 @@ fn direct_connect_machine_adaptive_h2c_confirm_reject_fallback_and_cached_use_h1
     ));
     assert!(matches!(
         machine.step(DirectConnectEvent::Dialed(Ok(a4))),
-        DirectConnectAction::Finish(Err(AioductError::Other(_)))
+        DirectConnectAction::Finish(Err(AioductError::Internal { .. }))
     ));
 }
 
@@ -1132,13 +1141,16 @@ fn direct_connect_machine_covers_plaintext_modes_wrong_redial_addr_and_unexpecte
     ));
     assert!(matches!(
         machine.step(DirectConnectEvent::ProtocolEstablished(Err(
-            AioductError::Other("h2c rejected".into())
+            AioductError::HttpProtocol(crate::HttpProtocolError::Protocol {
+                version: None,
+                message: "h2c rejected".to_owned(),
+            })
         ))),
         DirectConnectAction::DialTcp(DirectDialTarget::H1Redial(target)) if target == a1
     ));
     assert!(matches!(
         machine.step(DirectConnectEvent::Dialed(Ok(a2))),
-        DirectConnectAction::Finish(Err(AioductError::Other(_)))
+        DirectConnectAction::Finish(Err(AioductError::Internal { .. }))
     ));
     assert_eq!(
         core.h2c_probe_cache
@@ -1158,7 +1170,7 @@ fn direct_connect_machine_covers_plaintext_modes_wrong_redial_addr_and_unexpecte
     );
     assert!(matches!(
         m_init.step(DirectConnectEvent::Dialed(Ok(a1))),
-        DirectConnectAction::Finish(Err(AioductError::Other(_)))
+        DirectConnectAction::Finish(Err(AioductError::Internal { .. }))
     ));
 
     let mut m_dial = DirectConnectMachine::new(
@@ -1172,7 +1184,7 @@ fn direct_connect_machine_covers_plaintext_modes_wrong_redial_addr_and_unexpecte
     let _ = m_dial.step(DirectConnectEvent::Start);
     assert!(matches!(
         m_dial.step(DirectConnectEvent::Start),
-        DirectConnectAction::Finish(Err(AioductError::Other(_)))
+        DirectConnectAction::Finish(Err(AioductError::Internal { .. }))
     ));
 
     let mut m_probe = DirectConnectMachine::new(
@@ -1187,7 +1199,7 @@ fn direct_connect_machine_covers_plaintext_modes_wrong_redial_addr_and_unexpecte
     let _ = m_probe.step(DirectConnectEvent::Dialed(Ok(a1)));
     assert!(matches!(
         m_probe.step(DirectConnectEvent::Dialed(Ok(a1))),
-        DirectConnectAction::Finish(Err(AioductError::Other(_)))
+        DirectConnectAction::Finish(Err(AioductError::Internal { .. }))
     ));
     assert_eq!(
         core.h2c_probe_cache
@@ -1206,11 +1218,14 @@ fn direct_connect_machine_covers_plaintext_modes_wrong_redial_addr_and_unexpecte
     let _ = m_fallback.step(DirectConnectEvent::Start);
     let _ = m_fallback.step(DirectConnectEvent::Dialed(Ok(a1)));
     let _ = m_fallback.step(DirectConnectEvent::ProtocolEstablished(Err(
-        AioductError::Other("h2c rejected".into()),
+        AioductError::HttpProtocol(crate::HttpProtocolError::Protocol {
+            version: None,
+            message: "h2c rejected".to_owned(),
+        }),
     )));
     assert!(matches!(
         m_fallback.step(DirectConnectEvent::ProtocolEstablished(Ok(()))),
-        DirectConnectAction::Finish(Err(AioductError::Other(_)))
+        DirectConnectAction::Finish(Err(AioductError::Internal { .. }))
     ));
     assert_eq!(
         core.h2c_probe_cache
@@ -1229,12 +1244,15 @@ fn direct_connect_machine_covers_plaintext_modes_wrong_redial_addr_and_unexpecte
     let _ = m_est.step(DirectConnectEvent::Start);
     let _ = m_est.step(DirectConnectEvent::Dialed(Ok(a1)));
     let _ = m_est.step(DirectConnectEvent::ProtocolEstablished(Err(
-        AioductError::Other("h2c rejected".into()),
+        AioductError::HttpProtocol(crate::HttpProtocolError::Protocol {
+            version: None,
+            message: "h2c rejected".to_owned(),
+        }),
     )));
     let _ = m_est.step(DirectConnectEvent::Dialed(Ok(a1)));
     assert!(matches!(
         m_est.step(DirectConnectEvent::Start),
-        DirectConnectAction::Finish(Err(AioductError::Other(_)))
+        DirectConnectAction::Finish(Err(AioductError::Internal { .. }))
     ));
     assert_eq!(
         core.h2c_probe_cache
@@ -1427,7 +1445,7 @@ fn classify_pooled_send_result_covers_responses_coalesced_421_recovered_and_stal
             .is_none()
     );
 
-    // 3. PooledSendError::Recovered on H1 (even OneShot POST) returns ContinueFresh.
+    // 3. PooledSendOutcome::Recovered on H1 (even OneShot POST) returns ContinueFresh.
     let oneshot_post_ctx = PooledSendContext {
         replay_policy: RequestReplayPolicy::new(&Method::POST, BodyReplayability::OneShot),
         ..coalesced_ctx
@@ -1436,8 +1454,8 @@ fn classify_pooled_send_result_covers_responses_coalesced_421_recovered_and_stal
     let decision = classify_pooled_send_result::<_, SendMode>(
         &core,
         &mut h1_conn,
-        Err(PooledSendError::Recovered {
-            error: AioductError::Io(io::Error::new(io::ErrorKind::ConnectionReset, "reset")),
+        Err(PooledSendOutcome::Recovered {
+            error: AioductError::Io(crate::IoError::new(io::ErrorKind::ConnectionReset, "reset")),
             request: Box::new(make_send_request(
                 Method::POST,
                 "https://example.com/resource",
@@ -1458,15 +1476,15 @@ fn classify_pooled_send_result_covers_responses_coalesced_421_recovered_and_stal
     assert_eq!(core.pool.snapshot().stale_reuse_retries, retries_before + 1);
     assert_eq!(budget.reason(), None);
 
-    // 4. PooledSendError::Recovered on H2 returns Retry on first claim, then fails once exhausted.
+    // 4. PooledSendOutcome::Recovered on H2 returns Retry on first claim, then fails once exhausted.
     let (mut h2_conn, _h2_exit, _h2_driver) = sync_h2_conn();
     let mut h2_budget = StaleReplayBudget::default();
     let retries_before = core.pool.snapshot().stale_reuse_retries;
     let decision = classify_pooled_send_result::<_, SendMode>(
         &core,
         &mut h2_conn,
-        Err(PooledSendError::Recovered {
-            error: AioductError::Io(io::Error::new(io::ErrorKind::BrokenPipe, "closed")),
+        Err(PooledSendOutcome::Recovered {
+            error: AioductError::Io(crate::IoError::new(io::ErrorKind::BrokenPipe, "closed")),
             request: Box::new(make_send_request(
                 Method::GET,
                 "https://example.com/resource",
@@ -1483,8 +1501,11 @@ fn classify_pooled_send_result_covers_responses_coalesced_421_recovered_and_stal
     let err = classify_pooled_send_result::<_, SendMode>(
         &core,
         &mut h2_conn,
-        Err(PooledSendError::Recovered {
-            error: AioductError::Io(io::Error::new(io::ErrorKind::BrokenPipe, "closed again")),
+        Err(PooledSendOutcome::Recovered {
+            error: AioductError::Io(crate::IoError::new(
+                io::ErrorKind::BrokenPipe,
+                "closed again",
+            )),
             request: Box::new(make_send_request(
                 Method::GET,
                 "https://example.com/resource",
@@ -1509,8 +1530,8 @@ fn classify_pooled_send_result_covers_responses_coalesced_421_recovered_and_stal
     let err = classify_pooled_send_result::<_, SendMode>(
         &core,
         &mut h1_conn,
-        Err(PooledSendError::Recovered {
-            error: AioductError::Io(io::Error::new(io::ErrorKind::ConnectionReset, "reset")),
+        Err(PooledSendOutcome::Recovered {
+            error: AioductError::Io(crate::IoError::new(io::ErrorKind::ConnectionReset, "reset")),
             request: Box::new(make_send_request(
                 Method::GET,
                 "https://example.com/resource",
@@ -1535,10 +1556,9 @@ fn classify_pooled_send_result_covers_responses_coalesced_421_recovered_and_stal
     let decision = classify_pooled_send_result::<_, SendMode>(
         &core,
         &mut h1_conn,
-        Err(PooledSendError::Failed(AioductError::Io(io::Error::new(
-            io::ErrorKind::ConnectionReset,
-            "stale",
-        )))),
+        Err(PooledSendOutcome::Failed(AioductError::Io(
+            crate::IoError::new(io::ErrorKind::ConnectionReset, "stale"),
+        ))),
         Some(saved_get),
         &mut stale_budget,
         &coalesced_ctx,
@@ -1574,7 +1594,7 @@ fn classify_pooled_send_result_covers_responses_coalesced_421_recovered_and_stal
     let err = classify_pooled_send_result::<_, SendMode>(
         &core,
         &mut h2_goaway_conn,
-        Err(PooledSendError::Failed(goaway_err)),
+        Err(PooledSendOutcome::Failed(goaway_err)),
         Some(saved_post),
         &mut post_budget,
         &post_ctx,
@@ -1783,7 +1803,7 @@ async fn classify_pooled_and_fresh_h2_refused_stream_recovers_without_retiring_c
     let recovery = match classify_pooled_send_result::<_, SendMode>(
         &core,
         &mut shared_conn,
-        Err(PooledSendError::Failed(err1)),
+        Err(PooledSendOutcome::Failed(err1)),
         Some(saved_post),
         &mut budget,
         &ctx,

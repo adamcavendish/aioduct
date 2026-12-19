@@ -5,7 +5,6 @@
 mod quic;
 
 use std::collections::HashSet;
-use std::error::Error;
 use std::future::{Future, pending};
 use std::io;
 use std::net::SocketAddr;
@@ -20,9 +19,7 @@ use parking_lot::{Mutex, MutexGuard};
 use super::{DialCandidates, DialProtocol};
 use crate::AioductError;
 use crate::client::{ConnectionDeadline, DispatchDeadline};
-#[cfg(feature = "rustls")]
-use crate::error::io_error_payload;
-use crate::error::{is_retryable_endpoint_io, is_retryable_endpoint_io_kind};
+use crate::error::is_retryable_endpoint_io_kind;
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use crate::h3_transport::{HandshakeFailure, handshake_failure};
 use crate::happy_eyeballs::{
@@ -30,7 +27,7 @@ use crate::happy_eyeballs::{
 };
 use crate::observer::{ConnectAttemptObserver, TransportKind};
 use crate::pool::scheduler::{
-    AcquireError, Acquired, Assignment, Balance, Candidate, Candidates, CapacityKey,
+    AcquireRejection, Acquired, Assignment, Balance, Candidate, Candidates, CapacityKey,
     DialObservation, DialOutcome, Effects, Failure, FailureSource, IoDisposal, PhysicalId,
     PoolMember, State, TriedMembers,
 };
@@ -65,40 +62,21 @@ async fn within_budget<R: RuntimeCompletion, F: Future>(
 // ALPN mismatch, local configuration error or h2c fallback is not evidence
 // that a peer is unhealthy.
 fn setup_failure(error: &AioductError) -> Option<Failure> {
-    let mut source: &(dyn Error + 'static) = match error.unwrap_context() {
-        AioductError::Io(error) => error,
+    match error.unwrap_context() {
+        AioductError::Io(io) => {
+            is_retryable_endpoint_io_kind(io.kind()).then_some(Failure::Transport)
+        }
         AioductError::Tls(tls) => {
             #[cfg(any(feature = "rustls", test, feature = "__fuzz"))]
             if tls.is_certificate() {
                 return Some(Failure::Identity);
             }
-            return tls.is_retryable_endpoint_io().then_some(Failure::Transport);
+            tls.is_retryable_endpoint_io().then_some(Failure::Transport)
         }
-        AioductError::HttpProtocol(protocol) => {
-            return protocol
-                .is_retryable_endpoint_io()
-                .then_some(Failure::Transport);
-        }
-        _ => return None,
-    };
-    loop {
-        #[cfg(feature = "rustls")]
-        if let Some(error) = source
-            .downcast_ref::<rustls::Error>()
-            .or_else(|| io_error_payload::<rustls::Error>(source.downcast_ref::<io::Error>()?))
-        {
-            return matches!(
-                error,
-                rustls::Error::InvalidCertificate(_) | rustls::Error::NoCertificatesPresented
-            )
-            .then_some(Failure::Identity);
-        }
-        if let Some(error) = source.downcast_ref::<io::Error>() {
-            // A nested socket error cannot override a terminal outer kind
-            // such as PermissionDenied reported by a custom transport.
-            return is_retryable_endpoint_io_kind(error.kind()).then_some(Failure::Transport);
-        }
-        source = source.source()?;
+        AioductError::HttpProtocol(protocol) => protocol
+            .is_retryable_endpoint_io()
+            .then_some(Failure::Transport),
+        _ => None,
     }
 }
 
@@ -341,9 +319,9 @@ impl<T> DialCandidates<T> {
                         // A balanced H3 ticket can use any member. Wait for
                         // capacity or cancellation without losing this backup.
                         if self.key.h3_endpoint.is_some() {
-                            Err(AcquireError::Capacity)
+                            Err(AcquireRejection::Capacity)
                         } else {
-                            Err(AcquireError::Http2Busy)
+                            Err(AcquireRejection::Http2Busy)
                         }
                     } else {
                         state.assign(&self.key, Some(member), now, &mut effects, reuse, None)
@@ -357,10 +335,10 @@ impl<T> DialCandidates<T> {
                                 Admission::Ready,
                             ))
                         }
-                        Err(AcquireError::Capacity) => {
+                        Err(AcquireRejection::Capacity) => {
                             Err(Change::listen(&mut state, &self.key, until))
                         }
-                        Err(AcquireError::Http2Busy) => Ok(Admission::SkipMember),
+                        Err(AcquireRejection::Http2Busy) => Ok(Admission::SkipMember),
                         Err(_) => {
                             unreachable!("assignment only checks physical and stream capacity")
                         }
@@ -497,11 +475,11 @@ impl<T> DialCandidates<T> {
 
     fn begin_failure<S>(
         &self,
-        error: AcquireError,
+        error: AcquireRejection,
         within: Option<&HashSet<PoolMember>>,
     ) -> Attempt<S> {
         match error {
-            AcquireError::Withdrawn | AcquireError::Stale | AcquireError::Isolated => {
+            AcquireRejection::Withdrawn | AcquireRejection::Stale | AcquireRejection::Isolated => {
                 self.withdrawn_outcome(within)
             }
             _ => Attempt::Fatal(io::Error::other("connection pool is closed").into()),
@@ -849,11 +827,10 @@ impl<B> DialCandidates<PooledConnection<B>> {
                     Some(ControlFlow::Continue(Err(error))) => {
                         let (retryable, direct_kind) = match error {
                             AioductError::Io(ref source) => {
-                                let retryable = is_retryable_endpoint_io(source);
+                                let retryable = is_retryable_endpoint_io_kind(source.kind());
                                 (retryable, retryable.then_some(source.kind()))
                             }
-                            AioductError::Tls(_) => (false, None),
-                            _ => return Attempt::Fatal(error),
+                            _ => (false, None),
                         };
                         running.tcp = None;
                         // The outer error governs fallback. A layer can

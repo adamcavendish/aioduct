@@ -20,7 +20,7 @@ use http::header::{HeaderMap, HeaderName, HeaderValue};
 use http_body::Body;
 
 use crate::client::{BodyReplayability, FreshConnectionRequired, HttpEngine, HttpEngineCore};
-use crate::error::{AioductError, BuilderError};
+use crate::error::AioductError;
 use crate::message_signatures::{
     AutomaticMessageSignature, MessageSignatureConfig, MessageSignatureSigner,
 };
@@ -149,7 +149,9 @@ where
                     let boxed: Box<dyn std::error::Error + Send + Sync> = error.into();
                     let error = match boxed.downcast::<AioductError>() {
                         Ok(error) => *error,
-                        Err(other) => AioductError::Other(other),
+                        Err(other) => AioductError::BodyStream {
+                            message: format_error_chain(other.as_ref()),
+                        },
                     };
                     return Poll::Ready(Some(Err(error)));
                 }
@@ -166,6 +168,22 @@ where
     fn size_hint(&self) -> http_body::SizeHint {
         self.inner.size_hint()
     }
+}
+
+fn format_error_chain(error: &dyn std::error::Error) -> String {
+    let mut message = error.to_string();
+    let mut current = error.source();
+    while let Some(cause) = current {
+        let part = cause.to_string();
+        if !part.is_empty() && !message.contains(&part) {
+            if !message.is_empty() {
+                message.push_str(": ");
+            }
+            message.push_str(&part);
+        }
+        current = cause.source();
+    }
+    message
 }
 
 fn reject_response_finalization_for_tunnel_or_upgrade(
@@ -399,7 +417,7 @@ pub struct ForwardBuilder<
     forward_headers: Vec<HeaderName>,
     protocol_hint: ProtocolHint,
     sign_final_request: bool,
-    builder_error: Option<BuilderError>,
+    builder_error: Option<AioductError>,
     on_request: Option<M::ForwardRequestHook>,
     on_response: Option<M::ForwardResponseHook>,
     force_h1_upgrade: bool,
@@ -482,9 +500,9 @@ where
     {
         match uri.try_into() {
             Ok(u) => self.upstream = Some(u),
-            Err(e) => BuilderError::set_once(
+            Err(e) => AioductError::set_once(
                 &mut self.builder_error,
-                BuilderError::invalid_url(format!("invalid forward upstream: {e:?}")),
+                AioductError::InvalidUrl(format!("invalid forward upstream: {e:?}")),
             ),
         }
         self
@@ -576,15 +594,15 @@ where
             Ok(u) if u.scheme().is_some() && u.authority().is_some() => {
                 self.downstream_target_uri = Some(u);
             }
-            Ok(_) => BuilderError::set_once(
+            Ok(_) => AioductError::set_once(
                 &mut self.builder_error,
-                BuilderError::invalid_url(
-                    "forward: downstream target URI must include scheme and authority",
+                AioductError::InvalidUrl(
+                    "forward: downstream target URI must include scheme and authority".into(),
                 ),
             ),
-            Err(e) => BuilderError::set_once(
+            Err(e) => AioductError::set_once(
                 &mut self.builder_error,
-                BuilderError::invalid_url(format!("invalid downstream target URI: {e:?}")),
+                AioductError::InvalidUrl(format!("invalid downstream target URI: {e:?}")),
             ),
         }
         self
@@ -842,7 +860,7 @@ where
         M: BoxRuntimeBody<R>,
     {
         if let Some(error) = self.builder_error.take() {
-            return Err(error.into_error());
+            return Err(error);
         }
         let (mut parts, body) = self.request.into_parts();
         let downstream_connect_protocol = capture_downstream_connect_protocol(&mut parts)?;
@@ -997,5 +1015,56 @@ mod tests {
             HeaderValue::from_static("keep-alive, Upgrade"),
         );
         assert!(is_h1_upgrade_request(&headers));
+    }
+
+    #[test]
+    fn trailer_sanitized_body_preserves_aioduct_error_and_formats_foreign_error_chain() {
+        #[derive(Debug, thiserror::Error)]
+        #[error("inner foreign cause")]
+        struct InnerForeign;
+
+        #[derive(Debug, thiserror::Error)]
+        #[error("outer foreign error")]
+        struct OuterForeign(#[source] InnerForeign);
+
+        struct SingleErrorBody<E>(Option<E>);
+        impl<E: Unpin> http_body::Body for SingleErrorBody<E> {
+            type Data = Bytes;
+            type Error = E;
+
+            fn poll_frame(
+                mut self: std::pin::Pin<&mut Self>,
+                _: &mut Context<'_>,
+            ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+                Poll::Ready(self.0.take().map(Err))
+            }
+        }
+
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+
+        let mut aioduct_body = TrailerSanitizedBody::new(
+            SingleErrorBody(Some(AioductError::ReadTimeout)),
+            trailer_policy::TrailerPolicy::default(),
+        );
+        let preserved = match std::pin::Pin::new(&mut aioduct_body).poll_frame(&mut cx) {
+            Poll::Ready(Some(Err(err))) => err,
+            other => panic!("expected preserved AioductError, got {other:?}"),
+        };
+        assert_eq!(preserved, AioductError::ReadTimeout);
+
+        let mut foreign_body = TrailerSanitizedBody::new(
+            SingleErrorBody(Some(OuterForeign(InnerForeign))),
+            trailer_policy::TrailerPolicy::default(),
+        );
+        let mapped = match std::pin::Pin::new(&mut foreign_body).poll_frame(&mut cx) {
+            Poll::Ready(Some(Err(err))) => err,
+            other => panic!("expected mapped BodyStream error, got {other:?}"),
+        };
+        assert_eq!(
+            mapped,
+            AioductError::BodyStream {
+                message: "outer foreign error: inner foreign cause".to_owned(),
+            }
+        );
     }
 }

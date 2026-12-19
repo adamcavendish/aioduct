@@ -715,7 +715,9 @@ mod tests_send {
                 self: Pin<&mut Self>,
                 _cx: &mut Context<'_>,
             ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-                Poll::Ready(Some(Err(AioductError::Other("boom".into()))))
+                Poll::Ready(Some(Err(AioductError::BodyStream {
+                    message: "boom".into(),
+                })))
             }
         }
 

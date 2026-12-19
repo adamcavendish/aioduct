@@ -175,7 +175,7 @@ async fn tokio_rejecting_a_provisional_alias_wakes_the_waiter_at_h1_capacity() {
     );
     assert!(matches!(
         poll(&mut waiter),
-        Poll::Ready(Err(AcquireError::Capacity))
+        Poll::Ready(Err(AcquireRejection::Capacity))
     ));
 }
 
@@ -249,7 +249,7 @@ fn fifo_handoff_precedes_idle_zero_and_new_arrivals() {
     assert!(!completion.group.is_closing());
     assert!(matches!(
         poll(&mut pool.acquire(key.clone(), None)),
-        Poll::Ready(Err(AcquireError::Capacity))
+        Poll::Ready(Err(AcquireRejection::Capacity))
     ));
     let Acquired::Reuse(lease) = take(&mut first) else {
         panic!("direct handoff")
@@ -343,7 +343,7 @@ fn expired_assignment_returns_capacity_and_waiter_budget_without_caller_polling(
     assert!(pool.0.lock().unwrap().waiters.is_empty());
     assert!(matches!(
         waiter.poll_with_clock(&mut Context::from_waker(Waker::noop()), || deadline),
-        Poll::Ready(Err(AcquireError::Timeout))
+        Poll::Ready(Err(AcquireRejection::Timeout))
     ));
 }
 
@@ -363,7 +363,7 @@ fn full_waiter_budget_reclaims_an_expired_ticket_from_another_key() {
     assert!(next.poll_with_clock(&mut cx, || end).is_pending());
     assert!(matches!(
         expired.poll_with_clock(&mut cx, || end),
-        Poll::Ready(Err(AcquireError::Timeout))
+        Poll::Ready(Err(AcquireRejection::Timeout))
     ));
     assert_eq!(pool.0.lock().unwrap().waiters.len(), 1);
 }
@@ -408,7 +408,7 @@ fn waiters_are_globally_bounded_across_keys_including_assignments() {
     drop(a_lease);
     assert!(matches!(
         poll(&mut wait(&pool, &b)),
-        Poll::Ready(Err(AcquireError::QueueFull))
+        Poll::Ready(Err(AcquireRejection::QueueFull))
     ));
     drop(a_waiter);
     assert!(poll(&mut wait(&pool, &b)).is_pending());
@@ -427,7 +427,7 @@ fn protocol_fallback_does_not_move_or_duplicate_capacity() {
     candidate.establish(1).unwrap().checkin(h1.clone());
     assert!(matches!(
         poll(&mut pool.acquire(h2, None)),
-        Poll::Ready(Err(AcquireError::Capacity))
+        Poll::Ready(Err(AcquireRejection::Capacity))
     ));
     let Acquired::Reuse(lease) = take(&mut pool.acquire(h1, None)) else {
         panic!("fallback lookup")
@@ -496,7 +496,7 @@ fn waiter_and_receipts_do_not_keep_a_pool_alive() {
     assert!(completion.group.is_closing());
     assert!(matches!(
         poll(&mut waiter),
-        Poll::Ready(Err(AcquireError::Closed))
+        Poll::Ready(Err(AcquireRejection::Closed))
     ));
     drop(candidate);
     finish(&completion);
@@ -623,7 +623,7 @@ fn io_destructor_must_return_before_the_slot_can_be_reused() {
     assert_eq!(still_charged, 1);
     assert!(matches!(
         acquisition,
-        Poll::Ready(Err(AcquireError::Capacity))
+        Poll::Ready(Err(AcquireRejection::Capacity))
     ));
     assert_eq!(charged(&pool), 0);
 }
@@ -800,7 +800,7 @@ fn failed_or_missing_connector_receipt_keeps_the_physical_slot() {
         assert_eq!(charged(&pool), 1);
         assert!(matches!(
             poll(&mut pool.acquire(key, None)),
-            Poll::Ready(Err(AcquireError::Capacity))
+            Poll::Ready(Err(AcquireRejection::Capacity))
         ));
     }
 }
@@ -819,7 +819,7 @@ fn discovery_and_fifo_waiters_compete_for_one_budget_and_release_on_drop_or_expi
     assert!(pool.wait_for_discovery(key.clone(), None).is_none());
     assert!(matches!(
         poll(&mut wait(&pool, &key)),
-        Poll::Ready(Err(AcquireError::QueueFull))
+        Poll::Ready(Err(AcquireRejection::QueueFull))
     ));
     drop(follower);
     let expired = pool

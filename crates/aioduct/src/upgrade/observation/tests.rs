@@ -5,7 +5,7 @@ use std::sync::Mutex;
 enum Fact {
     Eof(Option<u64>),
     Shutdown(Option<u64>),
-    Error(ChannelIoOperation, usize, Option<u64>, Option<u64>),
+    Error(ChannelIoOperation, String, Option<u64>, Option<u64>),
     Detached(ChannelDetachReason, bool, bool, Option<u64>, Option<u64>),
     Started,
     Succeeded(ChannelHandoffMode, Option<String>, ConnectionAssociation),
@@ -45,13 +45,11 @@ impl BodyObserver for Recorder {
                 read_bytes_so_far,
                 write_bytes_so_far,
             } => {
-                let pointer = match error {
-                    AioductError::Io(error) => error
-                        .get_ref()
-                        .map_or(0, |source| std::ptr::from_ref(source) as *const () as usize),
-                    _ => 0,
+                let message = match error {
+                    AioductError::Io(error) => error.message().to_owned(),
+                    _ => String::new(),
                 };
-                Fact::Error(*operation, pointer, *read_bytes_so_far, *write_bytes_so_far)
+                Fact::Error(*operation, message, *read_bytes_so_far, *write_bytes_so_far)
             }
             ChannelIoEvent::Detached {
                 reason,
@@ -126,7 +124,7 @@ fn original_io_error_is_borrowed_and_recoverable_without_direction_termination()
     assert_eq!(
         *facts.lock().unwrap(),
         vec![
-            Fact::Error(ChannelIoOperation::Read, pointer, Some(0), Some(0)),
+            Fact::Error(ChannelIoOperation::Read, "7".to_owned(), Some(0), Some(0),),
             Fact::Detached(
                 ChannelDetachReason::IntoInner,
                 false,
@@ -231,7 +229,10 @@ fn handoff_result_and_cancel_are_mutually_exclusive() {
                 assert_eq!(*facts.lock().unwrap(), vec![Fact::Started, Fact::Cancelled]);
             }
             1 => {
-                handoff.failed(&AioductError::Io(std::io::Error::other(Marker(9))));
+                handoff.failed(&AioductError::Io(crate::error::IoError::new(
+                    std::io::ErrorKind::Other,
+                    "9",
+                )));
                 drop(handoff);
                 assert_eq!(*facts.lock().unwrap(), vec![Fact::Started, Fact::Failed]);
             }

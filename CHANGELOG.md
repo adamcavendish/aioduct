@@ -76,9 +76,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   matching in `is_dns()`, `is_timeout()`, `retry`, `wasmtime`, and
   `EndpointDiscoveryErrorKind::classify`, eliminating `AioductError::DnsEntropy`
   and internal DNS `AioductError::Other` downcasts.
+- Make `AioductError` fully value-typed (`Clone + Debug + PartialEq + Eq`):
+  - Replace raw `AioductError::Io(std::io::Error)` with value-typed
+    `AioductError::Io(IoError)` (`kind()`, `raw_os_error()`, `message()`) and
+    `AioductError::io()`, extracting wrapped `rustls::Error`, QUIC driver
+    protocol errors, and decompression decoded-size limits at the `io::Error`
+    boundary.
+  - Replace erased `AioductError::Context { source: BoxError }` with typed
+    `source: Box<AioductError>` so `source()` traverses `Context` layers and
+    `root_cause()` always resolves to the innermost `AioductError`.
+  - Add portable `ChunkDownloadError` (`ContentRangeErrorKind`,
+    `ValidatorHeader`, `ValidatorMismatchKind`, `ChunkWorkerFailureKind`) on
+    `AioductError::ChunkDownload` (`chunk_download()`, `is_chunk_download()`),
+    absorbing `ValidatorMismatch` (`is_validator_mismatch()` preserved) and
+    `ChunkSink` failures.
+  - Add `WasiError` (`WasiRequestOption`, `WasiResourceOperation`) under the
+    `wasi-p2` feature on `AioductError::Wasi` (`wasi()`), with exhaustive
+    `wasi::http::types::ErrorCode` routing onto top-level `AioductError` and
+    `WasiError`.
+  - Add `AioductError::InvalidMethod`, `AioductError::BodyEncode`
+    (`BodyEncodeKind`), `AioductError::BodyDecode` (`BodyDecodeKind`,
+    `JsonErrorCategory`, `DecompressEncoding`), `AioductError::BodyStream`,
+    and `AioductError::Internal`, replacing `AioductError::Http(http::Error)`
+    (with structured `From<http::Error>` mapping), `AioductError::Other`, and
+    `pub type BoxError`.
 - Add `AioductError::DownloadTooLarge { limit_bytes, actual_bytes }`
   (`is_download_too_large()`) and
-  `AioductError::ValidatorMismatch { expected, actual }`
+  `ChunkDownloadError::ValidatorMismatch { header, kind, expected, actual }`
   (`is_validator_mismatch()`).
 - Add `DnsConfig::with_name_servers(...)` to replace primary upstream DNS
   servers while preserving OS hosts, search domains, split-DNS routes, and

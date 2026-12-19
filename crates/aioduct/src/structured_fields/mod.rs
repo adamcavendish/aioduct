@@ -16,6 +16,6 @@ pub(crate) use parser::{
 pub(crate) use parser::{dictionary_member, field_value, parse_item_field, parse_list_field};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum StructuredFieldError {
+pub(crate) enum StructuredFieldRejection {
     Parse,
 }

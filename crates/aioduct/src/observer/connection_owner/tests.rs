@@ -201,21 +201,6 @@ fn eligibility_admission_keeps_revisions_and_does_not_invent_reuse() {
     assert!(owner.reserve_eligibility(true).is_none());
 }
 
-#[derive(Debug)]
-struct OriginalSource(Arc<AtomicUsize>);
-impl std::fmt::Display for OriginalSource {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("original connection error")
-    }
-}
-
-impl std::error::Error for OriginalSource {}
-impl Drop for OriginalSource {
-    fn drop(&mut self) {
-        self.0.fetch_add(1, Ordering::SeqCst);
-    }
-}
-
 #[derive(Clone)]
 struct ErrorRecorder(Arc<AtomicUsize>);
 impl ConnectionObservation for ErrorRecorder {
@@ -225,81 +210,56 @@ impl ConnectionObservation for ErrorRecorder {
             ..
         } = event
         {
-            let source = error
-                .get_ref()
-                .unwrap()
-                .downcast_ref::<OriginalSource>()
-                .unwrap();
             self.0
-                .store(source as *const OriginalSource as usize, Ordering::SeqCst);
+                .store(error.message().as_ptr() as usize, Ordering::SeqCst);
         }
     }
 }
 
 #[test]
-fn deferred_terminal_borrows_the_original_noncloneable_error_and_drops_it_once() {
+fn deferred_terminal_borrows_the_original_error_without_cloning() {
     let seen = Arc::new(AtomicUsize::new(0));
-    let drops = Arc::new(AtomicUsize::new(0));
-    let source = Box::new(OriginalSource(drops.clone()));
-    let address = &*source as *const OriginalSource as usize;
-    let source: Box<dyn std::error::Error + Send + Sync> = source;
+    let message = String::from("original connection error");
+    let address = message.as_ptr() as usize;
     let owner = ConnectionObservationOwner::new(&Provider(
         ErrorRecorder(seen.clone()),
         Interest::CONNECTION_LIFECYCLE,
     ))
     .unwrap();
     let admitted = owner.reserve_eligibility(true).unwrap();
-    owner.closed(Some(AioductError::Io(std::io::Error::other(source))));
+    owner.closed(Some(AioductError::Io(crate::error::IoError::new(
+        std::io::ErrorKind::Other,
+        message,
+    ))));
     assert_eq!(seen.load(Ordering::SeqCst), 0);
-    assert_eq!(drops.load(Ordering::SeqCst), 0);
     admitted.dispatch();
     assert_eq!(seen.load(Ordering::SeqCst), address);
-    assert_eq!(drops.load(Ordering::SeqCst), 1);
 }
 
-struct ReentrantErrorDrop {
-    owner: std::sync::Weak<Inner>,
-    drops: Arc<AtomicUsize>,
-}
-
-impl std::fmt::Debug for ReentrantErrorDrop {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("ReentrantErrorDrop")
-    }
-}
-
-impl std::fmt::Display for ReentrantErrorDrop {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("rejected close")
-    }
-}
-
-impl std::error::Error for ReentrantErrorDrop {}
-impl Drop for ReentrantErrorDrop {
-    fn drop(&mut self) {
-        let owner = ConnectionObservationOwner(self.owner.upgrade().unwrap());
-        assert!(owner.reserve_eligibility(true).is_none());
-        owner.closed(None);
-        self.drops.fetch_add(1, Ordering::SeqCst);
+#[derive(Clone)]
+struct CloseCounter(Arc<AtomicUsize>);
+impl ConnectionObservation for CloseCounter {
+    fn on_connection(&self, event: &ConnectionObservationEvent<'_>) {
+        if matches!(event, ConnectionObservationEvent::Closed { .. }) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
     }
 }
 
 #[test]
-fn rejected_terminal_error_is_destroyed_outside_the_admission_lock() {
+fn rejected_terminal_error_does_not_dispatch_a_second_close() {
+    let closes = Arc::new(AtomicUsize::new(0));
     let owner = ConnectionObservationOwner::new(&Provider(
-        Recorder(Arc::new(Mutex::new(Vec::new()))),
+        CloseCounter(closes.clone()),
         Interest::CONNECTION_LIFECYCLE,
     ))
     .unwrap();
     owner.closed(None);
-    let drops = Arc::new(AtomicUsize::new(0));
-    owner.closed(Some(AioductError::Io(std::io::Error::other(
-        ReentrantErrorDrop {
-            owner: Arc::downgrade(&owner.0),
-            drops: drops.clone(),
-        },
+    owner.closed(Some(AioductError::Io(crate::error::IoError::new(
+        std::io::ErrorKind::Other,
+        "rejected close",
     ))));
-    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    assert_eq!(closes.load(Ordering::SeqCst), 1);
 }
 
 #[derive(Clone)]

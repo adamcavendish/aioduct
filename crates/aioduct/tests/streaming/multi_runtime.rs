@@ -342,9 +342,9 @@ fn failing_upload_body() -> StreamingBody {
     let frames: Vec<Result<Frame<Bytes>, AioductError>> = vec![
         Ok(Frame::data(Bytes::from_static(b"prefix-chunk-"))),
         Ok(Frame::data(Bytes::from(vec![b'a'; 16 * 1024]))),
-        Err(AioductError::Other(
-            "injected mid-stream upload failure".into(),
-        )),
+        Err(AioductError::BodyStream {
+            message: "injected mid-stream upload failure".into(),
+        }),
     ];
     StreamingBody::new(StreamBody::new(stream::iter(frames)))
 }

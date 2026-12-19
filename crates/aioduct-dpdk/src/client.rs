@@ -1440,7 +1440,7 @@ where
     ) -> Result<DpdkRequestBuilder<R, K, O>, AioductError> {
         let lease = self
             .checkout()
-            .map_err(|err| AioductError::Io(err.into_io_error()))?;
+            .map_err(|err| AioductError::from(err.into_io_error()))?;
         let DpdkShardLease {
             shard_index,
             engine,
@@ -1518,7 +1518,7 @@ where
     type Lease = DpdkShardLease<R, K, O>;
 
     fn checkout(&self) -> Result<Self::Lease, AioductError> {
-        DpdkClient::checkout(self).map_err(|err| AioductError::Io(err.into_io_error()))
+        DpdkClient::checkout(self).map_err(|err| AioductError::from(err.into_io_error()))
     }
 }
 

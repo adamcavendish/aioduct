@@ -527,18 +527,9 @@ impl<B: Buf> quic::SendStreamUnframed<B> for BidiStream<B> {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("HTTP/3 server opened a push stream without a client MAX_PUSH_ID (H3_ID_ERROR)")]
 pub(super) struct UnexpectedPushStreamError;
-
-impl std::fmt::Display for UnexpectedPushStreamError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(
-            "HTTP/3 server opened a push stream without a client MAX_PUSH_ID (H3_ID_ERROR)",
-        )
-    }
-}
-
-impl std::error::Error for UnexpectedPushStreamError {}
 
 pub(crate) struct RecvStream {
     stream: quinn::RecvStream,
@@ -731,15 +722,9 @@ impl<B: Buf> SendStream<B> {
 
 // Only errors issued by this opening or its zero-byte write carry this
 // witness. h3 propagates Unknown to the caller without caching it on the connection.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
 pub(super) struct Unsent(pub(super) crate::HttpProtocolError);
-
-impl std::fmt::Display for Unsent {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
-    }
-}
-impl std::error::Error for Unsent {}
 
 fn unsent(cause: crate::HttpProtocolError) -> StreamErrorIncoming {
     StreamErrorIncoming::Unknown(Box::new(Unsent(cause)))

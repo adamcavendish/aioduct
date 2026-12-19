@@ -12,7 +12,7 @@ use http::{Method, Uri, Version};
 
 use crate::body::{RequestBody, StreamingBody};
 use crate::client::HttpEngine;
-use crate::error::{AioductError, BuilderError};
+use crate::error::AioductError;
 use crate::mode::{EngineMode, ExecutionMode, SendMode};
 use crate::pool::ProtocolHint;
 use crate::response::{Response, ResponseBody};
@@ -67,7 +67,7 @@ pub struct RequestBuilder<
     pub(super) force_addr: Option<std::net::SocketAddr>,
     pub(super) protocol_hint: ProtocolHint,
     pub(super) automatic_content_digest: Option<bool>,
-    pub(super) builder_error: Option<BuilderError>,
+    pub(super) builder_error: Option<AioductError>,
     /// Original URL fragment from the user-provided URL string.
     /// Preserved across redirects per RFC 7231 Section 7.1.2.
     pub(super) fragment: Option<String>,
@@ -196,9 +196,9 @@ impl<'a, R, C, O: crate::observer::Observer, M: ExecutionMode> RequestBuilder<'a
     /// error returned by [`build`](Self::build) or [`send`](Self::send).
     pub fn bearer_auth(mut self, token: &str) -> Self {
         let Ok(value) = HeaderValue::from_str(&format!("Bearer {token}")) else {
-            BuilderError::set_once(
+            AioductError::set_once(
                 &mut self.builder_error,
-                BuilderError::invalid_header("invalid bearer token header value"),
+                AioductError::InvalidHeader("invalid bearer token header value".into()),
             );
             return self;
         };
@@ -218,9 +218,9 @@ impl<'a, R, C, O: crate::observer::Observer, M: ExecutionMode> RequestBuilder<'a
         };
         let encoded = STANDARD.encode(credentials);
         let Ok(value) = HeaderValue::from_str(&format!("Basic {encoded}")) else {
-            BuilderError::set_once(
+            AioductError::set_once(
                 &mut self.builder_error,
-                BuilderError::invalid_header("invalid basic authorization header value"),
+                AioductError::InvalidHeader("invalid basic authorization header value".into()),
             );
             return self;
         };
@@ -252,9 +252,9 @@ impl<'a, R, C, O: crate::observer::Observer, M: ExecutionMode> RequestBuilder<'a
         }
         match uri_str.parse() {
             Ok(new_uri) => self.uri = new_uri,
-            Err(e) => BuilderError::set_once(
+            Err(e) => AioductError::set_once(
                 &mut self.builder_error,
-                BuilderError::invalid_url(format!("failed to append query parameters: {e}")),
+                AioductError::InvalidUrl(format!("failed to append query parameters: {e}")),
             ),
         }
         self
@@ -264,7 +264,10 @@ impl<'a, R, C, O: crate::observer::Observer, M: ExecutionMode> RequestBuilder<'a
     /// Append URL query parameters from a serializable value.
     pub fn query_serde(mut self, params: &impl serde::Serialize) -> Result<Self, AioductError> {
         let query_string =
-            serde_urlencoded::to_string(params).map_err(|e| AioductError::Other(Box::new(e)))?;
+            serde_urlencoded::to_string(params).map_err(|e| AioductError::BodyEncode {
+                kind: crate::error::BodyEncodeKind::Query,
+                message: e.to_string(),
+            })?;
         if !query_string.is_empty() {
             let mut uri_str = self.uri.to_string();
             let sep = if self.uri.query().is_some() { '&' } else { '?' };
@@ -316,7 +319,8 @@ impl<'a, R, C, O: crate::observer::Observer, M: ExecutionMode> RequestBuilder<'a
     /// If another body-setter method is called after this, the body will be
     /// silently replaced.
     pub fn json(mut self, value: &impl serde::Serialize) -> Result<Self, AioductError> {
-        let bytes = serde_json::to_vec(value).map_err(|e| AioductError::Other(Box::new(e)))?;
+        let bytes = serde_json::to_vec(value)
+            .map_err(|e| AioductError::from_serde_json_encode_error(&e))?;
         self.headers
             .entry(http::header::CONTENT_TYPE)
             .or_insert_with(|| HeaderValue::from_static("application/json"));
@@ -365,8 +369,10 @@ impl<'a, R, C, O: crate::observer::Observer, M: ExecutionMode> RequestBuilder<'a
     /// If another body-setter method is called after this, the body will be
     /// silently replaced.
     pub fn form_serde(mut self, value: &impl serde::Serialize) -> Result<Self, AioductError> {
-        let encoded =
-            serde_urlencoded::to_string(value).map_err(|e| AioductError::Other(Box::new(e)))?;
+        let encoded = serde_urlencoded::to_string(value).map_err(|e| AioductError::BodyEncode {
+            kind: crate::error::BodyEncodeKind::Form,
+            message: e.to_string(),
+        })?;
         self.headers.insert(
             http::header::CONTENT_TYPE,
             HeaderValue::from_static("application/x-www-form-urlencoded"),
@@ -386,18 +392,15 @@ impl<'a, R, C, O: crate::observer::Observer, M: ExecutionMode> RequestBuilder<'a
     pub fn multipart(mut self, multipart: impl Into<crate::multipart::Multipart<M>>) -> Self {
         let multipart = multipart.into();
         if let Err(err) = multipart.validate() {
-            BuilderError::set_once(
-                &mut self.builder_error,
-                BuilderError::invalid_header(err.to_string()),
-            );
+            AioductError::set_once(&mut self.builder_error, err);
             return self;
         }
         let ct = multipart.content_type();
         // Content-type is constructed from valid parts
         let Ok(value) = HeaderValue::from_str(&ct) else {
-            BuilderError::set_once(
+            AioductError::set_once(
                 &mut self.builder_error,
-                BuilderError::invalid_header("invalid multipart content-type header value"),
+                AioductError::InvalidHeader("invalid multipart content-type header value".into()),
             );
             return self;
         };
@@ -580,9 +583,9 @@ impl<'a, R, C, O: crate::observer::Observer, M: ExecutionMode> RequestBuilder<'a
             Ok(val) => {
                 self.headers.insert(http::header::SEC_WEBSOCKET_KEY, val);
             }
-            Err(e) => BuilderError::set_once(
+            Err(e) => AioductError::set_once(
                 &mut self.builder_error,
-                BuilderError::invalid_header(format!("invalid websocket key header value: {e}")),
+                AioductError::InvalidHeader(format!("invalid websocket key header value: {e}")),
             ),
         }
         self.version = Some(Version::HTTP_11);
@@ -594,20 +597,19 @@ impl<'a, R, C, O: crate::observer::Observer, M: ExecutionMode> RequestBuilder<'a
     /// Returns the configured `http::Request` for inspection or manual sending.
     pub fn build(mut self) -> Result<http::Request<RequestBody<M>>, AioductError> {
         if let Some(error) = self.builder_error.take() {
-            return Err(error.into_error());
+            return Err(error);
         }
         let body = self
             .body
             .take()
             .unwrap_or(RequestBody::Buffered(Bytes::new()));
-        let mut builder = http::Request::builder().method(self.method).uri(self.uri);
+        let mut req = http::Request::new(body);
+        *req.method_mut() = self.method;
+        *req.uri_mut() = self.uri;
         if let Some(ver) = self.version {
-            builder = builder.version(ver);
+            *req.version_mut() = ver;
         }
-        for (name, value) in &self.headers {
-            builder = builder.header(name, value);
-        }
-        let mut req = builder.body(body).map_err(AioductError::Http)?;
+        *req.headers_mut() = self.headers;
         if self.protocol_hint != ProtocolHint::Auto {
             req.extensions_mut().insert(self.protocol_hint);
         }
@@ -685,5 +687,88 @@ impl<'a, R, C, O: crate::observer::Observer, M: ExecutionMode> RequestBuilder<'a
 
     fn effective_retry(&self) -> Option<RetryConfig> {
         self.retry.as_ref().or(self.client.default_retry()).cloned()
+    }
+}
+
+#[cfg(all(test, feature = "tokio"))]
+mod builder_error_tests {
+    use super::*;
+    use crate::{Multipart, Part, TokioClient};
+
+    #[test]
+    fn request_builder_multipart_validation_preserves_invalid_header() {
+        let client = TokioClient::new();
+
+        let multipart_err = client
+            .post("http://example.test/")
+            .unwrap()
+            .multipart(
+                Multipart::<SendMode>::new()
+                    .part(Part::text("k", "v").header("bad\r\nname", "val")),
+            )
+            .build()
+            .unwrap_err();
+        assert!(matches!(multipart_err, AioductError::InvalidHeader(_)));
+        assert!(
+            !multipart_err
+                .to_string()
+                .contains("invalid header: invalid header:"),
+            "multipart error must not double-wrap InvalidHeader: {multipart_err}"
+        );
+    }
+
+    #[cfg(feature = "json")]
+    #[test]
+    fn request_builder_encode_errors_preserve_typed_variants() {
+        use crate::BodyEncodeKind;
+
+        struct AlwaysFailSerialize;
+
+        impl serde::Serialize for AlwaysFailSerialize {
+            fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("cannot serialize"))
+            }
+        }
+
+        let client = TokioClient::new();
+
+        let json_err = client
+            .post("http://example.test/")
+            .unwrap()
+            .json(&AlwaysFailSerialize)
+            .unwrap_err();
+        assert!(matches!(
+            json_err,
+            AioductError::BodyEncode {
+                kind: BodyEncodeKind::Json,
+                ..
+            }
+        ));
+
+        let form_err = client
+            .post("http://example.test/")
+            .unwrap()
+            .form_serde(&AlwaysFailSerialize)
+            .unwrap_err();
+        assert!(matches!(
+            form_err,
+            AioductError::BodyEncode {
+                kind: BodyEncodeKind::Form,
+                ..
+            }
+        ));
+
+        let query_err = client
+            .get("http://example.test/")
+            .unwrap()
+            .query_serde(&AlwaysFailSerialize)
+            .unwrap_err();
+        assert!(matches!(
+            query_err,
+            AioductError::BodyEncode {
+                kind: BodyEncodeKind::Query,
+                ..
+            }
+        ));
     }
 }

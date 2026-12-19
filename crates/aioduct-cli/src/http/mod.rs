@@ -158,7 +158,9 @@ fn exit_code_for_error(e: &aioduct::AioductError) -> ExitCode {
         aioduct::AioductError::HttpProtocol(protocol) if protocol.is_connect() => ExitCode::from(7),
         aioduct::AioductError::Proxy(proxy) if proxy.is_config() => ExitCode::from(3),
         aioduct::AioductError::Proxy(proxy) if proxy.is_connection_failure() => ExitCode::from(7),
-        aioduct::AioductError::InvalidUrl(_) => ExitCode::from(3),
+        aioduct::AioductError::InvalidUrl(_) | aioduct::AioductError::InvalidMethod(_) => {
+            ExitCode::from(3)
+        }
         _ => ExitCode::from(1),
     }
 }
@@ -205,12 +207,19 @@ mod tests {
         assert_eq!(
             exit_code_for_error(&wrap_url(
                 &url,
-                aioduct::AioductError::Io(std::io::Error::new(
+                aioduct::AioductError::Io(aioduct::IoError::new(
                     std::io::ErrorKind::ConnectionRefused,
                     "refused",
                 )),
             )),
             std::process::ExitCode::from(7)
+        );
+        assert_eq!(
+            exit_code_for_error(&wrap_url(
+                &url,
+                aioduct::AioductError::InvalidMethod("BAD".to_owned()),
+            )),
+            std::process::ExitCode::from(3)
         );
         assert_eq!(
             exit_code_for_error(&wrap_url(

@@ -10,7 +10,7 @@ use std::net::SocketAddr;
 use http::uri::Scheme;
 use http::{Method, Request, StatusCode, Uri, Version};
 
-use super::connection_lifecycle::{H2Recovery, PooledSendError};
+use super::connection_lifecycle::{H2Recovery, PooledSendOutcome};
 use super::h2_peer_settings::H2PeerSettingsRequirement;
 use super::replay::{ReplayReason, RequestReplayPolicy, StaleReplayBudget};
 use super::request_replay::ReplayableRequestHead;
@@ -463,9 +463,9 @@ impl<'a, B> DirectConnectMachine<'a, B> {
                 Ok(dialed_addr) => {
                     if dialed_addr != addr {
                         drop(token);
-                        return DirectConnectAction::Finish(Err(AioductError::Other(
-                            "adaptive h2c fallback dial returned unexpected address".into(),
-                        )));
+                        return DirectConnectAction::Finish(Err(AioductError::Internal {
+                            message: "adaptive h2c fallback dial returned unexpected address",
+                        }));
                     }
                     self.phase = DirectPhase::Establishing {
                         addr,
@@ -497,9 +497,9 @@ impl<'a, B> DirectConnectMachine<'a, B> {
                     DirectConnectAction::Finish(Err(error))
                 }
             },
-            _ => DirectConnectAction::Finish(Err(AioductError::Other(
-                "invalid direct connect state machine transition".into(),
-            ))),
+            _ => DirectConnectAction::Finish(Err(AioductError::Internal {
+                message: "invalid direct connect state machine transition",
+            })),
         }
     }
 
@@ -520,9 +520,9 @@ impl<'a, B> DirectConnectMachine<'a, B> {
 
         if self.effective_protocol == ProtocolHint::AdaptiveH2c {
             let Some(probe_key) = self.h2c_probe_key else {
-                return DirectConnectAction::Finish(Err(AioductError::Other(
-                    "adaptive h2c probe is missing its route identity".into(),
-                )));
+                return DirectConnectAction::Finish(Err(AioductError::Internal {
+                    message: "adaptive h2c probe is missing its route identity",
+                }));
             };
             return match self.core.h2c_probe_cache.begin_endpoint_probe(
                 probe_key
@@ -638,7 +638,7 @@ fn claim_dispatch_replay(
 pub(super) fn classify_pooled_send_result<B: 'static, M: ExecutionMode>(
     core: &HttpEngineCore<B>,
     conn: &mut PooledConnection<B>,
-    result: Result<Response<ResponseBody<M>>, PooledSendError<B>>,
+    result: Result<Response<ResponseBody<M>>, PooledSendOutcome<B>>,
     saved_request: Option<ReplayableRequestHead>,
     budget: &mut StaleReplayBudget,
     ctx: &PooledSendContext<'_>,
@@ -668,14 +668,14 @@ pub(super) fn classify_pooled_send_result<B: 'static, M: ExecutionMode>(
 fn classify_pooled_send_error<B: 'static, M: ExecutionMode>(
     core: &HttpEngineCore<B>,
     conn: &mut PooledConnection<B>,
-    error: PooledSendError<B>,
+    error: PooledSendOutcome<B>,
     saved_request: Option<ReplayableRequestHead>,
     budget: &mut StaleReplayBudget,
     ctx: &PooledSendContext<'_>,
 ) -> Result<PooledSendDecision<B, M>, AioductError> {
     match (error, saved_request) {
         (
-            PooledSendError::Recovered {
+            PooledSendOutcome::Recovered {
                 error,
                 request: recovered,
             },
@@ -710,7 +710,7 @@ fn classify_pooled_send_error<B: 'static, M: ExecutionMode>(
                 clear_h3_alt_svc,
             })
         }
-        (PooledSendError::Failed(error), saved_request)
+        (PooledSendOutcome::Failed(error), saved_request)
             if HttpEngineCore::is_h2_refusal(conn, &error) =>
         {
             Ok(PooledSendDecision::RecoverH2(H2Recovery::new(
@@ -719,7 +719,7 @@ fn classify_pooled_send_error<B: 'static, M: ExecutionMode>(
                 ReplayReason::ProvenUnprocessed,
             )?))
         }
-        (PooledSendError::Failed(error), Some(saved_request))
+        (PooledSendOutcome::Failed(error), Some(saved_request))
             if HttpEngineCore::<B>::stale_replay_reason(conn, &error).is_some_and(|reason| {
                 claim_dispatch_replay(
                     budget,
@@ -860,7 +860,7 @@ pub(crate) mod fuzz_harness {
     };
     use crate::address_family::AddressFamily;
     use crate::body::BoxBodySend;
-    use crate::client::connection_lifecycle::PooledSendError;
+    use crate::client::connection_lifecycle::PooledSendOutcome;
     use crate::client::replay::{ReplayReason, RequestReplayPolicy, StaleReplayBudget};
     use crate::client::request_replay::ReplayableRequestHead;
     use crate::client::{AttemptTimeouts, BodyReplayability, HttpEngineCore};
@@ -1133,12 +1133,12 @@ pub(crate) mod fuzz_harness {
                         FuzzDirectStepFault::Ok | FuzzDirectStepFault::MismatchedRedialAddr => {
                             DirectConnectEvent::Dialed(Ok(candidates[0]))
                         }
-                        FuzzDirectStepFault::IoReset => {
-                            DirectConnectEvent::Dialed(Err(AioductError::Io(io::Error::new(
+                        FuzzDirectStepFault::IoReset => DirectConnectEvent::Dialed(Err(
+                            AioductError::Io(crate::error::IoError::new(
                                 io::ErrorKind::ConnectionReset,
                                 "fuzz dial reset",
-                            ))))
-                        }
+                            )),
+                        )),
                         FuzzDirectStepFault::ConnectTimeout => {
                             DirectConnectEvent::Dialed(Err(AioductError::ConnectTimeout))
                         }
@@ -1154,12 +1154,12 @@ pub(crate) mod fuzz_harness {
                         FuzzDirectStepFault::MismatchedRedialAddr => {
                             DirectConnectEvent::Dialed(Ok(alt_addr))
                         }
-                        FuzzDirectStepFault::IoReset => {
-                            DirectConnectEvent::Dialed(Err(AioductError::Io(io::Error::new(
+                        FuzzDirectStepFault::IoReset => DirectConnectEvent::Dialed(Err(
+                            AioductError::Io(crate::error::IoError::new(
                                 io::ErrorKind::ConnectionReset,
                                 "fuzz redial reset",
-                            ))))
-                        }
+                            )),
+                        )),
                         FuzzDirectStepFault::ConnectTimeout => {
                             DirectConnectEvent::Dialed(Err(AioductError::ConnectTimeout))
                         }
@@ -1182,11 +1182,12 @@ pub(crate) mod fuzz_harness {
                         FuzzDirectStepFault::Ok | FuzzDirectStepFault::MismatchedRedialAddr => {
                             DirectConnectEvent::ProtocolEstablished(Ok(()))
                         }
-                        FuzzDirectStepFault::IoReset => {
-                            DirectConnectEvent::ProtocolEstablished(Err(AioductError::Io(
-                                io::Error::new(io::ErrorKind::ConnectionReset, "fuzz proto reset"),
-                            )))
-                        }
+                        FuzzDirectStepFault::IoReset => DirectConnectEvent::ProtocolEstablished(
+                            Err(AioductError::Io(crate::error::IoError::new(
+                                io::ErrorKind::ConnectionReset,
+                                "fuzz proto reset",
+                            ))),
+                        ),
                         FuzzDirectStepFault::ConnectTimeout => {
                             DirectConnectEvent::ProtocolEstablished(Err(
                                 AioductError::ConnectTimeout,
@@ -1300,7 +1301,7 @@ pub(crate) mod fuzz_harness {
             first_byte_timeout: None,
         };
 
-        let send_res: Result<Response<ResponseBody<SendMode>>, PooledSendError<BoxBodySend>> =
+        let send_res: Result<Response<ResponseBody<SendMode>>, PooledSendOutcome<BoxBodySend>> =
             match outcome {
                 FuzzPooledOutcome::OkStatus(code) => {
                     let status = StatusCode::from_u16(code).unwrap_or(StatusCode::OK);
@@ -1312,20 +1313,22 @@ pub(crate) mod fuzz_harness {
                         Err(_) => return,
                     }
                 }
-                FuzzPooledOutcome::RecoveredIoReset => Err(PooledSendError::Recovered {
-                    error: AioductError::Io(io::Error::new(
+                FuzzPooledOutcome::RecoveredIoReset => Err(PooledSendOutcome::Recovered {
+                    error: AioductError::Io(crate::error::IoError::new(
                         io::ErrorKind::ConnectionReset,
                         "fuzz recovered",
                     )),
                     request: Box::new(req),
                 }),
-                FuzzPooledOutcome::FailedIoReset => Err(PooledSendError::Failed(AioductError::Io(
-                    io::Error::new(io::ErrorKind::ConnectionReset, "fuzz failed"),
-                ))),
-                FuzzPooledOutcome::FailedTimeout => {
-                    Err(PooledSendError::Failed(AioductError::Timeout))
+                FuzzPooledOutcome::FailedIoReset => {
+                    Err(PooledSendOutcome::Failed(AioductError::Io(
+                        crate::error::IoError::new(io::ErrorKind::ConnectionReset, "fuzz failed"),
+                    )))
                 }
-                FuzzPooledOutcome::FailedInvalidUrl => Err(PooledSendError::Failed(
+                FuzzPooledOutcome::FailedTimeout => {
+                    Err(PooledSendOutcome::Failed(AioductError::Timeout))
+                }
+                FuzzPooledOutcome::FailedInvalidUrl => Err(PooledSendOutcome::Failed(
                     AioductError::InvalidUrl("fuzz invalid".into()),
                 )),
             };
@@ -1368,7 +1371,7 @@ pub(crate) mod fuzz_harness {
                 Err(_) => return,
             }
         } else {
-            Err(AioductError::Io(io::Error::new(
+            Err(AioductError::Io(crate::error::IoError::new(
                 io::ErrorKind::ConnectionReset,
                 "fuzz fresh err",
             )))

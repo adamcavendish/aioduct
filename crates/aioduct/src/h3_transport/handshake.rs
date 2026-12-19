@@ -1,15 +1,13 @@
 //! Only explicitly recognized QUIC handshake failures allow a second address.
 
-use std::io::{self, ErrorKind};
+use std::io::ErrorKind;
 use std::sync::Arc;
 
 use futures_util::FutureExt;
 use quinn::{ConnectionError, TransportErrorCode};
 
 use super::driver::DriverTermination;
-use super::error::{
-    from_driver_termination, from_quinn_connection_error, io_error_embeds_protocol_error,
-};
+use super::error::{from_driver_termination, from_quinn_connection_error};
 use super::{endpoint, lifecycle};
 use crate::{
     AioductError, HttpProtocolError, HttpProtocolVersion, QuicCloseKind, QuicDriverErrorKind,
@@ -91,7 +89,7 @@ pub(super) fn retryable(error: &AioductError) -> bool {
 
 pub(crate) fn classify(error: &AioductError) -> HandshakeFailure {
     match error.unwrap_context() {
-        AioductError::Io(error) => udp_error(error).into(),
+        AioductError::Io(error) => is_retryable_udp_kind(error.kind()).into(),
         AioductError::HttpProtocol(protocol) => match protocol {
             // RFC 9000 §20.1. Only a transport CONNECTION_REFUSED permits fallback.
             // Application codes use a separate namespace, even for the same value.
@@ -131,10 +129,6 @@ fn is_retryable_udp_kind(kind: ErrorKind) -> bool {
     )
 }
 
-fn udp_error(error: &io::Error) -> bool {
-    is_retryable_udp_kind(error.kind()) && !io_error_embeds_protocol_error(error)
-}
-
 fn quinn_error(error: &ConnectionError) -> bool {
     // RFC 9000 §20.1. Only a transport CONNECTION_REFUSED permits fallback.
     // Application codes use a separate namespace, even for the same value.
@@ -153,6 +147,7 @@ fn quinn_error(error: &ConnectionError) -> bool {
 #[cfg(test)]
 mod tests {
     use std::error::Error;
+    use std::io;
 
     use bytes::Bytes;
     use quinn::{ApplicationClose, ConnectionClose};
@@ -295,7 +290,7 @@ mod tests {
         ];
         for cause in causes {
             let direct = io::Error::new(ErrorKind::ConnectionRefused, cause.clone());
-            assert!(!retryable(&AioductError::Io(direct)));
+            assert!(!retryable(&AioductError::from(direct)));
             let wrapped = io::Error::new(ErrorKind::HostUnreachable, io::Error::other(cause));
             let driver = DriverTermination::Io(Arc::new(wrapped));
             let proto = from_driver_termination(&driver);
@@ -321,7 +316,7 @@ mod tests {
             (ErrorKind::Other, false),
         ] {
             let io = io::Error::from(kind);
-            assert_eq!(retryable(&AioductError::Io(io)), allowed);
+            assert_eq!(retryable(&AioductError::from(io)), allowed);
             let exit = DriverTermination::Io(Arc::new(kind.into()));
             let lost = Arc::new(DriverTermination::EndpointLost(Arc::new(exit)));
             let setup = lifecycle::connection_error(lifecycle::quinn_cause(lost.clone()));
@@ -349,7 +344,7 @@ mod tests {
             io::Error::other(RustlsError::NoApplicationProtocol),
         ] {
             let wrapped = io::Error::new(ErrorKind::ConnectionRefused, cause);
-            assert!(!retryable(&AioductError::Io(wrapped)));
+            assert!(!retryable(&AioductError::from(wrapped)));
         }
         for exit in [
             DriverTermination::Stopped,

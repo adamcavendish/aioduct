@@ -28,6 +28,10 @@ use crate::observer::NoopObserver;
 use crate::response::Response;
 use crate::retry::RetryConfig;
 
+pub use crate::chunk_download_error::{
+    ChunkDownloadError, ChunkWorkerFailureKind, ContentRangeErrorKind, ValidatorHeader,
+    ValidatorMismatchKind,
+};
 pub use validator::Validator;
 
 use validator::{SelectedValidator, extract_validator, trim_ows};
@@ -97,6 +101,11 @@ pub struct ChunkedDownloadResult {
 /// via the worker task group on [`SendMode`]; on [`SendMode`], an `Arc`-shared
 /// sink may briefly observe trailing [`Self::write_at`] calls while cancelled
 /// workers unwind.
+///
+/// Implementors return [`AioductError`] directly (propagated verbatim without
+/// retrying the HTTP request). Use [`AioductError::from`] for I/O failures, or
+/// [`ChunkDownloadError::Sink`] (converted via
+/// `From`) for custom non-I/O destination errors.
 pub trait ChunkSink {
     /// Prepare or reset destination state before writing a ranged download
     /// (`Some(total_size)`) or a single-`GET` / `200`/`203` full replacement
@@ -400,7 +409,7 @@ impl<R, C, O, M: ExecutionMode, P> ChunkDownload<R, C, O, M, P> {
     /// - Continues fetching remaining bytes when a server returns a valid
     ///   prefix subrange on `206 Partial Content`.
     /// - Returns [`AioductError::DownloadTooLarge`] if [`Self::max_bytes`] is
-    ///   exceeded, [`AioductError::ValidatorMismatch`] if a `206` part
+    ///   exceeded, [`ChunkDownloadError::ValidatorMismatch`] if a `206` part
     ///   disagrees on or omits the expected strong validator, or
     ///   [`AioductError::Status`] on non-2xx terminal responses.
     pub fn download_into(self, out: &mut Vec<u8>) -> impl Future<Output = Result<u64, AioductError>>
@@ -444,7 +453,7 @@ impl<R, C, O, M: ExecutionMode, P> ChunkDownload<R, C, O, M, P> {
     /// final `chunks`, `chunk_bytes`, or `concurrency` setting is zero,
     /// [`AioductError::DownloadTooLarge`] if [`Self::max_bytes`] is exceeded,
     /// [`AioductError::Redirect`] if a `206` targets a different final URI than
-    /// the probe, [`AioductError::ValidatorMismatch`] if a `206` disagrees on
+    /// the probe, [`ChunkDownloadError::ValidatorMismatch`] if a `206` disagrees on
     /// or omits the expected strong validator, or [`AioductError::Status`] on
     /// terminal non-2xx responses.
     pub fn download_chunks(
@@ -481,7 +490,7 @@ impl<R, C, O, M: ExecutionMode, P> ChunkDownload<R, C, O, M, P> {
     /// `concurrency` setting is zero, [`AioductError::DownloadTooLarge`] if
     /// [`Self::max_bytes`] is exceeded, [`AioductError::Redirect`] if a `206`
     /// targets a different final URI than the probe,
-    /// [`AioductError::ValidatorMismatch`] if a `206` disagrees on or omits the
+    /// [`ChunkDownloadError::ValidatorMismatch`] if a `206` disagrees on or omits the
     /// expected strong validator, [`AioductError::Status`] on terminal non-2xx
     /// responses, or any error returned by `sink` immediately without retrying
     /// the HTTP request.
@@ -709,9 +718,8 @@ impl ExpectedChunkRange {
     //# than the first-pos.
     fn new(start: u64, end: u64, total: u64) -> Result<Self, AioductError> {
         if start > end || end >= total {
-            return Err(AioductError::Other(
-                format!("invalid requested byte range {start}-{end} for total length {total}")
-                    .into(),
+            return Err(AioductError::ChunkDownload(
+                ChunkDownloadError::InvalidRange { start, end, total },
             ));
         }
         Ok(Self { start, end, total })
@@ -753,7 +761,7 @@ impl ExpectedChunkRange {
     //# generate a request that asks for multiple ranges.
     fn range_header_value(self) -> Result<HeaderValue, AioductError> {
         HeaderValue::from_str(&format!("bytes={}-{}", self.start, self.end))
-            .map_err(|e| AioductError::Other(Box::new(e)))
+            .map_err(|e| AioductError::InvalidHeader(format!("invalid Range header: {e}")))
     }
 }
 
@@ -829,45 +837,55 @@ struct ParsedSinglePart206 {
 //# requests are needed.
 fn parse_single_part_content_range(
     headers: &HeaderMap,
-    context: &str,
 ) -> Result<ParsedSinglePart206, AioductError> {
     if is_multipart_byteranges(headers) {
-        return Err(AioductError::Other(
-            format!(
-                "{context} 206 response returned unexpected multipart/byteranges for a single-range request"
-            )
-            .into(),
+        return Err(AioductError::ChunkDownload(
+            ChunkDownloadError::UnexpectedMultipartByteRanges,
         ));
     }
 
     let mut content_ranges = headers.get_all(CONTENT_RANGE).iter();
     let header_value = content_ranges.next().ok_or_else(|| {
-        AioductError::Other(
-            format!("{context} 206 response is missing required Content-Range header").into(),
-        )
+        AioductError::ChunkDownload(ChunkDownloadError::InvalidContentRange {
+            kind: ContentRangeErrorKind::Missing,
+            raw: None,
+        })
     })?;
     if content_ranges.next().is_some() {
-        return Err(AioductError::Other(
-            format!("{context} 206 response contains multiple Content-Range headers").into(),
+        return Err(AioductError::ChunkDownload(
+            ChunkDownloadError::InvalidContentRange {
+                kind: ContentRangeErrorKind::Multiple,
+                raw: None,
+            },
         ));
     }
 
-    let raw_range = header_value
-        .to_str()
-        .map_err(|e| AioductError::Other(Box::new(e)))?;
+    let raw_range = std::str::from_utf8(header_value.as_bytes()).map_err(|_| {
+        AioductError::ChunkDownload(ChunkDownloadError::InvalidContentRange {
+            kind: ContentRangeErrorKind::NonUtf8,
+            raw: Some(header_value.as_bytes().escape_ascii().to_string()),
+        })
+    })?;
     let parsed = ContentRange::parse(raw_range).ok_or_else(|| {
-        AioductError::Other(
-            format!("{context} 206 response has invalid Content-Range `{raw_range}`").into(),
-        )
+        AioductError::ChunkDownload(ChunkDownloadError::InvalidContentRange {
+            kind: ContentRangeErrorKind::Invalid,
+            raw: Some(raw_range.to_owned()),
+        })
     })?;
     let Some((first, last)) = parsed.byte_range() else {
-        return Err(AioductError::Other(
-            format!("{context} 206 response has invalid Content-Range `{raw_range}`").into(),
+        return Err(AioductError::ChunkDownload(
+            ChunkDownloadError::InvalidContentRange {
+                kind: ContentRangeErrorKind::Invalid,
+                raw: Some(raw_range.to_owned()),
+            },
         ));
     };
     let Some(len) = parsed.byte_len() else {
-        return Err(AioductError::Other(
-            format!("{context} 206 response has overflowed Content-Range `{raw_range}`").into(),
+        return Err(AioductError::ChunkDownload(
+            ChunkDownloadError::InvalidContentRange {
+                kind: ContentRangeErrorKind::Overflow,
+                raw: Some(raw_range.to_owned()),
+            },
         ));
     };
 
@@ -894,11 +912,11 @@ fn validate_single_part_content_length(
     if let Some(content_length) = parse_content_length(headers, &label)?
         && content_length != expected_len
     {
-        return Err(AioductError::Other(
-            format!(
-                "{context} Content-Length mismatch: expected {expected_len} bytes, got {content_length}"
-            )
-            .into(),
+        return Err(AioductError::ChunkDownload(
+            ChunkDownloadError::ContentLengthMismatch {
+                expected: expected_len,
+                actual: content_length,
+            },
         ));
     }
     Ok(())
@@ -910,14 +928,15 @@ fn validate_probe_get_headers(
     headers: &HeaderMap,
     probe_end: u64,
 ) -> Result<ParsedSinglePart206, AioductError> {
-    let parsed = parse_single_part_content_range(headers, "probe")?;
+    let parsed = parse_single_part_content_range(headers)?;
     if parsed.first != 0 || parsed.last > probe_end {
-        return Err(AioductError::Other(
-            format!(
-                "probe Content-Range mismatch: expected prefix of 0-{probe_end}, got {}-{}",
-                parsed.first, parsed.last
-            )
-            .into(),
+        return Err(AioductError::ChunkDownload(
+            ChunkDownloadError::ContentRangeSpanMismatch {
+                expected_start: 0,
+                expected_end: probe_end,
+                actual_start: parsed.first,
+                actual_end: parsed.last,
+            },
         ));
     }
     validate_single_part_content_length(headers, parsed.len, "probe")?;
@@ -944,32 +963,32 @@ fn validate_part_headers(
     expected: ExpectedChunkRange,
     validator: &SelectedValidator,
 ) -> Result<ValidatedPartHeaders, AioductError> {
-    let parsed = parse_single_part_content_range(headers, "chunk")?;
+    let parsed = parse_single_part_content_range(headers)?;
 
     // Check strong validator before comparing span/complete_length so a 206
     // from a replaced object that also changed size surfaces ValidatorMismatch
-    // rather than an untyped Content-Range mismatch.
+    // rather than a Content-Range span or total mismatch.
     validator.validate_part_headers(headers)?;
 
     if parsed.first != expected.start || parsed.last > expected.end {
-        return Err(AioductError::Other(
-            format!(
-                "chunk Content-Range mismatch: expected bytes {}-{}, got {}-{}",
-                expected.start, expected.end, parsed.first, parsed.last
-            )
-            .into(),
+        return Err(AioductError::ChunkDownload(
+            ChunkDownloadError::ContentRangeSpanMismatch {
+                expected_start: expected.start,
+                expected_end: expected.end,
+                actual_start: parsed.first,
+                actual_end: parsed.last,
+            },
         ));
     }
 
     if let Some(total) = parsed.complete_length
         && total != expected.total
     {
-        return Err(AioductError::Other(
-            format!(
-                "chunk Content-Range total mismatch: expected {}, got {total}",
-                expected.total
-            )
-            .into(),
+        return Err(AioductError::ChunkDownload(
+            ChunkDownloadError::ContentRangeTotalMismatch {
+                expected: expected.total,
+                actual: total,
+            },
         ));
     }
 
@@ -984,9 +1003,7 @@ fn validate_part_headers(
 
 #[cfg(test)]
 mod tests {
-    use http::header::{
-        CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, DATE, ETAG, LAST_MODIFIED, ToStrError,
-    };
+    use http::header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, DATE, ETAG, LAST_MODIFIED};
 
     use super::*;
 
@@ -1419,7 +1436,7 @@ mod tests {
                 .contains("multiple Content-Range")
         );
 
-        // Non-UTF-8 Content-Range preserves `ToStrError` in the source chain.
+        // Non-UTF-8 Content-Range surfaces structured InvalidContentRange(NonUtf8).
         let mut non_utf8 = HeaderMap::new();
         non_utf8.insert(
             CONTENT_RANGE,
@@ -1427,8 +1444,14 @@ mod tests {
         );
         let non_utf8_err = validate_part_headers(&non_utf8, range, &validator).unwrap_err();
         assert!(
-            non_utf8_err.root_cause().is::<ToStrError>(),
-            "expected preserved ToStrError root cause, got: {non_utf8_err:?}"
+            matches!(
+                non_utf8_err.chunk_download(),
+                Some(ChunkDownloadError::InvalidContentRange {
+                    kind: ContentRangeErrorKind::NonUtf8,
+                    ..
+                })
+            ),
+            "expected InvalidContentRange(NonUtf8), got: {non_utf8_err:?}"
         );
 
         // Wrong start (`0-3`), skipped start (`5-7`), and past-end (`4-8`) rejected.
@@ -1512,13 +1535,58 @@ mod tests {
         assert!(
             matches!(
                 err,
-                AioductError::ValidatorMismatch {
+                AioductError::ChunkDownload(ChunkDownloadError::ValidatorMismatch {
+                    header: ValidatorHeader::Etag,
+                    kind: ValidatorMismatchKind::ValueMismatch,
                     ref expected,
                     actual: Some(ref actual),
-                } if expected == "\"v1\"" && actual == "\"v2\""
+                }) if expected == "\"v1\"" && actual == "\"v2\""
             ),
             "expected ValidatorMismatch when replaced object also changed size, got: {err:?}"
         );
+    }
+
+    #[test]
+    fn validate_part_headers_distinguishes_utf8_non_ascii_from_non_utf8_content_range() {
+        let range = ExpectedChunkRange::new(0, 99, 200).unwrap();
+
+        let mut utf8_non_ascii = HeaderMap::new();
+        utf8_non_ascii.insert(
+            CONTENT_RANGE,
+            HeaderValue::from_bytes("bytes 0-99/é".as_bytes()).unwrap(),
+        );
+        let err = validate_part_headers(&utf8_non_ascii, range, &SelectedValidator::Unvalidated)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            AioductError::ChunkDownload(ChunkDownloadError::InvalidContentRange {
+                kind: ContentRangeErrorKind::Invalid,
+                raw: Some("bytes 0-99/é".to_owned()),
+            })
+        );
+
+        let mut bad_a = HeaderMap::new();
+        bad_a.insert(
+            CONTENT_RANGE,
+            HeaderValue::from_bytes(b"bytes 0-99/\xfe").unwrap(),
+        );
+        let mut bad_b = HeaderMap::new();
+        bad_b.insert(
+            CONTENT_RANGE,
+            HeaderValue::from_bytes(b"bytes 0-99/\xff").unwrap(),
+        );
+        let err_a =
+            validate_part_headers(&bad_a, range, &SelectedValidator::Unvalidated).unwrap_err();
+        let err_b =
+            validate_part_headers(&bad_b, range, &SelectedValidator::Unvalidated).unwrap_err();
+        assert_eq!(
+            err_a,
+            AioductError::ChunkDownload(ChunkDownloadError::InvalidContentRange {
+                kind: ContentRangeErrorKind::NonUtf8,
+                raw: Some(r"bytes 0-99/\xfe".to_owned()),
+            })
+        );
+        assert_ne!(err_a, err_b);
     }
 
     #[test]

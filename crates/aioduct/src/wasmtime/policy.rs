@@ -10,19 +10,19 @@ use http_body::Body;
 
 use super::body::{RequestBodyErrorSlot, map_forward_error_with_slot};
 pub(crate) use super::policy_core::{
-    DeniedHeaderPolicy, Origin, OriginCoreError, header_section_size, is_sensitive_header_name,
+    DeniedHeaderPolicy, Origin, OriginRejection, header_section_size, is_sensitive_header_name,
     known_body_exceeds_limit, limit_to_u32,
 };
 
 pub(crate) type RejectionObserver = Arc<dyn Fn(RejectionReason) + Send + Sync>;
 
-impl From<OriginCoreError> for WasiHostError {
-    fn from(error: OriginCoreError) -> Self {
+impl From<OriginRejection> for WasiHostError {
+    fn from(error: OriginRejection) -> Self {
         match error {
-            OriginCoreError::InvalidOrigin(message) => Self::InvalidOrigin(message),
-            OriginCoreError::UnsupportedScheme(scheme) => Self::UnsupportedScheme(scheme),
-            OriginCoreError::MissingAuthority => Self::MissingAuthority,
-            OriginCoreError::OriginMustNotContainPath => Self::OriginMustNotContainPath,
+            OriginRejection::InvalidOrigin(message) => Self::InvalidOrigin(message),
+            OriginRejection::UnsupportedScheme(scheme) => Self::UnsupportedScheme(scheme),
+            OriginRejection::MissingAuthority => Self::MissingAuthority,
+            OriginRejection::OriginMustNotContainPath => Self::OriginMustNotContainPath,
         }
     }
 }

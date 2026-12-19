@@ -518,7 +518,7 @@ fn execute_machine_stale_if_error_on_error_respects_policy_and_timeout() {
         machine.step(ExecuteEvent::Start),
         ExecuteAction::Dispatch(_)
     ));
-    let io_err = AioductError::Io(std::io::Error::new(
+    let io_err = AioductError::Io(crate::IoError::new(
         std::io::ErrorKind::ConnectionReset,
         "reset",
     ));
@@ -1250,7 +1250,7 @@ fn execute_machine_step_after_finish_returns_invalid_transition_error() {
     assert!(matches!(
         machine.step(ExecuteEvent::Start),
         ExecuteAction::Finish {
-            result: Err(AioductError::Other(_)),
+            result: Err(AioductError::Internal { .. }),
             ..
         }
     ));
@@ -1374,7 +1374,7 @@ fn execute_machine_stale_if_error_honors_staleness_window_boundaries() {
         machine.step(ExecuteEvent::Start),
         ExecuteAction::Dispatch(_)
     ));
-    let io_err = AioductError::Io(std::io::Error::new(
+    let io_err = AioductError::Io(crate::IoError::new(
         std::io::ErrorKind::ConnectionReset,
         "reset",
     ));
@@ -1451,7 +1451,7 @@ fn execute_machine_stale_if_error_honors_staleness_window_boundaries() {
         machine.step(ExecuteEvent::Start),
         ExecuteAction::Dispatch(_)
     ));
-    let io_err = AioductError::Io(std::io::Error::new(
+    let io_err = AioductError::Io(crate::IoError::new(
         std::io::ErrorKind::ConnectionReset,
         "reset",
     ));

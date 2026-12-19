@@ -40,7 +40,7 @@ struct Recorder {
 
 fn source(error: &AioductError) -> Option<usize> {
     match error {
-        AioductError::Other(error) => Some(std::ptr::from_ref(&**error) as *const () as usize),
+        AioductError::BodyStream { message } => Some(message.as_ptr() as usize),
         _ => None,
     }
 }
@@ -374,23 +374,16 @@ fn original_error<S: SseStreamExt>(mut stream: S, recorder: &Recorder) {
 }
 
 #[test]
-fn original_noncloneable_body_error_is_borrowed_by_both_lifecycles() {
-    #[derive(Debug)]
-    struct Marker(u64);
-    impl std::fmt::Display for Marker {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(f, "source {}", self.0)
-        }
-    }
-
-    impl std::error::Error for Marker {}
+fn original_body_error_is_borrowed_by_both_lifecycles() {
     for is_local in [false, true] {
         let recorder = Recorder {
             facts: Arc::new(Mutex::new(Vec::new())),
             panic_on_end: false,
         };
         let steps = [
-            Step::Error(AioductError::Other(Box::new(Marker(7)))),
+            Step::Error(AioductError::BodyStream {
+                message: "marker 7".to_owned(),
+            }),
             Step::Data(b"data: recovered\n\n"),
         ];
         if is_local {

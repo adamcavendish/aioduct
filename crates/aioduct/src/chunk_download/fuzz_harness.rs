@@ -16,7 +16,7 @@ use http_body::{Body, Frame};
 
 use crate::content_range::is_multipart_byteranges;
 use crate::decompress::{AcceptEncoding, parse_content_encodings};
-use crate::error::AioductError;
+use crate::error::{AioductError, ChunkDownloadError, IoError};
 use crate::http_date::fuzz_harness::{assemble_http_date, format_imf_fixdate};
 use crate::message_framing::parse_content_length;
 use crate::mode::SendMode;
@@ -215,8 +215,9 @@ impl RuntimeCompletion for FuzzSendRuntime {
     }
 
     fn block_on<F: Future>(future: F) -> Result<F::Output, AioductError> {
-        block_on_cooperative(future)
-            .ok_or_else(|| AioductError::Other("fuzz runtime exceeded poll budget".into()))
+        block_on_cooperative(future).ok_or(AioductError::Internal {
+            message: "fuzz runtime exceeded poll budget",
+        })
     }
 }
 
@@ -324,11 +325,13 @@ impl FuzzBody {
 fn fault_to_error(fault: FuzzBodyFault) -> Option<AioductError> {
     match fault {
         FuzzBodyFault::None => None,
-        FuzzBodyFault::RetryableIo => Some(AioductError::Io(io::Error::new(
+        FuzzBodyFault::RetryableIo => Some(AioductError::Io(IoError::new(
             io::ErrorKind::ConnectionReset,
             "fuzz retryable reset",
         ))),
-        FuzzBodyFault::FatalOther => Some(AioductError::Other("fuzz fatal error".into())),
+        FuzzBodyFault::FatalOther => Some(AioductError::BodyStream {
+            message: "fuzz fatal error".into(),
+        }),
     }
 }
 
@@ -398,13 +401,17 @@ impl ChunkSink for FuzzInMemorySink {
         guard.failed_since_prepare = false;
         if self.fail_on_prepare {
             guard.failed_since_prepare = true;
-            return Err(AioductError::Other("fuzz sink prepare error".into()));
+            return Err(AioductError::ChunkDownload(ChunkDownloadError::Sink(
+                "fuzz sink prepare error".into(),
+            )));
         }
         if let Some(sz) = total_size
             && sz > MAX_FUZZ_SINK_BYTES
         {
             guard.failed_since_prepare = true;
-            return Err(AioductError::Other("fuzz sink size cap exceeded".into()));
+            return Err(AioductError::ChunkDownload(ChunkDownloadError::Sink(
+                "fuzz sink size cap exceeded".into(),
+            )));
         }
         guard.buf.clear();
         if let Some(sz) = total_size {
@@ -419,14 +426,20 @@ impl ChunkSink for FuzzInMemorySink {
         guard.write_calls += 1;
         if self.fail_on_write_idx == Some(idx) {
             guard.failed_since_prepare = true;
-            return Err(AioductError::Other("fuzz sink write error".into()));
+            return Err(AioductError::ChunkDownload(ChunkDownloadError::Sink(
+                "fuzz sink write error".into(),
+            )));
         }
-        let end = offset
-            .checked_add(data.len() as u64)
-            .ok_or_else(|| AioductError::Other("fuzz sink offset overflow".into()))?;
+        let end = offset.checked_add(data.len() as u64).ok_or_else(|| {
+            AioductError::ChunkDownload(ChunkDownloadError::Sink(
+                "fuzz sink offset overflow".into(),
+            ))
+        })?;
         if end > MAX_FUZZ_SINK_BYTES {
             guard.failed_since_prepare = true;
-            return Err(AioductError::Other("fuzz sink write cap exceeded".into()));
+            return Err(AioductError::ChunkDownload(ChunkDownloadError::Sink(
+                "fuzz sink write cap exceeded".into(),
+            )));
         }
         let start_usize = offset as usize;
         let end_usize = end as usize;
@@ -1197,7 +1210,9 @@ impl DownloadTransport for OracleTransport {
             guard.get_count += 1;
             guard.recorded.push(rec);
             if idx >= MAX_FUZZ_REQUESTS {
-                return future::ready(Err(AioductError::Other("fuzz request cap".into())));
+                return future::ready(Err(AioductError::Internal {
+                    message: "fuzz request cap",
+                }));
             }
             let fail = matches!(
                 self.scenario.server_mode,
@@ -1306,7 +1321,7 @@ impl DownloadTransport for OracleTransport {
         }
 
         let Some((start, req_end)) = parse_range_header(raw_range) else {
-            return future::ready(Err(AioductError::Other("invalid range".into())));
+            return future::ready(Err(AioductError::InvalidHeader("invalid range".into())));
         };
         let mut end = req_end.min(self.wire_payload.len() - 1);
         if let FuzzOracleServerMode::PrefixSubrange { max_part_len } = self.scenario.server_mode {
@@ -1764,9 +1779,9 @@ impl DownloadTransport for ScriptedTransport {
             idx
         };
         if idx >= MAX_FUZZ_REQUESTS || self.gets.is_empty() {
-            return future::ready(Err(AioductError::Other(
-                "fuzz scripted GET budget exhausted".into(),
-            )));
+            return future::ready(Err(AioductError::Internal {
+                message: "fuzz scripted GET budget exhausted",
+            }));
         }
         let spec = &self.gets[idx % self.gets.len()];
         future::ready(self.materialize(spec, true))

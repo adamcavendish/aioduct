@@ -576,24 +576,30 @@ let resp = client.get("http://example.com")?.send().await?;
 
 ## Error Handling
 
-Every fallible API returns `AioductError`. Structured domain detail payloads
-such as `TlsError` (TLS handshakes, verification, alerts, ALPN, config, and
-strict PEM parsing), `ProxyError` (proxy configuration, HTTP `CONNECT`, and
-SOCKS4/SOCKS5 handshakes), `HttpProtocolError` (HTTP/1.1, HTTP/2, HTTP/3, and
-QUIC protocol/transport failures), `MessageSignatureError` (RFC 9421), and
-`DnsError` (DNS resolution, wire, framing, TLS/DoT, and DoH failures on native
-targets with the `dns` feature) are reachable through `AioductError::tls()`,
+Every fallible API returns `AioductError`, which is fully value-typed
+(`Clone + Debug + PartialEq + Eq`) along with all of its structured payload
+types. Structured domain payloads such as `IoError` (I/O kind, optional OS
+error code, and message), `TlsError` (TLS handshakes, verification, alerts,
+ALPN, config, and strict PEM parsing), `ProxyError` (proxy configuration, HTTP
+`CONNECT`, and SOCKS4/SOCKS5 handshakes), `HttpProtocolError` (HTTP/1.1,
+HTTP/2, HTTP/3, and QUIC protocol/transport failures), `ChunkDownloadError`
+(parallel ranged download framing, `Content-Range`, validators, workers, and
+`ChunkSink`), `MessageSignatureError` (RFC 9421), `DnsError` (DNS resolution,
+wire, framing, TLS/DoT, and DoH failures on native targets with the `dns`
+feature), `WasiHostError` (Wasmtime host policy with the `wasmtime` feature),
+and `WasiError` (WASI Preview 2 guest-side errors with the `wasi-p2` feature)
+are reachable through `AioductError::io()`, `AioductError::tls()`,
 `AioductError::proxy()`, `AioductError::http_protocol()`,
-`AioductError::message_signature()`, and `AioductError::dns()`. Send-phase
-failures are wrapped in `AioductError::Context`, which carries the redacted
-request URL and, when known, the remote address. `AioductError::url()` reads the
-URL and `inner()` returns the wrapped failure when you need to match its
-variant; classifiers such as `is_timeout()`, `is_connect()`, `is_tls()`,
-`is_proxy()`, `is_http_protocol()`, `is_dns()`, `is_status()`, and `status()`
-see through the context. `source()` supports standard error-chain traversal,
-and `root_cause()` returns the deepest source. Display output includes hidden
-nested causes for catch-all errors when the outer message would otherwise omit
-the useful detail.
+`AioductError::chunk_download()`, `AioductError::message_signature()`,
+`AioductError::dns()`, `AioductError::wasi_host()`, and `AioductError::wasi()`.
+Send-phase failures are wrapped in `AioductError::Context`, which carries the
+redacted request URL and, when known, the remote address. `AioductError::url()`
+reads the URL and `inner()` returns the wrapped `&AioductError` when you need
+to match its variant; classifiers such as `is_timeout()`, `is_connect()`,
+`is_tls()`, `is_proxy()`, `is_http_protocol()`, `is_chunk_download()`,
+`is_dns()`, `is_status()`, and `status()` see through the context. `source()`
+traverses `Context` wrappers, and `root_cause()` returns the deepest
+`AioductError` in that chain.
 
 Timeout helpers distinguish the configured phases:
 
@@ -950,35 +956,43 @@ while let Some(frame) = body.frame().await {
 ```rust,no_run
 use aioduct::AioductError;
 
-// AioductError variants:
-// AioductError::Http(_)         — http crate errors
+// AioductError variants (Clone + Debug + PartialEq + Eq):
 // AioductError::HttpProtocol(_) — structured HTTP/1.x, HTTP/2, HTTP/3, and QUIC protocol errors (`HttpProtocolError`)
-// AioductError::Io(_)           — I/O errors
+// AioductError::Io(_)           — value-typed I/O errors (`IoError`: kind, raw_os_error, message)
 // AioductError::Tls(_)          — structured TLS handshake, verification, alert, ALPN, config, and PEM detail (`TlsError`)
 // AioductError::Proxy(_)        — structured proxy configuration, HTTP CONNECT, and SOCKS4/SOCKS5 detail (`ProxyError`)
 // AioductError::Dns(_)          — structured DNS resolution, wire, and transport detail (`dns` feature on native targets)
-// AioductError::ZeroLimit { field } — a builder option requiring a positive value was set to zero
-// AioductError::IncompatibleAddressFamily — local bind address conflicts with the address family for load balancing
-// AioductError::EndpointDiscovery { kind, message } — initial endpoint discovery failed
-// AioductError::NoAvailableEndpoints { reason } — no eligible endpoint in the service view
-// AioductError::PoolLimit { kind, limit } — a configured pool limit was reached
-// AioductError::PoolWaitTimeout — the pool wait deadline elapsed
-// AioductError::Blocking*       — blocking client misuse variants
-// AioductError::Context { url, .. } — a failure with request context
-// AioductError::MessageSignature(_) — RFC 9421 detail payload
-// AioductError::WasiHost(_)     — WASI HTTP host setup and body/trailer policy detail (wasmtime)
+// AioductError::ChunkDownload(_) — structured parallel range-download framing, Content-Range, validator, worker, and sink errors (`ChunkDownloadError`)
+// AioductError::MessageSignature(_) — RFC 9421 detail payload (`MessageSignatureError`)
+// AioductError::WasiHost(_)     — WASI HTTP host setup and body/trailer policy detail (`wasmtime` feature on native targets)
+// AioductError::Wasi(_)         — WASI Preview 2 guest-side HTTP error detail (`wasi-p2` feature)
 // AioductError::Timeout         — request timed out
 // AioductError::ConnectTimeout  — connection establishment timed out
 // AioductError::ReadTimeout     — reading response timed out
 // AioductError::WriteTimeout    — writing request body timed out
-// AioductError::InvalidUrl(_)   — URL parse or scheme errors
-// AioductError::InvalidHeader(_) — header name or value errors
-// AioductError::Unsupported(_)  — runtime or transport does not support an option
-// AioductError::Status(_)       — unexpected or error HTTP status (e.g. 4xx/5xx from error_for_status(), non-2xx in chunk_download)
+// AioductError::SseEventTooLarge { limit_bytes } — SSE event exceeded configured payload limit
 // AioductError::DecodedSizeExceeded { limit_bytes } — decompressed body exceeded configured max_decoded_size cap
 // AioductError::DownloadTooLarge { limit_bytes, actual_bytes } — download exceeded configured max_bytes limit
-// AioductError::ValidatorMismatch { expected, actual } — ranged download validator changed or was omitted (RFC 9110 §15.3.7.3)
-// AioductError::Other(_)        — other boxed errors
+// AioductError::IncompatibleAddressFamily — local bind address conflicts with the address family for load balancing
+// AioductError::EndpointDiscovery { kind, message } — initial endpoint discovery failed
+// AioductError::NoAvailableEndpoints { reason } — no eligible endpoint in the service view
+// AioductError::InvalidUrl(_)   — URL parse or scheme errors
+// AioductError::InvalidMethod(_) — invalid HTTP method
+// AioductError::Status(_)       — unexpected or error HTTP status (e.g. 4xx/5xx from error_for_status(), non-2xx in chunk_download)
+// AioductError::Redirect(_)     — invalid or rejected redirect
+// AioductError::TooManyRedirects(_) — redirect limit exceeded
+// AioductError::HttpsOnly(_)    — HTTPS-only mode rejected a non-HTTPS URL
+// AioductError::InvalidHeader(_) — header name or value errors
+// AioductError::BodyEncode { kind, message } — failed to serialize JSON, form, or query payload (`BodyEncodeKind`)
+// AioductError::BodyDecode { kind, message } — failed to decode UTF-8, JSON, or compressed body (`BodyDecodeKind`)
+// AioductError::BodyStream { message } — user-supplied or forwarded request body stream failed
+// AioductError::Unsupported(_)  — runtime or transport does not support an option
+// AioductError::ZeroLimit { field } — a builder option requiring a positive value was set to zero
+// AioductError::PoolLimit { kind, limit } — a configured pool limit was reached
+// AioductError::PoolWaitTimeout — the pool wait deadline elapsed
+// AioductError::Blocking*       — blocking client misuse variants
+// AioductError::Internal { message } — internal invariant violation
+// AioductError::Context { url, remote_addr, source } — a failure with typed request context
 ```
 
 ### Error Convenience Methods
@@ -992,6 +1006,7 @@ use aioduct::AioductError;
 | `is_tls()`      | Returns `true` if the error is a TLS failure |
 | `is_proxy()`    | Returns `true` if the error is a proxy failure |
 | `is_http_protocol()` | Returns `true` if the error is an HTTP/1.x, HTTP/2, HTTP/3, or QUIC protocol failure |
+| `is_chunk_download()` | Returns `true` if the error is a parallel range-download (`chunk_download`) failure |
 | `is_dns()`      | Returns `true` if the error was caused by a DNS resolution failure |
 | `is_pool_limit()` | Returns `true` if the error is a pool limit (client-side backpressure) |
 | `decoded_size_limit()` | Returns the configured `max_decoded_size` cap when decompression exceeded it |
@@ -1000,10 +1015,14 @@ use aioduct::AioductError;
 | `pool_limit_kind()` | Returns the `PoolLimitKind` that was reached, if any |
 | `pool_limit_value()` | Returns the configured limit value when known |
 | `url()` | Returns the request URL attached to a send-phase failure |
-| `inner()` | Returns the wrapped failure behind the request context |
+| `remote_addr()` | Returns the remote address attached to a transport failure |
+| `inner()` | Returns the wrapped `&AioductError` behind the request context |
+| `io()` | Returns the value-typed `IoError` detail payload, if any |
 | `tls()` | Returns the structured `TlsError` detail payload, if any |
 | `proxy()` | Returns the structured `ProxyError` detail payload, if any |
 | `http_protocol()` | Returns the structured `HttpProtocolError` detail payload, if any |
+| `chunk_download()` | Returns the structured `ChunkDownloadError` detail payload, if any |
 | `dns()` | Returns the structured `DnsError` detail payload, if any (`dns` feature on native targets) |
 | `message_signature()` | Returns the RFC 9421 detail payload, if any |
-| `wasi_host()` | Returns the WASI HTTP host detail payload, if any |
+| `wasi_host()` | Returns the WASI HTTP host detail payload, if any (`wasmtime` feature on native targets) |
+| `wasi()` | Returns the WASI Preview 2 HTTP detail payload, if any (`wasi-p2` feature) |

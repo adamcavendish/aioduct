@@ -24,12 +24,7 @@ impl EndpointDiscoveryErrorKind {
     #[cfg(any(test, not(target_arch = "wasm32")))]
     pub(crate) fn classify(source: &AioductError) -> Self {
         match source {
-            AioductError::Context { source: cause, .. } => {
-                cause.downcast_ref::<AioductError>().map_or_else(
-                    || Self::classify_boxed_source(cause.as_ref()),
-                    Self::classify,
-                )
-            }
+            AioductError::Context { source: cause, .. } => Self::classify(cause),
             AioductError::Io(io) => Self::Io(io.kind()),
             AioductError::Tls(tls) => match tls {
                 crate::tls::TlsError::UnexpectedEof => Self::Io(ErrorKind::UnexpectedEof),
@@ -52,7 +47,6 @@ impl EndpointDiscoveryErrorKind {
                 other if other.is_retryable() => Self::Transient,
                 _ => Self::Permanent,
             },
-            AioductError::Other(cause) => Self::classify_boxed_source(cause.as_ref()),
             AioductError::EndpointDiscovery { kind, .. } => *kind,
             #[cfg(any(
                 all(feature = "dns", not(target_arch = "wasm32")),
@@ -112,13 +106,6 @@ impl EndpointDiscoveryErrorKind {
             | DnsError::UnsupportedTransport
             | DnsError::AllServersFailed { .. } => Self::Permanent,
         }
-    }
-
-    #[cfg(any(test, not(target_arch = "wasm32")))]
-    fn classify_boxed_source(cause: &(dyn std::error::Error + Send + Sync + 'static)) -> Self {
-        cause
-            .downcast_ref::<std::io::Error>()
-            .map_or(Self::Permanent, |io| Self::Io(io.kind()))
     }
 
     pub(crate) fn is_retryable(self) -> bool {

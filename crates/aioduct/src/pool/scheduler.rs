@@ -110,7 +110,7 @@ pub(super) struct Limits {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum AcquireError {
+pub(super) enum AcquireRejection {
     Capacity,
     Http2Busy,
     Withdrawn,
@@ -970,10 +970,10 @@ impl<T> State<T> {
         effects: &mut Effects<T>,
         reuse: bool,
         ticket: Option<WaiterId>,
-    ) -> Result<Assignment<T>, AcquireError> {
+    ) -> Result<Assignment<T>, AcquireRejection> {
         let recovery = match member.map(|id| self.members.eligibility(key, id, now)) {
-            Some(Eligibility::Recovering(_)) => return Err(AcquireError::Http2Busy),
-            Some(Eligibility::Cooling) => return Err(AcquireError::Isolated),
+            Some(Eligibility::Recovering(_)) => return Err(AcquireRejection::Http2Busy),
+            Some(Eligibility::Cooling) => return Err(AcquireRejection::Isolated),
             Some(Eligibility::Due(_)) => member,
             _ => None,
         };
@@ -991,14 +991,14 @@ impl<T> State<T> {
             if key.allows_tcp_h2() && self.native.is_some() {
                 let scope = (CapacityKey::from(key), member);
                 if full >= self.h2_limit.get() || self.negotiating.contains_key(&scope) {
-                    return Err(AcquireError::Http2Busy);
+                    return Err(AcquireRejection::Http2Busy);
                 }
                 negotiation = Some(scope);
             }
         }
         let id = self
             .reserve(key, member, DialProtocol::Negotiate, now, effects)
-            .ok_or(AcquireError::Capacity)?;
+            .ok_or(AcquireRejection::Capacity)?;
         if let Some(member) = recovery {
             self.members.start_recovery(key, member, id);
         }
@@ -1536,13 +1536,13 @@ impl<T> State<T> {
                                     .contains(&(key.protocol, ReuseTarget::BalancedH3))))
                     {
                         // The older ticket already represents any demand for a slot.
-                        Err(AcquireError::Http2Busy)
+                        Err(AcquireRejection::Http2Busy)
                     } else {
                         self.assign(&key, member, now, effects, reuse, Some(id))
                     };
                     // Compatible H2 hints share one future negotiation, even
                     // before a physical slot exists to register its leader.
-                    let needs_slot = matches!(result, Err(AcquireError::Capacity))
+                    let needs_slot = matches!(result, Err(AcquireRejection::Capacity))
                         && !(reuse
                             && key.allows_tcp_h2()
                             && key.stream_hints().any(|hint| {
@@ -1643,7 +1643,7 @@ pub(super) struct Acquire<T> {
 }
 
 impl<T> Future for Acquire<T> {
-    type Output = Result<Acquired<T>, AcquireError>;
+    type Output = Result<Acquired<T>, AcquireRejection>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
@@ -1666,7 +1666,7 @@ impl<T> Acquire<T> {
         &mut self,
         cx: &mut Context<'_>,
         mut clock: impl FnMut() -> Instant,
-    ) -> Poll<Result<Acquired<T>, AcquireError>> {
+    ) -> Poll<Result<Acquired<T>, AcquireRejection>> {
         let mut waker = Some(cx.waker().clone());
         let mut effects = Effects::default();
         loop {
@@ -1689,7 +1689,7 @@ impl<T> Acquire<T> {
         waker: &mut Option<Waker>,
         effects: &mut Effects<T>,
         auto_h1: Option<&PoolKey>,
-    ) -> ControlFlow<Poll<Result<Acquired<T>, AcquireError>>> {
+    ) -> ControlFlow<Poll<Result<Acquired<T>, AcquireRejection>>> {
         self.poll_deferred_with(Some(&mut clock), waker, effects, auto_h1)
     }
 
@@ -1699,11 +1699,11 @@ impl<T> Acquire<T> {
         waker: &mut Option<Waker>,
         effects: &mut Effects<T>,
         auto_h1: Option<&PoolKey>,
-    ) -> ControlFlow<Poll<Result<Acquired<T>, AcquireError>>> {
+    ) -> ControlFlow<Poll<Result<Acquired<T>, AcquireRejection>>> {
         assert!(!self.completed, "acquisition polled after completion");
         let Some(pool) = self.pool.upgrade() else {
             self.completed = true;
-            return ControlFlow::Break(Poll::Ready(Err(AcquireError::Closed)));
+            return ControlFlow::Break(Poll::Ready(Err(AcquireRejection::Closed)));
         };
         let result = {
             let mut state = pool.lock().unwrap_or_else(|e| e.into_inner());
@@ -1732,15 +1732,15 @@ impl<T> Acquire<T> {
                 }
             });
             if state.closed {
-                Poll::Ready(Err(AcquireError::Closed))
+                Poll::Ready(Err(AcquireRejection::Closed))
             } else if self.deadline.is_some_and(|deadline| now >= deadline) {
-                Poll::Ready(Err(AcquireError::Timeout))
+                Poll::Ready(Err(AcquireRejection::Timeout))
             } else if let Err(error) = window {
                 if let Some(id) = self.ticket {
                     state.cancel_waiter(id, false, effects);
                     state.schedule(now, effects);
                 } else if self.balance.is_none()
-                    && error == AcquireError::Stale
+                    && error == AcquireRejection::Stale
                     && let Some(next) = state.members.first_eligible(&self.key, now)
                 {
                     self.member = Some(next);
@@ -1781,7 +1781,7 @@ impl<T> Acquire<T> {
                     {
                         state.cancel_waiter(id, false, effects);
                         state.schedule(now, effects);
-                        Poll::Ready(Err(AcquireError::Capacity))
+                        Poll::Ready(Err(AcquireRejection::Capacity))
                     } else {
                         if let Some(previous) = mem::replace(&mut waiter.waker, waker.take()) {
                             effects.push_discard_waker(previous);
@@ -1789,14 +1789,14 @@ impl<T> Acquire<T> {
                         Poll::Pending
                     }
                 } else {
-                    Poll::Ready(Err(AcquireError::Timeout))
+                    Poll::Ready(Err(AcquireRejection::Timeout))
                 }
             } else if !(self.reuse
                 && self.key.allows_multiplex()
                 && state.awaits_reuse(&self.key, self.member))
                 && let Ok(assignment) = self
                     .initial_assignment(&mut state, now, effects, auto_h1)
-                    .inspect_err(|reason| needs_slot = *reason == AcquireError::Capacity)
+                    .inspect_err(|reason| needs_slot = *reason == AcquireRejection::Capacity)
             {
                 // A stream can first become available after its member expires.
                 // Refund the reservation before retrying the full lookup.
@@ -1810,17 +1810,17 @@ impl<T> Acquire<T> {
                     .advance(&self.key, self.balance.as_ref(), self.member);
                 Poll::Ready(Ok(state.claim(&self.pool, assignment, None)))
             } else if joining && !self.join_recovery {
-                Poll::Ready(Err(AcquireError::Isolated))
+                Poll::Ready(Err(AcquireRejection::Isolated))
             } else if self.queue
                 && !joining
                 && self.reuse
                 && self.key.can_negotiate_h1()
                 && state.h1_cap_is_terminal(&capacity)
             {
-                Poll::Ready(Err(AcquireError::Capacity))
+                Poll::Ready(Err(AcquireRejection::Capacity))
             } else if self.queue || joining {
                 if state.waiters_full(now, effects) {
-                    Poll::Ready(Err(AcquireError::QueueFull))
+                    Poll::Ready(Err(AcquireRejection::QueueFull))
                 } else {
                     let id = state.next_id();
                     if let Some(end) = self.deadline {
@@ -1859,9 +1859,9 @@ impl<T> Acquire<T> {
                 && self.key.allows_tcp_h2()
                 && state.has_physical_capacity(&capacity)
             {
-                Poll::Ready(Err(AcquireError::Http2Busy))
+                Poll::Ready(Err(AcquireRejection::Http2Busy))
             } else {
-                Poll::Ready(Err(AcquireError::Capacity))
+                Poll::Ready(Err(AcquireRejection::Capacity))
             }
         };
         if result.is_ready() {
@@ -1877,7 +1877,7 @@ impl<T> Acquire<T> {
         now: Instant,
         effects: &mut Effects<T>,
         auto_h1: Option<&PoolKey>,
-    ) -> Result<Assignment<T>, AcquireError> {
+    ) -> Result<Assignment<T>, AcquireRejection> {
         // An H3 version fallback may reuse the selected member's idle H1
         // on the original automatic route. Dials and FIFO tickets stay H1-only.
         if auto_h1.is_some()
@@ -2004,7 +2004,7 @@ impl<T> DialObservation<T> {
 
 impl<T> Reservation<T> {
     /// Start accounting before the ticket can escape to a connector layer.
-    fn begin(self) -> Result<(Candidate<T>, DialTicket, DialObservation<T>), AcquireError> {
+    fn begin(self) -> Result<(Candidate<T>, DialTicket, DialObservation<T>), AcquireRejection> {
         let candidate = self.start()?;
         let completion = candidate.completion();
         let (ticket, receipt) = DialTicket::new();
@@ -2022,15 +2022,16 @@ impl<T> Reservation<T> {
     #[cfg(test)]
     pub(super) fn start_with_ticket(
         self,
-    ) -> Result<(Candidate<T>, DialTicket, impl Future<Output = ()> + use<T>), AcquireError> {
+    ) -> Result<(Candidate<T>, DialTicket, impl Future<Output = ()> + use<T>), AcquireRejection>
+    {
         let (candidate, ticket, observation) = self.begin()?;
         Ok((candidate, ticket, observation.observe_io()))
     }
 
     /// Call BEFORE creating/polling one socket candidate, never around a whole
     /// multi-address race. An unstarted reservation is safe to return on Drop.
-    pub(super) fn start(mut self) -> Result<Candidate<T>, AcquireError> {
-        let pool = self.pool.upgrade().ok_or(AcquireError::Closed)?;
+    pub(super) fn start(mut self) -> Result<Candidate<T>, AcquireRejection> {
+        let pool = self.pool.upgrade().ok_or(AcquireRejection::Closed)?;
         let group = {
             let mut state = pool.lock().unwrap_or_else(|e| e.into_inner());
             let now = state.now();
@@ -2043,13 +2044,13 @@ impl<T> Reservation<T> {
             }
             let Some(record) = state.physical.get_mut(&self.id) else {
                 return Err(if self.member.is_some() && !state.closed {
-                    AcquireError::Withdrawn
+                    AcquireRejection::Withdrawn
                 } else {
-                    AcquireError::Closed
+                    AcquireRejection::Closed
                 });
             };
             if record.phase != Phase::Reserved {
-                return Err(AcquireError::Closed);
+                return Err(AcquireRejection::Closed);
             }
             record.setup_owned = true;
             record.phase = Phase::Dialing;
@@ -2090,7 +2091,7 @@ impl<T> Candidate<T> {
     }
 
     #[cfg(any(test, feature = "__fuzz"))]
-    pub(super) fn establish(self, value: T) -> Result<Lease<T>, AcquireError> {
+    pub(super) fn establish(self, value: T) -> Result<Lease<T>, AcquireRejection> {
         self.establish_with(value, |_, _| {})
     }
 
@@ -2103,14 +2104,14 @@ impl<T> Candidate<T> {
         mut self,
         value: T,
         dispose: D,
-    ) -> Result<Lease<T>, AcquireError>
+    ) -> Result<Lease<T>, AcquireRejection>
     where
         D: FnOnce(T, Completion<T>),
     {
         let completion = self.completion.clone();
         let Some(pool) = self.completion.pool.upgrade() else {
             dispose(value, completion);
-            return Err(AcquireError::Closed);
+            return Err(AcquireRejection::Closed);
         };
         let owner = {
             let mut state = pool.lock().unwrap_or_else(|e| e.into_inner());
@@ -2125,7 +2126,7 @@ impl<T> Candidate<T> {
         };
         let Some(owner) = owner else {
             dispose(value, completion);
-            return Err(AcquireError::Closed);
+            return Err(AcquireRejection::Closed);
         };
         self.armed = false;
         Ok(Lease {
@@ -2304,7 +2305,7 @@ pub(crate) mod fuzz_harness {
     use http::uri::{Authority, Scheme};
 
     use super::{
-        Acquire, AcquireError, Acquired, Balance, Candidate, Candidates, Completion, Disposed,
+        Acquire, AcquireRejection, Acquired, Balance, Candidate, Candidates, Completion, Disposed,
         Effects, Failure, FailureSource, Lease, Limits, Phase, PhysicalId, PoolMember, Recovery,
         RecoveryPeers, Reservation, Scheduler, TriedMembers,
     };
@@ -2672,7 +2673,7 @@ pub(crate) mod fuzz_harness {
                             if closed {
                                 assert_eq!(
                                     err,
-                                    AcquireError::Closed,
+                                    AcquireRejection::Closed,
                                     "closed scheduler must fail acquires with Closed"
                                 );
                             }

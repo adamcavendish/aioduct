@@ -49,7 +49,7 @@ pub(super) fn load_system_conf() -> Result<SystemConfigSnapshot, AioductError> {
                 config.options = parsed.options;
             }
             Err(err) if config.domain_routes.is_empty() => {
-                return Err(AioductError::Io(err));
+                return Err(AioductError::from(err));
             }
             Err(_) => {}
         }

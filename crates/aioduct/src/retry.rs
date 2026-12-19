@@ -282,13 +282,13 @@ pub(crate) fn is_retryable_error(err: &AioductError) -> bool {
         AioductError::Tls(tls) => tls.is_retryable_endpoint_io(),
         AioductError::Proxy(proxy) => proxy.is_retryable(),
         AioductError::HttpProtocol(protocol) => protocol.is_retryable(),
+        #[cfg(feature = "wasi-p2")]
+        AioductError::Wasi(wasi) => wasi.is_connection_failure(),
         AioductError::Io(_)
         | AioductError::Timeout
         | AioductError::ConnectTimeout
         | AioductError::ReadTimeout => true,
-        AioductError::Context { source, .. } => source
-            .downcast_ref::<AioductError>()
-            .is_some_and(is_retryable_error),
+        AioductError::Context { source, .. } => is_retryable_error(source),
         _ => false,
     }
 }
@@ -550,7 +550,13 @@ mod tests {
             RetryDecision::DoNotRetry
         );
         assert_eq!(
-            cfg.classify_error(&AioductError::Other("boom".into()), &http::Method::POST, 1),
+            cfg.classify_error(
+                &AioductError::BodyStream {
+                    message: "boom".into(),
+                },
+                &http::Method::POST,
+                1,
+            ),
             RetryDecision::Retry
         );
     }
@@ -605,7 +611,7 @@ mod tests {
     fn is_retryable_for_io_hyper_timeout() {
         assert!(is_retryable_error(&AioductError::Timeout));
         assert!(is_retryable_error(&AioductError::Io(
-            std::io::Error::other("test")
+            crate::error::IoError::new(std::io::ErrorKind::Other, "test")
         )));
     }
 
@@ -615,7 +621,9 @@ mod tests {
             http::StatusCode::NOT_FOUND
         )));
         assert!(!is_retryable_error(&AioductError::InvalidUrl("bad".into())));
-        assert!(!is_retryable_error(&AioductError::Other("misc".into())));
+        assert!(!is_retryable_error(&AioductError::BodyStream {
+            message: "misc".into(),
+        }));
         #[cfg(any(not(target_arch = "wasm32"), feature = "__fuzz"))]
         {
             use std::io::ErrorKind;
@@ -1611,11 +1619,37 @@ mod tests {
                 version: None,
                 message: "unexpected".to_owned(),
             }),
+            AioductError::InvalidMethod("BAD".to_owned()),
+            AioductError::BodyEncode {
+                kind: crate::BodyEncodeKind::Json,
+                message: "encode failed".to_owned(),
+            },
+            AioductError::BodyDecode {
+                kind: crate::BodyDecodeKind::Utf8 {
+                    valid_up_to: 0,
+                    error_len: Some(1),
+                },
+                message: "bad utf-8".to_owned(),
+            },
+            AioductError::ChunkDownload(crate::ChunkDownloadError::UnexpectedMultipartByteRanges),
+            AioductError::Internal {
+                message: "invariant",
+            },
         ] {
             assert!(
                 !is_retryable_error(&non_retryable),
                 "expected non-retryable: {non_retryable:?}"
             );
+        }
+
+        #[cfg(feature = "wasi-p2")]
+        {
+            assert!(is_retryable_error(&AioductError::Wasi(
+                crate::WasiError::DestinationUnavailable
+            )));
+            assert!(!is_retryable_error(&AioductError::Wasi(
+                crate::WasiError::ConfigurationError
+            )));
         }
     }
 }

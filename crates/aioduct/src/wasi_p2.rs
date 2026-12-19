@@ -18,7 +18,7 @@ use http::{HeaderMap, Method, StatusCode, Uri};
 
 use crate::client_side_load_balancing::ClientSideLoadBalancingConfig;
 use crate::content_range::ContentRange;
-use crate::error::{AioductError, BuilderError};
+use crate::error::{AioductError, EndpointDiscoveryErrorKind, IoError};
 use crate::h2_h3_field_policy::has_only_te_trailers;
 use crate::message_framing;
 use crate::observer::{HostRequestObservation, NoopObserver, Observer};
@@ -43,6 +43,145 @@ const WASI_FORBIDDEN_REQUEST_HEADERS: &[&str] = &[
     "http2-settings",
 ];
 
+/// WASI Preview 2 `RequestOptions` field that the host rejected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum WasiRequestOption {
+    /// `set-connect-timeout` on `wasi:http/types::request-options`.
+    ConnectTimeout,
+    /// `set-first-byte-timeout` on `wasi:http/types::request-options`.
+    FirstByteTimeout,
+    /// `set-between-bytes-timeout` on `wasi:http/types::request-options`.
+    BetweenBytesTimeout,
+}
+
+impl std::fmt::Display for WasiRequestOption {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::ConnectTimeout => "connect timeout",
+            Self::FirstByteTimeout => "first-byte timeout",
+            Self::BetweenBytesTimeout => "between-bytes timeout",
+        })
+    }
+}
+
+/// WASI Preview 2 HTTP resource handle operation that failed unexpectedly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum WasiResourceOperation {
+    /// Taking the outgoing request body handle (`OutgoingRequest::body`).
+    TakeOutgoingBody,
+    /// Opening the write stream for an outgoing body (`OutgoingBody::write`).
+    OpenBodyWriteStream,
+    /// Taking the resolved response from `FutureIncomingResponse::get`.
+    TakeFutureResponse,
+    /// Consuming the incoming response body (`IncomingResponse::consume`).
+    ConsumeIncomingBody,
+    /// Opening the read stream for an incoming body (`IncomingBody::stream`).
+    OpenBodyReadStream,
+}
+
+impl std::fmt::Display for WasiResourceOperation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::TakeOutgoingBody => "get outgoing body",
+            Self::OpenBodyWriteStream => "get body write stream",
+            Self::TakeFutureResponse => "take future response",
+            Self::ConsumeIncomingBody => "consume response body",
+            Self::OpenBodyReadStream => "get body read stream",
+        })
+    }
+}
+
+/// Structured, value-typed WASI Preview 2 HTTP guest-side errors.
+///
+/// Cross-platform failures (`Timeout`, `Io`, `Tls`, `HttpProtocol`,
+/// `InvalidUrl`, `InvalidMethod`, `EndpointDiscovery`, `DownloadTooLarge`) are
+/// mapped directly onto top-level [`AioductError`] variants; this sub-enum
+/// carries WASI-native `wasi:http/types::error-code` cases and guest resource
+/// handle / request-option failures.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum WasiError {
+    /// The host reported `destination-unavailable`.
+    #[error("WASI HTTP destination unavailable")]
+    DestinationUnavailable,
+
+    /// The host reported `connection-limit-reached`.
+    #[error("WASI HTTP connection limit reached")]
+    ConnectionLimitReached,
+
+    /// The host denied the outgoing request (`HTTP-request-denied`).
+    #[error("WASI HTTP request denied")]
+    RequestDenied,
+
+    /// The host required a `Content-Length` header (`HTTP-request-length-required`).
+    #[error("WASI HTTP request Content-Length required")]
+    RequestLengthRequired,
+
+    /// The outgoing request body exceeded the host limit (`HTTP-request-body-size`).
+    #[error("{}", wasi_request_body_size_message(*.limit_bytes))]
+    RequestBodySizeExceeded {
+        /// Configured byte limit reported by the host, if known.
+        limit_bytes: Option<u64>,
+    },
+
+    /// The incoming response body exceeded a host limit without reporting a byte count
+    /// (`HTTP-response-body-size(none)`).
+    #[error("WASI HTTP response body size exceeded")]
+    ResponseBodySizeExceeded,
+
+    /// The host detected a forwarding loop (`loop-detected`).
+    #[error("WASI HTTP loop detected")]
+    LoopDetected,
+
+    /// The host reported a configuration error (`configuration-error`).
+    #[error("WASI HTTP configuration error")]
+    ConfigurationError,
+
+    /// The host reported an unstructured `internal-error`.
+    #[error("{}", wasi_internal_error_message(.message.as_deref()))]
+    InternalError {
+        /// Optional diagnostic detail from the host.
+        message: Option<String>,
+    },
+
+    /// The host rejected a WASI `RequestOptions` timeout setting.
+    #[error("failed to set WASI {option}")]
+    RequestOptionUnsupported {
+        /// The option rejected by the host.
+        option: WasiRequestOption,
+    },
+
+    /// A WASI HTTP resource handle operation failed (e.g., already consumed).
+    #[error("WASI HTTP resource operation failed: {operation}")]
+    ResourceHandle {
+        /// The resource operation that failed.
+        operation: WasiResourceOperation,
+    },
+}
+
+impl WasiError {
+    /// Returns `true` if this WASI failure represents an endpoint/network connectivity failure.
+    pub fn is_connection_failure(&self) -> bool {
+        matches!(self, Self::DestinationUnavailable)
+    }
+}
+
+fn wasi_request_body_size_message(limit_bytes: Option<u64>) -> String {
+    match limit_bytes {
+        Some(limit) => format!("WASI HTTP request body size exceeded limit of {limit} bytes"),
+        None => "WASI HTTP request body size exceeded".to_owned(),
+    }
+}
+
+fn wasi_internal_error_message(message: Option<&str>) -> String {
+    match message {
+        Some(detail) if !detail.is_empty() => format!("WASI HTTP internal error: {detail}"),
+        _ => "WASI HTTP internal error".to_owned(),
+    }
+}
+
 /// HTTP client for WASI Preview 2 environments.
 ///
 /// Uses `wasi:http/outgoing-handler` to make requests. The WASI runtime handles
@@ -57,7 +196,7 @@ pub struct WasiClient<O = NoopObserver> {
 #[must_use = "call .build() to create the client"]
 pub struct WasiClientBuilder<O = NoopObserver> {
     default_headers: HeaderMap,
-    builder_error: Option<BuilderError>,
+    builder_error: Option<AioductError>,
     observer: O,
 }
 
@@ -77,9 +216,9 @@ impl<O> WasiClientBuilder<O> {
     /// so `build()` returns [`AioductError::Unsupported`].
     #[must_use = "call .build() to check whether the host supports client-side load balancing"]
     pub fn client_side_load_balancing(mut self, _config: ClientSideLoadBalancingConfig) -> Self {
-        BuilderError::set_once(
+        AioductError::set_once(
             &mut self.builder_error,
-            BuilderError::Unsupported(
+            AioductError::Unsupported(
                 "client-side load balancing is unavailable with host-managed WASI HTTP".into(),
             ),
         );
@@ -101,9 +240,9 @@ impl<O> WasiClientBuilder<O> {
             Ok(val) => {
                 self.default_headers.insert(http::header::USER_AGENT, val);
             }
-            Err(e) => BuilderError::set_once(
+            Err(e) => AioductError::set_once(
                 &mut self.builder_error,
-                BuilderError::invalid_header(format!("invalid user-agent header value: {e}")),
+                AioductError::InvalidHeader(format!("invalid user-agent header value: {e}")),
             ),
         }
         self
@@ -121,7 +260,7 @@ impl<O> WasiClientBuilder<O> {
         O: Observer,
     {
         if let Some(error) = self.builder_error.take() {
-            return Err(error.into_error());
+            return Err(error);
         }
         Ok(WasiClient {
             default_headers: self.default_headers,
@@ -247,7 +386,7 @@ where
     connect_timeout: Option<Duration>,
     read_timeout: Option<Duration>,
     no_decompression: bool,
-    builder_error: Option<BuilderError>,
+    builder_error: Option<AioductError>,
     observation_context: Option<O::Context>,
     observation_disabled: bool,
 }
@@ -341,7 +480,8 @@ impl<'a, O: Observer> WasiRequestBuilder<'a, O> {
     /// Set a JSON request body.
     #[cfg(feature = "json")]
     pub fn json(mut self, value: &impl serde::Serialize) -> Result<Self, AioductError> {
-        let data = serde_json::to_vec(value).map_err(|e| AioductError::Other(Box::new(e)))?;
+        let data = serde_json::to_vec(value)
+            .map_err(|e| AioductError::from_serde_json_encode_error(&e))?;
         self.headers
             .entry(http::header::CONTENT_TYPE)
             .or_insert_with(|| HeaderValue::from_static("application/json"));
@@ -360,9 +500,9 @@ impl<'a, O: Observer> WasiRequestBuilder<'a, O> {
             || matches!(token.as_bytes().first(), Some(b' '))
             || matches!(token.as_bytes().last(), Some(b' '))
         {
-            BuilderError::set_once(
+            AioductError::set_once(
                 &mut self.builder_error,
-                BuilderError::invalid_header("invalid bearer token header value"),
+                AioductError::InvalidHeader("invalid bearer token header value".into()),
             );
             return self;
         }
@@ -371,9 +511,9 @@ impl<'a, O: Observer> WasiRequestBuilder<'a, O> {
                 val.set_sensitive(true);
                 self.headers.insert(http::header::AUTHORIZATION, val);
             }
-            Err(_) => BuilderError::set_once(
+            Err(_) => AioductError::set_once(
                 &mut self.builder_error,
-                BuilderError::invalid_header("invalid bearer token header value"),
+                AioductError::InvalidHeader("invalid bearer token header value".into()),
             ),
         }
         self
@@ -414,17 +554,8 @@ impl<'a, O: Observer> WasiRequestBuilder<'a, O> {
             Ok(value) => {
                 self.headers.insert(http::header::AUTHORIZATION, value);
             }
-            Err(AioductError::InvalidHeader(message)) => {
-                BuilderError::set_once(
-                    &mut self.builder_error,
-                    BuilderError::invalid_header(message),
-                );
-            }
-            Err(_) => {
-                BuilderError::set_once(
-                    &mut self.builder_error,
-                    BuilderError::invalid_header("invalid basic authorization header value"),
-                );
+            Err(err) => {
+                AioductError::set_once(&mut self.builder_error, err);
             }
         }
         self
@@ -455,9 +586,9 @@ impl<'a, O: Observer> WasiRequestBuilder<'a, O> {
         }
         match uri_str.parse() {
             Ok(new_uri) => self.uri = new_uri,
-            Err(e) => BuilderError::set_once(
+            Err(e) => AioductError::set_once(
                 &mut self.builder_error,
-                BuilderError::invalid_url(format!("failed to append query parameters: {e}")),
+                AioductError::InvalidUrl(format!("failed to append query parameters: {e}")),
             ),
         }
         self
@@ -467,9 +598,9 @@ impl<'a, O: Observer> WasiRequestBuilder<'a, O> {
     ///
     /// WASI HTTP negotiates protocol versions through the host runtime.
     pub fn version(mut self, _version: http::Version) -> Self {
-        BuilderError::set_once(
+        AioductError::set_once(
             &mut self.builder_error,
-            BuilderError::Unsupported("version is not supported by the WASI HTTP runtime".into()),
+            AioductError::Unsupported("version is not supported by the WASI HTTP runtime".into()),
         );
         self
     }
@@ -511,7 +642,7 @@ impl<'a, O: Observer> WasiRequestBuilder<'a, O> {
     /// Send the request and return the response.
     pub fn send(mut self) -> Result<WasiResponse, AioductError> {
         if let Some(error) = self.builder_error.take() {
-            return Err(error.into_error());
+            return Err(error);
         }
         let observation = (!self.observation_disabled).then(|| {
             HostRequestObservation::begin(
@@ -564,9 +695,9 @@ impl<'a, O: Observer> WasiRequestBuilder<'a, O> {
         let request = OutgoingRequest::new(fields);
 
         let method = map_wasi_method(&self.method);
-        request
-            .set_method(&method)
-            .map_err(|()| AioductError::Other("failed to set method".into()))?;
+        request.set_method(&method).map_err(|()| {
+            AioductError::InvalidMethod("failed to set WASI request method".into())
+        })?;
 
         let scheme = prepared.scheme.into_wasi();
         request
@@ -581,19 +712,23 @@ impl<'a, O: Observer> WasiRequestBuilder<'a, O> {
             .set_path_with_query(Some(&prepared.path_and_query))
             .map_err(|()| AioductError::InvalidUrl("failed to set request path".into()))?;
 
-        let outgoing_body = request
-            .body()
-            .map_err(|()| AioductError::Other("failed to get outgoing body".into()))?;
+        let outgoing_body = request.body().map_err(|()| {
+            AioductError::Wasi(WasiError::ResourceHandle {
+                operation: WasiResourceOperation::TakeOutgoingBody,
+            })
+        })?;
         if let Some(body_bytes) = &self.body
             && !body_bytes.is_empty()
         {
-            let stream = outgoing_body
-                .write()
-                .map_err(|()| AioductError::Other("failed to get body write stream".into()))?;
+            let stream = outgoing_body.write().map_err(|()| {
+                AioductError::Wasi(WasiError::ResourceHandle {
+                    operation: WasiResourceOperation::OpenBodyWriteStream,
+                })
+            })?;
             for chunk in body_write_chunks(body_bytes) {
-                stream
-                    .blocking_write_and_flush(chunk)
-                    .map_err(|e| AioductError::Io(std::io::Error::other(format!("{e:?}"))))?;
+                stream.blocking_write_and_flush(chunk).map_err(|e| {
+                    AioductError::Io(IoError::new(std::io::ErrorKind::Other, format!("{e:?}")))
+                })?;
             }
             drop(stream);
         }
@@ -602,30 +737,40 @@ impl<'a, O: Observer> WasiRequestBuilder<'a, O> {
         let options = RequestOptions::new();
         if let Some(t) = self.timeout {
             let nanos = u64::try_from(t.as_nanos()).unwrap_or(u64::MAX);
-            options
-                .set_connect_timeout(Some(nanos))
-                .map_err(|()| AioductError::Other("failed to set WASI connect timeout".into()))?;
+            options.set_connect_timeout(Some(nanos)).map_err(|()| {
+                AioductError::Wasi(WasiError::RequestOptionUnsupported {
+                    option: WasiRequestOption::ConnectTimeout,
+                })
+            })?;
             options.set_first_byte_timeout(Some(nanos)).map_err(|()| {
-                AioductError::Other("failed to set WASI first-byte timeout".into())
+                AioductError::Wasi(WasiError::RequestOptionUnsupported {
+                    option: WasiRequestOption::FirstByteTimeout,
+                })
             })?;
             options
                 .set_between_bytes_timeout(Some(nanos))
                 .map_err(|()| {
-                    AioductError::Other("failed to set WASI between-bytes timeout".into())
+                    AioductError::Wasi(WasiError::RequestOptionUnsupported {
+                        option: WasiRequestOption::BetweenBytesTimeout,
+                    })
                 })?;
         }
         if let Some(t) = self.connect_timeout {
             let nanos = u64::try_from(t.as_nanos()).unwrap_or(u64::MAX);
-            options
-                .set_connect_timeout(Some(nanos))
-                .map_err(|()| AioductError::Other("failed to set WASI connect timeout".into()))?;
+            options.set_connect_timeout(Some(nanos)).map_err(|()| {
+                AioductError::Wasi(WasiError::RequestOptionUnsupported {
+                    option: WasiRequestOption::ConnectTimeout,
+                })
+            })?;
         }
         if let Some(t) = self.read_timeout {
             let nanos = u64::try_from(t.as_nanos()).unwrap_or(u64::MAX);
             options
                 .set_between_bytes_timeout(Some(nanos))
                 .map_err(|()| {
-                    AioductError::Other("failed to set WASI between-bytes timeout".into())
+                    AioductError::Wasi(WasiError::RequestOptionUnsupported {
+                        option: WasiRequestOption::BetweenBytesTimeout,
+                    })
                 })?;
         }
 
@@ -639,7 +784,11 @@ impl<'a, O: Observer> WasiRequestBuilder<'a, O> {
             match future_resp.get() {
                 Some(result) => {
                     break result
-                        .map_err(|()| AioductError::Other("response already taken".into()))?
+                        .map_err(|()| {
+                            AioductError::Wasi(WasiError::ResourceHandle {
+                                operation: WasiResourceOperation::TakeFutureResponse,
+                            })
+                        })?
                         .map_err(map_wasi_http_error)?;
                 }
                 None => {
@@ -648,8 +797,11 @@ impl<'a, O: Observer> WasiRequestBuilder<'a, O> {
             }
         };
 
-        let status = StatusCode::from_u16(incoming_resp.status())
-            .map_err(|e| AioductError::Other(Box::new(e)))?;
+        let status = StatusCode::from_u16(incoming_resp.status()).map_err(|e| {
+            AioductError::HttpProtocol(crate::HttpProtocolError::Parse {
+                message: format!("invalid WASI response status code: {e}"),
+            })
+        })?;
 
         if let Some(observation) = observation.as_ref() {
             observation.observe_headers(status);
@@ -658,12 +810,16 @@ impl<'a, O: Observer> WasiRequestBuilder<'a, O> {
         let resp_headers = incoming_resp.headers();
         let headers = ingest_wasi_response_headers(&self.method, status, resp_headers.entries())?;
 
-        let incoming_body = incoming_resp
-            .consume()
-            .map_err(|()| AioductError::Other("failed to consume response body".into()))?;
-        let body_stream = incoming_body
-            .stream()
-            .map_err(|()| AioductError::Other("failed to get body stream".into()))?;
+        let incoming_body = incoming_resp.consume().map_err(|()| {
+            AioductError::Wasi(WasiError::ResourceHandle {
+                operation: WasiResourceOperation::ConsumeIncomingBody,
+            })
+        })?;
+        let body_stream = incoming_body.stream().map_err(|()| {
+            AioductError::Wasi(WasiError::ResourceHandle {
+                operation: WasiResourceOperation::OpenBodyReadStream,
+            })
+        })?;
 
         Ok(WasiResponse {
             status,
@@ -859,6 +1015,17 @@ fn ingest_wasi_response_headers(
     Ok(headers)
 }
 
+fn format_wasi_dns_error(payload: &wasi::http::types::DnsErrorPayload) -> String {
+    match (&payload.rcode, payload.info_code) {
+        (Some(rcode), Some(info)) => {
+            format!("WASI DNS error (rcode: {rcode}, info_code: {info})")
+        }
+        (Some(rcode), None) => format!("WASI DNS error (rcode: {rcode})"),
+        (None, Some(info)) => format!("WASI DNS error (info_code: {info})"),
+        (None, None) => "WASI DNS error".to_owned(),
+    }
+}
+
 fn map_wasi_http_error(code: wasi::http::types::ErrorCode) -> AioductError {
     use wasi::http::types::ErrorCode;
 
@@ -866,12 +1033,43 @@ fn map_wasi_http_error(code: wasi::http::types::ErrorCode) -> AioductError {
         ErrorCode::ConnectionTimeout => AioductError::ConnectTimeout,
         ErrorCode::ConnectionReadTimeout => AioductError::ReadTimeout,
         ErrorCode::ConnectionWriteTimeout => AioductError::WriteTimeout,
-        ErrorCode::HttpResponseTimeout | ErrorCode::DnsTimeout => AioductError::Timeout,
-        ErrorCode::ConnectionRefused => AioductError::Io(std::io::Error::new(
+        ErrorCode::HttpResponseTimeout => AioductError::Timeout,
+        ErrorCode::DnsTimeout => AioductError::EndpointDiscovery {
+            kind: EndpointDiscoveryErrorKind::Timeout,
+            message: "WASI DNS lookup timed out".to_owned(),
+        },
+        ErrorCode::DnsError(payload) => {
+            let kind = if payload
+                .rcode
+                .as_deref()
+                .is_some_and(|r| r.eq_ignore_ascii_case("SERVFAIL"))
+            {
+                EndpointDiscoveryErrorKind::ServFail
+            } else {
+                EndpointDiscoveryErrorKind::Permanent
+            };
+            AioductError::EndpointDiscovery {
+                kind,
+                message: format_wasi_dns_error(&payload),
+            }
+        }
+        ErrorCode::DestinationNotFound => AioductError::Io(IoError::new(
+            std::io::ErrorKind::NotFound,
+            "WASI destination not found",
+        )),
+        ErrorCode::DestinationIpProhibited => AioductError::Io(IoError::new(
+            std::io::ErrorKind::PermissionDenied,
+            "WASI destination IP prohibited",
+        )),
+        ErrorCode::DestinationIpUnroutable => AioductError::Io(IoError::new(
+            std::io::ErrorKind::HostUnreachable,
+            "WASI destination IP unroutable",
+        )),
+        ErrorCode::ConnectionRefused => AioductError::Io(IoError::new(
             std::io::ErrorKind::ConnectionRefused,
             "WASI connection refused",
         )),
-        ErrorCode::ConnectionTerminated => AioductError::Io(std::io::Error::new(
+        ErrorCode::ConnectionTerminated => AioductError::Io(IoError::new(
             std::io::ErrorKind::ConnectionReset,
             "WASI connection terminated",
         )),
@@ -892,6 +1090,9 @@ fn map_wasi_http_error(code: wasi::http::types::ErrorCode) -> AioductError {
                 message: payload.alert_message.unwrap_or_default(),
             })
         }
+        ErrorCode::HttpRequestMethodInvalid => {
+            AioductError::InvalidMethod("WASI rejected request method".to_owned())
+        }
         ErrorCode::HttpRequestUriInvalid | ErrorCode::HttpRequestUriTooLong => {
             AioductError::InvalidUrl(format!("WASI rejected request URI: {code:?}"))
         }
@@ -899,6 +1100,9 @@ fn map_wasi_http_error(code: wasi::http::types::ErrorCode) -> AioductError {
             limit_bytes: limit,
             actual_bytes: None,
         },
+        ErrorCode::HttpResponseBodySize(None) => {
+            AioductError::Wasi(WasiError::ResponseBodySizeExceeded)
+        }
         ErrorCode::HttpRequestHeaderSectionSize(_)
         | ErrorCode::HttpRequestHeaderSize(_)
         | ErrorCode::HttpResponseHeaderSectionSize(_)
@@ -929,7 +1133,20 @@ fn map_wasi_http_error(code: wasi::http::types::ErrorCode) -> AioductError {
                 message: format!("WASI HTTP coding error: {code:?}"),
             })
         }
-        other => AioductError::Other(format!("WASI HTTP error: {other:?}").into()),
+        ErrorCode::DestinationUnavailable => AioductError::Wasi(WasiError::DestinationUnavailable),
+        ErrorCode::ConnectionLimitReached => AioductError::Wasi(WasiError::ConnectionLimitReached),
+        ErrorCode::HttpRequestDenied => AioductError::Wasi(WasiError::RequestDenied),
+        ErrorCode::HttpRequestLengthRequired => {
+            AioductError::Wasi(WasiError::RequestLengthRequired)
+        }
+        ErrorCode::HttpRequestBodySize(limit_bytes) => {
+            AioductError::Wasi(WasiError::RequestBodySizeExceeded { limit_bytes })
+        }
+        ErrorCode::LoopDetected => AioductError::Wasi(WasiError::LoopDetected),
+        ErrorCode::ConfigurationError => AioductError::Wasi(WasiError::ConfigurationError),
+        ErrorCode::InternalError(message) => {
+            AioductError::Wasi(WasiError::InternalError { message })
+        }
     }
 }
 
@@ -1048,9 +1265,10 @@ impl WasiResponse {
                         Ok(chunk) => buf.extend_from_slice(&chunk),
                         Err(wasi::io::streams::StreamError::Closed) => break,
                         Err(e) => {
-                            read_error = Some(AioductError::Io(std::io::Error::other(format!(
-                                "body read: {e:?}"
-                            ))));
+                            read_error = Some(AioductError::Io(IoError::new(
+                                std::io::ErrorKind::Other,
+                                format!("body read: {e:?}"),
+                            )));
                             break;
                         }
                     }
@@ -1094,7 +1312,8 @@ impl WasiResponse {
         #[cfg(not(feature = "charset"))]
         {
             let b = self.bytes()?;
-            String::from_utf8(Vec::from(b)).map_err(|e| AioductError::Other(Box::new(e)))
+            String::from_utf8(Vec::from(b))
+                .map_err(|e| AioductError::from_utf8_decode_error(&e.utf8_error()))
         }
     }
 
@@ -1121,7 +1340,7 @@ impl WasiResponse {
     #[cfg(feature = "json")]
     pub fn json<T: serde::de::DeserializeOwned>(self) -> Result<T, AioductError> {
         let b = self.bytes()?;
-        serde_json::from_slice(&b).map_err(|e| AioductError::Other(Box::new(e)))
+        serde_json::from_slice(&b).map_err(|e| AioductError::from_serde_json_decode_error(&e))
     }
 
     /// Consume the response body and deserialize it as RFC 9457 Problem Details.
@@ -1528,8 +1747,10 @@ impl WasiBodyStream {
                 Err(e) => {
                     self.done = true;
                     self.finish();
-                    let error =
-                        AioductError::Io(std::io::Error::other(format!("body read: {e:?}")));
+                    let error = AioductError::Io(IoError::new(
+                        std::io::ErrorKind::Other,
+                        format!("body read: {e:?}"),
+                    ));
                     self.observation_failed(&error);
                     return Some(Err(error));
                 }
@@ -2271,10 +2492,107 @@ mod tests {
             map_wasi_http_error(ErrorCode::HttpResponseTimeout),
             AioductError::Timeout
         ));
+        let dns_timeout = map_wasi_http_error(ErrorCode::DnsTimeout);
         assert!(matches!(
-            map_wasi_http_error(ErrorCode::DnsTimeout),
-            AioductError::Timeout
+            dns_timeout,
+            AioductError::EndpointDiscovery {
+                kind: EndpointDiscoveryErrorKind::Timeout,
+                ..
+            }
         ));
+        assert!(dns_timeout.is_dns());
+        assert!(dns_timeout.is_timeout());
+
+        let dns_servfail =
+            map_wasi_http_error(ErrorCode::DnsError(wasi::http::types::DnsErrorPayload {
+                rcode: Some("SERVFAIL".to_owned()),
+                info_code: Some(2),
+            }));
+        assert!(matches!(
+            dns_servfail,
+            AioductError::EndpointDiscovery {
+                kind: EndpointDiscoveryErrorKind::ServFail,
+                ..
+            }
+        ));
+        assert!(dns_servfail.is_dns());
+
+        let dns_nxdomain =
+            map_wasi_http_error(ErrorCode::DnsError(wasi::http::types::DnsErrorPayload {
+                rcode: Some("NXDOMAIN".to_owned()),
+                info_code: None,
+            }));
+        assert!(matches!(
+            dns_nxdomain,
+            AioductError::EndpointDiscovery {
+                kind: EndpointDiscoveryErrorKind::Permanent,
+                ..
+            }
+        ));
+        assert!(dns_nxdomain.is_dns());
+
+        assert!(matches!(
+            map_wasi_http_error(ErrorCode::DestinationNotFound),
+            AioductError::Io(ref e) if e.kind() == std::io::ErrorKind::NotFound
+        ));
+        assert!(matches!(
+            map_wasi_http_error(ErrorCode::DestinationIpProhibited),
+            AioductError::Io(ref e) if e.kind() == std::io::ErrorKind::PermissionDenied
+        ));
+        assert!(matches!(
+            map_wasi_http_error(ErrorCode::DestinationIpUnroutable),
+            AioductError::Io(ref e) if e.kind() == std::io::ErrorKind::HostUnreachable
+        ));
+        assert!(matches!(
+            map_wasi_http_error(ErrorCode::HttpRequestMethodInvalid),
+            AioductError::InvalidMethod(_)
+        ));
+        let dest_unavail = map_wasi_http_error(ErrorCode::DestinationUnavailable);
+        assert_eq!(
+            dest_unavail.wasi(),
+            Some(&WasiError::DestinationUnavailable)
+        );
+        assert!(dest_unavail.is_connect());
+
+        let resp_size_unknown = map_wasi_http_error(ErrorCode::HttpResponseBodySize(None));
+        assert_eq!(
+            resp_size_unknown.wasi(),
+            Some(&WasiError::ResponseBodySizeExceeded)
+        );
+        assert!(resp_size_unknown.is_download_too_large());
+
+        assert_eq!(
+            map_wasi_http_error(ErrorCode::ConnectionLimitReached).wasi(),
+            Some(&WasiError::ConnectionLimitReached)
+        );
+        assert_eq!(
+            map_wasi_http_error(ErrorCode::HttpRequestDenied).wasi(),
+            Some(&WasiError::RequestDenied)
+        );
+        assert_eq!(
+            map_wasi_http_error(ErrorCode::HttpRequestLengthRequired).wasi(),
+            Some(&WasiError::RequestLengthRequired)
+        );
+        assert_eq!(
+            map_wasi_http_error(ErrorCode::HttpRequestBodySize(Some(64))).wasi(),
+            Some(&WasiError::RequestBodySizeExceeded {
+                limit_bytes: Some(64),
+            })
+        );
+        assert_eq!(
+            map_wasi_http_error(ErrorCode::LoopDetected).wasi(),
+            Some(&WasiError::LoopDetected)
+        );
+        assert_eq!(
+            map_wasi_http_error(ErrorCode::ConfigurationError).wasi(),
+            Some(&WasiError::ConfigurationError)
+        );
+        assert_eq!(
+            map_wasi_http_error(ErrorCode::InternalError(Some("boom".to_owned()))).wasi(),
+            Some(&WasiError::InternalError {
+                message: Some("boom".to_owned()),
+            })
+        );
         assert!(matches!(
             map_wasi_http_error(ErrorCode::ConnectionRefused),
             AioductError::Io(ref e) if e.kind() == std::io::ErrorKind::ConnectionRefused
@@ -2564,7 +2882,7 @@ mod tests {
                 .is_none()
         );
 
-        // Non-object JSON body yields Some(Err(...)) with preserved serde_json source error.
+        // Non-object JSON body yields Some(Err(BodyDecode(Json { Data }))) without boxed source.
         let mut h = HeaderMap::new();
         h.insert(
             CONTENT_TYPE,
@@ -2575,7 +2893,17 @@ mod tests {
                 .problem_details()
                 .unwrap()
                 .unwrap_err();
-        assert!(std::error::Error::source(&err).is_some());
+        assert!(matches!(
+            err,
+            AioductError::BodyDecode {
+                kind: crate::error::BodyDecodeKind::Json {
+                    category: crate::error::JsonErrorCategory::Data,
+                    ..
+                },
+                ..
+            }
+        ));
+        assert!(std::error::Error::source(&err).is_none());
     }
 
     #[test]
@@ -2623,5 +2951,64 @@ mod tests {
             bad.error_for_status_ref().unwrap_err(),
             AioductError::Status(StatusCode::NOT_FOUND)
         ));
+    }
+
+    #[test]
+    fn wasi_error_value_semantics_display_and_no_source() {
+        use std::error::Error as StdError;
+
+        let variants = vec![
+            WasiError::DestinationUnavailable,
+            WasiError::ConnectionLimitReached,
+            WasiError::RequestDenied,
+            WasiError::RequestLengthRequired,
+            WasiError::RequestBodySizeExceeded {
+                limit_bytes: Some(128),
+            },
+            WasiError::RequestBodySizeExceeded { limit_bytes: None },
+            WasiError::ResponseBodySizeExceeded,
+            WasiError::LoopDetected,
+            WasiError::ConfigurationError,
+            WasiError::InternalError {
+                message: Some("detail".to_owned()),
+            },
+            WasiError::InternalError { message: None },
+            WasiError::RequestOptionUnsupported {
+                option: WasiRequestOption::ConnectTimeout,
+            },
+            WasiError::RequestOptionUnsupported {
+                option: WasiRequestOption::FirstByteTimeout,
+            },
+            WasiError::RequestOptionUnsupported {
+                option: WasiRequestOption::BetweenBytesTimeout,
+            },
+            WasiError::ResourceHandle {
+                operation: WasiResourceOperation::TakeOutgoingBody,
+            },
+            WasiError::ResourceHandle {
+                operation: WasiResourceOperation::OpenBodyWriteStream,
+            },
+            WasiError::ResourceHandle {
+                operation: WasiResourceOperation::TakeFutureResponse,
+            },
+            WasiError::ResourceHandle {
+                operation: WasiResourceOperation::ConsumeIncomingBody,
+            },
+            WasiError::ResourceHandle {
+                operation: WasiResourceOperation::OpenBodyReadStream,
+            },
+        ];
+
+        for (i, err) in variants.iter().enumerate() {
+            assert_eq!(err.clone(), *err);
+            assert!(!err.to_string().is_empty());
+            assert!(err.source().is_none());
+            for (j, other) in variants.iter().enumerate() {
+                assert_eq!(i == j, err == other);
+            }
+            let wrapped = AioductError::from(err.clone());
+            assert_eq!(wrapped.wasi(), Some(err));
+            assert!(wrapped.source().is_none());
+        }
     }
 }

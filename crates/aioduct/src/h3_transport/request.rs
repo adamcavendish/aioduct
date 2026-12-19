@@ -904,7 +904,7 @@ mod tests {
                 code: HttpProtocolError::H3_VERSION_FALLBACK,
                 message: "upstream fallback".to_owned(),
             }),
-            AioductError::Io(std::io::Error::new(
+            AioductError::Io(crate::error::IoError::new(
                 std::io::ErrorKind::ConnectionReset,
                 "upstream reset",
             )),

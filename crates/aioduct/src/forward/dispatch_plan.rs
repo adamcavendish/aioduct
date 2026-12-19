@@ -1122,7 +1122,7 @@ fn request_uri(
             .map(|path_and_query| path_and_query.as_str())
             .unwrap_or("/")
             .parse()
-            .map_err(|error| AioductError::Other(Box::new(error))),
+            .map_err(|error| AioductError::InvalidUrl(format!("forward: {error}"))),
         RequestTargetForm::Absolute => {
             let Some(authority) = authority_override else {
                 return Ok(full_uri.clone());
@@ -1140,7 +1140,7 @@ fn request_uri(
             .ok_or_else(|| AioductError::InvalidUrl("forward: final URI has no authority".into()))?
             .as_str()
             .parse()
-            .map_err(|error| AioductError::Other(Box::new(error))),
+            .map_err(|error| AioductError::InvalidUrl(format!("forward: {error}"))),
         //= references/rfc/rfc9112.txt#section-3.2.4
         //# When a client wishes to request OPTIONS for the server as a whole, as
         //# opposed to a specific named resource of that server, the client MUST
