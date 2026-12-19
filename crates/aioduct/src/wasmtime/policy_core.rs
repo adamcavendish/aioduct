@@ -2,7 +2,7 @@ use http::header::{AUTHORIZATION, CONTENT_LENGTH, COOKIE, HeaderName, PROXY_AUTH
 use http::{HeaderMap, Uri};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum OriginCoreError {
+pub(crate) enum OriginRejection {
     InvalidOrigin(String),
     UnsupportedScheme(String),
     MissingAuthority,
@@ -17,48 +17,48 @@ pub(crate) struct Origin {
 }
 
 impl Origin {
-    pub(crate) fn parse_policy_origin(origin: &str) -> Result<(Self, Uri), OriginCoreError> {
+    pub(crate) fn parse_policy_origin(origin: &str) -> Result<(Self, Uri), OriginRejection> {
         let uri: Uri = origin
             .parse()
-            .map_err(|error| OriginCoreError::InvalidOrigin(format!("{error}")))?;
+            .map_err(|error| OriginRejection::InvalidOrigin(format!("{error}")))?;
         if let Some(path_and_query) = uri.path_and_query()
             && path_and_query.as_str() != "/"
         {
-            return Err(OriginCoreError::OriginMustNotContainPath);
+            return Err(OriginRejection::OriginMustNotContainPath);
         }
         let parsed = Self::from_uri(&uri)?;
         let canonical = origin_uri(&uri, &parsed.scheme)?;
         Ok((parsed, canonical))
     }
 
-    pub(crate) fn from_uri(uri: &Uri) -> Result<Self, OriginCoreError> {
+    pub(crate) fn from_uri(uri: &Uri) -> Result<Self, OriginRejection> {
         let raw_scheme = uri
             .scheme_str()
-            .ok_or_else(|| OriginCoreError::InvalidOrigin("missing scheme".into()))?;
+            .ok_or_else(|| OriginRejection::InvalidOrigin("missing scheme".into()))?;
         let (scheme, default_port) = match raw_scheme {
             value if value.eq_ignore_ascii_case("http") => ("http", 80),
             value if value.eq_ignore_ascii_case("https") => ("https", 443),
-            other => return Err(OriginCoreError::UnsupportedScheme(other.into())),
+            other => return Err(OriginRejection::UnsupportedScheme(other.into())),
         };
-        let authority = uri.authority().ok_or(OriginCoreError::MissingAuthority)?;
+        let authority = uri.authority().ok_or(OriginRejection::MissingAuthority)?;
         //= references/rfc/rfc9110.txt#section-4.2.4
         //# A sender MUST NOT generate the userinfo subcomponent (and its "@"
         //# delimiter) when an "http" or "https" URI reference is generated
         //# within a message as a target URI or field value.
         if authority.as_str().contains('@') {
-            return Err(OriginCoreError::InvalidOrigin(
+            return Err(OriginRejection::InvalidOrigin(
                 "origin authority must not contain userinfo".into(),
             ));
         }
         if authority.host().is_empty() {
-            return Err(OriginCoreError::InvalidOrigin(
+            return Err(OriginRejection::InvalidOrigin(
                 "origin authority must have a host".into(),
             ));
         }
         let port = match authority.port_u16() {
             Some(port) => port,
             None if authority.as_str() != authority.host() => {
-                return Err(OriginCoreError::InvalidOrigin(format!(
+                return Err(OriginRejection::InvalidOrigin(format!(
                     "invalid port in authority `{authority}`"
                 )));
             }
@@ -72,7 +72,7 @@ impl Origin {
     }
 }
 
-pub(crate) fn origin_uri(uri: &Uri, canonical_scheme: &str) -> Result<Uri, OriginCoreError> {
+pub(crate) fn origin_uri(uri: &Uri, canonical_scheme: &str) -> Result<Uri, OriginRejection> {
     let mut parts = http::uri::Parts::default();
     parts.scheme = Some(if canonical_scheme == "https" {
         http::uri::Scheme::HTTPS
@@ -81,7 +81,7 @@ pub(crate) fn origin_uri(uri: &Uri, canonical_scheme: &str) -> Result<Uri, Origi
     });
     parts.authority = uri.authority().cloned();
     parts.path_and_query = Some(http::uri::PathAndQuery::from_static("/"));
-    Uri::from_parts(parts).map_err(|error| OriginCoreError::InvalidOrigin(format!("{error}")))
+    Uri::from_parts(parts).map_err(|error| OriginRejection::InvalidOrigin(format!("{error}")))
 }
 
 #[derive(Clone, Default)]
@@ -311,19 +311,19 @@ mod tests {
     fn origin_rejects_userinfo_and_invalid_ports_and_normalizes_scheme() {
         assert!(matches!(
             Origin::parse_policy_origin("https://user:pass@example.com"),
-            Err(OriginCoreError::InvalidOrigin(_))
+            Err(OriginRejection::InvalidOrigin(_))
         ));
         assert!(matches!(
             Origin::from_uri(&"http://attacker@example.com/path".parse().unwrap()),
-            Err(OriginCoreError::InvalidOrigin(_))
+            Err(OriginRejection::InvalidOrigin(_))
         ));
         assert!(matches!(
             Origin::from_uri(&"http://example.com:99999/path".parse().unwrap()),
-            Err(OriginCoreError::InvalidOrigin(_))
+            Err(OriginRejection::InvalidOrigin(_))
         ));
         assert!(matches!(
             Origin::from_uri(&"http://example.com:/path".parse().unwrap()),
-            Err(OriginCoreError::InvalidOrigin(_))
+            Err(OriginRejection::InvalidOrigin(_))
         ));
 
         let (origin, canonical) = Origin::parse_policy_origin("HTTPS://Example.COM:443").unwrap();

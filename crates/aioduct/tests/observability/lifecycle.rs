@@ -302,12 +302,19 @@ impl SelectedBodyFailure {
             Self::ReadTimeout => assert!(matches!(error, aioduct::AioductError::ReadTimeout)),
             Self::ProcessingTimeout => assert!(matches!(error, aioduct::AioductError::Timeout)),
             #[cfg(feature = "gzip")]
-            Self::Decode => match error {
-                aioduct::AioductError::Other(source) => {
-                    assert!(source.downcast_ref::<std::io::Error>().is_some());
-                }
-                _ => panic!("expected decoder error, got {error:?}"),
-            },
+            Self::Decode => assert!(
+                matches!(
+                    error,
+                    aioduct::AioductError::BodyDecode {
+                        kind: aioduct::BodyDecodeKind::Decompress {
+                            encoding: aioduct::DecompressEncoding::Gzip,
+                            ..
+                        },
+                        ..
+                    }
+                ),
+                "expected gzip decoder error, got {error:?}"
+            ),
         }
     }
 

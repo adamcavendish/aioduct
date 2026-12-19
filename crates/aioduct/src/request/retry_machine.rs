@@ -445,7 +445,7 @@ pub(crate) mod fuzz_harness {
                 Self::ConnectTimeout => AioductError::ConnectTimeout,
                 Self::ReadTimeout => AioductError::ReadTimeout,
                 Self::WriteTimeout => AioductError::WriteTimeout,
-                Self::IoConnectionReset => AioductError::Io(std::io::Error::new(
+                Self::IoConnectionReset => AioductError::Io(crate::error::IoError::new(
                     std::io::ErrorKind::ConnectionReset,
                     "fuzz connection reset",
                 )),

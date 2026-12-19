@@ -1,4 +1,3 @@
-use std::error::Error as StdError;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -85,9 +84,6 @@ fn error_may_originate_from_request_body(error: &crate::AioductError) -> bool {
             | WasiHostError::RequestTrailerDenied
             | WasiHostError::RequestTrailerHeaderLimit { .. },
         ) => true,
-        crate::AioductError::Other(source) => source
-            .downcast_ref::<crate::AioductError>()
-            .is_some_and(error_may_originate_from_request_body),
         // On HTTP/2, hyper's PipeToSendStream resets the stream locally
         // (`Initiator::User`) when the request body yields an error and
         // reports `Kind::Http2` (`is_user() == false`) on `send_request`.
@@ -103,9 +99,9 @@ fn error_may_originate_from_request_body(error: &crate::AioductError) -> bool {
         {
             true
         }
-        crate::AioductError::Context { source, .. } => source
-            .downcast_ref::<crate::AioductError>()
-            .is_some_and(error_may_originate_from_request_body),
+        crate::AioductError::Context { source, .. } => {
+            error_may_originate_from_request_body(source)
+        }
         _ => false,
     }
 }
@@ -121,18 +117,38 @@ fn map_aioduct_error_ref(error: &crate::AioductError) -> ErrorCode {
 
     match error {
         crate::AioductError::InvalidUrl(_) => ErrorCode::HttpRequestUriInvalid,
+        crate::AioductError::InvalidMethod(_) => ErrorCode::HttpRequestMethodInvalid,
         crate::AioductError::HttpsOnly(_) => ErrorCode::HttpRequestDenied,
         crate::AioductError::Tls(error) => tls_error_code(error),
         crate::AioductError::Proxy(error) => proxy_error_code(error),
         crate::AioductError::WasiHost(error) => wasi_host_error_code(error),
-        crate::AioductError::DecodedSizeExceeded { limit_bytes } => {
+        crate::AioductError::DecodedSizeExceeded { limit_bytes }
+        | crate::AioductError::DownloadTooLarge { limit_bytes, .. } => {
             ErrorCode::HttpResponseBodySize(Some(*limit_bytes))
         }
+        crate::AioductError::NoAvailableEndpoints { .. } => ErrorCode::DestinationUnavailable,
         crate::AioductError::HttpProtocol(error) => http_protocol_error_code(error),
-        crate::AioductError::PoolLimit { .. } | crate::AioductError::PoolWaitTimeout => {
-            ErrorCode::ConnectionLimitReached
+        crate::AioductError::BodyDecode {
+            kind: crate::BodyDecodeKind::Decompress { encoding, .. },
+            ..
+        } => {
+            let coding = match encoding {
+                crate::DecompressEncoding::Gzip => "gzip",
+                crate::DecompressEncoding::Deflate => "deflate",
+                crate::DecompressEncoding::Brotli => "br",
+                crate::DecompressEncoding::Zstd => "zstd",
+            };
+            ErrorCode::HttpResponseContentCoding(Some(coding.to_owned()))
         }
-        crate::AioductError::Io(error) => io_error_code(error),
+        crate::AioductError::BodyEncode { .. }
+        | crate::AioductError::BodyDecode { .. }
+        | crate::AioductError::BodyStream { .. } => ErrorCode::HttpProtocolError,
+        crate::AioductError::ChunkDownload(_) => {
+            ErrorCode::InternalError(Some("chunk_download".into()))
+        }
+        crate::AioductError::Internal { .. } => ErrorCode::InternalError(Some("internal".into())),
+        crate::AioductError::PoolLimit { .. } => ErrorCode::ConnectionLimitReached,
+        crate::AioductError::Io(error) => io_error_kind_code(error.kind()),
         crate::AioductError::EndpointDiscovery { kind, .. } => endpoint_discovery_error_code(*kind),
         #[cfg(any(
             all(feature = "dns", not(target_arch = "wasm32")),
@@ -140,16 +156,7 @@ fn map_aioduct_error_ref(error: &crate::AioductError) -> ErrorCode {
             all(test, not(target_arch = "wasm32"))
         ))]
         crate::AioductError::Dns(error) => dns_error_code(error),
-        crate::AioductError::Other(_) => ErrorCode::InternalError(Some("transport".into())),
-        crate::AioductError::Context { source, .. } => {
-            if let Some(error) = source.downcast_ref::<std::io::Error>() {
-                io_error_code(error)
-            } else if let Some(inner) = source.downcast_ref::<crate::AioductError>() {
-                map_aioduct_error_ref(inner)
-            } else {
-                ErrorCode::DestinationUnavailable
-            }
-        }
+        crate::AioductError::Context { source, .. } => map_aioduct_error_ref(source),
         _ => ErrorCode::InternalError(Some("transport".into())),
     }
 }
@@ -401,28 +408,9 @@ pub(crate) fn timeout_code_from_aioduct_error(error: &crate::AioductError) -> Op
         crate::AioductError::HttpProtocol(protocol) if protocol.is_timeout() => {
             Some(ErrorCode::ConnectionTimeout)
         }
-        crate::AioductError::Other(source) => timeout_code_from_error(source.as_ref()),
-        crate::AioductError::Context { source, .. } => timeout_code_from_error(source.as_ref()),
+        crate::AioductError::Context { source, .. } => timeout_code_from_aioduct_error(source),
         _ => None,
     }
-}
-
-fn timeout_code_from_error(error: &(dyn StdError + 'static)) -> Option<ErrorCode> {
-    let mut current = Some(error);
-    while let Some(error) = current {
-        if let Some(error) = error.downcast_ref::<crate::AioductError>()
-            && let Some(code) = timeout_code_from_aioduct_error(error)
-        {
-            return Some(code);
-        }
-        if let Some(error) = error.downcast_ref::<std::io::Error>()
-            && error.kind() == std::io::ErrorKind::TimedOut
-        {
-            return Some(ErrorCode::ConnectionTimeout);
-        }
-        current = error.source();
-    }
-    None
 }
 
 fn endpoint_discovery_error_code(kind: crate::EndpointDiscoveryErrorKind) -> ErrorCode {
@@ -488,10 +476,6 @@ fn dns_error_code(error: &crate::dns::DnsError) -> ErrorCode {
             info_code: None,
         },
     }
-}
-
-fn io_error_code(error: &std::io::Error) -> ErrorCode {
-    io_error_kind_code(error.kind())
 }
 
 fn io_error_kind_code(kind: std::io::ErrorKind) -> ErrorCode {

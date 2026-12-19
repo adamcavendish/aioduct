@@ -92,7 +92,7 @@ async fn supervised_h1_handoff<R: RuntimeCompletion, B: http_body::Body + 'stati
         assert_ne!(replacement.id, id);
         server.join().unwrap(); // The peer observed EOF with the ticket still alive.
         if let Some(stale) = retained {
-            assert!(matches!(stale.claim(), Err(AcquireError::Closed)));
+            assert!(matches!(stale.claim(), Err(AcquireRejection::Closed)));
         }
         drop(replacement);
         assert_eq!(charged(&pool), 0);

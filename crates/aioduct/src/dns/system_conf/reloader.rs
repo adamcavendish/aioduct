@@ -627,7 +627,7 @@ mod tests {
         // Transient reload errors keep prior snapshot and EndpointView intact.
         let err_loader = SequenceLoader::new(vec![
             updated(snapshot_with_ns("1.1.1.1:53")),
-            Err(AioductError::Io(std::io::Error::new(
+            Err(AioductError::Io(crate::error::IoError::new(
                 std::io::ErrorKind::PermissionDenied,
                 "transient read error",
             ))),

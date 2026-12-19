@@ -535,7 +535,9 @@ mod unit_tests {
                 self: Pin<&mut Self>,
                 _cx: &mut Context<'_>,
             ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-                Poll::Ready(Some(Err(AioductError::Other("test error".into()))))
+                Poll::Ready(Some(Err(AioductError::BodyStream {
+                    message: "test error".into(),
+                })))
             }
         }
 

@@ -7,7 +7,7 @@ use tokio::task::yield_now;
 use super::*;
 use crate::error::PoolLimitKind;
 use crate::pool::ActiveStreamPermit;
-use crate::pool::scheduler::{AcquireError, Balance, WaiterId};
+use crate::pool::scheduler::{AcquireRejection, Balance, WaiterId};
 use crate::response::ResponseBody;
 
 pub(super) fn scheduler(pool: &Pool) -> Scheduler<Connection> {
@@ -42,7 +42,7 @@ pub(super) fn poll_across_cutoff(
     request: &mut Acquire<Connection>,
     start: Instant,
     cutoff: Instant,
-) -> Poll<Result<Acquired<Connection>, AcquireError>> {
+) -> Poll<Result<Acquired<Connection>, AcquireRejection>> {
     let mut first = Some(start);
     request.poll_with_clock(&mut Context::from_waker(Waker::noop()), || {
         first.take().unwrap_or(cutoff)
@@ -444,7 +444,7 @@ async fn tokio_balanced_expired_claim_returns_cached_h1_to_the_pool() {
     let physical = scheduler(&pool);
     let mut request = balanced_ticket(&physical, &key, None);
     let result = poll_across_cutoff(&mut request, start, cutoff);
-    assert!(matches!(result, Poll::Ready(Err(AcquireError::Stale))));
+    assert!(matches!(result, Poll::Ready(Err(AcquireRejection::Stale))));
     assert_eq!(pool.snapshot().reusable_connections, 1);
     pool.publish_members(&key.origin, &[a]);
     assert_eq!(reused(&pool, &key).await.physical_id, original);
@@ -471,7 +471,7 @@ async fn tokio_balanced_claim_rechecks_expiry_after_reserving_a_stream() {
         drop(held);
 
         let result = poll_across_cutoff(&mut request, start, cutoff);
-        assert!(matches!(result, Poll::Ready(Err(AcquireError::Stale))));
+        assert!(matches!(result, Poll::Ready(Err(AcquireRejection::Stale))));
         assert_eq!(budget.inventory(), (0, true, true));
         assert_eq!(pool.snapshot().waiters, 0);
         pool.publish_members(&key.origin, &[a]);

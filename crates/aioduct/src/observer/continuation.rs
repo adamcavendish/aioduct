@@ -890,19 +890,8 @@ mod tests {
         assert_eq!(*observer.0.lock().unwrap(), vec![(1, phase)]);
     }
 
-    #[derive(Debug)]
-    struct Marker(Arc<()>);
-
-    impl std::fmt::Display for Marker {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("original source")
-        }
-    }
-
-    impl std::error::Error for Marker {}
-
     struct Recorder {
-        source: Arc<()>,
+        source_ptr: usize,
         errors: Arc<AtomicU64>,
     }
 
@@ -918,7 +907,7 @@ mod tests {
             (
                 Interest::REQUEST_FINISH,
                 Self {
-                    source: self.source.clone(),
+                    source_ptr: self.source_ptr,
                     errors: self.errors.clone(),
                 },
             )
@@ -930,19 +919,16 @@ mod tests {
             let RequestFinishReason::Failed { error } = event.reason else {
                 panic!("expected original error, got {:?}", event.reason);
             };
-            assert_original(error, &self.source);
+            assert_original(error, self.source_ptr);
             self.errors.fetch_add(1, Ordering::Relaxed);
         }
     }
 
-    fn assert_original(error: &AioductError, source: &Arc<()>) {
-        let AioductError::Other(error) = error else {
+    fn assert_original(error: &AioductError, source_ptr: usize) {
+        let AioductError::BodyStream { message } = error else {
             panic!("original Error variant was lost");
         };
-        assert!(Arc::ptr_eq(
-            &error.downcast_ref::<Marker>().unwrap().0,
-            source
-        ));
+        assert_eq!(message.as_ptr() as usize, source_ptr);
     }
 
     struct ErrorBody(Option<AioductError>);
@@ -961,17 +947,16 @@ mod tests {
         Recorder,
         crate::response::Response<crate::response::ResponseBody<M>>,
     ) {
-        let source = Arc::new(());
-        let body = M::box_send_body(ErrorBody(Some(AioductError::Other(Box::new(Marker(
-            source.clone(),
-        ))))));
+        let message = String::from("original source");
+        let source_ptr = message.as_ptr() as usize;
+        let body = M::box_send_body(ErrorBody(Some(AioductError::BodyStream { message })));
         let response = crate::response::Response::from_boxed(
             http::Response::new(body),
             "http://localhost/".parse().unwrap(),
         );
         (
             Recorder {
-                source,
+                source_ptr,
                 errors: Arc::new(AtomicU64::new(0)),
             },
             response,
@@ -1009,7 +994,7 @@ mod tests {
         handle.attach_to_response(&mut response, false);
         drop(handle);
         let error = poll_error(response.body_mut());
-        assert_original(&error, &recorder.source);
+        assert_original(&error, recorder.source_ptr);
         drop(response);
         assert_eq!(recorder.errors.load(Ordering::Relaxed), 1);
     }

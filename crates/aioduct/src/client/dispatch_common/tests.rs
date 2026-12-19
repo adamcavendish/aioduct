@@ -21,7 +21,7 @@ use hyper::rt::{Read, ReadBufCursor, Write};
 
 use crate::body::box_send_body;
 use crate::client::connect_protocol::ConnectProtocolMode;
-use crate::client::connection_lifecycle::{DispatchOutcome, PooledSendError};
+use crate::client::connection_lifecycle::{DispatchOutcome, PooledSendOutcome};
 use crate::client::direct::DirectRoute;
 use crate::client::dispatch_machine::{AdaptiveProxyPlan, ProxyPlan};
 use crate::client::proxy_connect::ProxyMode;
@@ -332,12 +332,12 @@ impl ScriptedResolver {
 impl Resolve for ScriptedResolver {
     fn resolve(&self, request: ResolveRequest) -> ResolvePlan {
         self.calls.fetch_add(1, Ordering::Relaxed);
-        let res = self
-            .result
-            .lock()
-            .unwrap()
-            .clone()
-            .map_err(|msg| AioductError::Io(io::Error::other(format!("dns: {msg}"))));
+        let res = self.result.lock().unwrap().clone().map_err(|msg| {
+            AioductError::Io(crate::IoError::new(
+                io::ErrorKind::Other,
+                format!("dns: {msg}"),
+            ))
+        });
         ResolvePlan::from_future(async move { res }).with_deadline(request.deadline)
     }
 }
@@ -1174,7 +1174,7 @@ fn finish_response_handles_keepalive_close_no_reuse_deferred_upload_and_upgrade_
                         None,
                     ),
                 )
-                .map_err(PooledSendError::into_error)
+                .map_err(PooledSendOutcome::into_error)
                 .unwrap();
             let fin2 =
                 rt.block_on(engine.finish_response(key.clone(), reused, resp2, &Method::GET, true));
@@ -1207,7 +1207,7 @@ fn finish_response_handles_keepalive_close_no_reuse_deferred_upload_and_upgrade_
                         None,
                     ),
                 )
-                .map_err(PooledSendError::into_error)
+                .map_err(PooledSendOutcome::into_error)
                 .unwrap();
             let fin3 = rt.block_on(engine.finish_response(
                 key.clone(),
@@ -1296,7 +1296,7 @@ fn pooled_send_clears_first_byte_on_failed_error_while_fresh_send_preserves_it_i
             ScriptedConnector::new([]),
         ));
 
-        // Pooled send: EOF after request write -> PooledSendError::Failed -> clears FirstByte.
+        // Pooled send: EOF after request write -> PooledSendOutcome::Failed -> clears FirstByte.
         let mut pooled_conn = rt
             .block_on(engine.connect_h1_with_observation(
                 wrap_stream(ScriptedHttpStream::new([ReadStep::WaitForWritten(
@@ -1317,9 +1317,9 @@ fn pooled_send_clears_first_byte_on_failed_error_while_fresh_send_preserves_it_i
             ),
         );
         assert!(
-            matches!(pooled_res, Err(PooledSendError::Failed(_))),
-            "expected PooledSendError::Failed, got {:?}",
-            pooled_res.err().map(PooledSendError::into_error)
+            matches!(pooled_res, Err(PooledSendOutcome::Failed(_))),
+            "expected PooledSendOutcome::Failed, got {:?}",
+            pooled_res.err().map(PooledSendOutcome::into_error)
         );
         assert!(
             pooled_fb.deadline().is_none(),
@@ -1354,7 +1354,7 @@ fn pooled_send_clears_first_byte_on_failed_error_while_fresh_send_preserves_it_i
             "fresh send must leave FirstByte intact for H2Recovery::claim"
         );
 
-        // Pooled send: closed sender before submit -> PooledSendError::Recovered -> preserves FirstByte.
+        // Pooled send: closed sender before submit -> PooledSendOutcome::Recovered -> preserves FirstByte.
         let group = TaskGroup::default();
         let mut recovered_conn = rt
             .block_on(engine.connect_h1_with_observation(
@@ -1377,7 +1377,7 @@ fn pooled_send_clears_first_byte_on_failed_error_while_fresh_send_preserves_it_i
         );
         assert!(matches!(
             recovered_res,
-            Err(PooledSendError::Recovered { .. })
+            Err(PooledSendOutcome::Recovered { .. })
         ));
         assert!(
             recovered_fb.deadline().is_some(),
@@ -1460,7 +1460,7 @@ fn send_on_connection_enforces_write_timeout_on_stalled_upload_in_both_modes() {
         }
         assert_eq!(rt.pending_timers(), 0);
 
-        // 2. Pooled send enforces WriteTimeout as PooledSendError::Failed and clears FirstByte.
+        // 2. Pooled send enforces WriteTimeout as PooledSendOutcome::Failed and clears FirstByte.
         let mut pooled_conn = make_stalled_h2();
         let pooled_fb = FirstByte::for_runtime::<R>(Duration::from_millis(50));
         {
@@ -1482,10 +1482,10 @@ fn send_on_connection_enforces_write_timeout_on_stalled_upload_in_both_modes() {
             assert!(rt.poll_until_stalled(fut.as_mut()).is_pending());
             assert!(pooled_fb.has_active());
             rt.advance(Duration::from_millis(1));
-            let Poll::Ready(Err(PooledSendError::Failed(err))) =
+            let Poll::Ready(Err(PooledSendOutcome::Failed(err))) =
                 rt.poll_until_stalled(fut.as_mut())
             else {
-                panic!("expected PooledSendError::Failed(WriteTimeout)");
+                panic!("expected PooledSendOutcome::Failed(WriteTimeout)");
             };
             assert!(matches!(err, AioductError::WriteTimeout), "got {err:?}");
         }
@@ -1779,7 +1779,7 @@ fn dispatch_pooled_connection_handles_response_continue_rebuild_retry_and_recove
             );
         }
 
-        // 5e. Closed H1 pooled sender before submit -> PooledSendError::Recovered ->
+        // 5e. Closed H1 pooled sender before submit -> PooledSendOutcome::Recovered ->
         // PooledDispatchStep::ContinueFresh without rebuild (one-shot POST, zero retry events).
         {
             let observer = RecordingObserver::new();
@@ -2312,7 +2312,8 @@ fn establish_direct_or_proxy_tcp_handles_force_addr_preresolved_and_dns_observat
                         direct: &direct,
                         proxy_plan: None,
                         force_addr: None,
-                        pre_resolved_addrs: Some(Err(AioductError::Io(io::Error::other(
+                        pre_resolved_addrs: Some(Err(AioductError::Io(crate::IoError::new(
+                            io::ErrorKind::Other,
                             "dns: pre-dns boom",
                         )))),
                         connection_deadline: deadline,
@@ -3194,7 +3195,7 @@ fn dispatch_common_cancellation_and_local_handoff_error_cleanup_in_both_modes() 
                     None,
                 ),
             );
-            assert!(matches!(first_err, Err(PooledSendError::Failed(_))));
+            assert!(matches!(first_err, Err(PooledSendOutcome::Failed(_))));
             assert_eq!(pooled_conn.local_h1_handoff.is_some(), expect_local_handoff);
             if let Some(handoff) = &pooled_conn.local_h1_handoff {
                 assert!(handoff.is_idle(), "Failed send must reset handoff to Idle");
@@ -3208,7 +3209,10 @@ fn dispatch_common_cancellation_and_local_handoff_error_cleanup_in_both_modes() 
                     None,
                 ),
             );
-            assert!(matches!(second_err, Err(PooledSendError::Recovered { .. })));
+            assert!(matches!(
+                second_err,
+                Err(PooledSendOutcome::Recovered { .. })
+            ));
             if let Some(handoff) = &pooled_conn.local_h1_handoff {
                 assert!(
                     handoff.is_idle(),

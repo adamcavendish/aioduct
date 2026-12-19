@@ -473,8 +473,20 @@ async fn json_invalid() {
     ));
     let inner = http::Response::builder().body(body).unwrap();
     let resp = Response::new(inner, "http://example.com".parse().unwrap());
-    let result: Result<serde_json::Value, _> = resp.json().await;
-    assert!(result.is_err());
+    let err = resp.json::<serde_json::Value>().await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            crate::AioductError::BodyDecode {
+                kind: crate::BodyDecodeKind::Json {
+                    category: crate::JsonErrorCategory::Syntax,
+                    ..
+                },
+                ..
+            }
+        ),
+        "expected BodyDecode(Json/Syntax), got {err:?}"
+    );
 }
 
 #[cfg(feature = "json")]
@@ -532,7 +544,16 @@ async fn text_non_utf8() {
     let resp = Response::new(inner, "http://example.com".parse().unwrap());
     let result = resp.text().await;
     #[cfg(not(feature = "charset"))]
-    assert!(result.is_err());
+    assert!(matches!(
+        result,
+        Err(crate::AioductError::BodyDecode {
+            kind: crate::BodyDecodeKind::Utf8 {
+                valid_up_to: 0,
+                error_len: Some(1),
+            },
+            ..
+        })
+    ));
     #[cfg(feature = "charset")]
     assert!(result.is_ok());
 }

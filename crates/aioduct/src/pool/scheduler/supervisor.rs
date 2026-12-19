@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use futures_channel::oneshot;
 
-use super::{AcquireError, Candidate, Completion, Lease};
+use super::{AcquireRejection, Candidate, Completion, Lease};
 #[cfg(feature = "compio")]
 use crate::runtime::RuntimeLocal;
 #[cfg(any(feature = "tokio", feature = "smol"))]
@@ -43,12 +43,12 @@ pub(super) struct Ready<T, D> {
 }
 
 impl<T, D: FnOnce(T, Completion<T>)> Ready<T, D> {
-    pub(super) fn claim(self) -> Result<Lease<T>, AcquireError> {
+    pub(super) fn claim(self) -> Result<Lease<T>, AcquireRejection> {
         let result = self
             .offer
             .upgrade()
             .and_then(|offer| offer.lock().unwrap_or_else(|e| e.into_inner()).take())
-            .ok_or(AcquireError::Closed)?;
+            .ok_or(AcquireRejection::Closed)?;
         // The scheduler serializes lease establishment against retirement.
         // The candidate stays charged while either side disposes a lost race.
         let lease = result
@@ -281,7 +281,7 @@ mod tests {
             let stale = retained
                 .unwrap_or_else(|| receive.try_recv().unwrap().unwrap())
                 .unwrap();
-            assert!(matches!(stale.claim(), Err(AcquireError::Closed)));
+            assert!(matches!(stale.claim(), Err(AcquireRejection::Closed)));
             assert_eq!(charged(&pool), 1);
             assert!(!replacement.completion().group.is_closing());
         }
@@ -389,7 +389,7 @@ mod tests {
         let mut replacement = pool.acquire(key(), None);
         assert!(matches!(
             Pin::new(&mut replacement).poll(&mut Context::from_waker(Waker::noop())),
-            Poll::Ready(Err(super::super::AcquireError::Capacity))
+            Poll::Ready(Err(super::super::AcquireRejection::Capacity))
         ));
         let drops = Arc::new(AtomicUsize::new(0));
         assert!(send.send(Ok(Probe::new(drops.clone()))).is_ok());

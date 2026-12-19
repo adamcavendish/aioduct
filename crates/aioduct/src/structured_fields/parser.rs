@@ -2,7 +2,7 @@ use base64::Engine as _;
 use base64::alphabet::STANDARD;
 use base64::engine::{GeneralPurpose, GeneralPurposeConfig};
 
-use super::StructuredFieldError;
+use super::StructuredFieldRejection;
 use super::ast::{
     BareItem, Dictionary, InnerList, Item, ItemOrInnerList, List, Parameters, StructuredFieldType,
     StructuredFieldValue, serialize_decimal, serialize_dictionary_member, serialize_integer,
@@ -48,7 +48,7 @@ struct Number {
 pub(crate) fn parse_field_value(
     input: &str,
     field_type: StructuredFieldType,
-) -> Result<StructuredFieldValue, StructuredFieldError> {
+) -> Result<StructuredFieldValue, StructuredFieldRejection> {
     match field_type {
         StructuredFieldType::Dictionary => {
             parse_dictionary_field(input).map(StructuredFieldValue::Dictionary)
@@ -58,25 +58,25 @@ pub(crate) fn parse_field_value(
     }
 }
 
-pub(crate) fn parse_dictionary_field(input: &str) -> Result<Dictionary, StructuredFieldError> {
+pub(crate) fn parse_dictionary_field(input: &str) -> Result<Dictionary, StructuredFieldRejection> {
     if !input.is_ascii() {
-        return Err(StructuredFieldError::Parse);
+        return Err(StructuredFieldRejection::Parse);
     }
 
     Parser::new(input).parse_complete(|parser| parser.parse_dictionary_field())
 }
 
-pub(crate) fn parse_list_field(input: &str) -> Result<List, StructuredFieldError> {
+pub(crate) fn parse_list_field(input: &str) -> Result<List, StructuredFieldRejection> {
     if !input.is_ascii() {
-        return Err(StructuredFieldError::Parse);
+        return Err(StructuredFieldRejection::Parse);
     }
 
     Parser::new(input).parse_complete(|parser| parser.parse_list_field())
 }
 
-pub(crate) fn parse_item_field(input: &str) -> Result<Item, StructuredFieldError> {
+pub(crate) fn parse_item_field(input: &str) -> Result<Item, StructuredFieldRejection> {
     if !input.is_ascii() {
-        return Err(StructuredFieldError::Parse);
+        return Err(StructuredFieldRejection::Parse);
     }
 
     Parser::new(input).parse_complete(|parser| parser.parse_item())
@@ -86,9 +86,9 @@ pub(crate) fn parse_item_field(input: &str) -> Result<Item, StructuredFieldError
 pub(crate) fn dictionary_member(
     input: &str,
     key: &str,
-) -> Result<Option<String>, StructuredFieldError> {
+) -> Result<Option<String>, StructuredFieldRejection> {
     if !input.is_ascii() {
-        return Err(StructuredFieldError::Parse);
+        return Err(StructuredFieldRejection::Parse);
     }
 
     let mut parser = Parser::new(input);
@@ -96,22 +96,22 @@ pub(crate) fn dictionary_member(
     let member = parser.parse_dictionary(key)?;
     parser.discard_sp();
     if !parser.is_empty() {
-        return Err(StructuredFieldError::Parse);
+        return Err(StructuredFieldRejection::Parse);
     }
     Ok(member)
 }
 
 #[cfg(test)]
-pub(crate) fn field_value(input: &str) -> Result<String, StructuredFieldError> {
+pub(crate) fn field_value(input: &str) -> Result<String, StructuredFieldRejection> {
     parse_field_value(input, StructuredFieldType::Dictionary)
         .or_else(|_| parse_field_value(input, StructuredFieldType::List))
         .or_else(|_| parse_field_value(input, StructuredFieldType::Item))
         .map(|value| value.serialize())
 }
 
-pub(crate) fn dictionary(input: &str) -> Result<Vec<(String, String)>, StructuredFieldError> {
+pub(crate) fn dictionary(input: &str) -> Result<Vec<(String, String)>, StructuredFieldRejection> {
     if !input.is_ascii() {
-        return Err(StructuredFieldError::Parse);
+        return Err(StructuredFieldRejection::Parse);
     }
 
     Parser::new(input)
@@ -152,7 +152,7 @@ impl<'a> Parser<'a> {
     fn parse_dictionary(
         &mut self,
         target_key: &str,
-    ) -> Result<Option<String>, StructuredFieldError> {
+    ) -> Result<Option<String>, StructuredFieldRejection> {
         let mut selected = None;
         for (key, member) in self.parse_dictionary_entries()? {
             if key == target_key {
@@ -171,7 +171,7 @@ impl<'a> Parser<'a> {
     //#
     //# 5.   Otherwise, append key this_key with value member to
     //#      dictionary.
-    fn parse_dictionary_field(&mut self) -> Result<Dictionary, StructuredFieldError> {
+    fn parse_dictionary_field(&mut self) -> Result<Dictionary, StructuredFieldRejection> {
         let mut entries = Vec::<(String, ItemOrInnerList)>::new();
         for (key, member) in self.parse_dictionary_entries()? {
             replace_or_append(&mut entries, key, member);
@@ -181,7 +181,7 @@ impl<'a> Parser<'a> {
 
     fn parse_dictionary_entries(
         &mut self,
-    ) -> Result<Vec<(String, ItemOrInnerList)>, StructuredFieldError> {
+    ) -> Result<Vec<(String, ItemOrInnerList)>, StructuredFieldRejection> {
         let mut members = Vec::<(String, ItemOrInnerList)>::new();
         while !self.is_empty() {
             let key = self.parse_key()?;
@@ -202,11 +202,11 @@ impl<'a> Parser<'a> {
                 return Ok(members);
             }
             if !self.consume_if(b',') {
-                return Err(StructuredFieldError::Parse);
+                return Err(StructuredFieldRejection::Parse);
             }
             self.discard_ows();
             if self.is_empty() {
-                return Err(StructuredFieldError::Parse);
+                return Err(StructuredFieldRejection::Parse);
             }
         }
         Ok(members)
@@ -214,7 +214,7 @@ impl<'a> Parser<'a> {
 
     //= references/rfc/rfc9651.txt#section-3.1
     //# Parsers MUST support Lists containing at least 1024 members.
-    fn parse_list_field(&mut self) -> Result<List, StructuredFieldError> {
+    fn parse_list_field(&mut self) -> Result<List, StructuredFieldRejection> {
         let mut members = Vec::new();
         while !self.is_empty() {
             members.push(self.parse_item_or_inner_list()?);
@@ -223,17 +223,17 @@ impl<'a> Parser<'a> {
                 return Ok(List { members });
             }
             if !self.consume_if(b',') {
-                return Err(StructuredFieldError::Parse);
+                return Err(StructuredFieldRejection::Parse);
             }
             self.discard_ows();
             if self.is_empty() {
-                return Err(StructuredFieldError::Parse);
+                return Err(StructuredFieldRejection::Parse);
             }
         }
         Ok(List { members })
     }
 
-    fn parse_item_or_inner_list(&mut self) -> Result<ItemOrInnerList, StructuredFieldError> {
+    fn parse_item_or_inner_list(&mut self) -> Result<ItemOrInnerList, StructuredFieldRejection> {
         if self.peek() == Some(b'(') {
             self.parse_inner_list().map(ItemOrInnerList::InnerList)
         } else {
@@ -243,9 +243,9 @@ impl<'a> Parser<'a> {
 
     //= references/rfc/rfc9651.txt#section-3.1.1
     //# Parsers MUST support Inner Lists containing at least 256 members.
-    fn parse_inner_list(&mut self) -> Result<InnerList, StructuredFieldError> {
+    fn parse_inner_list(&mut self) -> Result<InnerList, StructuredFieldRejection> {
         if !self.consume_if(b'(') {
-            return Err(StructuredFieldError::Parse);
+            return Err(StructuredFieldRejection::Parse);
         }
 
         let mut items = Vec::new();
@@ -260,15 +260,15 @@ impl<'a> Parser<'a> {
                 Some(_) => {
                     items.push(self.parse_item()?);
                     if !matches!(self.peek(), Some(b' ' | b')')) {
-                        return Err(StructuredFieldError::Parse);
+                        return Err(StructuredFieldRejection::Parse);
                     }
                 }
-                None => return Err(StructuredFieldError::Parse),
+                None => return Err(StructuredFieldRejection::Parse),
             }
         }
     }
 
-    fn parse_item(&mut self) -> Result<Item, StructuredFieldError> {
+    fn parse_item(&mut self) -> Result<Item, StructuredFieldRejection> {
         let bare_item = self.parse_bare_item()?;
         let parameters = self.parse_parameters()?;
         Ok(Item {
@@ -287,7 +287,7 @@ impl<'a> Parser<'a> {
     //#
     //# 8.  Otherwise, append key param_key with value param_value to
     //#     parameters.
-    fn parse_parameters(&mut self) -> Result<Parameters, StructuredFieldError> {
+    fn parse_parameters(&mut self) -> Result<Parameters, StructuredFieldRejection> {
         let mut entries = Vec::<(String, BareItem)>::new();
         while self.consume_if(b';') {
             self.discard_sp();
@@ -304,7 +304,7 @@ impl<'a> Parser<'a> {
         Ok(Parameters { entries })
     }
 
-    fn parse_bare_item(&mut self) -> Result<BareItem, StructuredFieldError> {
+    fn parse_bare_item(&mut self) -> Result<BareItem, StructuredFieldRejection> {
         match self.peek() {
             Some(b'-' | b'0'..=b'9') => self.parse_number().map(|number| number.bare_item),
             Some(b'"') => self.parse_string(),
@@ -313,15 +313,15 @@ impl<'a> Parser<'a> {
             Some(b'?') => self.parse_boolean(),
             Some(b'@') => self.parse_date(),
             Some(b'%') => self.parse_display_string(),
-            _ => Err(StructuredFieldError::Parse),
+            _ => Err(StructuredFieldRejection::Parse),
         }
     }
 
-    fn parse_number(&mut self) -> Result<Number, StructuredFieldError> {
+    fn parse_number(&mut self) -> Result<Number, StructuredFieldRejection> {
         let negative = self.consume_if(b'-');
         let integer_start = self.pos;
         if !self.peek().is_some_and(|b| b.is_ascii_digit()) {
-            return Err(StructuredFieldError::Parse);
+            return Err(StructuredFieldRejection::Parse);
         }
         while self.peek().is_some_and(|b| b.is_ascii_digit()) {
             self.consume();
@@ -334,7 +334,7 @@ impl<'a> Parser<'a> {
             //# integer component has at most 12 digits; the fractional component has
             //# at most three digits.
             if integer_digits.len() > 12 {
-                return Err(StructuredFieldError::Parse);
+                return Err(StructuredFieldRejection::Parse);
             }
 
             let fraction_start = self.pos;
@@ -343,7 +343,7 @@ impl<'a> Parser<'a> {
             }
             let fraction_digits = &self.input[fraction_start..self.pos];
             if fraction_digits.is_empty() || fraction_digits.len() > 3 {
-                return Err(StructuredFieldError::Parse);
+                return Err(StructuredFieldRejection::Parse);
             }
 
             Ok(Number {
@@ -360,7 +360,7 @@ impl<'a> Parser<'a> {
             //# inclusive (i.e., up to fifteen digits, signed), for IEEE 754
             //# compatibility [IEEE754].
             if integer_digits.len() > 15 {
-                return Err(StructuredFieldError::Parse);
+                return Err(StructuredFieldRejection::Parse);
             }
 
             Ok(Number {
@@ -377,28 +377,28 @@ impl<'a> Parser<'a> {
     //= references/rfc/rfc9651.txt#section-3.3.3
     //# Parsers MUST support Strings (after any decoding) with at least 1024
     //# characters.
-    fn parse_string(&mut self) -> Result<BareItem, StructuredFieldError> {
+    fn parse_string(&mut self) -> Result<BareItem, StructuredFieldRejection> {
         if !self.consume_if(b'"') {
-            return Err(StructuredFieldError::Parse);
+            return Err(StructuredFieldRejection::Parse);
         }
 
         let mut out = String::new();
         loop {
             let Some(byte) = self.consume() else {
-                return Err(StructuredFieldError::Parse);
+                return Err(StructuredFieldRejection::Parse);
             };
             match byte {
                 b'\\' => {
                     let Some(next) = self.consume() else {
-                        return Err(StructuredFieldError::Parse);
+                        return Err(StructuredFieldRejection::Parse);
                     };
                     if !matches!(next, b'"' | b'\\') {
-                        return Err(StructuredFieldError::Parse);
+                        return Err(StructuredFieldRejection::Parse);
                     }
                     out.push(next as char);
                 }
                 b'"' => return Ok(BareItem::String(out)),
-                0x00..=0x1f | 0x7f..=0xff => return Err(StructuredFieldError::Parse),
+                0x00..=0x1f | 0x7f..=0xff => return Err(StructuredFieldRejection::Parse),
                 _ => out.push(byte as char),
             }
         }
@@ -406,12 +406,12 @@ impl<'a> Parser<'a> {
 
     //= references/rfc/rfc9651.txt#section-3.3.4
     //# Parsers MUST support Tokens with at least 512 characters.
-    fn parse_token(&mut self) -> Result<BareItem, StructuredFieldError> {
+    fn parse_token(&mut self) -> Result<BareItem, StructuredFieldRejection> {
         if !self
             .peek()
             .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'*')
         {
-            return Err(StructuredFieldError::Parse);
+            return Err(StructuredFieldRejection::Parse);
         }
 
         let start = self.pos;
@@ -430,16 +430,16 @@ impl<'a> Parser<'a> {
     //= references/rfc/rfc9651.txt#section-3.3.5
     //# Parsers MUST support Byte Sequences with at least 16384 octets after
     //# decoding.
-    fn parse_byte_sequence(&mut self) -> Result<BareItem, StructuredFieldError> {
+    fn parse_byte_sequence(&mut self) -> Result<BareItem, StructuredFieldRejection> {
         if !self.consume_if(b':') {
-            return Err(StructuredFieldError::Parse);
+            return Err(StructuredFieldRejection::Parse);
         }
         let start = self.pos;
         while !matches!(self.peek(), Some(b':') | None) {
             self.consume();
         }
         if !self.consume_if(b':') {
-            return Err(StructuredFieldError::Parse);
+            return Err(StructuredFieldRejection::Parse);
         }
 
         let content = &self.input[start..self.pos - 1];
@@ -448,7 +448,7 @@ impl<'a> Parser<'a> {
         //# and 3.3 of [RFC4648]; therefore, parsers MUST fail on characters
         //# outside the base64 alphabet and on line feeds in encoded data.
         if content.iter().any(|byte| !is_base64_char(*byte)) {
-            return Err(StructuredFieldError::Parse);
+            return Err(StructuredFieldRejection::Parse);
         }
 
         //= references/rfc/rfc9651.txt#section-4.2.7
@@ -467,18 +467,18 @@ impl<'a> Parser<'a> {
         //# they cannot be configured to do so.
         let decoded = BYTE_SEQUENCE_BASE64_DECODER
             .decode(padded.as_bytes())
-            .map_err(|_| StructuredFieldError::Parse)?;
+            .map_err(|_| StructuredFieldRejection::Parse)?;
         Ok(BareItem::ByteSequence(decoded))
     }
 
-    fn parse_boolean(&mut self) -> Result<BareItem, StructuredFieldError> {
+    fn parse_boolean(&mut self) -> Result<BareItem, StructuredFieldRejection> {
         if !self.consume_if(b'?') {
-            return Err(StructuredFieldError::Parse);
+            return Err(StructuredFieldRejection::Parse);
         }
         match self.consume() {
             Some(b'1') => Ok(BareItem::Boolean(true)),
             Some(b'0') => Ok(BareItem::Boolean(false)),
-            _ => Err(StructuredFieldError::Parse),
+            _ => Err(StructuredFieldRejection::Parse),
         }
     }
 
@@ -486,17 +486,17 @@ impl<'a> Parser<'a> {
     //# Parsers MUST support Dates whose values include all days in years 1
     //# to 9999 (i.e., -62,135,596,800 to 253,402,214,400 delta seconds from
     //# 1970-01-01T00:00:00Z).
-    fn parse_date(&mut self) -> Result<BareItem, StructuredFieldError> {
+    fn parse_date(&mut self) -> Result<BareItem, StructuredFieldRejection> {
         if !self.consume_if(b'@') {
-            return Err(StructuredFieldError::Parse);
+            return Err(StructuredFieldRejection::Parse);
         }
         let number = self.parse_number()?;
         if number.is_decimal {
-            return Err(StructuredFieldError::Parse);
+            return Err(StructuredFieldRejection::Parse);
         }
         match number.bare_item {
             BareItem::Integer(value) => Ok(BareItem::Date(format!("@{value}"))),
-            _ => Err(StructuredFieldError::Parse),
+            _ => Err(StructuredFieldRejection::Parse),
         }
     }
 
@@ -523,30 +523,30 @@ impl<'a> Parser<'a> {
     //#         decoding fails.
     //#
     //#     2.  Return unicode_sequence.
-    fn parse_display_string(&mut self) -> Result<BareItem, StructuredFieldError> {
+    fn parse_display_string(&mut self) -> Result<BareItem, StructuredFieldRejection> {
         if !self.consume_if(b'%') || !self.consume_if(b'"') {
-            return Err(StructuredFieldError::Parse);
+            return Err(StructuredFieldRejection::Parse);
         }
 
         let mut bytes = Vec::new();
         loop {
             let Some(byte) = self.consume() else {
-                return Err(StructuredFieldError::Parse);
+                return Err(StructuredFieldRejection::Parse);
             };
             if matches!(byte, 0x00..=0x1f | 0x7f..=0xff) {
-                return Err(StructuredFieldError::Parse);
+                return Err(StructuredFieldRejection::Parse);
             }
             match byte {
                 b'%' => {
-                    let high = self.consume().ok_or(StructuredFieldError::Parse)?;
-                    let low = self.consume().ok_or(StructuredFieldError::Parse)?;
-                    let high = lowercase_hex_value(high).ok_or(StructuredFieldError::Parse)?;
-                    let low = lowercase_hex_value(low).ok_or(StructuredFieldError::Parse)?;
+                    let high = self.consume().ok_or(StructuredFieldRejection::Parse)?;
+                    let low = self.consume().ok_or(StructuredFieldRejection::Parse)?;
+                    let high = lowercase_hex_value(high).ok_or(StructuredFieldRejection::Parse)?;
+                    let low = lowercase_hex_value(low).ok_or(StructuredFieldRejection::Parse)?;
                     bytes.push((high << 4) | low);
                 }
                 b'"' => {
                     let value =
-                        std::str::from_utf8(&bytes).map_err(|_| StructuredFieldError::Parse)?;
+                        std::str::from_utf8(&bytes).map_err(|_| StructuredFieldRejection::Parse)?;
                     return Ok(BareItem::DisplayString(value.to_owned()));
                 }
                 _ => bytes.push(byte),
@@ -554,12 +554,12 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_key(&mut self) -> Result<String, StructuredFieldError> {
+    fn parse_key(&mut self) -> Result<String, StructuredFieldRejection> {
         if !self
             .peek()
             .is_some_and(|byte| byte.is_ascii_lowercase() || byte == b'*')
         {
-            return Err(StructuredFieldError::Parse);
+            return Err(StructuredFieldRejection::Parse);
         }
 
         let start = self.pos;
@@ -605,13 +605,13 @@ impl<'a> Parser<'a> {
 
     fn parse_complete<T>(
         mut self,
-        parse: impl FnOnce(&mut Self) -> Result<T, StructuredFieldError>,
-    ) -> Result<T, StructuredFieldError> {
+        parse: impl FnOnce(&mut Self) -> Result<T, StructuredFieldRejection>,
+    ) -> Result<T, StructuredFieldRejection> {
         self.discard_sp();
         let value = parse(&mut self)?;
         self.discard_sp();
         if !self.is_empty() {
-            return Err(StructuredFieldError::Parse);
+            return Err(StructuredFieldRejection::Parse);
         }
         Ok(value)
     }

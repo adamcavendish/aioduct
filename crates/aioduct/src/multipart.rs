@@ -739,9 +739,9 @@ pub(crate) mod fuzz_harness {
                 Poll::Ready(Some(Err(err))) => return Err(err),
                 Poll::Ready(None) => return Ok(out.freeze()),
                 Poll::Pending => {
-                    return Err(AioductError::Other(
-                        "unexpected Pending in synchronous multipart fuzz harness".into(),
-                    ));
+                    return Err(AioductError::Internal {
+                        message: "unexpected Pending in synchronous multipart fuzz harness",
+                    });
                 }
             }
         }
@@ -1715,9 +1715,9 @@ mod streaming_tests {
                 self: Pin<&mut Self>,
                 _cx: &mut Context<'_>,
             ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
-                Poll::Ready(Some(Err(crate::error::AioductError::Other(
-                    "test error".into(),
-                ))))
+                Poll::Ready(Some(Err(crate::error::AioductError::BodyStream {
+                    message: "test error".into(),
+                })))
             }
         }
 

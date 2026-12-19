@@ -4,7 +4,7 @@ Implementation and review reference for `aioduct`'s value-typed error model.
 Normative workspace rules live in the
 [Rust coding standards](../contributing/rust-coding-standards.md); this document
 maps where each failure lives, how foreign errors convert at crate boundaries,
-which legacy shapes are being retired, and what reviewers must verify.
+and what reviewers must verify.
 
 ## Placement decision table
 
@@ -15,9 +15,9 @@ Choose the representation from the role of the failure:
 | General or small domain failure (1–4 variants) | Direct variant on `AioductError` (e.g., `Timeout`, `Status`, `DecodedSizeExceeded`, `Io(IoError)`) | Variant on `AioductError` | Via `AioductError` |
 | Self-contained domain/RFC subsystem (5+ structured variants) | Public `#[non_exhaustive]` payload-only sub-enum on `AioductError` + accessor (internal helpers within that subsystem may return `Result<T, <Subsystem>Error>`) | `pub enum <Subsystem>Error` | Yes (`thiserror::Error`) |
 | Module-private scheduling, replay, retry, or backpressure control flow | Module-private enum/struct pairing `AioductError` with control metadata (returned `Box<Request<B>>`, retry disposition, eviction action) | `*Outcome`, `*Disposition`, `*Rejection` | No |
-| External trait requiring `std::error::Error` (`h3::quic::StreamErrorIncoming::Unknown`, `std::io::Write` in decompression) | Minimal file-private adapter marker, converted to structured `AioductError` before crossing the file boundary | File-private adapter type | Yes (file-local only) |
+| External trait requiring `std::error::Error` (`h3::quic::StreamErrorIncoming::Unknown`, `std::io::Write` in decompression) | Minimal file- or module-private adapter marker, converted to structured `AioductError` before leaving that subsystem | File-/module-private adapter type | Yes (`thiserror::Error`, subsystem-local only) |
 
-## Target public sub-enum map
+## Public sub-enum map
 
 Public sub-enums stay strictly payload-only (`pub fn` returns
 `Result<T, AioductError>`) and follow the value-typed contract defined in the
@@ -30,22 +30,27 @@ Public sub-enums stay strictly payload-only (`pub fn` returns
 | `TlsError` | TLS handshakes, verification, ALPN, WASI TLS failures, and strict PEM CA-bundle parsing | `tls()` | Portable value enum (native `rustls` + `wasi-p2`) |
 | `ProxyError` | HTTP `CONNECT`, SOCKS4/4a, SOCKS5 auth/protocol/target rejections, routing, and chains | `proxy()` | Portable value enum (portable config + native handshakes) |
 | `HttpProtocolError` | HTTP/1.1, HTTP/2, HTTP/3 framing, stream resets, `GOAWAY`, incomplete messages, QUIC transport | `http_protocol()` | Portable value enum (decoupled from `hyper`/`h2`/`h3`/`quinn`) |
+| `ChunkDownloadError` | Parallel ranged downloads, RFC 9110 §14.4/§15.3.7 `Content-Range`, validators, worker coordination, and `ChunkSink` | `chunk_download()` | Portable value enum |
 | `WasiHostError` | Wasmtime WASI HTTP host setup, origin, header, body-limit, and trailer policy | `wasi_host()` | `wasmtime` on native targets |
+| `WasiError` | WASI Preview 2 guest-side HTTP error codes, request option configuration, and resource handles | `wasi()` | `wasi-p2` feature |
 
 Small value carriers without a large variant tree (`IoError { kind, os_code, message }`,
+`BodyEncodeKind`, `BodyDecodeKind`, `JsonErrorCategory`, `DecompressEncoding`,
 `PoolLimitKind`, `EndpointDiscoveryErrorKind`, `NoEndpointsReason`) live
 directly as payloads on `AioductError` variants.
 
 Fallible user-supplied extension boundaries map foreign failures into explicit
 domain variants rather than an opaque catch-all: `http_body::Body` stream
-errors map to an explicit body variant (preserving `AioductError` intact when
+errors map to `AioductError::BodyStream` (preserving `AioductError` intact when
 the body already returns it), and low-level `io::Result` extension traits
 (`ConnectorSend`, `ConnectorLocal`, `TlsConnect`, `SocketConfig`,
 `H3UdpSocketFactory`, plus `tower_layer::Layer` on `ConnectorService`) extract
 through the `std::io::Error` boundary rule below. Traits that already return
 `AioductError` (`Resolve`, `RuntimeCompletion`, `BlockingRuntime`,
-`MessageSignature*Signer`/`Verifier`) or are infallible (`CacheStore`,
-`CredentialResolver`) require no foreign-error adapter.
+`ChunkSink`, `ChunkEngineProvider`, `MessageSignature*Signer`/`Verifier`) or
+are infallible (`CacheStore`, `CredentialResolver`) require no foreign-error
+adapter; custom `ChunkSink` implementors returning non-I/O destination failures
+can construct `ChunkDownloadError::Sink` (converted via `From`).
 
 ## Foreign-error boundary extraction
 
@@ -54,29 +59,15 @@ retry, pool, observer, and WASI classifiers match structured fields directly:
 
 | Foreign source | Signals extracted at boundary | Target destination |
 | --- | --- | --- |
-| `std::io::Error` | Inspect `io::Error::get_ref()` first: route wrapped `rustls::Error` to `TlsError` and wrapped decompression size limit to `DecodedSizeExceeded`; otherwise extract `kind: io::ErrorKind`, `os_code: raw_os_error()`, and `message` | `AioductError::Io(IoError)` (or routed `Tls` / `DecodedSizeExceeded`) |
-| `http::Error` | Map directly to header, URI, status, or method validation variants | `AioductError::InvalidHeader` / `InvalidUrl` / request variant |
+| `std::io::Error` | Inspect `io::Error::get_ref()` first: route wrapped `rustls::Error` to `TlsError`, wrapped QUIC driver protocol errors to `HttpProtocolError::QuicDriver`, and wrapped decompression size limits to `DecodedSizeExceeded`; otherwise extract `kind: io::ErrorKind`, `os_code: raw_os_error()`, and `message` | `AioductError::Io(IoError)` (or routed `Tls` / `HttpProtocol` / `DecodedSizeExceeded`) |
+| `http::Error` | Inspect the wrapped `http` error type (`InvalidHeaderName`, `InvalidHeaderValue`, `MaxSizeReached`, `InvalidUri`, `InvalidUriParts`, `InvalidMethod`, `InvalidStatusCode`) with structured `Protocol` fallback | `AioductError::InvalidHeader` / `InvalidUrl` / `InvalidMethod` / `HttpProtocol` |
 | `hyper::Error` / `h2::Error` | Extract cancellation, closed connection, incomplete message, header-size/parse failure, HTTP/2 `GOAWAY`/`RST_STREAM` reason code, and nested I/O kind | `AioductError::HttpProtocol(HttpProtocolError)` or `Io(IoError)` |
 | `h3` / `quinn` errors | Extract H3 app code (`H3_REQUEST_REJECTED`, `H3_VERSION_FALLBACK`, etc.), local vs peer close, idle timeout, QUIC transport error, driver/endpoint loss, and 0-byte unsent status | `AioductError::HttpProtocol(HttpProtocolError)` (with `h3_transport` replay metadata in module-private `*Outcome`) |
 | `rustls::Error` / `rustls_pemfile` | Extract verification/certificate failure, peer alert, handshake/ALPN mismatch, or strict PEM CA-bundle parse failure (`Empty`, `PrivateKey`, `NoCertificates`, `UnsupportedSection`, `Malformed`, `InvalidCertificate`) | `AioductError::Tls(TlsError)` |
 | `getrandom::Error` | Extract OS error via `raw_os_error()` (`Option<i32>` on non-UEFI, matching `IoError::os_code`) and message | `AioductError::Dns(DnsError::Entropy { .. })` |
-| `serde_json::Error` / `serde_urlencoded::ser::Error` / `FromUtf8Error` | Extract codec kind (UTF-8, JSON serialize/deserialize, form/query encode) and diagnostic location where available | Structured encode/decode variant on `AioductError` |
-| `wasi::http::types::ErrorCode` / `wasmtime_wasi_http::Error` | Map guest `wasi::http::types::ErrorCode` (`wasi_p2`) and host `wasmtime_wasi_http::Error` (`wasmtime`) directly to structured variants; carry guest outgoing-body errors on a typed side-channel rejection slot instead of boxing a `Mutex` inside `AioductError` | `AioductError` / `WasiHostError` |
-| Foreign `http_body::Body::Error` | Preserve `AioductError` intact when the body returns it; otherwise extract a structured body-stream failure | Explicit body variant on `AioductError` |
-
-## Legacy surfaces being retired during convergence
-
-Pre-existing modules still contain legacy shapes until convergence finishes.
-Keep edits to adjacent code clean by routing new failure paths through
-structured value types rather than extending these legacy items:
-
-- **Legacy `AioductError` shapes (retiring):** `AioductError::Other`,
-  `pub type BoxError`, remaining foreign-error variants (`Http(http::Error)`,
-  raw `Io(std::io::Error)`), erased `Context { source: BoxError }`, and the
-  `Clone` shadow `BuilderError`.
-- **Legacy misnamed control-flow enums (retiring):** non-`std::error::Error`
-  internal enums named `*Error` (`PooledSendError`, `AcquireError`,
-  single-variant `StructuredFieldError`).
+| `serde_json::Error` / `serde_urlencoded::ser::Error` / `Utf8Error` / decoder `io::Error` | Extract codec kind (`Json`, `Form`, `Query`, `Utf8`, `Decompress`), JSON category/line/column, UTF-8 byte offsets, or decompression encoding + `ErrorKind` | `AioductError::BodyEncode` / `AioductError::BodyDecode` |
+| `wasi::http::types::ErrorCode` / `wasmtime_wasi_http::Error` | Route cross-platform guest `wasi::http::types::ErrorCode` failures onto top-level `AioductError` (`Tls`, `EndpointDiscovery`, `HttpProtocol`, `Io`, `InvalidUrl`, `InvalidMethod`, `DownloadTooLarge`, timeouts) and remaining WASI-native codes + option/handle errors onto `WasiError` exhaustively; map host `wasmtime_wasi_http::Error` to `WasiHostError` using a typed side-channel rejection slot for guest outgoing-body errors | `AioductError` / `WasiError` / `WasiHostError` |
+| Foreign `http_body::Body::Error` | Preserve `AioductError` intact when the body returns it; otherwise capture its error chain message | `AioductError::BodyStream` |
 
 ## Review checklist
 
@@ -87,25 +78,26 @@ errors:
       `Result<T, AioductError>` (or `T` directly when infallible), excluding
       only low-level `io::Result` extension traits, `#[doc(hidden)]` fuzz
       harnesses, and sibling crates' own error types.
-- [ ] Every newly added `aioduct` error type (excluding file-private
-      foreign-trait adapters below)—and every error type whose convergence is
-      complete—derives `Clone`, `Debug`, `PartialEq`, `Eq`, and
-      `thiserror::Error`, with owned structured fields (zero `Arc` clone
+- [ ] Every `aioduct` error type (excluding subsystem-private foreign-trait
+      adapters below) derives `Clone`, `Debug`, `PartialEq`, `Eq`, and
+      `thiserror::Error` (except recursive `AioductError` itself, which
+      implements `Display` and `std::error::Error` explicitly so
+      `Context::source` returns `&AioductError` rather than
+      `&Box<AioductError>`), with owned structured fields (zero `Arc` clone
       wrappers, `Box<dyn std::error::Error>`, or foreign error fields).
-      Mid-convergence edits to an unconverted type keep every newly added
-      variant payload value-typed (`Clone + PartialEq + Eq`).
 - [ ] Every public sub-enum owns a self-contained domain/RFC boundary, carries
       5+ structured variants, stays payload-only with an `AioductError`
       accessor, and is marked `#[non_exhaustive]`.
-- [ ] New failure paths use explicit domain variants on `AioductError` (or a
+- [ ] All failure paths use explicit domain variants on `AioductError` (or a
       public sub-enum within that subsystem) with direct pattern matching—zero
-      new `AioductError::Other` sites, crate-internal `*Error` types, or
-      cross-module `downcast_ref` lookups.
+      `AioductError::Other`, `BoxError`, `BuilderError`, crate-internal
+      `*Error` enums, or cross-module `downcast_ref` lookups.
 - [ ] Module-private scheduling, replay, retry, and backpressure carriers are
       named `*Outcome`, `*Disposition`, or `*Rejection`, embed `AioductError`
       when reporting a failure, and do not implement `std::error::Error`.
-- [ ] File-private foreign-trait error adapters (`h3::quic`, `io::Write`)
-      convert into structured `AioductError` before leaving their file.
+- [ ] File- or module-private foreign-trait error adapters (`h3::quic`,
+      `io::Write`) derive `thiserror::Error` and convert into structured
+      `AioductError` before leaving their subsystem.
 - [ ] Feature and target gates stay symmetric across error enums, accessors,
       and match arms, and portable error enums compile cleanly on
       `wasm32-wasip2`.
@@ -114,6 +106,6 @@ errors:
       `is_closed()`, etc.) match new variants accurately; user-facing error
       docs ([api_reference.md](../docs/src/api_reference.md)) are updated when
       public error shapes change.
-- [ ] Unit tests cover `Clone` and `PartialEq` for every newly value-typed
-      error or variant, asserting that semantically distinct failures compare
+- [ ] Unit tests cover `Clone` and `PartialEq` for every new or modified error
+      or variant, asserting that semantically distinct failures compare
       unequal.

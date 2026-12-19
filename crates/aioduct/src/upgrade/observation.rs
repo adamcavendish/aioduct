@@ -330,20 +330,10 @@ pub(super) fn io_error<T>(
     operation: ChannelIoOperation,
     error: std::io::Error,
 ) -> std::io::Result<T> {
-    let Some(channel) = channel else {
-        return Err(error);
-    };
-    #[cfg(feature = "rustls")]
-    if let Some(rustls_err) = crate::error::io_error_payload::<rustls::Error>(&error) {
-        let tls = AioductError::Tls(crate::tls::TlsError::from_rustls_error(rustls_err));
-        channel.error(operation, &tls);
-        return Err(error);
+    if let Some(channel) = channel {
+        let observed = AioductError::from_io_ref(&error);
+        channel.error(operation, &observed);
     }
-    let error = AioductError::Io(error);
-    channel.error(operation, &error);
-    let AioductError::Io(error) = error else {
-        unreachable!("channel error wrapper changed")
-    };
     Err(error)
 }
 

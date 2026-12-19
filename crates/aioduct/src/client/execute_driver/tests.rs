@@ -1176,7 +1176,9 @@ fn execute_drives_async_message_signing_and_dispatch_for_send_and_local_modes() 
             let engine = build_test_engine(
                 HttpEngineBuilder::<FakeRuntime, _, _, SendMode>::new(connector)
                     .message_signature_async(sign_config(), |_base: MessageSignatureBase| async {
-                        Err(AioductError::Other("signer failed".into()))
+                        Err(AioductError::MessageSignature(
+                            crate::MessageSignatureError::InvalidLabel("signer failed".into()),
+                        ))
                     }),
             );
             let (handle, events) = make_observation();
@@ -1207,7 +1209,11 @@ fn execute_drives_async_message_signing_and_dispatch_for_send_and_local_modes() 
                         let local_marker = Rc::new(Cell::new(true));
                         async move {
                             assert!(local_marker.get());
-                            Err(AioductError::Other("local signer failed".into()))
+                            Err(AioductError::MessageSignature(
+                                crate::MessageSignatureError::InvalidLabel(
+                                    "local signer failed".into(),
+                                ),
+                            ))
                         }
                     }),
             );
@@ -2239,7 +2245,7 @@ fn build_delayed_signed_local_engine(
 #[test]
 fn execute_single_retries_exact_h2_return_in_both_modes() {
     // Pre-populated pooled H2 connection is closed right after `pool.checkout`
-    // hits, so hyper returns the exact unsent request (`PooledSendError::Recovered`),
+    // hits, so hyper returns the exact unsent request (`PooledSendOutcome::Recovered`),
     // `classify_pooled_send_result` returns `PooledSendDecision::Retry`, and
     // `execute_single` loops to dial a fresh H2 peer. `POST` + `OneShot` makes
     // `RebuildAndRetry` impossible, and `counter.current() == 1` + zero

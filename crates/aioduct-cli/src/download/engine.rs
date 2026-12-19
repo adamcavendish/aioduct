@@ -692,7 +692,7 @@ impl DownloadEngine {
         &self,
         task: &DownloadTask,
         progress: &ProgressHandle,
-    ) -> Result<u64, aioduct::AioductError> {
+    ) -> Result<u64, super::DownloadError> {
         let req = self.client.get(&task.url)?;
         let req = self.extra.apply_to(req);
 
@@ -703,28 +703,22 @@ impl DownloadEngine {
         progress.set_total(total);
 
         if let Some(parent) = task.output.parent() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .map_err(aioduct::AioductError::Io)?;
+            tokio::fs::create_dir_all(parent).await?;
         }
 
-        let mut file = File::create(&task.output)
-            .await
-            .map_err(aioduct::AioductError::Io)?;
+        let mut file = File::create(&task.output).await?;
 
         let mut stream = resp.into_bytes_stream();
         let mut downloaded: u64 = 0;
 
         while let Some(chunk) = stream.next().await {
             let chunk = chunk?;
-            file.write_all(&chunk)
-                .await
-                .map_err(aioduct::AioductError::Io)?;
+            file.write_all(&chunk).await?;
             downloaded += chunk.len() as u64;
             progress.set_downloaded(downloaded);
         }
 
-        file.flush().await.map_err(aioduct::AioductError::Io)?;
+        file.flush().await?;
         Ok(downloaded)
     }
 
@@ -732,10 +726,10 @@ impl DownloadEngine {
         &self,
         task: &DownloadTask,
         progress: &ProgressHandle,
-    ) -> Result<u64, aioduct::AioductError> {
-        let total_size = task.total_size.ok_or_else(|| {
-            aioduct::AioductError::Other("server did not report content length".into())
-        })?;
+    ) -> Result<u64, super::DownloadError> {
+        let total_size = task
+            .total_size
+            .ok_or(super::DownloadError::MissingContentLength)?;
         progress.set_total(total_size);
         let if_range =
             worker::if_range_header_value(task.etag.as_deref(), task.last_modified.as_deref());
@@ -764,7 +758,7 @@ impl DownloadEngine {
         if storage.all_complete() {
             progress.set_downloaded(total_size);
             validate_output_metadata(&task.output, total_size)
-                .map_err(|e| aioduct::AioductError::Other(e.into()))?;
+                .map_err(super::DownloadError::OutputValidation)?;
             if self.checksum.is_none() {
                 let _ = std::fs::remove_file(&control_path);
             }
@@ -772,13 +766,10 @@ impl DownloadEngine {
         }
 
         if let Some(parent) = task.output.parent() {
-            std::fs::create_dir_all(parent).map_err(aioduct::AioductError::Io)?;
+            std::fs::create_dir_all(parent)?;
         }
 
-        let disk_writer = Arc::new(
-            DiskWriter::open_or_create(&task.output, total_size)
-                .map_err(aioduct::AioductError::Io)?,
-        );
+        let disk_writer = Arc::new(DiskWriter::open_or_create(&task.output, total_size)?);
 
         let segment_man = Arc::new(SegmentMan::new(storage, split_count as u32));
         let speed = Arc::new(std::sync::Mutex::new(SpeedMonitor::new(
@@ -880,7 +871,7 @@ impl DownloadEngine {
                 }
                 Err(e) => {
                     if first_error.is_none() {
-                        first_error = Some(aioduct::AioductError::Other(Box::new(e)));
+                        first_error = Some(super::DownloadError::WorkerJoin(e));
                         cancel.cancel();
                     }
                 }
@@ -906,7 +897,7 @@ impl DownloadEngine {
             return Err(e);
         }
 
-        disk_writer.sync().map_err(aioduct::AioductError::Io)?;
+        disk_writer.sync()?;
         let all_done = segment_man.snapshot_storage(|s| s.all_complete());
         if all_done {
             let _ = std::fs::remove_file(&control_path);
@@ -919,7 +910,7 @@ impl DownloadEngine {
                 &created_at,
                 &control_path,
             );
-            return Err(aioduct::AioductError::Other("download incomplete".into()));
+            return Err(super::DownloadError::Incomplete);
         }
 
         Ok(total_size)

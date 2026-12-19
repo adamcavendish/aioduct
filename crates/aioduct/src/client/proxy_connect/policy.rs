@@ -1,8 +1,9 @@
 use std::borrow::Cow;
+#[cfg(test)]
 use std::io;
 use std::net::{IpAddr, SocketAddr, SocketAddrV4};
 
-use crate::error::{AioductError, is_retryable_endpoint_io};
+use crate::error::{AioductError, is_retryable_endpoint_io_kind};
 use crate::pool::ProtocolHint;
 use crate::proxy::{
     ProxyAuth, ProxyConfig, ProxyEndpoint, ProxyError, ProxyEstablishmentPlan, ProxyHopPlan,
@@ -388,25 +389,13 @@ pub(super) fn classify_pre_request_endpoint_error(
 }
 
 fn error_chain_has_retryable_endpoint_io(error: &AioductError) -> bool {
-    if let Some(tls) = error.tls() {
-        return tls.is_retryable_endpoint_io();
+    match error.unwrap_context() {
+        AioductError::Tls(tls) => tls.is_retryable_endpoint_io(),
+        AioductError::Proxy(proxy) => proxy.is_retryable_endpoint_io(),
+        AioductError::HttpProtocol(protocol) => protocol.is_retryable_endpoint_io(),
+        AioductError::Io(io) => is_retryable_endpoint_io_kind(io.kind()),
+        _ => false,
     }
-    if let Some(proxy) = error.proxy() {
-        return proxy.is_retryable_endpoint_io();
-    }
-    if let Some(protocol) = error.http_protocol() {
-        return protocol.is_retryable_endpoint_io();
-    }
-    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
-    while let Some(current) = source {
-        if let Some(error) = current.downcast_ref::<io::Error>()
-            && is_retryable_endpoint_io(error)
-        {
-            return true;
-        }
-        source = current.source();
-    }
-    false
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -592,7 +581,7 @@ mod tests {
         traversal
             .record_failure(ProxyAttemptDisposition::local_target_error(
                 1,
-                AioductError::Io(io::Error::other("second hop failed")),
+                AioductError::from(io::Error::other("second hop failed")),
             ))
             .unwrap();
         assert_eq!(
@@ -606,7 +595,7 @@ mod tests {
         traversal
             .record_failure(ProxyAttemptDisposition::local_target_error(
                 0,
-                AioductError::Io(io::Error::other("first hop failed")),
+                AioductError::from(io::Error::other("first hop failed")),
             ))
             .unwrap();
         assert_eq!(
@@ -628,7 +617,7 @@ mod tests {
         traversal
             .record_failure(ProxyAttemptDisposition::local_target_error(
                 1,
-                AioductError::Io(io::Error::new(
+                AioductError::from(io::Error::new(
                     io::ErrorKind::ConnectionRefused,
                     "target refused",
                 )),
@@ -873,7 +862,7 @@ mod tests {
         assert!(matches!(
             ProxyAttemptDisposition::local_target_error(
                 0,
-                AioductError::Io(io::Error::new(
+                AioductError::from(io::Error::new(
                     io::ErrorKind::ConnectionRefused,
                     "target refused",
                 )),

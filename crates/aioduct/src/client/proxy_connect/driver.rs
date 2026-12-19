@@ -59,7 +59,7 @@ where
 {
     #[cfg(target_os = "linux")]
     if let Some(ref interface) = core.interface {
-        stream.bind_device(interface).map_err(AioductError::Io)?;
+        stream.bind_device(interface).map_err(AioductError::from)?;
     }
     if let Some(time) = core.tcp_keepalive {
         stream
@@ -68,7 +68,7 @@ where
                 core.tcp_keepalive_interval,
                 core.tcp_keepalive_retries,
             )
-            .map_err(AioductError::Io)?;
+            .map_err(AioductError::from)?;
     }
     if core.tcp_fast_open {
         let _ = stream.set_fast_open();
@@ -944,7 +944,7 @@ mod tests {
                             "proxy2-v6-only.example" => vec![p2_v6],
                             "origin.example" => vec![origin_v6, origin_v4],
                             other => {
-                                return Err(AioductError::Io(io::Error::new(
+                                return Err(AioductError::Io(crate::error::IoError::new(
                                     io::ErrorKind::NotFound,
                                     format!("unexpected host {other}"),
                                 )));

@@ -93,7 +93,7 @@ fn load_windows_adapters() -> Result<Vec<WindowsAdapterDns>, AioductError> {
     let mut requested_bytes = INITIAL_ADAPTER_BUF_BYTES;
     for _ in 0..MAX_ADAPTER_RETRIES {
         if requested_bytes == 0 || requested_bytes > MAX_ADAPTER_BUF_BYTES {
-            return Err(AioductError::Io(io::Error::other(format!(
+            return Err(AioductError::from(io::Error::other(format!(
                 "GetAdaptersAddresses requested invalid buffer size ({requested_bytes} bytes)"
             ))));
         }
@@ -124,7 +124,7 @@ fn load_windows_adapters() -> Result<Vec<WindowsAdapterDns>, AioductError> {
             return Ok(Vec::new());
         }
         if status != ERROR_SUCCESS {
-            return Err(AioductError::Io(io::Error::from_raw_os_error(
+            return Err(AioductError::Io(crate::error::IoError::from_raw_os_error(
                 status as i32,
             )));
         }
@@ -136,7 +136,7 @@ fn load_windows_adapters() -> Result<Vec<WindowsAdapterDns>, AioductError> {
         return Ok(adapters);
     }
 
-    Err(AioductError::Io(io::Error::other(
+    Err(AioductError::from(io::Error::other(
         "GetAdaptersAddresses buffer kept growing across retries",
     )))
 }

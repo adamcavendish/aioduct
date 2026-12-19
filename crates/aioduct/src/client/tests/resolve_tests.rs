@@ -161,7 +161,7 @@ mod tests {
         for make_error in [
             || crate::AioductError::ConnectTimeout,
             || {
-                crate::AioductError::Io(std::io::Error::new(
+                crate::AioductError::Io(crate::IoError::new(
                     std::io::ErrorKind::TimedOut,
                     "DNS resolution failed: query timed out",
                 ))

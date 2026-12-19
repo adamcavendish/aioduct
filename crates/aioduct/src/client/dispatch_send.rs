@@ -23,7 +23,7 @@ use crate::runtime::{ConnectorSend, RuntimePoll};
 use super::HttpEngineCore;
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use super::connection_lifecycle::{
-    ConnectionSource, PooledSendError, observe_connection_acquired, observe_transport_retry,
+    ConnectionSource, PooledSendOutcome, observe_connection_acquired, observe_transport_retry,
 };
 use super::connection_lifecycle::{
     DispatchOutcome, observe_pool_lookup_result, observe_pool_lookup_start,
@@ -768,8 +768,8 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                             .await,
                         ));
                     }
-                    Err(PooledSendError::Recovered { error, request }) => (error, Some(request)),
-                    Err(PooledSendError::Failed(error)) => (error, None),
+                    Err(PooledSendOutcome::Recovered { error, request }) => (error, Some(request)),
+                    Err(PooledSendOutcome::Failed(error)) => (error, None),
                 };
                 let evidence = replay_evidence(&error);
                 if HttpEngineCore::should_evict_after_send_failure(&pooled, &error) {

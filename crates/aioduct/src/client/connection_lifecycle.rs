@@ -172,7 +172,7 @@ pub(super) enum AutomaticHost {
     Synthesized,
 }
 
-pub(super) enum PooledSendError<B> {
+pub(super) enum PooledSendOutcome<B> {
     Recovered {
         error: AioductError,
         request: Box<http::Request<B>>,
@@ -180,7 +180,7 @@ pub(super) enum PooledSendError<B> {
     Failed(AioductError),
 }
 
-impl<B> PooledSendError<B> {
+impl<B> PooledSendOutcome<B> {
     pub(super) fn into_error(self) -> AioductError {
         match self {
             Self::Recovered { error, .. } | Self::Failed(error) => error,
@@ -188,7 +188,7 @@ impl<B> PooledSendError<B> {
     }
 }
 
-impl<B> From<AioductError> for PooledSendError<B> {
+impl<B> From<AioductError> for PooledSendOutcome<B> {
     fn from(error: AioductError) -> Self {
         Self::Failed(error)
     }
@@ -569,7 +569,7 @@ impl<B: 'static> HttpEngineCore<B> {
         if request.extensions().get::<super::RetryDispatch>().is_some() {
             return Box::pin(Self::try_send_on_pooled_connection::<M>(conn, request, url))
                 .await
-                .map_err(PooledSendError::into_error);
+                .map_err(PooledSendOutcome::into_error);
         }
         Self::finalize_deferred_request_headers(&mut request, conn)?;
         let _ = Self::prepare_request_target_for_connection(&mut request, conn, &url)?;
@@ -686,18 +686,18 @@ impl<B: 'static> HttpEngineCore<B> {
         conn: &mut PooledConnection<B>,
         mut request: http::Request<B>,
         url: Uri,
-    ) -> Result<Response<ResponseBody<M>>, PooledSendError<B>>
+    ) -> Result<Response<ResponseBody<M>>, PooledSendOutcome<B>>
     where
         B: http_body::Body<Data = bytes::Bytes, Error = crate::error::AioductError>,
     {
         Self::finalize_deferred_request_headers(&mut request, conn)
-            .map_err(PooledSendError::Failed)?;
+            .map_err(PooledSendOutcome::Failed)?;
         let automatic_host = Self::prepare_request_target_for_connection(&mut request, conn, &url)
-            .map_err(PooledSendError::Failed)?;
+            .map_err(PooledSendOutcome::Failed)?;
 
         #[cfg(all(feature = "http3", feature = "rustls"))]
         if matches!(&conn.conn, HttpConnection::H3(_)) {
-            return Err(PooledSendError::Failed(AioductError::Unsupported(
+            return Err(PooledSendOutcome::Failed(AioductError::Unsupported(
                 "HTTP/3 dispatch requires a Send runtime".to_owned(),
             )));
         }
@@ -717,7 +717,7 @@ impl<B: 'static> HttpEngineCore<B> {
         if is_extended_connect && matches!(&conn.conn, HttpConnection::H2(_)) {
             ensure_h2_extended_connect_supported(conn)
                 .await
-                .map_err(PooledSendError::Failed)?;
+                .map_err(PooledSendOutcome::Failed)?;
         }
         if conn.is_h1() {
             conn.h1_request_close =
@@ -738,12 +738,12 @@ impl<B: 'static> HttpEngineCore<B> {
                         match request {
                             Some(mut request) => {
                                 strip_automatic_host(&mut request, &url, automatic_host);
-                                Err(PooledSendError::Recovered {
+                                Err(PooledSendOutcome::Recovered {
                                     error,
                                     request: Box::new(request),
                                 })
                             }
-                            None => Err(PooledSendError::Failed(error)),
+                            None => Err(PooledSendOutcome::Failed(error)),
                         }
                     }
                 }
@@ -760,7 +760,7 @@ impl<B: 'static> HttpEngineCore<B> {
                             validate_h2_connect_tunnel_response(&request_method, &response)
                         {
                             conn.retire_multiplex_transport();
-                            Err(PooledSendError::Failed(error))
+                            Err(PooledSendOutcome::Failed(error))
                         } else {
                             Ok(response)
                         }
@@ -784,12 +784,12 @@ impl<B: 'static> HttpEngineCore<B> {
                                 {
                                     lease.complete();
                                 }
-                                Err(PooledSendError::Recovered {
+                                Err(PooledSendOutcome::Recovered {
                                     error,
                                     request: Box::new(request.map(crate::pool::H2Body::into_inner)),
                                 })
                             }
-                            None => Err(PooledSendError::Failed(error)),
+                            None => Err(PooledSendOutcome::Failed(error)),
                         }
                     }
                 }
@@ -798,7 +798,7 @@ impl<B: 'static> HttpEngineCore<B> {
             HttpConnection::H3(_) => unreachable!("HTTP/3 is dispatched above"),
         };
 
-        if !matches!(&result, Err(PooledSendError::Recovered { .. })) {
+        if !matches!(&result, Err(PooledSendOutcome::Recovered { .. })) {
             conn.record_request(body_size);
         }
         let response = result.map(|mut response| {
@@ -842,7 +842,7 @@ impl HttpEngineCore<crate::body::BoxBodySend> {
         }
         Self::send_h3::<R>(conn, request, url, write_timeout, false)
             .await
-            .map_err(PooledSendError::into_error)
+            .map_err(PooledSendOutcome::into_error)
     }
 
     async fn send_h3<R: crate::runtime::RuntimePoll>(
@@ -851,28 +851,28 @@ impl HttpEngineCore<crate::body::BoxBodySend> {
         url: Uri,
         write_timeout: Option<std::time::Duration>,
         enable_recovery: bool,
-    ) -> Result<Response, PooledSendError<crate::body::BoxBodySend>> {
+    ) -> Result<Response, PooledSendOutcome<crate::body::BoxBodySend>> {
         Self::finalize_deferred_request_headers(&mut request, conn)
-            .map_err(PooledSendError::Failed)?;
+            .map_err(PooledSendOutcome::Failed)?;
         let _ = Self::prepare_request_target_for_connection(&mut request, conn, &url)
-            .map_err(PooledSendError::Failed)?;
+            .map_err(PooledSendOutcome::Failed)?;
 
         // Validate the final wire authority before h3 builds HEADERS. h3 0.0.8
         // turns a local authority/Host conflict into a connection-wide error.
         let mut hosts = request.headers().get_all(http::header::HOST).iter();
         match (request.uri().authority(), hosts.next()) {
             (None, None) => {
-                return Err(PooledSendError::Failed(AioductError::InvalidHeader(
+                return Err(PooledSendOutcome::Failed(AioductError::InvalidHeader(
                     "HTTP/3 request requires an authority or Host field".to_owned(),
                 )));
             }
             (_, Some(host)) if host.is_empty() || hosts.next().is_some() => {
-                return Err(PooledSendError::Failed(AioductError::InvalidHeader(
+                return Err(PooledSendOutcome::Failed(AioductError::InvalidHeader(
                     "HTTP/3 Host must be a single nonempty field".to_owned(),
                 )));
             }
             (Some(authority), Some(host)) if authority.as_str().as_bytes() != host.as_bytes() => {
-                return Err(PooledSendError::Failed(AioductError::InvalidHeader(
+                return Err(PooledSendOutcome::Failed(AioductError::InvalidHeader(
                     "HTTP/3 authority and Host field disagree".to_owned(),
                 )));
             }
@@ -919,9 +919,11 @@ impl HttpEngineCore<crate::body::BoxBodySend> {
             .await
             .map_err(|outcome| match outcome {
                 crate::h3_transport::H3SendOutcome::Recovered { error, request } => {
-                    PooledSendError::Recovered { error, request }
+                    PooledSendOutcome::Recovered { error, request }
                 }
-                crate::h3_transport::H3SendOutcome::Failed(error) => PooledSendError::Failed(error),
+                crate::h3_transport::H3SendOutcome::Failed(error) => {
+                    PooledSendOutcome::Failed(error)
+                }
             })
         } else {
             crate::h3_transport::send_request::<R, _>(
@@ -933,7 +935,7 @@ impl HttpEngineCore<crate::body::BoxBodySend> {
                 move || metrics.record_request(body_size),
             )
             .await
-            .map_err(PooledSendError::Failed)
+            .map_err(PooledSendOutcome::Failed)
         };
 
         if let Ok(ref response) = result
@@ -955,7 +957,7 @@ impl HttpEngineCore<crate::body::BoxBodySend> {
         request: http::Request<crate::body::BoxBodySend>,
         url: Uri,
         write_timeout: Option<std::time::Duration>,
-    ) -> Result<Response, PooledSendError<crate::body::BoxBodySend>>
+    ) -> Result<Response, PooledSendOutcome<crate::body::BoxBodySend>>
     where
         R: crate::runtime::RuntimePoll,
     {

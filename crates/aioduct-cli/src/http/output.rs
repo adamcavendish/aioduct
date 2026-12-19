@@ -21,8 +21,8 @@ pub(crate) async fn stream_body_to_stdout(resp: Response) -> Result<(), aioduct:
     while let Some(chunk) = stream.next().await {
         let data = chunk?;
         let mut out = std::io::stdout().lock();
-        out.write_all(&data).map_err(aioduct::AioductError::Io)?;
-        out.flush().map_err(aioduct::AioductError::Io)?;
+        out.write_all(&data).map_err(aioduct::AioductError::from)?;
+        out.flush().map_err(aioduct::AioductError::from)?;
         drop(out);
         if !data.is_empty() {
             last_byte = data[data.len() - 1];
@@ -40,11 +40,11 @@ pub(crate) async fn stream_body_to_file(
     path: &Path,
 ) -> Result<(), aioduct::AioductError> {
     use std::io::Write;
-    let mut file = std::fs::File::create(path).map_err(aioduct::AioductError::Io)?;
+    let mut file = std::fs::File::create(path).map_err(aioduct::AioductError::from)?;
     let mut stream = resp.into_bytes_stream();
     while let Some(chunk) = stream.next().await {
         let data = chunk?;
-        file.write_all(&data).map_err(aioduct::AioductError::Io)?;
+        file.write_all(&data).map_err(aioduct::AioductError::from)?;
     }
     Ok(())
 }
@@ -55,13 +55,13 @@ pub fn dump_headers_file(
     headers: &[(String, String)],
     path: &Path,
 ) -> Result<(), aioduct::AioductError> {
-    let mut out = std::fs::File::create(path).map_err(aioduct::AioductError::Io)?;
+    let mut out = std::fs::File::create(path).map_err(aioduct::AioductError::from)?;
     writeln!(out, "HTTP/{} {}", version_string(version), status)
-        .map_err(aioduct::AioductError::Io)?;
+        .map_err(aioduct::AioductError::from)?;
     for (name, value) in headers {
-        writeln!(out, "{}: {}", name, value).map_err(aioduct::AioductError::Io)?;
+        writeln!(out, "{}: {}", name, value).map_err(aioduct::AioductError::from)?;
     }
-    writeln!(out).map_err(aioduct::AioductError::Io)?;
+    writeln!(out).map_err(aioduct::AioductError::from)?;
     Ok(())
 }
 

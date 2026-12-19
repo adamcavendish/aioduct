@@ -25,7 +25,10 @@ use std::time::{Duration, Instant};
 
 use aioduct::body::StreamingBody;
 use aioduct::runtime::tokio_rt::{TcpConnector as TokioTcpConnector, TokioRuntime};
-use aioduct::{AioductError, ChunkSink, ConnectorSend, Http2Config, HttpEngine, StaticResolver};
+use aioduct::{
+    AioductError, ChunkDownloadError, ChunkSink, ConnectorSend, Http2Config, HttpEngine,
+    StaticResolver,
+};
 use aioduct_dpdk::{
     AioductDpdkError, DpdkClientBuilder, DpdkEalConfig, DpdkPort, DpdkPortConfig, DpdkRuntime,
     DpdkTcpStream, DpdkWorker, EcmpRehashConfig, HybridTcpConnector, Ipv4Cidr, MemoryMode,
@@ -194,9 +197,9 @@ impl ChunkSink for VerifyChunkSink {
         let limit = self.expected_total.min(prepared);
         let Some(end) = offset.checked_add(len).filter(|&e| e <= limit) else {
             self.bounds_ok.store(false, Ordering::Release);
-            return Err(AioductError::Other(
-                format!("sink write out of bounds: offset={offset} len={len} limit={limit}").into(),
-            ));
+            return Err(AioductError::ChunkDownload(ChunkDownloadError::Sink(
+                format!("sink write out of bounds: offset={offset} len={len} limit={limit}"),
+            )));
         };
         if self.verify && !verify_pattern(&data, offset, &self.pattern) {
             self.pattern_ok.store(false, Ordering::Release);
@@ -214,9 +217,9 @@ impl ChunkSink for VerifyChunkSink {
             let rel_end = seg_end - c_start;
             let Some(slot) = self.chunk_progress.get(idx) else {
                 self.bounds_ok.store(false, Ordering::Release);
-                return Err(AioductError::Other(
-                    format!("sink chunk index {idx} out of range").into(),
-                ));
+                return Err(AioductError::ChunkDownload(ChunkDownloadError::Sink(
+                    format!("sink chunk index {idx} out of range"),
+                )));
             };
             let mut cur = slot.load(Ordering::Acquire);
             loop {

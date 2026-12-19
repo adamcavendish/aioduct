@@ -459,7 +459,7 @@ impl<B> HttpEngineCore<B> {
             .get(LOCATION)
             .ok_or_else(|| AioductError::Redirect("missing Location header".into()))?
             .to_str()
-            .map_err(|e| AioductError::Other(Box::new(e)))?
+            .map_err(|e| AioductError::Redirect(format!("invalid Location header: {e}")))?
             .to_owned();
 
         let (next_uri, effective_fragment) =

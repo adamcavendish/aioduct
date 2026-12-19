@@ -604,9 +604,9 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
                 self.original_fragment = next_fragment;
                 self.prepare_hop()
             }
-            _ => Self::finish(Err(AioductError::Other(
-                "invalid execute state machine transition".into(),
-            ))),
+            _ => Self::finish(Err(AioductError::Internal {
+                message: "invalid execute state machine transition",
+            })),
         }
     }
 
@@ -1113,18 +1113,18 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
             return Self::finish(Err(error));
         }
         let Some(ref digest) = self.core.digest_auth else {
-            return Self::finish(Err(AioductError::Other(
-                "digest auth configuration unexpectedly missing".into(),
-            )));
+            return Self::finish(Err(AioductError::Internal {
+                message: "digest auth configuration unexpectedly missing",
+            }));
         };
         let Some(auth_value) = digest.authorize_prepared(
             retry.snapshot.method(),
             retry.snapshot.request_uri(),
             &challenge,
         ) else {
-            return Self::finish(Err(AioductError::Other(
-                "digest authorization failed after replay quiescence".into(),
-            )));
+            return Self::finish(Err(AioductError::Internal {
+                message: "digest authorization failed after replay quiescence",
+            }));
         };
 
         self.current_headers
@@ -1738,12 +1738,12 @@ pub(crate) mod fuzz_harness {
                         Some(FuzzHopResponse::TransportTimeout) => {
                             ExecuteEvent::Dispatched(Err(AioductError::Timeout))
                         }
-                        Some(FuzzHopResponse::TransportIoReset) => {
-                            ExecuteEvent::Dispatched(Err(AioductError::Io(io::Error::new(
+                        Some(FuzzHopResponse::TransportIoReset) => ExecuteEvent::Dispatched(Err(
+                            AioductError::Io(crate::error::IoError::new(
                                 io::ErrorKind::ConnectionReset,
                                 "fuzz reset",
-                            ))))
-                        }
+                            )),
+                        )),
                         None => {
                             let resp_uri = prepared.request.uri().clone();
                             match http::Response::builder()

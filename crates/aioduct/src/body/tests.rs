@@ -193,7 +193,9 @@ fn observe_request_body_preserves_size_hint_and_emits_single_failure_in_both_mod
                 std::task::Poll::Ready(None)
             } else {
                 self.failed = true;
-                std::task::Poll::Ready(Some(Err(AioductError::Other("upload failed".into()))))
+                std::task::Poll::Ready(Some(Err(AioductError::BodyStream {
+                    message: "upload failed".into(),
+                })))
             }
         }
 
@@ -217,7 +219,9 @@ fn observe_request_body_preserves_size_hint_and_emits_single_failure_in_both_mod
             if self.failed.replace(true) {
                 std::task::Poll::Ready(None)
             } else {
-                std::task::Poll::Ready(Some(Err(AioductError::Other("local upload failed".into()))))
+                std::task::Poll::Ready(Some(Err(AioductError::BodyStream {
+                    message: "local upload failed".into(),
+                })))
             }
         }
 
@@ -258,13 +262,13 @@ fn observe_request_body_preserves_size_hint_and_emits_single_failure_in_both_mod
 
     verify::<SendMode>(
         box_send_body(FailingSendBody { failed: false }),
-        "upload failed",
+        "request body stream error: upload failed",
     );
     verify::<LocalMode>(
         Box::pin(FailingLocalBody {
             failed: Rc::new(std::cell::Cell::new(false)),
         }),
-        "local upload failed",
+        "request body stream error: local upload failed",
     );
 }
 
@@ -377,9 +381,9 @@ impl http_body::Body for LocalErrorBody {
         self: std::pin::Pin<&mut Self>,
         _cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
-        std::task::Poll::Ready(Some(Err(crate::error::AioductError::Other(
-            "local body error".into(),
-        ))))
+        std::task::Poll::Ready(Some(Err(crate::error::AioductError::BodyStream {
+            message: "local body error".into(),
+        })))
     }
 }
 
@@ -584,7 +588,9 @@ async fn body_stream_error_propagates_and_marks_done() {
         ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
             if !self.sent {
                 self.sent = true;
-                Poll::Ready(Some(Err(AioductError::Other("deliberate error".into()))))
+                Poll::Ready(Some(Err(AioductError::BodyStream {
+                    message: "deliberate error".into(),
+                })))
             } else {
                 Poll::Ready(None)
             }

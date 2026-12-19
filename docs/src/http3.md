@@ -189,8 +189,8 @@ a Stateless Reset. [RFC 9000 §10.2](https://www.rfc-editor.org/rfc/rfc9000.html
 Aioduct watches its driver receipt during QUIC/H3 handshakes,
 request opening and established H3 operation. Driver loss initiates local H3
 cleanup even when ordinary stream/close waiters would not wake. Incomplete
-responses preserve the original typed driver or Endpoint cause through
-`AioductError::source()`. Buffered complete responses remain successful. A later Quinn
+responses preserve the original value-typed driver or Endpoint cause through
+`AioductError::http_protocol()`. Buffered complete responses remain successful. A later Quinn
 failure during closing remains in its separate receipt and does not rewrite
 an already committed H3 outcome. No healthy shared Endpoint is closed merely
 to clean up one failed connection.

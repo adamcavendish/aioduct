@@ -526,7 +526,9 @@ impl TestForwardMode<FakeRuntime> for SendMode {
                 .message_signature_async(
                     sign_config(label),
                     move |_base: MessageSignatureBase| async move {
-                        Err(AioductError::Other(error_message.into()))
+                        Err(AioductError::MessageSignature(
+                            crate::MessageSignatureError::InvalidLabel(error_message.into()),
+                        ))
                     },
                 ),
         )
@@ -619,7 +621,9 @@ impl TestForwardMode<FakeLocalRuntime> for LocalMode {
                 .message_signature_async(
                     sign_config(label),
                     move |_base: MessageSignatureBase| async move {
-                        Err(AioductError::Other(error_message.into()))
+                        Err(AioductError::MessageSignature(
+                            crate::MessageSignatureError::InvalidLabel(error_message.into()),
+                        ))
                     },
                 ),
         )

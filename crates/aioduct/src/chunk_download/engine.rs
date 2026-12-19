@@ -10,7 +10,7 @@ use http_body::Body;
 use http_body_util::BodyExt;
 
 use crate::decompress::{AcceptEncoding, decompress_slice, parse_content_encodings};
-use crate::error::AioductError;
+use crate::error::{AioductError, ChunkDownloadError};
 use crate::message_framing::parse_content_length;
 use crate::response::Response;
 use crate::retry::{RetryBudget, RetryConfig, RetryDecision, is_retryable_error};
@@ -25,35 +25,50 @@ const MAX_INITIAL_FALLBACK_RESERVE: usize = 64 * 1024;
 
 /// Distinguishes network/protocol body failures (eligible for per-part retry)
 /// from destination sink failures (which must abort immediately without retry).
-pub(super) enum StreamError {
+pub(super) enum StreamDisposition {
     Body(AioductError),
     Sink(AioductError),
 }
 
 /// Destination for a complete `200`/`203` response streamed frame by frame.
 pub(super) trait FullResponseWriter {
-    fn on_start(&mut self, content_length: Option<u64>, url: &Uri) -> Result<(), StreamError>;
-    fn on_frame(&mut self, offset: u64, data: Bytes, url: &Uri) -> Result<(), StreamError>;
+    fn on_start(&mut self, content_length: Option<u64>, url: &Uri)
+    -> Result<(), StreamDisposition>;
+    fn on_frame(&mut self, offset: u64, data: Bytes, url: &Uri) -> Result<(), StreamDisposition>;
 }
 
 struct VecFullResponseWriter<'a>(&'a mut Vec<u8>);
 
 impl FullResponseWriter for VecFullResponseWriter<'_> {
-    fn on_start(&mut self, content_length: Option<u64>, url: &Uri) -> Result<(), StreamError> {
+    fn on_start(
+        &mut self,
+        content_length: Option<u64>,
+        url: &Uri,
+    ) -> Result<(), StreamDisposition> {
         if let Some(len) = content_length {
             let reserve = usize::try_from(len)
                 .unwrap_or(MAX_INITIAL_FALLBACK_RESERVE)
                 .min(MAX_INITIAL_FALLBACK_RESERVE);
             self.0.try_reserve(reserve).map_err(|e| {
-                StreamError::Sink(AioductError::Other(Box::new(e)).with_url(url.clone()))
+                StreamDisposition::Sink(
+                    AioductError::ChunkDownload(ChunkDownloadError::AllocationFailed {
+                        message: e.to_string(),
+                    })
+                    .with_url(url.clone()),
+                )
             })?;
         }
         Ok(())
     }
 
-    fn on_frame(&mut self, _offset: u64, data: Bytes, url: &Uri) -> Result<(), StreamError> {
+    fn on_frame(&mut self, _offset: u64, data: Bytes, url: &Uri) -> Result<(), StreamDisposition> {
         self.0.try_reserve(data.len()).map_err(|e| {
-            StreamError::Sink(AioductError::Other(Box::new(e)).with_url(url.clone()))
+            StreamDisposition::Sink(
+                AioductError::ChunkDownload(ChunkDownloadError::AllocationFailed {
+                    message: e.to_string(),
+                })
+                .with_url(url.clone()),
+            )
         })?;
         self.0.extend_from_slice(&data);
         Ok(())
@@ -306,9 +321,11 @@ pub(super) fn reconcile_part_encodings(
         return Ok(());
     }
     match agreed {
-        Some(expected) if *expected != observed => Err(AioductError::Other(
-            format!("chunk content-encoding mismatch: expected {expected:?}, got {observed:?}")
-                .into(),
+        Some(expected) if *expected != observed => Err(AioductError::ChunkDownload(
+            ChunkDownloadError::ContentEncodingMismatch {
+                expected: expected.clone(),
+                actual: observed,
+            },
         )
         .with_url(url.clone())),
         Some(_) => Ok(()),
@@ -478,7 +495,9 @@ impl<T: DownloadTransport> DownloadCtx<'_, T> {
                     //# client that cannot process a "multipart/byteranges" response MUST NOT
                     //# generate a request that asks for multiple ranges.
                     let probe_range = HeaderValue::from_str(&format!("bytes=0-{probe_end}"))
-                        .map_err(|e| AioductError::Other(Box::new(e)))?;
+                        .map_err(|e| {
+                            AioductError::InvalidHeader(format!("invalid Range header: {e}"))
+                        })?;
 
                     let mut attempt: u32 = 0;
                     //= references/rfc/rfc9110.txt#section-13.1.5
@@ -645,8 +664,8 @@ impl<T: DownloadTransport> DownloadCtx<'_, T> {
                     self.deposit_retry_budget();
                     return Ok(guard.commit());
                 }
-                Err(StreamError::Body(err)) => self.retry_body(err, &mut attempt).await?,
-                Err(StreamError::Sink(err)) => return Err(err),
+                Err(StreamDisposition::Body(err)) => self.retry_body(err, &mut attempt).await?,
+                Err(StreamDisposition::Sink(err)) => return Err(err),
             }
         }
     }
@@ -661,15 +680,17 @@ impl<T: DownloadTransport> DownloadCtx<'_, T> {
         guard: &mut OutputGuard<'_>,
     ) -> Result<u64, AioductError> {
         let total_usize = usize::try_from(total_size).map_err(|_| {
-            AioductError::Other(
-                format!("download size {total_size} exceeds addressable memory").into(),
-            )
+            AioductError::ChunkDownload(ChunkDownloadError::SizeExceedsAddressableMemory {
+                bytes: total_size,
+            })
             .with_url(probe_url.clone())
         })?;
-        guard
-            .buf
-            .try_reserve_exact(total_usize)
-            .map_err(|e| AioductError::Other(Box::new(e)).with_url(probe_url.clone()))?;
+        guard.buf.try_reserve_exact(total_usize).map_err(|e| {
+            AioductError::ChunkDownload(ChunkDownloadError::AllocationFailed {
+                message: e.to_string(),
+            })
+            .with_url(probe_url.clone())
+        })?;
         let orig_len = guard.orig_len;
         guard.buf.resize(orig_len + total_usize, 0);
         let mut writer = SlicePartWriter(&mut guard.buf[orig_len..orig_len + total_usize]);
@@ -681,12 +702,12 @@ impl<T: DownloadTransport> DownloadCtx<'_, T> {
                 }
                 Ok(guard.commit())
             }
-            Err(StreamError::Body(err)) => {
+            Err(StreamDisposition::Body(err)) => {
                 self.retry_body(err, &mut attempt).await?;
                 self.collect_full_response_with_retry(None, attempt, guard)
                     .await
             }
-            Err(StreamError::Sink(err)) => Err(err),
+            Err(StreamDisposition::Sink(err)) => Err(err),
         }
     }
 
@@ -715,16 +736,18 @@ impl<T: DownloadTransport> DownloadCtx<'_, T> {
         }
 
         let total_usize = usize::try_from(total_size).map_err(|_| {
-            AioductError::Other(
-                format!("download size {total_size} exceeds addressable memory").into(),
-            )
+            AioductError::ChunkDownload(ChunkDownloadError::SizeExceedsAddressableMemory {
+                bytes: total_size,
+            })
             .with_url(probe_url.clone())
         })?;
 
-        guard
-            .buf
-            .try_reserve_exact(total_usize)
-            .map_err(|e| AioductError::Other(Box::new(e)).with_url(probe_url.clone()))?;
+        guard.buf.try_reserve_exact(total_usize).map_err(|e| {
+            AioductError::ChunkDownload(ChunkDownloadError::AllocationFailed {
+                message: e.to_string(),
+            })
+            .with_url(probe_url.clone())
+        })?;
         let orig_len = guard.orig_len;
         guard.buf.resize(orig_len + total_usize, 0);
 
@@ -892,11 +915,11 @@ impl<T: DownloadTransport> DownloadCtx<'_, T> {
                             }
                             continue;
                         }
-                        Err(StreamError::Body(err)) => {
+                        Err(StreamDisposition::Body(err)) => {
                             self.retry_body(err, &mut attempt).await?;
                             continue;
                         }
-                        Err(StreamError::Sink(err)) => return Err(err),
+                        Err(StreamDisposition::Sink(err)) => return Err(err),
                     }
                 }
 
@@ -970,8 +993,10 @@ impl<T: DownloadTransport> DownloadCtx<'_, T> {
                                 None => break,
                             }
                         }
-                        Err(StreamError::Body(err)) => self.retry_body(err, &mut attempt).await?,
-                        Err(StreamError::Sink(err)) => return Err(err),
+                        Err(StreamDisposition::Body(err)) => {
+                            self.retry_body(err, &mut attempt).await?
+                        }
+                        Err(StreamDisposition::Sink(err)) => return Err(err),
                     }
                 } else {
                     return Err(AioductError::Status(status).with_url(resp_url));
@@ -996,17 +1021,17 @@ impl<T: DownloadTransport> DownloadCtx<'_, T> {
         &self,
         resp: Response<T::Body>,
         writer: &mut W,
-    ) -> impl Future<Output = Result<u64, StreamError>> {
+    ) -> impl Future<Output = Result<u64, StreamDisposition>> {
         Box::pin(async move {
             let url = resp.url().clone();
             let max_bytes = self.config.max_bytes;
             let content_length = parse_content_length(resp.headers(), "download response")
-                .map_err(|e| StreamError::Body(e.with_url(url.clone())))?;
+                .map_err(|e| StreamDisposition::Body(e.with_url(url.clone())))?;
             if let Some(len) = content_length
                 && let Some(limit) = max_bytes
                 && len > limit
             {
-                return Err(StreamError::Body(
+                return Err(StreamDisposition::Body(
                     AioductError::DownloadTooLarge {
                         limit_bytes: limit,
                         actual_bytes: Some(len),
@@ -1022,11 +1047,11 @@ impl<T: DownloadTransport> DownloadCtx<'_, T> {
 
             while let Some(frame) = body.as_mut().frame().await {
                 let frame = frame.map_err(|err| {
-                    StreamError::Body(self.map_decoded_size_error(err, Some(&url)))
+                    StreamDisposition::Body(self.map_decoded_size_error(err, Some(&url)))
                 })?;
                 if let Ok(data) = frame.into_data() {
                     let new_written = written.checked_add(data.len() as u64).ok_or_else(|| {
-                        StreamError::Body(
+                        StreamDisposition::Body(
                             AioductError::DownloadTooLarge {
                                 limit_bytes: max_bytes.unwrap_or(u64::MAX),
                                 actual_bytes: None,
@@ -1037,7 +1062,7 @@ impl<T: DownloadTransport> DownloadCtx<'_, T> {
                     if let Some(limit) = max_bytes
                         && new_written > limit
                     {
-                        return Err(StreamError::Body(
+                        return Err(StreamDisposition::Body(
                             AioductError::DownloadTooLarge {
                                 limit_bytes: limit,
                                 actual_bytes: None,
@@ -1062,7 +1087,7 @@ impl<T: DownloadTransport> DownloadCtx<'_, T> {
         &self,
         resp: Response<T::Body>,
         buf: &mut Vec<u8>,
-    ) -> Result<(), StreamError> {
+    ) -> Result<(), StreamDisposition> {
         let mut writer = VecFullResponseWriter(buf);
         self.collect_full_response_with(resp, &mut writer)
             .await
@@ -1077,7 +1102,7 @@ impl<T: DownloadTransport> DownloadCtx<'_, T> {
         &self,
         resp: Response<T::Body>,
         guard: &mut OutputGuard<'_>,
-    ) -> Result<(), StreamError> {
+    ) -> Result<(), StreamDisposition> {
         self.collect_full_response_into_buf(resp, guard.buf).await
     }
 
@@ -1156,7 +1181,7 @@ pub(super) async fn stream_exact_frames<B, W>(
     part_base: u64,
     object_base: u64,
     writer: &mut W,
-) -> Result<(), StreamError>
+) -> Result<(), StreamDisposition>
 where
     B: Body<Data = Bytes, Error = AioductError>,
     W: PartWriter,
@@ -1166,44 +1191,42 @@ where
     let mut pos: u64 = 0;
 
     while let Some(frame) = body.as_mut().frame().await {
-        let frame = frame.map_err(|err| StreamError::Body(err.with_url(url.clone())))?;
+        let frame = frame.map_err(|err| StreamDisposition::Body(err.with_url(url.clone())))?;
         if let Ok(data) = frame.into_data() {
             let len = data.len() as u64;
             let new_pos = pos.checked_add(len).ok_or_else(|| {
-                StreamError::Body(
-                    AioductError::Other(
-                        format!("chunk body exceeded expected length of {expected_len} bytes")
-                            .into(),
-                    )
+                StreamDisposition::Body(
+                    AioductError::ChunkDownload(ChunkDownloadError::BodyLengthMismatch {
+                        expected: expected_len,
+                        actual: None,
+                    })
                     .with_url(url.clone()),
                 )
             })?;
             if new_pos > expected_len {
-                return Err(StreamError::Body(
-                    AioductError::Other(
-                        format!(
-                            "chunk body length mismatch: expected {expected_len} bytes, received more than {expected_len} bytes"
-                        )
-                        .into(),
-                    )
+                return Err(StreamDisposition::Body(
+                    AioductError::ChunkDownload(ChunkDownloadError::BodyLengthMismatch {
+                        expected: expected_len,
+                        actual: None,
+                    })
                     .with_url(url),
                 ));
             }
             if !data.is_empty() {
                 writer
                     .write_frame(part_base + pos, object_base + pos, data)
-                    .map_err(StreamError::Sink)?;
+                    .map_err(StreamDisposition::Sink)?;
             }
             pos = new_pos;
         }
     }
 
     if pos != expected_len {
-        return Err(StreamError::Body(
-            AioductError::Other(
-                format!("chunk body length mismatch: expected {expected_len} bytes, got {pos}")
-                    .into(),
-            )
+        return Err(StreamDisposition::Body(
+            AioductError::ChunkDownload(ChunkDownloadError::BodyLengthMismatch {
+                expected: expected_len,
+                actual: Some(pos),
+            })
             .with_url(url),
         ));
     }

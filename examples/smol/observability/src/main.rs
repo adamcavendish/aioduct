@@ -93,7 +93,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Frame<Bytes>,
                 _,
             >(
-                aioduct::AioductError::Io(std::io::Error::new(
+                aioduct::AioductError::Io(aioduct::IoError::new(
                     std::io::ErrorKind::BrokenPipe,
                     "intentional upload fixture failure",
                 )),

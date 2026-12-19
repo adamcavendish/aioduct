@@ -5,7 +5,9 @@
 use std::time::{Duration, Instant};
 
 use super::{Permit, PoolMember, PoolMembership};
-use crate::pool::scheduler::{AcquireError, CapacityKey, Effects, PhysicalId, Scheduler, State};
+use crate::pool::scheduler::{
+    AcquireRejection, CapacityKey, Effects, PhysicalId, Scheduler, State,
+};
 use crate::pool::{PoolKey, PooledConnection};
 
 const INITIAL: Duration = Duration::from_millis(250);
@@ -128,12 +130,12 @@ impl PoolMembership {
         member: PoolMember,
         now: Instant,
         owner: Option<PhysicalId>,
-    ) -> Result<Option<Instant>, AcquireError> {
+    ) -> Result<Option<Instant>, AcquireRejection> {
         let permit = self.permit(key, member, now)?;
         match permit.eligibility(key, now) {
             Eligibility::Ready => Ok(permit.until),
             Eligibility::Recovering(id) if Some(id) == owner => Ok(permit.until),
-            _ => Err(AcquireError::Isolated),
+            _ => Err(AcquireRejection::Isolated),
         }
     }
 

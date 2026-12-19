@@ -10,7 +10,7 @@ use crate::AddressFamily;
 use crate::pool::h2_exchange::ExchangeUnavailable;
 use crate::pool::scheduler::cache::recycle_queue;
 use crate::pool::scheduler::{
-    AcquireError, Assignment, CacheReturn, CapacityKey, Effects, HttpUse, Limits, MemberLoad,
+    AcquireRejection, Assignment, CacheReturn, CapacityKey, Effects, HttpUse, Limits, MemberLoad,
     NativeAdmission, Phase, PhysicalId, PhysicalRecord, RequestLoad, State, WaiterId,
 };
 use crate::pool::{IdleConnection, PoolKey};
@@ -69,15 +69,15 @@ impl View {
         key: &PoolKey,
         balance: &Balance,
         now: Instant,
-    ) -> AcquireError {
-        let mut unavailable = AcquireError::Stale;
+    ) -> AcquireRejection {
+        let mut unavailable = AcquireRejection::Stale;
         for (&member, permit) in &self.permits {
             if !permit.valid(now) {
                 continue;
             }
             if !member.compatible(balance.family) {
-                if unavailable == AcquireError::Stale {
-                    unavailable = AcquireError::IncompatibleFamily;
+                if unavailable == AcquireRejection::Stale {
+                    unavailable = AcquireRejection::IncompatibleFamily;
                 }
                 continue;
             }
@@ -90,9 +90,9 @@ impl View {
                     Eligibility::Ready | Eligibility::Due(_)
                 )
             {
-                return AcquireError::Exhausted;
+                return AcquireRejection::Exhausted;
             }
-            unavailable = AcquireError::Isolated;
+            unavailable = AcquireRejection::Isolated;
         }
         unavailable
     }
@@ -340,14 +340,14 @@ impl<T> State<T> {
         candidates: Candidates<'_>,
         ticket: Option<WaiterId>,
         now: Instant,
-    ) -> Result<(), AcquireError> {
+    ) -> Result<(), AcquireRejection> {
         let reuse = candidates != Candidates::Fresh;
-        let native = self.native.as_ref().ok_or(AcquireError::Closed)?;
+        let native = self.native.as_ref().ok_or(AcquireRejection::Closed)?;
         let view = self
             .members
             .by_origin
             .get_mut(&key.origin)
-            .ok_or(AcquireError::Withdrawn)?;
+            .ok_or(AcquireRejection::Withdrawn)?;
         for permit in view.permits.values_mut() {
             permit.slot.available = Availability::default();
         }
@@ -419,13 +419,13 @@ impl<T> State<T> {
         candidates: Candidates<'_>,
         ticket: Option<WaiterId>,
         now: Instant,
-    ) -> Result<PoolMember, AcquireError> {
+    ) -> Result<PoolMember, AcquireRejection> {
         let reuse = candidates != Candidates::Fresh;
         let family = balance.family;
         let free = self.has_physical_capacity(capacity);
         self.mark_available(key, candidates, ticket, now)?;
         let h2 = reuse && key.allows_tcp_h2();
-        let view = self.members.view(key).ok_or(AcquireError::Withdrawn)?;
+        let view = self.members.view(key).ok_or(AcquireRejection::Withdrawn)?;
         let warm_only = matches!(candidates, Candidates::Warm { .. });
         let valid = view
             .permits
@@ -452,7 +452,7 @@ impl<T> State<T> {
             }
         }
         if warm_only && warm_count == 0 {
-            return Err(AcquireError::Http2Busy);
+            return Err(AcquireRejection::Http2Busy);
         }
         // Only one expired member competes for a recovery slot at a time.
         // Followers should take the newly published sender before probing

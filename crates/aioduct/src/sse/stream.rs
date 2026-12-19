@@ -330,9 +330,9 @@ mod tests {
                 self: Pin<&mut Self>,
                 _cx: &mut Context<'_>,
             ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
-                Poll::Ready(Some(Err(crate::error::AioductError::Other(
-                    "stream error".into(),
-                ))))
+                Poll::Ready(Some(Err(crate::error::AioductError::BodyStream {
+                    message: "stream error".into(),
+                })))
             }
         }
 

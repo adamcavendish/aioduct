@@ -63,9 +63,9 @@ async fn assert_recovered_request(
         )
         .await;
         let recovered = match result {
-            Err(PooledSendError::Recovered { request, .. }) => *request,
+            Err(PooledSendOutcome::Recovered { request, .. }) => *request,
             Ok(_) => panic!("closed pooled dispatcher unexpectedly returned a response"),
-            Err(PooledSendError::Failed(error)) => {
+            Err(PooledSendOutcome::Failed(error)) => {
                 panic!("closed pooled dispatcher did not return the exact request: {error}")
             }
         };
@@ -130,7 +130,7 @@ async fn pooled_h1_recovery_strips_synthesized_host_and_keeps_explicit_host() {
     let request = http::Request::get("/upload")
         .body(test_request_body(b""))
         .unwrap();
-    let Err(PooledSendError::Recovered { request, .. }) = Core::try_send_on_pooled_connection::<
+    let Err(PooledSendOutcome::Recovered { request, .. }) = Core::try_send_on_pooled_connection::<
         crate::mode::SendMode,
     >(&mut pooled, request, uri.clone())
     .await
@@ -145,7 +145,7 @@ async fn pooled_h1_recovery_strips_synthesized_host_and_keeps_explicit_host() {
         .header(http::header::HOST, "override.example")
         .body(test_request_body(b""))
         .unwrap();
-    let Err(PooledSendError::Recovered { request, .. }) =
+    let Err(PooledSendOutcome::Recovered { request, .. }) =
         Core::try_send_on_pooled_connection::<crate::mode::SendMode>(&mut pooled, request, uri)
             .await
     else {
@@ -212,7 +212,7 @@ async fn remote_h2_goaway_alone_cannot_authorize_post_replay() {
     let result =
         Core::try_send_on_pooled_connection::<crate::mode::SendMode>(&mut conn, request, uri).await;
     assert!(
-        matches!(result, Err(PooledSendError::Failed(_))),
+        matches!(result, Err(PooledSendOutcome::Failed(_))),
         "the peer accepted the POST"
     );
     let error = AioductError::from(driver.await.unwrap().expect_err("remote GOAWAY"));
@@ -270,8 +270,8 @@ async fn pooled_h1_failure_after_serialization_does_not_recover_request() {
         Core::try_send_on_pooled_connection::<crate::mode::SendMode>(&mut pooled, request, uri)
             .await;
     match result {
-        Err(PooledSendError::Failed(_)) => {}
-        Err(PooledSendError::Recovered { .. }) => {
+        Err(PooledSendOutcome::Failed(_)) => {}
+        Err(PooledSendOutcome::Recovered { .. }) => {
             panic!("request was recovered after its body reached the transport")
         }
         Ok(_) => panic!("server closed without sending a response"),

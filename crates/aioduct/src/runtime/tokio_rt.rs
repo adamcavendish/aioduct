@@ -76,7 +76,7 @@ impl RuntimeCompletion for TokioRuntime {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .map_err(crate::error::AioductError::Io)?;
+            .map_err(crate::error::AioductError::from)?;
         Ok(rt.block_on(future))
     }
 }
@@ -88,7 +88,7 @@ impl BlockingRuntime for TokioRuntime {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .map_err(crate::error::AioductError::Io)?;
+            .map_err(crate::error::AioductError::from)?;
         Ok(TokioBlockingSession(std::sync::Arc::new((
             runtime,
             std::sync::Mutex::new(()),

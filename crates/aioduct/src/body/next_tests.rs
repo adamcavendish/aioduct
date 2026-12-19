@@ -184,21 +184,13 @@ fn local_trait_next_preserves_rc_source_trailers_and_cancellation() {
     );
 }
 
-#[derive(Debug)]
-struct IdentityError(u8);
-impl std::fmt::Display for IdentityError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "identity error {}", self.0)
-    }
-}
-
-impl std::error::Error for IdentityError {}
 fn check_error<S: ByteStreamExt>(mut stream: S, identity: usize, polls: &AtomicUsize) {
-    let AioductError::Other(error) = run(ByteStreamExt::next(&mut stream)).unwrap().unwrap_err()
+    let AioductError::BodyStream { message } =
+        run(ByteStreamExt::next(&mut stream)).unwrap().unwrap_err()
     else {
         panic!()
     };
-    assert_eq!(&*error as *const _ as *const () as usize, identity);
+    assert_eq!(message.as_ptr() as usize, identity);
     let before = polls.load(Ordering::Relaxed);
     assert!(run(ByteStreamExt::next(&mut stream)).is_none());
     assert!(run(ByteStreamExt::next(&mut stream)).is_none());
@@ -207,10 +199,10 @@ fn check_error<S: ByteStreamExt>(mut stream: S, identity: usize, polls: &AtomicU
 #[test]
 fn error_is_moved_unchanged_and_both_native_streams_remain_fused() {
     for local in [false, true] {
-        let error = Box::new(IdentityError(1));
-        let identity = &*error as *const _ as usize;
+        let message = String::from("identity error 1");
+        let identity = message.as_ptr() as usize;
         let (body, polls) = script([
-            Step::Error(AioductError::Other(error)),
+            Step::Error(AioductError::BodyStream { message }),
             data(b"must not be read"),
         ]);
         if local {
@@ -267,7 +259,9 @@ fn local_and_send_streams_merge_trailers_preserve_after_error_and_format_debug()
     for is_local in [false, true] {
         let (body, _) = script([
             trailer("x-before-err", "kept"),
-            Step::Error(AioductError::Other(Box::new(IdentityError(7)))),
+            Step::Error(AioductError::BodyStream {
+                message: "identity error 7".to_owned(),
+            }),
             data(b"ignored"),
         ]);
         if is_local {

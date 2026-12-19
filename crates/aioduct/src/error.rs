@@ -1,13 +1,25 @@
 use std::net::SocketAddr;
-#[cfg(all(not(target_arch = "wasm32"), feature = "rustls"))]
+#[cfg(any(
+    all(not(target_arch = "wasm32"), feature = "rustls"),
+    feature = "gzip",
+    feature = "deflate",
+    feature = "brotli",
+    feature = "zstd"
+))]
 use std::{error::Error, io, sync::Arc};
 
 use http::Uri;
 
+pub use crate::chunk_download_error::{
+    ChunkDownloadError, ChunkWorkerFailureKind, ContentRangeErrorKind, ValidatorHeader,
+    ValidatorMismatchKind,
+};
 pub use crate::http_protocol_error::{
     Http2Initiator, HttpProtocolError, HttpProtocolVersion, PeerOrigin, QuicCloseKind,
     QuicConnectErrorKind, QuicDriverErrorKind,
 };
+#[cfg(feature = "wasi-p2")]
+pub use crate::wasi_p2::{WasiError, WasiRequestOption, WasiResourceOperation};
 
 #[cfg(feature = "http3")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -28,8 +40,221 @@ impl UnsupportedCapability {
     }
 }
 
-/// Boxed error type for dynamic dispatch.
-pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
+/// Value-typed snapshot of a [`std::io::Error`].
+///
+/// Captures the error kind, optional OS error code, and diagnostic message so
+/// [`AioductError`] remains `Clone + PartialEq + Eq` without heap-erased
+/// `dyn Error` or `Arc` wrappers.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{message}")]
+pub struct IoError {
+    kind: std::io::ErrorKind,
+    os_code: Option<i32>,
+    message: String,
+}
+
+impl IoError {
+    /// Create a value-typed I/O error with a kind and diagnostic message.
+    ///
+    /// An empty message is normalized to the display text of `kind` so
+    /// `IoError::new(kind, "")` equals `IoError::from(kind)`.
+    pub fn new(kind: std::io::ErrorKind, message: impl Into<String>) -> Self {
+        let message = message.into();
+        let message = if message.is_empty() {
+            kind.to_string()
+        } else {
+            message
+        };
+        Self {
+            kind,
+            os_code: None,
+            message,
+        }
+    }
+
+    /// Attach a raw operating-system error code to this I/O error.
+    pub fn with_os_code(mut self, os_code: i32) -> Self {
+        self.os_code = Some(os_code);
+        self
+    }
+
+    /// Snapshot an operating-system error code via `std::io::Error::from_raw_os_error`.
+    pub fn from_raw_os_error(code: i32) -> Self {
+        Self::from(std::io::Error::from_raw_os_error(code))
+    }
+
+    /// Returns the corresponding [`std::io::ErrorKind`].
+    pub fn kind(&self) -> std::io::ErrorKind {
+        self.kind
+    }
+
+    /// Returns the raw operating-system error code, if this error originated from the OS.
+    pub fn raw_os_error(&self) -> Option<i32> {
+        self.os_code
+    }
+
+    /// Returns the diagnostic message captured from the I/O error.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+fn format_io_error_message(error: &std::io::Error) -> String {
+    let mut message = error.to_string();
+    let mut cursor: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(error);
+    while let Some(source) = cursor {
+        let part = source.to_string();
+        if !part.is_empty() && !message.contains(&part) {
+            if !message.is_empty() {
+                message.push_str(": ");
+            }
+            message.push_str(&part);
+        }
+        cursor = source.source();
+    }
+    if message.is_empty() {
+        message = error.kind().to_string();
+    }
+    message
+}
+
+impl From<&std::io::Error> for IoError {
+    fn from(error: &std::io::Error) -> Self {
+        Self {
+            kind: error.kind(),
+            os_code: error.raw_os_error(),
+            message: format_io_error_message(error),
+        }
+    }
+}
+
+impl From<std::io::Error> for IoError {
+    fn from(error: std::io::Error) -> Self {
+        Self::from(&error)
+    }
+}
+
+impl From<std::io::ErrorKind> for IoError {
+    fn from(kind: std::io::ErrorKind) -> Self {
+        Self {
+            kind,
+            os_code: None,
+            message: kind.to_string(),
+        }
+    }
+}
+
+/// Request payload format that failed to serialize.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum BodyEncodeKind {
+    /// JSON request body serialization (`serde_json`).
+    Json,
+    /// URL-encoded HTML form body serialization (`serde_urlencoded`).
+    Form,
+    /// URL query-string serialization (`serde_urlencoded`).
+    Query,
+}
+
+impl std::fmt::Display for BodyEncodeKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Json => "JSON",
+            Self::Form => "form",
+            Self::Query => "query",
+        })
+    }
+}
+
+/// Machine-readable category of a JSON decoding error (`serde_json::error::Category`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum JsonErrorCategory {
+    /// Input was not syntactically valid JSON.
+    Syntax,
+    /// Input was syntactically valid JSON but did not match the target schema/type.
+    Data,
+    /// Input ended prematurely while parsing a JSON value.
+    Eof,
+    /// Underlying reader I/O failure during JSON decoding.
+    Io,
+}
+
+impl std::fmt::Display for JsonErrorCategory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Syntax => "syntax",
+            Self::Data => "data",
+            Self::Eof => "unexpected EOF",
+            Self::Io => "I/O",
+        })
+    }
+}
+
+/// Compression algorithm whose response-body decoder failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum DecompressEncoding {
+    /// `gzip` / `x-gzip` content coding (RFC 9110 §8.4.1.3).
+    Gzip,
+    /// `deflate` zlib content coding (RFC 9110 §8.4.1.2).
+    Deflate,
+    /// `br` Brotli content coding (RFC 7932).
+    Brotli,
+    /// `zstd` Zstandard content coding (RFC 8878).
+    Zstd,
+}
+
+impl std::fmt::Display for DecompressEncoding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Gzip => "gzip",
+            Self::Deflate => "deflate",
+            Self::Brotli => "brotli",
+            Self::Zstd => "zstd",
+        })
+    }
+}
+
+/// Machine-readable classification of a response-body decoding failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum BodyDecodeKind {
+    /// Strict UTF-8 validation failed on a response body.
+    Utf8 {
+        /// Byte index in the input up to which the payload was valid UTF-8.
+        valid_up_to: usize,
+        /// Length of the invalid byte sequence, or `None` on unexpected end of input.
+        error_len: Option<usize>,
+    },
+    /// JSON deserialization failed on a response body.
+    Json {
+        /// High-level `serde_json` failure category.
+        category: JsonErrorCategory,
+        /// One-based line number where decoding failed.
+        line: usize,
+        /// One-based column number where decoding failed (may be `0` before the
+        /// first character on a line).
+        column: usize,
+    },
+    /// Content-Encoding decompression failed on a response body.
+    Decompress {
+        /// Compression algorithm that rejected the payload.
+        encoding: DecompressEncoding,
+        /// Underlying decoder `std::io::ErrorKind`.
+        io_kind: std::io::ErrorKind,
+    },
+}
+
+impl std::fmt::Display for BodyDecodeKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Utf8 { .. } => f.write_str("UTF-8"),
+            Self::Json { .. } => f.write_str("JSON"),
+            Self::Decompress { encoding, .. } => write!(f, "{encoding} decompression"),
+        }
+    }
+}
 
 /// Errors that can occur during HTTP operations.
 ///
@@ -40,53 +265,40 @@ pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 /// [`is_timeout`]: AioductError::is_timeout
 /// [`is_pool_limit`]: AioductError::is_pool_limit
 /// [`url`]: AioductError::url
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AioductError {
-    /// An error from the `http` crate (e.g., invalid headers or status).
-    #[error("HTTP error: {0}")]
-    Http(#[from] http::Error),
-
     /// A structured HTTP/1.x, HTTP/2, HTTP/3, or QUIC protocol error.
-    #[error(transparent)]
-    HttpProtocol(#[from] HttpProtocolError),
+    HttpProtocol(HttpProtocolError),
 
-    /// An I/O error (connection refused, broken pipe, etc.).
-    #[error("I/O error: {0}")]
-    Io(#[source] std::io::Error),
+    /// A value-typed I/O error (connection refused, broken pipe, etc.).
+    Io(IoError),
 
     /// A structured TLS failure (handshake, verification, alert, ALPN, config, or PEM parsing).
-    #[error(transparent)]
-    Tls(#[from] crate::tls::TlsError),
+    Tls(crate::tls::TlsError),
 
     /// The request timed out.
-    #[error("request timeout")]
     Timeout,
 
     /// The connection attempt timed out.
-    #[error("connect timeout")]
     ConnectTimeout,
 
     /// Reading the response timed out.
-    #[error("read timeout")]
     ReadTimeout,
 
     /// An individual SSE event exceeded the configured payload limit.
-    #[error("SSE event exceeded the configured limit of {limit_bytes} bytes")]
     SseEventTooLarge {
         /// The configured maximum event size in bytes.
         limit_bytes: usize,
     },
 
     /// A decompressed response body exceeded the configured `max_decoded_size` cap.
-    #[error("decompressed body exceeds max size of {limit_bytes} bytes")]
     DecodedSizeExceeded {
         /// The configured maximum decoded size in bytes.
         limit_bytes: u64,
     },
 
     /// A download exceeded the configured maximum byte limit.
-    #[error("{}", download_too_large_message(*.limit_bytes, *.actual_bytes))]
     DownloadTooLarge {
         /// The configured maximum size in bytes.
         limit_bytes: u64,
@@ -94,32 +306,16 @@ pub enum AioductError {
         actual_bytes: Option<u64>,
     },
 
-    /// A ranged download could not safely combine responses because the
-    /// representation validator changed or was omitted (RFC 9110 §§15.3.7,
-    /// 15.3.7.3).
-    #[error("{}", validator_mismatch_message(.expected, .actual.as_deref()))]
-    ValidatorMismatch {
-        /// Expected strong validator captured from the initial probe response.
-        expected: String,
-        /// Validator observed on the mismatched response, or `None` when omitted.
-        actual: Option<String>,
-    },
-
     /// Writing the request body timed out.
-    #[error("write timeout")]
     WriteTimeout,
 
     /// The local bind address conflicts with the address family for load balancing.
-    #[error(
-        "local_address and address_family have no address family in common for client-side load balancing"
-    )]
     IncompatibleAddressFamily,
 
     /// Initial endpoint discovery failed without a usable answer.
     ///
     /// Each caller receives its own diagnostic. The original resolver error
     /// is available only to direct callers of `Resolve::resolve_endpoints`.
-    #[error("endpoint discovery failed: {message}")]
     EndpointDiscovery {
         /// Machine-readable classification used for timeouts and retries.
         kind: EndpointDiscoveryErrorKind,
@@ -128,50 +324,65 @@ pub enum AioductError {
     },
 
     /// No member of the selected service can accept a new request.
-    #[error("no available endpoints: {reason}")]
     NoAvailableEndpoints {
         /// Why the service has no eligible endpoints.
         reason: NoEndpointsReason,
     },
 
     /// The URL is invalid or cannot be resolved.
-    #[error("invalid URL: {0}")]
     InvalidUrl(String),
+
+    /// An invalid HTTP method was encountered.
+    InvalidMethod(String),
 
     /// The response had an unexpected or error HTTP status code (such as 4xx/5xx
     /// from `error_for_status` or a non-2xx fallback `GET` in `chunk_download`).
-    #[error("HTTP status error: {0}")]
     Status(http::StatusCode),
 
     /// The redirect did not include a valid Location header.
-    #[error("redirect error: {0}")]
     Redirect(String),
 
     /// Too many redirects were followed.
-    #[error("too many redirects (max {0})")]
     TooManyRedirects(usize),
 
     /// HTTPS-only mode rejected a non-HTTPS URL.
-    #[error("HTTPS required but URL scheme is {0}")]
     HttpsOnly(String),
 
     /// An invalid header name or value was encountered.
-    #[error("invalid header: {0}")]
     InvalidHeader(String),
 
+    /// Failed to serialize a request body or query payload.
+    BodyEncode {
+        /// The payload format that failed to serialize.
+        kind: BodyEncodeKind,
+        /// Diagnostic text from the encoder.
+        message: String,
+    },
+
+    /// Failed to decode or decompress a response body.
+    BodyDecode {
+        /// Machine-readable decode failure classification.
+        kind: BodyDecodeKind,
+        /// Diagnostic text from the decoder.
+        message: String,
+    },
+
+    /// A user-supplied or forwarded request body stream failed.
+    BodyStream {
+        /// Diagnostic text captured from the failing body stream.
+        message: String,
+    },
+
     /// The requested operation is not supported by this runtime or transport.
-    #[error("unsupported operation: {0}")]
     Unsupported(String),
 
     /// A builder option that requires a positive value was set to zero.
-    #[error("{field} must be greater than zero")]
     ZeroLimit {
         /// Name of the builder method that set the limit.
         field: &'static str,
     },
 
     /// A configured pool limit prevented a request from proceeding.
-    #[error("{}", pool_limit_message(.kind, .limit))]
     PoolLimit {
         /// The specific limit that was reached.
         kind: PoolLimitKind,
@@ -180,19 +391,15 @@ pub enum AioductError {
     },
 
     /// The configured pool wait deadline elapsed before a resource was claimed.
-    #[error("connection pool wait timed out")]
     PoolWaitTimeout,
 
     /// A blocking client was used from within an async runtime.
-    #[error("blocking client cannot be used from within an async runtime")]
     BlockingInAsyncRuntime,
 
     /// The blocking runtime session lock was poisoned.
-    #[error("blocking runtime session is poisoned")]
     BlockingSessionPoisoned,
 
     /// A blocking runtime session was entered recursively.
-    #[error("nested blocking runtime session")]
     BlockingNestedSession,
 
     /// A structured DNS resolution, wire, or transport failure.
@@ -204,46 +411,227 @@ pub enum AioductError {
         all(test, not(target_arch = "wasm32"))
     ))]
     #[cfg_attr(not(all(feature = "dns", not(target_arch = "wasm32"))), doc(hidden))]
-    #[error(transparent)]
-    Dns(#[from] crate::dns::DnsError),
+    Dns(crate::dns::DnsError),
 
     /// A proxy configuration, HTTP `CONNECT`, or SOCKS4/SOCKS5 failure.
-    #[error(transparent)]
-    Proxy(#[from] crate::proxy::ProxyError),
+    Proxy(crate::proxy::ProxyError),
 
     /// An HTTP Message Signatures error.
-    #[error(transparent)]
-    MessageSignature(#[from] crate::message_signatures::MessageSignatureError),
+    MessageSignature(crate::message_signatures::MessageSignatureError),
+
+    /// A parallel range-download (`chunk_download`) error.
+    ChunkDownload(ChunkDownloadError),
 
     /// WASI HTTP host setup or body/trailer policy failed.
     #[cfg(all(feature = "wasmtime", not(target_arch = "wasm32")))]
-    #[error(transparent)]
-    WasiHost(#[from] crate::wasmtime::WasiHostError),
+    WasiHost(crate::wasmtime::WasiHostError),
 
-    /// A catch-all for other errors.
-    #[error("{0}")]
-    Other(#[source] BoxError),
+    /// A WASI Preview 2 HTTP guest-side error.
+    #[cfg(feature = "wasi-p2")]
+    Wasi(crate::wasi_p2::WasiError),
+
+    /// An internal invariant violation inside aioduct.
+    Internal {
+        /// Static diagnostic describing the violated internal invariant.
+        message: &'static str,
+    },
 
     /// A failure carrying the request URL and the resolved remote address.
-    #[error("{}", context_message(.source, .url, .remote_addr))]
     Context {
         /// The URL being requested, when known.
         url: Option<Box<Uri>>,
         /// The remote address used by the failing operation, when known.
         remote_addr: Option<SocketAddr>,
         /// The underlying failure.
-        #[source]
-        source: BoxError,
+        source: Box<AioductError>,
     },
+}
+
+// Implement `Display` and `std::error::Error` explicitly on `AioductError`
+// because `#[derive(thiserror::Error)]` resolves `#[source] Box<AioductError>`
+// via `Box<T>: Error` to `&Box<AioductError>` instead of `&AioductError`, which
+// breaks `Error::source().downcast_ref::<AioductError>()` across callers.
+impl std::fmt::Display for AioductError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::HttpProtocol(error) => error.fmt(f),
+            Self::Io(error) => write!(f, "I/O error: {error}"),
+            Self::Tls(error) => error.fmt(f),
+            Self::Timeout => f.write_str("request timeout"),
+            Self::ConnectTimeout => f.write_str("connect timeout"),
+            Self::ReadTimeout => f.write_str("read timeout"),
+            Self::SseEventTooLarge { limit_bytes } => {
+                write!(f, "SSE event exceeded the configured limit of {limit_bytes} bytes")
+            }
+            Self::DecodedSizeExceeded { limit_bytes } => {
+                write!(f, "decompressed body exceeds max size of {limit_bytes} bytes")
+            }
+            Self::DownloadTooLarge {
+                limit_bytes,
+                actual_bytes,
+            } => f.write_str(&download_too_large_message(*limit_bytes, *actual_bytes)),
+            Self::WriteTimeout => f.write_str("write timeout"),
+            Self::IncompatibleAddressFamily => f.write_str(
+                "local_address and address_family have no address family in common for client-side load balancing",
+            ),
+            Self::EndpointDiscovery { message, .. } => {
+                write!(f, "endpoint discovery failed: {message}")
+            }
+            Self::NoAvailableEndpoints { reason } => {
+                write!(f, "no available endpoints: {reason}")
+            }
+            Self::InvalidUrl(message) => write!(f, "invalid URL: {message}"),
+            Self::InvalidMethod(message) => write!(f, "invalid HTTP method: {message}"),
+            Self::Status(code) => write!(f, "HTTP status error: {code}"),
+            Self::Redirect(message) => write!(f, "redirect error: {message}"),
+            Self::TooManyRedirects(max) => write!(f, "too many redirects (max {max})"),
+            Self::HttpsOnly(scheme) => write!(f, "HTTPS required but URL scheme is {scheme}"),
+            Self::InvalidHeader(message) => write!(f, "invalid header: {message}"),
+            Self::BodyEncode { kind, message } => {
+                write!(f, "failed to encode {kind} payload: {message}")
+            }
+            Self::BodyDecode { kind, message } => {
+                write!(f, "failed to decode {kind} body: {message}")
+            }
+            Self::BodyStream { message } => write!(f, "request body stream error: {message}"),
+            Self::Unsupported(message) => write!(f, "unsupported operation: {message}"),
+            Self::ZeroLimit { field } => write!(f, "{field} must be greater than zero"),
+            Self::PoolLimit { kind, limit } => f.write_str(&pool_limit_message(kind, limit)),
+            Self::PoolWaitTimeout => f.write_str("connection pool wait timed out"),
+            Self::BlockingInAsyncRuntime => {
+                f.write_str("blocking client cannot be used from within an async runtime")
+            }
+            Self::BlockingSessionPoisoned => f.write_str("blocking runtime session is poisoned"),
+            Self::BlockingNestedSession => f.write_str("nested blocking runtime session"),
+            #[cfg(any(
+                all(feature = "dns", not(target_arch = "wasm32")),
+                feature = "__fuzz",
+                all(test, not(target_arch = "wasm32"))
+            ))]
+            Self::Dns(error) => error.fmt(f),
+            Self::Proxy(error) => error.fmt(f),
+            Self::MessageSignature(error) => error.fmt(f),
+            Self::ChunkDownload(error) => error.fmt(f),
+            #[cfg(all(feature = "wasmtime", not(target_arch = "wasm32")))]
+            Self::WasiHost(error) => error.fmt(f),
+            #[cfg(feature = "wasi-p2")]
+            Self::Wasi(error) => error.fmt(f),
+            Self::Internal { message } => write!(f, "internal error: {message}"),
+            Self::Context {
+                url,
+                remote_addr,
+                source,
+            } => f.write_str(&context_message(source, url, remote_addr)),
+        }
+    }
+}
+
+impl std::error::Error for AioductError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Context { source, .. } => Some(source.as_ref()),
+            _ => None,
+        }
+    }
+}
+
+impl From<HttpProtocolError> for AioductError {
+    #[inline]
+    fn from(error: HttpProtocolError) -> Self {
+        Self::HttpProtocol(error)
+    }
+}
+
+impl From<crate::tls::TlsError> for AioductError {
+    #[inline]
+    fn from(error: crate::tls::TlsError) -> Self {
+        Self::Tls(error)
+    }
+}
+
+#[cfg(any(
+    all(feature = "dns", not(target_arch = "wasm32")),
+    feature = "__fuzz",
+    all(test, not(target_arch = "wasm32"))
+))]
+impl From<crate::dns::DnsError> for AioductError {
+    #[inline]
+    fn from(error: crate::dns::DnsError) -> Self {
+        Self::Dns(error)
+    }
+}
+
+impl From<crate::proxy::ProxyError> for AioductError {
+    #[inline]
+    fn from(error: crate::proxy::ProxyError) -> Self {
+        Self::Proxy(error)
+    }
+}
+
+impl From<crate::message_signatures::MessageSignatureError> for AioductError {
+    #[inline]
+    fn from(error: crate::message_signatures::MessageSignatureError) -> Self {
+        Self::MessageSignature(error)
+    }
+}
+
+impl From<ChunkDownloadError> for AioductError {
+    #[inline]
+    fn from(error: ChunkDownloadError) -> Self {
+        Self::ChunkDownload(error)
+    }
+}
+
+#[cfg(all(feature = "wasmtime", not(target_arch = "wasm32")))]
+impl From<crate::wasmtime::WasiHostError> for AioductError {
+    #[inline]
+    fn from(error: crate::wasmtime::WasiHostError) -> Self {
+        Self::WasiHost(error)
+    }
+}
+
+#[cfg(feature = "wasi-p2")]
+impl From<crate::wasi_p2::WasiError> for AioductError {
+    #[inline]
+    fn from(error: crate::wasi_p2::WasiError) -> Self {
+        Self::Wasi(error)
+    }
+}
+
+impl From<IoError> for AioductError {
+    #[inline]
+    fn from(error: IoError) -> Self {
+        Self::Io(error)
+    }
 }
 
 impl From<std::io::Error> for AioductError {
     fn from(error: std::io::Error) -> Self {
-        #[cfg(all(feature = "rustls", not(target_arch = "wasm32")))]
-        if let Some(rustls_err) = io_error_payload::<rustls::Error>(&error) {
-            return Self::Tls(crate::tls::TlsError::from_rustls_error(rustls_err));
+        Self::from_io_ref(&error)
+    }
+}
+
+impl From<http::Error> for AioductError {
+    fn from(error: http::Error) -> Self {
+        if error.is::<http::header::InvalidHeaderName>()
+            || error.is::<http::header::InvalidHeaderValue>()
+            || error.is::<http::header::MaxSizeReached>()
+        {
+            Self::InvalidHeader(error.to_string())
+        } else if error.is::<http::uri::InvalidUri>() || error.is::<http::uri::InvalidUriParts>() {
+            Self::InvalidUrl(error.to_string())
+        } else if error.is::<http::method::InvalidMethod>() {
+            Self::InvalidMethod(error.to_string())
+        } else if error.is::<http::status::InvalidStatusCode>() {
+            Self::HttpProtocol(HttpProtocolError::Parse {
+                message: error.to_string(),
+            })
+        } else {
+            Self::HttpProtocol(HttpProtocolError::Protocol {
+                version: None,
+                message: error.to_string(),
+            })
         }
-        Self::Io(error)
     }
 }
 
@@ -251,41 +639,6 @@ impl From<std::convert::Infallible> for AioductError {
     #[inline]
     fn from(never: std::convert::Infallible) -> Self {
         match never {}
-    }
-}
-
-/// Cloneable error recorded by fluent builders whose setter methods return
-/// `Self` and therefore cannot fail immediately.
-#[derive(Debug, Clone)]
-pub(crate) enum BuilderError {
-    InvalidHeader(String),
-    InvalidUrl(String),
-    #[cfg(feature = "wasi-p2")]
-    Unsupported(String),
-}
-
-impl BuilderError {
-    pub(crate) fn invalid_header(message: impl Into<String>) -> Self {
-        Self::InvalidHeader(message.into())
-    }
-
-    pub(crate) fn invalid_url(message: impl Into<String>) -> Self {
-        Self::InvalidUrl(message.into())
-    }
-
-    pub(crate) fn set_once(slot: &mut Option<Self>, error: Self) {
-        if slot.is_none() {
-            *slot = Some(error);
-        }
-    }
-
-    pub(crate) fn into_error(self) -> AioductError {
-        match self {
-            Self::InvalidHeader(message) => AioductError::InvalidHeader(message),
-            Self::InvalidUrl(message) => AioductError::InvalidUrl(message),
-            #[cfg(feature = "wasi-p2")]
-            Self::Unsupported(message) => AioductError::Unsupported(message),
-        }
     }
 }
 
@@ -364,27 +717,107 @@ impl std::fmt::Display for PoolLimitKind {
 }
 
 impl AioductError {
+    /// Convert a borrowed [`std::io::Error`] into a value-typed [`AioductError`],
+    /// extracting wrapped TLS, QUIC protocol, or decoded-size-limit payloads at
+    /// the boundary before snapshotting into [`AioductError::Io`].
+    pub(crate) fn from_io_ref(error: &std::io::Error) -> Self {
+        #[cfg(all(feature = "rustls", not(target_arch = "wasm32")))]
+        if let Some(rustls_err) = io_error_payload::<rustls::Error>(error) {
+            return Self::Tls(crate::tls::TlsError::from_rustls_error(rustls_err));
+        }
+        #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
+        if crate::h3_transport::error::io_error_embeds_protocol_error(error) {
+            return Self::HttpProtocol(HttpProtocolError::QuicDriver {
+                kind: QuicDriverErrorKind::Protocol,
+                endpoint_lost: false,
+                message: format_io_error_message(error),
+            });
+        }
+        #[cfg(any(
+            feature = "gzip",
+            feature = "deflate",
+            feature = "brotli",
+            feature = "zstd"
+        ))]
+        if let Some(limit_bytes) = crate::decompress::io_error_decoded_size_limit(error) {
+            return Self::DecodedSizeExceeded { limit_bytes };
+        }
+        Self::Io(IoError::from(error))
+    }
+
+    /// Record the first deferred error on a fluent builder without overwriting
+    /// an earlier failure.
+    pub(crate) fn set_once(slot: &mut Option<Self>, error: Self) {
+        if slot.is_none() {
+            *slot = Some(error);
+        }
+    }
+
+    /// Snapshot a strict UTF-8 decoding failure into [`AioductError::BodyDecode`].
+    #[cfg(any(
+        all(
+            not(feature = "charset"),
+            any(not(target_arch = "wasm32"), feature = "wasi-p2")
+        ),
+        test
+    ))]
+    pub(crate) fn from_utf8_decode_error(error: &std::str::Utf8Error) -> Self {
+        Self::BodyDecode {
+            kind: BodyDecodeKind::Utf8 {
+                valid_up_to: error.valid_up_to(),
+                error_len: error.error_len(),
+            },
+            message: error.to_string(),
+        }
+    }
+
+    /// Snapshot a `serde_json` serialization failure into [`AioductError::BodyEncode`].
+    #[cfg(feature = "json")]
+    pub(crate) fn from_serde_json_encode_error(error: &serde_json::Error) -> Self {
+        Self::BodyEncode {
+            kind: BodyEncodeKind::Json,
+            message: error.to_string(),
+        }
+    }
+
+    /// Snapshot a `serde_json` deserialization failure into [`AioductError::BodyDecode`].
+    #[cfg(feature = "json")]
+    pub(crate) fn from_serde_json_decode_error(error: &serde_json::Error) -> Self {
+        let category = match error.classify() {
+            serde_json::error::Category::Io => JsonErrorCategory::Io,
+            serde_json::error::Category::Syntax => JsonErrorCategory::Syntax,
+            serde_json::error::Category::Data => JsonErrorCategory::Data,
+            serde_json::error::Category::Eof => JsonErrorCategory::Eof,
+        };
+        Self::BodyDecode {
+            kind: BodyDecodeKind::Json {
+                category,
+                line: error.line(),
+                column: error.column(),
+            },
+            message: error.to_string(),
+        }
+    }
+
     /// Attach the URL that produced this error.
     pub(crate) fn with_url(self, url: Uri) -> Self {
         match self {
             AioductError::Context {
-                url: existing @ Some(_),
-                remote_addr,
-                source,
-            } => AioductError::Context {
                 url: existing,
                 remote_addr,
                 source,
-            },
-            AioductError::Context {
-                url: None,
-                remote_addr,
-                source,
-            } => AioductError::Context {
-                url: Some(Box::new(url)),
-                remote_addr,
-                source,
-            },
+            } => {
+                let url = if existing.is_some() || source.url().is_some() {
+                    existing
+                } else {
+                    Some(Box::new(url))
+                };
+                AioductError::Context {
+                    url,
+                    remote_addr,
+                    source,
+                }
+            }
             source => AioductError::Context {
                 url: Some(Box::new(url)),
                 remote_addr: None,
@@ -400,11 +833,18 @@ impl AioductError {
                 url,
                 remote_addr: existing,
                 source,
-            } => AioductError::Context {
-                url,
-                remote_addr: existing.or(Some(remote_addr)),
-                source,
-            },
+            } => {
+                let remote_addr = if existing.is_some() || source.remote_addr().is_some() {
+                    existing
+                } else {
+                    Some(remote_addr)
+                };
+                AioductError::Context {
+                    url,
+                    remote_addr,
+                    source,
+                }
+            }
             source => AioductError::Context {
                 url: None,
                 remote_addr: Some(remote_addr),
@@ -415,7 +855,7 @@ impl AioductError {
 
     fn context_source(&self) -> Option<&AioductError> {
         match self {
-            AioductError::Context { source, .. } => source.downcast_ref::<AioductError>(),
+            AioductError::Context { source, .. } => Some(source),
             _ => None,
         }
     }
@@ -444,22 +884,14 @@ impl AioductError {
     /// Send-phase failures carry the URL that was requested.
     pub fn url(&self) -> Option<&Uri> {
         match self {
-            AioductError::Context { url, source, .. } => url.as_deref().or_else(|| {
-                source
-                    .downcast_ref::<AioductError>()
-                    .and_then(AioductError::url)
-            }),
+            AioductError::Context { url, source, .. } => url.as_deref().or_else(|| source.url()),
             _ => None,
         }
     }
 
     /// Returns the deepest source in this error's chain, or this error if it has no source.
     pub fn root_cause(&self) -> &(dyn std::error::Error + 'static) {
-        let mut source = self as &(dyn std::error::Error + 'static);
-        while let Some(next) = source.source() {
-            source = next;
-        }
-        source
+        self.unwrap_context()
     }
 
     /// Returns `true` if the error is a network-level failure (I/O, TLS connection, timeout).
@@ -468,14 +900,9 @@ impl AioductError {
             AioductError::Io(_) | AioductError::ConnectTimeout => true,
             AioductError::Tls(tls) => tls.is_connection_failure(),
             AioductError::Proxy(proxy) => proxy.is_connection_failure(),
-            AioductError::Context { source, .. } => {
-                source
-                    .downcast_ref::<AioductError>()
-                    .is_some_and(AioductError::is_connect)
-                    || source
-                        .downcast_ref::<std::io::Error>()
-                        .is_some_and(is_connect_io_error)
-            }
+            #[cfg(feature = "wasi-p2")]
+            AioductError::Wasi(wasi) => wasi.is_connection_failure(),
+            AioductError::Context { source, .. } => source.is_connect(),
             AioductError::HttpProtocol(protocol) => protocol.is_connect(),
             _ => false,
         }
@@ -504,14 +931,7 @@ impl AioductError {
             | AioductError::WriteTimeout
             | AioductError::PoolWaitTimeout => true,
             AioductError::Io(e) => e.kind() == std::io::ErrorKind::TimedOut,
-            AioductError::Context { source, .. } => {
-                source
-                    .downcast_ref::<AioductError>()
-                    .is_some_and(AioductError::is_timeout)
-                    || source
-                        .downcast_ref::<std::io::Error>()
-                        .is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
-            }
+            AioductError::Context { source, .. } => source.is_timeout(),
             _ => false,
         }
     }
@@ -523,11 +943,7 @@ impl AioductError {
                 remote_addr,
                 source,
                 ..
-            } => remote_addr.or_else(|| {
-                source
-                    .downcast_ref::<AioductError>()
-                    .and_then(AioductError::remote_addr)
-            }),
+            } => remote_addr.or_else(|| source.remote_addr()),
             _ => None,
         }
     }
@@ -536,9 +952,7 @@ impl AioductError {
     pub fn is_status(&self) -> bool {
         match self {
             AioductError::Status(_) => true,
-            AioductError::Context { source, .. } => source
-                .downcast_ref::<AioductError>()
-                .is_some_and(AioductError::is_status),
+            AioductError::Context { source, .. } => source.is_status(),
             _ => false,
         }
     }
@@ -547,9 +961,7 @@ impl AioductError {
     pub fn status(&self) -> Option<http::StatusCode> {
         match self {
             AioductError::Status(code) => Some(*code),
-            AioductError::Context { source, .. } => source
-                .downcast_ref::<AioductError>()
-                .and_then(AioductError::status),
+            AioductError::Context { source, .. } => source.status(),
             _ => None,
         }
     }
@@ -558,9 +970,7 @@ impl AioductError {
     pub fn is_redirect(&self) -> bool {
         match self {
             AioductError::Redirect(_) | AioductError::TooManyRedirects(_) => true,
-            AioductError::Context { source, .. } => source
-                .downcast_ref::<AioductError>()
-                .is_some_and(AioductError::is_redirect),
+            AioductError::Context { source, .. } => source.is_redirect(),
             _ => false,
         }
     }
@@ -575,14 +985,8 @@ impl AioductError {
                 all(test, not(target_arch = "wasm32"))
             ))]
             AioductError::Dns(_) => true,
-            AioductError::Context { source, .. } => {
-                source
-                    .downcast_ref::<AioductError>()
-                    .is_some_and(AioductError::is_dns)
-                    || is_dns_source(source.as_ref())
-            }
-            AioductError::Other(source) => is_dns_source(source.as_ref()),
-            AioductError::Io(e) => is_dns_io_error(e),
+            AioductError::Context { source, .. } => source.is_dns(),
+            AioductError::Io(e) => is_dns_message(e.message()),
             AioductError::HttpProtocol(protocol) => protocol.is_dns(),
             AioductError::InvalidUrl(msg) => {
                 msg.contains("no DNS resolver") || msg.contains("cannot resolve")
@@ -598,16 +1002,9 @@ impl AioductError {
     /// connection" errors from genuine server-side failures.
     pub fn is_closed(&self) -> bool {
         match self {
-            AioductError::Context { source, .. } => {
-                source
-                    .downcast_ref::<AioductError>()
-                    .is_some_and(AioductError::is_closed)
-                    || source
-                        .downcast_ref::<std::io::Error>()
-                        .is_some_and(is_closed_io_error)
-            }
+            AioductError::Context { source, .. } => source.is_closed(),
             AioductError::HttpProtocol(protocol) => protocol.is_closed(),
-            AioductError::Io(e) => is_closed_io_error(e),
+            AioductError::Io(e) => is_closed_io_kind(e.kind()),
             _ => false,
         }
     }
@@ -616,9 +1013,7 @@ impl AioductError {
     pub fn is_write_timeout(&self) -> bool {
         match self {
             AioductError::WriteTimeout => true,
-            AioductError::Context { source, .. } => source
-                .downcast_ref::<AioductError>()
-                .is_some_and(AioductError::is_write_timeout),
+            AioductError::Context { source, .. } => source.is_write_timeout(),
             _ => false,
         }
     }
@@ -627,9 +1022,7 @@ impl AioductError {
     pub fn is_pool(&self) -> bool {
         match self {
             AioductError::PoolLimit { .. } | AioductError::PoolWaitTimeout => true,
-            AioductError::Context { source, .. } => source
-                .downcast_ref::<AioductError>()
-                .is_some_and(AioductError::is_pool),
+            AioductError::Context { source, .. } => source.is_pool(),
             _ => false,
         }
     }
@@ -645,9 +1038,7 @@ impl AioductError {
     pub fn is_pool_limit(&self) -> bool {
         match self {
             AioductError::PoolLimit { .. } => true,
-            AioductError::Context { source, .. } => source
-                .downcast_ref::<AioductError>()
-                .is_some_and(AioductError::is_pool_limit),
+            AioductError::Context { source, .. } => source.is_pool_limit(),
             _ => false,
         }
     }
@@ -659,6 +1050,14 @@ impl AioductError {
             _ => self
                 .context_source()
                 .and_then(AioductError::pool_limit_kind),
+        }
+    }
+
+    /// Returns the value-typed I/O detail payload, if this is an I/O failure.
+    pub fn io(&self) -> Option<&IoError> {
+        match self {
+            AioductError::Io(error) => Some(error),
+            _ => self.context_source().and_then(AioductError::io),
         }
     }
 
@@ -727,6 +1126,20 @@ impl AioductError {
         self.http_protocol().is_some()
     }
 
+    /// Returns the structured parallel range-download payload, if this is a
+    /// `chunk_download` failure.
+    pub fn chunk_download(&self) -> Option<&ChunkDownloadError> {
+        match self {
+            AioductError::ChunkDownload(error) => Some(error),
+            _ => self.context_source().and_then(AioductError::chunk_download),
+        }
+    }
+
+    /// Returns `true` if this is a parallel range-download (`chunk_download`) failure.
+    pub fn is_chunk_download(&self) -> bool {
+        self.chunk_download().is_some()
+    }
+
     /// Returns the configured decoded-size cap if decompression exceeded
     /// `max_decoded_size`.
     pub fn decoded_size_limit(&self) -> Option<u64> {
@@ -747,14 +1160,23 @@ impl AioductError {
         }
     }
 
+    /// Returns the WASI Preview 2 HTTP detail payload, if this is a WASI-native failure.
+    #[cfg(feature = "wasi-p2")]
+    pub fn wasi(&self) -> Option<&crate::wasi_p2::WasiError> {
+        match self {
+            AioductError::Wasi(error) => Some(error),
+            _ => self.context_source().and_then(AioductError::wasi),
+        }
+    }
+
     /// Returns `true` if the error indicates a download exceeded its configured
     /// maximum byte limit (`max_bytes`).
     pub fn is_download_too_large(&self) -> bool {
         match self {
             AioductError::DownloadTooLarge { .. } => true,
-            AioductError::Context { source, .. } => source
-                .downcast_ref::<AioductError>()
-                .is_some_and(AioductError::is_download_too_large),
+            #[cfg(feature = "wasi-p2")]
+            AioductError::Wasi(crate::wasi_p2::WasiError::ResponseBodySizeExceeded) => true,
+            AioductError::Context { source, .. } => source.is_download_too_large(),
             _ => false,
         }
     }
@@ -762,13 +1184,10 @@ impl AioductError {
     /// Returns `true` if a ranged download failed because the representation
     /// validator changed or was omitted across parts.
     pub fn is_validator_mismatch(&self) -> bool {
-        match self {
-            AioductError::ValidatorMismatch { .. } => true,
-            AioductError::Context { source, .. } => source
-                .downcast_ref::<AioductError>()
-                .is_some_and(AioductError::is_validator_mismatch),
-            _ => false,
-        }
+        matches!(
+            self.chunk_download(),
+            Some(ChunkDownloadError::ValidatorMismatch { .. })
+        )
     }
 
     /// Returns the configured limit value when it is known.
@@ -796,17 +1215,6 @@ fn download_too_large_message(limit_bytes: u64, actual_bytes: Option<u64>) -> St
     }
 }
 
-fn validator_mismatch_message(expected: &str, actual: Option<&str>) -> String {
-    match actual {
-        Some(actual) => {
-            format!("representation validator mismatch: expected {expected}, got {actual}")
-        }
-        None => format!(
-            "representation validator mismatch: expected {expected}, but response omitted validator"
-        ),
-    }
-}
-
 fn pool_limit_message(kind: &PoolLimitKind, limit: &Option<usize>) -> String {
     match limit {
         Some(limit) => format!("pool limit reached: {kind} (limit: {limit})"),
@@ -815,24 +1223,11 @@ fn pool_limit_message(kind: &PoolLimitKind, limit: &Option<usize>) -> String {
 }
 
 fn context_message(
-    source: &BoxError,
+    source: &AioductError,
     url: &Option<Box<Uri>>,
     remote_addr: &Option<SocketAddr>,
 ) -> String {
     let mut message = source.to_string();
-
-    let mut deepest = source.as_ref() as &(dyn std::error::Error + 'static);
-    let mut nested = false;
-    while let Some(next) = deepest.source() {
-        nested = true;
-        deepest = next;
-    }
-    if nested {
-        let root = deepest.to_string();
-        if !message.contains(&root) {
-            message.push_str(&format!(": {root}"));
-        }
-    }
 
     if let Some(remote_addr) = remote_addr {
         message.push_str(&format!(" (remote address: {remote_addr})"));
@@ -850,7 +1245,13 @@ pub(crate) fn io_error_contains<E: Error + 'static>(error: &io::Error) -> bool {
     io_error_payload::<E>(error).is_some()
 }
 
-#[cfg(all(not(target_arch = "wasm32"), feature = "rustls"))]
+#[cfg(any(
+    all(not(target_arch = "wasm32"), feature = "rustls"),
+    feature = "gzip",
+    feature = "deflate",
+    feature = "brotli",
+    feature = "zstd"
+))]
 pub(crate) fn io_error_payload<E: Error + 'static>(error: &io::Error) -> Option<&E> {
     // io::Error::source skips the immediate payload, even in nested wrappers.
     let mut cause = error.get_ref().map(|inner| inner as &dyn Error);
@@ -937,7 +1338,7 @@ pub(crate) fn classify_proxy_handshake_io_error(
         protocol,
         kind: error.kind(),
         os_code: error.raw_os_error(),
-        message: error.to_string(),
+        message: format_io_error_message(&error),
     })
 }
 
@@ -979,10 +1380,6 @@ pub(crate) fn is_connect_io_kind(kind: std::io::ErrorKind) -> bool {
     )
 }
 
-fn is_connect_io_error(error: &std::io::Error) -> bool {
-    is_connect_io_kind(error.kind())
-}
-
 pub(crate) fn is_closed_io_kind(kind: std::io::ErrorKind) -> bool {
     matches!(
         kind,
@@ -992,26 +1389,12 @@ pub(crate) fn is_closed_io_kind(kind: std::io::ErrorKind) -> bool {
     )
 }
 
-fn is_closed_io_error(error: &std::io::Error) -> bool {
-    is_closed_io_kind(error.kind())
-}
-
-fn is_dns_source(source: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
-    source
-        .downcast_ref::<std::io::Error>()
-        .is_some_and(is_dns_io_error)
-}
-
 pub(crate) fn is_dns_message(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
     lower.contains("dns")
         || lower.contains("resolve")
         || msg.contains("Name or service not known")
         || msg.contains("nodename nor servname")
-}
-
-fn is_dns_io_error(error: &std::io::Error) -> bool {
-    is_dns_message(&error.to_string())
 }
 
 fn redact_url(uri: &Uri) -> String {
@@ -1044,24 +1427,20 @@ mod tests {
         error.with_url(url)
     }
 
-    #[derive(Debug, thiserror::Error)]
-    #[error("outer layer")]
-    struct OuterLayer {
-        #[source]
-        source: InnerLayer,
-    }
-
-    #[derive(Debug, thiserror::Error)]
-    #[error("inner cause")]
-    struct InnerLayer;
-
     #[test]
     fn is_connect_for_io() {
-        let err = AioductError::Io(std::io::Error::new(
+        let err = AioductError::Io(IoError::new(
             std::io::ErrorKind::ConnectionRefused,
             "refused",
         ));
         assert!(err.is_connect());
+        assert_eq!(
+            err.io(),
+            Some(&IoError::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "refused"
+            ))
+        );
         assert!(!err.is_status());
         assert!(!err.is_timeout());
         assert!(!err.is_redirect());
@@ -1400,7 +1779,31 @@ mod tests {
         assert!(!AioductError::TooManyRedirects(5).is_connect());
         assert!(!AioductError::HttpsOnly("http".into()).is_connect());
         assert!(!AioductError::InvalidHeader("bad".into()).is_connect());
-        assert!(!AioductError::Other("misc".into()).is_connect());
+        assert!(!AioductError::InvalidMethod("BAD".into()).is_connect());
+        assert!(
+            !AioductError::BodyEncode {
+                kind: BodyEncodeKind::Json,
+                message: "encode".into(),
+            }
+            .is_connect()
+        );
+        assert!(
+            !AioductError::BodyDecode {
+                kind: BodyDecodeKind::Utf8 {
+                    valid_up_to: 0,
+                    error_len: Some(1),
+                },
+                message: "utf8".into(),
+            }
+            .is_connect()
+        );
+        assert!(
+            !AioductError::BodyStream {
+                message: "stream".into(),
+            }
+            .is_connect()
+        );
+        assert!(!AioductError::Internal { message: "bug" }.is_connect());
     }
 
     #[test]
@@ -1420,25 +1823,19 @@ mod tests {
 
     #[test]
     fn is_closed_for_io_connection_reset() {
-        let err = AioductError::Io(std::io::Error::new(
-            std::io::ErrorKind::ConnectionReset,
-            "reset",
-        ));
+        let err = AioductError::Io(IoError::new(std::io::ErrorKind::ConnectionReset, "reset"));
         assert!(err.is_closed());
     }
 
     #[test]
     fn is_closed_for_io_broken_pipe() {
-        let err = AioductError::Io(std::io::Error::new(
-            std::io::ErrorKind::BrokenPipe,
-            "broken",
-        ));
+        let err = AioductError::Io(IoError::new(std::io::ErrorKind::BrokenPipe, "broken"));
         assert!(err.is_closed());
     }
 
     #[test]
     fn is_closed_for_io_connection_aborted() {
-        let err = AioductError::Io(std::io::Error::new(
+        let err = AioductError::Io(IoError::new(
             std::io::ErrorKind::ConnectionAborted,
             "aborted",
         ));
@@ -1447,10 +1844,7 @@ mod tests {
 
     #[test]
     fn is_closed_false_for_other_io() {
-        let err = AioductError::Io(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "timed out",
-        ));
+        let err = AioductError::Io(IoError::new(std::io::ErrorKind::TimedOut, "timed out"));
         assert!(!err.is_closed());
     }
 
@@ -1461,11 +1855,18 @@ mod tests {
         assert!(!AioductError::ReadTimeout.is_closed());
         assert!(!AioductError::Status(http::StatusCode::OK).is_closed());
         assert!(!AioductError::InvalidUrl("bad".into()).is_closed());
+        assert!(!AioductError::InvalidMethod("BAD".into()).is_closed());
         assert!(!AioductError::Redirect("nope".into()).is_closed());
         assert!(!AioductError::TooManyRedirects(5).is_closed());
         assert!(!AioductError::HttpsOnly("http".into()).is_closed());
         assert!(!AioductError::InvalidHeader("bad".into()).is_closed());
-        assert!(!AioductError::Other("misc".into()).is_closed());
+        assert!(
+            !AioductError::BodyStream {
+                message: "misc".into(),
+            }
+            .is_closed()
+        );
+        assert!(!AioductError::Internal { message: "misc" }.is_closed());
         assert!(
             !AioductError::Tls(crate::tls::TlsError::Certificate {
                 message: "bad cert".to_owned(),
@@ -1506,7 +1907,7 @@ mod tests {
     #[test]
     fn remote_addr_error_preserves_inner_classification() {
         let remote_addr: SocketAddr = "127.0.0.1:443".parse().unwrap();
-        let err = AioductError::Io(std::io::Error::new(
+        let err = AioductError::Io(IoError::new(
             std::io::ErrorKind::ConnectionRefused,
             "refused",
         ))
@@ -1515,7 +1916,8 @@ mod tests {
         assert_eq!(err.remote_addr(), Some(remote_addr));
         assert!(err.is_connect());
         assert!(!err.is_timeout());
-        assert_eq!(err.root_cause().to_string(), "refused");
+        assert!(err.root_cause().is::<AioductError>());
+        assert_eq!(err.root_cause().to_string(), "I/O error: refused");
     }
 
     #[test]
@@ -1553,7 +1955,12 @@ mod tests {
         use std::error::Error as StdError;
         let uri: Uri = "http://example.com/".parse().unwrap();
         let err = with_url(AioductError::Timeout, uri);
-        assert!(err.source().is_some());
+        let source = err.source().expect("Context must expose Error::source()");
+        assert_eq!(
+            source.downcast_ref::<AioductError>(),
+            Some(&AioductError::Timeout),
+            "Context Error::source() must return &AioductError, not &Box<AioductError>"
+        );
     }
 
     #[test]
@@ -1571,50 +1978,93 @@ mod tests {
     }
 
     #[test]
-    fn boxed_other_error_exposes_source_chain() {
-        use std::error::Error as StdError;
-
-        let err = AioductError::Other(Box::new(OuterLayer { source: InnerLayer }));
-        let source = err.source().expect("Other should expose boxed source");
-
-        assert_eq!(source.to_string(), "outer layer");
-        assert_eq!(err.root_cause().to_string(), "inner cause");
-    }
-
-    #[test]
-    fn send_error_root_cause_forwards_to_underlying_error() {
+    fn send_error_root_cause_forwards_to_innermost_aioduct_error() {
         let uri: Uri = "http://example.com/".parse().unwrap();
         let err = with_url(
-            AioductError::Other(Box::new(OuterLayer { source: InnerLayer })),
+            AioductError::Io(IoError::new(
+                std::io::ErrorKind::ConnectionReset,
+                "peer reset",
+            )),
             uri,
         );
 
-        assert_eq!(err.root_cause().to_string(), "inner cause");
+        assert!(err.root_cause().is::<AioductError>());
+        assert_eq!(err.root_cause().to_string(), "I/O error: peer reset");
     }
 
     #[test]
-    fn send_error_display_includes_hidden_root_cause_and_redacts_url() {
+    fn send_error_display_redacts_url_credentials() {
         let uri: Uri = "http://user:password@example.com/path".parse().unwrap();
         let err = with_url(
-            AioductError::Other(Box::new(OuterLayer { source: InnerLayer })),
+            AioductError::BodyStream {
+                message: "upstream body failed".to_owned(),
+            },
             uri,
         );
 
         let display = err.to_string();
-        assert!(display.contains("outer layer: inner cause"));
+        assert!(display.contains("upstream body failed"));
         assert!(display.contains("http://[redacted]@example.com/path"));
         assert!(!display.contains("user:password"));
     }
 
     #[test]
-    fn error_from_http_error() {
-        let err: Result<http::Request<()>, _> = http::Request::builder()
+    fn error_from_http_error_maps_each_kind() {
+        // Invalid header name
+        let bad_header_name = http::Request::builder()
             .method("GET")
             .header("bad\nheader", "value")
-            .body(());
-        let http_err = err.unwrap_err();
-        let err: AioductError = AioductError::Http(http_err);
+            .body(())
+            .unwrap_err();
+        let err = AioductError::from(bad_header_name);
+        assert!(matches!(err, AioductError::InvalidHeader(_)));
         assert!(!err.is_closed());
+
+        // Invalid header value
+        let bad_header_val = http::Request::builder()
+            .header("x-test", "bad\nvalue")
+            .body(())
+            .unwrap_err();
+        assert!(matches!(
+            AioductError::from(bad_header_val),
+            AioductError::InvalidHeader(_)
+        ));
+
+        // Invalid URI
+        let bad_uri = http::Request::builder()
+            .uri("http://[::1")
+            .body(())
+            .unwrap_err();
+        assert!(matches!(
+            AioductError::from(bad_uri),
+            AioductError::InvalidUrl(_)
+        ));
+
+        // Invalid URI parts
+        let mut parts = http::uri::Parts::default();
+        parts.scheme = Some("http".parse().unwrap());
+        let bad_parts: http::Error = http::Uri::from_parts(parts).unwrap_err().into();
+        assert!(matches!(
+            AioductError::from(bad_parts),
+            AioductError::InvalidUrl(_)
+        ));
+
+        // Invalid method
+        let bad_method = http::Request::builder()
+            .method("BAD METHOD")
+            .body(())
+            .unwrap_err();
+        assert!(matches!(
+            AioductError::from(bad_method),
+            AioductError::InvalidMethod(_)
+        ));
+
+        // Invalid status code
+        let bad_status = http::Response::builder().status(99).body(()).unwrap_err();
+        assert!(matches!(
+            AioductError::from(bad_status).http_protocol(),
+            Some(HttpProtocolError::Parse { .. })
+        ));
     }
 
     #[test]
@@ -1633,6 +2083,11 @@ mod tests {
             AioductError::InvalidUrl("bad".into())
                 .to_string()
                 .contains("bad")
+        );
+        assert!(
+            AioductError::InvalidMethod("BAD".into())
+                .to_string()
+                .contains("BAD")
         );
         assert!(
             AioductError::InvalidHeader("hdr".into())
@@ -1660,11 +2115,39 @@ mod tests {
             .contains("DNS cryptographic RNG failed: csprng err")
         );
         assert!(
-            AioductError::Other("other".into())
-                .to_string()
-                .contains("other")
+            AioductError::BodyEncode {
+                kind: BodyEncodeKind::Json,
+                message: "nan".into(),
+            }
+            .to_string()
+            .contains("JSON")
         );
-        let io_err = std::io::Error::other("io");
+        assert!(
+            AioductError::BodyDecode {
+                kind: BodyDecodeKind::Decompress {
+                    encoding: DecompressEncoding::Gzip,
+                    io_kind: std::io::ErrorKind::InvalidData,
+                },
+                message: "corrupt".into(),
+            }
+            .to_string()
+            .contains("gzip decompression")
+        );
+        assert!(
+            AioductError::BodyStream {
+                message: "stream broken".into(),
+            }
+            .to_string()
+            .contains("stream broken")
+        );
+        assert!(
+            AioductError::Internal {
+                message: "invariant",
+            }
+            .to_string()
+            .contains("invariant")
+        );
+        let io_err = IoError::from(std::io::Error::other("io"));
         assert!(AioductError::Io(io_err).to_string().contains("io"));
     }
 
@@ -1764,7 +2247,7 @@ mod tests {
     fn is_dns_false_for_addr_not_available() {
         // AddrNotAvailable is a local address binding error (EADDRNOTAVAIL),
         // not a DNS resolution failure.
-        let err = AioductError::Io(std::io::Error::new(
+        let err = AioductError::Io(IoError::new(
             std::io::ErrorKind::AddrNotAvailable,
             "address not available",
         ));
@@ -1773,13 +2256,16 @@ mod tests {
 
     #[test]
     fn is_dns_for_message_containing_dns() {
-        let err = AioductError::Io(std::io::Error::other("dns error"));
+        let err = AioductError::Io(IoError::new(std::io::ErrorKind::Other, "dns error"));
         assert!(err.is_dns());
     }
 
     #[test]
     fn is_dns_for_message_containing_resolve() {
-        let err = AioductError::Io(std::io::Error::other("failed to resolve host"));
+        let err = AioductError::Io(IoError::new(
+            std::io::ErrorKind::Other,
+            "failed to resolve host",
+        ));
         assert!(err.is_dns());
     }
 
@@ -1810,7 +2296,8 @@ mod tests {
         let uri: Uri = "http://example.com/".parse().unwrap();
         // Linux glibc getaddrinfo failure message
         let err = with_url(
-            AioductError::Io(std::io::Error::other(
+            AioductError::Io(IoError::new(
+                std::io::ErrorKind::Other,
                 "failed to lookup address information: Name or service not known",
             )),
             uri,
@@ -1827,7 +2314,7 @@ mod tests {
 
     #[test]
     fn is_dns_false_for_connection_refused() {
-        let err = AioductError::Io(std::io::Error::new(
+        let err = AioductError::Io(IoError::new(
             std::io::ErrorKind::ConnectionRefused,
             "connection refused",
         ));
@@ -1836,7 +2323,7 @@ mod tests {
 
     #[test]
     fn is_closed_for_connection_refused() {
-        let err = AioductError::Io(std::io::Error::new(
+        let err = AioductError::Io(IoError::new(
             std::io::ErrorKind::ConnectionRefused,
             "connection refused",
         ));
@@ -1961,10 +2448,13 @@ mod tests {
 
     #[test]
     fn is_dns_matches_uppercase_dns_and_io_timed_out_is_timeout() {
-        let dns_err = AioductError::Io(std::io::Error::other("DNS resolution failed: servfail"));
+        let dns_err = AioductError::Io(IoError::new(
+            std::io::ErrorKind::Other,
+            "DNS resolution failed: servfail",
+        ));
         assert!(dns_err.is_dns());
 
-        let timeout_io = AioductError::Io(std::io::Error::new(
+        let timeout_io = AioductError::Io(IoError::new(
             std::io::ErrorKind::TimedOut,
             "DNS resolution failed: timed out",
         ));
@@ -2039,29 +2529,18 @@ mod tests {
             );
         }
 
-        let other_dns_io =
-            AioductError::Other(Box::new(std::io::Error::other("DNS resolution failed")));
-        assert!(other_dns_io.is_dns());
-
         for msg in [
             "DNS lookup: hostname not found in static hosts table",
             "DNS lookup found no addresses for hostname",
         ] {
-            let err = AioductError::Io(std::io::Error::new(
-                std::io::ErrorKind::AddrNotAvailable,
-                msg,
-            ));
+            let err = AioductError::Io(IoError::new(std::io::ErrorKind::AddrNotAvailable, msg));
             assert!(err.is_dns(), "expected is_dns() for `{msg}`");
         }
 
-        let unrelated_other = AioductError::Other(Box::new(InnerLayer));
-        assert!(!unrelated_other.is_dns());
-
-        let unrelated_other_io = AioductError::Other(Box::new(std::io::Error::new(
-            std::io::ErrorKind::ConnectionRefused,
-            "connection refused",
-        )));
-        assert!(!unrelated_other_io.is_dns());
+        let unrelated_body_stream = AioductError::BodyStream {
+            message: "custom body stream error".to_owned(),
+        };
+        assert!(!unrelated_body_stream.is_dns());
     }
 
     #[test]
@@ -2092,21 +2571,27 @@ mod tests {
 
     #[test]
     fn validator_mismatch_display_and_classifier() {
-        let changed = AioductError::ValidatorMismatch {
+        let changed = AioductError::ChunkDownload(ChunkDownloadError::ValidatorMismatch {
+            header: ValidatorHeader::Etag,
+            kind: ValidatorMismatchKind::ValueMismatch,
             expected: "\"v1\"".to_owned(),
             actual: Some("\"v2\"".to_owned()),
-        };
+        });
         assert!(changed.is_validator_mismatch());
+        assert!(changed.is_chunk_download());
         assert!(!changed.is_download_too_large());
         assert!(changed.to_string().contains("\"v1\""));
         assert!(changed.to_string().contains("\"v2\""));
 
-        let missing = AioductError::ValidatorMismatch {
+        let missing = AioductError::ChunkDownload(ChunkDownloadError::ValidatorMismatch {
+            header: ValidatorHeader::Etag,
+            kind: ValidatorMismatchKind::Missing,
             expected: "\"v1\"".to_owned(),
             actual: None,
-        }
+        })
         .with_url("http://example.com/file".parse().unwrap());
         assert!(missing.is_validator_mismatch());
+        assert!(missing.is_chunk_download());
         assert!(missing.to_string().contains("omitted"));
         assert_eq!(
             missing.url().map(ToString::to_string).as_deref(),
@@ -2252,7 +2737,7 @@ mod tests {
 
         // Upstream transport errors yielded by a forwarding body MUST stay isolated
         // as RequestBody so they cannot trigger stale-connection eviction or H2 replay.
-        let reset_body = send_body_error(AioductError::Io(std::io::Error::new(
+        let reset_body = send_body_error(AioductError::Io(IoError::new(
             std::io::ErrorKind::ConnectionReset,
             "upstream reset",
         )))
@@ -2422,6 +2907,312 @@ mod tests {
                 "expected wrapped rustls error to route to TlsError::PeerAlert(42), got {err:?}"
             );
             assert!(!err.is_proxy());
+        }
+    }
+
+    #[test]
+    fn io_error_value_semantics_and_constructors() {
+        use std::error::Error as StdError;
+
+        let err = IoError::new(std::io::ErrorKind::ConnectionRefused, "refused").with_os_code(61);
+        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused);
+        assert_eq!(err.raw_os_error(), Some(61));
+        assert_eq!(err.message(), "refused");
+        assert_eq!(err.to_string(), "refused");
+        assert!(err.source().is_none());
+        assert_eq!(err.clone(), err);
+        assert_ne!(
+            err,
+            IoError::new(std::io::ErrorKind::ConnectionRefused, "refused")
+        );
+
+        // Empty message normalizes to ErrorKind Display so PartialEq and message() agree.
+        let empty = IoError::new(std::io::ErrorKind::BrokenPipe, "");
+        let from_broken_pipe = IoError::from(std::io::ErrorKind::BrokenPipe);
+        let from_std_empty = IoError::from(std::io::Error::new(std::io::ErrorKind::BrokenPipe, ""));
+        assert_eq!(empty.message(), std::io::ErrorKind::BrokenPipe.to_string());
+        assert_eq!(
+            empty.to_string(),
+            std::io::ErrorKind::BrokenPipe.to_string()
+        );
+        assert_eq!(empty, from_broken_pipe);
+        assert_eq!(from_std_empty, from_broken_pipe);
+
+        // From<ErrorKind> matches From<std::io::Error::from(kind)>.
+        let from_kind = IoError::from(std::io::ErrorKind::TimedOut);
+        let from_std = IoError::from(std::io::Error::from(std::io::ErrorKind::TimedOut));
+        assert_eq!(from_kind, from_std);
+
+        // from_raw_os_error captures OS code and kind.
+        let os = IoError::from_raw_os_error(13);
+        assert_eq!(os.raw_os_error(), Some(13));
+        assert_eq!(os, IoError::from(std::io::Error::from_raw_os_error(13)));
+
+        // Nested Error::source() causes inside std::io::Error are preserved.
+        #[derive(Debug, thiserror::Error)]
+        #[error("inner cause")]
+        struct InnerCause;
+
+        #[derive(Debug, thiserror::Error)]
+        #[error("outer wrapper")]
+        struct OuterWrapper(#[source] InnerCause);
+
+        #[derive(Debug, thiserror::Error)]
+        #[error("")]
+        struct EmptyWrapper(#[source] InnerCause);
+
+        let wrapped = IoError::from(std::io::Error::other(OuterWrapper(InnerCause)));
+        assert_eq!(wrapped.message(), "outer wrapper: inner cause");
+        assert_eq!(wrapped.to_string(), "outer wrapper: inner cause");
+
+        let empty_wrapped = IoError::from(std::io::Error::other(EmptyWrapper(InnerCause)));
+        assert_eq!(empty_wrapped.message(), "inner cause");
+
+        // Nested Context preserves inner url and remote_addr without duplicating Display clauses.
+        let inner_url: Uri = "https://inner.example/path".parse().unwrap();
+        let outer_url: Uri = "https://outer.example/other".parse().unwrap();
+        let inner_addr: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let outer_addr: SocketAddr = "127.0.0.2:8443".parse().unwrap();
+        let nested = AioductError::Context {
+            url: None,
+            remote_addr: None,
+            source: Box::new(
+                AioductError::Timeout
+                    .with_url(inner_url.clone())
+                    .with_remote_addr(inner_addr),
+            ),
+        }
+        .with_url(outer_url)
+        .with_remote_addr(outer_addr);
+        assert_eq!(nested.url(), Some(&inner_url));
+        assert_eq!(nested.remote_addr(), Some(inner_addr));
+        let rendered = nested.to_string();
+        assert_eq!(rendered.matches("for url (").count(), 1, "{rendered}");
+        assert_eq!(
+            rendered.matches("(remote address:").count(),
+            1,
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn aioduct_error_clone_eq_and_source_contract() {
+        use std::error::Error as StdError;
+
+        let url: Uri = "https://example.com/test".parse().unwrap();
+        let addr: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let samples = vec![
+            AioductError::HttpProtocol(HttpProtocolError::Protocol {
+                version: Some(HttpProtocolVersion::Http1),
+                message: "bad frame".to_owned(),
+            }),
+            AioductError::Io(IoError::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "refused",
+            )),
+            AioductError::Tls(crate::tls::TlsError::PemEmpty),
+            AioductError::Timeout,
+            AioductError::ConnectTimeout,
+            AioductError::ReadTimeout,
+            AioductError::SseEventTooLarge { limit_bytes: 64 },
+            AioductError::DecodedSizeExceeded { limit_bytes: 128 },
+            AioductError::DownloadTooLarge {
+                limit_bytes: 256,
+                actual_bytes: Some(512),
+            },
+            AioductError::WriteTimeout,
+            AioductError::IncompatibleAddressFamily,
+            AioductError::EndpointDiscovery {
+                kind: EndpointDiscoveryErrorKind::ServFail,
+                message: "servfail".to_owned(),
+            },
+            AioductError::NoAvailableEndpoints {
+                reason: NoEndpointsReason::ConfirmedEmpty,
+            },
+            AioductError::InvalidUrl("bad url".to_owned()),
+            AioductError::InvalidMethod("BAD".to_owned()),
+            AioductError::Status(http::StatusCode::BAD_GATEWAY),
+            AioductError::Redirect("missing location".to_owned()),
+            AioductError::TooManyRedirects(10),
+            AioductError::HttpsOnly("http".to_owned()),
+            AioductError::InvalidHeader("bad header".to_owned()),
+            AioductError::BodyEncode {
+                kind: BodyEncodeKind::Form,
+                message: "encode failed".to_owned(),
+            },
+            AioductError::BodyDecode {
+                kind: BodyDecodeKind::Json {
+                    category: JsonErrorCategory::Syntax,
+                    line: 1,
+                    column: 2,
+                },
+                message: "syntax error".to_owned(),
+            },
+            AioductError::BodyStream {
+                message: "stream failed".to_owned(),
+            },
+            AioductError::Unsupported("not supported".to_owned()),
+            AioductError::ZeroLimit { field: "max_bytes" },
+            AioductError::PoolLimit {
+                kind: PoolLimitKind::MaxWaiters,
+                limit: Some(8),
+            },
+            AioductError::PoolWaitTimeout,
+            AioductError::BlockingInAsyncRuntime,
+            AioductError::BlockingSessionPoisoned,
+            AioductError::BlockingNestedSession,
+            AioductError::Proxy(crate::proxy::ProxyError::EmptyChain),
+            AioductError::MessageSignature(
+                crate::message_signatures::MessageSignatureError::InvalidLabel(
+                    "bad sig".to_owned(),
+                ),
+            ),
+            AioductError::ChunkDownload(ChunkDownloadError::UnexpectedMultipartByteRanges),
+            AioductError::Internal {
+                message: "invariant violated",
+            },
+            AioductError::Timeout.with_url(url).with_remote_addr(addr),
+        ];
+
+        for (i, err) in samples.iter().enumerate() {
+            assert_eq!(err.clone(), *err);
+            assert!(!err.to_string().is_empty());
+            assert!(
+                err.root_cause().is::<AioductError>(),
+                "root_cause() must always be an AioductError: {err:?}"
+            );
+            let expect_source = matches!(err, AioductError::Context { .. });
+            assert_eq!(
+                err.source().is_some(),
+                expect_source,
+                "only Context may expose Error::source(): {err:?}"
+            );
+            if let Some(source) = err.source() {
+                assert!(
+                    source.is::<AioductError>(),
+                    "Context Error::source() must downcast directly to AioductError: {err:?}"
+                );
+            }
+            for (j, other) in samples.iter().enumerate() {
+                assert_eq!(i == j, err == other);
+            }
+        }
+    }
+
+    #[test]
+    fn codec_error_helpers_and_kinds_clone_eq_display() {
+        let utf8_err = std::str::from_utf8(std::hint::black_box(b"ok\xff")).unwrap_err();
+        let decoded = AioductError::from_utf8_decode_error(&utf8_err);
+        assert!(matches!(
+            decoded,
+            AioductError::BodyDecode {
+                kind: BodyDecodeKind::Utf8 {
+                    valid_up_to: 2,
+                    error_len: Some(1),
+                },
+                ..
+            }
+        ));
+        assert!(decoded.to_string().contains("UTF-8"));
+
+        #[cfg(feature = "json")]
+        {
+            struct FailSerialize;
+            impl serde::Serialize for FailSerialize {
+                fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+                    Err(serde::ser::Error::custom("cannot serialize"))
+                }
+            }
+            let enc_err = serde_json::to_vec(&FailSerialize).unwrap_err();
+            let enc = AioductError::from_serde_json_encode_error(&enc_err);
+            assert!(matches!(
+                enc,
+                AioductError::BodyEncode {
+                    kind: BodyEncodeKind::Json,
+                    ..
+                }
+            ));
+            assert!(enc.to_string().contains("JSON"));
+
+            let dec_err = serde_json::from_str::<serde_json::Value>("{bad").unwrap_err();
+            let dec = AioductError::from_serde_json_decode_error(&dec_err);
+            assert!(matches!(
+                dec,
+                AioductError::BodyDecode {
+                    kind: BodyDecodeKind::Json {
+                        category: JsonErrorCategory::Syntax,
+                        line: 1,
+                        ..
+                    },
+                    ..
+                }
+            ));
+            assert!(dec.to_string().contains("JSON"));
+        }
+
+        let encode_kinds = [
+            BodyEncodeKind::Json,
+            BodyEncodeKind::Form,
+            BodyEncodeKind::Query,
+        ];
+        for (i, kind) in encode_kinds.iter().enumerate() {
+            assert!(!kind.to_string().is_empty());
+            for (j, other) in encode_kinds.iter().enumerate() {
+                assert_eq!(i == j, kind == other);
+            }
+        }
+
+        let decode_kinds = [
+            BodyDecodeKind::Utf8 {
+                valid_up_to: 0,
+                error_len: Some(1),
+            },
+            BodyDecodeKind::Utf8 {
+                valid_up_to: 1,
+                error_len: None,
+            },
+            BodyDecodeKind::Json {
+                category: JsonErrorCategory::Io,
+                line: 1,
+                column: 1,
+            },
+            BodyDecodeKind::Json {
+                category: JsonErrorCategory::Syntax,
+                line: 1,
+                column: 1,
+            },
+            BodyDecodeKind::Json {
+                category: JsonErrorCategory::Data,
+                line: 1,
+                column: 1,
+            },
+            BodyDecodeKind::Json {
+                category: JsonErrorCategory::Eof,
+                line: 1,
+                column: 1,
+            },
+            BodyDecodeKind::Decompress {
+                encoding: DecompressEncoding::Gzip,
+                io_kind: std::io::ErrorKind::InvalidData,
+            },
+            BodyDecodeKind::Decompress {
+                encoding: DecompressEncoding::Deflate,
+                io_kind: std::io::ErrorKind::InvalidData,
+            },
+            BodyDecodeKind::Decompress {
+                encoding: DecompressEncoding::Brotli,
+                io_kind: std::io::ErrorKind::InvalidData,
+            },
+            BodyDecodeKind::Decompress {
+                encoding: DecompressEncoding::Zstd,
+                io_kind: std::io::ErrorKind::InvalidData,
+            },
+        ];
+        for (i, kind) in decode_kinds.iter().enumerate() {
+            assert!(!kind.to_string().is_empty());
+            for (j, other) in decode_kinds.iter().enumerate() {
+                assert_eq!(i == j, kind == other);
+            }
         }
     }
 }

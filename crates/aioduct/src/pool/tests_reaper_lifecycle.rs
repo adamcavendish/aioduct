@@ -308,7 +308,7 @@ fn fake_runtime_reaper_prunes_idle_connections_and_expires_waiters_deterministic
             assert!(woken.0.load(Ordering::SeqCst));
             assert!(matches!(
                 waiter.as_mut().poll(&mut cx),
-                Poll::Ready(Err(scheduler::AcquireError::Timeout))
+                Poll::Ready(Err(scheduler::AcquireRejection::Timeout))
             ));
         }
 
@@ -363,7 +363,7 @@ fn fake_runtime_reaper_prunes_idle_connections_and_expires_waiters_deterministic
             rt.advance_and_drive(Duration::from_secs(10));
             assert!(matches!(
                 waiter.as_mut().poll(&mut noop_cx),
-                Poll::Ready(Err(scheduler::AcquireError::Timeout))
+                Poll::Ready(Err(scheduler::AcquireRejection::Timeout))
             ));
         }
         // Now the reaper is back on the 30s idle sweep; dropping the pool at

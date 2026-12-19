@@ -279,7 +279,7 @@ fn side_channel_slot_does_not_mask_upstream_connect_or_host_timeout_errors() {
     let slot = RequestBodyErrorSlot::new();
     slot.record(ErrorCode::HttpRequestBodySize(Some(4)));
     // Upstream connect/DNS/TLS errors must never be masked by an eager background body pump.
-    let upstream_io = crate::AioductError::Io(std::io::Error::new(
+    let upstream_io = crate::AioductError::Io(crate::IoError::new(
         std::io::ErrorKind::ConnectionRefused,
         "upstream refused",
     ));
@@ -307,7 +307,7 @@ fn side_channel_slot_does_not_mask_upstream_connect_or_host_timeout_errors() {
     let mut io_timeout_notified = false;
     assert!(matches!(
         map_forward_error_with_slot(
-            crate::AioductError::Io(std::io::Error::new(
+            crate::AioductError::Io(crate::IoError::new(
                 std::io::ErrorKind::TimedOut,
                 "connect timed out",
             )),
@@ -321,10 +321,12 @@ fn side_channel_slot_does_not_mask_upstream_connect_or_host_timeout_errors() {
     ));
     assert!(io_timeout_notified);
 
-    // Unrelated AioductError::Other (e.g., proxy/H3 failure) must not be masked by the slot.
+    // Unrelated internal/transport errors must not be masked by the slot.
     assert!(matches!(
         map_forward_error_with_slot(
-            crate::AioductError::Other("proxy tunnel failed".into()),
+            crate::AioductError::Internal {
+                message: "proxy tunnel failed",
+            },
             &slot,
             false,
             || {},
@@ -345,7 +347,7 @@ fn aioduct_error_mapping_uses_wasi_error_codes() {
         ErrorCode::HttpRequestDenied
     ));
     assert!(matches!(
-        map_aioduct_error(crate::AioductError::Io(std::io::Error::new(
+        map_aioduct_error(crate::AioductError::Io(crate::IoError::new(
             std::io::ErrorKind::NotFound,
             "missing destination",
         ))),
@@ -355,16 +357,88 @@ fn aioduct_error_mapping_uses_wasi_error_codes() {
         map_aioduct_error(crate::AioductError::Context {
             url: None,
             remote_addr: Some("127.0.0.1:80".parse().expect("address should parse")),
-            source: Box::new(std::io::Error::new(
+            source: Box::new(crate::AioductError::Io(crate::IoError::new(
                 std::io::ErrorKind::ConnectionReset,
                 "reset",
-            )),
+            ))),
         }),
         ErrorCode::ConnectionTerminated
     ));
     assert!(matches!(
         map_aioduct_error(crate::AioductError::ConnectTimeout),
         ErrorCode::ConnectionTimeout
+    ));
+    assert!(matches!(
+        map_aioduct_error(crate::AioductError::InvalidMethod("BAD".into())),
+        ErrorCode::HttpRequestMethodInvalid
+    ));
+    assert!(matches!(
+        map_aioduct_error(crate::AioductError::BodyEncode {
+            kind: crate::BodyEncodeKind::Json,
+            message: "encode failed".into(),
+        }),
+        ErrorCode::HttpProtocolError
+    ));
+    assert!(matches!(
+        map_aioduct_error(crate::AioductError::BodyDecode {
+            kind: crate::BodyDecodeKind::Decompress {
+                encoding: crate::DecompressEncoding::Gzip,
+                io_kind: std::io::ErrorKind::InvalidData,
+            },
+            message: "corrupt gzip".into(),
+        }),
+        ErrorCode::HttpResponseContentCoding(Some(ref coding)) if coding == "gzip"
+    ));
+    assert!(matches!(
+        map_aioduct_error(crate::AioductError::BodyDecode {
+            kind: crate::BodyDecodeKind::Decompress {
+                encoding: crate::DecompressEncoding::Brotli,
+                io_kind: std::io::ErrorKind::InvalidData,
+            },
+            message: "corrupt brotli".into(),
+        }),
+        ErrorCode::HttpResponseContentCoding(Some(ref coding)) if coding == "br"
+    ));
+    assert!(matches!(
+        map_aioduct_error(crate::AioductError::BodyDecode {
+            kind: crate::BodyDecodeKind::Utf8 {
+                valid_up_to: 0,
+                error_len: Some(1),
+            },
+            message: "bad utf8".into(),
+        }),
+        ErrorCode::HttpProtocolError
+    ));
+    assert!(matches!(
+        map_aioduct_error(crate::AioductError::BodyStream {
+            message: "stream failed".into(),
+        }),
+        ErrorCode::HttpProtocolError
+    ));
+    assert!(matches!(
+        map_aioduct_error(crate::AioductError::ChunkDownload(
+            crate::ChunkDownloadError::UnexpectedMultipartByteRanges
+        )),
+        ErrorCode::InternalError(Some(ref tag)) if tag == "chunk_download"
+    ));
+    assert!(matches!(
+        map_aioduct_error(crate::AioductError::Internal {
+            message: "invariant",
+        }),
+        ErrorCode::InternalError(Some(ref tag)) if tag == "internal"
+    ));
+    assert!(matches!(
+        map_aioduct_error(crate::AioductError::DownloadTooLarge {
+            limit_bytes: 2048,
+            actual_bytes: Some(4096),
+        }),
+        ErrorCode::HttpResponseBodySize(Some(2048))
+    ));
+    assert!(matches!(
+        map_aioduct_error(crate::AioductError::NoAvailableEndpoints {
+            reason: crate::NoEndpointsReason::AllUnready,
+        }),
+        ErrorCode::DestinationUnavailable
     ));
     assert!(matches!(
         map_aioduct_error(crate::AioductError::WriteTimeout),
@@ -570,7 +644,7 @@ fn aioduct_error_mapping_uses_wasi_error_codes() {
     // Context-wrapped Io(ConnectionRefused), Tls(TimedOut), and nested Context preserve exact codes.
     assert!(matches!(
         map_aioduct_error(
-            crate::AioductError::Io(std::io::Error::new(
+            crate::AioductError::Io(crate::IoError::new(
                 std::io::ErrorKind::ConnectionRefused,
                 "refused",
             ))

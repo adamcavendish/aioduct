@@ -1363,6 +1363,18 @@ fn stale_if_error_rejects_local_config_and_allows_network_sub_enum_errors() {
             kind: QuicConnectErrorKind::InvalidServerName,
             message: "bad sni".to_owned(),
         }),
+        AioductError::InvalidMethod("BAD".to_owned()),
+        AioductError::BodyEncode {
+            kind: crate::BodyEncodeKind::Json,
+            message: "encode failed".to_owned(),
+        },
+        AioductError::BodyStream {
+            message: "upload failed".to_owned(),
+        },
+        AioductError::ChunkDownload(crate::ChunkDownloadError::UnexpectedMultipartByteRanges),
+        AioductError::Internal {
+            message: "invariant",
+        },
     ] {
         assert!(
             !allows_stale_on_error(&non_origin),
@@ -1373,6 +1385,41 @@ fn stale_if_error_rejects_local_config_and_allows_network_sub_enum_errors() {
             !allows_stale_on_error(&wrapped),
             "must not mask Context-wrapped non-origin error: {wrapped:?}"
         );
+    }
+
+    #[cfg(all(feature = "wasmtime", not(target_arch = "wasm32")))]
+    {
+        let host_err =
+            AioductError::WasiHost(crate::wasmtime::WasiHostError::RequestBodyLimitExceeded {
+                limit: 1024,
+            });
+        assert!(!allows_stale_on_error(&host_err));
+        assert!(!allows_stale_on_error(&host_err.with_url(url.clone())));
+    }
+
+    #[cfg(feature = "wasi-p2")]
+    {
+        for non_origin_wasi in [
+            crate::WasiError::ConfigurationError,
+            crate::WasiError::RequestOptionUnsupported {
+                option: crate::WasiRequestOption::ConnectTimeout,
+            },
+            crate::WasiError::ResourceHandle {
+                operation: crate::WasiResourceOperation::TakeOutgoingBody,
+            },
+            crate::WasiError::RequestDenied,
+            crate::WasiError::RequestLengthRequired,
+            crate::WasiError::RequestBodySizeExceeded {
+                limit_bytes: Some(10),
+            },
+        ] {
+            let err = AioductError::Wasi(non_origin_wasi);
+            assert!(!allows_stale_on_error(&err));
+            assert!(!allows_stale_on_error(&err.with_url(url.clone())));
+        }
+        let origin_wasi = AioductError::Wasi(crate::WasiError::DestinationUnavailable);
+        assert!(allows_stale_on_error(&origin_wasi));
+        assert!(allows_stale_on_error(&origin_wasi.with_url(url.clone())));
     }
 
     for origin_failure in [
@@ -1397,6 +1444,13 @@ fn stale_if_error_rejects_local_config_and_allows_network_sub_enum_errors() {
             reason_code: Some(HttpProtocolError::H2_REFUSED_STREAM),
             message: "refused".to_owned(),
         }),
+        AioductError::BodyDecode {
+            kind: crate::BodyDecodeKind::Decompress {
+                encoding: crate::DecompressEncoding::Gzip,
+                io_kind: std::io::ErrorKind::InvalidData,
+            },
+            message: "corrupt gzip".to_owned(),
+        },
     ] {
         assert!(
             allows_stale_on_error(&origin_failure),

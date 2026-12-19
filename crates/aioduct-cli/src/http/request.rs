@@ -9,9 +9,10 @@ pub async fn execute(
     cli: &HttpArgs,
     client: &aioduct::TokioClient<super::observer::CliObserver>,
 ) -> Result<Response, aioduct::AioductError> {
-    let method: Method = cli.effective_method().parse().map_err(|_| {
-        aioduct::AioductError::InvalidUrl(format!("invalid method: {}", cli.effective_method()))
-    })?;
+    let method: Method = cli
+        .effective_method()
+        .parse()
+        .map_err(|_| aioduct::AioductError::InvalidMethod(cli.effective_method().to_owned()))?;
 
     let mut req = client.request(method, &cli.url)?;
     if cli.http2 {
@@ -89,14 +90,14 @@ where
 {
     if let Some(ref data) = cli.data {
         let body = if let Some(path) = data.strip_prefix('@') {
-            std::fs::read(path).map_err(aioduct::AioductError::Io)?
+            std::fs::read(path).map_err(aioduct::AioductError::from)?
         } else {
             data.as_bytes().to_vec()
         };
         req = req.body(body);
     } else if let Some(ref data) = cli.data_binary {
         let body = if let Some(path) = data.strip_prefix('@') {
-            std::fs::read(path).map_err(aioduct::AioductError::Io)?
+            std::fs::read(path).map_err(aioduct::AioductError::from)?
         } else {
             data.as_bytes().to_vec()
         };

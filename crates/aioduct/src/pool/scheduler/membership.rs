@@ -14,7 +14,7 @@ use http::Version;
 use http::uri::Scheme;
 
 use super::{
-    Acquire, AcquireError, CapacityKey, Effects, HttpUse, Phase, Scheduler, State, WaiterId,
+    Acquire, AcquireRejection, CapacityKey, Effects, HttpUse, Phase, Scheduler, State, WaiterId,
 };
 use crate::AddressFamily;
 use crate::endpoint_discovery::membership::Member;
@@ -301,7 +301,7 @@ impl PoolMembership {
         key: &PoolKey,
         member: PoolMember,
         now: Instant,
-    ) -> Result<Option<Instant>, AcquireError> {
+    ) -> Result<Option<Instant>, AcquireRejection> {
         self.setup_window(key, member, now, None)
     }
 
@@ -310,13 +310,13 @@ impl PoolMembership {
         key: &PoolKey,
         member: PoolMember,
         now: Instant,
-    ) -> Result<&Permit, AcquireError> {
+    ) -> Result<&Permit, AcquireRejection> {
         let permit = self
             .view(key)
             .and_then(|view| view.permits.get(&member))
-            .ok_or(AcquireError::Withdrawn)?;
+            .ok_or(AcquireRejection::Withdrawn)?;
         if !permit.valid(now) {
-            return Err(AcquireError::Stale);
+            return Err(AcquireRejection::Stale);
         }
         Ok(permit)
     }
@@ -328,10 +328,10 @@ impl PoolMembership {
         key: &PoolKey,
         member: PoolMember,
         now: Instant,
-    ) -> Result<Option<Instant>, AcquireError> {
+    ) -> Result<Option<Instant>, AcquireRejection> {
         let permit = self.permit(key, member, now)?;
         if permit.eligibility(key, now) == Eligibility::Cooling {
-            return Err(AcquireError::Isolated);
+            return Err(AcquireRejection::Isolated);
         }
         Ok(permit.until)
     }
@@ -371,7 +371,7 @@ impl<T> Acquire<T> {
         capacity: &CapacityKey,
         now: Instant,
         auto_h1: Option<&PoolKey>,
-    ) -> Result<Option<Instant>, AcquireError> {
+    ) -> Result<Option<Instant>, AcquireRejection> {
         if self.ticket.is_none()
             && let Some(balance) = &self.balance
         {
@@ -391,7 +391,7 @@ impl<T> Acquire<T> {
             state
                 .waiters
                 .get(&id)
-                .ok_or(AcquireError::Timeout)?
+                .ok_or(AcquireRejection::Timeout)?
                 .member
                 .unwrap_or(selected)
         } else {

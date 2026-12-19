@@ -18,7 +18,7 @@ use crate::auto_tune::AutoTuneConfig;
 use crate::cache::HttpCache;
 use crate::client_side_load_balancing::ClientSideLoadBalancingConfig;
 use crate::cookie::CookieJar;
-use crate::error::{AioductError, BuilderError};
+use crate::error::AioductError;
 use crate::h2c_probe::H2cProbeCache;
 use crate::http2::Http2Config;
 use crate::mode::{EngineMode, ExecutionMode, LocalMode, SendMode};
@@ -254,7 +254,7 @@ pub struct HttpEngineBuilder<R, C, O = crate::observer::NoopObserver, M: Executi
     h3_config: Option<crate::http3::Http3Config>,
     #[cfg(all(feature = "http3", feature = "rustls"))]
     h3_udp_socket_factory: Option<Arc<dyn crate::h3_transport::H3UdpSocketFactory>>,
-    builder_error: Option<BuilderError>,
+    builder_error: Option<AioductError>,
     _phantom: PhantomData<(R, C, M::ModeMarker)>,
 }
 
@@ -602,7 +602,7 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
         M: BuildEngineMode<R>,
     {
         if let Some(error) = self.builder_error.take() {
-            return Err(error.into_error());
+            return Err(error);
         }
         #[cfg(all(feature = "http3", feature = "rustls"))]
         M::validate_h3_zero_rtt(self.h3_zero_rtt)?;

@@ -1893,12 +1893,11 @@ pub(crate) mod fuzz_harness {
         match outcome {
             FuzzAttemptOutcome::Connected => Attempt::Connected(handle),
             FuzzAttemptOutcome::RetryableFailure => Attempt::RetryableFailure(AioductError::Io(
-                io::Error::new(io::ErrorKind::ConnectionRefused, "fuzz retryable"),
+                crate::error::IoError::new(io::ErrorKind::ConnectionRefused, "fuzz retryable"),
             )),
-            FuzzAttemptOutcome::Fatal => Attempt::Fatal(AioductError::Io(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "fuzz fatal",
-            ))),
+            FuzzAttemptOutcome::Fatal => Attempt::Fatal(AioductError::Io(
+                crate::error::IoError::new(io::ErrorKind::PermissionDenied, "fuzz fatal"),
+            )),
             FuzzAttemptOutcome::SkipMember => Attempt::SkipMember,
             FuzzAttemptOutcome::Reroute => Attempt::Reroute,
             FuzzAttemptOutcome::Hang => Attempt::RetryableFailure(AioductError::Timeout),
@@ -2146,7 +2145,7 @@ pub(crate) mod fuzz_harness {
                         ticket,
                     )
                     .await
-                    .map_err(AioductError::Io)
+                    .map_err(AioductError::from)
                 }
             };
 
@@ -2332,7 +2331,7 @@ mod tests {
 
     fn into_io_error(error: AioductError) -> io::Error {
         match error {
-            AioductError::Io(error) => error,
+            AioductError::Io(error) => io::Error::new(error.kind(), error.to_string()),
             error => io::Error::other(error),
         }
     }
@@ -2351,7 +2350,7 @@ mod tests {
                 let ticket = ticket.with_start(started);
                 crate::runtime::transport::connect_send::<R, C>(connector, addr, local, ticket)
                     .await
-                    .map_err(AioductError::Io)
+                    .map_err(AioductError::from)
             },
         )
         .await
@@ -2375,7 +2374,7 @@ mod tests {
                 let ticket = ticket.with_start(started);
                 crate::runtime::transport::connect_local::<R, C>(connector, addr, local, ticket)
                     .await
-                    .map_err(AioductError::Io)
+                    .map_err(AioductError::from)
             },
         )
         .await
@@ -2634,10 +2633,8 @@ mod tests {
             let AioductError::Io(error) = error else {
                 return;
             };
-            if error
-                .get_ref()
-                .and_then(|source| source.downcast_ref::<CandidateSource>())
-                .is_some()
+            if error.kind() == io::ErrorKind::ConnectionRefused
+                && error.message() == "candidate source"
             {
                 self.0.store(true, Ordering::SeqCst);
             }
@@ -3220,7 +3217,7 @@ mod tests {
                     &connector, addr, None, ticket,
                 )
                 .await
-                .map_err(AioductError::Io)
+                .map_err(AioductError::from)
             },
         )
         .await
@@ -3261,7 +3258,7 @@ mod tests {
                     &connector, addr, None, ticket,
                 )
                 .await
-                .map_err(AioductError::Io)
+                .map_err(AioductError::from)
             },
         )
         .await
@@ -3294,7 +3291,7 @@ mod tests {
                         ErrorThenSuccessConnector,
                     >(&connector, addr, None, ticket)
                     .await
-                    .map_err(AioductError::Io)
+                    .map_err(AioductError::from)
                 },
             )
             .await
@@ -3790,7 +3787,7 @@ mod tests {
                     connector, addr, None, ticket,
                 )
                 .await
-                .map_err(AioductError::Io)
+                .map_err(AioductError::from)
             },
         )
         .await
@@ -3812,7 +3809,7 @@ mod tests {
                     connector, addr, None, ticket,
                 )
                 .await
-                .map_err(AioductError::Io)
+                .map_err(AioductError::from)
             },
         )
         .await

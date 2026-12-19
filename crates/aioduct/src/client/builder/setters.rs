@@ -7,7 +7,7 @@ use http::header::{HeaderMap, HeaderValue, USER_AGENT};
 
 use crate::auto_tune::AutoTuneConfig;
 use crate::client_side_load_balancing::ClientSideLoadBalancingConfig;
-use crate::error::BuilderError;
+use crate::error::AioductError;
 use crate::http2::Http2Config;
 use crate::mode::ExecutionMode;
 use crate::proxy::{ProxyConfig, ProxySettings};
@@ -300,9 +300,9 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
             Ok(val) => {
                 self.default_headers.insert(USER_AGENT, val);
             }
-            Err(e) => BuilderError::set_once(
+            Err(e) => AioductError::set_once(
                 &mut self.builder_error,
-                BuilderError::invalid_header(format!("invalid user-agent header value: {e}")),
+                AioductError::InvalidHeader(format!("invalid user-agent header value: {e}")),
             ),
         }
         self

@@ -19,7 +19,7 @@ use crate::body::RequestBody;
 use crate::client::{AttemptTimeouts, DispatchDeadline};
 use crate::h3_transport::test_peer::{endpoint, endpoint_on};
 use crate::h3_transport::{self, DialTarget, Endpoints, H3Acquisition};
-use crate::pool::scheduler::{AcquireError, SpareDemand};
+use crate::pool::scheduler::{AcquireRejection, SpareDemand};
 use crate::pool::{ActiveStreamPermit, HttpConnection, ProxyRoute};
 use crate::runtime::fake::FakeClock;
 use crate::{Http3Config, PoolLimitKind, ProxyConfig, Response, SseEvent, TokioClient};
@@ -452,7 +452,7 @@ async fn tokio_h3_cutoff_rechecks_fast_and_queued_streams_and_refunds_credit() {
     for mut request in [queued, balanced_ticket(&physical, key, None)] {
         assert!(matches!(
             poll_across_cutoff(&mut request, start, cutoff),
-            Poll::Ready(Err(AcquireError::Stale))
+            Poll::Ready(Err(AcquireRejection::Stale))
         ));
         assert_eq!(budget.inventory(), (0, true, true));
     }

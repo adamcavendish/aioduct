@@ -202,9 +202,9 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
                 .as_ref()
                 .and_then(ConnectionObservationOwner::establishment_scope);
             let Some(leader) = dials.member_address() else {
-                return Err(AioductError::Other(
-                    "balanced TCP admission lost its member".into(),
-                ));
+                return Err(AioductError::Internal {
+                    message: "balanced TCP admission lost its member",
+                });
             };
             let result = self
                 .setup_tcp(
@@ -294,7 +294,9 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
             let mut action = machine.step(DirectConnectEvent::Start);
             loop {
                 let DirectConnectAction::DialTcp(target) = action else {
-                    return Err(AioductError::Other("expected a direct TCP dial".into()));
+                    return Err(AioductError::Internal {
+                        message: "expected a direct TCP dial",
+                    });
                 };
                 let addresses = match target {
                     DirectDialTarget::Initial(addrs) => addrs,
@@ -353,7 +355,11 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
                             remote_addr,
                         } => (protocol, remote_addr),
                         DirectConnectAction::Finish(Err(error)) => return Err(error),
-                        _ => return Err(AioductError::Other("expected a direct handshake".into())),
+                        _ => {
+                            return Err(AioductError::Internal {
+                                message: "expected a direct handshake",
+                            });
+                        }
                     };
                 if matches!(protocol, DirectOriginProtocol::Http1 { commit_h1: true }) {
                     candidate.commit_h1();
@@ -395,9 +401,9 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
                 let DirectConnectAction::Finish(complete) =
                     machine.step(DirectConnectEvent::ProtocolEstablished(Ok(())))
                 else {
-                    return Err(AioductError::Other(
-                        "expected a completed direct handshake".into(),
-                    ));
+                    return Err(AioductError::Internal {
+                        message: "expected a completed direct handshake",
+                    });
                 };
                 let complete = complete?;
                 deadline.check()?;

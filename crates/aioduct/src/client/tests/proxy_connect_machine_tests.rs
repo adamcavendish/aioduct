@@ -716,7 +716,10 @@ fn proxy_connect_machine_adaptive_h2c_confirm_rejection_fallback_and_cached_use_
     ));
     assert!(matches!(
         machine.step(ProxyConnectEvent::OriginEstablished(Err(
-            AioductError::Other("server closed before HTTP/2 SETTINGS".into())
+            AioductError::HttpProtocol(crate::HttpProtocolError::Protocol {
+                version: None,
+                message: "server closed before HTTP/2 SETTINGS".to_owned(),
+            })
         ))),
         ProxyConnectAction::AbortAttempt { .. }
     ));
@@ -858,7 +861,10 @@ fn proxy_connect_machine_h2c_fallback_dial_failure_retries_next_first_proxy() {
     ));
     assert!(matches!(
         machine.step(ProxyConnectEvent::OriginEstablished(Err(
-            AioductError::Other("h2c rejected".into())
+            AioductError::HttpProtocol(crate::HttpProtocolError::Protocol {
+                version: None,
+                message: "h2c rejected".to_owned(),
+            })
         ))),
         ProxyConnectAction::AbortAttempt { .. }
     ));
@@ -871,7 +877,7 @@ fn proxy_connect_machine_h2c_fallback_dial_failure_retries_next_first_proxy() {
     // directly without emitting a redundant AbortAttempt.
     let refused = io::Error::new(io::ErrorKind::ConnectionRefused, "p1 went away");
     assert!(matches!(
-        machine.step(ProxyConnectEvent::Dialed(Err(AioductError::Io(refused)))),
+        machine.step(ProxyConnectEvent::Dialed(Err(AioductError::from(refused)))),
         ProxyConnectAction::DialFirstProxy(ProxyDialTarget::FirstProxy(addrs)) if addrs == [p2]
     ));
     let p1_endpoint = probe_key.proxy_endpoint(p1, None, None);
@@ -1401,10 +1407,13 @@ fn proxy_connect_machine_exhaustion_early_exits_and_second_hop_attribution() {
     let _ = machine.step(ProxyConnectEvent::Start);
     assert!(matches!(
         machine.step(ProxyConnectEvent::CandidatesResolved(Err(
-            AioductError::Other("dns failed".into())
+            AioductError::EndpointDiscovery {
+                kind: crate::EndpointDiscoveryErrorKind::Permanent,
+                message: "dns failed".to_owned(),
+            }
         ))),
-        ProxyConnectAction::Finish(Err(AioductError::Other(err)))
-            if err.to_string() == "dns failed"
+        ProxyConnectAction::Finish(Err(AioductError::EndpointDiscovery { ref message, .. }))
+            if message == "dns failed"
     ));
 
     let mut machine = ProxyConnectMachine::new(
@@ -1628,7 +1637,10 @@ fn proxy_connect_machine_adaptive_h2c_fallback_failures_and_token_raii() {
     let _ = machine.step(ProxyConnectEvent::Negotiated(Ok(())));
     assert!(matches!(
         machine.step(ProxyConnectEvent::OriginEstablished(Err(
-            AioductError::Other("h2c rejected".into())
+            AioductError::HttpProtocol(crate::HttpProtocolError::Protocol {
+                version: None,
+                message: "h2c rejected".to_owned(),
+            })
         ))),
         ProxyConnectAction::AbortAttempt { .. }
     ));
@@ -1640,10 +1652,14 @@ fn proxy_connect_machine_adaptive_h2c_fallback_failures_and_token_raii() {
     let _ = machine.step(ProxyConnectEvent::Negotiated(Ok(())));
     assert!(matches!(
         machine.step(ProxyConnectEvent::OriginEstablished(Err(
-            AioductError::Other("h1 fallback origin failed".into())
+            AioductError::HttpProtocol(crate::HttpProtocolError::Protocol {
+                version: None,
+                message: "h1 fallback origin failed".to_owned(),
+            })
         ))),
-        ProxyConnectAction::Finish(Err(AioductError::Other(ref err)))
-            if err.to_string() == "h1 fallback origin failed"
+        ProxyConnectAction::Finish(Err(AioductError::HttpProtocol(
+            crate::HttpProtocolError::Protocol { ref message, .. }
+        ))) if message == "h1 fallback origin failed"
     ));
     assert_token_released(p1);
 
@@ -1669,7 +1685,10 @@ fn proxy_connect_machine_adaptive_h2c_fallback_failures_and_token_raii() {
     let _ = machine.step(ProxyConnectEvent::Dialed(Ok(p3)));
     let _ = machine.step(ProxyConnectEvent::Negotiated(Ok(())));
     let _ = machine.step(ProxyConnectEvent::OriginEstablished(Err(
-        AioductError::Other("h2c rejected".into()),
+        AioductError::HttpProtocol(crate::HttpProtocolError::Protocol {
+            version: None,
+            message: "h2c rejected".to_owned(),
+        }),
     )));
     let _ = machine.step(ProxyConnectEvent::AttemptAborted);
     let _ = machine.step(ProxyConnectEvent::Dialed(Ok(p3)));
@@ -1792,7 +1811,10 @@ fn proxy_connect_machine_adaptive_h2c_fallback_failures_and_token_raii() {
     let _ = machine.step(ProxyConnectEvent::Dialed(Ok(p7)));
     let _ = machine.step(ProxyConnectEvent::Negotiated(Ok(())));
     let _ = machine.step(ProxyConnectEvent::OriginEstablished(Err(
-        AioductError::Other("h2c rejected".into()),
+        AioductError::HttpProtocol(crate::HttpProtocolError::Protocol {
+            version: None,
+            message: "h2c rejected".to_owned(),
+        }),
     )));
     let _ = machine.step(ProxyConnectEvent::AttemptAborted);
     assert!(matches!(
@@ -1839,9 +1861,12 @@ fn proxy_connect_machine_adaptive_h2c_fallback_failures_and_token_raii() {
     let _ = machine.step(ProxyConnectEvent::Dialed(Ok(p2)));
     let _ = machine.step(ProxyConnectEvent::Negotiated(Ok(())));
     assert!(matches!(
-        machine.step(ProxyConnectEvent::OriginEstablished(Err(AioductError::Io(
-            io::Error::new(io::ErrorKind::BrokenPipe, "target closed on h2 preface"),
-        )))),
+        machine.step(ProxyConnectEvent::OriginEstablished(Err(
+            AioductError::from(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "target closed on h2 preface",
+            )),
+        ))),
         ProxyConnectAction::AbortAttempt {
             error: AioductError::Io(_)
         }
@@ -1866,12 +1891,12 @@ fn proxy_connect_machine_adaptive_h2c_fallback_failures_and_token_raii() {
         }
     ));
     assert!(matches!(
-        machine.step(ProxyConnectEvent::OriginEstablished(Err(AioductError::Io(
-            io::Error::new(
+        machine.step(ProxyConnectEvent::OriginEstablished(Err(
+            AioductError::from(io::Error::new(
                 io::ErrorKind::ConnectionReset,
-                "t1 reset during h1 fallback"
-            ),
-        )))),
+                "t1 reset during h1 fallback",
+            )),
+        ))),
         ProxyConnectAction::AbortAttempt {
             error: AioductError::Io(_)
         }
@@ -1913,9 +1938,12 @@ fn proxy_connect_machine_adaptive_h2c_fallback_failures_and_token_raii() {
     let _ = machine.step(ProxyConnectEvent::Dialed(Ok(p2)));
     let _ = machine.step(ProxyConnectEvent::Negotiated(Ok(())));
     assert!(matches!(
-        machine.step(ProxyConnectEvent::OriginEstablished(Err(AioductError::Io(
-            io::Error::new(io::ErrorKind::ConnectionReset, "target reset"),
-        )))),
+        machine.step(ProxyConnectEvent::OriginEstablished(Err(
+            AioductError::from(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "target reset",
+            )),
+        ))),
         ProxyConnectAction::AbortAttempt {
             error: AioductError::Io(_)
         }
@@ -1953,11 +1981,14 @@ fn proxy_connect_machine_adaptive_h2c_fallback_failures_and_token_raii() {
     let _ = machine.step(ProxyConnectEvent::Dialed(Ok(p8)));
     let _ = machine.step(ProxyConnectEvent::Negotiated(Ok(())));
     let _ = machine.step(ProxyConnectEvent::OriginEstablished(Err(
-        AioductError::Other("h2c rejected".into()),
+        AioductError::HttpProtocol(crate::HttpProtocolError::Protocol {
+            version: None,
+            message: "h2c rejected".to_owned(),
+        }),
     )));
     let _ = machine.step(ProxyConnectEvent::AttemptAborted);
     assert!(matches!(
-        machine.step(ProxyConnectEvent::Dialed(Err(AioductError::Io(
+        machine.step(ProxyConnectEvent::Dialed(Err(AioductError::from(
             io::Error::new(io::ErrorKind::ConnectionRefused, "last proxy refused"),
         )))),
         ProxyConnectAction::Finish(Err(AioductError::Io(ref err)))
@@ -1986,7 +2017,10 @@ fn proxy_connect_machine_adaptive_h2c_fallback_failures_and_token_raii() {
     let _ = machine.step(ProxyConnectEvent::Dialed(Ok(p9)));
     let _ = machine.step(ProxyConnectEvent::Negotiated(Ok(())));
     let _ = machine.step(ProxyConnectEvent::OriginEstablished(Err(
-        AioductError::Other("h2c rejected".into()),
+        AioductError::HttpProtocol(crate::HttpProtocolError::Protocol {
+            version: None,
+            message: "h2c rejected".to_owned(),
+        }),
     )));
     let _ = machine.step(ProxyConnectEvent::AttemptAborted);
     assert!(matches!(
@@ -2017,9 +2051,13 @@ fn proxy_connect_machine_adaptive_h2c_fallback_failures_and_token_raii() {
     let _ = machine.step(ProxyConnectEvent::Negotiated(Ok(())));
     assert!(matches!(
         machine.step(ProxyConnectEvent::OriginEstablished(Err(
-            AioductError::Other("missing peer settings".into())
+            AioductError::HttpProtocol(crate::HttpProtocolError::Protocol {
+                version: None,
+                message: "missing peer settings".to_owned(),
+            })
         ))),
-        ProxyConnectAction::Finish(Err(AioductError::Other(ref err)))
-            if err.to_string() == "missing peer settings"
+        ProxyConnectAction::Finish(Err(AioductError::HttpProtocol(
+            crate::HttpProtocolError::Protocol { ref message, .. }
+        ))) if message == "missing peer settings"
     ));
 }

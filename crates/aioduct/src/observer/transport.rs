@@ -221,7 +221,10 @@ mod tests {
         let (driver, events) = new_transport();
         driver.established();
         let io = ObservedIo::new((), driver.clone());
-        driver.driver_ended(Some(AioductError::Other("driver failed".into())));
+        driver.driver_ended(Some(AioductError::Io(crate::error::IoError::new(
+            std::io::ErrorKind::ConnectionReset,
+            "driver failed",
+        ))));
         drop(driver);
         assert!(events.lock().unwrap().is_empty());
         drop(io);

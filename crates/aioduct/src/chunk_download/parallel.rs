@@ -14,7 +14,7 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 use http::Uri;
 
 use crate::decompress::decompress_slice;
-use crate::error::AioductError;
+use crate::error::{AioductError, ChunkDownloadError, ChunkWorkerFailureKind};
 use crate::response::Response;
 use crate::runtime::RuntimePoll;
 use crate::runtime::task_group::TaskGroup;
@@ -22,7 +22,8 @@ use crate::runtime::task_group::TaskGroup;
 use super::engine::{
     DownloadCtx, DownloadTransport, EncodedPartPolicy, FullResponseWriter, InitialPartResponse,
     OmittedEncodingPolicy, PartOutcome, PartPolicy, PartWriter, ProbeDecision, RangedPlan,
-    StreamError, is_complete_representation_status, reconcile_part_encodings, stream_exact_frames,
+    StreamDisposition, is_complete_representation_status, reconcile_part_encodings,
+    stream_exact_frames,
 };
 use super::validator::SelectedValidator;
 use super::{
@@ -44,14 +45,18 @@ struct VecChunkWriter {
 impl VecChunkWriter {
     fn try_new(part_len: u64, url: &Uri) -> Result<Self, AioductError> {
         let len_usize = usize::try_from(part_len).map_err(|_| {
-            AioductError::Other(
-                format!("chunk length {part_len} exceeds addressable memory").into(),
-            )
+            AioductError::ChunkDownload(ChunkDownloadError::SizeExceedsAddressableMemory {
+                bytes: part_len,
+            })
             .with_url(url.clone())
         })?;
         let mut buf = Vec::new();
-        buf.try_reserve_exact(len_usize)
-            .map_err(|e| AioductError::Other(Box::new(e)).with_url(url.clone()))?;
+        buf.try_reserve_exact(len_usize).map_err(|e| {
+            AioductError::ChunkDownload(ChunkDownloadError::AllocationFailed {
+                message: e.to_string(),
+            })
+            .with_url(url.clone())
+        })?;
         Ok(Self { buf })
     }
 
@@ -256,13 +261,17 @@ impl<T: DownloadTransport, Target> SharedParallelJob<T, Target> {
         match exit {
             WorkerExit::Clean => {}
             WorkerExit::Panicked => {
-                self.signal_early(WorkerSignal::Error(AioductError::Other(
-                    "parallel chunk download worker panicked".into(),
+                self.signal_early(WorkerSignal::Error(AioductError::ChunkDownload(
+                    ChunkDownloadError::WorkerFailure {
+                        kind: ChunkWorkerFailureKind::Panicked,
+                    },
                 )));
             }
             WorkerExit::Aborted => {
-                self.signal_early(WorkerSignal::Error(AioductError::Other(
-                    "parallel chunk download worker cancelled unexpectedly".into(),
+                self.signal_early(WorkerSignal::Error(AioductError::ChunkDownload(
+                    ChunkDownloadError::WorkerFailure {
+                        kind: ChunkWorkerFailureKind::Cancelled,
+                    },
                 )));
             }
         }
@@ -356,13 +365,18 @@ fn decompress_chunks_if_needed<T: DownloadTransport>(
         return Ok(finish_chunks_from_single_buf(decoded));
     }
     let total_usize = usize::try_from(total_size).map_err(|_| {
-        AioductError::Other(format!("download size {total_size} exceeds addressable memory").into())
-            .with_url(probe_url.clone())
+        AioductError::ChunkDownload(ChunkDownloadError::SizeExceedsAddressableMemory {
+            bytes: total_size,
+        })
+        .with_url(probe_url.clone())
     })?;
     let mut joined = Vec::new();
-    joined
-        .try_reserve_exact(total_usize)
-        .map_err(|e| AioductError::Other(Box::new(e)).with_url(probe_url.clone()))?;
+    joined.try_reserve_exact(total_usize).map_err(|e| {
+        AioductError::ChunkDownload(ChunkDownloadError::AllocationFailed {
+            message: e.to_string(),
+        })
+        .with_url(probe_url.clone())
+    })?;
     for chunk in chunks {
         joined.extend_from_slice(&chunk.data);
     }
@@ -396,8 +410,8 @@ fn collect_full_response_chunks_with_retry<T: DownloadTransport>(
                     ctx.deposit_retry_budget();
                     return Ok(finish_chunks_from_single_buf(buf));
                 }
-                Err(StreamError::Body(err)) => ctx.retry_body(err, &mut attempt).await?,
-                Err(StreamError::Sink(err)) => return Err(err),
+                Err(StreamDisposition::Body(err)) => ctx.retry_body(err, &mut attempt).await?,
+                Err(StreamDisposition::Sink(err)) => return Err(err),
             }
         }
     })
@@ -406,12 +420,20 @@ fn collect_full_response_chunks_with_retry<T: DownloadTransport>(
 struct SinkFullResponseWriter<'a, S>(&'a S);
 
 impl<S: ChunkSink> FullResponseWriter for SinkFullResponseWriter<'_, S> {
-    fn on_start(&mut self, content_length: Option<u64>, _url: &Uri) -> Result<(), StreamError> {
-        self.0.prepare(content_length).map_err(StreamError::Sink)
+    fn on_start(
+        &mut self,
+        content_length: Option<u64>,
+        _url: &Uri,
+    ) -> Result<(), StreamDisposition> {
+        self.0
+            .prepare(content_length)
+            .map_err(StreamDisposition::Sink)
     }
 
-    fn on_frame(&mut self, offset: u64, data: Bytes, _url: &Uri) -> Result<(), StreamError> {
-        self.0.write_at(offset, data).map_err(StreamError::Sink)
+    fn on_frame(&mut self, offset: u64, data: Bytes, _url: &Uri) -> Result<(), StreamDisposition> {
+        self.0
+            .write_at(offset, data)
+            .map_err(StreamDisposition::Sink)
     }
 }
 
@@ -419,7 +441,7 @@ async fn collect_full_response_into_sink<T: DownloadTransport, S: ChunkSink>(
     ctx: &DownloadCtx<'_, T>,
     resp: Response<T::Body>,
     sink: &S,
-) -> Result<u64, StreamError> {
+) -> Result<u64, StreamDisposition> {
     let mut writer = SinkFullResponseWriter(sink);
     ctx.collect_full_response_with(resp, &mut writer).await
 }
@@ -445,8 +467,8 @@ fn collect_full_response_sink_with_retry<T: DownloadTransport, S: ChunkSink>(
                     ctx.deposit_retry_budget();
                     return Ok(written);
                 }
-                Err(StreamError::Body(err)) => ctx.retry_body(err, &mut attempt).await?,
-                Err(StreamError::Sink(err)) => return Err(err),
+                Err(StreamDisposition::Body(err)) => ctx.retry_body(err, &mut attempt).await?,
+                Err(StreamDisposition::Sink(err)) => return Err(err),
             }
         }
     })
@@ -590,9 +612,12 @@ where
             let Some(next) = queue.pop() else {
                 break;
             };
-            initial_assignments
-                .try_reserve(1)
-                .map_err(|e| AioductError::Other(Box::new(e)).with_url(probe_url.clone()))?;
+            initial_assignments.try_reserve(1).map_err(|e| {
+                AioductError::ChunkDownload(ChunkDownloadError::AllocationFailed {
+                    message: e.to_string(),
+                })
+                .with_url(probe_url.clone())
+            })?;
             let init_resp = if initial_assignments.is_empty() {
                 initial_part0.take()
             } else {
@@ -654,8 +679,10 @@ where
                 if panicked {
                     guard
                         .job
-                        .signal_early(WorkerSignal::Error(AioductError::Other(
-                            "parallel chunk download worker panicked".into(),
+                        .signal_early(WorkerSignal::Error(AioductError::ChunkDownload(
+                            ChunkDownloadError::WorkerFailure {
+                                kind: ChunkWorkerFailureKind::Panicked,
+                            },
                         )));
                 }
                 guard.finish();
@@ -667,8 +694,10 @@ where
 
         let signal = match result_rx.await {
             Ok(sig) => sig,
-            Err(_) => WorkerSignal::Error(AioductError::Other(
-                "parallel chunk download aborted unexpectedly".into(),
+            Err(_) => WorkerSignal::Error(AioductError::ChunkDownload(
+                ChunkDownloadError::WorkerFailure {
+                    kind: ChunkWorkerFailureKind::Aborted,
+                },
             )),
         };
 
@@ -680,7 +709,9 @@ where
             return Err(err);
         }
         let job = Arc::into_inner(job).ok_or_else(|| {
-            AioductError::Other("parallel chunk download workers still active".into())
+            AioductError::ChunkDownload(ChunkDownloadError::WorkerFailure {
+                kind: ChunkWorkerFailureKind::StillActive,
+            })
         })?;
         match signal {
             WorkerSignal::AllDone => {
@@ -865,11 +896,11 @@ fn finish_single_part_206_chunks<T: DownloadTransport>(
                 };
                 decompress_chunks_if_needed(ctx, chunks, total_size, &encodings, &probe_url)
             }
-            Err(StreamError::Body(err)) => {
+            Err(StreamDisposition::Body(err)) => {
                 ctx.retry_body(err, &mut attempt).await?;
                 collect_full_response_chunks_with_retry(ctx, None, attempt).await
             }
-            Err(StreamError::Sink(err)) => Err(err),
+            Err(StreamDisposition::Sink(err)) => Err(err),
         }
     })
 }
@@ -896,11 +927,11 @@ fn finish_single_part_206_sink<T: DownloadTransport, S: ChunkSink>(
                 ctx.deposit_retry_budget();
                 Ok(total_size)
             }
-            Err(StreamError::Body(err)) => {
+            Err(StreamDisposition::Body(err)) => {
                 ctx.retry_body(err, &mut attempt).await?;
                 collect_full_response_sink_with_retry(ctx, None, attempt, sink).await
             }
-            Err(StreamError::Sink(err)) => Err(err),
+            Err(StreamDisposition::Sink(err)) => Err(err),
         }
     })
 }

@@ -653,7 +653,8 @@ impl<B: http_body::Body<Data = Bytes, Error = AioductError>> Response<B> {
         #[cfg(not(feature = "charset"))]
         {
             let bytes = self.bytes().await?;
-            String::from_utf8(Vec::from(bytes)).map_err(|e| AioductError::Other(Box::new(e)))
+            String::from_utf8(Vec::from(bytes))
+                .map_err(|e| AioductError::from_utf8_decode_error(&e.utf8_error()))
         }
     }
 
@@ -679,7 +680,7 @@ impl<B: http_body::Body<Data = Bytes, Error = AioductError>> Response<B> {
     #[cfg(feature = "json")]
     pub async fn json<T: serde::de::DeserializeOwned>(self) -> Result<T, AioductError> {
         let bytes = self.bytes().await?;
-        serde_json::from_slice(&bytes).map_err(|e| AioductError::Other(Box::new(e)))
+        serde_json::from_slice(&bytes).map_err(|e| AioductError::from_serde_json_decode_error(&e))
     }
 
     /// Consume the response body and deserialize it as RFC 9457 Problem Details.

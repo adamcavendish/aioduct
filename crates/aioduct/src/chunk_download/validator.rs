@@ -1,10 +1,11 @@
+use std::fmt::Write as _;
 use std::str;
 use std::time::SystemTime;
 
 use http::header::{DATE, ETAG, HeaderName, LAST_MODIFIED};
 use http::{HeaderMap, HeaderValue};
 
-use crate::error::AioductError;
+use crate::error::{AioductError, ChunkDownloadError, ValidatorHeader, ValidatorMismatchKind};
 use crate::http_date::{parse_strict_http_date_at, system_time_to_unix_secs};
 
 // Without evidence of a shared clock, use the conservative skew allowance
@@ -60,8 +61,10 @@ pub(super) enum SelectedValidator {
 #[derive(Debug, PartialEq, Eq)]
 enum EtagPresence {
     Absent,
+    Multiple,
     Strong(HeaderValue),
-    PresentUnusable(String),
+    UnusableUtf8(String),
+    UnusableNonUtf8(String),
 }
 
 pub(super) fn trim_ows(bytes: &[u8]) -> &[u8] {
@@ -88,6 +91,27 @@ fn is_valid_etagc(byte: u8) -> bool {
     byte == 0x21 || (0x23..=0x7E).contains(&byte) || byte >= 0x80
 }
 
+fn escape_non_utf8_header_bytes(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    for &byte in bytes {
+        match byte {
+            b'\\' => out.push_str(r"\\"),
+            0x20..=0x7E => out.push(byte as char),
+            _ => {
+                let _ = write!(out, "\\x{byte:02x}");
+            }
+        }
+    }
+    out
+}
+
+fn format_strong_validator_bytes(bytes: &[u8]) -> String {
+    match str::from_utf8(bytes) {
+        Ok(text) => text.to_owned(),
+        Err(_) => format!("{} (non-UTF-8)", escape_non_utf8_header_bytes(bytes)),
+    }
+}
+
 /// Inspect `ETag` headers per RFC 9110 §§5.3 and 8.8.3.
 ///
 /// A strong entity-tag has the exact syntax `DQUOTE *etagc DQUOTE` (no `W/`
@@ -98,7 +122,7 @@ fn parse_etag_presence(headers: &HeaderMap) -> EtagPresence {
         return EtagPresence::Absent;
     };
     if values.next().is_some() {
-        return EtagPresence::PresentUnusable("<multiple ETag headers>".to_owned());
+        return EtagPresence::Multiple;
     }
 
     let trimmed = trim_ows(first.as_bytes());
@@ -113,7 +137,10 @@ fn parse_etag_presence(headers: &HeaderMap) -> EtagPresence {
         return EtagPresence::Strong(val);
     }
 
-    EtagPresence::PresentUnusable(String::from_utf8_lossy(trimmed).into_owned())
+    match str::from_utf8(trimmed) {
+        Ok(text) => EtagPresence::UnusableUtf8(text.to_owned()),
+        Err(_) => EtagPresence::UnusableNonUtf8(escape_non_utf8_header_bytes(trimmed)),
+    }
 }
 
 fn single_trimmed_header(headers: &HeaderMap, name: HeaderName) -> Option<&str> {
@@ -209,13 +236,18 @@ pub(super) fn extract_validator(
         Validator::None => Some(SelectedValidator::Unvalidated),
         Validator::StrongEtag => match parse_etag_presence(headers) {
             EtagPresence::Strong(etag) => Some(SelectedValidator::StrongEtag(etag)),
-            EtagPresence::Absent | EtagPresence::PresentUnusable(_) => None,
+            EtagPresence::Absent
+            | EtagPresence::Multiple
+            | EtagPresence::UnusableUtf8(_)
+            | EtagPresence::UnusableNonUtf8(_) => None,
         },
         Validator::Strong => match parse_etag_presence(headers) {
             EtagPresence::Strong(etag) => Some(SelectedValidator::StrongEtag(etag)),
             // RFC 9110 §13.1.5: MUST NOT use an HTTP-date when an ETag (even
             // weak) is present for the representation.
-            EtagPresence::PresentUnusable(_) => None,
+            EtagPresence::Multiple
+            | EtagPresence::UnusableUtf8(_)
+            | EtagPresence::UnusableNonUtf8(_) => None,
             EtagPresence::Absent => {
                 extract_strong_last_modified(headers).map(SelectedValidator::StrongLastModified)
             }
@@ -269,18 +301,46 @@ impl SelectedValidator {
             Self::Unvalidated => Ok(()),
             Self::StrongEtag(expected) => match parse_etag_presence(headers) {
                 EtagPresence::Strong(actual) if actual.as_bytes() == expected.as_bytes() => Ok(()),
-                EtagPresence::Strong(actual) => Err(AioductError::ValidatorMismatch {
-                    expected: String::from_utf8_lossy(expected.as_bytes()).into_owned(),
-                    actual: Some(String::from_utf8_lossy(actual.as_bytes()).into_owned()),
-                }),
-                EtagPresence::PresentUnusable(actual) => Err(AioductError::ValidatorMismatch {
-                    expected: String::from_utf8_lossy(expected.as_bytes()).into_owned(),
-                    actual: Some(actual),
-                }),
-                EtagPresence::Absent => Err(AioductError::ValidatorMismatch {
-                    expected: String::from_utf8_lossy(expected.as_bytes()).into_owned(),
-                    actual: None,
-                }),
+                EtagPresence::Strong(actual) => Err(AioductError::ChunkDownload(
+                    ChunkDownloadError::ValidatorMismatch {
+                        header: ValidatorHeader::Etag,
+                        kind: ValidatorMismatchKind::ValueMismatch,
+                        expected: format_strong_validator_bytes(expected.as_bytes()),
+                        actual: Some(format_strong_validator_bytes(actual.as_bytes())),
+                    },
+                )),
+                EtagPresence::Multiple => Err(AioductError::ChunkDownload(
+                    ChunkDownloadError::ValidatorMismatch {
+                        header: ValidatorHeader::Etag,
+                        kind: ValidatorMismatchKind::MultipleHeaders,
+                        expected: format_strong_validator_bytes(expected.as_bytes()),
+                        actual: None,
+                    },
+                )),
+                EtagPresence::UnusableUtf8(actual) => Err(AioductError::ChunkDownload(
+                    ChunkDownloadError::ValidatorMismatch {
+                        header: ValidatorHeader::Etag,
+                        kind: ValidatorMismatchKind::Unusable,
+                        expected: format_strong_validator_bytes(expected.as_bytes()),
+                        actual: Some(actual),
+                    },
+                )),
+                EtagPresence::UnusableNonUtf8(actual) => Err(AioductError::ChunkDownload(
+                    ChunkDownloadError::ValidatorMismatch {
+                        header: ValidatorHeader::Etag,
+                        kind: ValidatorMismatchKind::NonUtf8,
+                        expected: format_strong_validator_bytes(expected.as_bytes()),
+                        actual: Some(actual),
+                    },
+                )),
+                EtagPresence::Absent => Err(AioductError::ChunkDownload(
+                    ChunkDownloadError::ValidatorMismatch {
+                        header: ValidatorHeader::Etag,
+                        kind: ValidatorMismatchKind::Missing,
+                        expected: format_strong_validator_bytes(expected.as_bytes()),
+                        actual: None,
+                    },
+                )),
             },
             Self::StrongLastModified(expected) => {
                 // RFC 9110 §§13.1.5, 15.3.7.3: StrongLastModified is only valid
@@ -291,16 +351,44 @@ impl SelectedValidator {
                 match parse_etag_presence(headers) {
                     EtagPresence::Absent => {}
                     EtagPresence::Strong(actual) => {
-                        return Err(AioductError::ValidatorMismatch {
-                            expected: String::from_utf8_lossy(expected.as_bytes()).into_owned(),
-                            actual: Some(String::from_utf8_lossy(actual.as_bytes()).into_owned()),
-                        });
+                        return Err(AioductError::ChunkDownload(
+                            ChunkDownloadError::ValidatorMismatch {
+                                header: ValidatorHeader::Etag,
+                                kind: ValidatorMismatchKind::UnexpectedEtag,
+                                expected: format_strong_validator_bytes(expected.as_bytes()),
+                                actual: Some(format_strong_validator_bytes(actual.as_bytes())),
+                            },
+                        ));
                     }
-                    EtagPresence::PresentUnusable(actual) => {
-                        return Err(AioductError::ValidatorMismatch {
-                            expected: String::from_utf8_lossy(expected.as_bytes()).into_owned(),
-                            actual: Some(actual),
-                        });
+                    EtagPresence::Multiple => {
+                        return Err(AioductError::ChunkDownload(
+                            ChunkDownloadError::ValidatorMismatch {
+                                header: ValidatorHeader::Etag,
+                                kind: ValidatorMismatchKind::MultipleHeaders,
+                                expected: format_strong_validator_bytes(expected.as_bytes()),
+                                actual: None,
+                            },
+                        ));
+                    }
+                    EtagPresence::UnusableUtf8(actual) => {
+                        return Err(AioductError::ChunkDownload(
+                            ChunkDownloadError::ValidatorMismatch {
+                                header: ValidatorHeader::Etag,
+                                kind: ValidatorMismatchKind::Unusable,
+                                expected: format_strong_validator_bytes(expected.as_bytes()),
+                                actual: Some(actual),
+                            },
+                        ));
+                    }
+                    EtagPresence::UnusableNonUtf8(actual) => {
+                        return Err(AioductError::ChunkDownload(
+                            ChunkDownloadError::ValidatorMismatch {
+                                header: ValidatorHeader::Etag,
+                                kind: ValidatorMismatchKind::NonUtf8,
+                                expected: format_strong_validator_bytes(expected.as_bytes()),
+                                actual: Some(actual),
+                            },
+                        ));
                     }
                 }
 
@@ -315,26 +403,51 @@ impl SelectedValidator {
                     return Ok(());
                 };
                 if values.next().is_some() {
-                    return Err(AioductError::ValidatorMismatch {
-                        expected: String::from_utf8_lossy(expected.as_bytes()).into_owned(),
-                        actual: Some("<multiple Last-Modified headers>".to_owned()),
-                    });
+                    return Err(AioductError::ChunkDownload(
+                        ChunkDownloadError::ValidatorMismatch {
+                            header: ValidatorHeader::LastModified,
+                            kind: ValidatorMismatchKind::MultipleHeaders,
+                            expected: format_strong_validator_bytes(expected.as_bytes()),
+                            actual: None,
+                        },
+                    ));
                 }
                 let trimmed = trim_ows(first.as_bytes());
                 if trimmed == expected.as_bytes() {
                     return Ok(());
                 }
                 let now_secs = system_time_to_unix_secs(SystemTime::now());
-                if let Ok(raw) = str::from_utf8(trimmed)
-                    && let Some(parsed) = parse_strict_http_date_at(raw, now_secs)
-                    && parsed.format_imf_fixdate().as_ref() == Some(expected)
-                {
-                    return Ok(());
+                match str::from_utf8(trimmed) {
+                    Ok(raw) => match parse_strict_http_date_at(raw, now_secs) {
+                        Some(parsed) if parsed.format_imf_fixdate().as_ref() == Some(expected) => {
+                            Ok(())
+                        }
+                        Some(_) => Err(AioductError::ChunkDownload(
+                            ChunkDownloadError::ValidatorMismatch {
+                                header: ValidatorHeader::LastModified,
+                                kind: ValidatorMismatchKind::ValueMismatch,
+                                expected: format_strong_validator_bytes(expected.as_bytes()),
+                                actual: Some(raw.to_owned()),
+                            },
+                        )),
+                        None => Err(AioductError::ChunkDownload(
+                            ChunkDownloadError::ValidatorMismatch {
+                                header: ValidatorHeader::LastModified,
+                                kind: ValidatorMismatchKind::Unusable,
+                                expected: format_strong_validator_bytes(expected.as_bytes()),
+                                actual: Some(raw.to_owned()),
+                            },
+                        )),
+                    },
+                    Err(_) => Err(AioductError::ChunkDownload(
+                        ChunkDownloadError::ValidatorMismatch {
+                            header: ValidatorHeader::LastModified,
+                            kind: ValidatorMismatchKind::NonUtf8,
+                            expected: format_strong_validator_bytes(expected.as_bytes()),
+                            actual: Some(escape_non_utf8_header_bytes(trimmed)),
+                        },
+                    )),
                 }
-                Err(AioductError::ValidatorMismatch {
-                    expected: String::from_utf8_lossy(expected.as_bytes()).into_owned(),
-                    actual: Some(String::from_utf8_lossy(trimmed).into_owned()),
-                })
             }
         }
     }
@@ -620,30 +733,91 @@ mod tests {
         let err = etag_val.validate_part_headers(&changed).unwrap_err();
         assert!(matches!(
             err,
-            AioductError::ValidatorMismatch {
+            AioductError::ChunkDownload(ChunkDownloadError::ValidatorMismatch {
+                header: ValidatorHeader::Etag,
+                kind: ValidatorMismatchKind::ValueMismatch,
                 ref expected,
                 actual: Some(ref actual),
-            } if expected == "\"v1\"" && actual == "\"v2\""
+            }) if expected == "\"v1\"" && actual == "\"v2\""
         ));
 
         let mut weak = HeaderMap::new();
         weak.insert(ETAG, HeaderValue::from_static("W/\"v1\""));
-        assert!(
-            etag_val
-                .validate_part_headers(&weak)
-                .unwrap_err()
-                .is_validator_mismatch()
-        );
+        let weak_err = etag_val.validate_part_headers(&weak).unwrap_err();
+        assert!(matches!(
+            weak_err,
+            AioductError::ChunkDownload(ChunkDownloadError::ValidatorMismatch {
+                header: ValidatorHeader::Etag,
+                kind: ValidatorMismatchKind::Unusable,
+                ref expected,
+                actual: Some(ref actual),
+            }) if expected == "\"v1\"" && actual == "W/\"v1\""
+        ));
 
         let missing = HeaderMap::new();
         let err = etag_val.validate_part_headers(&missing).unwrap_err();
         assert!(matches!(
             err,
-            AioductError::ValidatorMismatch {
+            AioductError::ChunkDownload(ChunkDownloadError::ValidatorMismatch {
+                header: ValidatorHeader::Etag,
+                kind: ValidatorMismatchKind::Missing,
                 ref expected,
                 actual: None,
-            } if expected == "\"v1\""
+            }) if expected == "\"v1\""
         ));
+
+        // Distinct obs-text ETags stay distinct under PartialEq, keep legal outer
+        // quotes unescaped in Display, and never collide with ASCII or malformed headers.
+        let mut obs_a = HeaderMap::new();
+        obs_a.insert(ETAG, HeaderValue::from_bytes(b"\"\x80\xfe\xff\"").unwrap());
+        let mut obs_b = HeaderMap::new();
+        obs_b.insert(ETAG, HeaderValue::from_bytes(b"\"\x80\xfd\xff\"").unwrap());
+        let mut obs_ff = HeaderMap::new();
+        obs_ff.insert(ETAG, HeaderValue::from_bytes(b"\"\xff\"").unwrap());
+        let mut ascii_escaped = HeaderMap::new();
+        ascii_escaped.insert(ETAG, HeaderValue::from_bytes(b"\"\\xff\"").unwrap());
+        let mut malformed_escaped = HeaderMap::new();
+        malformed_escaped.insert(ETAG, HeaderValue::from_bytes(b"\\\"\\xff\\\"").unwrap());
+        let mut duplicate = HeaderMap::new();
+        duplicate.append(ETAG, HeaderValue::from_static("\"v1\""));
+        duplicate.append(ETAG, HeaderValue::from_static("\"v2\""));
+        let mut literal_sentinel = HeaderMap::new();
+        literal_sentinel.insert(ETAG, HeaderValue::from_static("<multiple ETag headers>"));
+
+        let err_a = etag_val.validate_part_headers(&obs_a).unwrap_err();
+        let err_b = etag_val.validate_part_headers(&obs_b).unwrap_err();
+        let err_ff = etag_val.validate_part_headers(&obs_ff).unwrap_err();
+        let err_ascii = etag_val.validate_part_headers(&ascii_escaped).unwrap_err();
+        let err_malformed = etag_val
+            .validate_part_headers(&malformed_escaped)
+            .unwrap_err();
+        let err_dup = etag_val.validate_part_headers(&duplicate).unwrap_err();
+        let err_sentinel = etag_val
+            .validate_part_headers(&literal_sentinel)
+            .unwrap_err();
+        assert!(
+            err_ff.to_string().contains(r#""\xff" (non-UTF-8)"#),
+            "{err_ff}"
+        );
+        let distinct = [
+            err_a,
+            err_b,
+            err_ff,
+            err_ascii,
+            err_malformed,
+            err_dup,
+            err_sentinel,
+        ];
+        for (i, left) in distinct.iter().enumerate() {
+            assert!(left.is_validator_mismatch());
+            for (j, right) in distinct.iter().enumerate() {
+                assert_eq!(
+                    i == j,
+                    left == right,
+                    "collision between {left:?} and {right:?}"
+                );
+            }
+        }
 
         let lm_val = SelectedValidator::StrongLastModified(HeaderValue::from_static(
             "Wed, 21 Oct 2015 07:28:00 GMT",
@@ -657,6 +831,89 @@ mod tests {
             HeaderValue::from_static("Wed, 21 Oct 2015 07:28:00 GMT"),
         );
         assert!(lm_val.validate_part_headers(&same_lm).is_ok());
+
+        // Pairwise non-collision matrix for StrongLastModified across ETag vs Last-Modified.
+        let mut lm_unexpected_strong_etag = HeaderMap::new();
+        lm_unexpected_strong_etag.insert(ETAG, HeaderValue::from_static("\"v1\""));
+        let mut lm_unexpected_obs_etag = HeaderMap::new();
+        lm_unexpected_obs_etag.insert(ETAG, HeaderValue::from_bytes(b"\"\xff\"").unwrap());
+        let mut lm_weak_etag = HeaderMap::new();
+        lm_weak_etag.insert(ETAG, HeaderValue::from_static("W/\"v1\""));
+        let mut lm_malformed_etag = HeaderMap::new();
+        lm_malformed_etag.insert(ETAG, HeaderValue::from_static("bogus"));
+        let mut lm_non_utf8_etag = HeaderMap::new();
+        lm_non_utf8_etag.insert(ETAG, HeaderValue::from_bytes(b"\xff").unwrap());
+        let mut lm_dup_etag = HeaderMap::new();
+        lm_dup_etag.append(ETAG, HeaderValue::from_static("\"v1\""));
+        lm_dup_etag.append(ETAG, HeaderValue::from_static("\"v2\""));
+        let mut lm_diff_date = HeaderMap::new();
+        lm_diff_date.insert(
+            LAST_MODIFIED,
+            HeaderValue::from_static("Thu, 22 Oct 2015 07:28:00 GMT"),
+        );
+        let mut lm_malformed_date = HeaderMap::new();
+        lm_malformed_date.insert(LAST_MODIFIED, HeaderValue::from_static("bogus"));
+        let mut lm_non_utf8_date = HeaderMap::new();
+        lm_non_utf8_date.insert(LAST_MODIFIED, HeaderValue::from_bytes(b"\xff").unwrap());
+        let mut lm_dup_date = HeaderMap::new();
+        lm_dup_date.append(
+            LAST_MODIFIED,
+            HeaderValue::from_static("Wed, 21 Oct 2015 07:28:00 GMT"),
+        );
+        lm_dup_date.append(
+            LAST_MODIFIED,
+            HeaderValue::from_static("Thu, 22 Oct 2015 07:28:00 GMT"),
+        );
+
+        let lm_diff_err = lm_val.validate_part_headers(&lm_diff_date).unwrap_err();
+        assert!(matches!(
+            lm_diff_err,
+            AioductError::ChunkDownload(ChunkDownloadError::ValidatorMismatch {
+                header: ValidatorHeader::LastModified,
+                kind: ValidatorMismatchKind::ValueMismatch,
+                ..
+            })
+        ));
+        let lm_malformed_err = lm_val
+            .validate_part_headers(&lm_malformed_date)
+            .unwrap_err();
+        assert!(matches!(
+            lm_malformed_err,
+            AioductError::ChunkDownload(ChunkDownloadError::ValidatorMismatch {
+                header: ValidatorHeader::LastModified,
+                kind: ValidatorMismatchKind::Unusable,
+                ..
+            })
+        ));
+
+        let lm_distinct = [
+            lm_val
+                .validate_part_headers(&lm_unexpected_strong_etag)
+                .unwrap_err(),
+            lm_val
+                .validate_part_headers(&lm_unexpected_obs_etag)
+                .unwrap_err(),
+            lm_val.validate_part_headers(&lm_weak_etag).unwrap_err(),
+            lm_val
+                .validate_part_headers(&lm_malformed_etag)
+                .unwrap_err(),
+            lm_val.validate_part_headers(&lm_non_utf8_etag).unwrap_err(),
+            lm_val.validate_part_headers(&lm_dup_etag).unwrap_err(),
+            lm_diff_err,
+            lm_malformed_err,
+            lm_val.validate_part_headers(&lm_non_utf8_date).unwrap_err(),
+            lm_val.validate_part_headers(&lm_dup_date).unwrap_err(),
+        ];
+        for (i, left) in lm_distinct.iter().enumerate() {
+            assert!(left.is_validator_mismatch());
+            for (j, right) in lm_distinct.iter().enumerate() {
+                assert_eq!(
+                    i == j,
+                    left == right,
+                    "StrongLastModified collision between {left:?} and {right:?}"
+                );
+            }
+        }
 
         // RFC 9110 §13.1.5: If-Range date comparison is exact match, so even an
         // earlier Last-Modified (which would satisfy If-Unmodified-Since) fails.
