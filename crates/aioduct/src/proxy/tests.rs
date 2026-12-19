@@ -273,7 +273,11 @@ fn every_proxy_constructor_rejects_invalid_explicit_ports() {
             let value = format!("{scheme}://{authority}");
             let error = constructor(&value).unwrap_err();
             assert!(
-                matches!(error, AioductError::InvalidUrl(ref message) if message.contains("invalid proxy endpoint port")),
+                matches!(
+                    error.proxy(),
+                    Some(ProxyError::InvalidUrl { message })
+                        if message.contains("invalid proxy endpoint port")
+                ),
                 "unexpected error for {value}: {error}"
             );
             assert!(
@@ -296,7 +300,7 @@ fn malformed_proxy_endpoint_cannot_alias_default_port_route_identity() {
 
     assert!(matches!(
         malformed.validate_for_use(),
-        Err(AioductError::InvalidUrl(_))
+        Err(AioductError::Proxy(ProxyError::InvalidUrl { .. }))
     ));
     assert_ne!(malformed.route_identity(), valid.route_identity());
 }
@@ -641,7 +645,7 @@ fn malformed_uppercase_env_proxy_takes_precedence_over_valid_lowercase() {
         "http_proxy",
     )
     .unwrap_err();
-    assert!(error.into_error().to_string().contains("HTTP_PROXY"));
+    assert!(error.to_string().contains("HTTP_PROXY"));
 }
 
 #[test]
@@ -1155,7 +1159,9 @@ fn http_connect_rejects_reserved_custom_headers() {
         assert!(
             matches!(
                 config.validate_for_use(),
-                Err(AioductError::InvalidHeader(_))
+                Err(AioductError::Proxy(
+                    ProxyError::ReservedConnectHeader { .. }
+                ))
             ),
             "accepted reserved CONNECT header {name}"
         );
@@ -1187,13 +1193,17 @@ fn http_connect_accepts_one_custom_proxy_authorization_source() {
     let conflicting = custom.clone().header(name, value);
     assert!(matches!(
         conflicting.validate_for_use(),
-        Err(AioductError::InvalidHeader(_))
+        Err(AioductError::Proxy(
+            ProxyError::ConflictingProxyAuthorization
+        ))
     ));
 
     let generated_and_custom = custom.basic_auth("user", "password");
     assert!(matches!(
         generated_and_custom.validate_for_use(),
-        Err(AioductError::InvalidHeader(_))
+        Err(AioductError::Proxy(
+            ProxyError::ConflictingProxyAuthorization
+        ))
     ));
 }
 
@@ -1228,7 +1238,9 @@ fn route_identity_ignores_headers_for_socks() {
     assert_eq!(s1.route_identity(), s2.route_identity());
     assert!(matches!(
         s2.validate_for_use(),
-        Err(AioductError::Unsupported(_))
+        Err(AioductError::Proxy(
+            ProxyError::ConnectHeadersUnsupported { .. }
+        ))
     ));
 }
 
@@ -1313,7 +1325,9 @@ fn http_proxy_validates_rfc7617_credentials_and_socks5_allows_colon_user() {
             .basic_auth("bad:user", &valid_secret);
         assert!(matches!(
             colon_user.validate_for_use(),
-            Err(AioductError::InvalidHeader(_))
+            Err(AioductError::Proxy(
+                ProxyError::InvalidBasicCredentials { .. }
+            ))
         ));
         assert!(colon_user.connect_header("origin.test:443").is_none());
 
@@ -1321,14 +1335,18 @@ fn http_proxy_validates_rfc7617_credentials_and_socks5_allows_colon_user() {
         let pct_colon = ProxyConfig::detect_from_url(&pct_colon_uri).unwrap();
         assert!(matches!(
             pct_colon.validate_for_use(),
-            Err(AioductError::InvalidHeader(_))
+            Err(AioductError::Proxy(
+                ProxyError::InvalidBasicCredentials { .. }
+            ))
         ));
 
         let ctl_uri = format!("{scheme}://user:sec%0D%0A@proxy.test:8080");
         let ctl_from_uri = ProxyConfig::detect_from_url(&ctl_uri).unwrap();
         assert!(matches!(
             ctl_from_uri.validate_for_use(),
-            Err(AioductError::InvalidHeader(_))
+            Err(AioductError::Proxy(
+                ProxyError::InvalidBasicCredentials { .. }
+            ))
         ));
 
         let ctl_explicit = ProxyConfig::detect_from_url(&base_uri)
@@ -1336,7 +1354,9 @@ fn http_proxy_validates_rfc7617_credentials_and_socks5_allows_colon_user() {
             .basic_auth("user", &crlf_secret);
         assert!(matches!(
             ctl_explicit.validate_for_use(),
-            Err(AioductError::InvalidHeader(_))
+            Err(AioductError::Proxy(
+                ProxyError::InvalidBasicCredentials { .. }
+            ))
         ));
         assert!(ctl_explicit.connect_header("origin.test:443").is_none());
 
@@ -1413,4 +1433,76 @@ fn no_proxy_port_rule_does_not_match_uri_with_invalid_explicit_port() {
 
     assert!(settings.proxy_for(&valid_default).is_none());
     assert!(settings.proxy_for(&invalid_port).is_some());
+}
+
+#[test]
+fn proxy_url_detection_and_env_errors_never_leak_plaintext_passwords() {
+    // Schemeless URL with `://` in query must treat the leading credentials as
+    // HTTP proxy userinfo rather than capturing them in UnsupportedScheme.
+    let parsed = ProxyConfig::try_detect_from_url(
+        "alice:supersecretpass@proxy.example:8080/cb?next=http://target",
+    )
+    .expect("schemeless URL with query scheme should parse as HTTP proxy");
+    assert_eq!(parsed.scheme, ProxyScheme::Http);
+    assert!(!format!("{parsed:?}").contains("supersecretpass"));
+
+    for (raw, secret) in [
+        ("alice:p://secretpass@proxy:8080", "secretpass"),
+        ("user:supersecretpass@ftp://proxy:8080", "supersecretpass"),
+        ("http://alice:supersecretpassword", "supersecretpassword"),
+        ("https://alice:supersecretpassword", "supersecretpassword"),
+        ("socks5://alice:supersecretpassword", "supersecretpassword"),
+    ] {
+        let detect_err = ProxyConfig::try_detect_from_url(raw).unwrap_err();
+        let detect_display = detect_err.to_string();
+        let detect_debug = format!("{detect_err:?}");
+        assert!(
+            !detect_display.contains(secret) && !detect_debug.contains(secret),
+            "try_detect_from_url({raw:?}) leaked password: display={detect_display:?} debug={detect_debug:?}"
+        );
+
+        let env_err = super::settings::env_proxy(
+            |name| {
+                if name == "HTTP_PROXY" {
+                    Ok(raw.to_owned())
+                } else {
+                    Err(std::env::VarError::NotPresent)
+                }
+            },
+            "HTTP_PROXY",
+            "http_proxy",
+        )
+        .unwrap_err();
+        let env_display = env_err.to_string();
+        let env_debug = format!("{env_err:?}");
+        assert!(
+            !env_display.contains(secret) && !env_debug.contains(secret),
+            "env_proxy({raw:?}) leaked password: display={env_display:?} debug={env_debug:?}"
+        );
+    }
+
+    // Valid RFC 3986 unsupported scheme still produces UnsupportedScheme.
+    let ftp_err = ProxyConfig::try_detect_from_url("ftp://alice:secret@proxy:21").unwrap_err();
+    assert_eq!(
+        ftp_err.proxy(),
+        Some(&ProxyError::UnsupportedScheme {
+            scheme: "ftp".to_owned(),
+        })
+    );
+    assert!(!ftp_err.to_string().contains("secret"));
+    assert!(!format!("{ftp_err:?}").contains("secret"));
+
+    // All five public constructors return ProxyError::EmptyUrl on empty input.
+    for constructor in [
+        ProxyConfig::http,
+        ProxyConfig::https,
+        ProxyConfig::socks4,
+        ProxyConfig::socks5,
+        ProxyConfig::socks5h,
+    ] {
+        assert_eq!(
+            constructor("").unwrap_err().proxy(),
+            Some(&ProxyError::EmptyUrl)
+        );
+    }
 }

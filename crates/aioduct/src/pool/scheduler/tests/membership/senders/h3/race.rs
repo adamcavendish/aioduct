@@ -424,9 +424,12 @@ async fn tokio_h3_crypto_error_aborts_the_race_with_another_peer_pending() {
         assert_eq!(error.remote_addr(), Some(service.a.address));
         assert!(
             matches!(
-                error.root_cause().downcast_ref::<quinn::ConnectionError>(),
-                Some(quinn::ConnectionError::TransportError(error))
-                    if (0x100..0x200).contains(&u64::from(error.code))
+                error.http_protocol(),
+                Some(crate::HttpProtocolError::QuicTransport {
+                    origin: crate::PeerOrigin::Local,
+                    error_code,
+                    ..
+                }) if (0x100..0x200).contains(error_code)
             ),
             "{error:?}"
         );
@@ -964,9 +967,12 @@ async fn tokio_h3_certificate_failure_never_falls_back_to_a_warm_sender() {
     };
     assert_eq!(error.remote_addr(), Some(pair.b.address));
     assert!(matches!(
-        error.root_cause().downcast_ref::<quinn::ConnectionError>(),
-        Some(quinn::ConnectionError::TransportError(error))
-            if (0x100..0x200).contains(&u64::from(error.code))
+        error.http_protocol(),
+        Some(crate::HttpProtocolError::QuicTransport {
+            origin: crate::PeerOrigin::Local,
+            error_code,
+            ..
+        }) if (0x100..0x200).contains(error_code)
     ));
     assert_eq!(pair.service.pool().snapshot().in_flight_requests, 1);
 }

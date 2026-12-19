@@ -9,14 +9,14 @@ use std::task::{Context, Poll, Waker};
 use bytes::{Buf, Bytes};
 use http_body::{Body, Frame};
 
-use crate::AioductError;
 use crate::response::Response;
+use crate::{AioductError, HttpProtocolError};
 
 use super::request::{
-    H3Operation, H3RecvStream, UploadControlGuard, h3_error, prefer_driver_error,
+    H3Operation, H3RecvStream, UploadControlGuard, h3_protocol_error, prefer_driver_stream_error,
 };
 
-type Cause = h3::error::ConnectionError;
+type Cause = HttpProtocolError;
 type FrameResult = Poll<Option<Result<Frame<Bytes>, AioductError>>>;
 
 #[derive(Clone, Default)]
@@ -174,9 +174,9 @@ impl<B> Drop for PollGuard<'_, B> {
             if !state.finished {
                 state.error = Some(match state.cause.clone() {
                     Some(cause) => closed_error(cause),
-                    None => AioductError::Other(Box::new(std::io::Error::other(
-                        "HTTP/3 response polling was interrupted",
-                    ))),
+                    None => AioductError::HttpProtocol(HttpProtocolError::Http3Stream {
+                        message: "HTTP/3 response polling was interrupted".to_owned(),
+                    }),
                 });
                 state.finished = true;
             }
@@ -363,10 +363,7 @@ where
 }
 
 fn closed_error(cause: Cause) -> AioductError {
-    h3_error(
-        H3Operation::ReceiveData,
-        h3::error::StreamError::ConnectionError(cause),
-    )
+    h3_protocol_error(H3Operation::ReceiveData, cause)
 }
 
 struct ReceiveBody {
@@ -468,8 +465,9 @@ impl Body for ReceiveBody {
                     this.data_done = true;
                 }
                 Poll::Ready(Err(e)) => {
-                    return Poll::Ready(Some(Err(prefer_driver_error(
-                        h3_error(H3Operation::ReceiveData, e),
+                    return Poll::Ready(Some(Err(prefer_driver_stream_error(
+                        H3Operation::ReceiveData,
+                        e,
                         &this.lifecycle,
                     ))));
                 }
@@ -493,8 +491,9 @@ impl Body for ReceiveBody {
             Poll::Ready(Ok(Some(_))) => Poll::Ready(Some(Err(AioductError::Unsupported(
                 "HTTP/3 response trailers are not supported by aioduct".to_owned(),
             )))),
-            Poll::Ready(Err(e)) => Poll::Ready(Some(Err(prefer_driver_error(
-                h3_error(H3Operation::ReceiveTrailers, e),
+            Poll::Ready(Err(e)) => Poll::Ready(Some(Err(prefer_driver_stream_error(
+                H3Operation::ReceiveTrailers,
+                e,
                 &this.lifecycle,
             )))),
         }
@@ -521,10 +520,7 @@ impl ReceiveBody {
         let success = response.is_ok();
         if let Some(sender) = self.response.take() {
             let _ = sender.send(response.map_err(|error| {
-                prefer_driver_error(
-                    h3_error(H3Operation::ReceiveResponse, error),
-                    &self.lifecycle,
-                )
+                prefer_driver_stream_error(H3Operation::ReceiveResponse, error, &self.lifecycle)
             }));
         }
         Poll::Ready(success)
@@ -636,9 +632,9 @@ impl Receiving {
         now: fn() -> std::time::Instant,
     ) -> Result<Response, AioductError> {
         let Some(body) = self.body.take() else {
-            return Err(AioductError::Other(
-                "HTTP/3 response already consumed".into(),
-            ));
+            return Err(AioductError::HttpProtocol(HttpProtocolError::Http3Stream {
+                message: "HTTP/3 response already consumed".to_owned(),
+            }));
         };
         let (parts, ()) = response.into_parts();
         let mut response = Response::from_boxed(
@@ -677,8 +673,10 @@ impl Future for Receiving {
             }
         };
         let Some(body) = self.body.take() else {
-            return Poll::Ready(Err(AioductError::Other(
-                "HTTP/3 response already consumed".into(),
+            return Poll::Ready(Err(AioductError::HttpProtocol(
+                HttpProtocolError::Http3Stream {
+                    message: "HTTP/3 response already consumed".to_owned(),
+                },
             )));
         };
         let response = match headers {
@@ -686,7 +684,8 @@ impl Future for Receiving {
             Err(_) => {
                 let mut state = body.0.0.lock().unwrap_or_else(|e| e.into_inner());
                 Err(state.error.take().unwrap_or_else(|| {
-                    closed_error(
+                    h3_protocol_error(
+                        H3Operation::ReceiveResponse,
                         state
                             .cause
                             .clone()
@@ -707,7 +706,7 @@ impl Future for Receiving {
                     .clone();
                 return Poll::Ready(Err(match cause {
                     Some(cause) if super::request::connection_is_unusable(&error) => {
-                        closed_error(cause)
+                        h3_protocol_error(H3Operation::ReceiveResponse, cause)
                     }
                     _ => error,
                 }));

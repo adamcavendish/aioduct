@@ -6,6 +6,8 @@ use std::sync::Arc;
 
 use crate::error::AioductError;
 
+use super::{ProxyError, ProxyProtocol};
+
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub(crate) enum ProxyScheme {
     Http,
@@ -14,6 +16,19 @@ pub(crate) enum ProxyScheme {
     Socks4a,
     Socks5,
     Socks5h,
+}
+
+impl ProxyScheme {
+    pub(crate) const fn protocol(self) -> ProxyProtocol {
+        match self {
+            Self::Http => ProxyProtocol::Http,
+            Self::Https => ProxyProtocol::Https,
+            Self::Socks4 => ProxyProtocol::Socks4,
+            Self::Socks4a => ProxyProtocol::Socks4a,
+            Self::Socks5 => ProxyProtocol::Socks5,
+            Self::Socks5h => ProxyProtocol::Socks5h,
+        }
+    }
 }
 
 /// Proxy configuration (HTTP or SOCKS5).
@@ -221,11 +236,17 @@ impl ProxyConfig {
 
     pub(crate) fn try_detect_from_url(url: &str) -> Result<Self, AioductError> {
         if url.is_empty() {
-            return Err(AioductError::InvalidUrl(
-                "proxy URL must not be empty".into(),
-            ));
+            return Err(ProxyError::EmptyUrl.into());
         }
-        let Some((scheme, _)) = url.split_once("://") else {
+        // Only treat a `://` prefix as a scheme when it conforms to RFC 3986
+        // §3.1 (`ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`). Otherwise a
+        // schemeless URL carrying credentials before `://` (for example in a
+        // query or malformed authority) would leak userinfo into
+        // `ProxyError::UnsupportedScheme`.
+        let Some((scheme, _)) = url
+            .split_once("://")
+            .filter(|(scheme, _)| is_valid_rfc3986_scheme(scheme))
+        else {
             let with_scheme = format!("http://{url}");
             return Self::http(&with_scheme);
         };
@@ -240,28 +261,21 @@ impl ProxyConfig {
         } else if scheme.eq_ignore_ascii_case("socks5h") {
             Self::socks5h(url)
         } else {
-            Err(AioductError::InvalidUrl(format!(
-                "unsupported proxy URL scheme `{scheme}`"
-            )))
+            Err(ProxyError::UnsupportedScheme {
+                scheme: scheme.to_owned(),
+            }
+            .into())
         }
     }
 
     /// Create a proxy config from an `http://` URI.
     pub fn http(uri: &str) -> Result<Self, AioductError> {
-        Self::parse(
-            uri,
-            &[("http", ProxyScheme::Http)],
-            "proxy URI must use http:// scheme",
-        )
+        Self::parse(uri, &[("http", ProxyScheme::Http)], "http://")
     }
 
     /// Create a proxy config from a `socks5://` URI.
     pub fn socks5(uri: &str) -> Result<Self, AioductError> {
-        Self::parse(
-            uri,
-            &[("socks5", ProxyScheme::Socks5)],
-            "SOCKS5 proxy URI must use socks5:// scheme",
-        )
+        Self::parse(uri, &[("socks5", ProxyScheme::Socks5)], "socks5://")
     }
 
     /// Create a proxy config from a `socks4://` or `socks4a://` URI.
@@ -272,44 +286,45 @@ impl ProxyConfig {
                 ("socks4", ProxyScheme::Socks4),
                 ("socks4a", ProxyScheme::Socks4a),
             ],
-            "SOCKS4 proxy URI must use socks4:// or socks4a:// scheme",
+            "socks4:// or socks4a://",
         )
     }
 
     /// Create a proxy config from a `socks5h://` URI (proxy resolves DNS).
     pub fn socks5h(uri: &str) -> Result<Self, AioductError> {
-        Self::parse(
-            uri,
-            &[("socks5h", ProxyScheme::Socks5h)],
-            "SOCKS5h proxy URI must use socks5h:// scheme",
-        )
+        Self::parse(uri, &[("socks5h", ProxyScheme::Socks5h)], "socks5h://")
     }
 
     /// Create a proxy config from an `https://` URI (TLS connection to proxy).
     pub fn https(uri: &str) -> Result<Self, AioductError> {
-        Self::parse(
-            uri,
-            &[("https", ProxyScheme::Https)],
-            "HTTPS proxy URI must use https:// scheme",
-        )
+        Self::parse(uri, &[("https", ProxyScheme::Https)], "https://")
     }
 
     fn parse(
         value: &str,
         accepted_schemes: &[(&str, ProxyScheme)],
-        wrong_scheme: &str,
+        expected_scheme: &'static str,
     ) -> Result<Self, AioductError> {
+        if value.is_empty() {
+            return Err(ProxyError::EmptyUrl.into());
+        }
         let uri: Uri = value
             .parse::<Uri>()
-            .map_err(|error| AioductError::InvalidUrl(error.to_string()))?;
-        let raw_scheme = uri
-            .scheme_str()
-            .ok_or_else(|| AioductError::InvalidUrl(wrong_scheme.to_owned()))?;
+            .map_err(|error| ProxyError::InvalidUrl {
+                message: error.to_string(),
+            })?;
+        let raw_scheme = uri.scheme_str().ok_or(ProxyError::SchemeMismatch {
+            expected: expected_scheme,
+            actual: None,
+        })?;
         let (canonical_scheme, scheme) = accepted_schemes
             .iter()
             .copied()
             .find(|(candidate, _)| raw_scheme.eq_ignore_ascii_case(candidate))
-            .ok_or_else(|| AioductError::InvalidUrl(wrong_scheme.to_owned()))?;
+            .ok_or_else(|| ProxyError::SchemeMismatch {
+                expected: expected_scheme,
+                actual: Some(raw_scheme.to_owned()),
+            })?;
         validate_proxy_authority(&uri)?;
         let uri = canonicalize_scheme(uri, canonical_scheme)?;
         let auth = extract_uri_auth(&uri);
@@ -345,9 +360,12 @@ impl ProxyConfig {
     }
 
     pub(crate) fn authority(&self) -> Result<&http::uri::Authority, AioductError> {
-        self.uri
-            .authority()
-            .ok_or_else(|| AioductError::InvalidUrl("proxy URI missing authority".into()))
+        self.uri.authority().ok_or_else(|| {
+            ProxyError::InvalidUrl {
+                message: "proxy URI missing authority".to_owned(),
+            }
+            .into()
+        })
     }
 
     pub(crate) fn default_port(&self) -> u16 {
@@ -370,18 +388,20 @@ impl ProxyConfig {
         if !self.connect_headers.is_empty()
             && !matches!(self.scheme, ProxyScheme::Http | ProxyScheme::Https)
         {
-            return Err(AioductError::Unsupported(
-                "CONNECT headers are only supported by HTTP and HTTPS proxies".into(),
-            ));
+            return Err(ProxyError::ConnectHeadersUnsupported {
+                protocol: self.scheme.protocol(),
+            }
+            .into());
         }
 
         if matches!(self.scheme, ProxyScheme::Http | ProxyScheme::Https) {
             let mut custom_proxy_authorization = false;
             for (name, value) in &self.connect_headers {
                 if value.to_str().is_err() {
-                    return Err(AioductError::InvalidHeader(
-                        "HTTP CONNECT headers must contain textual field values".into(),
-                    ));
+                    return Err(ProxyError::NonTextualConnectHeader {
+                        header: Some(name.as_str().to_owned()),
+                    }
+                    .into());
                 }
                 //= references/rfc/rfc9110.txt#section-11.6.2
                 //# The "Authorization" header field allows a user agent to authenticate
@@ -390,9 +410,10 @@ impl ProxyConfig {
                 //# credentials containing the authentication information of the user
                 //# agent for the realm of the resource being requested.
                 if is_reserved_connect_header(name) {
-                    return Err(AioductError::InvalidHeader(format!(
-                        "HTTP CONNECT header `{name}` is controlled by aioduct"
-                    )));
+                    return Err(ProxyError::ReservedConnectHeader {
+                        header: name.as_str().to_owned(),
+                    }
+                    .into());
                 }
                 //= references/rfc/rfc9110.txt#section-11.7.2
                 //# Unlike Authorization, the Proxy-Authorization header field applies
@@ -402,9 +423,7 @@ impl ProxyConfig {
                 //# inbound proxy that was expecting to receive credentials.
                 if name == http::header::PROXY_AUTHORIZATION {
                     if self.auth.is_some() || custom_proxy_authorization {
-                        return Err(AioductError::InvalidHeader(
-                            "HTTP CONNECT must have only one Proxy-Authorization source".into(),
-                        ));
+                        return Err(ProxyError::ConflictingProxyAuthorization.into());
                     }
                     custom_proxy_authorization = true;
                 }
@@ -414,25 +433,22 @@ impl ProxyConfig {
         if let Some(auth) = &self.auth {
             match self.scheme {
                 ProxyScheme::Http | ProxyScheme::Https => {
-                    crate::proxy_credential::validate_basic_credentials(
+                    crate::proxy_credential::validate_basic_credentials_message(
                         &auth.username,
                         &auth.password,
-                    )?;
+                    )
+                    .map_err(|message| ProxyError::InvalidBasicCredentials { message })?;
                 }
                 ProxyScheme::Socks4 | ProxyScheme::Socks4a
                     if auth.username.as_bytes().contains(&0) =>
                 {
-                    return Err(AioductError::Unsupported(
-                        "SOCKS4 user IDs cannot contain NUL bytes".into(),
-                    ));
+                    return Err(ProxyError::Socks4UserIdContainsNul.into());
                 }
                 ProxyScheme::Socks5 | ProxyScheme::Socks5h
                     if auth.username.len() > u8::MAX as usize
                         || auth.password.len() > u8::MAX as usize =>
                 {
-                    return Err(AioductError::Unsupported(
-                        "SOCKS5 usernames and passwords must not exceed 255 bytes".into(),
-                    ));
+                    return Err(ProxyError::Socks5CredentialsTooLong.into());
                 }
                 _ => {}
             }
@@ -457,42 +473,48 @@ fn canonicalize_scheme(uri: Uri, canonical_scheme: &str) -> Result<Uri, AioductE
         return Ok(uri);
     }
     let mut parts = uri.into_parts();
-    parts.scheme = Some(
-        canonical_scheme
-            .parse::<Scheme>()
-            .map_err(|error| AioductError::InvalidUrl(error.to_string()))?,
-    );
-    Uri::from_parts(parts).map_err(|error| AioductError::InvalidUrl(error.to_string()))
+    parts.scheme =
+        Some(
+            canonical_scheme
+                .parse::<Scheme>()
+                .map_err(|error| ProxyError::InvalidUrl {
+                    message: error.to_string(),
+                })?,
+        );
+    Uri::from_parts(parts).map_err(|error| {
+        ProxyError::InvalidUrl {
+            message: error.to_string(),
+        }
+        .into()
+    })
 }
 
 fn validate_proxy_authority(uri: &Uri) -> Result<(), AioductError> {
-    let authority = uri
-        .authority()
-        .ok_or_else(|| AioductError::InvalidUrl("proxy URI missing authority".into()))?;
+    let authority = uri.authority().ok_or_else(|| ProxyError::InvalidUrl {
+        message: "proxy URI missing authority".to_owned(),
+    })?;
     explicit_proxy_port(authority).map(|_| ())
 }
 
 pub(super) fn explicit_proxy_port(authority: &Authority) -> Result<Option<u16>, AioductError> {
     let endpoint = endpoint_without_userinfo(authority);
     let raw_port = if let Some(bracketed) = endpoint.strip_prefix('[') {
-        let closing = bracketed
-            .find(']')
-            .ok_or_else(|| invalid_proxy_port(endpoint))?;
+        let closing = bracketed.find(']').ok_or_else(invalid_proxy_port)?;
         if closing == 0 {
-            return Err(invalid_proxy_port(endpoint));
+            return Err(invalid_proxy_port());
         }
         match &bracketed[closing + 1..] {
             "" => None,
             suffix if suffix.starts_with(':') => Some(&suffix[1..]),
-            _ => return Err(invalid_proxy_port(endpoint)),
+            _ => return Err(invalid_proxy_port()),
         }
     } else {
         if endpoint.is_empty() || endpoint.contains('[') || endpoint.contains(']') {
-            return Err(invalid_proxy_port(endpoint));
+            return Err(invalid_proxy_port());
         }
         match endpoint.rsplit_once(':') {
             Some((host, port)) if !host.is_empty() && !host.contains(':') => Some(port),
-            Some(_) => return Err(invalid_proxy_port(endpoint)),
+            Some(_) => return Err(invalid_proxy_port()),
             None => None,
         }
     };
@@ -501,13 +523,11 @@ pub(super) fn explicit_proxy_port(authority: &Authority) -> Result<Option<u16>, 
         return Ok(None);
     };
     if raw_port.is_empty() || !raw_port.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(invalid_proxy_port(endpoint));
+        return Err(invalid_proxy_port());
     }
-    let port = raw_port
-        .parse::<u16>()
-        .map_err(|_| invalid_proxy_port(endpoint))?;
+    let port = raw_port.parse::<u16>().map_err(|_| invalid_proxy_port())?;
     if authority.port_u16() != Some(port) {
-        return Err(invalid_proxy_port(endpoint));
+        return Err(invalid_proxy_port());
     }
     Ok(Some(port))
 }
@@ -519,10 +539,22 @@ pub(super) fn endpoint_without_userinfo(authority: &Authority) -> &str {
         .map_or_else(|| authority.as_str(), |(_, endpoint)| endpoint)
 }
 
-fn invalid_proxy_port(endpoint: &str) -> AioductError {
-    AioductError::InvalidUrl(format!(
-        "invalid proxy endpoint port in authority `{endpoint}`"
-    ))
+fn is_valid_rfc3986_scheme(scheme: &str) -> bool {
+    let mut bytes = scheme.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic()
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
+}
+
+fn invalid_proxy_port() -> AioductError {
+    // Keep diagnostic static so malformed authorities such as
+    // `http://user:password` (missing `@host`) never echo credential text.
+    ProxyError::InvalidUrl {
+        message: "invalid proxy endpoint port".to_owned(),
+    }
+    .into()
 }
 
 fn is_reserved_connect_header(name: &HeaderName) -> bool {

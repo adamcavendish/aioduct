@@ -1581,7 +1581,7 @@ fn classify_pooled_send_result_covers_responses_coalesced_421_recovered_and_stal
     )
     .err()
     .expect("ambiguous POST retry must be denied");
-    assert!(matches!(err, AioductError::Hyper(_)));
+    assert!(matches!(err, AioductError::HttpProtocol(_)));
     assert!(
         core.pool.checkout(&post_key).is_none(),
         "denied POST GOAWAY must retire shared H2 transport from pool"
@@ -1714,7 +1714,7 @@ fn classify_fresh_send_result_covers_probe_confirmation_goaway_and_fatal_h2_evic
     )
     .err()
     .expect("fatal non-GOAWAY fresh H2 error propagates");
-    assert!(matches!(err, AioductError::Hyper(_)));
+    assert!(matches!(err, AioductError::HttpProtocol(_)));
     assert!(
         core.pool.checkout(&key_fatal).is_none(),
         "fatal non-GOAWAY send error must retire shared H2 transport from pool"

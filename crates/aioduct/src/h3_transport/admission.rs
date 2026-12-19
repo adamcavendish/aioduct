@@ -3,12 +3,11 @@
 
 use std::task::{Context, Poll};
 
-use h3::error::{ConnectionError, StreamError};
-
+use crate::HttpProtocolError;
 use crate::h3_admission::{AdmissionCore, AdmissionRejection, OpeningCore};
 
 #[derive(Clone, Default)]
-pub(super) struct Admission(AdmissionCore<ConnectionError>);
+pub(super) struct Admission(AdmissionCore<HttpProtocolError>);
 
 impl Admission {
     pub(super) async fn closed(self) {
@@ -21,13 +20,13 @@ impl Admission {
 
     pub(super) fn drive(
         &self,
-        poll: impl FnOnce() -> (Poll<ConnectionError>, bool),
-    ) -> Poll<ConnectionError> {
+        poll: impl FnOnce() -> (Poll<HttpProtocolError>, bool),
+    ) -> Poll<HttpProtocolError> {
         self.0.drive(poll)
     }
 }
 
-pub(super) struct Opening(OpeningCore<ConnectionError>);
+pub(super) struct Opening(OpeningCore<HttpProtocolError>);
 
 impl Opening {
     /// The action is one byte-free open or the first QUIC write poll. A waiter
@@ -36,12 +35,14 @@ impl Opening {
         &mut self,
         cx: &mut Context<'_>,
         action: impl FnOnce(&mut Context<'_>) -> Poll<T>,
-    ) -> Result<Poll<T>, StreamError> {
+    ) -> Result<Poll<T>, HttpProtocolError> {
         self.0
             .poll(cx, action)
             .map_err(|rejection| match rejection {
-                AdmissionRejection::Goaway => StreamError::RemoteClosing,
-                AdmissionRejection::Terminal(cause) => StreamError::ConnectionError(cause),
+                AdmissionRejection::Goaway => HttpProtocolError::Http3GoAway {
+                    message: "remote is closing the connection".to_owned(),
+                },
+                AdmissionRejection::Terminal(cause) => cause,
             })
     }
 }
@@ -81,7 +82,7 @@ mod tests {
         assert!(admission.drive(|| (Poll::Pending, true)).is_pending());
         assert!(matches!(
             survivor.poll(&mut cx, |_| -> Poll<()> { panic!("write after GOAWAY") }),
-            Err(StreamError::RemoteClosing)
+            Err(HttpProtocolError::Http3GoAway { .. })
         ));
         drop(survivor);
         assert_eq!(admission.0.total_listeners(), 0);

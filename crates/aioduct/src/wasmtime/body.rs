@@ -88,20 +88,20 @@ fn error_may_originate_from_request_body(error: &crate::AioductError) -> bool {
         crate::AioductError::Other(source) => source
             .downcast_ref::<crate::AioductError>()
             .is_some_and(error_may_originate_from_request_body),
-        crate::AioductError::Hyper(err) => {
-            let h1_user_body = err.is_user()
-                && StdError::source(err)
-                    .and_then(|s| s.downcast_ref::<crate::AioductError>())
-                    .is_some_and(error_may_originate_from_request_body);
-            // On HTTP/2, hyper's PipeToSendStream resets the stream locally
-            // (`Initiator::User`) when the request body yields an error and
-            // reports `Kind::Http2` (`is_user() == false`) on `send_request`.
-            let h2_user_reset = StdError::source(err)
-                .and_then(|s| s.downcast_ref::<h2::Error>())
-                .is_some_and(|h2_err| {
-                    h2_err.is_reset() && !h2_err.is_remote() && !h2_err.is_library()
-                });
-            h1_user_body || h2_user_reset
+        // On HTTP/2, hyper's PipeToSendStream resets the stream locally
+        // (`Initiator::User`) when the request body yields an error and
+        // reports `Kind::Http2` (`is_user() == false`) on `send_request`.
+        // Wrapped request-body failures and aborted body writes also originate
+        // from the outgoing request body pipeline.
+        crate::AioductError::HttpProtocol(protocol)
+            if protocol.is_local_h2_user_reset()
+                || matches!(
+                    protocol,
+                    crate::HttpProtocolError::RequestBody { .. }
+                        | crate::HttpProtocolError::BodyWriteAborted { .. }
+                ) =>
+        {
+            true
         }
         crate::AioductError::Context { source, .. } => source
             .downcast_ref::<crate::AioductError>()
@@ -123,11 +123,12 @@ fn map_aioduct_error_ref(error: &crate::AioductError) -> ErrorCode {
         crate::AioductError::InvalidUrl(_) => ErrorCode::HttpRequestUriInvalid,
         crate::AioductError::HttpsOnly(_) => ErrorCode::HttpRequestDenied,
         crate::AioductError::Tls(error) => tls_error_code(error),
+        crate::AioductError::Proxy(error) => proxy_error_code(error),
         crate::AioductError::WasiHost(error) => wasi_host_error_code(error),
         crate::AioductError::DecodedSizeExceeded { limit_bytes } => {
             ErrorCode::HttpResponseBodySize(Some(*limit_bytes))
         }
-        crate::AioductError::Hyper(_) => ErrorCode::HttpProtocolError,
+        crate::AioductError::HttpProtocol(error) => http_protocol_error_code(error),
         crate::AioductError::PoolLimit { .. } | crate::AioductError::PoolWaitTimeout => {
             ErrorCode::ConnectionLimitReached
         }
@@ -188,6 +189,162 @@ fn tls_error_code(error: &crate::tls::TlsError) -> ErrorCode {
     }
 }
 
+fn http_protocol_error_code(error: &crate::HttpProtocolError) -> ErrorCode {
+    use crate::{
+        HttpProtocolError, PeerOrigin, QuicCloseKind, QuicConnectErrorKind, QuicDriverErrorKind,
+    };
+
+    match error {
+        HttpProtocolError::Io { kind, .. }
+        | HttpProtocolError::QuicDriver {
+            kind: QuicDriverErrorKind::Io { kind, .. },
+            ..
+        } => io_error_kind_code(*kind),
+        HttpProtocolError::Timeout { .. } => ErrorCode::ConnectionTimeout,
+        HttpProtocolError::IncompleteMessage { .. } => ErrorCode::HttpResponseIncomplete,
+        HttpProtocolError::HeaderTooLarge { .. } => ErrorCode::HttpResponseHeaderSectionSize(None),
+        HttpProtocolError::UpgradeUnavailable { .. } => ErrorCode::HttpUpgradeFailed,
+        HttpProtocolError::ConnectionClosed { .. }
+        | HttpProtocolError::Canceled { .. }
+        | HttpProtocolError::DispatchGone { .. }
+        | HttpProtocolError::QuicClosed {
+            kind: QuicCloseKind::Reset | QuicCloseKind::LocallyClosed,
+            ..
+        }
+        | HttpProtocolError::QuicDriver {
+            kind: QuicDriverErrorKind::Stopped,
+            ..
+        }
+        | HttpProtocolError::QuicConnect {
+            kind: QuicConnectErrorKind::EndpointStopping,
+            ..
+        } => ErrorCode::ConnectionTerminated,
+        HttpProtocolError::QuicConnect {
+            kind: QuicConnectErrorKind::CidsExhausted,
+            ..
+        }
+        | HttpProtocolError::QuicClosed {
+            kind: QuicCloseKind::CidsExhausted,
+            ..
+        } => ErrorCode::ConnectionLimitReached,
+        HttpProtocolError::QuicConnect {
+            kind:
+                QuicConnectErrorKind::InvalidServerName
+                | QuicConnectErrorKind::InvalidRemoteAddress
+                | QuicConnectErrorKind::NoDefaultClientConfig
+                | QuicConnectErrorKind::UnsupportedVersion,
+            ..
+        } => ErrorCode::ConfigurationError,
+        HttpProtocolError::QuicTransport {
+            error_code: HttpProtocolError::QUIC_CONNECTION_REFUSED,
+            ..
+        } => ErrorCode::ConnectionRefused,
+        HttpProtocolError::QuicTransport {
+            origin,
+            error_code,
+            reason,
+            ..
+        } if (0x100..=0x1ff).contains(error_code) => {
+            let alert = (*error_code - 0x100) as u8;
+            match origin {
+                PeerOrigin::Local => {
+                    if HttpProtocolError::is_tls_certificate_alert(alert) {
+                        ErrorCode::TlsCertificateError
+                    } else {
+                        ErrorCode::TlsProtocolError
+                    }
+                }
+                PeerOrigin::Remote => ErrorCode::TlsAlertReceived {
+                    alert_id: Some(alert),
+                    alert_message: (!reason.is_empty()).then(|| reason.clone()),
+                },
+            }
+        }
+        HttpProtocolError::Parse { .. }
+        | HttpProtocolError::RequestBody { .. }
+        | HttpProtocolError::BodyWriteAborted { .. }
+        | HttpProtocolError::Http2Reset { .. }
+        | HttpProtocolError::Http2GoAway { .. }
+        | HttpProtocolError::Http2Protocol { .. }
+        | HttpProtocolError::Http3StreamReset { .. }
+        | HttpProtocolError::Http3GoAway { .. }
+        | HttpProtocolError::Http3Connection { .. }
+        | HttpProtocolError::Http3Stream { .. }
+        | HttpProtocolError::QuicTransport { .. }
+        | HttpProtocolError::QuicClosed {
+            kind: QuicCloseKind::VersionMismatch,
+            ..
+        }
+        | HttpProtocolError::QuicDriver {
+            kind: QuicDriverErrorKind::Protocol,
+            ..
+        }
+        | HttpProtocolError::Protocol { .. } => ErrorCode::HttpProtocolError,
+    }
+}
+
+fn proxy_error_code(error: &crate::proxy::ProxyError) -> ErrorCode {
+    use crate::proxy::{ProxyError, Socks4ReplyCode, Socks5ReplyCode};
+    use http::StatusCode;
+
+    match error {
+        ProxyError::EmptyUrl
+        | ProxyError::InvalidUrl { .. }
+        | ProxyError::UnsupportedScheme { .. }
+        | ProxyError::SchemeMismatch { .. }
+        | ProxyError::InvalidEnvironmentVariable { .. }
+        | ProxyError::ConnectHeadersUnsupported { .. }
+        | ProxyError::NonTextualConnectHeader { .. }
+        | ProxyError::ReservedConnectHeader { .. }
+        | ProxyError::ConflictingProxyAuthorization
+        | ProxyError::InvalidBasicCredentials { .. }
+        | ProxyError::Socks4UserIdContainsNul
+        | ProxyError::Socks4HostnameContainsNul
+        | ProxyError::Socks5CredentialsTooLong
+        | ProxyError::EmptyChain
+        | ProxyError::ChainTooLong { .. }
+        | ProxyError::TargetHostnameTooLong { .. }
+        | ProxyError::Socks4Ipv6TargetUnsupported { .. } => ErrorCode::ConfigurationError,
+        ProxyError::ConnectRejected { status, .. } => match *status {
+            StatusCode::PROXY_AUTHENTICATION_REQUIRED | StatusCode::FORBIDDEN => {
+                ErrorCode::HttpRequestDenied
+            }
+            StatusCode::GATEWAY_TIMEOUT | StatusCode::REQUEST_TIMEOUT => {
+                ErrorCode::ConnectionTimeout
+            }
+            StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE => {
+                ErrorCode::DestinationUnavailable
+            }
+            _ => ErrorCode::HttpProtocolError,
+        },
+        ProxyError::ConnectResponse(_) | ProxyError::SocksProtocol(_) => {
+            ErrorCode::HttpProtocolError
+        }
+        ProxyError::Socks5Auth(_) => ErrorCode::HttpRequestDenied,
+        ProxyError::Socks4Rejected { code } => match code {
+            Socks4ReplyCode::RequestRejectedOrFailed => ErrorCode::DestinationUnavailable,
+            Socks4ReplyCode::IdentdUnreachable | Socks4ReplyCode::IdentdUserMismatch => {
+                ErrorCode::HttpRequestDenied
+            }
+            Socks4ReplyCode::Unknown(_) => ErrorCode::HttpProtocolError,
+        },
+        ProxyError::Socks5Rejected { code } => match code {
+            Socks5ReplyCode::ConnectionNotAllowed => ErrorCode::HttpRequestDenied,
+            Socks5ReplyCode::ConnectionRefused => ErrorCode::ConnectionRefused,
+            Socks5ReplyCode::NetworkUnreachable
+            | Socks5ReplyCode::HostUnreachable
+            | Socks5ReplyCode::AddressTypeNotSupported => ErrorCode::DestinationUnavailable,
+            Socks5ReplyCode::TtlExpired => ErrorCode::ConnectionTimeout,
+            Socks5ReplyCode::GeneralFailure
+            | Socks5ReplyCode::CommandNotSupported
+            | Socks5ReplyCode::Unknown(_) => ErrorCode::HttpProtocolError,
+        },
+        ProxyError::NoUsableTargetAddress { .. } => ErrorCode::DestinationUnavailable,
+        ProxyError::Io { kind, .. } => io_error_kind_code(*kind),
+        ProxyError::Internal { .. } => ErrorCode::InternalError(Some("proxy".into())),
+    }
+}
+
 fn wasi_host_error_code(error: &WasiHostError) -> ErrorCode {
     match error {
         WasiHostError::RequestBodyLimitExceeded { limit } => {
@@ -226,6 +383,9 @@ pub(crate) fn timeout_code_from_aioduct_error(error: &crate::AioductError) -> Op
             Some(ErrorCode::ConnectionTimeout)
         }
         crate::AioductError::Tls(tls) if tls.is_timeout() => Some(ErrorCode::ConnectionTimeout),
+        crate::AioductError::Proxy(proxy) if proxy.is_timeout() => {
+            Some(ErrorCode::ConnectionTimeout)
+        }
         crate::AioductError::EndpointDiscovery {
             kind:
                 crate::EndpointDiscoveryErrorKind::Timeout
@@ -238,7 +398,9 @@ pub(crate) fn timeout_code_from_aioduct_error(error: &crate::AioductError) -> Op
             all(test, not(target_arch = "wasm32"))
         ))]
         crate::AioductError::Dns(error) if error.is_timeout() => Some(ErrorCode::DnsTimeout),
-        crate::AioductError::Hyper(error) => timeout_code_from_error(error),
+        crate::AioductError::HttpProtocol(protocol) if protocol.is_timeout() => {
+            Some(ErrorCode::ConnectionTimeout)
+        }
         crate::AioductError::Other(source) => timeout_code_from_error(source.as_ref()),
         crate::AioductError::Context { source, .. } => timeout_code_from_error(source.as_ref()),
         _ => None,
@@ -329,11 +491,16 @@ fn dns_error_code(error: &crate::dns::DnsError) -> ErrorCode {
 }
 
 fn io_error_code(error: &std::io::Error) -> ErrorCode {
-    match error.kind() {
+    io_error_kind_code(error.kind())
+}
+
+fn io_error_kind_code(kind: std::io::ErrorKind) -> ErrorCode {
+    match kind {
         std::io::ErrorKind::ConnectionRefused => ErrorCode::ConnectionRefused,
-        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe => {
-            ErrorCode::ConnectionTerminated
-        }
+        std::io::ErrorKind::ConnectionReset
+        | std::io::ErrorKind::ConnectionAborted
+        | std::io::ErrorKind::BrokenPipe
+        | std::io::ErrorKind::UnexpectedEof => ErrorCode::ConnectionTerminated,
         std::io::ErrorKind::TimedOut => ErrorCode::ConnectionTimeout,
         std::io::ErrorKind::NotFound => ErrorCode::DestinationNotFound,
         _ => ErrorCode::DestinationUnavailable,

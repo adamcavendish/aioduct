@@ -59,8 +59,11 @@ impl H2PeerSettingsConfirmation {
                 return Poll::Ready(if confirmed {
                     Ok(())
                 } else {
-                    Err(AioductError::Other(
-                        "HTTP/2 peer did not send a SETTINGS preface".into(),
+                    Err(AioductError::HttpProtocol(
+                        crate::HttpProtocolError::Http2Protocol {
+                            reason_code: Some(crate::HttpProtocolError::H2_PROTOCOL_ERROR),
+                            message: "HTTP/2 peer did not send a SETTINGS preface".to_owned(),
+                        },
                     ))
                 });
             }
@@ -68,7 +71,9 @@ impl H2PeerSettingsConfirmation {
                 return Poll::Ready(Err(match result {
                     Err(error) => AioductError::from(error),
                     Ok(()) => {
-                        AioductError::Other("HTTP/2 connection ended before peer SETTINGS".into())
+                        AioductError::HttpProtocol(crate::HttpProtocolError::ConnectionClosed {
+                            message: "HTTP/2 connection ended before peer SETTINGS".to_owned(),
+                        })
                     }
                 }));
             }

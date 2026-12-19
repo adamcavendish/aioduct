@@ -1,4 +1,3 @@
-use std::error::Error as _;
 use std::sync::Barrier;
 use std::time::Duration;
 
@@ -13,6 +12,7 @@ use crate::h3_transport::{
 };
 use crate::runtime::{RuntimePoll, TokioRuntime};
 use crate::tls::RustlsConnector;
+use crate::{HttpProtocolError, PeerOrigin};
 
 async fn marked_stream(peer: quinn::Connection) -> (u8, quinn::Connection, quinn::SendStream) {
     let (send, mut recv) = peer.accept_bi().await.unwrap();
@@ -61,7 +61,7 @@ async fn concurrent_dials<R: RuntimePoll>(inner: Arc<dyn quinn::Runtime>) {
         assert_eq!((peer_a.0, peer_b.0), (b'A', b'B'));
         peer_a.1.close(0x110u32.into(), b"A");
         assert!(matches!(&*a.driver.terminated().await,
-            DriverExit::Finished(Some(QuinnConnectionError::ApplicationClosed(close)))
+            DriverTermination::Finished(Some(QuinnConnectionError::ApplicationClosed(close)))
             if close.error_code == 0x110u32.into() && close.reason.as_ref() == b"A"
         ));
         assert!(b.driver.outcome().is_none());
@@ -140,7 +140,9 @@ fn udp_errors_follow_quinn_operation_and_actual_poll_owner() {
         SocketOperation::Send.record(io::Error::new(io::ErrorKind::PermissionDenied, WriteError));
     });
     let exit = a.outcome().unwrap();
-    let original = exit.source().unwrap().downcast_ref::<io::Error>().unwrap();
+    let DriverTermination::Io(original) = &*exit else {
+        panic!("expected DriverTermination::Io, got {exit:?}");
+    };
     assert!(original.get_ref().unwrap().is::<WriteError>());
     assert!(b.outcome().is_none() && endpoint.outcome().is_none());
     POLLING.set(&endpoint, || {
@@ -148,8 +150,8 @@ fn udp_errors_follow_quinn_operation_and_actual_poll_owner() {
         assert_eq!(error.raw_os_error(), Some(13));
     });
     assert!(
-        matches!(&*b.outcome().unwrap(), DriverExit::EndpointLost(root)
-        if matches!(&**root, DriverExit::Io(error) if error.raw_os_error() == Some(13)))
+        matches!(&*b.outcome().unwrap(), DriverTermination::EndpointLost(root)
+        if matches!(&**root, DriverTermination::Io(error) if error.raw_os_error() == Some(13)))
     );
     assert!(Arc::ptr_eq(&exit, &a.outcome().unwrap()));
 }
@@ -194,7 +196,7 @@ fn cancellation_wakes_parked_work_before_a_blocked_driver_destructor_returns() {
     entering_drop.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(wake.0.load(Ordering::Acquire));
     assert!(
-        matches!(ended.as_mut().poll(&mut cx), Poll::Ready(exit) if matches!(*exit, DriverExit::Stopped))
+        matches!(ended.as_mut().poll(&mut cx), Poll::Ready(exit) if matches!(*exit, DriverTermination::Stopped))
     );
     assert!(disposed.as_mut().poll(&mut cx).is_pending());
     release.send(()).unwrap();
@@ -205,7 +207,7 @@ fn cancellation_wakes_parked_work_before_a_blocked_driver_destructor_returns() {
 #[test]
 fn setup_preserves_a_fatal_quic_close_in_either_driver_poll_order() {
     let driver = Driver::endpoint();
-    driver.record(DriverExit::Io(Arc::new(
+    driver.record(DriverTermination::Io(Arc::new(
         io::ErrorKind::ConnectionRefused.into(),
     )));
     let exit = driver.outcome().unwrap();
@@ -216,10 +218,14 @@ fn setup_preserves_a_fatal_quic_close_in_either_driver_poll_order() {
     ] {
         let error = lifecycle::connection_error(cause);
         assert!(!permits_tcp_fallback(&error));
-        assert!(
-            matches!(error.root_cause().downcast_ref::<QuinnConnectionError>(),
-            Some(QuinnConnectionError::TransportError(e)) if e.code == TransportErrorCode::crypto(42))
-        );
+        assert!(matches!(
+            error.http_protocol(),
+            Some(HttpProtocolError::QuicTransport {
+                origin: PeerOrigin::Local,
+                error_code,
+                ..
+            }) if *error_code == u64::from(TransportErrorCode::crypto(42))
+        ));
     }
     let local = lifecycle::setup_driver_cause(exit, Some(QuinnConnectionError::LocallyClosed));
     assert!(permits_tcp_fallback(&lifecycle::connection_error(local)));
@@ -255,7 +261,11 @@ async fn tokio_h3_ready_crypto_error_survives_concurrent_udp_refusal() {
         "retryable TLS failure: {error:?}"
     );
     assert!(matches!(
-        error.root_cause().downcast_ref::<QuinnConnectionError>(),
-        Some(QuinnConnectionError::TransportError(e)) if (0x100..0x200).contains(&u64::from(e.code))
+        error.http_protocol(),
+        Some(HttpProtocolError::QuicTransport {
+            origin: PeerOrigin::Local,
+            error_code,
+            ..
+        }) if (0x100..0x200).contains(error_code)
     ));
 }

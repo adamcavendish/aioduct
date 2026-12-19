@@ -5,10 +5,10 @@ use std::net::{IpAddr, SocketAddr, SocketAddrV4};
 use crate::error::{AioductError, is_retryable_endpoint_io};
 use crate::pool::ProtocolHint;
 use crate::proxy::{
-    ProxyAuth, ProxyConfig, ProxyEndpoint, ProxyEstablishmentPlan, ProxyHopPlan, ProxyScheme,
+    ProxyAuth, ProxyConfig, ProxyEndpoint, ProxyError, ProxyEstablishmentPlan, ProxyHopPlan,
+    ProxyProtocol, ProxyScheme,
 };
-use crate::socks4::Socks4HandshakeError;
-use crate::socks5::{Socks5Dns, Socks5HandshakeError};
+use crate::socks5::Socks5Dns;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ProxyTargetAttempt {
@@ -38,13 +38,15 @@ impl ProxyTargetTraversal {
         }
     }
 
-    pub(super) fn record_failure(&mut self, error: ProxyAttemptError) -> Result<(), AioductError> {
-        match error {
-            ProxyAttemptError::Fatal(error) | ProxyAttemptError::AdaptiveH2cRejected(error) => {
-                Err(error)
-            }
-            ProxyAttemptError::FirstProxyEndpoint { source, .. } => Err(source),
-            ProxyAttemptError::LocalTarget { hop, source } => {
+    pub(super) fn record_failure(
+        &mut self,
+        disposition: ProxyAttemptDisposition,
+    ) -> Result<(), AioductError> {
+        match disposition {
+            ProxyAttemptDisposition::Fatal(error)
+            | ProxyAttemptDisposition::AdaptiveH2cRejected(error) => Err(error),
+            ProxyAttemptDisposition::FirstProxyEndpoint { source, .. } => Err(source),
+            ProxyAttemptDisposition::LocalTarget { hop, source } => {
                 self.last_error = Some(source);
                 if hop == 0 {
                     self.second_target_index = self.second_target_addrs.len();
@@ -59,8 +61,12 @@ impl ProxyTargetTraversal {
     }
 
     pub(super) fn into_exhausted_error(self) -> AioductError {
-        self.last_error
-            .unwrap_or_else(|| AioductError::Other("proxy target fallback exhausted".into()))
+        self.last_error.unwrap_or_else(|| {
+            ProxyError::Internal {
+                message: "proxy target fallback exhausted",
+            }
+            .into()
+        })
     }
 }
 
@@ -85,7 +91,7 @@ impl Iterator for ProxyTargetTraversal {
 }
 
 #[derive(Debug)]
-pub(super) enum ProxyAttemptError {
+pub(super) enum ProxyAttemptDisposition {
     Fatal(AioductError),
     AdaptiveH2cRejected(AioductError),
     FirstProxyEndpoint {
@@ -98,7 +104,7 @@ pub(super) enum ProxyAttemptError {
     },
 }
 
-impl ProxyAttemptError {
+impl ProxyAttemptDisposition {
     pub(super) fn error(&self) -> &AioductError {
         match self {
             Self::Fatal(error)
@@ -117,11 +123,7 @@ impl ProxyAttemptError {
         }
     }
 
-    pub(super) fn local_target(hop: usize, source: io::Error) -> Self {
-        Self::local_target_error(hop, AioductError::Io(source))
-    }
-
-    fn local_target_error(hop: usize, source: AioductError) -> Self {
+    pub(super) fn local_target_error(hop: usize, source: AioductError) -> Self {
         Self::LocalTarget { hop, source }
     }
 }
@@ -133,18 +135,18 @@ pub(super) enum ProxyEndpointFailureOwner {
 }
 
 impl ProxyEndpointFailureOwner {
-    fn attempt_error(self, source: AioductError) -> ProxyAttemptError {
+    fn attempt_disposition(self, source: AioductError) -> ProxyAttemptDisposition {
         match self {
-            Self::FirstProxy(remote_addr) => ProxyAttemptError::FirstProxyEndpoint {
+            Self::FirstProxy(remote_addr) => ProxyAttemptDisposition::FirstProxyEndpoint {
                 remote_addr,
                 source,
             },
-            Self::LocalTarget(hop) => ProxyAttemptError::local_target_error(hop, source),
+            Self::LocalTarget(hop) => ProxyAttemptDisposition::local_target_error(hop, source),
         }
     }
 }
 
-impl From<AioductError> for ProxyAttemptError {
+impl From<AioductError> for ProxyAttemptDisposition {
     fn from(error: AioductError) -> Self {
         Self::Fatal(error)
     }
@@ -163,7 +165,7 @@ impl<'a> ProxyHopTransition<'a> {
         ProxyHopTransport::for_hop(self.hop)
     }
 
-    pub(super) fn negotiation(self) -> Result<ProxyNegotiation<'a>, ProxyAttemptError> {
+    pub(super) fn negotiation(self) -> Result<ProxyNegotiation<'a>, ProxyAttemptDisposition> {
         ProxyNegotiation::for_transition(self)
     }
 
@@ -171,7 +173,10 @@ impl<'a> ProxyHopTransition<'a> {
         self.resolved_addr.map(|_| self.hop_index)
     }
 
-    pub(super) fn classify_target_setup_error(self, error: AioductError) -> ProxyAttemptError {
+    pub(super) fn classify_target_setup_error(
+        self,
+        error: AioductError,
+    ) -> ProxyAttemptDisposition {
         classify_pre_request_target_error(self.local_target_hop(), error)
     }
 }
@@ -259,7 +264,7 @@ pub(in crate::client) enum ProxyNegotiation<'a> {
 }
 
 impl<'a> ProxyNegotiation<'a> {
-    fn for_transition(transition: ProxyHopTransition<'a>) -> Result<Self, ProxyAttemptError> {
+    fn for_transition(transition: ProxyHopTransition<'a>) -> Result<Self, ProxyAttemptDisposition> {
         let ProxyHopTransition {
             hop,
             target,
@@ -275,29 +280,31 @@ impl<'a> ProxyNegotiation<'a> {
                     |addr| Cow::Owned(addr.to_string()),
                 ),
             }),
-            ProxyScheme::Socks4 => {
-                let Some(SocketAddr::V4(address)) = resolved_addr else {
-                    return Err(ProxyAttemptError::Fatal(AioductError::Other(
-                        "SOCKS4 target resolution did not produce an IPv4 address".into(),
-                    )));
-                };
-                Ok(Self::Socks4Local {
+            ProxyScheme::Socks4 => match resolved_addr {
+                Some(SocketAddr::V4(address)) => Ok(Self::Socks4Local {
                     address,
                     auth: hop.proxy().auth.as_ref(),
                     fallback_hop: hop_index,
-                })
-            }
+                }),
+                Some(SocketAddr::V6(_)) => Err(ProxyAttemptDisposition::Fatal(
+                    ProxyError::Socks4Ipv6TargetUnsupported { force_addr: true }.into(),
+                )),
+                None => Err(ProxyAttemptDisposition::Fatal(
+                    ProxyError::NoUsableTargetAddress {
+                        protocol: ProxyProtocol::Socks4,
+                    }
+                    .into(),
+                )),
+            },
             ProxyScheme::Socks4a => match resolved_addr {
                 Some(SocketAddr::V4(address)) => Ok(Self::Socks4Local {
                     address,
                     auth: hop.proxy().auth.as_ref(),
                     fallback_hop: hop_index,
                 }),
-                Some(SocketAddr::V6(_)) => {
-                    Err(ProxyAttemptError::Fatal(AioductError::Unsupported(
-                        "SOCKS4a cannot connect to an IPv6 force_addr".to_owned(),
-                    )))
-                }
+                Some(SocketAddr::V6(_)) => Err(ProxyAttemptDisposition::Fatal(
+                    ProxyError::Socks4Ipv6TargetUnsupported { force_addr: true }.into(),
+                )),
                 None => Ok(Self::Socks4aRemote {
                     host: target.host(),
                     port: target.port(),
@@ -305,12 +312,18 @@ impl<'a> ProxyNegotiation<'a> {
                 }),
             },
             ProxyScheme::Socks5 | ProxyScheme::Socks5h => {
+                if hop.scheme() == &ProxyScheme::Socks5 && resolved_addr.is_none() {
+                    return Err(ProxyAttemptDisposition::Fatal(
+                        ProxyError::NoUsableTargetAddress {
+                            protocol: ProxyProtocol::Socks5,
+                        }
+                        .into(),
+                    ));
+                }
                 let dns = if resolved_addr.is_some() {
                     Socks5Dns::Local
-                } else if hop.scheme() == &ProxyScheme::Socks5h {
-                    Socks5Dns::Remote
                 } else {
-                    Socks5Dns::Local
+                    Socks5Dns::Remote
                 };
                 Ok(Self::Socks5 {
                     host: target.host(),
@@ -325,54 +338,27 @@ impl<'a> ProxyNegotiation<'a> {
     }
 }
 
-pub(super) fn classify_socks4_error(
+pub(super) fn classify_negotiation_error(
     target_fallback_hop: Option<usize>,
     endpoint_failure_owner: Option<ProxyEndpointFailureOwner>,
-    error: Socks4HandshakeError,
-) -> ProxyAttemptError {
-    if error.is_target_connect_failure() {
+    error: AioductError,
+) -> ProxyAttemptDisposition {
+    if error
+        .proxy()
+        .is_some_and(ProxyError::is_target_connect_failure)
+    {
         return match target_fallback_hop {
-            Some(hop) => ProxyAttemptError::local_target(hop, error.into_io()),
-            None => ProxyAttemptError::Fatal(AioductError::from(error.into_io())),
+            Some(hop) => ProxyAttemptDisposition::local_target_error(hop, error),
+            None => ProxyAttemptDisposition::Fatal(error),
         };
     }
-    if matches!(&error, Socks4HandshakeError::Io(source) if is_retryable_endpoint_io(source))
-        && let Some(owner) = endpoint_failure_owner
-    {
-        return owner.attempt_error(AioductError::from(error.into_io()));
-    }
-    match error {
-        Socks4HandshakeError::Io(source) => ProxyAttemptError::Fatal(AioductError::from(source)),
-        fatal => ProxyAttemptError::Fatal(AioductError::Other(fatal.into_io().into())),
-    }
-}
-
-pub(super) fn classify_socks5_error(
-    target_fallback_hop: Option<usize>,
-    endpoint_failure_owner: Option<ProxyEndpointFailureOwner>,
-    error: Socks5HandshakeError,
-) -> ProxyAttemptError {
-    if error.is_target_connect_failure() {
-        return match target_fallback_hop {
-            Some(hop) => ProxyAttemptError::local_target(hop, error.into_io()),
-            None => ProxyAttemptError::Fatal(AioductError::from(error.into_io())),
-        };
-    }
-    if matches!(&error, Socks5HandshakeError::Io(source) if is_retryable_endpoint_io(source))
-        && let Some(owner) = endpoint_failure_owner
-    {
-        return owner.attempt_error(AioductError::from(error.into_io()));
-    }
-    match error {
-        Socks5HandshakeError::Io(source) => ProxyAttemptError::Fatal(AioductError::from(source)),
-        fatal => ProxyAttemptError::Fatal(AioductError::Other(fatal.into_io().into())),
-    }
+    classify_pre_request_endpoint_error(endpoint_failure_owner, error)
 }
 
 fn classify_pre_request_target_error(
     fallback_hop: Option<usize>,
     error: AioductError,
-) -> ProxyAttemptError {
+) -> ProxyAttemptDisposition {
     classify_pre_request_endpoint_error(
         fallback_hop.map(ProxyEndpointFailureOwner::LocalTarget),
         error,
@@ -382,7 +368,7 @@ fn classify_pre_request_target_error(
 pub(super) fn classify_first_proxy_endpoint_error(
     remote_addr: SocketAddr,
     error: AioductError,
-) -> ProxyAttemptError {
+) -> ProxyAttemptDisposition {
     classify_pre_request_endpoint_error(
         Some(ProxyEndpointFailureOwner::FirstProxy(remote_addr)),
         error,
@@ -392,18 +378,24 @@ pub(super) fn classify_first_proxy_endpoint_error(
 pub(super) fn classify_pre_request_endpoint_error(
     owner: Option<ProxyEndpointFailureOwner>,
     error: AioductError,
-) -> ProxyAttemptError {
+) -> ProxyAttemptDisposition {
     if error_chain_has_retryable_endpoint_io(&error)
         && let Some(owner) = owner
     {
-        return owner.attempt_error(error);
+        return owner.attempt_disposition(error);
     }
-    ProxyAttemptError::Fatal(error)
+    ProxyAttemptDisposition::Fatal(error)
 }
 
 fn error_chain_has_retryable_endpoint_io(error: &AioductError) -> bool {
     if let Some(tls) = error.tls() {
         return tls.is_retryable_endpoint_io();
+    }
+    if let Some(proxy) = error.proxy() {
+        return proxy.is_retryable_endpoint_io();
+    }
+    if let Some(protocol) = error.http_protocol() {
+        return protocol.is_retryable_endpoint_io();
     }
     let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
     while let Some(current) = source {
@@ -487,9 +479,7 @@ fn plan_target_resolution(
 ) -> Result<ProxyTargetResolution, AioductError> {
     if let Some(addr) = force_addr {
         if matches!(scheme, ProxyScheme::Socks4 | ProxyScheme::Socks4a) && !addr.is_ipv4() {
-            return Err(AioductError::Unsupported(
-                "SOCKS4 cannot connect to an IPv6 force_addr".to_owned(),
-            ));
+            return Err(ProxyError::Socks4Ipv6TargetUnsupported { force_addr: true }.into());
         }
         return Ok(ProxyTargetResolution::Ready(Some(addr)));
     }
@@ -537,7 +527,6 @@ pub(super) fn plan_candidate_resolution(
 /// Filter locally resolved addresses for a SOCKS4/SOCKS5 proxy hop target.
 pub(super) fn filter_resolved_target_addrs(
     scheme: LocalTargetDnsScheme,
-    target: &ProxyEndpoint,
     addrs: &[SocketAddr],
 ) -> Result<Vec<Option<SocketAddr>>, AioductError> {
     let candidates = addrs
@@ -550,20 +539,11 @@ pub(super) fn filter_resolved_target_addrs(
         .collect::<Vec<_>>();
 
     if candidates.is_empty() {
-        let message = match scheme {
-            LocalTargetDnsScheme::Socks4 => format!(
-                "SOCKS4 requires a locally resolved IPv4 destination for {}",
-                target.connect_target()
-            ),
-            LocalTargetDnsScheme::Socks5 => format!(
-                "SOCKS5 resolution returned no usable destination addresses for {}",
-                target.connect_target()
-            ),
+        let protocol = match scheme {
+            LocalTargetDnsScheme::Socks4 => ProxyProtocol::Socks4,
+            LocalTargetDnsScheme::Socks5 => ProxyProtocol::Socks5,
         };
-        return Err(AioductError::Io(io::Error::new(
-            io::ErrorKind::AddrNotAvailable,
-            message,
-        )));
+        return Err(ProxyError::NoUsableTargetAddress { protocol }.into());
     }
 
     Ok(candidates)
@@ -610,9 +590,9 @@ mod tests {
             })
         );
         traversal
-            .record_failure(ProxyAttemptError::local_target(
+            .record_failure(ProxyAttemptDisposition::local_target_error(
                 1,
-                io::Error::other("second hop failed"),
+                AioductError::Io(io::Error::other("second hop failed")),
             ))
             .unwrap();
         assert_eq!(
@@ -624,9 +604,9 @@ mod tests {
         );
 
         traversal
-            .record_failure(ProxyAttemptError::local_target(
+            .record_failure(ProxyAttemptDisposition::local_target_error(
                 0,
-                io::Error::other("first hop failed"),
+                AioductError::Io(io::Error::other("first hop failed")),
             ))
             .unwrap();
         assert_eq!(
@@ -646,9 +626,12 @@ mod tests {
             ProxyTargetTraversal::new(first_target_addrs.clone(), second_target_addrs.clone());
         assert!(traversal.next().is_some());
         traversal
-            .record_failure(ProxyAttemptError::local_target(
+            .record_failure(ProxyAttemptDisposition::local_target_error(
                 1,
-                io::Error::new(io::ErrorKind::ConnectionRefused, "target refused"),
+                AioductError::Io(io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    "target refused",
+                )),
             ))
             .unwrap();
         assert!(traversal.next().is_none());
@@ -659,7 +642,7 @@ mod tests {
 
         let mut traversal = ProxyTargetTraversal::new(first_target_addrs, second_target_addrs);
         let error = traversal
-            .record_failure(ProxyAttemptError::Fatal(AioductError::Unsupported(
+            .record_failure(ProxyAttemptDisposition::Fatal(AioductError::Unsupported(
                 "fatal".to_owned(),
             )))
             .unwrap_err();
@@ -715,30 +698,32 @@ mod tests {
 
     #[test]
     fn negotiation_policy_keeps_remote_dns_failures_fatal() {
-        let local = classify_socks4_error(
+        let local = classify_negotiation_error(
             Some(0),
             None,
-            Socks4HandshakeError::ConnectRejected {
-                code: 0x5B,
-                message: "request rejected or failed",
-            },
+            ProxyError::Socks4Rejected {
+                code: crate::proxy::Socks4ReplyCode::RequestRejectedOrFailed,
+            }
+            .into(),
         );
         assert!(matches!(
             local,
-            ProxyAttemptError::LocalTarget { hop: 0, .. }
+            ProxyAttemptDisposition::LocalTarget { hop: 0, .. }
         ));
 
-        let remote = classify_socks5_error(
+        let remote = classify_negotiation_error(
             None,
             None,
-            Socks5HandshakeError::ConnectRejected {
-                code: 0x04,
-                message: "host unreachable",
-            },
+            ProxyError::Socks5Rejected {
+                code: crate::proxy::Socks5ReplyCode::HostUnreachable,
+            }
+            .into(),
         );
         assert!(matches!(
             remote,
-            ProxyAttemptError::Fatal(AioductError::Io(_))
+            ProxyAttemptDisposition::Fatal(AioductError::Proxy(ProxyError::Socks5Rejected {
+                code: crate::proxy::Socks5ReplyCode::HostUnreachable
+            }))
         ));
     }
 
@@ -750,7 +735,7 @@ mod tests {
         );
         assert!(matches!(
             endpoint_io,
-            ProxyAttemptError::LocalTarget {
+            ProxyAttemptDisposition::LocalTarget {
                 hop: 0,
                 source: AioductError::Tls(crate::tls::TlsError::UnexpectedEof),
             }
@@ -764,111 +749,134 @@ mod tests {
         );
         assert!(matches!(
             certificate,
-            ProxyAttemptError::Fatal(AioductError::Tls(crate::tls::TlsError::Certificate { .. }))
+            ProxyAttemptDisposition::Fatal(AioductError::Tls(
+                crate::tls::TlsError::Certificate { .. }
+            ))
         ));
 
         let policy = classify_pre_request_target_error(
             Some(0),
-            AioductError::Other("CONNECT tunnel failed with status 403".into()),
+            ProxyError::ConnectRejected {
+                status: http::StatusCode::FORBIDDEN,
+                proxy_authenticate: Vec::new(),
+            }
+            .into(),
         );
         assert!(matches!(
             policy,
-            ProxyAttemptError::Fatal(AioductError::Other(_))
+            ProxyAttemptDisposition::Fatal(AioductError::Proxy(ProxyError::ConnectRejected {
+                status,
+                ..
+            })) if status == http::StatusCode::FORBIDDEN
         ));
 
-        let authentication = classify_socks5_error(
+        let authentication = classify_negotiation_error(
             None,
             Some(ProxyEndpointFailureOwner::LocalTarget(0)),
-            Socks5HandshakeError::Authentication(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "authentication failed",
-            )),
+            ProxyError::Socks5Auth(crate::proxy::Socks5AuthFailure::CredentialsRejected {
+                status: 0x01,
+            })
+            .into(),
         );
         assert!(matches!(
             authentication,
-            ProxyAttemptError::Fatal(AioductError::Other(_))
+            ProxyAttemptDisposition::Fatal(AioductError::Proxy(ProxyError::Socks5Auth(_)))
         ));
 
-        let protocol = classify_socks5_error(
+        let protocol = classify_negotiation_error(
             None,
             Some(ProxyEndpointFailureOwner::LocalTarget(0)),
-            Socks5HandshakeError::Protocol(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "unexpected version",
-            )),
+            ProxyError::SocksProtocol(
+                crate::proxy::SocksProtocolKind::UnexpectedSocks5MethodVersion { version: 0x04 },
+            )
+            .into(),
         );
         assert!(matches!(
             protocol,
-            ProxyAttemptError::Fatal(AioductError::Other(_))
+            ProxyAttemptDisposition::Fatal(AioductError::Proxy(ProxyError::SocksProtocol(_)))
         ));
 
-        let proxy_policy = classify_socks5_error(
+        let proxy_policy = classify_negotiation_error(
             None,
             Some(ProxyEndpointFailureOwner::LocalTarget(0)),
-            Socks5HandshakeError::ConnectRejected {
-                code: 0x02,
-                message: "connection not allowed by ruleset",
-            },
+            ProxyError::Socks5Rejected {
+                code: crate::proxy::Socks5ReplyCode::ConnectionNotAllowed,
+            }
+            .into(),
         );
         assert!(matches!(
             proxy_policy,
-            ProxyAttemptError::Fatal(AioductError::Other(_))
+            ProxyAttemptDisposition::Fatal(AioductError::Proxy(ProxyError::Socks5Rejected {
+                code: crate::proxy::Socks5ReplyCode::ConnectionNotAllowed
+            }))
         ));
 
-        let negotiation_io = classify_socks5_error(
+        let negotiation_io = classify_negotiation_error(
             None,
             Some(ProxyEndpointFailureOwner::LocalTarget(0)),
-            Socks5HandshakeError::Io(io::Error::new(
-                io::ErrorKind::ConnectionReset,
-                "proxy endpoint reset",
-            )),
+            ProxyError::Io {
+                protocol: ProxyProtocol::Socks5,
+                kind: io::ErrorKind::ConnectionReset,
+                os_code: None,
+                message: "proxy endpoint reset".to_owned(),
+            }
+            .into(),
         );
         assert!(matches!(
             negotiation_io,
-            ProxyAttemptError::LocalTarget { hop: 0, .. }
+            ProxyAttemptDisposition::LocalTarget { hop: 0, .. }
         ));
 
-        let first_proxy_io = classify_socks5_error(
+        let first_proxy_io = classify_negotiation_error(
             None,
             Some(ProxyEndpointFailureOwner::FirstProxy(addr(
                 "192.0.2.10:1080",
             ))),
-            Socks5HandshakeError::Io(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "first proxy endpoint closed",
-            )),
+            ProxyError::Io {
+                protocol: ProxyProtocol::Socks5,
+                kind: io::ErrorKind::UnexpectedEof,
+                os_code: None,
+                message: "first proxy endpoint closed".to_owned(),
+            }
+            .into(),
         );
         assert!(matches!(
             first_proxy_io,
-            ProxyAttemptError::FirstProxyEndpoint {
-                remote_addr,
-                ..
-            } if remote_addr == addr("192.0.2.10:1080")
+            ProxyAttemptDisposition::FirstProxyEndpoint { remote_addr, .. }
+                if remote_addr == addr("192.0.2.10:1080")
         ));
     }
 
     #[test]
-    fn proxy_attempt_error_into_error_unwraps_all_variants() {
+    fn proxy_attempt_disposition_into_error_unwraps_all_variants() {
         assert!(matches!(
-            ProxyAttemptError::Fatal(AioductError::ConnectTimeout).into_error(),
+            ProxyAttemptDisposition::Fatal(AioductError::ConnectTimeout).into_error(),
             AioductError::ConnectTimeout
         ));
         assert!(matches!(
-            ProxyAttemptError::AdaptiveH2cRejected(AioductError::Timeout).into_error(),
+            ProxyAttemptDisposition::AdaptiveH2cRejected(AioductError::Timeout).into_error(),
             AioductError::Timeout
         ));
         assert!(matches!(
-            ProxyAttemptError::FirstProxyEndpoint {
+            ProxyAttemptDisposition::FirstProxyEndpoint {
                 remote_addr: addr("192.0.2.1:8080"),
-                source: AioductError::Other("proxy failed".into()),
+                source: ProxyError::Internal {
+                    message: "proxy failed"
+                }
+                .into(),
             }
             .into_error(),
-            AioductError::Other(err) if err.to_string() == "proxy failed"
+            AioductError::Proxy(ProxyError::Internal {
+                message: "proxy failed"
+            })
         ));
         assert!(matches!(
-            ProxyAttemptError::local_target(
+            ProxyAttemptDisposition::local_target_error(
                 0,
-                io::Error::new(io::ErrorKind::ConnectionRefused, "target refused"),
+                AioductError::Io(io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    "target refused",
+                )),
             )
             .into_error(),
             AioductError::Io(err) if err.kind() == io::ErrorKind::ConnectionRefused
@@ -898,7 +906,10 @@ mod tests {
         }
         for scheme in [ProxyScheme::Socks4, ProxyScheme::Socks4a] {
             let err = plan_target_resolution(&scheme, Some(v6_a)).unwrap_err();
-            assert!(matches!(err, AioductError::Unsupported(_)));
+            assert_eq!(
+                err.proxy(),
+                Some(&ProxyError::Socks4Ipv6TargetUnsupported { force_addr: true })
+            );
         }
         for scheme in [
             ProxyScheme::Http,
@@ -934,52 +945,34 @@ mod tests {
         );
 
         // Address filtering: SOCKS4 keeps IPv4 in order; SOCKS5 keeps all families;
-        // empty candidate lists fail with AddrNotAvailable.
-        let p = plan(
-            "https://origin.example/",
-            vec![ProxyConfig::socks4("socks4://proxy.example:1080").unwrap()],
-            ProtocolHint::Http1,
-        );
-        let origin = p.origin();
+        // empty candidate lists fail with NoUsableTargetAddress.
         assert_eq!(
-            filter_resolved_target_addrs(
-                LocalTargetDnsScheme::Socks4,
-                origin,
-                &[v6_a, v4_a, v6_b, v4_b],
-            )
-            .unwrap(),
+            filter_resolved_target_addrs(LocalTargetDnsScheme::Socks4, &[v6_a, v4_a, v6_b, v4_b],)
+                .unwrap(),
             vec![Some(v4_a), Some(v4_b)]
         );
         for empty_or_v6_only in [&[][..], &[v6_a][..]] {
-            let err = filter_resolved_target_addrs(
-                LocalTargetDnsScheme::Socks4,
-                origin,
-                empty_or_v6_only,
-            )
-            .unwrap_err();
-            assert!(matches!(
-                err,
-                AioductError::Io(ref io_err)
-                    if io_err.kind() == io::ErrorKind::AddrNotAvailable
-                        && io_err.to_string().contains("SOCKS4")
-                        && io_err.to_string().contains("origin.example:443")
-            ));
+            let err = filter_resolved_target_addrs(LocalTargetDnsScheme::Socks4, empty_or_v6_only)
+                .unwrap_err();
+            assert_eq!(
+                err.proxy(),
+                Some(&ProxyError::NoUsableTargetAddress {
+                    protocol: ProxyProtocol::Socks4,
+                })
+            );
         }
 
         assert_eq!(
-            filter_resolved_target_addrs(LocalTargetDnsScheme::Socks5, origin, &[v6_a, v4_a])
-                .unwrap(),
+            filter_resolved_target_addrs(LocalTargetDnsScheme::Socks5, &[v6_a, v4_a]).unwrap(),
             vec![Some(v6_a), Some(v4_a)]
         );
-        let err =
-            filter_resolved_target_addrs(LocalTargetDnsScheme::Socks5, origin, &[]).unwrap_err();
-        assert!(matches!(
-            err,
-            AioductError::Io(ref io_err)
-                if io_err.kind() == io::ErrorKind::AddrNotAvailable
-                    && io_err.to_string().contains("SOCKS5")
-                    && io_err.to_string().contains("origin.example:443")
-        ));
+        let err = filter_resolved_target_addrs(LocalTargetDnsScheme::Socks5, &[]).unwrap_err();
+        assert_eq!(
+            err.proxy(),
+            Some(&ProxyError::NoUsableTargetAddress {
+                protocol: ProxyProtocol::Socks5,
+            })
+        );
     }
 
     #[test]
@@ -1041,7 +1034,9 @@ mod tests {
         );
         assert!(matches!(
             plan_candidate_resolution(&two_hop_s5_s4, Some(v6)),
-            Err(AioductError::Unsupported(_))
+            Err(AioductError::Proxy(
+                ProxyError::Socks4Ipv6TargetUnsupported { force_addr: true }
+            ))
         ));
         let chained_v4 = plan_candidate_resolution(&two_hop_s5_s4, Some(v4)).unwrap();
         assert_eq!(
@@ -1068,7 +1063,9 @@ mod tests {
         );
         assert!(matches!(
             plan_candidate_resolution(&ipv6_origin_s4, None),
-            Err(AioductError::Unsupported(_))
+            Err(AioductError::Proxy(
+                ProxyError::Socks4Ipv6TargetUnsupported { force_addr: false }
+            ))
         ));
         let ipv6_origin_overridden = plan_candidate_resolution(&ipv6_origin_s4, Some(v4)).unwrap();
         assert_eq!(

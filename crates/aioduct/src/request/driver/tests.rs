@@ -1661,13 +1661,13 @@ fn send_inner_reports_failure_on_truncated_cacheable_response_in_both_modes() {
         rt.run_until_stalled();
         assert!(
             matches!(
-                err.inner(),
-                Some(AioductError::Hyper(e))
-                    if std::error::Error::source(e)
-                        .and_then(|s| s.downcast_ref::<io::Error>())
-                        .is_some_and(|io_err| io_err.kind() == io::ErrorKind::UnexpectedEof)
+                err.http_protocol(),
+                Some(crate::HttpProtocolError::Io {
+                    kind: io::ErrorKind::UnexpectedEof,
+                    ..
+                })
             ),
-            "expected truncated hyper body UnexpectedEof error, got {err:?}"
+            "expected truncated HTTP body UnexpectedEof error, got {err:?}"
         );
         assert_eq!(err.url().map(Uri::to_string).as_deref(), Some(url));
         assert_eq!(*h.dials.lock().unwrap(), vec![forced]);

@@ -13,7 +13,7 @@ use std::task::{Context, Poll};
 use bytes::{Buf, Bytes};
 use futures_util::ready;
 use futures_util::stream::{self, Stream, StreamExt as _};
-use h3::error::{Code, StreamError};
+use h3::error::Code;
 use h3::quic::{self, ConnectionErrorIncoming, StreamErrorIncoming, StreamId, WriteBuf};
 use quinn::{AcceptBi, AcceptUni, OpenBi, OpenUni, ReadError, VarInt};
 
@@ -419,11 +419,7 @@ fn poll_open_bidi<B: Buf>(
             ),
         }));
     };
-    let (send, recv) = opened.map_err(|error| {
-        unsent(StreamError::ConnectionError(
-            super::lifecycle::transport_cause(error),
-        ))
-    })?;
+    let (send, recv) = opened.map_err(|error| unsent(super::lifecycle::transport_cause(error)))?;
     if let Some(lease) = &request.lease {
         lease.opened();
     }
@@ -532,7 +528,7 @@ impl<B: Buf> quic::SendStreamUnframed<B> for BidiStream<B> {
 }
 
 #[derive(Debug)]
-struct UnexpectedPushStreamError;
+pub(super) struct UnexpectedPushStreamError;
 
 impl std::fmt::Display for UnexpectedPushStreamError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -736,7 +732,7 @@ impl<B: Buf> SendStream<B> {
 // Only errors issued by this opening or its zero-byte write carry this
 // witness. h3 propagates Unknown to the caller without caching it on the connection.
 #[derive(Debug)]
-pub(super) struct Unsent(pub(super) StreamError);
+pub(super) struct Unsent(pub(super) crate::HttpProtocolError);
 
 impl std::fmt::Display for Unsent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -745,7 +741,7 @@ impl std::fmt::Display for Unsent {
 }
 impl std::error::Error for Unsent {}
 
-fn unsent(cause: StreamError) -> StreamErrorIncoming {
+fn unsent(cause: crate::HttpProtocolError) -> StreamErrorIncoming {
     StreamErrorIncoming::Unknown(Box::new(Unsent(cause)))
 }
 
@@ -761,9 +757,7 @@ fn poll_write(
         match ready!(gate.poll(cx, write).map_err(unsent)?) {
             Ok(n) => n,
             Err(quinn::WriteError::ConnectionLost(cause)) => {
-                return Poll::Ready(Err(unsent(StreamError::ConnectionError(
-                    super::lifecycle::transport_cause(cause),
-                ))));
+                return Poll::Ready(Err(unsent(super::lifecycle::transport_cause(cause))));
             }
             Err(error) => return Poll::Ready(Err(convert_write_error(error))),
         }
@@ -898,9 +892,6 @@ fn convert_read_error(error: ReadError) -> StreamErrorIncoming {
         ReadError::ConnectionLost(error) => StreamErrorIncoming::ConnectionErrorIncoming {
             connection_error: convert_connection_error(error),
         },
-        ReadError::IllegalOrderedRead => StreamErrorIncoming::Unknown(Box::new(
-            std::io::Error::other("HTTP/3 adapter encountered an illegal ordered read"),
-        )),
         error => StreamErrorIncoming::Unknown(Box::new(error)),
     }
 }

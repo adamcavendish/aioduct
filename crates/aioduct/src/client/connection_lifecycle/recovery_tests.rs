@@ -215,9 +215,11 @@ async fn remote_h2_goaway_alone_cannot_authorize_post_replay() {
         matches!(result, Err(PooledSendError::Failed(_))),
         "the peer accepted the POST"
     );
-    let error = AioductError::Hyper(driver.await.unwrap().expect_err("remote GOAWAY"));
+    let error = AioductError::from(driver.await.unwrap().expect_err("remote GOAWAY"));
     assert!(
-        remote_h2_error(&error).is_some_and(h2::Error::is_go_away),
+        error
+            .http_protocol()
+            .is_some_and(crate::HttpProtocolError::is_remote_h2_goaway),
         "{error:?}"
     );
     let reason = Core::stale_replay_reason(&conn, &error).unwrap();
@@ -497,7 +499,10 @@ async fn exact_h2_return_from_a_second_sender_is_terminal() {
         .await
         .unwrap_err();
     assert!(
-        matches!(error.inner(), Some(AioductError::Hyper(cause)) if cause.is_canceled()),
+        matches!(
+            error.http_protocol(),
+            Some(crate::HttpProtocolError::Canceled { .. })
+        ),
         "{error:?}"
     );
     let stats = engine.pool_stats();

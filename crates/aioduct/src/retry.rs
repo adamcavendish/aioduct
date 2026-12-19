@@ -280,8 +280,9 @@ pub(crate) fn is_retryable_error(err: &AioductError) -> bool {
         }
         AioductError::NoAvailableEndpoints { .. } => false,
         AioductError::Tls(tls) => tls.is_retryable_endpoint_io(),
+        AioductError::Proxy(proxy) => proxy.is_retryable(),
+        AioductError::HttpProtocol(protocol) => protocol.is_retryable(),
         AioductError::Io(_)
-        | AioductError::Hyper(_)
         | AioductError::Timeout
         | AioductError::ConnectTimeout
         | AioductError::ReadTimeout => true,
@@ -1399,6 +1400,222 @@ mod tests {
         ] {
             let err = AioductError::Tls(non_retryable);
             assert!(!is_retryable_error(&err), "expected non-retryable: {err:?}");
+        }
+    }
+
+    #[test]
+    fn is_retryable_error_classifies_proxy_and_http_protocol_variants() {
+        use std::io::ErrorKind;
+
+        use crate::proxy::{
+            ProxyConnectResponseKind, ProxyError, ProxyProtocol, Socks4ReplyCode,
+            Socks5AuthFailure, Socks5ReplyCode,
+        };
+        use crate::{
+            Http2Initiator, HttpProtocolError, HttpProtocolVersion, PeerOrigin, QuicCloseKind,
+            QuicConnectErrorKind, QuicDriverErrorKind,
+        };
+
+        for retryable in [
+            AioductError::Proxy(ProxyError::Io {
+                protocol: ProxyProtocol::Http,
+                kind: ErrorKind::ConnectionReset,
+                os_code: None,
+                message: "reset".to_owned(),
+            }),
+            AioductError::Proxy(ProxyError::Socks4Rejected {
+                code: Socks4ReplyCode::RequestRejectedOrFailed,
+            }),
+            AioductError::Proxy(ProxyError::Socks5Rejected {
+                code: Socks5ReplyCode::ConnectionRefused,
+            }),
+            AioductError::HttpProtocol(HttpProtocolError::Io {
+                kind: ErrorKind::BrokenPipe,
+                os_code: None,
+                message: "pipe".to_owned(),
+            }),
+            AioductError::HttpProtocol(HttpProtocolError::ConnectionClosed {
+                message: "closed".to_owned(),
+            }),
+            AioductError::HttpProtocol(HttpProtocolError::Timeout {
+                version: Some(HttpProtocolVersion::Http3),
+                message: "idle".to_owned(),
+            }),
+            AioductError::HttpProtocol(HttpProtocolError::Http2Reset {
+                initiator: Http2Initiator::Remote,
+                reason_code: Some(HttpProtocolError::H2_REFUSED_STREAM),
+                message: "refused".to_owned(),
+            }),
+            AioductError::HttpProtocol(HttpProtocolError::Http2GoAway {
+                initiator: Http2Initiator::Remote,
+                reason_code: Some(0),
+                message: "goaway".to_owned(),
+            }),
+            AioductError::HttpProtocol(HttpProtocolError::Http2GoAway {
+                initiator: Http2Initiator::Library,
+                reason_code: Some(0),
+                message: "library goaway".to_owned(),
+            }),
+            AioductError::HttpProtocol(HttpProtocolError::Http3GoAway {
+                message: "goaway".to_owned(),
+            }),
+            AioductError::HttpProtocol(HttpProtocolError::Http3StreamReset {
+                code: HttpProtocolError::H3_REQUEST_REJECTED,
+                message: "rejected".to_owned(),
+            }),
+            AioductError::HttpProtocol(HttpProtocolError::Http3Connection {
+                origin: PeerOrigin::Local,
+                code: Some(HttpProtocolError::H3_NO_ERROR),
+                message: "retired".to_owned(),
+            }),
+            AioductError::HttpProtocol(HttpProtocolError::QuicClosed {
+                kind: QuicCloseKind::Reset,
+                message: "reset".to_owned(),
+            }),
+            AioductError::HttpProtocol(HttpProtocolError::QuicClosed {
+                kind: QuicCloseKind::LocallyClosed,
+                message: "closed".to_owned(),
+            }),
+            AioductError::HttpProtocol(HttpProtocolError::QuicTransport {
+                origin: PeerOrigin::Remote,
+                error_code: HttpProtocolError::QUIC_CONNECTION_REFUSED,
+                frame_type: None,
+                reason: "refused".to_owned(),
+            }),
+            AioductError::HttpProtocol(HttpProtocolError::QuicDriver {
+                kind: QuicDriverErrorKind::Stopped,
+                endpoint_lost: false,
+                message: "stopped".to_owned(),
+            }),
+            AioductError::HttpProtocol(HttpProtocolError::QuicDriver {
+                kind: QuicDriverErrorKind::Io {
+                    kind: ErrorKind::HostUnreachable,
+                    os_code: None,
+                },
+                endpoint_lost: true,
+                message: "unreachable".to_owned(),
+            }),
+        ] {
+            assert!(
+                is_retryable_error(&retryable),
+                "expected retryable: {retryable:?}"
+            );
+            let wrapped = retryable.with_url("https://example.com/".parse().unwrap());
+            assert!(is_retryable_error(&wrapped));
+        }
+
+        for non_retryable in [
+            AioductError::Proxy(ProxyError::EmptyChain),
+            AioductError::Proxy(ProxyError::ConnectRejected {
+                status: StatusCode::PROXY_AUTHENTICATION_REQUIRED,
+                proxy_authenticate: vec!["Basic realm=\"corp\"".to_owned()],
+            }),
+            AioductError::Proxy(ProxyError::ConnectResponse(
+                ProxyConnectResponseKind::InvalidStatusLine,
+            )),
+            AioductError::Proxy(ProxyError::Socks5Auth(
+                Socks5AuthFailure::CredentialsRejected { status: 1 },
+            )),
+            AioductError::Proxy(ProxyError::Socks5Rejected {
+                code: Socks5ReplyCode::GeneralFailure,
+            }),
+            AioductError::Proxy(ProxyError::Socks5Rejected {
+                code: Socks5ReplyCode::AddressTypeNotSupported,
+            }),
+            AioductError::Proxy(ProxyError::Io {
+                protocol: ProxyProtocol::Socks5,
+                kind: ErrorKind::PermissionDenied,
+                os_code: None,
+                message: "denied".to_owned(),
+            }),
+            AioductError::HttpProtocol(HttpProtocolError::Parse {
+                message: "bad status".to_owned(),
+            }),
+            AioductError::HttpProtocol(HttpProtocolError::HeaderTooLarge {
+                version: Some(HttpProtocolVersion::Http3),
+                message: "too large".to_owned(),
+            }),
+            AioductError::HttpProtocol(HttpProtocolError::RequestBody {
+                message: "upload failed".to_owned(),
+            }),
+            AioductError::HttpProtocol(HttpProtocolError::BodyWriteAborted {
+                message: "aborted".to_owned(),
+            }),
+            AioductError::HttpProtocol(HttpProtocolError::UpgradeUnavailable {
+                message: "no upgrade".to_owned(),
+            }),
+            AioductError::HttpProtocol(HttpProtocolError::Http2Reset {
+                initiator: Http2Initiator::User,
+                reason_code: Some(HttpProtocolError::H2_CANCEL),
+                message: "user cancel".to_owned(),
+            }),
+            AioductError::HttpProtocol(HttpProtocolError::Http2GoAway {
+                initiator: Http2Initiator::User,
+                reason_code: Some(0),
+                message: "user goaway".to_owned(),
+            }),
+            AioductError::HttpProtocol(HttpProtocolError::Http2Protocol {
+                reason_code: Some(1),
+                message: "protocol error".to_owned(),
+            }),
+            AioductError::HttpProtocol(HttpProtocolError::Http3StreamReset {
+                code: HttpProtocolError::H3_VERSION_FALLBACK,
+                message: "fallback".to_owned(),
+            }),
+            AioductError::HttpProtocol(HttpProtocolError::Http3Connection {
+                origin: PeerOrigin::Remote,
+                code: Some(HttpProtocolError::H3_VERSION_FALLBACK),
+                message: "fallback".to_owned(),
+            }),
+            AioductError::HttpProtocol(HttpProtocolError::Http3Connection {
+                origin: PeerOrigin::Local,
+                code: Some(0x105), // H3_FRAME_UNEXPECTED
+                message: "unexpected frame".to_owned(),
+            }),
+            AioductError::HttpProtocol(HttpProtocolError::Http3Connection {
+                origin: PeerOrigin::Local,
+                code: None,
+                message: "closing locally".to_owned(),
+            }),
+            AioductError::HttpProtocol(HttpProtocolError::Http3Stream {
+                message: "malformed".to_owned(),
+            }),
+            AioductError::HttpProtocol(HttpProtocolError::QuicConnect {
+                kind: QuicConnectErrorKind::InvalidRemoteAddress,
+                message: "port 0".to_owned(),
+            }),
+            AioductError::HttpProtocol(HttpProtocolError::QuicTransport {
+                origin: PeerOrigin::Local,
+                error_code: 0x100 + 42,
+                frame_type: None,
+                reason: "bad cert".to_owned(),
+            }),
+            AioductError::HttpProtocol(HttpProtocolError::QuicClosed {
+                kind: QuicCloseKind::VersionMismatch,
+                message: "version".to_owned(),
+            }),
+            AioductError::HttpProtocol(HttpProtocolError::QuicDriver {
+                kind: QuicDriverErrorKind::Io {
+                    kind: ErrorKind::PermissionDenied,
+                    os_code: None,
+                },
+                endpoint_lost: true,
+                message: "permission denied".to_owned(),
+            }),
+            AioductError::HttpProtocol(HttpProtocolError::QuicDriver {
+                kind: QuicDriverErrorKind::Protocol,
+                endpoint_lost: true,
+                message: "wrapped rustls".to_owned(),
+            }),
+            AioductError::HttpProtocol(HttpProtocolError::Protocol {
+                version: None,
+                message: "unexpected".to_owned(),
+            }),
+        ] {
+            assert!(
+                !is_retryable_error(&non_retryable),
+                "expected non-retryable: {non_retryable:?}"
+            );
         }
     }
 }

@@ -36,10 +36,12 @@ impl Observer for Arc<RecoveredPostEvents> {
 impl ConnectionObservation for Arc<RecoveredPostEvents> {
     fn on_connection(&self, event: &ConnectionObservationEvent<'_>) {
         if let ConnectionObservationEvent::Closed { error, .. } = event {
-            let code = error.and_then(|error| match error.root_cause().downcast_ref() {
-                Some(h3::error::ConnectionError::Remote(
-                    h3::quic::ConnectionErrorIncoming::ApplicationClose { error_code },
-                )) => Some(*error_code),
+            let code = error.and_then(|error| match error.http_protocol() {
+                Some(crate::HttpProtocolError::Http3Connection {
+                    origin: crate::PeerOrigin::Remote,
+                    code: Some(error_code),
+                    ..
+                }) => Some(*error_code),
                 _ => None,
             });
             self.closes.lock().unwrap().push(code);
@@ -243,21 +245,19 @@ async fn shutdown_during_partial_headers(shutdown: Shutdown) {
             if shutdown == Shutdown::IdleTimeout {
                 assert!(
                     matches!(
-                        error.root_cause().downcast_ref(),
-                        Some(h3::error::ConnectionError::Timeout)
-                    ) || matches!(
-                        // A late packet can elicit a stateless reset after the peer
-                        // discarded its idle connection (RFC 9000 §§10.1, 10.3).
-                        error.root_cause().downcast_ref(),
-                        Some(quinn::ConnectionError::Reset)
+                        error.http_protocol(),
+                        Some(crate::HttpProtocolError::Timeout {
+                            version: Some(crate::HttpProtocolVersion::Http3),
+                            ..
+                        }) | Some(crate::HttpProtocolError::QuicClosed {
+                            kind: crate::QuicCloseKind::Reset,
+                            ..
+                        })
                     ),
                     "{error:?}"
                 );
             } else {
-                peer_close::assert_application_close(
-                    error.root_cause().downcast_ref().unwrap(),
-                    code,
-                );
+                peer_close::assert_application_close(error.http_protocol().unwrap(), code);
             }
             assert_eq!(
                 is_endpoint_failure(error.inner().unwrap_or(&error)),

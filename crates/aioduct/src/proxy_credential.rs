@@ -5,6 +5,31 @@ use http::header::HeaderValue;
 
 use crate::error::AioductError;
 
+/// Validate HTTP Basic authentication credentials per RFC 7617 Section 2,
+/// returning a static diagnostic on failure without echoing credential bytes.
+pub(crate) fn validate_basic_credentials_message(
+    username: &str,
+    password: &str,
+) -> Result<(), &'static str> {
+    //= references/rfc/rfc7617.txt#section-2
+    //# Furthermore, a user-id containing a colon character is invalid, as
+    //# the first colon in a user-pass string separates user-id and password
+    //# from one another; text after the first colon is part of the password.
+    //# User-ids containing colons cannot be encoded in user-pass strings.
+    if username.contains(':') {
+        return Err("HTTP Basic user-id must not contain ':'");
+    }
+    //= references/rfc/rfc7617.txt#section-2
+    //# The user-id and password MUST NOT contain any control characters (see
+    //# "CTL" in Appendix B.1 of [RFC5234]).
+    if username.bytes().any(|byte| byte.is_ascii_control())
+        || password.bytes().any(|byte| byte.is_ascii_control())
+    {
+        return Err("HTTP Basic credentials must not contain control characters");
+    }
+    Ok(())
+}
+
 /// Validate HTTP Basic authentication credentials per RFC 7617 Section 2.
 ///
 /// Rejects colons in `username` and any RFC 5234 CTL octet (`0x00..=0x1F` or
@@ -13,27 +38,8 @@ pub(crate) fn validate_basic_credentials(
     username: &str,
     password: &str,
 ) -> Result<(), AioductError> {
-    //= references/rfc/rfc7617.txt#section-2
-    //# Furthermore, a user-id containing a colon character is invalid, as
-    //# the first colon in a user-pass string separates user-id and password
-    //# from one another; text after the first colon is part of the password.
-    //# User-ids containing colons cannot be encoded in user-pass strings.
-    if username.contains(':') {
-        return Err(AioductError::InvalidHeader(
-            "HTTP Basic user-id must not contain ':'".into(),
-        ));
-    }
-    //= references/rfc/rfc7617.txt#section-2
-    //# The user-id and password MUST NOT contain any control characters (see
-    //# "CTL" in Appendix B.1 of [RFC5234]).
-    if username.bytes().any(|byte| byte.is_ascii_control())
-        || password.bytes().any(|byte| byte.is_ascii_control())
-    {
-        return Err(AioductError::InvalidHeader(
-            "HTTP Basic credentials must not contain control characters".into(),
-        ));
-    }
-    Ok(())
+    validate_basic_credentials_message(username, password)
+        .map_err(|message| AioductError::InvalidHeader(message.into()))
 }
 
 /// Encode HTTP Basic authentication credentials as `"Basic <base64>"` using

@@ -298,7 +298,7 @@ impl SelectedBodyFailure {
     fn assert_error(self, error: &aioduct::AioductError) {
         let error = error.inner().unwrap_or(error);
         match self {
-            Self::Truncated => assert!(matches!(error, aioduct::AioductError::Hyper(_))),
+            Self::Truncated => assert!(matches!(error, aioduct::AioductError::HttpProtocol(_))),
             Self::ReadTimeout => assert!(matches!(error, aioduct::AioductError::ReadTimeout)),
             Self::ProcessingTimeout => assert!(matches!(error, aioduct::AioductError::Timeout)),
             #[cfg(feature = "gzip")]

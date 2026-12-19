@@ -4,6 +4,11 @@ use std::{error::Error, io, sync::Arc};
 
 use http::Uri;
 
+pub use crate::http_protocol_error::{
+    Http2Initiator, HttpProtocolError, HttpProtocolVersion, PeerOrigin, QuicCloseKind,
+    QuicConnectErrorKind, QuicDriverErrorKind,
+};
+
 #[cfg(feature = "http3")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum UnsupportedCapability {
@@ -42,9 +47,9 @@ pub enum AioductError {
     #[error("HTTP error: {0}")]
     Http(#[from] http::Error),
 
-    /// An error from hyper's HTTP transport layer.
-    #[error("hyper error: {0}")]
-    Hyper(#[source] hyper::Error),
+    /// A structured HTTP/1.x, HTTP/2, HTTP/3, or QUIC protocol error.
+    #[error(transparent)]
+    HttpProtocol(#[from] HttpProtocolError),
 
     /// An I/O error (connection refused, broken pipe, etc.).
     #[error("I/O error: {0}")]
@@ -202,6 +207,10 @@ pub enum AioductError {
     #[error(transparent)]
     Dns(#[from] crate::dns::DnsError),
 
+    /// A proxy configuration, HTTP `CONNECT`, or SOCKS4/SOCKS5 failure.
+    #[error(transparent)]
+    Proxy(#[from] crate::proxy::ProxyError),
+
     /// An HTTP Message Signatures error.
     #[error(transparent)]
     MessageSignature(#[from] crate::message_signatures::MessageSignatureError),
@@ -226,16 +235,6 @@ pub enum AioductError {
         #[source]
         source: BoxError,
     },
-}
-
-impl From<hyper::Error> for AioductError {
-    fn from(error: hyper::Error) -> Self {
-        #[cfg(all(feature = "rustls", not(target_arch = "wasm32")))]
-        if let Some(rustls_err) = hyper_rustls_payload(&error) {
-            return Self::Tls(crate::tls::TlsError::from_rustls_error(rustls_err));
-        }
-        Self::Hyper(error)
-    }
 }
 
 impl From<std::io::Error> for AioductError {
@@ -431,6 +430,15 @@ impl AioductError {
         self.context_source()
     }
 
+    /// Recursively peels all nested [`AioductError::Context`] wrappers.
+    pub(crate) fn unwrap_context(&self) -> &AioductError {
+        let mut current = self;
+        while let Some(inner) = current.context_source() {
+            current = inner;
+        }
+        current
+    }
+
     /// Returns the request URL attached to this error, if known.
     ///
     /// Send-phase failures carry the URL that was requested.
@@ -459,6 +467,7 @@ impl AioductError {
         match self {
             AioductError::Io(_) | AioductError::ConnectTimeout => true,
             AioductError::Tls(tls) => tls.is_connection_failure(),
+            AioductError::Proxy(proxy) => proxy.is_connection_failure(),
             AioductError::Context { source, .. } => {
                 source
                     .downcast_ref::<AioductError>()
@@ -467,19 +476,7 @@ impl AioductError {
                         .downcast_ref::<std::io::Error>()
                         .is_some_and(is_connect_io_error)
             }
-            AioductError::Hyper(e) => {
-                // A hyper error is a "connect" failure when it wraps an I/O
-                // error that indicates the connection was refused, reset, or
-                // otherwise could not be established.
-                let mut source = std::error::Error::source(e);
-                while let Some(err) = source {
-                    if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
-                        return is_connect_io_error(io_err);
-                    }
-                    source = err.source();
-                }
-                false
-            }
+            AioductError::HttpProtocol(protocol) => protocol.is_connect(),
             _ => false,
         }
     }
@@ -499,6 +496,8 @@ impl AioductError {
             ))]
             AioductError::Dns(error) => error.is_timeout(),
             AioductError::Tls(tls) => tls.is_timeout(),
+            AioductError::Proxy(proxy) => proxy.is_timeout(),
+            AioductError::HttpProtocol(protocol) => protocol.is_timeout(),
             AioductError::Timeout
             | AioductError::ConnectTimeout
             | AioductError::ReadTimeout
@@ -584,17 +583,7 @@ impl AioductError {
             }
             AioductError::Other(source) => is_dns_source(source.as_ref()),
             AioductError::Io(e) => is_dns_io_error(e),
-            AioductError::Hyper(e) => {
-                // Walk the Hyper source chain for I/O DNS errors
-                let mut source = std::error::Error::source(e);
-                while let Some(err) = source {
-                    if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
-                        return is_dns_io_error(io_err);
-                    }
-                    source = err.source();
-                }
-                false
-            }
+            AioductError::HttpProtocol(protocol) => protocol.is_dns(),
             AioductError::InvalidUrl(msg) => {
                 msg.contains("no DNS resolver") || msg.contains("cannot resolve")
             }
@@ -608,7 +597,6 @@ impl AioductError {
     /// (GOAWAY, canceled requests). Useful for distinguishing "stale pool
     /// connection" errors from genuine server-side failures.
     pub fn is_closed(&self) -> bool {
-        use std::error::Error as _;
         match self {
             AioductError::Context { source, .. } => {
                 source
@@ -618,15 +606,7 @@ impl AioductError {
                         .downcast_ref::<std::io::Error>()
                         .is_some_and(is_closed_io_error)
             }
-            AioductError::Hyper(e) => {
-                if e.is_canceled() || e.is_closed() || e.is_incomplete_message() {
-                    return true;
-                }
-                if let Some(io_err) = e.source().and_then(|s| s.downcast_ref::<std::io::Error>()) {
-                    return is_closed_io_error(io_err);
-                }
-                false
-            }
+            AioductError::HttpProtocol(protocol) => protocol.is_closed(),
             AioductError::Io(e) => is_closed_io_error(e),
             _ => false,
         }
@@ -719,6 +699,32 @@ impl AioductError {
     /// Returns `true` if this is a TLS failure.
     pub fn is_tls(&self) -> bool {
         self.tls().is_some()
+    }
+
+    /// Returns the proxy detail payload, if this is a proxy failure.
+    pub fn proxy(&self) -> Option<&crate::proxy::ProxyError> {
+        match self {
+            AioductError::Proxy(error) => Some(error),
+            _ => self.context_source().and_then(AioductError::proxy),
+        }
+    }
+
+    /// Returns `true` if this is a proxy failure.
+    pub fn is_proxy(&self) -> bool {
+        self.proxy().is_some()
+    }
+
+    /// Returns the structured HTTP/QUIC protocol error payload, if this is a protocol failure.
+    pub fn http_protocol(&self) -> Option<&HttpProtocolError> {
+        match self {
+            AioductError::HttpProtocol(error) => Some(error),
+            _ => self.context_source().and_then(AioductError::http_protocol),
+        }
+    }
+
+    /// Returns `true` if this is an HTTP/1.x, HTTP/2, HTTP/3, or QUIC protocol failure.
+    pub fn is_http_protocol(&self) -> bool {
+        self.http_protocol().is_some()
     }
 
     /// Returns the configured decoded-size cap if decompression exceeded
@@ -875,7 +881,7 @@ pub(crate) fn io_error_payload<E: Error + 'static>(error: &io::Error) -> Option<
 }
 
 #[cfg(all(feature = "rustls", not(target_arch = "wasm32")))]
-fn hyper_rustls_payload(error: &hyper::Error) -> Option<&rustls::Error> {
+pub(crate) fn hyper_rustls_payload(error: &hyper::Error) -> Option<&rustls::Error> {
     // Never classify user-originating upload body or service errors as TLS
     // transport failures; otherwise callers such as HTTP/2 connection eviction
     // could tear down a healthy connection over a request-body error.
@@ -919,6 +925,23 @@ fn hyper_rustls_payload(error: &hyper::Error) -> Option<&rustls::Error> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn classify_proxy_handshake_io_error(
+    protocol: crate::proxy::ProxyProtocol,
+    error: std::io::Error,
+) -> AioductError {
+    #[cfg(feature = "rustls")]
+    if let Some(rustls_err) = io_error_payload::<rustls::Error>(&error) {
+        return AioductError::Tls(crate::tls::TlsError::from_rustls_error(rustls_err));
+    }
+    AioductError::Proxy(crate::proxy::ProxyError::Io {
+        protocol,
+        kind: error.kind(),
+        os_code: error.raw_os_error(),
+        message: error.to_string(),
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn is_retryable_endpoint_io(error: &std::io::Error) -> bool {
     #[cfg(feature = "rustls")]
     if io_error_contains::<rustls::Error>(error) {
@@ -944,9 +967,9 @@ pub(crate) fn is_retryable_endpoint_io_kind(kind: std::io::ErrorKind) -> bool {
     )
 }
 
-fn is_connect_io_error(error: &std::io::Error) -> bool {
+pub(crate) fn is_connect_io_kind(kind: std::io::ErrorKind) -> bool {
     matches!(
-        error.kind(),
+        kind,
         std::io::ErrorKind::ConnectionRefused
             | std::io::ErrorKind::ConnectionReset
             | std::io::ErrorKind::ConnectionAborted
@@ -956,13 +979,21 @@ fn is_connect_io_error(error: &std::io::Error) -> bool {
     )
 }
 
-fn is_closed_io_error(error: &std::io::Error) -> bool {
+fn is_connect_io_error(error: &std::io::Error) -> bool {
+    is_connect_io_kind(error.kind())
+}
+
+pub(crate) fn is_closed_io_kind(kind: std::io::ErrorKind) -> bool {
     matches!(
-        error.kind(),
+        kind,
         std::io::ErrorKind::ConnectionReset
             | std::io::ErrorKind::BrokenPipe
             | std::io::ErrorKind::ConnectionAborted
     )
+}
+
+fn is_closed_io_error(error: &std::io::Error) -> bool {
+    is_closed_io_kind(error.kind())
 }
 
 fn is_dns_source(source: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
@@ -971,13 +1002,16 @@ fn is_dns_source(source: &(dyn std::error::Error + Send + Sync + 'static)) -> bo
         .is_some_and(is_dns_io_error)
 }
 
-fn is_dns_io_error(error: &std::io::Error) -> bool {
-    let msg = error.to_string();
+pub(crate) fn is_dns_message(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
     lower.contains("dns")
         || lower.contains("resolve")
         || msg.contains("Name or service not known")
         || msg.contains("nodename nor servname")
+}
+
+fn is_dns_io_error(error: &std::io::Error) -> bool {
+    is_dns_message(&error.to_string())
 }
 
 fn redact_url(uri: &Uri) -> String {
@@ -1199,7 +1233,7 @@ mod tests {
             "expected transport rustls alert -> TlsError::PeerAlert(42), got {err:?}"
         );
 
-        // 2. User request-body error wrapping rustls::Error must stay AioductError::Hyper.
+        // 2. User request-body error wrapping rustls::Error must stay RequestBody (not Tls).
         struct PendingReadOkWriteIo;
 
         impl hyper::rt::Read for PendingReadOkWriteIo {
@@ -1254,8 +1288,11 @@ mod tests {
         assert!(hyper_err.is_user());
         let err = AioductError::from(hyper_err);
         assert!(
-            matches!(err, AioductError::Hyper(_)),
-            "user body error wrapping rustls::Error must remain AioductError::Hyper, got {err:?}"
+            matches!(
+                err.http_protocol(),
+                Some(HttpProtocolError::RequestBody { .. })
+            ),
+            "user body error wrapping rustls::Error must map to HttpProtocolError::RequestBody, got {err:?}"
         );
         assert!(!err.is_tls());
     }
@@ -1672,10 +1709,11 @@ mod tests {
             "expected canceled/closed/incomplete, got: {hyper_err:?}"
         );
 
-        let err = AioductError::Hyper(hyper_err);
+        let err = AioductError::from(hyper_err);
+        assert!(err.is_http_protocol());
         assert!(
             err.is_closed(),
-            "AioductError::Hyper with canceled/closed should return true from is_closed()"
+            "AioductError::HttpProtocol with canceled/closed should return true from is_closed()"
         );
     }
 
@@ -1712,7 +1750,7 @@ mod tests {
                 && !hyper_err.is_closed()
                 && !hyper_err.is_incomplete_message()
             {
-                let err = AioductError::Hyper(hyper_err);
+                let err = AioductError::from(hyper_err);
                 // Check that the io source path returns false for non-matching io errors
                 assert!(
                     !err.is_closed(),
@@ -1874,10 +1912,20 @@ mod tests {
         let result = sender.send_request(req).await;
         match result {
             Err(hyper_err) => {
-                let err = AioductError::Hyper(hyper_err);
+                let err = AioductError::from(hyper_err);
+                assert!(
+                    matches!(
+                        err.http_protocol(),
+                        Some(HttpProtocolError::Io {
+                            kind: io::ErrorKind::ConnectionRefused,
+                            ..
+                        })
+                    ),
+                    "expected HttpProtocolError::Io(ConnectionRefused), got {err:?}"
+                );
                 assert!(
                     err.is_connect(),
-                    "AioductError::Hyper wrapping a connection error should return true from is_connect()"
+                    "AioductError::HttpProtocol wrapping a connection error should return true from is_connect()"
                 );
             }
             Ok(_) => panic!("expected send_request to fail on failing IO"),
@@ -2064,5 +2112,316 @@ mod tests {
             missing.url().map(ToString::to_string).as_deref(),
             Some("http://example.com/file")
         );
+    }
+
+    #[test]
+    fn proxy_and_http_protocol_accessors_and_classifiers_unwrap_context() {
+        let url: Uri = "https://example.com/api".parse().unwrap();
+
+        let proxy_timeout = AioductError::Proxy(crate::proxy::ProxyError::Io {
+            protocol: crate::proxy::ProxyProtocol::Http,
+            kind: std::io::ErrorKind::TimedOut,
+            os_code: None,
+            message: "connect timed out".to_owned(),
+        });
+        let wrapped_proxy = with_url(proxy_timeout, url.clone());
+        assert!(wrapped_proxy.is_proxy());
+        assert!(wrapped_proxy.proxy().is_some());
+        assert!(wrapped_proxy.is_connect());
+        assert!(wrapped_proxy.is_timeout());
+
+        let proxy_config = AioductError::Proxy(crate::proxy::ProxyError::EmptyChain);
+        assert!(proxy_config.is_proxy());
+        assert!(!proxy_config.is_connect());
+        assert!(!proxy_config.is_timeout());
+
+        let h3_timeout = AioductError::HttpProtocol(HttpProtocolError::Timeout {
+            version: Some(HttpProtocolVersion::Http3),
+            message: "idle timeout".to_owned(),
+        });
+        let wrapped_proto = with_url(h3_timeout, url.clone());
+        assert!(wrapped_proto.is_http_protocol());
+        assert!(wrapped_proto.http_protocol().is_some());
+        assert!(wrapped_proto.is_timeout());
+        assert!(!wrapped_proto.is_connect());
+
+        let h2_goaway = AioductError::HttpProtocol(HttpProtocolError::Http2GoAway {
+            initiator: Http2Initiator::Remote,
+            reason_code: Some(0),
+            message: "draining".to_owned(),
+        });
+        assert!(with_url(h2_goaway, url.clone()).is_closed());
+
+        let dispatch_gone = AioductError::HttpProtocol(HttpProtocolError::DispatchGone {
+            message: "dispatch task is gone".to_owned(),
+        });
+        assert!(!dispatch_gone.is_closed());
+        assert!(
+            dispatch_gone
+                .http_protocol()
+                .is_some_and(|p| p.is_h2_disconnect(true))
+        );
+        assert!(
+            !dispatch_gone
+                .http_protocol()
+                .is_some_and(|p| p.is_h2_disconnect(false))
+        );
+
+        let dns_proto = AioductError::HttpProtocol(HttpProtocolError::Io {
+            kind: std::io::ErrorKind::Other,
+            os_code: None,
+            message: "failed to resolve host".to_owned(),
+        });
+        assert!(with_url(dns_proto, url).is_dns());
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn from_hyper_error_user_body_passes_through_upload_local_and_isolates_transport_errors()
+    {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        struct PendingReadOkWriteIo;
+
+        impl hyper::rt::Read for PendingReadOkWriteIo {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: hyper::rt::ReadBufCursor<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Pending
+            }
+        }
+
+        impl hyper::rt::Write for PendingReadOkWriteIo {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        async fn send_body_error(body_err: AioductError) -> AioductError {
+            let (mut sender, conn) = hyper::client::conn::http1::handshake(PendingReadOkWriteIo)
+                .await
+                .expect("handshake");
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            let body = http_body_util::StreamBody::new(futures_util::stream::once(async move {
+                Err::<http_body::Frame<bytes::Bytes>, AioductError>(body_err)
+            }));
+            let req = http::Request::builder()
+                .method(http::Method::POST)
+                .uri("http://example.com/")
+                .body(body)
+                .expect("request");
+            AioductError::from(sender.send_request(req).await.expect_err("body error"))
+        }
+
+        // Upload-local errors pass through directly.
+        assert!(matches!(
+            send_body_error(AioductError::WriteTimeout).await,
+            AioductError::WriteTimeout
+        ));
+        assert!(matches!(
+            send_body_error(AioductError::InvalidHeader("bad cl".to_owned())).await,
+            AioductError::InvalidHeader(ref m) if m == "bad cl"
+        ));
+        assert!(matches!(
+            send_body_error(AioductError::Unsupported("trailers".to_owned())).await,
+            AioductError::Unsupported(ref m) if m == "trailers"
+        ));
+
+        // Upstream transport errors yielded by a forwarding body MUST stay isolated
+        // as RequestBody so they cannot trigger stale-connection eviction or H2 replay.
+        let reset_body = send_body_error(AioductError::Io(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "upstream reset",
+        )))
+        .await;
+        assert!(
+            matches!(
+                reset_body.http_protocol(),
+                Some(HttpProtocolError::RequestBody { .. })
+            ),
+            "expected RequestBody isolation for Io(ConnectionReset), got {reset_body:?}"
+        );
+        assert!(!reset_body.is_closed());
+
+        let refused_body =
+            send_body_error(AioductError::HttpProtocol(HttpProtocolError::Http2Reset {
+                initiator: Http2Initiator::Remote,
+                reason_code: Some(HttpProtocolError::H2_REFUSED_STREAM),
+                message: "upstream refused".to_owned(),
+            }))
+            .await;
+        assert!(
+            matches!(
+                refused_body.http_protocol(),
+                Some(HttpProtocolError::RequestBody { .. })
+            ),
+            "expected RequestBody isolation for upstream H2 REFUSED_STREAM, got {refused_body:?}"
+        );
+        assert!(
+            !refused_body
+                .http_protocol()
+                .is_some_and(HttpProtocolError::is_remote_h2_refused_stream)
+        );
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn from_hyper_error_canceled_with_unexpected_eof_remains_closed_and_stale() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        struct UnexpectedEofReadIo;
+
+        impl hyper::rt::Read for UnexpectedEofReadIo {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: hyper::rt::ReadBufCursor<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "idle eof",
+                )))
+            }
+        }
+
+        impl hyper::rt::Write for UnexpectedEofReadIo {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(UnexpectedEofReadIo)
+            .await
+            .expect("handshake");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        tokio::task::yield_now().await;
+        let req = http::Request::builder()
+            .uri("http://example.com/")
+            .body(http_body_util::Empty::<bytes::Bytes>::new())
+            .expect("request");
+        let hyper_err = sender
+            .send_request(req)
+            .await
+            .expect_err("idle UnexpectedEof must fail queued request");
+        assert!(
+            hyper_err.is_canceled() || hyper_err.is_closed(),
+            "expected canceled/closed hyper error, got {hyper_err:?}"
+        );
+        let err = AioductError::from(hyper_err);
+        assert!(
+            err.is_closed(),
+            "canceled/closed hyper error wrapping UnexpectedEof must report is_closed(): {err:?}"
+        );
+        assert!(
+            crate::client::HttpEngineCore::<crate::body::BoxBodySend>::is_stale_connection_error_pub(
+                &err
+            ),
+            "canceled/closed hyper error wrapping UnexpectedEof must remain stale-retryable: {err:?}"
+        );
+    }
+
+    #[cfg(all(feature = "rustls", not(target_arch = "wasm32")))]
+    #[test]
+    fn classify_proxy_handshake_io_error_routes_wrapped_rustls_to_tls() {
+        use std::io;
+        use std::sync::Arc;
+
+        let plain = classify_proxy_handshake_io_error(
+            crate::proxy::ProxyProtocol::Https,
+            io::Error::new(io::ErrorKind::ConnectionReset, "proxy tcp reset"),
+        );
+        assert_eq!(
+            plain.proxy(),
+            Some(&crate::proxy::ProxyError::Io {
+                protocol: crate::proxy::ProxyProtocol::Https,
+                kind: io::ErrorKind::ConnectionReset,
+                os_code: None,
+                message: "proxy tcp reset".to_owned(),
+            })
+        );
+        assert!(!plain.is_tls());
+
+        for wrapped in [
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                rustls::Error::AlertReceived(rustls::AlertDescription::BadCertificate),
+            ),
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                Box::new(rustls::Error::AlertReceived(
+                    rustls::AlertDescription::BadCertificate,
+                )),
+            ),
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                Arc::new(rustls::Error::AlertReceived(
+                    rustls::AlertDescription::BadCertificate,
+                )),
+            ),
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                io::Error::other(rustls::Error::AlertReceived(
+                    rustls::AlertDescription::BadCertificate,
+                )),
+            ),
+        ] {
+            let err =
+                classify_proxy_handshake_io_error(crate::proxy::ProxyProtocol::Https, wrapped);
+            assert!(
+                matches!(
+                    err.tls(),
+                    Some(crate::tls::TlsError::PeerAlert {
+                        alert_id: Some(42),
+                        ..
+                    })
+                ),
+                "expected wrapped rustls error to route to TlsError::PeerAlert(42), got {err:?}"
+            );
+            assert!(!err.is_proxy());
+        }
     }
 }

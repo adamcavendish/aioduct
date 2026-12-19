@@ -155,6 +155,9 @@ fn exit_code_for_error(e: &aioduct::AioductError) -> ExitCode {
     }
     match current {
         aioduct::AioductError::Io(_) => ExitCode::from(7),
+        aioduct::AioductError::HttpProtocol(protocol) if protocol.is_connect() => ExitCode::from(7),
+        aioduct::AioductError::Proxy(proxy) if proxy.is_config() => ExitCode::from(3),
+        aioduct::AioductError::Proxy(proxy) if proxy.is_connection_failure() => ExitCode::from(7),
         aioduct::AioductError::InvalidUrl(_) => ExitCode::from(3),
         _ => ExitCode::from(1),
     }
@@ -215,6 +218,55 @@ mod tests {
                 aioduct::AioductError::InvalidUrl("bad".to_owned()),
             )),
             std::process::ExitCode::from(3)
+        );
+        assert_eq!(
+            exit_code_for_error(&wrap_url(
+                &url,
+                aioduct::AioductError::Proxy(aioduct::ProxyError::EmptyChain),
+            )),
+            std::process::ExitCode::from(3)
+        );
+        assert_eq!(
+            exit_code_for_error(&wrap_url(
+                &url,
+                aioduct::AioductError::Proxy(aioduct::ProxyError::ConnectRejected {
+                    status: http::StatusCode::PROXY_AUTHENTICATION_REQUIRED,
+                    proxy_authenticate: Vec::new(),
+                }),
+            )),
+            std::process::ExitCode::from(7)
+        );
+        assert_eq!(
+            exit_code_for_error(&wrap_url(
+                &url,
+                aioduct::AioductError::Proxy(aioduct::ProxyError::Io {
+                    protocol: aioduct::ProxyProtocol::Socks5,
+                    kind: std::io::ErrorKind::TimedOut,
+                    os_code: None,
+                    message: "timed out".to_owned(),
+                }),
+            )),
+            std::process::ExitCode::from(28)
+        );
+        assert_eq!(
+            exit_code_for_error(&wrap_url(
+                &url,
+                aioduct::AioductError::HttpProtocol(aioduct::HttpProtocolError::Timeout {
+                    version: Some(aioduct::HttpProtocolVersion::Http3),
+                    message: "idle timeout".to_owned(),
+                }),
+            )),
+            std::process::ExitCode::from(28)
+        );
+        assert_eq!(
+            exit_code_for_error(&wrap_url(
+                &url,
+                aioduct::AioductError::HttpProtocol(aioduct::HttpProtocolError::QuicConnect {
+                    kind: aioduct::QuicConnectErrorKind::InvalidRemoteAddress,
+                    message: "bad addr".to_owned(),
+                }),
+            )),
+            std::process::ExitCode::from(7)
         );
     }
 }

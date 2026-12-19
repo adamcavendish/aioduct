@@ -578,18 +578,22 @@ let resp = client.get("http://example.com")?.send().await?;
 
 Every fallible API returns `AioductError`. Structured domain detail payloads
 such as `TlsError` (TLS handshakes, verification, alerts, ALPN, config, and
-strict PEM parsing), `MessageSignatureError` (RFC 9421), and `DnsError` (DNS
-resolution, wire, framing, TLS/DoT, and DoH failures on native targets with the
-`dns` feature) are reachable through `AioductError::tls()`,
+strict PEM parsing), `ProxyError` (proxy configuration, HTTP `CONNECT`, and
+SOCKS4/SOCKS5 handshakes), `HttpProtocolError` (HTTP/1.1, HTTP/2, HTTP/3, and
+QUIC protocol/transport failures), `MessageSignatureError` (RFC 9421), and
+`DnsError` (DNS resolution, wire, framing, TLS/DoT, and DoH failures on native
+targets with the `dns` feature) are reachable through `AioductError::tls()`,
+`AioductError::proxy()`, `AioductError::http_protocol()`,
 `AioductError::message_signature()`, and `AioductError::dns()`. Send-phase
 failures are wrapped in `AioductError::Context`, which carries the redacted
 request URL and, when known, the remote address. `AioductError::url()` reads the
 URL and `inner()` returns the wrapped failure when you need to match its
 variant; classifiers such as `is_timeout()`, `is_connect()`, `is_tls()`,
-`is_dns()`, `is_status()`, and `status()` see through the context. `source()`
-supports standard error-chain traversal, and `root_cause()` returns the deepest
-source. Display output includes hidden nested causes for catch-all errors when
-the outer message would otherwise omit the useful detail.
+`is_proxy()`, `is_http_protocol()`, `is_dns()`, `is_status()`, and `status()`
+see through the context. `source()` supports standard error-chain traversal,
+and `root_cause()` returns the deepest source. Display output includes hidden
+nested causes for catch-all errors when the outer message would otherwise omit
+the useful detail.
 
 Timeout helpers distinguish the configured phases:
 
@@ -948,9 +952,10 @@ use aioduct::AioductError;
 
 // AioductError variants:
 // AioductError::Http(_)         — http crate errors
-// AioductError::Hyper(_)        — hyper protocol errors
+// AioductError::HttpProtocol(_) — structured HTTP/1.x, HTTP/2, HTTP/3, and QUIC protocol errors (`HttpProtocolError`)
 // AioductError::Io(_)           — I/O errors
 // AioductError::Tls(_)          — structured TLS handshake, verification, alert, ALPN, config, and PEM detail (`TlsError`)
+// AioductError::Proxy(_)        — structured proxy configuration, HTTP CONNECT, and SOCKS4/SOCKS5 detail (`ProxyError`)
 // AioductError::Dns(_)          — structured DNS resolution, wire, and transport detail (`dns` feature on native targets)
 // AioductError::ZeroLimit { field } — a builder option requiring a positive value was set to zero
 // AioductError::IncompatibleAddressFamily — local bind address conflicts with the address family for load balancing
@@ -983,8 +988,10 @@ use aioduct::AioductError;
 | `is_closed()`   | Returns `true` if the error is a closed connection |
 | `is_timeout()`  | Returns `true` if the error is a timeout          |
 | `is_write_timeout()` | Returns `true` if the error is an upload timeout |
-| `is_connect()`  | Returns `true` if the error occurred during connect (including network TLS handshakes) |
+| `is_connect()`  | Returns `true` if the error occurred during connect (including network TLS, proxy, and QUIC handshakes) |
 | `is_tls()`      | Returns `true` if the error is a TLS failure |
+| `is_proxy()`    | Returns `true` if the error is a proxy failure |
+| `is_http_protocol()` | Returns `true` if the error is an HTTP/1.x, HTTP/2, HTTP/3, or QUIC protocol failure |
 | `is_dns()`      | Returns `true` if the error was caused by a DNS resolution failure |
 | `is_pool_limit()` | Returns `true` if the error is a pool limit (client-side backpressure) |
 | `decoded_size_limit()` | Returns the configured `max_decoded_size` cap when decompression exceeded it |
@@ -995,6 +1002,8 @@ use aioduct::AioductError;
 | `url()` | Returns the request URL attached to a send-phase failure |
 | `inner()` | Returns the wrapped failure behind the request context |
 | `tls()` | Returns the structured `TlsError` detail payload, if any |
+| `proxy()` | Returns the structured `ProxyError` detail payload, if any |
+| `http_protocol()` | Returns the structured `HttpProtocolError` detail payload, if any |
 | `dns()` | Returns the structured `DnsError` detail payload, if any (`dns` feature on native targets) |
 | `message_signature()` | Returns the RFC 9421 detail payload, if any |
 | `wasi_host()` | Returns the WASI HTTP host detail payload, if any |

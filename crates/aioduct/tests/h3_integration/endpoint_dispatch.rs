@@ -21,12 +21,12 @@ use aioduct_test_server::tls::tls_server_on_listener;
 use bytes::Bytes;
 use futures_util::future::join_all;
 use futures_util::{poll, stream};
-use h3::error::{Code, ConnectionError as H3ConnectionError};
+use h3::error::Code;
 use http::header::{ALT_SVC, HOST, LOCATION};
 use http::{Request, Response, StatusCode, Version};
 use http_body::Frame;
 use http_body_util::{BodyExt, Full, StreamBody};
-use quinn::{ConnectionError, TransportConfig};
+use quinn::TransportConfig;
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::Notify;
 use tokio::task::yield_now;
@@ -302,8 +302,14 @@ async fn tokio_managed_h3_certificate_failure_does_not_retry_over_tcp() {
     let error = client.get(&url).unwrap().send().await.unwrap_err();
     assert_eq!(error.remote_addr(), Some(addr));
     assert!(
-        matches!(error.root_cause().downcast_ref::<ConnectionError>(),
-        Some(ConnectionError::TransportError(error)) if (0x100..0x200).contains(&u64::from(error.code))),
+        matches!(
+            error.http_protocol(),
+            Some(aioduct::HttpProtocolError::QuicTransport {
+                origin: aioduct::PeerOrigin::Local,
+                error_code,
+                ..
+            }) if (0x100..0x200).contains(error_code)
+        ),
         "{error:?}"
     );
     assert_eq!((tcp.requests(), quic.requests()), (1, 0));
@@ -538,10 +544,14 @@ async fn tokio_managed_h3_setup_timeout_before_control_stream_falls_back_once() 
             .await
             .unwrap_err();
         assert_eq!(error.remote_addr(), Some(addr), "{error:?}");
+        assert!(error.is_timeout(), "{error:?}");
         assert!(
             matches!(
-                error.root_cause().downcast_ref::<H3ConnectionError>(),
-                Some(H3ConnectionError::Timeout)
+                error.http_protocol(),
+                Some(aioduct::HttpProtocolError::Timeout {
+                    version: Some(aioduct::HttpProtocolVersion::Http3),
+                    ..
+                })
             ),
             "{error:?}"
         );

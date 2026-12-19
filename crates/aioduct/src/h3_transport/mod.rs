@@ -20,6 +20,7 @@ use crate::runtime::task_group::TaskGroup;
 mod admission;
 mod driver;
 mod endpoint;
+mod error;
 mod handshake;
 #[cfg(all(test, feature = "tokio"))]
 pub(crate) use endpoint::ClientEndpoint;
@@ -40,10 +41,9 @@ pub(crate) mod test_peer;
 #[cfg(all(test, feature = "tokio"))]
 pub(crate) use request::send_on_h3;
 pub(crate) use request::{
-    H3ReplayEvidence, allows_returned_request, connection_is_unusable, is_endpoint_failure,
-    replay_evidence, send_request,
+    H3ReplayEvidence, H3SendOutcome, connection_is_unusable, is_endpoint_failure, replay_evidence,
+    send_request, send_request_pooled,
 };
-pub(crate) use request_open::ReturnRequest;
 pub(crate) type H3SendRequest = h3::client::SendRequest<quinn_adapter::OpenStreams, bytes::Bytes>;
 
 pub(crate) struct H3Connection {
@@ -111,6 +111,7 @@ async fn connect_h3_with_group<R: RuntimePoll>(
     let admission = request_streams.admission().clone();
     let result = lifecycle::until_quinn_ends(&lifecycle.quinn, h3::client::new(h3_conn)).await;
     let (mut driver, send_request) = result
+        .map(|inner| inner.map_err(error::from_h3_connection_error))
         .unwrap_or_else(|outcome| {
             Err(lifecycle::setup_driver_cause(
                 outcome,
@@ -140,7 +141,12 @@ async fn connect_h3_with_group<R: RuntimePoll>(
             &quinn,
             poll_fn(|cx| {
                 use h3::ConnectionState as _;
-                admission.drive(|| (driver.poll_close(cx), driver.is_closing()))
+                admission.drive(|| {
+                    (
+                        driver.poll_close(cx).map(error::from_h3_connection_error),
+                        driver.is_closing(),
+                    )
+                })
             }),
         )
         .await
@@ -270,7 +276,7 @@ pub(crate) enum H3Acquisition {
 /// A managed alternative can fall back to TCP on connectivity failure.
 /// The race attaches the failed peer to its final handshake error.
 pub(crate) fn permits_tcp_fallback(error: &AioductError) -> bool {
-    let error = error.inner().unwrap_or(error);
+    let error = error.unwrap_context();
     matches!(
         error,
         AioductError::ConnectTimeout

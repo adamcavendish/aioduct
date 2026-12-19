@@ -2,6 +2,7 @@ mod chain;
 mod config;
 #[cfg(not(target_arch = "wasm32"))]
 mod dispatch_route;
+mod error;
 #[cfg(not(target_arch = "wasm32"))]
 mod establishment_plan;
 mod no_proxy;
@@ -9,6 +10,10 @@ mod settings;
 
 pub use chain::ProxyChain;
 pub use config::ProxyConfig;
+pub use error::{
+    ProxyConnectResponseKind, ProxyError, ProxyProtocol, Socks4ReplyCode, Socks5AuthFailure,
+    Socks5ReplyCode, SocksProtocolKind,
+};
 pub use no_proxy::NoProxy;
 pub use settings::{CustomProxy, ProxySettings};
 
@@ -66,11 +71,101 @@ pub(crate) mod fuzz_harness {
         protocol_hint: FuzzProxyProtocolHint,
         cached_h2c: Option<bool>,
     ) {
-        let _ = ProxyConfig::http(raw_proxy_url);
-        let _ = ProxyConfig::https(raw_proxy_url);
-        let _ = ProxyConfig::socks4(raw_proxy_url);
-        let _ = ProxyConfig::socks5(raw_proxy_url);
-        let _ = ProxyConfig::socks5h(raw_proxy_url);
+        // Probe secret redaction using a high-entropy canary substituted into
+        // candidate password positions so static error templates or schemes can
+        // never trigger false positives while every real leak is caught.
+        const FUZZ_SECRET_CANARY: &str = "aioduct_fuzz_secret_canary_9f8e7d6c";
+        if !raw_proxy_url
+            .to_ascii_lowercase()
+            .contains(FUZZ_SECRET_CANARY)
+        {
+            let mut probes = Vec::new();
+            // 1. Userinfo before `@` (probe both first and last `@` for multi-`@`
+            //    authorities such as `http://user@domain:pass@proxy:8080`).
+            let first_at = raw_proxy_url.find('@');
+            let last_at = raw_proxy_url.rfind('@');
+            for at_idx in [first_at, last_at.filter(|idx| Some(*idx) != first_at)]
+                .into_iter()
+                .flatten()
+            {
+                let prefix = &raw_proxy_url[..at_idx];
+                let rest = &raw_proxy_url[at_idx..];
+                if let Some((scheme, userinfo)) = prefix.split_once("://") {
+                    if scheme.contains(':') {
+                        // Malformed `user:p://secret@host` shape before `@`.
+                        probes.push(format!("{scheme}://{FUZZ_SECRET_CANARY}{rest}"));
+                        if let Some((user, _)) = prefix.split_once(':') {
+                            probes.push(format!("{user}:{FUZZ_SECRET_CANARY}{rest}"));
+                        }
+                    } else if let Some((user, _)) = userinfo.split_once(':') {
+                        probes.push(format!("{scheme}://{user}:{FUZZ_SECRET_CANARY}{rest}"));
+                    }
+                } else if let Some((user, _)) = prefix.split_once(':') {
+                    probes.push(format!("{user}:{FUZZ_SECRET_CANARY}{rest}"));
+                }
+            }
+            // 2. Missing-`@` shapes carrying `user:password` in port/scheme position.
+            if first_at.is_none() {
+                if let Some((scheme, rest)) = raw_proxy_url.split_once("://") {
+                    if let Some((user, _)) = rest.split_once(':') {
+                        probes.push(format!("{scheme}://{user}:{FUZZ_SECRET_CANARY}"));
+                    }
+                    if let Some((user, _)) = scheme.split_once(':') {
+                        probes.push(format!("{user}:{FUZZ_SECRET_CANARY}://{rest}"));
+                    }
+                } else if let Some((user, _)) = raw_proxy_url.split_once(':') {
+                    probes.push(format!("{user}:{FUZZ_SECRET_CANARY}"));
+                }
+            }
+
+            for probe in &probes {
+                for result in [
+                    ProxyConfig::http(probe),
+                    ProxyConfig::https(probe),
+                    ProxyConfig::socks4(probe),
+                    ProxyConfig::socks5(probe),
+                    ProxyConfig::socks5h(probe),
+                    ProxyConfig::try_detect_from_url(probe),
+                ] {
+                    match result {
+                        Ok(cfg) => {
+                            let dbg = format!("{cfg:?}");
+                            assert!(
+                                !dbg.contains(FUZZ_SECRET_CANARY),
+                                "ProxyConfig Debug leaked canary password: {dbg}"
+                            );
+                        }
+                        Err(err) => {
+                            let disp = err.to_string();
+                            let dbg = format!("{err:?}");
+                            assert!(
+                                !disp.contains(FUZZ_SECRET_CANARY)
+                                    && !dbg.contains(FUZZ_SECRET_CANARY),
+                                "ProxyError leaked canary password: display={disp:?} debug={dbg:?}"
+                            );
+                        }
+                    }
+                }
+                if let Err(env_err) = super::settings::env_proxy(
+                    |name| {
+                        if name == "HTTP_PROXY" {
+                            Ok(probe.clone())
+                        } else {
+                            Err(std::env::VarError::NotPresent)
+                        }
+                    },
+                    "HTTP_PROXY",
+                    "http_proxy",
+                ) {
+                    let disp = env_err.to_string();
+                    let dbg = format!("{env_err:?}");
+                    assert!(
+                        !disp.contains(FUZZ_SECRET_CANARY) && !dbg.contains(FUZZ_SECRET_CANARY),
+                        "InvalidEnvironmentVariable leaked canary password: display={disp:?} debug={dbg:?}"
+                    );
+                }
+            }
+        }
 
         let dest_res = ProxyDestination::from_uri(dest_uri);
         if dest_uri
@@ -88,17 +183,12 @@ pub(crate) mod fuzz_harness {
         };
 
         // Debug representation must never leak explicit proxy passwords.
-        let debug_str = format!("{proxy:?}");
-        if let Some(ref auth) = proxy.auth
-            && auth.password.len() >= 8
-            && !proxy
-                .uri
-                .authority()
-                .is_some_and(|a| a.host().contains(&auth.password))
-        {
+        if !format!("{proxy:?}").contains(FUZZ_SECRET_CANARY) {
+            let probed_proxy = proxy.clone().basic_auth("fuzz-user", FUZZ_SECRET_CANARY);
+            let debug_str = format!("{probed_proxy:?}");
             assert!(
-                !debug_str.contains(&auth.password),
-                "ProxyConfig Debug leaked password: {debug_str}"
+                !debug_str.contains(FUZZ_SECRET_CANARY),
+                "ProxyConfig Debug leaked canary password: {debug_str}"
             );
         }
 

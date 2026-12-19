@@ -5,7 +5,10 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 #[cfg(test)]
 use std::net::{TcpStream, ToSocketAddrs};
 
-use crate::proxy::ProxyAuth;
+use crate::error::{AioductError, classify_proxy_handshake_io_error};
+use crate::proxy::{
+    ProxyAuth, ProxyError, ProxyProtocol, Socks5AuthFailure, Socks5ReplyCode, SocksProtocolKind,
+};
 
 const SOCKS5_VERSION: u8 = 0x05;
 const AUTH_NONE: u8 = 0x00;
@@ -32,13 +35,10 @@ fn append_target_address(
     host: &str,
     dns: Socks5Dns,
     resolved_addr: Option<IpAddr>,
-) -> io::Result<()> {
+) -> Result<(), ProxyError> {
     let addr = match dns {
-        Socks5Dns::Local => Some(resolved_addr.ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "SOCKS5: resolved_addr required for Socks5Dns::Local",
-            )
+        Socks5Dns::Local => Some(resolved_addr.ok_or(ProxyError::Internal {
+            message: "SOCKS5: resolved_addr required for Socks5Dns::Local",
         })?),
         Socks5Dns::Remote => host.parse().ok(),
     };
@@ -66,10 +66,10 @@ fn append_target_address(
 
     let host_bytes = host.as_bytes();
     if host_bytes.len() > 255 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "SOCKS5: hostname too long",
-        ));
+        return Err(ProxyError::TargetHostnameTooLong {
+            len: host_bytes.len(),
+            max_len: 255,
+        });
     }
     //= references/rfc/rfc1928.txt#section-5
     //#        o  X'03'
@@ -83,38 +83,12 @@ fn append_target_address(
     Ok(())
 }
 
-#[derive(Debug)]
-pub(crate) enum Socks5HandshakeError {
-    Io(io::Error),
-    Authentication(io::Error),
-    Protocol(io::Error),
-    ConnectRejected { code: u8, message: &'static str },
-}
-
-impl Socks5HandshakeError {
-    pub(crate) fn is_target_connect_failure(&self) -> bool {
-        matches!(
-            self,
-            Self::ConnectRejected {
-                code: 0x03..=0x06 | 0x08,
-                ..
-            }
-        )
-    }
-
-    pub(crate) fn into_io(self) -> io::Error {
-        match self {
-            Self::Io(error) | Self::Authentication(error) | Self::Protocol(error) => error,
-            Self::ConnectRejected { code, message } => {
-                io::Error::other(format!("SOCKS5: {message} (code 0x{code:02x})"))
-            }
-        }
-    }
-}
-
-impl From<io::Error> for Socks5HandshakeError {
-    fn from(error: io::Error) -> Self {
-        Self::Io(error)
+fn socks5_eof(protocol: ProxyProtocol) -> ProxyError {
+    ProxyError::Io {
+        protocol,
+        kind: io::ErrorKind::UnexpectedEof,
+        os_code: None,
+        message: "SOCKS5: proxy closed connection".to_owned(),
     }
 }
 
@@ -155,20 +129,17 @@ fn method_greeting(has_auth: bool) -> &'static [u8] {
 //# The server selects from one of the methods given in METHODS, and
 //# sends a METHOD selection message:
 fn parse_method_selection_reply(
+    protocol: ProxyProtocol,
     reply: &[u8],
     has_auth: bool,
-) -> Result<Socks5AuthMethod, Socks5HandshakeError> {
+) -> Result<Socks5AuthMethod, ProxyError> {
     if reply.len() < 2 {
-        return Err(Socks5HandshakeError::Io(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "SOCKS5: proxy closed connection",
-        )));
+        return Err(socks5_eof(protocol));
     }
     if reply[0] != SOCKS5_VERSION {
-        return Err(Socks5HandshakeError::Protocol(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("SOCKS5: unexpected version {}", reply[0]),
-        )));
+        return Err(ProxyError::SocksProtocol(
+            SocksProtocolKind::UnexpectedSocks5MethodVersion { version: reply[0] },
+        ));
     }
 
     //= references/rfc/rfc1928.txt#section-3
@@ -184,36 +155,27 @@ fn parse_method_selection_reply(
         AUTH_NONE => Ok(Socks5AuthMethod::None),
         AUTH_USERNAME_PASSWORD => {
             if !has_auth {
-                return Err(Socks5HandshakeError::Authentication(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "SOCKS5: server requires auth but none provided",
-                )));
+                return Err(ProxyError::Socks5Auth(
+                    Socks5AuthFailure::CredentialsRequired,
+                ));
             }
             Ok(Socks5AuthMethod::UsernamePassword)
         }
         //= references/rfc/rfc1928.txt#section-3
         //# If the selected METHOD is X'FF', none of the methods listed by the
         //# client are acceptable, and the client MUST close the connection.
-        AUTH_NO_ACCEPTABLE => Err(Socks5HandshakeError::Authentication(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "SOCKS5: no acceptable authentication method",
-        ))),
-        other => Err(Socks5HandshakeError::Protocol(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("SOCKS5: unsupported auth method {other}"),
-        ))),
+        AUTH_NO_ACCEPTABLE => Err(ProxyError::Socks5Auth(
+            Socks5AuthFailure::NoAcceptableMethod,
+        )),
+        other => Err(ProxyError::SocksProtocol(
+            SocksProtocolKind::UnsupportedSocks5AuthMethod { method: other },
+        )),
     }
 }
 
-fn encode_username_password_request(
-    username: &str,
-    password: &str,
-) -> Result<Vec<u8>, Socks5HandshakeError> {
+fn encode_username_password_request(username: &str, password: &str) -> Result<Vec<u8>, ProxyError> {
     if username.len() > 255 || password.len() > 255 {
-        return Err(Socks5HandshakeError::Authentication(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "SOCKS5: username and password must be at most 255 bytes",
-        )));
+        return Err(ProxyError::Socks5CredentialsTooLong);
     }
     let mut auth_msg = Vec::with_capacity(3 + username.len() + password.len());
     auth_msg.push(USERNAME_PASSWORD_VERSION);
@@ -224,24 +186,19 @@ fn encode_username_password_request(
     Ok(auth_msg)
 }
 
-fn parse_username_password_reply(reply: &[u8]) -> Result<(), Socks5HandshakeError> {
+fn parse_username_password_reply(protocol: ProxyProtocol, reply: &[u8]) -> Result<(), ProxyError> {
     if reply.len() < 2 {
-        return Err(Socks5HandshakeError::Io(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "SOCKS5: proxy closed connection",
-        )));
+        return Err(socks5_eof(protocol));
     }
     if reply[0] != USERNAME_PASSWORD_VERSION {
-        return Err(Socks5HandshakeError::Protocol(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("SOCKS5: unexpected authentication version {}", reply[0]),
-        )));
+        return Err(ProxyError::SocksProtocol(
+            SocksProtocolKind::UnexpectedSocks5AuthVersion { version: reply[0] },
+        ));
     }
     if reply[1] != 0x00 {
-        return Err(Socks5HandshakeError::Authentication(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "SOCKS5: authentication failed",
-        )));
+        return Err(ProxyError::Socks5Auth(
+            Socks5AuthFailure::CredentialsRejected { status: reply[1] },
+        ));
     }
     Ok(())
 }
@@ -265,13 +222,12 @@ fn encode_connect_request(
     port: u16,
     dns: Socks5Dns,
     resolved_addr: Option<IpAddr>,
-) -> Result<Vec<u8>, Socks5HandshakeError> {
+) -> Result<Vec<u8>, ProxyError> {
     let mut connect_msg = Vec::with_capacity(32);
     connect_msg.push(SOCKS5_VERSION);
     connect_msg.push(CMD_CONNECT);
     connect_msg.push(0x00); // reserved
-    append_target_address(&mut connect_msg, host, dns, resolved_addr)
-        .map_err(Socks5HandshakeError::Protocol)?;
+    append_target_address(&mut connect_msg, host, dns, resolved_addr)?;
     connect_msg.extend_from_slice(&port.to_be_bytes());
     Ok(connect_msg)
 }
@@ -290,67 +246,48 @@ fn encode_connect_request(
 //#         o  X'08' Address type not supported
 //#         o  X'09' to X'FF' unassigned
 fn parse_connect_reply_header(
+    protocol: ProxyProtocol,
     header: &[u8],
-) -> Result<Socks5ReplyAddressKind, Socks5HandshakeError> {
+) -> Result<Socks5ReplyAddressKind, ProxyError> {
     if header.len() < 4 {
-        return Err(Socks5HandshakeError::Io(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "SOCKS5: proxy closed connection",
-        )));
+        return Err(socks5_eof(protocol));
     }
     if header[0] != SOCKS5_VERSION {
-        return Err(Socks5HandshakeError::Protocol(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("SOCKS5: unexpected reply version {}", header[0]),
-        )));
+        return Err(ProxyError::SocksProtocol(
+            SocksProtocolKind::UnexpectedSocks5ReplyVersion { version: header[0] },
+        ));
     }
     //= references/rfc/rfc1928.txt#section-6
     //# Fields marked RESERVED (RSV) must be set to X'00'.
     if header[2] != 0x00 {
-        return Err(Socks5HandshakeError::Protocol(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("SOCKS5: unexpected reserved byte 0x{:02x}", header[2]),
-        )));
+        return Err(ProxyError::SocksProtocol(
+            SocksProtocolKind::UnexpectedSocks5ReservedByte { value: header[2] },
+        ));
     }
     if header[1] != REPLY_SUCCESS {
-        let message = match header[1] {
-            0x01 => "general failure",
-            0x02 => "connection not allowed by ruleset",
-            0x03 => "network unreachable",
-            0x04 => "host unreachable",
-            0x05 => "connection refused",
-            0x06 => "TTL expired",
-            0x07 => "command not supported",
-            0x08 => "address type not supported",
-            _ => "unknown error",
-        };
-        return Err(Socks5HandshakeError::ConnectRejected {
-            code: header[1],
-            message,
+        return Err(ProxyError::Socks5Rejected {
+            code: Socks5ReplyCode::from_byte(header[1]),
         });
     }
     match header[3] {
         ATYP_IPV4 => Ok(Socks5ReplyAddressKind::Ipv4),
         ATYP_DOMAIN => Ok(Socks5ReplyAddressKind::Domain),
         ATYP_IPV6 => Ok(Socks5ReplyAddressKind::Ipv6),
-        other => Err(Socks5HandshakeError::Protocol(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("SOCKS5: unknown address type {other}"),
-        ))),
+        other => Err(ProxyError::SocksProtocol(
+            SocksProtocolKind::UnknownSocks5AddressType { atyp: other },
+        )),
     }
 }
 
 fn parse_bound_address_and_port(
+    protocol: ProxyProtocol,
     kind: Socks5ReplyAddressKind,
     payload: &[u8],
-) -> Result<(Socks5BoundAddress<'_>, u16, usize), Socks5HandshakeError> {
+) -> Result<(Socks5BoundAddress<'_>, u16, usize), ProxyError> {
     match kind {
         Socks5ReplyAddressKind::Ipv4 => {
             if payload.len() < 6 {
-                return Err(Socks5HandshakeError::Io(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "SOCKS5: proxy closed connection",
-                )));
+                return Err(socks5_eof(protocol));
             }
             let addr = Ipv4Addr::new(payload[0], payload[1], payload[2], payload[3]);
             let port = u16::from_be_bytes([payload[4], payload[5]]);
@@ -358,18 +295,12 @@ fn parse_bound_address_and_port(
         }
         Socks5ReplyAddressKind::Domain => {
             let Some(&len_byte) = payload.first() else {
-                return Err(Socks5HandshakeError::Io(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "SOCKS5: proxy closed connection",
-                )));
+                return Err(socks5_eof(protocol));
             };
             let domain_len = usize::from(len_byte);
             let needed = 1 + domain_len + 2;
             if payload.len() < needed {
-                return Err(Socks5HandshakeError::Io(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "SOCKS5: proxy closed connection",
-                )));
+                return Err(socks5_eof(protocol));
             }
             let domain = &payload[1..1 + domain_len];
             let port = u16::from_be_bytes([payload[1 + domain_len], payload[2 + domain_len]]);
@@ -377,10 +308,7 @@ fn parse_bound_address_and_port(
         }
         Socks5ReplyAddressKind::Ipv6 => {
             if payload.len() < 18 {
-                return Err(Socks5HandshakeError::Io(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "SOCKS5: proxy closed connection",
-                )));
+                return Err(socks5_eof(protocol));
             }
             let mut octets = [0u8; 16];
             octets.copy_from_slice(&payload[..16]);
@@ -391,11 +319,10 @@ fn parse_bound_address_and_port(
 }
 
 #[cfg(any(test, feature = "__fuzz"))]
-fn parse_connect_reply(
-    reply: &[u8],
-) -> Result<(Socks5BoundAddress<'_>, u16, usize), Socks5HandshakeError> {
-    let kind = parse_connect_reply_header(reply)?;
-    let (addr, port, tail_len) = parse_bound_address_and_port(kind, &reply[4..])?;
+fn parse_connect_reply(reply: &[u8]) -> Result<(Socks5BoundAddress<'_>, u16, usize), ProxyError> {
+    let kind = parse_connect_reply_header(ProxyProtocol::Socks5, reply)?;
+    let (addr, port, tail_len) =
+        parse_bound_address_and_port(ProxyProtocol::Socks5, kind, &reply[4..])?;
     Ok((addr, port, 4 + tail_len))
 }
 
@@ -406,66 +333,82 @@ pub(crate) fn socks5_handshake(
     port: u16,
     auth: Option<&ProxyAuth>,
     dns: Socks5Dns,
-) -> io::Result<()> {
-    stream.write_all(method_greeting(auth.is_some()))?;
+) -> Result<(), AioductError> {
+    let protocol = match dns {
+        Socks5Dns::Local => ProxyProtocol::Socks5,
+        Socks5Dns::Remote => ProxyProtocol::Socks5h,
+    };
+    stream
+        .write_all(method_greeting(auth.is_some()))
+        .map_err(|error| classify_proxy_handshake_io_error(protocol, error))?;
 
     let mut resp = [0u8; 2];
-    stream.read_exact(&mut resp)?;
-    match parse_method_selection_reply(&resp, auth.is_some())
-        .map_err(Socks5HandshakeError::into_io)?
-    {
+    stream
+        .read_exact(&mut resp)
+        .map_err(|error| classify_proxy_handshake_io_error(protocol, error))?;
+    match parse_method_selection_reply(protocol, &resp, auth.is_some())? {
         Socks5AuthMethod::None => {}
         Socks5AuthMethod::UsernamePassword => {
-            let auth = auth.ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "SOCKS5: server requires auth but none provided",
-                )
-            })?;
-            let auth_msg = encode_username_password_request(&auth.username, &auth.password)
-                .map_err(Socks5HandshakeError::into_io)?;
-            stream.write_all(&auth_msg)?;
+            let auth = auth.ok_or(ProxyError::Socks5Auth(
+                Socks5AuthFailure::CredentialsRequired,
+            ))?;
+            let auth_msg = encode_username_password_request(&auth.username, &auth.password)?;
+            stream
+                .write_all(&auth_msg)
+                .map_err(|error| classify_proxy_handshake_io_error(protocol, error))?;
 
             let mut auth_resp = [0u8; 2];
-            stream.read_exact(&mut auth_resp)?;
-            parse_username_password_reply(&auth_resp).map_err(Socks5HandshakeError::into_io)?;
+            stream
+                .read_exact(&mut auth_resp)
+                .map_err(|error| classify_proxy_handshake_io_error(protocol, error))?;
+            parse_username_password_reply(protocol, &auth_resp)?;
         }
     }
 
     let resolved_addr = match dns {
-        Socks5Dns::Local => Some(resolve_host(host, port)?),
+        Socks5Dns::Local => Some(
+            resolve_host(host, port)
+                .map_err(|error| classify_proxy_handshake_io_error(protocol, error))?,
+        ),
         Socks5Dns::Remote => None,
     };
-    let connect_msg = encode_connect_request(host, port, dns, resolved_addr)
-        .map_err(Socks5HandshakeError::into_io)?;
-    stream.write_all(&connect_msg)?;
+    let connect_msg = encode_connect_request(host, port, dns, resolved_addr)?;
+    stream
+        .write_all(&connect_msg)
+        .map_err(|error| classify_proxy_handshake_io_error(protocol, error))?;
 
     let mut reply_header = [0u8; 4];
-    stream.read_exact(&mut reply_header)?;
-    let addr_kind =
-        parse_connect_reply_header(&reply_header).map_err(Socks5HandshakeError::into_io)?;
+    stream
+        .read_exact(&mut reply_header)
+        .map_err(|error| classify_proxy_handshake_io_error(protocol, error))?;
+    let addr_kind = parse_connect_reply_header(protocol, &reply_header)?;
 
     // Read and validate the bound address + port.
     match addr_kind {
         Socks5ReplyAddressKind::Ipv4 => {
             let mut buf = [0u8; 6];
-            stream.read_exact(&mut buf)?;
-            let _ = parse_bound_address_and_port(addr_kind, &buf)
-                .map_err(Socks5HandshakeError::into_io)?;
+            stream
+                .read_exact(&mut buf)
+                .map_err(|error| classify_proxy_handshake_io_error(protocol, error))?;
+            let _ = parse_bound_address_and_port(protocol, addr_kind, &buf)?;
         }
         Socks5ReplyAddressKind::Domain => {
             let mut buf = [0u8; 1 + 255 + 2];
-            stream.read_exact(&mut buf[..1])?;
+            stream
+                .read_exact(&mut buf[..1])
+                .map_err(|error| classify_proxy_handshake_io_error(protocol, error))?;
             let total = 1 + usize::from(buf[0]) + 2;
-            stream.read_exact(&mut buf[1..total])?;
-            let _ = parse_bound_address_and_port(addr_kind, &buf[..total])
-                .map_err(Socks5HandshakeError::into_io)?;
+            stream
+                .read_exact(&mut buf[1..total])
+                .map_err(|error| classify_proxy_handshake_io_error(protocol, error))?;
+            let _ = parse_bound_address_and_port(protocol, addr_kind, &buf[..total])?;
         }
         Socks5ReplyAddressKind::Ipv6 => {
             let mut buf = [0u8; 18];
-            stream.read_exact(&mut buf)?;
-            let _ = parse_bound_address_and_port(addr_kind, &buf)
-                .map_err(Socks5HandshakeError::into_io)?;
+            stream
+                .read_exact(&mut buf)
+                .map_err(|error| classify_proxy_handshake_io_error(protocol, error))?;
+            let _ = parse_bound_address_and_port(protocol, addr_kind, &buf)?;
         }
     }
 
@@ -485,45 +428,61 @@ pub(crate) async fn socks5_handshake_async<S>(
     auth: Option<&ProxyAuth>,
     dns: Socks5Dns,
     resolved_addr: Option<IpAddr>,
-) -> Result<(), Socks5HandshakeError>
+) -> Result<(), AioductError>
 where
     S: hyper::rt::Read + hyper::rt::Write + Unpin,
 {
     use std::future::poll_fn;
     use std::pin::Pin;
 
+    let protocol = match dns {
+        Socks5Dns::Local => ProxyProtocol::Socks5,
+        Socks5Dns::Remote => ProxyProtocol::Socks5h,
+    };
+
     // Helper: async write_all
-    async fn write_all<S: hyper::rt::Write + Unpin>(stream: &mut S, buf: &[u8]) -> io::Result<()> {
+    async fn write_all<S: hyper::rt::Write + Unpin>(
+        stream: &mut S,
+        protocol: ProxyProtocol,
+        buf: &[u8],
+    ) -> Result<(), AioductError> {
         let mut written = 0;
         while written < buf.len() {
-            let n = poll_fn(|cx| Pin::new(&mut *stream).poll_write(cx, &buf[written..])).await?;
+            let n = poll_fn(|cx| Pin::new(&mut *stream).poll_write(cx, &buf[written..]))
+                .await
+                .map_err(|error| classify_proxy_handshake_io_error(protocol, error))?;
             if n == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    "SOCKS5: proxy closed connection",
-                ));
+                return Err(ProxyError::Io {
+                    protocol,
+                    kind: io::ErrorKind::WriteZero,
+                    os_code: None,
+                    message: "SOCKS5: proxy closed connection".to_owned(),
+                }
+                .into());
             }
             written += n;
         }
-        poll_fn(|cx| Pin::new(&mut *stream).poll_flush(cx)).await?;
+        poll_fn(|cx| Pin::new(&mut *stream).poll_flush(cx))
+            .await
+            .map_err(|error| classify_proxy_handshake_io_error(protocol, error))?;
         Ok(())
     }
 
     // Helper: async read_exact
     async fn read_exact<S: hyper::rt::Read + Unpin>(
         stream: &mut S,
+        protocol: ProxyProtocol,
         buf: &mut [u8],
-    ) -> io::Result<()> {
+    ) -> Result<(), AioductError> {
         let mut read = 0;
         while read < buf.len() {
             let mut remaining = hyper::rt::ReadBuf::new(&mut buf[read..]);
-            poll_fn(|cx| Pin::new(&mut *stream).poll_read(cx, remaining.unfilled())).await?;
+            poll_fn(|cx| Pin::new(&mut *stream).poll_read(cx, remaining.unfilled()))
+                .await
+                .map_err(|error| classify_proxy_handshake_io_error(protocol, error))?;
             let n = remaining.filled().len();
             if n == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "SOCKS5: proxy closed connection",
-                ));
+                return Err(socks5_eof(protocol).into());
             }
             read += n;
         }
@@ -531,55 +490,52 @@ where
     }
 
     // 1. Method negotiation
-    write_all(stream, method_greeting(auth.is_some())).await?;
+    write_all(stream, protocol, method_greeting(auth.is_some())).await?;
 
     let mut resp = [0u8; 2];
-    read_exact(stream, &mut resp).await?;
-    match parse_method_selection_reply(&resp, auth.is_some())? {
+    read_exact(stream, protocol, &mut resp).await?;
+    match parse_method_selection_reply(protocol, &resp, auth.is_some())? {
         Socks5AuthMethod::None => {}
         Socks5AuthMethod::UsernamePassword => {
-            let auth = auth.ok_or_else(|| {
-                Socks5HandshakeError::Authentication(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "SOCKS5: server requires auth but none provided",
-                ))
-            })?;
+            let auth = auth.ok_or(ProxyError::Socks5Auth(
+                Socks5AuthFailure::CredentialsRequired,
+            ))?;
             let auth_msg = encode_username_password_request(&auth.username, &auth.password)?;
-            write_all(stream, &auth_msg).await?;
+            write_all(stream, protocol, &auth_msg).await?;
 
             let mut auth_resp = [0u8; 2];
-            read_exact(stream, &mut auth_resp).await?;
-            parse_username_password_reply(&auth_resp)?;
+            read_exact(stream, protocol, &mut auth_resp).await?;
+            parse_username_password_reply(protocol, &auth_resp)?;
         }
     }
 
     // 2. CONNECT request
     let connect_msg = encode_connect_request(host, port, dns, resolved_addr)?;
-    write_all(stream, &connect_msg).await?;
+    write_all(stream, protocol, &connect_msg).await?;
 
     // 3. Read reply
     let mut reply_header = [0u8; 4];
-    read_exact(stream, &mut reply_header).await?;
-    let addr_kind = parse_connect_reply_header(&reply_header)?;
+    read_exact(stream, protocol, &mut reply_header).await?;
+    let addr_kind = parse_connect_reply_header(protocol, &reply_header)?;
 
     // Read and validate the bound address + port.
     match addr_kind {
         Socks5ReplyAddressKind::Ipv4 => {
             let mut buf = [0u8; 6];
-            read_exact(stream, &mut buf).await?;
-            let _ = parse_bound_address_and_port(addr_kind, &buf)?;
+            read_exact(stream, protocol, &mut buf).await?;
+            let _ = parse_bound_address_and_port(protocol, addr_kind, &buf)?;
         }
         Socks5ReplyAddressKind::Domain => {
             let mut buf = [0u8; 1 + 255 + 2];
-            read_exact(stream, &mut buf[..1]).await?;
+            read_exact(stream, protocol, &mut buf[..1]).await?;
             let total = 1 + usize::from(buf[0]) + 2;
-            read_exact(stream, &mut buf[1..total]).await?;
-            let _ = parse_bound_address_and_port(addr_kind, &buf[..total])?;
+            read_exact(stream, protocol, &mut buf[1..total]).await?;
+            let _ = parse_bound_address_and_port(protocol, addr_kind, &buf[..total])?;
         }
         Socks5ReplyAddressKind::Ipv6 => {
             let mut buf = [0u8; 18];
-            read_exact(stream, &mut buf).await?;
-            let _ = parse_bound_address_and_port(addr_kind, &buf)?;
+            read_exact(stream, protocol, &mut buf).await?;
+            let _ = parse_bound_address_and_port(protocol, addr_kind, &buf)?;
         }
     }
 
@@ -659,40 +615,36 @@ mod tests {
     #[test]
     fn only_target_connect_rejections_are_retryable() {
         for code in [0x03, 0x04, 0x05, 0x06, 0x08] {
-            let error = Socks5HandshakeError::ConnectRejected {
-                code,
-                message: "target failure",
+            let error = ProxyError::Socks5Rejected {
+                code: Socks5ReplyCode::from_byte(code),
             };
             assert!(error.is_target_connect_failure(), "code 0x{code:02x}");
         }
 
         for code in [0x01, 0x02, 0x07, 0x09] {
-            let error = Socks5HandshakeError::ConnectRejected {
-                code,
-                message: "fatal failure",
+            let error = ProxyError::Socks5Rejected {
+                code: Socks5ReplyCode::from_byte(code),
             };
             assert!(!error.is_target_connect_failure(), "code 0x{code:02x}");
         }
 
         assert!(
-            !Socks5HandshakeError::Authentication(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "bad credentials",
-            ))
+            !ProxyError::Socks5Auth(Socks5AuthFailure::CredentialsRejected { status: 0x01 })
+                .is_target_connect_failure()
+        );
+        assert!(
+            !ProxyError::SocksProtocol(SocksProtocolKind::UnexpectedSocks5ReplyVersion {
+                version: 0x04
+            })
             .is_target_connect_failure()
         );
         assert!(
-            !Socks5HandshakeError::Protocol(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "malformed reply",
-            ))
-            .is_target_connect_failure()
-        );
-        assert!(
-            !Socks5HandshakeError::Io(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "transport closed",
-            ))
+            !ProxyError::Io {
+                protocol: ProxyProtocol::Socks5,
+                kind: io::ErrorKind::UnexpectedEof,
+                os_code: None,
+                message: "transport closed".to_owned(),
+            }
             .is_target_connect_failure()
         );
     }
@@ -913,7 +865,12 @@ mod tests {
             |client| {
                 let error = socks5_handshake(client, "example.com", 80, None, Socks5Dns::Remote)
                     .unwrap_err();
-                assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+                assert_eq!(
+                    error.proxy(),
+                    Some(&ProxyError::SocksProtocol(
+                        SocksProtocolKind::UnexpectedSocks5ReservedByte { value: 0x01 }
+                    ))
+                );
                 assert!(error.to_string().contains("reserved byte 0x01"));
             },
         );
@@ -1054,7 +1011,13 @@ mod tests {
             move |client| {
                 let err =
                     socks5_handshake(client, &long_host, 80, None, Socks5Dns::Remote).unwrap_err();
-                assert!(err.to_string().contains("hostname too long"));
+                assert_eq!(
+                    err.proxy(),
+                    Some(&ProxyError::TargetHostnameTooLong {
+                        len: 256,
+                        max_len: 255
+                    })
+                );
             },
         );
     }
@@ -1249,7 +1212,10 @@ mod tests {
             |client| {
                 let err = socks5_handshake(client, "example.com", 80, None, Socks5Dns::Remote)
                     .unwrap_err();
-                assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+                assert_eq!(
+                    err.proxy().and_then(ProxyError::io_kind),
+                    Some(io::ErrorKind::UnexpectedEof)
+                );
             },
         );
     }
@@ -1285,7 +1251,10 @@ mod tests {
             "handshake should have timed out quickly, took {elapsed:?}"
         );
         assert!(
-            err.kind() == io::ErrorKind::WouldBlock || err.kind() == io::ErrorKind::TimedOut,
+            matches!(
+                err.proxy().and_then(ProxyError::io_kind),
+                Some(io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
+            ),
             "expected timeout error, got: {err:?}"
         );
     }
@@ -1336,7 +1305,10 @@ mod tests {
             |client| {
                 let err = socks5_handshake(client, "example.com", 80, None, Socks5Dns::Remote)
                     .unwrap_err();
-                assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+                assert_eq!(
+                    err.proxy().and_then(ProxyError::io_kind),
+                    Some(io::ErrorKind::UnexpectedEof)
+                );
             },
         );
     }
@@ -1359,7 +1331,10 @@ mod tests {
             |client| {
                 let err = socks5_handshake(client, "example.com", 80, None, Socks5Dns::Remote)
                     .unwrap_err();
-                assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+                assert_eq!(
+                    err.proxy().and_then(ProxyError::io_kind),
+                    Some(io::ErrorKind::UnexpectedEof)
+                );
             },
         );
     }
@@ -1544,7 +1519,12 @@ mod tests {
             None,
         ))
         .unwrap_err();
-        assert!(matches!(err, Socks5HandshakeError::Authentication(_)));
+        assert_eq!(
+            err.proxy(),
+            Some(&ProxyError::Socks5Auth(
+                Socks5AuthFailure::NoAcceptableMethod
+            ))
+        );
         assert_eq!(no_acceptable.written, [SOCKS5_VERSION, 1, AUTH_NONE]);
 
         let mut wrong_version = MockHyperStream::new([0x04, AUTH_NONE]);
@@ -1557,7 +1537,12 @@ mod tests {
             None,
         ))
         .unwrap_err();
-        assert!(matches!(err, Socks5HandshakeError::Protocol(_)));
+        assert_eq!(
+            err.proxy(),
+            Some(&ProxyError::SocksProtocol(
+                SocksProtocolKind::UnexpectedSocks5MethodVersion { version: 0x04 }
+            ))
+        );
 
         let mut unoffered = MockHyperStream::new([SOCKS5_VERSION, 0x03]);
         let err = poll_immediate(socks5_handshake_async(
@@ -1569,7 +1554,12 @@ mod tests {
             None,
         ))
         .unwrap_err();
-        assert!(matches!(err, Socks5HandshakeError::Protocol(_)));
+        assert_eq!(
+            err.proxy(),
+            Some(&ProxyError::SocksProtocol(
+                SocksProtocolKind::UnsupportedSocks5AuthMethod { method: 0x03 }
+            ))
+        );
     }
 
     //= references/rfc/rfc1928.txt#section-6
@@ -1608,7 +1598,12 @@ mod tests {
             None,
         ))
         .unwrap_err();
-        assert!(matches!(err, Socks5HandshakeError::Protocol(_)));
+        assert_eq!(
+            err.proxy(),
+            Some(&ProxyError::SocksProtocol(
+                SocksProtocolKind::UnexpectedSocks5ReplyVersion { version: 0x04 }
+            ))
+        );
 
         let mut bad_rsv = MockHyperStream::new([
             SOCKS5_VERSION,
@@ -1627,7 +1622,12 @@ mod tests {
             None,
         ))
         .unwrap_err();
-        assert!(matches!(err, Socks5HandshakeError::Protocol(_)));
+        assert_eq!(
+            err.proxy(),
+            Some(&ProxyError::SocksProtocol(
+                SocksProtocolKind::UnexpectedSocks5ReservedByte { value: 0x01 }
+            ))
+        );
 
         for (code, expected) in [
             (0x01, "general failure"),
@@ -1659,11 +1659,9 @@ mod tests {
             .unwrap_err();
             assert!(
                 matches!(
-                    err,
-                    Socks5HandshakeError::ConnectRejected {
-                        code: got,
-                        message
-                    } if got == code && message == expected
+                    err.proxy(),
+                    Some(ProxyError::Socks5Rejected { code: got })
+                        if got.code() == code && got.description() == expected
                 ),
                 "unexpected error for REP 0x{code:02x}: {err:?}"
             );
@@ -1692,7 +1690,12 @@ mod tests {
                 let err =
                     socks5_handshake(client, "example.com", 80, Some(&auth), Socks5Dns::Remote)
                         .unwrap_err();
-                assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+                assert_eq!(
+                    err.proxy(),
+                    Some(&ProxyError::SocksProtocol(
+                        SocksProtocolKind::UnexpectedSocks5AuthVersion { version: 0x02 }
+                    ))
+                );
                 assert!(
                     err.to_string()
                         .contains("unexpected authentication version")
@@ -1741,9 +1744,11 @@ mod tests {
 pub(crate) mod fuzz_harness {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+    use crate::proxy::{ProxyError, ProxyProtocol};
+
     use super::{
         ATYP_DOMAIN, ATYP_IPV4, ATYP_IPV6, Socks5AuthMethod, Socks5BoundAddress, Socks5Dns,
-        Socks5HandshakeError, Socks5ReplyAddressKind, encode_connect_request as encode_connect,
+        Socks5ReplyAddressKind, encode_connect_request as encode_connect,
         encode_username_password_request as encode_userpass, method_greeting as greeting,
         parse_connect_reply as parse_reply, parse_connect_reply_header as parse_reply_header,
         parse_method_selection_reply as parse_method,
@@ -1777,16 +1782,19 @@ pub(crate) mod fuzz_harness {
         ConnectRejected { code: u8, retryable: bool },
     }
 
-    impl From<Socks5HandshakeError> for FuzzSocks5ErrorKind {
-        fn from(error: Socks5HandshakeError) -> Self {
+    impl From<ProxyError> for FuzzSocks5ErrorKind {
+        fn from(error: ProxyError) -> Self {
             let retryable = error.is_target_connect_failure();
             match error {
-                Socks5HandshakeError::Io(_) => Self::Io,
-                Socks5HandshakeError::Authentication(_) => Self::Authentication,
-                Socks5HandshakeError::Protocol(_) => Self::Protocol,
-                Socks5HandshakeError::ConnectRejected { code, .. } => {
-                    Self::ConnectRejected { code, retryable }
+                ProxyError::Io { .. } => Self::Io,
+                ProxyError::Socks5Auth(_) | ProxyError::Socks5CredentialsTooLong => {
+                    Self::Authentication
                 }
+                ProxyError::Socks5Rejected { code } => Self::ConnectRejected {
+                    code: code.code(),
+                    retryable,
+                },
+                _ => Self::Protocol,
             }
         }
     }
@@ -1827,7 +1835,7 @@ pub(crate) mod fuzz_harness {
         reply: &[u8],
         has_auth: bool,
     ) -> Result<FuzzSocks5AuthMethod, FuzzSocks5ErrorKind> {
-        parse_method(reply, has_auth)
+        parse_method(ProxyProtocol::Socks5, reply, has_auth)
             .map(FuzzSocks5AuthMethod::from)
             .map_err(FuzzSocks5ErrorKind::from)
     }
@@ -1840,7 +1848,7 @@ pub(crate) mod fuzz_harness {
     }
 
     pub fn parse_username_password_reply(reply: &[u8]) -> Result<(), FuzzSocks5ErrorKind> {
-        parse_userpass_reply(reply).map_err(FuzzSocks5ErrorKind::from)
+        parse_userpass_reply(ProxyProtocol::Socks5, reply).map_err(FuzzSocks5ErrorKind::from)
     }
 
     pub fn encode_connect_request(
@@ -1853,7 +1861,7 @@ pub(crate) mod fuzz_harness {
     }
 
     pub fn parse_connect_reply_header(header: &[u8]) -> Result<u8, FuzzSocks5ErrorKind> {
-        parse_reply_header(header)
+        parse_reply_header(ProxyProtocol::Socks5, header)
             .map(|kind| match kind {
                 Socks5ReplyAddressKind::Ipv4 => ATYP_IPV4,
                 Socks5ReplyAddressKind::Domain => ATYP_DOMAIN,

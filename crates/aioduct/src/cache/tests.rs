@@ -1327,6 +1327,86 @@ fn stale_if_error_preserves_capability_errors_for_every_origin() {
     }
 }
 
+#[test]
+fn stale_if_error_rejects_local_config_and_allows_network_sub_enum_errors() {
+    use crate::proxy::{ProxyError, ProxyProtocol, Socks5ReplyCode};
+    use crate::tls::TlsError;
+    use crate::{Http2Initiator, HttpProtocolError, QuicConnectErrorKind};
+
+    let url: Uri = "https://example.com/resource".parse().unwrap();
+
+    for non_origin in [
+        AioductError::Tls(TlsError::BackendUnavailable),
+        AioductError::Tls(TlsError::ConnectorNotConfigured),
+        AioductError::Tls(TlsError::InvalidConfig {
+            message: "bad config".to_owned(),
+        }),
+        AioductError::Proxy(ProxyError::EmptyChain),
+        AioductError::Proxy(ProxyError::Internal {
+            message: "state bug",
+        }),
+        AioductError::HttpProtocol(HttpProtocolError::RequestBody {
+            message: "body failed".to_owned(),
+        }),
+        AioductError::HttpProtocol(HttpProtocolError::BodyWriteAborted {
+            message: "aborted".to_owned(),
+        }),
+        AioductError::HttpProtocol(HttpProtocolError::UpgradeUnavailable {
+            message: "no upgrade".to_owned(),
+        }),
+        AioductError::HttpProtocol(HttpProtocolError::Http2Reset {
+            initiator: Http2Initiator::User,
+            reason_code: Some(HttpProtocolError::H2_CANCEL),
+            message: "user cancel".to_owned(),
+        }),
+        AioductError::HttpProtocol(HttpProtocolError::QuicConnect {
+            kind: QuicConnectErrorKind::InvalidServerName,
+            message: "bad sni".to_owned(),
+        }),
+    ] {
+        assert!(
+            !allows_stale_on_error(&non_origin),
+            "must not mask non-origin error with stale cache: {non_origin:?}"
+        );
+        let wrapped = non_origin.with_url(url.clone());
+        assert!(
+            !allows_stale_on_error(&wrapped),
+            "must not mask Context-wrapped non-origin error: {wrapped:?}"
+        );
+    }
+
+    for origin_failure in [
+        AioductError::Tls(TlsError::UnexpectedEof),
+        AioductError::Tls(TlsError::Certificate {
+            message: "expired".to_owned(),
+        }),
+        AioductError::Proxy(ProxyError::Io {
+            protocol: ProxyProtocol::Http,
+            kind: std::io::ErrorKind::ConnectionRefused,
+            os_code: None,
+            message: "refused".to_owned(),
+        }),
+        AioductError::Proxy(ProxyError::Socks5Rejected {
+            code: Socks5ReplyCode::HostUnreachable,
+        }),
+        AioductError::HttpProtocol(HttpProtocolError::ConnectionClosed {
+            message: "closed".to_owned(),
+        }),
+        AioductError::HttpProtocol(HttpProtocolError::Http2Reset {
+            initiator: Http2Initiator::Remote,
+            reason_code: Some(HttpProtocolError::H2_REFUSED_STREAM),
+            message: "refused".to_owned(),
+        }),
+    ] {
+        assert!(
+            allows_stale_on_error(&origin_failure),
+            "expected stale-if-error allowed for {origin_failure:?}"
+        );
+        let wrapped = origin_failure.with_url(url.clone());
+        assert!(allows_stale_on_error(&wrapped));
+    }
+}
+
 //= references/rfc/rfc9111.txt#section-1.2.2
 //= type=test
 //# If a cache receives a delta-seconds value

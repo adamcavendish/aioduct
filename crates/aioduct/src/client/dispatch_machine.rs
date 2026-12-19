@@ -141,15 +141,13 @@ impl DispatchRoutePlan {
             if effective_protocol == ProtocolHint::AdaptiveH2c {
                 let h2_plan = proxy_dispatch_route
                     .establishment_plan_with_protocol(ProtocolHint::H2c)?
-                    .ok_or_else(|| {
-                        AioductError::Other("adaptive proxy probe is missing its H2c plan".into())
+                    .ok_or(crate::proxy::ProxyError::Internal {
+                        message: "adaptive proxy probe is missing its H2c plan",
                     })?;
                 let h1_plan = proxy_dispatch_route
                     .establishment_plan_with_protocol(ProtocolHint::Auto)?
-                    .ok_or_else(|| {
-                        AioductError::Other(
-                            "adaptive proxy probe is missing its H1 fallback plan".into(),
-                        )
+                    .ok_or(crate::proxy::ProxyError::Internal {
+                        message: "adaptive proxy probe is missing its H1 fallback plan",
                     })?;
                 let probe_key = H2cProbeKey::new(
                     scheme.clone(),

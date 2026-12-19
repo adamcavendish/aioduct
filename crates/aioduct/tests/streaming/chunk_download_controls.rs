@@ -1794,7 +1794,7 @@ macro_rules! chunk_download_contract {
                                 AioductError::Context { ref source, .. }
                                     if matches!(
                                         source.downcast_ref::<AioductError>(),
-                                        Some(AioductError::Io(_) | AioductError::Hyper(_))
+                                        Some(AioductError::Io(_) | AioductError::HttpProtocol(_))
                                     )
                             ),
                             "unexpected error: {err:?}"

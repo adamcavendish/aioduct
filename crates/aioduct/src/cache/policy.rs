@@ -9,9 +9,35 @@ use crate::error::AioductError;
 use super::CacheEntry;
 use super::headers::trim_ows;
 
-// Unsupported capabilities are policy decisions, even without endpoint discovery.
+// Non-network configuration, capability, and local errors are not origin failures.
 pub(crate) fn allows_stale_on_error(error: &AioductError) -> bool {
-    !matches!(error.inner().unwrap_or(error), AioductError::Unsupported(_))
+    match error.unwrap_context() {
+        AioductError::Unsupported(_) => false,
+        AioductError::Tls(tls) => tls.is_connection_failure(),
+        AioductError::Proxy(proxy) => proxy.is_connection_failure(),
+        AioductError::HttpProtocol(protocol) => !matches!(
+            protocol,
+            crate::HttpProtocolError::RequestBody { .. }
+                | crate::HttpProtocolError::BodyWriteAborted { .. }
+                | crate::HttpProtocolError::UpgradeUnavailable { .. }
+                | crate::HttpProtocolError::Http2Reset {
+                    initiator: crate::Http2Initiator::User,
+                    ..
+                }
+                | crate::HttpProtocolError::Http2GoAway {
+                    initiator: crate::Http2Initiator::User,
+                    ..
+                }
+                | crate::HttpProtocolError::QuicConnect {
+                    kind: crate::QuicConnectErrorKind::InvalidServerName
+                        | crate::QuicConnectErrorKind::InvalidRemoteAddress
+                        | crate::QuicConnectErrorKind::NoDefaultClientConfig
+                        | crate::QuicConnectErrorKind::UnsupportedVersion,
+                    ..
+                }
+        ),
+        _ => true,
+    }
 }
 
 pub(crate) fn is_cacheable_method(method: &Method) -> bool {

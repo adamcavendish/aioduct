@@ -3,15 +3,17 @@
 use std::sync::Arc;
 
 use futures_channel::oneshot;
+use h3::error::StreamError;
 use http::{Request, request::Parts};
 
+use super::error::from_h3_stream_error;
 use super::lifecycle::Lifecycle;
 use super::quinn_adapter::{Unsent, WriteProgress};
+use crate::HttpProtocolError;
 use crate::body::BoxBodySend;
-use h3::error::{ConnectionError, StreamError};
 
 // Keep the channel payload pointer-sized. Allocate the box only on recovery.
-pub(crate) type ReturnRequest = oneshot::Sender<Box<Request<BoxBodySend>>>;
+pub(super) type ReturnRequest = oneshot::Sender<Box<Request<BoxBodySend>>>;
 
 struct Original {
     head: Parts,
@@ -87,18 +89,23 @@ impl OpeningBody {
         }
     }
 
-    pub(super) fn failed(&mut self, error: StreamError) -> StreamError {
+    pub(super) fn failed(&mut self, error: StreamError) -> HttpProtocolError {
         let (error, proven_unsent) = match error {
             // h3 0.0.8 checks this at send_request entry, before invoking the opener.
-            StreamError::RemoteClosing => (StreamError::RemoteClosing, true),
+            StreamError::RemoteClosing => (
+                HttpProtocolError::Http3GoAway {
+                    message: "remote is closing the connection".to_owned(),
+                },
+                true,
+            ),
             StreamError::Undefined(source) => match source.downcast::<Unsent>() {
                 Ok(witness) => (witness.0, true),
-                Err(source) => (StreamError::Undefined(source), false),
+                Err(source) => (from_h3_stream_error(StreamError::Undefined(source)), false),
             },
-            error => (error, false),
+            error => (from_h3_stream_error(error), false),
         };
-        let peer_refused = matches!(error, StreamError::RemoteTerminate { .. });
-        if (proven_unsent || peer_refused) && eligible_opening_error(&error) {
+        let peer_refused = matches!(error, HttpProtocolError::Http3StreamReset { .. });
+        if (proven_unsent || peer_refused) && error.is_h3_eligible_opening_error() {
             self.return_request();
         }
         // An unrelated close during destruction cannot turn an invalid head
@@ -107,12 +114,12 @@ impl OpeningBody {
         error
     }
 
-    pub(super) fn terminated(&mut self, cause: &ConnectionError) {
+    pub(super) fn terminated(&mut self, cause: &HttpProtocolError) {
         //= references/rfc/rfc9114.txt#section-5.4
         //# If a connection terminates without a GOAWAY frame, clients MUST
         //# assume that any request that was sent, whether in whole or in part,
         //# might have been processed.
-        if recoverable_close(cause)
+        if cause.is_h3_recoverable_close()
             && self
                 .original
                 .as_ref()
@@ -121,29 +128,6 @@ impl OpeningBody {
             self.return_request();
         }
         self.original = None;
-    }
-}
-
-pub(super) fn eligible_opening_error(error: &StreamError) -> bool {
-    match error {
-        StreamError::RemoteClosing => true,
-        StreamError::RemoteTerminate { code, .. } => *code == h3::error::Code::H3_REQUEST_REJECTED,
-        StreamError::ConnectionError(cause) => recoverable_close(cause),
-        _ => false,
-    }
-}
-
-fn recoverable_close(cause: &ConnectionError) -> bool {
-    use h3::quic::ConnectionErrorIncoming;
-    match cause {
-        ConnectionError::Timeout => true,
-        ConnectionError::Remote(ConnectionErrorIncoming::ApplicationClose { error_code }) => {
-            *error_code != h3::error::Code::H3_VERSION_FALLBACK.value()
-        }
-        ConnectionError::Remote(ConnectionErrorIncoming::Undefined(e)) => {
-            e.is::<quinn::ConnectionError>()
-        }
-        _ => super::request::is_h3_no_error_equivalent(cause),
     }
 }
 

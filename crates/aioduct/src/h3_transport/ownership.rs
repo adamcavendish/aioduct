@@ -7,9 +7,9 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll, Waker};
 
-use crate::AioductError;
+use crate::{AioductError, HttpProtocolError};
 
-type Cause = h3::error::ConnectionError;
+type Cause = HttpProtocolError;
 
 #[derive(Clone, Default)]
 pub(super) struct RequestOwners(Arc<Mutex<Registry>>);
@@ -269,10 +269,7 @@ impl<F: Future + Send> Future for Opening<F> {
 }
 
 fn closed_error(cause: Cause) -> AioductError {
-    super::request::h3_error(
-        super::request::H3Operation::OpenRequest,
-        h3::error::StreamError::ConnectionError(cause),
-    )
+    AioductError::HttpProtocol(cause)
 }
 
 #[cfg(test)]

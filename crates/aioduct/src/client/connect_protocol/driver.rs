@@ -1884,8 +1884,8 @@ mod tests {
                     .err()
                     .expect("immediate peer drop must fail H2 handshake");
                 assert!(
-                    matches!(err, AioductError::Hyper(_)),
-                    "expected immediate Hyper H2 handshake error, got {err:?}"
+                    matches!(err, AioductError::HttpProtocol(_)),
+                    "expected immediate HttpProtocol H2 handshake error, got {err:?}"
                 );
                 assert!(group.is_closing(), "failed handshake must close TaskGroup");
                 assert!(
@@ -1920,8 +1920,7 @@ mod tests {
                     .err()
                     .expect("EOF after client preface must fail SETTINGS confirmation");
                 assert!(
-                    matches!(err, AioductError::Hyper(_))
-                        || matches!(err, AioductError::Other(ref msg) if msg.to_string().contains("SETTINGS")),
+                    matches!(err, AioductError::HttpProtocol(_)),
                     "unexpected post-preface early-EOF H2 error: {err:?}"
                 );
                 assert!(
@@ -1964,7 +1963,13 @@ mod tests {
                     err
                 };
                 assert!(
-                    matches!(err, AioductError::Other(ref msg) if msg.to_string().contains("SETTINGS")),
+                    matches!(
+                        err,
+                        AioductError::HttpProtocol(crate::HttpProtocolError::Http2Protocol {
+                            reason_code: Some(crate::HttpProtocolError::H2_PROTOCOL_ERROR),
+                            ref message,
+                        }) if message.contains("SETTINGS")
+                    ),
                     "expected SETTINGS timeout error, got {err:?}"
                 );
                 assert!(group.is_closing());

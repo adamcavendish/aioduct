@@ -65,7 +65,7 @@ async fn within_budget<R: RuntimeCompletion, F: Future>(
 // ALPN mismatch, local configuration error or h2c fallback is not evidence
 // that a peer is unhealthy.
 fn setup_failure(error: &AioductError) -> Option<Failure> {
-    let mut source: &(dyn Error + 'static) = match error.inner().unwrap_or(error) {
+    let mut source: &(dyn Error + 'static) = match error.unwrap_context() {
         AioductError::Io(error) => error,
         AioductError::Tls(tls) => {
             #[cfg(any(feature = "rustls", test, feature = "__fuzz"))]
@@ -74,7 +74,11 @@ fn setup_failure(error: &AioductError) -> Option<Failure> {
             }
             return tls.is_retryable_endpoint_io().then_some(Failure::Transport);
         }
-        AioductError::Hyper(error) => error,
+        AioductError::HttpProtocol(protocol) => {
+            return protocol
+                .is_retryable_endpoint_io()
+                .then_some(Failure::Transport);
+        }
         _ => return None,
     };
     loop {

@@ -505,3 +505,87 @@ fn encrypted_dns_transport_errors_classify_tls_permanent_and_http_by_kind() {
         assert_eq!(is_retryable_error(&error), retry);
     }
 }
+
+#[test]
+fn classify_maps_http_protocol_and_proxy_errors() {
+    use crate::proxy::{ProxyError, ProxyProtocol, Socks5ReplyCode};
+    use crate::{Http2Initiator, HttpProtocolError, HttpProtocolVersion};
+
+    let url: http::Uri = "https://resolver.example/dns-query".parse().unwrap();
+
+    for (source, expected, retry) in [
+        (
+            AioductError::HttpProtocol(HttpProtocolError::Io {
+                kind: ErrorKind::ConnectionReset,
+                os_code: None,
+                message: "reset".to_owned(),
+            }),
+            EndpointDiscoveryErrorKind::Io(ErrorKind::ConnectionReset),
+            true,
+        ),
+        (
+            AioductError::HttpProtocol(HttpProtocolError::Timeout {
+                version: Some(HttpProtocolVersion::Http2),
+                message: "ping timeout".to_owned(),
+            }),
+            EndpointDiscoveryErrorKind::Timeout,
+            true,
+        ),
+        (
+            AioductError::HttpProtocol(HttpProtocolError::Http2GoAway {
+                initiator: Http2Initiator::Remote,
+                reason_code: Some(0),
+                message: "goaway".to_owned(),
+            }),
+            EndpointDiscoveryErrorKind::Transient,
+            true,
+        ),
+        (
+            AioductError::HttpProtocol(HttpProtocolError::Parse {
+                message: "malformed".to_owned(),
+            }),
+            EndpointDiscoveryErrorKind::Permanent,
+            false,
+        ),
+        (
+            AioductError::Proxy(ProxyError::Io {
+                protocol: ProxyProtocol::Http,
+                kind: ErrorKind::ConnectionRefused,
+                os_code: None,
+                message: "refused".to_owned(),
+            }),
+            EndpointDiscoveryErrorKind::Io(ErrorKind::ConnectionRefused),
+            true,
+        ),
+        (
+            AioductError::Proxy(ProxyError::Io {
+                protocol: ProxyProtocol::Https,
+                kind: ErrorKind::PermissionDenied,
+                os_code: None,
+                message: "denied".to_owned(),
+            }),
+            EndpointDiscoveryErrorKind::Io(ErrorKind::PermissionDenied),
+            false,
+        ),
+        (
+            AioductError::Proxy(ProxyError::Socks5Rejected {
+                code: Socks5ReplyCode::HostUnreachable,
+            }),
+            EndpointDiscoveryErrorKind::Transient,
+            true,
+        ),
+        (
+            AioductError::Proxy(ProxyError::ConnectRejected {
+                status: http::StatusCode::PROXY_AUTHENTICATION_REQUIRED,
+                proxy_authenticate: Vec::new(),
+            }),
+            EndpointDiscoveryErrorKind::Permanent,
+            false,
+        ),
+    ] {
+        assert_eq!(EndpointDiscoveryErrorKind::classify(&source), expected);
+        assert_eq!(expected.is_retryable(), retry);
+        let wrapped = source.with_url(url.clone());
+        assert_eq!(EndpointDiscoveryErrorKind::classify(&wrapped), expected);
+    }
+}

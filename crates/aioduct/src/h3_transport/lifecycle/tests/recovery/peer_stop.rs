@@ -50,14 +50,12 @@ async fn stop_after_handoff<R: RuntimePoll>(
             frames,
         )))
         .unwrap();
-    let (back, original) = oneshot::channel();
-    let mut sending = Box::pin(crate::h3_transport::send_request::<R, _>(
+    let mut sending = Box::pin(crate::h3_transport::send_request_pooled::<R, _>(
         sender,
         request,
         uri,
         None,
         Some(lease),
-        Some(back),
         || {},
     ));
     let mut received_headers = std::pin::pin!(async {
@@ -70,7 +68,6 @@ async fn stop_after_handoff<R: RuntimePoll>(
         received_headers.as_mut().poll(cx)
     })
     .await;
-    assert!(original.await.is_err(), "the upload owns the one-shot body");
     if blocked_write {
         // Only 4 KiB of stream credit. Read into the large DATA frame, then
         // stop while its write is pending and the next body frame is unpolled.
@@ -92,7 +89,8 @@ async fn stop_after_handoff<R: RuntimePoll>(
             send.write_all(b"complete").await.unwrap();
             send.finish().unwrap();
             assert_eq!(send.stopped().await.unwrap(), None);
-            let response = sending.await.unwrap_or_else(|error| {
+            let response = sending.await.unwrap_or_else(|outcome| {
+                let error = outcome.into_error();
                 panic!("STOP_SENDING({code:#x}), blocked_write={blocked_write}: {error:?}")
             });
             assert_eq!(response.status(), http::StatusCode::OK);
@@ -114,11 +112,18 @@ async fn stop_after_handoff<R: RuntimePoll>(
                 .unwrap();
             let error = match response {
                 Some(response) => response.bytes().await.unwrap_err(),
-                None => sending.await.unwrap_err(),
+                None => match sending.await.err().unwrap() {
+                    crate::h3_transport::H3SendOutcome::Failed(error) => error,
+                    crate::h3_transport::H3SendOutcome::Recovered { .. } => {
+                        panic!("stop after handoff must not recover the one-shot body")
+                    }
+                },
             };
             assert!(
-                matches!(error.root_cause().downcast_ref(),
-                    Some(h3::error::StreamError::RemoteTerminate { code, .. }) if *code == reset
+                matches!(
+                    error.http_protocol(),
+                    Some(crate::HttpProtocolError::Http3StreamReset { code, .. })
+                        if *code == reset.value()
                 ),
                 "{error:?}"
             );
@@ -126,11 +131,17 @@ async fn stop_after_handoff<R: RuntimePoll>(
         }
         PeerResponse::Pending(expected) => {
             // A peer can signal the error while its response direction is open.
-            let error = sending.await.unwrap_err();
+            let error = match sending.await.err().unwrap() {
+                crate::h3_transport::H3SendOutcome::Failed(error) => error,
+                crate::h3_transport::H3SendOutcome::Recovered { .. } => {
+                    panic!("stop after handoff must not recover the one-shot body")
+                }
+            };
             assert!(
-                matches!(error.root_cause().downcast_ref(),
-                    Some(h3::error::StreamError::RemoteTerminate { code: received, .. })
-                        if received.value() == u64::from(code)
+                matches!(
+                    error.http_protocol(),
+                    Some(crate::HttpProtocolError::Http3StreamReset { code: received, .. })
+                        if *received == u64::from(code)
                 ),
                 "{error:?}"
             );

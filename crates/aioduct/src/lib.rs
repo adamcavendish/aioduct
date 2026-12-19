@@ -82,6 +82,7 @@ pub mod hsts;
 pub mod http2;
 mod http_date;
 mod http_field;
+mod http_protocol_error;
 /// Link header parsing (RFC 8288).
 pub mod link;
 mod message_framing;
@@ -209,7 +210,11 @@ pub use digest_fields::{
     CONTENT_DIGEST, insert_sha256_content_digest, sha256_content_digest_value,
     sha256_content_digest_value_from_digest,
 };
-pub use error::{AioductError, EndpointDiscoveryErrorKind, NoEndpointsReason, PoolLimitKind};
+pub use error::{
+    AioductError, EndpointDiscoveryErrorKind, Http2Initiator, HttpProtocolError,
+    HttpProtocolVersion, NoEndpointsReason, PeerOrigin, PoolLimitKind, QuicCloseKind,
+    QuicConnectErrorKind, QuicDriverErrorKind,
+};
 pub use forwarded::ForwardedElement;
 pub use hsts::HstsStore;
 pub use http2::Http2Config;
@@ -241,7 +246,10 @@ pub use observer::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use pool::{PoolHostStats, PoolStats};
-pub use proxy::{NoProxy, ProxyChain, ProxyConfig, ProxySettings};
+pub use proxy::{
+    NoProxy, ProxyChain, ProxyConfig, ProxyConnectResponseKind, ProxyError, ProxyProtocol,
+    ProxySettings, Socks4ReplyCode, Socks5AuthFailure, Socks5ReplyCode, SocksProtocolKind,
+};
 pub use proxy_credential::{CompositeResolver, CredentialResolver, EnvCredentialResolver};
 pub use redirect::{RedirectAction, RedirectPolicy};
 pub use retry::{RetryBudget, RetryConfig, RetryContext, RetryDecision, RetryOutcome};
