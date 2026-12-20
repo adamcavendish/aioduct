@@ -254,32 +254,32 @@ fn fuzz_structured_cache_machine(data: &[u8]) {
                     break;
                 };
                 let status = STATUSES[s_idx];
+                // Keep the probe outside BASE_URIS: a matching Vary variant can
+                // otherwise take precedence over the freshly stored response.
+                const CROSS_ORIGIN: &str = "http://probe.example/a/b";
+                let cross_uri = Uri::from_static(CROSS_ORIGIN);
+                assert!(!same_origin(&uri, &cross_uri));
                 let mut inv_headers = HeaderMap::new();
-                if let Ok(loc_choice) = u.int_in_range(0..=4u8) {
+                if let Ok(loc_choice) = u.int_in_range(0..=5u8) {
                     let loc = match loc_choice {
                         0 => "/a/c",
                         1 => "http://example.com:80/items/1#frag",
-                        2 => "http://other.example/a/b",
+                        2 => CROSS_ORIGIN,
                         3 => "https://example.com/a/b",
-                        _ => "../items/1",
+                        4 => "../items/1",
+                        _ => "http://other.example/a/b",
                     };
                     inv_headers.insert(LOCATION, HeaderValue::from_static(loc));
                 }
-                if let Ok(cl_choice) = u.int_in_range(0..=2u8)
-                    && cl_choice == 1
-                {
-                    inv_headers.insert(CONTENT_LOCATION, HeaderValue::from_static("/a/b"));
+                let content_location = match u.int_in_range(0..=2u8) {
+                    Ok(1) => Some("/a/b"),
+                    Ok(2) => Some(CROSS_ORIGIN),
+                    _ => None,
+                };
+                if let Some(loc) = content_location {
+                    inv_headers.insert(CONTENT_LOCATION, HeaderValue::from_static(loc));
                 }
 
-                // Plant a cross-origin entry to prove cross-origin is never invalidated.
-                let cross_uri: Uri = if same_origin(
-                    &uri,
-                    &"http://other.example/a/b".parse::<Uri>().expect("uri"),
-                ) {
-                    "https://example.com/a/b".parse().expect("uri")
-                } else {
-                    "http://other.example/a/b".parse().expect("uri")
-                };
                 let mut fresh_resp = HeaderMap::new();
                 fresh_resp.insert(CACHE_CONTROL, HeaderValue::from_static("max-age=600"));
                 cache.store(
@@ -314,7 +314,7 @@ fn fuzz_structured_cache_machine(data: &[u8]) {
                 assert!(
                     matches!(
                         cache.lookup(&Method::GET, &cross_uri, &HeaderMap::new()),
-                        FuzzCacheLookup::Fresh(_)
+                        FuzzCacheLookup::Fresh(hit) if hit.body().as_ref() == b"cross"
                     ),
                     "invalidation on {uri} must never evict cross-origin {cross_uri}"
                 );
@@ -386,7 +386,8 @@ fn fuzz_structured_cache_machine(data: &[u8]) {
                 ));
             }
             _ => {
-                assert_eq!(cache.is_empty(), cache.len() == 0);
+                let len = cache.len();
+                assert_eq!(cache.is_empty(), len == 0);
                 assert!(!can_store_request(&Method::POST, &HeaderMap::new()));
             }
         }

@@ -191,15 +191,31 @@ pub(crate) mod fuzz_harness {
         let has_colon_in_user = username.contains(':');
         let has_ctl = username.bytes().any(|b| b.is_ascii_control())
             || password.bytes().any(|b| b.is_ascii_control());
-        let expected_ok = !has_colon_in_user && !has_ctl;
+        // A credential can itself be a substring of a fixed diagnostic. Check
+        // the entire error instead, including for short credentials.
+        let expected_error = if has_colon_in_user {
+            Some("HTTP Basic user-id must not contain ':'")
+        } else if has_ctl {
+            Some("HTTP Basic credentials must not contain control characters")
+        } else {
+            None
+        }
+        .map(|message| AioductError::InvalidHeader(message.into()));
 
         let val_res = validate_basic_credentials(username, password);
         let enc_res = encode_basic_credentials(username, password);
         let hdr_res = basic_auth_header_value(username, password);
 
-        assert_eq!(val_res.is_ok(), expected_ok);
-        assert_eq!(enc_res.is_ok(), expected_ok);
-        assert_eq!(hdr_res.is_ok(), expected_ok);
+        for error in [
+            val_res.as_ref().err(),
+            enc_res.as_ref().err(),
+            hdr_res.as_ref().err(),
+        ] {
+            assert!(
+                error == expected_error.as_ref(),
+                "unexpected Basic auth diagnostic"
+            );
+        }
 
         if let Ok(encoded) = enc_res {
             let b64 = encoded.strip_prefix("Basic ");
@@ -218,21 +234,6 @@ pub(crate) mod fuzz_harness {
                 hdr.is_sensitive(),
                 "basic_auth_header_value must mark HeaderValue as sensitive"
             );
-        }
-        if let Err(err) = val_res {
-            let msg = err.to_string();
-            if username.len() >= 8 {
-                assert!(
-                    !msg.contains(username),
-                    "error message echoed username bytes"
-                );
-            }
-            if password.len() >= 8 {
-                assert!(
-                    !msg.contains(password),
-                    "error message echoed password bytes"
-                );
-            }
         }
     }
 }

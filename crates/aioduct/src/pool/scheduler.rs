@@ -3193,11 +3193,18 @@ pub(crate) mod fuzz_harness {
                         let phys_id = cand.physical_id();
                         let group = cand.group();
                         completions.push(completion);
-                        if commit_h1 {
+                        // Only a negotiating key can choose between H1 and H2. In
+                        // particular, an H1-only reservation is already charged as H1.
+                        let use_h2 = if key.can_negotiate_h1() {
+                            is_h2 && !commit_h1
+                        } else {
+                            key.allows_tcp_h2()
+                        };
+                        if commit_h1 && !use_h2 {
                             cand.commit_h1();
                         }
                         let created = fuzz_now();
-                        let built = if is_h2 && !commit_h1 {
+                        let built = if use_h2 {
                             make_h2_conn(created)
                         } else {
                             make_h1_conn(created)

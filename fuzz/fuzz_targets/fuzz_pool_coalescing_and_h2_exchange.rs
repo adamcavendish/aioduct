@@ -180,11 +180,7 @@ fuzz_target!(|data: &[u8]| {
                 .then(|| u.arbitrary().unwrap_or(443));
             let alternate = u.arbitrary().unwrap_or(false);
             let raw_host = String::from_utf8_lossy(u.take_rest());
-            let trimmed = if raw_host.len() > 256 {
-                &raw_host[..256]
-            } else {
-                raw_host.as_ref()
-            };
+            let trimmed = &raw_host[..raw_host.floor_char_boundary(256)];
             check_san_and_wildcard_invariants(trimmed, scheme_is_https, port, alternate);
         }
         1 => {
