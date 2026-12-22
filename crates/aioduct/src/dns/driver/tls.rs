@@ -24,15 +24,8 @@ pub(super) const H2_ALPN: &[u8] = b"h2";
 #[cfg(feature = "doh")]
 pub(super) const HTTP11_ALPN: &[u8] = b"http/1.1";
 
-/// Negotiated HTTP protocol version for a DNS-over-HTTPS TLS session.
 #[cfg(feature = "doh")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum DohHttpVersion {
-    /// HTTP/1.1 over TLS (negotiated via `http/1.1` ALPN or no ALPN).
-    Http1,
-    /// HTTP/2 over TLS (negotiated via `h2` ALPN, RFC 8484 §5.2).
-    Http2,
-}
+pub(super) use super::doh_http::DohHttpVersion;
 
 /// Process-wide shared default WebPKI `rustls::ClientConfig` built lazily once
 /// on first encrypted DNS query so multiple

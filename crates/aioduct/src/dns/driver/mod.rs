@@ -11,6 +11,8 @@
 
 #[cfg(feature = "doh")]
 mod doh;
+#[cfg(any(feature = "doh", all(feature = "dns", feature = "__fuzz")))]
+mod doh_http;
 #[cfg(feature = "dot")]
 mod dot;
 mod engine;
@@ -18,6 +20,11 @@ pub(crate) mod pool;
 #[cfg(any(feature = "dot", feature = "doh"))]
 pub(crate) mod tls;
 mod transport;
+
+#[cfg(all(feature = "dns", feature = "__fuzz"))]
+pub(crate) use engine::fuzz_harness as engine_fuzz_harness;
+#[cfg(all(feature = "dns", feature = "__fuzz"))]
+pub(crate) use pool::doh::fuzz_harness as doh_pool_fuzz_harness;
 
 use std::any::TypeId;
 use std::sync::Arc;

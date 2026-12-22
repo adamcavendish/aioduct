@@ -2654,3 +2654,839 @@ mod tests {
         assert!(TokioTransport::now() >= ep_deadline);
     }
 }
+
+#[cfg(feature = "__fuzz")]
+#[doc(hidden)]
+pub(crate) mod fuzz_harness {
+    use std::cell::{Cell, RefCell};
+    use std::collections::VecDeque;
+    use std::future::Future;
+    use std::io;
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::task::{Context, Poll, Waker};
+    use std::time::{Duration, Instant};
+
+    use futures_core::Stream;
+
+    use super::{DnsTransport, FramedDnsQuery, drive_endpoints, run_resolve};
+    use crate::AddressFamily;
+    use crate::dns::DnsError;
+    use crate::dns::cache::{DnsCacheConfig, SharedDnsCache};
+    use crate::dns::config::{
+        DnsConfig, LookupSource, NameServer, NameServerProtocol, SystemConfigSnapshot,
+    };
+    use crate::dns::machine::lookup::LookupMachineConfig;
+    use crate::dns::resolver::DnsResolverState;
+    use crate::dns::servers::SharedServerTracker;
+    use crate::dns::system_conf::reloader::SystemConfig;
+    use crate::dns::wire::{
+        DnsClass, Header, Message, Name, Rcode, Rdata, Record, RecordType, SoaRecord, WireMode,
+        decode_message, encode_message,
+    };
+    use crate::endpoint_discovery::types::{EndpointQuery, EndpointSelection, ResolveRequest};
+
+    /// Hard cap on cooperative poll iterations per fuzz run so any driver
+    /// livelock fails immediately with a deterministic assertion.
+    const MAX_POLL_STEPS: usize = 512;
+
+    /// Scripted UDP/TCP server behavior for deterministic virtual-clock DNS
+    /// driver fuzzing.
+    #[derive(Clone, Debug)]
+    pub enum FuzzDnsReplyMode {
+        /// Valid `NOERROR` `A`/`AAAA` answer matching TXID, 0x20 QNAME, QTYPE,
+        /// and QCLASS.
+        ValidAnswer { ttl: u32, last_octet: u8 },
+        /// `NOERROR` `CNAME` chain of `hops` hops ending in an answer (or loop
+        /// when `loop_back` is true).
+        CnameChain {
+            hops: u8,
+            loop_back: bool,
+            last_octet: u8,
+        },
+        /// Valid truncated reply (`TC=1`) triggering UDP-to-TCP fallback.
+        Truncated,
+        /// `NXDOMAIN` response with optional SOA authority for negative caching.
+        NxDomain { with_soa: bool },
+        /// `SERVFAIL` response.
+        ServFail,
+        /// `FORMERR` response (exercises EDNS0 downgrade when OPT was sent).
+        FormErr,
+        /// `REFUSED` response.
+        Refused,
+        /// Spoofed response with mismatched TXID (exercises `ContinueUdp`).
+        MismatchTxid,
+        /// Spoofed response with inverted 0x20 case in question name.
+        MismatchCase,
+        /// Spoofed response with mismatched QTYPE.
+        MismatchQtype,
+        /// Oversized garbage payload (> 512 bytes) or arbitrary raw bytes.
+        RawBytes(Vec<u8>),
+        /// Burst of `count` spoofed UDP datagrams followed by `ValidAnswer`
+        /// (when `count >= 16`, exercises `MAX_CONSECUTIVE_UDP_CYCLES`).
+        SpoofBurstThenAnswer { count: u8, last_octet: u8 },
+        /// Transient `EINTR` errors on UDP send/recv before answering.
+        InterruptedThenAnswer { count: u8, last_octet: u8 },
+        /// Short UDP send (`Ok(len.saturating_sub(1))`).
+        ShortSend,
+        /// Connect failure (`ConnectionRefused`).
+        ConnectRefused,
+        /// Drop silently until deadline expires (virtual-clock timeout).
+        Timeout,
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct FuzzDnsServerSpec {
+        pub is_tcp: bool,
+        pub invalid_target: bool,
+        pub udp_mode: FuzzDnsReplyMode,
+        pub tcp_mode: FuzzDnsReplyMode,
+    }
+
+    struct SimState {
+        now: Instant,
+        active_udp_sockets: usize,
+        active_timers: usize,
+        next_timer_deadline: Option<Instant>,
+        servers: Vec<FuzzDnsServerSpec>,
+        udp_queries_seen: usize,
+        tcp_queries_seen: usize,
+    }
+
+    impl SimState {
+        fn new(base: Instant) -> Self {
+            Self {
+                now: base,
+                active_udp_sockets: 0,
+                active_timers: 0,
+                next_timer_deadline: None,
+                servers: Vec::new(),
+                udp_queries_seen: 0,
+                tcp_queries_seen: 0,
+            }
+        }
+
+        fn server_for(&self, addr: SocketAddr) -> Option<&FuzzDnsServerSpec> {
+            let port = addr.port();
+            if port >= 5300 {
+                self.servers.get(usize::from(port - 5300))
+            } else {
+                None
+            }
+        }
+    }
+
+    thread_local! {
+        static SIM: RefCell<Option<SimState>> = const { RefCell::new(None) };
+        static BASE_INSTANT: Cell<Option<Instant>> = const { Cell::new(None) };
+    }
+
+    fn base_instant() -> Instant {
+        BASE_INSTANT.with(|cell| {
+            let inst = cell.get().unwrap_or_else(Instant::now);
+            cell.set(Some(inst));
+            inst
+        })
+    }
+
+    fn with_sim<R>(f: impl FnOnce(&mut SimState) -> R) -> R {
+        SIM.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            let sim = guard.get_or_insert_with(|| SimState::new(base_instant()));
+            f(sim)
+        })
+    }
+
+    fn sim_now() -> Instant {
+        with_sim(|sim| sim.now)
+    }
+
+    fn advance_sim_to_next_timer() -> bool {
+        with_sim(|sim| {
+            if let Some(target) = sim.next_timer_deadline.take()
+                && target > sim.now
+            {
+                sim.now = target;
+                return true;
+            }
+            if let Some(next) = sim.now.checked_add(Duration::from_millis(5)) {
+                sim.now = next;
+                true
+            } else {
+                false
+            }
+        })
+    }
+
+    struct SimSleep {
+        deadline: Instant,
+        counted: bool,
+    }
+
+    impl SimSleep {
+        fn new(deadline: Instant) -> Self {
+            with_sim(|sim| {
+                sim.active_timers = sim.active_timers.saturating_add(1);
+            });
+            Self {
+                deadline,
+                counted: true,
+            }
+        }
+    }
+
+    impl Drop for SimSleep {
+        fn drop(&mut self) {
+            if self.counted {
+                self.counted = false;
+                with_sim(|sim| {
+                    sim.active_timers = sim.active_timers.saturating_sub(1);
+                });
+            }
+        }
+    }
+
+    impl Future for SimSleep {
+        type Output = ();
+
+        fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+            with_sim(|sim| {
+                if sim.now >= self.deadline {
+                    Poll::Ready(())
+                } else {
+                    match sim.next_timer_deadline {
+                        None => sim.next_timer_deadline = Some(self.deadline),
+                        Some(existing) if self.deadline < existing => {
+                            sim.next_timer_deadline = Some(self.deadline);
+                        }
+                        Some(_) => {}
+                    }
+                    Poll::Pending
+                }
+            })
+        }
+    }
+
+    struct SimUdpSocket {
+        server: SocketAddr,
+        mode: FuzzDnsReplyMode,
+        responses: VecDeque<Result<Vec<u8>, io::ErrorKind>>,
+        remaining_send_eintr: u8,
+        short_send: bool,
+        populated: bool,
+    }
+
+    impl SimUdpSocket {
+        fn open(server: SocketAddr, mode: FuzzDnsReplyMode) -> Self {
+            let remaining_send_eintr = match mode {
+                FuzzDnsReplyMode::InterruptedThenAnswer { count, .. } => count.min(20),
+                _ => 0,
+            };
+            let short_send = matches!(mode, FuzzDnsReplyMode::ShortSend);
+            with_sim(|sim| {
+                sim.active_udp_sockets = sim.active_udp_sockets.saturating_add(1);
+            });
+            Self {
+                server,
+                mode,
+                responses: VecDeque::new(),
+                remaining_send_eintr,
+                short_send,
+                populated: false,
+            }
+        }
+    }
+
+    impl Drop for SimUdpSocket {
+        fn drop(&mut self) {
+            with_sim(|sim| {
+                sim.active_udp_sockets = sim.active_udp_sockets.saturating_sub(1);
+            });
+        }
+    }
+
+    struct SimUdpSocketHandle(RefCell<SimUdpSocket>);
+
+    struct SimNoopStream;
+
+    impl hyper::rt::Read for SimNoopStream {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: hyper::rt::ReadBufCursor<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl hyper::rt::Write for SimNoopStream {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    struct FuzzDnsTransport;
+
+    impl DnsTransport for FuzzDnsTransport {
+        type UdpSocket = SimUdpSocketHandle;
+        type Sleep = SimSleep;
+        type TcpStream = SimNoopStream;
+        #[cfg(feature = "doh")]
+        type H2Exec = crate::dns::driver::transport::SendInlineExecutor;
+
+        fn now() -> Instant {
+            sim_now()
+        }
+
+        fn sleep_until(deadline: Instant) -> Self::Sleep {
+            SimSleep::new(deadline)
+        }
+
+        async fn udp_connect(server: SocketAddr) -> io::Result<Self::UdpSocket> {
+            let mode = with_sim(|sim| {
+                sim.server_for(server)
+                    .map(|s| s.udp_mode.clone())
+                    .unwrap_or(FuzzDnsReplyMode::Timeout)
+            });
+            if matches!(mode, FuzzDnsReplyMode::ConnectRefused) {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    "fuzz connect refused",
+                ));
+            }
+            Ok(SimUdpSocketHandle(RefCell::new(SimUdpSocket::open(
+                server, mode,
+            ))))
+        }
+
+        async fn udp_send(sock: &Self::UdpSocket, packet: Vec<u8>) -> (io::Result<usize>, Vec<u8>) {
+            let mut st = sock.0.borrow_mut();
+            if st.remaining_send_eintr > 0 {
+                st.remaining_send_eintr -= 1;
+                return (
+                    Err(io::Error::new(io::ErrorKind::Interrupted, "fuzz eintr")),
+                    packet,
+                );
+            }
+            if st.short_send {
+                st.short_send = false;
+                return (Ok(packet.len().saturating_sub(1)), packet);
+            }
+            if !st.populated {
+                st.populated = true;
+                with_sim(|sim| {
+                    sim.udp_queries_seen = sim.udp_queries_seen.saturating_add(1);
+                });
+                let server = st.server;
+                let mode = st.mode.clone();
+                populate_udp_responses(&mut st.responses, &packet, &mode, server);
+            }
+            (Ok(packet.len()), packet)
+        }
+
+        async fn udp_recv(
+            sock: &Self::UdpSocket,
+            mut buf: Vec<u8>,
+        ) -> (io::Result<usize>, Vec<u8>) {
+            let next = sock.0.borrow_mut().responses.pop_front();
+            match next {
+                Some(Ok(bytes)) => {
+                    buf.clear();
+                    buf.extend_from_slice(&bytes);
+                    let len = bytes.len();
+                    (Ok(len), buf)
+                }
+                Some(Err(kind)) => (Err(io::Error::new(kind, "fuzz udp recv err")), buf),
+                None => std::future::pending().await,
+            }
+        }
+
+        async fn tcp_exchange(
+            server: SocketAddr,
+            query: FramedDnsQuery,
+        ) -> Result<Vec<u8>, DnsError> {
+            let mode = with_sim(|sim| {
+                sim.tcp_queries_seen = sim.tcp_queries_seen.saturating_add(1);
+                sim.server_for(server)
+                    .map(|s| s.tcp_mode.clone())
+                    .unwrap_or(FuzzDnsReplyMode::Timeout)
+            });
+            let wire_query = query.as_bytes().get(2..).unwrap_or(&[]);
+            match mode {
+                FuzzDnsReplyMode::ConnectRefused => Err(DnsError::Connect {
+                    kind: io::ErrorKind::ConnectionRefused,
+                    os_code: None,
+                    message: "fuzz tcp refused".to_owned(),
+                }),
+                FuzzDnsReplyMode::Timeout => std::future::pending().await,
+                FuzzDnsReplyMode::RawBytes(raw) => Ok(raw),
+                other => build_reply_packet(wire_query, &other).ok_or(DnsError::UnexpectedEof),
+            }
+        }
+
+        async fn tcp_connect(_server: SocketAddr) -> io::Result<Self::TcpStream> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "fuzz"))
+        }
+    }
+
+    fn populate_udp_responses(
+        out: &mut VecDeque<Result<Vec<u8>, io::ErrorKind>>,
+        query_wire: &[u8],
+        mode: &FuzzDnsReplyMode,
+        _server: SocketAddr,
+    ) {
+        match mode {
+            FuzzDnsReplyMode::Timeout
+            | FuzzDnsReplyMode::ConnectRefused
+            | FuzzDnsReplyMode::ShortSend => {}
+            FuzzDnsReplyMode::SpoofBurstThenAnswer { count, last_octet } => {
+                let burst = usize::from((*count).min(24));
+                for i in 0..burst {
+                    if i % 3 == 0 {
+                        if let Some(bad) =
+                            build_reply_packet(query_wire, &FuzzDnsReplyMode::MismatchTxid)
+                        {
+                            out.push_back(Ok(bad));
+                        }
+                    } else if i % 3 == 1 {
+                        out.push_back(Ok(vec![0xaa; 600]));
+                    } else if let Some(bad) =
+                        build_reply_packet(query_wire, &FuzzDnsReplyMode::MismatchCase)
+                    {
+                        out.push_back(Ok(bad));
+                    }
+                }
+                if let Some(good) = build_reply_packet(
+                    query_wire,
+                    &FuzzDnsReplyMode::ValidAnswer {
+                        ttl: 60,
+                        last_octet: *last_octet,
+                    },
+                ) {
+                    out.push_back(Ok(good));
+                }
+            }
+            FuzzDnsReplyMode::InterruptedThenAnswer { count, last_octet } => {
+                for _ in 0..(*count).min(18) {
+                    out.push_back(Err(io::ErrorKind::Interrupted));
+                }
+                if let Some(good) = build_reply_packet(
+                    query_wire,
+                    &FuzzDnsReplyMode::ValidAnswer {
+                        ttl: 60,
+                        last_octet: *last_octet,
+                    },
+                ) {
+                    out.push_back(Ok(good));
+                }
+            }
+            FuzzDnsReplyMode::MismatchTxid
+            | FuzzDnsReplyMode::MismatchCase
+            | FuzzDnsReplyMode::MismatchQtype
+            | FuzzDnsReplyMode::RawBytes(_) => {
+                if let Some(pkt) = build_reply_packet(query_wire, mode) {
+                    out.push_back(Ok(pkt));
+                }
+                // After ignoring spoofed packet, no further packets arrive;
+                // virtual clock will trigger deadline timeout deterministically.
+            }
+            other => {
+                if let Some(pkt) = build_reply_packet(query_wire, other) {
+                    out.push_back(Ok(pkt));
+                }
+            }
+        }
+    }
+
+    fn base_response_header(req: &Header, rcode: Rcode, tc: bool) -> Header {
+        Header {
+            id: req.id,
+            qr: true,
+            opcode: req.opcode,
+            aa: false,
+            tc,
+            rd: req.rd,
+            ra: true,
+            z: false,
+            ad: false,
+            cd: false,
+            rcode,
+            qdcount: 1,
+            ancount: 0,
+            nscount: 0,
+            arcount: 0,
+        }
+    }
+
+    fn flip_first_ascii_letter_case(name: &Name) -> Option<Name> {
+        let mut s = name.to_string();
+        let bytes = s.as_bytes().to_vec();
+        let mut out = bytes;
+        let mut flipped = false;
+        for b in &mut out {
+            if b.is_ascii_alphabetic() {
+                *b ^= 0x20;
+                flipped = true;
+                break;
+            }
+        }
+        if !flipped {
+            return None;
+        }
+        s = String::from_utf8(out).ok()?;
+        Name::from_ascii(&s).ok()
+    }
+
+    fn answer_rdata(qtype: RecordType, last_octet: u8) -> Rdata {
+        let host = last_octet.max(1);
+        match qtype {
+            RecordType::Aaaa => Rdata::Aaaa(Ipv6Addr::new(
+                0x2001,
+                0x0db8,
+                0,
+                0,
+                0,
+                0,
+                0,
+                u16::from(host),
+            )),
+            _ => Rdata::A(Ipv4Addr::new(192, 0, 2, host)),
+        }
+    }
+
+    fn build_reply_packet(query_wire: &[u8], mode: &FuzzDnsReplyMode) -> Option<Vec<u8>> {
+        if let FuzzDnsReplyMode::RawBytes(raw) = mode {
+            return Some(raw[..raw.len().min(4096)].to_vec());
+        }
+        let req = decode_message(query_wire, WireMode::Unicast).ok()?;
+        let q = req.questions.first()?.clone();
+        let mut msg = Message {
+            header: base_response_header(&req.header, Rcode::NoError, false),
+            questions: vec![q.clone()],
+            answers: Vec::new(),
+            authorities: Vec::new(),
+            additionals: Vec::new(),
+            edns: None,
+        };
+
+        match mode {
+            FuzzDnsReplyMode::ValidAnswer { ttl, last_octet } => {
+                msg.answers.push(Record::new(
+                    q.qname,
+                    DnsClass::In,
+                    (*ttl).clamp(1, 3600),
+                    answer_rdata(q.qtype, *last_octet),
+                ));
+            }
+            FuzzDnsReplyMode::CnameChain {
+                hops,
+                loop_back,
+                last_octet,
+            } => {
+                let n = usize::from((*hops).clamp(1, 10));
+                let mut cur = q.qname.clone();
+                for idx in 0..n {
+                    let target_str = if *loop_back && idx + 1 == n {
+                        q.qname.to_string()
+                    } else {
+                        format!("hop{idx}.example.test.")
+                    };
+                    let target = Name::from_ascii(&target_str).ok()?;
+                    msg.answers.push(Record::new(
+                        cur.clone(),
+                        DnsClass::In,
+                        60,
+                        Rdata::Cname(target.clone()),
+                    ));
+                    cur = target;
+                }
+                if !*loop_back {
+                    msg.answers.push(Record::new(
+                        cur,
+                        DnsClass::In,
+                        60,
+                        answer_rdata(q.qtype, *last_octet),
+                    ));
+                }
+            }
+            FuzzDnsReplyMode::Truncated => {
+                msg.header.tc = true;
+            }
+            FuzzDnsReplyMode::NxDomain { with_soa } => {
+                msg.header.rcode = Rcode::NxDomain;
+                if *with_soa {
+                    let zone = Name::from_ascii("test.").ok()?;
+                    let mname = Name::from_ascii("ns1.test.").ok()?;
+                    let rname = Name::from_ascii("admin.test.").ok()?;
+                    msg.authorities.push(Record::new(
+                        zone,
+                        DnsClass::In,
+                        300,
+                        Rdata::Soa(SoaRecord {
+                            mname,
+                            rname,
+                            serial: 1,
+                            refresh: 60,
+                            retry: 60,
+                            expire: 600,
+                            minimum: 120,
+                        }),
+                    ));
+                }
+            }
+            FuzzDnsReplyMode::ServFail => {
+                msg.header.rcode = Rcode::ServFail;
+            }
+            FuzzDnsReplyMode::FormErr => {
+                msg.header.rcode = Rcode::FormErr;
+            }
+            FuzzDnsReplyMode::Refused => {
+                msg.header.rcode = Rcode::Refused;
+            }
+            FuzzDnsReplyMode::MismatchTxid => {
+                msg.header.id = req.header.id.wrapping_add(1);
+            }
+            FuzzDnsReplyMode::MismatchCase => {
+                if let Some(flipped) = flip_first_ascii_letter_case(&q.qname) {
+                    msg.questions[0].qname = flipped;
+                } else {
+                    msg.header.id = req.header.id.wrapping_add(2);
+                }
+            }
+            FuzzDnsReplyMode::MismatchQtype => {
+                msg.questions[0].qtype = if q.qtype == RecordType::A {
+                    RecordType::Aaaa
+                } else {
+                    RecordType::A
+                };
+            }
+            _ => return None,
+        }
+
+        msg.header.ancount = msg.answers.len() as u16;
+        msg.header.nscount = msg.authorities.len() as u16;
+        encode_message(&msg, WireMode::Unicast).ok()
+    }
+
+    fn build_resolver_state(
+        servers: &[FuzzDnsServerSpec],
+        timeout_ms: u64,
+        attempts: u8,
+        enable_cache: bool,
+    ) -> Arc<DnsResolverState> {
+        let mut ns_list = Vec::new();
+        for (idx, spec) in servers.iter().take(4).enumerate() {
+            let addr: SocketAddr = if spec.invalid_target {
+                if idx % 2 == 0 {
+                    SocketAddr::from((Ipv4Addr::UNSPECIFIED, 53))
+                } else {
+                    SocketAddr::from((Ipv4Addr::LOCALHOST, 0))
+                }
+            } else {
+                SocketAddr::from((
+                    Ipv4Addr::new(198, 51, 100, 1 + idx as u8),
+                    5300 + idx as u16,
+                ))
+            };
+            let proto = if spec.is_tcp {
+                NameServerProtocol::Tcp
+            } else {
+                NameServerProtocol::Udp
+            };
+            ns_list.push(NameServer::new(addr, proto));
+        }
+        let max_entries = if enable_cache { 16 } else { 0 };
+        let config = DnsConfig::from_name_servers(ns_list)
+            .with_lookup_order([LookupSource::Dns])
+            .with_timeout(Duration::from_millis(timeout_ms.clamp(10, 5_000)))
+            .with_attempts(attempts.clamp(1, 3))
+            .with_cache_max_entries(max_entries);
+        let snapshot = SystemConfigSnapshot {
+            config,
+            hosts: Default::default(),
+        };
+        Arc::new(DnsResolverState {
+            system_config: SystemConfig::from_snapshot(snapshot),
+            cache: SharedDnsCache::new(DnsCacheConfig::default().with_max_entries(max_entries)),
+            tracker: SharedServerTracker::new(),
+            machine_config: LookupMachineConfig::default(),
+            pool: Arc::new(super::DnsConnPool::new()),
+            #[cfg(any(feature = "dot", feature = "doh"))]
+            tls: Arc::new(super::DnsTlsConfig::default_lazy()),
+        })
+    }
+
+    fn verify_addr_consistency(addrs: &[SocketAddr], port: u16, family: AddressFamily) {
+        for addr in addrs {
+            assert_eq!(
+                addr.port(),
+                port,
+                "resolved address port must match requested port"
+            );
+            match family {
+                AddressFamily::Ipv4Only => {
+                    assert!(addr.is_ipv4(), "Ipv4Only lookup returned IPv6 {addr}");
+                }
+                AddressFamily::Ipv6Only => {
+                    assert!(addr.is_ipv6(), "Ipv6Only lookup returned IPv4 {addr}");
+                }
+                AddressFamily::Any | AddressFamily::PreferIpv4 | AddressFamily::PreferIpv6 => {}
+            }
+        }
+    }
+
+    /// Parameters for one deterministic virtual-clock DNS engine fuzz run.
+    #[derive(Clone, Debug)]
+    pub struct FuzzEngineScenario {
+        pub servers: Vec<FuzzDnsServerSpec>,
+        pub family_sel: u8,
+        pub port: u16,
+        pub timeout_ms: u64,
+        pub overall_deadline_ms: Option<u64>,
+        pub attempts: u8,
+        pub enable_cache: bool,
+        pub drive_stream: bool,
+        pub drop_stream_after_polls: Option<u8>,
+    }
+
+    /// Drive both `run_resolve::<FuzzDnsTransport>` and
+    /// `drive_endpoints::<FuzzDnsTransport>` on a deterministic virtual-clock
+    /// in-memory transport (zero OS sockets, zero wall-clock sleeps).
+    pub fn run_engine_scenario(scenario: &FuzzEngineScenario) {
+        let servers = &scenario.servers;
+        if servers.is_empty() {
+            return;
+        }
+        let family = match scenario.family_sel % 3 {
+            0 => AddressFamily::Ipv4Only,
+            1 => AddressFamily::Ipv6Only,
+            _ => AddressFamily::Any,
+        };
+        let port = if scenario.port == 0 {
+            443
+        } else {
+            scenario.port
+        };
+        let base = base_instant();
+        with_sim(|sim| {
+            *sim = SimState::new(base);
+            sim.servers = servers.iter().take(4).cloned().collect();
+        });
+
+        let state = build_resolver_state(
+            servers,
+            scenario.timeout_ms,
+            scenario.attempts,
+            scenario.enable_cache,
+        );
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        let deadline = scenario
+            .overall_deadline_ms
+            .map(|ms| base + Duration::from_millis(ms.clamp(0, 10_000)));
+
+        if !scenario.drive_stream {
+            let req = ResolveRequest::new("fuzz-target.test.", port)
+                .with_address_family(family)
+                .with_deadline(deadline);
+            let mut fut = Box::pin(run_resolve::<FuzzDnsTransport>(state, req));
+            let mut outcome = None;
+            for _ in 0..MAX_POLL_STEPS {
+                match fut.as_mut().poll(&mut cx) {
+                    Poll::Ready(res) => {
+                        outcome = Some(res);
+                        break;
+                    }
+                    Poll::Pending => {
+                        let _ = advance_sim_to_next_timer();
+                    }
+                }
+            }
+            drop(fut);
+            let res = outcome;
+            assert!(
+                res.is_some(),
+                "run_resolve failed to terminate within {MAX_POLL_STEPS} polls"
+            );
+            if let Some(Ok(addrs)) = res {
+                assert!(
+                    !addrs.is_empty(),
+                    "run_resolve returned Ok with an empty address list"
+                );
+                verify_addr_consistency(&addrs, port, family);
+            }
+        } else {
+            let query = EndpointQuery {
+                host: "fuzz-stream.test.".to_owned(),
+                port,
+                address_family: family,
+                selection: EndpointSelection::Initial,
+                deadline,
+            };
+            let mut stream = drive_endpoints::<FuzzDnsTransport>(state, query);
+            let mut finished = false;
+            let drop_at = scenario
+                .drop_stream_after_polls
+                .map(|n| usize::from(n % 12));
+            for step in 0..MAX_POLL_STEPS {
+                if drop_at == Some(step) {
+                    break;
+                }
+                match Pin::new(&mut stream).poll_next(&mut cx) {
+                    Poll::Ready(Some(Ok(answer))) => {
+                        if let crate::endpoint_discovery::types::EndpointOutcome::Addresses(addrs) =
+                            &answer.outcome
+                        {
+                            verify_addr_consistency(addrs, port, family);
+                        }
+                    }
+                    Poll::Ready(Some(Err(_err))) => {}
+                    Poll::Ready(None) => {
+                        finished = true;
+                        break;
+                    }
+                    Poll::Pending => {
+                        let _ = advance_sim_to_next_timer();
+                    }
+                }
+            }
+            if finished {
+                assert!(
+                    Pin::new(&mut stream).poll_next(&mut cx).is_ready(),
+                    "completed endpoint stream returned Pending after None"
+                );
+            } else {
+                assert!(
+                    drop_at.is_some(),
+                    "drive_endpoints failed to terminate within {MAX_POLL_STEPS} polls"
+                );
+            }
+            drop(stream);
+        }
+
+        let (leaked_sockets, leaked_timers) =
+            with_sim(|sim| (sim.active_udp_sockets, sim.active_timers));
+        assert_eq!(
+            leaked_sockets, 0,
+            "engine leaked {leaked_sockets} UDP socket(s) after teardown"
+        );
+        assert_eq!(
+            leaked_timers, 0,
+            "engine leaked {leaked_timers} sleep timer(s) after teardown"
+        );
+    }
+}

@@ -21,47 +21,100 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Poll;
-#[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
+#[cfg(any(
+    feature = "tokio",
+    feature = "smol",
+    feature = "compio",
+    test,
+    feature = "__fuzz"
+))]
 use std::task::Waker;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-#[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
+#[cfg(any(
+    feature = "tokio",
+    feature = "smol",
+    feature = "compio",
+    test,
+    feature = "__fuzz"
+))]
 use http_body::Body as _;
 use http_body_util::Full;
-#[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
+#[cfg(any(
+    feature = "tokio",
+    feature = "smol",
+    feature = "compio",
+    test,
+    feature = "__fuzz"
+))]
 use parking_lot::Mutex;
 
-#[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
+#[cfg(any(
+    feature = "tokio",
+    feature = "smol",
+    feature = "compio",
+    test,
+    feature = "__fuzz"
+))]
 use super::H2ConnAction;
-#[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
+#[cfg(any(
+    feature = "tokio",
+    feature = "smol",
+    feature = "compio",
+    test,
+    feature = "__fuzz"
+))]
 use super::sync::{ShutdownSignal, ShutdownSubscription, next_pool_id};
 use super::{ConnReuse, RetryDisposition};
 use crate::dns::DnsError;
 use crate::dns::config::ValidatedDohEndpoint;
 use crate::dns::doh_response::DohExchangeReply;
-#[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
+#[cfg(any(
+    feature = "tokio",
+    feature = "smol",
+    feature = "compio",
+    test,
+    feature = "__fuzz"
+))]
 use crate::dns::doh_response::{
     append_bounded_dns_chunk, finalize_doh_reply, validate_doh_response_head,
 };
-use crate::dns::driver::doh::{
+use crate::dns::driver::doh_http::{
     ConnDriveState, DOH_HTTP1_MAX_BUF_BYTES, DOH_HTTP1_MAX_HEADER_BYTES,
-    DOH_HTTP2_MAX_SEND_BUF_BYTES, DOH_HTTP2_WINDOW_BYTES, build_doh_request,
+    DOH_HTTP2_MAX_SEND_BUF_BYTES, DOH_HTTP2_WINDOW_BYTES, DohHttpVersion, build_doh_request,
     collect_doh_response_body, drive_connection_step, map_hyper_error,
 };
-#[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
-use crate::dns::driver::doh::{
+#[cfg(any(
+    feature = "tokio",
+    feature = "smol",
+    feature = "compio",
+    test,
+    feature = "__fuzz"
+))]
+use crate::dns::driver::doh_http::{
     MAX_CONSECUTIVE_DOH_BODY_FRAMES, find_h2_error_source, find_io_error_source,
 };
-#[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
+#[cfg(any(
+    feature = "tokio",
+    feature = "smol",
+    feature = "compio",
+    test,
+    feature = "__fuzz"
+))]
 use crate::dns::driver::engine::SleepUntil;
-use crate::dns::driver::tls::DohHttpVersion;
 use crate::dns::driver::transport::{DnsTransport, InlineH2Executor};
 
 /// Multiplexed HTTP/2 connection flow-control window (1 MiB) so up to 16
 /// concurrent full-size DNS replies never stall on connection-level credit
 /// while keeping buffered memory strictly bounded.
-#[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
+#[cfg(any(
+    feature = "tokio",
+    feature = "smol",
+    feature = "compio",
+    test,
+    feature = "__fuzz"
+))]
 const DOH_HTTP2_POOL_CONN_WINDOW_BYTES: u32 = 1024 * 1024;
 
 /// Pool lookup key for DNS-over-HTTPS connections.
@@ -90,7 +143,13 @@ pub(super) enum DohSendOutcome<T> {
     Failed {
         error: DnsError,
         retry: RetryDisposition,
-        #[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
+        #[cfg(any(
+            feature = "tokio",
+            feature = "smol",
+            feature = "compio",
+            test,
+            feature = "__fuzz"
+        ))]
         h2_conn: H2ConnAction,
     },
 }
@@ -100,12 +159,24 @@ impl<T> DohSendOutcome<T> {
         Self::Failed {
             error,
             retry,
-            #[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
+            #[cfg(any(
+                feature = "tokio",
+                feature = "smol",
+                feature = "compio",
+                test,
+                feature = "__fuzz"
+            ))]
             h2_conn: H2ConnAction::Keep,
         }
     }
 
-    #[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
+    #[cfg(any(
+        feature = "tokio",
+        feature = "smol",
+        feature = "compio",
+        test,
+        feature = "__fuzz"
+    ))]
     fn failed_h2(error: DnsError, retry: RetryDisposition, h2_conn: H2ConnAction) -> Self {
         Self::Failed {
             error,
@@ -117,7 +188,13 @@ impl<T> DohSendOutcome<T> {
 
 // ── Spawned HTTP/2 multiplexed driver (Tokio / Smol / Compio) ────────────────
 
-#[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
+#[cfg(any(
+    feature = "tokio",
+    feature = "smol",
+    feature = "compio",
+    test,
+    feature = "__fuzz"
+))]
 struct H2ActivityState {
     active_streams: usize,
     last_activity: Instant,
@@ -126,7 +203,13 @@ struct H2ActivityState {
 
 /// `Clone + Send` handle referencing one live multiplexed HTTP/2 DoH
 /// connection managed by a spawned background driver on its owning runtime.
-#[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
+#[cfg(any(
+    feature = "tokio",
+    feature = "smol",
+    feature = "compio",
+    test,
+    feature = "__fuzz"
+))]
 #[derive(Clone)]
 pub(super) struct PooledH2Handle {
     id: u64,
@@ -134,7 +217,13 @@ pub(super) struct PooledH2Handle {
     activity: Arc<Mutex<H2ActivityState>>,
 }
 
-#[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
+#[cfg(any(
+    feature = "tokio",
+    feature = "smol",
+    feature = "compio",
+    test,
+    feature = "__fuzz"
+))]
 impl PooledH2Handle {
     pub(super) fn id(&self) -> u64 {
         self.id
@@ -147,13 +236,25 @@ impl PooledH2Handle {
     }
 }
 
-#[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
+#[cfg(any(
+    feature = "tokio",
+    feature = "smol",
+    feature = "compio",
+    test,
+    feature = "__fuzz"
+))]
 struct ActiveStreamGuard<T: DnsTransport> {
     activity: Arc<Mutex<H2ActivityState>>,
     _transport: std::marker::PhantomData<fn() -> T>,
 }
 
-#[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
+#[cfg(any(
+    feature = "tokio",
+    feature = "smol",
+    feature = "compio",
+    test,
+    feature = "__fuzz"
+))]
 impl<T: DnsTransport> ActiveStreamGuard<T> {
     fn enter(activity: &Arc<Mutex<H2ActivityState>>) -> Self {
         let waker = {
@@ -172,7 +273,13 @@ impl<T: DnsTransport> ActiveStreamGuard<T> {
     }
 }
 
-#[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
+#[cfg(any(
+    feature = "tokio",
+    feature = "smol",
+    feature = "compio",
+    test,
+    feature = "__fuzz"
+))]
 impl<T: DnsTransport> Drop for ActiveStreamGuard<T> {
     fn drop(&mut self) {
         let waker = {
@@ -187,13 +294,25 @@ impl<T: DnsTransport> Drop for ActiveStreamGuard<T> {
     }
 }
 
-#[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
+#[cfg(any(
+    feature = "tokio",
+    feature = "smol",
+    feature = "compio",
+    test,
+    feature = "__fuzz"
+))]
 struct EvictOnDrop<F: FnOnce(u64)> {
     id: u64,
     on_evict: Option<F>,
 }
 
-#[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
+#[cfg(any(
+    feature = "tokio",
+    feature = "smol",
+    feature = "compio",
+    test,
+    feature = "__fuzz"
+))]
 impl<F: FnOnce(u64)> EvictOnDrop<F> {
     fn evict_now(&mut self) {
         if let Some(evict) = self.on_evict.take() {
@@ -202,7 +321,13 @@ impl<F: FnOnce(u64)> EvictOnDrop<F> {
     }
 }
 
-#[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
+#[cfg(any(
+    feature = "tokio",
+    feature = "smol",
+    feature = "compio",
+    test,
+    feature = "__fuzz"
+))]
 impl<F: FnOnce(u64)> Drop for EvictOnDrop<F> {
     fn drop(&mut self) {
         self.evict_now();
@@ -212,7 +337,13 @@ impl<F: FnOnce(u64)> Drop for EvictOnDrop<F> {
 /// Complete an HTTP/2 handshake over `tls_stream` using runtime executor `exec`
 /// and return a shareable [`PooledH2Handle`] paired with its background driver
 /// future (which the caller spawns on the matching runtime).
-#[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
+#[cfg(any(
+    feature = "tokio",
+    feature = "smol",
+    feature = "compio",
+    test,
+    feature = "__fuzz"
+))]
 pub(super) async fn handshake_pooled_h2<S, E, T, Evict>(
     tls_stream: S,
     exec: E,
@@ -262,7 +393,13 @@ where
     Ok((handle, driver))
 }
 
-#[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
+#[cfg(any(
+    feature = "tokio",
+    feature = "smol",
+    feature = "compio",
+    test,
+    feature = "__fuzz"
+))]
 fn run_h2_driver<S, E, T, Evict>(
     conn: hyper::client::conn::http2::Connection<S, Full<Bytes>, E>,
     sender_probe: hyper::client::conn::http2::SendRequest<Full<Bytes>>,
@@ -386,21 +523,39 @@ where
     }
 }
 
-#[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
+#[cfg(any(
+    feature = "tokio",
+    feature = "smol",
+    feature = "compio",
+    test,
+    feature = "__fuzz"
+))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum H2ConnState {
     Open,
     Closed,
 }
 
-#[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
+#[cfg(any(
+    feature = "tokio",
+    feature = "smol",
+    feature = "compio",
+    test,
+    feature = "__fuzz"
+))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DohRequestPhase {
     BeforeHeaders,
     AfterHeaders,
 }
 
-#[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
+#[cfg(any(
+    feature = "tokio",
+    feature = "smol",
+    feature = "compio",
+    test,
+    feature = "__fuzz"
+))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct H2ErrorDisposition {
     pub(super) retry: RetryDisposition,
@@ -409,7 +564,13 @@ pub(super) struct H2ErrorDisposition {
 
 /// Classify whether a `hyper::Error` from a pooled HTTP/2 DoH request should
 /// evict the shared H2 connection and/or allow a transparent one-shot retry.
-#[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
+#[cfg(any(
+    feature = "tokio",
+    feature = "smol",
+    feature = "compio",
+    test,
+    feature = "__fuzz"
+))]
 pub(super) fn classify_h2_error(
     err: &hyper::Error,
     conn_state: H2ConnState,
@@ -475,8 +636,11 @@ pub(super) fn classify_h2_error(
     let is_non_parse_transport = !err.is_parse() && !err.is_user();
     let is_close_or_transport = match io_source {
         Some(io_err) => {
-            crate::dns::driver::tls::classify_rustls_in_io(io_err).is_none()
-                && super::is_retryable_reused_io_kind(io_err.kind())
+            #[cfg(any(feature = "dot", feature = "doh"))]
+            let not_tls = crate::dns::driver::tls::classify_rustls_in_io(io_err).is_none();
+            #[cfg(not(any(feature = "dot", feature = "doh")))]
+            let not_tls = true;
+            not_tls && super::is_retryable_reused_io_kind(io_err.kind())
         }
         None => {
             err.is_closed()
@@ -511,7 +675,13 @@ pub(super) fn classify_h2_error(
 }
 
 /// Execute one RFC 8484 DoH POST exchange on a live spawned HTTP/2 connection.
-#[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
+#[cfg(any(
+    feature = "tokio",
+    feature = "smol",
+    feature = "compio",
+    test,
+    feature = "__fuzz"
+))]
 pub(super) async fn send_doh_h2_request<T: DnsTransport>(
     handle: &PooledH2Handle,
     endpoint: &ValidatedDohEndpoint,
@@ -639,7 +809,13 @@ where
     last_used: Instant,
 }
 
-#[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
+#[cfg(any(
+    feature = "tokio",
+    feature = "smol",
+    feature = "compio",
+    test,
+    feature = "__fuzz"
+))]
 impl<S> IdleH1Conn<S>
 where
     S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
@@ -980,5 +1156,1285 @@ pub(super) fn is_retryable_doh_error(error: &DnsError, reuse: ConnReuse) -> bool
             ..
         } => reuse == ConnReuse::Reused,
         _ => false,
+    }
+}
+
+#[cfg(feature = "__fuzz")]
+#[doc(hidden)]
+pub(crate) mod fuzz_harness {
+    use std::cell::Cell;
+    use std::collections::VecDeque;
+    use std::future::Future;
+    use std::io;
+    use std::net::SocketAddr;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::task::{Context, Poll, Waker};
+    use std::time::{Duration, Instant};
+
+    use parking_lot::Mutex;
+
+    use super::{
+        ConnReuse, DohSendOutcome, DohServerKey, H2ConnAction, RetryDisposition,
+        execute_doh_h1_reusable, execute_doh_inline_h2_reusable, handshake_h1_conn,
+        handshake_inline_h2, handshake_pooled_h2, send_doh_h2_request,
+    };
+    use crate::dns::DnsError;
+    use crate::dns::config::{ValidatedDohEndpoint, parse_doh_endpoint_url};
+    use crate::dns::doh_response::MAX_DOH_RESPONSE_BYTES;
+    use crate::dns::driver::doh_http::DOH_HTTP1_MAX_HEADER_BYTES;
+    use crate::dns::driver::pool::FramedDnsQuery;
+    use crate::dns::driver::pool::sync::ShutdownSignal;
+    use crate::dns::driver::transport::{DnsTransport, InlineH2Executor, SendInlineExecutor};
+
+    const H2_CLIENT_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+    const H2_FRAME_DATA: u8 = 0x0;
+    const H2_FRAME_HEADERS: u8 = 0x1;
+    const H2_FRAME_RST_STREAM: u8 = 0x3;
+    const H2_FRAME_SETTINGS: u8 = 0x4;
+    const H2_FRAME_PING: u8 = 0x6;
+    const H2_FRAME_GOAWAY: u8 = 0x7;
+    const H2_FLAG_END_STREAM: u8 = 0x1;
+    const H2_FLAG_ACK: u8 = 0x1;
+    const H2_FLAG_END_HEADERS: u8 = 0x4;
+
+    const MAX_POLL_STEPS: usize = 256;
+
+    thread_local! {
+        static DOH_CLOCK: Cell<Option<Instant>> = const { Cell::new(None) };
+    }
+
+    fn fuzz_now() -> Instant {
+        DOH_CLOCK.with(|cell| {
+            let current = cell.get().unwrap_or_else(Instant::now);
+            cell.set(Some(current));
+            current
+        })
+    }
+
+    fn reset_clock() {
+        DOH_CLOCK.with(|cell| cell.set(Some(Instant::now())));
+    }
+
+    fn advance_clock(delta: Duration) {
+        DOH_CLOCK.with(|cell| {
+            let base = cell.get().unwrap_or_else(Instant::now);
+            if let Some(next) = base.checked_add(delta) {
+                cell.set(Some(next));
+            }
+        });
+    }
+
+    struct FuzzSleep(Instant);
+
+    impl Future for FuzzSleep {
+        type Output = ();
+
+        fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+            if fuzz_now() >= self.0 {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        }
+    }
+
+    struct PipeSide {
+        buf: VecDeque<u8>,
+        closed: bool,
+        read_error: Option<io::ErrorKind>,
+        write_error: Option<io::ErrorKind>,
+        read_interrupted_once: bool,
+        write_interrupted_once: bool,
+        write_pending_once: bool,
+        max_read_chunk: usize,
+        max_write_chunk: usize,
+    }
+
+    impl PipeSide {
+        fn new(max_read_chunk: usize, max_write_chunk: usize) -> Self {
+            Self {
+                buf: VecDeque::new(),
+                closed: false,
+                read_error: None,
+                write_error: None,
+                read_interrupted_once: false,
+                write_interrupted_once: false,
+                write_pending_once: false,
+                max_read_chunk: max_read_chunk.max(1),
+                max_write_chunk: max_write_chunk.max(1),
+            }
+        }
+    }
+
+    struct DuplexInner {
+        c2s: Mutex<PipeSide>,
+        s2c: Mutex<PipeSide>,
+        live_handles: Arc<AtomicUsize>,
+    }
+
+    struct FuzzDuplex {
+        inner: Arc<DuplexInner>,
+    }
+
+    impl Clone for FuzzDuplex {
+        fn clone(&self) -> Self {
+            self.inner.live_handles.fetch_add(1, Ordering::Relaxed);
+            Self {
+                inner: Arc::clone(&self.inner),
+            }
+        }
+    }
+
+    impl Drop for FuzzDuplex {
+        fn drop(&mut self) {
+            self.inner.live_handles.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    impl FuzzDuplex {
+        fn new(max_read_chunk: usize, max_write_chunk: usize) -> (Self, Arc<AtomicUsize>) {
+            let live = Arc::new(AtomicUsize::new(1));
+            let duplex = Self {
+                inner: Arc::new(DuplexInner {
+                    c2s: Mutex::new(PipeSide::new(usize::MAX, max_write_chunk)),
+                    s2c: Mutex::new(PipeSide::new(max_read_chunk, usize::MAX)),
+                    live_handles: Arc::clone(&live),
+                }),
+            };
+            (duplex, live)
+        }
+
+        fn push_server_bytes(&self, bytes: &[u8]) {
+            self.inner.s2c.lock().buf.extend(bytes);
+        }
+
+        fn close_server(&self) {
+            self.inner.s2c.lock().closed = true;
+        }
+
+        fn drain_client_bytes(&self) -> Vec<u8> {
+            self.inner.c2s.lock().buf.drain(..).collect()
+        }
+    }
+
+    impl hyper::rt::Read for FuzzDuplex {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            mut buf: hyper::rt::ReadBufCursor<'_>,
+        ) -> Poll<io::Result<()>> {
+            let mut pipe = self.inner.s2c.lock();
+            if pipe.read_interrupted_once {
+                pipe.read_interrupted_once = false;
+                return Poll::Ready(Err(io::Error::new(io::ErrorKind::Interrupted, "eintr")));
+            }
+            if let Some(kind) = pipe.read_error.take() {
+                return Poll::Ready(Err(io::Error::new(kind, "fuzz read err")));
+            }
+            if !pipe.buf.is_empty() {
+                let max = buf.remaining().min(pipe.buf.len()).min(pipe.max_read_chunk);
+                let mut tmp = vec![0u8; max];
+                for slot in &mut tmp {
+                    if let Some(b) = pipe.buf.pop_front() {
+                        *slot = b;
+                    }
+                }
+                buf.put_slice(&tmp);
+                return Poll::Ready(Ok(()));
+            }
+            if pipe.closed {
+                return Poll::Ready(Ok(()));
+            }
+            Poll::Pending
+        }
+    }
+
+    impl hyper::rt::Write for FuzzDuplex {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let mut pipe = self.inner.c2s.lock();
+            if pipe.write_pending_once {
+                pipe.write_pending_once = false;
+                return Poll::Pending;
+            }
+            if pipe.write_interrupted_once {
+                pipe.write_interrupted_once = false;
+                return Poll::Ready(Err(io::Error::new(io::ErrorKind::Interrupted, "eintr")));
+            }
+            if let Some(kind) = pipe.write_error {
+                return Poll::Ready(Err(io::Error::new(kind, "fuzz write err")));
+            }
+            if pipe.closed {
+                return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed")));
+            }
+            let n = buf.len().min(pipe.max_write_chunk);
+            pipe.buf.extend(&buf[..n]);
+            Poll::Ready(Ok(n))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            let pipe = self.inner.c2s.lock();
+            if let Some(kind) = pipe.write_error {
+                return Poll::Ready(Err(io::Error::new(kind, "fuzz flush err")));
+            }
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.inner.c2s.lock().closed = true;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Tracking wrapper around [`SendInlineExecutor`] asserting `clear()` runs
+    /// and zero inline tasks remain after drop or teardown.
+    #[derive(Clone)]
+    struct TrackingInlineExec {
+        inner: SendInlineExecutor,
+        cleared: Arc<AtomicBool>,
+    }
+
+    impl<F> hyper::rt::Executor<F> for TrackingInlineExec
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        fn execute(&self, fut: F) {
+            self.inner.execute(fut);
+        }
+    }
+
+    impl<S> InlineH2Executor<S> for TrackingInlineExec
+    where
+        S: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
+    {
+        fn new() -> Self {
+            Self {
+                inner: <SendInlineExecutor as InlineH2Executor<S>>::new(),
+                cleared: Arc::new(AtomicBool::new(false)),
+            }
+        }
+
+        fn poll_tasks(&self, cx: &mut Context<'_>) -> bool {
+            <SendInlineExecutor as InlineH2Executor<S>>::poll_tasks(&self.inner, cx)
+        }
+
+        fn is_empty(&self) -> bool {
+            <SendInlineExecutor as InlineH2Executor<S>>::is_empty(&self.inner)
+        }
+
+        fn clear(&self) {
+            self.cleared.store(true, Ordering::Relaxed);
+            <SendInlineExecutor as InlineH2Executor<S>>::clear(&self.inner);
+        }
+    }
+
+    struct FuzzDnsTransport;
+
+    impl DnsTransport for FuzzDnsTransport {
+        type Sleep = FuzzSleep;
+        type UdpSocket = ();
+        type TcpStream = FuzzDuplex;
+        #[cfg(feature = "doh")]
+        type H2Exec = TrackingInlineExec;
+
+        fn now() -> Instant {
+            fuzz_now()
+        }
+
+        fn sleep_until(deadline: Instant) -> Self::Sleep {
+            FuzzSleep(deadline)
+        }
+
+        async fn udp_connect(_server: SocketAddr) -> io::Result<Self::UdpSocket> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "fuzz"))
+        }
+
+        async fn udp_send(
+            _sock: &Self::UdpSocket,
+            packet: Vec<u8>,
+        ) -> (io::Result<usize>, Vec<u8>) {
+            (
+                Err(io::Error::new(io::ErrorKind::Unsupported, "fuzz")),
+                packet,
+            )
+        }
+
+        async fn udp_recv(_sock: &Self::UdpSocket, buf: Vec<u8>) -> (io::Result<usize>, Vec<u8>) {
+            (Err(io::Error::new(io::ErrorKind::Unsupported, "fuzz")), buf)
+        }
+
+        async fn tcp_exchange(
+            _server: SocketAddr,
+            _query: FramedDnsQuery,
+        ) -> Result<Vec<u8>, DnsError> {
+            Err(DnsError::UnsupportedTransport)
+        }
+
+        async fn tcp_connect(_server: SocketAddr) -> io::Result<Self::TcpStream> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "fuzz"))
+        }
+    }
+
+    fn test_endpoint() -> Option<ValidatedDohEndpoint> {
+        parse_doh_endpoint_url("https://dns.example.test/dns-query").ok()
+    }
+
+    fn sample_dns_query(txid: u16) -> Vec<u8> {
+        let mut wire = vec![0u8; 12];
+        wire[0..2].copy_from_slice(&txid.to_be_bytes());
+        wire[2] = 0x01;
+        wire
+    }
+
+    // ── Minimal deterministic HTTP/2 wire frame codec ────────────────────────
+
+    fn h2_encode_frame(frame_type: u8, flags: u8, stream_id: u32, payload: &[u8]) -> Vec<u8> {
+        let len = payload.len();
+        let mut out = Vec::with_capacity(9 + len);
+        out.push(((len >> 16) & 0xff) as u8);
+        out.push(((len >> 8) & 0xff) as u8);
+        out.push((len & 0xff) as u8);
+        out.push(frame_type);
+        out.push(flags);
+        out.extend_from_slice(&(stream_id & 0x7fff_ffff).to_be_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn h2_server_settings_frame() -> Vec<u8> {
+        // MAX_CONCURRENT_STREAMS = 16 (id=3)
+        let mut payload = Vec::with_capacity(6);
+        payload.extend_from_slice(&3u16.to_be_bytes());
+        payload.extend_from_slice(&16u32.to_be_bytes());
+        h2_encode_frame(H2_FRAME_SETTINGS, 0, 0, &payload)
+    }
+
+    fn h2_settings_ack_frame() -> Vec<u8> {
+        h2_encode_frame(H2_FRAME_SETTINGS, H2_FLAG_ACK, 0, &[])
+    }
+
+    fn h2_ping_ack_frame(opaque: &[u8; 8]) -> Vec<u8> {
+        h2_encode_frame(H2_FRAME_PING, H2_FLAG_ACK, 0, opaque)
+    }
+
+    fn h2_rst_stream_frame(stream_id: u32, error_code: u32) -> Vec<u8> {
+        h2_encode_frame(H2_FRAME_RST_STREAM, 0, stream_id, &error_code.to_be_bytes())
+    }
+
+    fn h2_goaway_frame(last_stream_id: u32, error_code: u32) -> Vec<u8> {
+        let mut payload = Vec::with_capacity(8);
+        payload.extend_from_slice(&(last_stream_id & 0x7fff_ffff).to_be_bytes());
+        payload.extend_from_slice(&error_code.to_be_bytes());
+        h2_encode_frame(H2_FRAME_GOAWAY, 0, 0, &payload)
+    }
+
+    fn hpack_encode_literal(out: &mut Vec<u8>, name: &str, value: &str) {
+        // Literal header field without indexing — new name (RFC 7541 §6.2.2)
+        out.push(0x00);
+        out.push(name.len() as u8);
+        out.extend_from_slice(name.as_bytes());
+        out.push(value.len() as u8);
+        out.extend_from_slice(value.as_bytes());
+    }
+
+    fn h2_response_headers_block(
+        status: u16,
+        content_type: Option<&str>,
+        content_encoding: Option<&str>,
+        content_length: Option<usize>,
+        age: Option<u32>,
+    ) -> Vec<u8> {
+        let mut block = Vec::new();
+        match status {
+            200 => block.push(0x88), // indexed :status 200
+            204 => block.push(0x89), // indexed :status 204
+            404 => block.push(0x8d), // indexed :status 404
+            500 => block.push(0x8e), // indexed :status 500
+            code => {
+                let s = code.to_string();
+                hpack_encode_literal(&mut block, ":status", &s);
+            }
+        }
+        if let Some(ct) = content_type {
+            hpack_encode_literal(&mut block, "content-type", ct);
+        }
+        if let Some(ce) = content_encoding {
+            hpack_encode_literal(&mut block, "content-encoding", ce);
+        }
+        if let Some(cl) = content_length {
+            let s = cl.to_string();
+            hpack_encode_literal(&mut block, "content-length", &s);
+        }
+        if let Some(a) = age {
+            let s = a.to_string();
+            hpack_encode_literal(&mut block, "age", &s);
+        }
+        block
+    }
+
+    fn h2_encode_response_frames(
+        stream_id: u32,
+        headers_block: &[u8],
+        body: &[u8],
+        chunk_size: usize,
+        end_stream_on_headers: bool,
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut hflags = H2_FLAG_END_HEADERS;
+        if end_stream_on_headers && body.is_empty() {
+            hflags |= H2_FLAG_END_STREAM;
+        }
+        out.extend_from_slice(&h2_encode_frame(
+            H2_FRAME_HEADERS,
+            hflags,
+            stream_id,
+            headers_block,
+        ));
+        if !end_stream_on_headers {
+            if body.is_empty() {
+                out.extend_from_slice(&h2_encode_frame(
+                    H2_FRAME_DATA,
+                    H2_FLAG_END_STREAM,
+                    stream_id,
+                    &[],
+                ));
+            } else {
+                let step = chunk_size.clamp(1, 16_384);
+                let mut offset = 0usize;
+                while offset < body.len() {
+                    let end = (offset + step).min(body.len());
+                    let is_last = end == body.len();
+                    let flags = if is_last { H2_FLAG_END_STREAM } else { 0 };
+                    out.extend_from_slice(&h2_encode_frame(
+                        H2_FRAME_DATA,
+                        flags,
+                        stream_id,
+                        &body[offset..end],
+                    ));
+                    offset = end;
+                }
+            }
+        }
+        out
+    }
+
+    /// Parse buffered client->server H2 bytes, automatically replying with
+    /// `SETTINGS ACK` / `PING ACK` and recording any newly opened client
+    /// stream IDs.
+    struct MockH2Server {
+        inbuf: Vec<u8>,
+        preface_seen: bool,
+        open_streams: VecDeque<u32>,
+    }
+
+    impl MockH2Server {
+        fn new() -> Self {
+            Self {
+                inbuf: Vec::new(),
+                preface_seen: false,
+                open_streams: VecDeque::new(),
+            }
+        }
+
+        fn process_incoming(&mut self, duplex: &FuzzDuplex) {
+            self.inbuf.extend_from_slice(&duplex.drain_client_bytes());
+            if !self.preface_seen {
+                if self.inbuf.len() >= H2_CLIENT_PREFACE.len() {
+                    if self.inbuf.starts_with(H2_CLIENT_PREFACE) {
+                        self.inbuf.drain(..H2_CLIENT_PREFACE.len());
+                        self.preface_seen = true;
+                        duplex.push_server_bytes(&h2_server_settings_frame());
+                    } else {
+                        self.inbuf.clear();
+                        return;
+                    }
+                } else {
+                    return;
+                }
+            }
+            while self.inbuf.len() >= 9 {
+                let len = (usize::from(self.inbuf[0]) << 16)
+                    | (usize::from(self.inbuf[1]) << 8)
+                    | usize::from(self.inbuf[2]);
+                let ftype = self.inbuf[3];
+                let flags = self.inbuf[4];
+                let sid = u32::from_be_bytes([
+                    self.inbuf[5] & 0x7f,
+                    self.inbuf[6],
+                    self.inbuf[7],
+                    self.inbuf[8],
+                ]);
+                if self.inbuf.len() < 9 + len {
+                    break;
+                }
+                let payload = self.inbuf[9..9 + len].to_vec();
+                self.inbuf.drain(..9 + len);
+                match ftype {
+                    H2_FRAME_SETTINGS if (flags & H2_FLAG_ACK) == 0 => {
+                        duplex.push_server_bytes(&h2_settings_ack_frame());
+                    }
+                    H2_FRAME_PING if (flags & H2_FLAG_ACK) == 0 && payload.len() == 8 => {
+                        let mut opaque = [0u8; 8];
+                        opaque.copy_from_slice(&payload);
+                        duplex.push_server_bytes(&h2_ping_ack_frame(&opaque));
+                    }
+                    H2_FRAME_HEADERS
+                        if sid > 0 && sid % 2 == 1 && !self.open_streams.contains(&sid) =>
+                    {
+                        self.open_streams.push_back(sid);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // ── Track B.1: HTTP/1.1 keep-alive fuzzing ───────────────────────────────
+
+    #[derive(Clone, Debug)]
+    pub enum FuzzH1ReplyKind {
+        OkKeepAlive { body_len: u16, age: Option<u32> },
+        OkConnectionClose { body_len: u16 },
+        BadStatus { status: u16 },
+        WrongContentType,
+        MissingContentType,
+        UnsupportedEncoding,
+        OversizedHeaders,
+        OversizedBody,
+        EmptyBody,
+        MidBodyEof,
+        RawBytes(Vec<u8>),
+    }
+
+    fn encode_h1_reply(kind: &FuzzH1ReplyKind) -> Vec<u8> {
+        match kind {
+            FuzzH1ReplyKind::OkKeepAlive { body_len, age } => {
+                let len = usize::from((*body_len).clamp(1, 256));
+                let age_hdr = age
+                    .map(|a| format!("Age: {a}\r\n"))
+                    .unwrap_or_default();
+                let mut resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: {len}\r\nSet-Cookie: track=1\r\n{age_hdr}\r\n"
+                )
+                .into_bytes();
+                resp.resize(resp.len() + len, 0x42);
+                resp
+            }
+            FuzzH1ReplyKind::OkConnectionClose { body_len } => {
+                let len = usize::from((*body_len).clamp(1, 128));
+                let mut resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+                )
+                .into_bytes();
+                resp.resize(resp.len() + len, 0x24);
+                resp
+            }
+            FuzzH1ReplyKind::BadStatus { status } => {
+                let code = if (201..=599).contains(status) {
+                    *status
+                } else {
+                    503
+                };
+                format!(
+                    "HTTP/1.1 {code} Err\r\nContent-Type: application/dns-message\r\nContent-Length: 12\r\n\r\n0123456789ab"
+                )
+                .into_bytes()
+            }
+            FuzzH1ReplyKind::WrongContentType => {
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/dns-json\r\nContent-Length: 12\r\n\r\n0123456789ab".to_vec()
+            }
+            FuzzH1ReplyKind::MissingContentType => {
+                b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n0123456789ab".to_vec()
+            }
+            FuzzH1ReplyKind::UnsupportedEncoding => {
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Encoding: gzip\r\nContent-Length: 12\r\n\r\n0123456789ab".to_vec()
+            }
+            FuzzH1ReplyKind::OversizedHeaders => {
+                let mut resp = b"HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nX-Pad: ".to_vec();
+                resp.resize(resp.len() + DOH_HTTP1_MAX_HEADER_BYTES + 256, b'a');
+                resp.extend_from_slice(b"\r\nContent-Length: 12\r\n\r\n0123456789ab");
+                resp
+            }
+            FuzzH1ReplyKind::OversizedBody => {
+                let len = MAX_DOH_RESPONSE_BYTES + 1;
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: {len}\r\n\r\n"
+                )
+                .into_bytes()
+            }
+            FuzzH1ReplyKind::EmptyBody => {
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: 0\r\n\r\n".to_vec()
+            }
+            FuzzH1ReplyKind::MidBodyEof => {
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: 48\r\n\r\nshort".to_vec()
+            }
+            FuzzH1ReplyKind::RawBytes(raw) => raw[..raw.len().min(256)].to_vec(),
+        }
+    }
+
+    pub fn run_doh_h1_sequence(
+        read_chunk: usize,
+        write_chunk: usize,
+        replies: &[FuzzH1ReplyKind],
+        drop_early_at: Option<u8>,
+        inject_fault: Option<u8>,
+    ) {
+        let Some(endpoint) = test_endpoint() else {
+            return;
+        };
+        let key = DohServerKey::from_endpoint(SocketAddr::from(([192, 0, 2, 1], 443)), &endpoint);
+        assert_eq!(key.authority.as_ref(), "dns.example.test");
+        reset_clock();
+        let (duplex, live) = FuzzDuplex::new(read_chunk.clamp(1, 64), write_chunk.clamp(1, 64));
+        if let Some(fault) = inject_fault {
+            match fault % 3 {
+                0 => duplex.inner.s2c.lock().read_interrupted_once = true,
+                1 => duplex.inner.c2s.lock().write_interrupted_once = true,
+                _ => duplex.inner.c2s.lock().write_pending_once = true,
+            }
+        }
+        let server_view = duplex.clone();
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        let mut hs_fut = Box::pin(handshake_h1_conn(duplex, fuzz_now()));
+        let mut conn = match hs_fut.as_mut().poll(&mut cx) {
+            Poll::Ready(Ok(c)) => Some(c),
+            _ => {
+                drop(hs_fut);
+                drop(server_view);
+                assert_eq!(live.load(Ordering::Relaxed), 0, "leaked H1 duplex handle");
+                return;
+            }
+        };
+        drop(hs_fut);
+        if let Some(c) = conn.as_ref() {
+            assert!(!c.is_expired(fuzz_now(), Duration::from_secs(30)));
+        }
+
+        for (idx, reply_kind) in replies.iter().take(6).enumerate() {
+            let Some(current_conn) = conn.take() else {
+                break;
+            };
+            let bytes = encode_h1_reply(reply_kind);
+            let close_after = matches!(
+                reply_kind,
+                FuzzH1ReplyKind::MidBodyEof | FuzzH1ReplyKind::OkConnectionClose { .. }
+            );
+            let reuse = if idx == 0 {
+                ConnReuse::Fresh
+            } else {
+                ConnReuse::Reused
+            };
+            let query = sample_dns_query(idx as u16 + 1);
+            let _ = server_view.drain_client_bytes();
+            let mut fut = Box::pin(execute_doh_h1_reusable::<FuzzDuplex, FuzzDnsTransport>(
+                current_conn,
+                &endpoint,
+                &query,
+                reuse,
+            ));
+            let drop_at = drop_early_at
+                .filter(|_| idx == 0)
+                .map(|n| usize::from(n % 8));
+            let mut replied = false;
+            let mut outcome = None;
+            for step in 0..MAX_POLL_STEPS {
+                if drop_at == Some(step) {
+                    break;
+                }
+                if let Poll::Ready(res) = fut.as_mut().poll(&mut cx) {
+                    outcome = Some(res);
+                    break;
+                }
+                // Wait until the client has actually sent request bytes (after
+                // any idle keep-alive probe on `ConnReuse::Reused`) before
+                // delivering the HTTP/1.1 response, so Hyper does not reject it
+                // as an unsolicited idle-connection message.
+                if !replied && !server_view.drain_client_bytes().is_empty() {
+                    replied = true;
+                    server_view.push_server_bytes(&bytes);
+                    if close_after {
+                        server_view.close_server();
+                    }
+                }
+            }
+            drop(fut);
+            let Some(out) = outcome else {
+                break;
+            };
+            match out {
+                DohSendOutcome::Reply((reply, next_conn)) => {
+                    assert!(
+                        !reply.packet.is_empty() && reply.packet.len() <= MAX_DOH_RESPONSE_BYTES,
+                        "H1 reply violated RFC 8484 size bounds: {}",
+                        reply.packet.len()
+                    );
+                    if matches!(reply_kind, FuzzH1ReplyKind::OkConnectionClose { .. }) {
+                        assert!(
+                            next_conn.is_none(),
+                            "H1 Connection: close must not be returned to idle pool"
+                        );
+                    }
+                    if let FuzzH1ReplyKind::OkKeepAlive {
+                        age: Some(expected),
+                        ..
+                    } = reply_kind
+                    {
+                        assert_eq!(reply.age_secs, *expected);
+                    }
+                    match next_conn {
+                        Some(c) => conn = Some(c),
+                        None => break,
+                    }
+                }
+                DohSendOutcome::Failed {
+                    error,
+                    retry,
+                    h2_conn,
+                } => {
+                    match reply_kind {
+                        FuzzH1ReplyKind::BadStatus { status } => {
+                            if inject_fault.is_some()
+                                && matches!(
+                                    error,
+                                    DnsError::Io {
+                                        kind: io::ErrorKind::Interrupted,
+                                        ..
+                                    }
+                                )
+                            {
+                                // Injected EINTR fired before Hyper parsed the status line.
+                            } else {
+                                let expected = if (201..=599).contains(status) {
+                                    *status
+                                } else {
+                                    503
+                                };
+                                assert_eq!(
+                                    error.http_status(),
+                                    Some(expected),
+                                    "unexpected H1 error for BadStatus({expected}): {error:?}"
+                                );
+                                assert_eq!(retry, RetryDisposition::Terminal);
+                            }
+                        }
+                        FuzzH1ReplyKind::WrongContentType
+                        | FuzzH1ReplyKind::MissingContentType
+                        | FuzzH1ReplyKind::UnsupportedEncoding
+                        | FuzzH1ReplyKind::OversizedBody
+                        | FuzzH1ReplyKind::EmptyBody => {
+                            assert_eq!(retry, RetryDisposition::Terminal);
+                        }
+                        _ => {
+                            let _ = (error, retry, h2_conn);
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        drop(conn);
+        drop(server_view);
+        assert_eq!(
+            live.load(Ordering::Relaxed),
+            0,
+            "H1 DoH leaked duplex handle after teardown"
+        );
+    }
+
+    // ── Track B.2: Inline HTTP/2 (drop safety + reuse) ───────────────────────
+
+    pub fn run_doh_inline_h2_sequence(
+        read_chunk: usize,
+        write_chunk: usize,
+        body_len: usize,
+        data_chunk_size: usize,
+        send_bad_status: bool,
+        send_goaway_after: bool,
+        drop_early_at: Option<u8>,
+    ) {
+        let Some(endpoint) = test_endpoint() else {
+            return;
+        };
+        let key = DohServerKey::from_endpoint(SocketAddr::from(([192, 0, 2, 1], 443)), &endpoint);
+        assert_eq!(key.authority.as_ref(), "dns.example.test");
+        reset_clock();
+        let (duplex, live) = FuzzDuplex::new(read_chunk.clamp(1, 128), write_chunk.clamp(1, 128));
+        let server_view = duplex.clone();
+        let mut server = MockH2Server::new();
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        let mut hs_fut = Box::pin(handshake_inline_h2::<FuzzDuplex, TrackingInlineExec>(
+            duplex,
+            fuzz_now(),
+        ));
+        let mut h2_opt = None;
+        for _ in 0..32 {
+            server.process_incoming(&server_view);
+            if let Poll::Ready(res) = hs_fut.as_mut().poll(&mut cx) {
+                if let Ok(conn) = res {
+                    h2_opt = Some(conn);
+                }
+                break;
+            }
+        }
+        drop(hs_fut);
+        let Some(conn) = h2_opt else {
+            drop(server_view);
+            assert_eq!(
+                live.load(Ordering::Relaxed),
+                0,
+                "inline H2 leaked duplex handle on handshake failure"
+            );
+            return;
+        };
+
+        let query = sample_dns_query(0x4242);
+        let mut req_fut = Box::pin(execute_doh_inline_h2_reusable::<
+            FuzzDuplex,
+            TrackingInlineExec,
+            FuzzDnsTransport,
+        >(conn, &endpoint, &query, ConnReuse::Fresh));
+        let mut replied = false;
+        let drop_at = drop_early_at.map(|n| usize::from(n % 12));
+        let mut outcome = None;
+        for step in 0..MAX_POLL_STEPS {
+            if drop_at == Some(step) {
+                break;
+            }
+            if let Poll::Ready(res) = req_fut.as_mut().poll(&mut cx) {
+                outcome = Some(res);
+                break;
+            }
+            server.process_incoming(&server_view);
+            if !replied && let Some(sid) = server.open_streams.pop_front() {
+                replied = true;
+                let status = if send_bad_status { 503 } else { 200 };
+                let clamped_len = body_len.min(MAX_DOH_RESPONSE_BYTES + 2);
+                let body = vec![0x5a; clamped_len];
+                let hdrs = h2_response_headers_block(
+                    status,
+                    Some("application/dns-message"),
+                    None,
+                    None,
+                    Some(15),
+                );
+                let frames = h2_encode_response_frames(
+                    sid,
+                    &hdrs,
+                    &body,
+                    data_chunk_size.clamp(1, 16_384),
+                    false,
+                );
+                server_view.push_server_bytes(&frames);
+                if send_goaway_after {
+                    server_view.push_server_bytes(&h2_goaway_frame(sid, 0));
+                }
+            }
+        }
+        drop(req_fut);
+        if let Some(DohSendOutcome::Reply((reply, next))) = outcome {
+            assert!(
+                !reply.packet.is_empty() && reply.packet.len() <= MAX_DOH_RESPONSE_BYTES,
+                "inline H2 reply violated RFC 8484 size bounds: {}",
+                reply.packet.len()
+            );
+            assert_eq!(reply.age_secs, 15);
+            if send_goaway_after {
+                if let Some(mut next_conn) = next {
+                    // Drain any trailing GOAWAY bytes that remained unread in the
+                    // chunked pipe after DATA(END_STREAM) completed, then verify
+                    // the idle handle refuses further reuse immediately.
+                    for _ in 0..MAX_POLL_STEPS {
+                        if !next_conn.is_usable(fuzz_now(), Duration::from_secs(30)) {
+                            break;
+                        }
+                        let _ = <TrackingInlineExec as InlineH2Executor<FuzzDuplex>>::poll_tasks(
+                            &next_conn.exec,
+                            &mut cx,
+                        );
+                        if next_conn.conn.as_mut().poll(&mut cx).is_ready() {
+                            break;
+                        }
+                    }
+                    assert!(
+                        !next_conn.is_usable(fuzz_now(), Duration::from_secs(30)),
+                        "inline H2 remained usable after receiving and processing GOAWAY"
+                    );
+                    drop(next_conn);
+                }
+            } else {
+                drop(next);
+            }
+        }
+        drop(server_view);
+        assert_eq!(
+            live.load(Ordering::Relaxed),
+            0,
+            "inline H2 leaked duplex handle (InlineH2Executor cycle not broken on drop)"
+        );
+    }
+
+    // ── Track B.3: Multiplexed pooled HTTP/2 driver fuzzing ──────────────────
+
+    #[derive(Clone, Debug)]
+    pub enum FuzzH2PoolOp {
+        OpenStream {
+            txid: u16,
+            reuse: bool,
+        },
+        PollDriver,
+        PollStream {
+            idx: u8,
+        },
+        CancelStream {
+            idx: u8,
+        },
+        ReplyValid {
+            body_len: u16,
+            age: Option<u32>,
+            chunk_size: u16,
+        },
+        ReplyBadStatus {
+            status: u16,
+        },
+        ReplyBadContentType,
+        ReplyUnsupportedEncoding,
+        ReplyOversizedBody,
+        RstStream {
+            error_code: u32,
+        },
+        GoAway {
+            error_code: u32,
+        },
+        PushRawBytes(Vec<u8>),
+        InjectFault(u8),
+        AdvanceClock {
+            ms: u64,
+        },
+        TriggerShutdown,
+        CloseServer,
+    }
+
+    pub fn run_doh_pooled_h2_sequence(
+        idle_timeout_ms: u64,
+        read_chunk: usize,
+        write_chunk: usize,
+        ops: &[FuzzH2PoolOp],
+    ) {
+        let Some(endpoint) = test_endpoint() else {
+            return;
+        };
+        let key = DohServerKey::from_endpoint(SocketAddr::from(([192, 0, 2, 1], 443)), &endpoint);
+        assert_eq!(key.authority.as_ref(), "dns.example.test");
+        reset_clock();
+        let (duplex, live) = FuzzDuplex::new(read_chunk.clamp(1, 256), write_chunk.clamp(1, 256));
+        let server_view = duplex.clone();
+        let mut server = MockH2Server::new();
+        let shutdown = Arc::new(ShutdownSignal::new());
+        let evict_count = Arc::new(AtomicUsize::new(0));
+        let evict_count_cb = Arc::clone(&evict_count);
+        let evicted_id = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let evicted_id_cb = Arc::clone(&evicted_id);
+        let exec = <TrackingInlineExec as InlineH2Executor<FuzzDuplex>>::new();
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        let mut hs_fut = Box::pin(handshake_pooled_h2::<
+            FuzzDuplex,
+            TrackingInlineExec,
+            FuzzDnsTransport,
+            _,
+        >(
+            duplex,
+            exec.clone(),
+            Duration::from_millis(idle_timeout_ms.clamp(10, 30_000)),
+            Arc::clone(&shutdown),
+            move |id| {
+                evicted_id_cb.store(id, Ordering::Relaxed);
+                evict_count_cb.fetch_add(1, Ordering::Relaxed);
+            },
+        ));
+        let mut hs_out = None;
+        for _ in 0..32 {
+            server.process_incoming(&server_view);
+            let _ =
+                <TrackingInlineExec as InlineH2Executor<FuzzDuplex>>::poll_tasks(&exec, &mut cx);
+            if let Poll::Ready(res) = hs_fut.as_mut().poll(&mut cx) {
+                hs_out = Some(res);
+                break;
+            }
+        }
+        drop(hs_fut);
+        let Some(Ok((handle, driver))) = hs_out else {
+            <TrackingInlineExec as InlineH2Executor<FuzzDuplex>>::clear(&exec);
+            drop(server_view);
+            assert_eq!(
+                live.load(Ordering::Relaxed),
+                0,
+                "pooled H2 leaked duplex handle on handshake failure"
+            );
+            return;
+        };
+        let handle_id = handle.id();
+        assert_ne!(handle_id, 0);
+        let mut driver_fut = Box::pin(driver);
+        let mut driver_done = false;
+        type BoxedStreamFut = Pin<
+            Box<dyn Future<Output = DohSendOutcome<crate::dns::doh_response::DohExchangeReply>>>,
+        >;
+        let mut streams: Vec<BoxedStreamFut> = Vec::new();
+        let mut last_sid = 0u32;
+
+        let verify_outcome =
+            |out: DohSendOutcome<crate::dns::doh_response::DohExchangeReply>| match out {
+                DohSendOutcome::Reply(reply) => {
+                    assert!(
+                        !reply.packet.is_empty() && reply.packet.len() <= MAX_DOH_RESPONSE_BYTES,
+                        "pooled H2 reply violated RFC 8484 size bounds: {}",
+                        reply.packet.len()
+                    );
+                }
+                DohSendOutcome::Failed {
+                    error,
+                    retry,
+                    h2_conn,
+                } => {
+                    let _ = (error, retry, h2_conn);
+                }
+            };
+
+        for op in ops.iter().take(48) {
+            server.process_incoming(&server_view);
+            match op {
+                FuzzH2PoolOp::OpenStream { txid, reuse } => {
+                    if streams.len() < 8 {
+                        let h = handle.clone();
+                        let ep = endpoint.clone();
+                        let q = sample_dns_query(*txid);
+                        let mode = if *reuse {
+                            ConnReuse::Reused
+                        } else {
+                            ConnReuse::Fresh
+                        };
+                        let mut fut: BoxedStreamFut = Box::pin(async move {
+                            send_doh_h2_request::<FuzzDnsTransport>(&h, &ep, &q, mode).await
+                        });
+                        match fut.as_mut().poll(&mut cx) {
+                            Poll::Pending => streams.push(fut),
+                            Poll::Ready(out) => verify_outcome(out),
+                        }
+                    }
+                }
+                FuzzH2PoolOp::PollDriver => {
+                    if !driver_done {
+                        let _ = <TrackingInlineExec as InlineH2Executor<FuzzDuplex>>::poll_tasks(
+                            &exec, &mut cx,
+                        );
+                        if driver_fut.as_mut().poll(&mut cx).is_ready() {
+                            driver_done = true;
+                        }
+                    }
+                }
+                FuzzH2PoolOp::PollStream { idx } => {
+                    if !streams.is_empty() {
+                        let i = usize::from(*idx) % streams.len();
+                        if let Poll::Ready(out) = streams[i].as_mut().poll(&mut cx) {
+                            drop(streams.swap_remove(i));
+                            verify_outcome(out);
+                        }
+                    }
+                }
+                FuzzH2PoolOp::CancelStream { idx } => {
+                    if !streams.is_empty() {
+                        let i = usize::from(*idx) % streams.len();
+                        drop(streams.swap_remove(i));
+                    }
+                }
+                FuzzH2PoolOp::ReplyValid {
+                    body_len,
+                    age,
+                    chunk_size,
+                } => {
+                    if let Some(sid) = server.open_streams.pop_front() {
+                        last_sid = sid;
+                        let body = vec![0x33; usize::from((*body_len).clamp(1, 512))];
+                        let hdrs = h2_response_headers_block(
+                            200,
+                            Some("application/dns-message"),
+                            None,
+                            None,
+                            *age,
+                        );
+                        server_view.push_server_bytes(&h2_encode_response_frames(
+                            sid,
+                            &hdrs,
+                            &body,
+                            usize::from((*chunk_size).max(1)),
+                            false,
+                        ));
+                    }
+                }
+                FuzzH2PoolOp::ReplyBadStatus { status } => {
+                    if let Some(sid) = server.open_streams.pop_front() {
+                        last_sid = sid;
+                        let hdrs = h2_response_headers_block(
+                            if *status == 200 { 503 } else { *status },
+                            Some("application/dns-message"),
+                            None,
+                            None,
+                            None,
+                        );
+                        server_view.push_server_bytes(&h2_encode_response_frames(
+                            sid,
+                            &hdrs,
+                            b"0123456789ab",
+                            16,
+                            false,
+                        ));
+                    }
+                }
+                FuzzH2PoolOp::ReplyBadContentType => {
+                    if let Some(sid) = server.open_streams.pop_front() {
+                        last_sid = sid;
+                        let hdrs =
+                            h2_response_headers_block(200, Some("text/plain"), None, None, None);
+                        server_view.push_server_bytes(&h2_encode_response_frames(
+                            sid,
+                            &hdrs,
+                            b"0123456789ab",
+                            16,
+                            false,
+                        ));
+                    }
+                }
+                FuzzH2PoolOp::ReplyUnsupportedEncoding => {
+                    if let Some(sid) = server.open_streams.pop_front() {
+                        last_sid = sid;
+                        let hdrs = h2_response_headers_block(
+                            200,
+                            Some("application/dns-message"),
+                            Some("gzip"),
+                            None,
+                            None,
+                        );
+                        server_view.push_server_bytes(&h2_encode_response_frames(
+                            sid,
+                            &hdrs,
+                            b"0123456789ab",
+                            16,
+                            false,
+                        ));
+                    }
+                }
+                FuzzH2PoolOp::ReplyOversizedBody => {
+                    if let Some(sid) = server.open_streams.pop_front() {
+                        last_sid = sid;
+                        let hdrs = h2_response_headers_block(
+                            200,
+                            Some("application/dns-message"),
+                            None,
+                            Some(MAX_DOH_RESPONSE_BYTES + 1),
+                            None,
+                        );
+                        server_view.push_server_bytes(&h2_encode_response_frames(
+                            sid,
+                            &hdrs,
+                            &[],
+                            16,
+                            true,
+                        ));
+                    }
+                }
+                FuzzH2PoolOp::RstStream { error_code } => {
+                    if let Some(sid) = server.open_streams.pop_front() {
+                        last_sid = sid;
+                        server_view.push_server_bytes(&h2_rst_stream_frame(sid, *error_code % 14));
+                    }
+                }
+                FuzzH2PoolOp::GoAway { error_code } => {
+                    server_view.push_server_bytes(&h2_goaway_frame(last_sid, *error_code % 14));
+                }
+                FuzzH2PoolOp::PushRawBytes(raw) => {
+                    server_view.push_server_bytes(&raw[..raw.len().min(128)]);
+                }
+                FuzzH2PoolOp::InjectFault(kind) => match kind % 5 {
+                    0 => server_view.inner.s2c.lock().read_interrupted_once = true,
+                    1 => server_view.inner.c2s.lock().write_interrupted_once = true,
+                    2 => server_view.inner.c2s.lock().write_pending_once = true,
+                    3 => {
+                        server_view.inner.s2c.lock().read_error =
+                            Some(io::ErrorKind::ConnectionReset)
+                    }
+                    _ => server_view.inner.c2s.lock().write_error = Some(io::ErrorKind::BrokenPipe),
+                },
+                FuzzH2PoolOp::AdvanceClock { ms } => {
+                    advance_clock(Duration::from_millis((*ms).min(60_000)));
+                }
+                FuzzH2PoolOp::TriggerShutdown => shutdown.trigger(),
+                FuzzH2PoolOp::CloseServer => server_view.close_server(),
+            }
+            if driver_done {
+                assert!(
+                    !handle.is_usable(),
+                    "pooled H2 handle must not report usable after driver exited"
+                );
+            }
+        }
+
+        // Teardown: trigger shutdown, drive to completion, assert exact single eviction.
+        shutdown.trigger();
+        if !driver_done {
+            for _ in 0..MAX_POLL_STEPS {
+                let _ = <TrackingInlineExec as InlineH2Executor<FuzzDuplex>>::poll_tasks(
+                    &exec, &mut cx,
+                );
+                if driver_fut.as_mut().poll(&mut cx).is_ready() {
+                    driver_done = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            driver_done,
+            "pooled H2 driver failed to exit after shutdown"
+        );
+        assert_eq!(
+            evict_count.load(Ordering::Relaxed),
+            1,
+            "pooled H2 driver must invoke on_evict exactly once"
+        );
+        assert_eq!(
+            evicted_id.load(Ordering::Relaxed),
+            handle_id,
+            "pooled H2 driver must pass its own handle id to on_evict"
+        );
+        assert!(
+            !handle.is_usable(),
+            "pooled H2 handle must be unusable after shutdown"
+        );
+        for mut fut in streams {
+            let poll = fut.as_mut().poll(&mut cx);
+            if let Poll::Ready(out) = poll {
+                verify_outcome(out);
+            }
+        }
+        drop(handle);
+        drop(driver_fut);
+        <TrackingInlineExec as InlineH2Executor<FuzzDuplex>>::clear(&exec);
+        drop(server_view);
+        assert_eq!(
+            live.load(Ordering::Relaxed),
+            0,
+            "pooled H2 leaked duplex handle after shutdown and exec.clear()"
+        );
+        let _ = (H2ConnAction::Keep, RetryDisposition::Terminal);
     }
 }

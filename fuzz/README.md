@@ -275,6 +275,15 @@ scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
   §6.2.1/§7 pipelining and TXID demuxing integrity, cancellation tainting,
   bounded shutdown eviction, single-flight leader-cancel wakeups, and LRU/TTL
   bounds.
+- `fuzz_dns_engine_and_doh_pool`: fuzzes internal `aioduct::dns::driver::engine`
+  (`run_resolve`, `drive_endpoints`) over a deterministic virtual-clock
+  in-memory `DnsTransport` and `aioduct::dns::driver::pool::doh` (HTTP/1.1
+  keep-alive, inline HTTP/2, and multiplexed pooled HTTP/2 over zero-TLS
+  `doh_http` helpers) over deterministic chunked/fault-injecting duplex
+  streams verifying bounded polling termination, `MAX_CONSECUTIVE_UDP_CYCLES`
+  burst handling, `TC=1` TCP fallback, RFC 8484 §5.2 framing/status/media-type/
+  65,535-byte cap enforcement, single-stream `RST_STREAM` isolation, `GOAWAY`
+  and idle-timeout eviction, and zero leaked sockets, timers, or handles.
 - `fuzz_client_execute_machine`: fuzzes internal Sans-IO
   `aioduct::client::execute_machine` (`ExecuteMachine`) and
   `aioduct::client::replay` (`FinalizedRequestState`, `StaleReplayBudget`,
