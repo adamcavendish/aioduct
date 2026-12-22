@@ -267,6 +267,15 @@ pub mod multipart {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+pub mod observer {
+    pub use crate::observer::fuzz_harness::{
+        FuzzConnectionOp, FuzzContinuationOp, FuzzHostOp, FuzzValueHelperInput,
+        check_observer_value_helpers, run_connection_owner_sequence, run_continuation_sequence,
+        run_host_observation_sequence,
+    };
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub mod pool_coalescing {
     pub use crate::pool::coalescing_fuzz_harness::{
         FuzzCoalescingOp, FuzzRejectionOp, check_san_and_wildcard_invariants,
