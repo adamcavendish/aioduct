@@ -1,0 +1,5 @@
+tr1
+tr1=("@method" "x-sig-trailer";tr "content-digest";tr "example-dict";sf "example-dict";key="a" "example-list";sf "example-item";sf);created=1700000000;keyid="k1"
+tr1=:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=:
+sha-512=:AAAA:
+body-with-trailers

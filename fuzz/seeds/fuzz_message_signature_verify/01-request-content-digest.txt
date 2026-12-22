@@ -1,0 +1,5 @@
+sig1
+sig1=("@method" "@authority" "@path" "content-type" "content-digest" "x-sig-data");created=1700000000;expires=1700000300;alg="hmac-sha256";keyid="k1"
+sig1=:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=:
+sha-256=:LCa0a2j/xo/5m0U8HTBBNBNCLXBkg7+g+YpeiGJm564=:
+hello world

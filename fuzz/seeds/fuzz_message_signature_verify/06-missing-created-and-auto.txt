@@ -1,0 +1,5 @@
+sig1
+sig1=("@method" "signature-input" "signature");nonce="n\"1\\2";tag="auto"
+sig1=::
+not-a-digest
+auto-seed-payload-0123456789abcdef

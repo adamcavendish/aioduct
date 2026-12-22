@@ -229,6 +229,17 @@ pub mod message_framing {
     };
 }
 
+pub mod message_signatures {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub use crate::message_signatures::fuzz_harness::{
+        FuzzAutomaticSpec, FuzzSignerMode, check_automatic_message_signature,
+    };
+    pub use crate::message_signatures::fuzz_harness::{
+        FuzzComponentSpec, FuzzMessageKind, FuzzVerificationSpec, check_raw_verification,
+        check_structured_verification,
+    };
+}
+
 pub mod multipart {
     pub use crate::multipart::fuzz_harness::{
         buffered_encoded_len, check_boundary, check_header_value, check_part_content_type,
