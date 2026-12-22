@@ -343,6 +343,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "fuzz_dns_engine_and_doh_pool"
+path = "fuzz_targets/fuzz_dns_engine_and_doh_pool.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "fuzz_client_execute_machine"
 path = "fuzz_targets/fuzz_client_execute_machine.rs"
 test = false

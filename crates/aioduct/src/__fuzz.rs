@@ -105,6 +105,17 @@ pub mod dns_driver_pool {
     };
 }
 
+#[cfg(all(feature = "dns", not(target_arch = "wasm32")))]
+pub mod dns_engine_and_doh_pool {
+    pub use crate::dns::driver::doh_pool_fuzz_harness::{
+        FuzzH1ReplyKind, FuzzH2PoolOp, run_doh_h1_sequence, run_doh_inline_h2_sequence,
+        run_doh_pooled_h2_sequence,
+    };
+    pub use crate::dns::driver::engine_fuzz_harness::{
+        FuzzDnsReplyMode, FuzzDnsServerSpec, FuzzEngineScenario, run_engine_scenario,
+    };
+}
+
 pub mod dns_endpoint {
     pub use crate::dns::config::fuzz_harness::{
         FuzzDohEndpoint, parse_doh_endpoint_url, parse_tls_server_name,

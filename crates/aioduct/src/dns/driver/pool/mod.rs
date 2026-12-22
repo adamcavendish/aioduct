@@ -23,7 +23,7 @@
 
 #![forbid(unsafe_code)]
 
-#[cfg(feature = "doh")]
+#[cfg(any(feature = "doh", all(feature = "dns", feature = "__fuzz")))]
 pub(super) mod doh;
 #[cfg(any(
     feature = "tokio",
@@ -138,9 +138,12 @@ pub(super) enum RetryDisposition {
 
 /// Pool eviction action for a multiplexed HTTP/2 DoH connection after a
 /// request failure.
-#[cfg(all(
-    feature = "doh",
-    any(feature = "tokio", feature = "smol", feature = "compio", test)
+#[cfg(any(
+    all(
+        feature = "doh",
+        any(feature = "tokio", feature = "smol", feature = "compio", test)
+    ),
+    all(feature = "dns", feature = "__fuzz")
 ))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum H2ConnAction {

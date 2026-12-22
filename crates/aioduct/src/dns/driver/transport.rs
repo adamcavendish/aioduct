@@ -12,7 +12,7 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 #[cfg(all(feature = "doh", any(feature = "compio", test)))]
 use std::rc::Rc;
-#[cfg(feature = "doh")]
+#[cfg(any(feature = "doh", all(feature = "dns", feature = "__fuzz")))]
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Instant;
@@ -35,7 +35,7 @@ pub(super) const UDP_RECV_BUF_LEN: usize = 4096;
 
 /// Inline single-exchange HTTP/2 task queue driven directly inside a DoH
 /// exchange future with zero detached background tasks.
-#[cfg(feature = "doh")]
+#[cfg(any(feature = "doh", all(feature = "dns", feature = "__fuzz")))]
 pub(super) trait InlineH2Executor<S>:
     hyper::rt::bounds::Http2ClientConnExec<http_body_util::Full<bytes::Bytes>, S>
     + Clone
@@ -61,17 +61,17 @@ where
     fn clear(&self);
 }
 
-#[cfg(feature = "doh")]
+#[cfg(any(feature = "doh", all(feature = "dns", feature = "__fuzz")))]
 const MAX_INLINE_H2_SPAWN_PASSES: usize = 8;
 
-#[cfg(feature = "doh")]
+#[cfg(any(feature = "doh", all(feature = "dns", feature = "__fuzz")))]
 struct InlineTaskQueue<T> {
     pending: Vec<T>,
     incoming: Vec<T>,
     closed: bool,
 }
 
-#[cfg(feature = "doh")]
+#[cfg(any(feature = "doh", all(feature = "dns", feature = "__fuzz")))]
 impl<T> InlineTaskQueue<T> {
     fn new() -> Self {
         Self {
@@ -93,7 +93,7 @@ impl<T> InlineTaskQueue<T> {
     }
 }
 
-#[cfg(feature = "doh")]
+#[cfg(any(feature = "doh", all(feature = "dns", feature = "__fuzz")))]
 fn poll_inline_queue<F>(
     take_batches: impl Fn() -> (Vec<F>, Vec<F>),
     has_incoming: impl Fn() -> bool,
@@ -130,7 +130,7 @@ where
     made_progress
 }
 
-#[cfg(feature = "doh")]
+#[cfg(any(feature = "doh", all(feature = "dns", feature = "__fuzz")))]
 fn clear_inline_queue<T>(close_and_take: impl Fn() -> (Vec<T>, Vec<T>)) {
     loop {
         let (pending, incoming) = close_and_take();
@@ -145,18 +145,18 @@ fn clear_inline_queue<T>(close_and_take: impl Fn() -> (Vec<T>, Vec<T>)) {
     }
 }
 
-#[cfg(feature = "doh")]
+#[cfg(any(feature = "doh", all(feature = "dns", feature = "__fuzz")))]
 type SendInlineTask = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 
 /// `Send + Sync` inline HTTP/2 executor for `TokioTransport`, `SmolTransport`,
 /// and `AsyncIoTransport`.
-#[cfg(feature = "doh")]
+#[cfg(any(feature = "doh", all(feature = "dns", feature = "__fuzz")))]
 #[derive(Clone)]
 pub(super) struct SendInlineExecutor {
     queue: Arc<parking_lot::Mutex<InlineTaskQueue<SendInlineTask>>>,
 }
 
-#[cfg(feature = "doh")]
+#[cfg(any(feature = "doh", all(feature = "dns", feature = "__fuzz")))]
 impl<F> hyper::rt::Executor<F> for SendInlineExecutor
 where
     F: Future<Output = ()> + Send + 'static,
@@ -175,7 +175,7 @@ where
     }
 }
 
-#[cfg(feature = "doh")]
+#[cfg(any(feature = "doh", all(feature = "dns", feature = "__fuzz")))]
 impl<S> InlineH2Executor<S> for SendInlineExecutor
 where
     S: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
