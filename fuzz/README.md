@@ -184,6 +184,13 @@ scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
   state machines under arbitrary packet sequences, flags, options, timestamps,
   ECN marks, timer advances, and application read/write/half-close/drop actions
   verifying panic-freedom and strict out-of-order reassembly memory caps.
+- `fuzz_dpdk_net_arp_udp_stack`: fuzzes `aioduct-dpdk-net` `ArpTable`
+  (subnet/next-hop routing, `MAX_ARP_ENTRIES`, `MAX_PENDING_PER_NEIGHBOR`,
+  pinned survival, retry throttling, expiry/stale transitions), `BoundedRing`
+  and `UdpRxDatagram::payload()` safety, `UdpPortTable` / `DpdkUdpSocket`
+  (ephemeral allocation/rebind, GSO/GRO, ECN, fragmented `IoSliceMut`,
+  DPLPMTUD), and `NetStack` mixed L2/L3/L4 ARP/ICMP/UDP ingress/egress over an
+  in-memory mock `PacketDevice` (including VLAN filtering and isolated ports).
 - `parse_h2_h3_field_policy`: fuzzes internal `aioduct::h2_h3_field_policy`
   (RFC 9110 §§6.5, 15.2, 15.3.5, 15.4.5; RFC 9113 §8.2; RFC 9114 §4.2) with
   raw bytes and structure-aware header/trailer generators verifying HTTP/2 and

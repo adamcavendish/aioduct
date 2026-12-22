@@ -1,0 +1,3 @@
+@stack-icmp-pmtu
+# Exercise ICMP Echo Request/Reply checksum verification and live-quoted Frag Needed PMTU
+\xaa\xbb\x00\x01\x05\xdc\x00\x10hello-icmp-pmtu-check-0123456789

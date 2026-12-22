@@ -18,6 +18,7 @@ bytes = "1"
 http = "1"
 hyper = "1"
 libfuzzer-sys = "0.4"
+quinn = { git = "https://github.com/quinn-rs/quinn", rev = "6cbe088396c45e7e443295966b463814d467f90a", default-features = false }
 
 [[bin]]
 name = "parse_link_headers"
@@ -239,6 +240,13 @@ bench = false
 [[bin]]
 name = "fuzz_dpdk_tcp_state"
 path = "fuzz_targets/fuzz_dpdk_tcp_state.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_dpdk_net_arp_udp_stack"
+path = "fuzz_targets/fuzz_dpdk_net_arp_udp_stack.rs"
 test = false
 doc = false
 bench = false
