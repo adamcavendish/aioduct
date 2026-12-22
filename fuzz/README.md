@@ -371,6 +371,16 @@ scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
   ordering, zero leaked timers/wakers, exact `size_hint` clamping, post-error
   termination, chunking parity with `SseDecoder`, and monotonic
   `peak_buffered_input_bytes`.
+- `fuzz_observer_lifecycle`: fuzzes internal `aioduct::observer` lifecycles
+  (`continuation`, `connection_owner`, `transport`, `host`, and value helpers)
+  with deterministic zero-network recording observers verifying single
+  `RequestFinish` delivery, balanced acquisition/rate-limit/backoff/cleanup
+  scopes, `AttemptEvent::Failed` deduplication, `RequestAttemptCounter`
+  monotonicity, `DialLinked` parity, single establishment and lifecycle
+  terminals on `ConnectionObservationOwner`, deferred terminal delivery across
+  `EligibilityChange` leases, `HostRequestObservation` SSE/body/finish
+  invariants, strict `Interest` bitmask suppression, and panic-freedom under
+  arbitrary URIs, authorities, IPs, ports, and `Interest` flags.
 
 ## Common commands
 

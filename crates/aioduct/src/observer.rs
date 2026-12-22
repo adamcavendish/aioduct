@@ -484,7 +484,10 @@ pub trait ConnectionObservation: Send + Sync + 'static {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod connection_owner;
-#[cfg(feature = "wasi-p2")]
+#[cfg(any(
+    feature = "wasi-p2",
+    all(feature = "__fuzz", not(target_arch = "wasm32"))
+))]
 mod host;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod transport;
@@ -1033,3 +1036,6 @@ mod continuation;
 pub(crate) use continuation::{
     AcquisitionPhases, AttemptObserver, RequestAttemptCounter, RequestObservationHandle,
 };
+#[cfg(all(feature = "__fuzz", not(target_arch = "wasm32")))]
+#[doc(hidden)]
+pub(crate) mod fuzz_harness;

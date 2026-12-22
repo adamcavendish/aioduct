@@ -404,3 +404,10 @@ path = "fuzz_targets/fuzz_body_timeout_and_sse_stream.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_observer_lifecycle"
+path = "fuzz_targets/fuzz_observer_lifecycle.rs"
+test = false
+doc = false
+bench = false
