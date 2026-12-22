@@ -381,6 +381,19 @@ scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
   `EligibilityChange` leases, `HostRequestObservation` SSE/body/finish
   invariants, strict `Interest` bitmask suppression, and panic-freedom under
   arbitrary URIs, authorities, IPs, ports, and `Interest` flags.
+- `fuzz_client_connection_lifecycle`: fuzzes internal
+  `aioduct::client::connection_deadline` (`AttemptTimeouts`,
+  `ConnectionDeadline`, `DispatchDeadline`, `FirstByte` racing across zero and
+  overflow-safe `Duration::MAX` bounds), `aioduct::client::connection_lifecycle::h1`
+  and `h1/local` (`H1Body`, `H1Terminal`, `wait_for_ready_on_eof`,
+  `SendH1Returns`, `LocalH1Returns`, `CloseOnDrop`, and real Hyper HTTP/1.1
+  wire responses under a deterministic virtual-clock runtime and in-memory mock
+  transports), and `aioduct::client::connection_lifecycle` observation,
+  `H2Recovery`, error-classification, target-preparation, `share_multiplex`,
+  and closed-sender recovery helpers verifying earliest-deadline precedence,
+  fail-closed `before_dispatch`, byte-exact data/trailer/size-hint
+  preservation, zero dirty checkins, exact observer event sequences, and zero
+  leaked pool slots, tasks, or timers.
 
 ## Common commands
 

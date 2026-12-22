@@ -27,6 +27,8 @@ pub use builder::HttpEngineBuilder;
 #[cfg(feature = "__fuzz")]
 pub(crate) use connect_handshake::fuzz_harness as connect_handshake_fuzz_harness;
 pub(crate) use connection_deadline::{AttemptTimeouts, ConnectionDeadline, DispatchDeadline};
+#[cfg(feature = "__fuzz")]
+pub(crate) use connection_lifecycle::fuzz_harness as connection_lifecycle_fuzz_harness;
 pub(crate) use connection_lifecycle::{H1Body, LocalH1Returns, SendH1Returns};
 #[cfg(feature = "__fuzz")]
 pub(crate) use dispatch_machine::fuzz_harness as dispatch_machine_fuzz_harness;

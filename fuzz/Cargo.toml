@@ -411,3 +411,10 @@ path = "fuzz_targets/fuzz_observer_lifecycle.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_client_connection_lifecycle"
+path = "fuzz_targets/fuzz_client_connection_lifecycle.rs"
+test = false
+doc = false
+bench = false
