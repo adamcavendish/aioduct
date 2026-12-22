@@ -397,3 +397,10 @@ path = "fuzz_targets/fuzz_message_signature_verify.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_body_timeout_and_sse_stream"
+path = "fuzz_targets/fuzz_body_timeout_and_sse_stream.rs"
+test = false
+doc = false
+bench = false

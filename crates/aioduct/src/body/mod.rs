@@ -540,3 +540,453 @@ impl<M: ExecutionMode> From<StreamingBody<M>> for RequestBody<M> {
         RequestBody::Streaming(body)
     }
 }
+
+#[cfg(all(feature = "__fuzz", not(target_arch = "wasm32")))]
+#[doc(hidden)]
+pub(crate) mod fuzz_harness {
+    use std::collections::VecDeque;
+    use std::pin::{Pin, pin};
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll, Waker};
+
+    use bytes::Bytes;
+    use http::header::{HeaderName, HeaderValue};
+    use http::{HeaderMap, Method, Uri};
+    use http_body::{Body, Frame, SizeHint};
+
+    use super::{
+        BodyEnd, BodyObserver, LocalMode, ObservationHandle, ObserveRequestBodyMode, RequestBody,
+        SendMode, StreamingBody,
+    };
+    use crate::error::AioductError;
+    use crate::observer::{
+        Interest, NoopConnectionObservation, Observer, RequestBodyEvent, RequestInfo,
+        RequestObservation, RequestObservationHandle,
+    };
+
+    /// Frame event for request/streaming body fuzzing.
+    #[derive(Clone, Debug)]
+    pub enum FuzzBodyFrame {
+        Data(Vec<u8>),
+        Trailers(Vec<(String, String)>),
+        PendingOnce,
+        Error,
+    }
+
+    struct ScriptBody {
+        frames: VecDeque<FuzzBodyFrame>,
+        remaining_bytes: u64,
+        exact_hint: bool,
+        errored: bool,
+    }
+
+    impl ScriptBody {
+        fn new(frames: Vec<FuzzBodyFrame>, exact_hint: bool) -> Self {
+            let remaining_bytes = frames
+                .iter()
+                .filter_map(|f| match f {
+                    FuzzBodyFrame::Data(d) => Some(d.len() as u64),
+                    _ => None,
+                })
+                .sum();
+            Self {
+                frames: frames.into(),
+                remaining_bytes,
+                exact_hint,
+                errored: false,
+            }
+        }
+    }
+
+    impl Body for ScriptBody {
+        type Data = Bytes;
+        type Error = AioductError;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, AioductError>>> {
+            if self.errored {
+                return Poll::Ready(None);
+            }
+            let Some(frame) = self.frames.pop_front() else {
+                return Poll::Ready(None);
+            };
+            match frame {
+                FuzzBodyFrame::Data(bytes) => {
+                    self.remaining_bytes = self.remaining_bytes.saturating_sub(bytes.len() as u64);
+                    Poll::Ready(Some(Ok(Frame::data(Bytes::from(bytes)))))
+                }
+                FuzzBodyFrame::Trailers(pairs) => {
+                    let mut map = HeaderMap::new();
+                    for (k, v) in pairs {
+                        if let (Ok(name), Ok(val)) = (
+                            HeaderName::from_bytes(k.as_bytes()),
+                            HeaderValue::from_str(&v),
+                        ) {
+                            map.append(name, val);
+                        }
+                    }
+                    Poll::Ready(Some(Ok(Frame::trailers(map))))
+                }
+                FuzzBodyFrame::PendingOnce => Poll::Pending,
+                FuzzBodyFrame::Error => {
+                    self.errored = true;
+                    Poll::Ready(Some(Err(AioductError::BodyStream {
+                        message: "request body error".to_owned(),
+                    })))
+                }
+            }
+        }
+
+        fn is_end_stream(&self) -> bool {
+            self.errored || self.frames.is_empty()
+        }
+
+        fn size_hint(&self) -> SizeHint {
+            let mut hint = SizeHint::new();
+            if self.exact_hint {
+                hint.set_exact(self.remaining_bytes);
+            } else {
+                hint.set_lower(0);
+                hint.set_upper(self.remaining_bytes.saturating_add(32));
+            }
+            hint
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum RecordedBodyEvent {
+        Ended { attempt: u64, bytes: Option<u64> },
+        Failed { attempt: u64 },
+    }
+
+    #[derive(Clone, Default)]
+    struct RequestBodyRecorder {
+        events: Arc<Mutex<Vec<RecordedBodyEvent>>>,
+    }
+
+    impl Observer for RequestBodyRecorder {
+        type Context = ();
+        type Observation = Self;
+        type ConnectionObservation = NoopConnectionObservation;
+
+        fn begin_connection(&self) -> (Interest, Self::ConnectionObservation) {
+            (Interest::EMPTY, NoopConnectionObservation)
+        }
+
+        fn begin(&self, _: RequestInfo<'_>, _: Option<()>) -> (Interest, Self) {
+            (Interest::REQUEST_BODY, self.clone())
+        }
+    }
+
+    impl RequestObservation for RequestBodyRecorder {
+        fn on_request_body(&self, event: &RequestBodyEvent<'_>) {
+            if let Ok(mut guard) = self.events.lock() {
+                match *event {
+                    RequestBodyEvent::Ended { attempt, bytes, .. } => {
+                        guard.push(RecordedBodyEvent::Ended { attempt, bytes });
+                    }
+                    RequestBodyEvent::Failed { attempt, .. } => {
+                        guard.push(RecordedBodyEvent::Failed { attempt });
+                    }
+                }
+            }
+        }
+    }
+
+    fn expected_data_and_trailers(frames: &[FuzzBodyFrame]) -> (Vec<u8>, Option<HeaderMap>, bool) {
+        let mut data = Vec::new();
+        let mut trailers = None;
+        let mut errored = false;
+        for f in frames {
+            match f {
+                FuzzBodyFrame::Data(chunk) => data.extend_from_slice(chunk),
+                FuzzBodyFrame::Trailers(pairs) => {
+                    let mut map = HeaderMap::new();
+                    for (k, v) in pairs {
+                        if let (Ok(name), Ok(val)) = (
+                            HeaderName::from_bytes(k.as_bytes()),
+                            HeaderValue::from_str(v),
+                        ) {
+                            map.append(name, val);
+                        }
+                    }
+                    trailers = Some(map);
+                }
+                FuzzBodyFrame::PendingOnce => {}
+                FuzzBodyFrame::Error => {
+                    errored = true;
+                    break;
+                }
+            }
+        }
+        (data, trailers, errored)
+    }
+
+    /// Exercises `RequestBody`, `StreamingBody` (`SendMode` and `LocalMode`),
+    /// `into_local`, `try_clone`, and `ObservedRequestBody` byte accounting and
+    /// trailer preservation.
+    pub fn run_request_body_sequence(
+        local_mode: bool,
+        widen_send_to_local: bool,
+        exact_hint: bool,
+        drop_after_frames: Option<usize>,
+        frames: &[FuzzBodyFrame],
+    ) {
+        // Check `RequestBody::Buffered` contracts and conversions.
+        let buffered = RequestBody::<SendMode>::from(Bytes::from_static(b"hello"));
+        assert!(format!("{buffered:?}").contains("Buffered"));
+        let cloned = buffered.try_clone();
+        assert!(matches!(cloned, Some(RequestBody::Buffered(ref b)) if b == &b"hello"[..]));
+        let widened = buffered.into_local();
+        assert!(matches!(widened, RequestBody::Buffered(ref b) if b == &b"hello"[..]));
+
+        // Check `StreamingBody::empty()` invariants.
+        let mut empty = pin!(StreamingBody::<SendMode>::empty());
+        assert!(empty.is_end_stream());
+        assert_eq!(empty.size_hint().exact(), Some(0));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            empty.as_mut().poll_frame(&mut cx),
+            Poll::Ready(None)
+        ));
+
+        // Check `RequestBody::Streaming::try_clone()` is always `None`.
+        let streaming_req = RequestBody::<SendMode>::from(StreamingBody::empty());
+        assert!(format!("{streaming_req:?}").contains("Streaming"));
+        assert!(streaming_req.try_clone().is_none());
+
+        let (expected_data, expected_trailers, has_error) = expected_data_and_trailers(frames);
+        let script = ScriptBody::new(frames.to_vec(), exact_hint);
+        let expected_init_end = script.is_end_stream();
+        let expected_init_hint = script.size_hint();
+
+        let recorder = RequestBodyRecorder::default();
+        let method = Method::POST;
+        let uri = Uri::from_static("https://example.com/upload");
+        let handle = RequestObservationHandle::new(
+            &recorder,
+            RequestInfo {
+                method: &method,
+                initial_uri: &uri,
+            },
+            None,
+        );
+        assert!(
+            handle.is_some(),
+            "expected RequestObservationHandle for REQUEST_BODY"
+        );
+        let Some(handle) = handle else {
+            return;
+        };
+        let counter = handle.attempt_counter();
+        let expected_attempt = counter.as_ref().map_or(0, |c| c.started());
+        let attempt_observer = handle.attempt_observer();
+        assert!(
+            attempt_observer.is_some(),
+            "expected AttemptObserver for REQUEST_BODY"
+        );
+        let Some(attempt_observer) = attempt_observer else {
+            return;
+        };
+
+        let mut got_data = Vec::new();
+        let mut got_trailers = None;
+        let mut saw_error = false;
+        let mut saw_eof = false;
+        let mut ready_frames = 0usize;
+
+        #[allow(clippy::too_many_arguments)]
+        fn poll_loop<B: Body<Data = Bytes, Error = AioductError> + ?Sized>(
+            mut body: Pin<&mut B>,
+            expected_init_end: bool,
+            expected_init_hint: &SizeHint,
+            drop_after_frames: Option<usize>,
+            got_data: &mut Vec<u8>,
+            got_trailers: &mut Option<HeaderMap>,
+            saw_error: &mut bool,
+            saw_eof: &mut bool,
+            ready_frames: &mut usize,
+        ) {
+            let mut cx = Context::from_waker(Waker::noop());
+            assert_eq!(body.is_end_stream(), expected_init_end);
+            assert_eq!(body.size_hint().lower(), expected_init_hint.lower());
+            assert_eq!(body.size_hint().upper(), expected_init_hint.upper());
+
+            for _ in 0..512 {
+                if let Some(limit) = drop_after_frames
+                    && *ready_frames >= limit
+                {
+                    break;
+                }
+                match body.as_mut().poll_frame(&mut cx) {
+                    Poll::Pending => continue,
+                    Poll::Ready(None) => {
+                        *saw_eof = true;
+                        break;
+                    }
+                    Poll::Ready(Some(Ok(frame))) => {
+                        *ready_frames += 1;
+                        match frame.into_data() {
+                            Ok(chunk) => got_data.extend_from_slice(&chunk),
+                            Err(frame) => {
+                                if let Ok(t) = frame.into_trailers() {
+                                    *got_trailers = Some(t);
+                                }
+                            }
+                        }
+                    }
+                    Poll::Ready(Some(Err(_))) => {
+                        *ready_frames += 1;
+                        *saw_error = true;
+                        // Poll once more to ensure no duplicate failure notification.
+                        let _ = body.as_mut().poll_frame(&mut cx);
+                        break;
+                    }
+                }
+            }
+        }
+
+        if local_mode {
+            let boxed = if widen_send_to_local {
+                StreamingBody::new(script).into_local().into_box_body()
+            } else {
+                StreamingBody::local(script).into_box_body()
+            };
+            let mut observed = LocalMode::observe_request_body(boxed, attempt_observer);
+            poll_loop(
+                observed.as_mut(),
+                expected_init_end,
+                &expected_init_hint,
+                drop_after_frames,
+                &mut got_data,
+                &mut got_trailers,
+                &mut saw_error,
+                &mut saw_eof,
+                &mut ready_frames,
+            );
+            drop(observed);
+        } else {
+            let boxed = StreamingBody::new(script).into_box_body();
+            let mut observed = SendMode::observe_request_body(boxed, attempt_observer);
+            poll_loop(
+                observed.as_mut(),
+                expected_init_end,
+                &expected_init_hint,
+                drop_after_frames,
+                &mut got_data,
+                &mut got_trailers,
+                &mut saw_error,
+                &mut saw_eof,
+                &mut ready_frames,
+            );
+            drop(observed);
+        }
+
+        drop(handle);
+
+        let recorded = recorder
+            .events
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+
+        if drop_after_frames.is_none() {
+            if has_error {
+                assert!(saw_error, "expected scripted error");
+                assert_eq!(
+                    recorded,
+                    vec![RecordedBodyEvent::Failed {
+                        attempt: expected_attempt
+                    }]
+                );
+            } else {
+                assert!(saw_eof, "expected EOF");
+                assert_eq!(got_data, expected_data);
+                assert_eq!(got_trailers, expected_trailers);
+                assert_eq!(
+                    recorded,
+                    vec![RecordedBodyEvent::Ended {
+                        attempt: expected_attempt,
+                        bytes: Some(expected_data.len() as u64),
+                    }]
+                );
+            }
+        } else {
+            // Even on early drop, at most one terminal request-body event may fire.
+            assert!(
+                recorded.len() <= 1,
+                "ObservedRequestBody emitted multiple terminal events: {recorded:?}"
+            );
+            if let Some(RecordedBodyEvent::Ended { bytes, .. }) = recorded.first() {
+                assert_eq!(*bytes, Some(got_data.len() as u64));
+            }
+        }
+    }
+
+    /// Verifies `ObservationHandle` delivers at most one terminal fact across
+    /// arbitrary sequences of `finish`, `fail`, `handoff`, `await_handoff`,
+    /// `discard`, and `Drop`.
+    pub fn run_observation_handle_sequence(ops: &[u8]) {
+        struct CountingObserver {
+            ends: Arc<Mutex<Vec<BodyEnd>>>,
+        }
+        impl BodyObserver for CountingObserver {
+            fn on_body_end(&self, end: BodyEnd) {
+                if let Ok(mut g) = self.ends.lock() {
+                    g.push(end);
+                }
+            }
+        }
+        let ends = Arc::new(Mutex::new(Vec::new()));
+        let mut handle = ObservationHandle::new(Arc::new(CountingObserver {
+            ends: Arc::clone(&ends),
+        }));
+        let mut discarded = false;
+        let mut emitted = false;
+        let mut awaiting_handoff = false;
+
+        for &op in ops.iter().take(32) {
+            match op % 5 {
+                0 => {
+                    handle.await_handoff();
+                    awaiting_handoff = true;
+                }
+                1 => {
+                    handle.finish(BodyEnd::Complete);
+                    if !discarded && !awaiting_handoff {
+                        emitted = true;
+                    }
+                }
+                2 => {
+                    handle.handoff();
+                    if !discarded {
+                        emitted = true;
+                    }
+                }
+                3 => {
+                    handle.fail(&AioductError::ReadTimeout);
+                    if !discarded {
+                        emitted = true;
+                    }
+                }
+                _ => {
+                    handle.discard();
+                    discarded = true;
+                }
+            }
+            if emitted || discarded {
+                assert!(handle.is_terminal());
+            }
+        }
+        drop(handle);
+
+        let recorded_len = ends.lock().map(|g| g.len()).unwrap_or(0);
+        if discarded && !emitted {
+            assert_eq!(recorded_len, 0);
+        } else {
+            assert_eq!(recorded_len, 1);
+        }
+    }
+}

@@ -14,6 +14,13 @@ pub mod bandwidth {
     };
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod body {
+    pub use crate::body::fuzz_harness::{
+        FuzzBodyFrame, run_observation_handle_sequence, run_request_body_sequence,
+    };
+}
+
 pub mod cache_control {
     pub use crate::cache::fuzz_harness::{
         CacheDirectives, cache_timing, can_store_request, is_response_cacheable,
@@ -319,6 +326,13 @@ pub mod response_charset {
     };
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod response_body_transforms {
+    pub use crate::response::body_transforms::fuzz_harness::{
+        FuzzCodec, FuzzTransformFrame, run_limited_body_sequence, run_response_decompress_scenario,
+    };
+}
+
 pub mod retry_after {
     pub use crate::retry::fuzz_harness::{parse_retry_after, parse_retry_after_at};
 }
@@ -358,6 +372,22 @@ pub mod structured_fields {
 
 pub mod throttle {
     pub use crate::throttle::fuzz_harness::{FuzzThrottleOp, run_rate_limiter_sequence};
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub mod sse_stream {
+    pub use crate::sse::stream::fuzz_harness::{
+        FuzzSseFrame, run_sse_core_observed_stepwise, run_sse_stream_sequence,
+    };
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub mod timeout {
+    pub use crate::timeout::fuzz_harness::{
+        FuzzBodyEvent, FuzzFirstByteOp, FuzzStallBodyOp, FuzzTimeoutFutureOp, FuzzTimeoutKind,
+        FuzzUploadOp, run_first_byte_sequence, run_stall_timeout_body_sequence,
+        run_timeout_future_sequence, run_upload_progress_sequence,
+    };
 }
 
 #[cfg(not(target_arch = "wasm32"))]
