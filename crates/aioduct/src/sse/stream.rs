@@ -184,6 +184,466 @@ impl SseStream<SendMode> {
     }
 }
 
+#[cfg(feature = "__fuzz")]
+#[doc(hidden)]
+pub(crate) mod fuzz_harness {
+    use std::collections::VecDeque;
+    use std::pin::Pin;
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll, Waker};
+
+    use bytes::{Bytes, BytesMut};
+    use http::{HeaderMap, Method, StatusCode, Uri, Version};
+    use http_body::{Body, Frame};
+
+    use super::{SseCore, SseDecoder, SseEvent, SseStream};
+    use crate::error::AioductError;
+    use crate::mode::{ExecutionMode, LocalMode, SendMode};
+    use crate::observer::{
+        Interest, NoopConnectionObservation, Observer, RequestInfo, RequestObservation,
+        RequestObservationHandle, ResponseInfo, ResponseSource, ResponseSseEvent,
+        SseStatisticsSnapshot,
+    };
+    use crate::response::{Response, ResponseBody};
+
+    /// Frame event for SSE stream fuzzing.
+    #[derive(Clone, Debug)]
+    pub enum FuzzSseFrame {
+        Data(Vec<u8>),
+        Trailers,
+        PendingOnce,
+        Error,
+    }
+
+    struct ScriptBody {
+        frames: VecDeque<FuzzSseFrame>,
+        errored: bool,
+    }
+
+    impl Body for ScriptBody {
+        type Data = Bytes;
+        type Error = AioductError;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, AioductError>>> {
+            if self.errored {
+                return Poll::Ready(None);
+            }
+            let Some(frame) = self.frames.pop_front() else {
+                return Poll::Ready(None);
+            };
+            match frame {
+                FuzzSseFrame::Data(bytes) => Poll::Ready(Some(Ok(Frame::data(Bytes::from(bytes))))),
+                FuzzSseFrame::Trailers => {
+                    let mut map = HeaderMap::new();
+                    map.insert(
+                        http::header::HeaderName::from_static("x-sse-trailer"),
+                        http::header::HeaderValue::from_static("done"),
+                    );
+                    Poll::Ready(Some(Ok(Frame::trailers(map))))
+                }
+                FuzzSseFrame::PendingOnce => Poll::Pending,
+                FuzzSseFrame::Error => {
+                    self.errored = true;
+                    Poll::Ready(Some(Err(AioductError::BodyStream {
+                        message: "sse body error".to_owned(),
+                    })))
+                }
+            }
+        }
+
+        fn is_end_stream(&self) -> bool {
+            self.errored || self.frames.is_empty()
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum DecodedItem {
+        Event(SseEvent),
+        TooLarge(usize),
+        BodyErr,
+    }
+
+    fn classify(res: Result<SseEvent, AioductError>) -> DecodedItem {
+        match res {
+            Ok(ev) => DecodedItem::Event(ev),
+            Err(AioductError::SseEventTooLarge { limit_bytes }) => {
+                DecodedItem::TooLarge(limit_bytes)
+            }
+            Err(_) => DecodedItem::BodyErr,
+        }
+    }
+
+    #[derive(Default)]
+    struct SseStatsLog {
+        started: usize,
+        ended: usize,
+        abandoned: usize,
+        errors: usize,
+        finish_count: usize,
+        last_peak: usize,
+        last_messages: u64,
+        last_retries: u64,
+        last_comments: u64,
+        expect_stats: bool,
+    }
+
+    impl SseStatsLog {
+        fn record_stats(&mut self, stats: Option<&SseStatisticsSnapshot>) {
+            if !self.expect_stats {
+                assert!(
+                    stats.is_none(),
+                    "statistics must be None when SSE_STATISTICS not requested"
+                );
+                return;
+            }
+            assert!(
+                stats.is_some(),
+                "statistics must be Some when SSE_STATISTICS requested"
+            );
+            let Some(stats) = stats else {
+                return;
+            };
+            assert!(
+                stats.peak_buffered_input_bytes >= self.last_peak,
+                "peak_buffered_input_bytes regressed: {} < {}",
+                stats.peak_buffered_input_bytes,
+                self.last_peak
+            );
+            assert!(
+                stats.peak_buffered_input_bytes >= stats.buffered_input_bytes,
+                "peak {} < current buffered {}",
+                stats.peak_buffered_input_bytes,
+                stats.buffered_input_bytes
+            );
+            assert!(stats.messages_delivered >= self.last_messages);
+            assert!(stats.retry_fields_accepted >= self.last_retries);
+            assert!(stats.comment_lines_parsed >= self.last_comments);
+            self.last_peak = stats.peak_buffered_input_bytes;
+            self.last_messages = stats.messages_delivered;
+            self.last_retries = stats.retry_fields_accepted;
+            self.last_comments = stats.comment_lines_parsed;
+        }
+    }
+
+    #[derive(Clone)]
+    struct SseRecorder {
+        interest: Interest,
+        log: Arc<Mutex<SseStatsLog>>,
+    }
+
+    impl Observer for SseRecorder {
+        type Context = ();
+        type Observation = Self;
+        type ConnectionObservation = NoopConnectionObservation;
+
+        fn begin_connection(&self) -> (Interest, Self::ConnectionObservation) {
+            (Interest::EMPTY, NoopConnectionObservation)
+        }
+
+        fn begin(&self, _: RequestInfo<'_>, _: Option<()>) -> (Interest, Self) {
+            (self.interest, self.clone())
+        }
+    }
+
+    impl RequestObservation for SseRecorder {
+        fn on_response_sse(&self, event: ResponseSseEvent<'_>) {
+            if let Ok(mut log) = self.log.lock() {
+                match event {
+                    ResponseSseEvent::Started => log.started += 1,
+                    ResponseSseEvent::Error { statistics, .. } => {
+                        log.errors += 1;
+                        log.record_stats(statistics);
+                    }
+                    ResponseSseEvent::Ended { statistics } => {
+                        log.ended += 1;
+                        log.record_stats(statistics);
+                    }
+                    ResponseSseEvent::Abandoned { statistics } => {
+                        log.abandoned += 1;
+                        log.record_stats(statistics);
+                    }
+                }
+            }
+        }
+
+        fn on_request_finish(&self, _: &crate::observer::RequestFinish<'_>) {
+            if let Ok(mut log) = self.log.lock() {
+                log.finish_count += 1;
+            }
+        }
+    }
+
+    fn decode_single_chunk(data: &[u8], max_payload_size: usize) -> Vec<DecodedItem> {
+        let mut decoder = SseDecoder::with_max_payload_size(max_payload_size);
+        let mut buf = BytesMut::from(data);
+        let mut out = Vec::new();
+        while let Some(res) = decoder.decode(&mut buf) {
+            out.push(classify(res));
+        }
+        out
+    }
+
+    /// Drives `SseStream` / `SseCore` in both `SendMode` and `LocalMode`,
+    /// unobserved or observed (with `SSE_LIFECYCLE`, `SSE_STATISTICS`, and
+    /// `REQUEST_FINISH`), verifying exact parity with single-chunk `SseDecoder`,
+    /// monotonic `peak_buffered_input_bytes`, single terminal lifecycle events,
+    /// and clean termination after body error or EOF.
+    pub fn run_sse_stream_sequence(
+        local_mode: bool,
+        observed_mode: u8,
+        max_payload_size: usize,
+        drop_after_events: Option<usize>,
+        frames: &[FuzzSseFrame],
+    ) {
+        if local_mode {
+            run_sse_stream_inner::<LocalMode>(
+                observed_mode,
+                max_payload_size,
+                drop_after_events,
+                frames,
+            );
+        } else {
+            run_sse_stream_inner::<SendMode>(
+                observed_mode,
+                max_payload_size,
+                drop_after_events,
+                frames,
+            );
+        }
+    }
+
+    fn run_sse_stream_inner<M: ExecutionMode>(
+        observed_mode: u8,
+        max_payload_size: usize,
+        drop_after_events: Option<usize>,
+        frames: &[FuzzSseFrame],
+    ) {
+        let has_error = frames.iter().any(|f| matches!(f, FuzzSseFrame::Error));
+        let concatenated: Vec<u8> = frames
+            .iter()
+            .take_while(|f| !matches!(f, FuzzSseFrame::Error))
+            .filter_map(|f| match f {
+                FuzzSseFrame::Data(d) => Some(d.as_slice()),
+                _ => None,
+            })
+            .flatten()
+            .copied()
+            .collect();
+
+        let body = ScriptBody {
+            frames: frames.iter().cloned().collect(),
+            errored: false,
+        };
+        let boxed = M::box_send_body(body);
+        let uri = Uri::from_static("https://example.com/events");
+        let mut resp = Response::<ResponseBody<M>>::from_boxed(http::Response::new(boxed), uri);
+
+        let interest = match observed_mode % 4 {
+            0 => Interest::EMPTY,
+            1 => Interest::SSE_LIFECYCLE,
+            2 => Interest::SSE_LIFECYCLE | Interest::SSE_STATISTICS,
+            _ => Interest::REQUEST_FINISH | Interest::SSE_LIFECYCLE | Interest::SSE_STATISTICS,
+        };
+        let expect_stats = interest.contains(Interest::SSE_STATISTICS);
+        let log = Arc::new(Mutex::new(SseStatsLog {
+            expect_stats,
+            ..Default::default()
+        }));
+
+        if !interest.is_empty() {
+            let recorder = SseRecorder {
+                interest,
+                log: Arc::clone(&log),
+            };
+            let method = Method::GET;
+            let req_uri = Uri::from_static("https://example.com/events");
+            if let Some(mut handle) = RequestObservationHandle::new(
+                &recorder,
+                RequestInfo {
+                    method: &method,
+                    initial_uri: &req_uri,
+                },
+                None,
+            ) {
+                handle.observe_headers(ResponseInfo {
+                    status: StatusCode::OK,
+                    version: Some(Version::HTTP_11),
+                    source: ResponseSource::Transport,
+                });
+                handle.attach_to_response(&mut resp, false);
+                drop(handle);
+            }
+        }
+
+        let mut stream = SseStream::<M>::from_response_body(resp.into_body())
+            .with_max_payload_size(max_payload_size);
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut items = Vec::new();
+        let mut delivered_messages = 0u64;
+        let mut saw_errors = 0usize;
+        let mut saw_eof = false;
+        let mut saw_body_err = false;
+
+        for _ in 0..4096 {
+            if let Some(limit) = drop_after_events
+                && items.len() >= limit
+            {
+                break;
+            }
+            let poll_res = {
+                let mut next = stream.next();
+                Pin::new(&mut next).poll(&mut cx)
+            };
+            match poll_res {
+                Poll::Pending => continue,
+                Poll::Ready(None) => {
+                    saw_eof = true;
+                    // Verify clean repeated `None` after EOF.
+                    let mut next = stream.next();
+                    assert!(matches!(
+                        Pin::new(&mut next).poll(&mut cx),
+                        Poll::Ready(None)
+                    ));
+                    break;
+                }
+                Poll::Ready(Some(res)) => {
+                    if matches!(&res, Ok(SseEvent::Message(_))) {
+                        delivered_messages = delivered_messages.saturating_add(1);
+                    }
+                    if res.is_err() {
+                        saw_errors += 1;
+                    }
+                    let item = classify(res);
+                    if item == DecodedItem::BodyErr {
+                        saw_body_err = true;
+                    }
+                    items.push(item);
+                    // Wait: after body error, check the next poll cleanly terminates if requested.
+                    if saw_body_err && drop_after_events.is_none() {
+                        let mut next = stream.next();
+                        let after_err = Pin::new(&mut next).poll(&mut cx);
+                        assert!(
+                            matches!(after_err, Poll::Ready(None)),
+                            "expected clean EOF after body error, got {after_err:?}"
+                        );
+                        saw_eof = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Verify parity against single-chunk `SseDecoder` when drained without body error.
+        if drop_after_events.is_none() && !has_error {
+            let expected = decode_single_chunk(&concatenated, max_payload_size);
+            assert_eq!(
+                items, expected,
+                "SseStream chunking mismatch against single-chunk SseDecoder (limit={max_payload_size})"
+            );
+            assert!(saw_eof);
+        } else if !has_error && drop_after_events.is_some() {
+            // Prefix parity when dropped early.
+            let expected = decode_single_chunk(&concatenated, max_payload_size);
+            assert!(
+                expected.starts_with(&items),
+                "early-dropped SseStream diverged from single-chunk prefix"
+            );
+        } else if has_error && drop_after_events.is_none() && !saw_body_err {
+            // All frames before error should have been decoded normally.
+            let expected = decode_single_chunk(&concatenated, max_payload_size);
+            assert!(expected.starts_with(&items));
+        }
+
+        drop(stream);
+
+        if !interest.is_empty()
+            && let Ok(log) = log.lock()
+        {
+            assert_eq!(log.started, 1, "SSE Started must fire exactly once");
+            assert_eq!(
+                log.ended + log.abandoned,
+                1,
+                "SSE Ended ({}) + Abandoned ({}) must equal 1",
+                log.ended,
+                log.abandoned
+            );
+            if saw_eof && !saw_body_err {
+                assert_eq!(log.ended, 1);
+            }
+            if drop_after_events.is_some() && !saw_eof {
+                assert_eq!(log.abandoned, 1);
+            }
+            assert_eq!(log.errors, saw_errors);
+            if expect_stats {
+                assert_eq!(log.last_messages, delivered_messages);
+            }
+            if interest.contains(Interest::REQUEST_FINISH) {
+                assert!(
+                    log.finish_count <= 1,
+                    "HTTP RequestFinish fired more than once: {}",
+                    log.finish_count
+                );
+                if saw_eof || saw_body_err {
+                    assert_eq!(log.finish_count, 1);
+                }
+            }
+        }
+    }
+
+    /// Drives `SseCore::poll_next` directly with `SseContinuation` and checks
+    /// peak buffer monotonicity on every single step.
+    pub fn run_sse_core_observed_stepwise(max_payload_size: usize, frames: &[FuzzSseFrame]) {
+        use super::super::observation::SseContinuation;
+        use crate::observer::SseStatisticsSnapshot;
+
+        let body = ScriptBody {
+            frames: frames.iter().cloned().collect(),
+            errored: false,
+        };
+        let mut core = SseCore::new(body);
+        core.decoder.set_max_payload_size(max_payload_size);
+        let mut continuation = Some(SseContinuation::with_statistics_for_test(
+            SseStatisticsSnapshot::default(),
+        ));
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut last_peak = 0usize;
+        let mut delivered = 0u64;
+
+        for _ in 0..4096 {
+            let res = core.poll_next(&mut cx, &mut continuation);
+            if let Some(stats) = continuation.as_mut().and_then(|c| c.statistics()) {
+                assert!(stats.peak_buffered_input_bytes >= last_peak);
+                assert!(stats.peak_buffered_input_bytes >= stats.buffered_input_bytes);
+                last_peak = stats.peak_buffered_input_bytes;
+            }
+            match res {
+                Poll::Pending => continue,
+                Poll::Ready(None) => {
+                    assert!(continuation.is_none(), "SseContinuation must drop at EOF");
+                    break;
+                }
+                Poll::Ready(Some(Ok(SseEvent::Message(_)))) => {
+                    delivered = delivered.saturating_add(1);
+                    if let Some(stats) = continuation.as_mut().and_then(|c| c.statistics()) {
+                        assert_eq!(stats.messages_delivered, delivered);
+                    }
+                }
+                Poll::Ready(Some(Ok(SseEvent::Retry(_)))) => {}
+                Poll::Ready(Some(Err(AioductError::SseEventTooLarge { .. }))) => {}
+                Poll::Ready(Some(Err(_))) => {
+                    let after = core.poll_next(&mut cx, &mut continuation);
+                    assert!(matches!(after, Poll::Ready(None)));
+                    assert!(continuation.is_none());
+                    break;
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

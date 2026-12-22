@@ -358,6 +358,19 @@ scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
   signature/header/trailer/body tamper rejection, timestamp/age/clock-skew
   enforcement, `alg`/`keyid`/required-component policy checks, and same-label
   header stripping prior to signing.
+- `fuzz_body_timeout_and_sse_stream`: fuzzes internal `aioduct::timeout`
+  (`Timeout`, `connect_timeout`, `race_deadline`, `ReadTimeoutBody`,
+  `WriteTimeoutBody`, `FirstByte`/`BodyCompletion`, and
+  `UploadProgress`/`TrackedUpload` across `SendMode` and `LocalMode`) under a
+  deterministic virtual-clock `RuntimeCompletion`, `aioduct::response::body_transforms`
+  (`LimitedBody` and `Response::decompress` with 204/206/304 bypass, valid and
+  corrupted gzip/deflate/brotli/zstd chunked streams, and encoded/decoded size
+  caps), `aioduct::body` (`RequestBody`, `StreamingBody`, `ObservedRequestBody`,
+  and `ObservationHandle`), and `aioduct::sse::stream` (`SseStream`/`SseCore`
+  unobserved and observed with `SseContinuation`) verifying strict deadline
+  ordering, zero leaked timers/wakers, exact `size_hint` clamping, post-error
+  termination, chunking parity with `SseDecoder`, and monotonic
+  `peak_buffered_input_bytes`.
 
 ## Common commands
 

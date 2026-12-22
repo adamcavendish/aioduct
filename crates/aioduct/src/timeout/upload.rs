@@ -82,6 +82,9 @@ impl UploadProgress {
 
     fn record(&self, next: Progress) {
         let mut state = self.state.lock();
+        if matches!(*state, Progress::TimedOut) {
+            return;
+        }
         let notify = matches!(*state, Progress::Producing) && !matches!(next, Progress::Producing);
         *state = next;
         drop(state);
@@ -324,6 +327,56 @@ mod tests {
                 FakeRuntime::now().duration_since(start),
                 Duration::from_secs(15)
             );
+            assert_eq!(rt.pending_timers(), 0);
+        });
+    }
+
+    #[test]
+    fn upload_progress_preserves_timed_out_across_subsequent_body_polls() {
+        FakeRuntime::enter(|rt| {
+            let body = QueueBody {
+                frames: VecDeque::from([
+                    Poll::Ready(Some(Err(AioductError::WriteTimeout))),
+                    Poll::Ready(None),
+                ]),
+            };
+            let req = http::Request::new(body);
+            let mut tracked_slot: Option<TrackedUpload<QueueBody>> = None;
+            let (_req, clock) = UploadProgress::prepare::<FakeRuntime, _>(
+                req,
+                http::Version::HTTP_11,
+                Some(Duration::from_secs(5)),
+                |tracked: TrackedUpload<QueueBody>| {
+                    tracked_slot = Some(tracked);
+                    QueueBody {
+                        frames: VecDeque::new(),
+                    }
+                },
+            );
+            let clock = clock.expect("upload clock must be installed");
+            let mut tracked = pin!(tracked_slot.take().unwrap());
+            let mut cx = Context::from_waker(Waker::noop());
+
+            assert!(matches!(
+                tracked.as_mut().poll_frame(&mut cx),
+                Poll::Ready(Some(Err(AioductError::WriteTimeout)))
+            ));
+            // A subsequent EOF poll must not overwrite `Progress::TimedOut` with `Finished`.
+            assert!(matches!(
+                tracked.as_mut().poll_frame(&mut cx),
+                Poll::Ready(None)
+            ));
+
+            let outcome: Result<(), AioductError> = rt.block_on(UploadProgress::watch::<
+                FakeRuntime,
+                (),
+                AioductError,
+            >(Some(clock), async {
+                Err(AioductError::BodyStream {
+                    message: "hyper wrapper".to_owned(),
+                })
+            }));
+            assert!(matches!(outcome, Err(AioductError::WriteTimeout)));
             assert_eq!(rt.pending_timers(), 0);
         });
     }

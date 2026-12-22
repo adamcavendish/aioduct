@@ -2,7 +2,9 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 mod observation;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "__fuzz"))]
+pub(crate) mod stream;
+#[cfg(all(not(target_arch = "wasm32"), not(feature = "__fuzz")))]
 mod stream;
 
 #[cfg(not(target_arch = "wasm32"))]

@@ -64,7 +64,7 @@ impl SseContinuation {
         Some(Box::new(Self { http, sse }))
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "__fuzz"))]
     pub(super) fn with_statistics_for_test(statistics: SseStatisticsSnapshot) -> Box<Self> {
         struct NoopObserver;
         impl BodyObserver for NoopObserver {

@@ -1,3 +1,6 @@
+#[cfg(feature = "__fuzz")]
+pub(crate) mod body_transforms;
+#[cfg(not(feature = "__fuzz"))]
 mod body_transforms;
 mod consume;
 #[cfg(all(test, not(target_arch = "wasm32")))]
