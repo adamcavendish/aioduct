@@ -383,3 +383,10 @@ path = "fuzz_targets/fuzz_pool_coalescing_and_h2_exchange.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_message_signature_verify"
+path = "fuzz_targets/fuzz_message_signature_verify.rs"
+test = false
+doc = false
+bench = false

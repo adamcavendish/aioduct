@@ -1,0 +1,5 @@
+sig1
+sig1=("@method" "host" "x-multi";bs);created=1699999000;expires=1699999500;alg="bad-alg";keyid="bad-key"
+sig1=:CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC=:
+sha-256=:not-valid-base64!!!:
+tampered

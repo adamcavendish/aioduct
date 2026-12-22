@@ -1,0 +1,5 @@
+rr1
+rr1=("@status" "@method";req "@scheme";req "@authority";req "x-sig-data";req "x-resp-data");created=1700000000;expires=1700000060;alg="hmac-sha256";keyid="k1"
+rr1=:dGVzdC1yZXF1ZXN0LXJlc3BvbnNlLXNpZ25hdHVyZTE=:
+sha-256=:ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=:
+abc

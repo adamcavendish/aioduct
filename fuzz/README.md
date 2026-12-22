@@ -339,6 +339,16 @@ scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
   verifying IP-ID vs. DNS-ID wildcard isolation, concurrent stream cap
   enforcement, `H2Body`/`H2Response` early drop and cancellation accounting,
   and zero leaked live permits or SAN index entries after teardown.
+- `fuzz_message_signature_verify`: fuzzes RFC 9421 / RFC 9530 verification
+  (`MessageSignatureVerificationPolicy`, `MessageSignatureRequestContext`,
+  `MessageSignatureResponseContext`, `verify_request`, `verify_response`, and
+  `verify_request_response`) and `AutomaticMessageSignature` (`new`,
+  `new_async_send`, `new_async_local`, `covers_host`, `prepare_headers`,
+  `forward_response_requirements`, and response preparation) with a
+  deterministic HMAC-SHA256 signer verifying round-trip success, single-byte
+  signature/header/trailer/body tamper rejection, timestamp/age/clock-skew
+  enforcement, `alg`/`keyid`/required-component policy checks, and same-label
+  header stripping prior to signing.
 
 ## Common commands
 

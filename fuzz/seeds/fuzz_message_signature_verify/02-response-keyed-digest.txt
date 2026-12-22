@@ -1,0 +1,5 @@
+resp1
+resp1=("@status" "content-type" "content-digest";key="sha-256" "x-resp-data");created=1700000000;alg="hmac-sha256";keyid="k1"
+resp1=:AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=:
+sha-256=:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:
+
