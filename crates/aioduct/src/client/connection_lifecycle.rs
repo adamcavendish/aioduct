@@ -1307,3 +1307,7 @@ mod tests;
 
 #[cfg(test)]
 mod recovery_tests;
+
+#[cfg(feature = "__fuzz")]
+#[doc(hidden)]
+pub(crate) mod fuzz_harness;
