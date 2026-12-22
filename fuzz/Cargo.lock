@@ -68,6 +68,7 @@ dependencies = [
  "http",
  "hyper",
  "libfuzzer-sys",
+ "quinn",
 ]
 
 [[package]]
