@@ -1617,7 +1617,7 @@ pub fn check_request_replay_invariants(input: FuzzReplayInput) {
         }
         req.extensions_mut().insert(ProtocolHint::H2c);
         req.extensions_mut()
-            .insert(hyper::ext::Protocol::from_static("websocket"));
+            .insert(crate::Protocol::from_static("websocket"));
         handle
     } else {
         None
@@ -1665,8 +1665,8 @@ pub fn check_request_replay_invariants(input: FuzzReplayInput) {
             assert_eq!(
                 replayed
                     .extensions()
-                    .get::<hyper::ext::Protocol>()
-                    .map(hyper::ext::Protocol::as_str),
+                    .get::<crate::Protocol>()
+                    .map(crate::Protocol::as_str),
                 Some("websocket")
             );
             assert!(replayed.extensions().get::<RetryDispatch>().is_some());
@@ -1699,8 +1699,8 @@ pub fn check_request_replay_invariants(input: FuzzReplayInput) {
             assert_eq!(
                 replayed
                     .extensions()
-                    .get::<hyper::ext::Protocol>()
-                    .map(hyper::ext::Protocol::as_str),
+                    .get::<crate::Protocol>()
+                    .map(crate::Protocol::as_str),
                 Some("websocket")
             );
             assert!(replayed.extensions().get::<RetryDispatch>().is_some());
