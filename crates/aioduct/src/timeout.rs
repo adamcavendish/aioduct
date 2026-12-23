@@ -1803,12 +1803,14 @@ pub(crate) mod fuzz_harness {
                                         data.len()
                                     );
                                     got_data.extend_from_slice(&data);
-                                    if body.is_end_stream() {
-                                        body_finished = true;
-                                        is_producing = false;
-                                    } else if !data.is_empty() {
-                                        last_upload_at_ns = clock.now_ns();
-                                        is_producing = false;
+                                    if !body_finished {
+                                        if body.is_end_stream() {
+                                            body_finished = true;
+                                            is_producing = false;
+                                        } else if !data.is_empty() {
+                                            last_upload_at_ns = clock.now_ns();
+                                            is_producing = false;
+                                        }
                                     }
                                 }
                                 Err(_) => {
@@ -1817,20 +1819,24 @@ pub(crate) mod fuzz_harness {
                                 }
                             },
                             Poll::Ready(Some(Err(AioductError::WriteTimeout))) => {
-                                source_timed_out = true;
-                                // `UploadProgress::record` notifies `expired()` when transitioning
-                                // out of `Producing`; real `WriteTimeoutBody` always yields
-                                // `Pending` before firing `WriteTimeout`.
-                                source_timed_out_from_producing = is_producing;
-                                body_finished = true;
-                                is_producing = false;
+                                if !body_finished {
+                                    source_timed_out = true;
+                                    // `UploadProgress::record` notifies `expired()` when transitioning
+                                    // out of `Producing`; real `WriteTimeoutBody` always yields
+                                    // `Pending` before firing `WriteTimeout`.
+                                    source_timed_out_from_producing = is_producing;
+                                    body_finished = true;
+                                    is_producing = false;
+                                }
                             }
                             Poll::Ready(Some(Err(_))) | Poll::Ready(None) => {
                                 body_finished = true;
                                 is_producing = false;
                             }
                             Poll::Pending => {
-                                is_producing = true;
+                                if !body_finished {
+                                    is_producing = true;
+                                }
                             }
                         }
                     }
