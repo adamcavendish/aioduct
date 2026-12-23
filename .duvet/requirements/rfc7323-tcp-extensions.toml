@@ -1,0 +1,105 @@
+# Curated RFC 7323 TCP Extensions for High Performance requirements tracked by Duvet.
+# References point directly to the vendored canonical RFC text in references/rfc/.
+
+[[spec]]
+target = "references/rfc/rfc7323.txt#section-2.2"
+level = "MUST"
+quote = '''
+This option is an offer, not a promise; both sides MUST send Window
+Scale options in their <SYN> segments to enable window scaling in
+either direction.
+'''
+
+[[spec]]
+target = "references/rfc/rfc7323.txt#section-2.2"
+level = "MUST"
+quote = '''
+The window field in a segment where the SYN bit is set (i.e., a <SYN>
+or <SYN,ACK>) MUST NOT be scaled.
+'''
+
+[[spec]]
+target = "references/rfc/rfc7323.txt#section-2.3"
+level = "MUST"
+quote = '''
+The window field (SEG.WND) in the header of every incoming
+segment, with the exception of <SYN> segments, MUST be left-
+shifted by Snd.Wind.Shift bits before updating SND.WND:
+'''
+
+[[spec]]
+target = "references/rfc/rfc7323.txt#section-2.3"
+level = "MUST"
+quote = '''
+The window field (SEG.WND) of every outgoing segment, with the
+exception of <SYN> segments, MUST be right-shifted by
+Rcv.Wind.Shift bits:
+'''
+
+[[spec]]
+target = "references/rfc/rfc7323.txt#section-2.3"
+level = "MUST"
+quote = '''
+If a Window Scale option is received with a shift.cnt value larger than
+14, the TCP SHOULD log the error but MUST use 14 instead of the
+specified value.
+'''
+
+[[spec]]
+target = "references/rfc/rfc7323.txt#section-2.4"
+quote = '''
+4)  On first retransmission, or if the sequence number is out of
+    window by less than 2^Rcv.Wind.Shift, then do normal
+    retransmission(s) without regard to the receiver window as long
+    as the original segment was in window when it was sent.
+'''
+
+[[spec]]
+target = "references/rfc/rfc7323.txt#section-3.2"
+level = "SHOULD"
+quote = '''
+If the ACK bit is not set in the outgoing TCP header, the sender of that
+segment SHOULD set the TSecr field to zero.
+'''
+
+[[spec]]
+target = "references/rfc/rfc7323.txt#section-3.2"
+level = "SHOULD"
+quote = '''
+If a non-<RST> segment is received without a TSopt, a TCP SHOULD silently
+drop the segment.  A TCP MUST NOT abort a TCP connection because any
+segment lacks an expected TSopt.
+'''
+
+[[spec]]
+target = "references/rfc/rfc7323.txt#section-4.3"
+quote = '''
+(2)  If:
+
+         SEG.TSval >= TS.Recent and SEG.SEQ <= Last.ACK.sent
+
+     then SEG.TSval is copied to TS.Recent; otherwise, it is ignored.
+'''
+
+[[spec]]
+target = "references/rfc/rfc7323.txt#section-5.2"
+level = "MUST"
+quote = '''
+When an <RST> segment is
+received, it MUST NOT be subjected to the PAWS check by verifying an
+acceptable value in SEG.TSval, and information from the Timestamps
+option MUST NOT be used to update connection state information.
+'''
+
+[[spec]]
+target = "references/rfc/rfc7323.txt#section-5.3"
+level = "MUST"
+quote = '''
+R1)  If there is a Timestamps option in the arriving segment,
+     SEG.TSval < TS.Recent, TS.Recent is valid (see later
+     discussion), and if the RST bit is not set, then treat the
+     arriving segment as not acceptable:
+
+        Send an acknowledgment in reply as specified in Section 3.9
+        of [RFC0793], page 69, and drop the segment.
+'''

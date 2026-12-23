@@ -437,6 +437,30 @@ SPECIFICATION: references/rfc/rfc5861.txt
     TEXT[implementation,test]:    In this context, an error is any situation that would result in a
     TEXT[implementation,test]:    500, 502, 503, or 504 HTTP response status code being returned.
 
+SPECIFICATION: references/rfc/rfc5961.txt
+  SECTION: [Mitigation](#section-3.2)
+    TEXT[!SHOULD,implementation,test]:    1) If the RST bit is set and the sequence number is outside the
+    TEXT[!SHOULD,implementation,test]:       current receive window, silently drop the segment.
+    TEXT[!MUST,implementation,test]:    2) If the RST bit is set and the sequence number exactly matches the
+    TEXT[!MUST,implementation,test]:       next expected sequence number (RCV.NXT), then TCP MUST reset the
+    TEXT[!MUST,implementation,test]:       connection.
+    TEXT[!MUST,implementation,test]:    3) If the RST bit is set and the sequence number does not exactly
+    TEXT[!MUST,implementation,test]:       match the next expected sequence value, yet is within the current
+    TEXT[!MUST,implementation,test]:       receive window (RCV.NXT < SEG.SEQ < RCV.NXT+RCV.WND), TCP MUST
+    TEXT[!MUST,implementation,test]:       send an acknowledgment (challenge ACK):
+    TEXT[!MUST,implementation,test]:       <SEQ=SND.NXT><ACK=RCV.NXT><CTL=ACK>
+    TEXT[!MUST,implementation,test]:    In the SYN-SENT state (a RST received in response to an initial SYN),
+    TEXT[!MUST,implementation,test]:    the RST is acceptable if the ACK field acknowledges the SYN.  In all
+    TEXT[!MUST,implementation,test]:    other cases the receiver MUST silently discard the segment.
+
+  SECTION: [Mitigation](#section-4.2)
+    TEXT[!MUST,implementation,test]:    1) If the SYN bit is set, irrespective of the sequence number, TCP
+    TEXT[!MUST,implementation,test]:       MUST send an ACK (also referred to as challenge ACK) to the remote
+    TEXT[!MUST,implementation,test]:       peer:
+    TEXT[!MUST,implementation,test]:       <SEQ=SND.NXT><ACK=RCV.NXT><CTL=ACK>
+    TEXT[!MUST,implementation,test]:       After sending the acknowledgment, TCP MUST drop the unacceptable
+    TEXT[!MUST,implementation,test]:       segment and stop processing further.
+
 SPECIFICATION: references/rfc/rfc6066.txt
   SECTION: [Server Name Indication](#section-3)
     TEXT[!MUST,implementation,test]:    The ServerNameList MUST NOT contain more than one name of the same
@@ -609,6 +633,57 @@ SPECIFICATION: references/rfc/rfc6265.txt
     TEXT[!MUST,implementation,test]:        2.  If there is an unprocessed cookie in the cookie-list, output
     TEXT[!MUST,implementation,test]:            the characters %x3B and %x20 ("; ").
 
+SPECIFICATION: references/rfc/rfc6298.txt
+  SECTION: [The Basic Algorithm](#section-2)
+    TEXT[!SHOULD,implementation,test]:    (2.1) Until a round-trip time (RTT) measurement has been made for a
+    TEXT[!SHOULD,implementation,test]:          segment sent between the sender and receiver, the sender SHOULD
+    TEXT[!SHOULD,implementation,test]:          set RTO <- 1 second, though the "backing off" on repeated
+    TEXT[!SHOULD,implementation,test]:          retransmission discussed in (5.5) still applies.
+    TEXT[!MUST,implementation,test]:    (2.2) When the first RTT measurement R is made, the host MUST set
+    TEXT[!MUST,implementation,test]:             SRTT <- R
+    TEXT[!MUST,implementation,test]:             RTTVAR <- R/2
+    TEXT[!MUST,implementation,test]:             RTO <- SRTT + max (G, K*RTTVAR)
+    TEXT[!MUST,implementation,test]:          where K = 4.
+    TEXT[!MUST,implementation,test]:    (2.3) When a subsequent RTT measurement R' is made, a host MUST set
+    TEXT[!MUST,implementation,test]:             RTTVAR <- (1 - beta) * RTTVAR + beta * |SRTT - R'|
+    TEXT[!MUST,implementation,test]:             SRTT <- (1 - alpha) * SRTT + alpha * R'
+    TEXT[!MAY,implementation,test]:    (2.5) A maximum value MAY be placed on RTO provided it is at least 60
+    TEXT[!MAY,implementation,test]:          seconds.
+
+  SECTION: [Taking RTT Samples](#section-3)
+    TEXT[!MUST,implementation,test]:    TCP MUST use Karn's algorithm [KP87] for taking RTT samples.  That
+    TEXT[!MUST,implementation,test]:    is, RTT samples MUST NOT be made using segments that were
+    TEXT[!MUST,implementation,test]:    retransmitted (and thus for which it is ambiguous whether the reply
+    TEXT[!MUST,implementation,test]:    was for the first instance of the packet or a later instance).
+
+  SECTION: [Clock Granularity](#section-4)
+    TEXT[!MUST,implementation,test]:    However, if the K*RTTVAR term in the RTO calculation equals zero, the
+    TEXT[!MUST,implementation,test]:    variance term MUST be rounded to G seconds (i.e., use the equation
+    TEXT[!MUST,implementation,test]:    given in step 2.3).
+
+  SECTION: [Managing the RTO Timer](#section-5)
+    TEXT[!SHOULD,implementation,test]:    (5.1) Every time a packet containing data is sent (including a
+    TEXT[!SHOULD,implementation,test]:          retransmission), if the timer is not running, start it running
+    TEXT[!SHOULD,implementation,test]:          so that it will expire after RTO seconds (for the current value
+    TEXT[!SHOULD,implementation,test]:          of RTO).
+    TEXT[implementation,test]:    (5.2) When all outstanding data has been acknowledged, turn off the
+    TEXT[implementation,test]:          retransmission timer.
+    TEXT[implementation,test]:    (5.3) When an ACK is received that acknowledges new data, restart the
+    TEXT[implementation,test]:          retransmission timer so that it will expire after RTO seconds
+    TEXT[implementation,test]:          (for the current value of RTO).
+    TEXT[implementation,test]:    (5.4) Retransmit the earliest segment that has not been acknowledged
+    TEXT[implementation,test]:          by the TCP receiver.
+    TEXT[!MUST,implementation,test]:    (5.5) The host MUST set RTO <- RTO * 2 ("back off the timer").  The
+    TEXT[!MUST,implementation,test]:          maximum value discussed in (2.5) above may be used to provide
+    TEXT[!MUST,implementation,test]:          an upper bound to this doubling operation.
+    TEXT[implementation,test]:    (5.6) Start the retransmission timer, such that it expires after RTO
+    TEXT[implementation,test]:          seconds (for the value of RTO after the doubling operation
+    TEXT[implementation,test]:          outlined in 5.5).
+    TEXT[!MUST,implementation,test]:    (5.7) If the timer expires awaiting the ACK of a SYN segment and the
+    TEXT[!MUST,implementation,test]:          TCP implementation is using an RTO less than 3 seconds, the RTO
+    TEXT[!MUST,implementation,test]:          MUST be re-initialized to 3 seconds when data transmission
+    TEXT[!MUST,implementation,test]:          begins (i.e., after the three-way handshake completes).
+
 SPECIFICATION: references/rfc/rfc6454.txt
   SECTION: [Origin of a URI](#section-4)
     TEXT[implementation,test]:    1.  If the URI does not use a hierarchical element as a naming
@@ -676,6 +751,18 @@ SPECIFICATION: references/rfc/rfc6675.txt
     TEXT[!MUST,implementation,test]:    recovery phase (as described in Section 5) MUST NOT be initiated
     TEXT[!MUST,implementation,test]:    until HighACK is greater than or equal to the new value of
     TEXT[!MUST,implementation,test]:    RecoveryPoint.
+
+SPECIFICATION: references/rfc/rfc6691.txt
+  SECTION: [The Short Statement](#section-2)
+    TEXT[!SHOULD,implementation,test]:    When calculating the value to put in the TCP MSS option, the MTU
+    TEXT[!SHOULD,implementation,test]:    value SHOULD be decreased by only the size of the fixed IP and TCP
+    TEXT[!SHOULD,implementation,test]:    headers and SHOULD NOT be decreased to account for any possible IP or
+    TEXT[!SHOULD,implementation,test]:    TCP options; conversely, the sender MUST reduce the TCP data length
+    TEXT[!SHOULD,implementation,test]:    to account for any IP or TCP options that it is including in the
+    TEXT[!SHOULD,implementation,test]:    packets that it sends.
+    TEXT[implementation,test]:    The size of the fixed TCP header is 20 bytes [RFC793], the size of
+    TEXT[implementation,test]:    the fixed IPv4 header is 20 bytes [RFC791], and the size of the fixed
+    TEXT[implementation,test]:    IPv6 header is 40 bytes [RFC2460].
 
 SPECIFICATION: references/rfc/rfc6761.txt
   SECTION: [Domain Name Reservation Considerations for "localhost."](#section-6.3)
@@ -793,6 +880,17 @@ SPECIFICATION: references/rfc/rfc6891.txt
     TEXT[!MUST,implementation,test]:    unextended clients in the face of new protocol elements and fall back
     TEXT[!MUST,implementation,test]:    gracefully to unextended DNS when needed.
 
+SPECIFICATION: references/rfc/rfc6928.txt
+  SECTION: [TCP Modification](#section-2)
+    TEXT[implementation,test]:    More precisely, the upper bound for the initial window will be
+    TEXT[implementation,test]:          min (10*MSS, max (2*MSS, 14600))                            (1)
+    TEXT[implementation,test]: Neither the SYN/ACK nor its ACK in the
+    TEXT[implementation,test]:    three-way handshake should increase the initial window size.
+    TEXT[!MUST,implementation,test]: These changes do NOT
+    TEXT[!MUST,implementation,test]:    change the loss window, which must remain 1 segment of MSS bytes (to
+    TEXT[!MUST,implementation,test]:    permit the lowest possible window size in the case of severe
+    TEXT[!MUST,implementation,test]:    congestion).
+
 SPECIFICATION: references/rfc/rfc7239.txt
   SECTION: [Forwarded HTTP Header Field](#section-4)
     TEXT[implementation,test]: The first
@@ -865,6 +963,60 @@ SPECIFICATION: references/rfc/rfc7301.txt
     TEXT[!MUST,implementation,test]:    Identification Sequence:
     TEXT[!MUST,implementation,test]:       0x68 0x74 0x74 0x70 0x2f 0x31 0x2e 0x31 ("http/1.1")
     TEXT[!MUST,implementation,test]:    Reference:  [RFC7230]
+
+SPECIFICATION: references/rfc/rfc7323.txt
+  SECTION: [Window Scale Option](#section-2.2)
+    TEXT[!MUST,implementation,test]:    This option is an offer, not a promise; both sides MUST send Window
+    TEXT[!MUST,implementation,test]:    Scale options in their <SYN> segments to enable window scaling in
+    TEXT[!MUST,implementation,test]:    either direction.
+    TEXT[!MUST,implementation,test]:    The window field in a segment where the SYN bit is set (i.e., a <SYN>
+    TEXT[!MUST,implementation,test]:    or <SYN,ACK>) MUST NOT be scaled.
+
+  SECTION: [Using the Window Scale Option](#section-2.3)
+    TEXT[!MUST,implementation,test]: The window field (SEG.WND) in the header of every incoming
+    TEXT[!MUST,implementation,test]:       segment, with the exception of <SYN> segments, MUST be left-
+    TEXT[!MUST,implementation,test]:       shifted by Snd.Wind.Shift bits before updating SND.WND:
+    TEXT[!MUST,implementation,test]: The window field (SEG.WND) of every outgoing segment, with the
+    TEXT[!MUST,implementation,test]:       exception of <SYN> segments, MUST be right-shifted by
+    TEXT[!MUST,implementation,test]:       Rcv.Wind.Shift bits:
+    TEXT[!MUST,implementation,test]: If a
+    TEXT[!MUST,implementation,test]:    Window Scale option is received with a shift.cnt value larger than
+    TEXT[!MUST,implementation,test]:    14, the TCP SHOULD log the error but MUST use 14 instead of the
+    TEXT[!MUST,implementation,test]:    specified value.
+
+  SECTION: [Addressing Window Retraction](#section-2.4)
+    TEXT[implementation,test]:    4)  On first retransmission, or if the sequence number is out of
+    TEXT[implementation,test]:        window by less than 2^Rcv.Wind.Shift, then do normal
+    TEXT[implementation,test]:        retransmission(s) without regard to the receiver window as long
+    TEXT[implementation,test]:        as the original segment was in window when it was sent.
+
+  SECTION: [Timestamps Option](#section-3.2)
+    TEXT[!SHOULD,implementation,test]: If
+    TEXT[!SHOULD,implementation,test]:    the ACK bit is not set in the outgoing TCP header, the sender of that
+    TEXT[!SHOULD,implementation,test]:    segment SHOULD set the TSecr field to zero.
+    TEXT[!SHOULD,implementation,test]: If a
+    TEXT[!SHOULD,implementation,test]:    non-<RST> segment is received without a TSopt, a TCP SHOULD silently
+    TEXT[!SHOULD,implementation,test]:    drop the segment.  A TCP MUST NOT abort a TCP connection because any
+    TEXT[!SHOULD,implementation,test]:    segment lacks an expected TSopt.
+
+  SECTION: [Which Timestamp to Echo](#section-4.3)
+    TEXT[implementation,test]:    (2)  If:
+    TEXT[implementation,test]:             SEG.TSval >= TS.Recent and SEG.SEQ <= Last.ACK.sent
+    TEXT[implementation,test]:         then SEG.TSval is copied to TS.Recent; otherwise, it is ignored.
+
+  SECTION: [The PAWS Mechanism](#section-5.2)
+    TEXT[!MUST,implementation,test]: When an <RST> segment is
+    TEXT[!MUST,implementation,test]:    received, it MUST NOT be subjected to the PAWS check by verifying an
+    TEXT[!MUST,implementation,test]:    acceptable value in SEG.TSval, and information from the Timestamps
+    TEXT[!MUST,implementation,test]:    option MUST NOT be used to update connection state information.
+
+  SECTION: [Basic PAWS Algorithm](#section-5.3)
+    TEXT[!MUST,implementation,test]:    R1)  If there is a Timestamps option in the arriving segment,
+    TEXT[!MUST,implementation,test]:         SEG.TSval < TS.Recent, TS.Recent is valid (see later
+    TEXT[!MUST,implementation,test]:         discussion), and if the RST bit is not set, then treat the
+    TEXT[!MUST,implementation,test]:         arriving segment as not acceptable:
+    TEXT[!MUST,implementation,test]:            Send an acknowledgment in reply as specified in Section 3.9
+    TEXT[!MUST,implementation,test]:            of [RFC0793], page 69, and drop the segment.
 
 SPECIFICATION: references/rfc/rfc7578.txt
   SECTION: ["Boundary" Parameter of multipart/form-data](#section-4.1)
@@ -2498,6 +2650,88 @@ SPECIFICATION: references/rfc/rfc9114.txt
     TEXT[!MUST,implementation,test]:    of an unknown error code MUST be treated as equivalent to
     TEXT[!MUST,implementation,test]:    H3_NO_ERROR.  However, closing a stream can have other effects
     TEXT[!MUST,implementation,test]:    regardless of the error code; for example, see Section 4.1.
+
+SPECIFICATION: references/rfc/rfc9293.txt
+  SECTION: [State Machine Overview](#section-3.3.2)
+    TEXT[implementation,test]: The states are: LISTEN, SYN-SENT, SYN-RECEIVED,
+    TEXT[implementation,test]:    ESTABLISHED, FIN-WAIT-1, FIN-WAIT-2, CLOSE-WAIT, CLOSING, LAST-ACK,
+    TEXT[implementation,test]:    TIME-WAIT, and the fictional state CLOSED.
+
+  SECTION: [Sequence Numbers](#section-3.4)
+    TEXT[!MUST,implementation,test]: Since
+    TEXT[!MUST,implementation,test]:    the space is finite, all arithmetic dealing with sequence numbers
+    TEXT[!MUST,implementation,test]:    must be performed modulo 2^32.
+
+  SECTION: [Half-Closed Connections](#section-3.6.1)
+    TEXT[!SHOULD,implementation,test]: If such a host issues a CLOSE call while
+    TEXT[!SHOULD,implementation,test]:    received data is still pending in the TCP connection, or if new data
+    TEXT[!SHOULD,implementation,test]:    is received after CLOSE is called, its TCP implementation SHOULD send
+    TEXT[!SHOULD,implementation,test]:    a RST to show that data was lost (SHLD-3).
+    TEXT[!MUST,implementation,test]:    When a connection is closed actively, it MUST linger in the TIME-WAIT
+    TEXT[!MUST,implementation,test]:    state for a time 2xMSL (Maximum Segment Lifetime) (MUST-13).
+
+  SECTION: [TCP Keep-Alives](#section-3.8.4)
+    TEXT[!SHOULD,implementation,test]:    An implementation SHOULD send a keep-alive segment with no data
+    TEXT[!SHOULD,implementation,test]:    (SHLD-12); however, it MAY be configurable to send a keep-alive
+    TEXT[!SHOULD,implementation,test]:    segment containing one garbage octet (MAY-6), for compatibility with
+    TEXT[!SHOULD,implementation,test]:    erroneous TCP implementations.
+
+  SECTION: [Zero-Window Probing](#section-3.8.6.1)
+    TEXT[!MUST,implementation,test]:    Probing of zero (offered) windows MUST be supported (MUST-36).
+    TEXT[!MUST,implementation,test]:    When the receiving TCP peer has a zero window and a segment arrives,
+    TEXT[!MUST,implementation,test]:    it must still send an acknowledgment showing its next expected
+    TEXT[!MUST,implementation,test]:    sequence number and current window (zero).
+    TEXT[!SHOULD,implementation,test]: and SHOULD increase exponentially the interval
+    TEXT[!SHOULD,implementation,test]:    between successive probes (SHLD-30).
+
+  SECTION: [Sender's Algorithm -- When to Send Data](#section-3.8.6.2.1)
+    TEXT[!MUST,implementation,test]:    A TCP implementation MUST include a SWS avoidance algorithm in the
+    TEXT[!MUST,implementation,test]:    sender (MUST-38).
+
+  SECTION: [Receiver's Algorithm -- When to Send a Window Update](#section-3.8.6.2.2)
+    TEXT[!MUST,implementation,test]:    A TCP implementation MUST include a SWS avoidance algorithm in the
+    TEXT[!MUST,implementation,test]:    receiver (MUST-39).
+
+  SECTION: [Delayed Acknowledgments -- When to Send an ACK Segment](#section-3.8.6.3)
+    TEXT[!MUST,implementation,test]:    A TCP endpoint SHOULD implement a delayed ACK (SHLD-18), but an ACK
+    TEXT[!MUST,implementation,test]:    should not be excessively delayed; in particular, the delay MUST be
+    TEXT[!MUST,implementation,test]:    less than 0.5 seconds (MUST-40).
+    TEXT[!SHOULD,implementation,test]: An ACK SHOULD be generated for at
+    TEXT[!SHOULD,implementation,test]:    least every second full-sized segment or 2*RMSS bytes of new data
+
+  SECTION: [CLOSED STATE](#section-3.10.7.1)
+    TEXT[implementation,test]: An incoming
+    TEXT[implementation,test]:       segment containing a RST is discarded.  An incoming segment not
+    TEXT[implementation,test]:       containing a RST causes a RST to be sent in response.
+    TEXT[implementation,test]:       If the ACK bit is off, sequence number zero is used,
+    TEXT[implementation,test]:          <SEQ=0><ACK=SEG.SEQ+SEG.LEN><CTL=RST,ACK>
+    TEXT[implementation,test]:       If the ACK bit is on,
+    TEXT[implementation,test]:          <SEQ=SEG.ACK><CTL=RST>
+
+  SECTION: [LISTEN STATE](#section-3.10.7.2)
+    TEXT[implementation,test]: An incoming RST should be ignored.  Return.
+    TEXT[implementation,test]: An acceptable reset segment should be
+    TEXT[implementation,test]:          formed for any arriving ACK-bearing segment.  The RST should be
+    TEXT[implementation,test]:          formatted as follows:
+    TEXT[implementation,test]:             <SEQ=SEG.ACK><CTL=RST>
+
+  SECTION: [SYN-SENT STATE](#section-3.10.7.3)
+    TEXT[implementation,test]: If SEG.ACK =< ISS or SEG.ACK > SND.NXT, send a reset (unless
+    TEXT[implementation,test]:             the RST bit is set, if so drop the segment and return)
+    TEXT[implementation,test]:                <SEQ=SEG.ACK><CTL=RST>
+    TEXT[implementation,test]: If the ACK was acceptable, then signal to the user "error:
+    TEXT[implementation,test]:             connection reset", drop the segment, enter CLOSED state,
+    TEXT[implementation,test]:             delete TCB, and return.  Otherwise (no ACK), drop the
+    TEXT[implementation,test]:             segment and return.
+
+  SECTION: [Other States](#section-3.10.7.4)
+    TEXT[!SHOULD,implementation,test]: Segments with higher
+    TEXT[!SHOULD,implementation,test]:             beginning sequence numbers SHOULD be held for later
+    TEXT[!SHOULD,implementation,test]:             processing (SHLD-31).
+    TEXT[implementation,test]: If SND.UNA =< SEG.ACK =< SND.NXT, the send window should
+    TEXT[implementation,test]:                be updated.  If (SND.WL1 < SEG.SEQ or (SND.WL1 = SEG.SEQ
+    TEXT[implementation,test]:                and SND.WL2 =< SEG.ACK)), set SND.WND <- SEG.WND, set
+    TEXT[implementation,test]:                SND.WL1 <- SEG.SEQ, and set SND.WL2 <- SEG.ACK.
 
 SPECIFICATION: references/rfc/rfc9421.txt
   SECTION: [The Signature-Input HTTP Field](#section-4.1)

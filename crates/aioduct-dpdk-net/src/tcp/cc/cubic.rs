@@ -297,6 +297,11 @@ impl CongestionControl for Cubic {
         //# Furthermore, upon a timeout (as specified in [RFC2988]) cwnd MUST be
         //# set to no more than the loss window, LW, which equals 1 full-sized
         //# segment (regardless of the value of IW).
+        //= references/rfc/rfc6928.txt#section-2
+        //# These changes do NOT
+        //# change the loss window, which must remain 1 segment of MSS bytes (to
+        //# permit the lowest possible window size in the case of severe
+        //# congestion).
         self.cwnd = self.mss.min(self.max_cwnd);
         self.w_est = 1.0;
         self.cwnd_cnt = 0;
@@ -346,6 +351,12 @@ impl CongestionControl for Cubic {
 mod tests {
     use super::*;
 
+    //= references/rfc/rfc6928.txt#section-2
+    //= type=test
+    //# These changes do NOT
+    //# change the loss window, which must remain 1 segment of MSS bytes (to
+    //# permit the lowest possible window size in the case of severe
+    //# congestion).
     #[test]
     fn cubic_slow_start_decrease_recovery_and_dsack_undo() {
         let mut cc = Cubic::new(1460, 16 * 1024 * 1024);

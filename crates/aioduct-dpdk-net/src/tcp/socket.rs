@@ -362,6 +362,9 @@ impl TcpSocketShared {
         let half_cap = (st.rx.capacity().min(u32::MAX as usize) as u32) / 2;
         // RFC 9293 §3.8.6.2.2 (MUST-39) & RFC 7323 §2.4: suppress tiny window increases below
         // min(MSS, cap/2), while never shrinking the right window edge (`rcv_nxt + adv_wnd`).
+        //= references/rfc/rfc9293.txt#section-3.8.6.2.2
+        //# A TCP implementation MUST include a SWS avoidance algorithm in the
+        //# receiver (MUST-39).
         let consumed = wnd.prev_rcv_nxt.distance_to(wnd.cur_rcv_nxt);
         let min_right_edge = st.last_adv_wnd.saturating_sub(consumed);
         let increment = free.saturating_sub(min_right_edge);
@@ -370,6 +373,10 @@ impl TcpSocketShared {
         } else {
             free.max(min_right_edge)
         };
+        //= references/rfc/rfc7323.txt#section-2.3
+        //# The window field (SEG.WND) of every outgoing segment, with the
+        //# exception of <SYN> segments, MUST be right-shifted by
+        //# Rcv.Wind.Shift bits:
         let raw = (target >> wnd.wscale_shift).min(u32::from(u16::MAX)) as u16;
         let adv = u32::from(raw) << wnd.wscale_shift;
         st.last_adv_wnd = adv;

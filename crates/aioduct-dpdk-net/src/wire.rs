@@ -310,7 +310,10 @@ impl TcpOptions {
                             opts.mss = Some(u16::from_be_bytes([body[0], body[1]]));
                         }
                         3 if opt_len == 3 => {
-                            // RFC 7323 §2.3: shift count MUST be limited to 14.
+                            //= references/rfc/rfc7323.txt#section-2.3
+                            //# If a Window Scale option is received with a shift.cnt value larger than
+                            //# 14, the TCP SHOULD log the error but MUST use 14 instead of the
+                            //# specified value.
                             opts.window_scale = Some(body[0].min(14));
                         }
                         4 if opt_len == 2 => {
