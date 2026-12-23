@@ -1,0 +1,69 @@
+# Curated RFC 791 Internet Protocol (IPv4) requirements tracked by Duvet.
+# References point directly to the vendored canonical RFC text in references/rfc/.
+
+[[spec]]
+target = "references/rfc/rfc791.txt#section-2.3"
+quote = '''
+  The originating
+    protocol module of a complete datagram sets the
+    more-fragments flag to zero and the fragment offset to zero.
+'''
+
+[[spec]]
+target = "references/rfc/rfc791.txt#section-3.1"
+quote = '''
+  Version:  4 bits
+
+    The Version field indicates the format of the internet header.  This
+    document describes version 4.
+'''
+
+[[spec]]
+target = "references/rfc/rfc791.txt#section-3.1"
+quote = '''
+  IHL:  4 bits
+
+    Internet Header Length is the length of the internet header in 32
+    bit words, and thus points to the beginning of the data.  Note that
+    the minimum value for a correct header is 5.
+'''
+
+[[spec]]
+target = "references/rfc/rfc791.txt#section-3.1"
+quote = '''
+  Total Length:  16 bits
+
+    Total Length is the length of the datagram, measured in octets,
+    including internet header and data.
+'''
+
+[[spec]]
+target = "references/rfc/rfc791.txt#section-3.1"
+quote = '''
+  Flags:  3 bits
+
+    Various Control Flags.
+
+      Bit 0: reserved, must be zero
+      Bit 1: (DF) 0 = May Fragment,  1 = Don't Fragment.
+      Bit 2: (MF) 0 = Last Fragment, 1 = More Fragments.
+'''
+
+[[spec]]
+target = "references/rfc/rfc791.txt#section-3.1"
+quote = '''
+    The checksum algorithm is:
+
+      The checksum field is the 16 bit one's complement of the one's
+      complement sum of all 16 bit words in the header.  For purposes of
+      computing the checksum, the value of the checksum field is zero.
+'''
+
+[[spec]]
+target = "references/rfc/rfc791.txt#section-3.1"
+quote = '''
+  Protocol:  8 bits
+
+    This field indicates the next level protocol used in the data
+    portion of the internet datagram.
+'''

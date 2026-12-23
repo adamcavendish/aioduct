@@ -386,6 +386,10 @@ impl Tcb {
             .saturating_sub((IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN) as u16)
             .max(536);
         let peer_mss = syn.options.mss.unwrap_or(536).max(536);
+        //= references/rfc/rfc1191.txt#section-6.4
+        //# A TCP implementation must also store the MSS value received from its
+        //# peer (which defaults to 536), and not send any segment larger than
+        //# this MSS, regardless of the PMTU.
         let eff_mss = local_mss.min(peer_mss).max(536);
         let rcv_wscale = compute_rcv_wscale(config.rx_buffer_bytes);
         let (wscale_enabled, snd_wscale) = match syn.options.window_scale {
@@ -528,6 +532,10 @@ impl Tcb {
         if new_mss < self.eff_mss {
             self.eff_mss = new_mss;
             let max_payload = self.max_seg_payload();
+            //= references/rfc/rfc1191.txt#section-6.4
+            //# The
+            //# datagram size used in the retransmission should, of course, be no
+            //# larger than the new PMTU.
             self.rtx.split_segments_for_mss(max_payload);
             self.cc.on_mss_change(max_payload as u32);
             self.sync_mss_hint();

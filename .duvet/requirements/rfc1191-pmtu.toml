@@ -1,0 +1,75 @@
+# Curated RFC 1191 Path MTU Discovery requirements tracked by Duvet.
+# References point directly to the vendored canonical RFC text in references/rfc/.
+
+[[spec]]
+target = "references/rfc/rfc1191.txt#section-3"
+level = "MUST"
+quote = '''
+   When a host receives a Datagram Too Big message, it MUST reduce its
+   estimate of the PMTU for the relevant path, based on the value of the
+   Next-Hop MTU field in the message (see section 4).
+'''
+
+[[spec]]
+target = "references/rfc/rfc1191.txt#section-3"
+level = "MUST"
+quote = '''
+   We do require that after receiving a Datagram Too Big message, a host
+   MUST attempt to avoid eliciting more such messages in the near
+   future.
+'''
+
+[[spec]]
+target = "references/rfc/rfc1191.txt#section-3"
+level = "MUST"
+quote = '''
+   An attempt to detect an increase (by sending a datagram larger than the current
+   estimate) MUST NOT be done less than 5 minutes after a Datagram Too
+   Big message has been received for the given destination, or less than
+   1 minute after a previous, successful attempted increase.
+'''
+
+[[spec]]
+target = "references/rfc/rfc1191.txt#section-3"
+level = "MUST"
+quote = '''
+   Hosts MUST be able to deal with Datagram Too Big messages that do not
+   include the next-hop MTU, since it is not feasible to upgrade all the
+   routers in the Internet in any finite time.  A Datagram Too Big
+   message from an unmodified router can be recognized by the presence
+   of a zero in the (newly-defined) Next-Hop MTU field.
+'''
+
+[[spec]]
+target = "references/rfc/rfc1191.txt#section-3"
+level = "MUST"
+quote = '''
+   A host MUST not increase its estimate of the Path MTU in response to
+   the contents of a Datagram Too Big message.
+'''
+
+[[spec]]
+target = "references/rfc/rfc1191.txt#section-4"
+level = "MUST"
+quote = '''
+   To support the Path MTU Discovery
+   technique specified in this memo, the router MUST include the MTU of
+   that next-hop network in the low-order 16 bits of the ICMP header
+   field that is labelled "unused" in the ICMP specification [7].
+'''
+
+[[spec]]
+target = "references/rfc/rfc1191.txt#section-6.4"
+quote = '''
+   A TCP implementation must also store the MSS value received from its
+   peer (which defaults to 536), and not send any segment larger than
+   this MSS, regardless of the PMTU.
+'''
+
+[[spec]]
+target = "references/rfc/rfc1191.txt#section-6.4"
+quote = '''
+   The
+   datagram size used in the retransmission should, of course, be no
+   larger than the new PMTU.
+'''

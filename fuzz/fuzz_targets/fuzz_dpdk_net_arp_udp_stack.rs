@@ -1583,7 +1583,7 @@ fn scenario_stack_icmp_echo_and_pmtu(data: &[u8]) {
     stack.poll_once(2_000);
     assert_eq!(stack.path_mtu(), 9000);
 
-    // 3. Valid live-quoted ICMP Frag Needed lowers PMTU and expires after 60s.
+    // 3. Valid live-quoted ICMP Frag Needed lowers PMTU and expires after 10 min (RFC 1191 §3).
     let big = vec![0xaa; 2000];
     let send = Transmit {
         destination: SocketAddr::V4(SocketAddrV4::new(PEER_IP, 443)),
@@ -1602,6 +1602,8 @@ fn scenario_stack_icmp_echo_and_pmtu(data: &[u8]) {
     stack.poll_once(4_000);
     assert_eq!(stack.path_mtu(), 1500);
     stack.poll_once(61_000_000_000);
+    assert_eq!(stack.path_mtu(), 1500);
+    stack.poll_once(600_000_005_000);
     assert_eq!(stack.path_mtu(), 9000);
 
     fuzz_track_c_net_stack(data);

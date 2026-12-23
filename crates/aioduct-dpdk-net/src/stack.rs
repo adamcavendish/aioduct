@@ -151,6 +151,9 @@ pub struct PollStats {
 // longest QUIC destination CID, including a long header's version and length.
 const QUOTE_PREFIX: usize = 26;
 const MIN_QUIC_MTU: u16 = 1200 + (IPV4_MIN_HDR_LEN + UDP_HDR_LEN) as u16;
+// RFC 1191 §3: increase probes MUST NOT occur less than 5 minutes after a
+// Datagram Too Big message; 10 minutes is the recommended interval.
+const PMTU_INCREASE_INTERVAL_NS: u64 = 600_000_000_000;
 type UdpPath = (u16, SocketAddrV4);
 
 struct SentPacket {
@@ -173,6 +176,10 @@ impl PathMtus {
         if len <= usize::from(MIN_QUIC_MTU) {
             return true;
         }
+        //= references/rfc/rfc1191.txt#section-3
+        //# We do require that after receiving a Datagram Too Big message, a host
+        //# MUST attempt to avoid eliciting more such messages in the near
+        //# future.
         if !self.limits.is_empty()
             && self
                 .limits
@@ -227,12 +234,26 @@ impl PathMtus {
             return;
         }
         self.limits.retain(|_, (_, expires)| now < *expires);
-        if self.limits.len() < 256 || self.limits.contains_key(&path) {
-            let limit = self
-                .limits
-                .entry(path)
-                .or_insert((mtu, now.saturating_add(60_000_000_000)));
-            limit.0 = limit.0.min(mtu);
+        //= references/rfc/rfc1191.txt#section-3
+        //# When a host receives a Datagram Too Big message, it MUST reduce its
+        //# estimate of the PMTU for the relevant path, based on the value of the
+        //# Next-Hop MTU field in the message (see section 4).
+        //= references/rfc/rfc1191.txt#section-3
+        //# An attempt to detect an increase (by sending a datagram larger than the current
+        //# estimate) MUST NOT be done less than 5 minutes after a Datagram Too
+        //# Big message has been received for the given destination, or less than
+        //# 1 minute after a previous, successful attempted increase.
+        let expires = now.saturating_add(PMTU_INCREASE_INTERVAL_NS);
+        //= references/rfc/rfc1191.txt#section-3
+        //# A host MUST not increase its estimate of the Path MTU in response to
+        //# the contents of a Datagram Too Big message.
+        if let Some(limit) = self.limits.get_mut(&path) {
+            if mtu <= limit.0 {
+                limit.0 = mtu;
+                limit.1 = expires;
+            }
+        } else if self.limits.len() < 256 {
+            self.limits.insert(path, (mtu, expires));
         }
     }
 }
@@ -942,6 +963,17 @@ impl<D: PacketDevice> NetStack<D> {
         }
         let local_mac = self.device.mac_addr();
         let offloads = self.device.offloads();
+        //= references/rfc/rfc826.txt
+        //# If the pair <protocol type, sender protocol address> is
+        //#     already in my translation table, update the sender
+        //# 	hardware address field of the entry with the new
+        //# 	information in the packet and set Merge_flag to true.
+        //= references/rfc/rfc826.txt
+        //# ?Am I the target protocol address?
+        //# Yes:
+        //#   If Merge_flag is false, add the triplet <protocol type,
+        //#       sender protocol address, sender hardware address> to
+        //# 	  the translation table.
         let should_learn =
             arp.target_ip == self.config.local_ip || self.arp.has_entry(arp.sender_ip);
         if should_learn {
@@ -955,6 +987,14 @@ impl<D: PacketDevice> NetStack<D> {
                 self.flush_pending_tcp(arp.sender_ip, mac, max_tx_queue);
             }
         }
+        //= references/rfc/rfc826.txt
+        //# ?Is the opcode ares_op$REQUEST?  (NOW look at the opcode!!)
+        //# Yes:
+        //#   Swap hardware and protocol fields, putting the local
+        //#       hardware and protocol addresses in the sender fields.
+        //#   Set the ar$op field to ares_op$REPLY
+        //#   Send the packet to the (new) target hardware address on
+        //#       the same hardware on which the request was received.
         if arp.opcode == ARP_OP_REQUEST
             && arp.target_ip == self.config.local_ip
             && self.tx_queue.len() < max_tx_queue
@@ -1152,6 +1192,19 @@ impl<D: PacketDevice> NetStack<D> {
         }
         let local_mac = self.device.mac_addr();
         let buf = self.device.alloc_tx_buf(64);
+        //= references/rfc/rfc826.txt
+        //# The Address Resolution module then sets the ar$hrd field to
+        //# ares_hrd$Ethernet, ar$pro to the protocol type that is being
+        //# resolved, ar$hln to 6 (the number of bytes in a 48.bit Ethernet
+        //# address), ar$pln to the length of an address in that protocol,
+        //# ar$op to ares_op$REQUEST, ar$sha with the 48.bit ethernet address
+        //# of itself, ar$spa with the protocol address of itself, and ar$tpa
+        //# with the protocol address of the machine that is trying to be
+        //# accessed.
+        //= references/rfc/rfc826.txt
+        //# It then causes
+        //# this packet to be broadcast to all stations on the Ethernet cable
+        //# originally determined by the routing mechanism.
         let frame = build_arp_frame(
             buf,
             MacAddr::BROADCAST,
@@ -1200,6 +1253,41 @@ mod tests {
 
     #[test]
     fn stack_arp_resolution_and_udp_delivery_roundtrip() {
+        //= references/rfc/rfc826.txt
+        //= type=test
+        //# The Address Resolution module then sets the ar$hrd field to
+        //# ares_hrd$Ethernet, ar$pro to the protocol type that is being
+        //# resolved, ar$hln to 6 (the number of bytes in a 48.bit Ethernet
+        //# address), ar$pln to the length of an address in that protocol,
+        //# ar$op to ares_op$REQUEST, ar$sha with the 48.bit ethernet address
+        //# of itself, ar$spa with the protocol address of itself, and ar$tpa
+        //# with the protocol address of the machine that is trying to be
+        //# accessed.
+        //= references/rfc/rfc826.txt
+        //= type=test
+        //# It then causes
+        //# this packet to be broadcast to all stations on the Ethernet cable
+        //# originally determined by the routing mechanism.
+        //= references/rfc/rfc826.txt
+        //= type=test
+        //# ?Am I the target protocol address?
+        //# Yes:
+        //#   If Merge_flag is false, add the triplet <protocol type,
+        //#       sender protocol address, sender hardware address> to
+        //# 	  the translation table.
+        //= references/rfc/rfc826.txt
+        //= type=test
+        //# ?Is the opcode ares_op$REQUEST?  (NOW look at the opcode!!)
+        //# Yes:
+        //#   Swap hardware and protocol fields, putting the local
+        //#       hardware and protocol addresses in the sender fields.
+        //#   Set the ar$op field to ares_op$REPLY
+        //#   Send the packet to the (new) target hardware address on
+        //#       the same hardware on which the request was received.
+        //= references/rfc/rfc768.txt
+        //= type=test
+        //# receive  operations  on the receive  ports that return the data octets
+        //# and an indication of source port and source address,
         let net = SimNetwork::new(LinkProfile::default());
         let w1 = Arc::new(AtomicWaker::new());
         let w2 = Arc::new(AtomicWaker::new());
@@ -1253,7 +1341,81 @@ mod tests {
     }
 
     #[test]
+    fn stack_arp_merges_existing_sender_entry_for_other_target() {
+        //= references/rfc/rfc826.txt
+        //= type=test
+        //# If the pair <protocol type, sender protocol address> is
+        //#     already in my translation table, update the sender
+        //# 	hardware address field of the entry with the new
+        //# 	information in the packet and set Merge_flag to true.
+        let net = SimNetwork::new(LinkProfile::default());
+        let local_mac = MacAddr::new([0x02, 0, 0, 0, 0, 1]);
+        let old_mac = MacAddr::new([0x02, 0, 0, 0, 0, 2]);
+        let new_mac = MacAddr::new([0x02, 0, 0, 0, 0, 3]);
+        let local_ip = Ipv4Addr::new(10, 0, 0, 1);
+        let peer_ip = Ipv4Addr::new(10, 0, 0, 2);
+        let other_ip = Ipv4Addr::new(10, 0, 0, 99);
+        let dev = net.attach_port(local_mac, Arc::new(AtomicWaker::new()));
+        let mut peer_dev = net.attach_port(new_mac, Arc::new(AtomicWaker::new()));
+        let mut stack = NetStack::new(dev, NetConfig::new(local_ip, 24, local_ip)).unwrap();
+        stack.arp.learn(peer_ip, old_mac, 1_000);
+
+        let arp_frame = build_arp_frame(
+            Vec::new(),
+            MacAddr::BROADCAST,
+            new_mac,
+            None,
+            ArpPacket {
+                opcode: ARP_OP_REQUEST,
+                sender_mac: new_mac,
+                sender_ip: peer_ip,
+                target_mac: MacAddr::ZERO,
+                target_ip: other_ip,
+            },
+        );
+        peer_dev.tx_burst(&mut vec![arp_frame]);
+        let stats = stack.poll_once(2_000);
+        assert_eq!(stats.arp_rx, 1);
+        assert_eq!(stats.tx_frames, 0);
+        assert_eq!(stack.arp.lookup(peer_ip, 2_000), Some(new_mac));
+    }
+
+    #[test]
     fn stack_handles_icmp_echo_and_frag_needed_pmtu() {
+        //= references/rfc/rfc792.txt
+        //= type=test
+        //# The address of the source in an echo message will be the
+        //# destination of the echo reply message.  To form an echo reply
+        //# message, the source and destination addresses are simply reversed,
+        //# the type code changed to 0, and the checksum recomputed.
+        //= references/rfc/rfc792.txt
+        //= type=test
+        //# The data received in the echo message must be returned in the echo
+        //# reply message.
+        //= references/rfc/rfc792.txt
+        //= type=test
+        //# The echoer returns these same values
+        //# in the echo reply.
+        //= references/rfc/rfc1191.txt#section-3
+        //= type=test
+        //# When a host receives a Datagram Too Big message, it MUST reduce its
+        //# estimate of the PMTU for the relevant path, based on the value of the
+        //# Next-Hop MTU field in the message (see section 4).
+        //= references/rfc/rfc1191.txt#section-3
+        //= type=test
+        //# We do require that after receiving a Datagram Too Big message, a host
+        //# MUST attempt to avoid eliciting more such messages in the near
+        //# future.
+        //= references/rfc/rfc1191.txt#section-3
+        //= type=test
+        //# An attempt to detect an increase (by sending a datagram larger than the current
+        //# estimate) MUST NOT be done less than 5 minutes after a Datagram Too
+        //# Big message has been received for the given destination, or less than
+        //# 1 minute after a previous, successful attempted increase.
+        //= references/rfc/rfc1191.txt#section-3
+        //= type=test
+        //# A host MUST not increase its estimate of the Path MTU in response to
+        //# the contents of a Datagram Too Big message.
         let net = SimNetwork::new(LinkProfile {
             mtu: 9000,
             ..LinkProfile::default()
@@ -1328,6 +1490,11 @@ mod tests {
         let eth = EtherFrame::parse(&rx[0].data).unwrap();
         let ip = Ipv4Packet::parse(eth.payload, RxFrameMeta::default()).unwrap();
         assert_eq!(ip.proto, IP_PROTO_ICMP);
+        assert_eq!(ip.src, ip2);
+        assert_eq!(ip.dst, ip1);
+        assert_eq!(ip.payload[0], 0); // Echo Reply
+        assert_eq!(&ip.payload[4..8], &[0xaa, 0xbb, 0x00, 0x01]);
+        assert_eq!(&ip.payload[8..], b"ok!!");
 
         // Craft RFC 792 ICMP Fragmentation Needed (8B ICMP + 20B IPv4 + 8B data) reporting MTU 1500.
         let mut frag = Vec::new();
@@ -1406,25 +1573,42 @@ mod tests {
         send_feedback(&mut dev1, frag);
         s2.poll_once(4_000);
         assert_eq!(s2.path_mtu(), 1500);
+        // A higher-MTU Datagram Too Big message MUST NOT raise the cached PMTU.
+        s2.paths.feedback(ip2, packet, 1600, 4_500);
+        assert_eq!(s2.path_mtu(), 1500);
         sock2.try_send(&tx).unwrap();
         assert_eq!(s2.poll_once(5_000).tx_frames, 0);
         tx.destination.set_port(4434);
         sock2.try_send(&tx).unwrap();
         assert_eq!(s2.poll_once(6_000).tx_frames, 1);
+        // Before 5 minutes (RFC 1191 §3), the reduced PMTU must remain enforced.
+        // A subsequent PTB within the 10s quote window refreshes the expiry timer.
+        s2.paths.feedback(ip2, packet, 1500, 5_000_000_000);
+        let after_refresh = 5_000_000_000 + PMTU_INCREASE_INTERVAL_NS;
+        sock2.try_send(&tx).unwrap();
         tx.destination.set_port(4433);
         sock2.try_send(&tx).unwrap();
-        assert_eq!(s2.poll_once(61_000_000_000).tx_frames, 1);
+        assert_eq!(s2.poll_once(299_000_000_000).tx_frames, 1);
+        assert_eq!(s2.path_mtu(), 1500);
+        // After the original 10-minute deadline but before the refreshed one, still capped.
+        sock2.try_send(&tx).unwrap();
+        assert_eq!(s2.poll_once(601_000_000_000).tx_frames, 0);
+        assert_eq!(s2.path_mtu(), 1500);
+        // After the refreshed interval elapses, probes may resume.
+        sock2.try_send(&tx).unwrap();
+        assert_eq!(s2.poll_once(after_refresh).tx_frames, 1);
         assert_eq!(s2.path_mtu(), 9000);
 
         // Even recent, byte-for-byte valid feedback belongs to the old bind.
         rx.clear();
-        assert_eq!(dev1.rx_burst(&mut rx, 2), 2);
-        let packet = EtherFrame::parse(&rx[1].data).unwrap().payload;
-        s2.paths.feedback(ip2, packet, 1500, 61_000_000_001);
+        let n = dev1.rx_burst(&mut rx, 8);
+        assert!(n >= 1);
+        let packet = EtherFrame::parse(&rx[n - 1].data).unwrap().payload;
+        s2.paths.feedback(ip2, packet, 1500, after_refresh + 1);
         assert_eq!(s2.path_mtu(), 1500);
         drop(sock2);
         let _rebound = s2.bind_udp(Some(4433)).unwrap();
-        s2.paths.feedback(ip2, packet, 1500, 61_000_000_002);
+        s2.paths.feedback(ip2, packet, 1500, after_refresh + 2);
         assert_eq!(s2.path_mtu(), 9000);
     }
 }

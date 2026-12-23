@@ -16,6 +16,9 @@ pub fn ones_complement_sum(data: &[u8]) -> u32 {
     for pair in pairs {
         sum += u64::from(u16::from_be_bytes([pair[0], pair[1]]));
     }
+    //= references/rfc/rfc792.txt
+    //# If the total length is odd, the received data is padded with one
+    //# octet of zeros for computing the checksum.
     if let [last] = tail {
         sum += u64::from(u16::from_be_bytes([*last, 0]));
     }
@@ -43,12 +46,22 @@ pub fn finalize_checksum(sum: u32) -> u16 {
 /// Compute the IPv4 header checksum (RFC 791).
 #[must_use]
 pub fn ipv4_header_checksum(header: &[u8]) -> u16 {
+    //= references/rfc/rfc791.txt#section-3.1
+    //# The checksum algorithm is:
+    //#
+    //#   The checksum field is the 16 bit one's complement of the one's
+    //#   complement sum of all 16 bit words in the header.  For purposes of
+    //#   computing the checksum, the value of the checksum field is zero.
     finalize_checksum(ones_complement_sum(header))
 }
 
 /// Compute the un-complemented IPv4 pseudo-header sum expected by DPDK L4 TX checksum offloads.
 #[must_use]
 pub fn ipv4_pseudo_header_sum(src: Ipv4Addr, dst: Ipv4Addr, proto: u8, l4_len: u16) -> u16 {
+    //= references/rfc/rfc768.txt
+    //# The pseudo  header  conceptually prefixed to the UDP header contains the
+    //# source  address,  the destination  address,  the protocol,  and the  UDP
+    //# length.
     let s = src.octets();
     let d = dst.octets();
     let sum = u32::from(u16::from_be_bytes([s[0], s[1]]))
@@ -75,7 +88,16 @@ pub fn ipv4_udp_checksum(
     let phdr = u32::from(ipv4_pseudo_header_sum(src, dst, 17, udp_len));
     let hdr = u32::from(src_port) + u32::from(dst_port) + u32::from(udp_len);
     let data = ones_complement_sum(payload);
+    //= references/rfc/rfc768.txt
+    //# Checksum is the 16-bit one's complement of the one's complement sum of a
+    //# pseudo header of information from the IP header, the UDP header, and the
+    //# data,  padded  with zero octets  at the end (if  necessary)  to  make  a
+    //# multiple of two octets.
     let cksum = finalize_checksum(phdr + hdr + data);
+    //= references/rfc/rfc768.txt
+    //# If the computed  checksum  is zero,  it is transmitted  as all ones (the
+    //# equivalent  in one's complement  arithmetic).   An all zero  transmitted
+    //# checksum  value means that the transmitter  generated  no checksum
     if cksum == 0 { 0xffff } else { cksum }
 }
 
@@ -141,6 +163,13 @@ mod tests {
 
     #[test]
     fn rfc1071_ipv4_header_checksum_matches_known_vector() {
+        //= references/rfc/rfc791.txt#section-3.1
+        //= type=test
+        //# The checksum algorithm is:
+        //#
+        //#   The checksum field is the 16 bit one's complement of the one's
+        //#   complement sum of all 16 bit words in the header.  For purposes of
+        //#   computing the checksum, the value of the checksum field is zero.
         // Classic RFC 1071 / Wikipedia IPv4 header example: checksum 0xb861.
         let mut hdr = [
             0x45, 0x00, 0x00, 0x73, 0x00, 0x00, 0x40, 0x00, 0x40, 0x11, 0x00, 0x00, 0xc0, 0xa8,
@@ -154,6 +183,21 @@ mod tests {
 
     #[test]
     fn udp_checksum_roundtrip_and_odd_length_payload() {
+        //= references/rfc/rfc768.txt
+        //= type=test
+        //# Checksum is the 16-bit one's complement of the one's complement sum of a
+        //# pseudo header of information from the IP header, the UDP header, and the
+        //# data,  padded  with zero octets  at the end (if  necessary)  to  make  a
+        //# multiple of two octets.
+        //= references/rfc/rfc768.txt
+        //= type=test
+        //# The pseudo  header  conceptually prefixed to the UDP header contains the
+        //# source  address,  the destination  address,  the protocol,  and the  UDP
+        //# length.
+        //= references/rfc/rfc792.txt
+        //= type=test
+        //# If the total length is odd, the received data is padded with one
+        //# octet of zeros for computing the checksum.
         let src = Ipv4Addr::new(10, 0, 0, 1);
         let dst = Ipv4Addr::new(10, 0, 0, 2);
         let payload = b"hello-dpdk-udp!";
@@ -173,7 +217,30 @@ mod tests {
     }
 
     #[test]
+    fn udp_computed_zero_checksum_is_transmitted_as_ffff() {
+        //= references/rfc/rfc768.txt
+        //= type=test
+        //# If the computed  checksum  is zero,  it is transmitted  as all ones (the
+        //# equivalent  in one's complement  arithmetic).   An all zero  transmitted
+        //# checksum  value means that the transmitter  generated  no checksum
+        let src = Ipv4Addr::new(10, 0, 0, 1);
+        let dst = Ipv4Addr::new(10, 0, 0, 2);
+        // Pseudo-header + header sum is 0x142b; adding 0xebd4 produces 0xffff (!0xffff == 0).
+        let payload = 0xebd4u16.to_be_bytes();
+        let cksum = ipv4_udp_checksum(src, dst, 1, 2, &payload);
+        assert_eq!(cksum, 0xffff);
+        let mut udp = vec![0, 1, 0, 2, 0, 10, 0xff, 0xff];
+        udp.extend_from_slice(&payload);
+        assert!(verify_ipv4_udp_checksum(src, dst, &udp));
+    }
+
+    #[test]
     fn udp_zero_wire_checksum_is_accepted_on_rx() {
+        //= references/rfc/rfc768.txt
+        //= type=test
+        //# If the computed  checksum  is zero,  it is transmitted  as all ones (the
+        //# equivalent  in one's complement  arithmetic).   An all zero  transmitted
+        //# checksum  value means that the transmitter  generated  no checksum
         let src = Ipv4Addr::new(10, 0, 0, 1);
         let dst = Ipv4Addr::new(10, 0, 0, 2);
         let udp = [0x10, 0x00, 0x20, 0x00, 0x00, 0x09, 0x00, 0x00, 0x42];

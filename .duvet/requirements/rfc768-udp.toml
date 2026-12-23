@@ -1,0 +1,48 @@
+# Curated RFC 768 User Datagram Protocol (UDP) requirements tracked by Duvet.
+# References point directly to the vendored canonical RFC text in references/rfc/.
+
+[[spec]]
+target = "references/rfc/rfc768.txt"
+quote = '''
+Length  is the length  in octets  of this user datagram  including  this
+header  and the data.   (This  means  the minimum value of the length is
+eight.)
+'''
+
+[[spec]]
+target = "references/rfc/rfc768.txt"
+quote = '''
+Checksum is the 16-bit one's complement of the one's complement sum of a
+pseudo header of information from the IP header, the UDP header, and the
+data,  padded  with zero octets  at the end (if  necessary)  to  make  a
+multiple of two octets.
+'''
+
+[[spec]]
+target = "references/rfc/rfc768.txt"
+quote = '''
+The pseudo  header  conceptually prefixed to the UDP header contains the
+source  address,  the destination  address,  the protocol,  and the  UDP
+length.
+'''
+
+[[spec]]
+target = "references/rfc/rfc768.txt"
+quote = '''
+If the computed  checksum  is zero,  it is transmitted  as all ones (the
+equivalent  in one's complement  arithmetic).   An all zero  transmitted
+checksum  value means that the transmitter  generated  no checksum
+'''
+
+[[spec]]
+target = "references/rfc/rfc768.txt"
+quote = '''
+This is protocol  17 (21 octal)  when used  in  the  Internet  Protocol.
+'''
+
+[[spec]]
+target = "references/rfc/rfc768.txt"
+quote = '''
+  receive  operations  on the receive  ports that return the data octets
+  and an indication of source port and source address,
+'''
