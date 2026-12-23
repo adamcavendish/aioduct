@@ -318,8 +318,6 @@ impl DnsTransport for FakeDnsTransport {
     type Sleep = FakeSleep;
     type UdpSocket = ();
     type TcpStream = MemoryDuplex;
-    #[cfg(feature = "doh")]
-    type H2Exec = crate::dns::driver::transport::SendInlineExecutor;
 
     fn now() -> Instant {
         FakeRuntime::now()
@@ -1487,7 +1485,6 @@ fn doh_pool_h1_keepalive_inline_h2_and_spawned_h2_virtual_clock_and_goaway() {
         handshake_inline_h2, handshake_pooled_h2, send_doh_h2_request,
     };
     use crate::dns::config::parse_doh_endpoint_url;
-    use crate::dns::driver::transport::SendInlineExecutor;
 
     let endpoint = parse_doh_endpoint_url("https://dns.example.test/dns-query").unwrap();
     let key = DohServerKey::from_endpoint("127.0.0.1:443".parse().unwrap(), &endpoint);
@@ -1573,21 +1570,18 @@ fn doh_pool_h1_keepalive_inline_h2_and_spawned_h2_virtual_clock_and_goaway() {
         });
 
         let inline_h2 = rt
-            .block_on(handshake_inline_h2::<_, SendInlineExecutor>(
-                client,
-                FakeRuntime::now(),
-            ))
+            .block_on(handshake_inline_h2(client, FakeRuntime::now()))
             .unwrap();
         let pkt1 = make_query_packet(0x5101, 1);
-        let (reply1, kept1) =
-            expect_doh_reply(rt.block_on(
-                execute_doh_inline_h2_reusable::<_, _, FakeDnsTransport>(
-                    inline_h2,
-                    &endpoint,
-                    &pkt1,
-                    ConnReuse::Fresh,
-                ),
-            ));
+        let (reply1, kept1) = expect_doh_reply(rt.block_on(execute_doh_inline_h2_reusable::<
+            _,
+            FakeDnsTransport,
+        >(
+            inline_h2,
+            &endpoint,
+            &pkt1,
+            ConnReuse::Fresh,
+        )));
         assert_eq!(reply1.packet, pkt1);
         let kept1 = kept1.expect("inline H2 connection stays reusable");
         assert!(kept1.is_usable(FakeRuntime::now(), Duration::from_secs(30)));
@@ -1597,15 +1591,15 @@ fn doh_pool_h1_keepalive_inline_h2_and_spawned_h2_virtual_clock_and_goaway() {
         ));
 
         let pkt2 = make_query_packet(0x5102, 2);
-        let (reply2, kept2) =
-            expect_doh_reply(rt.block_on(
-                execute_doh_inline_h2_reusable::<_, _, FakeDnsTransport>(
-                    kept1,
-                    &endpoint,
-                    &pkt2,
-                    ConnReuse::Reused,
-                ),
-            ));
+        let (reply2, kept2) = expect_doh_reply(rt.block_on(execute_doh_inline_h2_reusable::<
+            _,
+            FakeDnsTransport,
+        >(
+            kept1,
+            &endpoint,
+            &pkt2,
+            ConnReuse::Reused,
+        )));
         assert_eq!(reply2.packet, pkt2);
         drop(kept2);
         rt.run_until_stalled();
@@ -1635,9 +1629,8 @@ fn doh_pool_h1_keepalive_inline_h2_and_spawned_h2_virtual_clock_and_goaway() {
         });
 
         let (handle, driver) = rt
-            .block_on(handshake_pooled_h2::<_, _, FakeDnsTransport, _>(
+            .block_on(handshake_pooled_h2::<_, FakeDnsTransport, _>(
                 client,
-                FakeHyperExec,
                 Duration::from_secs(30),
                 Arc::clone(&shutdown),
                 move |_| evicted_bg.store(true, Ordering::SeqCst),
@@ -1721,9 +1714,8 @@ fn doh_pool_h1_keepalive_inline_h2_and_spawned_h2_virtual_clock_and_goaway() {
         });
 
         let (handle, driver) = rt
-            .block_on(handshake_pooled_h2::<_, _, FakeDnsTransport, _>(
+            .block_on(handshake_pooled_h2::<_, FakeDnsTransport, _>(
                 client,
-                FakeHyperExec,
                 Duration::from_secs(30),
                 Arc::clone(&shutdown),
                 move |_| evicted_bg.store(true, Ordering::SeqCst),
@@ -1868,9 +1860,8 @@ fn doh_pool_h1_keepalive_inline_h2_and_spawned_h2_virtual_clock_and_goaway() {
         });
 
         let (handle, driver) = rt
-            .block_on(handshake_pooled_h2::<_, _, FakeDnsTransport, _>(
+            .block_on(handshake_pooled_h2::<_, FakeDnsTransport, _>(
                 client,
-                FakeHyperExec,
                 Duration::from_secs(30),
                 Arc::clone(&shutdown),
                 move |_| evicted_bg.store(true, Ordering::SeqCst),
@@ -2017,10 +2008,7 @@ fn doh_pool_h1_keepalive_inline_h2_and_spawned_h2_virtual_clock_and_goaway() {
         // 3) Inline H2 handshake write-error cleanup + oversized query + reused closed socket + HTTP 503.
         let (ih2_bad_c, _ih2_bad_s) = MemoryDuplex::pair();
         ih2_bad_c.inject_write_error(io::ErrorKind::BrokenPipe);
-        let ih2_bad_res = rt.block_on(handshake_inline_h2::<_, SendInlineExecutor>(
-            ih2_bad_c,
-            FakeRuntime::now(),
-        ));
+        let ih2_bad_res = rt.block_on(handshake_inline_h2(ih2_bad_c, FakeRuntime::now()));
         assert!(
             ih2_bad_res.is_err(),
             "inline H2 handshake must propagate write errors and clear its executor"
@@ -2058,14 +2046,11 @@ fn doh_pool_h1_keepalive_inline_h2_and_spawned_h2_virtual_clock_and_goaway() {
         });
 
         let ih2 = rt
-            .block_on(handshake_inline_h2::<_, SendInlineExecutor>(
-                ih2_c,
-                FakeRuntime::now(),
-            ))
+            .block_on(handshake_inline_h2(ih2_c, FakeRuntime::now()))
             .unwrap();
         // Oversized packet rejected without touching wire.
         let (_, ih2_big_retry, _) = expect_doh_failed(rt.block_on(
-            execute_doh_inline_h2_reusable::<_, _, FakeDnsTransport>(
+            execute_doh_inline_h2_reusable::<_, FakeDnsTransport>(
                 ih2,
                 &endpoint,
                 &oversized,
@@ -2091,14 +2076,11 @@ fn doh_pool_h1_keepalive_inline_h2_and_spawned_h2_virtual_clock_and_goaway() {
                 .await;
         });
         let ih2_2 = rt
-            .block_on(handshake_inline_h2::<_, SendInlineExecutor>(
-                ih2_c2,
-                FakeRuntime::now(),
-            ))
+            .block_on(handshake_inline_h2(ih2_c2, FakeRuntime::now()))
             .unwrap();
         // First query hits HTTP 503 -> non-retryable, discards conn; test closed EOF on a third conn.
         let (_, ih2_503_retry, _) = expect_doh_failed(rt.block_on(
-            execute_doh_inline_h2_reusable::<_, _, FakeDnsTransport>(
+            execute_doh_inline_h2_reusable::<_, FakeDnsTransport>(
                 ih2_2,
                 &endpoint,
                 &make_query_packet(0x5419, 1),
@@ -2136,16 +2118,13 @@ fn doh_pool_h1_keepalive_inline_h2_and_spawned_h2_virtual_clock_and_goaway() {
             .await;
         });
         let ih2_3 = rt
-            .block_on(handshake_inline_h2::<_, SendInlineExecutor>(
-                ih2_c3,
-                FakeRuntime::now(),
-            ))
+            .block_on(handshake_inline_h2(ih2_c3, FakeRuntime::now()))
             .unwrap();
         close_gate.trigger();
         ih2_s3_close.close_from_peer();
         rt.run_until_stalled();
         let (_, ih2_eof_retry, _) = expect_doh_failed(rt.block_on(
-            execute_doh_inline_h2_reusable::<_, _, FakeDnsTransport>(
+            execute_doh_inline_h2_reusable::<_, FakeDnsTransport>(
                 ih2_3,
                 &endpoint,
                 &make_query_packet(0x5420, 1),
@@ -2671,7 +2650,6 @@ fn doh_refused_stream_unpolled_drop_idle_race_and_multi_idle_retry() {
 
     FakeRuntime::enter(|rt| {
         let endpoint = parse_doh_endpoint_url("https://dns.test/dns-query").unwrap();
-        let exec = crate::runtime::executor::poll_executor::<FakeRuntime>();
 
         // 1. Real h2::Reason::REFUSED_STREAM returns `RetryDisposition::Retryable` and
         //    `H2ConnAction::Keep`, leaving the multiplexed H2 connection healthy for the retry!
@@ -2701,9 +2679,8 @@ fn doh_refused_stream_unpolled_drop_idle_race_and_multi_idle_retry() {
         let evicted = Arc::new(AtomicBool::new(false));
         let evicted_bg = Arc::clone(&evicted);
         let (handle, driver) = rt
-            .block_on(handshake_pooled_h2::<_, _, FakeDnsTransport, _>(
+            .block_on(handshake_pooled_h2::<_, FakeDnsTransport, _>(
                 c_ref,
-                exec,
                 Duration::from_secs(30),
                 Arc::clone(&sh),
                 move |_| evicted_bg.store(true, Ordering::SeqCst),
@@ -2748,9 +2725,8 @@ fn doh_refused_stream_unpolled_drop_idle_race_and_multi_idle_retry() {
         let unpolled_evicted_bg = Arc::clone(&unpolled_evicted);
         let sh2 = Arc::new(ShutdownSignal::new());
         let (_h_drop, unpolled_driver) = rt
-            .block_on(handshake_pooled_h2::<_, _, FakeDnsTransport, _>(
+            .block_on(handshake_pooled_h2::<_, FakeDnsTransport, _>(
                 c_drop,
-                exec,
                 Duration::from_secs(30),
                 Arc::clone(&sh2),
                 move |_| unpolled_evicted_bg.store(true, Ordering::SeqCst),
@@ -2800,9 +2776,8 @@ fn doh_refused_stream_unpolled_drop_idle_race_and_multi_idle_retry() {
         let race_reply_bg = Arc::clone(&race_reply);
         let endpoint_race = endpoint.clone();
         let (h_race, d_race) = rt
-            .block_on(handshake_pooled_h2::<_, _, FakeDnsTransport, _>(
+            .block_on(handshake_pooled_h2::<_, FakeDnsTransport, _>(
                 c_race,
-                exec,
                 Duration::from_secs(5),
                 Arc::clone(&sh_race),
                 move |_| {
@@ -3182,9 +3157,8 @@ fn reused_doh_error_policy_restricts_stream_reset_and_io_kinds() {
         });
         let shutdown = Arc::new(ShutdownSignal::new());
         let (handle, driver) = rt
-            .block_on(handshake_pooled_h2::<_, _, FakeDnsTransport, _>(
+            .block_on(handshake_pooled_h2::<_, FakeDnsTransport, _>(
                 c_post,
-                FakeHyperExec,
                 Duration::from_secs(30),
                 Arc::clone(&shutdown),
                 |_| {},
@@ -3229,7 +3203,7 @@ fn reused_doh_error_policy_restricts_stream_reset_and_io_kinds() {
         shutdown.trigger();
         rt.run_until_stalled();
 
-        // 2b & 2c. Direct classify_h2_error under H2ConnState::Open with real hyper::Error
+        // 2b & 2c. Direct classify_h2_error under H2ConnState::Open with real h2_transport error
         //          wrapping ConnectionReset vs InvalidData vs TimedOut.
         for (io_kind, expected_retry) in [
             (io::ErrorKind::ConnectionReset, RetryDisposition::Retryable),
@@ -3246,24 +3220,33 @@ fn reused_doh_error_policy_restricts_stream_reset_and_io_kinds() {
                     s_io_ctrl.inject_read_error(io_kind);
                 }
             });
-            let (mut sender, conn) = rt
-                .block_on(
-                    hyper::client::conn::http2::Builder::new(FakeHyperExec)
-                        .handshake::<_, http_body_util::Full<bytes::Bytes>>(c_io),
-                )
-                .unwrap();
-            FakeRuntime::spawn_send(async move {
-                let _ = conn.await;
-            });
+            let (sender, mut conn) = crate::h2_transport::handshake_with_clock::<
+                crate::h2_transport::WallH2Clock,
+                _,
+                http_body_util::Full<bytes::Bytes>,
+            >(
+                c_io,
+                crate::dns::driver::doh_http::doh_h2_local_settings(
+                    crate::dns::driver::doh_http::DOH_HTTP2_WINDOW_BYTES,
+                ),
+            );
+            rt.block_on(conn.flush_initial_preface()).unwrap();
+            FakeRuntime::spawn_send(conn);
             let req = crate::dns::driver::doh::build_doh_request(
                 &endpoint,
                 crate::dns::driver::tls::DohHttpVersion::Http2,
                 &make_query_packet(0x7102, 2),
             )
             .unwrap();
-            let hyper_err = rt.block_on(sender.send_request(req)).unwrap_err();
+            let outcome = rt.block_on(sender.send_request(req)).unwrap_err();
+            let proven_unprocessed = matches!(
+                outcome,
+                crate::h2_transport::H2SendOutcome::ProvenUnprocessed(_)
+            );
+            let err = outcome.into_error();
             let disp = classify_h2_error(
-                &hyper_err,
+                &err,
+                proven_unprocessed,
                 H2ConnState::Open,
                 ConnReuse::Reused,
                 DohRequestPhase::BeforeHeaders,
@@ -3275,8 +3258,103 @@ fn reused_doh_error_policy_restricts_stream_reset_and_io_kinds() {
             );
             assert_eq!(
                 disp.retry, expected_retry,
-                "unexpected retry disposition for H2 io error ({io_kind:?}): {hyper_err:?}"
+                "unexpected retry disposition for H2 io error ({io_kind:?}): {err:?}"
             );
         }
+    });
+}
+
+#[cfg(feature = "doh")]
+#[test]
+fn reused_inline_h2_probes_idle_goaway_before_opening_stream() {
+    use crate::dns::config::parse_doh_endpoint_url;
+    use crate::dns::driver::pool::doh::{execute_doh_inline_h2_reusable, handshake_inline_h2};
+
+    FakeRuntime::enter(|rt| {
+        let endpoint = parse_doh_endpoint_url("https://dns.example.test/dns-query").unwrap();
+        let (c_io, s_io) = MemoryDuplex::pair();
+        let (goaway_tx, goaway_rx) = futures_channel::oneshot::channel::<()>();
+        let saw_second_request = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_second_srv = Arc::clone(&saw_second_request);
+        FakeRuntime::spawn_send(async move {
+            let mut server = h2::server::handshake(TokioDuplex(s_io)).await.unwrap();
+            let mut goaway_rx = std::pin::pin!(goaway_rx);
+            // Answer the first request and keep polling `server` so the reply
+            // flushes cleanly before `goaway_tx` triggers idle GOAWAY.
+            let mut answered = false;
+            std::future::poll_fn(|cx| {
+                if goaway_rx.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(());
+                }
+                while let Poll::Ready(Some(Ok((_req, mut respond)))) = server.poll_accept(cx) {
+                    if !answered {
+                        answered = true;
+                        let resp = http::Response::builder()
+                            .status(http::StatusCode::OK)
+                            .header(http::header::CONTENT_TYPE, "application/dns-message")
+                            .body(())
+                            .unwrap();
+                        let mut send = respond.send_response(resp, false).unwrap();
+                        send.send_data(bytes::Bytes::from(make_query_packet(0x7201, 1)), true)
+                            .unwrap();
+                    } else {
+                        saw_second_srv.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                }
+                Poll::Pending
+            })
+            .await;
+            server.graceful_shutdown();
+            let _ = std::future::poll_fn(|cx| {
+                if let Poll::Ready(Some(Ok(_))) = server.poll_accept(cx) {
+                    saw_second_srv.store(true, std::sync::atomic::Ordering::Release);
+                }
+                server.poll_closed(cx)
+            })
+            .await;
+        });
+
+        let h2 = rt
+            .block_on(handshake_inline_h2(c_io, FakeRuntime::now()))
+            .unwrap();
+        let (_reply, kept) = expect_doh_reply(rt.block_on(execute_doh_inline_h2_reusable::<
+            _,
+            FakeDnsTransport,
+        >(
+            h2,
+            &endpoint,
+            &make_query_packet(0x7201, 1),
+            ConnReuse::Fresh,
+        )));
+        let reused = kept.expect("inline H2 connection should remain reusable after first reply");
+        // Now trigger server GOAWAY while the client connection sits idle.
+        let _ = goaway_tx.send(());
+        rt.run_until_stalled();
+
+        // Reused attempt probes the buffered GOAWAY before opening a second stream.
+        let (err, retry, _) = expect_doh_failed(rt.block_on(execute_doh_inline_h2_reusable::<
+            _,
+            FakeDnsTransport,
+        >(
+            reused,
+            &endpoint,
+            &make_query_packet(0x7202, 2),
+            ConnReuse::Reused,
+        )));
+        assert_eq!(retry, RetryDisposition::Retryable);
+        assert!(
+            matches!(
+                err,
+                DnsError::Http {
+                    kind: crate::dns::DnsHttpKind::GoAway { .. },
+                    ..
+                } | DnsError::UnexpectedEof
+            ),
+            "expected GoAway or UnexpectedEof, got {err:?}"
+        );
+        assert!(
+            !saw_second_request.load(std::sync::atomic::Ordering::Acquire),
+            "reused inline H2 probe must detect idle GOAWAY without sending a second request"
+        );
     });
 }

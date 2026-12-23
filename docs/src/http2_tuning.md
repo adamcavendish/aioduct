@@ -53,11 +53,11 @@ let client = BlockingTokioClient::new(async_client);
 | `keep_alive_while_idle(bool)` | Send PINGs even when no active streams |
 | `max_header_list_size(u32)` | Max size of received header list (bytes) |
 | `max_send_buf_size(usize)` | Max write buffer size per stream (bytes) |
-| `max_concurrent_reset_streams(usize)` | Max locally-reset streams Hyper keeps in reset state |
+| `max_concurrent_reset_streams(usize)` | Max locally-reset streams tracked for late-frame tolerance |
 
 ## Flow Control Window Sizing
 
-HTTP/2 uses flow control to prevent a fast sender from overwhelming a slow receiver. The default window sizes (65,535 bytes) are conservative. For high-bandwidth or high-latency connections, larger windows improve throughput:
+HTTP/2 uses flow control to prevent a fast sender from overwhelming a slow receiver. RFC 9113 starts connections at 65,535 bytes; aioduct defaults to larger windows (2 MiB stream / 5 MiB connection), and for high-bandwidth or high-latency links you can tune them further:
 
 ```rust,no_run
 # use aioduct::Http2Config;
@@ -82,9 +82,10 @@ let config = Http2Config::new()
 
 ## Reset Stream State
 
-Hyper keeps recently locally-reset HTTP/2 streams in memory for a short period so
-late frames on those streams can be ignored as required by the protocol. Use
-`max_concurrent_reset_streams` to bound that per-connection state:
+aioduct's HTTP/2 transport keeps recently locally-reset HTTP/2 streams in memory
+for a short period so late frames on those streams can be ignored as required by
+the protocol. Use `max_concurrent_reset_streams` to bound that per-connection
+state:
 
 ```rust,no_run
 # use aioduct::Http2Config;

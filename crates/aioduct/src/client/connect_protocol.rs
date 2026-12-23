@@ -10,26 +10,16 @@ use std::sync::Arc;
 #[cfg(feature = "rustls")]
 use std::time::Duration;
 
-use hyper::client::conn::http2;
 #[cfg(feature = "rustls")]
 use rustls::pki_types::CertificateDer;
 
 use crate::error::AioductError;
-use crate::http2::Http2Config;
 #[cfg(feature = "rustls")]
 use crate::pool::PooledConnection;
 #[cfg(any(feature = "rustls", test))]
 use crate::pool::ProtocolHint;
 #[cfg(feature = "rustls")]
 use crate::tls::{AlpnProtocol, RustlsConnector, TlsInfo, TlsStream};
-
-fn configure_h2_builder<E: Clone>(executor: E, http2: Option<&Http2Config>) -> http2::Builder<E> {
-    let mut builder = http2::Builder::new(executor);
-    if let Some(h2) = http2 {
-        h2.apply(&mut builder);
-    }
-    builder
-}
 
 /// Returns the explicit ALPN protocol override required by `protocol_hint`, or
 /// `None` when the connector's default ALPN list should be kept.

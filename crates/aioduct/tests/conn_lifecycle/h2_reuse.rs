@@ -223,7 +223,17 @@ async fn reset_before_first_h2_response_removes_the_published_sender() {
         .send()
         .await
         .unwrap_err();
-    assert!(error.to_string().contains("stream error"), "{error}");
+    assert!(
+        matches!(
+            error.http_protocol(),
+            Some(aioduct::HttpProtocolError::Http2Reset {
+                initiator: aioduct::Http2Initiator::Remote,
+                reason_code: Some(0x8),
+                ..
+            })
+        ),
+        "{error}"
+    );
     assert_eq!(client.pool_stats().reusable_connections, 0);
     tokio::time::timeout(Duration::from_secs(2), async {
         while !client.pool_stats().hosts.is_empty() {

@@ -928,7 +928,8 @@ async fn forward_h2_rejects_204_and_304_trailers_for_every_downstream_version() 
 
             if downstream_version == http::Version::HTTP_3 {
                 assert!(
-                    error.to_string().contains("HTTP/3 response trailers"),
+                    error.to_string().contains("HTTP/3 response trailers")
+                        || error.to_string().contains("must not contain trailers"),
                     "unexpected {downstream_version:?} {status} trailer error: {error}"
                 );
             } else {
@@ -1018,7 +1019,10 @@ async fn forward_h2_rejects_te_in_response_trailers_for_every_downstream_version
 
         if downstream_version == http::Version::HTTP_3 {
             assert!(
-                error.to_string().contains("HTTP/3 response trailers"),
+                error.to_string().contains("HTTP/3 response trailers")
+                    || error
+                        .to_string()
+                        .contains("trailers contain forbidden field `te`"),
                 "unexpected {downstream_version:?} response trailer error: {error}"
             );
         } else {

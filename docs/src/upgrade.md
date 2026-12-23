@@ -65,7 +65,7 @@ For proxy/gateway use cases, see [Request Forwarding](request_forwarding.md) whi
 1. **HTTP/1.1**: Call `.upgrade()` on `RequestBuilder` to set the required headers (`Connection: Upgrade`,
    `Upgrade: websocket`) and force HTTP/1.1.
 2. **HTTP/2**: Insert a `Protocol` extension into the request and use `CONNECT` method. The server must have `SETTINGS_ENABLE_CONNECT_PROTOCOL` enabled.
-3. Send the request and check for `101` (H1) or `200` (H2 CONNECT).
+3. Send the request and check for `101` (H1) or any `2xx` status (H2 CONNECT).
 4. Consume the native aioduct response with `response.upgrade().await?`. On
    Send runtimes this gives you an `Upgraded` (`Upgraded<SendMode>`). On Local
    runtimes you get an `Upgraded<LocalMode>`.
@@ -130,5 +130,5 @@ let ws_stream = tokio_tungstenite::WebSocketStream::from_raw_socket(
 ## Notes
 
 - HTTP/1.1 upgrades use `Connection: Upgrade` + `Upgrade: websocket` headers → 101
-- HTTP/2 extended CONNECT uses `CONNECT` method + `:protocol` pseudo-header → 200
+- HTTP/2 extended CONNECT uses `CONNECT` method + `:protocol` pseudo-header → any `2xx` status (commonly `200`)
 - You can set additional WebSocket-specific headers (like `Sec-WebSocket-Key`) manually via `.header_str()`

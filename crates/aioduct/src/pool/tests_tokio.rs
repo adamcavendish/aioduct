@@ -301,21 +301,13 @@ pub(super) async fn make_h2_conn() -> PooledConnection<BoxBodySend> {
     });
 
     let io = TokioIo::new(client_io);
-    let (sender, conn) = hyper::client::conn::http2::handshake(
-        crate::runtime::executor::poll_executor::<TokioRuntime>(),
-        io,
-    )
-    .await
-    .expect("h2 handshake should succeed on duplex");
+    let (sender, conn) =
+        crate::h2_transport::handshake::<TokioRuntime, _, crate::pool::H2Body<BoxBodySend>>(
+            io, None,
+        );
 
     let group = crate::runtime::task_group::TaskGroup::default();
-    tokio::spawn(
-        group
-            .track(async move {
-                let _ = conn.await;
-            })
-            .unwrap(),
-    );
+    tokio::spawn(group.track(conn).unwrap());
     let mut connection = PooledConnection::new_h2(sender);
     connection.task_group = Some(group);
     connection
@@ -801,16 +793,12 @@ async fn make_h2_conn_with_shutdown() -> (
     });
 
     let io = TokioIo::new(client_io);
-    let (sender, conn) = hyper::client::conn::http2::handshake(
-        crate::runtime::executor::poll_executor::<TokioRuntime>(),
-        io,
-    )
-    .await
-    .expect("h2 handshake should succeed on duplex");
+    let (sender, conn) =
+        crate::h2_transport::handshake::<TokioRuntime, _, crate::pool::H2Body<BoxBodySend>>(
+            io, None,
+        );
 
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
+    tokio::spawn(conn);
 
     (PooledConnection::new_h2(sender), shutdown_tx)
 }

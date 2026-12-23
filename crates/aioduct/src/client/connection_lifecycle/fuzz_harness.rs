@@ -25,7 +25,7 @@ use http_body_util::{BodyExt, Empty};
 
 use super::{
     AutomaticHost, ConnectionSource, H2Recovery, HttpEngineCore, LocalH1Returns, PooledSendOutcome,
-    SendH1Returns, observe_connection_acquired, observe_h2_closed, observe_pool_lookup_result,
+    SendH1Returns, observe_connection_acquired, observe_pool_lookup_result,
     observe_pool_lookup_start, observe_transport_retry, strip_automatic_host,
 };
 use crate::address_family::AddressFamily;
@@ -525,13 +525,6 @@ impl hyper::rt::Write for MockIo {
     }
 }
 
-#[derive(Clone, Copy)]
-struct NoopExecutor;
-
-impl<F: Future + Send + 'static> hyper::rt::Executor<F> for NoopExecutor {
-    fn execute(&self, _fut: F) {}
-}
-
 struct MockDriver {
     io: MockIo,
     conn: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
@@ -774,47 +767,28 @@ fn make_h1_local_pair(
     Some((pooled, driver, group, io))
 }
 
-type H2ConnFixture = (
-    PooledConnection<BoxBodySend>,
-    MockDriver,
-    Option<TaskGroup>,
-    Option<crate::runtime::task_group::H2DriverGuard>,
-);
+type H2ConnFixture = (PooledConnection<BoxBodySend>, MockDriver, Option<TaskGroup>);
 
-fn make_h2_conn(
-    created_at: Instant,
-    with_task_group: bool,
-    register_driver_guard: bool,
-) -> Option<H2ConnFixture> {
-    // Empty server SETTINGS frame followed by SETTINGS ACK so h2 completes its
-    // synchronous handshake and reports `SendRequest::is_ready() == true`.
+fn make_h2_conn(created_at: Instant, with_task_group: bool) -> Option<H2ConnFixture> {
+    // Empty server SETTINGS frame followed by SETTINGS ACK so the client
+    // completes its synchronous preface exchange cleanly.
     const H2_INIT: [u8; 18] = [
         0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, // SETTINGS
         0x00, 0x00, 0x00, 0x04, 0x01, 0x00, 0x00, 0x00, 0x00, // SETTINGS ACK
     ];
     let io = MockIo::new(&H2_INIT);
-    let mut handshake = pin!(hyper::client::conn::http2::handshake::<
-        _,
+    let (sender, conn) = crate::h2_transport::handshake_with_clock::<
+        crate::h2_transport::WallH2Clock,
         _,
         crate::pool::H2Body<BoxBodySend>,
-    >(NoopExecutor, io.clone()));
-    let mut cx = Context::from_waker(Waker::noop());
-    let Poll::Ready(Ok((sender, conn))) = handshake.as_mut().poll(&mut cx) else {
-        return None;
-    };
+    >(
+        io.clone(),
+        crate::h2_proto::settings::LocalSettings::default(),
+    );
     let group = with_task_group.then(TaskGroup::default);
-    let guard = if register_driver_guard {
-        group.as_ref().map(TaskGroup::register_h2_driver)
-    } else {
-        None
-    };
     let driver_fut: Pin<Box<dyn Future<Output = ()> + Send>> = match &group {
-        Some(group) => Box::pin(group.track(async move {
-            let _ = conn.await;
-        })?),
-        None => Box::pin(async move {
-            let _ = conn.await;
-        }),
+        Some(group) => Box::pin(group.track(conn)?),
+        None => Box::pin(conn),
     };
     let mut driver = MockDriver {
         io,
@@ -824,7 +798,7 @@ fn make_h2_conn(
     driver.poll_step();
     let mut pooled = PooledConnection::new_h2_with_observation(sender, None, created_at);
     pooled.task_group = group.clone();
-    Some((pooled, driver, group, guard))
+    Some((pooled, driver, group))
 }
 
 fn gate_h1_send(
@@ -2288,6 +2262,7 @@ impl FuzzLifecycleErrorKind {
             Self::H2Goaway => AioductError::HttpProtocol(HttpProtocolError::Http2GoAway {
                 initiator: Http2Initiator::Remote,
                 reason_code: Some(0),
+                last_stream_id: None,
                 message: "goaway".to_owned(),
             }),
             Self::H2Refused => AioductError::HttpProtocol(HttpProtocolError::Http2Reset {
@@ -2365,7 +2340,7 @@ pub enum FuzzLifecycleOp {
         exhaust_budget: bool,
     },
     /// Exercise `is_stale_connection_error`, `stale_replay_reason`, `is_h2_goaway`,
-    /// `is_h2_refusal`, `should_evict_after_send_failure`, and `observe_h2_closed`.
+    /// `is_h2_refusal`, `should_evict_after_send_failure`, and `H2Control` GOAWAY state.
     ClassifyError {
         /// `true` for H2, `false` for H1.
         is_h2: bool,
@@ -2594,8 +2569,7 @@ pub fn run_lifecycle_helpers_sequence(interest_bits: u8, ops: &[FuzzLifecycleOp]
                     ConnectionSource::Fresh
                 };
                 if is_h2 {
-                    if let Some((conn, mut driver, _, _)) = make_h2_conn(clock.now(), false, false)
-                    {
+                    if let Some((conn, mut driver, _)) = make_h2_conn(clock.now(), false) {
                         let expected_assoc = conn.metrics.association();
                         let expected_endpoint = conn.endpoint();
                         observe_connection_acquired(&conn, source, attempt_obs);
@@ -2830,9 +2804,7 @@ pub fn run_lifecycle_helpers_sequence(interest_bits: u8, ops: &[FuzzLifecycleOp]
                     expect_stale
                 );
                 if is_h2 {
-                    if let Some((conn, mut driver, group, guard)) =
-                        make_h2_conn(clock.now(), true, true)
-                    {
+                    if let Some((conn, mut driver, _group)) = make_h2_conn(clock.now(), true) {
                         let is_goaway = matches!(error, FuzzLifecycleErrorKind::H2Goaway);
                         let is_refusal = matches!(error, FuzzLifecycleErrorKind::H2Refused);
                         assert_eq!(
@@ -2845,17 +2817,23 @@ pub fn run_lifecycle_helpers_sequence(interest_bits: u8, ops: &[FuzzLifecycleOp]
                         );
                         let reason =
                             HttpEngineCore::<BoxBodySend>::stale_replay_reason(&conn, &err);
-                        assert_eq!(reason.is_some(), expect_stale || is_goaway);
+                        assert_eq!(reason.is_some(), expect_stale || is_goaway || is_refusal);
                         let evict = HttpEngineCore::<BoxBodySend>::should_evict_after_send_failure(
                             &conn, &err,
                         );
                         assert_eq!(evict, reason.is_some());
-                        if let Some(guard) = guard {
-                            observe_h2_closed(guard, &conn.metrics, Some(err));
-                            if let Some(state) = group.as_ref().and_then(TaskGroup::h2_driver) {
-                                assert_eq!(state.remote_goaway(), is_goaway);
+                        if let crate::pool::HttpConnection::H2(sender) = &conn.conn {
+                            if is_goaway {
+                                sender.control().mark_goaway(
+                                    crate::h2_transport::state::RemoteGoAwayInfo {
+                                        last_stream_id: 1,
+                                        error_code: 0,
+                                    },
+                                );
                             }
+                            assert_eq!(sender.control().remote_goaway().is_some(), is_goaway);
                         }
+                        conn.metrics.observe_closed(Some(err));
                         drop(conn);
                         driver.close();
                     }
@@ -2907,8 +2885,7 @@ pub fn run_lifecycle_helpers_sequence(interest_bits: u8, ops: &[FuzzLifecycleOp]
                     continue;
                 };
                 if is_h2 {
-                    if let Some((conn, mut driver, _, _)) = make_h2_conn(clock.now(), false, false)
-                    {
+                    if let Some((conn, mut driver, _)) = make_h2_conn(clock.now(), false) {
                         let res =
                             HttpEngineCore::<BoxBodySend>::prepare_request_target_for_connection(
                                 &mut req, &conn, &uri,
@@ -2947,7 +2924,7 @@ pub fn run_lifecycle_helpers_sequence(interest_bits: u8, ops: &[FuzzLifecycleOp]
             }
             FuzzLifecycleOp::ShareMultiplexH2 { reuse, no_reuse } => {
                 let engine = make_send_engine(no_reuse);
-                if let Some((conn, mut driver, _, _)) = make_h2_conn(clock.now(), true, false) {
+                if let Some((conn, mut driver, _)) = make_h2_conn(clock.now(), true) {
                     let (first, _notify) = engine.core.share_multiplex(&key, conn, reuse);
                     if reuse {
                         assert!(first.is_multiplex_clone);
@@ -2987,9 +2964,7 @@ pub fn run_lifecycle_helpers_sequence(interest_bits: u8, ops: &[FuzzLifecycleOp]
                     continue;
                 };
                 if is_h2 {
-                    if let Some((mut conn, mut driver, _, _)) =
-                        make_h2_conn(clock.now(), false, false)
-                    {
+                    if let Some((mut conn, mut driver, _)) = make_h2_conn(clock.now(), false) {
                         driver.close();
                         let res =
                             poll_ready_fut(

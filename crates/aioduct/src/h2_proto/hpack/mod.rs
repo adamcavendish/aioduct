@@ -1,0 +1,496 @@
+//! Sans-IO HPACK header compression encoder and decoder (RFC 7541).
+
+mod dynamic_table;
+mod huffman;
+mod static_table;
+#[cfg(test)]
+mod tests;
+
+use bytes::Bytes;
+
+use self::dynamic_table::{DEFAULT_MAX_TABLE_SIZE, DynamicTable, entry_size};
+use self::static_table::{STATIC_TABLE_LEN, StaticMatch};
+
+/// Maximum number of continuation bytes allowed after the prefix octet in an
+/// RFC 7541 §5.1 integer encoding (caps decoded integers within `u32`).
+const MAX_INT_CONTINUATION_BYTES: usize = 5;
+
+/// Upper bound on consecutive dynamic table size updates at the start of a
+/// single header block to prevent peer CPU spin attacks.
+const MAX_TABLE_SIZE_UPDATES_PER_BLOCK: usize = 32;
+
+/// Maximum active dynamic table size our HPACK encoder will allocate even if
+/// the peer advertises a much larger `SETTINGS_HEADER_TABLE_SIZE` (up to 4 GiB).
+///
+/// RFC 7541 §4.2 allows an encoder to choose any active size less than or equal
+/// to the peer's advertised maximum.
+const MAX_ENCODER_TABLE_SIZE: usize = 64 * 1024;
+
+/// Control-flow rejection returned by HPACK decoding.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum HpackRejection {
+    /// Input ended mid-integer or mid-string.
+    UnexpectedEof,
+    /// RFC 7541 §5.1 integer overflowed `u32` or exceeded continuation limit.
+    IntegerOverflow,
+    /// Indexed representation referenced `0` or an index beyond the active table.
+    InvalidIndex,
+    /// Huffman string contained EOS or invalid / over-long padding.
+    InvalidHuffman,
+    /// Dynamic table size update appeared after a header field representation.
+    TableSizeUpdateAfterHeader,
+    /// Dynamic table size update exceeded the protocol-acknowledged limit.
+    TableSizeUpdateExceedsLimit,
+    /// Too many consecutive dynamic table size updates in one header block.
+    TooManyTableSizeUpdates,
+    /// Decoded header block exceeded the configured `SETTINGS_MAX_HEADER_LIST_SIZE`.
+    ///
+    /// The decoder still finishes processing the wire block so the dynamic table
+    /// stays synchronized with the peer for subsequent streams.
+    HeaderListTooLarge,
+}
+
+/// Indexing policy for one outgoing HPACK header field.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Indexing {
+    /// Insert into the dynamic table (RFC 7541 §6.2.1).
+    Incremental,
+    /// Do not index in this hop, but intermediaries may index (RFC 7541 §6.2.2).
+    Without,
+    /// Never index in any hop — used for sensitive values (RFC 7541 §6.2.3).
+    NeverIndexed,
+}
+
+/// A single decoded header field emitted by [`Decoder::decode`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct DecodedField {
+    pub(crate) name: Bytes,
+    pub(crate) value: Bytes,
+    pub(crate) sensitive: bool,
+}
+
+/// RFC 7541 HPACK header block encoder.
+#[derive(Debug)]
+pub(crate) struct Encoder {
+    table: DynamicTable,
+    /// Hard upper bound negotiated via the peer's `SETTINGS_HEADER_TABLE_SIZE`.
+    protocol_max_size: usize,
+    /// Minimum table size reached since the last encoded header block, if a
+    /// size update needs to be emitted before the next block (RFC 7541 §4.2).
+    pending_min_size: Option<usize>,
+    /// Target active table size to emit if different from `pending_min_size` or
+    /// if a single update is pending.
+    pending_target_size: Option<usize>,
+    use_huffman: bool,
+}
+
+impl Default for Encoder {
+    fn default() -> Self {
+        Self::new(DEFAULT_MAX_TABLE_SIZE)
+    }
+}
+
+impl Encoder {
+    pub(crate) fn new(max_table_size: usize) -> Self {
+        Self {
+            table: DynamicTable::new(max_table_size),
+            protocol_max_size: max_table_size,
+            pending_min_size: None,
+            pending_target_size: None,
+            use_huffman: true,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_huffman(mut self, enabled: bool) -> Self {
+        self.use_huffman = enabled;
+        self
+    }
+
+    /// Update the maximum dynamic table size allowed by the remote peer's
+    /// `SETTINGS_HEADER_TABLE_SIZE`.
+    ///
+    /// RFC 7541 §4.2 allows an encoder to choose any active size `<=` the
+    /// peer's advertised limit; we cap the active table at
+    /// [`MAX_ENCODER_TABLE_SIZE`] so a hostile peer advertising `u32::MAX`
+    /// cannot force a 4 GiB dynamic table allocation, while still emitting the
+    /// minimum size reached between two header blocks before the final size.
+    pub(crate) fn update_max_table_size(&mut self, new_max: usize) {
+        self.protocol_max_size = new_max;
+        let effective = new_max.min(MAX_ENCODER_TABLE_SIZE);
+        if effective == self.table.max_size() && self.pending_target_size.is_none() {
+            return;
+        }
+        self.table.set_max_size(effective);
+        let min_seen = self
+            .pending_min_size
+            .map_or(effective, |prev| prev.min(effective));
+        self.pending_min_size = Some(min_seen);
+        self.pending_target_size = Some(effective);
+    }
+
+    /// Emit any pending RFC 7541 §6.3 dynamic table size updates at the start
+    /// of a header block.
+    pub(crate) fn begin_block(&mut self, out: &mut Vec<u8>) {
+        if let Some(target) = self.pending_target_size.take() {
+            if let Some(min_seen) = self.pending_min_size.take()
+                && min_seen < target
+            {
+                encode_integer(min_seen as u32, 5, 0x20, out);
+            }
+            encode_integer(target as u32, 5, 0x20, out);
+        }
+    }
+
+    /// Encode one header field into `out`. Call [`Self::begin_block`] once at
+    /// the start of each header block before encoding fields.
+    pub(crate) fn encode_field(
+        &mut self,
+        name: &[u8],
+        value: &[u8],
+        indexing: Indexing,
+        out: &mut Vec<u8>,
+    ) {
+        //= references/rfc/rfc7541.txt#section-6.2.3
+        //# A literal header field never indexed representation starts with the
+        //# '0001' 4-bit pattern.
+        //#
+        //# When a header field is represented as a literal header field never
+        //# indexed, it MUST always be encoded with this specific literal
+        //# representation.  In particular, when a peer sends a header field that
+        //# it received represented as a literal header field never indexed, it
+        //# MUST use the same representation to forward this header field.
+        if indexing == Indexing::NeverIndexed {
+            let name_index = self.find_name_index(name);
+            self.encode_literal(name_index, name, value, 4, 0x10, out);
+            return;
+        }
+
+        // Check static table first (shorter indices, zero dynamic table cost).
+        let static_match = static_table::find(name, value);
+        if let Some(StaticMatch::Exact(index)) = static_match {
+            encode_integer(index as u32, 7, 0x80, out);
+            return;
+        }
+
+        // Check dynamic table for exact match or name match.
+        let dyn_match = self.table.find(name, value);
+        if let Some((dyn_idx, true)) = dyn_match {
+            let index = STATIC_TABLE_LEN + 1 + dyn_idx;
+            encode_integer(index as u32, 7, 0x80, out);
+            return;
+        }
+
+        let name_index = match (static_match, dyn_match) {
+            (Some(StaticMatch::NameOnly(idx)), _) => Some(idx),
+            (_, Some((dyn_idx, false))) => Some(STATIC_TABLE_LEN + 1 + dyn_idx),
+            _ => None,
+        };
+
+        // Avoid evicting the entire table for an entry that cannot fit anyway.
+        let can_index = indexing == Indexing::Incremental
+            && entry_size(name.len(), value.len()) <= self.table.max_size();
+
+        if can_index {
+            self.encode_literal(name_index, name, value, 6, 0x40, out);
+            self.table
+                .insert(Bytes::copy_from_slice(name), Bytes::copy_from_slice(value));
+        } else {
+            self.encode_literal(name_index, name, value, 4, 0x00, out);
+        }
+    }
+
+    fn find_name_index(&self, name: &[u8]) -> Option<usize> {
+        if let Some(m) = static_table::find(name, b"") {
+            let idx = match m {
+                StaticMatch::Exact(i) | StaticMatch::NameOnly(i) => i,
+            };
+            return Some(idx);
+        }
+        self.table
+            .find(name, b"")
+            .map(|(dyn_idx, _)| STATIC_TABLE_LEN + 1 + dyn_idx)
+    }
+
+    fn encode_literal(
+        &self,
+        name_index: Option<usize>,
+        name: &[u8],
+        value: &[u8],
+        prefix_bits: u8,
+        prefix_pattern: u8,
+        out: &mut Vec<u8>,
+    ) {
+        match name_index {
+            Some(index) => encode_integer(index as u32, prefix_bits, prefix_pattern, out),
+            None => {
+                out.push(prefix_pattern);
+                self.encode_string(name, out);
+            }
+        }
+        self.encode_string(value, out);
+    }
+
+    fn encode_string(&self, data: &[u8], out: &mut Vec<u8>) {
+        if self.use_huffman {
+            let huff_len = huffman::encoded_len(data);
+            if huff_len < data.len() {
+                encode_integer(huff_len as u32, 7, 0x80, out);
+                huffman::encode(data, out);
+                return;
+            }
+        }
+        encode_integer(data.len() as u32, 7, 0x00, out);
+        out.extend_from_slice(data);
+    }
+}
+
+/// RFC 7541 HPACK header block decoder.
+#[derive(Debug)]
+pub(crate) struct Decoder {
+    table: DynamicTable,
+    /// Upper bound on dynamic table size updates advertised via local
+    /// `SETTINGS_HEADER_TABLE_SIZE`.
+    max_allowed_table_size: usize,
+}
+
+impl Default for Decoder {
+    fn default() -> Self {
+        Self::new(DEFAULT_MAX_TABLE_SIZE)
+    }
+}
+
+impl Decoder {
+    pub(crate) fn new(max_table_size: usize) -> Self {
+        Self {
+            table: DynamicTable::new(max_table_size),
+            max_allowed_table_size: max_table_size,
+        }
+    }
+
+    /// Update the maximum dynamic table size that the peer is permitted to
+    /// signal via RFC 7541 §6.3 dynamic table size updates.
+    #[allow(dead_code)]
+    pub(crate) fn set_max_allowed_table_size(&mut self, max_size: usize) {
+        self.max_allowed_table_size = max_size;
+        if self.table.max_size() > max_size {
+            self.table.set_max_size(max_size);
+        }
+    }
+
+    /// Decode a complete HPACK header block fragment, invoking `on_field` for
+    /// each decoded field while enforcing `max_header_list_size`.
+    ///
+    /// If the decoded header list exceeds `max_header_list_size`, this method
+    /// still finishes decoding the remaining block to keep the dynamic table
+    /// synchronized with the peer and then returns
+    /// `Err(HpackRejection::HeaderListTooLarge)` (unless a wire-level HPACK
+    /// compression error occurs, which takes precedence).
+    pub(crate) fn decode(
+        &mut self,
+        mut input: &[u8],
+        max_header_list_size: usize,
+        mut on_field: impl FnMut(DecodedField),
+    ) -> Result<(), HpackRejection> {
+        let mut saw_header = false;
+        let mut table_updates: usize = 0;
+        let mut list_size: usize = 0;
+        let mut list_size_exceeded = false;
+
+        while !input.is_empty() {
+            let first = input[0];
+            if (first & 0x80) != 0 {
+                // 6.1. Indexed Header Field Representation (1xxxxxxx)
+                saw_header = true;
+                let index = decode_integer(&mut input, 7)? as usize;
+                let (name, value) = self.lookup(index)?;
+                list_size = list_size.saturating_add(entry_size(name.len(), value.len()));
+                if list_size > max_header_list_size {
+                    list_size_exceeded = true;
+                } else if !list_size_exceeded {
+                    on_field(DecodedField {
+                        name,
+                        value,
+                        sensitive: false,
+                    });
+                }
+            } else if (first & 0x40) != 0 {
+                // 6.2.1. Literal Header Field with Incremental Indexing (01xxxxxx)
+                saw_header = true;
+                let name_index = decode_integer(&mut input, 6)? as usize;
+                let name = if name_index == 0 {
+                    decode_string(&mut input)?
+                } else {
+                    self.lookup_name(name_index)?
+                };
+                let value = decode_string(&mut input)?;
+                list_size = list_size.saturating_add(entry_size(name.len(), value.len()));
+                self.table.insert(name.clone(), value.clone());
+                if list_size > max_header_list_size {
+                    list_size_exceeded = true;
+                } else if !list_size_exceeded {
+                    on_field(DecodedField {
+                        name,
+                        value,
+                        sensitive: false,
+                    });
+                }
+            } else if (first & 0x20) != 0 {
+                // 6.3. Dynamic Table Size Update (001xxxxx)
+                //= references/rfc/rfc7541.txt#section-4.2
+                //# A change in the maximum size of the dynamic table is signaled via a
+                //# dynamic table size update (see Section 6.3).  This dynamic table size
+                //# update MUST occur at the beginning of the first header block
+                //# following the change to the dynamic table size.
+                if saw_header {
+                    return Err(HpackRejection::TableSizeUpdateAfterHeader);
+                }
+                table_updates += 1;
+                if table_updates > MAX_TABLE_SIZE_UPDATES_PER_BLOCK {
+                    return Err(HpackRejection::TooManyTableSizeUpdates);
+                }
+                let new_size = decode_integer(&mut input, 5)? as usize;
+                //= references/rfc/rfc7541.txt#section-6.3
+                //# The new maximum size MUST be lower than or equal to the limit
+                //# determined by the protocol using HPACK.  A value that exceeds this
+                //# limit MUST be treated as a decoding error.
+                if new_size > self.max_allowed_table_size {
+                    return Err(HpackRejection::TableSizeUpdateExceedsLimit);
+                }
+                self.table.set_max_size(new_size);
+            } else {
+                // 6.2.2 Without Indexing (0000xxxx) or 6.2.3 Never Indexed (0001xxxx)
+                saw_header = true;
+                let sensitive = (first & 0x10) != 0;
+                let name_index = decode_integer(&mut input, 4)? as usize;
+                let name = if name_index == 0 {
+                    decode_string(&mut input)?
+                } else {
+                    self.lookup_name(name_index)?
+                };
+                let value = decode_string(&mut input)?;
+                list_size = list_size.saturating_add(entry_size(name.len(), value.len()));
+                if list_size > max_header_list_size {
+                    list_size_exceeded = true;
+                } else if !list_size_exceeded {
+                    on_field(DecodedField {
+                        name,
+                        value,
+                        sensitive,
+                    });
+                }
+            }
+        }
+
+        if list_size_exceeded {
+            return Err(HpackRejection::HeaderListTooLarge);
+        }
+        Ok(())
+    }
+
+    //= references/rfc/rfc7541.txt#section-2.3.3
+    //# Indices strictly greater than the sum of the lengths of both tables
+    //# MUST be treated as a decoding error.
+    //
+    //= references/rfc/rfc7541.txt#section-6.1
+    //# The index value of 0 is not used.  It MUST be treated as a decoding
+    //# error if found in an indexed header field representation.
+    fn lookup(&self, index: usize) -> Result<(Bytes, Bytes), HpackRejection> {
+        if index == 0 {
+            return Err(HpackRejection::InvalidIndex);
+        }
+        if let Some((name, value)) = static_table::get(index) {
+            return Ok((Bytes::from_static(name), Bytes::from_static(value)));
+        }
+        let dyn_idx = index - STATIC_TABLE_LEN - 1;
+        let (name, value) = self
+            .table
+            .get(dyn_idx)
+            .ok_or(HpackRejection::InvalidIndex)?;
+        Ok((name.clone(), value.clone()))
+    }
+
+    fn lookup_name(&self, index: usize) -> Result<Bytes, HpackRejection> {
+        if index == 0 {
+            return Err(HpackRejection::InvalidIndex);
+        }
+        if let Some((name, _)) = static_table::get(index) {
+            return Ok(Bytes::from_static(name));
+        }
+        let dyn_idx = index - STATIC_TABLE_LEN - 1;
+        let (name, _) = self
+            .table
+            .get(dyn_idx)
+            .ok_or(HpackRejection::InvalidIndex)?;
+        Ok(name.clone())
+    }
+}
+
+/// Encode an unsigned integer with an `N`-bit prefix (`1..=8`) per RFC 7541 §5.1.
+fn encode_integer(value: u32, prefix_bits: u8, prefix_pattern: u8, out: &mut Vec<u8>) {
+    debug_assert!((1..=8).contains(&prefix_bits));
+    let max_prefix = ((1u32 << prefix_bits) - 1) as u8;
+    if value < u32::from(max_prefix) {
+        out.push(prefix_pattern | (value as u8));
+        return;
+    }
+    out.push(prefix_pattern | max_prefix);
+    let mut remaining = value - u32::from(max_prefix);
+    while remaining >= 128 {
+        out.push(((remaining & 0x7f) as u8) | 0x80);
+        remaining >>= 7;
+    }
+    out.push(remaining as u8);
+}
+
+/// Decode an unsigned integer with an `N`-bit prefix (`1..=8`) per RFC 7541 §5.1.
+fn decode_integer(input: &mut &[u8], prefix_bits: u8) -> Result<u32, HpackRejection> {
+    debug_assert!((1..=8).contains(&prefix_bits));
+    let (&first, rest) = input.split_first().ok_or(HpackRejection::UnexpectedEof)?;
+    *input = rest;
+
+    let max_prefix = ((1u32 << prefix_bits) - 1) as u8;
+    let initial = first & max_prefix;
+    if initial < max_prefix {
+        return Ok(u32::from(initial));
+    }
+
+    let mut value = u32::from(max_prefix);
+    let mut shift: u32 = 0;
+    for _ in 0..MAX_INT_CONTINUATION_BYTES {
+        let (&byte, rest) = input.split_first().ok_or(HpackRejection::UnexpectedEof)?;
+        *input = rest;
+        let low = u32::from(byte & 0x7f);
+        let shifted = low.wrapping_shl(shift);
+        if (shifted >> shift) != low {
+            return Err(HpackRejection::IntegerOverflow);
+        }
+        value = value
+            .checked_add(shifted)
+            .ok_or(HpackRejection::IntegerOverflow)?;
+        if (byte & 0x80) == 0 {
+            return Ok(value);
+        }
+        shift += 7;
+    }
+
+    Err(HpackRejection::IntegerOverflow)
+}
+
+/// Decode an RFC 7541 §5.2 string literal (raw or Huffman-encoded).
+fn decode_string(input: &mut &[u8]) -> Result<Bytes, HpackRejection> {
+    let &first = input.first().ok_or(HpackRejection::UnexpectedEof)?;
+    let is_huffman = (first & 0x80) != 0;
+    let len = decode_integer(input, 7)? as usize;
+    if input.len() < len {
+        return Err(HpackRejection::UnexpectedEof);
+    }
+    let (raw, rest) = input.split_at(len);
+    *input = rest;
+    if is_huffman {
+        let decoded = huffman::decode(raw)?;
+        Ok(Bytes::from(decoded))
+    } else {
+        Ok(Bytes::copy_from_slice(raw))
+    }
+}

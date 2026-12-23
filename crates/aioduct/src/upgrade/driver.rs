@@ -78,6 +78,7 @@ pub(crate) struct SendIo(SendIoInner);
 enum SendIoInner {
     Managed(ManagedIo<hyper::upgrade::Upgraded>),
     Hyper(hyper::upgrade::Upgraded),
+    H2(crate::h2_transport::H2UpgradeIo),
 }
 
 impl hyper::rt::Read for SendIo {
@@ -90,6 +91,7 @@ impl hyper::rt::Read for SendIo {
         match &mut self.get_mut().0 {
             SendIoInner::Managed(io) => Pin::new(io).poll_read(cx, buf),
             SendIoInner::Hyper(io) => Pin::new(io).poll_read(cx, buf),
+            SendIoInner::H2(io) => Pin::new(io).poll_read(cx, buf),
         }
     }
 }
@@ -104,6 +106,7 @@ impl hyper::rt::Write for SendIo {
         match &mut self.get_mut().0 {
             SendIoInner::Managed(io) => Pin::new(io).poll_write(cx, buf),
             SendIoInner::Hyper(io) => Pin::new(io).poll_write(cx, buf),
+            SendIoInner::H2(io) => Pin::new(io).poll_write(cx, buf),
         }
     }
 
@@ -112,6 +115,7 @@ impl hyper::rt::Write for SendIo {
         match &mut self.get_mut().0 {
             SendIoInner::Managed(io) => Pin::new(io).poll_flush(cx),
             SendIoInner::Hyper(io) => Pin::new(io).poll_flush(cx),
+            SendIoInner::H2(io) => Pin::new(io).poll_flush(cx),
         }
     }
 
@@ -120,6 +124,7 @@ impl hyper::rt::Write for SendIo {
         match &mut self.get_mut().0 {
             SendIoInner::Managed(io) => Pin::new(io).poll_shutdown(cx),
             SendIoInner::Hyper(io) => Pin::new(io).poll_shutdown(cx),
+            SendIoInner::H2(io) => Pin::new(io).poll_shutdown(cx),
         }
     }
 }
@@ -128,6 +133,14 @@ impl RawUpgraded<SendMode> {
     fn from_hyper(io: hyper::upgrade::Upgraded, permit: Option<ActiveStreamPermit>) -> Self {
         Self {
             io: SendUpgradeIo(SendIo(SendIoInner::Hyper(io))),
+            close: None,
+            _active_stream_permit: permit,
+        }
+    }
+
+    fn from_h2(io: crate::h2_transport::H2UpgradeIo, permit: Option<ActiveStreamPermit>) -> Self {
+        Self {
+            io: SendUpgradeIo(SendIo(SendIoInner::H2(io))),
             close: None,
             _active_stream_permit: permit,
         }
@@ -216,10 +229,7 @@ pub(crate) async fn on_upgrade(
         Some(PendingUpgrade::H1Local(..)) => Err(AioductError::Unsupported(
             "HTTP/1 tunnel requires the Local runtime".into(),
         )),
-        Some(PendingUpgrade::H2 { upgrade, permit }) => upgrade
-            .await
-            .map(|io| RawUpgraded::<SendMode>::from_hyper(io, permit))
-            .map_err(AioductError::from),
+        Some(PendingUpgrade::H2 { io, permit }) => Ok(RawUpgraded::<SendMode>::from_h2(io, permit)),
         None => hyper::upgrade::on(&mut *response)
             .await
             .map(|io| RawUpgraded::<SendMode>::from_hyper(io, None))
@@ -300,6 +310,7 @@ enum LocalIoInner {
     Managed(ManagedIo<LocalBufferedIo>),
     Hyper(hyper::upgrade::Upgraded),
     Buffered(LocalBufferedIo),
+    H2(crate::h2_transport::H2UpgradeIo),
 }
 
 impl hyper::rt::Read for LocalIo {
@@ -313,6 +324,7 @@ impl hyper::rt::Read for LocalIo {
             LocalIoInner::Managed(io) => Pin::new(io).poll_read(cx, buf),
             LocalIoInner::Hyper(io) => Pin::new(io).poll_read(cx, buf),
             LocalIoInner::Buffered(io) => Pin::new(io).poll_read(cx, buf),
+            LocalIoInner::H2(io) => Pin::new(io).poll_read(cx, buf),
         }
     }
 }
@@ -328,6 +340,7 @@ impl hyper::rt::Write for LocalIo {
             LocalIoInner::Managed(io) => Pin::new(io).poll_write(cx, buf),
             LocalIoInner::Hyper(io) => Pin::new(io).poll_write(cx, buf),
             LocalIoInner::Buffered(io) => Pin::new(io).poll_write(cx, buf),
+            LocalIoInner::H2(io) => Pin::new(io).poll_write(cx, buf),
         }
     }
 
@@ -337,6 +350,7 @@ impl hyper::rt::Write for LocalIo {
             LocalIoInner::Managed(io) => Pin::new(io).poll_flush(cx),
             LocalIoInner::Hyper(io) => Pin::new(io).poll_flush(cx),
             LocalIoInner::Buffered(io) => Pin::new(io).poll_flush(cx),
+            LocalIoInner::H2(io) => Pin::new(io).poll_flush(cx),
         }
     }
 
@@ -346,6 +360,7 @@ impl hyper::rt::Write for LocalIo {
             LocalIoInner::Managed(io) => Pin::new(io).poll_shutdown(cx),
             LocalIoInner::Hyper(io) => Pin::new(io).poll_shutdown(cx),
             LocalIoInner::Buffered(io) => Pin::new(io).poll_shutdown(cx),
+            LocalIoInner::H2(io) => Pin::new(io).poll_shutdown(cx),
         }
     }
 }
@@ -362,6 +377,14 @@ impl RawUpgraded<LocalMode> {
     fn from_hyper(io: hyper::upgrade::Upgraded, permit: Option<ActiveStreamPermit>) -> Self {
         Self {
             io: LocalUpgradeIo(LocalIo(LocalIoInner::Hyper(io))),
+            close: None,
+            _active_stream_permit: permit,
+        }
+    }
+
+    fn from_h2(io: crate::h2_transport::H2UpgradeIo, permit: Option<ActiveStreamPermit>) -> Self {
+        Self {
+            io: LocalUpgradeIo(LocalIo(LocalIoInner::H2(io))),
             close: None,
             _active_stream_permit: permit,
         }
@@ -405,10 +428,9 @@ pub(crate) async fn on_upgrade_local(
             .claim()
             .await
             .map(|io| RawUpgraded::<LocalMode>::new(io, Bytes::new())),
-        Some(PendingUpgrade::H2 { upgrade, permit }) => upgrade
-            .await
-            .map(|io| RawUpgraded::<LocalMode>::from_hyper(io, permit))
-            .map_err(AioductError::from),
+        Some(PendingUpgrade::H2 { io, permit }) => {
+            Ok(RawUpgraded::<LocalMode>::from_h2(io, permit))
+        }
         None if response
             .extensions()
             .get::<hyper::upgrade::OnUpgrade>()

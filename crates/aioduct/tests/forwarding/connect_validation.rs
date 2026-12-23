@@ -340,28 +340,50 @@ async fn forward_send_on_response_cannot_demote_h2_connect_or_interrupt_a_siblin
 }
 
 #[tokio::test]
-async fn forward_h2_connect_rejects_success_statuses_without_upgrade_support() {
+async fn forward_h2_connect_accepts_non_200_2xx_success_tunnels() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
     for status in [
         http::StatusCode::CREATED,
         http::StatusCode::NO_CONTENT,
         http::StatusCode::from_u16(299).unwrap(),
     ] {
-        let (addr, _) = aioduct_test_server::h2::h2_server_with(move |_request| async move {
-            Ok::<_, std::convert::Infallible>(
-                Response::builder()
-                    .status(status)
-                    .body(Full::new(Bytes::new()))
-                    .unwrap(),
-            )
-        })
-        .await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut conn = h2::server::handshake(stream).await.unwrap();
+            let (req, mut respond) = conn.accept().await.unwrap().unwrap();
+            assert_eq!(req.method(), http::Method::CONNECT);
+            assert_eq!(req.uri().authority().unwrap(), "target.example:443");
+            let mut send = respond
+                .send_response(Response::builder().status(status).body(()).unwrap(), false)
+                .unwrap();
+            let mut recv = req.into_body();
+            let stream_task = tokio::spawn(async move {
+                let mut received = Vec::new();
+                while let Some(chunk) = recv.data().await {
+                    let chunk = chunk.unwrap();
+                    let _ = recv.flow_control().release_capacity(chunk.len());
+                    received.extend_from_slice(&chunk);
+                    if received.len() >= 4 {
+                        break;
+                    }
+                }
+                assert_eq!(received, b"ping");
+                send.send_data(Bytes::from_static(b"pong"), true).unwrap();
+            });
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), conn.accept()).await;
+            stream_task.await.unwrap();
+        });
+
         let request = Request::builder()
             .method(http::Method::CONNECT)
             .uri("target.example:443")
             .body(Full::new(Bytes::new()))
             .unwrap();
 
-        let error = tokio::time::timeout(
+        let response = tokio::time::timeout(
             std::time::Duration::from_secs(2),
             HttpEngine::<TokioRuntime, TcpConnector>::new()
                 .forward(crate::forwarding::common::valid_forward_request(request))
@@ -371,17 +393,25 @@ async fn forward_h2_connect_rejects_success_statuses_without_upgrade_support() {
         )
         .await
         .expect("HTTP/2 CONNECT response timed out")
-        .unwrap_err();
+        .unwrap();
+        assert_eq!(response.status(), status);
 
-        assert!(
-            matches!(&error, aioduct::AioductError::Unsupported(message) if message.contains("requires status 200")),
-            "unexpected error for {status}: {error}"
-        );
+        let mut tunnel = response.upgrade().await.unwrap();
+        tunnel.write_all(b"ping").await.unwrap();
+        tunnel.flush().await.unwrap();
+        let mut reply = [0u8; 4];
+        tunnel.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"pong");
+        tunnel.shutdown().await.unwrap();
+        drop(tunnel);
+        server.await.unwrap();
     }
 }
 
 #[tokio::test]
-async fn rejected_h2_connect_preserves_unrelated_stream_and_retires_connection() {
+async fn non_200_h2_connect_preserves_unrelated_stream_and_reuses_connection() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -411,73 +441,35 @@ async fn rejected_h2_connect_preserves_unrelated_stream_and_retires_connection()
         let mut unrelated_body = unrelated_response
             .send_response(Response::builder().status(200).body(()).unwrap(), false)
             .unwrap();
-        let mut reset = tokio::spawn(async move {
-            std::future::poll_fn(|cx| tunnel.poll_reset(cx))
-                .await
-                .unwrap()
+        let tunnel_task = tokio::spawn(async move {
+            let mut recv = connect.into_body();
+            let mut data = Vec::new();
+            while let Some(chunk) = recv.data().await {
+                let chunk = chunk.unwrap();
+                let _ = recv.flow_control().release_capacity(chunk.len());
+                data.extend_from_slice(&chunk);
+                if data.len() >= 4 {
+                    break;
+                }
+            }
+            assert_eq!(data, b"ping");
+            tunnel.send_data(Bytes::from_static(b"pong"), true).unwrap();
         });
-        let connection_closed = tokio::select! {
-            reason = &mut reset => {
-                assert_eq!(reason.unwrap(), h2::Reason::CANCEL);
-                false
-            }
-            accepted = connection.accept() => match accepted {
-                Some(Ok((request, _))) => {
-                    panic!("unexpected request before CONNECT reset: {request:?}")
-                }
-                Some(Err(error)) => panic!("first H2 connection failed: {error}"),
-                None => true,
-            }
-        };
 
-        if connection_closed {
-            panic!("retiring the rejected CONNECT closed an unrelated response stream");
-        } else {
-            tokio::select! {
-            accepted = connection.accept() => {
-                match accepted {
-                    Some(Ok((request, _))) => panic!(
-                        "rejected CONNECT transport was reused for {}",
-                        request.uri()
-                    ),
-                    Some(Err(error)) => panic!("first H2 connection failed: {error}"),
-                    None => {
-                        let (stream, _) = listener.accept().await.unwrap();
-                        let mut fresh = h2::server::handshake(stream).await.unwrap();
-                        let (request, mut respond) = fresh.accept().await.unwrap().unwrap();
-                        assert_eq!(request.uri().path(), "/after");
-                        respond
-                            .send_response(Response::builder().status(200).body(()).unwrap(), true)
-                            .unwrap();
-                        let _ = tokio::time::timeout(
-                            std::time::Duration::from_millis(50),
-                            fresh.accept(),
-                        )
-                        .await;
-                    }
-                }
-            }
-            accepted = listener.accept() => {
-                let (stream, _) = accepted.unwrap();
-                let mut fresh = h2::server::handshake(stream).await.unwrap();
-                let (request, mut respond) = fresh.accept().await.unwrap().unwrap();
-                assert_eq!(request.uri().path(), "/after");
-                respond
-                    .send_response(Response::builder().status(200).body(()).unwrap(), true)
-                    .unwrap();
-                let _ = tokio::time::timeout(
-                    std::time::Duration::from_millis(50),
-                    fresh.accept(),
-                )
-                .await;
-            }
-            }
-            let _ = tokio::time::timeout(std::time::Duration::from_millis(50), connection.accept())
-                .await;
-        }
+        let (after, mut after_respond) = tokio::time::timeout(CLEANUP_TIMEOUT, connection.accept())
+            .await
+            .expect("follow-up request did not reuse the H2 connection")
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.uri().path(), "/after");
+        after_respond
+            .send_response(Response::builder().status(200).body(()).unwrap(), true)
+            .unwrap();
+
         unrelated_body
             .send_data(Bytes::from_static(b"unrelated body"), true)
-            .expect("unrelated response stream must survive CONNECT retirement");
+            .expect("unrelated response stream must complete cleanly");
+        tunnel_task.await.unwrap();
         let _ =
             tokio::time::timeout(std::time::Duration::from_millis(200), connection.accept()).await;
     });
@@ -534,11 +526,17 @@ async fn rejected_h2_connect_preserves_unrelated_stream_and_retires_connection()
     })
     .await
     .expect("concurrent H2 requests timed out");
-    let error = connect.unwrap_err();
-    assert!(
-        matches!(&error, aioduct::AioductError::Unsupported(message) if message.contains("requires status 200")),
-        "{error}"
-    );
+    let connect = connect.unwrap();
+    assert_eq!(connect.status(), http::StatusCode::CREATED);
+    let mut tunnel = connect.upgrade().await.unwrap();
+    tunnel.write_all(b"ping").await.unwrap();
+    tunnel.flush().await.unwrap();
+    let mut reply = [0u8; 4];
+    tunnel.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply, b"pong");
+    tunnel.shutdown().await.unwrap();
+    drop(tunnel);
+
     let unrelated = unrelated.unwrap();
     assert_eq!(unrelated.status(), http::StatusCode::OK);
 
@@ -557,7 +555,7 @@ async fn rejected_h2_connect_preserves_unrelated_stream_and_retires_connection()
             .send(),
     )
     .await
-    .expect("follow-up request did not recover on a fresh H2 connection")
+    .expect("follow-up request did not reuse the H2 connection")
     .unwrap();
     assert_eq!(response.status(), http::StatusCode::OK);
     assert_eq!(unrelated.text().await.unwrap(), "unrelated body");

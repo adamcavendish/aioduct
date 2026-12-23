@@ -347,8 +347,8 @@ second of waiting for setup.
 
 On each pooled native TCP H2 connection, aioduct reserves the first exchange
 before publishing the sender. Each subsequent checkout also reserves an
-exchange before submitting to Hyper. The default is 256 local exchanges on
-Tokio, smol and Compio. Hyper also enforces the peer's
+exchange before submitting to the HTTP/2 driver. The default is 256 local exchanges on
+Tokio, smol and Compio. The HTTP/2 engine also enforces the peer's
 `SETTINGS_MAX_CONCURRENT_STREAMS` and its connection and stream flow-control
 windows. During concurrent uploads, a buffered request body can span several
 DATA frames as credit becomes available. [Stream concurrency](https://www.rfc-editor.org/rfc/rfc9113#section-5.1.2) · [Flow control](https://www.rfc-editor.org/rfc/rfc9113#section-5.2.1)
@@ -357,8 +357,7 @@ An ordinary exchange releases its slot once the response has finished and
 the upload body and any buffered upload DATA have been released. A CONNECT
 tunnel claimed with `response.upgrade().await?`
 holds the slot through `Upgraded::into_inner()`. Dropping the tunnel
-ends the caller's use. Hyper does not provide a stream disposal receipt for
-CONNECT, so this path keeps its local slot charged until connection retirement.
+ends the caller's use and closes the stream.
 
 If a submitted exchange is abandoned before completion can be established,
 its slot stays charged. Other exchanges, including a live SSE response, can
@@ -376,24 +375,29 @@ connection, a connection in GOAWAY, or existing waiters can therefore
 change where or when the retry runs. A second refusal or a consumed
 one-shot upload returns the peer error. [RFC 9113 §5.4.2](https://www.rfc-editor.org/rfc/rfc9113#section-5.4.2) · [§8.7](https://www.rfc-editor.org/rfc/rfc9113#section-8.7)
 
-A connection-wide GOAWAY withdraws the sender. Hyper's error omits the
-last processed stream ID, so transparent recovery of a submitted request
-requires an idempotent method and a reproducible body. Both new and reused
-connections allow one such recovery. Re-signing and replacement admission
-use the original request deadline and any running first-byte deadline.
-An ordinary POST whose stream might have been processed returns the transport error.
+A connection-wide GOAWAY withdraws the sender and records the peer's
+`last_stream_id` (`HttpProtocolError::h2_last_stream_id()`). Streams with
+`stream_id > last_stream_id` are provably unprocessed under RFC 9113 §6.8 and
+qualify for one transparent replay of any empty or reproducible request
+(including POST), clearing the armed first-byte deadline. Streams with
+`stream_id <= last_stream_id` may continue to completion on a graceful
+`NO_ERROR` GOAWAY; if the connection terminates with an error or closes before
+they finish, transparent recovery requires an idempotent method and a
+reproducible body, retaining any running first-byte deadline. An ordinary POST
+whose stream might have been processed (`stream_id <= last_stream_id`) returns
+the transport error.
 [RFC 9113 §6.8](https://www.rfc-editor.org/rfc/rfc9113#section-6.8)
 
-If a pooled HTTP/2 sender returns the original request before serialization,
-aioduct withdraws that sender and acquires an eligible connection once more.
+If a pooled HTTP/2 sender returns the original request before opening a wire
+stream (including requests queued while waiting for peer
+`SETTINGS_MAX_CONCURRENT_STREAMS` capacity when GOAWAY arrives), aioduct
+withdraws that sender and acquires an eligible connection once more.
 This also works for a one-shot POST with configured retries disabled. A
 replacement carrying an SSE can serve the upload on a spare stream. If it
 must wait, the upload joins the FIFO tail with its original request deadline
 and any first-byte deadline already running. This also lets an already-authorized
-replay proceed when Hyper returns it intact before submission. A second
-returned request ends recovery. If Hyper has taken a one-shot body and is
-waiting for peer stream capacity when a graceful GOAWAY closes the connection,
-Hyper 1.13 reports cancellation and aioduct returns that error to the caller.
+replay proceed when returned intact before submission. A second returned
+request ends recovery.
 [RFC 9113 §6.8](https://www.rfc-editor.org/rfc/rfc9113#section-6.8)
 
 ### HTTP/3 (QUIC) Pooling
@@ -506,10 +510,11 @@ A live multiplexed connection can have both spare capacity and several charged r
 
 When aioduct reads a complete HTTP/2 GOAWAY frame, the connection counts as
 draining and the pool rechecks queued requests, even if every local exchange
-is occupied. Streams the peer already accepted can finish. The old connection
-keeps its physical slot until disposal. Other connections for the same origin
-retain their reservations. GOAWAY alone does not establish whether a submitted
-request is safe to replay. [RFC 9113 §6.8](https://www.rfc-editor.org/rfc/rfc9113#section-6.8)
+is occupied. Streams the peer already accepted (`stream_id <= last_stream_id`)
+can finish on a graceful `NO_ERROR` shutdown, while streams strictly above
+`last_stream_id` are immediately marked provably unprocessed. The old
+connection keeps its physical slot until disposal. Other connections for the
+same origin retain their reservations. [RFC 9113 §6.8](https://www.rfc-editor.org/rfc/rfc9113#section-6.8)
 
 Coalesced exchanges count against the physical owner's row. A waiter counts against its requested key until claim. An alternate DNS address being considered for a dial counts when it obtains its own reservation. The WASI host manages guest connections.
 

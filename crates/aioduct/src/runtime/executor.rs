@@ -1,8 +1,19 @@
+#[cfg(any(
+    all(test, any(feature = "tokio", feature = "compio")),
+    feature = "__bench"
+))]
 use std::future::Future;
+#[cfg(any(
+    all(test, any(feature = "tokio", feature = "compio")),
+    feature = "__bench"
+))]
 use std::marker::PhantomData;
 use std::task::Poll;
 
-use super::{RuntimeLocal, RuntimePoll};
+#[cfg(all(test, feature = "compio"))]
+use super::RuntimeLocal;
+#[cfg(any(all(test, feature = "tokio"), feature = "__bench"))]
+use super::RuntimePoll;
 
 // A blocking session's executor stops between calls. A task on another
 // session must be able to drive the same lookup. The smol executor remains
@@ -31,17 +42,22 @@ impl Session {
     }
 }
 
-/// Send executor for hyper's HTTP/2 handshake — spawns onto a work-stealing pool.
+/// Send executor for hyper's HTTP/2 test servers and benchmarks — spawns onto
+/// a work-stealing pool.
+#[cfg(any(all(test, feature = "tokio"), feature = "__bench"))]
 pub(crate) struct PollExecutor<R>(PhantomData<fn() -> R>);
 
+#[cfg(any(all(test, feature = "tokio"), feature = "__bench"))]
 impl<R> Clone for PollExecutor<R> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
+#[cfg(any(all(test, feature = "tokio"), feature = "__bench"))]
 impl<R> Copy for PollExecutor<R> {}
 
+#[cfg(any(all(test, feature = "tokio"), feature = "__bench"))]
 impl<R, F> hyper::rt::Executor<F> for PollExecutor<R>
 where
     R: RuntimePoll,
@@ -53,22 +69,27 @@ where
 }
 
 /// Create a [`PollExecutor`] for the given runtime.
+#[cfg(any(all(test, feature = "tokio"), feature = "__bench"))]
 pub(crate) fn poll_executor<R: RuntimePoll>() -> PollExecutor<R> {
     PollExecutor(PhantomData)
 }
 
-/// `!Send` executor for hyper's HTTP/2 handshake — spawns on the current
+/// `!Send` executor for hyper's HTTP/2 test servers — spawns on the current
 /// thread's event loop. Used by completion-based runtimes (compio).
+#[cfg(all(test, feature = "compio"))]
 pub(crate) struct CompletionExecutor<R>(PhantomData<fn() -> R>);
 
+#[cfg(all(test, feature = "compio"))]
 impl<R> Clone for CompletionExecutor<R> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
+#[cfg(all(test, feature = "compio"))]
 impl<R> Copy for CompletionExecutor<R> {}
 
+#[cfg(all(test, feature = "compio"))]
 impl<R, F> hyper::rt::Executor<F> for CompletionExecutor<R>
 where
     R: RuntimeLocal,
@@ -80,6 +101,7 @@ where
 }
 
 /// Create a [`CompletionExecutor`] for the given runtime.
+#[cfg(all(test, feature = "compio"))]
 pub(crate) fn completion_executor<R: RuntimeLocal>() -> CompletionExecutor<R> {
     CompletionExecutor(PhantomData)
 }

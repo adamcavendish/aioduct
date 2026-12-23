@@ -1,0 +1,334 @@
+//! Runtime-agnostic HTTP/2 client transport built on [`crate::h2_proto`].
+//!
+//! Symmetric with [`crate::h3_transport`]: exposes a cloneable handle
+//! ([`H2Connection<B>`]), non-generic control plane ([`H2Control`]), streaming
+//! body ([`H2RecvBody`]), bidirectional tunnel ([`H2UpgradeIo`]), and a
+//! single-task zero-`unsafe` driver ([`H2Driver`]).
+
+#![forbid(unsafe_code)]
+
+mod body;
+pub(crate) mod driver;
+pub(crate) mod error;
+pub(crate) mod state;
+mod upgrade;
+
+#[cfg(test)]
+mod tests;
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::task::{Context, Poll};
+
+use bytes::Buf;
+use futures_channel::oneshot;
+use http_body::Body;
+use hyper::rt::{Read, Write};
+
+use crate::error::AioductError;
+use crate::h2_proto::frame::Reason;
+use crate::h2_proto::settings::{LocalSettings, PeerConnectProtocolState};
+use crate::http2::Http2Config;
+use crate::runtime::RuntimeCompletion;
+
+pub(crate) use body::H2RecvBody;
+#[cfg(any(feature = "doh", test, feature = "__fuzz"))]
+pub(crate) use driver::WallH2Clock;
+pub(crate) use driver::{H2Clock, H2Driver, RuntimeH2Clock};
+pub(crate) use error::IntoH2BodyError;
+pub(crate) use state::{H2Control, H2OpenedResponse};
+use state::{H2SubmitQueue, StreamSubmitFailure, SubmittedRequest};
+pub(crate) use upgrade::H2UpgradeIo;
+
+/// Structured error outcome of submitting a request on an [`H2Connection`].
+pub(crate) enum H2SendOutcome<B> {
+    /// Connection was already known closed/broken before queuing or opening a
+    /// stream; the original request is returned intact synchronously.
+    PreSubmitRejected {
+        error: AioductError,
+        request: Box<http::Request<B>>,
+    },
+    /// Request was queued while the connection was open, then the connection
+    /// closed or received `GOAWAY` before opening a stream; original request is
+    /// returned intact.
+    Recovered {
+        error: AioductError,
+        request: Box<http::Request<B>>,
+    },
+    /// Stream was opened, but the peer provably did not process it (RFC 9113
+    /// §6.8 `GOAWAY` with `stream_id > last_stream_id`, or §8.7
+    /// `RST_STREAM(REFUSED_STREAM)`).
+    ProvenUnprocessed(AioductError),
+    /// Stream or connection failed ambiguously or with a non-recoverable error.
+    Failed(AioductError),
+}
+
+impl<B> std::fmt::Debug for H2SendOutcome<B> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PreSubmitRejected { error, .. } => f
+                .debug_struct("PreSubmitRejected")
+                .field("error", error)
+                .finish(),
+            Self::Recovered { error, .. } => {
+                f.debug_struct("Recovered").field("error", error).finish()
+            }
+            Self::ProvenUnprocessed(error) => {
+                f.debug_tuple("ProvenUnprocessed").field(error).finish()
+            }
+            Self::Failed(error) => f.debug_tuple("Failed").field(error).finish(),
+        }
+    }
+}
+
+impl<B> H2SendOutcome<B> {
+    pub(crate) fn into_error(self) -> AioductError {
+        match self {
+            Self::PreSubmitRejected { error, .. }
+            | Self::Recovered { error, .. }
+            | Self::ProvenUnprocessed(error)
+            | Self::Failed(error) => error,
+        }
+    }
+}
+
+struct SenderGuard {
+    control: Arc<H2Control>,
+}
+
+impl Drop for SenderGuard {
+    fn drop(&mut self) {
+        self.control.request_graceful_shutdown();
+    }
+}
+
+/// Cloneable multiplexed HTTP/2 client connection handle.
+pub(crate) struct H2Connection<B> {
+    control: Arc<H2Control>,
+    submit_queue: Arc<H2SubmitQueue<B>>,
+    _sender_guard: Arc<SenderGuard>,
+}
+
+impl<B> Clone for H2Connection<B> {
+    fn clone(&self) -> Self {
+        Self {
+            control: Arc::clone(&self.control),
+            submit_queue: Arc::clone(&self.submit_queue),
+            _sender_guard: Arc::clone(&self._sender_guard),
+        }
+    }
+}
+
+impl<B> H2Connection<B> {
+    pub(crate) fn is_ready(&self) -> bool {
+        self.control.is_accepting()
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        !self.control.is_accepting()
+    }
+
+    pub(crate) fn control(&self) -> &Arc<H2Control> {
+        &self.control
+    }
+
+    pub(crate) fn wait_connect_protocol(
+        &self,
+    ) -> impl Future<Output = PeerConnectProtocolState> + use<B> {
+        let control = Arc::clone(&self.control);
+        async move { control.wait_connect_protocol().await }
+    }
+
+    /// Send a request on a fresh or non-pooled connection, surfacing exact
+    /// `ProvenUnprocessed` evidence when the server rejects or cuts off the
+    /// stream via `GOAWAY last_stream_id` or `REFUSED_STREAM`.
+    pub(crate) fn send_request(
+        &self,
+        request: http::Request<B>,
+    ) -> impl Future<Output = Result<H2OpenedResponse, H2SendOutcome<B>>> + use<B> {
+        self.submit_internal(request, false)
+    }
+
+    /// Attempt to send a request on a pooled connection with synchronous
+    /// pre-submit admission rejection and exact intact-request recovery if the
+    /// connection closes before opening a stream.
+    pub(crate) fn try_send_request(
+        &self,
+        request: http::Request<B>,
+    ) -> impl Future<Output = Result<H2OpenedResponse, H2SendOutcome<B>>> + use<B> {
+        self.submit_internal(request, true)
+    }
+
+    fn submit_internal(
+        &self,
+        request: http::Request<B>,
+        recover_on_pre_submit: bool,
+    ) -> impl Future<Output = Result<H2OpenedResponse, H2SendOutcome<B>>> + use<B> {
+        let control = Arc::clone(&self.control);
+        let submit_queue = Arc::clone(&self.submit_queue);
+        let (responder, rx) = oneshot::channel();
+        let stream_id_slot = Arc::new(AtomicU32::new(0));
+
+        let submitted = SubmittedRequest {
+            request,
+            responder,
+            stream_id_slot: Arc::clone(&stream_id_slot),
+            recover_on_pre_submit,
+        };
+
+        let immediate_rejection = match submit_queue.try_submit(submitted, &control) {
+            Ok(()) => None,
+            Err(rejected) => {
+                let (submitted, error) = *rejected;
+                Some(if recover_on_pre_submit {
+                    H2SendOutcome::PreSubmitRejected {
+                        error,
+                        request: Box::new(submitted.request),
+                    }
+                } else if error
+                    .http_protocol()
+                    .is_some_and(crate::HttpProtocolError::is_remote_h2_goaway)
+                {
+                    H2SendOutcome::ProvenUnprocessed(error)
+                } else {
+                    H2SendOutcome::Failed(error)
+                })
+            }
+        };
+
+        PendingH2Response {
+            immediate_rejection,
+            rx: Some(rx),
+            stream_id_slot,
+            control,
+            completed: false,
+        }
+    }
+}
+
+struct PendingH2Response<B> {
+    immediate_rejection: Option<H2SendOutcome<B>>,
+    rx: Option<oneshot::Receiver<Result<H2OpenedResponse, StreamSubmitFailure<B>>>>,
+    stream_id_slot: Arc<AtomicU32>,
+    control: Arc<H2Control>,
+    completed: bool,
+}
+
+impl<B> Unpin for PendingH2Response<B> {}
+
+impl<B> Future for PendingH2Response<B> {
+    type Output = Result<H2OpenedResponse, H2SendOutcome<B>>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        if let Some(err) = this.immediate_rejection.take() {
+            this.completed = true;
+            return Poll::Ready(Err(err));
+        }
+        let Some(rx) = this.rx.as_mut() else {
+            this.completed = true;
+            return Poll::Ready(Err(H2SendOutcome::Failed(
+                this.control
+                    .terminal_error()
+                    .unwrap_or_else(error::connection_closed_error),
+            )));
+        };
+        match Pin::new(rx).poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(Ok(opened))) => {
+                this.completed = true;
+                this.rx = None;
+                Poll::Ready(Ok(opened))
+            }
+            Poll::Ready(Ok(Err(failure))) => {
+                this.completed = true;
+                this.rx = None;
+                let outcome = match failure {
+                    StreamSubmitFailure::PreSubmitRejected { error, request } => {
+                        H2SendOutcome::PreSubmitRejected { error, request }
+                    }
+                    StreamSubmitFailure::Recovered { error, request } => {
+                        H2SendOutcome::Recovered { error, request }
+                    }
+                    StreamSubmitFailure::ProvenUnprocessed(error) => {
+                        H2SendOutcome::ProvenUnprocessed(error)
+                    }
+                    StreamSubmitFailure::Failed(error) => H2SendOutcome::Failed(error),
+                };
+                Poll::Ready(Err(outcome))
+            }
+            Poll::Ready(Err(_canceled)) => {
+                this.completed = true;
+                this.rx = None;
+                let err = this
+                    .control
+                    .terminal_error()
+                    .unwrap_or_else(error::connection_closed_error);
+                Poll::Ready(Err(H2SendOutcome::Failed(err)))
+            }
+        }
+    }
+}
+
+impl<B> Drop for PendingH2Response<B> {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        // Drop the oneshot receiver FIRST so `responder.is_canceled()` becomes
+        // visible before we inspect `stream_id_slot` (paired with `SeqCst`
+        // store + `is_canceled()` check in `H2Driver::open_submitted_requests`).
+        // If `Ok(H2OpenedResponse)` had already arrived in the oneshot slot,
+        // dropping `rx` drops its `H2RecvBody`/`H2UpgradeIo`, releasing any
+        // buffered receive credit and cancelling the stream if still open.
+        drop(self.rx.take());
+        let stream_id = self.stream_id_slot.load(Ordering::SeqCst);
+        if stream_id != 0 {
+            self.control.reset_stream(stream_id, Reason::Cancel);
+        }
+    }
+}
+
+/// Construct an HTTP/2 client handle + single-task driver using any
+/// [`RuntimeCompletion`] runtime clock.
+pub(crate) fn handshake<R, S, B>(
+    io: S,
+    config: Option<&Http2Config>,
+) -> (H2Connection<B>, H2Driver<RuntimeH2Clock<R>, S, B>)
+where
+    R: RuntimeCompletion,
+    S: Read + Write + Unpin,
+    B: Body + Unpin,
+    B::Data: Buf,
+    B::Error: IntoH2BodyError,
+{
+    handshake_with_clock::<RuntimeH2Clock<R>, S, B>(io, LocalSettings::from_config(config))
+}
+
+/// Construct an HTTP/2 client handle + single-task driver with an explicit
+/// [`H2Clock`] and [`LocalSettings`] (used by DoH and deterministic tests).
+pub(crate) fn handshake_with_clock<C, S, B>(
+    io: S,
+    local: LocalSettings,
+) -> (H2Connection<B>, H2Driver<C, S, B>)
+where
+    C: H2Clock,
+    S: Read + Write + Unpin,
+    B: Body + Unpin,
+    B::Data: Buf,
+    B::Error: IntoH2BodyError,
+{
+    let control = Arc::new(H2Control::new(local.max_send_buf_size));
+    let submit_queue = Arc::new(H2SubmitQueue::new());
+    let driver = H2Driver::new(local, io, Arc::clone(&control), Arc::clone(&submit_queue));
+    let conn = H2Connection {
+        _sender_guard: Arc::new(SenderGuard {
+            control: Arc::clone(&control),
+        }),
+        control,
+        submit_queue,
+    };
+    (conn, driver)
+}

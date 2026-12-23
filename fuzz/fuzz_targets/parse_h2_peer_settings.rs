@@ -9,11 +9,13 @@ use arbitrary::Unstructured;
 use libfuzzer_sys::fuzz_target;
 
 const MAX_INPUT_LEN: usize = 4096;
+const DATA_FRAME_TYPE: u8 = 0x00;
+const PRIORITY_FRAME_TYPE: u8 = 0x02;
 const SETTINGS_FRAME_TYPE: u8 = 0x04;
 const SETTINGS_ACK_FLAG: u8 = 0x01;
-const GOAWAY_FRAME_TYPE: u8 = 0x07;
-const DATA_FRAME_TYPE: u8 = 0x00;
 const PING_FRAME_TYPE: u8 = 0x06;
+const GOAWAY_FRAME_TYPE: u8 = 0x07;
+const UNKNOWN_EXTENSION_FRAME_TYPE: u8 = 0xfe;
 const SETTINGS_ENABLE_PUSH: u16 = 0x02;
 const SETTINGS_INITIAL_WINDOW_SIZE: u16 = 0x04;
 const SETTINGS_MAX_FRAME_SIZE: u16 = 0x05;
@@ -50,17 +52,18 @@ fn fuzz_raw_wire(data: &[u8]) {
 
 fn fuzz_structured_streams(data: &[u8]) {
     let mut u = Unstructured::new(data);
-    let Ok(receive_limit) = u.int_in_range(12usize..=256) else {
+    let Ok(extra_limit) = u.int_in_range(0usize..=256) else {
         return;
     };
+    let receive_limit = DEFAULT_MAX_FRAME_SIZE + extra_limit;
 
     // 1. Valid initial SETTINGS frame with constrained and extension settings.
-    let Ok(valid_count) = u.int_in_range(0usize..=(receive_limit / 6).min(12)) else {
+    let Ok(valid_count) = u.int_in_range(0usize..=12) else {
         return;
     };
     let mut valid_settings = Vec::with_capacity(valid_count);
     let mut seen_connect_one = false;
-    let mut expected_first_connect = None;
+    let mut expected_first_state = FuzzConnectProtocolState::Disabled;
     for _ in 0..valid_count {
         let Ok(kind) = u.int_in_range(0u8..=7) else {
             return;
@@ -81,10 +84,10 @@ fn fuzz_structured_streams(data: &[u8]) {
             6 => {
                 let val = if seen_connect_one || u.arbitrary::<bool>().unwrap_or(false) {
                     seen_connect_one = true;
-                    expected_first_connect = Some(true);
+                    expected_first_state = FuzzConnectProtocolState::Enabled;
                     1u32
                 } else {
-                    expected_first_connect = Some(false);
+                    expected_first_state = FuzzConnectProtocolState::Disabled;
                     0u32
                 };
                 (SETTINGS_ENABLE_CONNECT_PROTOCOL, val)
@@ -170,31 +173,38 @@ fn fuzz_structured_streams(data: &[u8]) {
         "invalid SETTINGS kind {invalid_kind} must be rejected"
     );
 
-    // 4. Multi-frame PeerFrameObserver stream with embedded decoy frames, SETTINGS transitions, and GOAWAY.
+    // 4. Multi-frame ClientConnection observer stream with RFC-legal decoy frames,
+    //    SETTINGS transitions, and GOAWAY.
     let mut stream = Vec::new();
     let mut expected_events = Vec::new();
     let mut expected_draining = false;
 
     stream.extend_from_slice(&valid_frame);
-    expected_events.push(FuzzPeerFrameEvent::Settings {
-        enable_connect_protocol: expected_first_connect,
-        invalid: false,
-    });
-    let mut expected_state = match expected_first_connect {
-        Some(true) => FuzzConnectProtocolState::Enabled,
-        Some(false) | None => FuzzConnectProtocolState::Disabled,
-    };
+    expected_events.push(FuzzPeerFrameEvent::ConnectProtocol(expected_first_state));
+    let mut expected_state = expected_first_state;
 
-    // Embed a DATA frame whose payload looks like a GOAWAY + SETTINGS frame (must be ignored).
+    // Embed an unknown extension frame (RFC 9113 §4.1) whose payload looks like a
+    // GOAWAY + invalid SETTINGS frame (must be ignored without changing state).
     let decoy_goaway = encode_raw_frame(GOAWAY_FRAME_TYPE, 0, 0, &[0u8; 8]);
     let decoy_settings =
         encode_settings_frame(&[(SETTINGS_ENABLE_CONNECT_PROTOCOL, 2)], 0, 0, false);
     let mut decoy_payload = Vec::with_capacity(decoy_goaway.len() + decoy_settings.len());
     decoy_payload.extend_from_slice(&decoy_goaway);
     decoy_payload.extend_from_slice(&decoy_settings);
-    stream.extend_from_slice(&encode_raw_frame(DATA_FRAME_TYPE, 0, 1, &decoy_payload));
+    stream.extend_from_slice(&encode_raw_frame(
+        UNKNOWN_EXTENSION_FRAME_TYPE,
+        0,
+        0,
+        &decoy_payload,
+    ));
 
-    // SETTINGS ACK and PING must produce no events.
+    // PRIORITY on an idle stream, SETTINGS ACK, and PING must produce no events.
+    stream.extend_from_slice(&encode_raw_frame(
+        PRIORITY_FRAME_TYPE,
+        0,
+        1,
+        &[0, 0, 0, 0, 16],
+    ));
     stream.extend_from_slice(&encode_raw_frame(
         SETTINGS_FRAME_TYPE,
         SETTINGS_ACK_FLAG,
@@ -208,11 +218,7 @@ fn fuzz_structured_streams(data: &[u8]) {
         &[1, 2, 3, 4, 5, 6, 7, 8],
     ));
 
-    // Stream-scoped GOAWAY and short (< 8 byte) GOAWAY must not trigger GoAway event.
-    stream.extend_from_slice(&encode_raw_frame(GOAWAY_FRAME_TYPE, 0, 1, &[0u8; 8]));
-    stream.extend_from_slice(&encode_raw_frame(GOAWAY_FRAME_TYPE, 0, 0, &[0u8; 7]));
-
-    // Optional second SETTINGS transition (enable, revert 1->0, or invalid value).
+    // Optional second SETTINGS transition (enable, keep/revert 0, or invalid value).
     match u.int_in_range(0u8..=3).unwrap_or(0) {
         0 => {}
         1 => {
@@ -222,11 +228,10 @@ fn fuzz_structured_streams(data: &[u8]) {
                 0,
                 false,
             ));
-            expected_events.push(FuzzPeerFrameEvent::Settings {
-                enable_connect_protocol: Some(true),
-                invalid: false,
-            });
-            expected_state = FuzzConnectProtocolState::Enabled;
+            if expected_state != FuzzConnectProtocolState::Enabled {
+                expected_state = FuzzConnectProtocolState::Enabled;
+                expected_events.push(FuzzPeerFrameEvent::ConnectProtocol(expected_state));
+            }
         }
         2 => {
             stream.extend_from_slice(&encode_settings_frame(
@@ -235,13 +240,9 @@ fn fuzz_structured_streams(data: &[u8]) {
                 0,
                 false,
             ));
-            let invalid = seen_connect_one;
-            expected_events.push(FuzzPeerFrameEvent::Settings {
-                enable_connect_protocol: if invalid { None } else { Some(false) },
-                invalid,
-            });
-            if invalid {
+            if seen_connect_one {
                 expected_state = FuzzConnectProtocolState::Invalid;
+                expected_events.push(FuzzPeerFrameEvent::ConnectProtocol(expected_state));
                 expected_draining = true;
             }
         }
@@ -252,11 +253,8 @@ fn fuzz_structured_streams(data: &[u8]) {
                 0,
                 false,
             ));
-            expected_events.push(FuzzPeerFrameEvent::Settings {
-                enable_connect_protocol: None,
-                invalid: true,
-            });
             expected_state = FuzzConnectProtocolState::Invalid;
+            expected_events.push(FuzzPeerFrameEvent::ConnectProtocol(expected_state));
             expected_draining = true;
         }
     }
@@ -277,8 +275,10 @@ fn fuzz_structured_streams(data: &[u8]) {
             sid,
             &goaway_payload,
         ));
-        expected_events.push(FuzzPeerFrameEvent::GoAway);
-        expected_draining = true;
+        if !expected_draining {
+            expected_events.push(FuzzPeerFrameEvent::GoAway);
+            expected_draining = true;
+        }
     }
 
     let stream_splits = gen_chunk_sizes(&mut u, stream.len());
@@ -301,6 +301,32 @@ fn fuzz_structured_streams(data: &[u8]) {
     assert_eq!(direct_events, expected_events);
     assert_eq!(direct.connect_protocol_state(), expected_state);
     assert_eq!(direct.is_draining(), expected_draining);
+
+    // 5. Protocol-violating frames after a valid initial SETTINGS must terminate admission
+    //    without emitting a spurious GoAway event.
+    for bad_frame in [
+        encode_raw_frame(DATA_FRAME_TYPE, 0, 1, &decoy_payload),
+        encode_raw_frame(GOAWAY_FRAME_TYPE, 0, 1, &[0u8; 8]),
+        encode_raw_frame(GOAWAY_FRAME_TYPE, 0, 0, &[0u8; 7]),
+    ] {
+        let mut bad_stream = Vec::with_capacity(valid_frame.len() + bad_frame.len());
+        bad_stream.extend_from_slice(&valid_frame);
+        bad_stream.extend_from_slice(&bad_frame);
+        let bad_splits = gen_chunk_sizes(&mut u, bad_stream.len());
+        let (bad_events, bad_state, bad_draining) =
+            check_observer_chunk_independence(&bad_stream, receive_limit, &bad_splits)
+                .expect("malformed post-preface frame chunk invariance");
+        assert_eq!(
+            bad_events,
+            vec![FuzzPeerFrameEvent::ConnectProtocol(expected_first_state)],
+            "malformed frame must not emit spurious GoAway or extra ConnectProtocol events"
+        );
+        assert_eq!(bad_state, expected_first_state);
+        assert!(
+            bad_draining,
+            "protocol-violating post-preface frame must stop admission"
+        );
+    }
 }
 
 fn encode_settings_frame(

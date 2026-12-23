@@ -310,7 +310,7 @@ pub struct FuzzObservationScenario {
     pub request_upgrade_header: Option<Vec<u8>>,
     /// Optional `Upgrade` header attached to the response.
     pub response_upgrade_header: Option<Vec<u8>>,
-    /// Optional `hyper::ext::Protocol` attached to the request.
+    /// Optional `crate::http2::Protocol` attached to the request.
     pub request_protocol: Option<String>,
     /// Start counters near `u64::MAX` to exercise saturation.
     pub near_max_counters: bool,
@@ -389,18 +389,6 @@ fn drain_send_tasks() {
 
 fn clear_send_tasks() {
     SEND_TASKS.with_borrow_mut(VecDeque::clear);
-}
-
-#[derive(Clone)]
-struct NoopExecutor;
-
-impl<F> hyper::rt::Executor<F> for NoopExecutor
-where
-    F: Future<Output = ()> + Send + 'static,
-{
-    fn execute(&self, future: F) {
-        FuzzPollRuntime::spawn_send(future);
-    }
 }
 
 // ── Tracking Waker ───────────────────────────────────────────────────────────
@@ -1108,7 +1096,7 @@ fn make_handoff_meta(
             Version::HTTP_2,
             false,
             protocol.map(|p| {
-                hyper::ext::Protocol::from_static(if p == "websocket" {
+                crate::http2::Protocol::from_static(if p == "websocket" {
                     "websocket"
                 } else {
                     "connect-ip"
@@ -2361,17 +2349,15 @@ pub fn run_h2_extended_connect_sequence(scenario: &FuzzH2ConnectScenario) {
 
     let mock = MockIo::from_bytes(&wire, scenario.read_chunk_cap);
     let mut cx = Context::from_waker(Waker::noop());
-    let mut hs = pin!(hyper::client::conn::http2::handshake::<_, _, Empty<Bytes>>(
-        NoopExecutor,
-        mock.handle()
-    ));
-    let Poll::Ready(Ok((mut sender, conn))) = hs.as_mut().poll(&mut cx) else {
-        clear_send_tasks();
-        return;
-    };
-    let mut conn_fut: Pin<Box<dyn Future<Output = ()>>> = Box::pin(async move {
-        let _ = conn.await;
-    });
+    let (sender, driver) = crate::h2_transport::handshake_with_clock::<
+        crate::h2_transport::WallH2Clock,
+        _,
+        Empty<Bytes>,
+    >(
+        mock.handle(),
+        crate::h2_proto::settings::LocalSettings::default(),
+    );
+    let mut conn_fut: Pin<Box<dyn Future<Output = ()>>> = Box::pin(driver);
     let mut conn_done = conn_fut.as_mut().poll(&mut cx).is_ready();
     if !conn_done {
         conn_done = conn_fut.as_mut().poll(&mut cx).is_ready();
@@ -2396,15 +2382,15 @@ pub fn run_h2_extended_connect_sequence(scenario: &FuzzH2ConnectScenario) {
     });
     if let Some(proto) = selected_protocol {
         req.extensions_mut()
-            .insert(hyper::ext::Protocol::from_static(proto));
+            .insert(crate::http2::Protocol::from_static(proto));
     }
 
     let mut send_fut = pin!(sender.send_request(req));
     let mut send_done = false;
-    let mut hyper_resp = None;
+    let mut opened_resp = None;
     if let Poll::Ready(res) = send_fut.as_mut().poll(&mut cx) {
         send_done = true;
-        hyper_resp = res.ok();
+        opened_resp = res.ok();
     }
     if !conn_done {
         conn_done = conn_fut.as_mut().poll(&mut cx).is_ready();
@@ -2452,23 +2438,19 @@ pub fn run_h2_extended_connect_sequence(scenario: &FuzzH2ConnectScenario) {
             conn_done = true;
         }
         if !send_done && let Poll::Ready(res) = send_fut.as_mut().poll(&mut cx) {
-            hyper_resp = res.ok();
+            opened_resp = res.ok();
             break;
         }
         if conn_done && send_done {
             break;
         }
     }
-    let Some(hyper_resp) = hyper_resp else {
+    let Some(opened_resp) = opened_resp else {
         clear_send_tasks();
         obs.check_interest_gating();
         return;
     };
-    let Some(on_upg) = hyper_resp
-        .extensions()
-        .get::<hyper::upgrade::OnUpgrade>()
-        .cloned()
-    else {
+    let Some(upgrade_io) = opened_resp.upgrade else {
         clear_send_tasks();
         obs.check_interest_gating();
         return;
@@ -2479,7 +2461,7 @@ pub fn run_h2_extended_connect_sequence(scenario: &FuzzH2ConnectScenario) {
     assert_eq!(active.load(Ordering::Acquire), 1);
 
     let pending = PendingUpgrade::H2 {
-        upgrade: on_upg,
+        io: upgrade_io,
         permit: Some(permit),
     };
     if scenario.drop_unclaimed {
@@ -2766,7 +2748,7 @@ pub fn run_observation_sequence(scenario: &FuzzObservationScenario) {
     if let Ok(mut req) = req_builder.body(()) {
         if scenario.request_protocol.is_some() {
             req.extensions_mut()
-                .insert(hyper::ext::Protocol::from_static("websocket"));
+                .insert(crate::http2::Protocol::from_static("websocket"));
         }
         let handle = RequestObservationHandle::new(
             &obs,

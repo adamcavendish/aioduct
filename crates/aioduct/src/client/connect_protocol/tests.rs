@@ -24,18 +24,17 @@ fn alpn_protocols_for_hint_maps_all_variants() {
 }
 
 #[test]
-fn configure_h2_builder_applies_optional_config() {
-    #[derive(Clone, Debug)]
-    struct TestExec;
+fn local_settings_from_config_applies_optional_http2_config() {
+    let default_settings = crate::h2_proto::settings::LocalSettings::from_config(None);
+    let configured = crate::Http2Config::new().max_concurrent_reset_streams(7);
+    let configured_settings =
+        crate::h2_proto::settings::LocalSettings::from_config(Some(&configured));
 
-    let default_builder = configure_h2_builder(TestExec, None);
-    let configured = Http2Config::new().max_concurrent_reset_streams(7);
-    let configured_builder = configure_h2_builder(TestExec, Some(&configured));
-
-    let default_dbg = format!("{default_builder:?}");
-    let configured_dbg = format!("{configured_builder:?}");
-    assert_ne!(default_dbg, configured_dbg);
-    assert!(configured_dbg.contains("7"), "{configured_dbg}");
+    assert_ne!(
+        default_settings.max_concurrent_reset_streams,
+        configured_settings.max_concurrent_reset_streams
+    );
+    assert_eq!(configured_settings.max_concurrent_reset_streams, 7);
 }
 
 #[cfg(not(feature = "rustls"))]

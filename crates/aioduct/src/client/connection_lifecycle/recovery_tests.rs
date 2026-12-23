@@ -172,12 +172,11 @@ async fn pooled_h2_rejection_recovers_exact_unsent_request() {
             .await;
     });
 
-    let (sender, connection) = hyper::client::conn::http2::handshake(
-        poll_executor::<TokioRuntime>(),
-        TokioIo::new(client_io),
-    )
-    .await
-    .expect("h2 handshake");
+    let (sender, connection) = crate::h2_transport::handshake::<
+        TokioRuntime,
+        _,
+        crate::pool::H2Body<BoxBodySend>,
+    >(TokioIo::new(client_io), None);
     drop(connection);
 
     let uri = "https://example.com/upload";
@@ -197,12 +196,11 @@ async fn remote_h2_goaway_alone_cannot_authorize_post_replay() {
         let _ = conn.accept().await;
         drop(reply);
     });
-    let (sender, connection) = hyper::client::conn::http2::handshake(
-        poll_executor::<TokioRuntime>(),
-        TokioIo::new(client_io),
-    )
-    .await
-    .unwrap();
+    let (sender, connection) = crate::h2_transport::handshake::<
+        TokioRuntime,
+        _,
+        crate::pool::H2Body<BoxBodySend>,
+    >(TokioIo::new(client_io), None);
     let driver = tokio::spawn(connection);
     let mut conn = PooledConnection::new_h2(sender);
     let uri: http::Uri = "https://example.test/upload".parse().unwrap();
@@ -211,11 +209,10 @@ async fn remote_h2_goaway_alone_cannot_authorize_post_replay() {
         .unwrap();
     let result =
         Core::try_send_on_pooled_connection::<crate::mode::SendMode>(&mut conn, request, uri).await;
-    assert!(
-        matches!(result, Err(PooledSendOutcome::Failed(_))),
-        "the peer accepted the POST"
-    );
-    let error = AioductError::from(driver.await.unwrap().expect_err("remote GOAWAY"));
+    let Err(PooledSendOutcome::Failed(error)) = result else {
+        panic!("the peer accepted the POST");
+    };
+    driver.await.unwrap();
     assert!(
         error
             .http_protocol()
@@ -468,12 +465,11 @@ async fn exact_h2_return_from_a_second_sender_is_terminal() {
     let mut connections = Vec::new();
     for _ in 0..2 {
         let (io, peer) = tokio::io::duplex(65536);
-        let (sender, driver) = hyper::client::conn::http2::handshake(
-            poll_executor::<TokioRuntime>(),
-            TokioIo::new(io),
-        )
-        .await
-        .unwrap();
+        let (sender, driver) = crate::h2_transport::handshake::<
+            TokioRuntime,
+            _,
+            crate::pool::H2Body<BoxBodySend>,
+        >(TokioIo::new(io), None);
         connections.push(PooledConnection::new_h2(sender));
         drivers.push((driver, peer));
     }
@@ -501,7 +497,7 @@ async fn exact_h2_return_from_a_second_sender_is_terminal() {
     assert!(
         matches!(
             error.http_protocol(),
-            Some(crate::HttpProtocolError::Canceled { .. })
+            Some(crate::HttpProtocolError::ConnectionClosed { .. })
         ),
         "{error:?}"
     );

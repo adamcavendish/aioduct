@@ -18,39 +18,6 @@ fn poll_once<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
 }
 
 #[test]
-fn h2_helpers_get_one_terminal_poll_only_on_natural_socket_close() {
-    for (helper, natural, ready, expected_polls) in [
-        (true, true, true, 1),
-        (true, true, false, 1),
-        (true, false, true, 0),
-        (false, true, true, 0),
-    ] {
-        let group = TaskGroup::default();
-        let polls = std::cell::Cell::new(0);
-        let mut task = group
-            .track(std::future::poll_fn(|_| {
-                polls.set(polls.get() + 1);
-                if ready {
-                    Poll::Ready(())
-                } else {
-                    Poll::Pending
-                }
-            }))
-            .unwrap();
-        task.h2_helper = helper;
-        let mut task = std::pin::pin!(task);
-        if natural {
-            group.h2_socket_ended();
-        } else {
-            group.retire();
-        }
-        assert!(poll_once(task.as_mut()).is_ready());
-        assert_eq!(polls.get(), expected_polls);
-        assert!(poll_once(Box::pin(group.drained()).as_mut()).is_ready());
-    }
-}
-
-#[test]
 fn cancellation_waits_for_the_future_destructor() {
     struct DelayedDrop {
         entered: std::sync::mpsc::Sender<()>,

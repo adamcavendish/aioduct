@@ -74,6 +74,9 @@ pub mod error;
 /// Forwarded header builder and parser (RFC 7239).
 pub mod forwarded;
 mod h2_h3_field_policy;
+mod h2_proto;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod h2_transport;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod h2c_probe;
 /// HSTS (HTTP Strict Transport Security) store.
@@ -389,8 +392,7 @@ pub use tls::TlsVersion;
 pub use tls::{Certificate, Identity};
 
 pub use http::{HeaderMap, Method, StatusCode, Uri, Version};
-#[cfg(not(target_arch = "wasm32"))]
-pub use hyper::ext::Protocol;
+pub use http2::Protocol;
 
 #[cfg(all(feature = "__bench", feature = "tokio", not(target_arch = "wasm32")))]
 #[doc(hidden)]

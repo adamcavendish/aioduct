@@ -1,7 +1,64 @@
+use std::borrow::Cow;
+use std::fmt;
 use std::time::Duration;
 
-#[cfg(not(target_arch = "wasm32"))]
-mod timer;
+/// Value for the HTTP/2 Extended CONNECT `:protocol` pseudo-header (RFC 8441).
+///
+/// Insert into a `CONNECT` request's [`http::Extensions`] to initiate an
+/// Extended CONNECT stream (for example, `Protocol::from_static("websocket")`).
+///
+/// When forwarding requests from a `hyper` HTTP/2 server, bridge
+/// `hyper::ext::Protocol` by converting via `Protocol::from(proto.as_str())`.
+#[derive(Clone, Eq, Hash, PartialEq)]
+pub struct Protocol(Cow<'static, str>);
+
+impl Protocol {
+    /// Create a [`Protocol`] from a static string slice without allocating.
+    pub const fn from_static(value: &'static str) -> Self {
+        Self(Cow::Borrowed(value))
+    }
+
+    /// Return the protocol token as a string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<&str> for Protocol {
+    fn from(value: &str) -> Self {
+        Self(Cow::Owned(value.to_owned()))
+    }
+}
+
+impl From<String> for Protocol {
+    fn from(value: String) -> Self {
+        Self(Cow::Owned(value))
+    }
+}
+
+impl AsRef<[u8]> for Protocol {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+}
+
+impl AsRef<str> for Protocol {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Protocol {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&*self.0, f)
+    }
+}
+
+impl fmt::Display for Protocol {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&*self.0, f)
+    }
+}
 
 /// Configuration for HTTP/2 connections.
 ///
@@ -33,7 +90,7 @@ impl Http2Config {
     pub(crate) const DEFAULT_MAX_FRAME_SIZE: usize = Self::MIN_MAX_FRAME_SIZE as usize;
     pub(crate) const MAX_FLOW_CONTROL_WINDOW: u32 = 0x7fff_ffff;
 
-    /// Create a new HTTP/2 config with all fields set to `None` (use hyper defaults).
+    /// Create a new HTTP/2 config with all fields set to `None` (use protocol defaults).
     pub fn new() -> Self {
         Self {
             initial_stream_window_size: None,
@@ -131,7 +188,7 @@ impl Http2Config {
         self
     }
 
-    /// Set the timeout for HTTP/2 PING acknowledgements (default: 20s in hyper).
+    /// Set the timeout for HTTP/2 PING acknowledgements (default: 20s).
     pub fn keep_alive_timeout(mut self, timeout: Duration) -> Self {
         self.keep_alive_timeout = Some(timeout);
         self
@@ -160,45 +217,36 @@ impl Http2Config {
         self.max_concurrent_reset_streams = Some(max);
         self
     }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn apply<E: Clone>(&self, builder: &mut hyper::client::conn::http2::Builder<E>) {
-        if let Some(v) = self.initial_stream_window_size {
-            builder.initial_stream_window_size(v);
-        }
-        if let Some(v) = self.initial_connection_window_size {
-            builder.initial_connection_window_size(v);
-        }
-        if let Some(v) = self.max_frame_size {
-            builder.max_frame_size(v);
-        }
-        if let Some(v) = self.adaptive_window {
-            builder.adaptive_window(v);
-        }
-        if let Some(v) = self.keep_alive_interval {
-            builder.timer(timer::KeepAliveTimer).keep_alive_interval(v);
-        }
-        if let Some(v) = self.keep_alive_timeout {
-            builder.keep_alive_timeout(v);
-        }
-        if let Some(v) = self.keep_alive_while_idle {
-            builder.keep_alive_while_idle(v);
-        }
-        if let Some(v) = self.max_header_list_size {
-            builder.max_header_list_size(v);
-        }
-        if let Some(v) = self.max_send_buf_size {
-            builder.max_send_buf_size(v);
-        }
-        if let Some(v) = self.max_concurrent_reset_streams {
-            builder.max_concurrent_reset_streams(v);
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::*;
+
+    #[test]
+    fn protocol_constructors_traits_and_equality() {
+        let static_proto = Protocol::from_static("websocket");
+        let borrowed_proto = Protocol::from("websocket");
+        let owned_proto = Protocol::from("websocket".to_owned());
+
+        assert_eq!(static_proto, borrowed_proto);
+        assert_eq!(static_proto, owned_proto);
+        assert_eq!(static_proto.as_str(), "websocket");
+        assert_eq!(<Protocol as AsRef<str>>::as_ref(&static_proto), "websocket");
+        assert_eq!(
+            <Protocol as AsRef<[u8]>>::as_ref(&static_proto),
+            b"websocket"
+        );
+        assert_eq!(format!("{static_proto}"), "websocket");
+        assert_eq!(format!("{static_proto:?}"), "\"websocket\"");
+
+        let mut set = HashSet::new();
+        set.insert(static_proto.clone());
+        assert!(set.contains(&owned_proto));
+        assert!(!set.contains(&Protocol::from_static("webtransport")));
+    }
 
     #[test]
     fn default_all_none() {
@@ -239,20 +287,6 @@ mod tests {
         assert_eq!(config.max_header_list_size, Some(8192));
         assert_eq!(config.max_send_buf_size, Some(131072));
         assert_eq!(config.max_concurrent_reset_streams, Some(100));
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn apply_sets_hyper_max_concurrent_reset_streams() {
-        #[derive(Clone, Debug)]
-        struct TestExec;
-
-        let config = Http2Config::new().max_concurrent_reset_streams(7);
-        let mut builder = hyper::client::conn::http2::Builder::new(TestExec);
-        config.apply(&mut builder);
-
-        let dbg = format!("{builder:?}");
-        assert!(dbg.contains("max_concurrent_reset_streams: Some(7)"));
     }
 
     #[test]

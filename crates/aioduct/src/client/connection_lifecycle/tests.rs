@@ -198,15 +198,11 @@ async fn connection_protocol_returns_h2_for_h2_connection() {
     });
 
     let io = TokioIo::new(client_io);
-    let (sender, conn) = hyper::client::conn::http2::handshake(
-        crate::runtime::executor::poll_executor::<TokioRuntime>(),
-        io,
-    )
-    .await
-    .expect("h2 handshake");
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
+    let (sender, conn) =
+        crate::h2_transport::handshake::<TokioRuntime, _, crate::pool::H2Body<BoxBodySend>>(
+            io, None,
+        );
+    tokio::spawn(conn);
 
     let pooled: PooledConnection<BoxBodySend> = PooledConnection::new_h2(sender);
     assert_eq!(pooled.version(), http::Version::HTTP_2,);
@@ -242,15 +238,11 @@ async fn checkin_connection_multiplex_clone_skips_pool() {
     });
 
     let io = TokioIo::new(client_io);
-    let (sender, conn) = hyper::client::conn::http2::handshake(
-        crate::runtime::executor::poll_executor::<TokioRuntime>(),
-        io,
-    )
-    .await
-    .expect("h2 handshake");
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
+    let (sender, conn) =
+        crate::h2_transport::handshake::<TokioRuntime, _, crate::pool::H2Body<BoxBodySend>>(
+            io, None,
+        );
+    tokio::spawn(conn);
 
     let mut pooled = PooledConnection::new_h2(sender);
     pooled.remote_addr = Some(std::net::SocketAddr::from(([127, 0, 0, 1], 443)));
@@ -658,7 +650,7 @@ fn h1_connect_target_uses_authority_form_with_required_port_and_rejects_extended
         .unwrap();
     extended
         .extensions_mut()
-        .insert(hyper::ext::Protocol::from_static("websocket"));
+        .insert(crate::http2::Protocol::from_static("websocket"));
     assert!(matches!(
         prepare_h1_request_target(&mut extended, &full_uri),
         Err(AioductError::Unsupported(_))
@@ -735,7 +727,7 @@ fn h2_extended_connect_retains_scheme_and_path_and_validates_protocol() {
         .unwrap();
     valid
         .extensions_mut()
-        .insert(hyper::ext::Protocol::from_static("websocket"));
+        .insert(crate::http2::Protocol::from_static("websocket"));
     prepare_h2_or_h3_request_target(&mut valid, &full_uri, http::Version::HTTP_2).unwrap();
     assert_eq!(valid.uri().scheme_str(), Some("https"));
     assert_eq!(valid.uri().authority().unwrap().as_str(), "example.com");
@@ -750,7 +742,7 @@ fn h2_extended_connect_retains_scheme_and_path_and_validates_protocol() {
         .unwrap();
     missing_scheme_and_path
         .extensions_mut()
-        .insert(hyper::ext::Protocol::from_static("websocket"));
+        .insert(crate::http2::Protocol::from_static("websocket"));
     assert!(matches!(
         prepare_h2_or_h3_request_target(
             &mut missing_scheme_and_path,
@@ -769,7 +761,7 @@ fn h2_extended_connect_retains_scheme_and_path_and_validates_protocol() {
         .unwrap();
     missing_path
         .extensions_mut()
-        .insert(hyper::ext::Protocol::from_static("websocket"));
+        .insert(crate::http2::Protocol::from_static("websocket"));
     assert!(matches!(
         prepare_h2_or_h3_request_target(&mut missing_path, &empty_path, http::Version::HTTP_2),
         Err(AioductError::InvalidUrl(_))
@@ -784,7 +776,7 @@ fn h2_extended_connect_retains_scheme_and_path_and_validates_protocol() {
             .unwrap();
         bad_proto
             .extensions_mut()
-            .insert(hyper::ext::Protocol::from_static(invalid_protocol));
+            .insert(crate::http2::Protocol::from_static(invalid_protocol));
         assert!(matches!(
             prepare_h2_or_h3_request_target(&mut bad_proto, &full_uri, http::Version::HTTP_2),
             Err(AioductError::InvalidHeader(_))
@@ -799,7 +791,7 @@ fn h2_extended_connect_retains_scheme_and_path_and_validates_protocol() {
         .unwrap();
     h3_req
         .extensions_mut()
-        .insert(hyper::ext::Protocol::from_static("websocket"));
+        .insert(crate::http2::Protocol::from_static("websocket"));
     assert!(matches!(
         prepare_h2_or_h3_request_target(&mut h3_req, &full_uri, http::Version::HTTP_3),
         Err(AioductError::Unsupported(_))
@@ -808,7 +800,6 @@ fn h2_extended_connect_retains_scheme_and_path_and_validates_protocol() {
 
 mod observer_helpers {
     use std::any::Any;
-    use std::future::Future;
     use std::io;
     use std::pin::Pin;
     use std::sync::{Arc, Mutex};
@@ -861,13 +852,6 @@ mod observer_helpers {
         }
     }
 
-    #[derive(Clone, Copy)]
-    struct NoopExecutor;
-
-    impl<F: Future + 'static> hyper::rt::Executor<F> for NoopExecutor {
-        fn execute(&self, _fut: F) {}
-    }
-
     fn sync_h1_conn() -> (PooledConnection<BoxBodySend>, Box<dyn Any>) {
         let (sender, driver) = hyper::client::conn::http1::handshake::<_, BoxBodySend>(NullIo)
             .now_or_never()
@@ -877,13 +861,12 @@ mod observer_helpers {
     }
 
     fn sync_h2_conn() -> (PooledConnection<BoxBodySend>, Box<dyn Any>) {
-        let (sender, driver) = hyper::client::conn::http2::handshake::<_, _, H2Body<BoxBodySend>>(
-            NoopExecutor,
-            NullIo,
-        )
-        .now_or_never()
-        .expect("http2 handshake resolves immediately")
-        .expect("http2 handshake succeeds");
+        let (sender, driver) =
+            crate::h2_transport::handshake_with_clock::<
+                crate::h2_transport::WallH2Clock,
+                _,
+                H2Body<BoxBodySend>,
+            >(NullIo, crate::h2_proto::settings::LocalSettings::default());
         (PooledConnection::new_h2(sender), Box::new(driver))
     }
 

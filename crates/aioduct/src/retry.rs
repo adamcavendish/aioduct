@@ -1457,11 +1457,13 @@ mod tests {
             AioductError::HttpProtocol(HttpProtocolError::Http2GoAway {
                 initiator: Http2Initiator::Remote,
                 reason_code: Some(0),
+                last_stream_id: Some(1),
                 message: "goaway".to_owned(),
             }),
             AioductError::HttpProtocol(HttpProtocolError::Http2GoAway {
                 initiator: Http2Initiator::Library,
                 reason_code: Some(0),
+                last_stream_id: None,
                 message: "library goaway".to_owned(),
             }),
             AioductError::HttpProtocol(HttpProtocolError::Http3GoAway {
@@ -1560,6 +1562,7 @@ mod tests {
             AioductError::HttpProtocol(HttpProtocolError::Http2GoAway {
                 initiator: Http2Initiator::User,
                 reason_code: Some(0),
+                last_stream_id: None,
                 message: "user goaway".to_owned(),
             }),
             AioductError::HttpProtocol(HttpProtocolError::Http2Protocol {

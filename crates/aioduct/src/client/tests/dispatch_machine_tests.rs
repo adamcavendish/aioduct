@@ -137,16 +137,6 @@ impl hyper::rt::Write for NullIo {
     }
 }
 
-#[derive(Clone, Copy)]
-struct NoopExecutor;
-
-impl<F> hyper::rt::Executor<F> for NoopExecutor
-where
-    F: Future + 'static,
-{
-    fn execute(&self, _fut: F) {}
-}
-
 struct SyncTestRuntime;
 
 impl RuntimeCompletion for SyncTestRuntime {
@@ -196,21 +186,16 @@ fn sync_h1_conn() -> (PooledConnection<BoxBodySend>, Box<dyn Any>) {
     (PooledConnection::new_h1(sender), Box::new(driver))
 }
 
-fn sync_h2_conn() -> (
-    PooledConnection<BoxBodySend>,
-    crate::runtime::task_group::H2DriverGuard,
-    Box<dyn Any>,
-) {
-    let (sender, driver) =
-        hyper::client::conn::http2::handshake::<_, _, H2Body<BoxBodySend>>(NoopExecutor, NullIo)
-            .now_or_never()
-            .expect("http2 handshake resolves immediately")
-            .expect("http2 handshake succeeds");
+fn sync_h2_conn() -> (PooledConnection<BoxBodySend>, Box<dyn Any>) {
+    let (sender, driver) = crate::h2_transport::handshake_with_clock::<
+        crate::h2_transport::WallH2Clock,
+        _,
+        H2Body<BoxBodySend>,
+    >(NullIo, crate::h2_proto::settings::LocalSettings::default());
     let group = TaskGroup::default();
-    let exit = group.register_h2_driver();
     let mut conn = PooledConnection::new_h2(sender);
     conn.task_group = Some(group);
-    (conn, exit, Box::new(driver))
+    (conn, Box::new(driver))
 }
 
 fn expired_first_byte() -> FirstByte {
@@ -237,7 +222,7 @@ fn make_closed_h2_error(conn: &mut PooledConnection<BoxBodySend>) -> AioductErro
             .now_or_never()
             .expect("closed H2 sender fails immediately")
             .err()
-            .map(AioductError::from)
+            .map(crate::h2_transport::H2SendOutcome::into_error)
             .expect("closed H2 sender must return error"),
         _ => panic!("expected H2 connection"),
     }
@@ -1267,7 +1252,7 @@ fn dispatch_helpers_cover_finalize_and_fresh_replay_head() {
     let remote = addr("192.0.2.50:443");
     let existing = addr("192.0.2.51:443");
     let (mut h1_conn, _h1_driver) = sync_h1_conn();
-    let (h2_conn, _h2_exit, _h2_driver) = sync_h2_conn();
+    let (h2_conn, _h2_driver) = sync_h2_conn();
 
     // finalize_direct_connection fills unset remote_addr, preserves existing, and attaches candidate.
     let key = test_pool_key("https://example.com/resource", ProtocolHint::Auto);
@@ -1477,7 +1462,7 @@ fn classify_pooled_send_result_covers_responses_coalesced_421_recovered_and_stal
     assert_eq!(budget.reason(), None);
 
     // 4. PooledSendOutcome::Recovered on H2 returns Retry on first claim, then fails once exhausted.
-    let (mut h2_conn, _h2_exit, _h2_driver) = sync_h2_conn();
+    let (mut h2_conn, _h2_driver) = sync_h2_conn();
     let mut h2_budget = StaleReplayBudget::default();
     let retries_before = core.pool.snapshot().stale_reuse_retries;
     let decision = classify_pooled_send_result::<_, SendMode>(
@@ -1576,8 +1561,15 @@ fn classify_pooled_send_result_covers_responses_coalesced_421_recovered_and_stal
 
     // 7. Stale H2 failure on non-idempotent POST is denied and retires the shared H2 transport.
     let post_key = test_pool_key("https://example.com/resource", ProtocolHint::Http2);
-    let (h2_goaway_conn, exit, h2_driver) = sync_h2_conn();
-    exit.finish(true);
+    let (h2_goaway_conn, h2_driver) = sync_h2_conn();
+    if let crate::pool::HttpConnection::H2(sender) = &h2_goaway_conn.conn {
+        sender
+            .control()
+            .mark_goaway(crate::h2_transport::state::RemoteGoAwayInfo {
+                last_stream_id: 1,
+                error_code: 0,
+            });
+    }
     let (mut h2_goaway_conn, _notify_post) = core.share_multiplex(&post_key, h2_goaway_conn, true);
     drop(h2_driver);
     let goaway_err = make_closed_h2_error(&mut h2_goaway_conn);
@@ -1679,8 +1671,15 @@ fn classify_fresh_send_result_covers_probe_confirmation_goaway_and_fatal_h2_evic
 
     // 3. Fresh H2 GOAWAY retires multiplex transport and recovers GET via AmbiguousTransportFailure.
     let key = test_pool_key("https://fresh.example/", ProtocolHint::Http2);
-    let (h2_goaway, exit, h2_driver) = sync_h2_conn();
-    exit.finish(true);
+    let (h2_goaway, h2_driver) = sync_h2_conn();
+    if let crate::pool::HttpConnection::H2(sender) = &h2_goaway.conn {
+        sender
+            .control()
+            .mark_goaway(crate::h2_transport::state::RemoteGoAwayInfo {
+                last_stream_id: 1,
+                error_code: 0,
+            });
+    }
     let (mut h2_goaway, _notify) = core.share_multiplex(&key, h2_goaway, true);
     drop(h2_driver);
     let goaway_err = make_closed_h2_error(&mut h2_goaway);
@@ -1720,7 +1719,7 @@ fn classify_fresh_send_result_covers_probe_confirmation_goaway_and_fatal_h2_evic
 
     // 4. Fresh H2 non-GOAWAY fatal send error also retires shared H2 transport from pool.
     let key_fatal = test_pool_key("https://fatal.example/", ProtocolHint::Http2);
-    let (h2_fatal, _fatal_exit, h2_driver_fatal) = sync_h2_conn();
+    let (h2_fatal, h2_driver_fatal) = sync_h2_conn();
     let (mut h2_fatal, _notify_fatal) = core.share_multiplex(&key_fatal, h2_fatal, true);
     drop(h2_driver_fatal);
     let fatal_err = make_closed_h2_error(&mut h2_fatal);
@@ -1757,17 +1756,13 @@ async fn classify_pooled_and_fresh_h2_refused_stream_recovers_without_retiring_c
         }
     });
 
-    let (sender, driver) = hyper::client::conn::http2::handshake::<_, _, H2Body<BoxBodySend>>(
-        crate::runtime::executor::poll_executor::<crate::runtime::tokio_rt::TokioRuntime>(),
-        crate::runtime::tokio_rt::TokioIo::new(client_io),
-    )
-    .await
-    .unwrap();
-    let driver_task = tokio::spawn(async move {
-        let _ = driver.await;
-    });
+    let (sender, driver) = crate::h2_transport::handshake::<
+        crate::runtime::tokio_rt::TokioRuntime,
+        _,
+        H2Body<BoxBodySend>,
+    >(crate::runtime::tokio_rt::TokioIo::new(client_io), None);
+    let driver_task = tokio::spawn(driver);
     let group = TaskGroup::default();
-    let _driver_exit = group.register_h2_driver();
     let mut pooled_h2 = PooledConnection::new_h2(sender);
     pooled_h2.task_group = Some(group);
     let (mut shared_conn, _notify) = core.share_multiplex(&key, pooled_h2, true);
@@ -1781,7 +1776,7 @@ async fn classify_pooled_and_fresh_h2_refused_stream_recovers_without_retiring_c
             )
             .await
             .err()
-            .map(AioductError::from)
+            .map(crate::h2_transport::H2SendOutcome::into_error)
             .expect("server must reset stream with REFUSED_STREAM"),
         _ => panic!("expected H2"),
     };
@@ -1838,7 +1833,7 @@ async fn classify_pooled_and_fresh_h2_refused_stream_recovers_without_retiring_c
             )
             .await
             .err()
-            .map(AioductError::from)
+            .map(crate::h2_transport::H2SendOutcome::into_error)
             .expect("server must reset second stream with REFUSED_STREAM"),
         _ => panic!("expected H2"),
     };

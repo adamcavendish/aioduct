@@ -61,14 +61,9 @@ async fn hyper_h2_multipart_upload_resumes_after_tls_backpressure() {
         .await
     });
 
-    let (mut sender, connection) = hyper::client::conn::http2::handshake(
-        crate::runtime::executor::poll_executor::<TokioRuntime>(),
-        client_tls,
-    )
-    .await
-    .unwrap();
+    let (sender, connection) =
+        crate::h2_transport::handshake::<TokioRuntime, _, Full<Bytes>>(client_tls, None);
     let connection_task = tokio::spawn(connection);
-    sender.ready().await.unwrap();
 
     control.set_write_budget(Some(1));
     let release_control = control.clone();
@@ -92,13 +87,13 @@ async fn hyper_h2_multipart_upload_resumes_after_tls_backpressure() {
         .header(http::header::CONTENT_LENGTH, multipart.len())
         .body(Full::new(Bytes::from(multipart)))
         .unwrap();
-    let response = tokio::time::timeout(Duration::from_secs(5), sender.send_request(request))
+    let opened = tokio::time::timeout(Duration::from_secs(5), sender.send_request(request))
         .await
         .expect("HTTP/2 request should not hang")
         .expect("HTTP/2 request should survive TLS backpressure");
-    assert_eq!(response.status(), http::StatusCode::OK);
+    assert_eq!(opened.response.status(), http::StatusCode::OK);
     assert_eq!(
-        response.into_body().collect().await.unwrap().to_bytes(),
+        opened.body.collect().await.unwrap().to_bytes(),
         Bytes::from_static(b"upload ok")
     );
 
@@ -107,8 +102,7 @@ async fn hyper_h2_multipart_upload_resumes_after_tls_backpressure() {
     tokio::time::timeout(Duration::from_secs(2), connection_task)
         .await
         .expect("HTTP/2 client connection should finish")
-        .expect("HTTP/2 client connection task should not panic")
-        .expect("HTTP/2 client connection should close cleanly");
+        .expect("HTTP/2 client connection task should not panic");
     let server_result = tokio::time::timeout(Duration::from_secs(2), server_task)
         .await
         .expect("HTTP/2 server connection should finish")

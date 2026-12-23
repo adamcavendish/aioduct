@@ -1422,8 +1422,6 @@ mod tests {
         type UdpSocket = ScriptedUdpSocket;
         type Sleep = ScriptedSleep;
         type TcpStream = super::super::transport::AsyncIoTcpStream;
-        #[cfg(feature = "doh")]
-        type H2Exec = super::super::transport::SendInlineExecutor;
 
         fn now() -> Instant {
             FakeRuntime::now()
@@ -2266,8 +2264,6 @@ mod tests {
             type UdpSocket = MockUdpSocket;
             type Sleep = FakeSleep;
             type TcpStream = super::super::transport::AsyncIoTcpStream;
-            #[cfg(feature = "doh")]
-            type H2Exec = super::super::transport::SendInlineExecutor;
 
             fn now() -> Instant {
                 FakeRuntime::now()
@@ -2944,8 +2940,6 @@ pub(crate) mod fuzz_harness {
         type UdpSocket = SimUdpSocketHandle;
         type Sleep = SimSleep;
         type TcpStream = SimNoopStream;
-        #[cfg(feature = "doh")]
-        type H2Exec = crate::dns::driver::transport::SendInlineExecutor;
 
         fn now() -> Instant {
             sim_now()

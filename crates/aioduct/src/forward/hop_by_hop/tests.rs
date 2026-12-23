@@ -864,6 +864,12 @@ fn every_downstream_protocol_rejects_payload_frames_for_bodyless_responses() {
                 Some("7"),
             ),
             (http::Method::CONNECT, http::StatusCode::OK, None, None),
+            (
+                http::Method::CONNECT,
+                http::StatusCode::NO_CONTENT,
+                None,
+                None,
+            ),
         ] {
             let policy = ResponseHeaderPolicy::new(protocol, method.clone(), true, None);
             let mut headers = HeaderMap::new();
@@ -872,15 +878,17 @@ fn every_downstream_protocol_rejects_payload_frames_for_bodyless_responses() {
             }
             let mut body_policy = policy.sanitize(status, &mut headers, None).unwrap();
             assert!(!body_policy.allows_body());
+            let is_connect_tunnel = method == http::Method::CONNECT && status.is_success();
             assert_eq!(
                 body_policy.eager_validate_before_handoff(),
                 method == http::Method::HEAD
-                    || matches!(
-                        status,
-                        http::StatusCode::NO_CONTENT
-                            | http::StatusCode::RESET_CONTENT
-                            | http::StatusCode::NOT_MODIFIED
-                    ),
+                    || (!is_connect_tunnel
+                        && matches!(
+                            status,
+                            http::StatusCode::NO_CONTENT
+                                | http::StatusCode::RESET_CONTENT
+                                | http::StatusCode::NOT_MODIFIED
+                        )),
                 "unexpected eager validation policy for {protocol:?} {method} {status}"
             );
             assert_eq!(

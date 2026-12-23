@@ -48,12 +48,11 @@ mod contract {
     macro_rules! runtime_cases {
         (
             $name:ident, $runtime:ident, $body:ident,
-            $scheduler:ident, $spawn:ident, $executor:ident
+            $scheduler:ident, $spawn:ident
         ) => {
             mod $name {
                 mod core {
                     use super::super::super::*;
-                    use crate::runtime::executor::$executor;
                     use crate::runtime::task_group::TaskGroup;
                     use crate::runtime::{$runtime as R, $scheduler};
 
@@ -76,13 +75,12 @@ mod contract {
                                 let _ = peer.accept().await;
                             }
                         });
-                        let (sender, driver) = hyper::client::conn::http2::handshake(
-                            $executor::<R>(),
-                            TokioIo::new(client),
-                        )
-                        .await
-                        .unwrap();
-                        let task = group.track(async move { let _ = driver.await; }).unwrap();
+                        let (sender, driver) = crate::h2_transport::handshake::<
+                            R,
+                            _,
+                            crate::pool::H2Body<$body>,
+                        >(TokioIo::new(client), None);
+                        let task = group.track(driver).unwrap();
                         R::$spawn(task);
                         let mut conn = Connection::new_h2(sender);
                         conn.task_group = Some(group);
@@ -326,30 +324,15 @@ mod contract {
     }
 
     #[cfg(feature = "tokio")]
-    runtime_cases!(
-        tokio,
-        TokioRuntime,
-        BoxBodySend,
-        RuntimePoll,
-        spawn_send,
-        poll_executor
-    );
+    runtime_cases!(tokio, TokioRuntime, BoxBodySend, RuntimePoll, spawn_send);
     #[cfg(feature = "smol")]
-    runtime_cases!(
-        smol,
-        SmolRuntime,
-        BoxBodySend,
-        RuntimePoll,
-        spawn_send,
-        poll_executor
-    );
+    runtime_cases!(smol, SmolRuntime, BoxBodySend, RuntimePoll, spawn_send);
     #[cfg(feature = "compio")]
     runtime_cases!(
         compio,
         CompioRuntime,
         BoxBodyLocal,
         RuntimeLocal,
-        spawn_local,
-        completion_executor
+        spawn_local
     );
 }

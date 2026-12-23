@@ -533,6 +533,7 @@ fn classify_maps_http_protocol_and_proxy_errors() {
             AioductError::HttpProtocol(HttpProtocolError::Http2GoAway {
                 initiator: Http2Initiator::Remote,
                 reason_code: Some(0),
+                last_stream_id: Some(0),
                 message: "goaway".to_owned(),
             }),
             EndpointDiscoveryErrorKind::Transient,

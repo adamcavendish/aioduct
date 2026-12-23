@@ -19,17 +19,14 @@ pub(super) use super::doh_http::build_doh_request;
 #[cfg(not(test))]
 use super::doh_http::build_doh_request;
 use super::doh_http::{
-    ConnDriveState, DOH_HTTP1_MAX_BUF_BYTES, DOH_HTTP1_MAX_HEADER_BYTES,
-    DOH_HTTP2_MAX_SEND_BUF_BYTES, DOH_HTTP2_WINDOW_BYTES, DohHttpVersion,
-    collect_doh_response_body, drive_connection_step, map_hyper_error,
+    ConnDriveState, DOH_HTTP1_MAX_BUF_BYTES, DOH_HTTP1_MAX_HEADER_BYTES, DOH_HTTP2_WINDOW_BYTES,
+    DohHttpVersion, collect_doh_h2_response_body, collect_doh_response_body, doh_h2_local_settings,
+    drive_connection_step, drive_h2_inline_step, map_h2_aioduct_error, map_hyper_error,
 };
 #[cfg(test)]
-use super::doh_http::{
-    MAX_CONSECUTIVE_DOH_BODY_FRAMES, MAX_INLINE_DRIVE_PASSES, classify_h2_http_kind,
-    find_h2_error_source, find_io_error_source,
-};
+use super::doh_http::{MAX_CONSECUTIVE_DOH_BODY_FRAMES, MAX_INLINE_DRIVE_PASSES};
 use super::tls::{DnsTlsConfig, connect_dns_tls, verify_doh_alpn};
-use super::transport::{DnsTransport, InlineH2Executor};
+use super::transport::DnsTransport;
 #[cfg(test)]
 use crate::dns::DnsHttpKind;
 use crate::dns::config::ValidatedDohEndpoint;
@@ -42,7 +39,6 @@ use crate::dns::doh_response::{
 };
 pub(super) use crate::dns::doh_response::{DohExchangeReply, MAX_DOH_RESPONSE_BYTES};
 use crate::dns::{DnsError, DnsWireKind};
-use crate::tls::TlsStream;
 
 /// Execute one RFC 8484 DNS-over-HTTPS exchange over transport `T` using a
 /// pre-validated [`ValidatedDohEndpoint`].
@@ -75,7 +71,7 @@ pub(super) async fn exchange_doh<T: DnsTransport>(
 
     match version {
         DohHttpVersion::Http1 => execute_doh_http1(tls_stream, request).await,
-        DohHttpVersion::Http2 => execute_doh_http2::<T>(tls_stream, request).await,
+        DohHttpVersion::Http2 => execute_doh_http2(tls_stream, request).await,
     }
 }
 
@@ -116,70 +112,42 @@ where
     .await
 }
 
-struct ClearH2ExecOnDrop<'a, S, E>
-where
-    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
-    E: InlineH2Executor<S>,
-{
-    exec: &'a E,
-    _stream: std::marker::PhantomData<fn() -> S>,
-}
-
-impl<S, E> Drop for ClearH2ExecOnDrop<'_, S, E>
-where
-    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
-    E: InlineH2Executor<S>,
-{
-    fn drop(&mut self) {
-        self.exec.clear();
-    }
-}
-
-async fn execute_doh_http2<T: DnsTransport>(
-    tls_stream: TlsStream<T::TcpStream>,
+async fn execute_doh_http2<S>(
+    tls_stream: S,
     request: http::Request<Full<Bytes>>,
-) -> Result<DohExchangeReply, DnsError> {
-    let exec = T::H2Exec::new();
-    let _clear_on_drop = ClearH2ExecOnDrop {
-        exec: &exec,
-        _stream: std::marker::PhantomData::<fn() -> TlsStream<T::TcpStream>>,
-    };
+) -> Result<DohExchangeReply, DnsError>
+where
+    S: hyper::rt::Read + hyper::rt::Write + Unpin,
+{
     //= references/rfc/rfc8484.txt#section-3
     //# A DoH client MUST NOT use a different URI simply because it was
     //# discovered outside of the client's configuration (such as through
     //# HTTP/2 server push) or because a server offers an unsolicited
     //# response that appears to be a valid answer to a DNS query.
-    // hyper's HTTP/2 client advertises SETTINGS_ENABLE_PUSH=0 and never accepts
-    // server-pushed streams.
-    let (mut sender, conn) = hyper::client::conn::http2::Builder::new(exec.clone())
-        .initial_stream_window_size(DOH_HTTP2_WINDOW_BYTES)
-        .initial_connection_window_size(DOH_HTTP2_WINDOW_BYTES)
-        .max_send_buf_size(DOH_HTTP2_MAX_SEND_BUF_BYTES)
-        .handshake::<_, Full<Bytes>>(tls_stream)
+    // Our in-house HTTP/2 client advertises SETTINGS_ENABLE_PUSH=0 and rejects
+    // any PUSH_PROMISE frame with PROTOCOL_ERROR.
+    let (sender, mut driver) = crate::h2_transport::handshake_with_clock::<
+        crate::h2_transport::WallH2Clock,
+        _,
+        Full<Bytes>,
+    >(tls_stream, doh_h2_local_settings(DOH_HTTP2_WINDOW_BYTES));
+    driver
+        .flush_initial_preface()
         .await
-        .map_err(map_hyper_error)?;
+        .map_err(map_h2_aioduct_error)?;
 
-    let mut conn = std::pin::pin!(conn);
+    let mut driver = std::pin::pin!(driver);
     let mut conn_state = ConnDriveState::default();
 
-    let response = drive_connection_step(
-        conn.as_mut(),
-        &mut conn_state,
-        |cx| exec.poll_tasks(cx),
-        || exec.is_empty(),
-        map_hyper_error,
-        async { sender.send_request(request).await.map_err(map_hyper_error) },
-    )
+    let opened = drive_h2_inline_step(driver.as_mut(), &mut conn_state, async {
+        sender
+            .send_request(request)
+            .await
+            .map_err(|outcome| map_h2_aioduct_error(outcome.into_error()))
+    })
     .await?;
 
-    collect_doh_response_body(
-        conn.as_mut(),
-        &mut conn_state,
-        |cx| exec.poll_tasks(cx),
-        || exec.is_empty(),
-        response,
-    )
-    .await
+    collect_doh_h2_response_body(driver.as_mut(), &mut conn_state, opened).await
 }
 
 #[cfg(test)]
@@ -1014,41 +982,29 @@ mod tests {
             (addr, handle)
         };
         let h2_err = smol::block_on(async {
-            let exec = <super::super::transport::SendInlineExecutor as InlineH2Executor<
-                super::super::transport::AsyncIoTcpStream,
-            >>::new();
-            let _clear = ClearH2ExecOnDrop {
-                exec: &exec,
-                _stream: std::marker::PhantomData::<
-                    fn() -> super::super::transport::AsyncIoTcpStream,
-                >,
-            };
             let h2_stream = TestAsyncIoTransport::tcp_connect(h2_reset_addr)
                 .await
                 .unwrap();
-            let (mut sender, conn) = hyper::client::conn::http2::Builder::new(exec.clone())
-                .handshake::<_, Full<Bytes>>(h2_stream)
+            let (sender, mut driver) =
+                crate::h2_transport::handshake_with_clock::<
+                    crate::h2_transport::WallH2Clock,
+                    _,
+                    Full<Bytes>,
+                >(h2_stream, doh_h2_local_settings(DOH_HTTP2_WINDOW_BYTES));
+            driver
+                .flush_initial_preface()
                 .await
+                .map_err(map_h2_aioduct_error)
                 .unwrap();
-            let mut conn = std::pin::pin!(conn);
+            let mut driver = std::pin::pin!(driver);
             let mut conn_state = ConnDriveState::default();
             let req = build_doh_request(&ep, DohHttpVersion::Http2, &query_wire).unwrap();
-            drive_connection_step(
-                conn.as_mut(),
-                &mut conn_state,
-                |cx| {
-                    <super::super::transport::SendInlineExecutor as InlineH2Executor<
-                        super::super::transport::AsyncIoTcpStream,
-                    >>::poll_tasks(&exec, cx)
-                },
-                || {
-                    <super::super::transport::SendInlineExecutor as InlineH2Executor<
-                        super::super::transport::AsyncIoTcpStream,
-                    >>::is_empty(&exec)
-                },
-                map_hyper_error,
-                async { sender.send_request(req).await.map_err(map_hyper_error) },
-            )
+            drive_h2_inline_step(driver.as_mut(), &mut conn_state, async {
+                sender
+                    .send_request(req)
+                    .await
+                    .map_err(|o| map_h2_aioduct_error(o.into_error()))
+            })
             .await
             .unwrap_err()
         });
@@ -1069,97 +1025,43 @@ mod tests {
     }
 
     #[test]
-    fn find_io_error_source_unwraps_h2_io_and_map_hyper_error_preserves_tls_and_io_causes() {
+    fn map_h2_and_hyper_errors_preserve_tls_io_and_protocol_causes() {
         use std::io;
         use std::pin::Pin;
         use std::task::{Context, Poll};
 
         use crate::dns::DnsTlsKind;
+        use crate::error::{AioductError, Http2Initiator, HttpProtocolError};
 
-        // 1. Real h2::Error wrapping io::Error has source() == None; find_io_error_source
-        //    must reach it via h2::Error::get_io().
-        struct FailingReadIo {
-            kind: io::ErrorKind,
-            msg: &'static str,
-        }
-        impl tokio::io::AsyncRead for FailingReadIo {
-            fn poll_read(
-                self: Pin<&mut Self>,
-                _cx: &mut Context<'_>,
-                _buf: &mut tokio::io::ReadBuf<'_>,
-            ) -> Poll<io::Result<()>> {
-                Poll::Ready(Err(io::Error::new(self.kind, self.msg)))
+        // 1. Remote REFUSED_STREAM maps to StreamReset(7); local/protocol H2 errors map to Protocol.
+        let refused_err = AioductError::HttpProtocol(HttpProtocolError::Http2Reset {
+            initiator: Http2Initiator::Remote,
+            reason_code: Some(HttpProtocolError::H2_REFUSED_STREAM),
+            message: "refused".to_owned(),
+        });
+        assert!(matches!(
+            map_h2_aioduct_error(refused_err),
+            DnsError::Http {
+                kind: DnsHttpKind::StreamReset {
+                    reason: Some(HttpProtocolError::H2_REFUSED_STREAM),
+                },
+                ..
             }
-        }
-        impl tokio::io::AsyncWrite for FailingReadIo {
-            fn poll_write(
-                self: Pin<&mut Self>,
-                _cx: &mut Context<'_>,
-                buf: &[u8],
-            ) -> Poll<io::Result<usize>> {
-                Poll::Ready(Ok(buf.len()))
-            }
-            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-                Poll::Ready(Ok(()))
-            }
-            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-                Poll::Ready(Ok(()))
-            }
-        }
-
-        for (kind, msg) in [
-            (io::ErrorKind::TimedOut, "h2 socket timed out"),
-            (io::ErrorKind::InvalidData, "peer TLS alert during H2 read"),
-        ] {
-            let h2_err = smol::block_on(async {
-                let (_client, conn) = h2::client::handshake(FailingReadIo { kind, msg })
-                    .await
-                    .expect("handshake yields connection");
-                conn.await.expect_err("failing read must fail H2 conn")
+        ));
+        for proto_code in [0x1u32, 0x2, 0x6] {
+            let err = AioductError::HttpProtocol(HttpProtocolError::Http2Protocol {
+                reason_code: Some(proto_code),
+                message: "protocol error".to_owned(),
             });
             assert!(
-                std::error::Error::source(&h2_err).is_none(),
-                "h2::Error::source() returns None; get_io() is required"
-            );
-            let found = find_io_error_source(&h2_err).expect("must unwrap h2::Error::get_io()");
-            assert_eq!(found.kind(), kind);
-            let boxed = Box::new(h2_err);
-            assert_eq!(
-                find_io_error_source(&boxed).map(io::Error::kind),
-                Some(kind),
-                "must unwrap Box<h2::Error>::get_io()"
-            );
-            let shared = std::sync::Arc::new(*boxed);
-            assert_eq!(
-                find_io_error_source(&shared).map(io::Error::kind),
-                Some(kind),
-                "must unwrap Arc<h2::Error>::get_io()"
-            );
-        }
-
-        // Bare h2::Error::from(Reason) (Kind::Reason): REFUSED_STREAM preserves
-        // StreamReset(7); protocol/frame-size/internal errors classify as Protocol.
-        let refused_err = h2::Error::from(h2::Reason::REFUSED_STREAM);
-        assert_eq!(
-            find_h2_error_source(&refused_err).and_then(h2::Error::reason),
-            Some(h2::Reason::REFUSED_STREAM)
-        );
-        assert_eq!(
-            classify_h2_http_kind(&refused_err),
-            Some(DnsHttpKind::StreamReset {
-                reason: Some(u32::from(h2::Reason::REFUSED_STREAM)),
-            })
-        );
-        for proto_reason in [
-            h2::Reason::PROTOCOL_ERROR,
-            h2::Reason::FRAME_SIZE_ERROR,
-            h2::Reason::INTERNAL_ERROR,
-        ] {
-            let err = h2::Error::from(proto_reason);
-            assert_eq!(
-                classify_h2_http_kind(&err),
-                Some(DnsHttpKind::Protocol),
-                "bare Kind::Reason({proto_reason:?}) must classify as permanent Protocol"
+                matches!(
+                    map_h2_aioduct_error(err),
+                    DnsError::Http {
+                        kind: DnsHttpKind::Protocol,
+                        ..
+                    }
+                ),
+                "H2 protocol error code 0x{proto_code:x} must classify as permanent Protocol"
             );
         }
 
@@ -1221,7 +1123,7 @@ mod tests {
             "expected post-handshake TLS PeerAlert(20) with cause text, got {tls_err:?}"
         );
 
-        // 3. Peer sending malformed HTTP/2 frame triggers library-initiated GOAWAY,
+        // 3. Peer sending malformed HTTP/2 frame triggers local protocol violation,
         //    which must map to permanent DnsHttpKind::Protocol (NOT remote GoAway).
         struct MalformedH2FrameStream {
             sent_garbage: bool,
@@ -1261,40 +1163,32 @@ mod tests {
         }
 
         let proto_err = smol::block_on(async {
-            let exec = <super::super::transport::SendInlineExecutor as InlineH2Executor<
-                MalformedH2FrameStream,
-            >>::new();
-            let (mut sender, conn) = hyper::client::conn::http2::Builder::new(exec.clone())
-                .handshake::<_, Full<Bytes>>(MalformedH2FrameStream {
+            let (sender, mut driver) = crate::h2_transport::handshake_with_clock::<
+                crate::h2_transport::WallH2Clock,
+                _,
+                Full<Bytes>,
+            >(
+                MalformedH2FrameStream {
                     sent_garbage: false,
-                })
+                },
+                doh_h2_local_settings(DOH_HTTP2_WINDOW_BYTES),
+            );
+            driver
+                .flush_initial_preface()
                 .await
+                .map_err(map_h2_aioduct_error)
                 .unwrap();
-            let mut conn = std::pin::pin!(conn);
+            let mut driver = std::pin::pin!(driver);
             let mut conn_state = ConnDriveState::default();
             let req = build_doh_request(&ep, DohHttpVersion::Http2, &query_wire).unwrap();
-            let err = drive_connection_step(
-                conn.as_mut(),
-                &mut conn_state,
-                |cx| {
-                    <super::super::transport::SendInlineExecutor as InlineH2Executor<
-                        MalformedH2FrameStream,
-                    >>::poll_tasks(&exec, cx)
-                },
-                || {
-                    <super::super::transport::SendInlineExecutor as InlineH2Executor<
-                        MalformedH2FrameStream,
-                    >>::is_empty(&exec)
-                },
-                map_hyper_error,
-                async { sender.send_request(req).await.map_err(map_hyper_error) },
-            )
+            drive_h2_inline_step(driver.as_mut(), &mut conn_state, async {
+                sender
+                    .send_request(req)
+                    .await
+                    .map_err(|o| map_h2_aioduct_error(o.into_error()))
+            })
             .await
-            .unwrap_err();
-            <super::super::transport::SendInlineExecutor as InlineH2Executor<
-                MalformedH2FrameStream,
-            >>::clear(&exec);
-            err
+            .unwrap_err()
         });
         assert!(
             matches!(
@@ -1304,7 +1198,232 @@ mod tests {
                     ..
                 }
             ),
-            "library-initiated H2 protocol GOAWAY must classify as permanent Protocol, got {proto_err:?}"
+            "local H2 protocol violation must classify as permanent Protocol, got {proto_err:?}"
         );
+    }
+
+    #[test]
+    fn execute_doh_http2_and_map_h2_aioduct_error_cover_all_paths() {
+        use std::io;
+
+        use crate::dns::DnsTlsKind;
+        use crate::error::{AioductError, Http2Initiator, HttpProtocolError, HttpProtocolVersion};
+        use crate::h2_proto::frame::{self, FrameHeader, TYPE_DATA};
+        use crate::h2_proto::hpack::{Encoder, Indexing};
+
+        // 1. Complete inline execute_doh_http2 over an in-memory mock stream sending >64
+        //    1-byte DATA chunks to exercise cooperative yield_once() inside collect_doh_h2_response_body.
+        let mut dns_reply = vec![0x12, 0x34, 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0];
+        dns_reply.resize(70, 0);
+        let mut wire = bytes::BytesMut::new();
+        frame::encode_settings(&[], &mut wire);
+        let mut enc = Encoder::default();
+        let mut hdr_block = Vec::new();
+        enc.begin_block(&mut hdr_block);
+        enc.encode_field(b":status", b"200", Indexing::Without, &mut hdr_block);
+        enc.encode_field(
+            b"content-type",
+            b"application/dns-message",
+            Indexing::Without,
+            &mut hdr_block,
+        );
+        frame::encode_headers_block(1, &hdr_block, false, 16_384, &mut wire);
+        for (idx, &b) in dns_reply.iter().enumerate() {
+            let end_stream = idx + 1 == dns_reply.len();
+            FrameHeader {
+                length: 1,
+                frame_type: TYPE_DATA,
+                flags: if end_stream {
+                    frame::FLAG_END_STREAM
+                } else {
+                    0
+                },
+                stream_id: 1,
+            }
+            .encode(&mut wire);
+            wire.extend_from_slice(&[b]);
+        }
+
+        struct ScriptedH2Stream {
+            incoming: std::collections::VecDeque<u8>,
+        }
+        impl hyper::rt::Read for ScriptedH2Stream {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                mut buf: hyper::rt::ReadBufCursor<'_>,
+            ) -> Poll<io::Result<()>> {
+                if self.incoming.is_empty() {
+                    return Poll::Ready(Ok(()));
+                }
+                let take = self.incoming.len().min(buf.remaining());
+                let mut tmp = Vec::with_capacity(take);
+                for _ in 0..take {
+                    if let Some(byte) = self.incoming.pop_front() {
+                        tmp.push(byte);
+                    }
+                }
+                buf.put_slice(&tmp);
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl hyper::rt::Write for ScriptedH2Stream {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let ep = parse_doh_endpoint_url("https://dns.example.test/dns-query").unwrap();
+        let query_wire = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+        let reply = smol::block_on(async {
+            let req = build_doh_request(&ep, DohHttpVersion::Http2, &query_wire).unwrap();
+            execute_doh_http2(
+                ScriptedH2Stream {
+                    incoming: wire.iter().copied().collect(),
+                },
+                req,
+            )
+            .await
+            .unwrap()
+        });
+        assert_eq!(reply.packet, dns_reply);
+
+        // 2. drive_h2_inline_step when driver finishes before foreground -> UnexpectedEof.
+        let eof_err = smol::block_on(async {
+            let mut drv = std::pin::pin!(async {});
+            let mut st = ConnDriveState::default();
+            drive_h2_inline_step(
+                drv.as_mut(),
+                &mut st,
+                std::future::pending::<Result<(), DnsError>>(),
+            )
+            .await
+            .unwrap_err()
+        });
+        assert!(matches!(eof_err, DnsError::UnexpectedEof));
+
+        // 3. map_h2_aioduct_error covers TLS, Local/Remote GOAWAY & Reset, Canceled,
+        //    Io(UnexpectedEof / other), Timeout fallback, AioductError::Io, and fallback.
+        assert!(matches!(
+            map_h2_aioduct_error(AioductError::Tls(crate::tls::TlsError::Certificate {
+                message: "cert".to_owned(),
+            })),
+            DnsError::Tls {
+                kind: DnsTlsKind::Certificate,
+                ..
+            }
+        ));
+        assert!(matches!(
+            map_h2_aioduct_error(AioductError::Tls(crate::tls::TlsError::AlpnMismatch {
+                message: "alpn".to_owned(),
+            })),
+            DnsError::Tls {
+                kind: DnsTlsKind::AlpnMismatch,
+                ..
+            }
+        ));
+        assert!(matches!(
+            map_h2_aioduct_error(AioductError::Tls(crate::tls::TlsError::PeerAlert {
+                alert_id: Some(42),
+                message: "alert".to_owned(),
+            })),
+            DnsError::Tls {
+                kind: DnsTlsKind::PeerAlert(42),
+                ..
+            }
+        ));
+        assert!(matches!(
+            map_h2_aioduct_error(AioductError::Tls(crate::tls::TlsError::Handshake {
+                message: "hs".to_owned(),
+            })),
+            DnsError::Tls {
+                kind: DnsTlsKind::Handshake,
+                ..
+            }
+        ));
+        assert!(matches!(
+            map_h2_aioduct_error(AioductError::HttpProtocol(HttpProtocolError::Http2GoAway {
+                initiator: Http2Initiator::Library,
+                reason_code: Some(1),
+                last_stream_id: Some(0),
+                message: "local".to_owned(),
+            })),
+            DnsError::Http {
+                kind: DnsHttpKind::Protocol,
+                ..
+            }
+        ));
+        assert!(matches!(
+            map_h2_aioduct_error(AioductError::HttpProtocol(HttpProtocolError::Http2Reset {
+                initiator: Http2Initiator::Library,
+                reason_code: Some(8),
+                message: "local rst".to_owned(),
+            })),
+            DnsError::Http {
+                kind: DnsHttpKind::Protocol,
+                ..
+            }
+        ));
+        assert!(matches!(
+            map_h2_aioduct_error(AioductError::HttpProtocol(HttpProtocolError::Canceled {
+                message: "c".to_owned(),
+            })),
+            DnsError::Http {
+                kind: DnsHttpKind::Canceled,
+                ..
+            }
+        ));
+        assert!(matches!(
+            map_h2_aioduct_error(AioductError::HttpProtocol(HttpProtocolError::Io {
+                kind: io::ErrorKind::UnexpectedEof,
+                os_code: None,
+                message: "eof".to_owned(),
+            })),
+            DnsError::UnexpectedEof
+        ));
+        assert!(matches!(
+            map_h2_aioduct_error(AioductError::HttpProtocol(HttpProtocolError::Timeout {
+                version: Some(HttpProtocolVersion::Http2),
+                message: "ka".to_owned(),
+            })),
+            DnsError::Http {
+                kind: DnsHttpKind::Transport,
+                ..
+            }
+        ));
+        assert!(matches!(
+            map_h2_aioduct_error(AioductError::from_io_ref(&io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "eof"
+            ))),
+            DnsError::UnexpectedEof
+        ));
+        assert!(matches!(
+            map_h2_aioduct_error(AioductError::from_io_ref(&io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "bp"
+            ))),
+            DnsError::Io {
+                kind: io::ErrorKind::BrokenPipe,
+                ..
+            }
+        ));
+        assert!(matches!(
+            map_h2_aioduct_error(AioductError::InvalidUrl("u".to_owned())),
+            DnsError::Http {
+                kind: DnsHttpKind::Protocol,
+                ..
+            }
+        ));
     }
 }

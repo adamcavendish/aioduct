@@ -376,7 +376,7 @@ fn accepted_wire_modes_are_not_inferred_from_status_alone() {
             method,
             upgrade_offered,
             association_requested: true,
-            protocol: extended.then(|| hyper::ext::Protocol::from_static("websocket")),
+            protocol: extended.then(|| crate::http2::Protocol::from_static("websocket")),
         };
         let metadata = HandoffMetadata::selected(
             &request,
