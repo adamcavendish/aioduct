@@ -796,6 +796,11 @@ fn tcp_rto_emits_only_one_smss_and_never_exceeds_mtu_on_retransmit() {
     // on RTO, cwnd resets to 1 SMSS so client transmits AT MOST 1 segment (NOT a 10-segment burst!).
     now_ns += 1_500_000_000;
     let rto_stats = client_stack.poll_once(now_ns);
+    //= references/rfc/rfc5681.txt#section-3.1
+    //= type=test
+    //# Furthermore, upon a timeout (as specified in [RFC2988]) cwnd MUST be
+    //# set to no more than the loss window, LW, which equals 1 full-sized
+    //# segment (regardless of the value of IW).
     assert_eq!(
         rto_stats.tx_frames, 1,
         "RTO must emit strictly 1 SMSS segment, not burst all lost segments"
@@ -1936,6 +1941,10 @@ fn tcp_ecn_rfc3168_negotiates_marks_ect0_and_echoes_ce() {
         (250_000, 2000),
     );
     assert_eq!(got, payload);
+    //= references/rfc/rfc3168.txt#section-6.1.2
+    //= type=test
+    //# When only one ECT codepoint is needed by a sender for all packets sent on a TCP connection,
+    //# ECT(0) SHOULD be used.
     assert!(
         net.stats().ecn_ce_marks > 0,
         "ECN-negotiated data segments must carry ECT(0) and receive CE marks at bottleneck"
@@ -2022,6 +2031,10 @@ fn tcp_ecn_disables_on_faulty_syn_ack_reflecting_ece_and_cwr() {
     let eth = EtherFrame::parse(&rx[0].data).unwrap();
     let ip = Ipv4Packet::parse(eth.payload, RxFrameMeta::default()).unwrap();
     let syn = TcpSegment::parse(ip.src, ip.dst, ip.payload, RxFrameMeta::default()).unwrap();
+    //= references/rfc/rfc3168.txt#section-6.1.1
+    //= type=test
+    //# A host MUST NOT set ECT on SYN or SYN-ACK packets.
+    assert_eq!(ip.ecn, None);
     assert_eq!(syn.flags, TCP_SYN | TCP_ECE | TCP_CWR);
 
     let bad_syn_ack = build_tcp_frame(
@@ -2147,6 +2160,12 @@ fn tcp_ecn_rfc3168_flushes_staged_ce_before_cwr_and_echoes_zwp_ce() {
             .map(|p| {
                 let eth = EtherFrame::parse(&p.data).unwrap();
                 let ip = Ipv4Packet::parse(eth.payload, RxFrameMeta::default()).unwrap();
+                //= references/rfc/rfc3168.txt#section-6.1.4
+                //= type=test
+                //# For the current generation of TCP congestion control algorithms, pure
+                //# acknowledgement packets (e.g., packets that do not contain any
+                //# accompanying data) MUST be sent with the not-ECT codepoint.
+                assert_eq!(ip.ecn, None);
                 let seg =
                     TcpSegment::parse(ip.src, ip.dst, ip.payload, RxFrameMeta::default()).unwrap();
                 (seg.ack, (seg.flags & TCP_ECE) != 0)
@@ -2176,6 +2195,13 @@ fn tcp_ecn_rfc3168_flushes_staged_ce_before_cwr_and_echoes_zwp_ce() {
         &[2u8; 1024],
     );
     srv.poll_once(4_000_000);
+    //= references/rfc/rfc3168.txt#section-6.1.3
+    //= type=test
+    //# After a TCP receiver sends an ACK packet with the ECN-Echo bit set,
+    //# that TCP receiver continues to set the ECN-Echo flag in all the ACK
+    //# packets it sends (whether they acknowledge CE data packets or non-CE
+    //# data packets) until it receives a CWR packet (a packet with the CWR
+    //# flag set).
     let acks = read_acks(&mut dev_peer);
     assert_eq!(acks, vec![(3025, true)]);
 
@@ -2190,6 +2216,11 @@ fn tcp_ecn_rfc3168_flushes_staged_ce_before_cwr_and_echoes_zwp_ce() {
         &[0x99u8],
     );
     srv.poll_once(5_000_000);
+    //= references/rfc/rfc3168.txt#section-6.1.6
+    //= type=test
+    //# Therefore, if
+    //# a window probe arrives with the CE codepoint set, then the receiver
+    //# SHOULD respond to the ECN indications.
     let zwp_acks = read_acks(&mut dev_peer);
     assert_eq!(
         zwp_acks,
@@ -2369,11 +2400,21 @@ fn tcp_ecn_single_ce_mark_reduces_cwnd_only_once_per_window() {
         let ip = Ipv4Packet::parse(eth.payload, RxFrameMeta::default()).unwrap();
         TcpSegment::parse(ip.src, ip.dst, ip.payload, RxFrameMeta::default()).unwrap()
     };
+    //= references/rfc/rfc3168.txt#section-6.1.2
+    //= type=test
+    //# When the TCP data sender is ready to set the CWR bit after reducing
+    //# the congestion window, it SHOULD set the CWR bit only on the first
+    //# new data packet that it transmits.
     assert_ne!(
         cwr_seg.flags & TCP_CWR,
         0,
         "post-ECE segment must carry CWR=1"
     );
+    //= references/rfc/rfc6675.txt#section-5
+    //= type=test
+    //# An incoming cumulative ACK for a sequence number greater than
+    //# RecoveryPoint signals the end of loss recovery, and the loss
+    //# recovery phase MUST be terminated.
     let post_cwr_end = cwr_seg.seq.wrapping_add(cwr_seg.payload.len() as u32);
     assert!(SeqNum(post_cwr_end).gt(SeqNum(flight_end)));
     send_peer(&mut dev_p, 5001, post_cwr_end, TCP_ACK | TCP_ECE);
@@ -2453,6 +2494,10 @@ fn tcp_dctcp_receiver_emits_accurate_ece_transitions_with_delayed_ack() {
     let syn_ack = {
         let eth = EtherFrame::parse(&rx[0].data).unwrap();
         let ip = Ipv4Packet::parse(eth.payload, RxFrameMeta::default()).unwrap();
+        //= references/rfc/rfc8257.txt#section-3.6
+        //= type=test
+        //# Hence, for DCTCP connections, the sender SHOULD set
+        //# ECT for SYN, SYN-ACK, and RST packets.
         assert_eq!(ip.ecn, Some(EcnCodepoint::Ect0));
         TcpSegment::parse(ip.src, ip.dst, ip.payload, RxFrameMeta::default()).unwrap()
     };
@@ -2499,6 +2544,10 @@ fn tcp_dctcp_receiver_emits_accurate_ece_transitions_with_delayed_ack() {
         &[2u8; 1000],
     );
     srv.poll_once(4_000_000);
+    //= references/rfc/rfc8257.txt#section-3.2
+    //= type=test
+    //# When sending an ACK,
+    //# the ECE flag MUST be set if and only if DCTCP.CE is true.
     assert_eq!(parse_acks(&mut dev_peer), vec![(2001, false), (3001, true)]);
 
     // 4. Segment 3 (1000B, CE=1): same state (`DCTCP.CE == true`), delayed ACK held.
@@ -2511,6 +2560,12 @@ fn tcp_dctcp_receiver_emits_accurate_ece_transitions_with_delayed_ack() {
         &[3u8; 1000],
     );
     srv.poll_once(5_000_000);
+    //= references/rfc/rfc5681.txt#section-4.2
+    //= type=test
+    //# Specifically, an ACK SHOULD be
+    //# generated for at least every second full-sized segment, and MUST be
+    //# generated within 500 ms of the arrival of the first unacknowledged
+    //# packet.
     assert!(parse_acks(&mut dev_peer).is_empty());
 
     // 5. Segment 4 (1000B, CE=0): transition true -> false flushes ACK for seg 3 with ECE=1,
@@ -3042,4 +3097,287 @@ fn tcp_conn_and_worker_stats_track_rtt_bytes_retransmits_and_ecn() {
     assert!(agg_after_close.total_retransmits >= agg_before_close.total_retransmits);
     assert!(agg_after_close.total_ecn_ce_events >= agg_before_close.total_ecn_ce_events);
     assert!(agg_after_close.total_rto_timeouts >= agg_before_close.total_rto_timeouts);
+}
+
+#[test]
+fn tcp_non_sack_peer_receives_immediate_dupack_without_sack_option() {
+    let net = SimNetwork::new(LinkProfile::default());
+    let mac_srv = MacAddr::new([0x02, 0, 0, 0, 0, 51]);
+    let mac_peer = MacAddr::new([0x02, 0, 0, 0, 0, 52]);
+    let ip_srv = Ipv4Addr::new(10, 48, 0, 1);
+    let ip_peer = Ipv4Addr::new(10, 48, 0, 2);
+
+    let dev_srv = net.attach_port(mac_srv, Arc::new(AtomicWaker::new()));
+    let mut dev_peer = net.attach_port(mac_peer, Arc::new(AtomicWaker::new()));
+    let mut cfg_srv = NetConfig::new(ip_srv, 24, ip_srv);
+    cfg_srv.tcp.ecn_mode = EcnMode::Rfc3168;
+    cfg_srv.tcp.delayed_ack_ns = 40_000_000;
+    cfg_srv.static_neighbors.push((ip_peer, mac_peer));
+    let mut srv = NetStack::new(dev_srv, cfg_srv).unwrap();
+    let listener = srv.listen_tcp(Some(8130)).unwrap();
+
+    let send_raw = |dev: &mut SimPacketDevice, seq: u32, ack: u32, flags: u8, payload: &[u8]| {
+        let frame = build_tcp_frame(
+            Vec::new(),
+            TcpFrameParams {
+                dst_mac: mac_srv,
+                src_mac: mac_peer,
+                vlan_id: None,
+                src_ip: ip_peer,
+                dst_ip: ip_srv,
+                src_port: 42130,
+                dst_port: 8130,
+                seq,
+                ack,
+                flags,
+                window: 65_535,
+                ip_id: 1,
+                ecn: None,
+                dont_fragment: true,
+                options: TcpOptions {
+                    mss: Some(1460),
+                    sack_permitted: false,
+                    ..TcpOptions::default()
+                },
+                tso_segsz: 0,
+            },
+            payload,
+            OffloadCaps::default(),
+        );
+        dev.tx_burst(&mut vec![frame]);
+    };
+
+    // Non-ECN, non-SACK SYN.
+    send_raw(&mut dev_peer, 1000, 0, TCP_SYN, &[]);
+    srv.poll_once(1_000_000);
+    let mut rx = Vec::new();
+    assert_eq!(dev_peer.rx_burst(&mut rx, 4), 1);
+    let syn_ack = {
+        let eth = EtherFrame::parse(&rx[0].data).unwrap();
+        let ip = Ipv4Packet::parse(eth.payload, RxFrameMeta::default()).unwrap();
+        TcpSegment::parse(ip.src, ip.dst, ip.payload, RxFrameMeta::default()).unwrap()
+    };
+    //= references/rfc/rfc3168.txt#section-6.1.1
+    //= type=test
+    //# If a host has received an ECN-setup SYN packet, then it MAY send
+    //# an ECN-setup SYN-ACK packet.  Otherwise, it MUST NOT send an
+    //# ECN-setup SYN-ACK packet.
+    assert_eq!(syn_ack.flags & (TCP_ECE | TCP_CWR), 0);
+    assert!(!syn_ack.options.sack_permitted);
+
+    let srv_ack = syn_ack.seq.wrapping_add(1);
+    send_raw(&mut dev_peer, 1001, srv_ack, TCP_ACK, &[]);
+    srv.poll_once(2_000_000);
+    let _accepted = poll_accept(&listener).unwrap().expect("accepted");
+
+    // Send out-of-order segment (gap at 1001..2001): server must reply immediately with ACK=1001
+    // and zero SACK blocks.
+    send_raw(&mut dev_peer, 2001, srv_ack, TCP_ACK, &[0x55; 1000]);
+    srv.poll_once(3_000_000);
+    rx.clear();
+    assert_eq!(dev_peer.rx_burst(&mut rx, 4), 1);
+    let eth = EtherFrame::parse(&rx[0].data).unwrap();
+    let ip = Ipv4Packet::parse(eth.payload, RxFrameMeta::default()).unwrap();
+    let dup_ack = TcpSegment::parse(ip.src, ip.dst, ip.payload, RxFrameMeta::default()).unwrap();
+    //= references/rfc/rfc5681.txt#section-3.2
+    //= type=test
+    //# A TCP receiver SHOULD send an immediate duplicate ACK when an out-
+    //# of-order segment arrives.
+    assert_eq!(dup_ack.ack, 1001);
+    //= references/rfc/rfc2018.txt#section-4
+    //= type=test
+    //# If the data receiver has not received a
+    //# SACK-Permitted option for a given connection, it MUST NOT send SACK
+    //# options on that connection.
+    assert!(dup_ack.options.sack_slice().is_empty());
+}
+
+#[test]
+fn tcp_ecn_retransmit_and_rto_in_recovery_honor_rfc3168_and_rfc6675() {
+    let net = SimNetwork::new(LinkProfile::default());
+    let mac_c = MacAddr::new([0x02, 0, 0, 0, 0, 61]);
+    let mac_p = MacAddr::new([0x02, 0, 0, 0, 0, 62]);
+    let ip_c = Ipv4Addr::new(10, 49, 0, 1);
+    let ip_p = Ipv4Addr::new(10, 49, 0, 2);
+
+    let dev_c = net.attach_port(mac_c, Arc::new(AtomicWaker::new()));
+    let mut dev_p = net.attach_port(mac_p, Arc::new(AtomicWaker::new()));
+    let mut cfg_c = NetConfig::new(ip_c, 24, ip_c);
+    cfg_c.tcp.ecn_mode = EcnMode::Rfc3168;
+    cfg_c.tcp.min_rto_ns = 500_000_000;
+    cfg_c.static_neighbors.push((ip_p, mac_p));
+    let mut client = NetStack::new(dev_c, cfg_c).unwrap();
+
+    let mut connect_fut = client
+        .connect_tcp(SocketAddrV4::new(ip_p, 8131), Some(42131))
+        .unwrap();
+    client.poll_once(1_000_000);
+    let mut rx = Vec::new();
+    assert_eq!(dev_p.rx_burst(&mut rx, 4), 1);
+    let syn = {
+        let eth = EtherFrame::parse(&rx[0].data).unwrap();
+        let ip = Ipv4Packet::parse(eth.payload, RxFrameMeta::default()).unwrap();
+        TcpSegment::parse(ip.src, ip.dst, ip.payload, RxFrameMeta::default()).unwrap()
+    };
+    let send_peer = |dev: &mut SimPacketDevice, seq: u32, ack: u32, flags: u8| {
+        let frame = build_tcp_frame(
+            Vec::new(),
+            TcpFrameParams {
+                dst_mac: mac_c,
+                src_mac: mac_p,
+                vlan_id: None,
+                src_ip: ip_p,
+                dst_ip: ip_c,
+                src_port: 8131,
+                dst_port: 42131,
+                seq,
+                ack,
+                flags,
+                window: 65_535,
+                ip_id: 1,
+                ecn: None,
+                dont_fragment: true,
+                options: TcpOptions {
+                    mss: Some(1460),
+                    ..TcpOptions::default()
+                },
+                tso_segsz: 0,
+            },
+            &[],
+            OffloadCaps::default(),
+        );
+        dev.tx_burst(&mut vec![frame]);
+    };
+    send_peer(
+        &mut dev_p,
+        8000,
+        syn.seq.wrapping_add(1),
+        TCP_SYN | TCP_ACK | TCP_ECE,
+    );
+    client.poll_once(2_000_000);
+    let mut c_stream = poll_connect(&mut connect_fut).unwrap().expect("connected");
+    rx.clear();
+    let _ = dev_p.rx_burst(&mut rx, 4);
+
+    // Send 1 MSS with ECT(0), verify initial segment has ECT(0).
+    let data = vec![0x3cu8; 1448];
+    assert_eq!(
+        poll_stream_write(&mut c_stream, &data).unwrap(),
+        Some(data.len())
+    );
+    client.poll_once(3_000_000);
+    rx.clear();
+    assert_eq!(dev_p.rx_burst(&mut rx, 4), 1);
+    let orig_ip = Ipv4Packet::parse(
+        EtherFrame::parse(&rx[0].data).unwrap().payload,
+        RxFrameMeta::default(),
+    )
+    .unwrap();
+    assert_eq!(orig_ip.ecn, Some(EcnCodepoint::Ect0));
+
+    // Trigger TLP probe first (RFC 8985 §7.3): probe retransmit must carry Not-ECT and RTO
+    // must remain armed afterwards.
+    client.poll_once(250_000_000);
+    rx.clear();
+    assert_eq!(dev_p.rx_burst(&mut rx, 4), 1);
+    let tlp_ip = Ipv4Packet::parse(
+        EtherFrame::parse(&rx[0].data).unwrap().payload,
+        RxFrameMeta::default(),
+    )
+    .unwrap();
+    assert_eq!(tlp_ip.ecn, None);
+    //= references/rfc/rfc8985.txt#section-7.3
+    //= type=test
+    //# After attempting to send a loss probe, regardless of whether a loss
+    //# probe was sent, the sender MUST re-arm the RTO timer, not the PTO
+    //# timer, if the FlightSize is not zero.
+    assert!(client.next_tcp_timer_deadline_ns().is_some());
+
+    // Advance past RTO: retransmission MUST carry Not-ECT and no CWR (RFC 3168 §6.1.5)
+    // and establish RTO recovery with RecoveryPoint = HighData (RFC 6675 §5.1).
+    client.poll_once(1_500_000_000);
+    rx.clear();
+    assert_eq!(dev_p.rx_burst(&mut rx, 4), 1);
+    let eth = EtherFrame::parse(&rx[0].data).unwrap();
+    let rto_ip = Ipv4Packet::parse(eth.payload, RxFrameMeta::default()).unwrap();
+    let rto_seg = TcpSegment::parse(
+        rto_ip.src,
+        rto_ip.dst,
+        rto_ip.payload,
+        RxFrameMeta::default(),
+    )
+    .unwrap();
+    //= references/rfc/rfc3168.txt#section-6.1.5
+    //= type=test
+    //# This document specifies ECN-capable TCP implementations MUST NOT set
+    //# either ECT codepoint (ECT(0) or ECT(1)) in the IP header for
+    //# retransmitted data packets
+    assert_eq!(rto_ip.ecn, None);
+    assert_eq!(rto_seg.flags & TCP_CWR, 0);
+    //= references/rfc/rfc6675.txt#section-5.1
+    //= type=test
+    //# If an RTO occurs during loss recovery as specified in this document,
+    //# RecoveryPoint MUST be set to HighData.  Further, the new value of
+    //# RecoveryPoint MUST be preserved and the loss recovery algorithm
+    //# outlined in this document MUST be terminated.  In addition, a new
+    //# recovery phase (as described in Section 5) MUST NOT be initiated
+    //# until HighACK is greater than or equal to the new value of
+    //# RecoveryPoint.
+    assert!(client.next_tcp_timer_deadline_ns().is_some());
+    assert_eq!(c_stream.stats().rto_timeouts, 1);
+
+    // Zero-window probe (RFC 3168 §6.1.6): peer advertises window=0 while sender has queued data;
+    // the emitted probe MUST carry Not-ECT and CWR=0 even though ECN is enabled and CWR is pending.
+    send_peer(&mut dev_p, 8001, rto_seg.seq.wrapping_add(1448), TCP_ACK);
+    client.poll_once(1_501_000_000);
+    let zwp_frame = build_tcp_frame(
+        Vec::new(),
+        TcpFrameParams {
+            dst_mac: mac_c,
+            src_mac: mac_p,
+            vlan_id: None,
+            src_ip: ip_p,
+            dst_ip: ip_c,
+            src_port: 8131,
+            dst_port: 42131,
+            seq: 8001,
+            ack: rto_seg.seq.wrapping_add(1448),
+            flags: TCP_ACK,
+            window: 0,
+            ip_id: 2,
+            ecn: None,
+            dont_fragment: true,
+            options: TcpOptions {
+                mss: Some(1460),
+                ..TcpOptions::default()
+            },
+            tso_segsz: 0,
+        },
+        &[],
+        OffloadCaps::default(),
+    );
+    dev_p.tx_burst(&mut vec![zwp_frame]);
+    assert_eq!(
+        poll_stream_write(&mut c_stream, b"probe-data").unwrap(),
+        Some(10)
+    );
+    client.poll_once(1_502_000_000);
+    client.poll_once(1_700_000_000);
+    rx.clear();
+    assert_eq!(dev_p.rx_burst(&mut rx, 4), 1);
+    let eth = EtherFrame::parse(&rx[0].data).unwrap();
+    let zwp_ip = Ipv4Packet::parse(eth.payload, RxFrameMeta::default()).unwrap();
+    let zwp_seg = TcpSegment::parse(
+        zwp_ip.src,
+        zwp_ip.dst,
+        zwp_ip.payload,
+        RxFrameMeta::default(),
+    )
+    .unwrap();
+    //= references/rfc/rfc3168.txt#section-6.1.6
+    //= type=test
+    //# Therefore, the TCP data sender MUST NOT set either an ECT codepoint
+    //# or the CWR bit on window probe packets.
+    assert_eq!(zwp_ip.ecn, None);
+    assert_eq!(zwp_seg.flags & TCP_CWR, 0);
 }

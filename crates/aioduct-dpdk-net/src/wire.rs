@@ -357,6 +357,10 @@ impl TcpOptions {
             len += 4;
         }
         if self.sack_permitted {
+            //= references/rfc/rfc2018.txt#section-2
+            //# This two-byte option may be sent in a SYN by a TCP that has been
+            //# extended to receive (and presumably process) the SACK option once the
+            //# connection has opened.  It MUST NOT be sent on non-SYN segments.
             buf[len..len + 2].copy_from_slice(&[4, 2]);
             len += 2;
         }
@@ -385,6 +389,13 @@ impl TcpOptions {
         }
         let sack = self.sack_slice();
         if !sack.is_empty() {
+            //= references/rfc/rfc2018.txt#section-3
+            //# A SACK option that specifies n blocks will have a length of 8*n+2
+            //# bytes, so the 40 bytes available for TCP options can specify a
+            //# maximum of 4 blocks.  It is expected that SACK will often be used in
+            //# conjunction with the Timestamp option used for RTTM [Jacobson92],
+            //# which takes an additional 10 bytes (plus two bytes of padding); thus
+            //# a maximum of 3 SACK blocks will be allowed in this case.
             // Reserve 2 bytes for kind+len; each block consumes 8 bytes.
             let max_blocks = (40usize.saturating_sub(len).saturating_sub(2)) / 8;
             let count = sack.len().min(max_blocks);
@@ -1002,6 +1013,10 @@ pub fn mark_ipv4_ecn_ce(frame: &mut [u8]) -> bool {
     }
     let tos = frame[l2_len + 1];
     let ecn_bits = tos & 0x03;
+    //= references/rfc/rfc3168.txt#section-5
+    //# The not-ECT codepoint '00' indicates a packet that is not using ECN.
+    //# The CE codepoint '11' is set by a router to indicate congestion to
+    //# the end nodes.
     // RFC 3168 §5: only mark ECT(0) (0b10) or ECT(1) (0b01) packets; never mark Not-ECT (0b00).
     if ecn_bits != 0b01 && ecn_bits != 0b10 {
         return false;
@@ -1232,10 +1247,45 @@ mod tests {
         assert_eq!(seg.window, 1024);
         assert_eq!(seg.options.mss, Some(1460));
         assert_eq!(seg.options.window_scale, Some(7));
+        //= references/rfc/rfc2018.txt#section-2
+        //= type=test
+        //# This two-byte option may be sent in a SYN by a TCP that has been
+        //# extended to receive (and presumably process) the SACK option once the
+        //# connection has opened.  It MUST NOT be sent on non-SYN segments.
         assert!(seg.options.sack_permitted);
         assert_eq!(seg.options.timestamps, Some((12345, 67890)));
+        //= references/rfc/rfc2018.txt#section-3
+        //= type=test
+        //# A SACK option that specifies n blocks will have a length of 8*n+2
+        //# bytes, so the 40 bytes available for TCP options can specify a
+        //# maximum of 4 blocks.  It is expected that SACK will often be used in
+        //# conjunction with the Timestamp option used for RTTM [Jacobson92],
+        //# which takes an additional 10 bytes (plus two bytes of padding); thus
+        //# a maximum of 3 SACK blocks will be allowed in this case.
         assert_eq!(seg.options.sack_slice(), &[(1000, 2460)]);
         assert_eq!(seg.payload, b"tcp-payload-test");
+
+        // Verify at most 3 SACK blocks fit alongside Timestamps, and at most 4 without.
+        let mut full_with_ts = TcpOptions {
+            timestamps: Some((1, 2)),
+            ..TcpOptions::default()
+        };
+        for i in 0..4u32 {
+            full_with_ts.push_sack_block(100 + i * 10, 105 + i * 10);
+        }
+        let (encoded_ts, len_ts) = full_with_ts.encode_stack();
+        assert_eq!(len_ts, 40);
+        let parsed_ts = TcpOptions::parse(&encoded_ts[..len_ts]).unwrap();
+        assert_eq!(parsed_ts.sack_slice().len(), 3);
+
+        let mut full_no_ts = TcpOptions::default();
+        for i in 0..4u32 {
+            full_no_ts.push_sack_block(100 + i * 10, 105 + i * 10);
+        }
+        let (encoded_no_ts, len_no_ts) = full_no_ts.encode_stack();
+        assert_eq!(len_no_ts, 36);
+        let parsed_no_ts = TcpOptions::parse(&encoded_no_ts[..len_no_ts]).unwrap();
+        assert_eq!(parsed_no_ts.sack_slice().len(), 4);
 
         // Verify hardware TSO offload encoding uses l4_len = 0 pseudo-header sum.
         let big = vec![0xab; 4000];
@@ -1310,6 +1360,11 @@ mod tests {
             .data
         };
 
+        //= references/rfc/rfc3168.txt#section-5
+        //= type=test
+        //# The not-ECT codepoint '00' indicates a packet that is not using ECN.
+        //# The CE codepoint '11' is set by a router to indicate congestion to
+        //# the end nodes.
         // Not-ECT must never be marked CE (RFC 3168 §5).
         let mut not_ect = build(None, None);
         assert!(!mark_ipv4_ecn_ce(&mut not_ect));

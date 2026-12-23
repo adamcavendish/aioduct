@@ -114,6 +114,8 @@ pub struct Dctcp {
     bytes_marked: u64,
     /// True once any ACK, ECN, or loss event has updated `cwnd` beyond IW10.
     had_ack_or_loss: bool,
+    /// True after an RTO until a subsequent ACK or new congestion event clears it (RFC 5681 §3.1).
+    rto_in_progress: bool,
     /// Undo snapshot captured before the most recent packet-loss reduction.
     undo: Option<DctcpUndo>,
 }
@@ -137,6 +139,7 @@ impl Dctcp {
             bytes_acked: 0,
             bytes_marked: 0,
             had_ack_or_loss: false,
+            rto_in_progress: false,
             undo: None,
         }
     }
@@ -206,6 +209,7 @@ impl CongestionControl for Dctcp {
             return;
         }
         self.had_ack_or_loss = true;
+        self.rto_in_progress = false;
         if self.undo.is_some_and(|snap| self.cwnd >= snap.cwnd) {
             self.undo = None;
         }
@@ -224,6 +228,11 @@ impl CongestionControl for Dctcp {
     }
 
     fn on_ecn(&mut self, feedback: EcnAckFeedback) -> bool {
+        //= references/rfc/rfc8257.txt#section-3.3
+        //# Compute the bytes acknowledged (TCP Selective Acknowledgment
+        //# (SACK) options [RFC2018] are ignored for this computation):
+        //#
+        //#    BytesAcked = SEG.ACK - SND.UNA
         // RFC 8257 §3.3 steps 1–3: accumulate cumulative acknowledged & ECE-marked bytes.
         let acked = u64::from(feedback.cum_acked_bytes);
         if acked > 0 {
@@ -237,6 +246,15 @@ impl CongestionControl for Dctcp {
         if feedback.window_ended && self.bytes_acked > 0 {
             let frac = (self.bytes_marked as f64) / (self.bytes_acked as f64);
             let g = self.config.gain;
+            //= references/rfc/rfc8257.txt#section-3.3
+            //# The current estimate is stored in a new TCP state
+            //# variable, DCTCP.Alpha, which is initialized to 1 and SHOULD be
+            //# updated as follows:
+            //#
+            //#    DCTCP.Alpha = DCTCP.Alpha * (1 - g) + g * M
+            //= references/rfc/rfc8257.txt#section-4.2
+            //# So, DCTCP.Alpha MUST be clamped after
+            //# an update.
             self.alpha = ((1.0 - g) * self.alpha + g * frac).clamp(0.0, 1.0);
             // Allow alpha to decay cleanly to exact zero when no marks occur.
             if self.bytes_marked == 0 && self.alpha < 1e-4 {
@@ -250,6 +268,12 @@ impl CongestionControl for Dctcp {
         if feedback.ece && !feedback.in_recovery {
             self.undo = None;
             self.had_ack_or_loss = true;
+            self.rto_in_progress = false;
+            //= references/rfc/rfc8257.txt#section-3.3
+            //# Rather than always halving the congestion window as described in
+            //# [RFC3168], the sender SHOULD update cwnd as follows:
+            //#
+            //#    cwnd = cwnd * (1 - DCTCP.Alpha / 2)
             let factor = (1.0 - self.alpha * 0.5).clamp(0.5, 1.0);
             let cwnd_floor = self.min_cwnd_bytes().min(self.cwnd);
             let reduced = ((f64::from(self.cwnd) * factor) as u32)
@@ -265,16 +289,31 @@ impl CongestionControl for Dctcp {
     }
 
     fn on_congestion_event(&mut self, _now_ns: u64) {
+        //= references/rfc/rfc8257.txt#section-3.5
+        //# A DCTCP sender MUST react to loss episodes in the same way as
+        //# conventional TCP, including fast retransmit and fast recovery
+        //# algorithms, as specified in [RFC5681].
         // RFC 8257 §3.5: packet loss falls back to conventional RFC 5681 halving.
+        self.rto_in_progress = false;
         self.apply_loss(false);
     }
 
     fn on_rto(&mut self, _now_ns: u64) {
-        // RFC 8257 §3.5: RTO resets cwnd to 1 full-sized segment regardless of prior ECN cuts.
-        self.apply_loss(true);
+        // RFC 8257 §3.5 / RFC 5681 §3.1: RTO resets cwnd to 1 full-sized segment regardless of
+        // prior ECN cuts; hold ssthresh (and undo snapshot) constant on repeated RTOs of the
+        // same unacknowledged segment.
+        if !self.rto_in_progress {
+            self.apply_loss(true);
+            self.rto_in_progress = true;
+        } else {
+            self.had_ack_or_loss = true;
+            self.cwnd = self.mss.min(self.max_cwnd);
+            self.cwnd_cnt = 0;
+        }
     }
 
     fn on_spurious_retransmit(&mut self) {
+        self.rto_in_progress = false;
         if let Some(snap) = self.undo.take()
             && snap.cwnd > self.cwnd
         {
@@ -340,6 +379,25 @@ mod tests {
             rtt_ns: Some(500_000),
             now_ns: 2_500_000,
         });
+        //= references/rfc/rfc8257.txt#section-3.3
+        //= type=test
+        //# Compute the bytes acknowledged (TCP Selective Acknowledgment
+        //# (SACK) options [RFC2018] are ignored for this computation):
+        //#
+        //#    BytesAcked = SEG.ACK - SND.UNA
+        //= references/rfc/rfc8257.txt#section-3.3
+        //= type=test
+        //# The current estimate is stored in a new TCP state
+        //# variable, DCTCP.Alpha, which is initialized to 1 and SHOULD be
+        //# updated as follows:
+        //#
+        //#    DCTCP.Alpha = DCTCP.Alpha * (1 - g) + g * M
+        //= references/rfc/rfc8257.txt#section-3.3
+        //= type=test
+        //# Rather than always halving the congestion window as described in
+        //# [RFC3168], the sender SHOULD update cwnd as follows:
+        //#
+        //#    cwnd = cwnd * (1 - DCTCP.Alpha / 2)
         assert!(cut2);
         assert!((cc.alpha() - 0.03125).abs() < 1e-9);
         // cwnd = 146_000 * (1 - 0.03125 / 2) = 143_718.75 -> 143_718.
@@ -389,8 +447,17 @@ mod tests {
             });
             assert!(!cut);
         }
+        //= references/rfc/rfc8257.txt#section-4.2
+        //= type=test
+        //# So, DCTCP.Alpha MUST be clamped after
+        //# an update.
         assert_eq!(cc.alpha(), 0.0);
 
+        //= references/rfc/rfc8257.txt#section-3.5
+        //= type=test
+        //# A DCTCP sender MUST react to loss episodes in the same way as
+        //# conventional TCP, including fast retransmit and fast recovery
+        //# algorithms, as specified in [RFC5681].
         // Packet loss halves cwnd (RFC 8257 §3.5) and supports D-SACK undo.
         cc.on_ack(40_000, Some(200_000), 50_000_000);
         let pre_loss = cc.cwnd();
@@ -399,9 +466,15 @@ mod tests {
         cc.on_spurious_retransmit();
         assert_eq!(cc.cwnd(), pre_loss);
 
-        // RTO drops cwnd to 1 MSS; subsequent loss or ECE at 1 MSS must never inflate cwnd to 2 MSS.
+        // RTO drops cwnd to 1 MSS; repeated RTO must hold ssthresh constant (RFC 5681 §3.1),
+        // and subsequent loss or ECE at 1 MSS must never inflate cwnd to 2 MSS.
+        let expected_rto_ssthresh = (pre_loss / 2).max(2 * 1460);
         cc.on_rto(60_000_000);
         assert_eq!(cc.cwnd(), 1460);
+        assert_eq!(cc.ssthresh(), expected_rto_ssthresh);
+        cc.on_rto(60_500_000);
+        assert_eq!(cc.cwnd(), 1460);
+        assert_eq!(cc.ssthresh(), expected_rto_ssthresh);
         cc.on_congestion_event(61_000_000);
         assert_eq!(cc.cwnd(), 1460);
         assert!(cc.on_ecn(EcnAckFeedback {

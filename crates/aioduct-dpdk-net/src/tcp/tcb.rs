@@ -398,6 +398,10 @@ impl Tcb {
             None => (false, 0),
         };
         let peer_ecn_setup = (syn.flags & (TCP_ECE | TCP_CWR)) == (TCP_ECE | TCP_CWR);
+        //= references/rfc/rfc3168.txt#section-6.1.1
+        //# If a host has received an ECN-setup SYN packet, then it MAY send
+        //# an ECN-setup SYN-ACK packet.  Otherwise, it MUST NOT send an
+        //# ECN-setup SYN-ACK packet.
         let ecn_enabled = config.ecn_mode != EcnMode::Disabled && peer_ecn_setup;
 
         let max_cwnd = config.tx_buffer_bytes.min(u32::MAX as usize) as u32;
@@ -556,6 +560,10 @@ impl Tcb {
             opts.timestamps = Some((now_ns_to_ts_ms(now_ns), self.ts_recent));
             remaining -= 12;
         }
+        //= references/rfc/rfc2018.txt#section-4
+        //# If the data receiver has not received a
+        //# SACK-Permitted option for a given connection, it MUST NOT send SACK
+        //# options on that connection.
         if sack == SackPolicy::Include && self.sack_enabled && remaining >= 12 {
             // SACK option wire size is `4 + 8 * k` bytes (with 2 NOP padding bytes).
             let max_by_mtu = (remaining - 4) / 8;
@@ -649,6 +657,11 @@ impl Tcb {
             timestamps: Some((now_ns_to_ts_ms(now_ns), 0)),
             ..TcpOptions::default()
         };
+        //= references/rfc/rfc3168.txt#section-6.1.1
+        //# A host MUST NOT set ECT on SYN or SYN-ACK packets.
+        //= references/rfc/rfc8257.txt#section-3.6
+        //# Hence, for DCTCP connections, the sender SHOULD set
+        //# ECT for SYN, SYN-ACK, and RST packets.
         // RFC 3168 §6.1.1: ECN-setup SYN sets ECE + CWR.
         // RFC 8257 §3.6: DCTCP MAY/SHOULD set ECT(0) on SYN packets.
         let flags = TCP_SYN
@@ -705,6 +718,10 @@ impl Tcb {
     }
 
     fn emit_ack(&mut self, now_ns: u64, out: &mut Vec<OutboundTcpSegment>) {
+        //= references/rfc/rfc3168.txt#section-6.1.4
+        //# For the current generation of TCP congestion control algorithms, pure
+        //# acknowledgement packets (e.g., packets that do not contain any
+        //# accompanying data) MUST be sent with the not-ECT codepoint.
         // RFC 3168 §6.1.4: pure ACKs MUST carry Not-ECT.
         self.push_ack_segment(
             AckSegMeta {
@@ -756,6 +773,10 @@ impl Tcb {
         let flags = TCP_ACK
             | if seg.is_fin { TCP_FIN } else { 0 }
             | if !payload.is_empty() { TCP_PSH } else { 0 };
+        //= references/rfc/rfc3168.txt#section-6.1.5
+        //# This document specifies ECN-capable TCP implementations MUST NOT set
+        //# either ECT codepoint (ECT(0) or ECT(1)) in the IP header for
+        //# retransmitted data packets
         // RFC 3168 §6.1.5: retransmitted packets MUST NOT set ECT or CWR.
         self.push_ack_segment(
             AckSegMeta {
@@ -774,6 +795,9 @@ impl Tcb {
 
     /// Emit a 0-length probe at `SND.UNA - 1` (shared by Persist ZWP and Keepalive per RFC 9293).
     fn emit_zero_window_probe(&mut self, now_ns: u64, out: &mut Vec<OutboundTcpSegment>) {
+        //= references/rfc/rfc3168.txt#section-6.1.6
+        //# Therefore, the TCP data sender MUST NOT set either an ECT codepoint
+        //# or the CWR bit on window probe packets.
         // RFC 3168 §6.1.4/§6.1.5: probes carry Not-ECT.
         self.push_ack_segment(
             AckSegMeta {
@@ -1284,6 +1308,10 @@ impl Tcb {
         match self.recovery {
             RecoveryState::None => {}
             RecoveryState::Fast(rec) | RecoveryState::Rto(rec) => {
+                //= references/rfc/rfc6675.txt#section-5
+                //# An incoming cumulative ACK for a sequence number greater than
+                //# RecoveryPoint signals the end of loss recovery, and the loss
+                //# recovery phase MUST be terminated.
                 if seg_ack.ge(rec) {
                     self.rtx.on_recovery_exit();
                     self.recovery = if self.ecn_enabled && seg_ack == rec {
@@ -1417,6 +1445,11 @@ impl Tcb {
                 } else {
                     32
                 };
+                //= references/rfc/rfc5681.txt#section-4.2
+                //# Specifically, an ACK SHOULD be
+                //# generated for at least every second full-sized segment, and MUST be
+                //# generated within 500 ms of the arrival of the first unacknowledged
+                //# packet.
                 if self.in_order_unacked_segs >= ack_threshold {
                     stage.flush_data(&self.shared);
                     self.ack_now = true;
@@ -1592,6 +1625,12 @@ impl Tcb {
         match self.ecn_mode {
             EcnMode::Disabled => {}
             EcnMode::Rfc3168 => {
+                //= references/rfc/rfc3168.txt#section-6.1.3
+                //# After a TCP receiver sends an ACK packet with the ECN-Echo bit set,
+                //# that TCP receiver continues to set the ECN-Echo flag in all the ACK
+                //# packets it sends (whether they acknowledge CE data packets or non-CE
+                //# data packets) until it receives a CWR packet (a packet with the CWR
+                //# flag set).
                 if has_cwr {
                     // RFC 3168 §6.1.3: if previously buffered CE-marked segments await an ACK,
                     // flush them with ECE=1 before CWR clears the latch.
@@ -1602,11 +1641,18 @@ impl Tcb {
                     }
                     self.ecn_ce_echo = false;
                 }
+                //= references/rfc/rfc3168.txt#section-6.1.6
+                //# Therefore, if
+                //# a window probe arrives with the CE codepoint set, then the receiver
+                //# SHOULD respond to the ECN indications.
                 if is_ce && !seg.payload.is_empty() {
                     self.ecn_ce_echo = true;
                 }
             }
             EcnMode::Dctcp => {
+                //= references/rfc/rfc8257.txt#section-3.2
+                //# When sending an ACK,
+                //# the ECE flag MUST be set if and only if DCTCP.CE is true.
                 if !seg.payload.is_empty() {
                     if is_ce != self.ecn_ce_echo {
                         // Flush staged data and any pending delayed ACK for previously buffered
@@ -1688,6 +1734,9 @@ impl Tcb {
                 }
             }
         } else {
+            //= references/rfc/rfc5681.txt#section-3.2
+            //# A TCP receiver SHOULD send an immediate duplicate ACK when an out-
+            //# of-order segment arrives.
             // Out-of-order segment: trim to receive window, buffer, and ACK immediately with SACK.
             // Re-arm quick-ACK mode so subsequent recovery segments keep RFC 5681 §4.2 cadence.
             self.quickack_remaining = INITIAL_QUICKACK_SEGS;
@@ -1968,12 +2017,19 @@ impl Tcb {
 
                 let set_cwr = self.ecn_enabled && self.cwr_pending;
                 if set_cwr {
+                    //= references/rfc/rfc3168.txt#section-6.1.2
+                    //# When the TCP data sender is ready to set the CWR bit after reducing
+                    //# the congestion window, it SHOULD set the CWR bit only on the first
+                    //# new data packet that it transmits.
                     self.cwr_pending = false;
                 }
                 let flags = TCP_ACK
                     | if tx_empty { TCP_PSH } else { 0 }
                     | if send_fin { TCP_FIN } else { 0 }
                     | if set_cwr { TCP_CWR } else { 0 };
+                //= references/rfc/rfc3168.txt#section-6.1.2
+                //# When only one ECT codepoint is needed by a sender for all packets sent on a TCP connection,
+                //# ECT(0) SHOULD be used.
                 let ecn = self.ecn_enabled.then_some(EcnCodepoint::Ect0);
                 let tso_segsz = if is_tso_super { mss as u16 } else { 0 };
                 self.push_ack_segment_with_wnd(
@@ -2121,6 +2177,14 @@ impl Tcb {
             self.shared.record_cwnd(self.cc.cwnd());
             self.quickack_remaining = INITIAL_QUICKACK_SEGS;
             if !matches!(self.state, TcpState::SynSent | TcpState::SynReceived) {
+                //= references/rfc/rfc6675.txt#section-5.1
+                //# If an RTO occurs during loss recovery as specified in this document,
+                //# RecoveryPoint MUST be set to HighData.  Further, the new value of
+                //# RecoveryPoint MUST be preserved and the loss recovery algorithm
+                //# outlined in this document MUST be terminated.  In addition, a new
+                //# recovery phase (as described in Section 5) MUST NOT be initiated
+                //# until HighACK is greater than or equal to the new value of
+                //# RecoveryPoint.
                 self.recovery = RecoveryState::Rto(self.rtx.snd_nxt);
                 if self.ecn_enabled {
                     self.cwr_pending = true;
@@ -2154,6 +2218,10 @@ impl Tcb {
             && let Some(seg) = self.rtx.select_tlp_retransmit(now_ns)
         {
             self.emit_retransmit_segment(seg, now_ns, out);
+            //= references/rfc/rfc8985.txt#section-7.3
+            //# After attempting to send a loss probe, regardless of whether a loss
+            //# probe was sent, the sender MUST re-arm the RTO timer, not the PTO
+            //# timer, if the FlightSize is not zero.
             if !self.timers.is_armed(TimerKind::Retransmit) {
                 self.timers.arm(
                     TimerKind::Retransmit,

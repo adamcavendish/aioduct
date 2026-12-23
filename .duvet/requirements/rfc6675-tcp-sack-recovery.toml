@@ -1,0 +1,43 @@
+# Curated RFC 6675 SACK-based Loss Recovery requirements tracked by Duvet.
+# References point directly to the vendored canonical RFC text in references/rfc/.
+
+[[spec]]
+target = "references/rfc/rfc6675.txt#section-4"
+level = "MUST"
+quote = '''
+Note: SACK information is advisory and therefore SACKed data MUST
+NOT be removed from the TCP's retransmission buffer until the data
+is cumulatively acknowledged [RFC2018].
+'''
+
+[[spec]]
+target = "references/rfc/rfc6675.txt#section-4"
+level = "MUST"
+quote = '''
+This routine traverses the sequence space from HighACK to HighData
+and MUST set the "pipe" variable to an estimate of the number of
+octets that are currently in transit between the TCP sender and
+the TCP receiver.
+'''
+
+[[spec]]
+target = "references/rfc/rfc6675.txt#section-5"
+level = "MUST"
+quote = '''
+An incoming cumulative ACK for a sequence number greater than
+RecoveryPoint signals the end of loss recovery, and the loss
+recovery phase MUST be terminated.
+'''
+
+[[spec]]
+target = "references/rfc/rfc6675.txt#section-5.1"
+level = "MUST"
+quote = '''
+If an RTO occurs during loss recovery as specified in this document,
+RecoveryPoint MUST be set to HighData.  Further, the new value of
+RecoveryPoint MUST be preserved and the loss recovery algorithm
+outlined in this document MUST be terminated.  In addition, a new
+recovery phase (as described in Section 5) MUST NOT be initiated
+until HighACK is greater than or equal to the new value of
+RecoveryPoint.
+'''

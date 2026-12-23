@@ -1,0 +1,83 @@
+# Curated RFC 8985 RACK-TLP Loss Detection requirements tracked by Duvet.
+# References point directly to the vendored canonical RFC text in references/rfc/.
+
+[[spec]]
+target = "references/rfc/rfc8985.txt#section-6.1"
+quote = '''
+Upon transmitting a new segment or retransmitting an old segment,
+record the time in Segment.xmit_ts and set Segment.lost to FALSE.
+Upon retransmitting a segment, set Segment.retransmitted to TRUE.
+'''
+
+[[spec]]
+target = "references/rfc/rfc8985.txt#section-6.2"
+quote = '''
+The segment was last retransmitted less than RACK.min_rtt ago.
+'''
+
+[[spec]]
+target = "references/rfc/rfc8985.txt#section-6.2"
+quote = '''
+If a never-retransmitted segment
+that's below RACK.fack is (selectively or cumulatively) acknowledged,
+it has been delivered out of order.  The sender sets
+RACK.reordering_seen to TRUE if such a segment is identified.
+'''
+
+[[spec]]
+target = "references/rfc/rfc8985.txt#section-6.2"
+quote = '''
+When the reordering window is not set to 0, it starts with a
+conservative RACK.reo_wnd of RACK.min_RTT/4.
+'''
+
+[[spec]]
+target = "references/rfc/rfc8985.txt#section-6.2"
+quote = '''
+the sender can declare a segment lost when:
+
+now >= Segment.xmit_ts + RACK.reo_wnd + RACK.rtt
+'''
+
+[[spec]]
+target = "references/rfc/rfc8985.txt#section-7.2"
+level = "SHOULD"
+quote = '''
+First, the default PTO interval is 2*SRTT.
+'''
+
+[[spec]]
+target = "references/rfc/rfc8985.txt#section-7.2"
+level = "SHOULD"
+quote = '''
+Second, when there is no SRTT estimate available, the PTO SHOULD be 1
+second.
+'''
+
+[[spec]]
+target = "references/rfc/rfc8985.txt#section-7.3"
+level = "MUST"
+quote = '''
+Second, the sender has obtained an RTT measurement since the last
+loss probe transmission or the start of the connection, whichever
+was later.
+'''
+
+[[spec]]
+target = "references/rfc/rfc8985.txt#section-7.3"
+level = "MUST"
+quote = '''
+After attempting to send a loss probe, regardless of whether a loss
+probe was sent, the sender MUST re-arm the RTO timer, not the PTO
+timer, if the FlightSize is not zero.
+'''
+
+[[spec]]
+target = "references/rfc/rfc8985.txt#section-7.4.2"
+level = "MUST"
+quote = '''
+If the TLP
+sender does not receive such an indication, then it MUST assume that
+the original data segment, the TLP retransmission, or a corresponding
+ACK was lost for congestion control purposes.
+'''

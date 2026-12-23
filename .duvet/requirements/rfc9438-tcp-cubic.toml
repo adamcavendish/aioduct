@@ -1,0 +1,67 @@
+# Curated RFC 9438 CUBIC for Fast Long-Distance Networks requirements tracked by Duvet.
+# References point directly to the vendored canonical RFC text in references/rfc/.
+
+[[spec]]
+target = "references/rfc/rfc9438.txt#section-4.2"
+level = "MUST"
+quote = '''
+The elapsed time _t_ in Figure 1 MUST NOT include periods during
+which _cwnd_ has not been updated due to application-limited behavior
+(see Section 5.8).
+'''
+
+[[spec]]
+target = "references/rfc/rfc9438.txt#section-4.2"
+quote = '''
+⎨1.5 * cwnd      if  W     (t + RTT) > 1.5 * cwnd
+'''
+
+[[spec]]
+target = "references/rfc/rfc9438.txt#section-4.3"
+level = "SHOULD"
+quote = '''
+Once _W_est_ has grown to reach the _cwnd_ at the time of most
+recently setting _ssthresh_ -- that is, _W_est_ >= _cwnd_prior_ --
+the sender SHOULD set α__cubic_ to 1
+'''
+
+[[spec]]
+target = "references/rfc/rfc9438.txt#section-4.6"
+level = "SHOULD"
+quote = '''
+The parameter β__cubic_ SHOULD be set to 0.7
+'''
+
+[[spec]]
+target = "references/rfc/rfc9438.txt#section-4.6"
+level = "MUST"
+quote = '''
+Note that CUBIC MUST continue to reduce _cwnd_ in response to
+congestion events detected by ECN-Echo ACKs until it reaches a value
+of 1 SMSS.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9438.txt#section-4.7"
+level = "SHOULD"
+quote = '''
+To speed up this
+bandwidth release by existing flows, the following fast convergence
+mechanism SHOULD be implemented.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9438.txt#section-4.8"
+quote = '''
+_K_ is set to 0, and _W_max_ is set to the congestion window
+size at the beginning of the current congestion avoidance stage.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9438.txt#section-4.9.2"
+level = "MAY"
+quote = '''
+CUBIC MAY restore the original values of the above-mentioned
+variables as follows if the current _cwnd_ is lower than
+_cwnd_prior_.
+'''

@@ -1,0 +1,47 @@
+# Curated RFC 5681 TCP Congestion Control requirements tracked by Duvet.
+# References point directly to the vendored canonical RFC text in references/rfc/.
+
+[[spec]]
+target = "references/rfc/rfc5681.txt#section-3.1"
+level = "SHOULD"
+quote = '''
+The initial value of ssthresh SHOULD be set arbitrarily high (e.g.,
+to the size of the largest possible advertised window), but ssthresh
+MUST be reduced in response to congestion.
+'''
+
+[[spec]]
+target = "references/rfc/rfc5681.txt#section-3.1"
+quote = '''
+On the other hand, when a TCP sender detects segment loss using the
+retransmission timer and the given segment has already been
+retransmitted by way of the retransmission timer at least once, the
+value of ssthresh is held constant.
+'''
+
+[[spec]]
+target = "references/rfc/rfc5681.txt#section-3.1"
+level = "MUST"
+quote = '''
+Furthermore, upon a timeout (as specified in [RFC2988]) cwnd MUST be
+set to no more than the loss window, LW, which equals 1 full-sized
+segment (regardless of the value of IW).
+'''
+
+[[spec]]
+target = "references/rfc/rfc5681.txt#section-3.2"
+level = "SHOULD"
+quote = '''
+A TCP receiver SHOULD send an immediate duplicate ACK when an out-
+of-order segment arrives.
+'''
+
+[[spec]]
+target = "references/rfc/rfc5681.txt#section-4.2"
+level = "MUST"
+quote = '''
+Specifically, an ACK SHOULD be
+generated for at least every second full-sized segment, and MUST be
+generated within 500 ms of the arrival of the first unacknowledged
+packet.
+'''

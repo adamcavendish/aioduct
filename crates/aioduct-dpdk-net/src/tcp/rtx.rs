@@ -203,6 +203,11 @@ impl RetransmitQueue {
     /// awaiting retransmission) or `lost == false` (in flight — either original or
     /// retransmitted — counted exactly once).
     pub(crate) fn pipe_bytes(&self) -> u32 {
+        //= references/rfc/rfc6675.txt#section-4
+        //# This routine traverses the sequence space from HighACK to HighData
+        //# and MUST set the "pipe" variable to an estimate of the number of
+        //# octets that are currently in transit between the TCP sender and
+        //# the TCP receiver.
         let total = self.snd_una.distance_to(self.snd_nxt);
         total
             .saturating_sub(self.sacked_bytes)
@@ -285,8 +290,13 @@ impl RetransmitQueue {
     /// Compute RFC 8985 §7.2 Tail Loss Probe timeout (PTO) in nanoseconds.
     pub(crate) fn tlp_pto_ns(&self) -> u64 {
         let Some(srtt) = self.srtt_ns else {
+            //= references/rfc/rfc8985.txt#section-7.2
+            //# Second, when there is no SRTT estimate available, the PTO SHOULD be 1
+            //# second.
             return INITIAL_RTO_NS;
         };
+        //= references/rfc/rfc8985.txt#section-7.2
+        //# First, the default PTO interval is 2*SRTT.
         let mut pto = srtt.saturating_mul(2).max(MIN_TLP_PTO_NS);
         if self
             .segments
@@ -373,6 +383,10 @@ impl RetransmitQueue {
             let chunk_len = chunk.len() as u32;
             let seq = self.snd_nxt;
             self.snd_nxt = self.snd_nxt.wrapping_add(chunk_len);
+            //= references/rfc/rfc8985.txt#section-6.1
+            //# Upon transmitting a new segment or retransmitting an old segment,
+            //# record the time in Segment.xmit_ts and set Segment.lost to FALSE.
+            //# Upon retransmitting a segment, set Segment.retransmitted to TRUE.
             self.segments.push_back(SentSegment {
                 seq,
                 len: chunk_len,
@@ -443,6 +457,11 @@ impl RetransmitQueue {
         if let Some(&(first_l, first_r)) = sack_blocks.first() {
             let dl = SeqNum(first_l);
             let dr = SeqNum(first_r);
+            //= references/rfc/rfc2883.txt#section-5
+            //# An implementation MUST NOT compare the
+            //# sequence space in the SACK block to the TCP state variable snd.una
+            //# (which carries the total cumulative ACK), as this may result in the
+            //# wrong conclusion if ACK packets are reordered.
             let is_dsack = dr.gt(dl)
                 && (dl.lt(ack)
                     || sack_blocks
@@ -512,6 +531,11 @@ impl RetransmitQueue {
                 self.prior_retransmit_seq = None;
                 self.prior_retransmit_round_end = None;
             }
+            //= references/rfc/rfc8985.txt#section-7.4.2
+            //# If the TLP
+            //# sender does not receive such an indication, then it MUST assume that
+            //# the original data segment, the TLP retransmission, or a corresponding
+            //# ACK was lost for congestion control purposes.
             // RFC 8985 §7.4.2: infer TLP-repaired loss only once ACK strictly advances past
             // `tlp_high_rxt` without D-SACK (`ack == hi` could still be followed by a D-SACK).
             if self.tlp_high_rxt.is_some_and(|hi| ack.gt(hi)) {
@@ -520,6 +544,14 @@ impl RetransmitQueue {
                 outcome.tlp_loss_repaired = true;
             }
 
+            //= references/rfc/rfc2018.txt#section-8
+            //# Since the data receiver may later discard data reported in a SACK
+            //# option, the sender MUST NOT discard data before it is acknowledged by
+            //# the Acknowledgment Number field in the TCP header.
+            //= references/rfc/rfc6675.txt#section-4
+            //# Note: SACK information is advisory and therefore SACKed data MUST
+            //# NOT be removed from the TCP's retransmission buffer until the data
+            //# is cumulatively acknowledged [RFC2018].
             while let Some(front) = self.segments.front() {
                 let end = front.end_seq();
                 if end.le(ack) {
@@ -654,6 +686,11 @@ impl RetransmitQueue {
                     self.sacked_bytes = self.sacked_bytes.saturating_add(span);
                     self.sacked_count += 1;
                     outcome.newly_sacked_bytes = outcome.newly_sacked_bytes.saturating_add(seg.len);
+                    //= references/rfc/rfc8985.txt#section-6.2
+                    //# If a never-retransmitted segment
+                    //# that's below RACK.fack is (selectively or cumulatively) acknowledged,
+                    //# it has been delivered out of order.  The sender sets
+                    //# RACK.reordering_seen to TRUE if such a segment is identified.
                     // RFC 8985 §6.2 Step 3: never-retransmitted segment strictly below existing
                     // RACK.fack arriving via SACK proves reordering (not pure packet loss).
                     if !seg.retransmitted && seg_end.lt(prev_fack) {
@@ -739,6 +776,10 @@ impl RetransmitQueue {
             let required_wait = self.rack_rtt_ns.saturating_add(reo_wnd);
             let rack_elapsed = self.rack_xmit_ts.saturating_sub(seg.xmit_ns);
 
+            //= references/rfc/rfc8985.txt#section-6.2
+            //# the sender can declare a segment lost when:
+            //#
+            //# now >= Segment.xmit_ts + RACK.reo_wnd + RACK.rtt
             if rack_elapsed >= reo_wnd || elapsed_since_xmit >= required_wait {
                 seg.lost = true;
                 self.lost_bytes = self.lost_bytes.saturating_add(seg.seq_span());
@@ -786,6 +827,10 @@ impl RetransmitQueue {
     /// Prefers an un-SACKed payload segment (`len > 0`) over a separate trailing 0-byte `FIN`
     /// entry so the receiver can emit RFC 2018 SACK blocks to drive RACK loss detection.
     pub(crate) fn select_tlp_retransmit(&mut self, now_ns: u64) -> Option<SentSegment> {
+        //= references/rfc/rfc8985.txt#section-7.3
+        //# Second, the sender has obtained an RTT measurement since the last
+        //# loss probe transmission or the start of the connection, whichever
+        //# was later.
         // RFC 8985 §7.3 Condition 2: require a fresh RTT sample since the prior TLP probe.
         if !self.rtt_sampled_since_tlp {
             return None;
@@ -822,16 +867,27 @@ impl RetransmitQueue {
         self.tlp_high_rxt = None;
         self.tlp_probe_seq = None;
         self.rtt_sampled_since_tlp = true;
+        //= references/rfc/rfc2018.txt#section-5.1
+        //# Because the data receiver
+        //# is allowed to discard SACKed data, when a retransmit timeout occurs
+        //# the data sender MUST ignore prior SACK information in determining
+        //# which data to retransmit.
         for seg in &mut self.segments {
             seg.sacked = false;
             seg.lost = true;
         }
         self.recompute_counters();
+        //= references/rfc/rfc2018.txt#section-5
+        //# The data sender MUST retransmit the segment at the left
+        //# edge of the window after a retransmit timeout, whether or not the
+        //# SACKed bit is on for that segment.
         self.pop_next_lost_retransmit(now_ns)
     }
 
     fn update_rack_for_seg(&mut self, seg: &SentSegment, now_ns: u64) {
         let seg_rtt = now_ns.saturating_sub(seg.xmit_ns);
+        //= references/rfc/rfc8985.txt#section-6.2
+        //# The segment was last retransmitted less than RACK.min_rtt ago.
         // RFC 8985 §6.2 Step 2: skip ambiguously retransmitted segments unless
         // seg_rtt >= min_rtt (or timestamps disambiguated it).
         if seg.retransmitted && self.min_rtt_ns < u64::MAX && seg_rtt < self.min_rtt_ns {
@@ -857,6 +913,9 @@ impl RetransmitQueue {
         if !self.reordering_seen && self.sacked_count >= 3 {
             return 0;
         }
+        //= references/rfc/rfc8985.txt#section-6.2
+        //# When the reordering window is not set to 0, it starts with a
+        //# conservative RACK.reo_wnd of RACK.min_RTT/4.
         let base = (min_rtt / 4).saturating_mul(u64::from(self.reo_wnd_mult));
         base.min(srtt)
     }
@@ -933,17 +992,38 @@ mod tests {
     #[test]
     fn rack_detects_loss_after_reorder_window_and_supports_tlp() {
         let mut rtx = RetransmitQueue::new(SeqNum(1000), 50_000_000);
+        //= references/rfc/rfc8985.txt#section-7.2
+        //= type=test
+        //# Second, when there is no SRTT estimate available, the PTO SHOULD be 1
+        //# second.
+        assert_eq!(rtx.tlp_pto_ns(), INITIAL_RTO_NS);
         rtx.record_syn(SeqNum(1000), 0);
         let syn_ack = rtx.on_ack(ack_in(1001, &[], Some(2_000_000), 2_000_000));
         assert!(syn_ack.syn_acked);
         assert_eq!(rtx.srtt_ns(), Some(2_000_000));
+        //= references/rfc/rfc8985.txt#section-7.2
+        //= type=test
+        //# First, the default PTO interval is 2*SRTT.
+        // Single-segment flight adds WC_DEL_ACK_NS and clamps to rto_ns (50 ms).
+        assert_eq!(rtx.tlp_pto_ns(), rtx.rto_ns());
 
         // Send 3 MSS segments at t=10ms, 10.2ms, 12ms.
         rtx.record_data_sent(&vec![1u8; 1460], 1460, RecordFin::No, 10_000_000);
         rtx.record_data_sent(&vec![2u8; 1460], 1460, RecordFin::No, 10_200_000);
         rtx.record_data_sent(&vec![3u8; 1460], 1460, RecordFin::No, 12_000_000);
+        assert_eq!(rtx.tlp_pto_ns(), MIN_TLP_PTO_NS);
+        //= references/rfc/rfc6675.txt#section-4
+        //= type=test
+        //# This routine traverses the sequence space from HighACK to HighData
+        //# and MUST set the "pipe" variable to an estimate of the number of
+        //# octets that are currently in transit between the TCP sender and
+        //# the TCP receiver.
         assert_eq!(rtx.pipe_bytes(), 3 * 1460);
 
+        //= references/rfc/rfc8985.txt#section-6.2
+        //= type=test
+        //# When the reordering window is not set to 0, it starts with a
+        //# conservative RACK.reo_wnd of RACK.min_RTT/4.
         // SACK segment 2 only (gap of 0.2ms < min_rtt/4 = 0.5ms): RACK waits,
         // and pure SACK hole MUST NOT falsely set reordering_seen!
         let o1 = rtx.on_ack(ack_in(1001, &[(2461, 3921)], None, 12_200_000));
@@ -951,7 +1031,23 @@ mod tests {
         assert!(!rtx.reordering_seen());
         assert!(o1.rack_reorder_deadline_ns.is_some());
         assert_eq!(rtx.pipe_bytes(), 2 * 1460);
+        //= references/rfc/rfc2018.txt#section-8
+        //= type=test
+        //# Since the data receiver may later discard data reported in a SACK
+        //# option, the sender MUST NOT discard data before it is acknowledged by
+        //# the Acknowledgment Number field in the TCP header.
+        //= references/rfc/rfc6675.txt#section-4
+        //= type=test
+        //# Note: SACK information is advisory and therefore SACKed data MUST
+        //# NOT be removed from the TCP's retransmission buffer until the data
+        //# is cumulatively acknowledged [RFC2018].
+        assert_eq!(rtx.segments.len(), 3);
 
+        //= references/rfc/rfc8985.txt#section-6.2
+        //= type=test
+        //# the sender can declare a segment lost when:
+        //#
+        //# now >= Segment.xmit_ts + RACK.reo_wnd + RACK.rtt
         // SACK segment 3 (sent 2ms later > reo_wnd 0.5ms): segment 1 is now declared lost by RACK!
         let o2 = rtx.on_ack(ack_in(
             1001,
@@ -963,10 +1059,18 @@ mod tests {
         assert!(!rtx.reordering_seen());
         assert_eq!(rtx.pipe_bytes(), 0);
 
+        //= references/rfc/rfc8985.txt#section-6.1
+        //= type=test
+        //# Upon transmitting a new segment or retransmitting an old segment,
+        //# record the time in Segment.xmit_ts and set Segment.lost to FALSE.
+        //# Upon retransmitting a segment, set Segment.retransmitted to TRUE.
         // Retransmitting segment 1 puts ONLY 1460 bytes back into pipe (no double counting!).
         let lost = rtx.pop_next_lost_retransmit(14_000_000).unwrap();
         assert_eq!(lost.seq, SeqNum(1001));
         assert_eq!(lost.len, 1460);
+        assert!(lost.retransmitted);
+        assert!(!lost.lost);
+        assert_eq!(lost.xmit_ns, 14_000_000);
         assert_eq!(rtx.pipe_bytes(), 1460);
 
         // Tail Loss Probe prefers payload segment over separate trailing 0-byte FIN entry.
@@ -979,6 +1083,12 @@ mod tests {
         assert_eq!(probe.len, 1000);
         assert!(!probe.is_fin);
         assert_eq!(rtx2.pipe_bytes(), 1001);
+        //= references/rfc/rfc8985.txt#section-7.3
+        //= type=test
+        //# Second, the sender has obtained an RTT measurement since the last
+        //# loss probe transmission or the start of the connection, whichever
+        //# was later.
+        assert!(rtx2.select_tlp_retransmit(25_000_000).is_none());
     }
 
     #[test]
@@ -993,6 +1103,19 @@ mod tests {
         let _ = rtx.on_ack(ack_in(101, &[], Some(500_000_000), 6_000_000));
         assert_eq!(rtx.srtt_ns(), Some(2_000_000));
 
+        // SACK segment 1 itself before RTO: RTO MUST clear SACK bits and still retransmit left edge!
+        let _ = rtx.on_ack(ack_in(101, &[(101, 1101)], None, 7_000_000));
+        //= references/rfc/rfc2018.txt#section-5
+        //= type=test
+        //# The data sender MUST retransmit the segment at the left
+        //# edge of the window after a retransmit timeout, whether or not the
+        //# SACKed bit is on for that segment.
+        //= references/rfc/rfc2018.txt#section-5.1
+        //= type=test
+        //# Because the data receiver
+        //# is allowed to discard SACKed data, when a retransmit timeout occurs
+        //# the data sender MUST ignore prior SACK information in determining
+        //# which data to retransmit.
         // RTO marks all 3 segments + trailing FIN lost and pops only segment #1 -> pipe == 1000 (1 SMSS,
         // NOT 1001 with lost FIN sequence span).
         let first = rtx.on_rto(60_000_000).unwrap();
@@ -1016,6 +1139,23 @@ mod tests {
         assert!(out.spurious_retransmit);
         assert!(rtx.reordering_seen());
 
+        //= references/rfc/rfc2883.txt#section-5
+        //= type=test
+        //# An implementation MUST NOT compare the
+        //# sequence space in the SACK block to the TCP state variable snd.una
+        //# (which carries the total cumulative ACK), as this may result in the
+        //# wrong conclusion if ACK packets are reordered.
+        // Reordered ACK with ack (101) < snd_una (1101) and SACK (101..1101) >= ack MUST NOT
+        // be misclassified as a D-SACK!
+        let mut rtx_reord = RetransmitQueue::new(SeqNum(100), 50_000_000);
+        rtx_reord.record_syn(SeqNum(100), 0);
+        let _ = rtx_reord.on_ack(ack_in(101, &[], Some(2_000_000), 2_000_000));
+        rtx_reord.record_data_sent(&vec![0xaa; 2000], 1000, RecordFin::No, 5_000_000);
+        let _ = rtx_reord.on_ack(ack_in(1101, &[], None, 6_000_000));
+        let o_stale = rtx_reord.on_ack(ack_in(101, &[(101, 1101)], None, 6_500_000));
+        assert!(!o_stale.spurious_retransmit);
+        assert!(!rtx_reord.reordering_seen());
+
         // True reordering without loss: seg 2 SACKed first, then never-retransmitted seg 1 ACKed.
         let mut rtx2 = RetransmitQueue::new(SeqNum(100), 50_000_000);
         rtx2.record_syn(SeqNum(100), 0);
@@ -1024,6 +1164,12 @@ mod tests {
         rtx2.record_data_sent(&vec![2; 1000], 1000, RecordFin::No, 5_100_000);
         let _ = rtx2.on_ack(ack_in(101, &[(1101, 2101)], None, 7_000_000));
         assert!(!rtx2.reordering_seen());
+        //= references/rfc/rfc8985.txt#section-6.2
+        //= type=test
+        //# If a never-retransmitted segment
+        //# that's below RACK.fack is (selectively or cumulatively) acknowledged,
+        //# it has been delivered out of order.  The sender sets
+        //# RACK.reordering_seen to TRUE if such a segment is identified.
         // Seg 1 arrives out-of-order and cumulatively ACKs both segments -> reordering_seen = true!
         let _ = rtx2.on_ack(ack_in(2101, &[], None, 7_200_000));
         assert!(rtx2.reordering_seen());
@@ -1054,6 +1200,15 @@ mod tests {
         let o2 = rtx.on_ack(ack_in(1001, &[(2001, 6001)], None, 13_200_000));
         assert!(!o2.newly_lost);
         assert!(rtx.peek_next_lost_retransmit().is_none());
+
+        //= references/rfc/rfc8985.txt#section-6.2
+        //= type=test
+        //# The segment was last retransmitted less than RACK.min_rtt ago.
+        // Retransmitted segment 1 SACKed less than min_rtt (2ms) after retransmit MUST NOT
+        // overwrite rack_rtt_ns with the spuriously tiny 0.3ms RTT.
+        let prev_rack_rtt = rtx.rack_rtt_ns;
+        let _ = rtx.on_ack(ack_in(1001, &[(1001, 2001)], None, 13_300_000));
+        assert_eq!(rtx.rack_rtt_ns, prev_rack_rtt);
     }
 
     #[test]
@@ -1099,6 +1254,21 @@ mod tests {
         rtx2.record_data_sent(&vec![8u8; 1000], 1000, RecordFin::No, 23_000_000);
         let o_next = rtx2.on_ack(ack_in(2101, &[], Some(2_000_000), 25_000_000));
         assert!(!o_next.tlp_loss_repaired);
+
+        //= references/rfc/rfc8985.txt#section-7.4.2
+        //= type=test
+        //# If the TLP
+        //# sender does not receive such an indication, then it MUST assume that
+        //# the original data segment, the TLP retransmission, or a corresponding
+        //# ACK was lost for congestion control purposes.
+        let mut rtx3 = RetransmitQueue::new(SeqNum(100), 50_000_000);
+        rtx3.record_syn(SeqNum(100), 0);
+        let _ = rtx3.on_ack(ack_in(101, &[], Some(2_000_000), 2_000_000));
+        rtx3.record_data_sent(&vec![9u8; 1000], 1000, RecordFin::No, 5_000_000);
+        let _ = rtx3.select_tlp_retransmit(20_000_000).unwrap();
+        rtx3.record_data_sent(&vec![10u8; 1000], 1000, RecordFin::No, 21_000_000);
+        let o_repaired = rtx3.on_ack(ack_in(2101, &[], Some(2_000_000), 23_000_000));
+        assert!(o_repaired.tlp_loss_repaired);
     }
 
     fn assert_counters_match(rtx: &mut RetransmitQueue) {

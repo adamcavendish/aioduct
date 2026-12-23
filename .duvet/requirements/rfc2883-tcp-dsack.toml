@@ -1,0 +1,39 @@
+# Curated RFC 2883 D-SACK Extension requirements tracked by Duvet.
+# References point directly to the vendored canonical RFC text in references/rfc/.
+
+[[spec]]
+target = "references/rfc/rfc2883.txt#section-4"
+level = "SHOULD"
+quote = '''
+When D-SACK is used, the
+first block of the SACK option should be a D-SACK block specifying
+the sequence numbers for the duplicate segment that triggers the
+acknowledgement.
+'''
+
+[[spec]]
+target = "references/rfc/rfc2883.txt#section-4"
+quote = '''
+Each duplicate contiguous sequence of data received is reported
+in at most one D-SACK block.
+'''
+
+[[spec]]
+target = "references/rfc/rfc2883.txt#section-4"
+level = "SHOULD"
+quote = '''
+If the D-SACK block reports a duplicate contiguous sequence from
+a (possibly larger) block of data in the receiver's data queue above
+the cumulative acknowledgement, then the second SACK block in that
+SACK option should specify that (possibly larger) block of data.
+'''
+
+[[spec]]
+target = "references/rfc/rfc2883.txt#section-5"
+level = "MUST"
+quote = '''
+An implementation MUST NOT compare the
+sequence space in the SACK block to the TCP state variable snd.una
+(which carries the total cumulative ACK), as this may result in the
+wrong conclusion if ACK packets are reordered.
+'''

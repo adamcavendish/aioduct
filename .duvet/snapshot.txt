@@ -113,6 +113,46 @@ SPECIFICATION: references/rfc/rfc1929.txt
     TEXT[!MUST,implementation,test]:    `failure' (STATUS value other than X'00') status, it MUST close the
     TEXT[!MUST,implementation,test]:    connection.
 
+SPECIFICATION: references/rfc/rfc2018.txt
+  SECTION: [Sack-Permitted Option](#section-2)
+    TEXT[!MUST,implementation,test]:    This two-byte option may be sent in a SYN by a TCP that has been
+    TEXT[!MUST,implementation,test]:    extended to receive (and presumably process) the SACK option once the
+    TEXT[!MUST,implementation,test]:    connection has opened.  It MUST NOT be sent on non-SYN segments.
+
+  SECTION: [Sack Option Format](#section-3)
+    TEXT[implementation,test]:    A SACK option that specifies n blocks will have a length of 8*n+2
+    TEXT[implementation,test]:    bytes, so the 40 bytes available for TCP options can specify a
+    TEXT[implementation,test]:    maximum of 4 blocks.  It is expected that SACK will often be used in
+    TEXT[implementation,test]:    conjunction with the Timestamp option used for RTTM [Jacobson92],
+    TEXT[implementation,test]:    which takes an additional 10 bytes (plus two bytes of padding); thus
+    TEXT[implementation,test]:    a maximum of 3 SACK blocks will be allowed in this case.
+
+  SECTION: [Generating Sack Options: Data Receiver Behavior](#section-4)
+    TEXT[!MUST,implementation,test]: If the data receiver has not received a
+    TEXT[!MUST,implementation,test]:    SACK-Permitted option for a given connection, it MUST NOT send SACK
+    TEXT[!MUST,implementation,test]:    options on that connection.
+    TEXT[!MUST,implementation,test]: The first SACK block (i.e., the one immediately following the
+    TEXT[!MUST,implementation,test]:       kind and length fields in the option) MUST specify the contiguous
+    TEXT[!MUST,implementation,test]:       block of data containing the segment which triggered this ACK,
+    TEXT[!MUST,implementation,test]:       unless that segment advanced the Acknowledgment Number field in
+    TEXT[!MUST,implementation,test]:       the header.
+
+  SECTION: [Interpreting the Sack Option and Retransmission Strategy: Data](#section-5)
+    TEXT[!MUST,implementation,test]: The data sender MUST retransmit the segment at the left
+    TEXT[!MUST,implementation,test]:    edge of the window after a retransmit timeout, whether or not the
+    TEXT[!MUST,implementation,test]:    SACKed bit is on for that segment.
+
+  SECTION: [Congestion Control Issues](#section-5.1)
+    TEXT[!MUST,implementation,test]: Because the data receiver
+    TEXT[!MUST,implementation,test]:    is allowed to discard SACKed data, when a retransmit timeout occurs
+    TEXT[!MUST,implementation,test]:    the data sender MUST ignore prior SACK information in determining
+    TEXT[!MUST,implementation,test]:    which data to retransmit.
+
+  SECTION: [Data Receiver Reneging](#section-8)
+    TEXT[!MUST,implementation,test]:    Since the data receiver may later discard data reported in a SACK
+    TEXT[!MUST,implementation,test]:    option, the sender MUST NOT discard data before it is acknowledged by
+    TEXT[!MUST,implementation,test]:    the Acknowledgment Number field in the TCP header.
+
 SPECIFICATION: references/rfc/rfc2046.txt
   SECTION: [Common Syntax](#section-5.1.1)
     TEXT[!MUST,implementation,test]:    The boundary delimiter MUST occur at the beginning of a line, i.e.,
@@ -180,6 +220,69 @@ SPECIFICATION: references/rfc/rfc2308.txt
     TEXT[!SHOULD,implementation,test]:    Negative responses without SOA records SHOULD NOT be cached as there
     TEXT[!SHOULD,implementation,test]:    is no way to prevent the negative responses looping forever between a
     TEXT[!SHOULD,implementation,test]:    pair of servers even with a short TTL.
+
+SPECIFICATION: references/rfc/rfc2883.txt
+  SECTION: [Use of the SACK option for reporting a duplicate segment](#section-4)
+    TEXT[!SHOULD,implementation,test]: When D-SACK is used, the
+    TEXT[!SHOULD,implementation,test]:    first block of the SACK option should be a D-SACK block specifying
+    TEXT[!SHOULD,implementation,test]:    the sequence numbers for the duplicate segment that triggers the
+    TEXT[!SHOULD,implementation,test]:    acknowledgement.
+    TEXT[implementation,test]: Each duplicate contiguous sequence of data received is reported
+    TEXT[implementation,test]:    in at most one D-SACK block.
+    TEXT[!SHOULD,implementation,test]: If the D-SACK block reports a duplicate contiguous sequence from
+    TEXT[!SHOULD,implementation,test]:    a (possibly larger) block of data in the receiver's data queue above
+    TEXT[!SHOULD,implementation,test]:    the cumulative acknowledgement, then the second SACK block in that
+    TEXT[!SHOULD,implementation,test]:    SACK option should specify that (possibly larger) block of data.
+
+  SECTION: [Detection of Duplicate Packets](#section-5)
+    TEXT[!MUST,implementation,test]: An implementation MUST NOT compare the
+    TEXT[!MUST,implementation,test]:    sequence space in the SACK block to the TCP state variable snd.una
+    TEXT[!MUST,implementation,test]:    (which carries the total cumulative ACK), as this may result in the
+    TEXT[!MUST,implementation,test]:    wrong conclusion if ACK packets are reordered.
+
+SPECIFICATION: references/rfc/rfc3168.txt
+  SECTION: [Explicit Congestion Notification in IP](#section-5)
+    TEXT[implementation,test]:    The not-ECT codepoint '00' indicates a packet that is not using ECN.
+    TEXT[implementation,test]:    The CE codepoint '11' is set by a router to indicate congestion to
+    TEXT[implementation,test]:    the end nodes.
+
+  SECTION: [TCP Initialization](#section-6.1.1)
+    TEXT[!MUST,implementation,test]: If a host has received an ECN-setup SYN packet, then it MAY send
+    TEXT[!MUST,implementation,test]:         an ECN-setup SYN-ACK packet.  Otherwise, it MUST NOT send an
+    TEXT[!MUST,implementation,test]:         ECN-setup SYN-ACK packet.
+    TEXT[!MUST,implementation,test]: A host MUST NOT set ECT on SYN or SYN-ACK packets.
+
+  SECTION: [The TCP Sender](#section-6.1.2)
+    TEXT[!SHOULD,implementation,test]: When only one ECT codepoint
+    TEXT[!SHOULD,implementation,test]:    is needed by a sender for all packets sent on a TCP connection,
+    TEXT[!SHOULD,implementation,test]:    ECT(0) SHOULD be used.
+    TEXT[!SHOULD,implementation,test]:    When the TCP data sender is ready to set the CWR bit after reducing
+    TEXT[!SHOULD,implementation,test]:    the congestion window, it SHOULD set the CWR bit only on the first
+    TEXT[!SHOULD,implementation,test]:    new data packet that it transmits.
+
+  SECTION: [The TCP Receiver](#section-6.1.3)
+    TEXT[implementation,test]:    After a TCP receiver sends an ACK packet with the ECN-Echo bit set,
+    TEXT[implementation,test]:    that TCP receiver continues to set the ECN-Echo flag in all the ACK
+    TEXT[implementation,test]:    packets it sends (whether they acknowledge CE data packets or non-CE
+    TEXT[implementation,test]:    data packets) until it receives a CWR packet (a packet with the CWR
+    TEXT[implementation,test]:    flag set).
+
+  SECTION: [Congestion on the ACK-path](#section-6.1.4)
+    TEXT[!MUST,implementation,test]:    For the current generation of TCP congestion control algorithms, pure
+    TEXT[!MUST,implementation,test]:    acknowledgement packets (e.g., packets that do not contain any
+    TEXT[!MUST,implementation,test]:    accompanying data) MUST be sent with the not-ECT codepoint.
+
+  SECTION: [Retransmitted TCP packets](#section-6.1.5)
+    TEXT[!MUST,implementation,test]:    This document specifies ECN-capable TCP implementations MUST NOT set
+    TEXT[!MUST,implementation,test]:    either ECT codepoint (ECT(0) or ECT(1)) in the IP header for
+    TEXT[!MUST,implementation,test]:    retransmitted data packets
+
+  SECTION: [TCP Window Probes.](#section-6.1.6)
+    TEXT[!MUST,implementation,test]:    Therefore, the TCP data sender MUST NOT set either an ECT codepoint
+    TEXT[!MUST,implementation,test]:    or the CWR bit on window probe packets.
+    TEXT[!SHOULD,implementation,test]: Therefore, if
+    TEXT[!SHOULD,implementation,test]:    a window probe arrives with the CE codepoint set, then the receiver
+    TEXT[!SHOULD,implementation,test]:    SHOULD respond to the ECN indications.
 
 SPECIFICATION: references/rfc/rfc3596.txt
   SECTION: [AAAA record type](#section-2.1)
@@ -291,6 +394,29 @@ SPECIFICATION: references/rfc/rfc5452.txt
     TEXT[!MUST,implementation,test]:    before applying DNS trustworthiness rules (see Section 5.4.1 of
     TEXT[!MUST,implementation,test]:    [RFC2181]).
     TEXT[!MUST,implementation,test]:    A mismatch and the response MUST be considered invalid.
+
+SPECIFICATION: references/rfc/rfc5681.txt
+  SECTION: [Slow Start and Congestion Avoidance](#section-3.1)
+    TEXT[!SHOULD,implementation,test]:    The initial value of ssthresh SHOULD be set arbitrarily high (e.g.,
+    TEXT[!SHOULD,implementation,test]:    to the size of the largest possible advertised window), but ssthresh
+    TEXT[!SHOULD,implementation,test]:    MUST be reduced in response to congestion.
+    TEXT[implementation,test]:    On the other hand, when a TCP sender detects segment loss using the
+    TEXT[implementation,test]:    retransmission timer and the given segment has already been
+    TEXT[implementation,test]:    retransmitted by way of the retransmission timer at least once, the
+    TEXT[implementation,test]:    value of ssthresh is held constant.
+    TEXT[!MUST,implementation,test]:    Furthermore, upon a timeout (as specified in [RFC2988]) cwnd MUST be
+    TEXT[!MUST,implementation,test]:    set to no more than the loss window, LW, which equals 1 full-sized
+    TEXT[!MUST,implementation,test]:    segment (regardless of the value of IW).
+
+  SECTION: [Fast Retransmit/Fast Recovery](#section-3.2)
+    TEXT[!SHOULD,implementation,test]:    A TCP receiver SHOULD send an immediate duplicate ACK when an out-
+    TEXT[!SHOULD,implementation,test]:    of-order segment arrives.
+
+  SECTION: [Generating Acknowledgments](#section-4.2)
+    TEXT[!MUST,implementation,test]: Specifically, an ACK SHOULD be
+    TEXT[!MUST,implementation,test]:    generated for at least every second full-sized segment, and MUST be
+    TEXT[!MUST,implementation,test]:    generated within 500 ms of the arrival of the first unacknowledged
+    TEXT[!MUST,implementation,test]:    packet.
 
 SPECIFICATION: references/rfc/rfc5861.txt
   SECTION: [The stale-while-revalidate Cache-Control Extension](#section-3)
@@ -526,6 +652,30 @@ SPECIFICATION: references/rfc/rfc6455.txt
     TEXT[!MUST,implementation,test]:    9.   The request MUST include a header field with the name
     TEXT[!MUST,implementation,test]:         |Sec-WebSocket-Version|.  The value of this header field MUST be
     TEXT[!MUST,implementation,test]:         13.
+
+SPECIFICATION: references/rfc/rfc6675.txt
+  SECTION: [Processing and Acting Upon SACK Information](#section-4)
+    TEXT[!MUST,implementation,test]:       Note: SACK information is advisory and therefore SACKed data MUST
+    TEXT[!MUST,implementation,test]:       NOT be removed from the TCP's retransmission buffer until the data
+    TEXT[!MUST,implementation,test]:       is cumulatively acknowledged [RFC2018].
+    TEXT[!MUST,implementation,test]:       This routine traverses the sequence space from HighACK to HighData
+    TEXT[!MUST,implementation,test]:       and MUST set the "pipe" variable to an estimate of the number of
+    TEXT[!MUST,implementation,test]:       octets that are currently in transit between the TCP sender and
+    TEXT[!MUST,implementation,test]:       the TCP receiver.
+
+  SECTION: [Algorithm Details](#section-5)
+    TEXT[!MUST,implementation,test]: An incoming cumulative ACK for a sequence number greater than
+    TEXT[!MUST,implementation,test]:        RecoveryPoint signals the end of loss recovery, and the loss
+    TEXT[!MUST,implementation,test]:        recovery phase MUST be terminated.
+
+  SECTION: [Retransmission Timeouts](#section-5.1)
+    TEXT[!MUST,implementation,test]:    If an RTO occurs during loss recovery as specified in this document,
+    TEXT[!MUST,implementation,test]:    RecoveryPoint MUST be set to HighData.  Further, the new value of
+    TEXT[!MUST,implementation,test]:    RecoveryPoint MUST be preserved and the loss recovery algorithm
+    TEXT[!MUST,implementation,test]:    outlined in this document MUST be terminated.  In addition, a new
+    TEXT[!MUST,implementation,test]:    recovery phase (as described in Section 5) MUST NOT be initiated
+    TEXT[!MUST,implementation,test]:    until HighACK is greater than or equal to the new value of
+    TEXT[!MUST,implementation,test]:    RecoveryPoint.
 
 SPECIFICATION: references/rfc/rfc6761.txt
   SECTION: [Domain Name Reservation Considerations for "localhost."](#section-6.3)
@@ -979,6 +1129,36 @@ SPECIFICATION: references/rfc/rfc8246.txt
     TEXT[!MUST,implementation,test]:    The presence of an immutable Cache-Control extension in a request has
     TEXT[!MUST,implementation,test]:    no effect.
 
+SPECIFICATION: references/rfc/rfc8257.txt
+  SECTION: [Echoing Congestion Information on the Receiver](#section-3.2)
+    TEXT[!MUST,implementation,test]: When sending an ACK,
+    TEXT[!MUST,implementation,test]:    the ECE flag MUST be set if and only if DCTCP.CE is true.
+
+  SECTION: [Processing Echoed Congestion Indications on the Sender](#section-3.3)
+    TEXT[!SHOULD,implementation,test]: The current estimate is stored in a new TCP state
+    TEXT[!SHOULD,implementation,test]:    variable, DCTCP.Alpha, which is initialized to 1 and SHOULD be
+    TEXT[!SHOULD,implementation,test]:    updated as follows:
+    TEXT[!SHOULD,implementation,test]:       DCTCP.Alpha = DCTCP.Alpha * (1 - g) + g * M
+    TEXT[!MUST,implementation,test]: Compute the bytes acknowledged (TCP Selective Acknowledgment
+    TEXT[!MUST,implementation,test]:        (SACK) options [RFC2018] are ignored for this computation):
+    TEXT[!MUST,implementation,test]:           BytesAcked = SEG.ACK - SND.UNA
+    TEXT[!SHOULD,implementation,test]: Rather than always halving the congestion window as described in
+    TEXT[!SHOULD,implementation,test]:        [RFC3168], the sender SHOULD update cwnd as follows:
+    TEXT[!SHOULD,implementation,test]:           cwnd = cwnd * (1 - DCTCP.Alpha / 2)
+
+  SECTION: [Handling of Packet Loss](#section-3.5)
+    TEXT[!MUST,implementation,test]:    A DCTCP sender MUST react to loss episodes in the same way as
+    TEXT[!MUST,implementation,test]:    conventional TCP, including fast retransmit and fast recovery
+    TEXT[!MUST,implementation,test]:    algorithms, as specified in [RFC5681].
+
+  SECTION: [Handling of SYN, SYN-ACK, and RST Packets](#section-3.6)
+    TEXT[!SHOULD,implementation,test]: Hence, for DCTCP connections, the sender SHOULD set
+    TEXT[!SHOULD,implementation,test]:    ECT for SYN, SYN-ACK, and RST packets.
+
+  SECTION: [Computation of DCTCP.Alpha](#section-4.2)
+    TEXT[!MUST,implementation,test]: So, DCTCP.Alpha MUST be clamped after
+    TEXT[!MUST,implementation,test]:    an update.
+
 SPECIFICATION: references/rfc/rfc8288.txt
   SECTION: [Target Attributes](#section-2.2)
     TEXT[!MUST,implementation,test]:    The names of target attributes SHOULD conform to the token rule, but
@@ -1179,6 +1359,42 @@ SPECIFICATION: references/rfc/rfc8767.txt
     TEXT[implementation,test]:    The continuing prohibition against using data with a 0-second TTL
     TEXT[implementation,test]:    beyond the current transaction explicitly extends to it being
     TEXT[implementation,test]:    unusable even for stale fallback, as it is not to be cached at all.
+
+SPECIFICATION: references/rfc/rfc8985.txt
+  SECTION: [Upon Transmitting a Data Segment](#section-6.1)
+    TEXT[implementation,test]:    Upon transmitting a new segment or retransmitting an old segment,
+    TEXT[implementation,test]:    record the time in Segment.xmit_ts and set Segment.lost to FALSE.
+    TEXT[implementation,test]:    Upon retransmitting a segment, set Segment.retransmitted to TRUE.
+
+  SECTION: [Upon Receiving an ACK](#section-6.2)
+    TEXT[implementation,test]: The segment was last retransmitted less than RACK.min_rtt ago.
+    TEXT[implementation,test]: If a never-retransmitted segment
+    TEXT[implementation,test]:    that's below RACK.fack is (selectively or cumulatively) acknowledged,
+    TEXT[implementation,test]:    it has been delivered out of order.  The sender sets
+    TEXT[implementation,test]:    RACK.reordering_seen to TRUE if such a segment is identified.
+    TEXT[implementation,test]:    When the reordering window is not set to 0, it starts with a
+    TEXT[implementation,test]:    conservative RACK.reo_wnd of RACK.min_RTT/4.
+    TEXT[implementation,test]: the sender can declare a segment lost when:
+    TEXT[implementation,test]:    now >= Segment.xmit_ts + RACK.reo_wnd + RACK.rtt
+
+  SECTION: [Scheduling a Loss Probe](#section-7.2)
+    TEXT[!SHOULD,implementation,test]:    First, the default PTO interval is 2*SRTT.
+    TEXT[!SHOULD,implementation,test]:    Second, when there is no SRTT estimate available, the PTO SHOULD be 1
+    TEXT[!SHOULD,implementation,test]:    second.
+
+  SECTION: [Sending a Loss Probe upon PTO Expiration](#section-7.3)
+    TEXT[!MUST,implementation,test]: Second, the sender has obtained an RTT measurement since the last
+    TEXT[!MUST,implementation,test]:        loss probe transmission or the start of the connection, whichever
+    TEXT[!MUST,implementation,test]:        was later.
+    TEXT[!MUST,implementation,test]:    After attempting to send a loss probe, regardless of whether a loss
+    TEXT[!MUST,implementation,test]:    probe was sent, the sender MUST re-arm the RTO timer, not the PTO
+    TEXT[!MUST,implementation,test]:    timer, if the FlightSize is not zero.
+
+  SECTION: [Special Case: Detecting a Single Loss Repaired by the Loss Probe](#section-7.4.2)
+    TEXT[!MUST,implementation,test]: If the TLP
+    TEXT[!MUST,implementation,test]:    sender does not receive such an indication, then it MUST assume that
+    TEXT[!MUST,implementation,test]:    the original data segment, the TLP retransmission, or a corresponding
+    TEXT[!MUST,implementation,test]:    ACK was lost for congestion control purposes.
 
 SPECIFICATION: references/rfc/rfc9110.txt
   SECTION: [Deprecation of userinfo in http(s) URIs](#section-4.2.4)
@@ -2297,6 +2513,38 @@ SPECIFICATION: references/rfc/rfc9421.txt
     TEXT[!MUST,implementation,test]:    By this process, a signature applied to a target message MUST have
     TEXT[!MUST,implementation,test]:    the same label, MUST include the same set of covered components, MUST
     TEXT[!MUST,implementation,test]:    process all requested parameters, and MAY have additional parameters.
+
+SPECIFICATION: references/rfc/rfc9438.txt
+  SECTION: [Window Increase Function](#section-4.2)
+    TEXT[implementation,test]:                  ⎨1.5 * cwnd      if  W     (t + RTT) > 1.5 * cwnd
+    TEXT[!MUST,implementation,test]:    The elapsed time _t_ in Figure 1 MUST NOT include periods during
+    TEXT[!MUST,implementation,test]:    which _cwnd_ has not been updated due to application-limited behavior
+    TEXT[!MUST,implementation,test]:    (see Section 5.8).
+
+  SECTION: [Reno-Friendly Region](#section-4.3)
+    TEXT[!SHOULD,implementation,test]:    Once _W_est_ has grown to reach the _cwnd_ at the time of most
+    TEXT[!SHOULD,implementation,test]:    recently setting _ssthresh_ -- that is, _W_est_ >= _cwnd_prior_ --
+    TEXT[!SHOULD,implementation,test]:    the sender SHOULD set α__cubic_ to 1
+
+  SECTION: [Multiplicative Decrease](#section-4.6)
+    TEXT[!SHOULD,implementation,test]:    The parameter β__cubic_ SHOULD be set to 0.7
+    TEXT[!MUST,implementation,test]:    Note that CUBIC MUST continue to reduce _cwnd_ in response to
+    TEXT[!MUST,implementation,test]:    congestion events detected by ECN-Echo ACKs until it reaches a value
+    TEXT[!MUST,implementation,test]:    of 1 SMSS.
+
+  SECTION: [Fast Convergence](#section-4.7)
+    TEXT[!SHOULD,implementation,test]: To speed up this
+    TEXT[!SHOULD,implementation,test]:    bandwidth release by existing flows, the following fast convergence
+    TEXT[!SHOULD,implementation,test]:    mechanism SHOULD be implemented.
+
+  SECTION: [Timeout](#section-4.8)
+    TEXT[implementation,test]: _K_ is set to 0, and _W_max_ is set to the congestion window
+    TEXT[implementation,test]:    size at the beginning of the current congestion avoidance stage.
+
+  SECTION: [Spurious Fast Retransmits](#section-4.9.2)
+    TEXT[!MAY,implementation,test]:    CUBIC MAY restore the original values of the above-mentioned
+    TEXT[!MAY,implementation,test]:    variables as follows if the current _cwnd_ is lower than
+    TEXT[!MAY,implementation,test]:    _cwnd_prior_.
 
 SPECIFICATION: references/rfc/rfc9457.txt
   SECTION: [The Problem Details JSON Object](#section-3)

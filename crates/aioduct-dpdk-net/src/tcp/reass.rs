@@ -232,9 +232,22 @@ impl ReassemblyQueue {
         if let Some((d_left, d_right)) = self.take_dsack()
             && count < limit
         {
+            //= references/rfc/rfc2883.txt#section-4
+            //# When D-SACK is used, the
+            //# first block of the SACK option should be a D-SACK block specifying
+            //# the sequence numbers for the duplicate segment that triggers the
+            //# acknowledgement.
+            //= references/rfc/rfc2883.txt#section-4
+            //# Each duplicate contiguous sequence of data received is reported
+            //# in at most one D-SACK block.
             out[count] = (d_left.0, d_right.0);
             count += 1;
             first_normal_idx = 1;
+            //= references/rfc/rfc2883.txt#section-4
+            //# If the D-SACK block reports a duplicate contiguous sequence from
+            //# a (possibly larger) block of data in the receiver's data queue above
+            //# the cumulative acknowledgement, then the second SACK block in that
+            //# SACK option should specify that (possibly larger) block of data.
             // RFC 2883 §4: when the D-SACK range lies inside an OOO block strictly above rcv_nxt,
             // the second SACK block MUST specify that containing OOO block (even when equal).
             if count < limit
@@ -248,6 +261,12 @@ impl ReassemblyQueue {
             }
         }
 
+        //= references/rfc/rfc2018.txt#section-4
+        //# The first SACK block (i.e., the one immediately following the
+        //# kind and length fields in the option) MUST specify the contiguous
+        //# block of data containing the segment which triggered this ACK,
+        //# unless that segment advanced the Acknowledgment Number field in
+        //# the header.
         // Refresh MRU blocks against current live merged intervals strictly above `rcv_nxt`.
         for &(r_start, _) in &self.recent_sack {
             if count >= limit {
@@ -314,10 +333,29 @@ mod tests {
         let mut sack = [(0, 0); 4];
         let n = q.build_sack_blocks(rcv_nxt, 3, &mut sack);
         assert_eq!(n, 2);
+        //= references/rfc/rfc2018.txt#section-4
+        //= type=test
+        //# The first SACK block (i.e., the one immediately following the
+        //# kind and length fields in the option) MUST specify the contiguous
+        //# block of data containing the segment which triggered this ACK,
+        //# unless that segment advanced the Acknowledgment Number field in
+        //# the header.
         // Most recently received block (2000..2004) MUST come first per RFC 2018 §4.
         assert_eq!(sack[0], (2000, 2004));
         assert_eq!(sack[1], (3000, 3004));
 
+        //= references/rfc/rfc2883.txt#section-4
+        //= type=test
+        //# When D-SACK is used, the
+        //# first block of the SACK option should be a D-SACK block specifying
+        //# the sequence numbers for the duplicate segment that triggers the
+        //# acknowledgement.
+        //= references/rfc/rfc2883.txt#section-4
+        //= type=test
+        //# If the D-SACK block reports a duplicate contiguous sequence from
+        //# a (possibly larger) block of data in the receiver's data queue above
+        //# the cumulative acknowledgement, then the second SACK block in that
+        //# SACK option should specify that (possibly larger) block of data.
         // Exact OOO duplicate triggers RFC 2883 §4 D-SACK: block 0 is duplicate range,
         // block 1 is the containing OOO block (equal for exact dup), block 2 is next OOO block.
         assert!(q.insert(rcv_nxt, SeqNum(2000), b"bbbb", usize::MAX));
@@ -326,6 +364,15 @@ mod tests {
         assert_eq!(sack[0], (2000, 2004));
         assert_eq!(sack[1], (2000, 2004));
         assert_eq!(sack[2], (3000, 3004));
+
+        //= references/rfc/rfc2883.txt#section-4
+        //= type=test
+        //# Each duplicate contiguous sequence of data received is reported
+        //# in at most one D-SACK block.
+        let n_repeat = q.build_sack_blocks(rcv_nxt, 3, &mut sack);
+        assert_eq!(n_repeat, 2);
+        assert_eq!(sack[0], (2000, 2004));
+        assert_eq!(sack[1], (3000, 3004));
 
         // Bridging segment merges 1000..2000 + 2000..2004 into one contiguous delivery.
         assert!(!q.insert(rcv_nxt, SeqNum(1000), &vec![b'a'; 1000], usize::MAX));
