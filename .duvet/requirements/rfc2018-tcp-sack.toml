@@ -1,0 +1,70 @@
+# Curated RFC 2018 TCP Selective Acknowledgment Options requirements tracked by Duvet.
+# References point directly to the vendored canonical RFC text in references/rfc/.
+
+[[spec]]
+target = "references/rfc/rfc2018.txt#section-2"
+level = "MUST"
+quote = '''
+This two-byte option may be sent in a SYN by a TCP that has been
+extended to receive (and presumably process) the SACK option once the
+connection has opened.  It MUST NOT be sent on non-SYN segments.
+'''
+
+[[spec]]
+target = "references/rfc/rfc2018.txt#section-3"
+quote = '''
+A SACK option that specifies n blocks will have a length of 8*n+2
+bytes, so the 40 bytes available for TCP options can specify a
+maximum of 4 blocks.  It is expected that SACK will often be used in
+conjunction with the Timestamp option used for RTTM [Jacobson92],
+which takes an additional 10 bytes (plus two bytes of padding); thus
+a maximum of 3 SACK blocks will be allowed in this case.
+'''
+
+[[spec]]
+target = "references/rfc/rfc2018.txt#section-4"
+level = "MUST"
+quote = '''
+If the data receiver has not received a
+SACK-Permitted option for a given connection, it MUST NOT send SACK
+options on that connection.
+'''
+
+[[spec]]
+target = "references/rfc/rfc2018.txt#section-4"
+level = "MUST"
+quote = '''
+The first SACK block (i.e., the one immediately following the
+kind and length fields in the option) MUST specify the contiguous
+block of data containing the segment which triggered this ACK,
+unless that segment advanced the Acknowledgment Number field in
+the header.
+'''
+
+[[spec]]
+target = "references/rfc/rfc2018.txt#section-5"
+level = "MUST"
+quote = '''
+The data sender MUST retransmit the segment at the left
+edge of the window after a retransmit timeout, whether or not the
+SACKed bit is on for that segment.
+'''
+
+[[spec]]
+target = "references/rfc/rfc2018.txt#section-5.1"
+level = "MUST"
+quote = '''
+Because the data receiver
+is allowed to discard SACKed data, when a retransmit timeout occurs
+the data sender MUST ignore prior SACK information in determining
+which data to retransmit.
+'''
+
+[[spec]]
+target = "references/rfc/rfc2018.txt#section-8"
+level = "MUST"
+quote = '''
+Since the data receiver may later discard data reported in a SACK
+option, the sender MUST NOT discard data before it is acknowledged by
+the Acknowledgment Number field in the TCP header.
+'''

@@ -8,6 +8,14 @@ type = "implementation"
 pattern = "crates/aioduct/tests/**/*.rs"
 type = "test"
 
+[[source]]
+pattern = "crates/aioduct-dpdk-net/src/**/*.rs"
+type = "implementation"
+
+[[source]]
+pattern = "crates/aioduct-dpdk-net/tests/**/*.rs"
+type = "test"
+
 [report.html]
 enabled = true
 path = ".duvet/reports/report.html"

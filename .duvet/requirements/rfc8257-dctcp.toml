@@ -1,0 +1,66 @@
+# Curated RFC 8257 Data Center TCP (DCTCP) requirements tracked by Duvet.
+# References point directly to the vendored canonical RFC text in references/rfc/.
+
+[[spec]]
+target = "references/rfc/rfc8257.txt#section-3.2"
+level = "MUST"
+quote = '''
+When sending an ACK,
+the ECE flag MUST be set if and only if DCTCP.CE is true.
+'''
+
+[[spec]]
+target = "references/rfc/rfc8257.txt#section-3.3"
+level = "SHOULD"
+quote = '''
+The current estimate is stored in a new TCP state
+variable, DCTCP.Alpha, which is initialized to 1 and SHOULD be
+updated as follows:
+
+   DCTCP.Alpha = DCTCP.Alpha * (1 - g) + g * M
+'''
+
+[[spec]]
+target = "references/rfc/rfc8257.txt#section-3.3"
+level = "MUST"
+quote = '''
+Compute the bytes acknowledged (TCP Selective Acknowledgment
+(SACK) options [RFC2018] are ignored for this computation):
+
+   BytesAcked = SEG.ACK - SND.UNA
+'''
+
+[[spec]]
+target = "references/rfc/rfc8257.txt#section-3.3"
+level = "SHOULD"
+quote = '''
+Rather than always halving the congestion window as described in
+[RFC3168], the sender SHOULD update cwnd as follows:
+
+   cwnd = cwnd * (1 - DCTCP.Alpha / 2)
+'''
+
+[[spec]]
+target = "references/rfc/rfc8257.txt#section-3.5"
+level = "MUST"
+quote = '''
+A DCTCP sender MUST react to loss episodes in the same way as
+conventional TCP, including fast retransmit and fast recovery
+algorithms, as specified in [RFC5681].
+'''
+
+[[spec]]
+target = "references/rfc/rfc8257.txt#section-3.6"
+level = "SHOULD"
+quote = '''
+Hence, for DCTCP connections, the sender SHOULD set
+ECT for SYN, SYN-ACK, and RST packets.
+'''
+
+[[spec]]
+target = "references/rfc/rfc8257.txt#section-4.2"
+level = "MUST"
+quote = '''
+So, DCTCP.Alpha MUST be clamped after
+an update.
+'''

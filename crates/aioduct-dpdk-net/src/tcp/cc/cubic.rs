@@ -46,6 +46,8 @@ pub struct Cubic {
     min_rtt_s: Option<f64>,
     /// True once any ACK or congestion event has updated `cwnd` beyond initial IW10.
     had_ack_or_loss: bool,
+    /// True after an RTO until a subsequent ACK or new congestion event clears it (RFC 5681 §3.1).
+    rto_in_progress: bool,
     /// Undo snapshot captured before the most recent reduction.
     undo: Option<UndoSnapshot>,
 }
@@ -61,6 +63,10 @@ impl Cubic {
             mss,
             max_cwnd,
             cwnd: iw,
+            //= references/rfc/rfc5681.txt#section-3.1
+            //# The initial value of ssthresh SHOULD be set arbitrarily high (e.g.,
+            //# to the size of the largest possible advertised window), but ssthresh
+            //# MUST be reduced in response to congestion.
             ssthresh: u32::MAX,
             cwnd_cnt: 0,
             w_max: 0.0,
@@ -71,6 +77,7 @@ impl Cubic {
             w_est: 0.0,
             min_rtt_s: None,
             had_ack_or_loss: false,
+            rto_in_progress: false,
             undo: None,
         }
     }
@@ -105,10 +112,15 @@ impl Cubic {
             self.undo = None;
         }
         self.had_ack_or_loss = true;
+        self.rto_in_progress = false;
         self.last_ack_ns = now_ns;
         let mss_f = f64::from(self.mss);
         let cwnd_segs = f64::from(self.cwnd) / mss_f;
 
+        //= references/rfc/rfc9438.txt#section-4.7
+        //# To speed up this
+        //# bandwidth release by existing flows, the following fast convergence
+        //# mechanism SHOULD be implemented.
         // RFC 9438 §4.7 Fast Convergence.
         if cwnd_segs < self.w_last_max {
             self.w_last_max = cwnd_segs;
@@ -118,6 +130,8 @@ impl Cubic {
             self.w_max = cwnd_segs;
         }
 
+        //= references/rfc/rfc9438.txt#section-4.6
+        //# The parameter β__cubic_ SHOULD be set to 0.7
         // Never inflate cwnd during a congestion event (e.g., loss while cwnd is already 1 SMSS).
         let cwnd_floor = min_cwnd_bytes.min(self.cwnd);
         let reduced = ((f64::from(self.cwnd) * CUBIC_BETA) as u32)
@@ -152,10 +166,15 @@ impl CongestionControl for Cubic {
             });
         }
         self.had_ack_or_loss = true;
+        self.rto_in_progress = false;
         if self.undo.is_some_and(|snap| self.cwnd >= snap.cwnd) {
             self.undo = None;
         }
 
+        //= references/rfc/rfc9438.txt#section-4.2
+        //# The elapsed time _t_ in Figure 1 MUST NOT include periods during
+        //# which _cwnd_ has not been updated due to application-limited behavior
+        //# (see Section 5.8).
         // RFC 9438 §4.2 / §5.8: exclude app-limited idle gaps from the CUBIC epoch clock `t`.
         if let Some(epoch_ns) = self.epoch_start_ns
             && self.last_ack_ns > 0
@@ -194,6 +213,10 @@ impl CongestionControl for Cubic {
             }
         };
 
+        //= references/rfc/rfc9438.txt#section-4.3
+        //# Once _W_est_ has grown to reach the _cwnd_ at the time of most
+        //# recently setting _ssthresh_ -- that is, _W_est_ >= _cwnd_prior_ --
+        //# the sender SHOULD set α__cubic_ to 1
         // RFC 9438 §4.3 Figure 4: ACK-clocked Reno-friendly W_est estimate.
         let alpha = if self.w_est >= self.w_max {
             1.0
@@ -205,6 +228,8 @@ impl CongestionControl for Cubic {
         let t_sec = (now_ns.saturating_sub(epoch_ns) as f64) * 1e-9;
         let min_rtt = self.min_rtt_s.unwrap_or(0.001);
         let w_cubic_next = self.cubic_window_segs(t_sec + min_rtt);
+        //= references/rfc/rfc9438.txt#section-4.2
+        //# ⎨1.5 * cwnd      if  W     (t + RTT) > 1.5 * cwnd
         // RFC 9438 §4.2: target MUST NOT exceed 1.5 * cwnd.
         let target_segs = w_cubic_next.max(self.w_est).min(1.5 * cwnd_segs);
 
@@ -232,6 +257,10 @@ impl CongestionControl for Cubic {
 
     fn on_ecn(&mut self, feedback: EcnAckFeedback) -> bool {
         if feedback.ece && !feedback.in_recovery {
+            //= references/rfc/rfc9438.txt#section-4.6
+            //# Note that CUBIC MUST continue to reduce _cwnd_ in response to
+            //# congestion events detected by ECN-Echo ACKs until it reaches a value
+            //# of 1 SMSS.
             // RFC 9438 §4.6: CUBIC MUST reduce cwnd down to 1 SMSS on persistent ECN-Echo,
             // and genuine router ECN marks must not be undone by a later D-SACK.
             self.apply_multiplicative_decrease(feedback.now_ns, self.mss, false);
@@ -242,17 +271,32 @@ impl CongestionControl for Cubic {
     }
 
     fn on_rto(&mut self, now_ns: u64) {
-        self.undo = Some(self.snapshot());
         self.had_ack_or_loss = true;
         self.last_ack_ns = now_ns;
-        let reduced = ((f64::from(self.cwnd) * CUBIC_BETA) as u32)
-            .max(self.mss.saturating_mul(2))
-            .min(self.max_cwnd);
-        self.ssthresh = reduced;
-        // RFC 9438 §4.8: on RTO reset cwnd to 1 SMSS, K = 0, W_max = ssthresh / mss, epoch = None.
-        self.w_max = f64::from(reduced) / f64::from(self.mss);
-        self.w_last_max = self.w_max;
-        self.k = 0.0;
+        //= references/rfc/rfc5681.txt#section-3.1
+        //# On the other hand, when a TCP sender detects segment loss using the
+        //# retransmission timer and the given segment has already been
+        //# retransmitted by way of the retransmission timer at least once, the
+        //# value of ssthresh is held constant.
+        if !self.rto_in_progress {
+            self.undo = Some(self.snapshot());
+            let reduced = ((f64::from(self.cwnd) * CUBIC_BETA) as u32)
+                .max(self.mss.saturating_mul(2))
+                .min(self.max_cwnd);
+            self.ssthresh = reduced;
+            //= references/rfc/rfc9438.txt#section-4.8
+            //# _K_ is set to 0, and _W_max_ is set to the congestion window
+            //# size at the beginning of the current congestion avoidance stage.
+            // RFC 9438 §4.8: on RTO reset cwnd to 1 SMSS, K = 0, W_max = ssthresh / mss, epoch = None.
+            self.w_max = f64::from(reduced) / f64::from(self.mss);
+            self.w_last_max = self.w_max;
+            self.k = 0.0;
+            self.rto_in_progress = true;
+        }
+        //= references/rfc/rfc5681.txt#section-3.1
+        //# Furthermore, upon a timeout (as specified in [RFC2988]) cwnd MUST be
+        //# set to no more than the loss window, LW, which equals 1 full-sized
+        //# segment (regardless of the value of IW).
         self.cwnd = self.mss.min(self.max_cwnd);
         self.w_est = 1.0;
         self.cwnd_cnt = 0;
@@ -260,6 +304,11 @@ impl CongestionControl for Cubic {
     }
 
     fn on_spurious_retransmit(&mut self) {
+        self.rto_in_progress = false;
+        //= references/rfc/rfc9438.txt#section-4.9.2
+        //# CUBIC MAY restore the original values of the above-mentioned
+        //# variables as follows if the current _cwnd_ is lower than
+        //# _cwnd_prior_.
         if let Some(snap) = self.undo.take()
             && snap.cwnd > self.cwnd
         {
@@ -301,22 +350,50 @@ mod tests {
     fn cubic_slow_start_decrease_recovery_and_dsack_undo() {
         let mut cc = Cubic::new(1460, 16 * 1024 * 1024);
         assert_eq!(cc.cwnd(), 14_600);
+        //= references/rfc/rfc5681.txt#section-3.1
+        //= type=test
+        //# The initial value of ssthresh SHOULD be set arbitrarily high (e.g.,
+        //# to the size of the largest possible advertised window), but ssthresh
+        //# MUST be reduced in response to congestion.
         assert_eq!(cc.ssthresh(), u32::MAX);
 
         // Slow start grows cwnd linearly with acked bytes.
         cc.on_ack(14_600, Some(2_000_000), 10_000_000);
         assert_eq!(cc.cwnd(), 29_200);
 
+        //= references/rfc/rfc9438.txt#section-4.6
+        //= type=test
+        //# The parameter β__cubic_ SHOULD be set to 0.7
         // Loss cuts cwnd by beta = 0.7 and records undo snapshot.
         let before_loss = cc.cwnd();
         cc.on_congestion_event(20_000_000);
-        assert!(cc.cwnd() < before_loss);
+        assert_eq!(cc.cwnd(), (f64::from(before_loss) * 0.7) as u32);
         assert_eq!(cc.ssthresh(), cc.cwnd());
 
+        //= references/rfc/rfc9438.txt#section-4.9.2
+        //= type=test
+        //# CUBIC MAY restore the original values of the above-mentioned
+        //# variables as follows if the current _cwnd_ is lower than
+        //# _cwnd_prior_.
         // D-SACK undo restores pre-loss cwnd.
         cc.on_spurious_retransmit();
         assert_eq!(cc.cwnd(), before_loss);
 
+        //= references/rfc/rfc9438.txt#section-4.7
+        //= type=test
+        //# To speed up this
+        //# bandwidth release by existing flows, the following fast convergence
+        //# mechanism SHOULD be implemented.
+        cc.w_last_max = 100.0;
+        cc.cwnd = 50 * 1460;
+        cc.on_congestion_event(22_000_000);
+        assert!((cc.w_max - 50.0 * (1.0 + 0.7) / 2.0).abs() < 1e-9);
+
+        //= references/rfc/rfc9438.txt#section-4.3
+        //= type=test
+        //# Once _W_est_ has grown to reach the _cwnd_ at the time of most
+        //# recently setting _ssthresh_ -- that is, _W_est_ >= _cwnd_prior_ --
+        //# the sender SHOULD set α__cubic_ to 1
         // Congestion avoidance continues growing past 4 MiB without truncation stall.
         cc.on_congestion_event(25_000_000);
         cc.cwnd = 4 * 1024 * 1024;
@@ -330,9 +407,34 @@ mod tests {
             "CUBIC must keep growing above 4 MiB without integer truncation stall"
         );
 
+        //= references/rfc/rfc5681.txt#section-3.1
+        //= type=test
+        //# Furthermore, upon a timeout (as specified in [RFC2988]) cwnd MUST be
+        //# set to no more than the loss window, LW, which equals 1 full-sized
+        //# segment (regardless of the value of IW).
+        //= references/rfc/rfc9438.txt#section-4.8
+        //= type=test
+        //# _K_ is set to 0, and _W_max_ is set to the congestion window
+        //# size at the beginning of the current congestion avoidance stage.
         // RTO drops cwnd to 1 SMSS with K = 0.
+        let expected_rto_ssthresh = (f64::from(cc.cwnd()) * 0.7) as u32;
         cc.on_rto(500_000_000);
         assert_eq!(cc.cwnd(), 1460);
+        assert_eq!(cc.ssthresh(), expected_rto_ssthresh);
+        assert_eq!(cc.k, 0.0);
+        assert!((cc.w_max - f64::from(expected_rto_ssthresh) / 1460.0).abs() < 1e-9);
+
+        //= references/rfc/rfc5681.txt#section-3.1
+        //= type=test
+        //# On the other hand, when a TCP sender detects segment loss using the
+        //# retransmission timer and the given segment has already been
+        //# retransmitted by way of the retransmission timer at least once, the
+        //# value of ssthresh is held constant.
+        // Repeated RTO for the same segment must hold ssthresh and W_max constant.
+        cc.on_rto(1_500_000_000);
+        assert_eq!(cc.cwnd(), 1460);
+        assert_eq!(cc.ssthresh(), expected_rto_ssthresh);
+        assert!((cc.w_max - f64::from(expected_rto_ssthresh) / 1460.0).abs() < 1e-9);
     }
 
     #[test]
@@ -342,6 +444,14 @@ mod tests {
         cc.on_mss_change(1448);
         assert_eq!(cc.cwnd(), 14_480);
 
+        //= references/rfc/rfc9438.txt#section-4.2
+        //= type=test
+        //# The elapsed time _t_ in Figure 1 MUST NOT include periods during
+        //# which _cwnd_ has not been updated due to application-limited behavior
+        //# (see Section 5.8).
+        //= references/rfc/rfc9438.txt#section-4.2
+        //= type=test
+        //# ⎨1.5 * cwnd      if  W     (t + RTT) > 1.5 * cwnd
         // Enter congestion avoidance, pause 10 seconds idle, then acknowledge 1 cwnd:
         // growth MUST be bounded by RFC 9438 §4.2 (<= +0.5 * cwnd per RTT).
         cc.on_ack(14_480, Some(1_000_000), 10_000_000);
@@ -371,6 +481,11 @@ mod tests {
                 now_ns: step * 10_000_000,
             }));
         }
+        //= references/rfc/rfc9438.txt#section-4.6
+        //= type=test
+        //# Note that CUBIC MUST continue to reduce _cwnd_ in response to
+        //# congestion events detected by ECN-Echo ACKs until it reaches a value
+        //# of 1 SMSS.
         // RFC 9438 §4.6: persistent ECE reduces CUBIC cwnd down to 1 SMSS.
         assert_eq!(cc.cwnd(), 1460);
         // Genuine ECN reduction must not be undone by a later D-SACK.
