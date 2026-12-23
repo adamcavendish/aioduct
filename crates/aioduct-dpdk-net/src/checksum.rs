@@ -3,6 +3,14 @@ use std::net::Ipv4Addr;
 /// Accumulate the un-folded ones'-complement 16-bit big-endian sum over `data` (RFC 1071).
 #[must_use]
 pub fn ones_complement_sum(data: &[u8]) -> u32 {
+    //= references/rfc/rfc1071.txt#section-1
+    //# (1)  Adjacent octets to be checksummed are paired to form 16-bit
+    //#      integers, and the 1's complement sum of these 16-bit integers is
+    //#      formed.
+    //= references/rfc/rfc1071.txt
+    //# Depending upon the machine, it may be more efficient to defer
+    //# adding end-around carries until the main summation loop is
+    //# finished.
     let mut sum: u64 = 0;
     let (chunks, rem) = data.as_chunks::<8>();
     for chunk in chunks {
@@ -40,6 +48,11 @@ pub fn fold_sum(mut sum: u32) -> u16 {
 /// Finalize a 32-bit ones'-complement accumulator into a standard internet checksum.
 #[must_use]
 pub fn finalize_checksum(sum: u32) -> u16 {
+    //= references/rfc/rfc1071.txt#section-1
+    //# (2)  To generate a checksum, the checksum field itself is cleared,
+    //#      the 16-bit 1's complement sum is computed over the octets
+    //#      concerned, and the 1's complement of this sum is placed in the
+    //#      checksum field.
     !fold_sum(sum)
 }
 
@@ -115,6 +128,11 @@ pub fn verify_ipv4_udp_checksum(src: Ipv4Addr, dst: Ipv4Addr, udp_bytes: &[u8]) 
     }
     let phdr = u32::from(ipv4_pseudo_header_sum(src, dst, 17, udp_bytes.len() as u16));
     let total = phdr + ones_complement_sum(udp_bytes);
+    //= references/rfc/rfc1071.txt#section-1
+    //# (3)  To check a checksum, the 1's complement sum is computed over the
+    //#      same set of octets, including the checksum field.  If the result
+    //#      is all 1 bits (-0 in 1's complement arithmetic), the check
+    //#      succeeds.
     finalize_checksum(total) == 0
 }
 
@@ -271,5 +289,45 @@ mod tests {
 
         seg[22] ^= 0x80;
         assert!(!verify_ipv4_tcp_checksum(src, dst, &seg));
+    }
+
+    #[test]
+    fn rfc1071_section3_numerical_example_and_deferred_carries() {
+        //= references/rfc/rfc1071.txt#section-1
+        //= type=test
+        //# (1)  Adjacent octets to be checksummed are paired to form 16-bit
+        //#      integers, and the 1's complement sum of these 16-bit integers is
+        //#      formed.
+        //= references/rfc/rfc1071.txt#section-1
+        //= type=test
+        //# (2)  To generate a checksum, the checksum field itself is cleared,
+        //#      the 16-bit 1's complement sum is computed over the octets
+        //#      concerned, and the 1's complement of this sum is placed in the
+        //#      checksum field.
+        //= references/rfc/rfc1071.txt#section-1
+        //= type=test
+        //# (3)  To check a checksum, the 1's complement sum is computed over the
+        //#      same set of octets, including the checksum field.  If the result
+        //#      is all 1 bits (-0 in 1's complement arithmetic), the check
+        //#      succeeds.
+        //= references/rfc/rfc1071.txt
+        //= type=test
+        //# Depending upon the machine, it may be more efficient to defer
+        //# adding end-around carries until the main summation loop is
+        //# finished.
+        let sample = [0x00, 0x01, 0xf2, 0x03, 0xf4, 0xf5, 0xf6, 0xf7];
+        assert_eq!(fold_sum(ones_complement_sum(&sample)), 0xddf2);
+        let cksum = finalize_checksum(ones_complement_sum(&sample));
+        assert_eq!(cksum, !0xddf2);
+
+        let mut with_cksum = sample.to_vec();
+        with_cksum.extend_from_slice(&cksum.to_be_bytes());
+        assert_eq!(fold_sum(ones_complement_sum(&with_cksum)), 0xffff);
+        assert_eq!(finalize_checksum(ones_complement_sum(&with_cksum)), 0);
+
+        // Large buffer triggers deferred 32-bit end-around carry folding.
+        let large = vec![0xffu8; 8192];
+        assert_eq!(fold_sum(ones_complement_sum(&large)), 0xffff);
+        assert_eq!(finalize_checksum(ones_complement_sum(&large)), 0);
     }
 }

@@ -206,6 +206,9 @@ impl PathMtus {
     fn feedback(&mut self, local: Ipv4Addr, quote: &[u8], mtu: u16, now: u64) {
         // We only emit 20-byte IPv4 headers with DF set. A router may
         // truncate the quoted payload or change TTL and the IP checksum.
+        //= references/rfc/rfc9000.txt#section-14.2.1
+        //# An endpoint MUST ignore an ICMP message that claims the PMTU has
+        //# decreased below QUIC's smallest allowed maximum datagram size.
         if mtu < MIN_QUIC_MTU
             || quote.len() < 28
             || quote[0] != 0x45
@@ -218,12 +221,19 @@ impl PathMtus {
         }
         let word = |i: usize| u16::from_be_bytes([quote[i], quote[i + 1]]);
         let len = word(2);
+        //= references/rfc/rfc9000.txt#section-14.2.1
+        //# An endpoint MUST NOT increase the PMTU based on ICMP messages; see
+        //# Item 6 in Section 3 of [DPLPMTUD].
         if len <= mtu || word(24) != len - 20 {
             return;
         }
         let peer = Ipv4Addr::new(quote[16], quote[17], quote[18], quote[19]);
         let path = (word(20), SocketAddrV4::new(peer, word(22)));
         let quoted = &quote[28..quote.len().min(28 + QUOTE_PREFIX)];
+        //= references/rfc/rfc9000.txt#section-14.2.1
+        //# ICMP message validation MUST include matching IP addresses and UDP
+        //# ports [RFC8085] and, when possible, connection IDs to an active QUIC
+        //# session.
         if !self.recent.iter().rev().any(|sent| {
             sent.path == path
                 && sent.ip_id == word(4)
@@ -757,6 +767,9 @@ impl<D: PacketDevice> NetStack<D> {
                                             sequence,
                                             payload,
                                         }) => {
+                                            //= references/rfc/rfc1122.txt
+                                            //# Every host MUST implement an ICMP Echo server function that
+                                            //# receives Echo Requests and sends corresponding Echo Replies.
                                             if self.tx_queue.len() < max_ctrl_tx_queue {
                                                 let buf =
                                                     self.device.alloc_tx_buf(64 + payload.len());
@@ -789,7 +802,11 @@ impl<D: PacketDevice> NetStack<D> {
                                             );
                                             self.tcp.on_icmp_frag_needed(quote, next_hop_mtu);
                                         }
-                                        Ok(IcmpMessage::Other { .. }) => {}
+                                        Ok(IcmpMessage::Other { .. }) => {
+                                            //= references/rfc/rfc1122.txt
+                                            //# If an ICMP message of unknown type is received, it MUST be
+                                            //# silently discarded.
+                                        }
                                         Err(_) => stats.rx_malformed += 1,
                                     }
                                 }
@@ -1382,6 +1399,27 @@ mod tests {
 
     #[test]
     fn stack_handles_icmp_echo_and_frag_needed_pmtu() {
+        //= references/rfc/rfc1122.txt
+        //= type=test
+        //# If an ICMP message of unknown type is received, it MUST be
+        //# silently discarded.
+        //= references/rfc/rfc1122.txt
+        //= type=test
+        //# Every host MUST implement an ICMP Echo server function that
+        //# receives Echo Requests and sends corresponding Echo Replies.
+        //= references/rfc/rfc9000.txt#section-14.2.1
+        //= type=test
+        //# An endpoint MUST ignore an ICMP message that claims the PMTU has
+        //# decreased below QUIC's smallest allowed maximum datagram size.
+        //= references/rfc/rfc9000.txt#section-14.2.1
+        //= type=test
+        //# ICMP message validation MUST include matching IP addresses and UDP
+        //# ports [RFC8085] and, when possible, connection IDs to an active QUIC
+        //# session.
+        //= references/rfc/rfc9000.txt#section-14.2.1
+        //= type=test
+        //# An endpoint MUST NOT increase the PMTU based on ICMP messages; see
+        //# Item 6 in Section 3 of [DPLPMTUD].
         //= references/rfc/rfc792.txt
         //= type=test
         //# The address of the source in an echo message will be the
@@ -1566,6 +1604,40 @@ mod tests {
         quote[29] ^= 1;
         s2.paths.feedback(ip2, &quote, 1500, 3_100);
         assert_eq!(s2.path_mtu(), 9000);
+        // RFC 9000 §14.2.1: ignore ICMP reporting PMTU below MIN_QUIC_MTU (1228B IPv4).
+        s2.paths.feedback(ip2, packet, 1200, 3_200);
+        assert_eq!(s2.path_mtu(), 9000);
+        // RFC 1122 §3.2.2: unknown ICMP message type is silently discarded.
+        let mut unknown_icmp = vec![0u8; 14 + 20 + 8];
+        unknown_icmp[0..6].copy_from_slice(mac2.as_bytes());
+        unknown_icmp[6..12].copy_from_slice(mac1.as_bytes());
+        unknown_icmp[12..14].copy_from_slice(&ETHERTYPE_IPV4.to_be_bytes());
+        unknown_icmp[14..26].copy_from_slice(&[
+            0x45,
+            0x00,
+            0x00,
+            28,
+            0x00,
+            0x03,
+            0x40,
+            0x00,
+            64,
+            IP_PROTO_ICMP,
+            0x00,
+            0x00,
+        ]);
+        unknown_icmp[26..30].copy_from_slice(&ip1.octets());
+        unknown_icmp[30..34].copy_from_slice(&ip2.octets());
+        let ip_ck = ipv4_header_checksum(&unknown_icmp[14..34]);
+        unknown_icmp[24..26].copy_from_slice(&ip_ck.to_be_bytes());
+        unknown_icmp[34] = 99;
+        let icmp_ck = ipv4_header_checksum(&unknown_icmp[34..]);
+        unknown_icmp[36..38].copy_from_slice(&icmp_ck.to_be_bytes());
+        send_feedback(&mut dev1, unknown_icmp);
+        let unknown_stats = s2.poll_once(3_300);
+        assert_eq!(unknown_stats.icmp_rx, 1);
+        assert_eq!(unknown_stats.tx_frames, 0);
+        assert_eq!(unknown_stats.rx_malformed, 0);
         frag[icmp_start + 8..].copy_from_slice(&packet[..28]);
         frag[icmp_start + 2..icmp_start + 4].fill(0);
         let sum = ipv4_header_checksum(&frag[icmp_start..]);

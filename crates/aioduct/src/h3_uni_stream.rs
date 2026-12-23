@@ -71,6 +71,14 @@ impl UniStreamTypeSniffer {
             return None;
         }
         let first = if *len == 0 { chunk[0] } else { buf[0] };
+        //= references/rfc/rfc9000.txt#section-16
+        //# The QUIC variable-length integer encoding reserves the two most
+        //# significant bits of the first byte to encode the base-2 logarithm of
+        //# the integer encoding length in bytes.  The integer value is encoded
+        //# on the remaining bits, in network byte order.
+        //= references/rfc/rfc9000.txt#section-16
+        //# This means that integers are encoded on 1, 2, 4, or 8 bytes and can
+        //# encode 6-, 14-, 30-, or 62-bit values, respectively.
         let needed = 1usize << (first >> 6);
         let take = (needed - *len).min(chunk.len());
         buf[*len..*len + take].copy_from_slice(&chunk[..take]);
@@ -78,6 +86,10 @@ impl UniStreamTypeSniffer {
         if *len < needed {
             return None;
         }
+        //= references/rfc/rfc9000.txt#section-16
+        //# Values do not need to be encoded on the minimum number of bytes
+        //# necessary, with the sole exception of the Frame Type field; see
+        //# Section 12.4.
         let mut value = u64::from(buf[0] & 0x3f);
         for &byte in &buf[1..needed] {
             value = (value << 8) | u64::from(byte);
@@ -187,6 +199,16 @@ mod tests {
 
     #[test]
     fn decodes_all_quic_varint_widths_and_boundaries() {
+        //= references/rfc/rfc9000.txt#section-16
+        //= type=test
+        //# The QUIC variable-length integer encoding reserves the two most
+        //# significant bits of the first byte to encode the base-2 logarithm of
+        //# the integer encoding length in bytes.  The integer value is encoded
+        //# on the remaining bits, in network byte order.
+        //= references/rfc/rfc9000.txt#section-16
+        //= type=test
+        //# This means that integers are encoded on 1, 2, 4, or 8 bytes and can
+        //# encode 6-, 14-, 30-, or 62-bit values, respectively.
         let cases: &[(&[u8], u64)] = &[
             (&[0x00], 0),
             (&[0x01], 1),
@@ -236,6 +258,11 @@ mod tests {
 
     #[test]
     fn push_stream_detection_covers_minimal_and_non_minimal_encodings() {
+        //= references/rfc/rfc9000.txt#section-16
+        //= type=test
+        //# Values do not need to be encoded on the minimum number of bytes
+        //# necessary, with the sole exception of the Frame Type field; see
+        //# Section 12.4.
         for wire in [
             &[0x01][..],
             &[0x40, 0x01][..],

@@ -577,6 +577,9 @@ mod transport_impl {
     }
 
     fn ensure_h3_alpn(config: Arc<rustls::ClientConfig>) -> Arc<rustls::ClientConfig> {
+        //= references/rfc/rfc9001.txt#section-8.1
+        //# Unless another mechanism is used for agreeing on an application
+        //# protocol, endpoints MUST use ALPN for this purpose.
         if config.alpn_protocols.iter().any(|p| p == b"h3") {
             return config;
         }
@@ -639,6 +642,10 @@ mod transport_impl {
 
         #[test]
         fn ensure_h3_alpn_adds_h3_when_missing() {
+            //= references/rfc/rfc9001.txt#section-8.1
+            //= type=test
+            //# Unless another mechanism is used for agreeing on an application
+            //# protocol, endpoints MUST use ALPN for this purpose.
             let config = make_rustls_config(&[b"h2", b"http/1.1"]);
             let result = ensure_h3_alpn(config);
             assert_eq!(result.alpn_protocols[0], b"h3");
