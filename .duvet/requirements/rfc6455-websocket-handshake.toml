@@ -1,0 +1,38 @@
+# Curated RFC 6455 WebSocket Opening Handshake client header requirements tracked by Duvet.
+# References point directly to the vendored canonical RFC text in references/rfc/.
+
+[[spec]]
+target = "references/rfc/rfc6455.txt#section-4.1"
+level = "MUST"
+quote = '''
+5.   The request MUST contain an |Upgrade| header field whose value
+     MUST include the "websocket" keyword.
+'''
+
+[[spec]]
+target = "references/rfc/rfc6455.txt#section-4.1"
+level = "MUST"
+quote = '''
+6.   The request MUST contain a |Connection| header field whose value
+     MUST include the "Upgrade" token.
+'''
+
+[[spec]]
+target = "references/rfc/rfc6455.txt#section-4.1"
+level = "MUST"
+quote = '''
+7.   The request MUST include a header field with the name
+     |Sec-WebSocket-Key|.  The value of this header field MUST be a
+     nonce consisting of a randomly selected 16-byte value that has
+     been base64-encoded (see Section 4 of [RFC4648]).  The nonce
+     MUST be selected randomly for each connection.
+'''
+
+[[spec]]
+target = "references/rfc/rfc6455.txt#section-4.1"
+level = "MUST"
+quote = '''
+9.   The request MUST include a header field with the name
+     |Sec-WebSocket-Version|.  The value of this header field MUST be
+     13.
+'''

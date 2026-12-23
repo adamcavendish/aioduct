@@ -1,0 +1,18 @@
+# Curated RFC 3596 DNS Extensions to Support IP Version 6 requirements tracked by Duvet.
+# References point directly to the vendored canonical RFC text in references/rfc/.
+
+[[spec]]
+target = "references/rfc/rfc3596.txt#section-2.1"
+quote = '''
+The AAAA resource record type is a record specific to the Internet
+class that stores a single IPv6 address.
+
+The IANA assigned value of the type is 28 (decimal).
+'''
+
+[[spec]]
+target = "references/rfc/rfc3596.txt#section-2.2"
+quote = '''
+A 128 bit IPv6 address is encoded in the data portion of an AAAA
+resource record in network byte order (high-order byte first).
+'''

@@ -1,0 +1,22 @@
+# Curated RFC 1929 Username/Password Authentication for SOCKS V5 requirements tracked by Duvet.
+# References point directly to the vendored canonical RFC text in references/rfc/.
+
+[[spec]]
+target = "references/rfc/rfc1929.txt#section-2"
+quote = '''
+The VER field contains the current version of the subnegotiation,
+which is X'01'. The ULEN field contains the length of the UNAME field
+that follows. The UNAME field contains the username as known to the
+source operating system. The PLEN field contains the length of the
+PASSWD field that follows. The PASSWD field contains the password
+association with the given UNAME.
+'''
+
+[[spec]]
+target = "references/rfc/rfc1929.txt#section-2"
+level = "MUST"
+quote = '''
+A STATUS field of X'00' indicates success. If the server returns a
+`failure' (STATUS value other than X'00') status, it MUST close the
+connection.
+'''

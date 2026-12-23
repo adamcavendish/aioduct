@@ -1,0 +1,18 @@
+# Curated RFC 6762 Multicast DNS bit-15 wire handling requirements tracked by Duvet.
+# References point directly to the vendored canonical RFC text in references/rfc/.
+
+[[spec]]
+target = "references/rfc/rfc6762.txt#section-5.4"
+quote = '''
+Multicast DNS defines the top bit in the class field of a DNS
+question as the unicast-response bit.
+'''
+
+[[spec]]
+target = "references/rfc/rfc6762.txt#section-10.2"
+quote = '''
+the host sets the most
+significant bit of the rrclass field of the resource record.  This
+bit, the cache-flush bit, tells neighboring hosts that this is not a
+shared record type.
+'''

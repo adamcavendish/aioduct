@@ -59,8 +59,9 @@ contacts the origin.
 ### stale-if-error
 
 With `Cache-Control: max-age=60, stale-if-error=3600`, the client first
-contacts the origin, sending available validators. A 5xx response or an
-eligible transport error permits fallback for up to 3600 seconds after expiry.
+contacts the origin, sending available validators. A 500, 502, 503, or 504
+response or an eligible transport error permits fallback for up to 3600 seconds
+after expiry.
 The overall request deadline still applies. An `Unsupported` error always
 reaches the caller, including for IP literals and clients without load balancing.
 

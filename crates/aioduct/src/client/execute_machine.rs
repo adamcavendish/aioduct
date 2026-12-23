@@ -989,8 +989,12 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
             Ok(resp) => {
                 // A redirect, retry, or cached representation may consume this response.
                 self.maybe_cache_alt_svc(&self.current_uri, &resp);
+                //= references/rfc/rfc5861.txt#section-4
+                //# The stale-if-error Cache-Control extension indicates that when an
+                //# error is encountered, a cached stale response MAY be used to satisfy
+                //# the request, regardless of other freshness information.
                 if let Some(ref mut cache) = hop.cache
-                    && resp.status().is_server_error()
+                    && crate::cache::is_stale_if_error_status(resp.status())
                     && let Some(sie_duration) = cache.stale_if_error
                     && let Some(cached) = cache
                         .entry

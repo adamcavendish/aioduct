@@ -114,6 +114,13 @@ pub(super) fn parse_cache_control(headers: &HeaderMap) -> CacheDirectives {
             } else if name.eq_ignore_ascii_case("stale-if-error") {
                 directives.stale_if_error = seconds();
             }
+            //= references/rfc/rfc8246.txt#section-2
+            //# The immutable extension takes no arguments.  If any arguments are
+            //# present, they have no meaning and MUST be ignored.  Multiple
+            //# instances of the immutable extension are equivalent to one instance.
+            //# The presence of an immutable Cache-Control extension in a request has
+            //# no effect.
+            //
             //= references/rfc/rfc9111.txt#section-5.2.3
             //# A cache MUST ignore unrecognized
             //# cache directives.

@@ -1,0 +1,45 @@
+# Curated RFC 5861 HTTP Cache-Control Extensions for Stale Content requirements tracked by Duvet.
+# References point directly to the vendored canonical RFC text in references/rfc/.
+
+[[spec]]
+target = "references/rfc/rfc5861.txt#section-3"
+level = "MAY"
+quote = '''
+When present in an HTTP response, the stale-while-revalidate Cache-
+Control extension indicates that caches MAY serve the response in
+which it appears after it becomes stale, up to the indicated number
+of seconds.
+'''
+
+[[spec]]
+target = "references/rfc/rfc5861.txt#section-3"
+level = "SHOULD"
+quote = '''
+If delta-seconds passes without the cached entity being revalidated,
+it SHOULD NOT continue to be served stale, absent other information.
+'''
+
+[[spec]]
+target = "references/rfc/rfc5861.txt#section-4"
+level = "MAY"
+quote = '''
+The stale-if-error Cache-Control extension indicates that when an
+error is encountered, a cached stale response MAY be used to satisfy
+the request, regardless of other freshness information.
+'''
+
+[[spec]]
+target = "references/rfc/rfc5861.txt#section-4"
+level = "SHOULD"
+quote = '''
+Its value indicates the upper limit to staleness; when the cached
+response is more stale than the indicated amount, the cached response
+SHOULD NOT be used to satisfy the request, absent other information.
+'''
+
+[[spec]]
+target = "references/rfc/rfc5861.txt#section-4"
+quote = '''
+In this context, an error is any situation that would result in a
+500, 502, 503, or 504 HTTP response status code being returned.
+'''

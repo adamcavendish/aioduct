@@ -318,16 +318,63 @@ fn try_clone_streaming_returns_none() {
     assert!(cloned.is_none());
 }
 
+//= references/rfc/rfc6455.txt#section-4.1
+//= type=test
+//# 5.   The request MUST contain an |Upgrade| header field whose value
+//#      MUST include the "websocket" keyword.
+//= references/rfc/rfc6455.txt#section-4.1
+//= type=test
+//# 6.   The request MUST contain a |Connection| header field whose value
+//#      MUST include the "Upgrade" token.
+//= references/rfc/rfc6455.txt#section-4.1
+//= type=test
+//# 7.   The request MUST include a header field with the name
+//#      |Sec-WebSocket-Key|.  The value of this header field MUST be a
+//#      nonce consisting of a randomly selected 16-byte value that has
+//#      been base64-encoded (see Section 4 of [RFC4648]).  The nonce
+//#      MUST be selected randomly for each connection.
+//= references/rfc/rfc6455.txt#section-4.1
+//= type=test
+//# 9.   The request MUST include a header field with the name
+//#      |Sec-WebSocket-Version|.  The value of this header field MUST be
+//#      13.
 #[test]
 fn upgrade_sets_headers() {
+    use base64::Engine;
+
     let client = test_client();
-    let rb = client.get("http://example.com").unwrap();
-    let rb = rb.upgrade();
-    let req = rb.build().unwrap();
+    let req = client
+        .get("http://example.com")
+        .unwrap()
+        .upgrade()
+        .build()
+        .unwrap();
+    let req2 = client
+        .get("http://example.com")
+        .unwrap()
+        .upgrade()
+        .build()
+        .unwrap();
     assert_eq!(req.headers().get("connection").unwrap(), "Upgrade");
     assert_eq!(req.headers().get("upgrade").unwrap(), "websocket");
     assert_eq!(req.headers().get("sec-websocket-version").unwrap(), "13");
-    assert!(req.headers().get("sec-websocket-key").is_some());
+    let key1 = req
+        .headers()
+        .get("sec-websocket-key")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    let key2 = req2
+        .headers()
+        .get("sec-websocket-key")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(key1)
+        .unwrap();
+    assert_eq!(decoded.len(), 16);
+    assert_ne!(key1, key2);
     assert_eq!(req.version(), Version::HTTP_11);
 }
 

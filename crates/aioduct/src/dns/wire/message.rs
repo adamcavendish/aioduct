@@ -483,6 +483,15 @@ fn encode_class_word(class: DnsClass, flag: bool, mode: WireMode) -> Result<u16,
 fn decode_class_word(raw: u16, mode: WireMode) -> (DnsClass, bool) {
     match mode {
         WireMode::Unicast => (DnsClass::from_u16(raw), false),
+        //= references/rfc/rfc6762.txt#section-5.4
+        //# Multicast DNS defines the top bit in the class field of a DNS
+        //# question as the unicast-response bit.
+        //
+        //= references/rfc/rfc6762.txt#section-10.2
+        //# the host sets the most
+        //# significant bit of the rrclass field of the resource record.  This
+        //# bit, the cache-flush bit, tells neighboring hosts that this is not a
+        //# shared record type.
         WireMode::Multicast => (
             DnsClass::from_u16(raw & MULTICAST_CLASS_MASK),
             (raw & MULTICAST_CLASS_FLAG) != 0,
@@ -614,6 +623,9 @@ fn decode_rdata(
             Ok(Rdata::A(Ipv4Addr::from(octets)))
         }
         (RecordType::Aaaa, DnsClass::In) => {
+            //= references/rfc/rfc3596.txt#section-2.2
+            //# A 128 bit IPv6 address is encoded in the data portion of an AAAA
+            //# resource record in network byte order (high-order byte first).
             let octets: [u8; 16] = slice.try_into().map_err(|_| {
                 DnsError::Wire(DnsWireKind::InvalidRdataLength {
                     rtype: RecordType::Aaaa.to_u16(),

@@ -1,0 +1,22 @@
+# Curated RFC 8246 HTTP Immutable Responses requirements tracked by Duvet.
+# References point directly to the vendored canonical RFC text in references/rfc/.
+
+[[spec]]
+target = "references/rfc/rfc8246.txt#section-2"
+level = "SHOULD"
+quote = '''
+The immutable extension only applies during the freshness lifetime of
+the stored response.  Stale responses SHOULD be revalidated as they
+normally would be in the absence of the immutable extension.
+'''
+
+[[spec]]
+target = "references/rfc/rfc8246.txt#section-2"
+level = "MUST"
+quote = '''
+The immutable extension takes no arguments.  If any arguments are
+present, they have no meaning and MUST be ignored.  Multiple
+instances of the immutable extension are equivalent to one instance.
+The presence of an immutable Cache-Control extension in a request has
+no effect.
+'''

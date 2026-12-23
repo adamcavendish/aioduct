@@ -286,6 +286,12 @@ fn test_cache_immutable() {
     }
 }
 
+//= references/rfc/rfc5861.txt#section-3
+//= type=test
+//# When present in an HTTP response, the stale-while-revalidate Cache-
+//# Control extension indicates that caches MAY serve the response in
+//# which it appears after it becomes stale, up to the indicated number
+//# of seconds.
 #[test]
 fn test_cache_stale_while_revalidate() {
     let cache = HttpCache::new();
@@ -552,6 +558,65 @@ fn cache_max_age_zero_without_validators_is_miss() {
         CacheLookup::Fresh(_) => panic!("expected Miss, got Fresh"),
         CacheLookup::Stale { .. } => panic!("expected Miss, got Stale"),
     }
+}
+
+//= references/rfc/rfc8246.txt#section-2
+//= type=test
+//# The immutable extension only applies during the freshness lifetime of
+//# the stored response.  Stale responses SHOULD be revalidated as they
+//# normally would be in the absence of the immutable extension.
+//= references/rfc/rfc8246.txt#section-2
+//= type=test
+//# The immutable extension takes no arguments.  If any arguments are
+//# present, they have no meaning and MUST be ignored.  Multiple
+//# instances of the immutable extension are equivalent to one instance.
+//# The presence of an immutable Cache-Control extension in a request has
+//# no effect.
+#[test]
+fn cache_immutable_arguments_duplicates_request_and_stale_revalidation() {
+    let cache = HttpCache::new();
+    let fresh_uri: Uri = "http://example.com/immut-args".parse().unwrap();
+    let mut fresh_headers = HeaderMap::new();
+    fresh_headers.insert(
+        CACHE_CONTROL,
+        "max-age=3600, immutable=ignored, immutable"
+            .parse()
+            .unwrap(),
+    );
+    cache.store(
+        &Method::GET,
+        &fresh_uri,
+        StatusCode::OK,
+        &fresh_headers,
+        &Bytes::from("fresh-immut"),
+        &HeaderMap::new(),
+    );
+
+    // Presence of `immutable` in request Cache-Control has no effect.
+    let mut req_headers = HeaderMap::new();
+    req_headers.insert(CACHE_CONTROL, "immutable".parse().unwrap());
+    match cache.lookup(&Method::GET, &fresh_uri, &req_headers) {
+        CacheLookup::Fresh(resp) => assert_eq!(resp.body, Bytes::from("fresh-immut")),
+        _ => panic!("expected fresh hit with request Cache-Control: immutable"),
+    }
+
+    // Stale `immutable` entry still enters normal revalidation path.
+    let stale_uri: Uri = "http://example.com/immut-stale".parse().unwrap();
+    let mut stale_headers = HeaderMap::new();
+    stale_headers.insert(CACHE_CONTROL, "max-age=0, immutable".parse().unwrap());
+    stale_headers.insert(ETAG, "\"immut-v1\"".parse().unwrap());
+    cache.store(
+        &Method::GET,
+        &stale_uri,
+        StatusCode::OK,
+        &stale_headers,
+        &Bytes::from("stale-immut"),
+        &HeaderMap::new(),
+    );
+    assert!(matches!(
+        cache.lookup(&Method::GET, &stale_uri, &HeaderMap::new()),
+        CacheLookup::Stale { .. }
+    ));
 }
 
 #[test]
@@ -2348,6 +2413,10 @@ fn virtual_clock_controls_freshness_stale_windows_age_and_response_delay() {
 
         // At 75s: direct entry is stale (max-age=60), while `uri` stays fresh
         // inside its 20s stale-while-revalidate window (staleness 15s <= 20s).
+        //= references/rfc/rfc5861.txt#section-3
+        //= type=test
+        //# If delta-seconds passes without the cached entity being revalidated,
+        //# it SHOULD NOT continue to be served stale, absent other information.
         rt.advance(Duration::from_secs(17));
         assert!(matches!(
             cache.lookup(&Method::GET, &direct_uri, &HeaderMap::new()),
@@ -2373,6 +2442,11 @@ fn virtual_clock_controls_freshness_stale_windows_age_and_response_delay() {
         assert_eq!(sie_window, Duration::from_secs(30));
 
         // `within_stale_window` and `into_http_response_with` advance with FakeRuntime.
+        //= references/rfc/rfc5861.txt#section-4
+        //= type=test
+        //# Its value indicates the upper limit to staleness; when the cached
+        //# response is more stale than the indicated amount, the cached response
+        //# SHOULD NOT be used to satisfy the request, absent other information.
         rt.advance(Duration::from_secs(4));
         assert!(cached.within_stale_window(sie_window));
         rt.advance(Duration::from_secs(2));
