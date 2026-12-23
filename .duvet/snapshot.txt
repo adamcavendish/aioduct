@@ -101,6 +101,18 @@ SPECIFICATION: references/rfc/rfc1928.txt
     TEXT[implementation,test]:    request was either a BIND or a CONNECT, the client may now start
     TEXT[implementation,test]:    passing data.
 
+SPECIFICATION: references/rfc/rfc1929.txt
+  SECTION: [Initial negotiation](#section-2)
+    TEXT[implementation,test]:    The VER field contains the current version of the subnegotiation,
+    TEXT[implementation,test]:    which is X'01'. The ULEN field contains the length of the UNAME field
+    TEXT[implementation,test]:    that follows. The UNAME field contains the username as known to the
+    TEXT[implementation,test]:    source operating system. The PLEN field contains the length of the
+    TEXT[implementation,test]:    PASSWD field that follows. The PASSWD field contains the password
+    TEXT[implementation,test]:    association with the given UNAME.
+    TEXT[!MUST,implementation,test]:    A STATUS field of X'00' indicates success. If the server returns a
+    TEXT[!MUST,implementation,test]:    `failure' (STATUS value other than X'00') status, it MUST close the
+    TEXT[!MUST,implementation,test]:    connection.
+
 SPECIFICATION: references/rfc/rfc2046.txt
   SECTION: [Common Syntax](#section-5.1.1)
     TEXT[!MUST,implementation,test]:    The boundary delimiter MUST occur at the beginning of a line, i.e.,
@@ -169,6 +181,16 @@ SPECIFICATION: references/rfc/rfc2308.txt
     TEXT[!SHOULD,implementation,test]:    is no way to prevent the negative responses looping forever between a
     TEXT[!SHOULD,implementation,test]:    pair of servers even with a short TTL.
 
+SPECIFICATION: references/rfc/rfc3596.txt
+  SECTION: [AAAA record type](#section-2.1)
+    TEXT[implementation,test]:    The AAAA resource record type is a record specific to the Internet
+    TEXT[implementation,test]:    class that stores a single IPv6 address.
+    TEXT[implementation,test]:    The IANA assigned value of the type is 28 (decimal).
+
+  SECTION: [AAAA data format](#section-2.2)
+    TEXT[implementation,test]:    A 128 bit IPv6 address is encoded in the data portion of an AAAA
+    TEXT[implementation,test]:    resource record in network byte order (high-order byte first).
+
 SPECIFICATION: references/rfc/rfc3597.txt
   SECTION: [Transparency](#section-3)
     TEXT[!MUST,implementation,test]:    To enable new RR types to be deployed without server changes, name
@@ -181,6 +203,13 @@ SPECIFICATION: references/rfc/rfc3597.txt
     TEXT[!MUST,implementation,test]:    To avoid such corruption, servers MUST NOT compress domain names
     TEXT[!MUST,implementation,test]:    embedded in the RDATA of types that are class-specific or not well-
     TEXT[!MUST,implementation,test]:    known.
+
+SPECIFICATION: references/rfc/rfc3879.txt
+  SECTION: [Deprecation](#section-4)
+    TEXT[!MUST,implementation,test]:    This document formally deprecates the IPv6 site-local unicast prefix
+    TEXT[!MUST,implementation,test]:    defined in [RFC3513], i.e., 1111111011 binary or FEC0::/10.  The
+    TEXT[!MUST,implementation,test]:    special behavior of this prefix MUST no longer be supported in new
+    TEXT[!MUST,implementation,test]:    implementations.
 
 SPECIFICATION: references/rfc/rfc3986.txt
   SECTION: [User Information](#section-3.2.1)
@@ -262,6 +291,25 @@ SPECIFICATION: references/rfc/rfc5452.txt
     TEXT[!MUST,implementation,test]:    before applying DNS trustworthiness rules (see Section 5.4.1 of
     TEXT[!MUST,implementation,test]:    [RFC2181]).
     TEXT[!MUST,implementation,test]:    A mismatch and the response MUST be considered invalid.
+
+SPECIFICATION: references/rfc/rfc5861.txt
+  SECTION: [The stale-while-revalidate Cache-Control Extension](#section-3)
+    TEXT[!MAY,implementation,test]:    When present in an HTTP response, the stale-while-revalidate Cache-
+    TEXT[!MAY,implementation,test]:    Control extension indicates that caches MAY serve the response in
+    TEXT[!MAY,implementation,test]:    which it appears after it becomes stale, up to the indicated number
+    TEXT[!MAY,implementation,test]:    of seconds.
+    TEXT[!SHOULD,implementation,test]:    If delta-seconds passes without the cached entity being revalidated,
+    TEXT[!SHOULD,implementation,test]:    it SHOULD NOT continue to be served stale, absent other information.
+
+  SECTION: [The stale-if-error Cache-Control Extension](#section-4)
+    TEXT[!MAY,implementation,test]:    The stale-if-error Cache-Control extension indicates that when an
+    TEXT[!MAY,implementation,test]:    error is encountered, a cached stale response MAY be used to satisfy
+    TEXT[!MAY,implementation,test]:    the request, regardless of other freshness information.
+    TEXT[!SHOULD,implementation,test]:    Its value indicates the upper limit to staleness; when the cached
+    TEXT[!SHOULD,implementation,test]:    response is more stale than the indicated amount, the cached response
+    TEXT[!SHOULD,implementation,test]:    SHOULD NOT be used to satisfy the request, absent other information.
+    TEXT[implementation,test]:    In this context, an error is any situation that would result in a
+    TEXT[implementation,test]:    500, 502, 503, or 504 HTTP response status code being returned.
 
 SPECIFICATION: references/rfc/rfc6066.txt
   SECTION: [Server Name Indication](#section-3)
@@ -464,6 +512,21 @@ SPECIFICATION: references/rfc/rfc6454.txt
     TEXT[implementation,test]:    o  An origin that is a globally unique identifier cannot be the same
     TEXT[implementation,test]:       as an origin that is a scheme/host/port triple.
 
+SPECIFICATION: references/rfc/rfc6455.txt
+  SECTION: [Client Requirements](#section-4.1)
+    TEXT[!MUST,implementation,test]:    5.   The request MUST contain an |Upgrade| header field whose value
+    TEXT[!MUST,implementation,test]:         MUST include the "websocket" keyword.
+    TEXT[!MUST,implementation,test]:    6.   The request MUST contain a |Connection| header field whose value
+    TEXT[!MUST,implementation,test]:         MUST include the "Upgrade" token.
+    TEXT[!MUST,implementation,test]:    7.   The request MUST include a header field with the name
+    TEXT[!MUST,implementation,test]:         |Sec-WebSocket-Key|.  The value of this header field MUST be a
+    TEXT[!MUST,implementation,test]:         nonce consisting of a randomly selected 16-byte value that has
+    TEXT[!MUST,implementation,test]:         been base64-encoded (see Section 4 of [RFC4648]).  The nonce
+    TEXT[!MUST,implementation,test]:         MUST be selected randomly for each connection.
+    TEXT[!MUST,implementation,test]:    9.   The request MUST include a header field with the name
+    TEXT[!MUST,implementation,test]:         |Sec-WebSocket-Version|.  The value of this header field MUST be
+    TEXT[!MUST,implementation,test]:         13.
+
 SPECIFICATION: references/rfc/rfc6761.txt
   SECTION: [Domain Name Reservation Considerations for "localhost."](#section-6.3)
     TEXT[!SHOULD,implementation,test]: Name resolution APIs and libraries SHOULD recognize localhost
@@ -471,6 +534,17 @@ SPECIFICATION: references/rfc/rfc6761.txt
     TEXT[!SHOULD,implementation,test]:        for address queries and negative responses for all other query
     TEXT[!SHOULD,implementation,test]:        types.  Name resolution APIs SHOULD NOT send queries for
     TEXT[!SHOULD,implementation,test]:        localhost names to their configured caching DNS server(s).
+
+SPECIFICATION: references/rfc/rfc6762.txt
+  SECTION: [Questions Requesting Unicast Responses](#section-5.4)
+    TEXT[implementation,test]: Multicast DNS defines the top bit in the class field of a DNS
+    TEXT[implementation,test]:    question as the unicast-response bit.
+
+  SECTION: [Announcements to Flush Outdated Cache Entries](#section-10.2)
+    TEXT[implementation,test]: the host sets the most
+    TEXT[implementation,test]:    significant bit of the rrclass field of the resource record.  This
+    TEXT[implementation,test]:    bit, the cache-flush bit, tells neighboring hosts that this is not a
+    TEXT[implementation,test]:    shared record type.
 
 SPECIFICATION: references/rfc/rfc6797.txt
   SECTION: [Strict-Transport-Security HTTP Response Header Field](#section-6.1)
@@ -894,6 +968,17 @@ SPECIFICATION: references/rfc/rfc7858.txt
     TEXT[implementation,test]:    MUST handle abrupt closes and be prepared to reestablish connections
     TEXT[implementation,test]:    and/or retry queries.
 
+SPECIFICATION: references/rfc/rfc8246.txt
+  SECTION: [The Immutable Cache-Control Extension](#section-2)
+    TEXT[!SHOULD,implementation,test]:    The immutable extension only applies during the freshness lifetime of
+    TEXT[!SHOULD,implementation,test]:    the stored response.  Stale responses SHOULD be revalidated as they
+    TEXT[!SHOULD,implementation,test]:    normally would be in the absence of the immutable extension.
+    TEXT[!MUST,implementation,test]:    The immutable extension takes no arguments.  If any arguments are
+    TEXT[!MUST,implementation,test]:    present, they have no meaning and MUST be ignored.  Multiple
+    TEXT[!MUST,implementation,test]:    instances of the immutable extension are equivalent to one instance.
+    TEXT[!MUST,implementation,test]:    The presence of an immutable Cache-Control extension in a request has
+    TEXT[!MUST,implementation,test]:    no effect.
+
 SPECIFICATION: references/rfc/rfc8288.txt
   SECTION: [Target Attributes](#section-2.2)
     TEXT[!MUST,implementation,test]:    The names of target attributes SHOULD conform to the token rule, but
@@ -999,6 +1084,25 @@ SPECIFICATION: references/rfc/rfc8305.txt
     TEXT[!MUST,implementation,test]:       milliseconds.  MUST NOT be less than 10 milliseconds.
     TEXT[implementation,test]:    o  Maximum Connection Attempt Delay (Section 5): The maximum time to
     TEXT[implementation,test]:       wait between connection attempts.  Recommended to be 2 seconds.
+
+SPECIFICATION: references/rfc/rfc8310.txt
+  SECTION: [DNS Resolution](#section-5.1)
+    TEXT[!MUST,implementation,test]: A DNS client MUST NOT fall back from Strict Privacy to
+    TEXT[!MUST,implementation,test]:    Opportunistic Privacy during the resolution of a given query, as this
+    TEXT[!MUST,implementation,test]:    could invalidate the protection offered against attackers.
+
+  SECTION: [Authentication in Strict Privacy](#section-6.6)
+    TEXT[!MUST,implementation,test]:    A DNS client requiring Strict Privacy MUST only attempt to connect to
+    TEXT[!MUST,implementation,test]:    DNS servers for which at least one piece of authentication
+    TEXT[!MUST,implementation,test]:    information is known.  The client MUST use the available verification
+    TEXT[!MUST,implementation,test]:    mechanisms described in Section 8 to authenticate the server and MUST
+    TEXT[!MUST,implementation,test]:    abort connections to a server when no verification mechanism
+    TEXT[!MUST,implementation,test]:    succeeds.
+
+  SECTION: [Authentication Based on PKIX Certificate](#section-8.1)
+    TEXT[!MUST,implementation,test]: In order to ensure proper
+    TEXT[!MUST,implementation,test]:    authentication, DNS clients MUST verify the entire certification path
+    TEXT[!MUST,implementation,test]:    per [RFC5280].
 
 SPECIFICATION: references/rfc/rfc8441.txt
   SECTION: [The SETTINGS_ENABLE_CONNECT_PROTOCOL SETTINGS Parameter](#section-3)

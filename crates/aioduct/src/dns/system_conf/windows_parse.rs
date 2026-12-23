@@ -54,6 +54,11 @@ fn effective_metric(metric: u32) -> u32 {
 /// Filtering the entire `fec0::/10` prefix prevents dead-server stalls while
 /// preserving link-local (`fe80::/10`) and ULA (`fc00::/7`) addresses.
 pub(crate) fn is_deprecated_site_local_ipv6(addr: IpAddr) -> bool {
+    //= references/rfc/rfc3879.txt#section-4
+    //# This document formally deprecates the IPv6 site-local unicast prefix
+    //# defined in [RFC3513], i.e., 1111111011 binary or FEC0::/10.  The
+    //# special behavior of this prefix MUST no longer be supported in new
+    //# implementations.
     match addr {
         IpAddr::V4(_) => false,
         IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfec0,
@@ -209,6 +214,12 @@ pub(crate) fn decode_utf16_nul_terminated(units: &[u16]) -> String {
 mod tests {
     use super::*;
 
+    //= references/rfc/rfc3879.txt#section-4
+    //= type=test
+    //# This document formally deprecates the IPv6 site-local unicast prefix
+    //# defined in [RFC3513], i.e., 1111111011 binary or FEC0::/10.  The
+    //# special behavior of this prefix MUST no longer be supported in new
+    //# implementations.
     #[test]
     fn filters_full_rfc3879_site_local_prefix_without_affecting_neighbors() {
         assert!(is_deprecated_site_local_ipv6(

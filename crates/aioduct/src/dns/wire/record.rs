@@ -54,6 +54,11 @@ impl RecordType {
             6 => Self::Soa,
             12 => Self::Ptr,
             16 => Self::Txt,
+            //= references/rfc/rfc3596.txt#section-2.1
+            //# The AAAA resource record type is a record specific to the Internet
+            //# class that stores a single IPv6 address.
+            //#
+            //# The IANA assigned value of the type is 28 (decimal).
             28 => Self::Aaaa,
             33 => Self::Srv,
             41 => Self::Opt,

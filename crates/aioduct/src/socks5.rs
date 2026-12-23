@@ -173,6 +173,13 @@ fn parse_method_selection_reply(
     }
 }
 
+//= references/rfc/rfc1929.txt#section-2
+//# The VER field contains the current version of the subnegotiation,
+//# which is X'01'. The ULEN field contains the length of the UNAME field
+//# that follows. The UNAME field contains the username as known to the
+//# source operating system. The PLEN field contains the length of the
+//# PASSWD field that follows. The PASSWD field contains the password
+//# association with the given UNAME.
 fn encode_username_password_request(username: &str, password: &str) -> Result<Vec<u8>, ProxyError> {
     if username.len() > 255 || password.len() > 255 {
         return Err(ProxyError::Socks5CredentialsTooLong);
@@ -195,6 +202,10 @@ fn parse_username_password_reply(protocol: ProxyProtocol, reply: &[u8]) -> Resul
             SocksProtocolKind::UnexpectedSocks5AuthVersion { version: reply[0] },
         ));
     }
+    //= references/rfc/rfc1929.txt#section-2
+    //# A STATUS field of X'00' indicates success. If the server returns a
+    //# `failure' (STATUS value other than X'00') status, it MUST close the
+    //# connection.
     if reply[1] != 0x00 {
         return Err(ProxyError::Socks5Auth(
             Socks5AuthFailure::CredentialsRejected { status: reply[1] },
@@ -746,6 +757,11 @@ mod tests {
         );
     }
 
+    //= references/rfc/rfc1929.txt#section-2
+    //= type=test
+    //# A STATUS field of X'00' indicates success. If the server returns a
+    //# `failure' (STATUS value other than X'00') status, it MUST close the
+    //# connection.
     #[test]
     fn handshake_auth_failed() {
         run_test(
@@ -1116,6 +1132,14 @@ mod tests {
         );
     }
 
+    //= references/rfc/rfc1929.txt#section-2
+    //= type=test
+    //# The VER field contains the current version of the subnegotiation,
+    //# which is X'01'. The ULEN field contains the length of the UNAME field
+    //# that follows. The UNAME field contains the username as known to the
+    //# source operating system. The PLEN field contains the length of the
+    //# PASSWD field that follows. The PASSWD field contains the password
+    //# association with the given UNAME.
     #[test]
     fn handshake_auth_subneg_message_format() {
         let secret = aioduct_test_support::random_password();

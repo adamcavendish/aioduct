@@ -567,6 +567,26 @@ impl<'a, R, C, O: crate::observer::Observer, M: ExecutionMode> RequestBuilder<'a
     //# A sender of Upgrade MUST also send an "Upgrade" connection option in
     //# the Connection header field (Section 7.6.1) to inform intermediaries
     //# not to forward this field.
+    //
+    //= references/rfc/rfc6455.txt#section-4.1
+    //# 5.   The request MUST contain an |Upgrade| header field whose value
+    //#      MUST include the "websocket" keyword.
+    //
+    //= references/rfc/rfc6455.txt#section-4.1
+    //# 6.   The request MUST contain a |Connection| header field whose value
+    //#      MUST include the "Upgrade" token.
+    //
+    //= references/rfc/rfc6455.txt#section-4.1
+    //# 7.   The request MUST include a header field with the name
+    //#      |Sec-WebSocket-Key|.  The value of this header field MUST be a
+    //#      nonce consisting of a randomly selected 16-byte value that has
+    //#      been base64-encoded (see Section 4 of [RFC4648]).  The nonce
+    //#      MUST be selected randomly for each connection.
+    //
+    //= references/rfc/rfc6455.txt#section-4.1
+    //# 9.   The request MUST include a header field with the name
+    //#      |Sec-WebSocket-Version|.  The value of this header field MUST be
+    //#      13.
     pub fn upgrade(mut self) -> Self {
         self.headers.insert(
             http::header::CONNECTION,

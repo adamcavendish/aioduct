@@ -461,6 +461,16 @@ fn compression_pointer_valid_cross_section_and_malicious_cases() {
     );
 }
 
+//= references/rfc/rfc6762.txt#section-5.4
+//= type=test
+//# Multicast DNS defines the top bit in the class field of a DNS
+//# question as the unicast-response bit.
+//= references/rfc/rfc6762.txt#section-10.2
+//= type=test
+//# the host sets the most
+//# significant bit of the rrclass field of the resource record.  This
+//# bit, the cache-flush bit, tells neighboring hosts that this is not a
+//# shared record type.
 #[test]
 fn wire_mode_unicast_vs_multicast_bit15_isolation() {
     let mut header = Header::new_query(0);
@@ -647,6 +657,14 @@ fn rdata_validation_a_aaaa_cname_soa_unknown_and_ttl_msb() {
     // to verify `encode_message_compressed` never compresses unknown RR types (RFC 3597 §4).
     let https_payload = b"\x00\x01\x07example\x03com\x00\x00\x01\x00\x03\x02h2".to_vec();
     let aaaa_addr = Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1);
+    //= references/rfc/rfc3596.txt#section-2.1
+    //= type=test
+    //# The AAAA resource record type is a record specific to the Internet
+    //# class that stores a single IPv6 address.
+    //#
+    //# The IANA assigned value of the type is 28 (decimal).
+    assert_eq!(RecordType::Aaaa.to_u16(), 28);
+    assert_eq!(RecordType::from_u16(28), RecordType::Aaaa);
     let mut resp_header = Header::new_query(0x55AA);
     resp_header.qr = true;
     resp_header.ancount = 2;
@@ -680,7 +698,17 @@ fn rdata_validation_a_aaaa_cname_soa_unknown_and_ttl_msb() {
         "compressed encoding must preserve exact uncompressed Unknown RDATA bytes"
     );
     let decoded_unknown = decode_message(&wire_comp, WireMode::Unicast).unwrap();
+    //= references/rfc/rfc3596.txt#section-2.2
+    //= type=test
+    //# A 128 bit IPv6 address is encoded in the data portion of an AAAA
+    //# resource record in network byte order (high-order byte first).
     assert_eq!(decoded_unknown.answers[0].rdata, Rdata::Aaaa(aaaa_addr));
+    assert!(
+        wire_comp
+            .windows(16)
+            .any(|w| w == aaaa_addr.octets().as_slice()),
+        "AAAA RDATA must carry the 128-bit address in network byte order"
+    );
     assert_eq!(decoded_unknown.answers[0].ttl(), MAX_TTL);
     assert_eq!(
         decoded_unknown.answers[1].rdata,

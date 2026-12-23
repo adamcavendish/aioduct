@@ -208,6 +208,21 @@ pub(super) async fn connect_dns_tls<T: DnsTransport>(
     //# DNS clients MUST NOT send and DNS servers MUST NOT
     //# respond to cleartext DNS messages on any port used for DNS over TLS
     //# (including, for example, after a failed TLS handshake).
+    //= references/rfc/rfc8310.txt#section-5.1
+    //# A DNS client MUST NOT fall back from Strict Privacy to
+    //# Opportunistic Privacy during the resolution of a given query, as this
+    //# could invalidate the protection offered against attackers.
+    //= references/rfc/rfc8310.txt#section-6.6
+    //# A DNS client requiring Strict Privacy MUST only attempt to connect to
+    //# DNS servers for which at least one piece of authentication
+    //# information is known.  The client MUST use the available verification
+    //# mechanisms described in Section 8 to authenticate the server and MUST
+    //# abort connections to a server when no verification mechanism
+    //# succeeds.
+    //= references/rfc/rfc8310.txt#section-8.1
+    //# In order to ensure proper
+    //# authentication, DNS clients MUST verify the entire certification path
+    //# per [RFC5280].
     RustlsConnector::connect_with_config(client_config, server_name, tcp_stream)
         .await
         .map_err(map_tls_handshake_error)

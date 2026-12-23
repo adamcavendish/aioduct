@@ -9,6 +9,13 @@ use crate::error::AioductError;
 use super::CacheEntry;
 use super::headers::trim_ows;
 
+pub(crate) fn is_stale_if_error_status(status: StatusCode) -> bool {
+    //= references/rfc/rfc5861.txt#section-4
+    //# In this context, an error is any situation that would result in a
+    //# 500, 502, 503, or 504 HTTP response status code being returned.
+    matches!(status.as_u16(), 500 | 502 | 503 | 504)
+}
+
 // Non-network configuration, capability, and local errors are not origin failures.
 pub(crate) fn allows_stale_on_error(error: &AioductError) -> bool {
     match error.unwrap_context() {

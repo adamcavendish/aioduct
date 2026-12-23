@@ -1,0 +1,12 @@
+# Curated RFC 3879 Deprecating Site Local Addresses requirements tracked by Duvet.
+# References point directly to the vendored canonical RFC text in references/rfc/.
+
+[[spec]]
+target = "references/rfc/rfc3879.txt#section-4"
+level = "MUST"
+quote = '''
+This document formally deprecates the IPv6 site-local unicast prefix
+defined in [RFC3513], i.e., 1111111011 binary or FEC0::/10.  The
+special behavior of this prefix MUST no longer be supported in new
+implementations.
+'''

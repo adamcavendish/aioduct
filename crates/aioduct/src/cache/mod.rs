@@ -20,6 +20,8 @@ use clock::{CacheClock, EntryClockMeta};
 
 #[cfg(test)]
 pub(crate) use policy::is_response_cacheable;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use policy::is_stale_if_error_status;
 #[cfg(any(not(target_arch = "wasm32"), test))]
 pub(crate) use policy::{allows_stale_on_error, can_store_response};
 pub use store::{CacheStore, InMemoryCacheStore};
@@ -252,6 +254,21 @@ impl HttpCache {
         //# current_age = corrected_initial_age + resident_time;
         let age = entry.initial_age.saturating_add(resident_time);
         let staleness = entry.staleness(age);
+        //= references/rfc/rfc5861.txt#section-3
+        //# When present in an HTTP response, the stale-while-revalidate Cache-
+        //# Control extension indicates that caches MAY serve the response in
+        //# which it appears after it becomes stale, up to the indicated number
+        //# of seconds.
+        //
+        //= references/rfc/rfc5861.txt#section-3
+        //# If delta-seconds passes without the cached entity being revalidated,
+        //# it SHOULD NOT continue to be served stale, absent other information.
+        //
+        //= references/rfc/rfc8246.txt#section-2
+        //# The immutable extension only applies during the freshness lifetime of
+        //# the stored response.  Stale responses SHOULD be revalidated as they
+        //# normally would be in the absence of the immutable extension.
+        //
         //= references/rfc/rfc9111.txt#section-5.2.2.4
         //# The no-cache response directive, in its unqualified form (without an
         //# argument), indicates that the response MUST NOT be used to satisfy
@@ -525,6 +542,10 @@ impl Validators {
 
 impl CachedResponse {
     pub(crate) fn within_stale_window(&self, window: Duration) -> bool {
+        //= references/rfc/rfc5861.txt#section-4
+        //# Its value indicates the upper limit to staleness; when the cached
+        //# response is more stale than the indicated amount, the cached response
+        //# SHOULD NOT be used to satisfy the request, absent other information.
         let elapsed = (self.now)().saturating_duration_since(self.captured_at);
         self.staleness.saturating_add(elapsed) <= window
     }

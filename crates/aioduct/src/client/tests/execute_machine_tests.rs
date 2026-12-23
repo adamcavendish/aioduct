@@ -429,6 +429,11 @@ fn execute_machine_304_revalidation_merges_headers_and_freshens_cache_entry() {
     }
 }
 
+//= references/rfc/rfc5861.txt#section-4
+//= type=test
+//# The stale-if-error Cache-Control extension indicates that when an
+//# error is encountered, a cached stale response MAY be used to satisfy
+//# the request, regardless of other freshness information.
 #[test]
 fn execute_machine_stale_if_error_serves_cached_on_5xx_after_draining() {
     let mut core = empty_core();
@@ -480,6 +485,97 @@ fn execute_machine_stale_if_error_serves_cached_on_5xx_after_draining() {
             "expected CacheStaleIfError finish, got {}",
             action_name(&other)
         ),
+    }
+}
+
+//= references/rfc/rfc5861.txt#section-4
+//= type=test
+//# In this context, an error is any situation that would result in a
+//# 500, 502, 503, or 504 HTTP response status code being returned.
+#[test]
+fn execute_machine_stale_if_error_matches_rfc5861_status_codes() {
+    let make_cached_core = || {
+        let mut core = empty_core();
+        let cache = HttpCache::new();
+        let uri: Uri = "http://example.com/sie-status".parse().unwrap();
+        let mut stored_headers = HeaderMap::new();
+        stored_headers.insert(
+            CACHE_CONTROL,
+            "max-age=0, stale-if-error=60".parse().unwrap(),
+        );
+        stored_headers.insert(ETAG, "\"sie-status-v1\"".parse().unwrap());
+        cache.store(
+            &Method::GET,
+            &uri,
+            StatusCode::OK,
+            &stored_headers,
+            &Bytes::from_static(b"stale-body"),
+            &HeaderMap::new(),
+        );
+        core.cache = Some(cache);
+        core
+    };
+
+    for status in [
+        StatusCode::INTERNAL_SERVER_ERROR,
+        StatusCode::BAD_GATEWAY,
+        StatusCode::SERVICE_UNAVAILABLE,
+        StatusCode::GATEWAY_TIMEOUT,
+    ] {
+        let core = make_cached_core();
+        let mut machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
+            &core,
+            base_input(Method::GET, "http://example.com/sie-status"),
+            ExecuteMode::Local,
+        );
+        assert!(matches!(
+            machine.step(ExecuteEvent::Start),
+            ExecuteAction::Dispatch(_)
+        ));
+        let err_resp = make_response(status, &[], b"err");
+        assert!(
+            matches!(
+                machine.step(ExecuteEvent::Dispatched(Ok(err_resp))),
+                ExecuteAction::DiscardBody(action)
+                    if matches!(action.disposition, ResponseDisposition::StaleIfError)
+            ),
+            "expected stale-if-error fallback for status {status}"
+        );
+    }
+
+    for status in [
+        StatusCode::NOT_IMPLEMENTED,
+        StatusCode::HTTP_VERSION_NOT_SUPPORTED,
+        StatusCode::NOT_FOUND,
+    ] {
+        let core = make_cached_core();
+        let mut machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
+            &core,
+            base_input(Method::GET, "http://example.com/sie-status"),
+            ExecuteMode::Local,
+        );
+        assert!(matches!(
+            machine.step(ExecuteEvent::Start),
+            ExecuteAction::Dispatch(_)
+        ));
+        let pass_resp = make_response(status, &[], b"pass");
+        match machine.step(ExecuteEvent::Dispatched(Ok(pass_resp))) {
+            ExecuteAction::Finish {
+                result: Ok(pending),
+                ..
+            } => {
+                assert_eq!(
+                    pending.response.status(),
+                    status,
+                    "status {status} must pass through without stale-if-error"
+                );
+                assert_ne!(pending.source, ResponseSource::CacheStaleIfError);
+            }
+            other => panic!(
+                "expected direct finish for status {status}, got {}",
+                action_name(&other)
+            ),
+        }
     }
 }
 

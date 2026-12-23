@@ -1,0 +1,32 @@
+# Curated RFC 8310 Usage Profiles for DNS over (D)TLS requirements tracked by Duvet.
+# References point directly to the vendored canonical RFC text in references/rfc/.
+
+[[spec]]
+target = "references/rfc/rfc8310.txt#section-5.1"
+level = "MUST"
+quote = '''
+A DNS client MUST NOT fall back from Strict Privacy to
+Opportunistic Privacy during the resolution of a given query, as this
+could invalidate the protection offered against attackers.
+'''
+
+[[spec]]
+target = "references/rfc/rfc8310.txt#section-6.6"
+level = "MUST"
+quote = '''
+A DNS client requiring Strict Privacy MUST only attempt to connect to
+DNS servers for which at least one piece of authentication
+information is known.  The client MUST use the available verification
+mechanisms described in Section 8 to authenticate the server and MUST
+abort connections to a server when no verification mechanism
+succeeds.
+'''
+
+[[spec]]
+target = "references/rfc/rfc8310.txt#section-8.1"
+level = "MUST"
+quote = '''
+In order to ensure proper
+authentication, DNS clients MUST verify the entire certification path
+per [RFC5280].
+'''
