@@ -4,53 +4,70 @@
 //! `THIRD_PARTY_LICENSES.md` for the applicable notice.
 
 use std::collections::HashMap;
+#[cfg(all(feature = "http3", feature = "rustls"))]
 use std::future::Future;
+#[cfg(all(feature = "http3", feature = "rustls"))]
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+#[cfg(all(feature = "http3", feature = "rustls"))]
 use std::task::{Context, Poll};
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 use bytes::{Buf, Bytes};
+#[cfg(all(feature = "http3", feature = "rustls"))]
 use futures_util::ready;
+#[cfg(all(feature = "http3", feature = "rustls"))]
 use futures_util::stream::{self, Stream, StreamExt as _};
+#[cfg(all(feature = "http3", feature = "rustls"))]
 use h3::error::Code;
+#[cfg(all(feature = "http3", feature = "rustls"))]
 use h3::quic::{self, ConnectionErrorIncoming, StreamErrorIncoming, StreamId, WriteBuf};
+#[cfg(all(feature = "http3", feature = "rustls"))]
 use quinn::{AcceptBi, AcceptUni, OpenBi, OpenUni, ReadError, VarInt};
 
-use super::admission::{Admission, Opening};
+use super::admission::Admission;
+#[cfg(all(feature = "http3", feature = "rustls"))]
+use super::admission::Opening;
+#[cfg(all(feature = "http3", feature = "rustls"))]
 use super::endpoint::ConnectionOwner;
+#[cfg(all(feature = "http3", feature = "rustls"))]
 use crate::h3_uni_stream::{UniStreamTypeSniffer, is_push_stream_type};
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 type BoxStreamSync<'a, T> = Pin<Box<dyn Stream<Item = T> + Send + Sync + 'a>>;
+#[cfg(all(feature = "http3", feature = "rustls"))]
 type StopFuture = Pin<
     Box<dyn Future<Output = Result<Option<VarInt>, quinn::StoppedError>> + Send + Sync + 'static>,
 >;
 
-struct Requests {
-    entries: Mutex<HashMap<u64, RequestStreamState>>,
+struct RegistryState<S, C> {
+    entries: Mutex<HashMap<u64, S>>,
     // h3 keeps the transport opener private. Its synchronous SendRequest
     // clone clones our OpenStreams once, under ownership::Sender's lock.
-    next_request: parking_lot::Mutex<Option<RequestContext>>,
+    next_request: parking_lot::Mutex<Option<C>>,
     admission: Admission,
     now: fn() -> std::time::Instant,
 }
 
-#[derive(Clone, Default)]
-pub(super) struct RequestContext {
-    pub(super) lease: Option<Arc<crate::pool::H3Lease>>,
-    pub(super) progress: Option<WriteProgress>,
-    pub(super) retry: Option<crate::client::RetryDispatch>,
+/// Zero-dependency core registry backing `RequestStreamRegistry` and the
+/// zero-TLS fuzz harness.
+pub(super) struct StreamRegistry<S, C> {
+    state: Arc<RegistryState<S, C>>,
 }
 
-#[derive(Clone)]
-pub(super) struct RequestStreamRegistry {
-    state: Arc<Requests>,
-}
-
-impl RequestStreamRegistry {
-    fn with_clock(now: fn() -> std::time::Instant) -> Self {
+impl<S, C> Clone for StreamRegistry<S, C> {
+    fn clone(&self) -> Self {
         Self {
-            state: Arc::new(Requests {
+            state: self.state.clone(),
+        }
+    }
+}
+
+impl<S, C> StreamRegistry<S, C> {
+    pub(super) fn with_clock(now: fn() -> std::time::Instant) -> Self {
+        Self {
+            state: Arc::new(RegistryState {
                 entries: Mutex::new(HashMap::new()),
                 next_request: parking_lot::Mutex::new(None),
                 admission: Admission::default(),
@@ -59,15 +76,16 @@ impl RequestStreamRegistry {
         }
     }
 
-    fn clock(&self) -> fn() -> std::time::Instant {
+    pub(super) fn clock(&self) -> fn() -> std::time::Instant {
         self.state.now
     }
-    #[cfg(all(test, feature = "tokio"))]
+
+    #[cfg(any(all(test, feature = "tokio"), feature = "__fuzz"))]
     pub(super) fn active(&self) -> usize {
         self.entries().len()
     }
 
-    fn entries(&self) -> std::sync::MutexGuard<'_, HashMap<u64, RequestStreamState>> {
+    fn entries(&self) -> std::sync::MutexGuard<'_, HashMap<u64, S>> {
         self.state
             .entries
             .lock()
@@ -78,6 +96,79 @@ impl RequestStreamRegistry {
         &self.state.admission
     }
 
+    pub(super) fn set_next_context(&self, context: C) {
+        *self.state.next_request.lock() = Some(context);
+    }
+
+    pub(super) fn take_next_context(&self) -> Option<C> {
+        self.state.next_request.lock().take()
+    }
+
+    #[cfg(any(all(feature = "http3", feature = "rustls"), feature = "__fuzz", test))]
+    pub(super) fn next_context_is_none(&self) -> bool {
+        self.state.next_request.lock().is_none()
+    }
+
+    pub(super) fn insert(&self, id: u64, state: S) -> StreamRegistration<S, C> {
+        let previous = self.entries().insert(id, state);
+        debug_assert!(previous.is_none(), "duplicate HTTP/3 request stream id");
+        StreamRegistration {
+            id,
+            registry: self.clone(),
+        }
+    }
+
+    pub(super) fn take_id(&self, id: u64) -> Option<S> {
+        self.entries().remove(&id)
+    }
+
+    fn remove(&self, id: u64) {
+        self.entries().remove(&id);
+    }
+}
+
+pub(super) struct StreamRegistration<S, C> {
+    id: u64,
+    registry: StreamRegistry<S, C>,
+}
+
+impl<S, C> Drop for StreamRegistration<S, C> {
+    fn drop(&mut self) {
+        self.registry.remove(self.id);
+    }
+}
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+#[derive(Clone, Default)]
+pub(super) struct RequestContext {
+    pub(super) lease: Option<Arc<crate::pool::H3Lease>>,
+    pub(super) progress: Option<WriteProgress>,
+    pub(super) retry: Option<crate::client::RetryDispatch>,
+}
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+#[derive(Clone)]
+pub(super) struct RequestStreamRegistry(StreamRegistry<RequestStreamState, RequestContext>);
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+impl RequestStreamRegistry {
+    fn with_clock(now: fn() -> std::time::Instant) -> Self {
+        Self(StreamRegistry::with_clock(now))
+    }
+
+    fn clock(&self) -> fn() -> std::time::Instant {
+        self.0.clock()
+    }
+
+    #[cfg(all(test, feature = "tokio"))]
+    pub(super) fn active(&self) -> usize {
+        self.0.active()
+    }
+
+    pub(super) fn admission(&self) -> &Admission {
+        self.0.admission()
+    }
+
     pub(super) fn clone_sender(
         &self,
         sender: &super::H3SendRequest,
@@ -86,10 +177,10 @@ impl RequestStreamRegistry {
         if context.lease.is_none() && context.progress.is_none() && context.retry.is_none() {
             return sender.clone();
         }
-        *self.state.next_request.lock() = Some(context);
+        self.0.set_next_context(context);
         let cloned = sender.clone();
         debug_assert!(
-            self.state.next_request.lock().is_none(),
+            self.0.next_context_is_none(),
             "h3 must clone the request opener"
         );
         cloned
@@ -100,40 +191,20 @@ impl RequestStreamRegistry {
         stream: &quinn::SendStream,
         write_progress: WriteProgress,
         connection_owner: ConnectionOwner,
-    ) -> RequestStreamRegistration {
+    ) -> StreamRegistration<RequestStreamState, RequestContext> {
         let id: u64 = stream.id().into();
-        let previous = self.entries().insert(
+        self.0.insert(
             id,
             RequestStreamState {
                 stopped: Box::pin(stream.stopped()),
                 write_progress,
                 _connection_owner: connection_owner,
             },
-        );
-        debug_assert!(previous.is_none(), "duplicate HTTP/3 request stream id");
-        RequestStreamRegistration {
-            id,
-            registry: self.clone(),
-        }
+        )
     }
 
     pub(super) fn take(&self, id: StreamId) -> Option<RequestStreamState> {
-        self.entries().remove(&id.into_inner())
-    }
-
-    fn remove(&self, id: u64) {
-        self.entries().remove(&id);
-    }
-}
-
-struct RequestStreamRegistration {
-    id: u64,
-    registry: RequestStreamRegistry,
-}
-
-impl Drop for RequestStreamRegistration {
-    fn drop(&mut self) {
-        self.registry.remove(self.id);
+        self.0.take_id(id.into_inner())
     }
 }
 
@@ -155,8 +226,18 @@ impl WriteProgress {
         }))
     }
 
-    fn record(&self, written: usize) {
+    pub(super) fn record(&self, written: usize) {
         self.0.bytes.fetch_add(written as u64, Ordering::Release);
+    }
+
+    #[cfg(feature = "__fuzz")]
+    pub(super) fn record_first_headers(&self) -> std::time::Instant {
+        *self.0.first_headers.get_or_init(self.0.now)
+    }
+
+    #[cfg(feature = "__fuzz")]
+    pub(super) fn first_headers(&self) -> Option<std::time::Instant> {
+        self.0.first_headers.get().copied()
     }
 
     pub(super) fn load(&self) -> u64 {
@@ -164,13 +245,14 @@ impl WriteProgress {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "http3", feature = "rustls"))]
 impl Default for WriteProgress {
     fn default() -> Self {
         Self::with_clock(std::time::Instant::now)
     }
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 pub(super) struct RequestStreamState {
     stopped: StopFuture,
     write_progress: WriteProgress,
@@ -178,6 +260,7 @@ pub(super) struct RequestStreamState {
     _connection_owner: ConnectionOwner,
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 impl RequestStreamState {
     pub(super) fn first_headers_write(&self) -> Option<std::time::Instant> {
         self.write_progress.0.first_headers.get().copied()
@@ -188,6 +271,7 @@ impl RequestStreamState {
     }
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 impl Future for RequestStreamState {
     type Output = Result<Option<VarInt>, quinn::StoppedError>;
 
@@ -196,6 +280,7 @@ impl Future for RequestStreamState {
     }
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 pub(crate) struct Connection {
     connection: quinn::Connection,
     request_streams: RequestStreamRegistry,
@@ -208,6 +293,7 @@ pub(crate) struct Connection {
     connection_owner: ConnectionOwner,
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 impl Connection {
     pub(super) fn new(
         tracked: &super::endpoint::Connection,
@@ -237,6 +323,7 @@ impl Connection {
     }
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 impl<B: Buf> quic::Connection<B> for Connection {
     type RecvStream = RecvStream;
     type OpenStreams = OpenStreams;
@@ -292,6 +379,7 @@ impl<B: Buf> quic::Connection<B> for Connection {
     }
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 impl<B: Buf> quic::OpenStreams<B> for Connection {
     type SendStream = SendStream<B>;
     type BidiStream = BidiStream<B>;
@@ -328,6 +416,7 @@ impl<B: Buf> quic::OpenStreams<B> for Connection {
     }
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 pub(crate) struct OpenStreams {
     connection: quinn::Connection,
     request_streams: RequestStreamRegistry,
@@ -338,6 +427,7 @@ pub(crate) struct OpenStreams {
     connection_owner: ConnectionOwner,
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 impl<B: Buf> quic::OpenStreams<B> for OpenStreams {
     type SendStream = SendStream<B>;
     type BidiStream = BidiStream<B>;
@@ -374,6 +464,7 @@ impl<B: Buf> quic::OpenStreams<B> for OpenStreams {
     }
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 impl Clone for OpenStreams {
     fn clone(&self) -> Self {
         Self {
@@ -381,10 +472,8 @@ impl Clone for OpenStreams {
             request_streams: self.request_streams.clone(),
             context: self
                 .request_streams
-                .state
-                .next_request
-                .lock()
-                .take()
+                .0
+                .take_next_context()
                 .unwrap_or_else(|| self.context.clone()),
             admission: self.request_streams.admission().opening(),
             opening_bidi: None,
@@ -394,6 +483,7 @@ impl Clone for OpenStreams {
     }
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 fn poll_open_bidi<B: Buf>(
     connection: &quinn::Connection,
     request_streams: &RequestStreamRegistry,
@@ -438,6 +528,7 @@ fn poll_open_bidi<B: Buf>(
     }))
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 fn poll_open_send<B: Buf>(
     connection: &quinn::Connection,
     opening: &mut Option<BoxStreamSync<'static, <OpenUni<'static> as Future>::Output>>,
@@ -462,11 +553,13 @@ fn poll_open_send<B: Buf>(
     Poll::Ready(Ok(SendStream::new(send, false, connection_owner.clone())))
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 pub(crate) struct BidiStream<B: Buf> {
     send: SendStream<B>,
     recv: RecvStream,
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 impl<B: Buf> quic::BidiStream<B> for BidiStream<B> {
     type SendStream = SendStream<B>;
     type RecvStream = RecvStream;
@@ -476,6 +569,7 @@ impl<B: Buf> quic::BidiStream<B> for BidiStream<B> {
     }
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 impl<B: Buf> quic::RecvStream for BidiStream<B> {
     type Buf = Bytes;
 
@@ -495,6 +589,7 @@ impl<B: Buf> quic::RecvStream for BidiStream<B> {
     }
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 impl<B: Buf> quic::SendStream<B> for BidiStream<B> {
     fn poll_ready(&mut self, context: &mut Context<'_>) -> Poll<Result<(), StreamErrorIncoming>> {
         self.send.poll_ready(context)
@@ -517,6 +612,7 @@ impl<B: Buf> quic::SendStream<B> for BidiStream<B> {
     }
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 impl<B: Buf> quic::SendStreamUnframed<B> for BidiStream<B> {
     fn poll_send<D: Buf>(
         &mut self,
@@ -527,10 +623,12 @@ impl<B: Buf> quic::SendStreamUnframed<B> for BidiStream<B> {
     }
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 #[derive(Debug, thiserror::Error)]
 #[error("HTTP/3 server opened a push stream without a client MAX_PUSH_ID (H3_ID_ERROR)")]
 pub(super) struct UnexpectedPushStreamError;
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 pub(crate) struct RecvStream {
     stream: quinn::RecvStream,
     cancel_on_drop: bool,
@@ -542,6 +640,7 @@ pub(crate) struct RecvStream {
     _connection_owner: ConnectionOwner,
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 impl RecvStream {
     fn new(
         stream: quinn::RecvStream,
@@ -584,6 +683,7 @@ impl RecvStream {
     }
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 impl Drop for RecvStream {
     fn drop(&mut self) {
         if self.cancel_on_drop && !self.closed {
@@ -594,6 +694,7 @@ impl Drop for RecvStream {
     }
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 impl quic::RecvStream for RecvStream {
     type Buf = Bytes;
 
@@ -669,6 +770,7 @@ impl quic::RecvStream for RecvStream {
     }
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 pub(crate) struct SendStream<B: Buf> {
     stream: quinn::SendStream,
     writing: Option<WriteBuf<B>>,
@@ -676,10 +778,11 @@ pub(crate) struct SendStream<B: Buf> {
     first_write: Option<(Opening, Option<crate::client::RetryDispatch>)>,
     cancel_on_drop: bool,
     closed: bool,
-    _registration: Option<RequestStreamRegistration>,
+    _registration: Option<StreamRegistration<RequestStreamState, RequestContext>>,
     _connection_owner: ConnectionOwner,
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 impl<B: Buf> SendStream<B> {
     fn new(
         stream: quinn::SendStream,
@@ -722,14 +825,17 @@ impl<B: Buf> SendStream<B> {
 
 // Only errors issued by this opening or its zero-byte write carry this
 // witness. h3 propagates Unknown to the caller without caching it on the connection.
+#[cfg(all(feature = "http3", feature = "rustls"))]
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub(super) struct Unsent(pub(super) crate::HttpProtocolError);
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 fn unsent(cause: crate::HttpProtocolError) -> StreamErrorIncoming {
     StreamErrorIncoming::Unknown(Box::new(Unsent(cause)))
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 fn poll_write(
     stream: &mut quinn::SendStream,
     first: &mut Option<(Opening, Option<crate::client::RetryDispatch>)>,
@@ -767,6 +873,7 @@ fn poll_write(
     Poll::Ready(Ok(written))
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 impl<B: Buf> Drop for SendStream<B> {
     fn drop(&mut self) {
         if self.cancel_on_drop && !self.closed {
@@ -777,6 +884,7 @@ impl<B: Buf> Drop for SendStream<B> {
     }
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 impl<B: Buf> quic::SendStream<B> for SendStream<B> {
     fn poll_ready(&mut self, context: &mut Context<'_>) -> Poll<Result<(), StreamErrorIncoming>> {
         if let Some(data) = self.writing.as_mut() {
@@ -832,6 +940,7 @@ impl<B: Buf> quic::SendStream<B> for SendStream<B> {
     }
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 impl<B: Buf> quic::SendStreamUnframed<B> for SendStream<B> {
     fn poll_send<D: Buf>(
         &mut self,
@@ -857,6 +966,7 @@ impl<B: Buf> quic::SendStreamUnframed<B> for SendStream<B> {
     }
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 pub(super) fn convert_connection_error(error: quinn::ConnectionError) -> ConnectionErrorIncoming {
     match error {
         quinn::ConnectionError::ApplicationClosed(close) => {
@@ -869,6 +979,7 @@ pub(super) fn convert_connection_error(error: quinn::ConnectionError) -> Connect
     }
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 fn convert_read_error(error: ReadError) -> StreamErrorIncoming {
     match error {
         ReadError::Reset(code) => StreamErrorIncoming::StreamTerminated {
@@ -881,6 +992,7 @@ fn convert_read_error(error: ReadError) -> StreamErrorIncoming {
     }
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 fn convert_write_error(error: quinn::WriteError) -> StreamErrorIncoming {
     match error {
         quinn::WriteError::Stopped(code) => StreamErrorIncoming::StreamTerminated {
@@ -893,10 +1005,12 @@ fn convert_write_error(error: quinn::WriteError) -> StreamErrorIncoming {
     }
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 fn quinn_varint(value: u64) -> VarInt {
     VarInt::from_u64(value).unwrap_or(VarInt::MAX)
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 #[allow(clippy::expect_used)]
 fn h3_stream_id(id: quinn::StreamId) -> StreamId {
     let id: u64 = id.into();
@@ -904,6 +1018,7 @@ fn h3_stream_id(id: quinn::StreamId) -> StreamId {
         .expect("Quinn stream IDs are always valid h3 stream IDs")
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 fn write_zero() -> StreamErrorIncoming {
     StreamErrorIncoming::Unknown(Box::new(std::io::Error::new(
         std::io::ErrorKind::WriteZero,

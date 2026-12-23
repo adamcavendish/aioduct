@@ -1,20 +1,37 @@
+#[cfg(all(feature = "http3", feature = "rustls"))]
 use bytes::Bytes;
+#[cfg(not(all(feature = "http3", feature = "rustls")))]
+use http::Request;
+#[cfg(all(feature = "http3", feature = "rustls"))]
 use http::{Request, Uri};
+#[cfg(all(feature = "http3", feature = "rustls"))]
 use http_body_util::BodyExt as _;
+#[cfg(all(feature = "http3", feature = "rustls"))]
 use std::future::Future as _;
+#[cfg(all(feature = "http3", feature = "rustls"))]
 use std::pin::Pin;
+#[cfg(all(feature = "http3", feature = "rustls"))]
 use std::task::Poll;
+#[cfg(all(feature = "http3", feature = "rustls"))]
 use std::time::Duration;
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 use super::error::{from_h3_stream_error, from_quinn_stopped_error};
 use crate::body::BoxBodySend;
-use crate::error::{AioductError, UnsupportedCapability};
+use crate::error::AioductError;
+#[cfg(all(feature = "http3", feature = "rustls"))]
+use crate::error::UnsupportedCapability;
+#[cfg(all(feature = "http3", feature = "rustls"))]
 use crate::response::Response;
+#[cfg(all(feature = "http3", feature = "rustls"))]
 use crate::runtime::RuntimePoll;
+#[cfg(all(feature = "http3", feature = "rustls"))]
 use crate::runtime::executor::yield_once;
 use crate::{HttpProtocolError, PeerOrigin};
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 type H3SendStream = h3::client::RequestStream<super::quinn_adapter::SendStream<Bytes>, Bytes>;
+#[cfg(all(feature = "http3", feature = "rustls"))]
 pub(super) type H3RecvStream = h3::client::RequestStream<super::quinn_adapter::RecvStream, Bytes>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -77,10 +94,12 @@ impl std::fmt::Display for H3Operation {
     }
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 fn is_recognized_h3_failure(code: u64) -> bool {
     crate::h3_admission::is_recognized_h3_failure_code(code)
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 fn validate_h3_request(request: &Request<BoxBodySend>) -> Result<Option<u64>, AioductError> {
     crate::h3_admission::validate_h3_request_head(
         request.method(),
@@ -90,16 +109,19 @@ fn validate_h3_request(request: &Request<BoxBodySend>) -> Result<Option<u64>, Ai
     )
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum UploadControl {
     Cancel,
     Detach,
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 pub(super) struct UploadControlGuard {
     sender: Option<futures_channel::oneshot::Sender<UploadControl>>,
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 impl UploadControlGuard {
     fn new(sender: futures_channel::oneshot::Sender<UploadControl>) -> Self {
         Self {
@@ -114,6 +136,7 @@ impl UploadControlGuard {
     }
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 impl Drop for UploadControlGuard {
     fn drop(&mut self) {
         if let Some(sender) = self.sender.take() {
@@ -122,21 +145,25 @@ impl Drop for UploadControlGuard {
     }
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 struct UploadFailure {
     operation: Option<H3Operation>,
     error: AioductError,
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 enum RequestProgress {
     Response(Result<http::Response<()>, AioductError>),
     Upload(Result<(), UploadFailure>),
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 enum UploadCompletion {
     FinSubmitted,
     Delivered,
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 enum UploadInterruption {
     PeerStopped(H3Operation, h3::error::Code),
     Cancelled,
@@ -144,13 +171,14 @@ enum UploadInterruption {
     Failed(AioductError),
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 impl From<AioductError> for UploadInterruption {
     fn from(error: AioductError) -> Self {
         Self::Failed(error)
     }
 }
 
-#[cfg(all(test, feature = "tokio"))]
+#[cfg(all(test, feature = "tokio", feature = "http3", feature = "rustls"))]
 pub(crate) fn send_on_h3<R>(
     connection: &mut super::H3Connection,
     request: Request<BoxBodySend>,
@@ -164,6 +192,7 @@ where
     send_request::<R, _>(connection, request, url, write_timeout, lease, || {})
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 pub(crate) fn send_request<R, F: FnOnce() + Send + 'static>(
     connection: &mut super::H3Connection,
     request: Request<BoxBodySend>,
@@ -187,6 +216,7 @@ where
     async move { future.await.map_err(H3SendOutcome::into_error) }
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 pub(crate) fn send_request_pooled<R, F: FnOnce() + Send + 'static>(
     connection: &mut super::H3Connection,
     request: Request<BoxBodySend>,
@@ -209,6 +239,7 @@ where
     )
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 fn send_request_inner<R, F: FnOnce() + Send + 'static>(
     connection: &mut super::H3Connection,
     mut request: Request<BoxBodySend>,
@@ -452,6 +483,7 @@ where
 // A driver can publish a more precise cause after the opening returned its
 // body. Apply the version-fallback and driver-error policy to that final cause
 // on the `OpenRequest` failure branch only.
+#[cfg(all(feature = "http3", feature = "rustls"))]
 async fn finish_opening_failure(
     error: AioductError,
     recovered: Option<futures_channel::oneshot::Receiver<Box<Request<BoxBodySend>>>>,
@@ -492,6 +524,7 @@ pub(super) fn prefer_driver_error(
     }
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 pub(super) fn prefer_driver_stream_error(
     operation: H3Operation,
     error: h3::error::StreamError,
@@ -504,6 +537,7 @@ pub(super) fn prefer_driver_stream_error(
     )
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 #[allow(clippy::too_many_arguments)]
 async fn supervise_upload<R: RuntimePoll>(
     mut stream: H3SendStream,
@@ -628,6 +662,7 @@ async fn supervise_upload<R: RuntimePoll>(
     false
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 async fn upload_body<R, B>(
     stream: &mut H3SendStream,
     body: B,
@@ -688,6 +723,7 @@ where
     .await
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 async fn transport_write<R, F>(
     operation: H3Operation,
     write_progress: &super::quinn_adapter::WriteProgress,
@@ -779,17 +815,17 @@ pub(super) fn h3_protocol_error(operation: H3Operation, cause: HttpProtocolError
     AioductError::HttpProtocol(cause.with_operation_prefix(&format!("HTTP/3 {operation} failed")))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "http3", feature = "rustls"))]
 fn h3_error(operation: H3Operation, error: h3::error::StreamError) -> AioductError {
     h3_protocol_error(operation, from_h3_stream_error(error))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "http3", feature = "rustls"))]
 fn h3_stopped_error(error: quinn::StoppedError) -> AioductError {
     h3_protocol_error(H3Operation::SendData, from_quinn_stopped_error(error))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "http3", feature = "rustls"))]
 mod tests {
     use super::*;
 

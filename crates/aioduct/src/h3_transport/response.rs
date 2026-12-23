@@ -1,20 +1,24 @@
 //! Detachable response owners. Receipts may outlive their transport owners.
 
 use std::collections::{HashMap, VecDeque};
+#[cfg(all(feature = "http3", feature = "rustls"))]
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll, Waker};
 
-use bytes::{Buf, Bytes};
+#[cfg(all(feature = "http3", feature = "rustls"))]
+use bytes::Buf;
+use bytes::Bytes;
 use http_body::{Body, Frame};
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 use crate::response::Response;
 use crate::{AioductError, HttpProtocolError};
 
-use super::request::{
-    H3Operation, H3RecvStream, UploadControlGuard, h3_protocol_error, prefer_driver_stream_error,
-};
+use super::request::{H3Operation, h3_protocol_error};
+#[cfg(all(feature = "http3", feature = "rustls"))]
+use super::request::{H3RecvStream, UploadControlGuard, prefer_driver_stream_error};
 
 type Cause = HttpProtocolError;
 type FrameResult = Poll<Option<Result<Frame<Bytes>, AioductError>>>;
@@ -34,7 +38,7 @@ trait Revoke: Send + Sync {
 }
 
 impl ResponseOwners {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "__fuzz"))]
     pub(super) fn active(&self) -> usize {
         self.0
             .lock()
@@ -43,7 +47,7 @@ impl ResponseOwners {
             .len()
     }
 
-    fn register<B>(&self, body: B) -> ResponseBody<B>
+    pub(super) fn register<B>(&self, body: B) -> ResponseBody<B>
     where
         B: Body<Data = Bytes, Error = AioductError> + Unpin + Send + 'static,
     {
@@ -257,7 +261,7 @@ where
     }
 }
 
-struct ResponseBody<B>(Arc<Record<B>>);
+pub(super) struct ResponseBody<B>(Arc<Record<B>>);
 
 impl<B> Drop for ResponseBody<B> {
     fn drop(&mut self) {
@@ -362,10 +366,11 @@ where
     }
 }
 
-fn closed_error(cause: Cause) -> AioductError {
+pub(super) fn closed_error(cause: Cause) -> AioductError {
     h3_protocol_error(H3Operation::ReceiveData, cause)
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 struct ReceiveBody {
     lifecycle: Arc<super::lifecycle::Lifecycle>,
     stream: Option<H3RecvStream>,
@@ -381,6 +386,7 @@ struct ReceiveBody {
     lease: Option<Arc<crate::pool::H3Lease>>,
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 type HeadersFuture = Pin<
     Box<
         dyn Future<
@@ -392,7 +398,7 @@ type HeadersFuture = Pin<
     >,
 >;
 
-fn response_forbids_content(method: &http::Method, status: http::StatusCode) -> bool {
+pub(super) fn response_forbids_content(method: &http::Method, status: http::StatusCode) -> bool {
     *method == http::Method::HEAD
         || matches!(
             status,
@@ -402,7 +408,7 @@ fn response_forbids_content(method: &http::Method, status: http::StatusCode) -> 
         )
 }
 
-fn validate_response_head(
+pub(super) fn validate_response_head(
     request_method: &http::Method,
     head: &mut http::Response<()>,
 ) -> Result<Option<u64>, AioductError> {
@@ -432,6 +438,7 @@ fn validate_response_head(
     }
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 impl Body for ReceiveBody {
     type Data = Bytes;
     type Error = AioductError;
@@ -500,6 +507,7 @@ impl Body for ReceiveBody {
     }
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 impl ReceiveBody {
     fn poll_headers(&mut self, cx: &mut Context<'_>) -> Poll<bool> {
         let Some(headers) = self.headers.as_mut() else {
@@ -527,6 +535,7 @@ impl ReceiveBody {
     }
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 impl Drop for ReceiveBody {
     fn drop(&mut self) {
         if !self.complete
@@ -539,12 +548,14 @@ impl Drop for ReceiveBody {
 
 /// The header wait and the returned body share one revocable receive owner.
 /// A caller that stops polling before headers must not keep the stream alive.
+#[cfg(all(feature = "http3", feature = "rustls"))]
 pub(super) struct Receiving {
     body: Option<ResponseBody<ReceiveBody>>,
     headers: futures_channel::oneshot::Receiver<Result<http::Response<()>, AioductError>>,
     url: http::Uri,
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 impl Receiving {
     pub(super) fn new(
         mut stream: H3RecvStream,
@@ -646,6 +657,7 @@ impl Receiving {
     }
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 impl Future for Receiving {
     type Output = Result<http::Response<()>, AioductError>;
 
@@ -717,5 +729,5 @@ impl Future for Receiving {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "http3", feature = "rustls"))]
 mod tests;

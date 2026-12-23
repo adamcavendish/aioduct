@@ -3,16 +3,22 @@
 use std::io::ErrorKind;
 use std::sync::Arc;
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 use futures_util::FutureExt;
-use quinn::{ConnectionError, TransportErrorCode};
+#[cfg(all(feature = "http3", feature = "rustls"))]
+use quinn::ConnectionError;
 
 use super::driver::DriverTermination;
-use super::error::{from_driver_termination, from_quinn_connection_error};
-use super::{endpoint, lifecycle};
+#[cfg(all(feature = "http3", feature = "rustls"))]
+use super::endpoint;
+use super::error::{MappedConnectionError, from_driver_termination, map_connection_error};
+#[cfg(all(feature = "http3", feature = "rustls"))]
+use super::lifecycle;
 use crate::{
     AioductError, HttpProtocolError, HttpProtocolVersion, QuicCloseKind, QuicDriverErrorKind,
 };
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 pub(super) async fn finish_connect(
     mut connecting: endpoint::Connecting,
 ) -> Result<endpoint::Connection, AioductError> {
@@ -32,32 +38,53 @@ pub(super) async fn finish_connect(
     }
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 fn connect_error(error: ConnectionError, exit: Option<Arc<DriverTermination>>) -> AioductError {
+    connect_error_mapped(MappedConnectionError::from(error), exit)
+}
+
+pub(super) fn connect_error_mapped(
+    error: MappedConnectionError,
+    exit: Option<Arc<DriverTermination>>,
+) -> AioductError {
     // Local closure can be a consequence of driver failure. Keep a concrete
     // driver cause in that case, and never downgrade a fatal protocol error.
     if let Some(exit) = exit
         && !matches!(*exit, DriverTermination::Finished(_))
-        && driver_can_explain(&error, &exit)
+        && driver_can_explain_mapped(&error, &exit)
     {
         return AioductError::HttpProtocol(from_driver_termination(&exit));
     }
-    AioductError::HttpProtocol(from_quinn_connection_error(error))
+    AioductError::HttpProtocol(map_connection_error(error))
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 pub(super) fn driver_can_explain(error: &ConnectionError, exit: &DriverTermination) -> bool {
+    driver_can_explain_mapped(&MappedConnectionError::from(error), exit)
+}
+
+pub(super) fn driver_can_explain_mapped(
+    error: &MappedConnectionError,
+    exit: &DriverTermination,
+) -> bool {
     // Quinn's process_conn_events synthesizes this local error when the
     // endpoint channel closes. The pinned version has no dedicated variant.
     // Require the matching driver receipt too. Neither a peer close nor an
     // unrelated local INTERNAL_ERROR should inherit a later socket failure.
-    if let (ConnectionError::TransportError(error), DriverTermination::EndpointLost(_)) =
-        (error, exit)
-        && error.code == TransportErrorCode::INTERNAL_ERROR
-        && error.frame.is_none()
-        && error.reason == "endpoint driver future was dropped"
+    if let (
+        MappedConnectionError::TransportError {
+            code,
+            frame_type: None,
+            reason,
+        },
+        DriverTermination::EndpointLost(_),
+    ) = (error, exit)
+        && *code == HttpProtocolError::QUIC_INTERNAL_ERROR
+        && reason == "endpoint driver future was dropped"
     {
         return true;
     }
-    matches!(error, ConnectionError::LocallyClosed) || quinn_error(error)
+    matches!(error, MappedConnectionError::LocallyClosed) || quinn_error_mapped(error)
 }
 
 /// RFC 9001 §4.8 maps a TLS alert to CRYPTO_ERROR. Only a locally
@@ -70,7 +97,7 @@ pub(crate) fn identity_failure(error: &AioductError) -> bool {
         .is_some_and(HttpProtocolError::is_tls_certificate_alert)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HandshakeFailure {
     Fatal,
     Peer,
@@ -129,30 +156,29 @@ fn is_retryable_udp_kind(kind: ErrorKind) -> bool {
     )
 }
 
-fn quinn_error(error: &ConnectionError) -> bool {
+fn quinn_error_mapped(error: &MappedConnectionError) -> bool {
     // RFC 9000 §20.1. Only a transport CONNECTION_REFUSED permits fallback.
     // Application codes use a separate namespace, even for the same value.
     match error {
-        ConnectionError::TimedOut | ConnectionError::Reset => true,
-        ConnectionError::ConnectionClosed(close) => {
-            close.error_code == TransportErrorCode::CONNECTION_REFUSED
-        }
-        ConnectionError::TransportError(error) => {
-            error.code == TransportErrorCode::CONNECTION_REFUSED
+        MappedConnectionError::TimedOut | MappedConnectionError::Reset => true,
+        MappedConnectionError::ConnectionClosed { code, .. }
+        | MappedConnectionError::TransportError { code, .. } => {
+            *code == HttpProtocolError::QUIC_CONNECTION_REFUSED
         }
         _ => false,
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "http3", feature = "rustls"))]
 mod tests {
     use std::error::Error;
     use std::io;
 
     use bytes::Bytes;
-    use quinn::{ApplicationClose, ConnectionClose};
+    use quinn::{ApplicationClose, ConnectionClose, TransportErrorCode};
     use rustls::Error as RustlsError;
 
+    use super::super::error::from_quinn_connection_error;
     use super::*;
     use crate::PeerOrigin;
 

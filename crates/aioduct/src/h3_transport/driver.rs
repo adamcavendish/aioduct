@@ -2,22 +2,47 @@
 //! one outbound connection synchronously submits its driver to Runtime::spawn.
 //! Capture that submission on the calling thread before delegating to the executor.
 //! The pool's receipt owns neither the transport nor the executor task.
+#[cfg(all(feature = "http3", feature = "rustls"))]
 use std::cell::RefCell;
+#[cfg(all(feature = "http3", feature = "rustls"))]
 use std::future::Future;
 use std::io;
+#[cfg(all(feature = "http3", feature = "rustls"))]
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
+#[cfg(all(feature = "http3", feature = "rustls"))]
 use std::task::{Context, Poll};
+#[cfg(all(feature = "http3", feature = "rustls"))]
 use std::time::Instant;
 
 use event_listener::Event;
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
+pub(crate) type DriverReason = quinn::ConnectionError;
+#[cfg(all(feature = "http3", feature = "rustls"))]
+pub(crate) type DriverConnection = quinn::Connection;
+
+#[cfg(not(all(feature = "http3", feature = "rustls")))]
+pub(crate) type DriverReason = super::error::MappedConnectionError;
+#[cfg(not(all(feature = "http3", feature = "rustls")))]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DriverConnection(
+    pub(crate) Arc<std::sync::Mutex<Option<super::error::MappedConnectionError>>>,
+);
+#[cfg(not(all(feature = "http3", feature = "rustls")))]
+impl DriverConnection {
+    pub(crate) fn close_reason(&self) -> Option<DriverReason> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
 type Task = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 #[derive(Debug)]
 pub(crate) enum DriverTermination {
-    Finished(Option<quinn::ConnectionError>),
+    Finished(Option<DriverReason>),
     Io(Arc<io::Error>),
     EndpointLost(Arc<Self>),
     Stopped,
@@ -29,8 +54,8 @@ pub(crate) struct Driver(Arc<State>);
 #[derive(Debug, Default)]
 struct State {
     endpoint: Option<Driver>,
-    connection: OnceLock<Weak<quinn::Connection>>,
-    close_reason: OnceLock<quinn::ConnectionError>,
+    connection: OnceLock<Weak<DriverConnection>>,
+    close_reason: OnceLock<DriverReason>,
     exit: OnceLock<Arc<DriverTermination>>,
     disposed: AtomicBool,
     handles_gone: AtomicBool,
@@ -49,13 +74,13 @@ impl Driver {
         }))
     }
 
-    pub(super) fn established(&self, connection: &Arc<quinn::Connection>) {
+    pub(super) fn established(&self, connection: &Arc<DriverConnection>) {
         let _ = self.0.connection.set(Arc::downgrade(connection));
     }
 
     /// The H3 driver may finish and drop its handle before QUIC finishes draining.
-    pub(super) fn remember_close(&self, connection: &quinn::Connection) {
-        if let Some(reason) = connection.close_reason() {
+    pub(super) fn remember_close_reason(&self, reason: Option<DriverReason>) {
+        if let Some(reason) = reason {
             let _ = self.0.close_reason.set(reason);
         }
     }
@@ -94,14 +119,17 @@ impl Driver {
         }
     }
 
+    #[cfg(any(all(feature = "http3", feature = "rustls"), feature = "__fuzz", test))]
     pub(crate) async fn disposed(&self) {
         self.wait_for(&self.0.disposed).await;
     }
 
+    #[cfg(any(all(feature = "http3", feature = "rustls"), feature = "__fuzz", test))]
     pub(super) async fn handles_disposed(&self) {
         self.wait_for(&self.0.handles_gone).await;
     }
 
+    #[cfg(any(all(feature = "http3", feature = "rustls"), feature = "__fuzz", test))]
     async fn wait_for(&self, flag: &AtomicBool) {
         while !flag.load(Ordering::Acquire) {
             let changed = self.0.changed.listen();
@@ -118,11 +146,29 @@ impl Driver {
         let _ = self.0.exit.set(Arc::new(exit));
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "__fuzz"))]
     pub(super) fn record_for_test(&self, exit: DriverTermination) {
         self.record(exit);
     }
 
+    #[cfg(feature = "__fuzz")]
+    pub(super) fn finish_for_fuzz(&self) {
+        self.finished();
+        self.0.changed.notify(usize::MAX);
+    }
+
+    #[cfg(feature = "__fuzz")]
+    pub(super) fn mark_disposed_for_fuzz(&self) {
+        self.0.disposed.store(true, Ordering::Release);
+        self.0.changed.notify(usize::MAX);
+    }
+
+    #[cfg(feature = "__fuzz")]
+    pub(super) fn notify_changed_for_fuzz(&self) {
+        self.0.changed.notify(usize::MAX);
+    }
+
+    #[cfg(any(all(feature = "http3", feature = "rustls"), feature = "__fuzz", test))]
     fn finished(&self) {
         if self.outcome().is_none() {
             let reason = self
@@ -151,39 +197,55 @@ impl Drop for HandleOwner {
     }
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 struct Submission {
     runtime: usize,
     tasks: RefCell<Vec<Task>>,
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 scoped_tls::scoped_thread_local!(static CONSTRUCTING: Submission);
+#[cfg(all(feature = "http3", feature = "rustls"))]
 scoped_tls::scoped_thread_local!(static POLLING: Driver);
 
 /// Quinn consumes the original I/O error inside its spawned future. Save that
 /// error at the UDP boundary. Endpoint stateless writes are best-effort and
 /// must never terminate a connection sharing the same socket.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SocketOperation {
     Send,
     Writable,
     Receive,
 }
 
+/// Returns whether a UDP I/O error during `op` on an endpoint or connection
+/// driver should be recorded as a fatal driver I/O termination.
+pub(super) fn should_record_io(
+    is_endpoint: bool,
+    op: SocketOperation,
+    kind: io::ErrorKind,
+) -> bool {
+    // Failed readiness is fatal. Quinn retries a blocked send and ignores
+    // ICMP connection resets on receive.
+    if matches!(
+        (op, kind),
+        (SocketOperation::Send, io::ErrorKind::WouldBlock)
+            | (SocketOperation::Receive, io::ErrorKind::ConnectionReset)
+    ) {
+        return false;
+    }
+    is_endpoint == matches!(op, SocketOperation::Receive)
+}
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
 impl SocketOperation {
     pub(super) fn record(self, error: io::Error) -> io::Error {
-        // Failed readiness is fatal. Quinn retries a blocked send and ignores
-        // ICMP connection resets on receive.
-        if matches!(
-            (self, error.kind()),
-            (Self::Send, io::ErrorKind::WouldBlock)
-                | (Self::Receive, io::ErrorKind::ConnectionReset)
-        ) || !POLLING.is_set()
-        {
+        if !POLLING.is_set() {
             return error;
         }
         POLLING.with(|driver| {
             let is_endpoint = driver.0.endpoint.is_none();
-            if is_endpoint != matches!(self, Self::Receive) {
+            if !should_record_io(is_endpoint, self, error.kind()) {
                 return error;
             }
             let error = Arc::new(error);
@@ -196,11 +258,13 @@ impl SocketOperation {
     }
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 struct DriverTask {
     future: Option<Task>,
     driver: Driver,
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 impl DriverTask {
     fn dispose(&mut self) {
         // An executor may block inside the future's destructor. Wake work
@@ -212,6 +276,7 @@ impl DriverTask {
     }
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 impl Future for DriverTask {
     type Output = ();
 
@@ -229,6 +294,7 @@ impl Future for DriverTask {
     }
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 impl Drop for DriverTask {
     fn drop(&mut self) {
         if self.future.is_some() {
@@ -240,6 +306,7 @@ impl Drop for DriverTask {
     }
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 #[derive(Debug)]
 pub(super) struct DriverRuntime {
     pub(super) inner: Arc<dyn quinn::Runtime>,
@@ -247,6 +314,7 @@ pub(super) struct DriverRuntime {
     pub(super) server: bool,
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 impl DriverRuntime {
     pub(super) fn construct<T, E: From<io::Error>>(
         &self,
@@ -275,6 +343,7 @@ impl DriverRuntime {
     }
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 impl quinn::Runtime for DriverRuntime {
     fn new_timer(&self, at: Instant) -> Pin<Box<dyn quinn::AsyncTimer>> {
         self.inner.new_timer(at)
@@ -309,5 +378,5 @@ impl quinn::Runtime for DriverRuntime {
     }
 }
 
-#[cfg(all(test, feature = "tokio"))]
+#[cfg(all(test, feature = "tokio", feature = "http3", feature = "rustls"))]
 mod tests;

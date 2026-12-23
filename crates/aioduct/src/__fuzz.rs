@@ -216,6 +216,17 @@ pub mod h3_admission {
     };
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod h3_transport_lifecycle {
+    pub use crate::h3_transport::fuzz_harness::{
+        FuzzConnError, FuzzDriverExit, FuzzDriverOp, FuzzLifecycleOp, FuzzOwnershipOp,
+        FuzzProtocolCause, FuzzRegistryOp, FuzzResponseFrame, FuzzResponseOp,
+        check_lifecycle_error_handshake_and_request, check_response_head_validation,
+        run_driver_sequence, run_lifecycle_sequence, run_ownership_sequence, run_response_sequence,
+        run_stream_registry_sequence,
+    };
+}
+
 pub mod h3_uni_stream {
     pub use crate::h3_uni_stream::fuzz_harness::{
         FuzzUniStreamSniffer, H3_CONTROL_STREAM_TYPE, H3_PUSH_STREAM_TYPE,

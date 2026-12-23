@@ -10,6 +10,7 @@ use crate::h3_admission::{AdmissionCore, AdmissionRejection, OpeningCore};
 pub(super) struct Admission(AdmissionCore<HttpProtocolError>);
 
 impl Admission {
+    #[cfg(all(feature = "http3", feature = "rustls"))]
     pub(super) async fn closed(self) {
         self.0.closed().await;
     }
@@ -23,6 +24,11 @@ impl Admission {
         poll: impl FnOnce() -> (Poll<HttpProtocolError>, bool),
     ) -> Poll<HttpProtocolError> {
         self.0.drive(poll)
+    }
+
+    #[cfg(feature = "__fuzz")]
+    pub(super) fn total_listeners(&self) -> usize {
+        self.0.total_listeners()
     }
 }
 
