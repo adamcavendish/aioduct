@@ -159,6 +159,16 @@ pub(crate) enum ActiveStreamPermit {
     H3(Arc<super::H3Lease>),
 }
 
+#[cfg(all(feature = "__fuzz", not(target_arch = "wasm32")))]
+impl ActiveStreamPermit {
+    pub(crate) fn legacy_for_fuzz(active: Arc<AtomicUsize>) -> Self {
+        active.fetch_add(1, Ordering::AcqRel);
+        Self::Legacy {
+            _checkout: LegacyPermit { active },
+        }
+    }
+}
+
 pub(crate) struct LegacyPermit {
     active: Arc<AtomicUsize>,
 }

@@ -425,3 +425,10 @@ path = "fuzz_targets/fuzz_h3_transport_lifecycle.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_upgrade_and_websocket"
+path = "fuzz_targets/fuzz_upgrade_and_websocket.rs"
+test = false
+doc = false
+bench = false

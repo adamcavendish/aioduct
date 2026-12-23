@@ -1,6 +1,8 @@
 //! HTTP upgrade (e.g., WebSocket) support.
 
 mod driver;
+#[cfg(all(feature = "__fuzz", not(target_arch = "wasm32")))]
+pub(crate) mod fuzz_harness;
 mod local_handoff;
 mod managed;
 mod observation;

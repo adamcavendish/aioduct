@@ -182,7 +182,7 @@ impl PendingUpgradeSend {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, all(feature = "__fuzz", not(target_arch = "wasm32"))))]
     pub(super) fn from_parts_for_test(
         ready: oneshot::Receiver<Result<ManagedIo<hyper::upgrade::Upgraded>, hyper::Error>>,
         close: CloseOnDrop,
@@ -367,7 +367,7 @@ impl RawUpgraded<LocalMode> {
         }
     }
 
-    fn new<T: hyper::rt::Read + hyper::rt::Write + Unpin + 'static>(
+    pub(super) fn new<T: hyper::rt::Read + hyper::rt::Write + Unpin + 'static>(
         io: T,
         read_buf: Bytes,
     ) -> Self {
