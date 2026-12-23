@@ -84,6 +84,10 @@ impl RecoveryState {
 }
 
 /// RFC 9293 §3.3.2 TCP connection states.
+//= references/rfc/rfc9293.txt#section-3.3.2
+//# The states are: LISTEN, SYN-SENT, SYN-RECEIVED,
+//# ESTABLISHED, FIN-WAIT-1, FIN-WAIT-2, CLOSE-WAIT, CLOSING, LAST-ACK,
+//# TIME-WAIT, and the fictional state CLOSED.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TcpState {
@@ -301,6 +305,18 @@ impl Tcb {
         defer_syn_timer: bool,
         out: &mut Vec<OutboundTcpSegment>,
     ) -> Self {
+        //= references/rfc/rfc6691.txt#section-2
+        //# When calculating the value to put in the TCP MSS option, the MTU
+        //# value SHOULD be decreased by only the size of the fixed IP and TCP
+        //# headers and SHOULD NOT be decreased to account for any possible IP or
+        //# TCP options; conversely, the sender MUST reduce the TCP data length
+        //# to account for any IP or TCP options that it is including in the
+        //# packets that it sends.
+        //
+        //= references/rfc/rfc6691.txt#section-2
+        //# The size of the fixed TCP header is 20 bytes [RFC793], the size of
+        //# the fixed IPv4 header is 20 bytes [RFC791], and the size of the fixed
+        //# IPv6 header is 40 bytes [RFC2460].
         let local_mss = start
             .local_mtu
             .saturating_sub((IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN) as u16)
@@ -392,6 +408,10 @@ impl Tcb {
         //# this MSS, regardless of the PMTU.
         let eff_mss = local_mss.min(peer_mss).max(536);
         let rcv_wscale = compute_rcv_wscale(config.rx_buffer_bytes);
+        //= references/rfc/rfc7323.txt#section-2.2
+        //# This option is an offer, not a promise; both sides MUST send Window
+        //# Scale options in their <SYN> segments to enable window scaling in
+        //# either direction.
         let (wscale_enabled, snd_wscale) = match syn.options.window_scale {
             Some(ws) => (true, ws.min(14)),
             None => (false, 0),
@@ -443,7 +463,9 @@ impl Tcb {
             last_ack_sent: rcv_nxt,
             rcv_nxt,
             pending_fin_seq: None,
-            // RFC 7323 §2.2: SYN segment window is NEVER scaled.
+            //= references/rfc/rfc7323.txt#section-2.2
+            //# The window field in a segment where the SYN bit is set (i.e., a <SYN>
+            //# or <SYN,ACK>) MUST NOT be scaled.
             snd_wnd: init_snd_wnd,
             max_snd_wnd: init_snd_wnd,
             snd_wl1: SeqNum(syn.seq),
@@ -662,6 +684,9 @@ impl Tcb {
             mss: Some(self.local_mss),
             window_scale: Some(self.rcv_wscale),
             sack_permitted: true,
+            //= references/rfc/rfc7323.txt#section-3.2
+            //# If the ACK bit is not set in the outgoing TCP header, the sender of that
+            //# segment SHOULD set the TSecr field to zero.
             timestamps: Some((now_ns_to_ts_ms(now_ns), 0)),
             ..TcpOptions::default()
         };
@@ -802,6 +827,11 @@ impl Tcb {
     }
 
     /// Emit a 0-length probe at `SND.UNA - 1` (shared by Persist ZWP and Keepalive per RFC 9293).
+    //= references/rfc/rfc9293.txt#section-3.8.4
+    //# An implementation SHOULD send a keep-alive segment with no data
+    //# (SHLD-12); however, it MAY be configurable to send a keep-alive
+    //# segment containing one garbage octet (MAY-6), for compatibility with
+    //# erroneous TCP implementations.
     fn emit_zero_window_probe(&mut self, now_ns: u64, out: &mut Vec<OutboundTcpSegment>) {
         //= references/rfc/rfc3168.txt#section-6.1.6
         //# Therefore, the TCP data sender MUST NOT set either an ECT codepoint
@@ -914,13 +944,27 @@ impl Tcb {
         let has_syn = (seg.flags & TCP_SYN) != 0;
         let seg_ack = SeqNum(seg.ack);
 
-        // RFC 9293 §3.10.7.3: validate ACK if present.
+        //= references/rfc/rfc9293.txt#section-3.10.7.3
+        //# If SEG.ACK =< ISS or SEG.ACK > SND.NXT, send a reset (unless
+        //# the RST bit is set, if so drop the segment and return)
+        //#
+        //#    <SEQ=SEG.ACK><CTL=RST>
         if has_ack && (seg_ack.le(self.rtx.snd_una) || seg_ack.gt(self.rtx.snd_nxt)) {
             if !has_rst {
                 self.emit_rst(seg_ack, None, out);
             }
             return false;
         }
+        //= references/rfc/rfc9293.txt#section-3.10.7.3
+        //# If the ACK was acceptable, then signal to the user "error:
+        //# connection reset", drop the segment, enter CLOSED state,
+        //# delete TCB, and return.  Otherwise (no ACK), drop the
+        //# segment and return.
+        //
+        //= references/rfc/rfc5961.txt#section-3.2
+        //# In the SYN-SENT state (a RST received in response to an initial SYN),
+        //# the RST is acceptable if the ACK field acknowledges the SYN.  In all
+        //# other cases the receiver MUST silently discard the segment.
         if has_rst {
             if has_ack {
                 self.timers.cancel_all();
@@ -973,6 +1017,9 @@ impl Tcb {
             if let Some(rtt) = ack_out.rtt_sample_ns {
                 self.cc.on_rtt_sample(rtt, now_ns);
             }
+            //= references/rfc/rfc6928.txt#section-2
+            //# Neither the SYN/ACK nor its ACK in the
+            //# three-way handshake should increase the initial window size.
             self.sync_stats_after_ack(0);
             self.ecn_window_end = self.ecn_enabled.then_some(self.rtx.snd_nxt);
             self.timers.cancel(TimerKind::Retransmit);
@@ -1085,6 +1132,9 @@ impl Tcb {
             if let Some(rtt) = ack_out.rtt_sample_ns {
                 self.cc.on_rtt_sample(rtt, now_ns);
             }
+            //= references/rfc/rfc6928.txt#section-2
+            //# Neither the SYN/ACK nor its ACK in the
+            //# three-way handshake should increase the initial window size.
             self.sync_stats_after_ack(0);
             self.timers.cancel(TimerKind::Retransmit);
             self.state = TcpState::Established;
@@ -1123,11 +1173,27 @@ impl Tcb {
         }
 
         // 1. RFC 7323 §3.2 & §5.2 PAWS check (skip for RST).
+        //= references/rfc/rfc7323.txt#section-5.2
+        //# When an <RST> segment is
+        //# received, it MUST NOT be subjected to the PAWS check by verifying an
+        //# acceptable value in SEG.TSval, and information from the Timestamps
+        //# option MUST NOT be used to update connection state information.
         if self.ts_enabled && !has_rst {
+            //= references/rfc/rfc7323.txt#section-3.2
+            //# If a non-<RST> segment is received without a TSopt, a TCP SHOULD silently
+            //# drop the segment.  A TCP MUST NOT abort a TCP connection because any
+            //# segment lacks an expected TSopt.
             let Some((ts_val, _)) = seg.options.timestamps else {
-                // RFC 7323 §3.2: silently drop non-RST segments missing negotiated TSopt.
                 return false;
             };
+            //= references/rfc/rfc7323.txt#section-5.3
+            //# R1)  If there is a Timestamps option in the arriving segment,
+            //#      SEG.TSval < TS.Recent, TS.Recent is valid (see later
+            //#      discussion), and if the RST bit is not set, then treat the
+            //#      arriving segment as not acceptable:
+            //#
+            //#         Send an acknowledgment in reply as specified in Section 3.9
+            //#         of [RFC0793], page 69, and drop the segment.
             if ts_lt(ts_val, self.ts_recent) {
                 stage.flush_data(&self.shared);
                 self.emit_ack(now_ns, out);
@@ -1159,9 +1225,14 @@ impl Tcb {
         };
 
         if !acceptable {
+            //= references/rfc/rfc5961.txt#section-3.2
+            //# 1) If the RST bit is set and the sequence number is outside the
+            //#    current receive window, silently drop the segment.
             if !has_rst {
                 stage.flush_data(&self.shared);
-                if !seg.payload.is_empty() && seg_seq.lt(self.rcv_nxt) {
+                // RFC 5961 §4.2: a SYN in synchronized state only emits a challenge ACK and
+                // must not update D-SACK or quick-ACK state.
+                if !has_syn && !seg.payload.is_empty() && seg_seq.lt(self.rcv_nxt) {
                     let dup_end = seg_seq
                         .wrapping_add(seg.payload.len() as u32)
                         .min_seq(self.rcv_nxt);
@@ -1175,6 +1246,10 @@ impl Tcb {
 
         // 3. RFC 9293 / RFC 5961 RST handling.
         if has_rst {
+            //= references/rfc/rfc5961.txt#section-3.2
+            //# 2) If the RST bit is set and the sequence number exactly matches the
+            //#    next expected sequence number (RCV.NXT), then TCP MUST reset the
+            //#    connection.
             if seg_seq == self.rcv_nxt {
                 let err_kind = if self.state == TcpState::SynReceived && self.listener.is_none() {
                     io::ErrorKind::ConnectionRefused
@@ -1186,13 +1261,28 @@ impl Tcb {
                 self.reass.clear();
                 self.shared.fail_and_close(err_kind);
             } else {
-                // RFC 5961 §3.2: in-window but non-exact RST -> emit challenge ACK.
+                //= references/rfc/rfc5961.txt#section-3.2
+                //# 3) If the RST bit is set and the sequence number does not exactly
+                //#    match the next expected sequence value, yet is within the current
+                //#    receive window (RCV.NXT < SEG.SEQ < RCV.NXT+RCV.WND), TCP MUST
+                //#    send an acknowledgment (challenge ACK):
+                //#
+                //#    <SEQ=SND.NXT><ACK=RCV.NXT><CTL=ACK>
                 self.emit_ack(now_ns, out);
             }
             return false;
         }
 
         // 4. RFC 5961 §4.2: SYN inside synchronized state -> emit challenge ACK.
+        //= references/rfc/rfc5961.txt#section-4.2
+        //# 1) If the SYN bit is set, irrespective of the sequence number, TCP
+        //#    MUST send an ACK (also referred to as challenge ACK) to the remote
+        //#    peer:
+        //#
+        //#    <SEQ=SND.NXT><ACK=RCV.NXT><CTL=ACK>
+        //#
+        //#    After sending the acknowledgment, TCP MUST drop the unacceptable
+        //#    segment and stop processing further.
         if has_syn {
             self.emit_ack(now_ns, out);
             return false;
@@ -1204,6 +1294,12 @@ impl Tcb {
         }
 
         // Update RFC 7323 TS.Recent when segment contains `Last.ACK.sent`.
+        //= references/rfc/rfc7323.txt#section-4.3
+        //# (2)  If:
+        //#
+        //#          SEG.TSval >= TS.Recent and SEG.SEQ <= Last.ACK.sent
+        //#
+        //#      then SEG.TSval is copied to TS.Recent; otherwise, it is ignored.
         if self.ts_enabled
             && let Some((ts_val, _)) = seg.options.timestamps
             && seg_seq.le(self.last_ack_sent)
@@ -1229,6 +1325,11 @@ impl Tcb {
         let mut window_changed = false;
 
         // Update send window per RFC 9293 §3.10.7.4 (ignore stale ACKs below SND.UNA).
+        //= references/rfc/rfc9293.txt#section-3.10.7.4
+        //# If SND.UNA =< SEG.ACK =< SND.NXT, the send window should
+        //# be updated.  If (SND.WL1 < SEG.SEQ or (SND.WL1 = SEG.SEQ
+        //# and SND.WL2 =< SEG.ACK)), set SND.WND <- SEG.WND, set
+        //# SND.WL1 <- SEG.SEQ, and set SND.WL2 <- SEG.ACK.
         if completing_syn_rcvd
             || (seg_ack.ge(self.rtx.snd_una)
                 && (self.snd_wl1.lt(seg_seq)
@@ -1372,10 +1473,17 @@ impl Tcb {
 
         // Rearm / cancel RTO & TLP based on remaining unacked flight.
         if !self.rtx.has_unacked() {
+            //= references/rfc/rfc6298.txt#section-5
+            //# (5.2) When all outstanding data has been acknowledged, turn off the
+            //#       retransmission timer.
             self.timers.cancel(TimerKind::Retransmit);
             self.timers.cancel(TimerKind::RackReorder);
             self.timers.cancel(TimerKind::Tlp);
         } else if ack_out.newly_acked_payload > 0 || ack_out.syn_acked || ack_out.fin_acked {
+            //= references/rfc/rfc6298.txt#section-5
+            //# (5.3) When an ACK is received that acknowledges new data, restart the
+            //#       retransmission timer so that it will expire after RTO seconds
+            //#       (for the current value of RTO).
             self.timers.arm(
                 TimerKind::Retransmit,
                 now_ns.saturating_add(self.rtx.rto_ns()),
@@ -1426,6 +1534,10 @@ impl Tcb {
 
         // If this was a 1-byte ZWP arriving at RCV.WND == 0, discard unbufferable payload
         // and immediately reply with ACK advertising the current window.
+        //= references/rfc/rfc9293.txt#section-3.8.6.1
+        //# When the receiving TCP peer has a zero window and a segment arrives,
+        //# it must still send an acknowledgment showing its next expected
+        //# sequence number and current window (zero).
         if zwp_at_zero_wnd {
             stage.flush_data(&self.shared);
             self.emit_ack(now_ns, out);
@@ -1447,6 +1559,9 @@ impl Tcb {
                 // segments per RFC 5681 §4.2 / RFC 9293 §3.8.6.3; in steady-state streaming,
                 // coalesce ACKs within a burst up to 32 segments (~46 KiB, matching Linux GRO)
                 // and emit any remaining >= 2-segment ACK in `flush_rx_batch`.
+                //= references/rfc/rfc9293.txt#section-3.8.6.3
+                //# An ACK SHOULD be generated for at
+                //# least every second full-sized segment or 2*RMSS bytes of new data
                 let ack_threshold = if self.quickack_remaining > 0 {
                     self.quickack_remaining = self.quickack_remaining.saturating_sub(1);
                     2
@@ -1462,6 +1577,10 @@ impl Tcb {
                     stage.flush_data(&self.shared);
                     self.ack_now = true;
                 } else if !self.timers.is_armed(TimerKind::DelayedAck) {
+                    //= references/rfc/rfc9293.txt#section-3.8.6.3
+                    //# A TCP endpoint SHOULD implement a delayed ACK (SHLD-18), but an ACK
+                    //# should not be excessively delayed; in particular, the delay MUST be
+                    //# less than 0.5 seconds (MUST-40).
                     self.timers.arm(
                         TimerKind::DelayedAck,
                         now_ns.saturating_add(self.delayed_ack_ns),
@@ -1470,8 +1589,11 @@ impl Tcb {
             } else {
                 stage.flush_data(&self.shared);
                 if self.shared.is_app_dropped() {
-                    // RFC 1122 §4.2.2.13: data received after local application closed its
-                    // handle cannot be delivered, so reset the connection immediately.
+                    //= references/rfc/rfc9293.txt#section-3.6.1
+                    //# If such a host issues a CLOSE call while
+                    //# received data is still pending in the TCP connection, or if new data
+                    //# is received after CLOSE is called, its TCP implementation SHOULD send
+                    //# a RST to show that data was lost (SHLD-3).
                     self.emit_rst(self.rtx.snd_nxt, None, out);
                     self.timers.cancel_all();
                     self.reass.clear();
@@ -1516,6 +1638,10 @@ impl Tcb {
     }
 
     fn decode_peer_window(&self, raw: u16) -> u32 {
+        //= references/rfc/rfc7323.txt#section-2.3
+        //# The window field (SEG.WND) in the header of every incoming
+        //# segment, with the exception of <SYN> segments, MUST be left-
+        //# shifted by Snd.Wind.Shift bits before updating SND.WND:
         let shift = if self.wscale_enabled {
             self.snd_wscale
         } else {
@@ -1782,6 +1908,9 @@ impl Tcb {
         }
     }
 
+    //= references/rfc/rfc9293.txt#section-3.6.1
+    //# When a connection is closed actively, it MUST linger in the TIME-WAIT
+    //# state for a time 2xMSL (Maximum Segment Lifetime) (MUST-13).
     fn enter_time_wait(&mut self) {
         self.timers.cancel_all();
         self.state = TcpState::TimeWait;
@@ -1889,6 +2018,11 @@ impl Tcb {
                 let within_cwnd = cwnd_room >= seg_span || (pipe == 0 && cwnd_room > 0);
                 let dist = self.rtx.snd_una.distance_to(peek.end_seq());
                 // RFC 7323 §2.4 Rule 4: allow up to 1 window-scale unit of retraction on first retransmit.
+                //= references/rfc/rfc7323.txt#section-2.4
+                //# 4)  On first retransmission, or if the sequence number is out of
+                //#     window by less than 2^Rcv.Wind.Shift, then do normal
+                //#     retransmission(s) without regard to the receiver window as long
+                //#     as the original segment was in window when it was sent.
                 let wscale_slack = if self.wscale_enabled {
                     1u32 << self.snd_wscale
                 } else {
@@ -1957,6 +2091,9 @@ impl Tcb {
                     self.timers.cancel(TimerKind::Pacing);
                 }
                 // RFC 9293 §3.8.6.2.1 (MUST-38): sender SWS avoidance for sub-MSS windows.
+                //= references/rfc/rfc9293.txt#section-3.8.6.2.1
+                //# A TCP implementation MUST include a SWS avoidance algorithm in the
+                //# sender (MUST-38).
                 let in_flight_now = self.rtx.snd_una.distance_to(self.rtx.snd_nxt);
                 if !self.sws_override
                     && budget < mss
@@ -2105,6 +2242,11 @@ impl Tcb {
         // when `poll_tx` runs with `budget == 0`).
         if emitted > 0 && self.rtx.has_unacked() {
             if !self.timers.is_armed(TimerKind::Retransmit) {
+                //= references/rfc/rfc6298.txt#section-5
+                //# (5.1) Every time a packet containing data is sent (including a
+                //#       retransmission), if the timer is not running, start it running
+                //#       so that it will expire after RTO seconds (for the current value
+                //#       of RTO).
                 self.timers.arm(
                     TimerKind::Retransmit,
                     now_ns.saturating_add(self.rtx.rto_ns()),
@@ -2200,6 +2342,10 @@ impl Tcb {
             }
             let first_seg = self.rtx.on_rto(now_ns);
             self.shared.record_in_flight(self.rtx.pipe_bytes());
+            //= references/rfc/rfc6298.txt#section-5
+            //# (5.6) Start the retransmission timer, such that it expires after RTO
+            //#       seconds (for the value of RTO after the doubling operation
+            //#       outlined in 5.5).
             self.timers.arm(
                 TimerKind::Retransmit,
                 now_ns.saturating_add(self.rtx.rto_ns()),
@@ -2231,6 +2377,11 @@ impl Tcb {
             //# probe was sent, the sender MUST re-arm the RTO timer, not the PTO
             //# timer, if the FlightSize is not zero.
             if !self.timers.is_armed(TimerKind::Retransmit) {
+                //= references/rfc/rfc6298.txt#section-5
+                //# (5.1) Every time a packet containing data is sent (including a
+                //#       retransmission), if the timer is not running, start it running
+                //#       so that it will expire after RTO seconds (for the current value
+                //#       of RTO).
                 self.timers.arm(
                     TimerKind::Retransmit,
                     now_ns.saturating_add(self.rtx.rto_ns()),
@@ -2241,8 +2392,13 @@ impl Tcb {
         // 5. Persist Zero-Window Probe (RFC 9293 §3.8.6.1) or Sender SWS override (§3.8.6.2.1).
         if self.timers.take_expired(TimerKind::Persist, now_ns) && self.shared.has_tx_or_shutdown()
         {
+            //= references/rfc/rfc9293.txt#section-3.8.6.1
+            //# Probing of zero (offered) windows MUST be supported (MUST-36).
             if self.snd_wnd == 0 {
                 self.emit_zero_window_probe(now_ns, out);
+                //= references/rfc/rfc9293.txt#section-3.8.6.1
+                //# and SHOULD increase exponentially the interval
+                //# between successive probes (SHLD-30).
                 self.persist_backoff_ns = self
                     .persist_backoff_ns
                     .saturating_mul(2)

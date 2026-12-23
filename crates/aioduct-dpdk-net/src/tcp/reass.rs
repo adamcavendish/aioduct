@@ -16,6 +16,10 @@ impl ReassBlock {
 }
 
 /// Bounded out-of-order TCP reassembly queue with RFC 2018 SACK and RFC 2883 D-SACK tracking.
+//= references/rfc/rfc9293.txt#section-3.10.7.4
+//# Segments with higher
+//# beginning sequence numbers SHOULD be held for later
+//# processing (SHLD-31).
 #[derive(Debug)]
 pub(crate) struct ReassemblyQueue {
     blocks: Vec<ReassBlock>,
@@ -323,6 +327,11 @@ impl ReassemblyQueue {
 mod tests {
     use super::*;
 
+    //= references/rfc/rfc9293.txt#section-3.10.7.4
+    //= type=test
+    //# Segments with higher
+    //# beginning sequence numbers SHOULD be held for later
+    //# processing (SHLD-31).
     #[test]
     fn reassembly_merges_overlaps_orders_mru_sack_and_emits_dsack() {
         let mut q = ReassemblyQueue::new(64 * 1024);

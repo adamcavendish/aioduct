@@ -4,8 +4,18 @@ use crate::tcp::ring::ByteRing;
 use crate::tcp::seq::SeqNum;
 
 /// Default initial RTO per RFC 6298 §2.1 (1 second).
+//= references/rfc/rfc6298.txt#section-2
+//# (2.1) Until a round-trip time (RTT) measurement has been made for a
+//#       segment sent between the sender and receiver, the sender SHOULD
+//#       set RTO <- 1 second, though the "backing off" on repeated
+//#       retransmission discussed in (5.5) still applies.
 pub(crate) const INITIAL_RTO_NS: u64 = 1_000_000_000;
+/// Fallback RTO per RFC 6298 §5.7 after a SYN retransmission timeout (3 seconds).
+const SYN_FALLBACK_RTO_NS: u64 = 3_000_000_000;
 /// Maximum RTO cap per RFC 6298 §2.5 (60 seconds).
+//= references/rfc/rfc6298.txt#section-2
+//# (2.5) A maximum value MAY be placed on RTO provided it is at least 60
+//#       seconds.
 pub(crate) const MAX_RTO_NS: u64 = 60_000_000_000;
 /// RFC 8985 §7.2 worst-case delayed ACK allowance when `flight == 1` (200 ms).
 const WC_DEL_ACK_NS: u64 = 200_000_000;
@@ -98,6 +108,8 @@ pub(crate) struct RetransmitQueue {
     min_rto_ns: u64,
     rto_ns: u64,
     rto_backoff: u32,
+    /// True if the retransmission timer expired while awaiting the ACK of a SYN segment (RFC 6298 §5.7).
+    syn_rto_expired: bool,
 
     // RFC 8985 RACK-TLP state.
     rack_xmit_ts: u64,
@@ -149,6 +161,7 @@ impl RetransmitQueue {
             min_rto_ns: min_rto_ns.max(1_000_000),
             rto_ns: INITIAL_RTO_NS,
             rto_backoff: 0,
+            syn_rto_expired: false,
             rack_xmit_ts: 0,
             rack_end_seq: iss,
             rack_rtt_ns: 0,
@@ -324,6 +337,7 @@ impl RetransmitQueue {
         self.lost_bytes = 0;
         self.lost_count = 0;
         self.retransmitted_count = 0;
+        self.syn_rto_expired = false;
         self.last_recorded_xmit_ns = now_ns;
         self.xmit_monotonic = true;
         self.segments.push_back(SentSegment {
@@ -582,6 +596,11 @@ impl RetransmitQueue {
                                 self.reordering_seen = true;
                             }
                             self.update_rack_for_seg(&seg, now_ns);
+                            //= references/rfc/rfc6298.txt#section-3
+                            //# TCP MUST use Karn's algorithm [KP87] for taking RTT samples.  That
+                            //# is, RTT samples MUST NOT be made using segments that were
+                            //# retransmitted (and thus for which it is ambiguous whether the reply
+                            //# was for the first instance of the packet or a later instance).
                             if !seg.retransmitted {
                                 let sample = now_ns.saturating_sub(seg.xmit_ns);
                                 if sample > 0 {
@@ -735,6 +754,20 @@ impl RetransmitQueue {
             outcome.rtt_sample_ns = Some(rtt);
         }
 
+        // RFC 6298 §5.7: if a SYN RTO expired while RTO < 3 s, re-initialize RTO to 3 s when
+        // the three-way handshake completes and data transmission begins.
+        //= references/rfc/rfc6298.txt#section-5
+        //# (5.7) If the timer expires awaiting the ACK of a SYN segment and the
+        //#       TCP implementation is using an RTO less than 3 seconds, the RTO
+        //#       MUST be re-initialized to 3 seconds when data transmission
+        //#       begins (i.e., after the three-way handshake completes).
+        if outcome.syn_acked && self.syn_rto_expired {
+            self.syn_rto_expired = false;
+            if self.rto_ns < SYN_FALLBACK_RTO_NS {
+                self.rto_ns = SYN_FALLBACK_RTO_NS;
+            }
+        }
+
         // 5. Run RFC 8985 RACK loss detection.
         let (newly_lost, deadline) = self.detect_rack_losses(now_ns);
         outcome.newly_lost = newly_lost;
@@ -862,7 +895,14 @@ impl RetransmitQueue {
     /// mark unacked segments lost, and pop ONLY the oldest segment as retransmitted (`1 SMSS`
     /// in flight per RFC 6298 §5.4 / RFC 6675 §5).
     pub(crate) fn on_rto(&mut self, now_ns: u64) -> Option<SentSegment> {
+        if self.segments.front().is_some_and(|seg| seg.is_syn) {
+            self.syn_rto_expired = true;
+        }
         self.rto_backoff = self.rto_backoff.saturating_add(1);
+        //= references/rfc/rfc6298.txt#section-5
+        //# (5.5) The host MUST set RTO <- RTO * 2 ("back off the timer").  The
+        //#       maximum value discussed in (2.5) above may be used to provide
+        //#       an upper bound to this doubling operation.
         self.rto_ns = self.rto_ns.saturating_mul(2).min(MAX_RTO_NS);
         self.tlp_high_rxt = None;
         self.tlp_probe_seq = None;
@@ -881,6 +921,9 @@ impl RetransmitQueue {
         //# The data sender MUST retransmit the segment at the left
         //# edge of the window after a retransmit timeout, whether or not the
         //# SACKed bit is on for that segment.
+        //= references/rfc/rfc6298.txt#section-5
+        //# (5.4) Retransmit the earliest segment that has not been acknowledged
+        //#       by the TCP receiver.
         self.pop_next_lost_retransmit(now_ns)
     }
 
@@ -926,19 +969,33 @@ impl RetransmitQueue {
         self.rtt_sampled_since_tlp = true;
         match self.srtt_ns {
             None => {
-                // RFC 6298 §2.2
+                //= references/rfc/rfc6298.txt#section-2
+                //# (2.2) When the first RTT measurement R is made, the host MUST set
+                //#
+                //#          SRTT <- R
+                //#          RTTVAR <- R/2
+                //#          RTO <- SRTT + max (G, K*RTTVAR)
+                //#
+                //#       where K = 4.
                 self.srtt_ns = Some(rtt);
                 self.rttvar_ns = rtt / 2;
             }
             Some(srtt) => {
-                // RFC 6298 §2.3: RTTVAR = 3/4 * RTTVAR + 1/4 * |SRTT - R'| (overflow-safe u128).
+                //= references/rfc/rfc6298.txt#section-2
+                //# (2.3) When a subsequent RTT measurement R' is made, a host MUST set
+                //#
+                //#          RTTVAR <- (1 - beta) * RTTVAR + beta * |SRTT - R'|
+                //#          SRTT <- (1 - alpha) * SRTT + alpha * R'
                 let diff = srtt.abs_diff(rtt);
                 self.rttvar_ns = ((u128::from(self.rttvar_ns) * 3 + u128::from(diff)) / 4) as u64;
                 self.srtt_ns = Some(((u128::from(srtt) * 7 + u128::from(rtt)) / 8) as u64);
             }
         }
         let srtt = self.srtt_ns.unwrap_or(rtt);
-        // RFC 6298 §2.4: RTO = SRTT + max(G, 4 * RTTVAR)
+        //= references/rfc/rfc6298.txt#section-4
+        //# However, if the K*RTTVAR term in the RTO calculation equals zero, the
+        //# variance term MUST be rounded to G seconds (i.e., use the equation
+        //# given in step 2.3).
         let rto = srtt.saturating_add(self.rttvar_ns.saturating_mul(4).max(1_000_000));
         self.rto_ns = rto.clamp(self.min_rto_ns, MAX_RTO_NS);
     }
@@ -1344,5 +1401,130 @@ mod tests {
         assert_counters_match(&mut rtx);
         assert_eq!(rtx.pipe_bytes(), 0);
         assert!(rtx.xmit_monotonic);
+    }
+
+    //= references/rfc/rfc6298.txt#section-2
+    //= type=test
+    //# (2.1) Until a round-trip time (RTT) measurement has been made for a
+    //#       segment sent between the sender and receiver, the sender SHOULD
+    //#       set RTO <- 1 second, though the "backing off" on repeated
+    //#       retransmission discussed in (5.5) still applies.
+    //
+    //= references/rfc/rfc6298.txt#section-2
+    //= type=test
+    //# (2.2) When the first RTT measurement R is made, the host MUST set
+    //#
+    //#          SRTT <- R
+    //#          RTTVAR <- R/2
+    //#          RTO <- SRTT + max (G, K*RTTVAR)
+    //#
+    //#       where K = 4.
+    //
+    //= references/rfc/rfc6298.txt#section-2
+    //= type=test
+    //# (2.3) When a subsequent RTT measurement R' is made, a host MUST set
+    //#
+    //#          RTTVAR <- (1 - beta) * RTTVAR + beta * |SRTT - R'|
+    //#          SRTT <- (1 - alpha) * SRTT + alpha * R'
+    //
+    //= references/rfc/rfc6298.txt#section-2
+    //= type=test
+    //# (2.5) A maximum value MAY be placed on RTO provided it is at least 60
+    //#       seconds.
+    //
+    //= references/rfc/rfc6298.txt#section-3
+    //= type=test
+    //# TCP MUST use Karn's algorithm [KP87] for taking RTT samples.  That
+    //# is, RTT samples MUST NOT be made using segments that were
+    //# retransmitted (and thus for which it is ambiguous whether the reply
+    //# was for the first instance of the packet or a later instance).
+    //
+    //= references/rfc/rfc6298.txt#section-4
+    //= type=test
+    //# However, if the K*RTTVAR term in the RTO calculation equals zero, the
+    //# variance term MUST be rounded to G seconds (i.e., use the equation
+    //# given in step 2.3).
+    //
+    //= references/rfc/rfc6298.txt#section-5
+    //= type=test
+    //# (5.4) Retransmit the earliest segment that has not been acknowledged
+    //#       by the TCP receiver.
+    //
+    //= references/rfc/rfc6298.txt#section-5
+    //= type=test
+    //# (5.5) The host MUST set RTO <- RTO * 2 ("back off the timer").  The
+    //#       maximum value discussed in (2.5) above may be used to provide
+    //#       an upper bound to this doubling operation.
+    //
+    //= references/rfc/rfc6298.txt#section-5
+    //= type=test
+    //# (5.7) If the timer expires awaiting the ACK of a SYN segment and the
+    //#       TCP implementation is using an RTO less than 3 seconds, the RTO
+    //#       MUST be re-initialized to 3 seconds when data transmission
+    //#       begins (i.e., after the three-way handshake completes).
+    #[test]
+    fn rfc6298_rto_estimator_backoff_karn_and_syn_fallback() {
+        // Initial RTO is 1 second (2.1).
+        let mut rtx = RetransmitQueue::new(SeqNum(10), 1_000_000);
+        assert_eq!(rtx.rto_ns(), 1_000_000_000);
+
+        // First RTT sample R = 100 ms -> SRTT = 100 ms, RTTVAR = 50 ms, RTO = 300 ms (2.2).
+        rtx.record_syn(SeqNum(10), 0);
+        let _ = rtx.on_ack(ack_in(11, &[], None, 100_000_000));
+        assert_eq!(rtx.srtt_ns(), Some(100_000_000));
+        assert_eq!(rtx.rto_ns(), 300_000_000);
+
+        // Subsequent sample R' = 100 ms -> RTTVAR = 37.5 ms, SRTT = 100 ms, RTO = 250 ms (2.3).
+        rtx.record_data_sent(&[1u8; 600], 600, RecordFin::No, 200_000_000);
+        let _ = rtx.on_ack(ack_in(611, &[], None, 300_000_000));
+        assert_eq!(rtx.srtt_ns(), Some(100_000_000));
+        assert_eq!(rtx.rto_ns(), 250_000_000);
+
+        // When RTTVAR decays to 0 (constant RTT), floor G = 1 ms applies (4).
+        let mut flat = RetransmitQueue::new(SeqNum(0), 1_000_000);
+        flat.srtt_ns = Some(50_000_000);
+        flat.rttvar_ns = 0;
+        flat.update_rtt(50_000_000);
+        assert_eq!(flat.rto_ns(), 51_000_000);
+
+        // Karn's algorithm: retransmitted segment without TSopt does not update SRTT (3).
+        rtx.record_data_sent(&[2u8; 600], 600, RecordFin::No, 400_000_000);
+        let seg = rtx.on_rto(700_000_000).unwrap();
+        assert_eq!(seg.seq, SeqNum(611));
+        assert_eq!(rtx.rto_ns(), 500_000_000);
+        let _ = rtx.on_ack(ack_in(1211, &[], None, 900_000_000));
+        assert_eq!(rtx.srtt_ns(), Some(100_000_000));
+
+        // Exponential backoff caps at 60 s (2.5 & 5.5).
+        rtx.record_data_sent(&[3u8; 600], 600, RecordFin::No, 1_000_000_000);
+        for _ in 0..10 {
+            let _ = rtx.on_rto(2_000_000_000);
+        }
+        assert_eq!(rtx.rto_ns(), MAX_RTO_NS);
+
+        // RFC 6298 §5.7: SYN RTO timeout with RTO < 3 s re-initializes RTO to 3 s on handshake
+        // completion, even if a fast TSopt RTT sample arrives on the SYN-ACK.
+        let mut syn_rtx = RetransmitQueue::new(SeqNum(100), 50_000_000);
+        syn_rtx.record_syn(SeqNum(100), 0);
+        let _ = syn_rtx.on_rto(1_000_000_000);
+        assert_eq!(syn_rtx.rto_ns(), 2_000_000_000);
+        let ack = syn_rtx.on_ack(ack_in(101, &[], Some(5_000_000), 1_005_000_000));
+        assert!(ack.syn_acked);
+        assert_eq!(syn_rtx.rto_ns(), 3_000_000_000);
+
+        // Once data transmission begins and a fresh non-SYN ACK arrives, normal RTTM resumes.
+        syn_rtx.record_data_sent(&[4u8; 600], 600, RecordFin::No, 1_010_000_000);
+        let _ = syn_rtx.on_ack(ack_in(701, &[], None, 1_015_000_000));
+        assert!(syn_rtx.rto_ns() < 3_000_000_000);
+
+        // Double SYN RTO (1 s -> 2 s -> 4 s >= 3 s) stays at 4 s without clamping down.
+        let mut syn_rtx2 = RetransmitQueue::new(SeqNum(200), 50_000_000);
+        syn_rtx2.record_syn(SeqNum(200), 0);
+        let _ = syn_rtx2.on_rto(1_000_000_000);
+        let _ = syn_rtx2.on_rto(3_000_000_000);
+        assert_eq!(syn_rtx2.rto_ns(), 4_000_000_000);
+        let ack2 = syn_rtx2.on_ack(ack_in(201, &[], None, 3_010_000_000));
+        assert!(ack2.syn_acked);
+        assert_eq!(syn_rtx2.rto_ns(), 4_000_000_000);
     }
 }

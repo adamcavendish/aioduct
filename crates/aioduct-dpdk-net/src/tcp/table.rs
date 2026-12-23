@@ -741,13 +741,20 @@ impl TcpTable {
         // 3. Passive listener matching incoming SYN.
         if let Some(listener) = self.listeners.get(&seg.dst_port).cloned() {
             if (seg.flags & TCP_RST) != 0 {
+                //= references/rfc/rfc9293.txt#section-3.10.7.2
+                //# An incoming RST should be ignored.  Return.
                 return TcpRxOutcome {
                     handled: true,
                     emitted_start,
                 };
             }
             if (seg.flags & TCP_ACK) != 0 {
-                // RFC 9293 §3.10.7.2: ACK in LISTEN -> RST with seq = SEG.ACK.
+                //= references/rfc/rfc9293.txt#section-3.10.7.2
+                //# An acceptable reset segment should be
+                //# formed for any arriving ACK-bearing segment.  The RST should be
+                //# formatted as follows:
+                //#
+                //#    <SEQ=SEG.ACK><CTL=RST>
                 out.push(OutboundTcpSegment {
                     dst_ip: src_ip,
                     src_port: seg.dst_port,
@@ -1144,9 +1151,21 @@ impl TcpTable {
         seg: &TcpSegment<'_>,
         out: &mut Vec<OutboundTcpSegment>,
     ) {
+        //= references/rfc/rfc9293.txt#section-3.10.7.1
+        //# An incoming
+        //# segment containing a RST is discarded.  An incoming segment not
+        //# containing a RST causes a RST to be sent in response.
         if (seg.flags & TCP_RST) != 0 {
             return;
         }
+        //= references/rfc/rfc9293.txt#section-3.10.7.1
+        //# If the ACK bit is off, sequence number zero is used,
+        //#
+        //#    <SEQ=0><ACK=SEG.SEQ+SEG.LEN><CTL=RST,ACK>
+        //#
+        //# If the ACK bit is on,
+        //#
+        //#    <SEQ=SEG.ACK><CTL=RST>
         let (seq, ack, flags) = if (seg.flags & TCP_ACK) != 0 {
             (seg.ack, 0, TCP_RST)
         } else {

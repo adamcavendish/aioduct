@@ -1,0 +1,175 @@
+# Curated RFC 9293 Transmission Control Protocol (TCP) core requirements tracked by Duvet.
+# References point directly to the vendored canonical RFC text in references/rfc/.
+
+[[spec]]
+target = "references/rfc/rfc9293.txt#section-3.3.2"
+quote = '''
+The states are: LISTEN, SYN-SENT, SYN-RECEIVED,
+ESTABLISHED, FIN-WAIT-1, FIN-WAIT-2, CLOSE-WAIT, CLOSING, LAST-ACK,
+TIME-WAIT, and the fictional state CLOSED.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9293.txt#section-3.4"
+level = "MUST"
+quote = '''
+Since the space is finite, all arithmetic dealing with sequence numbers
+must be performed modulo 2^32.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9293.txt#section-3.6.1"
+level = "MUST"
+quote = '''
+When a connection is closed actively, it MUST linger in the TIME-WAIT
+state for a time 2xMSL (Maximum Segment Lifetime) (MUST-13).
+'''
+
+[[spec]]
+target = "references/rfc/rfc9293.txt#section-3.6.1"
+level = "SHOULD"
+quote = '''
+If such a host issues a CLOSE call while
+received data is still pending in the TCP connection, or if new data
+is received after CLOSE is called, its TCP implementation SHOULD send
+a RST to show that data was lost (SHLD-3).
+'''
+
+[[spec]]
+target = "references/rfc/rfc9293.txt#section-3.8.4"
+level = "SHOULD"
+quote = '''
+An implementation SHOULD send a keep-alive segment with no data
+(SHLD-12); however, it MAY be configurable to send a keep-alive
+segment containing one garbage octet (MAY-6), for compatibility with
+erroneous TCP implementations.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9293.txt#section-3.8.6.1"
+level = "MUST"
+quote = '''
+Probing of zero (offered) windows MUST be supported (MUST-36).
+'''
+
+[[spec]]
+target = "references/rfc/rfc9293.txt#section-3.8.6.1"
+level = "MUST"
+quote = '''
+When the receiving TCP peer has a zero window and a segment arrives,
+it must still send an acknowledgment showing its next expected
+sequence number and current window (zero).
+'''
+
+[[spec]]
+target = "references/rfc/rfc9293.txt#section-3.8.6.1"
+level = "SHOULD"
+quote = '''
+and SHOULD increase exponentially the interval
+between successive probes (SHLD-30).
+'''
+
+[[spec]]
+target = "references/rfc/rfc9293.txt#section-3.8.6.2.1"
+level = "MUST"
+quote = '''
+A TCP implementation MUST include a SWS avoidance algorithm in the
+sender (MUST-38).
+'''
+
+[[spec]]
+target = "references/rfc/rfc9293.txt#section-3.8.6.2.2"
+level = "MUST"
+quote = '''
+A TCP implementation MUST include a SWS avoidance algorithm in the
+receiver (MUST-39).
+'''
+
+[[spec]]
+target = "references/rfc/rfc9293.txt#section-3.8.6.3"
+level = "MUST"
+quote = '''
+A TCP endpoint SHOULD implement a delayed ACK (SHLD-18), but an ACK
+should not be excessively delayed; in particular, the delay MUST be
+less than 0.5 seconds (MUST-40).
+'''
+
+[[spec]]
+target = "references/rfc/rfc9293.txt#section-3.8.6.3"
+level = "SHOULD"
+quote = '''
+An ACK SHOULD be generated for at
+least every second full-sized segment or 2*RMSS bytes of new data
+'''
+
+[[spec]]
+target = "references/rfc/rfc9293.txt#section-3.10.7.1"
+quote = '''
+An incoming
+segment containing a RST is discarded.  An incoming segment not
+containing a RST causes a RST to be sent in response.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9293.txt#section-3.10.7.1"
+quote = '''
+If the ACK bit is off, sequence number zero is used,
+
+   <SEQ=0><ACK=SEG.SEQ+SEG.LEN><CTL=RST,ACK>
+
+If the ACK bit is on,
+
+   <SEQ=SEG.ACK><CTL=RST>
+'''
+
+[[spec]]
+target = "references/rfc/rfc9293.txt#section-3.10.7.2"
+quote = '''
+An incoming RST should be ignored.  Return.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9293.txt#section-3.10.7.2"
+quote = '''
+An acceptable reset segment should be
+formed for any arriving ACK-bearing segment.  The RST should be
+formatted as follows:
+
+   <SEQ=SEG.ACK><CTL=RST>
+'''
+
+[[spec]]
+target = "references/rfc/rfc9293.txt#section-3.10.7.3"
+quote = '''
+If SEG.ACK =< ISS or SEG.ACK > SND.NXT, send a reset (unless
+the RST bit is set, if so drop the segment and return)
+
+   <SEQ=SEG.ACK><CTL=RST>
+'''
+
+[[spec]]
+target = "references/rfc/rfc9293.txt#section-3.10.7.3"
+quote = '''
+If the ACK was acceptable, then signal to the user "error:
+connection reset", drop the segment, enter CLOSED state,
+delete TCB, and return.  Otherwise (no ACK), drop the
+segment and return.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9293.txt#section-3.10.7.4"
+level = "SHOULD"
+quote = '''
+Segments with higher
+beginning sequence numbers SHOULD be held for later
+processing (SHLD-31).
+'''
+
+[[spec]]
+target = "references/rfc/rfc9293.txt#section-3.10.7.4"
+quote = '''
+If SND.UNA =< SEG.ACK =< SND.NXT, the send window should
+be updated.  If (SND.WL1 < SEG.SEQ or (SND.WL1 = SEG.SEQ
+and SND.WL2 =< SEG.ACK)), set SND.WND <- SEG.WND, set
+SND.WL1 <- SEG.SEQ, and set SND.WL2 <- SEG.ACK.
+'''

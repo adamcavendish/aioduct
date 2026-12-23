@@ -89,8 +89,30 @@ pub trait CongestionControl: Send + 'static {
 }
 
 /// RFC 6928 §2 initial congestion window: `min(10 * SMSS, max(2 * SMSS, 14600))`.
+//= references/rfc/rfc6928.txt#section-2
+//# More precisely, the upper bound for the initial window will be
+//#
+//#       min (10*MSS, max (2*MSS, 14600))                            (1)
 pub(crate) fn initial_cwnd(mss: u32, max_cwnd: u32) -> u32 {
     mss.saturating_mul(10)
         .min(14_600u32.max(mss.saturating_mul(2)))
         .min(max_cwnd)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    //= references/rfc/rfc6928.txt#section-2
+    //= type=test
+    //# More precisely, the upper bound for the initial window will be
+    //#
+    //#       min (10*MSS, max (2*MSS, 14600))                            (1)
+    #[test]
+    fn initial_cwnd_follows_rfc6928_formula_across_mss_ranges() {
+        assert_eq!(initial_cwnd(536, usize::MAX as u32), 5_360);
+        assert_eq!(initial_cwnd(1460, usize::MAX as u32), 14_600);
+        assert_eq!(initial_cwnd(8960, usize::MAX as u32), 17_920);
+        assert_eq!(initial_cwnd(1460, 4_000), 4_000);
+    }
 }

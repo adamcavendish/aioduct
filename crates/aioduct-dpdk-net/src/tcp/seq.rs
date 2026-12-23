@@ -2,6 +2,9 @@ use std::fmt;
 use std::ops::{Add, Sub};
 
 /// Wrapping 32-bit TCP sequence number (RFC 9293 §3.4).
+//= references/rfc/rfc9293.txt#section-3.4
+//# Since the space is finite, all arithmetic dealing with sequence numbers
+//# must be performed modulo 2^32.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct SeqNum(pub u32);
 
@@ -109,6 +112,10 @@ pub const fn now_ns_to_ts_ms(now_ns: u64) -> u32 {
 mod tests {
     use super::*;
 
+    //= references/rfc/rfc9293.txt#section-3.4
+    //= type=test
+    //# Since the space is finite, all arithmetic dealing with sequence numbers
+    //# must be performed modulo 2^32.
     #[test]
     fn seq_num_handles_u32_wraparound_cleanly() {
         let a = SeqNum(u32::MAX - 10);

@@ -1,0 +1,22 @@
+# Curated RFC 6691 TCP Options and Maximum Segment Size (MSS) requirements tracked by Duvet.
+# References point directly to the vendored canonical RFC text in references/rfc/.
+
+[[spec]]
+target = "references/rfc/rfc6691.txt#section-2"
+level = "SHOULD"
+quote = '''
+When calculating the value to put in the TCP MSS option, the MTU
+value SHOULD be decreased by only the size of the fixed IP and TCP
+headers and SHOULD NOT be decreased to account for any possible IP or
+TCP options; conversely, the sender MUST reduce the TCP data length
+to account for any IP or TCP options that it is including in the
+packets that it sends.
+'''
+
+[[spec]]
+target = "references/rfc/rfc6691.txt#section-2"
+quote = '''
+The size of the fixed TCP header is 20 bytes [RFC793], the size of
+the fixed IPv4 header is 20 bytes [RFC791], and the size of the fixed
+IPv6 header is 40 bytes [RFC2460].
+'''

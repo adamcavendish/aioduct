@@ -6,6 +6,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll, Wake, Waker};
+use std::time::Duration;
 
 use atomic_waker::AtomicWaker;
 use hyper::rt::{Read, ReadBuf, Write};
@@ -26,7 +27,7 @@ use crate::tcp::{
 };
 use crate::wire::{
     ETHERTYPE_IPV4, EcnCodepoint, EtherFrame, ICMP_CODE_FRAG_NEEDED, ICMP_TYPE_DEST_UNREACH,
-    IP_PROTO_ICMP, IP_PROTO_TCP, Ipv4Packet, TCP_ACK, TCP_CWR, TCP_ECE, TCP_FIN, TCP_SYN,
+    IP_PROTO_ICMP, IP_PROTO_TCP, Ipv4Packet, TCP_ACK, TCP_CWR, TCP_ECE, TCP_FIN, TCP_RST, TCP_SYN,
     TcpFrameParams, TcpOptions, TcpSegment, build_tcp_frame,
 };
 
@@ -162,6 +163,32 @@ fn handshake_pair(
     (c, s, peer)
 }
 
+//= references/rfc/rfc9293.txt#section-3.3.2
+//= type=test
+//# The states are: LISTEN, SYN-SENT, SYN-RECEIVED,
+//# ESTABLISHED, FIN-WAIT-1, FIN-WAIT-2, CLOSE-WAIT, CLOSING, LAST-ACK,
+//# TIME-WAIT, and the fictional state CLOSED.
+//
+//= references/rfc/rfc9293.txt#section-3.6.1
+//= type=test
+//# When a connection is closed actively, it MUST linger in the TIME-WAIT
+//# state for a time 2xMSL (Maximum Segment Lifetime) (MUST-13).
+//
+//= references/rfc/rfc9293.txt#section-3.8.6.3
+//= type=test
+//# A TCP endpoint SHOULD implement a delayed ACK (SHLD-18), but an ACK
+//# should not be excessively delayed; in particular, the delay MUST be
+//# less than 0.5 seconds (MUST-40).
+//
+//= references/rfc/rfc9293.txt#section-3.8.6.3
+//= type=test
+//# An ACK SHOULD be generated for at
+//# least every second full-sized segment or 2*RMSS bytes of new data
+//
+//= references/rfc/rfc6928.txt#section-2
+//= type=test
+//# Neither the SYN/ACK nor its ACK in the
+//# three-way handshake should increase the initial window size.
 #[test]
 fn tcp_cold_arp_handshake_streaming_and_graceful_four_way_close() {
     let (net, mut client_stack, mut server_stack, ip_c, ip_s) = build_pair(
@@ -285,6 +312,25 @@ fn tcp_cold_arp_handshake_streaming_and_graceful_four_way_close() {
     assert_eq!(client_stack.tcp_state(client_tuple), None);
 }
 
+//= references/rfc/rfc9293.txt#section-3.8.6.1
+//= type=test
+//# Probing of zero (offered) windows MUST be supported (MUST-36).
+//
+//= references/rfc/rfc9293.txt#section-3.8.6.1
+//= type=test
+//# When the receiving TCP peer has a zero window and a segment arrives,
+//# it must still send an acknowledgment showing its next expected
+//# sequence number and current window (zero).
+//
+//= references/rfc/rfc9293.txt#section-3.8.6.1
+//= type=test
+//# and SHOULD increase exponentially the interval
+//# between successive probes (SHLD-30).
+//
+//= references/rfc/rfc9293.txt#section-3.8.6.2.1
+//= type=test
+//# A TCP implementation MUST include a SWS avoidance algorithm in the
+//# sender (MUST-38).
 #[test]
 fn tcp_zero_window_pause_window_update_and_persist_probe_recovery() {
     let (net, mut client_stack, mut server_stack, _ip_c, ip_s) = build_pair(
@@ -723,6 +769,18 @@ fn tcp_icmp_frag_needed_clamps_pmtu_and_ignores_forged_quotes() {
     assert_eq!(got3, chunk3);
 }
 
+//= references/rfc/rfc9293.txt#section-3.10.7.3
+//= type=test
+//# If the ACK was acceptable, then signal to the user "error:
+//# connection reset", drop the segment, enter CLOSED state,
+//# delete TCB, and return.  Otherwise (no ACK), drop the
+//# segment and return.
+//
+//= references/rfc/rfc5961.txt#section-3.2
+//= type=test
+//# In the SYN-SENT state (a RST received in response to an initial SYN),
+//# the RST is acceptable if the ACK field acknowledges the SYN.  In all
+//# other cases the receiver MUST silently discard the segment.
 #[test]
 fn tcp_connection_refused_connect_cancel_and_worker_shutdown() {
     let (net, mut client_stack, mut server_stack, _ip_c, ip_s) = build_pair(
@@ -812,6 +870,18 @@ fn tcp_connection_refused_connect_cancel_and_worker_shutdown() {
     );
 }
 
+//= references/rfc/rfc6298.txt#section-5
+//= type=test
+//# (5.1) Every time a packet containing data is sent (including a
+//#       retransmission), if the timer is not running, start it running
+//#       so that it will expire after RTO seconds (for the current value
+//#       of RTO).
+//
+//= references/rfc/rfc6298.txt#section-5
+//= type=test
+//# (5.6) Start the retransmission timer, such that it expires after RTO
+//#       seconds (for the value of RTO after the doubling operation
+//#       outlined in 5.5).
 #[test]
 fn tcp_rto_emits_only_one_smss_and_never_exceeds_mtu_on_retransmit() {
     let (net, mut client_stack, mut server_stack, _ip_c, ip_s) = build_pair(
@@ -1738,6 +1808,10 @@ fn tcp_rejected_passive_syn_preserves_other_conn_flushed_ack() {
     assert!(!saw_syn_ack_for_b, "rejected Conn B must emit zero SYN|ACK");
 }
 
+//= references/rfc/rfc9293.txt#section-3.8.6.2.2
+//= type=test
+//# A TCP implementation MUST include a SWS avoidance algorithm in the
+//# receiver (MUST-39).
 #[test]
 fn tcp_gated_window_update_avoids_storm_and_reopens_zero_window() {
     // Verify that reading small chunks from a mostly-empty 256 KiB RX ring does NOT trigger
@@ -3031,6 +3105,16 @@ fn tcp_ephemeral_port_spread_visits_full_slice_and_flips_parity() {
     ));
 }
 
+//= references/rfc/rfc6298.txt#section-5
+//= type=test
+//# (5.2) When all outstanding data has been acknowledged, turn off the
+//#       retransmission timer.
+//
+//= references/rfc/rfc6298.txt#section-5
+//= type=test
+//# (5.3) When an ACK is received that acknowledges new data, restart the
+//#       retransmission timer so that it will expire after RTO seconds
+//#       (for the current value of RTO).
 #[test]
 fn tcp_conn_and_worker_stats_track_rtt_bytes_retransmits_and_ecn() {
     let (net, mut client_stack, mut server_stack, _ip_c, ip_s) = build_pair(
@@ -3434,4 +3518,945 @@ fn tcp_ecn_retransmit_and_rto_in_recovery_honor_rfc3168_and_rfc6675() {
     //# or the CWR bit on window probe packets.
     assert_eq!(zwp_ip.ecn, None);
     assert_eq!(zwp_seg.flags & TCP_CWR, 0);
+}
+
+struct RawTcpSpec<'a> {
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    window: u16,
+    options: TcpOptions,
+    payload: &'a [u8],
+}
+
+struct RawServerFixture {
+    _net: SimNetwork,
+    srv: NetStack<SimPacketDevice>,
+    dev_peer: SimPacketDevice,
+    _listener: DpdkTcpListener,
+    stream: DpdkTcpStream,
+    macs: (MacAddr, MacAddr),
+    addrs: (SocketAddrV4, SocketAddrV4),
+    srv_nxt: u32,
+    rcv_nxt: u32,
+}
+
+fn send_raw_tcp(
+    dev: &mut SimPacketDevice,
+    macs: (MacAddr, MacAddr),
+    addrs: (SocketAddrV4, SocketAddrV4),
+    spec: RawTcpSpec<'_>,
+) {
+    let frame = build_tcp_frame(
+        Vec::new(),
+        TcpFrameParams {
+            dst_mac: macs.0,
+            src_mac: macs.1,
+            vlan_id: None,
+            src_ip: *addrs.0.ip(),
+            dst_ip: *addrs.1.ip(),
+            src_port: addrs.0.port(),
+            dst_port: addrs.1.port(),
+            seq: spec.seq,
+            ack: spec.ack,
+            flags: spec.flags,
+            window: spec.window,
+            ip_id: 1,
+            ecn: None,
+            dont_fragment: true,
+            options: spec.options,
+            tso_segsz: 0,
+        },
+        spec.payload,
+        OffloadCaps::default(),
+    );
+    dev.tx_burst(&mut vec![frame]);
+}
+
+fn drain_tcp_segments(dev: &mut SimPacketDevice) -> Vec<(u32, u32, u8, u16, TcpOptions, Vec<u8>)> {
+    let mut pkts = Vec::new();
+    dev.rx_burst(&mut pkts, 16);
+    pkts.into_iter()
+        .filter_map(|pkt| {
+            let eth = EtherFrame::parse(&pkt.data).ok()?;
+            let ip = Ipv4Packet::parse(eth.payload, RxFrameMeta::default()).ok()?;
+            if ip.proto != IP_PROTO_TCP {
+                return None;
+            }
+            let seg = TcpSegment::parse(ip.src, ip.dst, ip.payload, RxFrameMeta::default()).ok()?;
+            Some((
+                seg.seq,
+                seg.ack,
+                seg.flags,
+                seg.window,
+                seg.options,
+                seg.payload.to_vec(),
+            ))
+        })
+        .collect()
+}
+
+fn establish_raw_server(
+    rx_buffer_bytes: usize,
+    peer_opts: TcpOptions,
+    peer_syn_window: u16,
+) -> RawServerFixture {
+    let net = SimNetwork::new(LinkProfile::default());
+    let mac_srv = MacAddr::new([0x02, 0, 0, 0, 0x05, 0x01]);
+    let mac_peer = MacAddr::new([0x02, 0, 0, 0, 0x05, 0x02]);
+    let ip_srv = Ipv4Addr::new(10, 55, 0, 1);
+    let ip_peer = Ipv4Addr::new(10, 55, 0, 2);
+    let dev_srv = net.attach_port(mac_srv, Arc::new(AtomicWaker::new()));
+    let mut dev_peer = net.attach_port(mac_peer, Arc::new(AtomicWaker::new()));
+    let mut cfg = NetConfig::new(ip_srv, 24, ip_srv);
+    cfg.tcp.rx_buffer_bytes = rx_buffer_bytes;
+    cfg.static_neighbors.push((ip_peer, mac_peer));
+    let mut srv = NetStack::new(dev_srv, cfg).unwrap();
+    let listener = srv.listen_tcp(Some(8200)).unwrap();
+    let peer_addr = SocketAddrV4::new(ip_peer, 45000);
+    let srv_addr = SocketAddrV4::new(ip_srv, 8200);
+
+    send_raw_tcp(
+        &mut dev_peer,
+        (mac_srv, mac_peer),
+        (peer_addr, srv_addr),
+        RawTcpSpec {
+            seq: 1000,
+            ack: 0,
+            flags: TCP_SYN,
+            window: peer_syn_window,
+            options: peer_opts,
+            payload: &[],
+        },
+    );
+    srv.poll_once(1_000_000);
+    let segs = drain_tcp_segments(&mut dev_peer);
+    assert_eq!(segs.len(), 1);
+    let srv_isn = segs[0].0;
+    assert_eq!(segs[0].1, 1001);
+    assert_eq!(segs[0].2, TCP_SYN | TCP_ACK);
+
+    let ack_opts = TcpOptions {
+        timestamps: peer_opts
+            .timestamps
+            .map(|(tv, _)| (tv + 1, segs[0].4.timestamps.unwrap().0)),
+        ..TcpOptions::default()
+    };
+    send_raw_tcp(
+        &mut dev_peer,
+        (mac_srv, mac_peer),
+        (peer_addr, srv_addr),
+        RawTcpSpec {
+            seq: 1001,
+            ack: srv_isn.wrapping_add(1),
+            flags: TCP_ACK,
+            window: peer_syn_window,
+            options: ack_opts,
+            payload: &[],
+        },
+    );
+    srv.poll_once(2_000_000);
+    let (stream, _) = poll_accept(&listener).unwrap().expect("accepted");
+    RawServerFixture {
+        _net: net,
+        srv,
+        dev_peer,
+        _listener: listener,
+        stream,
+        macs: (mac_srv, mac_peer),
+        addrs: (peer_addr, srv_addr),
+        srv_nxt: srv_isn.wrapping_add(1),
+        rcv_nxt: 1001,
+    }
+}
+
+//= references/rfc/rfc5961.txt#section-3.2
+//= type=test
+//# 1) If the RST bit is set and the sequence number is outside the
+//#    current receive window, silently drop the segment.
+//
+//= references/rfc/rfc5961.txt#section-3.2
+//= type=test
+//# 2) If the RST bit is set and the sequence number exactly matches the
+//#    next expected sequence number (RCV.NXT), then TCP MUST reset the
+//#    connection.
+//
+//= references/rfc/rfc5961.txt#section-3.2
+//= type=test
+//# 3) If the RST bit is set and the sequence number does not exactly
+//#    match the next expected sequence value, yet is within the current
+//#    receive window (RCV.NXT < SEG.SEQ < RCV.NXT+RCV.WND), TCP MUST
+//#    send an acknowledgment (challenge ACK):
+//#
+//#    <SEQ=SND.NXT><ACK=RCV.NXT><CTL=ACK>
+//
+//= references/rfc/rfc5961.txt#section-4.2
+//= type=test
+//# 1) If the SYN bit is set, irrespective of the sequence number, TCP
+//#    MUST send an ACK (also referred to as challenge ACK) to the remote
+//#    peer:
+//#
+//#    <SEQ=SND.NXT><ACK=RCV.NXT><CTL=ACK>
+//#
+//#    After sending the acknowledgment, TCP MUST drop the unacceptable
+//#    segment and stop processing further.
+#[test]
+fn tcp_rfc5961_challenge_ack_for_rst_and_syn() {
+    let RawServerFixture {
+        _net,
+        mut srv,
+        mut dev_peer,
+        _listener,
+        mut stream,
+        macs,
+        addrs,
+        srv_nxt,
+        rcv_nxt,
+    } = establish_raw_server(
+        64 * 1024,
+        TcpOptions {
+            mss: Some(1460),
+            sack_permitted: true,
+            ..TcpOptions::default()
+        },
+        32_768,
+    );
+    let tuple = TcpTuple {
+        local_port: addrs.1.port(),
+        remote: addrs.0,
+    };
+
+    // 1. Out-of-window RST is silently dropped.
+    send_raw_tcp(
+        &mut dev_peer,
+        macs,
+        addrs,
+        RawTcpSpec {
+            seq: rcv_nxt.wrapping_add(1_000_000),
+            ack: srv_nxt,
+            flags: TCP_RST | TCP_ACK,
+            window: 0,
+            options: TcpOptions::default(),
+            payload: &[],
+        },
+    );
+    srv.poll_once(3_000_000);
+    assert!(drain_tcp_segments(&mut dev_peer).is_empty());
+    assert_eq!(srv.tcp_state(tuple), Some(TcpState::Established));
+
+    // 2. In-window non-exact RST elicits a challenge ACK and leaves connection Established.
+    send_raw_tcp(
+        &mut dev_peer,
+        macs,
+        addrs,
+        RawTcpSpec {
+            seq: rcv_nxt.wrapping_add(100),
+            ack: srv_nxt,
+            flags: TCP_RST | TCP_ACK,
+            window: 0,
+            options: TcpOptions::default(),
+            payload: &[],
+        },
+    );
+    srv.poll_once(4_000_000);
+    let acks = drain_tcp_segments(&mut dev_peer);
+    assert_eq!(acks.len(), 1);
+    assert_eq!(
+        (acks[0].0, acks[0].1, acks[0].2),
+        (srv_nxt, rcv_nxt, TCP_ACK)
+    );
+    assert_eq!(srv.tcp_state(tuple), Some(TcpState::Established));
+
+    // 3. In-window SYN elicits a challenge ACK without resetting.
+    send_raw_tcp(
+        &mut dev_peer,
+        macs,
+        addrs,
+        RawTcpSpec {
+            seq: rcv_nxt.wrapping_add(10),
+            ack: srv_nxt,
+            flags: TCP_SYN,
+            window: 0,
+            options: TcpOptions::default(),
+            payload: &[],
+        },
+    );
+    srv.poll_once(5_000_000);
+    let acks = drain_tcp_segments(&mut dev_peer);
+    assert_eq!(acks.len(), 1);
+    assert_eq!(
+        (acks[0].0, acks[0].1, acks[0].2),
+        (srv_nxt, rcv_nxt, TCP_ACK)
+    );
+    assert_eq!(srv.tcp_state(tuple), Some(TcpState::Established));
+
+    // 4. Out-of-window SYN carrying payload elicits a challenge ACK with NO bogus D-SACK block.
+    send_raw_tcp(
+        &mut dev_peer,
+        macs,
+        addrs,
+        RawTcpSpec {
+            seq: rcv_nxt.wrapping_sub(50),
+            ack: srv_nxt,
+            flags: TCP_SYN,
+            window: 0,
+            options: TcpOptions::default(),
+            payload: b"junk-syn-payload",
+        },
+    );
+    srv.poll_once(6_000_000);
+    let acks = drain_tcp_segments(&mut dev_peer);
+    assert_eq!(acks.len(), 1);
+    assert_eq!(
+        (acks[0].0, acks[0].1, acks[0].2),
+        (srv_nxt, rcv_nxt, TCP_ACK)
+    );
+    assert_eq!(acks[0].4.sack_block_count, 0);
+    assert_eq!(srv.tcp_state(tuple), Some(TcpState::Established));
+
+    // 5. Exact RCV.NXT RST closes the connection with ConnectionReset.
+    send_raw_tcp(
+        &mut dev_peer,
+        macs,
+        addrs,
+        RawTcpSpec {
+            seq: rcv_nxt,
+            ack: srv_nxt,
+            flags: TCP_RST,
+            window: 0,
+            options: TcpOptions::default(),
+            payload: &[],
+        },
+    );
+    srv.poll_once(7_000_000);
+    assert_eq!(srv.tcp_state(tuple), None);
+    let mut scratch = Vec::new();
+    assert_eq!(
+        poll_stream_read(&mut stream, &mut scratch)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::ConnectionReset
+    );
+}
+
+//= references/rfc/rfc7323.txt#section-2.2
+//= type=test
+//# This option is an offer, not a promise; both sides MUST send Window
+//# Scale options in their <SYN> segments to enable window scaling in
+//# either direction.
+//
+//= references/rfc/rfc7323.txt#section-2.2
+//= type=test
+//# The window field in a segment where the SYN bit is set (i.e., a <SYN>
+//# or <SYN,ACK>) MUST NOT be scaled.
+//
+//= references/rfc/rfc7323.txt#section-2.3
+//= type=test
+//# The window field (SEG.WND) in the header of every incoming
+//# segment, with the exception of <SYN> segments, MUST be left-
+//# shifted by Snd.Wind.Shift bits before updating SND.WND:
+//
+//= references/rfc/rfc7323.txt#section-2.3
+//= type=test
+//# The window field (SEG.WND) of every outgoing segment, with the
+//# exception of <SYN> segments, MUST be right-shifted by
+//# Rcv.Wind.Shift bits:
+//
+//= references/rfc/rfc7323.txt#section-2.3
+//= type=test
+//# If a Window Scale option is received with a shift.cnt value larger than
+//# 14, the TCP SHOULD log the error but MUST use 14 instead of the
+//# specified value.
+//
+//= references/rfc/rfc7323.txt#section-2.4
+//= type=test
+//# 4)  On first retransmission, or if the sequence number is out of
+//#     window by less than 2^Rcv.Wind.Shift, then do normal
+//#     retransmission(s) without regard to the receiver window as long
+//#     as the original segment was in window when it was sent.
+//
+//= references/rfc/rfc7323.txt#section-3.2
+//= type=test
+//# If the ACK bit is not set in the outgoing TCP header, the sender of that
+//# segment SHOULD set the TSecr field to zero.
+//
+//= references/rfc/rfc7323.txt#section-3.2
+//= type=test
+//# If a non-<RST> segment is received without a TSopt, a TCP SHOULD silently
+//# drop the segment.  A TCP MUST NOT abort a TCP connection because any
+//# segment lacks an expected TSopt.
+//
+//= references/rfc/rfc7323.txt#section-4.3
+//= type=test
+//# (2)  If:
+//#
+//#          SEG.TSval >= TS.Recent and SEG.SEQ <= Last.ACK.sent
+//#
+//#      then SEG.TSval is copied to TS.Recent; otherwise, it is ignored.
+//
+//= references/rfc/rfc7323.txt#section-5.2
+//= type=test
+//# When an <RST> segment is
+//# received, it MUST NOT be subjected to the PAWS check by verifying an
+//# acceptable value in SEG.TSval, and information from the Timestamps
+//# option MUST NOT be used to update connection state information.
+//
+//= references/rfc/rfc7323.txt#section-5.3
+//= type=test
+//# R1)  If there is a Timestamps option in the arriving segment,
+//#      SEG.TSval < TS.Recent, TS.Recent is valid (see later
+//#      discussion), and if the RST bit is not set, then treat the
+//#      arriving segment as not acceptable:
+//#
+//#         Send an acknowledgment in reply as specified in Section 3.9
+//#         of [RFC0793], page 69, and drop the segment.
+#[test]
+fn tcp_rfc7323_window_scale_timestamps_and_paws() {
+    // 1. WSopt shift count > 14 MUST be clamped to 14 on parse.
+    let raw_ws_frame = build_tcp_frame(
+        Vec::new(),
+        TcpFrameParams {
+            dst_mac: MacAddr::new([0x02, 0, 0, 0, 0, 1]),
+            src_mac: MacAddr::new([0x02, 0, 0, 0, 0, 2]),
+            vlan_id: None,
+            src_ip: Ipv4Addr::new(10, 56, 0, 2),
+            dst_ip: Ipv4Addr::new(10, 56, 0, 1),
+            src_port: 40000,
+            dst_port: 80,
+            seq: 1,
+            ack: 0,
+            flags: TCP_SYN,
+            window: 1024,
+            ip_id: 1,
+            ecn: None,
+            dont_fragment: true,
+            options: TcpOptions::default(),
+            tso_segsz: 0,
+        },
+        &[],
+        OffloadCaps::default(),
+    );
+    let mut forged = raw_ws_frame.data;
+    // Inject raw WSopt [kind=3, len=3, shift=20, NOP=1] into a 24B TCP header.
+    let ip_off = 14;
+    let tcp_off = ip_off + 20;
+    forged[ip_off + 2..ip_off + 4].copy_from_slice(&44u16.to_be_bytes());
+    forged[ip_off + 10..ip_off + 12].fill(0);
+    let ip_ck = ipv4_header_checksum(&forged[ip_off..tcp_off]);
+    forged[ip_off + 10..ip_off + 12].copy_from_slice(&ip_ck.to_be_bytes());
+    forged[tcp_off + 12] = 6 << 4; // 24B header
+    forged[tcp_off + 16..tcp_off + 18].fill(0);
+    forged.extend_from_slice(&[3, 3, 20, 1]);
+    let tcp_ck = crate::checksum::ipv4_tcp_checksum(
+        Ipv4Addr::new(10, 56, 0, 2),
+        Ipv4Addr::new(10, 56, 0, 1),
+        &forged[tcp_off..],
+        &[],
+    );
+    forged[tcp_off + 16..tcp_off + 18].copy_from_slice(&tcp_ck.to_be_bytes());
+    let eth = EtherFrame::parse(&forged).unwrap();
+    let ip = Ipv4Packet::parse(eth.payload, RxFrameMeta::default()).unwrap();
+    let parsed = TcpSegment::parse(ip.src, ip.dst, ip.payload, RxFrameMeta::default()).unwrap();
+    assert_eq!(parsed.options.window_scale, Some(14));
+
+    // 2. Establish with WSopt=4 and TSopt (TSval=1000) and a 256 KiB RX buffer (rcv_wscale=3).
+    let RawServerFixture {
+        _net,
+        mut srv,
+        mut dev_peer,
+        _listener,
+        mut stream,
+        macs,
+        addrs,
+        srv_nxt,
+        rcv_nxt,
+    } = establish_raw_server(
+        256 * 1024,
+        TcpOptions {
+            mss: Some(1460),
+            window_scale: Some(4),
+            timestamps: Some((1000, 0)),
+            ..TcpOptions::default()
+        },
+        1024,
+    );
+    let tuple = TcpTuple {
+        local_port: addrs.1.port(),
+        remote: addrs.0,
+    };
+
+    // 3. Non-RST segment missing negotiated TSopt is silently dropped without aborting.
+    send_raw_tcp(
+        &mut dev_peer,
+        macs,
+        addrs,
+        RawTcpSpec {
+            seq: rcv_nxt,
+            ack: srv_nxt,
+            flags: TCP_ACK,
+            window: 64,
+            options: TcpOptions::default(),
+            payload: b"no-tsopt",
+        },
+    );
+    srv.poll_once(3_000_000);
+    assert!(drain_tcp_segments(&mut dev_peer).is_empty());
+    assert_eq!(srv.tcp_state(tuple), Some(TcpState::Established));
+
+    // 4. Stale TSval (< TS.Recent = 1001) triggers PAWS ACK and drops payload.
+    send_raw_tcp(
+        &mut dev_peer,
+        macs,
+        addrs,
+        RawTcpSpec {
+            seq: rcv_nxt,
+            ack: srv_nxt,
+            flags: TCP_ACK,
+            window: 64,
+            options: TcpOptions {
+                timestamps: Some((999, 0)),
+                ..TcpOptions::default()
+            },
+            payload: b"stale-ts",
+        },
+    );
+    srv.poll_once(4_000_000);
+    let acks = drain_tcp_segments(&mut dev_peer);
+    assert_eq!(acks.len(), 1);
+    assert_eq!(acks[0].1, rcv_nxt);
+    assert_eq!(acks[0].4.timestamps.unwrap().1, 1001);
+    // Outgoing window on 256 KiB ring has rcv_wscale=3 (262_144 >> 2 == 65_536 > u16::MAX),
+    // so the wire field is right-shifted by 3 bits (32_768 << 3 == 262_144).
+    assert_eq!(acks[0].3, 32_768);
+    assert_eq!(u32::from(acks[0].3) << 3, 256 * 1024);
+
+    // 5. Outbound SYN from active connect carries TSecr == 0 when ACK bit is off.
+    let net2 = SimNetwork::new(LinkProfile::default());
+    let mac_c = MacAddr::new([0x02, 0, 0, 0, 0x06, 0x01]);
+    let mac_s = MacAddr::new([0x02, 0, 0, 0, 0x06, 0x02]);
+    let ip_c = Ipv4Addr::new(10, 57, 0, 1);
+    let ip_s = Ipv4Addr::new(10, 57, 0, 2);
+    let dev_c = net2.attach_port(mac_c, Arc::new(AtomicWaker::new()));
+    let mut dev_s = net2.attach_port(mac_s, Arc::new(AtomicWaker::new()));
+    let mut cfg_c = NetConfig::new(ip_c, 24, ip_c);
+    cfg_c.static_neighbors.push((ip_s, mac_s));
+    let mut client = NetStack::new(dev_c, cfg_c).unwrap();
+    let _fut = client
+        .connect_tcp(SocketAddrV4::new(ip_s, 8201), Some(46000))
+        .unwrap();
+    client.poll_once(1_000_000);
+    let syns = drain_tcp_segments(&mut dev_s);
+    assert_eq!(syns.len(), 1);
+    assert_eq!(syns[0].4.timestamps.unwrap().1, 0);
+
+    // 6. RST with stale TSval bypasses PAWS and resets the server connection.
+    send_raw_tcp(
+        &mut dev_peer,
+        macs,
+        addrs,
+        RawTcpSpec {
+            seq: rcv_nxt,
+            ack: srv_nxt,
+            flags: TCP_RST,
+            window: 0,
+            options: TcpOptions {
+                timestamps: Some((1, 0)),
+                ..TcpOptions::default()
+            },
+            payload: &[],
+        },
+    );
+    srv.poll_once(5_000_000);
+    assert_eq!(srv.tcp_state(tuple), None);
+    let mut scratch = Vec::new();
+    assert_eq!(
+        poll_stream_read(&mut stream, &mut scratch)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::ConnectionReset
+    );
+}
+
+//= references/rfc/rfc6691.txt#section-2
+//= type=test
+//# When calculating the value to put in the TCP MSS option, the MTU
+//# value SHOULD be decreased by only the size of the fixed IP and TCP
+//# headers and SHOULD NOT be decreased to account for any possible IP or
+//# TCP options; conversely, the sender MUST reduce the TCP data length
+//# to account for any IP or TCP options that it is including in the
+//# packets that it sends.
+//
+//= references/rfc/rfc6691.txt#section-2
+//= type=test
+//# The size of the fixed TCP header is 20 bytes [RFC793], the size of
+//# the fixed IPv4 header is 20 bytes [RFC791], and the size of the fixed
+//# IPv6 header is 40 bytes [RFC2460].
+#[test]
+fn tcp_rfc6691_mss_option_and_option_adjusted_payload_length() {
+    let net = SimNetwork::new(LinkProfile::default());
+    let mac_c = MacAddr::new([0x02, 0, 0, 0, 0x07, 0x01]);
+    let mac_s = MacAddr::new([0x02, 0, 0, 0, 0x07, 0x02]);
+    let ip_c = Ipv4Addr::new(10, 58, 0, 1);
+    let ip_s = Ipv4Addr::new(10, 58, 0, 2);
+    let dev_c = net.attach_port(mac_c, Arc::new(AtomicWaker::new()));
+    let mut dev_s = net.attach_port(mac_s, Arc::new(AtomicWaker::new()));
+    let mut cfg_c = NetConfig::new(ip_c, 24, ip_c);
+    cfg_c.static_neighbors.push((ip_s, mac_s));
+    let mut client = NetStack::new(dev_c, cfg_c).unwrap();
+    let mut fut = client
+        .connect_tcp(SocketAddrV4::new(ip_s, 8202), Some(47000))
+        .unwrap();
+    client.poll_once(1_000_000);
+    let syns = drain_tcp_segments(&mut dev_s);
+    // MTU 1500 - 20B IPv4 - 20B TCP = 1460 (not reduced by TSopt).
+    assert_eq!(syns[0].4.mss, Some(1460));
+
+    // Complete handshake with TSopt enabled.
+    let ts = syns[0].4.timestamps.unwrap().0;
+    send_raw_tcp(
+        &mut dev_s,
+        (mac_c, mac_s),
+        (
+            SocketAddrV4::new(ip_s, 8202),
+            SocketAddrV4::new(ip_c, 47000),
+        ),
+        RawTcpSpec {
+            seq: 5000,
+            ack: syns[0].0.wrapping_add(1),
+            flags: TCP_SYN | TCP_ACK,
+            window: 65_535,
+            options: TcpOptions {
+                mss: Some(1460),
+                timestamps: Some((777, ts)),
+                ..TcpOptions::default()
+            },
+            payload: &[],
+        },
+    );
+    client.poll_once(2_000_000);
+    let mut stream = poll_connect(&mut fut).unwrap().expect("connected");
+    let _ = drain_tcp_segments(&mut dev_s);
+
+    // Send 4000B -> data payload MUST be trimmed by 12B TSopt (1460 - 12 = 1448B).
+    assert_eq!(
+        poll_stream_write(&mut stream, &[0x44u8; 4000]).unwrap(),
+        Some(4000)
+    );
+    client.poll_once(3_000_000);
+    let data_segs = drain_tcp_segments(&mut dev_s);
+    assert!(data_segs.len() >= 2);
+    assert_eq!(data_segs[0].5.len(), 1448);
+    assert!(data_segs[0].4.timestamps.is_some());
+}
+
+//= references/rfc/rfc9293.txt#section-3.8.4
+//= type=test
+//# An implementation SHOULD send a keep-alive segment with no data
+//# (SHLD-12); however, it MAY be configurable to send a keep-alive
+//# segment containing one garbage octet (MAY-6), for compatibility with
+//# erroneous TCP implementations.
+//
+//= references/rfc/rfc9293.txt#section-3.6.1
+//= type=test
+//# If such a host issues a CLOSE call while
+//# received data is still pending in the TCP connection, or if new data
+//# is received after CLOSE is called, its TCP implementation SHOULD send
+//# a RST to show that data was lost (SHLD-3).
+#[test]
+fn tcp_keepalive_sends_empty_probe_and_unread_drop_sends_rst() {
+    let RawServerFixture {
+        _net,
+        mut srv,
+        mut dev_peer,
+        _listener,
+        stream,
+        macs,
+        addrs,
+        srv_nxt,
+        rcv_nxt,
+    } = establish_raw_server(
+        64 * 1024,
+        TcpOptions {
+            mss: Some(1460),
+            ..TcpOptions::default()
+        },
+        32_768,
+    );
+    stream
+        .set_keepalive(
+            Duration::from_millis(100),
+            Some(Duration::from_millis(50)),
+            Some(1),
+        )
+        .unwrap();
+    srv.poll_once(3_000_000);
+
+    // Advance past keepalive idle time -> emits 0-byte probe at SND.UNA - 1.
+    srv.poll_once(103_000_000);
+    let probes = drain_tcp_segments(&mut dev_peer);
+    assert_eq!(probes.len(), 1);
+    assert_eq!(probes[0].0, srv_nxt.wrapping_sub(1));
+    assert_eq!(probes[0].1, rcv_nxt);
+    assert_eq!(probes[0].2, TCP_ACK);
+    assert!(probes[0].5.is_empty());
+
+    // Deliver unread data, then drop stream -> MUST emit RST (RFC 9293 §3.6.1 SHLD-3).
+    send_raw_tcp(
+        &mut dev_peer,
+        macs,
+        addrs,
+        RawTcpSpec {
+            seq: rcv_nxt,
+            ack: srv_nxt,
+            flags: TCP_ACK,
+            window: 32_768,
+            options: TcpOptions::default(),
+            payload: b"unread-data",
+        },
+    );
+    srv.poll_once(104_000_000);
+    drop(stream);
+    srv.poll_once(105_000_000);
+    let out = drain_tcp_segments(&mut dev_peer);
+    assert!(out.iter().any(|seg| (seg.2 & TCP_RST) != 0));
+}
+
+//= references/rfc/rfc9293.txt#section-3.10.7.1
+//= type=test
+//# An incoming
+//# segment containing a RST is discarded.  An incoming segment not
+//# containing a RST causes a RST to be sent in response.
+//
+//= references/rfc/rfc9293.txt#section-3.10.7.1
+//= type=test
+//# If the ACK bit is off, sequence number zero is used,
+//#
+//#    <SEQ=0><ACK=SEG.SEQ+SEG.LEN><CTL=RST,ACK>
+//#
+//# If the ACK bit is on,
+//#
+//#    <SEQ=SEG.ACK><CTL=RST>
+//
+//= references/rfc/rfc9293.txt#section-3.10.7.2
+//= type=test
+//# An incoming RST should be ignored.  Return.
+//
+//= references/rfc/rfc9293.txt#section-3.10.7.2
+//= type=test
+//# An acceptable reset segment should be
+//# formed for any arriving ACK-bearing segment.  The RST should be
+//# formatted as follows:
+//#
+//#    <SEQ=SEG.ACK><CTL=RST>
+//
+//= references/rfc/rfc9293.txt#section-3.10.7.3
+//= type=test
+//# If SEG.ACK =< ISS or SEG.ACK > SND.NXT, send a reset (unless
+//# the RST bit is set, if so drop the segment and return)
+//#
+//#    <SEQ=SEG.ACK><CTL=RST>
+//
+//= references/rfc/rfc9293.txt#section-3.10.7.4
+//= type=test
+//# If SND.UNA =< SEG.ACK =< SND.NXT, the send window should
+//# be updated.  If (SND.WL1 < SEG.SEQ or (SND.WL1 = SEG.SEQ
+//# and SND.WL2 =< SEG.ACK)), set SND.WND <- SEG.WND, set
+//# SND.WL1 <- SEG.SEQ, and set SND.WL2 <- SEG.ACK.
+#[test]
+fn tcp_closed_listen_syn_sent_rst_and_window_update_rules() {
+    let net = SimNetwork::new(LinkProfile::default());
+    let mac_srv = MacAddr::new([0x02, 0, 0, 0, 0x08, 0x01]);
+    let mac_peer = MacAddr::new([0x02, 0, 0, 0, 0x08, 0x02]);
+    let ip_srv = Ipv4Addr::new(10, 59, 0, 1);
+    let ip_peer = Ipv4Addr::new(10, 59, 0, 2);
+    let dev_srv = net.attach_port(mac_srv, Arc::new(AtomicWaker::new()));
+    let mut dev_peer = net.attach_port(mac_peer, Arc::new(AtomicWaker::new()));
+    let mut cfg = NetConfig::new(ip_srv, 24, ip_srv);
+    cfg.static_neighbors.push((ip_peer, mac_peer));
+    let mut srv = NetStack::new(dev_srv, cfg).unwrap();
+    let _listener = srv.listen_tcp(Some(8300)).unwrap();
+    let peer = SocketAddrV4::new(ip_peer, 48000);
+    let closed = SocketAddrV4::new(ip_srv, 8399);
+    let listen = SocketAddrV4::new(ip_srv, 8300);
+
+    // 1. CLOSED: RST ignored; SYN -> RST|ACK(0, seq+1); ACK -> RST(ack).
+    send_raw_tcp(
+        &mut dev_peer,
+        (mac_srv, mac_peer),
+        (peer, closed),
+        RawTcpSpec {
+            seq: 10,
+            ack: 0,
+            flags: TCP_RST,
+            window: 0,
+            options: TcpOptions::default(),
+            payload: &[],
+        },
+    );
+    srv.poll_once(1_000_000);
+    assert!(drain_tcp_segments(&mut dev_peer).is_empty());
+
+    send_raw_tcp(
+        &mut dev_peer,
+        (mac_srv, mac_peer),
+        (peer, closed),
+        RawTcpSpec {
+            seq: 100,
+            ack: 0,
+            flags: TCP_SYN,
+            window: 0,
+            options: TcpOptions::default(),
+            payload: &[],
+        },
+    );
+    srv.poll_once(2_000_000);
+    let out = drain_tcp_segments(&mut dev_peer);
+    assert_eq!((out[0].0, out[0].1, out[0].2), (0, 101, TCP_RST | TCP_ACK));
+
+    send_raw_tcp(
+        &mut dev_peer,
+        (mac_srv, mac_peer),
+        (peer, closed),
+        RawTcpSpec {
+            seq: 100,
+            ack: 555,
+            flags: TCP_ACK,
+            window: 0,
+            options: TcpOptions::default(),
+            payload: &[],
+        },
+    );
+    srv.poll_once(3_000_000);
+    let out = drain_tcp_segments(&mut dev_peer);
+    assert_eq!((out[0].0, out[0].1, out[0].2), (555, 0, TCP_RST));
+
+    // 2. LISTEN: RST ignored; ACK -> RST(ack).
+    send_raw_tcp(
+        &mut dev_peer,
+        (mac_srv, mac_peer),
+        (peer, listen),
+        RawTcpSpec {
+            seq: 10,
+            ack: 0,
+            flags: TCP_RST,
+            window: 0,
+            options: TcpOptions::default(),
+            payload: &[],
+        },
+    );
+    srv.poll_once(4_000_000);
+    assert!(drain_tcp_segments(&mut dev_peer).is_empty());
+
+    send_raw_tcp(
+        &mut dev_peer,
+        (mac_srv, mac_peer),
+        (peer, listen),
+        RawTcpSpec {
+            seq: 10,
+            ack: 777,
+            flags: TCP_ACK,
+            window: 0,
+            options: TcpOptions::default(),
+            payload: &[],
+        },
+    );
+    srv.poll_once(5_000_000);
+    let out = drain_tcp_segments(&mut dev_peer);
+    assert_eq!((out[0].0, out[0].1, out[0].2), (777, 0, TCP_RST));
+
+    // 3. SYN-SENT: invalid ACK elicits RST(seg.ack) without closing.
+    let mut fut = srv
+        .connect_tcp(SocketAddrV4::new(ip_peer, 9001), Some(48100))
+        .unwrap();
+    srv.poll_once(6_000_000);
+    let syns = drain_tcp_segments(&mut dev_peer);
+    let bad_ack = syns[0].0.wrapping_add(99);
+    send_raw_tcp(
+        &mut dev_peer,
+        (mac_srv, mac_peer),
+        (
+            SocketAddrV4::new(ip_peer, 9001),
+            SocketAddrV4::new(ip_srv, 48100),
+        ),
+        RawTcpSpec {
+            seq: 500,
+            ack: bad_ack,
+            flags: TCP_SYN | TCP_ACK,
+            window: 1024,
+            options: TcpOptions::default(),
+            payload: &[],
+        },
+    );
+    srv.poll_once(7_000_000);
+    let out = drain_tcp_segments(&mut dev_peer);
+    assert_eq!((out[0].0, out[0].2), (bad_ack, TCP_RST));
+    assert!(poll_connect(&mut fut).unwrap().is_none());
+
+    // 4. ESTABLISHED: stale SND.WL1/SND.WL2 segment must not shrink SND.WND to zero.
+    send_raw_tcp(
+        &mut dev_peer,
+        (mac_srv, mac_peer),
+        (
+            SocketAddrV4::new(ip_peer, 9001),
+            SocketAddrV4::new(ip_srv, 48100),
+        ),
+        RawTcpSpec {
+            seq: 500,
+            ack: syns[0].0.wrapping_add(1),
+            flags: TCP_SYN | TCP_ACK,
+            window: 1460,
+            options: TcpOptions {
+                mss: Some(1460),
+                ..TcpOptions::default()
+            },
+            payload: &[],
+        },
+    );
+    srv.poll_once(8_000_000);
+    let mut stream = poll_connect(&mut fut).unwrap().expect("connected");
+    let _ = drain_tcp_segments(&mut dev_peer);
+    // Send an acceptable OOO empty ACK at seq=502 to advance SND.WL1 = 502 while keeping
+    // RCV.NXT = 501, then send an acceptable seq=501 (< SND.WL1) ACK with window=0:
+    // the SND.WL1 check must ignore the stale window update and keep SND.WND = 4096.
+    send_raw_tcp(
+        &mut dev_peer,
+        (mac_srv, mac_peer),
+        (
+            SocketAddrV4::new(ip_peer, 9001),
+            SocketAddrV4::new(ip_srv, 48100),
+        ),
+        RawTcpSpec {
+            seq: 502,
+            ack: syns[0].0.wrapping_add(1),
+            flags: TCP_ACK,
+            window: 4096,
+            options: TcpOptions::default(),
+            payload: &[],
+        },
+    );
+    srv.poll_once(9_000_000);
+    send_raw_tcp(
+        &mut dev_peer,
+        (mac_srv, mac_peer),
+        (
+            SocketAddrV4::new(ip_peer, 9001),
+            SocketAddrV4::new(ip_srv, 48100),
+        ),
+        RawTcpSpec {
+            seq: 501,
+            ack: syns[0].0.wrapping_add(1),
+            flags: TCP_ACK,
+            window: 0,
+            options: TcpOptions::default(),
+            payload: &[],
+        },
+    );
+    srv.poll_once(10_000_000);
+    let _ = drain_tcp_segments(&mut dev_peer);
+    assert_eq!(
+        poll_stream_write(&mut stream, &[0x99u8; 512]).unwrap(),
+        Some(512)
+    );
+    srv.poll_once(11_000_000);
+    assert_eq!(drain_tcp_segments(&mut dev_peer).len(), 1);
 }
