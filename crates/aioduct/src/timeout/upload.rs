@@ -82,7 +82,7 @@ impl UploadProgress {
 
     fn record(&self, next: Progress) {
         let mut state = self.state.lock();
-        if matches!(*state, Progress::TimedOut) {
+        if matches!(*state, Progress::TimedOut | Progress::Finished) {
             return;
         }
         let notify = matches!(*state, Progress::Producing) && !matches!(next, Progress::Producing);
@@ -377,6 +377,80 @@ mod tests {
                 })
             }));
             assert!(matches!(outcome, Err(AioductError::WriteTimeout)));
+            assert_eq!(rt.pending_timers(), 0);
+        });
+    }
+
+    #[test]
+    fn upload_progress_preserves_finished_across_post_trailer_polls() {
+        FakeRuntime::enter(|rt| {
+            let body = QueueBody {
+                frames: VecDeque::from([
+                    Poll::Ready(Some(Ok(Frame::trailers(http::HeaderMap::new())))),
+                    Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(
+                        b"stray-after-trailers",
+                    ))))),
+                    Poll::Pending,
+                    Poll::Ready(Some(Err(AioductError::WriteTimeout))),
+                ]),
+            };
+            let req = http::Request::new(body);
+            let mut tracked_slot: Option<TrackedUpload<QueueBody>> = None;
+            let (_req, clock) = UploadProgress::prepare::<FakeRuntime, _>(
+                req,
+                http::Version::HTTP_11,
+                Some(Duration::ZERO),
+                |tracked: TrackedUpload<QueueBody>| {
+                    tracked_slot = Some(tracked);
+                    QueueBody {
+                        frames: VecDeque::new(),
+                    }
+                },
+            );
+            let clock = clock.expect("upload clock must be installed");
+            let mut tracked = pin!(tracked_slot.take().unwrap());
+            let mut cx = Context::from_waker(Waker::noop());
+
+            // Poll 1: trailers transition `UploadProgress` to `Progress::Finished`.
+            assert!(matches!(
+                tracked.as_mut().poll_frame(&mut cx),
+                Poll::Ready(Some(Ok(frame))) if frame.is_trailers()
+            ));
+
+            // Poll 2: a stray data frame after trailers must not re-arm `WriteTimeout`.
+            assert!(matches!(
+                tracked.as_mut().poll_frame(&mut cx),
+                Poll::Ready(Some(Ok(frame))) if frame.is_data()
+            ));
+            {
+                let mut watch = pin!(UploadProgress::watch::<FakeRuntime, (), AioductError>(
+                    Some(Arc::clone(&clock)),
+                    std::future::pending(),
+                ));
+                assert!(watch.as_mut().poll(&mut cx).is_pending());
+            }
+
+            // Polls 3 & 4: `Pending` and `WriteTimeout` after `Finished` must also be ignored.
+            assert!(tracked.as_mut().poll_frame(&mut cx).is_pending());
+            assert!(matches!(
+                tracked.as_mut().poll_frame(&mut cx),
+                Poll::Ready(Some(Err(AioductError::WriteTimeout)))
+            ));
+
+            let outcome: Result<(), AioductError> = rt.block_on(UploadProgress::watch::<
+                FakeRuntime,
+                (),
+                AioductError,
+            >(Some(clock), async {
+                Err(AioductError::BodyStream {
+                    message: "send error after finish".to_owned(),
+                })
+            }));
+            assert!(matches!(
+                outcome,
+                Err(AioductError::BodyStream { message })
+                    if message == "send error after finish"
+            ));
             assert_eq!(rt.pending_timers(), 0);
         });
     }
