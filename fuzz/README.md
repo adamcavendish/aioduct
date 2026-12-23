@@ -405,6 +405,17 @@ scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
   `H3_INTERNAL_ERROR` close-code selection, identity-failure and handshake
   fallback classification, replay evidence, operation-prefix idempotence, and
   zero leaked registrations or admission listeners.
+- `fuzz_upgrade_and_websocket`: fuzzes internal `aioduct::upgrade`
+  (`local_handoff`, `managed`, `driver`, `observation`, and `mod.rs`) across
+  both `SendMode` and `LocalMode` using deterministic in-memory fault-injecting
+  duplex I/O, a zero-thread `RuntimePoll` executor, and recording observers
+  verifying bidirectional `LocalUpgrade` handoff and `CLAIMS` cleanup,
+  buffered prefix preservation and empty-slice release, `ManagedIo` owner-drop
+  waker wakeups, `PendingUpgrade` / `Upgraded` / `RawUpgraded` / `into_inner`
+  detachment and drop order (`io` before `CloseOnDrop` and
+  `ActiveStreamPermit`), HTTP/1.1 `101` and HTTP/2 Extended CONNECT upgrade
+  paths, strict `Interest` bitmask gating, saturating byte accounting, and
+  single terminal event delivery.
 
 ## Common commands
 

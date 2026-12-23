@@ -421,6 +421,16 @@ pub mod timeout {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+pub mod upgrade {
+    pub use crate::upgrade::fuzz_harness::{
+        FuzzChannelOp, FuzzDriverOp, FuzzDriverScenario, FuzzH2ConnectScenario, FuzzHandoffOp,
+        FuzzHandoffSpec, FuzzLocalHandoffScenario, FuzzMockIoConfig, FuzzObservationScenario,
+        FuzzStreamOp, run_driver_and_drop_order_sequence, run_h2_extended_connect_sequence,
+        run_local_handoff_sequence, run_observation_sequence,
+    };
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub mod wasmtime_policy {
     pub use crate::wasmtime::policy_core::fuzz_harness::{
         check_header_and_limit_invariants, check_origin_policy_invariants,

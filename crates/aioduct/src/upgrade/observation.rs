@@ -242,9 +242,16 @@ impl Channel {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, all(feature = "__fuzz", not(target_arch = "wasm32"))))]
     pub(super) fn new_for_test(receiver: &Arc<dyn BodyObserver>) -> Self {
         Self::new(receiver)
+    }
+
+    #[cfg(all(feature = "__fuzz", not(target_arch = "wasm32")))]
+    pub(super) fn set_bytes_for_fuzz(&mut self, read: u64, write: u64) {
+        if let Some(bytes) = &mut self.bytes {
+            *bytes.as_mut() = (read, write);
+        }
     }
 
     fn read_bytes(&self) -> Option<u64> {

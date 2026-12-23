@@ -76,6 +76,7 @@ on:
       - "crates/aioduct/src/throttle.rs"
       - "crates/aioduct/src/timeout.rs"
       - "crates/aioduct/src/timeout/**"
+      - "crates/aioduct/src/upgrade/**"
       - "crates/aioduct/src/wasmtime/policy_core.rs"
       - "crates/aioduct-dpdk-net/**"
   schedule:

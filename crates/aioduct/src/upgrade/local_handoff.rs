@@ -186,6 +186,11 @@ impl LocalH1Handoff {
     }
 }
 
+#[cfg(all(feature = "__fuzz", not(target_arch = "wasm32")))]
+pub(super) fn active_claims_for_fuzz() -> usize {
+    CLAIMS.with_borrow(HashMap::len)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
