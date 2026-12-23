@@ -651,6 +651,9 @@ impl AsyncUdpSocket for DpdkUdpSocket {
                     let copy_len = payload.len().min(dst_buf.len());
                     dst_buf[..copy_len].copy_from_slice(&payload[..copy_len]);
                     meta[slot_idx] = RecvMeta {
+                        //= references/rfc/rfc768.txt
+                        //# receive  operations  on the receive  ports that return the data octets
+                        //# and an indication of source port and source address,
                         addr: datagram.src,
                         len: copy_len,
                         stride: copy_len.max(1),

@@ -41,6 +41,41 @@ SPECIFICATION: references/rfc/rfc1035.txt
     TEXT[!SHOULD,implementation,test]:      essential, the resolver should have a global per-request
     TEXT[!SHOULD,implementation,test]:      counter to limit work on a single request.
 
+SPECIFICATION: references/rfc/rfc1191.txt
+  SECTION: [Host specification](#section-3)
+    TEXT[!MUST,implementation,test]:    When a host receives a Datagram Too Big message, it MUST reduce its
+    TEXT[!MUST,implementation,test]:    estimate of the PMTU for the relevant path, based on the value of the
+    TEXT[!MUST,implementation,test]:    Next-Hop MTU field in the message (see section 4).
+    TEXT[!MUST,implementation,test]:    We do require that after receiving a Datagram Too Big message, a host
+    TEXT[!MUST,implementation,test]:    MUST attempt to avoid eliciting more such messages in the near
+    TEXT[!MUST,implementation,test]:    future.
+    TEXT[!MUST,implementation,test]: An attempt to
+    TEXT[!MUST,implementation,test]:    detect an increase (by sending a datagram larger than the current
+    TEXT[!MUST,implementation,test]:    estimate) MUST NOT be done less than 5 minutes after a Datagram Too
+    TEXT[!MUST,implementation,test]:    Big message has been received for the given destination, or less than
+    TEXT[!MUST,implementation,test]:    1 minute after a previous, successful attempted increase.
+    TEXT[!MUST,implementation,test]:    Hosts MUST be able to deal with Datagram Too Big messages that do not
+    TEXT[!MUST,implementation,test]:    include the next-hop MTU, since it is not feasible to upgrade all the
+    TEXT[!MUST,implementation,test]:    routers in the Internet in any finite time.  A Datagram Too Big
+    TEXT[!MUST,implementation,test]:    message from an unmodified router can be recognized by the presence
+    TEXT[!MUST,implementation,test]:    of a zero in the (newly-defined) Next-Hop MTU field.
+    TEXT[!MUST,implementation,test]:    A host MUST not increase its estimate of the Path MTU in response to
+    TEXT[!MUST,implementation,test]:    the contents of a Datagram Too Big message.
+
+  SECTION: [Router specification](#section-4)
+    TEXT[!MUST,implementation,test]: To support the Path MTU Discovery
+    TEXT[!MUST,implementation,test]:    technique specified in this memo, the router MUST include the MTU of
+    TEXT[!MUST,implementation,test]:    that next-hop network in the low-order 16 bits of the ICMP header
+    TEXT[!MUST,implementation,test]:    field that is labelled "unused" in the ICMP specification [7].
+
+  SECTION: [TCP layer actions](#section-6.4)
+    TEXT[implementation,test]:    A TCP implementation must also store the MSS value received from its
+    TEXT[implementation,test]:    peer (which defaults to 536), and not send any segment larger than
+    TEXT[implementation,test]:    this MSS, regardless of the PMTU.
+    TEXT[implementation,test]: The
+    TEXT[implementation,test]:    datagram size used in the retransmission should, of course, be no
+    TEXT[implementation,test]:    larger than the new PMTU.
+
 SPECIFICATION: references/rfc/rfc1928.txt
   SECTION: [Procedure for TCP-based clients](#section-3)
     TEXT[implementation,test]:    The VER field is set to X'05' for this version of the protocol.  The
@@ -1117,6 +1152,36 @@ SPECIFICATION: references/rfc/rfc7858.txt
     TEXT[implementation,test]: As with current DNS over TCP, clients
     TEXT[implementation,test]:    MUST handle abrupt closes and be prepared to reestablish connections
     TEXT[implementation,test]:    and/or retry queries.
+
+SPECIFICATION: references/rfc/rfc791.txt
+  SECTION: [Function Description](#section-2.3)
+    TEXT[implementation,test]: The
+    TEXT[implementation,test]:     originating protocol module of a complete datagram sets the
+    TEXT[implementation,test]:     more-fragments flag to zero and the fragment offset to zero.
+
+  SECTION: [Internet Header Format](#section-3.1)
+    TEXT[implementation,test]:   Version:  4 bits
+    TEXT[implementation,test]:     The Version field indicates the format of the internet header.  This
+    TEXT[implementation,test]:     document describes version 4.
+    TEXT[implementation,test]:   IHL:  4 bits
+    TEXT[implementation,test]:     Internet Header Length is the length of the internet header in 32
+    TEXT[implementation,test]:     bit words, and thus points to the beginning of the data.  Note that
+    TEXT[implementation,test]:     the minimum value for a correct header is 5.
+    TEXT[implementation,test]:   Total Length:  16 bits
+    TEXT[implementation,test]:     Total Length is the length of the datagram, measured in octets,
+    TEXT[implementation,test]:     including internet header and data.
+    TEXT[implementation,test]:   Flags:  3 bits
+    TEXT[implementation,test]:     Various Control Flags.
+    TEXT[implementation,test]:       Bit 0: reserved, must be zero
+    TEXT[implementation,test]:       Bit 1: (DF) 0 = May Fragment,  1 = Don't Fragment.
+    TEXT[implementation,test]:       Bit 2: (MF) 0 = Last Fragment, 1 = More Fragments.
+    TEXT[implementation,test]:   Protocol:  8 bits
+    TEXT[implementation,test]:     This field indicates the next level protocol used in the data
+    TEXT[implementation,test]:     portion of the internet datagram.
+    TEXT[implementation,test]:     The checksum algorithm is:
+    TEXT[implementation,test]:       The checksum field is the 16 bit one's complement of the one's
+    TEXT[implementation,test]:       complement sum of all 16 bit words in the header.  For purposes of
+    TEXT[implementation,test]:       computing the checksum, the value of the checksum field is zero.
 
 SPECIFICATION: references/rfc/rfc8246.txt
   SECTION: [The Immutable Cache-Control Extension](#section-2)

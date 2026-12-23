@@ -17,10 +17,16 @@ pub const ETHERTYPE_ARP: u16 = 0x0806;
 pub const ETHERTYPE_VLAN: u16 = 0x8100;
 
 /// IPv4 protocol number for ICMP (RFC 792).
+//= references/rfc/rfc792.txt
+//# Protocol
+//#
+//#    ICMP = 1
 pub const IP_PROTO_ICMP: u8 = 1;
 /// IPv4 protocol number for TCP (RFC 9293).
 pub const IP_PROTO_TCP: u8 = 6;
 /// IPv4 protocol number for UDP (RFC 768).
+//= references/rfc/rfc768.txt
+//# This is protocol  17 (21 octal)  when used  in  the  Internet  Protocol.
 pub const IP_PROTO_UDP: u8 = 17;
 
 /// Minimum Ethernet frame payload size (without FCS).
@@ -150,6 +156,15 @@ impl ArpPacket {
                 "ARP packet shorter than 28B",
             ));
         }
+        //= references/rfc/rfc826.txt
+        //# 16.bit: (ar$hrd) Hardware address space (e.g., Ethernet,
+        //# 		 Packet Radio Net.)
+        //# 16.bit: (ar$pro) Protocol address space.  For Ethernet
+        //# 		 hardware, this is from the set of type
+        //# 		 fields ether_typ$<protocol>.
+        //#  8.bit: (ar$hln) byte length of each hardware address
+        //#  8.bit: (ar$pln) byte length of each protocol address
+        //# 16.bit: (ar$op)  opcode (ares_op$REQUEST | ares_op$REPLY)
         let htype = u16::from_be_bytes([bytes[0], bytes[1]]);
         let ptype = u16::from_be_bytes([bytes[2], bytes[3]]);
         let hlen = bytes[4];
@@ -159,6 +174,11 @@ impl ArpPacket {
                 "unsupported ARP hardware/protocol",
             ));
         }
+        //= references/rfc/rfc826.txt
+        //# There are no padding bytes between addresses.  The packet data
+        //# should be viewed as a byte stream in which only 3 byte pairs are
+        //# defined to be words (ar$hrd, ar$pro and ar$op) which are sent
+        //# most significant byte first (Ethernet/PDP-10 byte style).
         let opcode = u16::from_be_bytes([bytes[6], bytes[7]]);
         let sender_mac = MacAddr::new([
             bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13],
@@ -204,19 +224,43 @@ impl<'a> Ipv4Packet<'a> {
             ));
         }
         let ver_ihl = bytes[0];
+        //= references/rfc/rfc791.txt#section-3.1
+        //# Version:  4 bits
+        //#
+        //#   The Version field indicates the format of the internet header.  This
+        //#   document describes version 4.
         if (ver_ihl >> 4) != 4 {
             return Err(AioductDpdkNetError::MalformedPacket("IPv4 version != 4"));
         }
+        //= references/rfc/rfc791.txt#section-3.1
+        //# IHL:  4 bits
+        //#
+        //#   Internet Header Length is the length of the internet header in 32
+        //#   bit words, and thus points to the beginning of the data.  Note that
+        //#   the minimum value for a correct header is 5.
         let ihl = usize::from(ver_ihl & 0x0f) * 4;
         if ihl < IPV4_MIN_HDR_LEN || ihl > bytes.len() {
             return Err(AioductDpdkNetError::MalformedPacket("invalid IPv4 IHL"));
         }
+        //= references/rfc/rfc791.txt#section-3.1
+        //# Total Length:  16 bits
+        //#
+        //#   Total Length is the length of the datagram, measured in octets,
+        //#   including internet header and data.
         let total_len = usize::from(u16::from_be_bytes([bytes[2], bytes[3]]));
         if total_len < ihl || total_len > bytes.len() {
             return Err(AioductDpdkNetError::MalformedPacket(
                 "invalid IPv4 total_len",
             ));
         }
+        //= references/rfc/rfc791.txt#section-3.1
+        //# Flags:  3 bits
+        //#
+        //#   Various Control Flags.
+        //#
+        //#     Bit 0: reserved, must be zero
+        //#     Bit 1: (DF) 0 = May Fragment,  1 = Don't Fragment.
+        //#     Bit 2: (MF) 0 = Last Fragment, 1 = More Fragments.
         let flags_frag = u16::from_be_bytes([bytes[6], bytes[7]]);
         // Reject MF (0x2000) or non-zero fragment offset (0x1fff).
         if (flags_frag & 0x3fff) != 0 {
@@ -235,6 +279,11 @@ impl<'a> Ipv4Packet<'a> {
             ));
         }
         let ecn = EcnCodepoint::from_bits(bytes[1] & 0x03);
+        //= references/rfc/rfc791.txt#section-3.1
+        //# Protocol:  8 bits
+        //#
+        //#   This field indicates the next level protocol used in the data
+        //#   portion of the internet datagram.
         let proto = bytes[9];
         let src = Ipv4Addr::new(bytes[12], bytes[13], bytes[14], bytes[15]);
         let dst = Ipv4Addr::new(bytes[16], bytes[17], bytes[18], bytes[19]);
@@ -520,6 +569,10 @@ impl<'a> UdpDatagram<'a> {
                 "UDP datagram shorter than 8B",
             ));
         }
+        //= references/rfc/rfc768.txt
+        //# Length  is the length  in octets  of this user datagram  including  this
+        //# header  and the data.   (This  means  the minimum value of the length is
+        //# eight.)
         let udp_len = usize::from(u16::from_be_bytes([bytes[4], bytes[5]]));
         if udp_len < UDP_HDR_LEN || udp_len > bytes.len() {
             return Err(AioductDpdkNetError::MalformedPacket("invalid UDP length"));
@@ -580,6 +633,12 @@ impl<'a> IcmpMessage<'a> {
                 "ICMP packet shorter than 8B",
             ));
         }
+        //= references/rfc/rfc792.txt
+        //# Checksum
+        //#
+        //#    The checksum is the 16-bit ones's complement of the one's
+        //#    complement sum of the ICMP message starting with the ICMP Type.
+        //#    For computing the checksum , the checksum field should be zero.
         if ipv4_header_checksum(bytes) != 0 {
             return Err(AioductDpdkNetError::MalformedPacket(
                 "invalid ICMP checksum",
@@ -593,12 +652,38 @@ impl<'a> IcmpMessage<'a> {
                 sequence: u16::from_be_bytes([bytes[6], bytes[7]]),
                 payload: &bytes[ICMP_HDR_LEN..],
             }),
+            //= references/rfc/rfc792.txt
+            //# Type
+            //#
+            //#    3
+            //#
+            //# Code
+            //#
+            //#    0 = net unreachable;
+            //#
+            //#    1 = host unreachable;
+            //#
+            //#    2 = protocol unreachable;
+            //#
+            //#    3 = port unreachable;
+            //#
+            //#    4 = fragmentation needed and DF set;
+            //#
+            //#    5 = source route failed.
             (ICMP_TYPE_DEST_UNREACH, ICMP_CODE_FRAG_NEEDED) => {
+                //= references/rfc/rfc792.txt
+                //# The internet header plus the first 64 bits of the original
+                //# datagram's data.
                 if bytes.len() < ICMP_DEST_UNREACH_MIN_LEN {
                     return Err(AioductDpdkNetError::MalformedPacket(
                         "ICMP Fragmentation Needed shorter than 36B",
                     ));
                 }
+                //= references/rfc/rfc1191.txt#section-4
+                //# To support the Path MTU Discovery
+                //# technique specified in this memo, the router MUST include the MTU of
+                //# that next-hop network in the low-order 16 bits of the ICMP header
+                //# field that is labelled "unused" in the ICMP specification [7].
                 Ok(Self::FragmentationNeeded {
                     next_hop_mtu: u16::from_be_bytes([bytes[6], bytes[7]]),
                 })
@@ -698,6 +783,10 @@ struct Ipv4HeaderParams {
 fn push_ipv4_header(buf: &mut Vec<u8>, params: Ipv4HeaderParams) {
     let ip_start = buf.len();
     let total_len = (IPV4_MIN_HDR_LEN + params.payload_len) as u16;
+    //= references/rfc/rfc791.txt#section-2.3
+    //# The originating
+    //#   protocol module of a complete datagram sets the
+    //#   more-fragments flag to zero and the fragment offset to zero.
     let flags_hi = if params.dont_fragment { 0x40 } else { 0x00 };
     buf.extend_from_slice(&[
         0x45,
@@ -751,6 +840,17 @@ pub fn build_icmp_echo_reply_frame(
         },
     );
     let icmp_start = buf.len();
+    //= references/rfc/rfc792.txt
+    //# The address of the source in an echo message will be the
+    //# destination of the echo reply message.  To form an echo reply
+    //# message, the source and destination addresses are simply reversed,
+    //# the type code changed to 0, and the checksum recomputed.
+    //= references/rfc/rfc792.txt
+    //# The echoer returns these same values
+    //# in the echo reply.
+    //= references/rfc/rfc792.txt
+    //# The data received in the echo message must be returned in the echo
+    //# reply message.
     buf.push(ICMP_TYPE_ECHO_REPLY);
     buf.push(0);
     buf.extend_from_slice(&[0x00, 0x00]); // checksum placeholder
@@ -1038,6 +1138,20 @@ mod tests {
 
     #[test]
     fn udp_frame_roundtrip_with_vlan_and_ecn() {
+        //= references/rfc/rfc768.txt
+        //= type=test
+        //# This is protocol  17 (21 octal)  when used  in  the  Internet  Protocol.
+        //= references/rfc/rfc791.txt#section-2.3
+        //= type=test
+        //# The originating
+        //#   protocol module of a complete datagram sets the
+        //#   more-fragments flag to zero and the fragment offset to zero.
+        //= references/rfc/rfc791.txt#section-3.1
+        //= type=test
+        //# Protocol:  8 bits
+        //#
+        //#   This field indicates the next level protocol used in the data
+        //#   portion of the internet datagram.
         let src_mac = MacAddr::new([0x02, 0, 0, 0, 0, 1]);
         let dst_mac = MacAddr::new([0x02, 0, 0, 0, 0, 2]);
         let src_ip = Ipv4Addr::new(10, 10, 0, 1);
@@ -1123,7 +1237,91 @@ mod tests {
     }
 
     #[test]
+    fn ipv4_and_udp_parse_reject_invalid_headers() {
+        //= references/rfc/rfc791.txt#section-3.1
+        //= type=test
+        //# Version:  4 bits
+        //#
+        //#   The Version field indicates the format of the internet header.  This
+        //#   document describes version 4.
+        //= references/rfc/rfc791.txt#section-3.1
+        //= type=test
+        //# IHL:  4 bits
+        //#
+        //#   Internet Header Length is the length of the internet header in 32
+        //#   bit words, and thus points to the beginning of the data.  Note that
+        //#   the minimum value for a correct header is 5.
+        //= references/rfc/rfc791.txt#section-3.1
+        //= type=test
+        //# Total Length:  16 bits
+        //#
+        //#   Total Length is the length of the datagram, measured in octets,
+        //#   including internet header and data.
+        //= references/rfc/rfc791.txt#section-3.1
+        //= type=test
+        //# Flags:  3 bits
+        //#
+        //#   Various Control Flags.
+        //#
+        //#     Bit 0: reserved, must be zero
+        //#     Bit 1: (DF) 0 = May Fragment,  1 = Don't Fragment.
+        //#     Bit 2: (MF) 0 = Last Fragment, 1 = More Fragments.
+        //= references/rfc/rfc768.txt
+        //= type=test
+        //# Length  is the length  in octets  of this user datagram  including  this
+        //# header  and the data.   (This  means  the minimum value of the length is
+        //# eight.)
+        let make_ip = |mutate: &dyn Fn(&mut [u8])| {
+            let mut pkt = vec![0u8; 20];
+            pkt[0] = 0x45;
+            pkt[2..4].copy_from_slice(&20u16.to_be_bytes());
+            pkt[8] = 64;
+            pkt[9] = IP_PROTO_UDP;
+            mutate(&mut pkt);
+            pkt[10..12].fill(0);
+            let ck = ipv4_header_checksum(&pkt);
+            pkt[10..12].copy_from_slice(&ck.to_be_bytes());
+            pkt
+        };
+        assert!(Ipv4Packet::parse(&make_ip(&|p| p[0] = 0x65), RxFrameMeta::default()).is_err());
+        assert!(Ipv4Packet::parse(&make_ip(&|p| p[0] = 0x44), RxFrameMeta::default()).is_err());
+        assert!(Ipv4Packet::parse(&make_ip(&|p| p[3] = 19), RxFrameMeta::default()).is_err());
+        assert!(Ipv4Packet::parse(&make_ip(&|p| p[6] = 0x20), RxFrameMeta::default()).is_err());
+        assert!(Ipv4Packet::parse(&make_ip(&|p| p[7] = 0x01), RxFrameMeta::default()).is_err());
+
+        let src_ip = Ipv4Addr::new(10, 0, 0, 1);
+        let dst_ip = Ipv4Addr::new(10, 0, 0, 2);
+        let short_udp = [0, 1, 0, 2, 0, 7, 0, 0];
+        assert!(UdpDatagram::parse(src_ip, dst_ip, &short_udp, RxFrameMeta::default()).is_err());
+        let oversized_udp = [0, 1, 0, 2, 0, 12, 0, 0];
+        assert!(
+            UdpDatagram::parse(src_ip, dst_ip, &oversized_udp, RxFrameMeta::default()).is_err()
+        );
+    }
+
+    #[test]
     fn arp_and_icmp_roundtrip() {
+        //= references/rfc/rfc826.txt
+        //= type=test
+        //# 16.bit: (ar$hrd) Hardware address space (e.g., Ethernet,
+        //# 		 Packet Radio Net.)
+        //# 16.bit: (ar$pro) Protocol address space.  For Ethernet
+        //# 		 hardware, this is from the set of type
+        //# 		 fields ether_typ$<protocol>.
+        //#  8.bit: (ar$hln) byte length of each hardware address
+        //#  8.bit: (ar$pln) byte length of each protocol address
+        //# 16.bit: (ar$op)  opcode (ares_op$REQUEST | ares_op$REPLY)
+        //= references/rfc/rfc826.txt
+        //= type=test
+        //# There are no padding bytes between addresses.  The packet data
+        //# should be viewed as a byte stream in which only 3 byte pairs are
+        //# defined to be words (ar$hrd, ar$pro and ar$op) which are sent
+        //# most significant byte first (Ethernet/PDP-10 byte style).
+        //= references/rfc/rfc792.txt
+        //= type=test
+        //# Protocol
+        //#
+        //#    ICMP = 1
         let arp = ArpPacket {
             opcode: ARP_OP_REQUEST,
             sender_mac: MacAddr::new([0x02, 1, 2, 3, 4, 5]),
@@ -1167,6 +1365,42 @@ mod tests {
 
     #[test]
     fn icmp_fragmentation_needed_requires_rfc792_quoted_header() {
+        //= references/rfc/rfc792.txt
+        //= type=test
+        //# Checksum
+        //#
+        //#    The checksum is the 16-bit ones's complement of the one's
+        //#    complement sum of the ICMP message starting with the ICMP Type.
+        //#    For computing the checksum , the checksum field should be zero.
+        //= references/rfc/rfc792.txt
+        //= type=test
+        //# Type
+        //#
+        //#    3
+        //#
+        //# Code
+        //#
+        //#    0 = net unreachable;
+        //#
+        //#    1 = host unreachable;
+        //#
+        //#    2 = protocol unreachable;
+        //#
+        //#    3 = port unreachable;
+        //#
+        //#    4 = fragmentation needed and DF set;
+        //#
+        //#    5 = source route failed.
+        //= references/rfc/rfc792.txt
+        //= type=test
+        //# The internet header plus the first 64 bits of the original
+        //# datagram's data.
+        //= references/rfc/rfc1191.txt#section-4
+        //= type=test
+        //# To support the Path MTU Discovery
+        //# technique specified in this memo, the router MUST include the MTU of
+        //# that next-hop network in the low-order 16 bits of the ICMP header
+        //# field that is labelled "unused" in the ICMP specification [7].
         let mut short = vec![
             ICMP_TYPE_DEST_UNREACH,
             ICMP_CODE_FRAG_NEEDED,

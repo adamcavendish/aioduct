@@ -539,6 +539,23 @@ fn tcp_recovers_from_loss_reordering_and_duplication_with_and_without_tso() {
 
 #[test]
 fn tcp_icmp_frag_needed_clamps_pmtu_and_ignores_forged_quotes() {
+    //= references/rfc/rfc1191.txt#section-3
+    //= type=test
+    //# Hosts MUST be able to deal with Datagram Too Big messages that do not
+    //# include the next-hop MTU, since it is not feasible to upgrade all the
+    //# routers in the Internet in any finite time.  A Datagram Too Big
+    //# message from an unmodified router can be recognized by the presence
+    //# of a zero in the (newly-defined) Next-Hop MTU field.
+    //= references/rfc/rfc1191.txt#section-6.4
+    //= type=test
+    //# A TCP implementation must also store the MSS value received from its
+    //# peer (which defaults to 536), and not send any segment larger than
+    //# this MSS, regardless of the PMTU.
+    //= references/rfc/rfc1191.txt#section-6.4
+    //= type=test
+    //# The
+    //# datagram size used in the retransmission should, of course, be no
+    //# larger than the new PMTU.
     let (net, mut client_stack, mut server_stack, ip_c, ip_s) = build_pair(
         LinkProfile::default().with_latency_ns(100_000),
         |_| {},
@@ -641,6 +658,13 @@ fn tcp_icmp_frag_needed_clamps_pmtu_and_ignores_forged_quotes() {
     client_stack.poll_once(now_ns);
     assert_eq!(client_stack.tcp_mss_and_una(client_tuple).unwrap().0, 1240);
 
+    // 2b. Higher-MTU PTB must not raise eff_mss back above 1240.
+    router_dev.tx_burst(&mut vec![build_icmp_ptb(in_flight_una, 1400)]);
+    now_ns += 200_000;
+    net.advance(now_ns);
+    client_stack.poll_once(now_ns);
+    assert_eq!(client_stack.tcp_mss_and_una(client_tuple).unwrap().0, 1240);
+
     let mut got = Vec::new();
     for _ in 0..40 {
         now_ns += 200_000;
@@ -667,6 +691,36 @@ fn tcp_icmp_frag_needed_clamps_pmtu_and_ignores_forged_quotes() {
         }
     }
     assert_eq!(got2, chunk2);
+
+    // 3. Old-style RFC 1191 §3 / §5 PTB with Next-Hop MTU == 0 falls back to 576 (MSS 536).
+    for _ in 0..4 {
+        now_ns += 200_000;
+        step_pair(&net, &mut client_stack, &mut server_stack, now_ns);
+    }
+    let chunk3 = vec![0x99u8; 2048];
+    assert_eq!(
+        poll_stream_write(&mut c_stream, &chunk3).unwrap(),
+        Some(2048)
+    );
+    now_ns += 50_000;
+    client_stack.poll_once(now_ns);
+    let (_, in_flight_una3) = client_stack.tcp_mss_and_una(client_tuple).unwrap();
+    router_dev.tx_burst(&mut vec![build_icmp_ptb(in_flight_una3, 0)]);
+    now_ns += 200_000;
+    net.advance(now_ns);
+    client_stack.poll_once(now_ns);
+    assert_eq!(client_stack.tcp_mss_and_una(client_tuple).unwrap().0, 536);
+
+    let mut got3 = Vec::new();
+    for _ in 0..80 {
+        now_ns += 200_000;
+        step_pair(&net, &mut client_stack, &mut server_stack, now_ns);
+        let _ = poll_stream_read(&mut s_stream, &mut got3).unwrap();
+        if got3.len() == chunk3.len() {
+            break;
+        }
+    }
+    assert_eq!(got3, chunk3);
 }
 
 #[test]

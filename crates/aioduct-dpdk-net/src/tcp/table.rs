@@ -831,9 +831,23 @@ impl TcpTable {
 
     /// Apply a validated RFC 1191 ICMP Fragmentation Needed quote to a matching TCP connection.
     pub(crate) fn on_icmp_frag_needed(&mut self, quoted_ip: &[u8], next_hop_mtu: u16) {
-        if next_hop_mtu < 576 || quoted_ip.len() < IPV4_MIN_HDR_LEN + 8 {
+        if quoted_ip.len() < IPV4_MIN_HDR_LEN + 8 {
             return;
         }
+        //= references/rfc/rfc1191.txt#section-3
+        //# Hosts MUST be able to deal with Datagram Too Big messages that do not
+        //# include the next-hop MTU, since it is not feasible to upgrade all the
+        //# routers in the Internet in any finite time.  A Datagram Too Big
+        //# message from an unmodified router can be recognized by the presence
+        //# of a zero in the (newly-defined) Next-Hop MTU field.
+        let effective_mtu = if next_hop_mtu == 0 {
+            // RFC 1191 §5: fall back to the conservative 576-octet PMTU (MSS 536).
+            576
+        } else if next_hop_mtu < 576 {
+            return;
+        } else {
+            next_hop_mtu
+        };
         if (quoted_ip[0] >> 4) != 4 {
             return;
         }
@@ -866,7 +880,7 @@ impl TcpTable {
         if let Some(tcb) = self.conns.get_mut(&tuple) {
             // RFC 5961 / RFC 1191 validation: quoted sequence number must lie inside `[SND.UNA, SND.NXT)`.
             if quoted_seq.ge(tcb.rtx.snd_una) && quoted_seq.lt(tcb.rtx.snd_nxt) {
-                tcb.apply_pmtu(next_hop_mtu);
+                tcb.apply_pmtu(effective_mtu);
             }
         }
     }
