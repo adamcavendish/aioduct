@@ -95,6 +95,8 @@ All methods return `Result<RequestBuilder<'_, R, C, O, M>>` — the URL is parse
 | `system_proxy()`        | —           | Read proxy from HTTP_PROXY/HTTPS_PROXY/NO_PROXY env vars |
 | `proxy_settings(ProxySettings)` | None | Fine-grained HTTP/HTTPS proxy with bypass rules |
 | `http2(Http2Config)`    | None   | Configure HTTP/2 parameters (window sizes, keepalive, frame size) |
+| `adaptive_h2c(bool)` | false | [Probe for HTTP/2](request_dispatch.md#adaptive-cleartext-http2) on ordinary cleartext TCP requests, with HTTP/1.1 fallback |
+| `h2c_probe_ttl(Duration)` | 5 min | Cache adaptive h2c results for requests and forwards; does not enable probing |
 | `auto_tune(AutoTuneConfig)` | Off | Use HTTP/1.1 for known request bodies at or above the configured threshold |
 | `automatic_content_digest(bool)` | false | Insert SHA-256 `Content-Digest` for buffered native request bodies before automatic signing |
 | `message_signature(config, signer)` | None | Sync automatic RFC 9421 request signing for finalized native requests |
@@ -107,8 +109,9 @@ All methods return `Result<RequestBuilder<'_, R, C, O, M>>` — the URL is parse
 `auto_tune(AutoTuneConfig)` is opt-in and deterministic. A request with an
 exact body size at or above `large_body_threshold` (16 MiB by default) uses
 HTTP/1.1. Unknown-length
-streaming bodies and smaller bodies retain the normal `Auto` protocol choice;
-explicit request protocol settings take precedence. The policy does not buffer,
+streaming bodies and smaller bodies retain automatic protocol selection,
+including adaptive h2c when enabled. Explicit versions and required h2c
+take precedence over auto-tuning. The policy does not buffer,
 split, retry, or duplicate request bodies. CONNECT and Upgrade requests bypass
 this rule. It applies to native request execution; `forward()` and the
 WASI guest transport retain their existing protocol behavior. The endpoint must
@@ -148,7 +151,7 @@ Neither requires setting a physical cap. See [HTTP/2 configuration](connection_p
 | Timeout | Phase covered | Phase not covered |
 |---------|---------------|-------------------|
 | `timeout(Duration)` | One request attempt until `send()` returns, including redirects, response headers, and body upload | Retry backoff, later retry attempts, and response body reads after `send()` returns |
-| `connect_timeout(Duration)` | Pool coordination, DNS, TCP or QUIC setup, every proxy hop, TLS, and HTTP/2 or HTTP/3 establishment on a pool miss | Pooled request dispatch, request upload, response headers after dispatch, and response body reads |
+| `connect_timeout(Duration)` | Pool coordination, DNS, TCP or QUIC setup, every proxy hop, TLS, protocol setup, and adaptive h2c SETTINGS confirmation even on a pool hit | Sending on a confirmed connection, request upload, response headers after dispatch, and response body reads |
 | `pool_connection_wait_timeout(Duration)` | Time queued for a negotiation, exchange, sender or dial slot, including assigned but unclaimed resources | DNS and establishment after claiming a dial |
 | `read_timeout(Duration)` | Gaps between response body chunks | Waiting for response headers and request upload |
 | `write_timeout(Duration)` | Gaps while uploading request body chunks | Waiting for response headers and response body reads |
@@ -250,6 +253,11 @@ let rb = client.get("http://example.com/search").unwrap()
 ```
 
 ### Other Options
+
+`RequestBuilder::adaptive_h2c(bool)` overrides the client default for the
+whole request, including cross-origin redirects and retries. `true` allows
+cleartext HTTP/2 probing; `false` disables it without pinning HTTPS to HTTP/1.1.
+See [adaptive cleartext HTTP/2](request_dispatch.md#adaptive-cleartext-http2).
 
 ```rust,no_run
 # use aioduct::TokioClient;

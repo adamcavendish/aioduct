@@ -517,6 +517,11 @@ impl FakeHandle {
         self.ctx.run_until_stalled();
     }
 
+    /// Poll all currently ready spawned tasks on the active fake runtime context.
+    pub(crate) fn run_current_until_stalled() {
+        current_context("FakeHandle::run_current_until_stalled").run_until_stalled();
+    }
+
     /// Advance virtual time by `duration` and drive all woken spawned tasks
     /// until stalled.
     pub(crate) fn advance_and_drive(&self, duration: Duration) -> Instant {

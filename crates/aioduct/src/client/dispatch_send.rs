@@ -180,7 +180,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
             auto_h1_owner: auto_h1_owner.as_ref(),
             observer: attempt_observer,
         };
-        let pooled_connection = if balanced {
+        let mut pooled_connection = if balanced {
             None
         } else {
             observe_pool_lookup_start(can_use_pooled_connection, attempt_observer);
@@ -321,36 +321,6 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                 }
             };
 
-        let mut pooled_connection = if !balanced && pooled_connection.is_none() {
-            #[cfg(all(feature = "http3", feature = "rustls"))]
-            let resolved = if h3_dispatch_selected {
-                &mut alias_h3_resolution
-            } else {
-                &mut pre_resolved_addrs
-            };
-            #[cfg(not(all(feature = "http3", feature = "rustls")))]
-            let resolved = &mut pre_resolved_addrs;
-            match admit(
-                &pool_key,
-                alternate,
-                can_use_pooled_connection,
-                wait_h1 || wait_h3 || pool_key.allows_tcp_h2(),
-                resolved,
-                &mut connection_deadline,
-            )
-            .await?
-            {
-                Some(TcpAdmission::Reuse(conn)) => Some(conn),
-                Some(TcpAdmission::Dial(dials, active)) => {
-                    admitted_dial = Some((dials, *active));
-                    None
-                }
-                None => None,
-            }
-        } else {
-            pooled_connection
-        };
-
         let mut fresh_after_pooled_recovery = false;
         // Keep discovery active until the sender has been published or consumed.
         let mut _activity;
@@ -471,7 +441,31 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                     BalancedConnection::Reuse(conn) => conn,
                 }
             } else {
-                break None;
+                #[cfg(all(feature = "http3", feature = "rustls"))]
+                let resolved = if h3_dispatch_selected {
+                    &mut alias_h3_resolution
+                } else {
+                    &mut pre_resolved_addrs
+                };
+                #[cfg(not(all(feature = "http3", feature = "rustls")))]
+                let resolved = &mut pre_resolved_addrs;
+                match admit(
+                    &pool_key,
+                    alternate,
+                    reuse,
+                    wait_h1 || wait_h3 || pool_key.allows_tcp_h2(),
+                    resolved,
+                    &mut connection_deadline,
+                )
+                .await?
+                {
+                    Some(TcpAdmission::Reuse(conn)) => conn,
+                    Some(TcpAdmission::Dial(dials, active)) => {
+                        admitted_dial = Some((dials, *active));
+                        break None;
+                    }
+                    None => break None,
+                }
             };
 
             #[cfg(all(feature = "http3", feature = "rustls"))]
@@ -489,6 +483,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                         host: authority.host(),
                         replay_body,
                         timeouts,
+                        connection_deadline: &mut connection_deadline,
                         write_timeout,
                         first_byte_timeout,
                         sign_stale_retries,
@@ -506,6 +501,10 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                 .await?
             {
                 PooledDispatchStep::Outcome(outcome) => return Ok(outcome),
+                PooledDispatchStep::Reacquire(key, unsent) => {
+                    (pool_key, request) = (key, unsent);
+                    continue;
+                }
                 PooledDispatchStep::ContinueFresh {
                     pool_key: next_pool_key,
                     request: next_request,
@@ -533,12 +532,10 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
             if !balanced {
                 break None;
             }
-            connection_deadline = timeouts.start_connection_for(recovery);
         };
 
         if !balanced && fresh_after_pooled_recovery {
             recovery.check()?;
-            connection_deadline = timeouts.start_connection_for(recovery);
             // Recovery can select a different route for this request.
             #[cfg(all(feature = "http3", feature = "rustls"))]
             {
@@ -768,7 +765,10 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                             .await,
                         ));
                     }
-                    Err(PooledSendOutcome::Recovered { error, request }) => (error, Some(request)),
+                    Err(
+                        PooledSendOutcome::PreSubmitRejected { error, request }
+                        | PooledSendOutcome::Recovered { error, request },
+                    ) => (error, Some(request)),
                     Err(PooledSendOutcome::Failed(error)) => (error, None),
                 };
                 let evidence = replay_evidence(&error);
@@ -854,6 +854,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                         host: authority.host(),
                         replay_body,
                         timeouts,
+                        connection_deadline: &mut connection_deadline,
                         write_timeout,
                         first_byte_timeout,
                         sign_stale_retries,
@@ -871,6 +872,10 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                 .await?
             {
                 PooledDispatchStep::Outcome(outcome) => return Ok(outcome),
+                PooledDispatchStep::Reacquire(next_pool_key, next_request) => {
+                    pool_key = next_pool_key;
+                    request = next_request;
+                }
                 PooledDispatchStep::ContinueFresh {
                     pool_key: next_pool_key,
                     request: next_request,
@@ -880,7 +885,6 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                     pool_key = next_pool_key;
                     request = next_request;
                     recovery = next_recovery;
-                    connection_deadline = timeouts.start_connection_for(recovery);
                 }
             }
         }
@@ -924,10 +928,8 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                     #[cfg(any(feature = "tokio", feature = "smol"))]
                     {
                         use crate::runtime::transport::{UnixTransport, connect_unix};
-                        let force_h2c = matches!(
-                            effective_protocol,
-                            ProtocolHint::Http2 | ProtocolHint::H2c | ProtocolHint::AdaptiveH2c
-                        );
+                        let force_h2c =
+                            matches!(effective_protocol, ProtocolHint::Http2 | ProtocolHint::H2c);
                         let io = connect_unix::<R>(ticket, unix_path.clone()).await?;
                         let mut conn = match io {
                             #[cfg(feature = "tokio")]

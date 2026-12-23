@@ -46,6 +46,15 @@ serve an explicit H2 request. An explicit HTTP/1.x request, including
 `upgrade()`, can use an idle HTTP/1.1 sender on the automatic route. Its
 own dial requires HTTP/1.1 and returns the sender to that same route.
 
+An adaptive h2c request waits for a complete, valid server SETTINGS preface
+even when it reuses a connection opened with `h2c_prior_knowledge()`. The
+prior-knowledge request itself does not wait. The adaptive request holds its
+exchange until confirmation, not just for the 200 ms used by a fresh probe.
+Cancelling it or reaching its connection deadline releases only its exchange.
+A malformed preface ends the connection. An unsent request returns to normal
+admission with its original deadline; a replacement dial still needs physical
+capacity. An unconfirmed sender cannot consume the adaptive upload.
+
 After an `adaptive_h2c()` probe falls back to HTTP/1.1, the pool stores
 the connection under `Auto` on the same route. A queued adaptive request
 can take it directly when it becomes ready, and later adaptive requests

@@ -9,6 +9,64 @@ These guarantees apply to the native Tokio, smol, and compio clients. Blocking
 clients inherit them from the wrapped native client. The WASI host controls pooling,
 proxy routing, and protocol retries for `wasi-p2` guest requests.
 
+## Adaptive cleartext HTTP/2
+
+Ordinary `http://` requests default to HTTP/1.1. On native async and blocking
+clients, `adaptive_h2c(true)` allows probing and `adaptive_h2c(false)` disables
+it. A request setting overrides the client default. The effective preference
+applies to every eligible hop, including cross-origin redirects and retries.
+
+Use this option when you know from deployment configuration or another
+out-of-band source that the targets support cleartext HTTP/2 (RFC 9113
+§§3 and 3.3). This is prior knowledge with fallback, not in-band protocol
+discovery. If redirect destinations are not covered by that knowledge,
+restrict redirects or leave probing disabled.
+
+```rust,no_run
+# async fn example() -> Result<(), aioduct::AioductError> {
+let client = aioduct::TokioClient::builder().adaptive_h2c(true).build()?;
+let response = client.get("http://backend:8080/data")?.send().await?;
+let legacy = client.get("http://legacy:8080/data")?
+    .adaptive_h2c(false)
+    .send().await?;
+# Ok(())
+# }
+```
+
+Without a cached result for the TCP endpoint, the client sends the HTTP/2
+preface and waits for peer SETTINGS **before submitting the request**. On a fresh
+probe the client must read the complete frame before the 200 ms deadline.
+The time of the final byte counts, even if the request resumes later. A
+probe also times out if the first result is a rejection or closure observed
+at or after the deadline. A timely preface alone is not enough: if the
+probe fails or the HTTP/2 driver has already stopped when the client checks
+the result, it redials for HTTP/1.1 within the same connection deadline.
+This can cost an extra connection, but does not replay the request body.
+It is neither TLS ALPN nor the deprecated `Upgrade: h2c` handshake. The
+[probe cache](connection_pool.md) is scoped to the route and endpoint;
+`h2c_probe_ttl` controls retention, not whether to probe.
+
+Reusing a prior-knowledge connection is not a new probe. The request keeps
+its exchange while waiting for the complete server preface, even beyond
+200 ms. Set `connect_timeout` or `timeout` to bound this wait. If the connection
+closes or the preface is invalid, the unsent request can acquire another
+connection without restarting the deadline or spending a retry.
+
+For example, if `http://a.example` falls back to HTTP/1.1 and redirects to
+`http://b.example`, probing stays enabled for B. A's fallback does not tell
+the client which protocol B supports. A retry at B can use B's own cached
+result. With probing disabled, neither origin is probed.
+
+- Each hop uses its effective URI after redirects and HSTS. HTTPS keeps
+  normal ALPN and HTTP/3 selection, even with `adaptive_h2c(false)`.
+- An explicit `version(...)` or `h2c_prior_knowledge()` wins regardless of
+  setter order. Prior knowledge requires HTTP/2 without adaptive fallback.
+- CONNECT, Upgrade and requests selected for HTTP/1.1 by `auto_tune` do not
+  probe. A selected adaptive probe over a Unix socket returns `Unsupported`
+  before dialing, including when forwarding a built request.
+- The client default does not affect `forward()`. Use the separate
+  [forwarding option](request_forwarding.md#adaptive-h2c) for an upstream.
+
 ## Replay Safety
 
 Body replayability and request replay eligibility are different properties:
@@ -195,14 +253,14 @@ redirect, client-error, and server-error responses fail. CONNECT parsing is
 bounded and leaves bytes following the response header section available to
 the tunneled protocol.
 
-One absolute connection-acquisition deadline begins on a pool miss before
-connection coordination. It covers:
+One absolute connection-acquisition deadline covers:
 
 - waiting for another connection attempt and reserving pool capacity;
 - DNS resolution and TCP connection;
 - TLS to every HTTPS proxy;
 - CONNECT or SOCKS negotiation for every hop;
-- TLS to the origin inside the completed tunnel.
+- TLS to the origin inside the completed tunnel;
+- adaptive h2c SETTINGS confirmation, including on a reused tunnel.
 
 A transparent fallback from a stale pooled connection starts a new acquisition
 deadline when fresh acquisition begins. Request upload and response body

@@ -6,10 +6,11 @@ use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io;
 use std::marker::PhantomData;
+use std::mem;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use bytes::{Buf, Bytes};
 use futures_channel::oneshot;
@@ -21,7 +22,7 @@ use crate::h2_proto::client::{
     ClientConnection, ClientEvent, ConnectionFault, OpenStreamRejection, PrefaceState,
 };
 use crate::h2_proto::frame::Reason;
-use crate::h2_proto::settings::LocalSettings;
+use crate::h2_proto::settings::{LocalSettings, PeerConnectProtocolState};
 use crate::pool::connection::ConnectionMetrics;
 use crate::runtime::RuntimeCompletion;
 use crate::runtime::time::SleepUntil;
@@ -29,11 +30,11 @@ use crate::runtime::time::SleepUntil;
 use super::body::H2RecvBody;
 use super::error::{
     H2ReplayEvidence, IntoH2BodyError, connection_closed_error, isolate_upload_error,
-    map_connection_fault, map_io_error, map_stream_fault,
+    map_connection_fault, map_io_error, map_stream_fault, remote_goaway_error,
 };
 use super::state::{
-    ControlCommand, H2Control, H2OpenedResponse, H2SubmitQueue, RemoteGoAwayInfo, StreamChannel,
-    StreamSubmitFailure, SubmittedRequest,
+    ControlCommand, DriverExit, H2Control, H2OpenedResponse, H2SubmitQueue, RemoteGoAwayInfo,
+    StreamChannel, StreamSubmitFailure, SubmittedRequest,
 };
 use super::upgrade::H2UpgradeIo;
 
@@ -122,12 +123,15 @@ where
     submit_queue: Arc<H2SubmitQueue<B>>,
     pending_open: VecDeque<SubmittedRequest<B>>,
     streams: HashMap<u32, ActiveStream<B>>,
-    metrics: Option<Arc<ConnectionMetrics>>,
     read_buf: Box<[u8; 16_384]>,
     cmd_scratch: Vec<ControlCommand>,
     upload_ids_scratch: Vec<u32>,
     keep_alive_sleep: Option<(Instant, C::Sleep)>,
-    transport_error: Option<AioductError>,
+    pending_preface_valid: Option<Instant>,
+    pending_invalid_connect_protocol: bool,
+    transport_error: Option<(AioductError, Instant)>,
+    eof_at: Option<Instant>,
+    last_proto_at: Option<Instant>,
     protocol_terminal: Option<Option<ConnectionFault>>,
     write_failed: bool,
     needs_flush: bool,
@@ -169,12 +173,15 @@ where
             submit_queue,
             pending_open: VecDeque::new(),
             streams: HashMap::new(),
-            metrics: None,
             read_buf: Box::new([0u8; 16_384]),
             cmd_scratch: Vec::with_capacity(16),
             upload_ids_scratch: Vec::with_capacity(8),
             keep_alive_sleep: None,
+            pending_preface_valid: None,
+            pending_invalid_connect_protocol: false,
             transport_error: None,
+            eof_at: None,
+            last_proto_at: None,
             protocol_terminal: None,
             write_failed: false,
             needs_flush: false,
@@ -184,9 +191,17 @@ where
         }
     }
 
+    fn transport_error(&self) -> Option<&AioductError> {
+        self.transport_error.as_ref().map(|(err, _)| err)
+    }
+
+    fn transport_error_at(&self) -> Option<Instant> {
+        self.transport_error.as_ref().map(|(_, at)| *at)
+    }
+
     /// Attach connection lifecycle metrics before spawning the driver task.
     pub(crate) fn set_metrics(&mut self, metrics: Arc<ConnectionMetrics>) {
-        self.metrics = Some(metrics);
+        self.control.attach_metrics(metrics);
     }
 
     /// Write the initial client HTTP/2 preface and `SETTINGS` frame onto the
@@ -217,89 +232,13 @@ where
             }
             if self.write_failed {
                 let err = self
-                    .transport_error
-                    .clone()
+                    .transport_error()
+                    .cloned()
                     .unwrap_or_else(connection_closed_error);
-                self.finish_driver(false);
+                self.finish_driver(DriverExit::Cancelled);
                 return Poll::Ready(Err(err));
             }
             Poll::Ready(Ok(()))
-        })
-        .await
-    }
-
-    /// Poll the driver locally until the remote peer's mandatory RFC 9113 §3.4
-    /// initial `SETTINGS` preface is validated, fails, or `timeout` elapses.
-    pub(crate) async fn accept_preface_within(
-        &mut self,
-        timeout: Duration,
-    ) -> Result<Instant, AioductError> {
-        let deadline = C::now().checked_add(timeout);
-        let mut sleep = deadline.map(C::sleep_until);
-        std::future::poll_fn(|cx| {
-            match self.proto.preface_state() {
-                PrefaceState::Valid { observed_at } => return Poll::Ready(Ok(observed_at)),
-                PrefaceState::Invalid {
-                    reason, message, ..
-                } => {
-                    return Poll::Ready(Err(AioductError::HttpProtocol(
-                        HttpProtocolError::Http2Protocol {
-                            reason_code: Some(reason.code()),
-                            message: message.to_owned(),
-                        },
-                    )));
-                }
-                PrefaceState::Pending => {}
-            }
-
-            if Pin::new(&mut *self).poll(cx).is_ready() {
-                return Poll::Ready(match self.proto.preface_state() {
-                    PrefaceState::Valid { observed_at } => Ok(observed_at),
-                    PrefaceState::Invalid {
-                        reason, message, ..
-                    } => Err(AioductError::HttpProtocol(
-                        HttpProtocolError::Http2Protocol {
-                            reason_code: Some(reason.code()),
-                            message: message.to_owned(),
-                        },
-                    )),
-                    PrefaceState::Pending => {
-                        Err(self.control.terminal_error().unwrap_or_else(|| {
-                            AioductError::HttpProtocol(HttpProtocolError::ConnectionClosed {
-                                message: "HTTP/2 connection ended before peer SETTINGS".to_owned(),
-                            })
-                        }))
-                    }
-                });
-            }
-
-            match self.proto.preface_state() {
-                PrefaceState::Valid { observed_at } => return Poll::Ready(Ok(observed_at)),
-                PrefaceState::Invalid {
-                    reason, message, ..
-                } => {
-                    return Poll::Ready(Err(AioductError::HttpProtocol(
-                        HttpProtocolError::Http2Protocol {
-                            reason_code: Some(reason.code()),
-                            message: message.to_owned(),
-                        },
-                    )));
-                }
-                PrefaceState::Pending => {}
-            }
-
-            if let Some(sleep_fut) = sleep.as_mut()
-                && Pin::new(sleep_fut).poll(cx).is_ready()
-            {
-                return Poll::Ready(Err(AioductError::HttpProtocol(
-                    HttpProtocolError::Http2Protocol {
-                        reason_code: Some(HttpProtocolError::H2_PROTOCOL_ERROR),
-                        message: "HTTP/2 peer did not send a SETTINGS preface".to_owned(),
-                    },
-                )));
-            }
-
-            Poll::Pending
         })
         .await
     }
@@ -308,19 +247,11 @@ where
         error: AioductError,
         request: http::Request<B>,
         recover_on_pre_submit: bool,
-        pre_submit: bool,
     ) -> StreamSubmitFailure<B> {
         if recover_on_pre_submit {
-            if pre_submit {
-                StreamSubmitFailure::PreSubmitRejected {
-                    error,
-                    request: Box::new(request),
-                }
-            } else {
-                StreamSubmitFailure::Recovered {
-                    error,
-                    request: Box::new(request),
-                }
+            StreamSubmitFailure::Recovered {
+                error,
+                request: Box::new(request),
             }
         } else if error
             .http_protocol()
@@ -332,7 +263,7 @@ where
         }
     }
 
-    fn reject_unsent_requests(&mut self, error: &AioductError, pre_submit: bool) {
+    fn reject_unsent_requests(&mut self, error: &AioductError) {
         let queued = self.submit_queue.close_and_drain(error.clone());
         let pending: Vec<_> = self.pending_open.drain(..).collect();
         for submitted in pending.into_iter().chain(queued) {
@@ -340,7 +271,6 @@ where
                 error.clone(),
                 submitted.request,
                 submitted.recover_on_pre_submit,
-                pre_submit,
             );
             let _ = submitted.responder.send(Err(failure));
         }
@@ -354,7 +284,7 @@ where
             return false;
         }
         let now = C::now();
-        let mut commands = std::mem::take(&mut self.cmd_scratch);
+        let mut commands = mem::take(&mut self.cmd_scratch);
         for cmd in commands.drain(..) {
             match cmd {
                 ControlCommand::ReleaseRecvCapacity { stream_id, bytes } => {
@@ -391,7 +321,7 @@ where
                 ControlCommand::GracefulShutdown => {
                     self.proto.begin_graceful_shutdown();
                     let err = connection_closed_error();
-                    self.reject_unsent_requests(&err, true);
+                    self.reject_unsent_requests(&err);
                 }
             }
         }
@@ -453,8 +383,9 @@ where
                     }
                     if !self.proto.is_accepting_streams() {
                         let err = connection_closed_error();
-                        self.control.mark_transport_closing(Some(err.clone()));
-                        self.reject_unsent_requests(&err, true);
+                        self.control
+                            .mark_transport_closing(Some(err.clone()), C::now());
+                        self.reject_unsent_requests(&err);
                     }
                     progressed = true;
                 }
@@ -470,15 +401,11 @@ where
                 }
                 Err(OpenStreamRejection::AdmissionClosed) => {
                     let (parts, ()) = head.into_parts();
-                    let err = self
-                        .control
-                        .terminal_error()
-                        .unwrap_or_else(connection_closed_error);
+                    let err = self.control.rejection_error();
                     let failure = Self::make_submit_failure(
                         err,
                         http::Request::from_parts(parts, body),
                         recover_on_pre_submit,
-                        true,
                     );
                     let _ = responder.send(Err(failure));
                     progressed = true;
@@ -529,7 +456,7 @@ where
             return false;
         }
         let mut progressed = false;
-        let mut stream_ids = std::mem::take(&mut self.upload_ids_scratch);
+        let mut stream_ids = mem::take(&mut self.upload_ids_scratch);
         stream_ids.clear();
         stream_ids.extend(
             self.streams
@@ -668,7 +595,9 @@ where
             && Pin::new(sleep).poll(cx).is_ready()
         {
             self.keep_alive_sleep = None;
-            self.proto.handle_timeout(C::now());
+            let now = C::now();
+            self.last_proto_at = Some(now);
+            self.proto.handle_timeout(now);
             return true;
         }
         false
@@ -719,15 +648,20 @@ where
         progressed
     }
 
-    fn on_write_error(&mut self, io_err: &io::Error) {
-        let _now = C::now();
+    fn record_io_error(&mut self, io_err: &io::Error) {
+        let observed_at = C::now();
         let err = map_io_error(io_err);
-        self.write_failed = true;
         if self.transport_error.is_none() {
-            self.transport_error = Some(err.clone());
+            self.transport_error = Some((err.clone(), observed_at));
         }
-        self.control.mark_transport_closing(Some(err.clone()));
-        self.reject_unsent_requests(&err, true);
+        self.control
+            .mark_transport_closing(Some(err.clone()), observed_at);
+        self.reject_unsent_requests(&err);
+    }
+
+    fn on_write_error(&mut self, io_err: &io::Error) {
+        self.write_failed = true;
+        self.record_io_error(io_err);
     }
 
     fn poll_read_incoming(&mut self, cx: &mut Context<'_>) -> bool {
@@ -739,9 +673,13 @@ where
             Poll::Pending => false,
             Poll::Ready(Ok(())) => {
                 let now = C::now();
+                self.last_proto_at = Some(now);
                 let filled = read_buf.filled();
                 if filled.is_empty() {
                     self.read_ended = true;
+                    if self.eof_at.is_none() {
+                        self.eof_at = Some(now);
+                    }
                     self.proto.feed_eof(now);
                 } else {
                     self.proto.feed_bytes(filled, now);
@@ -749,14 +687,8 @@ where
                 true
             }
             Poll::Ready(Err(io_err)) => {
-                let _now = C::now();
-                let err = map_io_error(&io_err);
                 self.read_ended = true;
-                if self.transport_error.is_none() {
-                    self.transport_error = Some(err.clone());
-                }
-                self.control.mark_transport_closing(Some(err.clone()));
-                self.reject_unsent_requests(&err, true);
+                self.record_io_error(&io_err);
                 true
             }
         }
@@ -768,27 +700,35 @@ where
             progressed = true;
             match event {
                 ClientEvent::PrefaceConfirmed { observed_at } => {
-                    self.control
-                        .set_preface(PrefaceState::Valid { observed_at });
+                    // Defer publishing `PrefaceState::Valid` until immediately
+                    // readable frames and the post-read `SETTINGS ACK` write
+                    // attempt have been processed without fatal error.
+                    self.pending_preface_valid = Some(observed_at);
                 }
                 ClientEvent::ConnectProtocolChanged(state) => {
-                    self.control.set_connect_protocol(state);
+                    if state == PeerConnectProtocolState::Invalid {
+                        // Defer until `ConnectionTerminated` so `connect_protocol`,
+                        // `preface`, `terminal_error`, `terminal_error_at`, and
+                        // `admission` transition atomically under one lock.
+                        self.pending_invalid_connect_protocol = true;
+                    } else {
+                        self.control.set_connect_protocol(state);
+                    }
                 }
                 ClientEvent::RemoteGoAway {
                     last_stream_id,
                     error_code,
                 } => {
-                    self.control.mark_goaway(RemoteGoAwayInfo {
-                        last_stream_id,
-                        error_code,
-                    });
-                    let err = AioductError::HttpProtocol(HttpProtocolError::Http2GoAway {
-                        initiator: crate::Http2Initiator::Remote,
-                        reason_code: Some(error_code),
-                        last_stream_id: Some(last_stream_id),
-                        message: "remote peer sent GOAWAY".to_owned(),
-                    });
-                    self.reject_unsent_requests(&err, false);
+                    let observed_at = self.last_proto_at.unwrap_or_else(C::now);
+                    self.control.mark_goaway(
+                        RemoteGoAwayInfo {
+                            last_stream_id,
+                            error_code,
+                        },
+                        observed_at,
+                    );
+                    let err = remote_goaway_error(last_stream_id, error_code);
+                    self.reject_unsent_requests(&err);
                 }
                 ClientEvent::ResponseHeaders {
                     stream_id,
@@ -888,7 +828,7 @@ where
                         stream.upload = None;
                         let awaiting_body = stream.responder.is_none();
                         let (err, evidence) =
-                            map_stream_fault(&fault, self.transport_error.as_ref(), awaiting_body);
+                            map_stream_fault(&fault, self.transport_error(), awaiting_body);
                         if let Some(responder) = stream.responder.take() {
                             let failure = match evidence {
                                 H2ReplayEvidence::ProvenUnprocessed => {
@@ -914,38 +854,71 @@ where
                 ClientEvent::ConnectionTerminated { fault } => {
                     let mapped = fault.as_ref().map(map_connection_fault);
                     self.protocol_terminal = Some(fault);
-                    if let preface @ PrefaceState::Invalid { .. } = self.proto.preface_state() {
-                        self.control.set_preface(preface);
-                    }
+                    let mut observed_at = self
+                        .last_proto_at
+                        .or(self.eof_at)
+                        .or_else(|| self.transport_error_at())
+                        .unwrap_or_else(C::now);
+                    let invalid_preface = match self.proto.preface_state() {
+                        preface @ PrefaceState::Invalid {
+                            observed_at: inv_at,
+                            ..
+                        } => {
+                            observed_at = inv_at;
+                            Some(preface)
+                        }
+                        _ => None,
+                    };
+                    let connect_protocol = mem::take(&mut self.pending_invalid_connect_protocol)
+                        .then_some(PeerConnectProtocolState::Invalid);
                     let close_err = mapped
                         .clone()
-                        .or_else(|| self.transport_error.clone())
+                        .or_else(|| self.transport_error().cloned())
                         .unwrap_or_else(connection_closed_error);
-                    self.control
-                        .mark_transport_closing(mapped.or_else(|| self.transport_error.clone()));
-                    self.reject_unsent_requests(&close_err, false);
+                    self.control.terminate_admission(
+                        mapped,
+                        observed_at,
+                        invalid_preface,
+                        connect_protocol,
+                    );
+                    self.reject_unsent_requests(&close_err);
                 }
             }
         }
         progressed
     }
 
-    fn finish_driver(&mut self, observe_metrics: bool) {
+    fn maybe_publish_preface_valid(&mut self) {
+        if let Some(observed_at) = self.pending_preface_valid.take()
+            && !self.write_failed
+            && self.proto.is_accepting_streams()
+        {
+            self.control
+                .set_preface(PrefaceState::Valid { observed_at });
+        }
+    }
+
+    fn finish_driver(&mut self, exit: DriverExit) {
         if self.finished {
             return;
         }
         self.finished = true;
+        self.pending_preface_valid = None;
+        if mem::take(&mut self.pending_invalid_connect_protocol) {
+            self.control
+                .set_connect_protocol(PeerConnectProtocolState::Invalid);
+        }
 
         let terminal_error = self
             .protocol_terminal
             .as_ref()
             .and_then(|fault| fault.as_ref().map(map_connection_fault))
-            .or_else(|| self.transport_error.clone());
+            .or_else(|| self.transport_error().cloned());
 
         let close_err = terminal_error
             .clone()
             .unwrap_or_else(connection_closed_error);
-        self.reject_unsent_requests(&close_err, false);
+        self.reject_unsent_requests(&close_err);
 
         for (_, mut stream) in self.streams.drain() {
             stream.upload = None;
@@ -956,9 +929,18 @@ where
             }
         }
 
-        self.control.finish_driver(terminal_error.clone());
-        if observe_metrics && let Some(metrics) = self.metrics.take() {
-            metrics.observe_closed(terminal_error);
+        let observed_at = self
+            .transport_error_at()
+            .or(self.eof_at)
+            .or(self.last_proto_at)
+            .unwrap_or_else(C::now);
+        let (metrics, final_error) = self
+            .control
+            .finish_driver(terminal_error, observed_at, exit);
+        if exit == DriverExit::Natural
+            && let Some(metrics) = metrics
+        {
+            metrics.observe_closed(final_error);
         }
     }
 }
@@ -1033,13 +1015,13 @@ where
             if this.proto.is_terminated()
                 && (this.write_failed || (!this.proto.has_outgoing_bytes() && !this.needs_flush))
             {
-                this.finish_driver(true);
+                this.finish_driver(DriverExit::Natural);
                 return Poll::Ready(());
             }
 
             // 2. Socket read error (not clean EOF) -> fatal transport error.
             if this.read_ended && this.transport_error.is_some() {
-                this.finish_driver(true);
+                this.finish_driver(DriverExit::Natural);
                 return Poll::Ready(());
             }
 
@@ -1047,14 +1029,16 @@ where
             //    above so any peer GOAWAY buffered in the socket was processed.
             //    If nothing more was immediately readable, terminate now.
             if this.write_failed && !read_progressed {
-                this.finish_driver(true);
+                this.finish_driver(DriverExit::Natural);
                 return Poll::Ready(());
             }
 
             if !progressed {
+                this.maybe_publish_preface_valid();
                 return Poll::Pending;
             }
             if pass + 1 == MAX_DRIVER_PASSES {
+                this.maybe_publish_preface_valid();
                 cx.waker().wake_by_ref();
                 return Poll::Pending;
             }
@@ -1076,6 +1060,6 @@ where
         // Explicit cancellation / pool retirement drops the driver without
         // synthesizing a fake natural `Closed` metric event, while still
         // waking any waiting streams or callers so nothing can hang.
-        self.finish_driver(false);
+        self.finish_driver(DriverExit::Cancelled);
     }
 }

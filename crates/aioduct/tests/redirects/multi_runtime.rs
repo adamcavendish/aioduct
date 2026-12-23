@@ -565,10 +565,20 @@ macro_rules! redirect_contract {
     ($name:ident, $runtime:ident, $client:ident) => {
         mod $name {
             mod core {
-                use aioduct::RuntimeCompletion as _;
-                use http::{Method, StatusCode};
+                use std::pin::pin;
+                use std::time::Duration;
 
-                use super::super::super::{HopRecorder, one_shot_body};
+                use aioduct::runtime::$runtime;
+                use aioduct::{$client, AioductError, RetryConfig, RuntimeCompletion as _};
+                use aioduct_test_server::h1::H1Server;
+                use aioduct_test_server::h2::preface::delayed_settings_peer;
+                use bytes::Bytes;
+                use futures_util::future::join;
+                use futures_util::{StreamExt, poll, stream::FuturesUnordered};
+                use http::{Method, Response, StatusCode};
+                use http_body_util::Full;
+
+                use super::super::super::{HopRecorder, one_shot_body, redirect};
 
                 aioduct_test_support::native_client_cases!(
                     $runtime,
@@ -584,6 +594,102 @@ macro_rules! redirect_contract {
                     bodyless_delete_301_302_307_308_preserves_method,
                     put_303_changes_to_get_and_strips_content_headers,
                 );
+
+                #[test]
+                fn adaptive_h2c_preference_survives_cross_origin_redirect_and_retry() {
+                    let cached = Duration::from_secs(300);
+                    for (default, preference, ttl, expected_connections) in [
+                        (false, None, cached, (1, 2)),
+                        (true, None, cached, (2, 3)),
+                        (true, Some(false), cached, (1, 2)),
+                        (false, Some(true), cached, (2, 3)),
+                        // Without cached results the retry must probe B again.
+                        (false, Some(true), Duration::ZERO, (2, 4)),
+                    ] {
+                        let target = H1Server::spawn(|_| async {
+                            Ok(Response::builder()
+                                .status(StatusCode::SERVICE_UNAVAILABLE)
+                                .body(Full::new(Bytes::new()))
+                                .unwrap())
+                        });
+                        let origin = redirect(StatusCode::FOUND, format!("http://{}/", target.addr));
+                        $runtime::block_on(async {
+                            let client = $client::builder()
+                                .adaptive_h2c(default)
+                                .h2c_probe_ttl(ttl)
+                                .no_connection_reuse()
+                                .timeout(Duration::from_secs(5))
+                                .build()
+                                .unwrap();
+                            let mut request = client.get(&format!("http://{}/", origin.addr)).unwrap();
+                            if let Some(enabled) = preference {
+                                request = request.adaptive_h2c(enabled);
+                            }
+                            let retry = RetryConfig::default()
+                                .max_retries(1)
+                                .initial_backoff(Duration::ZERO);
+                            let response = request.retry(retry).send().await.unwrap();
+                            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                        })
+                        .unwrap();
+                        // One request to A, then two to B. Each rejected probe costs one dial.
+                        assert_eq!((origin.counter.requests(), target.counter.requests()), (1, 2));
+                        assert_eq!(
+                            (origin.counter.connections(), target.counter.connections()),
+                            expected_connections,
+                            "default={default}, override={preference:?}, ttl={ttl:?}",
+                        );
+                    }
+                }
+
+                #[test]
+                fn adaptive_h2c_redirect_waits_for_settings_on_a_prior_knowledge_sender() {
+                    let (addr, gate, peer) = delayed_settings_peer(Some(b"once"));
+                    let url = format!("http://{addr}/");
+                    let origin = redirect(StatusCode::TEMPORARY_REDIRECT, url.clone());
+                    $runtime::block_on(async {
+                        let client = $client::builder()
+                            .pool_max_connections_per_key(1)
+                            .pool_max_in_flight_requests_per_connection(2)
+                            .connect_timeout(Duration::from_secs(2))
+                            .timeout(Duration::from_secs(3))
+                            .build()
+                            .unwrap();
+                        let prior = client.get(&url).unwrap().h2c_prior_knowledge().send();
+                        let posts = async {
+                            gate.ready.await.unwrap();
+                            let result = client.post(&format!("http://{}/", origin.addr)).unwrap()
+                                .connect_timeout(Duration::from_millis(150))
+                                .adaptive_h2c(true).body("redirected").send().await;
+                            assert_eq!(client.pool_stats().checkout_hits, 1);
+                            let error = result.unwrap_err();
+                            assert!(matches!(error.inner(), Some(AioductError::ConnectTimeout)), "{error:?}");
+
+                            // Fill the second slot, queue a one-shot POST and then
+                            // cancel the holder. Neither waiter may open stream 3
+                            // until the last SETTINGS byte arrives.
+                            let post = || client.post(&url).unwrap().adaptive_h2c(true);
+                            // Poll the queued future again only when its own waker fires.
+                            let mut queued = FuturesUnordered::new();
+                            {
+                                let mut holder = pin!(post().body("cancelled").send());
+                                assert!(poll!(&mut holder).is_pending());
+                                assert_eq!(client.pool_stats().checkout_hits, 2);
+                                queued.push(post().body_stream(one_shot_body(b"once")).send());
+                                assert!(poll!(queued.next()).is_pending());
+                                assert_eq!(client.pool_stats().waiters, 1);
+                            }
+                            gate.release.send(()).unwrap();
+                            assert_eq!(queued.next().await.unwrap().unwrap().status(), StatusCode::OK);
+                            assert_eq!(client.pool_stats().checkout_hits, 3);
+                            assert_eq!(client.pool_stats().waiters, 0);
+                        };
+                        let (response, ()) = join(prior, posts).await;
+                        assert_eq!(response.unwrap().status(), StatusCode::OK);
+                    }).unwrap();
+                    peer.join().unwrap();
+                    assert_eq!(origin.counter.requests(), 1);
+                }
 
                 #[test]
                 fn redirect_limit() {

@@ -188,6 +188,11 @@ impl<B> PooledConnection<B> {
         self.member.map(Into::into)
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_test_member(&mut self, address: SocketAddr, generation: u64) {
+        self.member = Some(super::PoolMember::for_test(address, generation));
+    }
+
     pub(crate) fn is_coalesced_for(&self, target: &super::PoolKey) -> bool {
         self.key
             .as_ref()
@@ -222,6 +227,10 @@ impl<B> PooledConnection<B> {
                 group.close();
             }
         }
+    }
+
+    pub(super) fn is_multiplex_retired(&self) -> bool {
+        self.multiplex_retired.load(Ordering::Acquire)
     }
 
     /// Withdraw the failed transport from its owner's indexes. Claimed exchanges

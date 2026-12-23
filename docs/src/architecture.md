@@ -48,8 +48,8 @@ client.get("http://example.com/path")?
       -> resolve one immutable ProxyDispatchRoute
       -> select the exact/negotiable protocol and full pool key
       -> check out a matching H1, H2, or H3 transport
-      -> on a pool miss, run one connection-acquisition deadline across
-         coordination, DNS, TCP/QUIC, proxy negotiation, TLS, and handshake
+      -> use one acquisition deadline for pool coordination, DNS, TCP/QUIC,
+         proxy negotiation, TLS, and protocol setup (including pooled h2c confirmation)
       -> send the request with evidence-gated stale-connection recovery
       -> supervise upload completion and return response headers
     -> apply redirects, cookies, cache policy,

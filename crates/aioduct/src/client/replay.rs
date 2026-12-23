@@ -684,10 +684,21 @@ mod tests {
                 _,
                 crate::pool::H2Body<BoxBodySend>,
             >(TokioIo::new(io), None);
-            driver
-                .accept_preface_within(std::time::Duration::from_secs(1))
-                .await
-                .unwrap();
+            let control = std::sync::Arc::clone(sender.control());
+            // Drive the handshake inline until peer SETTINGS arrives, then
+            // stop polling `driver` so `send` stays queued until `drop(driver)`.
+            let mut wait_preface = std::pin::pin!(
+                control.wait_preface_within::<TokioRuntime>(std::time::Duration::from_secs(1))
+            );
+            std::future::poll_fn(|cx| {
+                if let std::task::Poll::Ready(res) = wait_preface.as_mut().poll(cx) {
+                    return std::task::Poll::Ready(res);
+                }
+                let _ = std::pin::Pin::new(&mut driver).poll(cx);
+                wait_preface.as_mut().poll(cx)
+            })
+            .await
+            .unwrap();
             let mut pooled = crate::pool::PooledConnection::new_h2(sender);
             let budget = crate::RetryBudget::new(1, 0);
             assert!(budget.try_withdraw());

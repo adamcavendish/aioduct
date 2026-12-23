@@ -10,9 +10,12 @@
 #![forbid(unsafe_code)]
 
 use std::collections::VecDeque;
+use std::future::{Future, poll_fn};
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU32;
 use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use event_listener::Event;
@@ -24,10 +27,39 @@ use crate::error::AioductError;
 use crate::h2_proto::client::PrefaceState;
 use crate::h2_proto::frame::Reason;
 use crate::h2_proto::settings::PeerConnectProtocolState;
+use crate::pool::connection::ConnectionMetrics;
+use crate::runtime::RuntimeCompletion;
+use crate::runtime::time::DeadlineSleep;
 
 use super::body::H2RecvBody;
-use super::error::connection_closed_error;
+use super::error::{
+    connection_closed_error, preface_timeout_error, protocol_error, remote_goaway_error,
+};
 use super::upgrade::H2UpgradeIo;
+
+/// Whether `H2Driver` exited naturally (socket/protocol termination) or was
+/// cancelled explicitly (pool retirement or drop).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DriverExit {
+    /// Driver finished naturally; emit `Closed` on attached lifecycle metrics.
+    Natural,
+    /// Driver was cancelled/dropped; suppress synthetic natural `Closed`.
+    Cancelled,
+}
+
+/// Outcome of attaching lifecycle metrics after an adaptive probe emits
+/// `Established`.
+#[derive(Debug)]
+pub(crate) enum MetricsAttachOutcome {
+    /// Connection is still open and `metrics` is now owned by the driver.
+    AttachedOpen,
+    /// Connection already closed/closing due to peer or transport action;
+    /// caller owns emitting the single `Closed` event and rejecting the probe.
+    EmitClosed(Option<AioductError>),
+    /// Connection was already cancelled or shut down locally; caller rejects
+    /// the probe without emitting a natural `Closed` event.
+    AlreadyCancelled,
+}
 
 /// Admission lifecycle of an HTTP/2 connection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -78,8 +110,75 @@ struct ControlState {
     connect_protocol: PeerConnectProtocolState,
     remote_goaway: Option<RemoteGoAwayInfo>,
     terminal_error: Option<AioductError>,
+    terminal_error_at: Option<Instant>,
+    natural_close: bool,
+    metrics: Option<Arc<ConnectionMetrics>>,
     commands: VecDeque<ControlCommand>,
     driver_waker: Option<Waker>,
+}
+
+impl ControlState {
+    fn rejection_error(&self) -> AioductError {
+        if let Some(err) = &self.terminal_error {
+            return err.clone();
+        }
+        if let Some(goaway) = self.remote_goaway {
+            return remote_goaway_error(goaway.last_stream_id, goaway.error_code);
+        }
+        connection_closed_error()
+    }
+
+    fn evaluate_preface_for_probe(
+        &self,
+        deadline: Option<Instant>,
+    ) -> Option<Result<Instant, AioductError>> {
+        let is_timely = |at: Instant| deadline.is_none_or(|end| at < end);
+        match self.preface {
+            PrefaceState::Valid { observed_at } => {
+                if !is_timely(observed_at) {
+                    return Some(Err(preface_timeout_error()));
+                }
+                if self.admission != AdmissionPhase::Open {
+                    return Some(Err(self.rejection_error()));
+                }
+                Some(Ok(observed_at))
+            }
+            PrefaceState::Invalid {
+                reason,
+                observed_at,
+                message,
+            } => {
+                if !is_timely(observed_at) {
+                    return Some(Err(preface_timeout_error()));
+                }
+                Some(Err(protocol_error(reason, message)))
+            }
+            PrefaceState::Pending => {
+                if self.admission == AdmissionPhase::Open {
+                    return None;
+                }
+                if let Some(at) = self.terminal_error_at
+                    && !is_timely(at)
+                {
+                    return Some(Err(preface_timeout_error()));
+                }
+                Some(Err(self.rejection_error()))
+            }
+        }
+    }
+
+    fn evaluate_preface_for_reuse(&self) -> Option<Result<(), AioductError>> {
+        if self.admission != AdmissionPhase::Open {
+            return Some(Err(self.rejection_error()));
+        }
+        match self.preface {
+            PrefaceState::Valid { .. } => Some(Ok(())),
+            PrefaceState::Invalid {
+                reason, message, ..
+            } => Some(Err(protocol_error(reason, message))),
+            PrefaceState::Pending => None,
+        }
+    }
 }
 
 /// Non-generic, always-`Send + Sync` control plane shared between
@@ -103,6 +202,9 @@ impl H2Control {
                 connect_protocol: PeerConnectProtocolState::Pending,
                 remote_goaway: None,
                 terminal_error: None,
+                terminal_error_at: None,
+                natural_close: false,
+                metrics: None,
                 commands: VecDeque::new(),
                 driver_waker: None,
             }),
@@ -132,6 +234,107 @@ impl H2Control {
 
     pub(crate) fn terminal_error(&self) -> Option<AioductError> {
         self.state.lock().terminal_error.clone()
+    }
+
+    pub(crate) fn rejection_error(&self) -> AioductError {
+        self.state.lock().rejection_error()
+    }
+
+    pub(super) fn attach_metrics(&self, metrics: Arc<ConnectionMetrics>) {
+        self.state.lock().metrics = Some(metrics);
+    }
+
+    /// Install lifecycle metrics after `Established` has been emitted.
+    ///
+    /// Only attaches `metrics` when the connection is still accepting streams.
+    /// If the connection already entered closing/finished state in the window
+    /// between probe confirmation and `observe_established()`, leaves `metrics`
+    /// detached and tells the caller whether to emit a single `Closed` event
+    /// outside the lock before tearing down the connection.
+    pub(crate) fn attach_metrics_or_take_natural_close(
+        &self,
+        metrics: Arc<ConnectionMetrics>,
+    ) -> MetricsAttachOutcome {
+        let mut guard = self.state.lock();
+        match guard.admission {
+            AdmissionPhase::Open => {
+                guard.metrics = Some(metrics);
+                MetricsAttachOutcome::AttachedOpen
+            }
+            AdmissionPhase::GoAway => {
+                let err = guard.terminal_error.clone().or_else(|| {
+                    guard.remote_goaway.and_then(|goaway| {
+                        (goaway.error_code != Reason::NoError.code())
+                            .then(|| remote_goaway_error(goaway.last_stream_id, goaway.error_code))
+                    })
+                });
+                MetricsAttachOutcome::EmitClosed(err)
+            }
+            AdmissionPhase::TransportClosing => {
+                MetricsAttachOutcome::EmitClosed(guard.terminal_error.clone())
+            }
+            AdmissionPhase::LocalShutdown => MetricsAttachOutcome::AlreadyCancelled,
+            AdmissionPhase::DriverFinished => {
+                if guard.natural_close {
+                    guard.natural_close = false;
+                    MetricsAttachOutcome::EmitClosed(guard.terminal_error.clone())
+                } else {
+                    MetricsAttachOutcome::AlreadyCancelled
+                }
+            }
+        }
+    }
+
+    /// Wait for the peer's initial RFC 9113 §3.4 `SETTINGS` frame on a fresh
+    /// adaptive h2c probe, enforcing strict `< deadline` semantics on the
+    /// observation timestamp of the final frame byte (or rejection/close).
+    pub(crate) async fn wait_preface_within<R: RuntimeCompletion>(
+        &self,
+        timeout: Duration,
+    ) -> Result<Instant, AioductError> {
+        let deadline = R::now().checked_add(timeout);
+        let mut sleep = pin!(DeadlineSleep::<R>::new(deadline, timeout));
+        loop {
+            if let Some(decision) = self.state.lock().evaluate_preface_for_probe(deadline) {
+                return decision;
+            }
+            let mut listener = pin!(self.preface_changed.listen());
+            if let Some(decision) = self.state.lock().evaluate_preface_for_probe(deadline) {
+                return decision;
+            }
+            let timed_out = poll_fn(|cx| {
+                if listener.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(false);
+                }
+                if sleep.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(true);
+                }
+                Poll::Pending
+            })
+            .await;
+            if timed_out {
+                return self
+                    .state
+                    .lock()
+                    .evaluate_preface_for_probe(deadline)
+                    .unwrap_or_else(|| Err(preface_timeout_error()));
+            }
+        }
+    }
+
+    /// Wait for the peer's initial `SETTINGS` preface before submitting a reused
+    /// adaptive h2c request onto a shared connection (no 200 ms probe cap).
+    pub(crate) async fn wait_preface_for_reuse(&self) -> Result<(), AioductError> {
+        loop {
+            if let Some(decision) = self.state.lock().evaluate_preface_for_reuse() {
+                return decision;
+            }
+            let listener = self.preface_changed.listen();
+            if let Some(decision) = self.state.lock().evaluate_preface_for_reuse() {
+                return decision;
+            }
+            listener.await;
+        }
     }
 
     pub(crate) async fn admission_closed(&self) {
@@ -185,28 +388,17 @@ impl H2Control {
     }
 
     pub(crate) fn set_connect_protocol(&self, connect_protocol: PeerConnectProtocolState) {
-        let notify_admission = {
-            let mut guard = self.state.lock();
-            guard.connect_protocol = connect_protocol;
-            if connect_protocol == PeerConnectProtocolState::Invalid
-                && guard.admission == AdmissionPhase::Open
-            {
-                guard.admission = AdmissionPhase::TransportClosing;
-                true
-            } else {
-                false
-            }
-        };
+        self.state.lock().connect_protocol = connect_protocol;
         self.connect_protocol_changed.notify(usize::MAX);
-        if notify_admission {
-            self.admission_changed.notify(usize::MAX);
-        }
     }
 
-    pub(crate) fn mark_goaway(&self, info: RemoteGoAwayInfo) {
+    pub(crate) fn mark_goaway(&self, info: RemoteGoAwayInfo, observed_at: Instant) {
         let changed = {
             let mut guard = self.state.lock();
             guard.remote_goaway = Some(info);
+            if guard.terminal_error_at.is_none() {
+                guard.terminal_error_at = Some(observed_at);
+            }
             if guard.admission == AdmissionPhase::Open {
                 guard.admission = AdmissionPhase::GoAway;
                 true
@@ -216,15 +408,71 @@ impl H2Control {
         };
         if changed {
             self.admission_changed.notify(usize::MAX);
+            self.preface_changed.notify(usize::MAX);
             self.connect_protocol_changed.notify(usize::MAX);
         }
     }
 
-    pub(crate) fn mark_transport_closing(&self, error: Option<AioductError>) {
+    /// Atomically commit terminal failure metadata (`preface`,
+    /// `connect_protocol`, `terminal_error`, `terminal_error_at`, and
+    /// `admission = TransportClosing`) under a single lock acquisition before
+    /// notifying waiters.
+    ///
+    /// An authoritative protocol fault (`error.is_some()`) supersedes an
+    /// earlier transport write error so buffered peer `GOAWAY` or protocol
+    /// errors are not masked by `BrokenPipe`.
+    pub(super) fn terminate_admission(
+        &self,
+        error: Option<AioductError>,
+        observed_at: Instant,
+        invalid_preface: Option<PrefaceState>,
+        connect_protocol: Option<PeerConnectProtocolState>,
+    ) {
+        let (notify_admission, notify_preface, notify_connect_protocol) = {
+            let mut guard = self.state.lock();
+            let mut notify_preface = false;
+            let mut notify_connect_protocol = false;
+            if let Some(preface) = invalid_preface {
+                guard.preface = preface;
+                notify_preface = true;
+            }
+            if let Some(state) = connect_protocol {
+                guard.connect_protocol = state;
+                notify_connect_protocol = true;
+            }
+            if let Some(err) = error {
+                guard.terminal_error = Some(err);
+            }
+            if guard.terminal_error_at.is_none() {
+                guard.terminal_error_at = Some(observed_at);
+            }
+            let notify_admission = if guard.admission == AdmissionPhase::Open {
+                guard.admission = AdmissionPhase::TransportClosing;
+                true
+            } else {
+                false
+            };
+            (notify_admission, notify_preface, notify_connect_protocol)
+        };
+        if notify_admission {
+            self.admission_changed.notify(usize::MAX);
+        }
+        if notify_admission || notify_preface {
+            self.preface_changed.notify(usize::MAX);
+        }
+        if notify_admission || notify_connect_protocol {
+            self.connect_protocol_changed.notify(usize::MAX);
+        }
+    }
+
+    pub(crate) fn mark_transport_closing(&self, error: Option<AioductError>, observed_at: Instant) {
         let changed = {
             let mut guard = self.state.lock();
             if guard.terminal_error.is_none() {
                 guard.terminal_error = error;
+            }
+            if guard.terminal_error_at.is_none() {
+                guard.terminal_error_at = Some(observed_at);
             }
             if guard.admission == AdmissionPhase::Open {
                 guard.admission = AdmissionPhase::TransportClosing;
@@ -235,24 +483,45 @@ impl H2Control {
         };
         if changed {
             self.admission_changed.notify(usize::MAX);
+            self.preface_changed.notify(usize::MAX);
             self.connect_protocol_changed.notify(usize::MAX);
         }
     }
 
-    pub(crate) fn finish_driver(&self, error: Option<AioductError>) {
-        {
+    pub(crate) fn finish_driver(
+        &self,
+        error: Option<AioductError>,
+        observed_at: Instant,
+        exit: DriverExit,
+    ) -> (Option<Arc<ConnectionMetrics>>, Option<AioductError>) {
+        let natural_close = exit == DriverExit::Natural;
+        let (metrics, final_error) = {
             let mut guard = self.state.lock();
             if guard.terminal_error.is_none() {
                 guard.terminal_error = error;
             }
+            if guard.terminal_error_at.is_none() {
+                guard.terminal_error_at = Some(observed_at);
+            }
             guard.admission = AdmissionPhase::DriverFinished;
+            if natural_close {
+                guard.natural_close = true;
+            }
             guard.commands.clear();
             guard.driver_waker = None;
-        }
+            let metrics = if natural_close {
+                guard.metrics.take()
+            } else {
+                guard.metrics = None;
+                None
+            };
+            (metrics, guard.terminal_error.clone())
+        };
         self.admission_changed.notify(usize::MAX);
         self.preface_changed.notify(usize::MAX);
         self.connect_protocol_changed.notify(usize::MAX);
         self.driver_finished.notify(usize::MAX);
+        (metrics, final_error)
     }
 
     pub(crate) fn push_command(&self, cmd: ControlCommand) {
@@ -297,6 +566,7 @@ impl H2Control {
         };
         if changed {
             self.admission_changed.notify(usize::MAX);
+            self.preface_changed.notify(usize::MAX);
             self.connect_protocol_changed.notify(usize::MAX);
         }
         if let Some(waker) = waker {
@@ -353,11 +623,10 @@ impl std::fmt::Debug for H2OpenedResponse {
 }
 
 /// Internal delivery error from `H2Driver` back to a waiting caller.
+///
+/// Requests rejected synchronously at submission time never reach `H2Driver`
+/// and surface as [`H2SendOutcome::PreSubmitRejected`](super::H2SendOutcome::PreSubmitRejected).
 pub(crate) enum StreamSubmitFailure<B> {
-    PreSubmitRejected {
-        error: AioductError,
-        request: Box<http::Request<B>>,
-    },
     Recovered {
         error: AioductError,
         request: Box<http::Request<B>>,
@@ -412,9 +681,7 @@ impl<B> H2SubmitQueue<B> {
                 return Err(Box::new((req, err.clone())));
             }
             if !control.is_accepting() {
-                let err = control
-                    .terminal_error()
-                    .unwrap_or_else(connection_closed_error);
+                let err = control.rejection_error();
                 guard.closed_error = Some(err.clone());
                 return Err(Box::new((req, err)));
             }

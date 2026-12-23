@@ -38,6 +38,13 @@ impl<R: 'static, C: 'static, O: crate::observer::Observer, M: ExecutionMode> std
 impl<R: 'static, C: 'static, O: crate::observer::Observer, M: ExecutionMode>
     OwnedRequestBuilder<R, C, O, M>
 {
+    /// Override adaptive h2c across redirects and retries, as in
+    /// [`RequestBuilder::adaptive_h2c`](crate::RequestBuilder::adaptive_h2c).
+    pub fn adaptive_h2c(mut self, enabled: bool) -> Self {
+        self.inner = self.inner.adaptive_h2c(enabled);
+        self
+    }
+
     /// Skip observation for this logical request, before `Observer::begin`.
     pub fn disable_observation(mut self) -> Self {
         self.inner = self.inner.disable_observation();

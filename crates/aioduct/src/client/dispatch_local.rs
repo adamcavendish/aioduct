@@ -83,7 +83,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> HttpEngineLocal<R,
             auto_h1_owner: None,
             observer: attempt_observer,
         };
-        let pooled_connection = if balanced {
+        let mut pooled_connection = if balanced {
             None
         } else {
             observe_pool_lookup_start(can_use_pooled_connection, attempt_observer);
@@ -101,28 +101,6 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> HttpEngineLocal<R,
         let admit_tcp = self.core.pool.h1_wait_enabled(&pool_key) || pool_key.allows_tcp_h2();
         let mut connection_deadline = timeouts.start_connection_for(recovery);
         let mut admitted_dial = None;
-        let mut pooled_connection = if !balanced && admit_tcp && pooled_connection.is_none() {
-            match self
-                .core
-                .pool
-                .acquire_tcp::<R>(
-                    &pool_key,
-                    can_use_pooled_connection,
-                    &mut connection_deadline,
-                    attempt_observer,
-                )
-                .await?
-            {
-                TcpAdmission::Reuse(connection) => Some(connection),
-                TcpAdmission::Dial(dials, active) => {
-                    admitted_dial = Some((dials, *active));
-                    None
-                }
-            }
-        } else {
-            pooled_connection
-        };
-
         let mut fresh_after_pooled_recovery = false;
         // Keep discovery active until the sender has been published or consumed.
         let mut _activity;
@@ -148,6 +126,24 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> HttpEngineLocal<R,
                 }
             } else if let Some(conn) = pooled_connection.take() {
                 conn
+            } else if admit_tcp {
+                match self
+                    .core
+                    .pool
+                    .acquire_tcp::<R>(
+                        &pool_key,
+                        can_use_pooled_connection,
+                        &mut connection_deadline,
+                        attempt_observer,
+                    )
+                    .await?
+                {
+                    TcpAdmission::Reuse(conn) => conn,
+                    TcpAdmission::Dial(dials, active) => {
+                        admitted_dial = Some((dials, *active));
+                        break None;
+                    }
+                }
             } else {
                 break None;
             };
@@ -162,6 +158,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> HttpEngineLocal<R,
                         host: authority.host(),
                         replay_body,
                         timeouts,
+                        connection_deadline: &mut connection_deadline,
                         write_timeout,
                         first_byte_timeout,
                         sign_stale_retries,
@@ -179,6 +176,10 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> HttpEngineLocal<R,
                 .await?
             {
                 PooledDispatchStep::Outcome(outcome) => return Ok(outcome),
+                PooledDispatchStep::Reacquire(key, unsent) => {
+                    (pool_key, request) = (key, unsent);
+                    continue;
+                }
                 PooledDispatchStep::ContinueFresh {
                     pool_key: next_pool_key,
                     request: next_request,
@@ -190,7 +191,6 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> HttpEngineLocal<R,
                     recovery = next_recovery;
                 }
             }
-            connection_deadline = timeouts.start_connection_for(recovery);
             fresh_after_pooled_recovery = true;
             if !balanced {
                 break None;

@@ -65,7 +65,8 @@ pub struct RequestBuilder<
     pub(super) force_no_timeout: bool,
     pub(super) retry: Option<RetryConfig>,
     pub(super) force_addr: Option<std::net::SocketAddr>,
-    pub(super) protocol_hint: ProtocolHint,
+    // None inherits the client preference; Some(Auto) explicitly opts out.
+    protocol_hint: Option<ProtocolHint>,
     pub(super) automatic_content_digest: Option<bool>,
     pub(super) builder_error: Option<AioductError>,
     /// Original URL fragment from the user-provided URL string.
@@ -111,7 +112,7 @@ impl<'a, R, C, O: crate::observer::Observer, M: ExecutionMode> RequestBuilder<'a
             force_no_timeout: false,
             retry: None,
             force_addr: None,
-            protocol_hint: ProtocolHint::Auto,
+            protocol_hint: None,
             automatic_content_digest: None,
             builder_error: None,
             fragment,
@@ -143,7 +144,7 @@ impl<'a, R, C, O: crate::observer::Observer, M: ExecutionMode> RequestBuilder<'a
             force_no_timeout: false,
             retry: None,
             force_addr: None,
-            protocol_hint: ProtocolHint::Auto,
+            protocol_hint: None,
             automatic_content_digest: None,
             builder_error: None,
             fragment,
@@ -458,8 +459,9 @@ impl<'a, R, C, O: crate::observer::Observer, M: ExecutionMode> RequestBuilder<'a
 
     /// Set a timeout for establishing this request's connection.
     ///
-    /// This overrides the client's default connect timeout. The request or
-    /// client overall timeout still bounds the whole request.
+    /// This overrides the client's default connect timeout and includes adaptive
+    /// h2c SETTINGS confirmation on a pool hit. The request or client overall
+    /// timeout still bounds the whole request.
     pub fn connect_timeout(mut self, timeout: Duration) -> Self {
         self.connect_timeout = Some(timeout);
         self
@@ -537,9 +539,35 @@ impl<'a, R, C, O: crate::observer::Observer, M: ExecutionMode> RequestBuilder<'a
         self
     }
 
-    /// Use HTTP/2 prior knowledge (h2c) for this request.
+    /// Override the client's adaptive h2c preference for the whole logical request.
+    ///
+    /// Both values apply across retries and redirects, even to another origin.
+    /// Only the preference carries over, not the previous endpoint's probe result.
+    /// Enable this only with out-of-band knowledge of HTTP/2 support for the
+    /// eligible targets, including redirect destinations (RFC 9113 §3.3).
+    ///
+    /// `true` tries HTTP/2 on eligible cleartext TCP hops and redials HTTP/1.1
+    /// on probe rejection. A fresh probe waits up to 200 ms for peer SETTINGS.
+    /// A reused connection waits under the original acquisition deadline
+    /// without the probe timer. Use [`Self::connect_timeout`] to bound either
+    /// path, including any redial. `false` disables probing without pinning HTTPS to
+    /// HTTP/1.1. Explicit versions, [`Self::h2c_prior_knowledge`], CONNECT,
+    /// Upgrade and HTTP/1.1 selected by auto-tuning take precedence.
+    /// An adaptive probe over a Unix socket returns [`AioductError::Unsupported`].
+    pub fn adaptive_h2c(mut self, enabled: bool) -> Self {
+        if self.protocol_hint != Some(ProtocolHint::H2c) {
+            self.protocol_hint = Some(if enabled {
+                ProtocolHint::AdaptiveH2c
+            } else {
+                ProtocolHint::Auto
+            });
+        }
+        self
+    }
+
+    /// Require HTTP/2 prior knowledge (h2c) without adaptive fallback.
     pub fn h2c_prior_knowledge(mut self) -> Self {
-        self.protocol_hint = ProtocolHint::H2c;
+        self.protocol_hint = Some(ProtocolHint::H2c);
         self
     }
 
@@ -630,8 +658,10 @@ impl<'a, R, C, O: crate::observer::Observer, M: ExecutionMode> RequestBuilder<'a
             *req.version_mut() = ver;
         }
         *req.headers_mut() = self.headers;
-        if self.protocol_hint != ProtocolHint::Auto {
-            req.extensions_mut().insert(self.protocol_hint);
+        if let Some(hint) = self.protocol_hint
+            && hint != ProtocolHint::Auto
+        {
+            req.extensions_mut().insert(hint);
         }
         Ok(req)
     }
@@ -699,6 +729,11 @@ impl<'a, R, C, O: crate::observer::Observer, M: ExecutionMode> RequestBuilder<'a
                 .or(self.client.default_connect_timeout()),
             write_timeout: self.write_timeout.or(self.client.default_write_timeout()),
             read_timeout: self.read_timeout.or(self.client.default_read_timeout()),
+            protocol_hint: match self.protocol_hint {
+                Some(hint) => hint,
+                None if self.client.core.adaptive_h2c => ProtocolHint::AdaptiveH2c,
+                None => ProtocolHint::Auto,
+            },
             automatic_content_digest: self
                 .automatic_content_digest
                 .unwrap_or(self.client.core.automatic_content_digest),
@@ -714,6 +749,30 @@ impl<'a, R, C, O: crate::observer::Observer, M: ExecutionMode> RequestBuilder<'a
 mod builder_error_tests {
     use super::*;
     use crate::{Multipart, Part, TokioClient};
+
+    #[test]
+    fn adaptive_h2c_is_opt_in_and_never_relaxes_prior_knowledge() {
+        let client = TokioClient::builder()
+            .h2c_probe_ttl(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        let get = || client.get("http://example.test/").unwrap();
+        assert_eq!(get().effective_options().protocol_hint, ProtocolHint::Auto);
+        let enabled = get().adaptive_h2c(true).build().unwrap();
+        assert_eq!(
+            enabled.extensions().get::<ProtocolHint>(),
+            Some(&ProtocolHint::AdaptiveH2c)
+        );
+        let disabled = get().adaptive_h2c(false).build().unwrap();
+        assert!(disabled.extensions().get::<ProtocolHint>().is_none());
+        for request in [
+            get().adaptive_h2c(true).h2c_prior_knowledge(),
+            get().h2c_prior_knowledge().adaptive_h2c(true),
+            get().h2c_prior_knowledge().adaptive_h2c(false),
+        ] {
+            assert_eq!(request.effective_options().protocol_hint, ProtocolHint::H2c);
+        }
+    }
 
     #[test]
     fn request_builder_multipart_validation_preserves_invalid_header() {

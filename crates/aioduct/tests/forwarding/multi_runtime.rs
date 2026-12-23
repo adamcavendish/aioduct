@@ -465,11 +465,20 @@ fn append_comma_header(headers: &mut http::HeaderMap, name: HeaderName, appended
 
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
 macro_rules! forwarding_contract {
-    ($name:ident, $runtime:ident, $client:ident) => {
+    ($name:ident, $runtime:ident, $client:ident, $module:ident, $connector:ident, $mode:ident $(, $capability:ident)?) => {
         mod $name {
             mod core {
+                use std::io;
+                use std::net::SocketAddr;
+                use std::pin::pin;
+
                 use aioduct::$client as Client;
-                use aioduct::runtime::$runtime;
+                use aioduct::runtime::$module::TcpConnector;
+                use aioduct::runtime::{TransportLifetime, $connector, $runtime};
+                use aioduct::{AioductError, HttpEngine, NoopObserver, $mode};
+                use aioduct_test_server::h2::preface::delayed_settings_peer;
+                use futures_util::future::join;
+                use futures_util::poll;
 
                 use super::super::super::{
                     AUTHORIZATION, Arc, AtomicUsize, BodyExt, Bytes, CONNECTION, CONTENT_DIGEST,
@@ -1059,6 +1068,112 @@ macro_rules! forwarding_contract {
                         assert_eq!(early_resp.text().await.unwrap(), "too large");
                     })
                     .unwrap();
+                }
+
+                #[test]
+                fn forward_inherits_and_overrides_client_connect_timeout() {
+                    #[derive(Clone)]
+                    struct DelayedConnector(Duration);
+
+                    impl $connector for DelayedConnector {
+                        type Stream = <TcpConnector as $connector>::Stream;
+
+                        async fn connect(
+                            &self,
+                            addr: SocketAddr,
+                            lifetime: TransportLifetime,
+                        ) -> io::Result<Self::Stream> {
+                            $runtime::sleep(self.0).await;
+                            TcpConnector.connect(addr, lifetime).await
+                        }
+                    }
+
+                    let server = H1Server::spawn(hello);
+                    let upstream = format!("http://{}", server.addr);
+
+                    $runtime::block_on(async {
+                        let client =
+                            HttpEngine::<$runtime, DelayedConnector, NoopObserver, $mode>::builder_with_connector(
+                                DelayedConnector(Duration::from_millis(220)),
+                            )
+                            .connect_timeout(Duration::from_millis(80))
+                            .timeout(Duration::from_secs(4))
+                            .no_connection_reuse()
+                            .build()
+                            .unwrap();
+
+                        // Ordinary (non-adaptive) forward inherits the client's connect_timeout.
+                        let inherited_req = Request::builder()
+                            .method(Method::GET)
+                            .uri("/inherited")
+                            .body(Full::new(Bytes::new()))
+                            .unwrap();
+                        let err = client
+                            .forward(valid_forward_request(inherited_req))
+                            .upstream(&upstream)
+                            .send()
+                            .await
+                            .unwrap_err();
+                        assert_eq!(err, AioductError::ConnectTimeout, "{err:?}");
+
+                        // Explicit per-forward connect_timeout overrides the client default.
+                        let override_req = Request::builder()
+                            .method(Method::GET)
+                            .uri("/override")
+                            .body(Full::new(Bytes::new()))
+                            .unwrap();
+                        let resp = client
+                            .forward(valid_forward_request(override_req))
+                            .upstream(&upstream)
+                            .connect_timeout(Duration::from_secs(2))
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_eq!(resp.status(), StatusCode::OK);
+                    })
+                    .unwrap();
+                }
+
+                #[test]
+                fn adaptive_h2c_forward_inherits_and_overrides_the_connect_timeout() {
+                    let (addr, gate, peer) = delayed_settings_peer(None);
+                    let url = format!("http://{addr}/");
+                    $runtime::block_on(async {
+                        let client = Client::builder()
+                            .connect_timeout(Duration::from_millis(100))
+                            .timeout(Duration::from_secs(4))
+                            .pool_max_connections_per_key(1)
+                            .build()
+                            .unwrap();
+                        let prior = client.get(&url).unwrap().h2c_prior_knowledge()
+                            .connect_timeout(Duration::from_secs(2)).send();
+                        let forwards = async {
+                            gate.ready.await.unwrap();
+                            let built = client.get(&url).unwrap().adaptive_h2c(true)
+                                .build().unwrap().map(|_| Full::new(Bytes::new()));
+                            let error = client.forward(valid_forward_request(built))
+                                .upstream(&url)
+                                .timeout(Duration::from_millis(500))
+                                .send().await.unwrap_err();
+                            assert_eq!(error, AioductError::ConnectTimeout);
+
+                            // Only the forward with a longer budget may open stream 3.
+                            let incoming = Request::new(Full::new(Bytes::new()));
+                            let mut next = pin!(client.forward(valid_forward_request(incoming))
+                                .upstream(&url)
+                                .adaptive_h2c()
+                                .connect_timeout(Duration::from_secs(2))
+                                .send());
+                            assert!(poll!(&mut next).is_pending());
+                            assert_eq!(client.pool_stats().checkout_hits, 2);
+                            gate.release.send(()).unwrap();
+                            assert_eq!(next.await.unwrap().status(), StatusCode::OK);
+                        };
+                        let (first, ()) = join(prior, forwards).await;
+                        assert_eq!(first.unwrap().status(), StatusCode::OK);
+                    })
+                    .unwrap();
+                    peer.join().unwrap();
                 }
 
                 #[test]
@@ -1879,17 +1994,89 @@ macro_rules! forwarding_contract {
                     .unwrap();
                 }
             }
+
+            $(
+                #[cfg(all(feature = "http3", feature = "rustls"))]
+                mod $capability {
+                    use aioduct::runtime::$runtime;
+                    use aioduct::tls::RustlsConnector;
+                    use aioduct::{$client as Client, RuntimeCompletion};
+                    use aioduct_test_server::h3::h3_server;
+                    use aioduct_test_server::tls::make_client_config;
+
+                    use super::super::super::{
+                        Bytes, Duration, Full, LoopbackThread, Request, StatusCode,
+                        valid_forward_request,
+                    };
+
+                    #[test]
+                    fn adaptive_h2c_preserves_automatic_http3_on_https_forwards() {
+                        let (_server, (addr, cert, peer)) = LoopbackThread::spawn(h3_server());
+                        $runtime::block_on(async {
+                            let client = Client::builder()
+                                .tls(RustlsConnector::new(make_client_config(&cert)))
+                                .http3(true)
+                                .unwrap()
+                                .resolve("localhost", addr)
+                                .timeout(Duration::from_secs(5))
+                                .build()
+                                .unwrap();
+                            let upstream = format!("https://localhost:{}", addr.port());
+                            let built = client
+                                .get("http://downstream.test/path")
+                                .unwrap()
+                                .adaptive_h2c(true)
+                                .build()
+                                .unwrap()
+                                .map(|_| Full::new(Bytes::new()));
+                            let incoming = Request::new(Full::new(Bytes::new()));
+                            for forward in [
+                                client.forward(valid_forward_request(built)),
+                                client.forward(valid_forward_request(incoming)).adaptive_h2c(),
+                            ] {
+                                let response = forward.upstream(&upstream).send().await.unwrap();
+                                assert_eq!(response.status(), StatusCode::OK);
+                            }
+                        })
+                        .unwrap();
+                        assert_eq!(peer.requests(), 2);
+                    }
+                }
+            )?
         }
     };
 }
 
 mod contract {
     #[cfg(feature = "tokio")]
-    forwarding_contract!(tokio, TokioRuntime, TokioClient);
+    forwarding_contract!(
+        tokio,
+        TokioRuntime,
+        TokioClient,
+        tokio_rt,
+        ConnectorSend,
+        SendMode,
+        http3
+    );
 
     #[cfg(feature = "smol")]
-    forwarding_contract!(smol, SmolRuntime, SmolClient);
+    forwarding_contract!(
+        smol,
+        SmolRuntime,
+        SmolClient,
+        smol_rt,
+        ConnectorSend,
+        SendMode,
+        http3
+    );
 
     #[cfg(feature = "compio")]
-    forwarding_contract!(compio, CompioRuntime, CompioClient);
+    forwarding_contract!(
+        compio,
+        CompioRuntime,
+        CompioClient,
+        compio_rt,
+        ConnectorLocal,
+        LocalMode
+    );
 }

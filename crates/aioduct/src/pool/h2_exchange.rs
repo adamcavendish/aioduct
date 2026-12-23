@@ -22,7 +22,7 @@ use crate::mode::ExecutionMode;
 use crate::response::ResponseBody;
 use crate::runtime::task_group::TaskGroup;
 
-pub(crate) struct ExchangeBudget {
+pub(super) struct ExchangeBudget {
     protocol: http::Version,
     now: fn() -> Instant,
     group: TaskGroup,
@@ -48,6 +48,7 @@ struct Counts {
     charged: usize,
     accepting: bool,
     retire_on_idle: bool,
+    force_retire_on_idle: bool,
     abandoned: bool,
     idle_since: Instant,
     last_handoff: u64,
@@ -102,6 +103,7 @@ impl ExchangeBudget {
                 charged: 1,
                 accepting: true,
                 retire_on_idle: false,
+                force_retire_on_idle: false,
                 abandoned: false,
                 idle_since: now(),
                 last_handoff: 0,
@@ -290,7 +292,25 @@ impl ExchangeBudget {
     pub(super) fn close_if_unused(&self) {
         let self_closing = self.h2_transport_self_closing();
         let state = self.state.lock();
-        let close = !self_closing && state.live == 0 && !state.accepting && state.retire_on_idle;
+        let close = (!self_closing || state.force_retire_on_idle)
+            && state.live == 0
+            && !state.accepting
+            && state.retire_on_idle;
+        drop(state);
+        if close {
+            self.group.retire();
+        }
+    }
+
+    /// Force-retire an unused transport during explicit pool teardown even if
+    /// the H2 driver is still flushing after `GOAWAY`. If exchanges are still
+    /// live when the pool drops, retire once the final exchange releases.
+    pub(super) fn force_close_if_unused(&self) {
+        let mut state = self.state.lock();
+        state.accepting = false;
+        state.retire_on_idle = true;
+        state.force_retire_on_idle = true;
+        let close = state.live == 0;
         drop(state);
         if close {
             self.group.retire();
@@ -327,7 +347,7 @@ impl ExchangeBudget {
         // After the last live owner leaves, waiting cannot recover a full budget.
         let exhausted = self.protocol == http::Version::HTTP_3 && state.charged == self.limit.get();
         let close = state.live == 0
-            && !self_closing
+            && (!self_closing || state.force_retire_on_idle)
             && ((state.retire_on_idle && !state.accepting) || state.abandoned || exhausted);
         // Only a full budget can have requests waiting for local credit.
         // A wake covers all slots released before the scheduler runs.
@@ -1324,7 +1344,7 @@ pub(crate) mod fuzz_harness {
                 }
                 FuzzExchangeOp::StopH2DriverAdmission => {
                     if let Some(control) = &budget.h2_control {
-                        control.mark_transport_closing(None);
+                        control.mark_transport_closing(None, fuzz_now());
                         assert!(
                             !budget.accepting(),
                             "draining H2Control must immediately stop admission"
@@ -1379,7 +1399,11 @@ pub(crate) mod fuzz_harness {
         upload_chunks.clear();
         drop(change_fut);
         if let Some(control) = &h2_control {
-            control.finish_driver(None);
+            control.finish_driver(
+                None,
+                fuzz_now(),
+                crate::h2_transport::state::DriverExit::Natural,
+            );
         }
 
         let state = budget.state.lock();
@@ -1414,5 +1438,464 @@ pub(crate) mod fuzz_harness {
         budget.withdraw();
         budget.close_if_unused();
         assert!(group.is_closing());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::io;
+    use std::num::NonZeroUsize;
+    use std::pin::Pin;
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll, Waker};
+    use std::time::Duration;
+
+    use bytes::{Bytes, BytesMut};
+    use http::{Method, Request, Version};
+    use http_body_util::Empty;
+    use hyper::rt::{Read, ReadBufCursor, Write};
+    use parking_lot::Mutex as FastMutex;
+
+    use super::ExchangeBudget;
+    use crate::error::{AioductError, HttpProtocolError};
+    use crate::h2_proto::frame::{self, Reason};
+    use crate::h2_transport::handshake;
+    use crate::observer::{
+        ConnectionObservation, ConnectionObservationEvent, ConnectionObservationOwner, Interest,
+        NoopRequestObservation, Observer, RequestInfo,
+    };
+    use crate::pool::connection::ConnectionMetrics;
+    use crate::runtime::fake::FakeRuntime;
+    use crate::runtime::task_group::TaskGroup;
+    use crate::runtime::{RuntimeCompletion, RuntimePoll};
+
+    struct DuplexState {
+        peer_to_client: VecDeque<u8>,
+        peer_eof: bool,
+        read_error: Option<io::ErrorKind>,
+        pause_flush: bool,
+        client_read_waker: Option<Waker>,
+        client_write_waker: Option<Waker>,
+    }
+
+    #[derive(Clone)]
+    struct MockPeer {
+        state: Arc<FastMutex<DuplexState>>,
+    }
+
+    struct MockClientIo {
+        state: Arc<FastMutex<DuplexState>>,
+    }
+
+    fn mock_duplex() -> (MockClientIo, MockPeer) {
+        let state = Arc::new(FastMutex::new(DuplexState {
+            peer_to_client: VecDeque::new(),
+            peer_eof: false,
+            read_error: None,
+            pause_flush: false,
+            client_read_waker: None,
+            client_write_waker: None,
+        }));
+        (
+            MockClientIo {
+                state: Arc::clone(&state),
+            },
+            MockPeer { state },
+        )
+    }
+
+    impl MockPeer {
+        fn push_bytes(&self, bytes: &[u8]) {
+            let waker = {
+                let mut st = self.state.lock();
+                st.peer_to_client.extend(bytes);
+                st.client_read_waker.take()
+            };
+            if let Some(w) = waker {
+                w.wake();
+            }
+        }
+
+        fn close_eof(&self) {
+            let waker = {
+                let mut st = self.state.lock();
+                st.peer_eof = true;
+                st.client_read_waker.take()
+            };
+            if let Some(w) = waker {
+                w.wake();
+            }
+        }
+
+        fn inject_read_error(&self, kind: io::ErrorKind) {
+            let waker = {
+                let mut st = self.state.lock();
+                st.read_error = Some(kind);
+                st.client_read_waker.take()
+            };
+            if let Some(w) = waker {
+                w.wake();
+            }
+        }
+
+        fn set_pause_flush(&self, paused: bool) {
+            let waker = {
+                let mut st = self.state.lock();
+                st.pause_flush = paused;
+                (!paused).then(|| st.client_write_waker.take()).flatten()
+            };
+            if let Some(w) = waker {
+                w.wake();
+            }
+        }
+    }
+
+    impl Read for MockClientIo {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            mut buf: ReadBufCursor<'_>,
+        ) -> Poll<io::Result<()>> {
+            let mut st = self.state.lock();
+            if let Some(kind) = st.read_error.take() {
+                return Poll::Ready(Err(io::Error::new(kind, "injected peer read error")));
+            }
+            if !st.peer_to_client.is_empty() {
+                let max = buf.remaining().min(st.peer_to_client.len());
+                let mut tmp = vec![0u8; max];
+                for byte in &mut tmp {
+                    *byte = st.peer_to_client.pop_front().unwrap();
+                }
+                buf.put_slice(&tmp);
+                return Poll::Ready(Ok(()));
+            }
+            if st.peer_eof {
+                return Poll::Ready(Ok(()));
+            }
+            st.client_read_waker = Some(cx.waker().clone());
+            Poll::Pending
+        }
+    }
+
+    impl Write for MockClientIo {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            let mut st = self.state.lock();
+            if st.pause_flush {
+                st.client_write_waker = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct ClosedRecorder {
+        closed: Arc<Mutex<Vec<Option<AioductError>>>>,
+    }
+
+    impl ClosedRecorder {
+        fn snapshot(&self) -> Vec<Option<AioductError>> {
+            self.closed.lock().unwrap().clone()
+        }
+    }
+
+    impl Observer for ClosedRecorder {
+        type Context = ();
+        type Observation = NoopRequestObservation;
+        type ConnectionObservation = Self;
+
+        fn begin(&self, _: RequestInfo<'_>, _: Option<()>) -> (Interest, Self::Observation) {
+            (Interest::EMPTY, NoopRequestObservation)
+        }
+
+        fn begin_connection(&self) -> (Interest, Self::ConnectionObservation) {
+            (Interest::CONNECTION_LIFECYCLE, self.clone())
+        }
+    }
+
+    impl ConnectionObservation for ClosedRecorder {
+        fn on_connection(&self, event: &ConnectionObservationEvent<'_>) {
+            if let ConnectionObservationEvent::Closed { error, .. } = event {
+                self.closed.lock().unwrap().push(error.cloned());
+            }
+        }
+    }
+
+    fn make_metrics(obs: &ClosedRecorder) -> Arc<ConnectionMetrics> {
+        let owner = ConnectionObservationOwner::new(obs);
+        Arc::new(ConnectionMetrics::new(owner))
+    }
+
+    fn settings_empty() -> Vec<u8> {
+        let mut buf = BytesMut::new();
+        frame::encode_settings(&[], &mut buf);
+        buf.to_vec()
+    }
+
+    fn goaway_wire(last_stream_id: u32, reason: Reason) -> Vec<u8> {
+        let mut buf = BytesMut::new();
+        frame::encode_goaway(last_stream_id, reason, &mut buf);
+        buf.to_vec()
+    }
+
+    #[test]
+    fn idle_h2_natural_close_orderings_emit_single_closed_and_explicit_retire_does_not() {
+        let setup = |obs: &ClosedRecorder| {
+            let (io, peer) = mock_duplex();
+            let (conn, mut driver) = handshake::<FakeRuntime, _, Empty<Bytes>>(io, None);
+            driver.set_metrics(make_metrics(obs));
+            let group = TaskGroup::default();
+            let (budget, first_permit) = ExchangeBudget::new(
+                Version::HTTP_2,
+                FakeRuntime::now,
+                group.clone(),
+                Some(Arc::clone(conn.control())),
+                NonZeroUsize::new(8).unwrap(),
+                None,
+                Duration::from_secs(60),
+                None,
+            );
+            (conn, driver, peer, group, budget, first_permit)
+        };
+
+        // Order 1: watcher runs `withdraw_transport()` BEFORE driver finishes its
+        // final flush/exit (e.g. peer sends invalid frame while flush is pending).
+        FakeRuntime::enter(|rt| {
+            let obs = ClosedRecorder::default();
+            let (conn, driver, peer, group, budget, first_permit) = setup(&obs);
+            drop(first_permit);
+            FakeRuntime::spawn_send(group.track(driver).unwrap());
+
+            peer.push_bytes(&settings_empty());
+            rt.run_until_stalled();
+
+            peer.set_pause_flush(true);
+            peer.push_bytes(&[0, 0, 7, 0x06, 0x00, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7]);
+            rt.run_until_stalled();
+
+            assert!(!conn.control().is_accepting());
+            assert!(obs.snapshot().is_empty());
+
+            budget.withdraw_transport();
+            budget.withdraw();
+            budget.close_if_unused();
+            assert!(
+                !group.is_closing(),
+                "self-closing H2 transport must not be retired before emitting Closed"
+            );
+
+            peer.set_pause_flush(false);
+            rt.run_until_stalled();
+            let closed = obs.snapshot();
+            assert_eq!(closed.len(), 1);
+            assert!(closed[0].is_some());
+            assert_eq!(rt.pending_tasks(), 0);
+            group.close();
+            rt.block_on(group.drained());
+            drop(conn);
+        });
+
+        // Order 2: driver finishes natural close (peer FIN and RST) BEFORE watcher runs.
+        for is_rst in [false, true] {
+            FakeRuntime::enter(|rt| {
+                let obs = ClosedRecorder::default();
+                let (conn, driver, peer, group, budget, first_permit) = setup(&obs);
+                drop(first_permit);
+                FakeRuntime::spawn_send(group.track(driver).unwrap());
+
+                peer.push_bytes(&settings_empty());
+                rt.run_until_stalled();
+
+                if is_rst {
+                    peer.inject_read_error(io::ErrorKind::ConnectionReset);
+                } else {
+                    peer.close_eof();
+                }
+                rt.run_until_stalled();
+                let closed = obs.snapshot();
+                assert_eq!(closed.len(), 1);
+                if is_rst {
+                    assert!(matches!(
+                        closed[0].as_ref().and_then(AioductError::http_protocol),
+                        Some(HttpProtocolError::Io {
+                            kind: io::ErrorKind::ConnectionReset,
+                            ..
+                        })
+                    ));
+                } else {
+                    assert!(closed[0].is_none());
+                }
+
+                budget.withdraw_transport();
+                budget.withdraw();
+                budget.close_if_unused();
+                assert_eq!(rt.pending_tasks(), 0);
+                group.close();
+                rt.block_on(group.drained());
+                assert_eq!(obs.snapshot().len(), 1);
+                drop(conn);
+            });
+        }
+
+        // Order 3: last lease is released BEFORE driver exits after peer GOAWAY.
+        FakeRuntime::enter(|rt| {
+            let obs = ClosedRecorder::default();
+            let (conn, driver, peer, group, budget, first_permit) = setup(&obs);
+            FakeRuntime::spawn_send(group.track(driver).unwrap());
+
+            peer.push_bytes(&settings_empty());
+            rt.run_until_stalled();
+
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri("https://example.com/in-flight")
+                .version(Version::HTTP_2)
+                .body(Empty::new())
+                .unwrap();
+            let mut resp_fut = Box::pin(conn.send_request(req));
+            assert!(rt.poll_until_stalled(resp_fut.as_mut()).is_pending());
+
+            peer.push_bytes(&goaway_wire(1, Reason::NoError));
+            rt.run_until_stalled();
+            assert!(!conn.control().is_accepting());
+            assert!(obs.snapshot().is_empty());
+
+            budget.withdraw();
+            drop(resp_fut);
+            drop(first_permit);
+            assert!(
+                !group.is_closing(),
+                "last lease release must let self-closing GOAWAY driver exit naturally"
+            );
+
+            rt.run_until_stalled();
+            let closed = obs.snapshot();
+            assert_eq!(closed.len(), 1);
+            assert!(closed[0].is_none());
+            assert_eq!(rt.pending_tasks(), 0);
+            group.close();
+            rt.block_on(group.drained());
+            drop(conn);
+        });
+
+        // Order 4: idle peer GOAWAY(NO_ERROR) while TCP remains open exits immediately
+        // with 1 real Closed(None) instead of hanging forever.
+        FakeRuntime::enter(|rt| {
+            let obs = ClosedRecorder::default();
+            let (conn, driver, peer, group, _budget, first_permit) = setup(&obs);
+            drop(first_permit);
+            FakeRuntime::spawn_send(group.track(driver).unwrap());
+
+            peer.push_bytes(&settings_empty());
+            rt.run_until_stalled();
+
+            peer.push_bytes(&goaway_wire(0, Reason::NoError));
+            rt.run_until_stalled();
+            let closed = obs.snapshot();
+            assert_eq!(closed.len(), 1);
+            assert!(closed[0].is_none());
+            assert_eq!(rt.pending_tasks(), 0);
+            group.close();
+            rt.block_on(group.drained());
+            drop(peer);
+            drop(conn);
+        });
+
+        // Order 5: explicit retirement / cancellation on a healthy open idle H2
+        // connection interrupts the driver and MUST NOT synthesize fake Closed or GOAWAY.
+        FakeRuntime::enter(|rt| {
+            let obs = ClosedRecorder::default();
+            let (conn, driver, _peer, group, budget, first_permit) = setup(&obs);
+            drop(first_permit);
+            FakeRuntime::spawn_send(group.track(driver).unwrap());
+            rt.run_until_stalled();
+
+            budget.withdraw();
+            budget.close_if_unused();
+            assert!(group.is_closing());
+            rt.run_until_stalled();
+            rt.block_on(group.drained());
+            assert!(obs.snapshot().is_empty());
+            assert!(conn.control().remote_goaway().is_none());
+        });
+
+        // Order 6: pool teardown (`force_close_if_unused`) cancels a stalled
+        // self-closing driver (e.g. blocked flushing GOAWAY) without hanging or
+        // synthesizing a fake Closed event.
+        FakeRuntime::enter(|rt| {
+            let obs = ClosedRecorder::default();
+            let (conn, driver, peer, group, budget, first_permit) = setup(&obs);
+            drop(first_permit);
+            FakeRuntime::spawn_send(group.track(driver).unwrap());
+
+            peer.push_bytes(&settings_empty());
+            rt.run_until_stalled();
+
+            peer.set_pause_flush(true);
+            peer.push_bytes(&[0, 0, 7, 0x06, 0x00, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7]);
+            rt.run_until_stalled();
+
+            budget.withdraw();
+            budget.close_if_unused();
+            assert!(!group.is_closing(), "normal retire lets self-closing flush");
+
+            budget.force_close_if_unused();
+            assert!(
+                group.is_closing(),
+                "PoolInner::drop teardown must force-cancel stalled self-closing driver"
+            );
+            rt.run_until_stalled();
+            rt.block_on(group.drained());
+            assert!(obs.snapshot().is_empty());
+            drop(conn);
+        });
+
+        // Order 7: pool teardown (`force_close_if_unused`) while an exchange is
+        // still live on a stalled self-closing H2 driver keeps the driver alive
+        // until the final lease releases, then immediately force-closes `group`.
+        FakeRuntime::enter(|rt| {
+            let obs = ClosedRecorder::default();
+            let (conn, driver, peer, group, budget, first_permit) = setup(&obs);
+            FakeRuntime::spawn_send(group.track(driver).unwrap());
+
+            peer.push_bytes(&settings_empty());
+            rt.run_until_stalled();
+
+            peer.set_pause_flush(true);
+            peer.push_bytes(&[0, 0, 7, 0x06, 0x00, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7]);
+            rt.run_until_stalled();
+
+            // Pool drops while `first_permit` is still held (`live == 1`).
+            budget.force_close_if_unused();
+            assert!(
+                !group.is_closing(),
+                "live exchange must not be cancelled before release"
+            );
+
+            // Releasing the final exchange must force-close even though the H2
+            // transport is self-closing (stalled flushing local GOAWAY).
+            drop(first_permit);
+            assert!(
+                group.is_closing(),
+                "final lease release after force_close_if_unused must retire stalled driver"
+            );
+            rt.run_until_stalled();
+            rt.block_on(group.drained());
+            assert!(obs.snapshot().is_empty());
+            drop(conn);
+        });
     }
 }

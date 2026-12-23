@@ -314,6 +314,7 @@ fn build_empty_core() -> HttpEngineCore<()> {
         automatic_content_digest: false,
         cache: None,
         hsts: None,
+        adaptive_h2c: false,
         h2c_probe_cache: H2cProbeCache::new(),
         connection_coalescing: false,
         sensitive_headers: HashSet::new(),

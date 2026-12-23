@@ -245,6 +245,13 @@ where
     M: crate::mode::EngineMode<AR, AC, O>,
     R: BlockingRuntime,
 {
+    /// Override adaptive h2c across redirects and retries, as in
+    /// [`RequestBuilder::adaptive_h2c`](crate::RequestBuilder::adaptive_h2c).
+    pub fn adaptive_h2c(mut self, enabled: bool) -> Self {
+        self.inner = self.inner.adaptive_h2c(enabled);
+        self
+    }
+
     /// Skip observation for this logical request, before `Observer::begin`.
     pub fn disable_observation(mut self) -> Self {
         self.inner = self.inner.disable_observation();

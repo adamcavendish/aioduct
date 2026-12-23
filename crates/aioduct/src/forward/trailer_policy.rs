@@ -121,7 +121,13 @@ impl TrailerPolicy {
             return;
         }
         let mode = match version {
-            http::Version::HTTP_10 => DISALLOW_TRAILERS,
+            http::Version::HTTP_10 => {
+                if self.native_source.is_none() {
+                    self.strict_protocol
+                        .store(0, std::sync::atomic::Ordering::Release);
+                }
+                DISALLOW_TRAILERS
+            }
             http::Version::HTTP_2 => {
                 self.require_strict_field_values_for_version(version);
                 PRESERVE_TRAILERS
@@ -130,7 +136,13 @@ impl TrailerPolicy {
                 self.require_strict_field_values_for_version(version);
                 UNSUPPORTED_H3_TRAILERS
             }
-            _ => DECLARED_TRAILERS_ONLY,
+            _ => {
+                if self.native_source.is_none() {
+                    self.strict_protocol
+                        .store(0, std::sync::atomic::Ordering::Release);
+                }
+                DECLARED_TRAILERS_ONLY
+            }
         };
         self.set_mode(mode);
     }
@@ -837,5 +849,28 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn select_for_version_resets_strict_protocol_on_h2_to_h1_fallback_unless_native_h2() {
+        let mut headers = HeaderMap::new();
+        headers.insert(TRAILER, HeaderValue::from_static("x-note"));
+
+        // Non-native (HTTP/1.1) source: selecting HTTP/2 then falling back to HTTP/1.1
+        // must clear `strict_protocol` so H1-legal trailer whitespace is not rejected as H2.
+        let mut h1_source = TrailerPolicy::capture(&headers);
+        h1_source.defer_to_connection(&headers);
+        h1_source.select_for_version(http::Version::HTTP_2);
+        assert!(h1_source.strict_protocol().is_some());
+        h1_source.select_for_version(http::Version::HTTP_11);
+        assert!(h1_source.strict_protocol().is_none());
+
+        // Native HTTP/2 source: `strict_protocol` stays sticky across H1 egress.
+        let mut h2_source =
+            TrailerPolicy::capture_request_for_version(&headers, http::Version::HTTP_2);
+        h2_source.defer_to_connection(&headers);
+        h2_source.select_for_version(http::Version::HTTP_2);
+        h2_source.select_for_version(http::Version::HTTP_11);
+        assert_eq!(h2_source.strict_protocol(), Some(FieldProtocol::Http2));
     }
 }

@@ -956,12 +956,20 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
         if let Some(token) = &self.retry_token {
             request.extensions_mut().insert(token.dispatch.clone());
         }
-        let selected_protocol_hint = select_protocol(
-            self.core.auto_tune.as_ref(),
-            self.version,
-            self.protocol_hint,
-            &request,
-        );
+        // The prepared request has only the path. Recheck the effective
+        // scheme after HSTS and every redirect, before choosing a pool key.
+        let hint = match self.protocol_hint {
+            ProtocolHint::AdaptiveH2c if self.current_uri.scheme() != Some(&Scheme::HTTP) => {
+                ProtocolHint::Auto
+            }
+            hint => hint,
+        };
+        let selected_protocol_hint =
+            select_protocol(self.core.auto_tune.as_ref(), self.version, hint, &request);
+        #[cfg(unix)]
+        if let Err(error) = self.core.validate_h2c_transport(selected_protocol_hint) {
+            return Self::finish(Err(error));
+        }
 
         let dispatch = PreparedDispatch {
             request,
@@ -1552,6 +1560,7 @@ pub(crate) mod fuzz_harness {
             automatic_content_digest: cfg.automatic_content_digest,
             cache,
             hsts,
+            adaptive_h2c: false,
             h2c_probe_cache: H2cProbeCache::new(),
             connection_coalescing: false,
             sensitive_headers,

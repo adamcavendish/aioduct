@@ -63,7 +63,10 @@ async fn assert_recovered_request(
         )
         .await;
         let recovered = match result {
-            Err(PooledSendOutcome::Recovered { request, .. }) => *request,
+            Err(
+                PooledSendOutcome::PreSubmitRejected { request, .. }
+                | PooledSendOutcome::Recovered { request, .. },
+            ) => *request,
             Ok(_) => panic!("closed pooled dispatcher unexpectedly returned a response"),
             Err(PooledSendOutcome::Failed(error)) => {
                 panic!("closed pooled dispatcher did not return the exact request: {error}")
@@ -179,8 +182,55 @@ async fn pooled_h2_rejection_recovers_exact_unsent_request() {
     >(TokioIo::new(client_io), None);
     drop(connection);
 
+    // Pre-submit rejection returns the exact untouched request without mutating
+    // its URI, version, or deferred headers.
     let uri = "https://example.com/upload";
-    assert_recovered_request(PooledConnection::new_h2(sender), uri.parse().unwrap(), uri).await;
+    assert_recovered_request(
+        PooledConnection::new_h2(sender),
+        uri.parse().unwrap(),
+        "/upload",
+    )
+    .await;
+
+    // Pre-submit rejection after remote GOAWAY also marks the stream provably unprocessed.
+    let (goaway_client_io, _goaway_server_io) = tokio::io::duplex(65536);
+    let (goaway_sender, _goaway_driver) = crate::h2_transport::handshake::<
+        TokioRuntime,
+        _,
+        crate::pool::H2Body<BoxBodySend>,
+    >(TokioIo::new(goaway_client_io), None);
+    goaway_sender.control().mark_goaway(
+        crate::h2_transport::state::RemoteGoAwayInfo {
+            last_stream_id: 1,
+            error_code: 0,
+        },
+        std::time::Instant::now(),
+    );
+    let mut goaway_pooled = PooledConnection::new_h2(goaway_sender);
+    let goaway_uri: http::Uri = "https://example.com/goaway-pre-submit".parse().unwrap();
+    let goaway_req = http::Request::post(goaway_uri.clone())
+        .body(test_request_body(b"once"))
+        .unwrap();
+    let Err(PooledSendOutcome::PreSubmitRejected { error, request }) =
+        Core::try_send_on_pooled_connection::<crate::mode::SendMode>(
+            &mut goaway_pooled,
+            goaway_req,
+            goaway_uri,
+        )
+        .await
+    else {
+        panic!("expected PreSubmitRejected after remote GOAWAY");
+    };
+    assert!(goaway_pooled.h2_stream_proven_unprocessed);
+    assert!(
+        error
+            .http_protocol()
+            .is_some_and(crate::HttpProtocolError::is_remote_h2_goaway)
+    );
+    assert_eq!(
+        request.into_body().collect().await.unwrap().to_bytes(),
+        bytes::Bytes::from_static(b"once")
+    );
     server.abort();
 }
 
@@ -268,7 +318,7 @@ async fn pooled_h1_failure_after_serialization_does_not_recover_request() {
             .await;
     match result {
         Err(PooledSendOutcome::Failed(_)) => {}
-        Err(PooledSendOutcome::Recovered { .. }) => {
+        Err(PooledSendOutcome::PreSubmitRejected { .. } | PooledSendOutcome::Recovered { .. }) => {
             panic!("request was recovered after its body reached the transport")
         }
         Ok(_) => panic!("server closed without sending a response"),

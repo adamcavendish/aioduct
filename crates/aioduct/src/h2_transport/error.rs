@@ -215,3 +215,30 @@ pub(crate) fn connection_closed_error() -> AioductError {
         message: "HTTP/2 connection closed".to_owned(),
     })
 }
+
+/// Structured HTTP/2 protocol error with an explicit RFC 9113 reason code.
+pub(super) fn protocol_error(reason: Reason, message: &str) -> AioductError {
+    AioductError::HttpProtocol(HttpProtocolError::Http2Protocol {
+        reason_code: Some(reason.code()),
+        message: message.to_owned(),
+    })
+}
+
+/// Structured remote `GOAWAY` error carrying `last_stream_id` and `error_code`.
+pub(super) fn remote_goaway_error(last_stream_id: u32, error_code: u32) -> AioductError {
+    AioductError::HttpProtocol(HttpProtocolError::Http2GoAway {
+        initiator: Http2Initiator::Remote,
+        reason_code: Some(error_code),
+        last_stream_id: Some(last_stream_id),
+        message: "remote peer sent GOAWAY".to_owned(),
+    })
+}
+
+/// Timeout error returned when an HTTP/2 peer does not deliver a complete,
+/// valid initial `SETTINGS` preface before the confirmation deadline.
+pub(super) fn preface_timeout_error() -> AioductError {
+    AioductError::HttpProtocol(HttpProtocolError::Timeout {
+        version: Some(HttpProtocolVersion::Http2),
+        message: "HTTP/2 peer did not send a SETTINGS preface before deadline".to_owned(),
+    })
+}

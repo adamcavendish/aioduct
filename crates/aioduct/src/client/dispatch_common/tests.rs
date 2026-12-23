@@ -6,7 +6,7 @@ use std::marker::PhantomData;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::{Pin, pin};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
@@ -16,18 +16,21 @@ use futures_channel::mpsc;
 use http::uri::Scheme;
 use http::{Method, Request, StatusCode, Uri, Version};
 use http_body::{Body, Frame, SizeHint};
-use http_body_util::StreamBody;
+use http_body_util::{BodyExt, StreamBody};
 use hyper::rt::{Read, ReadBufCursor, Write};
 
 use crate::body::box_send_body;
 use crate::client::connect_protocol::ConnectProtocolMode;
 use crate::client::connection_lifecycle::{DispatchOutcome, PooledSendOutcome};
 use crate::client::direct::DirectRoute;
-use crate::client::dispatch_machine::{AdaptiveProxyPlan, ProxyPlan};
+use crate::client::dispatch_machine::{
+    AdaptiveProxyPlan, DispatchMode, DispatchRouteInput, DispatchRoutePlan, ProxyPlan,
+};
 use crate::client::proxy_connect::ProxyMode;
 use crate::client::replay::{RequestReplayPolicy, StaleReplayBudget};
 use crate::client::{AttemptTimeouts, BodyReplayability, HttpEngine, HttpEngineBuilder};
-use crate::error::AioductError;
+use crate::error::{AioductError, HttpProtocolError, HttpProtocolVersion};
+use crate::h2_proto::frame::{self, Reason};
 use crate::h2c_probe::H2cProbeKey;
 use crate::mode::{EngineMode, ExecutionMode, LocalMode, SendMode};
 use crate::observer::{
@@ -38,7 +41,7 @@ use crate::observer::{
 };
 use crate::pool::{
     ActiveReservation, DialCandidates, PoolKey, PooledConnection, ProtocolHint, ProxyRoute,
-    RejectedAlias,
+    RejectedAlias, RetryPeers,
 };
 use crate::proxy::{ProxyConfig, ProxyDispatchRoute, ProxySettings};
 use crate::response::Response;
@@ -1552,6 +1555,7 @@ fn dispatch_pooled_connection_handles_response_continue_rebuild_retry_and_recove
                         host: "example.test",
                         replay_body: None,
                         timeouts,
+                        connection_deadline: &mut timeouts.start_connection(),
                         write_timeout: None,
                         first_byte_timeout: None,
                         sign_stale_retries: false,
@@ -1616,6 +1620,7 @@ fn dispatch_pooled_connection_handles_response_continue_rebuild_retry_and_recove
                         host: "example.test",
                         replay_body: None,
                         timeouts,
+                        connection_deadline: &mut timeouts.start_connection(),
                         write_timeout: None,
                         first_byte_timeout: None,
                         sign_stale_retries: false,
@@ -1691,6 +1696,7 @@ fn dispatch_pooled_connection_handles_response_continue_rebuild_retry_and_recove
                             host: "example.test",
                             replay_body: None,
                             timeouts,
+                            connection_deadline: &mut timeouts.start_connection(),
                             write_timeout: None,
                             first_byte_timeout: None,
                             sign_stale_retries: false,
@@ -1752,6 +1758,7 @@ fn dispatch_pooled_connection_handles_response_continue_rebuild_retry_and_recove
                         host: "example.test",
                         replay_body: None,
                         timeouts,
+                        connection_deadline: &mut timeouts.start_connection(),
                         write_timeout: None,
                         first_byte_timeout: None,
                         sign_stale_retries: false,
@@ -1817,6 +1824,7 @@ fn dispatch_pooled_connection_handles_response_continue_rebuild_retry_and_recove
                             host: "example.test",
                             replay_body: None,
                             timeouts,
+                            connection_deadline: &mut timeouts.start_connection(),
                             write_timeout: None,
                             first_byte_timeout: None,
                             sign_stale_retries: false,
@@ -1885,6 +1893,7 @@ fn dispatch_pooled_connection_handles_response_continue_rebuild_retry_and_recove
                         host: "example.test",
                         replay_body: None,
                         timeouts: bounded,
+                        connection_deadline: &mut bounded.start_connection(),
                         write_timeout: None,
                         first_byte_timeout: None,
                         sign_stale_retries: false,
@@ -1941,6 +1950,7 @@ fn dispatch_pooled_connection_handles_response_continue_rebuild_retry_and_recove
                             host: "example.test",
                             replay_body: None,
                             timeouts,
+                            connection_deadline: &mut timeouts.start_connection(),
                             write_timeout: None,
                             first_byte_timeout: None,
                             sign_stale_retries: false,
@@ -2013,6 +2023,7 @@ fn dispatch_pooled_connection_send_mode_tracks_coalesced_421_and_auto_h1_owner()
                         host: "alias.test",
                         replay_body: None,
                         timeouts,
+                        connection_deadline: &mut timeouts.start_connection(),
                         write_timeout: None,
                         first_byte_timeout: None,
                         sign_stale_retries: false,
@@ -2083,6 +2094,7 @@ fn dispatch_pooled_connection_send_mode_tracks_coalesced_421_and_auto_h1_owner()
                         host: "fallback.test",
                         replay_body: None,
                         timeouts,
+                        connection_deadline: &mut timeouts.start_connection(),
                         write_timeout: None,
                         first_byte_timeout: None,
                         sign_stale_retries: false,
@@ -2137,6 +2149,7 @@ fn dispatch_pooled_connection_send_mode_tracks_coalesced_421_and_auto_h1_owner()
                         host: "fallback.test",
                         replay_body: None,
                         timeouts,
+                        connection_deadline: &mut timeouts.start_connection(),
                         write_timeout: None,
                         first_byte_timeout: None,
                         sign_stale_retries: false,
@@ -3126,6 +3139,7 @@ fn dispatch_common_cancellation_and_local_handoff_error_cleanup_in_both_modes() 
                 .expect("established H1 connection must own a TaskGroup");
             let mut budget = StaleReplayBudget::default();
             {
+                let mut connection_deadline = timeouts.start_connection();
                 let mut fut = pin!(engine.dispatch_pooled_connection(
                     key.clone(),
                     conn,
@@ -3135,6 +3149,7 @@ fn dispatch_common_cancellation_and_local_handoff_error_cleanup_in_both_modes() 
                         host: "cancel.test",
                         replay_body: None,
                         timeouts,
+                        connection_deadline: &mut connection_deadline,
                         write_timeout: None,
                         first_byte_timeout: None,
                         sign_stale_retries: false,
@@ -3286,5 +3301,908 @@ fn dispatch_common_cancellation_and_local_handoff_error_cleanup_in_both_modes() 
     FakeRuntime::enter(|rt| run_mode::<FakeRuntime, SendMode, _>(rt, |s| s, false));
     FakeLocalRuntime::enter(|rt| {
         run_mode::<FakeLocalRuntime, LocalMode, _>(rt, LocalStream::new, true);
+    });
+}
+
+#[test]
+fn adaptive_h2c_reuse_settings_ack_broken_pipe_and_pre_submit_window_keep_deadline_and_zero_retries()
+ {
+    // Scripted H2 wire stream supporting delayed SETTINGS, injected BrokenPipe
+    // specifically on SETTINGS ACK, and post-submit RST_STREAM / BrokenPipe.
+    struct AckFaultStreamState {
+        incoming: VecDeque<u8>,
+        written: Vec<u8>,
+        read_waker: Option<Waker>,
+        fail_settings_ack: bool,
+        ack_failed: bool,
+        fail_next_write: bool,
+        eof: bool,
+    }
+
+    #[derive(Clone)]
+    struct AckFaultStream {
+        state: Arc<Mutex<AckFaultStreamState>>,
+    }
+
+    impl AckFaultStream {
+        fn new() -> Self {
+            Self::with_settings_ack_fault(false)
+        }
+
+        fn failing_settings_ack() -> Self {
+            Self::with_settings_ack_fault(true)
+        }
+
+        fn with_settings_ack_fault(fail_settings_ack: bool) -> Self {
+            Self {
+                state: Arc::new(Mutex::new(AckFaultStreamState {
+                    incoming: VecDeque::new(),
+                    written: Vec::new(),
+                    read_waker: None,
+                    fail_settings_ack,
+                    ack_failed: false,
+                    fail_next_write: false,
+                    eof: false,
+                })),
+            }
+        }
+
+        fn push_incoming(&self, bytes: &[u8]) {
+            let waker = {
+                let mut st = self.state.lock().unwrap();
+                st.incoming.extend(bytes);
+                st.read_waker.take()
+            };
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        }
+
+        fn written_snapshot(&self) -> Vec<u8> {
+            self.state.lock().unwrap().written.clone()
+        }
+
+        fn ack_failed(&self) -> bool {
+            self.state.lock().unwrap().ack_failed
+        }
+
+        fn inject_write_failure(&self) {
+            self.state.lock().unwrap().fail_next_write = true;
+        }
+    }
+
+    impl Read for AckFaultStream {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            mut buf: ReadBufCursor<'_>,
+        ) -> Poll<io::Result<()>> {
+            let mut st = self.state.lock().unwrap();
+            if !st.incoming.is_empty() {
+                let n = st.incoming.len().min(buf.remaining());
+                let mut tmp = vec![0u8; n];
+                for slot in &mut tmp {
+                    *slot = st.incoming.pop_front().unwrap();
+                }
+                buf.put_slice(&tmp);
+                return Poll::Ready(Ok(()));
+            }
+            if st.eof {
+                return Poll::Ready(Ok(()));
+            }
+            st.read_waker = Some(cx.waker().clone());
+            Poll::Pending
+        }
+    }
+
+    impl Write for AckFaultStream {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            const SETTINGS_ACK: [u8; 9] = [0, 0, 0, 4, 1, 0, 0, 0, 0];
+            let mut st = self.state.lock().unwrap();
+            if st.fail_next_write {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "injected post-submit write failure",
+                )));
+            }
+            if st.fail_settings_ack && buf.starts_with(&SETTINGS_ACK) {
+                st.ack_failed = true;
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "injected SETTINGS ACK failure",
+                )));
+            }
+            st.written.extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl SocketConfig for AckFaultStream {
+        fn set_keepalive(
+            &self,
+            _time: Duration,
+            _interval: Option<Duration>,
+            _retries: Option<u32>,
+        ) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn settings_empty() -> Vec<u8> {
+        let mut buf = bytes::BytesMut::new();
+        frame::encode_settings(&[], &mut buf);
+        buf.to_vec()
+    }
+
+    fn rst_refused_wire(stream_id: u32) -> Vec<u8> {
+        let mut wire = bytes::BytesMut::new();
+        frame::encode_rst_stream(stream_id, Reason::RefusedStream, &mut wire);
+        wire.to_vec()
+    }
+
+    fn goaway_calm_wire() -> Vec<u8> {
+        let mut wire = bytes::BytesMut::new();
+        frame::encode_goaway(0, Reason::EnhanceYourCalm, &mut wire);
+        wire.to_vec()
+    }
+
+    /// One-shot body that fires an injected hook on the second `is_end_stream()`
+    /// call (inside `UploadProgress::prepare_for_mode` right after `budget.sending`),
+    /// exercising the post-`is_ready()` `PreSubmitRejected` rollback deterministically.
+    struct CloseOnSecondCheckBody {
+        chunk: Option<Bytes>,
+        checks: AtomicUsize,
+        on_second_check: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl CloseOnSecondCheckBody {
+        fn new(chunk: &'static [u8], hook: impl FnOnce() + Send + 'static) -> Self {
+            Self {
+                chunk: Some(Bytes::from_static(chunk)),
+                checks: AtomicUsize::new(0),
+                on_second_check: Mutex::new(Some(Box::new(hook))),
+            }
+        }
+    }
+
+    impl Body for CloseOnSecondCheckBody {
+        type Data = Bytes;
+        type Error = AioductError;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+            Poll::Ready(self.chunk.take().map(|bytes| Ok(Frame::data(bytes))))
+        }
+
+        fn is_end_stream(&self) -> bool {
+            let n = self.checks.fetch_add(1, Ordering::SeqCst);
+            if n == 1
+                && let Some(cb) = self.on_second_check.lock().unwrap().take()
+            {
+                cb();
+            }
+            self.chunk.is_none()
+        }
+    }
+
+    fn make_one_shot_post<M: ExecutionMode>(
+        uri: &str,
+        box_body: impl FnOnce(StreamBody<mpsc::UnboundedReceiver<BodyFrameResult>>) -> M::BoxBody,
+    ) -> Request<M::BoxBody> {
+        let (tx, rx) = mpsc::unbounded();
+        tx.unbounded_send(Ok(Frame::data(Bytes::from_static(b"once"))))
+            .unwrap();
+        tx.close_channel();
+        Request::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .body(box_body(StreamBody::new(rx)))
+            .unwrap()
+    }
+
+    type OnAcquiredHook = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+
+    #[derive(Clone, Default)]
+    struct CloseDriverOnAcquired {
+        fired: Arc<AtomicBool>,
+        on_acquired: OnAcquiredHook,
+    }
+
+    impl CloseDriverOnAcquired {
+        fn set_hook(&self, hook: impl FnOnce() + Send + 'static) {
+            *self.on_acquired.lock().unwrap() = Some(Box::new(hook));
+        }
+
+        fn fired(&self) -> bool {
+            self.fired.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Observer for CloseDriverOnAcquired {
+        type Context = ();
+        type Observation = Self;
+        type ConnectionObservation = crate::observer::NoopConnectionObservation;
+
+        fn begin(&self, _: RequestInfo<'_>, _: Option<()>) -> (Interest, Self) {
+            (Interest::CONNECTION_ACQUISITION, self.clone())
+        }
+
+        fn begin_connection(&self) -> (Interest, Self::ConnectionObservation) {
+            (Interest::EMPTY, crate::observer::NoopConnectionObservation)
+        }
+    }
+
+    impl RequestObservation for CloseDriverOnAcquired {
+        fn on_connection_acquisition(&self, event: &ConnectionAcquisitionEvent<'_>) {
+            if matches!(event, ConnectionAcquisitionEvent::ConnectionAcquired { .. })
+                && let Some(cb) = self.on_acquired.lock().unwrap().take()
+            {
+                self.fired.store(true, Ordering::SeqCst);
+                cb();
+            }
+        }
+    }
+
+    fn run_mode<R, M, S>(
+        rt: &FakeHandle,
+        wrap_stream: impl Fn(AckFaultStream) -> S,
+        box_body: impl Fn(StreamBody<mpsc::UnboundedReceiver<BodyFrameResult>>) -> M::BoxBody,
+        box_hook_body: impl Fn(CloseOnSecondCheckBody) -> M::BoxBody,
+    ) where
+        R: RuntimeCompletion,
+        S: Read + Write + Unpin + 'static,
+        M: EngineMode<R, ScriptedConnector, NoopObserver>
+            + EngineMode<R, ScriptedConnector, CloseDriverOnAcquired>
+            + ConnectProtocolMode<R, S>
+            + DispatchTransportMode<R>,
+    {
+        // 1. Both poll orders (driver-first AND waiter-first) after SETTINGS ACK
+        //    BrokenPipe must return `PooledDispatchStep::Reacquire` with 0 stale retries,
+        //    preserving the original virtual-clock connection deadline and intact body.
+        for driver_first in [true, false] {
+            let engine = HttpEngineBuilder::<R, _, _, M>::new(ScriptedConnector::new([]))
+                .build()
+                .unwrap();
+            let stream = AckFaultStream::failing_settings_ack();
+            let group = TaskGroup::default();
+            let conn = rt
+                .block_on(engine.connect_h2_prior_knowledge_with_observation(
+                    wrap_stream(stream.clone()),
+                    None,
+                    group.clone(),
+                ))
+                .unwrap();
+            let uri = Uri::from_static("http://adaptive.test/upload");
+            let pool_key = http_pool_key("adaptive.test:80", ProtocolHint::AdaptiveH2c);
+            let conn = M::share_and_spawn_multiplex(&engine.core, &pool_key, conn, true);
+
+            let timeouts =
+                AttemptTimeouts::for_runtime::<R>(Some(Duration::from_millis(165)), None);
+            let recovery = timeouts.request_deadline();
+            let mut connection_deadline = timeouts.start_connection_for(recovery);
+            let original_deadline = connection_deadline.acquisition_deadline().end;
+            let mut budget = StaleReplayBudget::default();
+
+            let step = {
+                let mut dispatch = pin!(engine.dispatch_pooled_connection(
+                    pool_key.clone(),
+                    conn,
+                    make_one_shot_post::<M>("http://adaptive.test/upload", &box_body),
+                    PooledDispatchContext {
+                        original_uri: &uri,
+                        host: "adaptive.test",
+                        replay_body: None,
+                        timeouts,
+                        connection_deadline: &mut connection_deadline,
+                        write_timeout: None,
+                        first_byte_timeout: None,
+                        sign_stale_retries: false,
+                        replay_policy: RequestReplayPolicy::new(
+                            &Method::POST,
+                            BodyReplayability::OneShot,
+                        ),
+                        can_stale_retry: false,
+                        allow_h3_version_fallback: false,
+                        h3_advertised: false,
+                        auto_h1_owner: None,
+                        recovery,
+                        attempt_observer: None,
+                        budget: &mut budget,
+                        retry_peers: None,
+                    },
+                ));
+                assert!(
+                    rt.poll_until_stalled(dispatch.as_mut()).is_pending(),
+                    "adaptive reuse must wait for peer SETTINGS"
+                );
+
+                // Advance 110ms (simulating dial delay) and deliver peer SETTINGS so
+                // H2Driver attempts SETTINGS ACK and fails with BrokenPipe.
+                rt.advance(Duration::from_millis(110));
+                stream.push_incoming(&settings_empty());
+                if driver_first {
+                    rt.run_until_stalled();
+                }
+                rt.block_on(dispatch)
+                    .expect("preface failure on reuse must return Reacquire, not fatal error")
+            };
+            let PooledDispatchStep::Reacquire(_, unsent) = step else {
+                panic!("expected Reacquire on driver_first={driver_first}");
+            };
+            assert!(stream.ack_failed());
+            assert!(
+                !h2_client_sent_stream_headers(&stream.written_snapshot(), 1),
+                "broken sender must never serialize request headers"
+            );
+            assert_eq!(engine.core.pool.snapshot().stale_reuse_retries, 0);
+            assert_eq!(
+                connection_deadline.acquisition_deadline().end,
+                original_deadline,
+                "connection_deadline must NOT be restarted on pre-submit Reacquire"
+            );
+            assert_eq!(
+                rt.block_on(unsent.into_body().collect())
+                    .unwrap()
+                    .to_bytes(),
+                Bytes::from_static(b"once")
+            );
+            rt.run_until_stalled();
+            group.close();
+            rt.block_on(group.drained());
+        }
+
+        // 2. Micro-window across observation callback: SETTINGS already confirmed
+        //    Valid, then driver closes with BrokenPipe during `ConnectionAcquired`
+        //    callback BEFORE `try_send_request` runs -> pre-submit check maps to
+        //    `Reacquire` with 0 stale retries, unchanged deadline, and unarmed FirstByte.
+        let observer = CloseDriverOnAcquired::default();
+        let engine = HttpEngineBuilder::<R, _, _, M>::new(ScriptedConnector::new([]))
+            .observer(observer.clone())
+            .build()
+            .unwrap();
+
+        let stream = AckFaultStream::new();
+        let group = TaskGroup::default();
+        let conn = rt
+            .block_on(engine.connect_h2_prior_knowledge_with_observation(
+                wrap_stream(stream.clone()),
+                None,
+                group.clone(),
+            ))
+            .unwrap();
+        stream.push_incoming(&settings_empty());
+        rt.run_until_stalled();
+
+        let control = match &conn.conn {
+            crate::pool::HttpConnection::H2(h2) => Arc::clone(h2.control()),
+            _ => panic!("expected H2"),
+        };
+        observer.set_hook(move || {
+            control.mark_transport_closing(
+                Some(AioductError::HttpProtocol(HttpProtocolError::Io {
+                    kind: io::ErrorKind::BrokenPipe,
+                    os_code: None,
+                    message: "closed during ConnectionAcquired callback".to_owned(),
+                })),
+                R::now(),
+            );
+        });
+
+        let uri = Uri::from_static("http://adaptive.test/micro-window");
+        let pool_key = http_pool_key("adaptive.test:80", ProtocolHint::AdaptiveH2c);
+        let conn = M::share_and_spawn_multiplex(&engine.core, &pool_key, conn, true);
+
+        let handle = RequestObservationHandle::new(
+            &*engine.observer,
+            RequestInfo {
+                method: &Method::POST,
+                initial_uri: &uri,
+            },
+            None,
+        );
+        let attempt_observer = handle
+            .as_ref()
+            .and_then(RequestObservationHandle::attempt_observer);
+
+        let timeouts = AttemptTimeouts::for_runtime::<R>(Some(Duration::from_millis(165)), None);
+        let recovery = timeouts.request_deadline();
+        let mut connection_deadline = timeouts.start_connection_for(recovery);
+        let original_deadline = connection_deadline.acquisition_deadline().end;
+        let first_byte = FirstByte::for_runtime::<R>(Duration::from_millis(50));
+        let mut budget = StaleReplayBudget::default();
+
+        let step = rt
+            .block_on(engine.dispatch_pooled_connection(
+                pool_key.clone(),
+                conn,
+                make_one_shot_post::<M>("http://adaptive.test/micro-window", &box_body),
+                PooledDispatchContext {
+                    original_uri: &uri,
+                    host: "adaptive.test",
+                    replay_body: None,
+                    timeouts,
+                    connection_deadline: &mut connection_deadline,
+                    write_timeout: None,
+                    first_byte_timeout: Some(&first_byte),
+                    sign_stale_retries: false,
+                    replay_policy: RequestReplayPolicy::new(
+                        &Method::POST,
+                        BodyReplayability::OneShot,
+                    ),
+                    can_stale_retry: false,
+                    allow_h3_version_fallback: false,
+                    h3_advertised: false,
+                    auto_h1_owner: None,
+                    recovery,
+                    attempt_observer: attempt_observer.as_ref(),
+                    budget: &mut budget,
+                    retry_peers: None,
+                },
+            ))
+            .expect("synchronous pre-submit rejection on adaptive reuse must Reacquire");
+
+        assert!(observer.fired());
+        assert!(
+            !first_byte.has_active(),
+            "FirstByte must stay disarmed across pre-submit Reacquire"
+        );
+        let PooledDispatchStep::Reacquire(_, unsent) = step else {
+            panic!("expected Reacquire on pre-submit rejection");
+        };
+        assert_eq!(engine.core.pool.snapshot().stale_reuse_retries, 0);
+        assert_eq!(
+            connection_deadline.acquisition_deadline().end,
+            original_deadline
+        );
+        assert_eq!(
+            rt.block_on(unsent.into_body().collect())
+                .unwrap()
+                .to_bytes(),
+            Bytes::from_static(b"once")
+        );
+        group.close();
+        rt.block_on(group.drained());
+
+        // 2b. Micro-window AFTER `budget.sending` (between `is_ready()` and
+        //     `try_send_request`): `PreSubmitRejected -> Reacquire` rolls back
+        //     `RetryPeers` + `budget.peers`, clears `FirstByte`, and preserves the
+        //     intact one-shot body with 0 stale retries.
+        let engine_rb = HttpEngineBuilder::<R, _, _, M>::new(ScriptedConnector::new([]))
+            .build()
+            .unwrap();
+        let stream_rb = AckFaultStream::new();
+        let group_rb = TaskGroup::default();
+        let mut conn_rb = rt
+            .block_on(engine_rb.connect_h2_prior_knowledge_with_observation(
+                wrap_stream(stream_rb.clone()),
+                None,
+                group_rb.clone(),
+            ))
+            .unwrap();
+        conn_rb.set_test_member(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080), 1);
+        stream_rb.push_incoming(&settings_empty());
+        rt.run_until_stalled();
+        let rb_control = match &conn_rb.conn {
+            crate::pool::HttpConnection::H2(h2) => Arc::clone(h2.control()),
+            _ => panic!("expected H2"),
+        };
+        let conn_rb = M::share_and_spawn_multiplex(&engine_rb.core, &pool_key, conn_rb, true);
+
+        let rb_req = Request::builder()
+            .method(Method::POST)
+            .uri("http://adaptive.test/rollback")
+            .body(box_hook_body(CloseOnSecondCheckBody::new(
+                b"once",
+                move || {
+                    rb_control.mark_transport_closing(
+                        Some(AioductError::HttpProtocol(HttpProtocolError::Io {
+                            kind: io::ErrorKind::BrokenPipe,
+                            os_code: None,
+                            message: "closed after budget.sending".to_owned(),
+                        })),
+                        R::now(),
+                    );
+                },
+            )))
+            .unwrap();
+        let timeouts_rb = AttemptTimeouts::for_runtime::<R>(Some(Duration::from_millis(200)), None);
+        let recovery_rb = timeouts_rb.request_deadline();
+        let mut deadline_rb = timeouts_rb.start_connection_for(recovery_rb);
+        let first_byte_rb = FirstByte::for_runtime::<R>(Duration::from_millis(50));
+        let mut retry_peers = RetryPeers::default();
+        let mut budget_rb = StaleReplayBudget::for_dispatch(Some(&retry_peers));
+        let step_rb = rt
+            .block_on(engine_rb.dispatch_pooled_connection(
+                pool_key.clone(),
+                conn_rb,
+                rb_req,
+                PooledDispatchContext {
+                    original_uri: &uri,
+                    host: "adaptive.test",
+                    replay_body: None,
+                    timeouts: timeouts_rb,
+                    connection_deadline: &mut deadline_rb,
+                    write_timeout: Some(Duration::from_secs(5)),
+                    first_byte_timeout: Some(&first_byte_rb),
+                    sign_stale_retries: false,
+                    replay_policy: RequestReplayPolicy::new(
+                        &Method::POST,
+                        BodyReplayability::OneShot,
+                    ),
+                    can_stale_retry: false,
+                    allow_h3_version_fallback: false,
+                    h3_advertised: false,
+                    auto_h1_owner: None,
+                    recovery: recovery_rb,
+                    attempt_observer: None,
+                    budget: &mut budget_rb,
+                    retry_peers: Some(&mut retry_peers),
+                },
+            ))
+            .expect("PreSubmitRejected after budget.sending must Reacquire");
+        let PooledDispatchStep::Reacquire(_, unsent_rb) = step_rb else {
+            panic!("expected Reacquire after PreSubmitRejected");
+        };
+        assert!(
+            retry_peers.is_empty(),
+            "RetryPeers must roll back on PreSubmitRejected -> Reacquire"
+        );
+        assert!(
+            !first_byte_rb.has_active(),
+            "FirstByte must be cleared on PreSubmitRejected -> Reacquire"
+        );
+        assert_eq!(engine_rb.core.pool.snapshot().stale_reuse_retries, 0);
+        assert_eq!(
+            rt.block_on(unsent_rb.into_body().collect())
+                .unwrap()
+                .to_bytes(),
+            Bytes::from_static(b"once")
+        );
+        group_rb.close();
+        rt.block_on(group_rb.drained());
+
+        // 2c. Same-read SETTINGS + GOAWAY on a reused adaptive h2c sender retires
+        //     and returns Reacquire with 0 stale retries and intact one-shot body.
+        let engine_sg = HttpEngineBuilder::<R, _, _, M>::new(ScriptedConnector::new([]))
+            .build()
+            .unwrap();
+        let stream_sg = AckFaultStream::new();
+        let group_sg = TaskGroup::default();
+        let conn_sg = rt
+            .block_on(engine_sg.connect_h2_prior_knowledge_with_observation(
+                wrap_stream(stream_sg.clone()),
+                None,
+                group_sg.clone(),
+            ))
+            .unwrap();
+        let conn_sg = M::share_and_spawn_multiplex(&engine_sg.core, &pool_key, conn_sg, true);
+        let timeouts_sg = AttemptTimeouts::for_runtime::<R>(Some(Duration::from_millis(200)), None);
+        let recovery_sg = timeouts_sg.request_deadline();
+        let mut deadline_sg = timeouts_sg.start_connection_for(recovery_sg);
+        let mut budget_sg = StaleReplayBudget::default();
+        let step_sg = {
+            let mut dispatch_sg = pin!(engine_sg.dispatch_pooled_connection(
+                pool_key.clone(),
+                conn_sg,
+                make_one_shot_post::<M>("http://adaptive.test/same-read", &box_body),
+                PooledDispatchContext {
+                    original_uri: &uri,
+                    host: "adaptive.test",
+                    replay_body: None,
+                    timeouts: timeouts_sg,
+                    connection_deadline: &mut deadline_sg,
+                    write_timeout: None,
+                    first_byte_timeout: None,
+                    sign_stale_retries: false,
+                    replay_policy: RequestReplayPolicy::new(
+                        &Method::POST,
+                        BodyReplayability::OneShot,
+                    ),
+                    can_stale_retry: false,
+                    allow_h3_version_fallback: false,
+                    h3_advertised: false,
+                    auto_h1_owner: None,
+                    recovery: recovery_sg,
+                    attempt_observer: None,
+                    budget: &mut budget_sg,
+                    retry_peers: None,
+                },
+            ));
+            assert!(rt.poll_until_stalled(dispatch_sg.as_mut()).is_pending());
+            let mut combined = settings_empty();
+            combined.extend_from_slice(&goaway_calm_wire());
+            stream_sg.push_incoming(&combined);
+            rt.block_on(dispatch_sg)
+                .expect("same-read SETTINGS + GOAWAY on reuse must Reacquire")
+        };
+        let PooledDispatchStep::Reacquire(_, unsent_sg) = step_sg else {
+            panic!("expected Reacquire on same-read SETTINGS + GOAWAY");
+        };
+        assert!(!h2_client_sent_stream_headers(
+            &stream_sg.written_snapshot(),
+            1
+        ));
+        assert_eq!(engine_sg.core.pool.snapshot().stale_reuse_retries, 0);
+        assert_eq!(
+            rt.block_on(unsent_sg.into_body().collect())
+                .unwrap()
+                .to_bytes(),
+            Bytes::from_static(b"once")
+        );
+        group_sg.close();
+        rt.block_on(group_sg.drained());
+
+        // 3. Shared H2 dying from KeepAliveTimeout (HttpProtocolError::Timeout) during
+        //    `wait_preface_for_reuse` must retire and return Reacquire rather than aborting
+        //    the adaptive caller as a connect timeout; caller's own deadline still aborts.
+        let engine = HttpEngineBuilder::<R, _, _, M>::new(ScriptedConnector::new([]))
+            .build()
+            .unwrap();
+        let stream_ka = AckFaultStream::new();
+        let group_ka = TaskGroup::default();
+        let conn_ka = rt
+            .block_on(engine.connect_h2_prior_knowledge_with_observation(
+                wrap_stream(stream_ka),
+                None,
+                group_ka.clone(),
+            ))
+            .unwrap();
+        let ka_control = match &conn_ka.conn {
+            crate::pool::HttpConnection::H2(h2) => Arc::clone(h2.control()),
+            _ => panic!("expected H2"),
+        };
+        let conn_ka = M::share_and_spawn_multiplex(&engine.core, &pool_key, conn_ka, true);
+
+        let timeouts_ka = AttemptTimeouts::for_runtime::<R>(Some(Duration::from_millis(200)), None);
+        let recovery_ka = timeouts_ka.request_deadline();
+        let mut deadline_ka = timeouts_ka.start_connection_for(recovery_ka);
+        let mut budget_ka = StaleReplayBudget::default();
+        let mut dispatch_ka = pin!(engine.dispatch_pooled_connection(
+            pool_key.clone(),
+            conn_ka,
+            make_one_shot_post::<M>("http://adaptive.test/keepalive", &box_body),
+            PooledDispatchContext {
+                original_uri: &uri,
+                host: "adaptive.test",
+                replay_body: None,
+                timeouts: timeouts_ka,
+                connection_deadline: &mut deadline_ka,
+                write_timeout: None,
+                first_byte_timeout: None,
+                sign_stale_retries: false,
+                replay_policy: RequestReplayPolicy::new(&Method::POST, BodyReplayability::OneShot),
+                can_stale_retry: false,
+                allow_h3_version_fallback: false,
+                h3_advertised: false,
+                auto_h1_owner: None,
+                recovery: recovery_ka,
+                attempt_observer: None,
+                budget: &mut budget_ka,
+                retry_peers: None,
+            },
+        ));
+        assert!(rt.poll_until_stalled(dispatch_ka.as_mut()).is_pending());
+        rt.advance(Duration::from_millis(50));
+        ka_control.mark_transport_closing(
+            Some(AioductError::HttpProtocol(HttpProtocolError::Timeout {
+                version: Some(HttpProtocolVersion::Http2),
+                message: "HTTP/2 keep-alive ping timed out".to_owned(),
+            })),
+            R::now(),
+        );
+        let step_ka = rt
+            .block_on(dispatch_ka)
+            .expect("shared connection KeepAliveTimeout must trigger Reacquire, not abort caller");
+        assert!(matches!(step_ka, PooledDispatchStep::Reacquire(_, _)));
+        assert_eq!(engine.core.pool.snapshot().stale_reuse_retries, 0);
+        group_ka.close();
+        rt.block_on(group_ka.drained());
+
+        // 4. Control group: failure AFTER submission (RST_STREAM(REFUSED_STREAM) or
+        //    post-submit BrokenPipe) follows existing replay evidence & StaleReplayBudget
+        //    instead of free Reacquire.
+        let stream = AckFaultStream::new();
+        let group = TaskGroup::default();
+        let conn = rt
+            .block_on(engine.connect_h2_prior_knowledge_with_observation(
+                wrap_stream(stream.clone()),
+                None,
+                group.clone(),
+            ))
+            .unwrap();
+        stream.push_incoming(&settings_empty());
+        rt.run_until_stalled();
+
+        let uri = Uri::from_static("http://adaptive.test/post-submit");
+        let conn = M::share_and_spawn_multiplex(&engine.core, &pool_key, conn, true);
+
+        let timeouts = AttemptTimeouts::for_runtime::<R>(None, None);
+        let recovery = timeouts.request_deadline();
+        let mut connection_deadline = timeouts.start_connection_for(recovery);
+        let mut budget = StaleReplayBudget::default();
+
+        // 4a. One-shot POST rejected via REFUSED_STREAM AFTER submission -> fails
+        //     (cannot rebuild one-shot body) instead of free Reacquire.
+        let mut dispatch = pin!(engine.dispatch_pooled_connection(
+            pool_key.clone(),
+            conn,
+            make_one_shot_post::<M>("http://adaptive.test/post-submit", &box_body),
+            PooledDispatchContext {
+                original_uri: &uri,
+                host: "adaptive.test",
+                replay_body: None,
+                timeouts,
+                connection_deadline: &mut connection_deadline,
+                write_timeout: None,
+                first_byte_timeout: None,
+                sign_stale_retries: false,
+                replay_policy: RequestReplayPolicy::new(&Method::POST, BodyReplayability::OneShot),
+                can_stale_retry: false,
+                allow_h3_version_fallback: false,
+                h3_advertised: false,
+                auto_h1_owner: None,
+                recovery,
+                attempt_observer: None,
+                budget: &mut budget,
+                retry_peers: None,
+            },
+        ));
+        assert!(rt.poll_until_stalled(dispatch.as_mut()).is_pending());
+        assert!(h2_client_sent_stream_headers(&stream.written_snapshot(), 1));
+        stream.push_incoming(&rst_refused_wire(1));
+        let err = rt
+            .block_on(dispatch)
+            .err()
+            .expect("one-shot POST cannot replay after post-submit REFUSED_STREAM");
+        assert!(
+            err.http_protocol()
+                .is_some_and(HttpProtocolError::is_remote_h2_refused_stream)
+        );
+        assert_eq!(engine.core.pool.snapshot().stale_reuse_retries, 0);
+
+        // 4b. Replayable GET on a post-submit BrokenPipe uses StaleReplayBudget
+        //     (increments stale_reuse_retries and restarts connection_deadline).
+        let stream2 = AckFaultStream::new();
+        let group2 = TaskGroup::default();
+        let conn2 = rt
+            .block_on(engine.connect_h2_prior_knowledge_with_observation(
+                wrap_stream(stream2.clone()),
+                None,
+                group2.clone(),
+            ))
+            .unwrap();
+        stream2.push_incoming(&settings_empty());
+        rt.run_until_stalled();
+        let conn2 = M::share_and_spawn_multiplex(&engine.core, &pool_key, conn2, true);
+
+        let mut budget2 = StaleReplayBudget::default();
+        let mut deadline2 = timeouts.start_connection_for(recovery);
+        let mut dispatch2 = pin!(engine.dispatch_pooled_connection(
+            pool_key,
+            conn2,
+            make_get_request::<M>("http://adaptive.test/post-submit", "adaptive.test"),
+            PooledDispatchContext {
+                original_uri: &uri,
+                host: "adaptive.test",
+                replay_body: None,
+                timeouts,
+                connection_deadline: &mut deadline2,
+                write_timeout: None,
+                first_byte_timeout: None,
+                sign_stale_retries: false,
+                replay_policy: RequestReplayPolicy::new(&Method::GET, BodyReplayability::Empty),
+                can_stale_retry: true,
+                allow_h3_version_fallback: false,
+                h3_advertised: false,
+                auto_h1_owner: None,
+                recovery,
+                attempt_observer: None,
+                budget: &mut budget2,
+                retry_peers: None,
+            },
+        ));
+        assert!(rt.poll_until_stalled(dispatch2.as_mut()).is_pending());
+        assert!(h2_client_sent_stream_headers(
+            &stream2.written_snapshot(),
+            1
+        ));
+        stream2.inject_write_failure();
+        stream2.push_incoming(&[0, 0, 8, 6, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8]);
+        let step2 = rt
+            .block_on(dispatch2)
+            .expect("replayable GET recovers from post-submit BrokenPipe via StaleReplayBudget");
+        assert!(
+            matches!(step2, PooledDispatchStep::ContinueFresh { .. }),
+            "post-submit GET failure must go through stale rebuild/recovery"
+        );
+        assert_eq!(engine.core.pool.snapshot().stale_reuse_retries, 1);
+
+        group.close();
+        group2.close();
+        rt.block_on(group.drained());
+        rt.block_on(group2.drained());
+    }
+
+    FakeRuntime::enter(|rt| {
+        run_mode::<FakeRuntime, SendMode, AckFaultStream>(rt, |s| s, box_send_body, box_send_body);
+    });
+    FakeLocalRuntime::enter(|rt| {
+        run_mode::<FakeLocalRuntime, LocalMode, LocalStream<AckFaultStream>>(
+            rt,
+            LocalStream::new,
+            |b| Box::pin(b),
+            |b| Box::pin(b),
+        );
+    });
+}
+
+#[test]
+fn adaptive_h2c_normalizes_https_route_and_first_byte_clears_on_pre_submit_reacquire() {
+    FakeRuntime::enter(|rt| {
+        let engine =
+            HttpEngineBuilder::<FakeRuntime, _, _, SendMode>::new(ScriptedConnector::new([]))
+                .build()
+                .unwrap();
+
+        // Direct HTTPS with AdaptiveH2c normalizes to ProtocolHint::Auto so it
+        // shares the normal HTTPS pool and never constructs an h2c probe key.
+        let https_uri = Uri::from_static("https://secure.example.test/resource");
+        let timeouts = AttemptTimeouts::for_runtime::<FakeRuntime>(None, None);
+        let budget = StaleReplayBudget::default();
+        let plan = DispatchRoutePlan::resolve(
+            &engine.core,
+            DispatchRouteInput {
+                original_uri: &https_uri,
+                request_method: &Method::GET,
+                request_version: Version::HTTP_11,
+                fresh_connection_required: false,
+                has_rejected_alias: false,
+                protocol_hint: ProtocolHint::AdaptiveH2c,
+                force_addr: None,
+                body_replayability: BodyReplayability::Empty,
+                budget: &budget,
+                timeouts,
+                first_byte_timeout: None,
+                mode: DispatchMode::Send,
+            },
+        )
+        .unwrap();
+        assert_eq!(plan.effective_protocol, ProtocolHint::Auto);
+        assert_eq!(plan.pool_key.protocol, ProtocolHint::Auto);
+        assert!(plan.h2c_probe_key.is_none());
+
+        // `FirstByte::clear_request` disarms an armed empty-body completion
+        // signal so subsequent reacquire does not carry a stale timer.
+        let first_byte = FirstByte::for_runtime::<FakeRuntime>(Duration::from_millis(50));
+        let req = make_get_request::<SendMode>("http://adaptive.test/empty", "adaptive.test");
+        let mut prepared = first_byte.prepare_for_mode::<SendMode>(req);
+        assert!(first_byte.has_active());
+        assert!(first_byte.deadline().is_some());
+        first_byte.clear_request(&mut prepared);
+        assert!(!first_byte.has_active());
+        assert!(first_byte.deadline().is_none());
+        let mut expired = pin!(first_byte.expired::<FakeRuntime>());
+        rt.advance(Duration::from_millis(100));
+        assert!(rt.poll_until_stalled(expired.as_mut()).is_pending());
+        // Re-preparing on a new connection arms a fresh deadline relative to current clock.
+        let _reprepared = first_byte.prepare_for_mode::<SendMode>(prepared);
+        assert_eq!(
+            first_byte.deadline(),
+            Some(FakeRuntime::now() + Duration::from_millis(50))
+        );
     });
 }
