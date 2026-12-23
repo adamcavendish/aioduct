@@ -1,0 +1,36 @@
+# Curated RFC 1071 Internet Checksum algorithm properties tracked by Duvet.
+# References point directly to the vendored canonical RFC text in references/rfc/.
+
+[[spec]]
+target = "references/rfc/rfc1071.txt#section-1"
+quote = '''
+(1)  Adjacent octets to be checksummed are paired to form 16-bit
+     integers, and the 1's complement sum of these 16-bit integers is
+     formed.
+'''
+
+[[spec]]
+target = "references/rfc/rfc1071.txt#section-1"
+quote = '''
+(2)  To generate a checksum, the checksum field itself is cleared,
+     the 16-bit 1's complement sum is computed over the octets
+     concerned, and the 1's complement of this sum is placed in the
+     checksum field.
+'''
+
+[[spec]]
+target = "references/rfc/rfc1071.txt#section-1"
+quote = '''
+(3)  To check a checksum, the 1's complement sum is computed over the
+     same set of octets, including the checksum field.  If the result
+     is all 1 bits (-0 in 1's complement arithmetic), the check
+     succeeds.
+'''
+
+[[spec]]
+target = "references/rfc/rfc1071.txt"
+quote = '''
+Depending upon the machine, it may be more efficient to defer
+adding end-around carries until the main summation loop is
+finished.
+'''

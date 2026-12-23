@@ -41,6 +41,20 @@ SPECIFICATION: references/rfc/rfc1035.txt
     TEXT[!SHOULD,implementation,test]:      essential, the resolver should have a global per-request
     TEXT[!SHOULD,implementation,test]:      counter to limit work on a single request.
 
+SPECIFICATION: references/rfc/rfc1071.txt
+  SECTION: [Introduction](#section-1)
+    TEXT[implementation,test]:    (1)  Adjacent octets to be checksummed are paired to form 16-bit
+    TEXT[implementation,test]:         integers, and the 1's complement sum of these 16-bit integers is
+    TEXT[implementation,test]:         formed.
+    TEXT[implementation,test]:    (2)  To generate a checksum, the checksum field itself is cleared,
+    TEXT[implementation,test]:         the 16-bit 1's complement sum is computed over the octets
+    TEXT[implementation,test]:         concerned, and the 1's complement of this sum is placed in the
+    TEXT[implementation,test]:         checksum field.
+    TEXT[implementation,test]:    (3)  To check a checksum, the 1's complement sum is computed over the
+    TEXT[implementation,test]:         same set of octets, including the checksum field.  If the result
+    TEXT[implementation,test]:         is all 1 bits (-0 in 1's complement arithmetic), the check
+    TEXT[implementation,test]:         succeeds.
+
 SPECIFICATION: references/rfc/rfc1191.txt
   SECTION: [Host specification](#section-3)
     TEXT[!MUST,implementation,test]:    When a host receives a Datagram Too Big message, it MUST reduce its
@@ -1679,6 +1693,51 @@ SPECIFICATION: references/rfc/rfc8985.txt
     TEXT[!MUST,implementation,test]:    sender does not receive such an indication, then it MUST assume that
     TEXT[!MUST,implementation,test]:    the original data segment, the TLP retransmission, or a corresponding
     TEXT[!MUST,implementation,test]:    ACK was lost for congestion control purposes.
+
+SPECIFICATION: references/rfc/rfc9000.txt
+  SECTION: [Initial Datagram Size](#section-14.1)
+    TEXT[!MAY,implementation,test]:    Datagrams containing Initial packets MAY exceed 1200 bytes if the
+    TEXT[!MAY,implementation,test]:    sender believes that the network path and peer both support the size
+    TEXT[!MAY,implementation,test]:    that it chooses.
+
+  SECTION: [Handling of ICMP Messages by PMTUD](#section-14.2.1)
+    TEXT[!MUST,implementation,test]:    An endpoint MUST ignore an ICMP message that claims the PMTU has
+    TEXT[!MUST,implementation,test]:    decreased below QUIC's smallest allowed maximum datagram size.
+    TEXT[!MUST,implementation,test]:    ICMP message validation MUST include matching IP addresses and UDP
+    TEXT[!MUST,implementation,test]:    ports [RFC8085] and, when possible, connection IDs to an active QUIC
+    TEXT[!MUST,implementation,test]:    session.
+    TEXT[!MUST,implementation,test]:    An endpoint MUST NOT increase the PMTU based on ICMP messages; see
+    TEXT[!MUST,implementation,test]:    Item 6 in Section 3 of [DPLPMTUD].
+
+  SECTION: [Variable-Length Integer Encoding](#section-16)
+    TEXT[implementation,test]:    The QUIC variable-length integer encoding reserves the two most
+    TEXT[implementation,test]:    significant bits of the first byte to encode the base-2 logarithm of
+    TEXT[implementation,test]:    the integer encoding length in bytes.  The integer value is encoded
+    TEXT[implementation,test]:    on the remaining bits, in network byte order.
+    TEXT[implementation,test]:    This means that integers are encoded on 1, 2, 4, or 8 bytes and can
+    TEXT[implementation,test]:    encode 6-, 14-, 30-, or 62-bit values, respectively.
+    TEXT[implementation,test]:    Values do not need to be encoded on the minimum number of bytes
+    TEXT[implementation,test]:    necessary, with the sole exception of the Frame Type field; see
+    TEXT[implementation,test]:    Section 12.4.
+
+  SECTION: [Transport Error Codes](#section-20.1)
+    TEXT[implementation,test]:    CONNECTION_REFUSED (0x02):  The server refused to accept a new
+    TEXT[implementation,test]:       connection.
+    TEXT[implementation,test]:    CRYPTO_ERROR (0x0100-0x01ff):  The cryptographic handshake failed.  A
+    TEXT[implementation,test]:       range of 256 values is reserved for carrying error codes specific
+    TEXT[implementation,test]:       to the cryptographic handshake that is used.
+
+SPECIFICATION: references/rfc/rfc9001.txt
+  SECTION: [TLS Errors](#section-4.8)
+    TEXT[implementation,test]:    A TLS alert is converted into a QUIC connection error.  The
+    TEXT[implementation,test]:    AlertDescription value is added to 0x0100 to produce a QUIC error
+    TEXT[implementation,test]:    code from the range reserved for CRYPTO_ERROR; see Section 20.1 of
+    TEXT[implementation,test]:    [QUIC-TRANSPORT].
+
+  SECTION: [Protocol Negotiation](#section-8.1)
+    TEXT[!MUST,implementation,test]: Unless another
+    TEXT[!MUST,implementation,test]:    mechanism is used for agreeing on an application protocol, endpoints
+    TEXT[!MUST,implementation,test]:    MUST use ALPN for this purpose.
 
 SPECIFICATION: references/rfc/rfc9110.txt
   SECTION: [Deprecation of userinfo in http(s) URIs](#section-4.2.4)

@@ -4162,6 +4162,16 @@ fn tcp_rfc6691_mss_option_and_option_adjusted_payload_length() {
 //# received data is still pending in the TCP connection, or if new data
 //# is received after CLOSE is called, its TCP implementation SHOULD send
 //# a RST to show that data was lost (SHLD-3).
+//= references/rfc/rfc1122.txt
+//= type=test
+//# If such a host issues a
+//# CLOSE call while received data is still pending in TCP, or
+//# if new data is received after CLOSE is called, its TCP
+//# SHOULD send a RST to show that data was lost.
+//= references/rfc/rfc1122.txt
+//= type=test
+//# An implementation SHOULD send a keep-alive segment with no
+//# data;
 #[test]
 fn tcp_keepalive_sends_empty_probe_and_unread_drop_sends_rst() {
     let RawServerFixture {
@@ -4459,4 +4469,91 @@ fn tcp_closed_listen_syn_sent_rst_and_window_update_rules() {
     );
     srv.poll_once(11_000_000);
     assert_eq!(drain_tcp_segments(&mut dev_peer).len(), 1);
+}
+
+#[test]
+fn tcp_omitted_mss_defaults_to_536_and_time_wait_reincarnation_advances_iss() {
+    //= references/rfc/rfc1122.txt
+    //= type=test
+    //# If an MSS option is not received at connection setup, TCP
+    //# MUST assume a default send MSS of 536 (576-40) [TCP:4].
+    //= references/rfc/rfc1122.txt
+    //= type=test
+    //# assigns its initial sequence number for the new
+    //# connection to be larger than the largest sequence
+    //# number it used on the previous connection incarnation,
+    //= references/rfc/rfc1122.txt
+    //= type=test
+    //# A TCP SHOULD implement a delayed ACK, but an ACK should not
+    //# be excessively delayed; in particular, the delay MUST be
+    //# less than 0.5 seconds, and in a stream of full-sized
+    //# segments there SHOULD be an ACK for at least every second
+    //# segment.
+    let default_cfg = TcpConfig::default();
+    assert!(default_cfg.delayed_ack_ns < 500_000_000);
+
+    let RawServerFixture {
+        _net,
+        mut srv,
+        mut dev_peer,
+        _listener,
+        stream,
+        macs,
+        addrs,
+        srv_nxt,
+        rcv_nxt,
+    } = establish_raw_server(64 * 1024, TcpOptions::default(), 32_768);
+    let tuple = TcpTuple {
+        local_port: addrs.1.port(),
+        remote: addrs.0,
+    };
+    assert_eq!(srv.tcp_mss_and_una(tuple).unwrap().0, 536);
+
+    // Close actively from the server so it enters TIME_WAIT with prior SND.NXT = srv_nxt + 1.
+    drop(stream);
+    srv.poll_once(3_000_000);
+    let fins = drain_tcp_segments(&mut dev_peer);
+    assert!(fins.iter().any(|seg| (seg.2 & TCP_FIN) != 0));
+    let prior_snd_nxt = srv_nxt.wrapping_add(1);
+    send_raw_tcp(
+        &mut dev_peer,
+        macs,
+        addrs,
+        RawTcpSpec {
+            seq: rcv_nxt,
+            ack: prior_snd_nxt,
+            flags: TCP_FIN | TCP_ACK,
+            window: 32_768,
+            options: TcpOptions::default(),
+            payload: &[],
+        },
+    );
+    srv.poll_once(4_000_000);
+    let _ = drain_tcp_segments(&mut dev_peer);
+    assert_eq!(srv.tcp_state(tuple), Some(TcpState::TimeWait));
+
+    // Reincarnate with a fresh pure SYN (seq > RCV.NXT) and verify ISS > prior SND.NXT.
+    send_raw_tcp(
+        &mut dev_peer,
+        macs,
+        addrs,
+        RawTcpSpec {
+            seq: rcv_nxt.wrapping_add(100),
+            ack: 0,
+            flags: TCP_SYN,
+            window: 32_768,
+            options: TcpOptions::default(),
+            payload: &[],
+        },
+    );
+    srv.poll_once(5_000_000);
+    let syn_acks = drain_tcp_segments(&mut dev_peer);
+    assert_eq!(syn_acks.len(), 1);
+    assert_eq!(syn_acks[0].2, TCP_SYN | TCP_ACK);
+    assert!(
+        SeqNum(syn_acks[0].0).gt(SeqNum(prior_snd_nxt)),
+        "reincarnated ISS {} must exceed prior SND.NXT {}",
+        syn_acks[0].0,
+        prior_snd_nxt
+    );
 }

@@ -279,6 +279,9 @@ impl<'a> Ipv4Packet<'a> {
             ));
         }
         let ecn = EcnCodepoint::from_bits(bytes[1] & 0x03);
+        //= references/rfc/rfc1122.txt
+        //# A host MUST NOT discard a datagram just because it was
+        //# received with TTL less than 2.
         //= references/rfc/rfc791.txt#section-3.1
         //# Protocol:  8 bits
         //#
@@ -348,6 +351,13 @@ impl TcpOptions {
                         ));
                     }
                     let opt_len = usize::from(bytes[i + 1]);
+                    //= references/rfc/rfc1122.txt
+                    //# A TCP MUST ignore without error any TCP option it does not
+                    //# implement, assuming that the option has a length field (all
+                    //# TCP options defined in the future will have length fields).
+                    //# TCP MUST be prepared to handle an illegal option length
+                    //# (e.g., zero) without crashing; a suggested procedure is to
+                    //# reset the connection and log the reason.
                     if opt_len < 2 || i + opt_len > bytes.len() {
                         return Err(AioductDpdkNetError::MalformedPacket(
                             "invalid TCP option length",
@@ -587,6 +597,9 @@ impl<'a> UdpDatagram<'a> {
             ));
         }
         if !meta.rx_udp_cksum_good && !verify_ipv4_udp_checksum(src_ip, dst_ip, udp_slice) {
+            //= references/rfc/rfc1122.txt
+            //# If a UDP datagram is received with a checksum that is non-
+            //# zero and invalid, UDP MUST silently discard the datagram.
             return Err(AioductDpdkNetError::MalformedPacket(
                 "software UDP checksum failed",
             ));
@@ -800,6 +813,9 @@ fn push_ipv4_header(buf: &mut Vec<u8>, params: Ipv4HeaderParams) {
         params.ip_id as u8,
         flags_hi,
         0x00,
+        //= references/rfc/rfc1122.txt
+        //# A host MUST NOT send a datagram with a Time-to-Live (TTL)
+        //# value of zero.
         64, // TTL
         params.proto,
         0x00,
@@ -1655,5 +1671,67 @@ mod tests {
         )
         .data;
         assert!(!mark_ipv4_ecn_ce(&mut arp));
+    }
+
+    #[test]
+    fn ipv4_ttl_and_tcp_unknown_or_illegal_options_follow_rfc1122() {
+        //= references/rfc/rfc1122.txt
+        //= type=test
+        //# A host MUST NOT send a datagram with a Time-to-Live (TTL)
+        //# value of zero.
+        //= references/rfc/rfc1122.txt
+        //= type=test
+        //# A host MUST NOT discard a datagram just because it was
+        //# received with TTL less than 2.
+        let mut out_buf = Vec::new();
+        push_ipv4_header(
+            &mut out_buf,
+            Ipv4HeaderParams {
+                src_ip: Ipv4Addr::new(10, 0, 0, 1),
+                dst_ip: Ipv4Addr::new(10, 0, 0, 2),
+                proto: IP_PROTO_UDP,
+                payload_len: 8,
+                ip_id: 1,
+                tos: 0,
+                dont_fragment: true,
+                offload_cksum: false,
+            },
+        );
+        assert_ne!(out_buf[8], 0);
+        for ttl in [0u8, 1u8] {
+            let mut pkt = out_buf.clone();
+            pkt.extend_from_slice(&[0u8; 8]);
+            pkt[8] = ttl;
+            pkt[10..12].fill(0);
+            let ck = ipv4_header_checksum(&pkt[..20]);
+            pkt[10..12].copy_from_slice(&ck.to_be_bytes());
+            assert!(Ipv4Packet::parse(&pkt, RxFrameMeta::default()).is_ok());
+        }
+
+        //= references/rfc/rfc1122.txt
+        //= type=test
+        //# If a UDP datagram is received with a checksum that is non-
+        //# zero and invalid, UDP MUST silently discard the datagram.
+        let src_ip = Ipv4Addr::new(10, 0, 0, 1);
+        let dst_ip = Ipv4Addr::new(10, 0, 0, 2);
+        let bad_udp = [0x10, 0x00, 0x20, 0x00, 0x00, 0x09, 0xbe, 0xef, 0x42];
+        assert!(UdpDatagram::parse(src_ip, dst_ip, &bad_udp, RxFrameMeta::default()).is_err());
+
+        //= references/rfc/rfc1122.txt
+        //= type=test
+        //# A TCP MUST ignore without error any TCP option it does not
+        //# implement, assuming that the option has a length field (all
+        //# TCP options defined in the future will have length fields).
+        //# TCP MUST be prepared to handle an illegal option length
+        //# (e.g., zero) without crashing; a suggested procedure is to
+        //# reset the connection and log the reason.
+        // Unknown option kind 253 (length 4) followed by MSS option (kind 2, length 4, value 1460).
+        let opts = TcpOptions::parse(&[253, 4, 0xaa, 0xbb, 2, 4, 0x05, 0xb4]).unwrap();
+        assert_eq!(opts.mss, Some(1460));
+        // Illegal zero-length and truncated option lengths fail cleanly without looping/panicking.
+        assert!(TcpOptions::parse(&[253, 0, 0, 0]).is_err());
+        assert!(TcpOptions::parse(&[253, 1, 0, 0]).is_err());
+        assert!(TcpOptions::parse(&[253]).is_err());
+        assert!(TcpOptions::parse(&[253, 8, 1, 2]).is_err());
     }
 }

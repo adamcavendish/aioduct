@@ -1,0 +1,76 @@
+# Curated RFC 9000 QUIC transport requirements directly enforced in aioduct and
+# aioduct-dpdk-net (excluding internals delegated to quinn).
+# References point directly to the vendored canonical RFC text in references/rfc/.
+
+[[spec]]
+target = "references/rfc/rfc9000.txt#section-14.1"
+level = "MAY"
+quote = '''
+Datagrams containing Initial packets MAY exceed 1200 bytes if the
+sender believes that the network path and peer both support the size
+that it chooses.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9000.txt#section-14.2.1"
+level = "MUST"
+quote = '''
+An endpoint MUST ignore an ICMP message that claims the PMTU has
+decreased below QUIC's smallest allowed maximum datagram size.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9000.txt#section-14.2.1"
+level = "MUST"
+quote = '''
+ICMP message validation MUST include matching IP addresses and UDP
+ports [RFC8085] and, when possible, connection IDs to an active QUIC
+session.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9000.txt#section-14.2.1"
+level = "MUST"
+quote = '''
+An endpoint MUST NOT increase the PMTU based on ICMP messages; see
+Item 6 in Section 3 of [DPLPMTUD].
+'''
+
+[[spec]]
+target = "references/rfc/rfc9000.txt#section-16"
+quote = '''
+The QUIC variable-length integer encoding reserves the two most
+significant bits of the first byte to encode the base-2 logarithm of
+the integer encoding length in bytes.  The integer value is encoded
+on the remaining bits, in network byte order.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9000.txt#section-16"
+quote = '''
+This means that integers are encoded on 1, 2, 4, or 8 bytes and can
+encode 6-, 14-, 30-, or 62-bit values, respectively.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9000.txt#section-16"
+quote = '''
+Values do not need to be encoded on the minimum number of bytes
+necessary, with the sole exception of the Frame Type field; see
+Section 12.4.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9000.txt#section-20.1"
+quote = '''
+CONNECTION_REFUSED (0x02):  The server refused to accept a new
+connection.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9000.txt#section-20.1"
+quote = '''
+CRYPTO_ERROR (0x0100-0x01ff):  The cryptographic handshake failed.  A
+range of 256 values is reserved for carrying error codes specific
+to the cryptographic handshake that is used.
+'''

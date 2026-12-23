@@ -402,6 +402,9 @@ impl Tcb {
             .saturating_sub((IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN) as u16)
             .max(536);
         let peer_mss = syn.options.mss.unwrap_or(536).max(536);
+        //= references/rfc/rfc1122.txt
+        //# If an MSS option is not received at connection setup, TCP
+        //# MUST assume a default send MSS of 536 (576-40) [TCP:4].
         //= references/rfc/rfc1191.txt#section-6.4
         //# A TCP implementation must also store the MSS value received from its
         //# peer (which defaults to 536), and not send any segment larger than
@@ -827,6 +830,9 @@ impl Tcb {
     }
 
     /// Emit a 0-length probe at `SND.UNA - 1` (shared by Persist ZWP and Keepalive per RFC 9293).
+    //= references/rfc/rfc1122.txt
+    //# An implementation SHOULD send a keep-alive segment with no
+    //# data;
     //= references/rfc/rfc9293.txt#section-3.8.4
     //# An implementation SHOULD send a keep-alive segment with no data
     //# (SHLD-12); however, it MAY be configurable to send a keep-alive
@@ -1577,6 +1583,12 @@ impl Tcb {
                     stage.flush_data(&self.shared);
                     self.ack_now = true;
                 } else if !self.timers.is_armed(TimerKind::DelayedAck) {
+                    //= references/rfc/rfc1122.txt
+                    //# A TCP SHOULD implement a delayed ACK, but an ACK should not
+                    //# be excessively delayed; in particular, the delay MUST be
+                    //# less than 0.5 seconds, and in a stream of full-sized
+                    //# segments there SHOULD be an ACK for at least every second
+                    //# segment.
                     //= references/rfc/rfc9293.txt#section-3.8.6.3
                     //# A TCP endpoint SHOULD implement a delayed ACK (SHLD-18), but an ACK
                     //# should not be excessively delayed; in particular, the delay MUST be
@@ -1589,6 +1601,11 @@ impl Tcb {
             } else {
                 stage.flush_data(&self.shared);
                 if self.shared.is_app_dropped() {
+                    //= references/rfc/rfc1122.txt
+                    //# If such a host issues a
+                    //# CLOSE call while received data is still pending in TCP, or
+                    //# if new data is received after CLOSE is called, its TCP
+                    //# SHOULD send a RST to show that data was lost.
                     //= references/rfc/rfc9293.txt#section-3.6.1
                     //# If such a host issues a CLOSE call while
                     //# received data is still pending in the TCP connection, or if new data

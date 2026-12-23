@@ -782,7 +782,10 @@ impl TcpTable {
                     };
                 }
                 let mut iss = self.generate_isn(seg.dst_port, remote, now_ns);
-                // RFC 1122 §4.2.2.13: reincarnated TIME_WAIT ISS must be strictly above prior SND.NXT.
+                //= references/rfc/rfc1122.txt
+                //# assigns its initial sequence number for the new
+                //# connection to be larger than the largest sequence
+                //# number it used on the previous connection incarnation,
                 if let Some(prev_snd_nxt) = reincarnate_min_iss
                     && iss.le(prev_snd_nxt)
                 {

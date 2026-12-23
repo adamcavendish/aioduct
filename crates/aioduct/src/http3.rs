@@ -156,6 +156,10 @@ impl Http3Config {
     /// Panics if `mtu` is less than 1200 bytes.
     #[must_use = "an Http3Config does nothing unless passed to HttpEngineBuilder::http3_config"]
     pub fn initial_mtu(mut self, mtu: u16) -> Self {
+        //= references/rfc/rfc9000.txt#section-14.1
+        //# Datagrams containing Initial packets MAY exceed 1200 bytes if the
+        //# sender believes that the network path and peer both support the size
+        //# that it chooses.
         assert!(
             mtu >= MIN_INITIAL_MTU,
             "initial_mtu must be >= {MIN_INITIAL_MTU}, got {mtu}"
@@ -263,6 +267,11 @@ mod tests {
 
     #[test]
     fn configured_high_bdp_settings_apply_without_error() {
+        //= references/rfc/rfc9000.txt#section-14.1
+        //= type=test
+        //# Datagrams containing Initial packets MAY exceed 1200 bytes if the
+        //# sender believes that the network path and peer both support the size
+        //# that it chooses.
         let config = Http3Config::new()
             .stream_receive_window(32 * 1024 * 1024)
             .receive_window(64 * 1024 * 1024)

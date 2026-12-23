@@ -1,0 +1,20 @@
+# Curated RFC 9001 QUIC-TLS requirements directly enforced in aioduct
+# (excluding TLS 1.3 handshake and key-schedule internals delegated to rustls/quinn).
+# References point directly to the vendored canonical RFC text in references/rfc/.
+
+[[spec]]
+target = "references/rfc/rfc9001.txt#section-4.8"
+quote = '''
+A TLS alert is converted into a QUIC connection error.  The
+AlertDescription value is added to 0x0100 to produce a QUIC error
+code from the range reserved for CRYPTO_ERROR; see Section 20.1 of
+[QUIC-TRANSPORT].
+'''
+
+[[spec]]
+target = "references/rfc/rfc9001.txt#section-8.1"
+level = "MUST"
+quote = '''
+Unless another mechanism is used for agreeing on an application
+protocol, endpoints MUST use ALPN for this purpose.
+'''

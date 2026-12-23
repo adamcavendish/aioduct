@@ -1,0 +1,101 @@
+# Curated RFC 1122 Host Requirements (IPv4, ICMP, UDP, and TCP end-host rules)
+# implemented and tested in crates/aioduct-dpdk-net.
+# References point directly to the vendored canonical RFC text in references/rfc/.
+
+[[spec]]
+target = "references/rfc/rfc1122.txt"
+level = "MUST"
+quote = '''
+A host MUST NOT send a datagram with a Time-to-Live (TTL)
+value of zero.
+'''
+
+[[spec]]
+target = "references/rfc/rfc1122.txt"
+level = "MUST"
+quote = '''
+A host MUST NOT discard a datagram just because it was
+received with TTL less than 2.
+'''
+
+[[spec]]
+target = "references/rfc/rfc1122.txt"
+level = "MUST"
+quote = '''
+If an ICMP message of unknown type is received, it MUST be
+silently discarded.
+'''
+
+[[spec]]
+target = "references/rfc/rfc1122.txt"
+level = "MUST"
+quote = '''
+Every host MUST implement an ICMP Echo server function that
+receives Echo Requests and sends corresponding Echo Replies.
+'''
+
+[[spec]]
+target = "references/rfc/rfc1122.txt"
+level = "MUST"
+quote = '''
+If a UDP datagram is received with a checksum that is non-
+zero and invalid, UDP MUST silently discard the datagram.
+'''
+
+[[spec]]
+target = "references/rfc/rfc1122.txt"
+level = "MUST"
+quote = '''
+A TCP MUST ignore without error any TCP option it does not
+implement, assuming that the option has a length field (all
+TCP options defined in the future will have length fields).
+TCP MUST be prepared to handle an illegal option length
+(e.g., zero) without crashing; a suggested procedure is to
+reset the connection and log the reason.
+'''
+
+[[spec]]
+target = "references/rfc/rfc1122.txt"
+level = "MUST"
+quote = '''
+If an MSS option is not received at connection setup, TCP
+MUST assume a default send MSS of 536 (576-40) [TCP:4].
+'''
+
+[[spec]]
+target = "references/rfc/rfc1122.txt"
+level = "SHOULD"
+quote = '''
+If such a host issues a
+CLOSE call while received data is still pending in TCP, or
+if new data is received after CLOSE is called, its TCP
+SHOULD send a RST to show that data was lost.
+'''
+
+[[spec]]
+target = "references/rfc/rfc1122.txt"
+level = "MAY"
+quote = '''
+assigns its initial sequence number for the new
+connection to be larger than the largest sequence
+number it used on the previous connection incarnation,
+'''
+
+[[spec]]
+target = "references/rfc/rfc1122.txt"
+level = "MUST"
+quote = '''
+A TCP SHOULD implement a delayed ACK, but an ACK should not
+be excessively delayed; in particular, the delay MUST be
+less than 0.5 seconds, and in a stream of full-sized
+segments there SHOULD be an ACK for at least every second
+segment.
+'''
+
+[[spec]]
+target = "references/rfc/rfc1122.txt"
+level = "SHOULD"
+quote = '''
+An implementation SHOULD send a keep-alive segment with no
+data;
+'''

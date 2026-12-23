@@ -397,6 +397,9 @@ impl HttpProtocolError {
     /// RFC 9000 §20.1 `INTERNAL_ERROR` (`0x01`).
     pub const QUIC_INTERNAL_ERROR: u64 = 0x01;
     /// RFC 9000 §20.1 `CONNECTION_REFUSED` (`0x02`).
+    //= references/rfc/rfc9000.txt#section-20.1
+    //# CONNECTION_REFUSED (0x02):  The server refused to accept a new
+    //# connection.
     pub const QUIC_CONNECTION_REFUSED: u64 = 0x02;
 
     /// Returns the underlying `std::io::ErrorKind`, if this error originated from socket I/O.
@@ -772,6 +775,15 @@ impl HttpProtocolError {
         else {
             return None;
         };
+        //= references/rfc/rfc9000.txt#section-20.1
+        //# CRYPTO_ERROR (0x0100-0x01ff):  The cryptographic handshake failed.  A
+        //# range of 256 values is reserved for carrying error codes specific
+        //# to the cryptographic handshake that is used.
+        //= references/rfc/rfc9001.txt#section-4.8
+        //# A TLS alert is converted into a QUIC connection error.  The
+        //# AlertDescription value is added to 0x0100 to produce a QUIC error
+        //# code from the range reserved for CRYPTO_ERROR; see Section 20.1 of
+        //# [QUIC-TRANSPORT].
         error_code
             .checked_sub(0x100)
             .and_then(|value| u8::try_from(value).ok())
@@ -1324,6 +1336,21 @@ mod tests {
 
     #[test]
     fn h3_classifiers_enforce_rfc_invariants() {
+        //= references/rfc/rfc9000.txt#section-20.1
+        //= type=test
+        //# CONNECTION_REFUSED (0x02):  The server refused to accept a new
+        //# connection.
+        //= references/rfc/rfc9000.txt#section-20.1
+        //= type=test
+        //# CRYPTO_ERROR (0x0100-0x01ff):  The cryptographic handshake failed.  A
+        //# range of 256 values is reserved for carrying error codes specific
+        //# to the cryptographic handshake that is used.
+        //= references/rfc/rfc9001.txt#section-4.8
+        //= type=test
+        //# A TLS alert is converted into a QUIC connection error.  The
+        //# AlertDescription value is added to 0x0100 to produce a QUIC error
+        //# code from the range reserved for CRYPTO_ERROR; see Section 20.1 of
+        //# [QUIC-TRANSPORT].
         let local_crypto = HttpProtocolError::QuicTransport {
             origin: PeerOrigin::Local,
             error_code: 0x100 + 42,
