@@ -117,7 +117,7 @@ pub(crate) struct AltSvcCache {
 
 #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
 impl AltSvcCache {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "__fuzz"))]
     pub(crate) fn new() -> Self {
         Self::new_with_clock(Instant::now)
     }

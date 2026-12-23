@@ -394,6 +394,17 @@ scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
   fail-closed `before_dispatch`, byte-exact data/trailer/size-hint
   preservation, zero dirty checkins, exact observer event sequences, and zero
   leaked pool slots, tasks, or timers.
+- `fuzz_h3_transport_lifecycle`: fuzzes internal zero-TLS `aioduct::h3_transport`
+  state machines (`ownership`, `response`, `driver`, `lifecycle`, `error`,
+  `handshake`, `request`, and `quinn_adapter`'s `StreamRegistry` /
+  `WriteProgress` / `Admission`) with deterministic virtual clocks and
+  in-memory doubles verifying revocation and late-registration drop invariants,
+  reentrant `Drop`/`Wake` safety, response snapshot preservation and RFC 9114
+  head validation, driver terminal precedence and `EndpointLost` propagation,
+  `prefer_quinn_cause` and pool-retirement normalization, `H3_NO_ERROR` vs.
+  `H3_INTERNAL_ERROR` close-code selection, identity-failure and handshake
+  fallback classification, replay evidence, operation-prefix idempotence, and
+  zero leaked registrations or admission listeners.
 
 ## Common commands
 

@@ -187,6 +187,11 @@ mod h3_admission;
 #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
 /// HTTP/3 transport layer using QUIC.
 pub mod h3_transport;
+#[cfg(all(
+    not(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32"))),
+    all(feature = "__fuzz", not(target_arch = "wasm32"))
+))]
+pub(crate) mod h3_transport;
 #[cfg(any(
     all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")),
     feature = "__fuzz"

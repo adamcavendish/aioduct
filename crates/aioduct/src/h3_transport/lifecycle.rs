@@ -8,12 +8,18 @@ use std::future::Future;
 use std::pin::pin;
 use std::sync::{Arc, Mutex};
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 use quinn::ConnectionError as QuinnConnectionError;
 
-use super::driver::{Driver, DriverTermination};
+use super::driver::{Driver, DriverReason, DriverTermination};
+#[cfg(all(feature = "http3", feature = "rustls"))]
 use super::endpoint::Connection;
 use super::error::{from_driver_termination, from_quinn_connection_error};
+#[cfg(all(feature = "http3", feature = "rustls"))]
 use super::handshake::driver_can_explain;
+#[cfg(not(all(feature = "http3", feature = "rustls")))]
+use super::handshake::driver_can_explain_mapped as driver_can_explain;
+#[cfg(all(feature = "http3", feature = "rustls"))]
 use crate::pool::connection::ConnectionMetrics;
 use crate::runtime::task_group::TaskGroup;
 use crate::{HttpProtocolError, PeerOrigin, QuicCloseKind, QuicDriverErrorKind};
@@ -47,21 +53,28 @@ impl Lifecycle {
             .clone()
     }
 
+    #[cfg(all(feature = "http3", feature = "rustls"))]
     fn terminate(
         &self,
         cause: HttpProtocolError,
         connection: &quinn::Connection,
     ) -> HttpProtocolError {
-        let cause = prefer_quinn_cause(cause, &self.quinn);
-        // The exclusive endpoint can close QUIC before the H3 driver receives
-        // group cancellation. Both orders represent the same pool retirement.
-        let cause = match &cause {
-            HttpProtocolError::QuicClosed {
-                kind: QuicCloseKind::LocallyClosed,
-                ..
-            } if self.tasks.retired_by_pool() => pool_retired(),
-            _ => cause,
-        };
+        self.terminate_with(
+            cause,
+            || connection.close_reason(),
+            |code| {
+                connection.close(quinn::VarInt::from_u32(code), b"H3 driver ended");
+            },
+        )
+    }
+
+    pub(super) fn terminate_with(
+        &self,
+        cause: HttpProtocolError,
+        close_reason: impl Fn() -> Option<DriverReason>,
+        close: impl FnOnce(u32),
+    ) -> HttpProtocolError {
+        let cause = normalize_close_cause(cause, &self.quinn, self.tasks.retired_by_pool());
         let cause = {
             let mut current = self.cause.lock().unwrap_or_else(|error| error.into_inner());
             // A later cancellation or destructor must not replace the actual
@@ -72,19 +85,14 @@ impl Lifecycle {
         // tasks remain registered until their actual destruction, and a panic
         // during a snapshot cannot leave siblings running.
         self.tasks.close();
-        if connection.close_reason().is_none() {
+        if close_reason().is_none() {
             //= references/rfc/rfc9114.txt#section-5.2
             //# An endpoint that completes a
             //# graceful shutdown SHOULD use the H3_NO_ERROR error code when closing
             //# the connection.
-            let code = if cause.is_h3_no_error_equivalent() {
-                0x100
-            } else {
-                0x102
-            };
-            connection.close(quinn::VarInt::from_u32(code), b"H3 driver ended");
+            close(h3_close_code(&cause));
         }
-        self.quinn.remember_close(connection);
+        self.quinn.remember_close_reason(close_reason());
         // The transport is terminal before collecting ready response data, so
         // the snapshot cannot consume an unbounded stream of new network input.
         self.responses.close(cause.clone());
@@ -92,6 +100,7 @@ impl Lifecycle {
         cause
     }
 
+    #[cfg(all(feature = "http3", feature = "rustls"))]
     pub(super) fn driver(
         self: &Arc<Self>,
         metrics: Arc<ConnectionMetrics>,
@@ -105,13 +114,40 @@ impl Lifecycle {
     }
 }
 
+pub(super) fn normalize_close_cause(
+    cause: HttpProtocolError,
+    quinn: &Driver,
+    retired_by_pool: bool,
+) -> HttpProtocolError {
+    let cause = prefer_quinn_cause(cause, quinn);
+    // The exclusive endpoint can close QUIC before the H3 driver receives
+    // group cancellation. Both orders represent the same pool retirement.
+    match &cause {
+        HttpProtocolError::QuicClosed {
+            kind: QuicCloseKind::LocallyClosed,
+            ..
+        } if retired_by_pool => pool_retired(),
+        _ => cause,
+    }
+}
+
+pub(super) fn h3_close_code(cause: &HttpProtocolError) -> u32 {
+    if cause.is_h3_no_error_equivalent() {
+        0x100
+    } else {
+        0x102
+    }
+}
+
 /// Constructed before spawn so dropping an unpolled driver is observable too.
+#[cfg(all(feature = "http3", feature = "rustls"))]
 pub(super) struct DriverOutcome {
     lifecycle: Arc<Lifecycle>,
     metrics: Option<Arc<ConnectionMetrics>>,
     connection: Connection,
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 impl DriverOutcome {
     pub(super) fn finish(mut self, cause: HttpProtocolError) {
         let cause = self.lifecycle.terminate(cause, &self.connection);
@@ -122,6 +158,7 @@ impl DriverOutcome {
     }
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 impl Drop for DriverOutcome {
     fn drop(&mut self) {
         if let Some(metrics) = self.metrics.take() {
@@ -169,7 +206,7 @@ pub(super) async fn until_quinn_ends<F: Future>(
 /// by Quinn. A concurrent socket failure must not mask a fatal close.
 pub(super) fn setup_driver_cause(
     outcome: Arc<DriverTermination>,
-    reason: Option<QuinnConnectionError>,
+    reason: Option<DriverReason>,
 ) -> HttpProtocolError {
     if let Some(reason) = reason
         && !driver_can_explain(&reason, &outcome)
@@ -183,11 +220,11 @@ pub(super) fn quinn_cause(outcome: Arc<DriverTermination>) -> HttpProtocolError 
     from_driver_termination(&outcome)
 }
 
-pub(super) fn transport_cause(error: QuinnConnectionError) -> HttpProtocolError {
+pub(super) fn transport_cause(error: DriverReason) -> HttpProtocolError {
     from_quinn_connection_error(error)
 }
 
-fn pool_retired() -> HttpProtocolError {
+pub(super) fn pool_retired() -> HttpProtocolError {
     HttpProtocolError::Http3Connection {
         origin: PeerOrigin::Local,
         code: Some(HttpProtocolError::H3_NO_ERROR),
@@ -195,7 +232,8 @@ fn pool_retired() -> HttpProtocolError {
     }
 }
 
-fn failed_driver_cause(driver: &Driver) -> Option<HttpProtocolError> {
+#[cfg(any(all(feature = "http3", feature = "rustls"), feature = "__fuzz", test))]
+pub(super) fn failed_driver_cause(driver: &Driver) -> Option<HttpProtocolError> {
     let outcome = driver.outcome()?;
     if matches!(&*outcome, DriverTermination::Finished(_)) {
         return None;
@@ -254,11 +292,13 @@ pub(super) fn driver_lost() -> HttpProtocolError {
 
 /// Cancelled or failed H3 setup must explicitly close its QUIC connection,
 /// including when another diagnostic/endpoint owner retains a connection clone.
+#[cfg(all(feature = "http3", feature = "rustls"))]
 pub(super) struct HandshakeGuard {
     pub(super) connection: Connection,
     armed: bool,
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 impl HandshakeGuard {
     pub(super) fn new(connection: Connection) -> Self {
         Self {
@@ -278,6 +318,7 @@ impl HandshakeGuard {
     }
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 impl Drop for HandshakeGuard {
     fn drop(&mut self) {
         if self.armed && self.connection.close_reason().is_none() {
@@ -289,5 +330,5 @@ impl Drop for HandshakeGuard {
     }
 }
 
-#[cfg(all(test, feature = "tokio"))]
+#[cfg(all(test, feature = "tokio", feature = "http3", feature = "rustls"))]
 mod tests;

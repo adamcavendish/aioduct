@@ -418,3 +418,10 @@ path = "fuzz_targets/fuzz_client_connection_lifecycle.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_h3_transport_lifecycle"
+path = "fuzz_targets/fuzz_h3_transport_lifecycle.rs"
+test = false
+doc = false
+bench = false

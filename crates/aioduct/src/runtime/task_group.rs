@@ -277,7 +277,7 @@ impl TaskGroup {
         self.close_reason().is_some()
     }
 
-    #[cfg(all(feature = "http3", feature = "rustls"))]
+    #[cfg(any(all(feature = "http3", feature = "rustls"), feature = "__fuzz"))]
     pub(crate) fn retired_by_pool(&self) -> bool {
         self.close_reason() == Some(CloseReason::PoolRetirement)
     }

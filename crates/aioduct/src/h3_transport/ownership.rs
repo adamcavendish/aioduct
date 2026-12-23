@@ -68,8 +68,14 @@ impl RequestOwners {
         record
     }
 
+    #[cfg(all(feature = "http3", feature = "rustls"))]
     pub(super) fn sender(&self, sender: super::H3SendRequest) -> Sender {
-        Sender(self.register(sender))
+        Sender(OwnerSender(self.register(sender)))
+    }
+
+    #[cfg(feature = "__fuzz")]
+    pub(super) fn sender_handle<T: Send + 'static>(&self, sender: T) -> OwnerSender<T> {
+        OwnerSender(self.register(sender))
     }
 
     pub(super) fn opening<F: Future + Send + 'static>(&self, future: F) -> Opening<F> {
@@ -96,7 +102,7 @@ impl RequestOwners {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "__fuzz"))]
     pub(super) fn active(&self) -> usize {
         self.0
             .lock()
@@ -157,20 +163,21 @@ impl<T: Send> Revoke for Record<T> {
     }
 }
 
-/// Pool clones share one raw sender. The registry holds only Weak references,
-/// so dropping the final pool handle still lets upstream h3 close normally.
-#[derive(Clone)]
-pub(super) struct Sender(Arc<Record<super::H3SendRequest>>);
+/// Generic revocable sender slot backing [`Sender`] and zero-TLS fuzz tests.
+#[cfg(any(all(feature = "http3", feature = "rustls"), feature = "__fuzz", test))]
+pub(super) struct OwnerSender<T>(Arc<Record<T>>);
 
-impl Sender {
-    pub(super) fn clone_raw(
-        &self,
-        registry: &super::quinn_adapter::RequestStreamRegistry,
-        context: super::quinn_adapter::RequestContext,
-    ) -> Result<super::H3SendRequest, AioductError> {
+impl<T> Clone for OwnerSender<T> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<T: Send> OwnerSender<T> {
+    pub(super) fn clone_with<R>(&self, clone: impl FnOnce(&T) -> R) -> Result<R, AioductError> {
         let state = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
         match state.owner.as_ref().and_then(|owner| owner.value.as_ref()) {
-            Some(sender) => Ok(registry.clone_sender(sender, context)),
+            Some(sender) => Ok(clone(sender)),
             None => Err(closed_error(
                 state
                     .cause
@@ -180,8 +187,7 @@ impl Sender {
         }
     }
 
-    pub(super) fn is_ready(&self) -> bool {
-        use h3::ConnectionState as _;
+    pub(super) fn is_ready_with(&self, ready: impl FnOnce(&T) -> bool) -> bool {
         self.0
             .0
             .lock()
@@ -189,7 +195,31 @@ impl Sender {
             .owner
             .as_ref()
             .and_then(|owner| owner.value.as_ref())
-            .is_some_and(|sender| !sender.is_closing() && sender.get_conn_error().is_none())
+            .is_some_and(ready)
+    }
+}
+
+/// Pool clones share one raw sender. The registry holds only Weak references,
+/// so dropping the final pool handle still lets upstream h3 close normally.
+#[cfg(all(feature = "http3", feature = "rustls"))]
+#[derive(Clone)]
+pub(super) struct Sender(OwnerSender<super::H3SendRequest>);
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+impl Sender {
+    pub(super) fn clone_raw(
+        &self,
+        registry: &super::quinn_adapter::RequestStreamRegistry,
+        context: super::quinn_adapter::RequestContext,
+    ) -> Result<super::H3SendRequest, AioductError> {
+        self.0
+            .clone_with(|sender| registry.clone_sender(sender, context))
+    }
+
+    pub(super) fn is_ready(&self) -> bool {
+        use h3::ConnectionState as _;
+        self.0
+            .is_ready_with(|sender| !sender.is_closing() && sender.get_conn_error().is_none())
     }
 }
 
@@ -272,5 +302,5 @@ fn closed_error(cause: Cause) -> AioductError {
     AioductError::HttpProtocol(cause)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "http3", feature = "rustls"))]
 mod tests;

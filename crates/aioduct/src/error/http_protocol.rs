@@ -620,6 +620,7 @@ impl HttpProtocolError {
     /// Returns `true` if this error originated from the HTTP/3 or QUIC transport layer.
     #[cfg(any(
         all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")),
+        all(feature = "__fuzz", not(target_arch = "wasm32")),
         test
     ))]
     pub(crate) fn is_h3_or_quic(&self) -> bool {
@@ -651,6 +652,7 @@ impl HttpProtocolError {
     /// Returns `true` when an HTTP/3 connection can no longer serve new requests.
     #[cfg(any(
         all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")),
+        all(feature = "__fuzz", not(target_arch = "wasm32")),
         test
     ))]
     pub(crate) fn is_h3_connection_unusable(&self) -> bool {
@@ -671,6 +673,7 @@ impl HttpProtocolError {
     /// Returns `true` when an HTTP/3 connection close code is equivalent to `H3_NO_ERROR` (RFC 9114 §8).
     #[cfg(any(
         all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")),
+        all(feature = "__fuzz", not(target_arch = "wasm32")),
         test
     ))]
     pub(crate) fn is_h3_no_error_equivalent(&self) -> bool {
@@ -686,6 +689,7 @@ impl HttpProtocolError {
     /// Returns `true` when this HTTP/3/QUIC error counts as a peer endpoint failure.
     #[cfg(any(
         all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")),
+        all(feature = "__fuzz", not(target_arch = "wasm32")),
         test
     ))]
     pub(crate) fn is_h3_endpoint_failure(&self) -> bool {
@@ -705,6 +709,7 @@ impl HttpProtocolError {
     /// Returns `true` when an HTTP/3 connection close allows recovering an unsent opening request.
     #[cfg(any(
         all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")),
+        all(feature = "__fuzz", not(target_arch = "wasm32")),
         test
     ))]
     pub(crate) fn is_h3_recoverable_close(&self) -> bool {
@@ -728,6 +733,7 @@ impl HttpProtocolError {
     /// Returns `true` when a failed `OpenRequest` may hand the unsent request back for replay.
     #[cfg(any(
         all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")),
+        all(feature = "__fuzz", not(target_arch = "wasm32")),
         test
     ))]
     pub(crate) fn is_h3_eligible_opening_error(&self) -> bool {
@@ -744,6 +750,7 @@ impl HttpProtocolError {
     /// Extracts the TLS alert byte from a locally raised QUIC `CRYPTO_ERROR` (RFC 9001 §4.8).
     #[cfg(any(
         all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")),
+        all(feature = "__fuzz", not(target_arch = "wasm32")),
         test
     ))]
     pub(crate) fn quic_local_crypto_alert(&self) -> Option<u8> {
@@ -765,6 +772,7 @@ impl HttpProtocolError {
     #[cfg(any(
         all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")),
         all(feature = "wasmtime", not(target_arch = "wasm32")),
+        all(feature = "__fuzz", not(target_arch = "wasm32")),
         test
     ))]
     pub(crate) const fn is_tls_certificate_alert(alert: u8) -> bool {
@@ -786,6 +794,7 @@ impl HttpProtocolError {
     /// the variant and QUIC transport reason phrase intact.
     #[cfg(any(
         all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")),
+        all(feature = "__fuzz", not(target_arch = "wasm32")),
         test
     ))]
     pub(crate) fn with_operation_prefix(mut self, prefix: &str) -> Self {
