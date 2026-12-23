@@ -89,6 +89,12 @@ on:
       - "crates/aioduct/src/timeout/**"
       - "crates/aioduct/src/upgrade/**"
       - "crates/aioduct/src/wasmtime/policy_core.rs"
+      - "crates/aioduct-cli/src/__fuzz.rs"
+      - "crates/aioduct-cli/src/download/checksum_spec.rs"
+      - "crates/aioduct-cli/src/download/control_file_format.rs"
+      - "crates/aioduct-cli/src/download/filename.rs"
+      - "crates/aioduct-cli/src/download/piece/bitfield.rs"
+      - "crates/aioduct-cli/src/download/webdav_xml.rs"
       - "crates/aioduct-dpdk-net/**"
   schedule:
     - cron: "0 3 * * *"

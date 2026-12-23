@@ -22,7 +22,7 @@ pub async fn execute(
     req = apply_auth(cli, req);
     req = apply_body(cli, req)?;
 
-    Ok(req.send().await?)
+    req.send().await
 }
 
 fn apply_headers<'a, O>(

@@ -7,12 +7,13 @@ const REQUIRED_INFRA_PATHS: &[&str] = &[
     ".github/workflows/fuzz.yml",
     "xtask/src/fuzz/**",
     "crates/aioduct/src/__fuzz.rs",
+    "crates/aioduct-cli/src/__fuzz.rs",
 ];
 
 /// Verifies that `.github/workflows/fuzz.yml`'s `on.pull_request.paths` covers
-/// every source module referenced by `crates/aioduct/src/__fuzz.rs` and
-/// `fuzz/fuzz_targets/*.rs`, and contains no stale paths that match nothing in
-/// the repository.
+/// every source module referenced by `crates/aioduct/src/__fuzz.rs`,
+/// `crates/aioduct-cli/src/__fuzz.rs`, and `fuzz/fuzz_targets/*.rs`, and
+/// contains no stale paths that match nothing in the repository.
 ///
 /// When `fuzz_dir` is a temporary fixture outside a full repository checkout
 /// (missing `.github/workflows/fuzz.yml` or `crates/aioduct/src/__fuzz.rs`),
@@ -151,16 +152,33 @@ fn discover_fuzzed_source_paths(
 ) -> Result<BTreeSet<String>, String> {
     let mut sources = BTreeSet::new();
 
-    // 1. Every `use crate::<module>::...` in `crates/aioduct/src/__fuzz.rs`.
+    // 1. Every `use crate::<module>::...` in `crates/aioduct/src/__fuzz.rs`
+    //    and `crates/aioduct-cli/src/__fuzz.rs`.
     let fuzz_rs = fs::read_to_string(repo_root.join("crates/aioduct/src/__fuzz.rs"))
         .map_err(|err| format!("failed to read `crates/aioduct/src/__fuzz.rs`: {err}"))?;
     for module_segments in extract_use_module_paths(&fuzz_rs, "crate::") {
-        if let Some(rel) = resolve_aioduct_module_path(repo_root, &module_segments) {
+        if let Some(rel) =
+            resolve_crate_module_path(repo_root, "crates/aioduct/src", &module_segments)
+        {
             sources.insert(rel);
         }
     }
 
-    // 2. Direct `use aioduct::<module>::...` and `use aioduct_dpdk_net::...` in `fuzz/fuzz_targets/*.rs`.
+    let cli_fuzz_rs_path = repo_root.join("crates/aioduct-cli/src/__fuzz.rs");
+    if cli_fuzz_rs_path.is_file() {
+        let cli_fuzz_rs = fs::read_to_string(&cli_fuzz_rs_path)
+            .map_err(|err| format!("failed to read `{}`: {err}", cli_fuzz_rs_path.display()))?;
+        for module_segments in extract_use_module_paths(&cli_fuzz_rs, "crate::") {
+            if let Some(rel) =
+                resolve_crate_module_path(repo_root, "crates/aioduct-cli/src", &module_segments)
+            {
+                sources.insert(rel);
+            }
+        }
+    }
+
+    // 2. Direct `use aioduct::<module>::...`, `use aioduct_cli::<module>::...`,
+    //    and `use aioduct_dpdk_net::...` in `fuzz/fuzz_targets/*.rs`.
     let targets_dir = fuzz_dir.join("fuzz_targets");
     let entries = fs::read_dir(&targets_dir)
         .map_err(|err| format!("failed to read `{}`: {err}", targets_dir.display()))?;
@@ -175,7 +193,19 @@ fn discover_fuzzed_source_paths(
                 if module_segments.first().map(String::as_str) == Some("__fuzz") {
                     continue;
                 }
-                if let Some(rel) = resolve_aioduct_module_path(repo_root, &module_segments) {
+                if let Some(rel) =
+                    resolve_crate_module_path(repo_root, "crates/aioduct/src", &module_segments)
+                {
+                    sources.insert(rel);
+                }
+            }
+            for module_segments in extract_use_module_paths(&content, "aioduct_cli::") {
+                if module_segments.first().map(String::as_str) == Some("__fuzz") {
+                    continue;
+                }
+                if let Some(rel) =
+                    resolve_crate_module_path(repo_root, "crates/aioduct-cli/src", &module_segments)
+                {
                     sources.insert(rel);
                 }
             }
@@ -217,8 +247,12 @@ fn extract_use_module_paths(source: &str, prefix: &str) -> Vec<Vec<String>> {
     paths
 }
 
-fn resolve_aioduct_module_path(repo_root: &Path, segments: &[String]) -> Option<String> {
-    let src_root = repo_root.join("crates/aioduct/src");
+fn resolve_crate_module_path(
+    repo_root: &Path,
+    crate_src_rel: &str,
+    segments: &[String],
+) -> Option<String> {
+    let src_root = repo_root.join(crate_src_rel);
     // Drop trailing item/symbol segments and `fuzz_harness` until we match a real `.rs` file or directory.
     let mut candidate_len = segments.len();
     while candidate_len > 0 {
@@ -236,11 +270,11 @@ fn resolve_aioduct_module_path(repo_root: &Path, segments: &[String]) -> Option<
             let joined = rel_parts.join("/");
             let file_path = src_root.join(format!("{joined}.rs"));
             if file_path.is_file() {
-                return Some(format!("crates/aioduct/src/{joined}.rs"));
+                return Some(format!("{crate_src_rel}/{joined}.rs"));
             }
             let dir_path = src_root.join(&joined);
             if dir_path.is_dir() {
-                return Some(format!("crates/aioduct/src/{joined}/**"));
+                return Some(format!("{crate_src_rel}/{joined}/**"));
             }
         }
         candidate_len -= 1;
@@ -332,6 +366,11 @@ on:
             "crates/aioduct/src/h2_h3_field_policy.rs",
             "crates/aioduct/src/forward/**",
             "crates/aioduct/src/redirect.rs",
+            "crates/aioduct-cli/src/download/checksum_spec.rs",
+            "crates/aioduct-cli/src/download/control_file_format.rs",
+            "crates/aioduct-cli/src/download/filename.rs",
+            "crates/aioduct-cli/src/download/piece/bitfield.rs",
+            "crates/aioduct-cli/src/download/webdav_xml.rs",
             "crates/aioduct-dpdk-net/**",
         ] {
             assert!(
@@ -354,6 +393,7 @@ on:
         fs::create_dir_all(root.join(".github/workflows")).unwrap();
         fs::create_dir_all(root.join("xtask/src/fuzz")).unwrap();
         fs::create_dir_all(root.join("crates/aioduct/src")).unwrap();
+        fs::create_dir_all(root.join("crates/aioduct-cli/src/download")).unwrap();
         fs::create_dir_all(root.join("fuzz/fuzz_targets")).unwrap();
         fs::write(root.join("crates/aioduct/src/foo.rs"), "").unwrap();
         fs::write(
@@ -361,11 +401,38 @@ on:
             "pub mod foo { pub use crate::foo::fuzz_harness::parse; }\n",
         )
         .unwrap();
+        fs::write(root.join("crates/aioduct-cli/src/download/bar.rs"), "").unwrap();
+        fs::write(
+            root.join("crates/aioduct-cli/src/__fuzz.rs"),
+            "pub mod bar { pub use crate::download::bar::parse; }\n",
+        )
+        .unwrap();
+
+        // Missing `crates/aioduct-cli/src/__fuzz.rs` infra path must fail.
+        fs::write(
+            root.join(".github/workflows/fuzz.yml"),
+            "on:\n  pull_request:\n    paths:\n      - \"fuzz/**\"\n      - \".github/workflows/fuzz.yml\"\n      - \"xtask/src/fuzz/**\"\n      - \"crates/aioduct/src/__fuzz.rs\"\n      - \"crates/aioduct/src/foo.rs\"\n",
+        )
+        .unwrap();
+        let err = verify_fuzz_workflow_paths(&root.join("fuzz")).unwrap_err();
+        assert!(err.contains("crates/aioduct-cli/src/__fuzz.rs"), "{err}");
+
+        // Missing `crates/aioduct-cli/src/download/bar.rs` from `fuzz.yml` must fail.
+        fs::write(
+            root.join(".github/workflows/fuzz.yml"),
+            "on:\n  pull_request:\n    paths:\n      - \"fuzz/**\"\n      - \".github/workflows/fuzz.yml\"\n      - \"xtask/src/fuzz/**\"\n      - \"crates/aioduct/src/__fuzz.rs\"\n      - \"crates/aioduct-cli/src/__fuzz.rs\"\n      - \"crates/aioduct/src/foo.rs\"\n",
+        )
+        .unwrap();
+        let err = verify_fuzz_workflow_paths(&root.join("fuzz")).unwrap_err();
+        assert!(
+            err.contains("crates/aioduct-cli/src/download/bar.rs"),
+            "{err}"
+        );
 
         // Missing `crates/aioduct/src/foo.rs` from `fuzz.yml` must fail.
         fs::write(
             root.join(".github/workflows/fuzz.yml"),
-            "on:\n  pull_request:\n    paths:\n      - \"fuzz/**\"\n      - \".github/workflows/fuzz.yml\"\n      - \"xtask/src/fuzz/**\"\n      - \"crates/aioduct/src/__fuzz.rs\"\n",
+            "on:\n  pull_request:\n    paths:\n      - \"fuzz/**\"\n      - \".github/workflows/fuzz.yml\"\n      - \"xtask/src/fuzz/**\"\n      - \"crates/aioduct/src/__fuzz.rs\"\n      - \"crates/aioduct-cli/src/__fuzz.rs\"\n      - \"crates/aioduct-cli/src/download/bar.rs\"\n",
         )
         .unwrap();
         let err = verify_fuzz_workflow_paths(&root.join("fuzz")).unwrap_err();
@@ -374,7 +441,7 @@ on:
         // Stale non-existent path in `fuzz.yml` must fail.
         fs::write(
             root.join(".github/workflows/fuzz.yml"),
-            "on:\n  pull_request:\n    paths:\n      - \"fuzz/**\"\n      - \".github/workflows/fuzz.yml\"\n      - \"xtask/src/fuzz/**\"\n      - \"crates/aioduct/src/__fuzz.rs\"\n      - \"crates/aioduct/src/foo.rs\"\n      - \"crates/aioduct/src/does_not_exist.rs\"\n",
+            "on:\n  pull_request:\n    paths:\n      - \"fuzz/**\"\n      - \".github/workflows/fuzz.yml\"\n      - \"xtask/src/fuzz/**\"\n      - \"crates/aioduct/src/__fuzz.rs\"\n      - \"crates/aioduct-cli/src/__fuzz.rs\"\n      - \"crates/aioduct/src/foo.rs\"\n      - \"crates/aioduct-cli/src/download/bar.rs\"\n      - \"crates/aioduct/src/does_not_exist.rs\"\n",
         )
         .unwrap();
         let err = verify_fuzz_workflow_paths(&root.join("fuzz")).unwrap_err();
@@ -383,7 +450,7 @@ on:
         // Matching paths succeed.
         fs::write(
             root.join(".github/workflows/fuzz.yml"),
-            "on:\n  pull_request:\n    paths:\n      - \"fuzz/**\"\n      - \".github/workflows/fuzz.yml\"\n      - \"xtask/src/fuzz/**\"\n      - \"crates/aioduct/src/__fuzz.rs\"\n      - \"crates/aioduct/src/foo.rs\"\n",
+            "on:\n  pull_request:\n    paths:\n      - \"fuzz/**\"\n      - \".github/workflows/fuzz.yml\"\n      - \"xtask/src/fuzz/**\"\n      - \"crates/aioduct/src/__fuzz.rs\"\n      - \"crates/aioduct-cli/src/__fuzz.rs\"\n      - \"crates/aioduct/src/foo.rs\"\n      - \"crates/aioduct-cli/src/download/bar.rs\"\n",
         )
         .unwrap();
         verify_fuzz_workflow_paths(&root.join("fuzz")).unwrap();
