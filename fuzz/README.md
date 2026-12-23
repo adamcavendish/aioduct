@@ -1,7 +1,8 @@
 # aioduct parser fuzzing
 
-Standalone `cargo-fuzz` workspace for stateless RFC parsers and DPDK wire/TCP
-state machines in `crates/aioduct` and `crates/aioduct-dpdk-net`. This directory
+Standalone `cargo-fuzz` workspace for stateless RFC parsers, DPDK wire/TCP
+state machines, and CLI untrusted-input boundary parsers in `crates/aioduct`,
+`crates/aioduct-dpdk-net`, and `crates/aioduct-cli`. This directory
 is intentionally isolated from the root Cargo
 workspace so the shipped crates stay on stable Rust (MSRV 1.97); nightly is
 scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
@@ -454,6 +455,17 @@ scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
   `CONNECT` (`H2UpgradeIo`) tunnels, `H2Control` preface deadlines and
   metrics-once delivery, and zero leaked streams, leases, bodies, wakers,
   commands, or timers after teardown.
+- `fuzz_cli_untrusted_parsers`: fuzzes the zero-TLS, zero-tokio CLI download
+  untrusted-input boundary parsers exported via `aioduct_cli::__fuzz`
+  (`crates/aioduct-cli/src/__fuzz.rs`): `filename.rs` (`from_url_and_headers`,
+  `from_url`, `sanitize_file_name`, `sanitize_relative_path` with RFC 5987,
+  quote-aware `Content-Disposition`, traversal, control/NUL, and Windows
+  reserved-name invariants), `piece/bitfield.rs` (`BitfieldMan` bounds,
+  `piece_length == 0`, overflow, canonical masking, and byte/hex round-trips),
+  `webdav_xml.rs` (`parse_multistatus`, `resolve_href`, `is_self_reference`),
+  `control_file_format.rs` (`ControlFile::from_json_str`, `validate`, and
+  `decode_bitfield` agreement plus JSON round-trips), and `checksum_spec.rs`
+  (`parse` SHA-256 canonicalization and round-trips).
 
 ## Common commands
 
@@ -497,7 +509,8 @@ cargo +nightly fuzz list --fuzz-dir fuzz
   by `just check-gates`) discovers targets from `fuzz/Cargo.toml`, rejects
   unregistered `fuzz/fuzz_targets/*.rs` files, requires non-empty
   `fuzz/seeds/<target>/` directories, and verifies that every fuzzed source
-  module referenced in `crates/aioduct/src/__fuzz.rs` and `fuzz/fuzz_targets/*.rs`
+  module referenced in `crates/aioduct/src/__fuzz.rs`,
+  `crates/aioduct-cli/src/__fuzz.rs`, and `fuzz/fuzz_targets/*.rs`
   is covered by `.github/workflows/fuzz.yml`'s `on.pull_request.paths` (with no
   stale/missing workflow path entries). `.github/workflows/fuzz.yml` never
   hardcodes target names.
@@ -518,6 +531,26 @@ cargo +nightly fuzz list --fuzz-dir fuzz
   HTML report artifact, updates the coverage history cache for the site
   dashboard (`/dev/fuzz/`) and source HTML report (`/dev/fuzz-coverage/`), and
   triggers GitHub Pages deployment on `main`.
+
+### CLI untrusted-input fuzzing policy
+
+- **Admission boundary**: Fuzz only pure parsers and validators of untrusted
+  remote network bytes (`Content-Disposition`, URL filename extraction, WebDAV
+  XML, future remote manifests/metadata) and persisted disk formats (`.control`
+  JSON, bitfields, future cache/config files). Exclude `clap` flags, TUI
+  rendering and input (`ratatui`/`crossterm`/`indicatif`), terminal formatting,
+  and thin OS/network I/O glue.
+- **Isolation & CI gate**: `crates/aioduct-cli` exposes its fuzzed surface
+  solely through `--no-default-features --features __fuzz` and
+  `crates/aioduct-cli/src/__fuzz.rs` (zero `aioduct`, zero `tokio`, zero TLS,
+  and zero TUI dependencies), enforced by
+  `cargo clippy -p aioduct-cli --no-default-features --features __fuzz --all-targets -- -D warnings`.
+- **Workflow sync & granularity**: `xtask/src/fuzz/workflow_paths.rs`
+  automatically discovers every `use crate::...` in
+  `crates/aioduct-cli/src/__fuzz.rs` and enforces `.github/workflows/fuzz.yml`
+  `on.pull_request.paths` coverage. Small CLI parsers stay multiplexed inside
+  `fuzz_cli_untrusted_parsers` unless a new CLI format grows into a standalone
+  state machine.
 
 ## Handling findings
 

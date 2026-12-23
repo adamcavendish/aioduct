@@ -55,6 +55,8 @@ clippy-all:
     cargo clippy -p aioduct --features {{ all_features_aws_lc_rs }} --all-targets -- -D warnings
     cargo clippy -p aioduct --features {{ wasmtime_features_smol_ring }} --all-targets -- -D warnings
     cargo clippy -p aioduct --features {{ wasmtime_features_compio_ring }} --all-targets -- -D warnings
+    cargo clippy -p aioduct-cli --all-targets -- -D warnings
+    cargo clippy -p aioduct-cli --no-default-features --features __fuzz --all-targets -- -D warnings
     cargo clippy -p xtask --all-targets -- -D warnings
     cargo clippy -p aioduct-wasmtime-e2e --all-targets -- -D warnings
     cargo check --workspace --all-targets

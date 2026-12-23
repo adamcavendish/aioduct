@@ -1,29 +1,15 @@
 use std::path::Path;
 
-use serde::{Deserialize, Serialize};
-
+pub use super::control_file_format::{CONTROL_FILE_VERSION, ControlFile};
 use super::piece::bitfield::BitfieldMan;
 use super::piece::storage::PieceStorage;
-
-#[derive(Serialize, Deserialize)]
-pub struct ControlFile {
-    pub version: u32,
-    pub url: String,
-    pub total_length: u64,
-    pub piece_length: u32,
-    pub bitfield: String,
-    pub etag: Option<String>,
-    pub last_modified: Option<String>,
-    pub created_at: String,
-    pub updated_at: String,
-}
 
 impl ControlFile {
     pub fn new(url: &str, total_length: u64, piece_length: u32) -> Self {
         let now = now_iso8601();
         let bitfield = BitfieldMan::new(total_length, piece_length);
         Self {
-            version: 1,
+            version: CONTROL_FILE_VERSION,
             url: url.to_string(),
             total_length,
             piece_length,
@@ -43,7 +29,7 @@ impl ControlFile {
         created_at: &str,
     ) -> Self {
         Self {
-            version: 1,
+            version: CONTROL_FILE_VERSION,
             url: url.to_string(),
             total_length: storage.total_length(),
             piece_length: storage.piece_length(),
@@ -57,8 +43,15 @@ impl ControlFile {
 
     pub fn load(path: &Path) -> std::io::Result<Self> {
         let content = std::fs::read_to_string(path)?;
-        serde_json::from_str(&content)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+        let cf = Self::from_json_str(&content)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        cf.validate().map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("invalid control file: {e:?}"),
+            )
+        })?;
+        Ok(cf)
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
@@ -72,7 +65,7 @@ impl ControlFile {
     }
 
     pub fn to_storage(&self) -> Option<PieceStorage> {
-        let bitfield = BitfieldMan::from_hex(&self.bitfield, self.total_length, self.piece_length)?;
+        let bitfield = self.decode_bitfield()?;
         Some(PieceStorage::from_bitfield(bitfield))
     }
 
@@ -117,6 +110,7 @@ fn days_to_date(days: u64) -> (u64, u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::download::control_file_format::ControlFileValidationError;
 
     #[test]
     fn control_path_appends_extension() {
@@ -162,5 +156,58 @@ mod tests {
         assert!(!restored.is_complete(1));
         assert!(restored.is_complete(2));
         assert!(!restored.is_complete(3));
+    }
+
+    #[test]
+    fn rejects_invalid_control_file_metadata() {
+        let mut cf = ControlFile::new("http://x.com/f", 1024, 256);
+        cf.version = 2;
+        assert_eq!(
+            cf.validate(),
+            Err(ControlFileValidationError::UnsupportedVersion(2))
+        );
+        assert!(cf.to_storage().is_none());
+
+        cf.version = 1;
+        cf.piece_length = 0;
+        assert_eq!(
+            cf.validate(),
+            Err(ControlFileValidationError::ZeroPieceLength)
+        );
+        assert!(cf.to_storage().is_none());
+
+        cf.piece_length = 1;
+        cf.total_length = (u32::MAX as u64) + 1;
+        assert_eq!(
+            cf.validate(),
+            Err(ControlFileValidationError::PieceCountOverflow)
+        );
+        assert!(cf.to_storage().is_none());
+
+        cf.total_length = 1024;
+        cf.piece_length = 256;
+        cf.bitfield = "00ff".to_string();
+        assert_eq!(
+            cf.validate(),
+            Err(ControlFileValidationError::BitfieldLengthMismatch {
+                actual: 4,
+                expected: 2,
+            })
+        );
+        assert!(cf.to_storage().is_none());
+
+        cf.bitfield = "+a".to_string();
+        assert_eq!(
+            cf.validate(),
+            Err(ControlFileValidationError::InvalidBitfieldHex)
+        );
+        assert!(cf.to_storage().is_none());
+
+        cf.bitfield = "é".to_string();
+        assert_eq!(
+            cf.validate(),
+            Err(ControlFileValidationError::InvalidBitfieldHex)
+        );
+        assert!(cf.to_storage().is_none());
     }
 }

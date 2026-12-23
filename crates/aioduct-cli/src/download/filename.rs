@@ -1,4 +1,6 @@
-use std::path::{Path, PathBuf};
+#[cfg(feature = "cli")]
+use std::path::Path;
+use std::path::PathBuf;
 
 pub fn from_url_and_headers(url: &str, headers: &http::HeaderMap) -> String {
     if let Some(cd) = headers.get("content-disposition")
@@ -12,40 +14,102 @@ pub fn from_url_and_headers(url: &str, headers: &http::HeaderMap) -> String {
 }
 
 fn parse_content_disposition(cd: &str) -> Option<String> {
-    for part in cd.split(';') {
-        let part = part.trim();
-        if let Some(rest) = part.strip_prefix("filename*=") {
-            if let Some(encoded) = rest
-                .strip_prefix("UTF-8''")
-                .or_else(|| rest.strip_prefix("utf-8''"))
-                && let Ok(decoded) = percent_decode(encoded)
-            {
-                let name = decoded.trim_matches('"');
+    let mut fallback = None;
+    for part in split_params_quote_aware(cd) {
+        let Some((raw_name, raw_value)) = part.split_once('=') else {
+            continue;
+        };
+        let param_name = raw_name.trim();
+        let value = raw_value.trim();
+
+        if param_name.eq_ignore_ascii_case("filename*") {
+            if let Some(decoded) = parse_rfc5987_value(value) {
+                let name = unquote_or_trim(decoded.as_str());
                 if !name.is_empty() {
-                    return Some(name.to_string());
+                    // RFC 6266 §4.3: filename* takes precedence over filename.
+                    return Some(name);
                 }
             }
-        } else if let Some(rest) = part.strip_prefix("filename=") {
-            let name = rest.trim_matches('"');
+        } else if param_name.eq_ignore_ascii_case("filename") && fallback.is_none() {
+            let name = unquote_or_trim(value);
             if !name.is_empty() {
-                return Some(name.to_string());
+                fallback = Some(name);
             }
         }
     }
-    None
+    fallback
+}
+
+fn split_params_quote_aware(input: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let bytes = input.as_bytes();
+    let mut start = 0;
+    let mut in_quotes = false;
+    let mut escaped = false;
+
+    for (i, &b) in bytes.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_quotes && b == b'\\' {
+            escaped = true;
+            continue;
+        }
+        if b == b'"' {
+            in_quotes = !in_quotes;
+            continue;
+        }
+        if b == b';' && !in_quotes {
+            parts.push(input[start..i].trim());
+            start = i + 1;
+        }
+    }
+    parts.push(input[start..].trim());
+    parts
+}
+
+fn parse_rfc5987_value(value: &str) -> Option<String> {
+    // ext-value = charset "'" [ language ] "'" value-chars
+    let (charset, rest) = value.split_once('\'')?;
+    if !charset.eq_ignore_ascii_case("utf-8") {
+        return None;
+    }
+    let (_language, encoded) = rest.split_once('\'')?;
+    percent_decode(encoded).ok()
+}
+
+fn unquote_or_trim(value: &str) -> String {
+    let trimmed = value.trim();
+    if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                if let Some(next) = chars.next() {
+                    out.push(next);
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    } else {
+        trimmed.trim_matches('"').to_string()
+    }
 }
 
 fn percent_decode(s: &str) -> Result<String, ()> {
-    let mut result = Vec::new();
+    let mut result = Vec::with_capacity(s.len());
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%'
             && i + 2 < bytes.len()
-            && let Ok(byte) = u8::from_str_radix(
-                std::str::from_utf8(&bytes[i + 1..i + 3]).map_err(|_| ())?,
-                16,
-            )
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+            && let Ok(hex_pair) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(byte) = u8::from_str_radix(hex_pair, 16)
         {
             result.push(byte);
             i += 3;
@@ -72,8 +136,11 @@ pub fn from_url(url: &str) -> String {
 
 pub fn sanitize_file_name(name: &str) -> String {
     let normalized = name.replace('\\', "/");
-    let name = normalized.rsplit('/').next().unwrap_or("download").trim();
-    let name = name.trim_matches(char::from(0));
+    let name = normalized
+        .rsplit('/')
+        .next()
+        .unwrap_or("download")
+        .trim_matches(|c: char| c.is_whitespace() || c == '\0');
 
     if name.is_empty() || name == "." || name == ".." {
         return "download".to_string();
@@ -136,7 +203,7 @@ pub fn sanitize_relative_path(path: &str) -> PathBuf {
     let mut out = PathBuf::new();
 
     for raw in normalized.split('/') {
-        let segment = raw.trim();
+        let segment = raw.trim_matches(|c: char| c.is_whitespace() || c == '\0');
         if segment.is_empty() || segment == "." || segment == ".." {
             continue;
         }
@@ -150,6 +217,7 @@ pub fn sanitize_relative_path(path: &str) -> PathBuf {
     }
 }
 
+#[cfg(feature = "cli")]
 pub fn auto_rename(path: &Path) -> PathBuf {
     let stem = path
         .file_stem()
@@ -211,6 +279,20 @@ mod tests {
     }
 
     #[test]
+    fn content_disposition_rfc5987_precedence_language_and_quotes() {
+        assert_eq!(
+            parse_content_disposition(
+                "attachment; FILENAME=\"fallback.txt\"; Filename*=Utf-8'en'hello%20world.txt"
+            ),
+            Some("hello world.txt".to_string()),
+        );
+        assert_eq!(
+            parse_content_disposition("attachment; filename=\"a;b\\\"c.txt\""),
+            Some("a;b\"c.txt".to_string()),
+        );
+    }
+
+    #[test]
     fn content_disposition_sanitized_to_basename() {
         let mut headers = http::HeaderMap::new();
         headers.insert(
@@ -234,6 +316,10 @@ mod tests {
             sanitize_relative_path("/absolute/path/file.bin"),
             PathBuf::from("absolute/path/file.bin")
         );
+        assert_eq!(
+            sanitize_relative_path("safe/\0..\0/file.bin"),
+            PathBuf::from("safe/file.bin")
+        );
     }
 
     #[test]
@@ -243,6 +329,7 @@ mod tests {
         assert_eq!(sanitize_file_name("nul"), "_nul");
         assert_eq!(sanitize_file_name("report. "), "report");
         assert_eq!(sanitize_file_name("bad<name>|?.txt"), "bad_name___.txt");
+        assert_eq!(sanitize_file_name("\0 .. \0"), "download");
         assert_eq!(
             sanitize_relative_path("dir/COM1/file:name?.txt"),
             PathBuf::from("dir/_COM1/file_name_.txt")
@@ -250,10 +337,11 @@ mod tests {
     }
 
     #[test]
-    fn percent_decode_basic() {
+    fn percent_decode_basic_and_rejects_sign_prefix() {
         assert_eq!(
             percent_decode("hello%20world"),
             Ok("hello world".to_string())
         );
+        assert_eq!(percent_decode("%+1"), Ok("%+1".to_string()));
     }
 }

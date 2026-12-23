@@ -45,6 +45,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "aioduct-cli"
+version = "0.2.6"
+dependencies = [
+ "hex",
+ "http",
+ "quick-xml",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "aioduct-dpdk-net"
 version = "0.2.6"
 dependencies = [
@@ -60,6 +71,7 @@ name = "aioduct-fuzz"
 version = "0.0.0"
 dependencies = [
  "aioduct",
+ "aioduct-cli",
  "aioduct-dpdk-net",
  "arbitrary",
  "atomic-waker",
@@ -433,6 +445,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
 
 [[package]]
+name = "hex"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
+
+[[package]]
 name = "http"
 version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -768,6 +786,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "quick-xml"
+version = "0.42.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "41b1177fdf999d2321d3fb46ff47159d9c1fb9ad66a4879f8c50a0b504615e9b"
+dependencies = [
+ "memchr",
 ]
 
 [[package]]
