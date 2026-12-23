@@ -27,7 +27,7 @@ impl ConnectionMetrics {
         self.requests_served.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub(super) fn new(observation: Option<crate::observer::ConnectionObservationOwner>) -> Self {
+    pub(crate) fn new(observation: Option<crate::observer::ConnectionObservationOwner>) -> Self {
         Self {
             association: std::sync::OnceLock::new(),
             observation,
@@ -104,7 +104,7 @@ pub(crate) enum HttpConnection<B> {
     /// An HTTP/1.1 connection.
     H1(hyper::client::conn::http1::SendRequest<B>),
     /// An HTTP/2 connection.
-    H2(hyper::client::conn::http2::SendRequest<super::H2Body<B>>),
+    H2(crate::h2_transport::H2Connection<super::H2Body<B>>),
     /// An HTTP/3 connection.
     #[cfg(all(feature = "http3", feature = "rustls"))]
     H3(crate::h3_transport::H3Connection),
@@ -117,6 +117,10 @@ pub(crate) struct PooledConnection<B> {
     pub(crate) physical_id: Option<super::PhysicalId>,
     pub(super) member: Option<PoolMember>,
     pub(crate) h1_request_close: bool,
+    /// Set by HTTP/2 send paths when the most recent failure was provably
+    /// unprocessed by the server (`GOAWAY` with `stream_id > last_stream_id` or
+    /// `RST_STREAM(REFUSED_STREAM)`).
+    pub(crate) h2_stream_proven_unprocessed: bool,
     pub(crate) remote_addr: Option<SocketAddr>,
     pub(crate) tls_info: Option<Arc<crate::tls::TlsInfo>>,
     pub(crate) tls_handshake_duration: Option<Duration>,
@@ -257,6 +261,7 @@ impl<B> PooledConnection<B> {
             physical_id: None,
             member: None,
             h1_request_close: false,
+            h2_stream_proven_unprocessed: false,
             remote_addr: None,
             tls_info: None,
             tls_handshake_duration: None,
@@ -281,14 +286,12 @@ impl<B> PooledConnection<B> {
 
     /// Wrap an HTTP/2 connection.
     #[cfg(test)]
-    pub(crate) fn new_h2(
-        sender: hyper::client::conn::http2::SendRequest<super::H2Body<B>>,
-    ) -> Self {
+    pub(crate) fn new_h2(sender: crate::h2_transport::H2Connection<super::H2Body<B>>) -> Self {
         Self::new_h2_with_observation(sender, None, Instant::now())
     }
 
     pub(crate) fn new_h2_with_observation(
-        sender: hyper::client::conn::http2::SendRequest<super::H2Body<B>>,
+        sender: crate::h2_transport::H2Connection<super::H2Body<B>>,
         observation: Option<crate::observer::ConnectionObservationOwner>,
         created_at: Instant,
     ) -> Self {
@@ -297,6 +300,7 @@ impl<B> PooledConnection<B> {
             physical_id: None,
             member: None,
             h1_request_close: false,
+            h2_stream_proven_unprocessed: false,
             remote_addr: None,
             tls_info: None,
             tls_handshake_duration: None,
@@ -330,6 +334,7 @@ impl<B> PooledConnection<B> {
             physical_id: None,
             member: None,
             h1_request_close: false,
+            h2_stream_proven_unprocessed: false,
             remote_addr: None,
             tls_info: None,
             tls_handshake_duration: None,
@@ -570,6 +575,7 @@ impl<B: 'static> PooledConnection<B> {
             physical_id: self.physical_id,
             member: self.member,
             h1_request_close: false,
+            h2_stream_proven_unprocessed: false,
             remote_addr: self.remote_addr,
             tls_info: self.tls_info.clone(),
             tls_handshake_duration: self.tls_handshake_duration,

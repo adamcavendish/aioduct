@@ -1447,10 +1447,15 @@ impl<B: 'static> ConnectionPool<B> {
             .unwrap_or_else(|| unreachable!("registered multiplexed driver"))
             .clone();
         let id = base.physical_id;
+        let h2_control = match &base.conn {
+            HttpConnection::H2(h2) => Some(Arc::clone(h2.control())),
+            _ => None,
+        };
         let (budget, first) = ExchangeBudget::new(
             version,
             inner.now,
             group.clone(),
+            h2_control,
             self.exchange_limit(version),
             base.lifetime_deadline(inner.max_lifetime),
             inner.idle_timeout,
@@ -1473,10 +1478,11 @@ impl<B: 'static> ConnectionPool<B> {
             _ => None,
         };
         async move {
-            // GOAWAY can stop admission while the driver is still serving live streams.
+            // GOAWAY or natural transport close can stop admission while the
+            // single-task H2Driver is finishing its terminal close/observe_closed.
             let mut stopped = pin!(async {
-                if let Some(driver) = &budget.h2_driver {
-                    let _ = race_deadline(group.drained(), driver.admission_closed()).await;
+                if let Some(control) = &budget.h2_control {
+                    let _ = race_deadline(group.drained(), control.admission_closed()).await;
                     return;
                 }
                 #[cfg(all(feature = "http3", feature = "rustls"))]
@@ -1491,8 +1497,12 @@ impl<B: 'static> ConnectionPool<B> {
                     .await
                     .is_none();
                 if closed {
-                    budget.withdraw();
-                    budget.close_if_unused();
+                    if budget.h2_control.is_some() {
+                        budget.withdraw_transport();
+                    } else {
+                        budget.withdraw();
+                        budget.close_if_unused();
+                    }
                 }
                 let withdraw = closed || !budget.accepting();
                 let Some(pool) = pool.upgrade() else { break };
@@ -1799,13 +1809,6 @@ pub(super) mod fuzz_mock {
         }
     }
 
-    #[derive(Clone, Copy)]
-    struct NoopExecutor;
-
-    impl<F: Future + Send + 'static> hyper::rt::Executor<F> for NoopExecutor {
-        fn execute(&self, _fut: F) {}
-    }
-
     pub(super) struct MockDriver {
         closed: Arc<AtomicBool>,
         conn: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
@@ -1856,8 +1859,8 @@ pub(super) mod fuzz_mock {
         created_at: Instant,
     ) -> Option<(PooledConnection<BoxBodySend>, MockDriver)> {
         let closed = Arc::new(AtomicBool::new(false));
-        // Empty server SETTINGS frame followed by SETTINGS ACK so h2 completes
-        // its synchronous handshake and reports `SendRequest::is_ready() == true`.
+        // Empty server SETTINGS frame followed by SETTINGS ACK so our H2
+        // driver confirms the server preface immediately on its first poll.
         let mut read_buf = VecDeque::with_capacity(18);
         read_buf.extend([
             0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, // SETTINGS
@@ -1867,20 +1870,14 @@ pub(super) mod fuzz_mock {
             read_buf,
             closed: Arc::clone(&closed),
         };
-        let mut handshake = pin!(hyper::client::conn::http2::handshake::<
-            _,
+        let (sender, conn) = crate::h2_transport::handshake_with_clock::<
+            crate::h2_transport::driver::WallH2Clock,
             _,
             H2Body<BoxBodySend>,
-        >(NoopExecutor, io));
-        let mut cx = Context::from_waker(Waker::noop());
-        let Poll::Ready(Ok((sender, conn))) = handshake.as_mut().poll(&mut cx) else {
-            return None;
-        };
+        >(io, crate::h2_proto::settings::LocalSettings::default());
         let mut driver = MockDriver {
             closed,
-            conn: Some(Box::pin(async move {
-                let _ = conn.await;
-            })),
+            conn: Some(Box::pin(conn)),
         };
         driver.poll_step();
         driver.poll_step();

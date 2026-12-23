@@ -18,6 +18,7 @@ struct Peer {
     events: tokio::sync::mpsc::Receiver<(h2::RecvStream, h2::SendStream<Bytes>)>,
     first_closed: oneshot::Receiver<()>,
     goaway_gate: tokio::sync::mpsc::Receiver<oneshot::Sender<()>>,
+    close_first: Option<oneshot::Sender<()>>,
 }
 
 async fn peer(max_streams: u32) -> Peer {
@@ -27,22 +28,39 @@ async fn peer(max_streams: u32) -> Peer {
     let accepted = count.clone();
     let (events, streams) = tokio::sync::mpsc::channel(1);
     let (closed, first_closed) = oneshot::channel();
+    let (close_first_tx, close_first_rx) = oneshot::channel();
     let (gates, goaway_gate) = tokio::sync::mpsc::channel(1);
     tokio::spawn(async move {
-        let mut first = Some(closed);
+        let mut first = Some((closed, close_first_rx));
         while let Ok((socket, _)) = listener.accept().await {
             let number = accepted.inc_connections() + 1;
             let count = accepted.clone();
             let events = events.clone();
             let gates = gates.clone();
-            let closed = first.take();
+            let first_ctrl = first.take();
             tokio::spawn(async move {
                 let mut conn = h2::server::Builder::new()
                     .max_concurrent_streams(max_streams)
                     .handshake::<_, Bytes>(socket)
                     .await
                     .unwrap();
-                while let Some(Ok((request, mut respond))) = conn.accept().await {
+                let (closed, mut close_first_rx) = match first_ctrl {
+                    Some((closed, rx)) => (Some(closed), Some(rx)),
+                    None => (None, None),
+                };
+                let mut held_late = Vec::new();
+                loop {
+                    let next = if let Some(rx) = close_first_rx.as_mut() {
+                        match select(Box::pin(conn.accept()), rx).await {
+                            Either::Left((next, _)) => next,
+                            Either::Right(_) => break,
+                        }
+                    } else {
+                        conn.accept().await
+                    };
+                    let Some(Ok((request, mut respond))) = next else {
+                        break;
+                    };
                     count.inc_requests();
                     let response = http::Response::builder().header("x-test-connection", number);
                     if request.uri().path() == "/events" {
@@ -53,6 +71,12 @@ async fn peer(max_streams: u32) -> Peer {
                         body.send_data(Bytes::from_static(b"data: ready\n\n"), false)
                             .unwrap();
                         events.try_send((request.into_body(), body)).unwrap();
+                    } else if request.uri().path() == "/late" {
+                        // Consume the one-shot request stream and hold it open until
+                        // the connection closes so the client cannot recover it intact.
+                        let mut body = request.into_body();
+                        tokio::spawn(async move { while let Some(Ok(_)) = body.data().await {} });
+                        held_late.push(respond);
                     } else if request.uri().path() == "/returned" {
                         assert_eq!(request.method(), http::Method::POST);
                         let response =
@@ -96,6 +120,8 @@ async fn peer(max_streams: u32) -> Peer {
                         let _ = respond.send_response(response.body(()).unwrap(), true);
                     }
                 }
+                drop(held_late);
+                drop(conn);
                 if let Some(closed) = closed {
                     let _ = closed.send(());
                 }
@@ -108,6 +134,7 @@ async fn peer(max_streams: u32) -> Peer {
         events: streams,
         first_closed,
         goaway_gate,
+        close_first: Some(close_first_tx),
     }
 }
 
@@ -218,17 +245,17 @@ async fn late_goaway<R, B, T, E>(
         let state = physical.0.lock().unwrap();
         state.physical.values().next().unwrap().lookup.clone()
     };
+    // Open `/late` (stream 3) and `/gated-goaway` (stream 5) so all 3 peer
+    // stream slots are occupied. The upload and the forwarded empty POST stay
+    // queued waiting for peer credit until GOAWAY returns them intact.
+    let (signal, acquired) = oneshot::channel();
+    let mut late = Box::pin(post("/late", signal));
+    poll_through_submission(late.as_mut(), acquired).await;
     let mut closing = Box::pin(get("/gated-goaway"));
     let resume = match select(closing.as_mut(), Box::pin(peer.goaway_gate.recv())).await {
         Either::Right((Some(gate), _)) => gate,
         _ => panic!("expected the peer to wait before GOAWAY"),
     };
-
-    // Hyper has dequeued the first POST. The upload and the forwarded empty
-    // POST stay in its dispatch queue until GOAWAY.
-    let (signal, acquired) = oneshot::channel();
-    let mut late = Box::pin(post("/late", signal));
-    poll_through_submission(late.as_mut(), acquired).await;
     let (signal, acquired) = oneshot::channel();
     let mut queued = Box::pin(post("/returned", signal));
     poll_through_submission(queued.as_mut(), acquired).await;
@@ -239,6 +266,9 @@ async fn late_goaway<R, B, T, E>(
     assert!(closing.await.bytes().await.unwrap().is_empty());
     first_sse.send_data(Bytes::new(), true).unwrap();
     a.bytes().await.unwrap();
+    if let Some(close_first) = peer.close_first.take() {
+        let _ = close_first.send(());
+    }
     peer.first_closed.await.unwrap();
     until::<R>(|| pool.snapshot().connections == 0).await;
 
@@ -335,7 +365,7 @@ async fn late_goaway<R, B, T, E>(
         live.bytes().await.unwrap(),
         "data: ready\n\ndata: alive\n\n"
     );
-    assert_eq!((peer.count.connections(), peer.count.requests()), (2, 6));
+    assert_eq!((peer.count.connections(), peer.count.requests()), (2, 7));
 }
 
 macro_rules! peer_credit_case {
@@ -590,7 +620,7 @@ macro_rules! peer_credit_case {
         #[test]
         fn $late() {
             use crate::runtime::{$rt, $module::TcpConnector};
-            let (_server, peer) = start_peer(2);
+            let (_server, peer) = start_peer(3);
             $rt::block_on(async {
                 let client = settings(crate::client::$client::<$rt, TcpConnector>::builder())
                     .pool_max_in_flight_requests_per_connection(5)

@@ -114,6 +114,10 @@ pin_project_lite::pin_project! {
             #[pin]
             body: IncomingBody,
         },
+        H2 {
+            #[pin]
+            body: crate::h2_transport::H2RecvBody,
+        },
         Boxed {
             #[pin]
             body: B,
@@ -137,6 +141,13 @@ impl<M: ExecutionMode> ResponseBody<M> {
         }
     }
 
+    pub(crate) fn from_h2(body: crate::h2_transport::H2RecvBody) -> Self {
+        Self {
+            inner: BodyInner::H2 { body },
+            owner: None,
+        }
+    }
+
     pub(crate) fn from_boxed(body: M::BoxBody) -> Self {
         Self {
             inner: BodyInner::Boxed { body },
@@ -154,6 +165,7 @@ impl<M: ExecutionMode> ResponseBody<M> {
     pub(crate) fn into_parts(self) -> (M::BoxBody, Option<ObservationHandle>) {
         let body = match self.inner {
             BodyInner::Incoming { body } => M::box_send_body(body),
+            BodyInner::H2 { body } => M::box_send_body(body),
             BodyInner::Boxed { body } => body,
         };
         (body, self.owner)
@@ -238,6 +250,7 @@ impl<B: http_body::Body<Data = Bytes, Error = AioductError>> http_body::Body for
     ) -> Poll<Option<Result<http_body::Frame<Bytes>, AioductError>>> {
         match self.project() {
             BodyInnerProj::Incoming { body } => body.poll_frame(cx),
+            BodyInnerProj::H2 { body } => body.poll_frame(cx),
             BodyInnerProj::Boxed { body } => body.poll_frame(cx),
         }
     }
@@ -246,6 +259,7 @@ impl<B: http_body::Body<Data = Bytes, Error = AioductError>> http_body::Body for
     fn is_end_stream(&self) -> bool {
         match self {
             Self::Incoming { body } => body.is_end_stream(),
+            Self::H2 { body } => body.is_end_stream(),
             Self::Boxed { body } => body.is_end_stream(),
         }
     }
@@ -254,6 +268,7 @@ impl<B: http_body::Body<Data = Bytes, Error = AioductError>> http_body::Body for
     fn size_hint(&self) -> http_body::SizeHint {
         match self {
             Self::Incoming { body } => body.size_hint(),
+            Self::H2 { body } => body.size_hint(),
             Self::Boxed { body } => body.size_hint(),
         }
     }
@@ -298,11 +313,23 @@ impl<M: ExecutionMode> Response<ResponseBody<M>> {
         }
     }
 
-    pub(crate) fn attach_h2_upgrade(&mut self, permit: Option<crate::pool::ActiveStreamPermit>) {
-        self.pending_upgrade = Some(Box::new(crate::upgrade::PendingUpgrade::H2 {
-            upgrade: hyper::upgrade::on(&mut self.inner),
-            permit,
-        }));
+    pub(crate) fn attach_h2_upgrade(
+        &mut self,
+        io: crate::h2_transport::H2UpgradeIo,
+        permit: Option<crate::pool::ActiveStreamPermit>,
+    ) {
+        self.pending_upgrade = Some(Box::new(crate::upgrade::PendingUpgrade::H2 { io, permit }));
+    }
+
+    pub(crate) fn attach_h2_upgrade_permit(
+        &mut self,
+        permit: Option<crate::pool::ActiveStreamPermit>,
+    ) {
+        if let Some(pending) = self.pending_upgrade.as_deref_mut()
+            && let crate::upgrade::PendingUpgrade::H2 { permit: slot, .. } = pending
+        {
+            *slot = permit;
+        }
     }
 }
 

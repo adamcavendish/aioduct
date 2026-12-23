@@ -1163,6 +1163,14 @@ macro_rules! forwarding_upgrades_contract {
                                 let upstream = upstream.clone();
                                 let broker_tx = broker_tx_for_service.clone();
                                 async move {
+                                    if let Some(protocol) = request
+                                        .extensions_mut()
+                                        .remove::<hyper::ext::Protocol>()
+                                    {
+                                        request
+                                            .extensions_mut()
+                                            .insert(aioduct::Protocol::from(protocol.as_str()));
+                                    }
                                     let downstream_upgrade = hyper::upgrade::on(&mut request);
                                     let upstream_response = match client
                                         .forward(request)
@@ -1245,10 +1253,16 @@ macro_rules! forwarding_upgrades_contract {
                     });
                     sender.ready().await.unwrap();
 
-                    let mut response = sender
-                        .send_request(h2_connect_request(expected_protocol, "/chat"))
-                        .await
-                        .unwrap();
+                    let mut client_request = h2_connect_request(expected_protocol, "/chat");
+                    if let Some(protocol) = client_request
+                        .extensions_mut()
+                        .remove::<aioduct::Protocol>()
+                    {
+                        client_request
+                            .extensions_mut()
+                            .insert(hyper::ext::Protocol::from(protocol.as_str()));
+                    }
+                    let mut response = sender.send_request(client_request).await.unwrap();
                     assert_eq!(response.status(), StatusCode::OK);
                     let mut tunnel = await_with_timeout::<$runtime, _>(
                         hyper::upgrade::on(&mut response),

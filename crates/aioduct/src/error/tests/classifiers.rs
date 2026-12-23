@@ -556,8 +556,15 @@ fn proxy_and_http_protocol_accessors_and_classifiers_unwrap_context() {
     let h2_goaway = AioductError::HttpProtocol(HttpProtocolError::Http2GoAway {
         initiator: Http2Initiator::Remote,
         reason_code: Some(0),
+        last_stream_id: Some(3),
         message: "draining".to_owned(),
     });
+    assert_eq!(
+        h2_goaway
+            .http_protocol()
+            .and_then(HttpProtocolError::h2_last_stream_id),
+        Some(3)
+    );
     assert!(with_url(h2_goaway, url.clone()).is_closed());
 
     let dispatch_gone = AioductError::HttpProtocol(HttpProtocolError::DispatchGone {

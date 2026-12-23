@@ -220,7 +220,7 @@ coverage-lcov:
 # Run Miri on unsafe code paths, deterministic runtime/clock primitives, and DNS Sans-IO/FFI helpers
 miri:
     cargo +nightly miri test -p aioduct --features tokio,json,precise-timing --lib -- \
-        client::h2_peer_settings::tests runtime::read_buf::tests \
+        h2_proto::hpack::tests h2_proto::tests runtime::read_buf::tests \
         runtime::fake::tests runtime::time::tests \
         clock::tests::virtual_clock_hook clock::tests::runtime_clock_tracker \
         observer::transport::tests observer::continuation::tests \

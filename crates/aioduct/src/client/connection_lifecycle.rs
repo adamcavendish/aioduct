@@ -242,6 +242,59 @@ async fn hyper_handoff<B, T>(
     result
 }
 
+/// H2 enqueues synchronously, then returns a future for the dispatch result.
+/// On cancellation, consult an already delivered intact request before the
+/// enclosing logical retry decides whether to refund its token.
+async fn h2_handoff<B>(
+    sent: impl Future<
+        Output = Result<
+            crate::h2_transport::H2OpenedResponse,
+            crate::h2_transport::H2SendOutcome<crate::pool::H2Body<B>>,
+        >,
+    >,
+    first_handoff: bool,
+) -> Result<
+    crate::h2_transport::H2OpenedResponse,
+    crate::h2_transport::H2SendOutcome<crate::pool::H2Body<B>>,
+> {
+    if !first_handoff {
+        return sent.await;
+    }
+    struct PendingReturn<'a, F: Future> {
+        result: std::pin::Pin<&'a mut F>,
+        pending: bool,
+    }
+    impl<F: Future> Drop for PendingReturn<'_, F> {
+        fn drop(&mut self) {
+            if self.pending {
+                let _ = self
+                    .result
+                    .as_mut()
+                    .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+            }
+        }
+    }
+    let result = std::pin::pin!(async {
+        let result = sent.await;
+        if let Err(
+            crate::h2_transport::H2SendOutcome::PreSubmitRejected { request, .. }
+            | crate::h2_transport::H2SendOutcome::Recovered { request, .. },
+        ) = &result
+            && let Some(retry) = request.extensions().get::<super::RetryDispatch>()
+        {
+            retry.returned_intact();
+        }
+        result
+    });
+    let mut guard = PendingReturn {
+        result,
+        pending: true,
+    };
+    let result = guard.result.as_mut().await;
+    guard.pending = false;
+    result
+}
+
 use super::HttpEngineCore;
 
 // ── Shared helpers (no runtime/connector bounds) ─────────────────────────────
@@ -412,7 +465,7 @@ impl<B: 'static> HttpEngineCore<B> {
             && response.status().is_success()
             && response.version() == http::Version::HTTP_2
         {
-            response.attach_h2_upgrade(connection.take_active_stream_permit());
+            response.attach_h2_upgrade_permit(connection.take_active_stream_permit());
         } else if matches!(
             connection.active_stream_permit,
             Some(crate::pool::ActiveStreamPermit::H2(_))
@@ -491,8 +544,9 @@ impl<B: 'static> HttpEngineCore<B> {
         conn: &PooledConnection<B>,
         err: &AioductError,
     ) -> Option<ReplayReason> {
-        // Hyper can also return a connection-wide GOAWAY after submitting the
-        // request. Its public error does not carry the stream cutoff (RFC 9113 §6.8).
+        if Self::is_h2_proven_unprocessed(conn, err) {
+            return Some(ReplayReason::ProvenUnprocessed);
+        }
         if Self::is_h2_goaway(conn, err) {
             return Some(ReplayReason::AmbiguousTransportFailure);
         }
@@ -520,11 +574,7 @@ impl<B: 'static> HttpEngineCore<B> {
         };
         protocol.is_remote_h2_goaway()
             || (protocol.is_h2_disconnect(sender.is_closed())
-                && conn
-                    .task_group
-                    .as_ref()
-                    .and_then(|group| group.h2_driver())
-                    .is_some_and(|exit| exit.remote_goaway()))
+                && sender.control().remote_goaway().is_some())
     }
 
     pub(super) fn is_h2_refusal(conn: &PooledConnection<B>, error: &AioductError) -> bool {
@@ -532,6 +582,14 @@ impl<B: 'static> HttpEngineCore<B> {
             && error
                 .http_protocol()
                 .is_some_and(crate::HttpProtocolError::is_remote_h2_refused_stream)
+    }
+
+    pub(super) fn is_h2_proven_unprocessed(
+        conn: &PooledConnection<B>,
+        error: &AioductError,
+    ) -> bool {
+        Self::is_h2_refusal(conn, error)
+            || (matches!(conn.conn, HttpConnection::H2(_)) && conn.h2_stream_proven_unprocessed)
     }
 
     pub(super) fn should_evict_after_send_failure(
@@ -564,6 +622,7 @@ impl<B: 'static> HttpEngineCore<B> {
     where
         B: http_body::Body<Data = bytes::Bytes, Error = crate::error::AioductError>,
     {
+        conn.h2_stream_proven_unprocessed = false;
         // Hyper can return even a fresh sender's request intact. Keep that
         // evidence for reserved 421 retries; box only this uncommon path.
         if request.extensions().get::<super::RetryDispatch>().is_some() {
@@ -600,8 +659,11 @@ impl<B: 'static> HttpEngineCore<B> {
         Self::start_observed_attempt(&mut request, &url);
 
         let is_connect = request.method() == http::Method::CONNECT;
-        let is_extended_connect =
-            is_connect && request.extensions().get::<hyper::ext::Protocol>().is_some();
+        let is_extended_connect = is_connect
+            && request
+                .extensions()
+                .get::<crate::http2::Protocol>()
+                .is_some();
         if is_extended_connect && matches!(&conn.conn, HttpConnection::H2(_)) {
             ensure_h2_extended_connect_supported(conn).await?;
         }
@@ -617,32 +679,32 @@ impl<B: 'static> HttpEngineCore<B> {
                 Ok(Response::new(resp, url))
             }
             HttpConnection::H2(sender) => {
-                let request_method = request.method().clone();
                 let request = request.map(|body| match conn.active_stream_permit.as_mut() {
                     Some(crate::pool::ActiveStreamPermit::H2(lease)) => lease.submit(body),
                     _ => crate::pool::H2Body::untracked(body),
                 });
-                let resp = match sender.send_request(request).await {
-                    Ok(response) => response,
-                    Err(error) => {
-                        let error = AioductError::from(error);
-                        if let Some(exit) = h2_disconnect_driver(
-                            &error,
-                            sender.is_closed(),
-                            conn.task_group.as_ref(),
+                let opened = match sender.send_request(request).await {
+                    Ok(opened) => opened,
+                    Err(outcome) => {
+                        if matches!(
+                            outcome,
+                            crate::h2_transport::H2SendOutcome::ProvenUnprocessed(_)
                         ) {
-                            exit.wait().await;
+                            conn.h2_stream_proven_unprocessed = true;
                         }
-                        return Err(error);
+                        return Err(outcome.into_error());
                     }
                 };
-                if let Err(error) = validate_h2_connect_tunnel_response(&request_method, &resp) {
-                    conn.retire_multiplex_transport();
-                    Err(error)
-                } else {
-                    let resp = resp.map(crate::response::ResponseBody::from_incoming);
-                    Ok(Response::new(resp, url))
+                let (parts, ()) = opened.response.into_parts();
+                let resp = http::Response::from_parts(
+                    parts,
+                    crate::response::ResponseBody::from_h2(opened.body),
+                );
+                let mut response = Response::new(resp, url);
+                if let Some(upgrade_io) = opened.upgrade {
+                    response.attach_h2_upgrade(upgrade_io, None);
                 }
+                Ok(response)
             }
             #[cfg(all(feature = "http3", feature = "rustls"))]
             HttpConnection::H3(_) => Err(AioductError::Unsupported(
@@ -690,6 +752,7 @@ impl<B: 'static> HttpEngineCore<B> {
     where
         B: http_body::Body<Data = bytes::Bytes, Error = crate::error::AioductError>,
     {
+        conn.h2_stream_proven_unprocessed = false;
         Self::finalize_deferred_request_headers(&mut request, conn)
             .map_err(PooledSendOutcome::Failed)?;
         let automatic_host = Self::prepare_request_target_for_connection(&mut request, conn, &url)
@@ -712,8 +775,11 @@ impl<B: 'static> HttpEngineCore<B> {
 
         Self::start_observed_attempt(&mut request, &url);
         let is_connect = request.method() == http::Method::CONNECT;
-        let is_extended_connect =
-            is_connect && request.extensions().get::<hyper::ext::Protocol>().is_some();
+        let is_extended_connect = is_connect
+            && request
+                .extensions()
+                .get::<crate::http2::Protocol>()
+                .is_some();
         if is_extended_connect && matches!(&conn.conn, HttpConnection::H2(_)) {
             ensure_h2_extended_connect_supported(conn)
                 .await
@@ -731,7 +797,10 @@ impl<B: 'static> HttpEngineCore<B> {
         let result = match &mut conn.conn {
             HttpConnection::H1(sender) => {
                 match hyper_handoff(sender.try_send_request(request), first_handoff).await {
-                    Ok(response) => Ok(response),
+                    Ok(response) => {
+                        let response = response.map(crate::response::ResponseBody::from_incoming);
+                        Ok((response, None))
+                    }
                     Err(mut error) => {
                         let request = error.take_message();
                         let error = AioductError::from(error.into_error());
@@ -749,48 +818,45 @@ impl<B: 'static> HttpEngineCore<B> {
                 }
             }
             HttpConnection::H2(sender) => {
-                let request_method = request.method().clone();
                 let request = request.map(|body| match conn.active_stream_permit.as_mut() {
                     Some(crate::pool::ActiveStreamPermit::H2(lease)) => lease.submit(body),
                     _ => crate::pool::H2Body::untracked(body),
                 });
-                match hyper_handoff(sender.try_send_request(request), first_handoff).await {
-                    Ok(response) => {
-                        if let Err(error) =
-                            validate_h2_connect_tunnel_response(&request_method, &response)
-                        {
-                            conn.retire_multiplex_transport();
-                            Err(PooledSendOutcome::Failed(error))
-                        } else {
-                            Ok(response)
-                        }
+                match h2_handoff(sender.try_send_request(request), first_handoff).await {
+                    Ok(opened) => {
+                        let (parts, ()) = opened.response.into_parts();
+                        let response = http::Response::from_parts(
+                            parts,
+                            crate::response::ResponseBody::from_h2(opened.body),
+                        );
+                        Ok((response, opened.upgrade))
                     }
-                    Err(mut error) => {
-                        let request = error.take_message();
-                        let error = AioductError::from(error.into_error());
-                        if request.is_none()
-                            && let Some(exit) = h2_disconnect_driver(
-                                &error,
-                                sender.is_closed(),
-                                conn.task_group.as_ref(),
-                            )
+                    Err(
+                        crate::h2_transport::H2SendOutcome::PreSubmitRejected { error, request }
+                        | crate::h2_transport::H2SendOutcome::Recovered { error, request },
+                    ) => {
+                        if let Some(crate::pool::ActiveStreamPermit::H2(lease)) =
+                            &mut conn.active_stream_permit
                         {
-                            exit.wait().await;
+                            lease.complete();
                         }
-                        match request {
-                            Some(request) => {
-                                if let Some(crate::pool::ActiveStreamPermit::H2(lease)) =
-                                    &mut conn.active_stream_permit
-                                {
-                                    lease.complete();
-                                }
-                                Err(PooledSendOutcome::Recovered {
-                                    error,
-                                    request: Box::new(request.map(crate::pool::H2Body::into_inner)),
-                                })
-                            }
-                            None => Err(PooledSendOutcome::Failed(error)),
+                        if error
+                            .http_protocol()
+                            .is_some_and(crate::HttpProtocolError::is_remote_h2_goaway)
+                        {
+                            conn.h2_stream_proven_unprocessed = true;
                         }
+                        Err(PooledSendOutcome::Recovered {
+                            error,
+                            request: Box::new(request.map(crate::pool::H2Body::into_inner)),
+                        })
+                    }
+                    Err(crate::h2_transport::H2SendOutcome::ProvenUnprocessed(error)) => {
+                        conn.h2_stream_proven_unprocessed = true;
+                        Err(PooledSendOutcome::Failed(error))
+                    }
+                    Err(crate::h2_transport::H2SendOutcome::Failed(error)) => {
+                        Err(PooledSendOutcome::Failed(error))
                     }
                 }
             }
@@ -801,7 +867,7 @@ impl<B: 'static> HttpEngineCore<B> {
         if !matches!(&result, Err(PooledSendOutcome::Recovered { .. })) {
             conn.record_request(body_size);
         }
-        let response = result.map(|mut response| {
+        let response = result.map(|(mut response, upgrade_io)| {
             if let Some(request) = observed_handoff_request
                 && let Some(metadata) = crate::upgrade::HandoffMetadata::selected(
                     &request,
@@ -813,8 +879,11 @@ impl<B: 'static> HttpEngineCore<B> {
             {
                 response.extensions_mut().insert(metadata);
             }
-            let response = response.map(crate::response::ResponseBody::from_incoming);
-            Response::new(response, url)
+            let mut response = Response::new(response, url);
+            if let Some(upgrade_io) = upgrade_io {
+                response.attach_h2_upgrade(upgrade_io, None);
+            }
+            response
         });
         if let Ok(ref response) = response
             && !(is_connect && response.status().is_success())
@@ -968,22 +1037,6 @@ impl HttpEngineCore<crate::body::BoxBodySend> {
     }
 }
 
-fn validate_h2_connect_tunnel_response<B>(
-    method: &http::Method,
-    response: &http::Response<B>,
-) -> Result<(), AioductError> {
-    if *method == http::Method::CONNECT
-        && response.status().is_success()
-        && response.status() != http::StatusCode::OK
-    {
-        return Err(AioductError::Unsupported(
-            "HTTP/2 CONNECT tunnel handoff requires status 200 because the HTTP/2 transport does not expose an upgrade stream for other successful statuses"
-                .to_owned(),
-        ));
-    }
-    Ok(())
-}
-
 fn prepare_automatic_host<B>(
     request: &mut http::Request<B>,
     full_uri: &Uri,
@@ -1033,24 +1086,24 @@ fn strip_automatic_host<B>(
 async fn ensure_h2_extended_connect_supported<B>(
     conn: &PooledConnection<B>,
 ) -> Result<(), AioductError> {
-    let Some(driver) = conn.task_group.as_ref().and_then(|group| group.h2_driver()) else {
+    let HttpConnection::H2(sender) = &conn.conn else {
         return Ok(());
     };
-    match driver.wait_peer_connect_protocol().await {
-        crate::runtime::task_group::PeerConnectProtocolState::Enabled => Ok(()),
-        crate::runtime::task_group::PeerConnectProtocolState::Disabled => {
+    match sender.wait_connect_protocol().await {
+        crate::h2_proto::settings::PeerConnectProtocolState::Enabled => Ok(()),
+        crate::h2_proto::settings::PeerConnectProtocolState::Disabled => {
             Err(AioductError::Unsupported(
                 "HTTP/2 peer did not advertise SETTINGS_ENABLE_CONNECT_PROTOCOL=1".to_owned(),
             ))
         }
-        crate::runtime::task_group::PeerConnectProtocolState::Invalid => {
+        crate::h2_proto::settings::PeerConnectProtocolState::Invalid => {
             Err(AioductError::Unsupported(
                 "HTTP/2 peer sent an invalid SETTINGS_ENABLE_CONNECT_PROTOCOL value".to_owned(),
             ))
         }
         // Connection closed before an initial SETTINGS frame arrived; let the
         // subsequent send surface the underlying transport error.
-        crate::runtime::task_group::PeerConnectProtocolState::Pending => Ok(()),
+        crate::h2_proto::settings::PeerConnectProtocolState::Pending => Ok(()),
     }
 }
 
@@ -1132,7 +1185,11 @@ fn prepare_h1_request_target<B>(
     full_uri: &Uri,
 ) -> Result<(), AioductError> {
     if request.method() == http::Method::CONNECT {
-        if request.extensions().get::<hyper::ext::Protocol>().is_some() {
+        if request
+            .extensions()
+            .get::<crate::http2::Protocol>()
+            .is_some()
+        {
             return Err(AioductError::Unsupported(
                 "extended CONNECT requires HTTP/2".to_owned(),
             ));
@@ -1179,7 +1236,7 @@ fn prepare_h2_or_h3_request_target<B>(
         //# o  On requests that contain the :protocol pseudo-header field, the
         //#    :scheme and :path pseudo-header fields of the target URI (see
         //#    Section 5) MUST also be included.
-        if let Some(protocol) = request.extensions().get::<hyper::ext::Protocol>() {
+        if let Some(protocol) = request.extensions().get::<crate::http2::Protocol>() {
             if version != http::Version::HTTP_2 {
                 return Err(AioductError::Unsupported(
                     "HTTP/3 extended CONNECT is not supported".to_owned(),
@@ -1271,35 +1328,6 @@ fn prepare_h2_or_h3_request_target<B>(
         crate::forward::validate_h2_authority_and_host(request.uri(), request.headers())?;
     }
     Ok(())
-}
-
-fn h2_disconnect_driver(
-    error: &AioductError,
-    closed: bool,
-    group: Option<&crate::runtime::task_group::TaskGroup>,
-) -> Option<std::sync::Arc<crate::runtime::task_group::H2DriverState>> {
-    if error
-        .http_protocol()
-        .is_some_and(|protocol| protocol.is_h2_disconnect(closed))
-    {
-        group?.h2_driver()
-    } else {
-        None
-    }
-}
-
-pub(super) fn observe_h2_closed(
-    exit: crate::runtime::task_group::H2DriverGuard,
-    metrics: &crate::pool::connection::ConnectionMetrics,
-    error: Option<AioductError>,
-) {
-    exit.finish(
-        error
-            .as_ref()
-            .and_then(AioductError::http_protocol)
-            .is_some_and(crate::HttpProtocolError::is_remote_h2_goaway),
-    );
-    metrics.observe_closed(error);
 }
 
 #[cfg(test)]

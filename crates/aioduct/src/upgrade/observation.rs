@@ -12,7 +12,7 @@ use crate::{
 #[derive(Clone)]
 enum Protocol {
     Upgrade(http::HeaderValue),
-    Extended(hyper::ext::Protocol),
+    Extended(crate::http2::Protocol),
 }
 
 /// Only actual accepted handoffs carry this private dispatch-owned metadata.
@@ -26,7 +26,7 @@ pub(crate) struct HandoffMetadata {
 
 pub(crate) struct HandoffRequest {
     method: http::Method,
-    protocol: Option<hyper::ext::Protocol>,
+    protocol: Option<crate::http2::Protocol>,
     upgrade_offered: bool,
     association_requested: bool,
 }
@@ -58,7 +58,10 @@ impl HandoffRequest {
                 });
         Some(Self {
             method: request.method().clone(),
-            protocol: request.extensions().get::<hyper::ext::Protocol>().cloned(),
+            protocol: request
+                .extensions()
+                .get::<crate::http2::Protocol>()
+                .cloned(),
             upgrade_offered,
             association_requested: interest.contains(Interest::RESPONSE_CHANNEL_HANDOFF),
         })

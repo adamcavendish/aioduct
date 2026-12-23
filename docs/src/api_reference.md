@@ -1020,7 +1020,7 @@ use aioduct::AioductError;
 | `io()` | Returns the value-typed `IoError` detail payload, if any |
 | `tls()` | Returns the structured `TlsError` detail payload, if any |
 | `proxy()` | Returns the structured `ProxyError` detail payload, if any |
-| `http_protocol()` | Returns the structured `HttpProtocolError` detail payload, if any |
+| `http_protocol()` | Returns the structured `HttpProtocolError` detail payload, if any (including `h2_last_stream_id()` on `Http2GoAway`) |
 | `chunk_download()` | Returns the structured `ChunkDownloadError` detail payload, if any |
 | `dns()` | Returns the structured `DnsError` detail payload, if any (`dns` feature on native targets) |
 | `message_signature()` | Returns the RFC 9421 detail payload, if any |

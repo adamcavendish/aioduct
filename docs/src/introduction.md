@@ -8,7 +8,7 @@ The Rust HTTP client ecosystem has a gap:
 
 - **reqwest** depends on hyper-util's `legacy::Client`, which wraps hyper 0.x-style patterns over hyper 1.x. It carries years of backwards-compatibility baggage.
 - **hyper-util** itself labels its client as "legacy" — the hyper team acknowledges it's not the right long-term answer.
-- **hyper 1.x** was redesigned to be a minimal HTTP protocol engine with clean connection-level primitives (`hyper::client::conn::http1`, `hyper::client::conn::http2`), but no production client uses it this way today.
+- **hyper 1.x** was redesigned to be a minimal HTTP protocol engine with clean connection-level primitives (`hyper::client::conn::http1`), while aioduct drives HTTP/2 directly with its own runtime-agnostic Sans-IO engine (`h2_proto` + `h2_transport`, zero `h2` / zero `tokio` runtime dependency).
 
 aioduct fills this gap: a production-quality HTTP client that uses hyper 1.x **the way it was intended** — as a protocol engine you drive yourself, with your own connection pool, TLS, and runtime integration.
 

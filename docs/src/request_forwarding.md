@@ -146,7 +146,7 @@ let mut upstream_io = resp.upgrade().await?;
 When the request method is `CONNECT` and a `Protocol` extension is present,
 `ForwardBuilder` (across both execution modes):
 - Forces HTTP/2 on the upstream connection
-- Uses the full URI (not path-only) so hyper generates correct pseudo-headers
+- Uses the full URI (not path-only) so the HTTP/2 client encodes complete RFC 8441 pseudo-headers
 - Validates and sanitizes response headers and trailers before tunnel handoff
 
 ```rust,no_run
@@ -180,11 +180,8 @@ let mut upstream_io = resp.upgrade().await?;
 # }
 ```
 
-HTTP/2 tunnel handoff currently requires status `200 OK` for both ordinary and
-extended CONNECT. Hyper 1.10 does not expose the bidirectional stream for other
-successful 2xx statuses, so aioduct returns an explicit unsupported error
-instead of exposing a one-way or false tunnel. HTTP/1.1 CONNECT continues to
-accept the full successful 2xx range.
+Both HTTP/1.1 and HTTP/2 `CONNECT` / Extended `CONNECT` tunnel handoffs accept
+the full successful `2xx` status range per RFC 9110 §9.3.6 and RFC 9113 §8.5.
 
 ## Hooks
 

@@ -266,16 +266,18 @@ impl ResponseHeaderPolicy {
             }
             trailer_policy.restrict_to_declaration(headers);
         }
+        let is_connect_tunnel = self.request_method == http::Method::CONNECT && status.is_success();
         Ok(ResponseBodyPolicy {
             trailers: trailer_policy,
             allow_body: response_allows_body,
             eager_validate_before_handoff: self.request_method == http::Method::HEAD
-                || matches!(
-                    status,
-                    http::StatusCode::NO_CONTENT
-                        | http::StatusCode::RESET_CONTENT
-                        | http::StatusCode::NOT_MODIFIED
-                ),
+                || (!is_connect_tunnel
+                    && matches!(
+                        status,
+                        http::StatusCode::NO_CONTENT
+                            | http::StatusCode::RESET_CONTENT
+                            | http::StatusCode::NOT_MODIFIED
+                    )),
             body_length: if response_allows_body {
                 // RFC 9112 section 6.3 gives Transfer-Encoding precedence
                 // over Content-Length. The received length is still parsed

@@ -12,7 +12,7 @@ struct ReplayableRequestMetadata {
     observation_attempt_counter: Option<crate::observer::RequestAttemptCounter>,
     attempt_observer: Option<crate::observer::AttemptObserver>,
     protocol_hint: Option<ProtocolHint>,
-    extended_connect_protocol: Option<hyper::ext::Protocol>,
+    extended_connect_protocol: Option<crate::http2::Protocol>,
     deferred_te: Option<crate::forward::dispatch_plan::DeferredTe>,
     deferred_forward_framing: Option<crate::forward::dispatch_plan::DeferredForwardFraming>,
     deferred_forward_trailers: Option<crate::forward::dispatch_plan::DeferredForwardTrailers>,
@@ -37,7 +37,7 @@ impl ReplayableRequestMetadata {
                 .get::<crate::observer::AttemptObserver>()
                 .cloned(),
             protocol_hint: extensions.get::<ProtocolHint>().copied(),
-            extended_connect_protocol: extensions.get::<hyper::ext::Protocol>().cloned(),
+            extended_connect_protocol: extensions.get::<crate::http2::Protocol>().cloned(),
             deferred_te: extensions
                 .get::<crate::forward::dispatch_plan::DeferredTe>()
                 .copied(),
@@ -189,7 +189,7 @@ mod tests {
         request.extensions_mut().insert(ProtocolHint::H2c);
         request
             .extensions_mut()
-            .insert(hyper::ext::Protocol::from_static("websocket"));
+            .insert(crate::http2::Protocol::from_static("websocket"));
         request
             .extensions_mut()
             .insert(UnknownExtension("not replayable"));
@@ -213,8 +213,8 @@ mod tests {
         assert_eq!(
             replay
                 .extensions()
-                .get::<hyper::ext::Protocol>()
-                .map(hyper::ext::Protocol::as_str),
+                .get::<crate::http2::Protocol>()
+                .map(crate::http2::Protocol::as_str),
             Some("websocket")
         );
         assert!(replay.extensions().get::<UnknownExtension>().is_none());

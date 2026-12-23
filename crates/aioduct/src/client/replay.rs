@@ -679,12 +679,15 @@ mod tests {
                     "peer received a stream"
                 );
             });
-            let (sender, driver) = hyper::client::conn::http2::handshake(
-                crate::runtime::executor::poll_executor::<TokioRuntime>(),
-                TokioIo::new(io),
-            )
-            .await
-            .unwrap();
+            let (sender, mut driver) = crate::h2_transport::handshake::<
+                TokioRuntime,
+                _,
+                crate::pool::H2Body<BoxBodySend>,
+            >(TokioIo::new(io), None);
+            driver
+                .accept_preface_within(std::time::Duration::from_secs(1))
+                .await
+                .unwrap();
             let mut pooled = crate::pool::PooledConnection::new_h2(sender);
             let budget = crate::RetryBudget::new(1, 0);
             assert!(budget.try_withdraw());

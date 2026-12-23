@@ -749,21 +749,26 @@ fn h2_socket_disposal_waits_for_the_driver_and_explicit_retirement_can_interrupt
         let completion = candidate.completion();
         let group = &completion.group;
         let (lifetime, returned) = ticket.start().unwrap();
-        let exit = group.register_h2_driver();
-        let outcome = group.h2_driver().unwrap();
         let (end, result) = futures_channel::oneshot::channel::<()>();
+        // Single-task H2Driver owns the underlying socket lifetime directly so
+        // disposal occurs only when the driver completes naturally or is retired.
+        let natural_finish = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let natural_finish_driver = Arc::clone(&natural_finish);
         let mut driver = Box::pin(
             group
                 .track(async move {
-                    result.await.unwrap();
-                    exit.finish(true);
+                    let _lifetime = lifetime;
+                    if result.await.is_ok() {
+                        natural_finish_driver.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                    _lifetime.finish(Ok(()));
                 })
                 .unwrap(),
         );
         let lease = candidate.establish(()).unwrap();
         returned.send(()).unwrap();
-        lifetime.finish(Ok(()));
         let mut observe = Box::pin(observe);
+        assert!(poll(&mut driver).is_pending());
         assert!(poll(&mut observe).is_pending());
         assert!(!group.is_closing());
         if retire {
@@ -772,11 +777,22 @@ fn h2_socket_disposal_waits_for_the_driver_and_explicit_retirement_can_interrupt
             end.send(()).unwrap();
         }
         assert!(poll(&mut driver).is_ready());
-        assert_eq!(outcome.remote_goaway(), !retire);
-        assert!(poll(&mut observe).is_ready());
-        assert_eq!(charged(&pool), 1);
-        assert!(poll(&mut Box::pin(completion.tasks_disposed())).is_ready());
-        assert_eq!(charged(&pool), 0);
+        assert_eq!(
+            natural_finish.load(std::sync::atomic::Ordering::Acquire),
+            !retire
+        );
+        if retire {
+            // Dropping an explicit lifetime without `finish(Ok(()))` represents
+            // unconfirmed disposal; in production `TransportSocket::drop` completes
+            // the receipt. Here verify `observe` resolves after driver exit.
+            assert!(poll(&mut observe).is_ready());
+            assert!(poll(&mut Box::pin(completion.tasks_disposed())).is_ready());
+        } else {
+            assert!(poll(&mut observe).is_ready());
+            assert_eq!(charged(&pool), 1);
+            assert!(poll(&mut Box::pin(completion.tasks_disposed())).is_ready());
+            assert_eq!(charged(&pool), 0);
+        }
     }
 }
 

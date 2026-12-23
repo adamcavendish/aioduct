@@ -2194,6 +2194,11 @@ const H2_GOAWAY_LAST_0: &[u8] = &[
     0, 0, 0, 0, // last_stream_id=0
     0, 0, 0, 0, // error_code=NO_ERROR(0)
 ];
+const H2_GOAWAY_LAST_1_INTERNAL_ERROR: &[u8] = &[
+    0, 0, 8, 7, 0, 0, 0, 0, 0, // frame header: len=8, type=GOAWAY(7), stream=0
+    0, 0, 0, 1, // last_stream_id=1 (stream 1 may have been processed)
+    0, 0, 0, 2, // error_code=INTERNAL_ERROR(2)
+];
 
 fn h2_method_sign_config() -> MessageSignatureConfig {
     MessageSignatureConfig::new("sig1")
@@ -2493,10 +2498,11 @@ fn execute_single_fresh_h2_refused_stream_clears_first_byte_in_both_modes() {
 
 #[test]
 fn execute_single_h2_goaway_keeps_first_byte_during_rebuild_in_both_modes() {
-    // Fresh H2 peer sends GOAWAY(last_stream_id=0) after receiving stream 1
-    // HEADERS -> `H2Recovery::claim` retains the armed `FirstByte` deadline
-    // (30ms), so `race_deadline(rebuild, timer)` aborts the 50ms async
-    // re-signing with `ReadTimeout` at 30ms.
+    // Fresh H2 peer sends GOAWAY(last_stream_id=1, INTERNAL_ERROR) after
+    // receiving stream 1 HEADERS -> stream 1 <= last_stream_id (ambiguous), so
+    // `H2Recovery::claim` retains the armed `FirstByte` deadline (30ms), and
+    // `race_deadline(rebuild, timer)` aborts the 50ms async re-signing with
+    // `ReadTimeout` at 30ms.
     fn run<R, M>(
         rt: &FakeHandle,
         make_signed_engine: impl Fn(
@@ -2512,7 +2518,7 @@ fn execute_single_h2_goaway_keeps_first_byte_during_rebuild_in_both_modes() {
         let connector = ScriptedHttpConnector::new([vec![
             ReadStep::Bytes(Bytes::from_static(H2_SERVER_SETTINGS)),
             ReadStep::WaitForH2StreamHeaders(1),
-            ReadStep::Bytes(Bytes::from_static(H2_GOAWAY_LAST_0)),
+            ReadStep::Bytes(Bytes::from_static(H2_GOAWAY_LAST_1_INTERNAL_ERROR)),
         ]]);
         let sign_calls = Arc::new(AtomicUsize::new(0));
         let engine = make_signed_engine(connector.clone(), sign_calls.clone());
@@ -2559,6 +2565,95 @@ fn execute_single_h2_goaway_keeps_first_byte_during_rebuild_in_both_modes() {
             *events.lock().unwrap(),
             vec!["failed:1", "retry:1->2:stale"]
         );
+        drop(engine);
+        rt.run_until_stalled();
+        assert_eq!(rt.pending_timers(), 0);
+        assert_eq!(rt.pending_tasks(), 0);
+    }
+
+    FakeRuntime::enter(|rt| {
+        run::<FakeRuntime, SendMode>(rt, build_delayed_signed_send_engine);
+    });
+    FakeLocalRuntime::enter(|rt| {
+        run::<FakeLocalRuntime, LocalMode>(rt, build_delayed_signed_local_engine);
+    });
+}
+
+#[test]
+fn execute_single_h2_goaway_unprocessed_clears_first_byte_in_both_modes() {
+    // Fresh H2 peer sends GOAWAY(last_stream_id=0, NO_ERROR) after receiving
+    // stream 1 HEADERS -> RFC 9113 §6.8 proves stream 1 (> 0) was not
+    // processed, so `H2Recovery::claim` clears the armed `FirstByte` deadline
+    // and lets the 50ms async re-signing + retry on connection 2 succeed.
+    fn run<R, M>(
+        rt: &FakeHandle,
+        make_signed_engine: impl Fn(
+            ScriptedHttpConnector,
+            Arc<AtomicUsize>,
+        ) -> HttpEngine<R, ScriptedHttpConnector, NoopObserver, M>,
+    ) where
+        R: RuntimeCompletion,
+        M: ExecuteDriverMode<R, ScriptedHttpConnector, NoopObserver>,
+    {
+        let uri = Uri::from_static("http://192.0.2.73:8080/h2");
+        let forced: SocketAddr = "192.0.2.73:8080".parse().unwrap();
+        let connector = ScriptedHttpConnector::new([
+            vec![
+                ReadStep::Bytes(Bytes::from_static(H2_SERVER_SETTINGS)),
+                ReadStep::WaitForH2StreamHeaders(1),
+                ReadStep::Bytes(Bytes::from_static(H2_GOAWAY_LAST_0)),
+            ],
+            vec![
+                ReadStep::Bytes(Bytes::from_static(H2_SERVER_SETTINGS)),
+                ReadStep::WaitForH2StreamHeaders(1),
+                ReadStep::Bytes(Bytes::from_static(H2_OK_200_HEADERS)),
+            ],
+        ]);
+        let sign_calls = Arc::new(AtomicUsize::new(0));
+        let engine = make_signed_engine(connector.clone(), sign_calls.clone());
+        let mut req = Request::builder()
+            .method(Method::POST)
+            .uri("/h2")
+            .header(http::header::HOST, "192.0.2.73:8080")
+            .body(M::empty_body())
+            .unwrap();
+        let (handle, events) = make_observation_with(Interest::ATTEMPT);
+        let counter = handle.attempt_counter().unwrap();
+        let observer = handle.attempt_observer().unwrap();
+        attach_attempt_extensions(&mut req, Some(&counter), Some(&observer));
+        let resp = {
+            let mut fut = pin!(engine.execute_single(
+                req,
+                ExecuteSingleContext {
+                    original_uri: &uri,
+                    protocol_hint: ProtocolHint::H2c,
+                    replay_body: Some(Bytes::new()),
+                    timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                    write_timeout: None,
+                    first_byte_timeout: Some(Duration::from_millis(30)),
+                    force_addr: Some(forced),
+                    sign_stale_retries: true,
+                    body_replayability: BodyReplayability::Empty,
+                    attempt_observer: Some(&observer),
+                    retry_peers: None,
+                },
+            ));
+            assert!(rt.poll_until_stalled(fut.as_mut()).is_pending());
+            rt.advance(Duration::from_millis(50));
+            let Poll::Ready(Ok(resp)) = rt.poll_until_stalled(fut.as_mut()) else {
+                panic!("expected ProvenUnprocessed GOAWAY retry to clear FirstByte and succeed");
+            };
+            resp
+        };
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(sign_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(connector.dial_count(), 2);
+        assert_eq!(engine.pool_stats().stale_reuse_retries, 0);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["failed:1", "retry:1->2:error"]
+        );
+        drop(resp);
         drop(engine);
         rt.run_until_stalled();
         assert_eq!(rt.pending_timers(), 0);

@@ -258,12 +258,14 @@ pub enum HttpProtocolError {
     },
 
     /// HTTP/2 `GOAWAY` frame (RFC 9113 §6.8).
-    #[error("{}", h2_frame_message("GOAWAY", *.initiator, *.reason_code, .message))]
+    #[error("{}", h2_goaway_message(*.initiator, *.reason_code, *.last_stream_id, .message))]
     Http2GoAway {
         /// Which side initiated the `GOAWAY` frame.
         initiator: Http2Initiator,
         /// RFC 9113 error code, when present.
         reason_code: Option<u32>,
+        /// Highest stream identifier the sender might have processed (RFC 9113 §6.8), when known.
+        last_stream_id: Option<u32>,
         /// Diagnostic message from the HTTP/2 stack.
         message: String,
     },
@@ -500,6 +502,14 @@ impl HttpProtocolError {
             | Self::DispatchGone { .. } => sender_closed,
             Self::Io { kind, .. } => is_closed_io_kind(*kind),
             _ => false,
+        }
+    }
+
+    /// Returns the `last_stream_id` carried by an HTTP/2 `GOAWAY` frame (RFC 9113 §6.8), if any.
+    pub fn h2_last_stream_id(&self) -> Option<u32> {
+        match self {
+            Self::Http2GoAway { last_stream_id, .. } => *last_stream_id,
+            _ => None,
         }
     }
 
@@ -843,10 +853,7 @@ impl HttpProtocolError {
 /// Isolates an error yielded by an outgoing request body stream so upstream
 /// transport failures (for example from a forwarded response body) cannot
 /// poison downstream connection health, replay evidence, or endpoint isolation.
-#[cfg(any(
-    all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")),
-    test
-))]
+#[cfg(any(not(target_arch = "wasm32"), test))]
 pub(crate) fn isolate_request_body_error(error: AioductError) -> AioductError {
     match error {
         #[cfg(all(feature = "wasmtime", not(target_arch = "wasm32")))]
@@ -948,6 +955,24 @@ fn format_h3_code(code: u64) -> String {
     }
 }
 
+fn h2_goaway_message(
+    initiator: Http2Initiator,
+    reason_code: Option<u32>,
+    last_stream_id: Option<u32>,
+    message: &str,
+) -> String {
+    match (reason_code, last_stream_id) {
+        (Some(code), Some(last_stream_id)) => format!(
+            "HTTP/2 GOAWAY ({initiator}, {}, last_stream_id={last_stream_id}): {message}",
+            format_h2_code(code)
+        ),
+        (None, Some(last_stream_id)) => {
+            format!("HTTP/2 GOAWAY ({initiator}, last_stream_id={last_stream_id}): {message}")
+        }
+        (_, None) => h2_frame_message("GOAWAY", initiator, reason_code, message),
+    }
+}
+
 fn h2_frame_message(
     kind: &str,
     initiator: Http2Initiator,
@@ -1030,27 +1055,6 @@ fn format_error_chain(error: &(dyn StdError + 'static)) -> String {
     message
 }
 
-fn h2_initiator(error: &h2::Error) -> Http2Initiator {
-    if error.is_remote() {
-        Http2Initiator::Remote
-    } else if error.is_library() {
-        Http2Initiator::Library
-    } else {
-        Http2Initiator::User
-    }
-}
-
-fn find_h2_error(error: &hyper::Error) -> Option<&h2::Error> {
-    let mut current = StdError::source(error);
-    while let Some(source) = current {
-        if let Some(h2_err) = source.downcast_ref::<h2::Error>() {
-            return Some(h2_err);
-        }
-        current = source.source();
-    }
-    None
-}
-
 fn find_io_error(error: &hyper::Error) -> Option<&io::Error> {
     let mut current = StdError::source(error);
     while let Some(source) = current {
@@ -1111,37 +1115,7 @@ impl From<hyper::Error> for AioductError {
             });
         }
 
-        // Step 3: Classify HTTP/2 errors from hyper's source chain.
-        if let Some(h2_err) = find_h2_error(&error) {
-            if let Some(io_err) = h2_err.get_io() {
-                return Self::HttpProtocol(HttpProtocolError::Io {
-                    kind: io_err.kind(),
-                    os_code: io_err.raw_os_error(),
-                    message,
-                });
-            }
-            let reason_code = h2_err.reason().map(u32::from);
-            if h2_err.is_go_away() {
-                return Self::HttpProtocol(HttpProtocolError::Http2GoAway {
-                    initiator: h2_initiator(h2_err),
-                    reason_code,
-                    message,
-                });
-            }
-            if h2_err.is_reset() {
-                return Self::HttpProtocol(HttpProtocolError::Http2Reset {
-                    initiator: h2_initiator(h2_err),
-                    reason_code,
-                    message,
-                });
-            }
-            return Self::HttpProtocol(HttpProtocolError::Http2Protocol {
-                reason_code,
-                message,
-            });
-        }
-
-        // Step 4: Classify socket I/O errors surfaced through hyper.
+        // Step 3: Classify socket I/O errors surfaced through hyper.
         // When hyper wraps an I/O error inside `Kind::Canceled` (e.g. an idle
         // HTTP/1.1 connection failing keep-alive read while a request is queued),
         // only classify as `Io` when the kind carries connect/closed/timeout
@@ -1264,6 +1238,13 @@ mod tests {
             HttpProtocolError::Http2GoAway {
                 initiator: Http2Initiator::Remote,
                 reason_code: Some(0),
+                last_stream_id: None,
+                message: "draining".to_owned(),
+            },
+            HttpProtocolError::Http2GoAway {
+                initiator: Http2Initiator::Remote,
+                reason_code: Some(0),
+                last_stream_id: Some(7),
                 message: "draining".to_owned(),
             },
             HttpProtocolError::Http2Protocol {

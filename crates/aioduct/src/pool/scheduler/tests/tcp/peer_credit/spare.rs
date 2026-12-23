@@ -57,10 +57,8 @@ pub(super) async fn exercise<R, B, T>(
     }
     assert_eq!(received, b"upload");
     drop(b); // Response headers arrived, but the response body is still open.
-    if finish_upload {
-        let reset = poll_fn(|cx| stream_b.poll_reset(cx)).await.unwrap();
-        assert_eq!(reset, h2::Reason::CANCEL);
-    }
+    let reset = poll_fn(|cx| stream_b.poll_reset(cx)).await.unwrap();
+    assert_eq!(reset, h2::Reason::CANCEL);
     assert_open(2, 0);
 
     let c = get("/events").await;
@@ -77,9 +75,11 @@ pub(super) async fn exercise<R, B, T>(
     stream_c.send_data(Bytes::new(), true).unwrap();
     assert_eq!(c.bytes().await.unwrap(), &b"data: ready\n\n"[..]);
     if !finish_upload {
+        // Single-task H2Driver cancels and releases the upload body promptly
+        // when the response is dropped, without leaking an upload helper task.
         assert!(
-            !producer.is_closed(),
-            "expected a retained Hyper upload during C"
+            producer.is_closed(),
+            "expected prompt upload cancellation when response was dropped"
         );
     }
     let physical = pool.inner.lock().unwrap().physical.clone();

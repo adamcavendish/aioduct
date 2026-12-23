@@ -225,15 +225,6 @@ pub(crate) fn hyper_rustls_payload(error: &hyper::Error) -> Option<&rustls::Erro
         {
             return Some(rustls_err);
         }
-        if let Some(h2_err) = source
-            .downcast_ref::<h2::Error>()
-            .or_else(|| source.downcast_ref::<Box<h2::Error>>().map(Box::as_ref))
-            .or_else(|| source.downcast_ref::<Arc<h2::Error>>().map(Arc::as_ref))
-            && let Some(io_err) = h2_err.get_io()
-            && let Some(rustls_err) = io_error_payload::<rustls::Error>(io_err)
-        {
-            return Some(rustls_err);
-        }
         if let Some(shared) = source.downcast_ref::<Arc<dyn Error + Send + Sync>>() {
             current = Some(shared.as_ref());
             continue;

@@ -11,8 +11,9 @@
 //!   reuse across CNAME hops and sequential lookups, automatically discarding
 //!   connections that received `Connection: close` or closed mid-exchange.
 //! - **Inline HTTP/2 (custom `RuntimeCompletion` runtimes without `spawn`)**:
-//!   zero-background-task idle reuse with deterministic `Drop` cleanup of
-//!   self-referential `InlineH2Executor` tasks.
+//!   zero-background-task idle reuse with deterministic `Drop` cleanup, driven
+//!   inline by the single-task `h2_transport::H2Driver` with no spawned
+//!   background tasks.
 
 #![forbid(unsafe_code)]
 
@@ -80,11 +81,6 @@ use crate::dns::doh_response::DohExchangeReply;
 use crate::dns::doh_response::{
     append_bounded_dns_chunk, finalize_doh_reply, validate_doh_response_head,
 };
-use crate::dns::driver::doh_http::{
-    ConnDriveState, DOH_HTTP1_MAX_BUF_BYTES, DOH_HTTP1_MAX_HEADER_BYTES,
-    DOH_HTTP2_MAX_SEND_BUF_BYTES, DOH_HTTP2_WINDOW_BYTES, DohHttpVersion, build_doh_request,
-    collect_doh_response_body, drive_connection_step, map_hyper_error,
-};
 #[cfg(any(
     feature = "tokio",
     feature = "smol",
@@ -92,8 +88,12 @@ use crate::dns::driver::doh_http::{
     test,
     feature = "__fuzz"
 ))]
+use crate::dns::driver::doh_http::MAX_CONSECUTIVE_DOH_BODY_FRAMES;
 use crate::dns::driver::doh_http::{
-    MAX_CONSECUTIVE_DOH_BODY_FRAMES, find_h2_error_source, find_io_error_source,
+    ConnDriveState, DOH_HTTP1_MAX_BUF_BYTES, DOH_HTTP1_MAX_HEADER_BYTES, DOH_HTTP2_WINDOW_BYTES,
+    DohHttpVersion, build_doh_request, collect_doh_h2_response_body, collect_doh_response_body,
+    doh_h2_local_settings, drive_connection_step, drive_h2_inline_step, map_h2_aioduct_error,
+    map_hyper_error,
 };
 #[cfg(any(
     feature = "tokio",
@@ -103,7 +103,9 @@ use crate::dns::driver::doh_http::{
     feature = "__fuzz"
 ))]
 use crate::dns::driver::engine::SleepUntil;
-use crate::dns::driver::transport::{DnsTransport, InlineH2Executor};
+use crate::dns::driver::transport::DnsTransport;
+use crate::error::{AioductError, Http2Initiator, HttpProtocolError};
+use crate::h2_transport::{H2Connection, H2Driver, H2SendOutcome, WallH2Clock};
 
 /// Multiplexed HTTP/2 connection flow-control window (1 MiB) so up to 16
 /// concurrent full-size DNS replies never stall on connection-level credit
@@ -213,7 +215,7 @@ struct H2ActivityState {
 #[derive(Clone)]
 pub(super) struct PooledH2Handle {
     id: u64,
-    sender: hyper::client::conn::http2::SendRequest<Full<Bytes>>,
+    sender: H2Connection<Full<Bytes>>,
     activity: Arc<Mutex<H2ActivityState>>,
 }
 
@@ -334,9 +336,9 @@ impl<F: FnOnce(u64)> Drop for EvictOnDrop<F> {
     }
 }
 
-/// Complete an HTTP/2 handshake over `tls_stream` using runtime executor `exec`
-/// and return a shareable [`PooledH2Handle`] paired with its background driver
-/// future (which the caller spawns on the matching runtime).
+/// Complete an HTTP/2 handshake over `tls_stream` and return a shareable
+/// [`PooledH2Handle`] paired with its single-task background driver future
+/// (which the caller spawns on the matching runtime).
 #[cfg(any(
     feature = "tokio",
     feature = "smol",
@@ -344,29 +346,27 @@ impl<F: FnOnce(u64)> Drop for EvictOnDrop<F> {
     test,
     feature = "__fuzz"
 ))]
-pub(super) async fn handshake_pooled_h2<S, E, T, Evict>(
+pub(super) async fn handshake_pooled_h2<S, T, Evict>(
     tls_stream: S,
-    exec: E,
     idle_timeout: Duration,
     shutdown: Arc<ShutdownSignal>,
     on_evict: Evict,
 ) -> Result<(PooledH2Handle, impl Future<Output = ()> + 'static), DnsError>
 where
     S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
-    E: hyper::rt::bounds::Http2ClientConnExec<Full<Bytes>, S> + Clone + Unpin + 'static,
     T: DnsTransport,
     Evict: FnOnce(u64) + 'static,
 {
     //= references/rfc/rfc8484.txt#section-5.2
     //# HTTP/2 [RFC7540] is the minimum RECOMMENDED version of HTTP for use
     //# with DoH.
-    let (sender, conn) = hyper::client::conn::http2::Builder::new(exec)
-        .initial_stream_window_size(DOH_HTTP2_WINDOW_BYTES)
-        .initial_connection_window_size(DOH_HTTP2_POOL_CONN_WINDOW_BYTES)
-        .max_send_buf_size(DOH_HTTP2_MAX_SEND_BUF_BYTES)
-        .handshake::<_, Full<Bytes>>(tls_stream)
+    let (sender, mut conn) = crate::h2_transport::handshake_with_clock::<WallH2Clock, S, Full<Bytes>>(
+        tls_stream,
+        doh_h2_local_settings(DOH_HTTP2_POOL_CONN_WINDOW_BYTES),
+    );
+    conn.flush_initial_preface()
         .await
-        .map_err(map_hyper_error)?;
+        .map_err(map_h2_aioduct_error)?;
 
     let id = next_pool_id();
     let activity = Arc::new(Mutex::new(H2ActivityState {
@@ -381,7 +381,7 @@ where
         activity: Arc::clone(&activity),
     };
 
-    let driver = run_h2_driver::<S, E, T, Evict>(
+    let driver = run_h2_driver::<S, T, Evict>(
         conn,
         sender_probe,
         activity,
@@ -400,9 +400,9 @@ where
     test,
     feature = "__fuzz"
 ))]
-fn run_h2_driver<S, E, T, Evict>(
-    conn: hyper::client::conn::http2::Connection<S, Full<Bytes>, E>,
-    sender_probe: hyper::client::conn::http2::SendRequest<Full<Bytes>>,
+fn run_h2_driver<S, T, Evict>(
+    conn: H2Driver<WallH2Clock, S, Full<Bytes>>,
+    sender_probe: H2Connection<Full<Bytes>>,
     activity: Arc<Mutex<H2ActivityState>>,
     id: u64,
     idle_timeout: Duration,
@@ -411,7 +411,6 @@ fn run_h2_driver<S, E, T, Evict>(
 ) -> impl Future<Output = ()>
 where
     S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
-    E: hyper::rt::bounds::Http2ClientConnExec<Full<Bytes>, S> + Unpin + 'static,
     T: DnsTransport,
     Evict: FnOnce(u64) + 'static,
 {
@@ -426,19 +425,23 @@ where
     let shutdown_sub = ShutdownSubscription::new(shutdown);
 
     async move {
-        let mut conn = std::pin::pin!(conn);
+        let mut conn = Some(conn);
         let mut sender_probe = Some(sender_probe);
         let mut idle_sleep: Option<(Instant, Pin<Box<SleepUntil<T>>>)> = None;
         let mut evicted_for_idle = false;
 
         poll_fn(|cx| {
             if shutdown_sub.poll_triggered(cx) {
+                conn = None;
                 sender_probe = None;
                 evict_guard.evict_now();
                 return Poll::Ready(());
             }
 
-            if conn.as_mut().poll(cx).is_ready() {
+            if let Some(driver) = conn.as_mut()
+                && Pin::new(driver).poll(cx).is_ready()
+            {
+                conn = None;
                 sender_probe = None;
                 evict_guard.evict_now();
                 return Poll::Ready(());
@@ -454,6 +457,7 @@ where
                     st.active_streams
                 };
                 if active_streams == 0 {
+                    conn = None;
                     sender_probe = None;
                     return Poll::Ready(());
                 }
@@ -504,6 +508,7 @@ where
                             st.active_streams
                         };
                         if raced_active == 0 {
+                            conn = None;
                             sender_probe = None;
                             return Poll::Ready(());
                         }
@@ -562,7 +567,7 @@ pub(super) struct H2ErrorDisposition {
     pub(super) conn: H2ConnAction,
 }
 
-/// Classify whether a `hyper::Error` from a pooled HTTP/2 DoH request should
+/// Classify whether an [`AioductError`] from a pooled HTTP/2 DoH request should
 /// evict the shared H2 connection and/or allow a transparent one-shot retry.
 #[cfg(any(
     feature = "tokio",
@@ -572,7 +577,8 @@ pub(super) struct H2ErrorDisposition {
     feature = "__fuzz"
 ))]
 pub(super) fn classify_h2_error(
-    err: &hyper::Error,
+    err: &AioductError,
+    proven_unprocessed: bool,
     conn_state: H2ConnState,
     reuse: ConnReuse,
     phase: DohRequestPhase,
@@ -586,92 +592,109 @@ pub(super) fn classify_h2_error(
         DohRequestPhase::AfterHeaders => RetryDisposition::Terminal,
     };
 
-    if let Some(h2_err) = find_h2_error_source(err) {
-        if h2_err.is_go_away() {
-            // RFC 9113 §6.8: only remote peer GOAWAY guarantees unprocessed
-            // streams; library-initiated GOAWAY indicates a peer HTTP/2
-            // protocol violation and must never be retried.
-            return H2ErrorDisposition {
-                retry: if h2_err.is_remote() {
+    match err.unwrap_context() {
+        AioductError::Tls(_) => H2ErrorDisposition {
+            retry: RetryDisposition::Terminal,
+            conn: H2ConnAction::Evict,
+        },
+        AioductError::HttpProtocol(protocol) => match protocol {
+            HttpProtocolError::Http2GoAway { initiator, .. } => H2ErrorDisposition {
+                retry: if *initiator == Http2Initiator::Remote
+                    && (proven_unprocessed || reuse == ConnReuse::Reused)
+                {
                     retry_before_headers
                 } else {
                     RetryDisposition::Terminal
                 },
                 conn: H2ConnAction::Evict,
-            };
-        }
-        if h2_err.is_reset() {
-            // RFC 9113 §8.7: only remote REFUSED_STREAM guarantees zero server
-            // processing; other single-stream resets stay Terminal while
-            // keeping the parent multiplexed connection healthy.
-            let retry = if h2_err.is_remote() && h2_err.reason() == Some(h2::Reason::REFUSED_STREAM)
-            {
-                retry_before_headers
-            } else {
-                RetryDisposition::Terminal
-            };
-            return H2ErrorDisposition {
-                retry,
-                conn: conn_action,
-            };
-        }
-        if h2_err.reason().is_some() {
-            // Bare `h2::Error::from(reason)` (`Kind::Reason`) arises on fatal
-            // H2 client readiness errors; evict the connection and only retry
-            // non-library REFUSED_STREAM before headers.
-            let retry =
-                if !h2_err.is_library() && h2_err.reason() == Some(h2::Reason::REFUSED_STREAM) {
+            },
+            HttpProtocolError::Http2Reset {
+                initiator,
+                reason_code,
+                ..
+            } => {
+                // RFC 9113 §8.7: only remote REFUSED_STREAM guarantees zero
+                // server processing; other single-stream resets stay Terminal
+                // while keeping the parent multiplexed connection healthy.
+                let retry = if *initiator == Http2Initiator::Remote
+                    && *reason_code == Some(HttpProtocolError::H2_REFUSED_STREAM)
+                {
                     retry_before_headers
                 } else {
                     RetryDisposition::Terminal
                 };
-            return H2ErrorDisposition {
+                H2ErrorDisposition {
+                    retry,
+                    conn: conn_action,
+                }
+            }
+            HttpProtocolError::Http2Protocol { .. }
+            | HttpProtocolError::HeaderTooLarge { .. }
+            | HttpProtocolError::Parse { .. }
+            | HttpProtocolError::Protocol { .. } => H2ErrorDisposition {
+                retry: RetryDisposition::Terminal,
+                conn: if matches!(protocol, HttpProtocolError::HeaderTooLarge { .. }) {
+                    conn_action
+                } else {
+                    H2ConnAction::Evict
+                },
+            },
+            HttpProtocolError::Io { kind, .. } => {
+                let retry = if phase == DohRequestPhase::BeforeHeaders
+                    && (proven_unprocessed
+                        || (reuse == ConnReuse::Reused
+                            && super::is_retryable_reused_io_kind(*kind)))
+                {
+                    RetryDisposition::Retryable
+                } else {
+                    RetryDisposition::Terminal
+                };
+                H2ErrorDisposition {
+                    retry,
+                    conn: H2ConnAction::Evict,
+                }
+            }
+            HttpProtocolError::ConnectionClosed { .. }
+            | HttpProtocolError::IncompleteMessage { .. }
+            | HttpProtocolError::Canceled { .. }
+            | HttpProtocolError::Timeout { .. } => {
+                let retry = if phase == DohRequestPhase::BeforeHeaders
+                    && (proven_unprocessed || reuse == ConnReuse::Reused)
+                {
+                    RetryDisposition::Retryable
+                } else {
+                    RetryDisposition::Terminal
+                };
+                H2ErrorDisposition {
+                    retry,
+                    conn: H2ConnAction::Evict,
+                }
+            }
+            _ => H2ErrorDisposition {
+                retry: RetryDisposition::Terminal,
+                conn: H2ConnAction::Evict,
+            },
+        },
+        AioductError::Io(io_err) => {
+            let retry = if phase == DohRequestPhase::BeforeHeaders
+                && (proven_unprocessed
+                    || (reuse == ConnReuse::Reused
+                        && super::is_retryable_reused_io_kind(io_err.kind())))
+            {
+                RetryDisposition::Retryable
+            } else {
+                RetryDisposition::Terminal
+            };
+            H2ErrorDisposition {
                 retry,
                 conn: H2ConnAction::Evict,
-            };
+            }
         }
+        _ => H2ErrorDisposition {
+            retry: RetryDisposition::Terminal,
+            conn: conn_action,
+        },
     }
-
-    let io_source = find_io_error_source(err);
-    let is_non_parse_transport = !err.is_parse() && !err.is_user();
-    let is_close_or_transport = match io_source {
-        Some(io_err) => {
-            #[cfg(any(feature = "dot", feature = "doh"))]
-            let not_tls = crate::dns::driver::tls::classify_rustls_in_io(io_err).is_none();
-            #[cfg(not(any(feature = "dot", feature = "doh")))]
-            let not_tls = true;
-            not_tls && super::is_retryable_reused_io_kind(io_err.kind())
-        }
-        None => {
-            err.is_closed()
-                || err.is_canceled()
-                || err.is_incomplete_message()
-                || err.is_shutdown()
-                || is_non_parse_transport
-        }
-    };
-    let conn = if conn_state == H2ConnState::Closed
-        || err.is_closed()
-        || err.is_shutdown()
-        || err.is_canceled()
-        || err.is_incomplete_message()
-        || io_source.is_some()
-        || is_non_parse_transport
-    {
-        H2ConnAction::Evict
-    } else {
-        H2ConnAction::Keep
-    };
-    let retry = if phase == DohRequestPhase::BeforeHeaders
-        && conn == H2ConnAction::Evict
-        && is_close_or_transport
-        && reuse == ConnReuse::Reused
-    {
-        RetryDisposition::Retryable
-    } else {
-        RetryDisposition::Terminal
-    };
-    H2ErrorDisposition { retry, conn }
 }
 
 /// Execute one RFC 8484 DoH POST exchange on a live spawned HTTP/2 connection.
@@ -700,42 +723,46 @@ pub(super) async fn send_doh_h2_request<T: DnsTransport>(
     };
 
     let _active = ActiveStreamGuard::<T>::enter(&handle.activity);
-    let mut sender = handle.sender.clone();
+    let sender = handle.sender.clone();
 
-    if let Err(err) = sender.ready().await {
-        let disposition = classify_h2_error(
-            &err,
-            H2ConnState::Closed,
-            reuse,
-            DohRequestPhase::BeforeHeaders,
-        );
-        return DohSendOutcome::failed_h2(
-            map_hyper_error(err),
-            disposition.retry,
-            H2ConnAction::Evict,
-        );
-    }
-
-    let response = match sender.send_request(request).await {
-        Ok(resp) => resp,
-        Err(err) => {
+    let opened = match sender.try_send_request(request).await {
+        Ok(opened) => opened,
+        Err(outcome) => {
+            let (err, proven_unprocessed) = match outcome {
+                H2SendOutcome::ProvenUnprocessed(error) => (error, true),
+                H2SendOutcome::PreSubmitRejected { error, .. }
+                | H2SendOutcome::Recovered { error, .. } => {
+                    let is_goaway = error
+                        .http_protocol()
+                        .is_some_and(HttpProtocolError::is_remote_h2_goaway);
+                    (error, is_goaway)
+                }
+                H2SendOutcome::Failed(error) => (error, false),
+            };
             let conn_state = if sender.is_closed() {
                 H2ConnState::Closed
             } else {
                 H2ConnState::Open
             };
-            let disposition =
-                classify_h2_error(&err, conn_state, reuse, DohRequestPhase::BeforeHeaders);
+            let disposition = classify_h2_error(
+                &err,
+                proven_unprocessed,
+                conn_state,
+                reuse,
+                DohRequestPhase::BeforeHeaders,
+            );
             return DohSendOutcome::failed_h2(
-                map_hyper_error(err),
+                map_h2_aioduct_error(err),
                 disposition.retry,
                 disposition.conn,
             );
         }
     };
 
-    let (parts, mut body) = response.into_parts();
-    let age_secs = match validate_doh_response_head(parts.status, &parts.headers) {
+    let crate::h2_transport::H2OpenedResponse {
+        response, mut body, ..
+    } = opened;
+    let age_secs = match validate_doh_response_head(response.status(), response.headers()) {
         Ok(age_secs) => age_secs,
         Err(error) => {
             return DohSendOutcome::failed_h2(
@@ -763,10 +790,15 @@ pub(super) async fn send_doh_h2_request<T: DnsTransport>(
                 };
                 // Response headers (`200 OK`) were already received, so the
                 // server processed the request; classify solely for eviction.
-                let disposition =
-                    classify_h2_error(&err, conn_state, reuse, DohRequestPhase::AfterHeaders);
+                let disposition = classify_h2_error(
+                    &err,
+                    false,
+                    conn_state,
+                    reuse,
+                    DohRequestPhase::AfterHeaders,
+                );
                 return DohSendOutcome::failed_h2(
-                    map_hyper_error(err),
+                    map_h2_aioduct_error(err),
                     disposition.retry,
                     disposition.conn,
                 );
@@ -965,117 +997,60 @@ where
 /// Idle inline-driven HTTP/2 DoH connection for custom `RuntimeCompletion`
 /// runtimes (`AsyncIoTransport<R>`) that do not provide a task spawner.
 ///
-/// Clears its [`InlineH2Executor`] on drop so self-referential hyper tasks
-/// holding the TLS stream are released immediately on eviction or shutdown.
-pub(super) struct IdleInlineH2Conn<S, E>
+/// Owns our single-task [`H2Driver`] directly with zero background tasks and
+/// zero self-referential executor cycles.
+pub(super) struct IdleInlineH2Conn<S>
 where
     S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
-    E: InlineH2Executor<S>,
 {
-    sender: hyper::client::conn::http2::SendRequest<Full<Bytes>>,
-    conn: Pin<Box<hyper::client::conn::http2::Connection<S, Full<Bytes>, E>>>,
-    exec: E,
+    sender: H2Connection<Full<Bytes>>,
+    driver: H2Driver<WallH2Clock, S, Full<Bytes>>,
     last_used: Instant,
 }
 
-impl<S, E> IdleInlineH2Conn<S, E>
+impl<S> IdleInlineH2Conn<S>
 where
     S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
-    E: InlineH2Executor<S>,
 {
     pub(super) fn is_usable(&self, now: Instant, idle_timeout: Duration) -> bool {
         !self.sender.is_closed() && now.saturating_duration_since(self.last_used) < idle_timeout
     }
 }
 
-impl<S, E> Drop for IdleInlineH2Conn<S, E>
-where
-    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
-    E: InlineH2Executor<S>,
-{
-    fn drop(&mut self) {
-        self.exec.clear();
-    }
-}
-
-/// Disarmable guard clearing an inline HTTP/2 executor if `handshake().await`
-/// fails or is canceled mid-handshake, preventing self-referential task cycles.
-struct ClearInlineH2ExecOnDrop<S, E>
-where
-    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
-    E: InlineH2Executor<S>,
-{
-    exec: Option<E>,
-    _stream: std::marker::PhantomData<fn() -> S>,
-}
-
-impl<S, E> ClearInlineH2ExecOnDrop<S, E>
-where
-    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
-    E: InlineH2Executor<S>,
-{
-    fn new(exec: E) -> Self {
-        Self {
-            exec: Some(exec),
-            _stream: std::marker::PhantomData,
-        }
-    }
-
-    fn disarm(mut self) {
-        self.exec = None;
-    }
-}
-
-impl<S, E> Drop for ClearInlineH2ExecOnDrop<S, E>
-where
-    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
-    E: InlineH2Executor<S>,
-{
-    fn drop(&mut self) {
-        if let Some(exec) = self.exec.take() {
-            exec.clear();
-        }
-    }
-}
-
 /// Complete an inline-driven HTTP/2 handshake for `AsyncIoTransport<R>`.
-pub(super) async fn handshake_inline_h2<S, E>(
+pub(super) async fn handshake_inline_h2<S>(
     tls_stream: S,
     now: Instant,
-) -> Result<IdleInlineH2Conn<S, E>, DnsError>
+) -> Result<IdleInlineH2Conn<S>, DnsError>
 where
     S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
-    E: InlineH2Executor<S>,
 {
-    let exec = E::new();
-    let guard = ClearInlineH2ExecOnDrop::<S, E>::new(exec.clone());
-    let (sender, conn) = hyper::client::conn::http2::Builder::new(exec.clone())
-        .initial_stream_window_size(DOH_HTTP2_WINDOW_BYTES)
-        .initial_connection_window_size(DOH_HTTP2_WINDOW_BYTES)
-        .max_send_buf_size(DOH_HTTP2_MAX_SEND_BUF_BYTES)
-        .handshake::<_, Full<Bytes>>(tls_stream)
+    let (sender, mut driver) = crate::h2_transport::handshake_with_clock::<
+        WallH2Clock,
+        S,
+        Full<Bytes>,
+    >(tls_stream, doh_h2_local_settings(DOH_HTTP2_WINDOW_BYTES));
+    driver
+        .flush_initial_preface()
         .await
-        .map_err(map_hyper_error)?;
-    guard.disarm();
+        .map_err(map_h2_aioduct_error)?;
     Ok(IdleInlineH2Conn {
         sender,
-        conn: Box::pin(conn),
-        exec,
+        driver,
         last_used: now,
     })
 }
 
 /// Execute one RFC 8484 DoH POST exchange on an inline-driven HTTP/2
 /// connection, returning it for idle keep-alive reuse if healthy.
-pub(super) async fn execute_doh_inline_h2_reusable<S, E, T>(
-    mut h2: IdleInlineH2Conn<S, E>,
+pub(super) async fn execute_doh_inline_h2_reusable<S, T>(
+    mut h2: IdleInlineH2Conn<S>,
     endpoint: &ValidatedDohEndpoint,
     packet: &[u8],
     reuse: ConnReuse,
-) -> DohSendOutcome<(DohExchangeReply, Option<IdleInlineH2Conn<S, E>>)>
+) -> DohSendOutcome<(DohExchangeReply, Option<IdleInlineH2Conn<S>>)>
 where
     S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
-    E: InlineH2Executor<S>,
     T: DnsTransport,
 {
     let request = match build_doh_request(endpoint, DohHttpVersion::Http2, packet) {
@@ -1085,25 +1060,67 @@ where
 
     let mut conn_state = ConnDriveState::default();
 
-    let response = match drive_connection_step(
-        h2.conn.as_mut(),
-        &mut conn_state,
-        |cx| h2.exec.poll_tasks(cx),
-        || h2.exec.is_empty(),
-        map_hyper_error,
-        async {
-            h2.sender.ready().await.map_err(map_hyper_error)?;
-            h2.sender
-                .send_request(request)
-                .await
-                .map_err(map_hyper_error)
-        },
-    )
+    // Probe a reused idle inline HTTP/2 connection once before queuing a new
+    // request so a peer GOAWAY or clean idle FIN buffered while idle is
+    // detected before writing HEADERS onto a dead socket.
+    if reuse == ConnReuse::Reused {
+        poll_fn(|cx| {
+            if Pin::new(&mut h2.driver).poll(cx).is_ready() {
+                conn_state.done = true;
+            }
+            Poll::Ready(())
+        })
+        .await;
+        if conn_state.done || h2.sender.is_closed() {
+            let err = if let Some(terminal) = h2.sender.control().terminal_error() {
+                map_h2_aioduct_error(terminal)
+            } else if let Some(goaway) = h2.sender.control().remote_goaway() {
+                DnsError::Http {
+                    kind: crate::dns::DnsHttpKind::GoAway {
+                        reason: Some(goaway.error_code),
+                    },
+                    message: "remote peer sent GOAWAY".to_owned(),
+                }
+            } else {
+                DnsError::UnexpectedEof
+            };
+            let retry = if matches!(err, DnsError::Tls { .. }) {
+                RetryDisposition::Terminal
+            } else {
+                RetryDisposition::Retryable
+            };
+            return DohSendOutcome::failed(err, retry);
+        }
+    }
+
+    let mut proven_unprocessed = false;
+    let opened = match drive_h2_inline_step(Pin::new(&mut h2.driver), &mut conn_state, async {
+        h2.sender
+            .try_send_request(request)
+            .await
+            .map_err(|outcome| {
+                let (err, unprocessed) = match outcome {
+                    H2SendOutcome::ProvenUnprocessed(error) => (error, true),
+                    H2SendOutcome::PreSubmitRejected { error, .. }
+                    | H2SendOutcome::Recovered { error, .. } => {
+                        let is_goaway = error
+                            .http_protocol()
+                            .is_some_and(HttpProtocolError::is_remote_h2_goaway);
+                        (error, is_goaway)
+                    }
+                    H2SendOutcome::Failed(error) => (error, false),
+                };
+                proven_unprocessed = unprocessed;
+                map_h2_aioduct_error(err)
+            })
+    })
     .await
     {
-        Ok(response) => response,
+        Ok(opened) => opened,
         Err(error) => {
-            let retry = if is_retryable_doh_error(&error, reuse) {
+            let retry = if (proven_unprocessed && !matches!(error, DnsError::Tls { .. }))
+                || is_retryable_doh_error(&error, reuse)
+            {
                 RetryDisposition::Retryable
             } else {
                 RetryDisposition::Terminal
@@ -1112,18 +1129,12 @@ where
         }
     };
 
-    let reply = match collect_doh_response_body(
-        h2.conn.as_mut(),
-        &mut conn_state,
-        |cx| h2.exec.poll_tasks(cx),
-        || h2.exec.is_empty(),
-        response,
-    )
-    .await
-    {
-        Ok(reply) => reply,
-        Err(error) => return DohSendOutcome::failed(error, RetryDisposition::Terminal),
-    };
+    let reply =
+        match collect_doh_h2_response_body(Pin::new(&mut h2.driver), &mut conn_state, opened).await
+        {
+            Ok(reply) => reply,
+            Err(error) => return DohSendOutcome::failed(error, RetryDisposition::Terminal),
+        };
 
     let keep = if !conn_state.done && !h2.sender.is_closed() {
         h2.last_used = T::now();
@@ -1146,7 +1157,7 @@ pub(super) fn is_retryable_doh_error(error: &DnsError, reuse: ConnReuse) -> bool
         DnsError::Http {
             kind: crate::dns::DnsHttpKind::StreamReset { reason: Some(code) },
             ..
-        } if *code == u32::from(h2::Reason::REFUSED_STREAM) => true,
+        } if *code == HttpProtocolError::H2_REFUSED_STREAM => true,
         DnsError::UnexpectedEof => reuse == ConnReuse::Reused,
         DnsError::Io { kind, .. } => {
             reuse == ConnReuse::Reused && super::is_retryable_reused_io_kind(*kind)
@@ -1169,7 +1180,7 @@ pub(crate) mod fuzz_harness {
     use std::net::SocketAddr;
     use std::pin::Pin;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::{Context, Poll, Waker};
     use std::time::{Duration, Instant};
 
@@ -1186,7 +1197,7 @@ pub(crate) mod fuzz_harness {
     use crate::dns::driver::doh_http::DOH_HTTP1_MAX_HEADER_BYTES;
     use crate::dns::driver::pool::FramedDnsQuery;
     use crate::dns::driver::pool::sync::ShutdownSignal;
-    use crate::dns::driver::transport::{DnsTransport, InlineH2Executor, SendInlineExecutor};
+    use crate::dns::driver::transport::DnsTransport;
 
     const H2_CLIENT_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
     const H2_FRAME_DATA: u8 = 0x0;
@@ -1391,56 +1402,12 @@ pub(crate) mod fuzz_harness {
         }
     }
 
-    /// Tracking wrapper around [`SendInlineExecutor`] asserting `clear()` runs
-    /// and zero inline tasks remain after drop or teardown.
-    #[derive(Clone)]
-    struct TrackingInlineExec {
-        inner: SendInlineExecutor,
-        cleared: Arc<AtomicBool>,
-    }
-
-    impl<F> hyper::rt::Executor<F> for TrackingInlineExec
-    where
-        F: Future<Output = ()> + Send + 'static,
-    {
-        fn execute(&self, fut: F) {
-            self.inner.execute(fut);
-        }
-    }
-
-    impl<S> InlineH2Executor<S> for TrackingInlineExec
-    where
-        S: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
-    {
-        fn new() -> Self {
-            Self {
-                inner: <SendInlineExecutor as InlineH2Executor<S>>::new(),
-                cleared: Arc::new(AtomicBool::new(false)),
-            }
-        }
-
-        fn poll_tasks(&self, cx: &mut Context<'_>) -> bool {
-            <SendInlineExecutor as InlineH2Executor<S>>::poll_tasks(&self.inner, cx)
-        }
-
-        fn is_empty(&self) -> bool {
-            <SendInlineExecutor as InlineH2Executor<S>>::is_empty(&self.inner)
-        }
-
-        fn clear(&self) {
-            self.cleared.store(true, Ordering::Relaxed);
-            <SendInlineExecutor as InlineH2Executor<S>>::clear(&self.inner);
-        }
-    }
-
     struct FuzzDnsTransport;
 
     impl DnsTransport for FuzzDnsTransport {
         type Sleep = FuzzSleep;
         type UdpSocket = ();
         type TcpStream = FuzzDuplex;
-        #[cfg(feature = "doh")]
-        type H2Exec = TrackingInlineExec;
 
         fn now() -> Instant {
             fuzz_now()
@@ -1971,10 +1938,7 @@ pub(crate) mod fuzz_harness {
         let waker = Waker::noop();
         let mut cx = Context::from_waker(waker);
 
-        let mut hs_fut = Box::pin(handshake_inline_h2::<FuzzDuplex, TrackingInlineExec>(
-            duplex,
-            fuzz_now(),
-        ));
+        let mut hs_fut = Box::pin(handshake_inline_h2::<FuzzDuplex>(duplex, fuzz_now()));
         let mut h2_opt = None;
         for _ in 0..32 {
             server.process_incoming(&server_view);
@@ -1997,11 +1961,14 @@ pub(crate) mod fuzz_harness {
         };
 
         let query = sample_dns_query(0x4242);
-        let mut req_fut = Box::pin(execute_doh_inline_h2_reusable::<
-            FuzzDuplex,
-            TrackingInlineExec,
-            FuzzDnsTransport,
-        >(conn, &endpoint, &query, ConnReuse::Fresh));
+        let mut req_fut = Box::pin(
+            execute_doh_inline_h2_reusable::<FuzzDuplex, FuzzDnsTransport>(
+                conn,
+                &endpoint,
+                &query,
+                ConnReuse::Fresh,
+            ),
+        );
         let mut replied = false;
         let drop_at = drop_early_at.map(|n| usize::from(n % 12));
         let mut outcome = None;
@@ -2056,11 +2023,7 @@ pub(crate) mod fuzz_harness {
                         if !next_conn.is_usable(fuzz_now(), Duration::from_secs(30)) {
                             break;
                         }
-                        let _ = <TrackingInlineExec as InlineH2Executor<FuzzDuplex>>::poll_tasks(
-                            &next_conn.exec,
-                            &mut cx,
-                        );
-                        if next_conn.conn.as_mut().poll(&mut cx).is_ready() {
+                        if Pin::new(&mut next_conn.driver).poll(&mut cx).is_ready() {
                             break;
                         }
                     }
@@ -2078,7 +2041,7 @@ pub(crate) mod fuzz_harness {
         assert_eq!(
             live.load(Ordering::Relaxed),
             0,
-            "inline H2 leaked duplex handle (InlineH2Executor cycle not broken on drop)"
+            "inline H2 leaked duplex handle on drop"
         );
     }
 
@@ -2143,18 +2106,11 @@ pub(crate) mod fuzz_harness {
         let evict_count_cb = Arc::clone(&evict_count);
         let evicted_id = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let evicted_id_cb = Arc::clone(&evicted_id);
-        let exec = <TrackingInlineExec as InlineH2Executor<FuzzDuplex>>::new();
         let waker = Waker::noop();
         let mut cx = Context::from_waker(waker);
 
-        let mut hs_fut = Box::pin(handshake_pooled_h2::<
-            FuzzDuplex,
-            TrackingInlineExec,
-            FuzzDnsTransport,
-            _,
-        >(
+        let mut hs_fut = Box::pin(handshake_pooled_h2::<FuzzDuplex, FuzzDnsTransport, _>(
             duplex,
-            exec.clone(),
             Duration::from_millis(idle_timeout_ms.clamp(10, 30_000)),
             Arc::clone(&shutdown),
             move |id| {
@@ -2165,8 +2121,6 @@ pub(crate) mod fuzz_harness {
         let mut hs_out = None;
         for _ in 0..32 {
             server.process_incoming(&server_view);
-            let _ =
-                <TrackingInlineExec as InlineH2Executor<FuzzDuplex>>::poll_tasks(&exec, &mut cx);
             if let Poll::Ready(res) = hs_fut.as_mut().poll(&mut cx) {
                 hs_out = Some(res);
                 break;
@@ -2174,7 +2128,6 @@ pub(crate) mod fuzz_harness {
         }
         drop(hs_fut);
         let Some(Ok((handle, driver))) = hs_out else {
-            <TrackingInlineExec as InlineH2Executor<FuzzDuplex>>::clear(&exec);
             drop(server_view);
             assert_eq!(
                 live.load(Ordering::Relaxed),
@@ -2234,13 +2187,8 @@ pub(crate) mod fuzz_harness {
                     }
                 }
                 FuzzH2PoolOp::PollDriver => {
-                    if !driver_done {
-                        let _ = <TrackingInlineExec as InlineH2Executor<FuzzDuplex>>::poll_tasks(
-                            &exec, &mut cx,
-                        );
-                        if driver_fut.as_mut().poll(&mut cx).is_ready() {
-                            driver_done = true;
-                        }
+                    if !driver_done && driver_fut.as_mut().poll(&mut cx).is_ready() {
+                        driver_done = true;
                     }
                 }
                 FuzzH2PoolOp::PollStream { idx } => {
@@ -2393,9 +2341,6 @@ pub(crate) mod fuzz_harness {
         shutdown.trigger();
         if !driver_done {
             for _ in 0..MAX_POLL_STEPS {
-                let _ = <TrackingInlineExec as InlineH2Executor<FuzzDuplex>>::poll_tasks(
-                    &exec, &mut cx,
-                );
                 if driver_fut.as_mut().poll(&mut cx).is_ready() {
                     driver_done = true;
                     break;
@@ -2428,13 +2373,268 @@ pub(crate) mod fuzz_harness {
         }
         drop(handle);
         drop(driver_fut);
-        <TrackingInlineExec as InlineH2Executor<FuzzDuplex>>::clear(&exec);
         drop(server_view);
         assert_eq!(
             live.load(Ordering::Relaxed),
             0,
-            "pooled H2 leaked duplex handle after shutdown and exec.clear()"
+            "pooled H2 leaked duplex handle after shutdown"
         );
         let _ = (H2ConnAction::Keep, RetryDisposition::Terminal);
+    }
+}
+
+#[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
+mod unit_tests {
+    use std::io;
+
+    use super::{
+        ConnReuse, DohRequestPhase, H2ConnAction, H2ConnState, RetryDisposition, classify_h2_error,
+    };
+    use crate::error::{AioductError, HttpProtocolError};
+
+    #[test]
+    fn classify_h2_error_covers_tls_protocol_io_and_fallback_variants() {
+        // TLS error is always Terminal + Evict.
+        let tls = AioductError::Tls(crate::tls::TlsError::Handshake {
+            message: "hs".to_owned(),
+        });
+        let d = classify_h2_error(
+            &tls,
+            true,
+            H2ConnState::Open,
+            ConnReuse::Reused,
+            DohRequestPhase::BeforeHeaders,
+        );
+        assert_eq!(d.retry, RetryDisposition::Terminal);
+        assert_eq!(d.conn, H2ConnAction::Evict);
+
+        // HeaderTooLarge keeps an open connection, while Http2Protocol evicts it.
+        let htl = AioductError::HttpProtocol(HttpProtocolError::HeaderTooLarge {
+            version: None,
+            message: "big".to_owned(),
+        });
+        let d_htl = classify_h2_error(
+            &htl,
+            false,
+            H2ConnState::Open,
+            ConnReuse::Reused,
+            DohRequestPhase::BeforeHeaders,
+        );
+        assert_eq!(d_htl.retry, RetryDisposition::Terminal);
+        assert_eq!(d_htl.conn, H2ConnAction::Keep);
+
+        let proto = AioductError::HttpProtocol(HttpProtocolError::Http2Protocol {
+            reason_code: Some(1),
+            message: "p".to_owned(),
+        });
+        let d_proto = classify_h2_error(
+            &proto,
+            false,
+            H2ConnState::Open,
+            ConnReuse::Reused,
+            DohRequestPhase::BeforeHeaders,
+        );
+        assert_eq!(d_proto.retry, RetryDisposition::Terminal);
+        assert_eq!(d_proto.conn, H2ConnAction::Evict);
+
+        // Unmatched HttpProtocolError (e.g. BodyWriteAborted) -> Terminal + Evict.
+        let bwa = AioductError::HttpProtocol(HttpProtocolError::BodyWriteAborted {
+            message: "aborted".to_owned(),
+        });
+        let d_bwa = classify_h2_error(
+            &bwa,
+            false,
+            H2ConnState::Open,
+            ConnReuse::Reused,
+            DohRequestPhase::BeforeHeaders,
+        );
+        assert_eq!(d_bwa.retry, RetryDisposition::Terminal);
+        assert_eq!(d_bwa.conn, H2ConnAction::Evict);
+
+        // AioductError::Io retryable on reused/before-headers vs terminal on fresh or after-headers.
+        let io_rst =
+            AioductError::from_io_ref(&io::Error::new(io::ErrorKind::ConnectionReset, "rst"));
+        let d_retry = classify_h2_error(
+            &io_rst,
+            false,
+            H2ConnState::Open,
+            ConnReuse::Reused,
+            DohRequestPhase::BeforeHeaders,
+        );
+        assert_eq!(d_retry.retry, RetryDisposition::Retryable);
+        assert_eq!(d_retry.conn, H2ConnAction::Evict);
+
+        let d_fresh = classify_h2_error(
+            &io_rst,
+            false,
+            H2ConnState::Open,
+            ConnReuse::Fresh,
+            DohRequestPhase::BeforeHeaders,
+        );
+        assert_eq!(d_fresh.retry, RetryDisposition::Terminal);
+        assert_eq!(d_fresh.conn, H2ConnAction::Evict);
+
+        // Non-transport AioductError fallback -> Terminal + conn_action.
+        let other = AioductError::InvalidUrl("bad".to_owned());
+        let d_other = classify_h2_error(
+            &other,
+            false,
+            H2ConnState::Open,
+            ConnReuse::Reused,
+            DohRequestPhase::BeforeHeaders,
+        );
+        assert_eq!(d_other.retry, RetryDisposition::Terminal);
+        assert_eq!(d_other.conn, H2ConnAction::Keep);
+    }
+
+    #[test]
+    fn execute_doh_inline_h2_reusable_handles_goaway_reset_and_idle_eof() {
+        use std::collections::VecDeque;
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+        use std::time::Instant;
+
+        use bytes::BytesMut;
+
+        use super::{DohSendOutcome, execute_doh_inline_h2_reusable, handshake_inline_h2};
+        use crate::dns::config::parse_doh_endpoint_url;
+        use crate::dns::driver::transport::TestAsyncIoTransport;
+        use crate::h2_proto::frame::{self, Reason};
+
+        struct CannedStream {
+            incoming: VecDeque<u8>,
+            eof: bool,
+        }
+        impl hyper::rt::Read for CannedStream {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                mut buf: hyper::rt::ReadBufCursor<'_>,
+            ) -> Poll<io::Result<()>> {
+                if self.incoming.is_empty() {
+                    if self.eof {
+                        return Poll::Ready(Ok(()));
+                    }
+                    return Poll::Pending;
+                }
+                let take = self.incoming.len().min(buf.remaining());
+                let mut tmp = Vec::with_capacity(take);
+                for _ in 0..take {
+                    if let Some(b) = self.incoming.pop_front() {
+                        tmp.push(b);
+                    }
+                }
+                buf.put_slice(&tmp);
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl hyper::rt::Write for CannedStream {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let ep = parse_doh_endpoint_url("https://dns.example.test/dns-query").unwrap();
+        let query = [0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+
+        // 1. Fresh inline H2 receives GOAWAY(0, NO_ERROR) -> ProvenUnprocessed + Retryable.
+        let mut goaway_wire = BytesMut::new();
+        frame::encode_settings(&[], &mut goaway_wire);
+        frame::encode_goaway(0, Reason::NoError, &mut goaway_wire);
+        let res1 = smol::block_on(async {
+            let h2 = handshake_inline_h2(
+                CannedStream {
+                    incoming: goaway_wire.iter().copied().collect(),
+                    eof: true,
+                },
+                Instant::now(),
+            )
+            .await
+            .unwrap();
+            execute_doh_inline_h2_reusable::<_, TestAsyncIoTransport>(
+                h2,
+                &ep,
+                &query,
+                ConnReuse::Fresh,
+            )
+            .await
+        });
+        assert!(matches!(
+            res1,
+            DohSendOutcome::Failed {
+                retry: RetryDisposition::Retryable,
+                ..
+            }
+        ));
+
+        // 2. Fresh inline H2 receives RST_STREAM(1, INTERNAL_ERROR) -> Failed + Terminal.
+        let mut rst_wire = BytesMut::new();
+        frame::encode_settings(&[], &mut rst_wire);
+        frame::encode_rst_stream(1, Reason::InternalError, &mut rst_wire);
+        let res2 = smol::block_on(async {
+            let h2 = handshake_inline_h2(
+                CannedStream {
+                    incoming: rst_wire.iter().copied().collect(),
+                    eof: false,
+                },
+                Instant::now(),
+            )
+            .await
+            .unwrap();
+            execute_doh_inline_h2_reusable::<_, TestAsyncIoTransport>(
+                h2,
+                &ep,
+                &query,
+                ConnReuse::Fresh,
+            )
+            .await
+        });
+        assert!(matches!(
+            res2,
+            DohSendOutcome::Failed {
+                retry: RetryDisposition::Terminal,
+                ..
+            }
+        ));
+
+        // 3. Reused inline H2 sees clean idle EOF on probe -> UnexpectedEof + Retryable.
+        let mut eof_wire = BytesMut::new();
+        frame::encode_settings(&[], &mut eof_wire);
+        let res3 = smol::block_on(async {
+            let h2 = handshake_inline_h2(
+                CannedStream {
+                    incoming: eof_wire.iter().copied().collect(),
+                    eof: true,
+                },
+                Instant::now(),
+            )
+            .await
+            .unwrap();
+            execute_doh_inline_h2_reusable::<_, TestAsyncIoTransport>(
+                h2,
+                &ep,
+                &query,
+                ConnReuse::Reused,
+            )
+            .await
+        });
+        assert!(matches!(
+            res3,
+            DohSendOutcome::Failed {
+                error: crate::dns::DnsError::UnexpectedEof,
+                retry: RetryDisposition::Retryable,
+                ..
+            }
+        ));
     }
 }

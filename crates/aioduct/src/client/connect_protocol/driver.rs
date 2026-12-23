@@ -2,35 +2,27 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::Bytes;
-use http_body::Body;
-use hyper::client::conn::{http1, http2};
-use hyper::rt::bounds::Http2ClientConnExec;
+use hyper::client::conn::http1;
 use hyper::rt::{Read, Write};
 
 use crate::body::{BoxBodyLocal, BoxBodySend};
 use crate::error::AioductError;
+use crate::h2_transport::{H2Driver, RuntimeH2Clock};
 use crate::http2::Http2Config;
 use crate::mode::{ExecutionMode, LocalMode, SendMode};
 #[cfg(feature = "rustls")]
 use crate::observer::ConnectionEstablishmentPhase;
 use crate::observer::transport::{ObservedIo, TransportObservation};
 use crate::observer::{ConnectionObservationOwner, Observer};
-use crate::pool::connection::ConnectionMetrics;
 use crate::pool::{H2Body, PooledConnection, ProtocolHint};
-use crate::runtime::executor::{
-    CompletionExecutor, PollExecutor, completion_executor, poll_executor,
-};
-use crate::runtime::task_group::{GroupExecutor, H2DriverGuard, TaskGroup};
+use crate::runtime::task_group::TaskGroup;
 use crate::runtime::{RuntimeCompletion, RuntimeLocal, RuntimePoll};
 #[cfg(feature = "rustls")]
 use crate::tls::{RustlsConnector, TlsStream};
 use crate::upgrade::LocalH1Handoff;
 
 use super::super::HttpEngine;
-use super::super::connection_lifecycle::observe_h2_closed;
-use super::super::h2_peer_settings::{H2PeerIo, H2PeerSettingsRequirement, observe_h2_frames};
-use super::configure_h2_builder;
+use super::super::h2_peer_settings::{CONFIRMATION_TIMEOUT, H2PeerSettingsRequirement};
 #[cfg(not(feature = "rustls"))]
 use super::tls_feature_missing_error;
 #[cfg(feature = "rustls")]
@@ -107,30 +99,12 @@ fn mark_h1_established<B>(
     }
 }
 
-async fn drive_h2_connection<S, B, E>(
-    conn: http2::Connection<H2PeerIo<S>, H2Body<B>, GroupExecutor<E>>,
-    exit: H2DriverGuard,
-    metrics: Arc<ConnectionMetrics>,
-) where
-    S: Read + Write + Unpin + 'static,
-    B: Body<Data = Bytes, Error = AioductError> + Unpin + 'static,
-    E: Clone + Unpin + 'static,
-    GroupExecutor<E>: Http2ClientConnExec<H2Body<B>, H2PeerIo<S>>,
-{
-    let error = conn.await.err().map(AioductError::from);
-    observe_h2_closed(exit, &metrics, error);
-}
-
 /// Private synchronous mode operations used inside the shared H1/H2 handshake
 /// futures so internal protocol helpers never stack nested RPITIT layers.
 trait ProtocolDriverOps<R: RuntimeCompletion, S>: ExecutionMode
 where
     S: Read + Write + Unpin + 'static,
 {
-    type H2Executor: Clone + Unpin + 'static;
-
-    fn h2_executor() -> Self::H2Executor;
-
     fn spawn_h1(
         pooled: &mut PooledConnection<Self::BoxBody>,
         conn: http1::Connection<S, Self::BoxBody>,
@@ -138,17 +112,7 @@ where
         group: &TaskGroup,
     );
 
-    fn spawn_h2(
-        conn: http2::Connection<
-            H2PeerIo<S>,
-            H2Body<Self::BoxBody>,
-            GroupExecutor<Self::H2Executor>,
-        >,
-        exit: H2DriverGuard,
-        metrics: Arc<ConnectionMetrics>,
-        group: &TaskGroup,
-    ) where
-        GroupExecutor<Self::H2Executor>: Http2ClientConnExec<H2Body<Self::BoxBody>, H2PeerIo<S>>;
+    fn spawn_h2(driver: H2Driver<RuntimeH2Clock<R>, S, H2Body<Self::BoxBody>>, group: &TaskGroup);
 }
 
 impl<R, S> ProtocolDriverOps<R, S> for SendMode
@@ -156,13 +120,6 @@ where
     R: RuntimePoll,
     S: Read + Write + Send + Unpin + 'static,
 {
-    type H2Executor = PollExecutor<R>;
-
-    #[inline]
-    fn h2_executor() -> Self::H2Executor {
-        poll_executor::<R>()
-    }
-
     fn spawn_h1(
         pooled: &mut PooledConnection<BoxBodySend>,
         conn: http1::Connection<S, BoxBodySend>,
@@ -181,13 +138,8 @@ where
         }
     }
 
-    fn spawn_h2(
-        conn: http2::Connection<H2PeerIo<S>, H2Body<BoxBodySend>, GroupExecutor<PollExecutor<R>>>,
-        exit: H2DriverGuard,
-        metrics: Arc<ConnectionMetrics>,
-        group: &TaskGroup,
-    ) {
-        if let Some(driver) = group.track(drive_h2_connection(conn, exit, metrics)) {
+    fn spawn_h2(driver: H2Driver<RuntimeH2Clock<R>, S, H2Body<BoxBodySend>>, group: &TaskGroup) {
+        if let Some(driver) = group.track(driver) {
             R::spawn_send(driver);
         }
     }
@@ -198,13 +150,6 @@ where
     R: RuntimeLocal,
     S: Read + Write + Unpin + 'static,
 {
-    type H2Executor = CompletionExecutor<R>;
-
-    #[inline]
-    fn h2_executor() -> Self::H2Executor {
-        completion_executor::<R>()
-    }
-
     fn spawn_h1(
         pooled: &mut PooledConnection<BoxBodyLocal>,
         conn: http1::Connection<S, BoxBodyLocal>,
@@ -234,17 +179,8 @@ where
         }
     }
 
-    fn spawn_h2(
-        conn: http2::Connection<
-            H2PeerIo<S>,
-            H2Body<BoxBodyLocal>,
-            GroupExecutor<CompletionExecutor<R>>,
-        >,
-        exit: H2DriverGuard,
-        metrics: Arc<ConnectionMetrics>,
-        group: &TaskGroup,
-    ) {
-        if let Some(driver) = group.track(drive_h2_connection(conn, exit, metrics)) {
+    fn spawn_h2(driver: H2Driver<RuntimeH2Clock<R>, S, H2Body<BoxBodyLocal>>, group: &TaskGroup) {
+        if let Some(driver) = group.track(driver) {
             R::spawn_local(driver);
         }
     }
@@ -305,31 +241,27 @@ where
     R: RuntimeCompletion,
     S: Read + Write + Unpin + 'static,
     M: ProtocolDriverOps<R, S>,
-    GroupExecutor<M::H2Executor>: Http2ClientConnExec<H2Body<M::BoxBody>, H2PeerIo<S>>,
 {
     let close_guard = group.close_on_drop();
-    let builder = configure_h2_builder(group.executor(M::h2_executor()), http2);
-    let exit = group.register_h2_driver();
-    let (stream, confirmation) = observe_h2_frames(stream, http2, settings, exit.state());
-    let (sender, mut conn) = match builder.handshake(stream).await {
-        Ok(value) => value,
-        Err(error) => {
-            return Err(fail_group_establishment(&group, observation.as_ref(), error.into()).await);
-        }
-    };
-    if let Some(confirmation) = confirmation {
-        // Poll the driver locally until the policy-required SETTINGS preface
-        // arrives. No association or lifecycle is published before acceptance.
-        if let Err(error) = confirmation.accept_with_driver::<R, _>(&mut conn).await {
-            drop(conn);
+    let (sender, mut driver) =
+        crate::h2_transport::handshake::<R, S, H2Body<M::BoxBody>>(stream, http2);
+    if settings.is_required() {
+        // Poll the single-task driver locally until the policy-required
+        // SETTINGS preface arrives. No association or lifecycle is published
+        // before acceptance.
+        if let Err(error) = driver.accept_preface_within(CONFIRMATION_TIMEOUT).await {
+            drop(driver);
             return Err(fail_group_establishment(&group, observation.as_ref(), error).await);
         }
+    } else if let Err(error) = driver.flush_initial_preface().await {
+        drop(driver);
+        return Err(fail_group_establishment(&group, observation.as_ref(), error).await);
     }
 
     let mut pooled = PooledConnection::new_h2_with_observation(sender, observation, R::now());
     pooled.observe_established();
-    let metrics = Arc::clone(&pooled.metrics);
-    M::spawn_h2(conn, exit, metrics, &group);
+    driver.set_metrics(Arc::clone(&pooled.metrics));
+    M::spawn_h2(driver, &group);
     pooled.task_group = Some(group);
     close_guard.disarm();
     Ok(pooled)
@@ -347,8 +279,6 @@ where
     R: RuntimeCompletion,
     T: Read + Write + Unpin + 'static,
     M: ProtocolDriverOps<R, T> + ProtocolDriverOps<R, ObservedIo<T>>,
-    GroupExecutor<<M as ProtocolDriverOps<R, T>>::H2Executor>:
-        Http2ClientConnExec<H2Body<M::BoxBody>, H2PeerIo<T>>,
 {
     match protocol {
         NegotiatedTlsProtocol::Http2 => {
@@ -1984,7 +1914,7 @@ mod tests {
                 }
 
                 // 5. Dropping a pending confirmed H2 handshake closes `group`, releases
-                //    `H2DriverGuard`, cancels the confirmation timer, and lets an outer
+                //    `H2Driver`, cancels the confirmation timer, and lets an outer
                 //    `EstablishmentScope` emit `EstablishmentCancelled`.
                 events.lock().unwrap().clear();
                 let (client_io, server_io) = MemoryDuplex::pair();
@@ -2010,11 +1940,6 @@ mod tests {
                     "cancelled handshake must close TaskGroup"
                 );
                 assert!(is_ready_now(group.drained()));
-                let h2_driver = group.h2_driver().expect("H2 driver must be registered");
-                assert!(
-                    is_ready_now(h2_driver.wait()),
-                    "dropped H2DriverGuard must unblock driver.wait()"
-                );
                 assert_eq!(rt.pending_timers(), 0);
                 assert_eq!(*events.lock().unwrap(), vec!["cancelled"]);
             }
@@ -2512,11 +2437,12 @@ mod tests {
                         },
                     ))
                     .expect("TlsStream defers single-write BrokenPipe on H2 client preface");
-                assert!(matches!(pooled.conn, HttpConnection::H2(_)));
+                let HttpConnection::H2(sender) = &pooled.conn else {
+                    panic!("expected H2 connection");
+                };
                 rt.run_until_stalled();
-                let h2_driver = group.h2_driver().expect("H2 driver must be registered");
                 assert!(
-                    is_ready_now(h2_driver.wait()),
+                    sender.is_closed(),
                     "spawned H2 driver must exit on deferred BrokenPipe"
                 );
                 group.close();

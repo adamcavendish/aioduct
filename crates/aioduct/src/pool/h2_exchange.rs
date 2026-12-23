@@ -16,15 +16,17 @@ use parking_lot::Mutex;
 
 use super::connection::ActiveStreamPermit;
 use super::scheduler::MemberLoad;
+use crate::h2_transport::H2Control;
+use crate::h2_transport::state::AdmissionPhase;
 use crate::mode::ExecutionMode;
 use crate::response::ResponseBody;
-use crate::runtime::task_group::{H2DriverState, TaskGroup};
+use crate::runtime::task_group::TaskGroup;
 
 pub(crate) struct ExchangeBudget {
     protocol: http::Version,
     now: fn() -> Instant,
     group: TaskGroup,
-    pub(super) h2_driver: Option<Arc<H2DriverState>>,
+    pub(super) h2_control: Option<Arc<H2Control>>,
     limit: NonZeroUsize,
     expires: Option<Instant>,
     idle_timeout: Duration,
@@ -45,6 +47,7 @@ struct Counts {
     member_load: Option<MemberLoad>,
     charged: usize,
     accepting: bool,
+    retire_on_idle: bool,
     abandoned: bool,
     idle_since: Instant,
     last_handoff: u64,
@@ -70,10 +73,15 @@ struct ReleaseEffects {
 }
 
 impl ExchangeBudget {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal pool exchange budget constructor"
+    )]
     pub(super) fn new(
         protocol: http::Version,
         now: fn() -> Instant,
         group: TaskGroup,
+        h2_control: Option<Arc<H2Control>>,
         limit: NonZeroUsize,
         expires: Option<Instant>,
         idle_timeout: Duration,
@@ -82,7 +90,7 @@ impl ExchangeBudget {
         let budget = Arc::new(Self {
             protocol,
             now,
-            h2_driver: group.h2_driver(),
+            h2_control,
             group,
             limit,
             expires,
@@ -93,6 +101,7 @@ impl ExchangeBudget {
                 member_load: None,
                 charged: 1,
                 accepting: true,
+                retire_on_idle: false,
                 abandoned: false,
                 idle_since: now(),
                 last_handoff: 0,
@@ -236,9 +245,9 @@ impl ExchangeBudget {
     fn eligible_at(&self, state: &Counts, now: Option<Instant>) -> bool {
         if !state.accepting
             || self
-                .h2_driver
+                .h2_control
                 .as_ref()
-                .is_some_and(|driver| driver.is_draining())
+                .is_some_and(|control| !control.is_accepting())
         {
             return false;
         }
@@ -251,14 +260,37 @@ impl ExchangeBudget {
                 || now.saturating_duration_since(state.idle_since) < self.idle_timeout)
     }
 
-    // Called under the native pool lock when lookup eligibility is removed.
+    fn h2_transport_self_closing(&self) -> bool {
+        self.h2_control.as_ref().is_some_and(|control| {
+            matches!(
+                control.admission_phase(),
+                AdmissionPhase::GoAway | AdmissionPhase::TransportClosing
+            )
+        })
+    }
+
+    // Called under the native pool lock when lookup eligibility is removed by
+    // pool policy (idle timeout, max lifetime, overflow, or explicit retire).
+    // Preserves natural `Closed` observation when the H2 transport is already
+    // self-closing (GOAWAY / peer close / transport I/O error).
     pub(super) fn withdraw(&self) {
+        let mut state = self.state.lock();
+        state.accepting = false;
+        if !self.h2_transport_self_closing() {
+            state.retire_on_idle = true;
+        }
+    }
+
+    // Called when the transport itself stopped admitting new streams. Removes
+    // pool eligibility without cancelling the running H2 driver task.
+    pub(super) fn withdraw_transport(&self) {
         self.state.lock().accepting = false;
     }
 
     pub(super) fn close_if_unused(&self) {
+        let self_closing = self.h2_transport_self_closing();
         let state = self.state.lock();
-        let close = !state.accepting && state.live == 0;
+        let close = !self_closing && state.live == 0 && !state.accepting && state.retire_on_idle;
         drop(state);
         if close {
             self.group.retire();
@@ -272,6 +304,7 @@ impl ExchangeBudget {
     // Accounting can run under the scheduler lock. Retirement and waking
     // the watcher must wait until both the scheduler and pool have unlocked.
     fn release(&self, release: Release) -> ReleaseEffects {
+        let self_closing = self.h2_transport_self_closing();
         let mut state = self.state.lock();
         let was_full = state.charged == self.limit.get();
         state.live -= 1;
@@ -293,7 +326,9 @@ impl ExchangeBudget {
         // An opened H3 stream keeps its charge for this connection's lifetime.
         // After the last live owner leaves, waiting cannot recover a full budget.
         let exhausted = self.protocol == http::Version::HTTP_3 && state.charged == self.limit.get();
-        let close = state.live == 0 && (!state.accepting || state.abandoned || exhausted);
+        let close = state.live == 0
+            && !self_closing
+            && ((state.retire_on_idle && !state.accepting) || state.abandoned || exhausted);
         // Only a full budget can have requests waiting for local credit.
         // A wake covers all slots released before the scheduler runs.
         let notify = close
@@ -486,6 +521,9 @@ impl Buf for UploadData {
     }
     fn advance(&mut self, count: usize) {
         self.bytes.advance(count);
+    }
+    fn copy_to_bytes(&mut self, len: usize) -> Bytes {
+        self.bytes.split_to(len)
     }
 }
 
@@ -928,13 +966,14 @@ pub(crate) mod fuzz_harness {
         });
         let handoff_seq = config.handoff_only.then(|| Arc::new(AtomicU64::new(1)));
         let group = TaskGroup::default();
-        let h2_driver_guard =
-            (!config.is_h3 && config.register_h2_driver).then(|| group.register_h2_driver());
+        let h2_control = (!config.is_h3 && config.register_h2_driver)
+            .then(|| Arc::new(crate::h2_transport::H2Control::new(1024 * 1024)));
 
         let (budget, initial_permit) = ExchangeBudget::new(
             protocol,
             fuzz_now,
             group.clone(),
+            h2_control.clone(),
             limit,
             expires,
             idle_timeout,
@@ -1284,11 +1323,11 @@ pub(crate) mod fuzz_harness {
                     budget.close_if_unused();
                 }
                 FuzzExchangeOp::StopH2DriverAdmission => {
-                    if let Some(driver) = &budget.h2_driver {
-                        driver.stop_admission();
+                    if let Some(control) = &budget.h2_control {
+                        control.mark_transport_closing(None);
                         assert!(
                             !budget.accepting(),
-                            "draining H2DriverState must immediately stop admission"
+                            "draining H2Control must immediately stop admission"
                         );
                     }
                 }
@@ -1339,7 +1378,9 @@ pub(crate) mod fuzz_harness {
         h2_bodies.clear();
         upload_chunks.clear();
         drop(change_fut);
-        drop(h2_driver_guard);
+        if let Some(control) = &h2_control {
+            control.finish_driver(None);
+        }
 
         let state = budget.state.lock();
         assert_eq!(

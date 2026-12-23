@@ -1984,10 +1984,6 @@ impl<T> DialObservation<T> {
     async fn observe_io(self) {
         let completion = self.completion;
         if self.receipt.disposed().await.is_ok() {
-            if let Some(driver) = completion.group.h2_driver() {
-                driver.wait().await;
-                completion.group.h2_socket_ended();
-            }
             completion.io_disposed();
         } else {
             // Stop admission even when cleanup failed. The record keeps its charge.

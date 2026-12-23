@@ -619,7 +619,17 @@ macro_rules! conn_lifecycle_contract {
                             .send()
                             .await
                             .unwrap_err();
-                        assert!(error.to_string().contains("http2 error"), "{error}");
+                        assert!(
+                            matches!(
+                                error.http_protocol(),
+                                Some(aioduct::HttpProtocolError::Http2Reset {
+                                    initiator: aioduct::Http2Initiator::Remote,
+                                    reason_code: Some(0x8),
+                                    ..
+                                })
+                            ),
+                            "{error}"
+                        );
                         assert_eq!(client.pool_stats().reusable_connections, 0);
 
                         let deadline = Instant::now() + Duration::from_secs(2);

@@ -361,7 +361,7 @@ async fn forward_h1_upgrade_accepts_and_preserves_multiple_protocol_layers() {
         response.headers().get(http::header::UPGRADE).unwrap(),
         "transport/1, application/2"
     );
-    let mut upgraded = tokio::time::timeout(std::time::Duration::from_secs(2), response.upgrade())
+    let mut upgraded = tokio::time::timeout(Duration::from_secs(2), response.upgrade())
         .await
         .expect("multi-layer upgrade handoff timed out")
         .unwrap();
@@ -611,54 +611,58 @@ async fn forward_h3_extended_connect_protocol_is_rejected_before_upstream_io() {
 }
 
 #[tokio::test]
-async fn forward_h2_connect_rejects_non_200_success_without_a_false_tunnel() {
-    use hyper::server::conn::http2 as server_http2;
+async fn forward_h2_connect_supports_non_200_success_tunnels() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let upstream_addr = upstream.local_addr().unwrap();
     tokio::spawn(async move {
         loop {
-            let (stream, _) = upstream.accept().await.unwrap();
-            let io = aioduct::runtime::tokio_rt::TokioIo::new(stream);
+            let Ok((stream, _)) = upstream.accept().await else {
+                break;
+            };
             tokio::spawn(async move {
-                let _ = server_http2::Builder::new(TokioExec)
+                let mut conn = h2::server::Builder::new()
                     .enable_connect_protocol()
-                    .serve_connection(
-                        io,
-                        service_fn(|request: Request<hyper::body::Incoming>| async move {
-                            assert_eq!(request.method(), http::Method::CONNECT);
-                            Ok::<_, Infallible>(
-                                Response::builder()
-                                    .status(http::StatusCode::CREATED)
-                                    .body(Full::new(Bytes::new()))
-                                    .unwrap(),
-                            )
-                        }),
-                    )
-                    .await;
+                    .handshake::<_, Bytes>(stream)
+                    .await
+                    .unwrap();
+                while let Some(Ok((request, mut respond))) = conn.accept().await {
+                    assert_eq!(request.method(), http::Method::CONNECT);
+                    let mut send = respond
+                        .send_response(
+                            Response::builder()
+                                .status(http::StatusCode::CREATED)
+                                .body(())
+                                .unwrap(),
+                            false,
+                        )
+                        .unwrap();
+                    let mut recv = request.into_body();
+                    tokio::spawn(async move {
+                        while let Some(Ok(chunk)) = recv.data().await {
+                            let _ = recv.flow_control().release_capacity(chunk.len());
+                            if send.send_data(chunk, false).is_err() {
+                                break;
+                            }
+                        }
+                        let _ = send.send_data(Bytes::new(), true);
+                    });
+                }
             });
         }
     });
 
     let client = HttpEngine::<TokioRuntime, TcpConnector>::new();
-    // Rejecting the malformed CONNECT abandons a submitted exchange. Its
-    // local charge may remain visible until the retiring transport is disposed.
-    let disposed = async || {
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while client.pool_stats().in_flight_requests != 0 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("discarded CONNECT kept its exchange after disposal");
-    };
+
+    // Ordinary CONNECT returning 201 Created establishes a working tunnel.
     let ordinary = Request::builder()
         .method(http::Method::CONNECT)
         .uri("target.example:443")
         .version(http::Version::HTTP_2)
         .body(Full::new(Bytes::new()))
         .unwrap();
-    let error = client
+    let response = client
         .forward(ordinary)
         .upstream(
             format!("http://{upstream_addr}")
@@ -668,13 +672,17 @@ async fn forward_h2_connect_rejects_non_200_success_without_a_false_tunnel() {
         .h2c()
         .send()
         .await
-        .unwrap_err();
-    assert!(
-        matches!(&error, aioduct::AioductError::Unsupported(message) if message.contains("requires status 200")),
-        "{error}"
-    );
-    disposed().await;
+        .unwrap();
+    assert_eq!(response.status(), http::StatusCode::CREATED);
+    let mut tunnel = response.upgrade().await.unwrap();
+    tunnel.write_all(b"ordinary-201").await.unwrap();
+    tunnel.shutdown().await.unwrap();
+    let mut echoed = Vec::new();
+    tunnel.read_to_end(&mut echoed).await.unwrap();
+    assert_eq!(echoed, b"ordinary-201");
+    drop(tunnel);
 
+    // Extended CONNECT (:protocol: websocket) returning 201 Created also works.
     let mut extended = Request::builder()
         .method(http::Method::CONNECT)
         .uri("http://downstream.test/ws")
@@ -684,7 +692,7 @@ async fn forward_h2_connect_rejects_non_200_success_without_a_false_tunnel() {
     extended
         .extensions_mut()
         .insert(aioduct::Protocol::from_static("websocket"));
-    let error = client
+    let response = client
         .forward(extended)
         .upstream(
             format!("http://{upstream_addr}")
@@ -694,12 +702,15 @@ async fn forward_h2_connect_rejects_non_200_success_without_a_false_tunnel() {
         .h2c()
         .send()
         .await
-        .unwrap_err();
-    assert!(
-        matches!(&error, aioduct::AioductError::Unsupported(message) if message.contains("requires status 200")),
-        "{error}"
-    );
-    disposed().await;
+        .unwrap();
+    assert_eq!(response.status(), http::StatusCode::CREATED);
+    let mut tunnel = response.upgrade().await.unwrap();
+    tunnel.write_all(b"extended-201").await.unwrap();
+    tunnel.shutdown().await.unwrap();
+    let mut echoed = Vec::new();
+    tunnel.read_to_end(&mut echoed).await.unwrap();
+    assert_eq!(echoed, b"extended-201");
+    drop(tunnel);
 }
 
 //= references/rfc/rfc8441.txt#section-3

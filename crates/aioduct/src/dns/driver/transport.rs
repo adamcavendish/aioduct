@@ -3,17 +3,11 @@
 
 #![forbid(unsafe_code)]
 
-#[cfg(all(feature = "doh", any(feature = "compio", test)))]
-use std::cell::RefCell;
 use std::future::{Future, poll_fn};
 use std::io;
 use std::marker::PhantomData;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
-#[cfg(all(feature = "doh", any(feature = "compio", test)))]
-use std::rc::Rc;
-#[cfg(any(feature = "doh", all(feature = "dns", feature = "__fuzz")))]
-use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Instant;
 
@@ -32,263 +26,6 @@ use crate::dns::wire::{TCP_LENGTH_PREFIX_LEN, TcpFrameDecode, decode_tcp_frame, 
 /// Maximum UDP datagram receive buffer capacity in octets (covers EDNS0 replies
 /// up to 4096 bytes while keeping per-exchange allocations bounded).
 pub(super) const UDP_RECV_BUF_LEN: usize = 4096;
-
-/// Inline single-exchange HTTP/2 task queue driven directly inside a DoH
-/// exchange future with zero detached background tasks.
-#[cfg(any(feature = "doh", all(feature = "dns", feature = "__fuzz")))]
-pub(super) trait InlineH2Executor<S>:
-    hyper::rt::bounds::Http2ClientConnExec<http_body_util::Full<bytes::Bytes>, S>
-    + Clone
-    + Unpin
-    + 'static
-where
-    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
-{
-    /// Construct an empty inline task queue for one DoH exchange.
-    fn new() -> Self;
-
-    /// Poll all queued tasks once, returning `true` if any newly spawned task
-    /// ran or any task completed.
-    fn poll_tasks(&self, cx: &mut Context<'_>) -> bool;
-
-    /// Returns `true` when no inline tasks remain pending.
-    fn is_empty(&self) -> bool;
-
-    /// Close the queue and drop all queued tasks outside any internal lock or
-    /// borrow so self-referential `hyper` HTTP/2 tasks (which retain a clone of
-    /// this executor alongside the TLS/TCP stream) are broken and released
-    /// immediately on exchange completion, timeout, or cancellation.
-    fn clear(&self);
-}
-
-#[cfg(any(feature = "doh", all(feature = "dns", feature = "__fuzz")))]
-const MAX_INLINE_H2_SPAWN_PASSES: usize = 8;
-
-#[cfg(any(feature = "doh", all(feature = "dns", feature = "__fuzz")))]
-struct InlineTaskQueue<T> {
-    pending: Vec<T>,
-    incoming: Vec<T>,
-    closed: bool,
-}
-
-#[cfg(any(feature = "doh", all(feature = "dns", feature = "__fuzz")))]
-impl<T> InlineTaskQueue<T> {
-    fn new() -> Self {
-        Self {
-            pending: Vec::new(),
-            incoming: Vec::new(),
-            closed: false,
-        }
-    }
-
-    fn take_batches(&mut self) -> (Vec<T>, Vec<T>) {
-        (
-            std::mem::take(&mut self.pending),
-            std::mem::take(&mut self.incoming),
-        )
-    }
-
-    fn is_empty(&self) -> bool {
-        self.pending.is_empty() && self.incoming.is_empty()
-    }
-}
-
-#[cfg(any(feature = "doh", all(feature = "dns", feature = "__fuzz")))]
-fn poll_inline_queue<F>(
-    take_batches: impl Fn() -> (Vec<F>, Vec<F>),
-    has_incoming: impl Fn() -> bool,
-    requeue: impl Fn(Vec<F>) -> bool,
-    cx: &mut Context<'_>,
-) -> bool
-where
-    F: Future<Output = ()> + Unpin,
-{
-    let mut made_progress = false;
-    let mut still_pending = Vec::new();
-    for _ in 0..MAX_INLINE_H2_SPAWN_PASSES {
-        let (pending_batch, incoming_batch) = take_batches();
-        if pending_batch.is_empty() && incoming_batch.is_empty() {
-            break;
-        }
-        if !incoming_batch.is_empty() {
-            made_progress = true;
-        }
-        for mut task in pending_batch.into_iter().chain(incoming_batch) {
-            if Pin::new(&mut task).poll(cx).is_ready() {
-                made_progress = true;
-            } else {
-                still_pending.push(task);
-            }
-        }
-        if !has_incoming() {
-            break;
-        }
-    }
-    if !still_pending.is_empty() && requeue(still_pending) {
-        made_progress = true;
-    }
-    made_progress
-}
-
-#[cfg(any(feature = "doh", all(feature = "dns", feature = "__fuzz")))]
-fn clear_inline_queue<T>(close_and_take: impl Fn() -> (Vec<T>, Vec<T>)) {
-    loop {
-        let (pending, incoming) = close_and_take();
-        if pending.is_empty() && incoming.is_empty() {
-            break;
-        }
-        // Drop taken tasks OUTSIDE the queue lock/borrow so any task `Drop`
-        // that re-entrantly calls `execute()` cannot deadlock or trigger a
-        // `RefCell` borrow error.
-        drop(pending);
-        drop(incoming);
-    }
-}
-
-#[cfg(any(feature = "doh", all(feature = "dns", feature = "__fuzz")))]
-type SendInlineTask = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
-
-/// `Send + Sync` inline HTTP/2 executor for `TokioTransport`, `SmolTransport`,
-/// and `AsyncIoTransport`.
-#[cfg(any(feature = "doh", all(feature = "dns", feature = "__fuzz")))]
-#[derive(Clone)]
-pub(super) struct SendInlineExecutor {
-    queue: Arc<parking_lot::Mutex<InlineTaskQueue<SendInlineTask>>>,
-}
-
-#[cfg(any(feature = "doh", all(feature = "dns", feature = "__fuzz")))]
-impl<F> hyper::rt::Executor<F> for SendInlineExecutor
-where
-    F: Future<Output = ()> + Send + 'static,
-{
-    fn execute(&self, fut: F) {
-        let rejected = {
-            let mut guard = self.queue.lock();
-            if guard.closed {
-                Some(fut)
-            } else {
-                guard.incoming.push(Box::pin(fut));
-                None
-            }
-        };
-        drop(rejected);
-    }
-}
-
-#[cfg(any(feature = "doh", all(feature = "dns", feature = "__fuzz")))]
-impl<S> InlineH2Executor<S> for SendInlineExecutor
-where
-    S: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
-{
-    fn new() -> Self {
-        Self {
-            queue: Arc::new(parking_lot::Mutex::new(InlineTaskQueue::new())),
-        }
-    }
-
-    fn poll_tasks(&self, cx: &mut Context<'_>) -> bool {
-        poll_inline_queue(
-            || self.queue.lock().take_batches(),
-            || !self.queue.lock().incoming.is_empty(),
-            |mut still_pending| {
-                let mut guard = self.queue.lock();
-                if guard.closed {
-                    drop(guard);
-                    drop(still_pending);
-                    return false;
-                }
-                still_pending.append(&mut guard.pending);
-                guard.pending = still_pending;
-                !guard.incoming.is_empty()
-            },
-            cx,
-        )
-    }
-
-    fn is_empty(&self) -> bool {
-        self.queue.lock().is_empty()
-    }
-
-    fn clear(&self) {
-        clear_inline_queue(|| {
-            let mut guard = self.queue.lock();
-            guard.closed = true;
-            guard.take_batches()
-        });
-    }
-}
-
-#[cfg(all(feature = "doh", any(feature = "compio", test)))]
-type LocalInlineTask = Pin<Box<dyn Future<Output = ()> + 'static>>;
-
-/// `!Send` inline HTTP/2 executor for `CompioTransport`.
-#[cfg(all(feature = "doh", any(feature = "compio", test)))]
-#[derive(Clone)]
-pub(super) struct LocalInlineExecutor {
-    queue: Rc<RefCell<InlineTaskQueue<LocalInlineTask>>>,
-}
-
-#[cfg(all(feature = "doh", any(feature = "compio", test)))]
-impl<F> hyper::rt::Executor<F> for LocalInlineExecutor
-where
-    F: Future<Output = ()> + 'static,
-{
-    fn execute(&self, fut: F) {
-        let rejected = {
-            let mut guard = self.queue.borrow_mut();
-            if guard.closed {
-                Some(fut)
-            } else {
-                guard.incoming.push(Box::pin(fut));
-                None
-            }
-        };
-        drop(rejected);
-    }
-}
-
-#[cfg(all(feature = "doh", any(feature = "compio", test)))]
-impl<S> InlineH2Executor<S> for LocalInlineExecutor
-where
-    S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
-{
-    fn new() -> Self {
-        Self {
-            queue: Rc::new(RefCell::new(InlineTaskQueue::new())),
-        }
-    }
-
-    fn poll_tasks(&self, cx: &mut Context<'_>) -> bool {
-        poll_inline_queue(
-            || self.queue.borrow_mut().take_batches(),
-            || !self.queue.borrow().incoming.is_empty(),
-            |mut still_pending| {
-                let mut guard = self.queue.borrow_mut();
-                if guard.closed {
-                    drop(guard);
-                    drop(still_pending);
-                    return false;
-                }
-                still_pending.append(&mut guard.pending);
-                guard.pending = still_pending;
-                !guard.incoming.is_empty()
-            },
-            cx,
-        )
-    }
-
-    fn is_empty(&self) -> bool {
-        self.queue.borrow().is_empty()
-    }
-
-    fn clear(&self) {
-        clear_inline_queue(|| {
-            let mut guard = self.queue.borrow_mut();
-            guard.closed = true;
-            guard.take_batches()
-        });
-    }
-}
 
 /// Safe `hyper::rt::Read` + `hyper::rt::Write` TCP stream wrapper over
 /// `async_io::Async<std::net::TcpStream>` for custom `RuntimeCompletion`
@@ -391,9 +128,6 @@ pub(super) trait DnsTransport: 'static {
     /// Runtime-native TCP stream adapter for stream DNS transports (TCP, DoT,
     /// DoH).
     type TcpStream: hyper::rt::Read + hyper::rt::Write + Unpin + 'static;
-    /// Inline single-exchange HTTP/2 executor (zero detached background tasks).
-    #[cfg(feature = "doh")]
-    type H2Exec: InlineH2Executor<crate::tls::TlsStream<Self::TcpStream>>;
 
     /// Return the current monotonic instant on this transport's clock.
     ///
@@ -698,8 +432,6 @@ impl DnsTransport for TokioTransport {
     type UdpSocket = tokio::net::UdpSocket;
     type Sleep = crate::runtime::tokio_rt::TokioSleep;
     type TcpStream = crate::runtime::tokio_rt::TokioIo<tokio::net::TcpStream>;
-    #[cfg(feature = "doh")]
-    type H2Exec = SendInlineExecutor;
 
     fn now() -> Instant {
         <crate::runtime::TokioRuntime as crate::runtime::RuntimeCompletion>::now()
@@ -785,8 +517,6 @@ impl DnsTransport for SmolTransport {
     type UdpSocket = smol::net::UdpSocket;
     type Sleep = crate::runtime::smol_rt::SmolSleep;
     type TcpStream = crate::runtime::smol_rt::SmolIo<smol::net::TcpStream>;
-    #[cfg(feature = "doh")]
-    type H2Exec = SendInlineExecutor;
 
     fn now() -> Instant {
         <crate::runtime::SmolRuntime as crate::runtime::RuntimeCompletion>::now()
@@ -874,8 +604,6 @@ impl DnsTransport for CompioTransport {
     type TcpStream = crate::runtime::compio_rt::CompioIo<
         compio_runtime::fd::PollFd<compio_net::SocketWithState>,
     >;
-    #[cfg(feature = "doh")]
-    type H2Exec = LocalInlineExecutor;
 
     fn now() -> Instant {
         <crate::runtime::CompioRuntime as crate::runtime::RuntimeCompletion>::now()
@@ -979,8 +707,6 @@ impl<R: crate::runtime::RuntimeCompletion> DnsTransport for AsyncIoTransport<R> 
     type UdpSocket = async_io::Async<std::net::UdpSocket>;
     type Sleep = R::Sleep;
     type TcpStream = AsyncIoTcpStream;
-    #[cfg(feature = "doh")]
-    type H2Exec = SendInlineExecutor;
 
     fn now() -> Instant {
         R::now()
@@ -1677,220 +1403,6 @@ mod tests {
             "expected WouldBlock backpressure on reduced loopback socket buffers"
         );
         assert_eq!(received, total_written);
-    }
-
-    #[cfg(feature = "doh")]
-    #[test]
-    fn inline_h2_executors_drive_nested_spawns_and_clean_up_on_drop() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::task::Waker;
-
-        use hyper::rt::Executor;
-
-        fn spawn_chain_send(exec: SendInlineExecutor, remaining: usize, hits: Arc<AtomicUsize>) {
-            exec.clone().execute(async move {
-                hits.fetch_add(1, Ordering::SeqCst);
-                if remaining > 1 {
-                    spawn_chain_send(exec, remaining - 1, hits);
-                }
-            });
-        }
-
-        fn spawn_chain_local(
-            exec: LocalInlineExecutor,
-            remaining: usize,
-            hits: Rc<RefCell<usize>>,
-        ) {
-            exec.clone().execute(async move {
-                *hits.borrow_mut() += 1;
-                if remaining > 1 {
-                    spawn_chain_local(exec, remaining - 1, hits);
-                }
-            });
-        }
-
-        let waker = Waker::noop();
-        let mut cx = Context::from_waker(waker);
-
-        // 1. SendInlineExecutor: empty poll, deep nested spawns (> pass cap), and pending drop.
-        let send_exec = <SendInlineExecutor as InlineH2Executor<
-            crate::tls::TlsStream<AsyncIoTcpStream>,
-        >>::new();
-        assert!(<SendInlineExecutor as InlineH2Executor<
-            crate::tls::TlsStream<AsyncIoTcpStream>,
-        >>::is_empty(&send_exec));
-        assert!(!<SendInlineExecutor as InlineH2Executor<
-            crate::tls::TlsStream<AsyncIoTcpStream>,
-        >>::poll_tasks(&send_exec, &mut cx));
-
-        let hits = Arc::new(AtomicUsize::new(0));
-        send_exec.execute(std::future::pending::<()>());
-        spawn_chain_send(
-            send_exec.clone(),
-            MAX_INLINE_H2_SPAWN_PASSES + 2,
-            Arc::clone(&hits),
-        );
-        assert!(<SendInlineExecutor as InlineH2Executor<
-            crate::tls::TlsStream<AsyncIoTcpStream>,
-        >>::poll_tasks(&send_exec, &mut cx));
-        assert!(<SendInlineExecutor as InlineH2Executor<
-            crate::tls::TlsStream<AsyncIoTcpStream>,
-        >>::poll_tasks(&send_exec, &mut cx));
-        assert_eq!(hits.load(Ordering::SeqCst), MAX_INLINE_H2_SPAWN_PASSES + 2);
-        assert!(!<SendInlineExecutor as InlineH2Executor<
-            crate::tls::TlsStream<AsyncIoTcpStream>,
-        >>::is_empty(&send_exec));
-        drop(send_exec);
-
-        // 2. LocalInlineExecutor: empty poll, deep nested spawns (> pass cap), and pending drop.
-        let local_exec = <LocalInlineExecutor as InlineH2Executor<
-            crate::tls::TlsStream<AsyncIoTcpStream>,
-        >>::new();
-        assert!(<LocalInlineExecutor as InlineH2Executor<
-            crate::tls::TlsStream<AsyncIoTcpStream>,
-        >>::is_empty(&local_exec));
-        assert!(!<LocalInlineExecutor as InlineH2Executor<
-            crate::tls::TlsStream<AsyncIoTcpStream>,
-        >>::poll_tasks(&local_exec, &mut cx));
-
-        let local_hits = Rc::new(RefCell::new(0usize));
-        local_exec.execute(std::future::pending::<()>());
-        spawn_chain_local(
-            local_exec.clone(),
-            MAX_INLINE_H2_SPAWN_PASSES + 2,
-            Rc::clone(&local_hits),
-        );
-        assert!(<LocalInlineExecutor as InlineH2Executor<
-            crate::tls::TlsStream<AsyncIoTcpStream>,
-        >>::poll_tasks(&local_exec, &mut cx));
-        assert!(<LocalInlineExecutor as InlineH2Executor<
-            crate::tls::TlsStream<AsyncIoTcpStream>,
-        >>::poll_tasks(&local_exec, &mut cx));
-        assert_eq!(*local_hits.borrow(), MAX_INLINE_H2_SPAWN_PASSES + 2);
-        assert!(!<LocalInlineExecutor as InlineH2Executor<
-            crate::tls::TlsStream<AsyncIoTcpStream>,
-        >>::is_empty(&local_exec));
-        drop(local_exec);
-    }
-
-    #[cfg(feature = "doh")]
-    #[test]
-    fn inline_h2_executors_clear_breaks_self_referential_cycles_and_handles_reentrant_drop() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::task::Waker;
-
-        use hyper::rt::Executor;
-
-        struct SetTrueOnDrop(Arc<AtomicBool>);
-
-        impl Drop for SetTrueOnDrop {
-            fn drop(&mut self) {
-                self.0.store(true, Ordering::SeqCst);
-            }
-        }
-
-        struct ReentrantDropGuard<F: FnMut()> {
-            dropped: Arc<AtomicBool>,
-            on_drop: F,
-        }
-
-        impl<F: FnMut()> Drop for ReentrantDropGuard<F> {
-            fn drop(&mut self) {
-                self.dropped.store(true, Ordering::SeqCst);
-                (self.on_drop)();
-            }
-        }
-
-        let waker = Waker::noop();
-        let mut cx = Context::from_waker(waker);
-
-        // 1. SendInlineExecutor: pending task captures a clone of `send_exec` (cycle!)
-        //    and re-entrantly calls `execute()` inside its `Drop`, proving the rejected
-        //    future is dropped immediately rather than queued.
-        let send_exec = <SendInlineExecutor as InlineH2Executor<
-            crate::tls::TlsStream<AsyncIoTcpStream>,
-        >>::new();
-        let send_weak = Arc::downgrade(&send_exec.queue);
-        let send_dropped = Arc::new(AtomicBool::new(false));
-        let send_reentrant_dropped = Arc::new(AtomicBool::new(false));
-        {
-            let exec_in_task = send_exec.clone();
-            let dropped = Arc::clone(&send_dropped);
-            let reentrant_dropped = Arc::clone(&send_reentrant_dropped);
-            send_exec.execute(async move {
-                let _guard = ReentrantDropGuard {
-                    dropped,
-                    on_drop: move || {
-                        let rejected_guard = SetTrueOnDrop(Arc::clone(&reentrant_dropped));
-                        exec_in_task.execute(async move {
-                            let _keep = rejected_guard;
-                            std::future::pending::<()>().await;
-                        });
-                    },
-                };
-                std::future::pending::<()>().await;
-            });
-        }
-        assert!(<SendInlineExecutor as InlineH2Executor<
-            crate::tls::TlsStream<AsyncIoTcpStream>,
-        >>::poll_tasks(&send_exec, &mut cx));
-        assert!(!send_dropped.load(Ordering::SeqCst));
-        assert!(!send_reentrant_dropped.load(Ordering::SeqCst));
-        assert_eq!(send_weak.strong_count(), 2);
-
-        <SendInlineExecutor as InlineH2Executor<crate::tls::TlsStream<AsyncIoTcpStream>>>::clear(
-            &send_exec,
-        );
-        assert!(send_dropped.load(Ordering::SeqCst));
-        assert!(send_reentrant_dropped.load(Ordering::SeqCst));
-        assert!(<SendInlineExecutor as InlineH2Executor<
-            crate::tls::TlsStream<AsyncIoTcpStream>,
-        >>::is_empty(&send_exec));
-        drop(send_exec);
-        assert_eq!(send_weak.strong_count(), 0);
-
-        // 2. LocalInlineExecutor: identical cycle-breaking + re-entrant Drop -> execute() check.
-        let local_exec = <LocalInlineExecutor as InlineH2Executor<
-            crate::tls::TlsStream<AsyncIoTcpStream>,
-        >>::new();
-        let local_weak = Rc::downgrade(&local_exec.queue);
-        let local_dropped = Arc::new(AtomicBool::new(false));
-        let local_reentrant_dropped = Arc::new(AtomicBool::new(false));
-        {
-            let exec_in_task = local_exec.clone();
-            let dropped = Arc::clone(&local_dropped);
-            let reentrant_dropped = Arc::clone(&local_reentrant_dropped);
-            local_exec.execute(async move {
-                let _guard = ReentrantDropGuard {
-                    dropped,
-                    on_drop: move || {
-                        let rejected_guard = SetTrueOnDrop(Arc::clone(&reentrant_dropped));
-                        exec_in_task.execute(async move {
-                            let _keep = rejected_guard;
-                            std::future::pending::<()>().await;
-                        });
-                    },
-                };
-                std::future::pending::<()>().await;
-            });
-        }
-        assert!(<LocalInlineExecutor as InlineH2Executor<
-            crate::tls::TlsStream<AsyncIoTcpStream>,
-        >>::poll_tasks(&local_exec, &mut cx));
-        assert!(!local_dropped.load(Ordering::SeqCst));
-        assert!(!local_reentrant_dropped.load(Ordering::SeqCst));
-        assert_eq!(local_weak.strong_count(), 2);
-
-        <LocalInlineExecutor as InlineH2Executor<crate::tls::TlsStream<AsyncIoTcpStream>>>::clear(
-            &local_exec,
-        );
-        assert!(local_dropped.load(Ordering::SeqCst));
-        assert!(local_reentrant_dropped.load(Ordering::SeqCst));
-        assert!(<LocalInlineExecutor as InlineH2Executor<
-            crate::tls::TlsStream<AsyncIoTcpStream>,
-        >>::is_empty(&local_exec));
-        drop(local_exec);
-        assert_eq!(local_weak.strong_count(), 0);
     }
 
     struct ScriptedHyperStream {

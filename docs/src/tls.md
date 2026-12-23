@@ -60,7 +60,7 @@ The TLS handshake is fully async, implemented as a manual state machine:
 
 After the TLS handshake, the negotiated protocol is inspected:
 
-- **`h2`** → uses `hyper::client::conn::http2::handshake`
+- **`h2`** → uses aioduct's runtime-agnostic Sans-IO HTTP/2 engine (`h2_proto` + `h2_transport`)
 - **`http/1.1`** (or no ALPN) → uses `hyper::client::conn::http1::handshake`
 
 This happens transparently — the client automatically selects the best protocol for each connection.

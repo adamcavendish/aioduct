@@ -47,7 +47,7 @@ wasmtime = [
 # still requiring end users of aioduct itself to select an actual runtime.
 __internal-no-runtime = []
 # Internal: expose pool internals for benchmarking (not part of public API; implies tokio)
-__bench = ["tokio", "hyper/server"]
+__bench = ["tokio", "hyper/server", "hyper/http2"]
 # Internal: expose private parsers for standalone fuzz targets (not part of public API)
 __fuzz = []
 
@@ -65,7 +65,6 @@ flate2 = { workspace = true, optional = true }
 futures-channel.workspace = true
 futures-core.workspace = true
 futures-io = { workspace = true, optional = true }
-h2.workspace = true
 h3 = { workspace = true, optional = true }
 x509-parser = { workspace = true, optional = true }
 http.workspace = true
@@ -73,7 +72,7 @@ http-body.workspace = true
 http-body-util.workspace = true
 httpdate = { workspace = true, optional = true }
 httparse.workspace = true
-hyper = { workspace = true, features = ["client", "http1", "http2"] }
+hyper = { workspace = true, features = ["client", "http1"] }
 lru = { workspace = true, optional = true }
 memchr.workspace = true
 percent-encoding.workspace = true
@@ -139,8 +138,9 @@ flate2.workspace = true
 futures-io.workspace = true
 futures-util.workspace = true
 socket2.workspace = true
+h2.workspace = true
 h3-quinn.workspace = true
-hyper = { workspace = true, features = ["server"] }
+hyper = { workspace = true, features = ["server", "http2"] }
 # Explicitly injected endpoints exercise H3 ownership on both test runtimes.
 quinn = { workspace = true, features = ["runtime-tokio", "runtime-smol"] }
 rcgen.workspace = true

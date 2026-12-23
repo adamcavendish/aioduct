@@ -96,8 +96,6 @@ use super::tls::verify_dot_alpn;
 use super::tls::{DnsTlsConfig, connect_dns_tls};
 #[cfg(feature = "doh")]
 use super::tls::{DohHttpVersion, verify_doh_alpn};
-#[cfg(feature = "doh")]
-use super::transport::SendInlineExecutor;
 use super::transport::{
     AsyncIoTcpStream, DnsTransport, FramedDnsQuery, framed_dns_exchange, map_connect_error,
 };
@@ -438,8 +436,7 @@ where
     #[cfg(feature = "doh")]
     doh_h1_idle: HashMap<DohServerKey, IdleQueue<IdleH1Conn<TlsStream<S>>>>,
     #[cfg(feature = "doh")]
-    doh_h2_idle:
-        HashMap<DohServerKey, IdleQueue<IdleInlineH2Conn<TlsStream<S>, SendInlineExecutor>>>,
+    doh_h2_idle: HashMap<DohServerKey, IdleQueue<IdleInlineH2Conn<TlsStream<S>>>>,
     touch_seq: u64,
 }
 
@@ -1380,9 +1377,8 @@ impl DohH2Spawner<super::transport::TokioTransport> for TokioDohSpawner {
     ) -> Result<PooledH2Handle, DnsError> {
         let evict_bucket = Arc::clone(bucket);
         let evict_key = key.clone();
-        let (h2, driver) = handshake_pooled_h2::<_, _, super::transport::TokioTransport, _>(
+        let (h2, driver) = handshake_pooled_h2::<_, super::transport::TokioTransport, _>(
             tls_stream,
-            crate::runtime::executor::poll_executor::<crate::runtime::TokioRuntime>(),
             config.encrypted_idle_timeout,
             shutdown,
             move |conn_id| evict_h2_id(&evict_bucket, &evict_key, conn_id),
@@ -1555,9 +1551,8 @@ impl DohH2Spawner<super::transport::SmolTransport> for SmolDohSpawner {
     ) -> Result<PooledH2Handle, DnsError> {
         let evict_bucket = Arc::clone(bucket);
         let evict_key = key.clone();
-        let (h2, driver) = handshake_pooled_h2::<_, _, super::transport::SmolTransport, _>(
+        let (h2, driver) = handshake_pooled_h2::<_, super::transport::SmolTransport, _>(
             tls_stream,
-            crate::runtime::executor::poll_executor::<crate::runtime::SmolRuntime>(),
             config.encrypted_idle_timeout,
             shutdown,
             move |conn_id| evict_h2_id(&evict_bucket, &evict_key, conn_id),
@@ -1712,9 +1707,8 @@ impl DohH2Spawner<super::transport::CompioTransport> for CompioDohSpawner {
     ) -> Result<PooledH2Handle, DnsError> {
         let evict_bucket = Rc::clone(bucket);
         let evict_key = key.clone();
-        let (h2, driver) = handshake_pooled_h2::<_, _, super::transport::CompioTransport, _>(
+        let (h2, driver) = handshake_pooled_h2::<_, super::transport::CompioTransport, _>(
             tls_stream,
-            crate::runtime::executor::completion_executor::<crate::runtime::CompioRuntime>(),
             config.encrypted_idle_timeout,
             shutdown,
             move |conn_id| evict_h2_id(&evict_bucket, &evict_key, conn_id),
@@ -2080,7 +2074,7 @@ pub(super) async fn async_io_doh_exchange<R: crate::runtime::RuntimeCompletion>(
             };
 
             if let Some(h2) = reused_h2 {
-                match execute_doh_inline_h2_reusable::<_, _, super::transport::AsyncIoTransport<R>>(
+                match execute_doh_inline_h2_reusable::<_, super::transport::AsyncIoTransport<R>>(
                     h2,
                     endpoint,
                     packet,
@@ -2187,9 +2181,8 @@ pub(super) async fn async_io_doh_exchange<R: crate::runtime::RuntimeCompletion>(
         let version = verify_doh_alpn(tls_stream.tls_connection().alpn_protocol())?;
         match version {
             DohHttpVersion::Http2 => {
-                let h2 = handshake_inline_h2::<_, SendInlineExecutor>(tls_stream, R::now()).await?;
+                let h2 = handshake_inline_h2(tls_stream, R::now()).await?;
                 let (reply, keep) = match execute_doh_inline_h2_reusable::<
-                    _,
                     _,
                     super::transport::AsyncIoTransport<R>,
                 >(h2, endpoint, packet, ConnReuse::Fresh)
@@ -2471,8 +2464,6 @@ pub(crate) mod fuzz_harness {
         type Sleep = FuzzSleep;
         type UdpSocket = ();
         type TcpStream = FuzzMemoryDuplex;
-        #[cfg(feature = "doh")]
-        type H2Exec = crate::dns::driver::transport::SendInlineExecutor;
 
         fn now() -> Instant {
             fuzz_now()

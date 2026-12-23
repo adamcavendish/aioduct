@@ -21,8 +21,8 @@ pub(crate) enum PendingUpgrade {
     H1Send(PendingUpgradeSend),
     H1Local(LocalUpgrade, crate::runtime::task_group::CloseOnDrop),
     H2 {
-        // Drop the unclaimed Hyper I/O before its local permit.
-        upgrade: hyper::upgrade::OnUpgrade,
+        // Drop the unclaimed HTTP/2 tunnel I/O before releasing its local permit.
+        io: crate::h2_transport::H2UpgradeIo,
         permit: Option<crate::pool::ActiveStreamPermit>,
     },
 }

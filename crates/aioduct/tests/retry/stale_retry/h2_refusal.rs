@@ -74,7 +74,15 @@ impl Peer {
                             if path != "/accepted-post" {
                                 goaway.notify_one();
                                 gate.notified().await;
-                                let cutoff = reply.stream_id().as_u32().saturating_sub(2);
+                                // `/late-goaway` includes this stream in `last_stream_id` with
+                                // INTERNAL_ERROR (ambiguous connection error, RFC 9113 §5.4.1).
+                                // `/clean-goaway` sets `last_stream_id` strictly below this stream
+                                // with NO_ERROR (provably unprocessed, RFC 9113 §6.8).
+                                let cutoff = if path == "/clean-goaway" {
+                                    reply.stream_id().as_u32().saturating_sub(2)
+                                } else {
+                                    reply.stream_id().as_u32()
+                                };
                                 drop(conn);
                                 // Keep TCP open so a reset/EOF cannot be mistaken for GOAWAY.
                                 let mut frame = [0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
@@ -925,6 +933,46 @@ async fn received_post_is_not_sent_again_after_connection_wide_goaway() {
             peer.assert_trace(&[(1, 1, "/warm"), (1, 3, "/accepted-post"), (2, 1, "/next")]);
         } else {
             peer.assert_trace(&[(1, 1, "/accepted-post"), (2, 1, "/next")]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn unprocessed_post_is_replayed_after_goaway_with_lower_last_stream_id() {
+    for warm in [false, true] {
+        let peer = Peer::start().await;
+        peer.refuse.notify_one();
+        let client = client!(aioduct::TokioClient, build);
+        if warm {
+            client
+                .get(&format!("{}/warm", peer.url))
+                .unwrap()
+                .h2c_prior_knowledge()
+                .send()
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap();
+        }
+        let response = client
+            .post(&format!("{}/clean-goaway", peer.url))
+            .unwrap()
+            .body("replayed POST")
+            .h2c_prior_knowledge()
+            .send()
+            .await
+            .expect("RFC 9113 §6.8 GOAWAY with stream_id > last_stream_id must replay POST");
+        assert_eq!(response.text().await.unwrap(), "replayed POST");
+        assert_eq!(client.pool_stats().stale_reuse_retries, 0);
+        if warm {
+            peer.assert_trace(&[
+                (1, 1, "/warm"),
+                (1, 3, "/clean-goaway"),
+                (2, 1, "/clean-goaway"),
+            ]);
+        } else {
+            peer.assert_trace(&[(1, 1, "/clean-goaway"), (2, 1, "/clean-goaway")]);
         }
     }
 }

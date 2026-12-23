@@ -1,4 +1,4 @@
-//! Zero-TLS pure HTTP/Hyper helpers for DNS-over-HTTPS (RFC 8484).
+//! Zero-TLS pure HTTP helpers for DNS-over-HTTPS (RFC 8484).
 //!
 //! Shared between the TLS-backed single-exchange driver (`doh.rs`), the
 //! persistent connection pool (`pool/doh.rs`), and the standalone fuzz harness
@@ -21,6 +21,10 @@ use crate::dns::doh_response::{
     finalize_doh_reply, validate_doh_response_head,
 };
 use crate::dns::{DnsError, DnsHttpKind, DnsWireKind};
+use crate::error::{AioductError, Http2Initiator, HttpProtocolError};
+use crate::h2_proto::settings::LocalSettings;
+use crate::h2_transport::H2OpenedResponse;
+use crate::http2::Http2Config;
 
 /// Negotiated HTTP protocol version for a DNS-over-HTTPS session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,8 +37,7 @@ pub(super) enum DohHttpVersion {
 
 /// Bounded HTTP/2 flow-control window for a single-stream RFC 8484 DoH
 /// exchange: fits a full 65,535-byte DNS reply plus one overflow detection byte
-/// in a single RTT while bounding pre-head `DATA` buffering and `h2`'s empty
-/// `DATA` frame budget.
+/// in a single RTT while bounding pre-head `DATA` buffering.
 pub(super) const DOH_HTTP2_WINDOW_BYTES: u32 = 65_536;
 
 /// Bounded HTTP/2 outbound write buffer for a single DNS query (<= 65,535 B).
@@ -54,6 +57,15 @@ pub(super) const DOH_HTTP1_MAX_BUF_BYTES: usize = 80 * 1024;
 pub(super) const MAX_CONSECUTIVE_DOH_BODY_FRAMES: usize = 64;
 
 pub(super) const MAX_INLINE_DRIVE_PASSES: usize = 8;
+
+/// Construct bounded HTTP/2 [`LocalSettings`] for a DoH connection.
+pub(super) fn doh_h2_local_settings(conn_window_bytes: u32) -> LocalSettings {
+    let cfg = Http2Config::new()
+        .initial_stream_window_size(DOH_HTTP2_WINDOW_BYTES)
+        .initial_connection_window_size(conn_window_bytes)
+        .max_send_buf_size(DOH_HTTP2_MAX_SEND_BUF_BYTES);
+    LocalSettings::from_config(Some(&cfg))
+}
 
 /// Construct an RFC 8484 POST request carrying raw binary DNS wire bytes.
 pub(super) fn build_doh_request(
@@ -110,8 +122,8 @@ pub(super) struct ConnDriveState {
     pub(super) err: Option<DnsError>,
 }
 
-/// Validate the RFC 8484 response head and drain the body inline alongside the
-/// Hyper connection driver, enforcing the 65,535-byte DNS payload cap.
+/// Validate the RFC 8484 HTTP/1.1 response head and drain the body inline
+/// alongside the Hyper connection driver, enforcing the 65,535-byte DNS cap.
 pub(super) async fn collect_doh_response_body<C, P, E>(
     mut conn: Pin<&mut C>,
     conn_state: &mut ConnDriveState,
@@ -161,8 +173,94 @@ where
     finalize_doh_reply(wire, age_secs)
 }
 
-/// Drive a Hyper connection future and optional inline background executor
-/// alongside a foreground request or body-frame future without spawning tasks.
+/// Validate the RFC 8484 HTTP/2 response head and drain the body inline
+/// alongside our single-task [`crate::h2_transport::H2Driver`].
+pub(super) async fn collect_doh_h2_response_body<D>(
+    mut driver: Pin<&mut D>,
+    conn_state: &mut ConnDriveState,
+    opened: H2OpenedResponse,
+) -> Result<DohExchangeReply, DnsError>
+where
+    D: Future<Output = ()>,
+{
+    let H2OpenedResponse {
+        response, mut body, ..
+    } = opened;
+    let age_secs = validate_doh_response_head(response.status(), response.headers())?;
+
+    let mut wire = Vec::new();
+    let mut frames_since_yield = 0usize;
+    loop {
+        let next_frame = drive_h2_inline_step(driver.as_mut(), conn_state, async {
+            poll_fn(|cx| Pin::new(&mut body).poll_frame(cx))
+                .await
+                .transpose()
+                .map_err(map_h2_aioduct_error)
+        })
+        .await?;
+
+        let Some(frame) = next_frame else {
+            break;
+        };
+        if let Ok(chunk) = frame.into_data() {
+            append_bounded_dns_chunk(&mut wire, &chunk)?;
+        }
+        frames_since_yield += 1;
+        if frames_since_yield >= MAX_CONSECUTIVE_DOH_BODY_FRAMES {
+            frames_since_yield = 0;
+            crate::runtime::executor::yield_once().await;
+        }
+    }
+
+    finalize_doh_reply(wire, age_secs)
+}
+
+/// Drive our single-task `H2Driver` inline alongside a foreground request or
+/// body-frame future without spawning any tasks.
+pub(super) async fn drive_h2_inline_step<D, F, O>(
+    mut driver: Pin<&mut D>,
+    conn_state: &mut ConnDriveState,
+    foreground: F,
+) -> Result<O, DnsError>
+where
+    D: Future<Output = ()>,
+    F: Future<Output = Result<O, DnsError>>,
+{
+    let mut foreground = std::pin::pin!(foreground);
+    poll_fn(|cx| {
+        for pass in 0..MAX_INLINE_DRIVE_PASSES {
+            if let Poll::Ready(res) = foreground.as_mut().poll(cx) {
+                return Poll::Ready(res);
+            }
+            let mut progressed = false;
+            if !conn_state.done && driver.as_mut().poll(cx).is_ready() {
+                conn_state.done = true;
+                progressed = true;
+            }
+            if let Poll::Ready(res) = foreground.as_mut().poll(cx) {
+                return Poll::Ready(res);
+            }
+            if conn_state.done {
+                return Poll::Ready(Err(conn_state
+                    .err
+                    .take()
+                    .unwrap_or(DnsError::UnexpectedEof)));
+            }
+            if !progressed {
+                return Poll::Pending;
+            }
+            if pass + 1 == MAX_INLINE_DRIVE_PASSES {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+/// Drive a Hyper HTTP/1.1 connection future and optional inline background
+/// tasks alongside a foreground request or body-frame future without spawning.
 pub(super) async fn drive_connection_step<C, ConnErr, F, O, P, E, M>(
     mut conn: Pin<&mut C>,
     conn_state: &mut ConnDriveState,
@@ -193,12 +291,6 @@ where
                         progressed = true;
                     }
                     Poll::Ready(Err(err)) => {
-                        // Record the connection error across steps and keep driving any
-                        // active background H2 connection tasks (RFC 9113 §6.8: after a
-                        // GOAWAY on the stream dispatcher, ConnTask may still finish
-                        // delivering an already-accepted stream). For H1
-                        // (`background_empty() == true`), this surfaces the error
-                        // immediately on the same poll if `foreground` is still pending.
                         conn_state.done = true;
                         progressed = true;
                         if let Some(mapper) = map_conn_err.take() {
@@ -233,19 +325,8 @@ where
     .await
 }
 
-fn downcast_h2_error<'a>(source: &'a (dyn std::error::Error + 'static)) -> Option<&'a h2::Error> {
-    source
-        .downcast_ref::<h2::Error>()
-        .or_else(|| source.downcast_ref::<Box<h2::Error>>().map(Box::as_ref))
-        .or_else(|| {
-            source
-                .downcast_ref::<std::sync::Arc<h2::Error>>()
-                .map(std::sync::Arc::as_ref)
-        })
-}
-
-/// Walk an error source chain (including `Box`, `Arc`, and `h2::Error::get_io`)
-/// to locate the underlying `std::io::Error`, if any.
+/// Walk an error source chain (including `Box` and `Arc`) to locate the
+/// underlying `std::io::Error`, if any.
 pub(super) fn find_io_error_source<'a>(
     err: &'a (dyn std::error::Error + 'static),
 ) -> Option<&'a std::io::Error> {
@@ -266,11 +347,6 @@ pub(super) fn find_io_error_source<'a>(
         {
             return Some(io_err);
         }
-        if let Some(h2_err) = downcast_h2_error(source)
-            && let Some(io_err) = h2_err.get_io()
-        {
-            return Some(io_err);
-        }
         if let Some(shared) =
             source.downcast_ref::<std::sync::Arc<dyn std::error::Error + Send + Sync>>()
         {
@@ -282,68 +358,105 @@ pub(super) fn find_io_error_source<'a>(
     None
 }
 
-/// Walk an error source chain (including `Box` and `Arc`) to locate an
-/// underlying `h2::Error`, if any.
-pub(super) fn find_h2_error_source<'a>(
-    err: &'a (dyn std::error::Error + 'static),
-) -> Option<&'a h2::Error> {
-    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
-    while let Some(source) = cur {
-        if let Some(h2_err) = downcast_h2_error(source) {
-            return Some(h2_err);
-        }
-        if let Some(shared) =
-            source.downcast_ref::<std::sync::Arc<dyn std::error::Error + Send + Sync>>()
-        {
-            cur = Some(shared.as_ref());
-            continue;
-        }
-        cur = source.source();
-    }
-    None
-}
-
-pub(super) fn classify_h2_http_kind(h2_err: &h2::Error) -> Option<DnsHttpKind> {
-    if h2_err.is_go_away() {
-        // RFC 9113 §6.8: only remote peer GOAWAY represents graceful server
-        // shutdown; library-initiated GOAWAY signals a peer HTTP/2 protocol
-        // violation (permanent).
-        return Some(if h2_err.is_remote() {
-            DnsHttpKind::GoAway {
-                reason: h2_err.reason().map(u32::from),
+/// Convert a structured [`AioductError`] from [`crate::h2_transport`] into a
+/// value-typed [`DnsError`].
+pub(super) fn map_h2_aioduct_error(err: AioductError) -> DnsError {
+    match err.unwrap_context() {
+        AioductError::Tls(tls) => {
+            let kind = match tls {
+                crate::tls::TlsError::Certificate { .. } => crate::dns::DnsTlsKind::Certificate,
+                crate::tls::TlsError::AlpnMismatch { .. } => crate::dns::DnsTlsKind::AlpnMismatch,
+                crate::tls::TlsError::PeerAlert {
+                    alert_id: Some(code),
+                    ..
+                } => crate::dns::DnsTlsKind::PeerAlert(*code),
+                _ => crate::dns::DnsTlsKind::Handshake,
+            };
+            DnsError::Tls {
+                kind,
+                message: tls.to_string(),
             }
-        } else {
-            DnsHttpKind::Protocol
-        });
-    }
-    if h2_err.is_reset() {
-        // RFC 9113 §8.7: only remote peer RST_STREAM represents a server-side
-        // stream reset; local/library-initiated resets signal a permanent
-        // protocol error.
-        return Some(if h2_err.is_remote() {
-            DnsHttpKind::StreamReset {
-                reason: h2_err.reason().map(u32::from),
-            }
-        } else {
-            DnsHttpKind::Protocol
-        });
-    }
-    if let Some(reason) = h2_err.reason() {
-        // Bare `h2::Error::from(reason)` (`Kind::Reason`) carries no initiator
-        // (for example when hyper strips `GoAway` on parked client requests).
-        // Only `REFUSED_STREAM` preserves a retryable unprocessed-stream
-        // signal; all other bare reasons are permanent HTTP/2 protocol errors.
-        return Some(
-            if !h2_err.is_library() && reason == h2::Reason::REFUSED_STREAM {
-                DnsHttpKind::StreamReset {
-                    reason: Some(u32::from(reason)),
-                }
-            } else {
-                DnsHttpKind::Protocol
+        }
+        AioductError::HttpProtocol(protocol) => match protocol {
+            HttpProtocolError::Http2GoAway {
+                initiator,
+                reason_code,
+                ..
+            } => DnsError::Http {
+                kind: if *initiator == Http2Initiator::Remote {
+                    DnsHttpKind::GoAway {
+                        reason: *reason_code,
+                    }
+                } else {
+                    DnsHttpKind::Protocol
+                },
+                message: protocol.to_string(),
             },
-        );
+            HttpProtocolError::Http2Reset {
+                initiator,
+                reason_code,
+                ..
+            } => DnsError::Http {
+                kind: if *initiator == Http2Initiator::Remote {
+                    DnsHttpKind::StreamReset {
+                        reason: *reason_code,
+                    }
+                } else {
+                    DnsHttpKind::Protocol
+                },
+                message: protocol.to_string(),
+            },
+            HttpProtocolError::Http2Protocol { .. }
+            | HttpProtocolError::HeaderTooLarge { .. }
+            | HttpProtocolError::Parse { .. }
+            | HttpProtocolError::Protocol { .. } => DnsError::Http {
+                kind: DnsHttpKind::Protocol,
+                message: protocol.to_string(),
+            },
+            HttpProtocolError::ConnectionClosed { .. }
+            | HttpProtocolError::IncompleteMessage { .. } => DnsError::UnexpectedEof,
+            HttpProtocolError::Canceled { .. } | HttpProtocolError::BodyWriteAborted { .. } => {
+                DnsError::Http {
+                    kind: DnsHttpKind::Canceled,
+                    message: protocol.to_string(),
+                }
+            }
+            HttpProtocolError::Io {
+                kind,
+                os_code,
+                message,
+            } => {
+                if *kind == std::io::ErrorKind::UnexpectedEof {
+                    DnsError::UnexpectedEof
+                } else {
+                    DnsError::Io {
+                        kind: *kind,
+                        os_code: *os_code,
+                        message: message.clone(),
+                    }
+                }
+            }
+            _ => DnsError::Http {
+                kind: DnsHttpKind::Transport,
+                message: protocol.to_string(),
+            },
+        },
+        AioductError::Io(io_err) => {
+            if io_err.kind() == std::io::ErrorKind::UnexpectedEof {
+                DnsError::UnexpectedEof
+            } else {
+                DnsError::Io {
+                    kind: io_err.kind(),
+                    os_code: io_err.raw_os_error(),
+                    message: io_err.message().to_owned(),
+                }
+            }
+        }
+        other => DnsError::Http {
+            kind: DnsHttpKind::Protocol,
+            message: other.to_string(),
+        },
     }
-    None
 }
 
 fn format_hyper_cause(err: &hyper::Error, cause: &dyn std::error::Error) -> String {
@@ -363,9 +476,8 @@ fn format_hyper_error(err: &hyper::Error) -> String {
     }
 }
 
-/// Convert a `hyper::Error` into a structured value-typed [`DnsError`],
-/// classifying TLS, HTTP/2 `GOAWAY`/`RST_STREAM`, EOF, I/O, cancellation, and
-/// protocol errors.
+/// Convert a `hyper::Error` from HTTP/1.1 into a structured value-typed
+/// [`DnsError`], classifying TLS, EOF, I/O, cancellation, and protocol errors.
 pub(super) fn map_hyper_error(err: hyper::Error) -> DnsError {
     let io_source = find_io_error_source(&err);
     #[cfg(any(feature = "dot", feature = "doh"))]
@@ -375,15 +487,6 @@ pub(super) fn map_hyper_error(err: hyper::Error) -> DnsError {
         return DnsError::Tls {
             kind: tls_kind,
             message: format_hyper_cause(&err, io_err),
-        };
-    }
-
-    if let Some(h2_err) = find_h2_error_source(&err)
-        && let Some(kind) = classify_h2_http_kind(h2_err)
-    {
-        return DnsError::Http {
-            kind,
-            message: format_hyper_cause(&err, h2_err),
         };
     }
 
