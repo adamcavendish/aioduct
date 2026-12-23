@@ -1864,6 +1864,11 @@ SPECIFICATION: references/rfc/rfc9110.txt
     TEXT[!MUST,implementation,test]:    ignore any Content-Length or Transfer-Encoding header fields received
     TEXT[!MUST,implementation,test]:    in a successful response to CONNECT.
 
+  SECTION: [Referer](#section-10.1.3)
+    TEXT[implementation,test]: A user agent MUST NOT send a Referer header field in an
+    TEXT[implementation,test]:    unsecured HTTP request if the referring resource was accessed with a
+    TEXT[implementation,test]:    secure protocol.
+
   SECTION: [TE](#section-10.1.4)
     TEXT[!MUST,implementation,test]:    A sender of TE MUST also send a "TE" connection option within the
     TEXT[!MUST,implementation,test]:    Connection header field (Section 7.6.1) to inform intermediaries not

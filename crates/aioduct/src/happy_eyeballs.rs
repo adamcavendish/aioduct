@@ -79,7 +79,7 @@ const _: () = {
     assert!(FIRST_ADDRESS_FAMILY_COUNT >= 1);
 };
 
-#[cfg(test)]
+#[cfg(any(test, feature = "__fuzz"))]
 pub(crate) fn interleave_addrs(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
     interleave(addrs)
 }

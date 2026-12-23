@@ -37,6 +37,9 @@ pub(crate) use execute_machine::ExecuteInput;
 #[cfg(feature = "__fuzz")]
 pub(crate) use execute_machine::fuzz_harness as execute_machine_fuzz_harness;
 #[cfg(feature = "__fuzz")]
+#[doc(hidden)]
+pub(crate) mod flow_fuzz_harness;
+#[cfg(feature = "__fuzz")]
 pub(crate) use h2_peer_settings::fuzz_harness as h2_peer_settings_fuzz_harness;
 #[cfg(feature = "__fuzz")]
 pub(crate) use proxy_connect::proxy_connect_fuzz_harness;

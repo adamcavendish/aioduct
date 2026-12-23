@@ -416,6 +416,22 @@ scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
   `ActiveStreamPermit`), HTTP/1.1 `101` and HTTP/2 Extended CONNECT upgrade
   paths, strict `Interest` bitmask gating, saturating byte accounting, and
   single terminal event delivery.
+- `fuzz_client_flow_and_auto_tune`: fuzzes `aioduct::address_family`
+  (`AddressFamily` filtering, stable reordering, IPv4-mapped IPv6 canonicalization,
+  and Happy Eyeballs interleave preservation), `aioduct::auto_tune` and
+  `aioduct::client::auto_tune` (`AutoTuneConfig` and `select_protocol` bounds,
+  monotonicity, `CONNECT`/`Upgrade` bypass, and zero body polling),
+  `aioduct::client::resolve` (IP-literal bypass including bracketed IPv4
+  rejection, port derivation, deadline and error preservation, `AddressFamily`
+  application, and load-balanced route checks), `aioduct::client::request_flow`
+  (default-header multi-value merging, cookie refresh, automatic
+  `Content-Digest`, HSTS upgrade idempotence, redirect method rewrite and
+  RFC 9110 §15.4 item 5 / §10.1.3 `Referer` downgrade stripping, `force_addr`
+  origin scoping, and virtual-clock `finalize_response`), and
+  `aioduct::client::request_replay` (`ReplayableRequestHead` capture/restore,
+  `Content-Length` / `Transfer-Encoding` hygiene, owned protocol metadata
+  preservation, and unknown extension exclusion) with zero TLS, OS sockets, or
+  wall-clock sleeps.
 
 ## Common commands
 

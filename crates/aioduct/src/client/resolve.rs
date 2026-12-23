@@ -217,6 +217,7 @@ fn parse_ip_literal(host: &str) -> Option<std::net::IpAddr> {
     host.parse::<std::net::IpAddr>().ok().or_else(|| {
         host.strip_prefix('[')
             .and_then(|host| host.strip_suffix(']'))
-            .and_then(|host| host.parse::<std::net::IpAddr>().ok())
+            .and_then(|host| host.parse::<std::net::Ipv6Addr>().ok())
+            .map(std::net::IpAddr::V6)
     })
 }

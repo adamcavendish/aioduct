@@ -272,9 +272,11 @@ impl<B> HttpEngineCore<B> {
             return;
         }
         if !self.default_headers.is_empty() {
-            for (name, value) in self.default_headers.iter() {
+            for name in self.default_headers.keys() {
                 if !headers.contains_key(name) {
-                    headers.insert(name, value.clone());
+                    for value in self.default_headers.get_all(name) {
+                        headers.append(name.clone(), value.clone());
+                    }
                 }
             }
         }
@@ -532,9 +534,15 @@ impl<B> HttpEngineCore<B> {
             crate::redirect::strip_cross_origin_headers(headers, &self.sensitive_headers);
         }
 
-        if self.referer
-            && !(current_uri.scheme() == Some(&http::uri::Scheme::HTTPS)
-                && next_uri.scheme() != Some(&http::uri::Scheme::HTTPS))
+        //= references/rfc/rfc9110.txt#section-10.1.3
+        //# A user agent MUST NOT send a Referer header field in an
+        //# unsecured HTTP request if the referring resource was accessed with a
+        //# secure protocol.
+        let is_https_downgrade = current_uri.scheme() == Some(&http::uri::Scheme::HTTPS)
+            && next_uri.scheme() != Some(&http::uri::Scheme::HTTPS);
+        if is_https_downgrade {
+            headers.remove(REFERER);
+        } else if self.referer
             && let Some(val) = crate::redirect::referer_header_value(current_uri, same_origin)
         {
             headers.insert(REFERER, val);

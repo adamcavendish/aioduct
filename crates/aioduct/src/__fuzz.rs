@@ -75,6 +75,17 @@ pub mod client_execute_machine {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+pub mod client_flow_and_auto_tune {
+    pub use crate::client::flow_fuzz_harness::{
+        FuzzAddrKind, FuzzAddrSpec, FuzzAddressFamily, FuzzAutoTuneInput, FuzzBodyHintSpec,
+        FuzzFlowConfig, FuzzFlowMethod, FuzzFlowOp, FuzzProtocolHint, FuzzRedirectBody,
+        FuzzReplayInput, FuzzResolveErrorKind, FuzzResolveInput, FuzzVersionSpec,
+        check_address_family_invariants, check_auto_tune_invariants,
+        check_request_replay_invariants, check_resolve_invariants, run_request_flow_sequence,
+    };
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub mod connect_handshake {
     pub use crate::client::connect_handshake_fuzz_harness::{
         MAX_CONNECT_RESPONSE_HEAD, MAX_CONNECT_RESPONSE_HEADERS, parse_connect_response,
