@@ -638,6 +638,7 @@ fn empty_core<B: 'static>(no_reuse: bool) -> HttpEngineCore<B> {
         automatic_content_digest: false,
         cache: None,
         hsts: None,
+        adaptive_h2c: false,
         h2c_probe_cache: H2cProbeCache::new(),
         connection_coalescing: false,
         sensitive_headers: HashSet::new(),
@@ -2829,6 +2830,7 @@ pub fn run_lifecycle_helpers_sequence(interest_bits: u8, ops: &[FuzzLifecycleOp]
                                         last_stream_id: 1,
                                         error_code: 0,
                                     },
+                                    clock.now(),
                                 );
                             }
                             assert_eq!(sender.control().remote_goaway().is_some(), is_goaway);
@@ -2972,7 +2974,11 @@ pub fn run_lifecycle_helpers_sequence(interest_bits: u8, ops: &[FuzzLifecycleOp]
                                     SendMode,
                                 >(&mut conn, req, uri.clone()),
                             );
-                        if let Some(Err(PooledSendOutcome::Recovered { request, .. })) = res {
+                        if let Some(Err(
+                            PooledSendOutcome::PreSubmitRejected { request, .. }
+                            | PooledSendOutcome::Recovered { request, .. },
+                        )) = res
+                        {
                             assert_eq!(retry.is_submitted(), already_submitted);
                             assert_eq!(conn.metrics.requests_served.load(Ordering::Relaxed), 0);
                             if explicit_host {

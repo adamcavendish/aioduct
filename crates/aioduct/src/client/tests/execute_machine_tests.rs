@@ -33,10 +33,12 @@ use crate::digest_auth::DigestAuth;
 use crate::digest_fields::CONTENT_DIGEST;
 use crate::error::AioductError;
 use crate::h2c_probe::H2cProbeCache;
+use crate::hsts::HstsStore;
 use crate::message_signatures::{
     AutomaticMessageSignature, MessageSignatureComponent, MessageSignatureConfig,
     MessageSignatureSigner,
 };
+use crate::mode::SendMode;
 use crate::observer::{ResponseDisposition, ResponseSource};
 use crate::pool::{ConnectionPool, ProtocolHint, RejectedAlias};
 use crate::redirect::RedirectPolicy;
@@ -86,6 +88,7 @@ fn empty_core() -> HttpEngineCore<()> {
         automatic_content_digest: false,
         cache: None,
         hsts: None,
+        adaptive_h2c: false,
         h2c_probe_cache: H2cProbeCache::new(),
         connection_coalescing: false,
         sensitive_headers: HashSet::new(),
@@ -161,6 +164,56 @@ fn execute_machine_rejects_cleartext_when_https_only() {
             action_name(&other)
         ),
     }
+}
+
+#[test]
+fn adaptive_h2c_tracks_the_effective_scheme_after_hsts_and_redirects() {
+    let mut core = empty_core();
+    core.redirect_policy = RedirectPolicy::limited(2);
+    let store = HstsStore::new();
+    let mut headers = HeaderMap::new();
+    headers.insert("strict-transport-security", "max-age=3600".parse().unwrap());
+    store.store_from_response("secure.example", &headers);
+    core.hsts = Some(store);
+
+    let mut input = base_input(Method::GET, "http://origin.example/");
+    input.protocol_hint = ProtocolHint::AdaptiveH2c;
+    let mut machine = ExecuteMachine::<_, SendMode>::new(&core, input, ExecuteMode::Send);
+    let ExecuteAction::Dispatch(first) = machine.step(ExecuteEvent::Start) else {
+        panic!("expected initial dispatch");
+    };
+    assert_eq!(first.protocol_hint, ProtocolHint::AdaptiveH2c);
+    for (url, expected) in [
+        ("http://secure.example/", ProtocolHint::Auto),
+        ("http://other.example/", ProtocolHint::AdaptiveH2c),
+    ] {
+        let response = make_response(StatusCode::FOUND, &[(LOCATION.as_str(), url)], b"");
+        assert!(matches!(
+            machine.step(ExecuteEvent::Dispatched(Ok(response))),
+            ExecuteAction::DiscardBody(_)
+        ));
+        let ExecuteAction::Dispatch(next) = machine.step(ExecuteEvent::BodyDiscarded(Ok(0))) else {
+            panic!("expected redirect dispatch");
+        };
+        assert_eq!(next.protocol_hint, expected);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn adaptive_h2c_never_forces_http2_on_unix_sockets() {
+    let mut core = empty_core();
+    core.unix_socket = Some("test.sock".into());
+    let mut input = base_input(Method::GET, "http://origin.example/");
+    input.protocol_hint = ProtocolHint::AdaptiveH2c;
+    let mut machine = ExecuteMachine::<_, SendMode>::new(&core, input, ExecuteMode::Send);
+    assert!(matches!(
+        machine.step(ExecuteEvent::Start),
+        ExecuteAction::Finish {
+            result: Err(AioductError::Unsupported(_)),
+            ..
+        }
+    ));
 }
 
 #[test]

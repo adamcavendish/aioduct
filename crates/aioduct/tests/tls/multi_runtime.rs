@@ -586,12 +586,13 @@ macro_rules! tls_contract {
                 use aioduct::Certificate;
                 use aioduct::runtime::$runtime;
                 use aioduct::$client as Client;
-                use aioduct_test_server::tls::tls_server_with;
+                use aioduct_test_server::tls::{tls_h2_before_settings, tls_server_with};
                 use bytes::Bytes;
-                use http::Response;
+                use futures_util::future::try_join;
                 use http::header::{AUTHORIZATION, COOKIE, HeaderValue};
-                use http::{StatusCode, Version};
+                use http::{Request, Response, StatusCode, Version};
                 use http_body_util::Full;
+                use tokio::sync::oneshot;
 
                 use super::super::super::{
                     AddressFamily, HstsStore, HttpLandingFixture, LoopbackThread,
@@ -675,6 +676,45 @@ macro_rules! tls_contract {
                 }
 
                 #[test]
+                fn adaptive_h2c_forward_reuses_alpn_h2_before_server_settings() {
+                    let (first_headers, started) = oneshot::channel();
+                    let (addr, cert, peer) = tls_h2_before_settings(first_headers);
+                    $runtime::block_on(async {
+                        let client = Client::builder()
+                            .add_root_certificates(&[Certificate::from_der(cert.to_vec())])
+                            .resolve("localhost", addr)
+                            .pool_max_connections_per_key(1)
+                            .timeout(Duration::from_secs(5))
+                            .build()
+                            .unwrap();
+                        let url = format!("https://localhost:{}/", addr.port());
+                        let first = client.get(&url).unwrap().send();
+                        let forward = async {
+                            // ALPN has already selected h2. RFC 9113 §3.4 permits
+                            // sending more frames before the server preface.
+                            started.await.unwrap();
+                            let request = Request::get("/forward")
+                                .header("host", "downstream.test")
+                                .body(Full::new(Bytes::new()))
+                                .unwrap();
+                            client
+                                .forward(request)
+                                .upstream(url.as_str())
+                                .adaptive_h2c()
+                                .send()
+                                .await
+                        };
+                        let (direct, forwarded) = try_join(first, forward).await.unwrap();
+                        assert_eq!(direct.version(), Version::HTTP_2);
+                        assert_eq!(direct.status(), StatusCode::OK);
+                        assert_eq!(forwarded.status(), StatusCode::OK);
+                        assert_eq!(client.pool_stats().checkout_hits, 1);
+                    })
+                    .unwrap();
+                    drop(peer.join().unwrap());
+                }
+
+                #[test]
                 fn explicit_versions_reuse_compatible_senders_on_a_dual_alpn_origin() {
                     let (_server, (addr, cert, peer)) = LoopbackThread::spawn(tls_server_with(
                         &[b"h2", b"http/1.1"],
@@ -696,6 +736,8 @@ macro_rules! tls_contract {
                         let get = || client.get(&url).unwrap();
                         for (request, wire) in [
                             (get(), "HTTP/2.0"),
+                            (get().adaptive_h2c(true), "HTTP/2.0"),
+                            (get().adaptive_h2c(false), "HTTP/2.0"),
                             (get().version(Version::HTTP_11), "HTTP/1.1"),
                             (get().version(Version::HTTP_2), "HTTP/2.0"),
                             (get().upgrade(), "HTTP/1.1"),
@@ -705,7 +747,7 @@ macro_rules! tls_contract {
                         }
                     })
                     .unwrap();
-                    assert_eq!((peer.connections(), peer.requests()), (2, 4));
+                    assert_eq!((peer.connections(), peer.requests()), (2, 6));
                 }
 
                 #[test]

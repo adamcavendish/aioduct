@@ -1,3 +1,5 @@
+use http::{Method, Version};
+
 use super::*;
 
 fn parts(method: http::Method, uri: &str, version: http::Version) -> http::request::Parts {
@@ -284,6 +286,14 @@ fn ingress_versions_canonicalize_for_negotiated_egress() {
         assert_eq!(parts.version, http::Version::HTTP_11);
         assert_eq!(parts.uri, "/base");
     }
+}
+
+#[test]
+fn adaptive_h2c_keeps_https_eligible_for_automatic_http3() {
+    let mut request = parts(Method::GET, "https://example.test/base", Version::HTTP_11);
+    let plan = finalize(&mut request, ProtocolHint::AdaptiveH2c, false).unwrap();
+    assert!(plan.is_negotiated());
+    assert_eq!(plan.protocol_hint(), ProtocolHint::Auto);
 }
 
 #[test]

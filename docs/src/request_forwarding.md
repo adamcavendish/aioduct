@@ -367,10 +367,17 @@ let resp = client
 
 ### Adaptive h2c
 
-When you don't know whether the upstream speaks h2c, use `.adaptive_h2c()`.
-On the first request for an unknown effective route and endpoint, it probes
-with an h2 prior-knowledge handshake. If the upstream rejects it, the request
-falls back to HTTP/1.1 transparently. The cache key includes the origin scheme,
+Use `.adaptive_h2c()` when you have out-of-band knowledge of upstream h2c
+support but need HTTP/1.1 fallback, for example during a rolling deployment.
+The client tries HTTP/2 prior knowledge before submitting the request.
+[SETTINGS confirmation](request_dispatch.md#adaptive-cleartext-http2) uses the
+same deadlines as ordinary requests. A forward inherits the client's connection
+timeout unless you override it with `.connect_timeout(...)`. HTTPS retains
+normal ALPN and HTTP/3 selection. Selecting an adaptive probe on
+a Unix socket returns `Unsupported` before dialing, whether selected on the
+forward builder or on the request passed to `forward()`.
+
+The cache key includes the origin scheme,
 host, effective port, complete proxy route, and any forced transport address.
 The same authority reached directly, through a proxy, or through different
 forced addresses is therefore probed independently:

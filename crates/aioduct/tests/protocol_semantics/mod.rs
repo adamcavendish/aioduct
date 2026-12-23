@@ -10,6 +10,8 @@ mod forwarding_h2c;
 #[cfg(all(feature = "tokio", feature = "rustls"))]
 mod h2_cancellation;
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
+mod idle_h2;
+#[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
 mod multi_runtime;
 #[cfg(feature = "tokio")]
 mod tokio_cases;

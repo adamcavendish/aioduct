@@ -200,7 +200,8 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     }
 
     /// Bound connection acquisition, including pool waiting, DNS, transport,
-    /// proxy, TLS and protocol setup. By default there is no connection deadline.
+    /// proxy, TLS and protocol setup. This includes adaptive h2c SETTINGS
+    /// confirmation on pooled senders. By default there is no connection deadline.
     pub fn connect_timeout(mut self, timeout: Duration) -> Self {
         self.connect_timeout = Some(timeout);
         self
@@ -716,7 +717,27 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
         self
     }
 
+    /// Enable adaptive HTTP/2 for ordinary cleartext TCP requests (default: off).
+    ///
+    /// This preference applies to every eligible hop, including cross-origin
+    /// redirects and retries. Each route and endpoint has its own probe result.
+    /// Enable this only when you have out-of-band knowledge of HTTP/2 support
+    /// for those targets (RFC 9113 §3.3). This is not in-band discovery.
+    /// Before sending the request, try the HTTP/2 preface and wait up to
+    /// 200 ms for peer SETTINGS on a fresh probe. A rejected
+    /// probe costs a new HTTP/1.1 connection within the same connect deadline.
+    /// On reuse, waiting for SETTINGS uses the remaining acquisition budget
+    /// without the probe timer. HTTPS and forwarding keep their own protocol
+    /// selection. An adaptive probe over a Unix socket returns
+    /// [`AioductError::Unsupported`](crate::AioductError::Unsupported).
+    /// Override this default with [`RequestBuilder::adaptive_h2c`](crate::RequestBuilder::adaptive_h2c).
+    pub fn adaptive_h2c(mut self, enabled: bool) -> Self {
+        self.adaptive_h2c = enabled;
+        self
+    }
+
     /// Set the TTL for adaptive h2c probe results (default: 5 minutes).
+    /// This does not enable probing by itself.
     pub fn h2c_probe_ttl(mut self, ttl: Duration) -> Self {
         self.h2c_probe_ttl = Some(ttl);
         self

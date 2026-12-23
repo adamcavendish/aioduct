@@ -15,6 +15,8 @@ use tokio::net::TcpListener;
 
 use crate::{ConnectionCounter, ErasedHandler, TokioExec};
 
+pub mod preface;
+
 struct ErasedH2Error(Box<dyn Error + Send + Sync + 'static>);
 
 impl From<ErasedH2Error> for Box<dyn Error + Send + Sync> {

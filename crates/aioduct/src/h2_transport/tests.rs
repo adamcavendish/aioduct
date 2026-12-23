@@ -16,6 +16,7 @@ use hyper::rt::{Read, ReadBuf, ReadBufCursor, Write};
 use parking_lot::Mutex as FastMutex;
 
 use crate::error::{AioductError, Http2Initiator, HttpProtocolError, HttpProtocolVersion};
+use crate::h2_proto::client::PrefaceState;
 use crate::h2_proto::frame::{self, CLIENT_PREFACE, FRAME_HEADER_LEN, FrameHeader, Reason};
 use crate::h2_proto::hpack::{Encoder, Indexing};
 use crate::h2_proto::settings::{
@@ -28,8 +29,9 @@ use crate::observer::{
 };
 use crate::pool::connection::ConnectionMetrics;
 use crate::runtime::fake::{FakeLocalRuntime, FakeRuntime};
-use crate::runtime::{RuntimeLocal, RuntimePoll};
+use crate::runtime::{RuntimeCompletion, RuntimeLocal, RuntimePoll};
 
+use super::state::{AdmissionPhase, DriverExit, H2Control, MetricsAttachOutcome, RemoteGoAwayInfo};
 use super::{H2SendOutcome, handshake};
 
 // ── Fault-injecting in-memory duplex ─────────────────────────────────────────
@@ -873,14 +875,18 @@ fn local_runtime_non_send_body_and_refused_stream_work_identically() {
 }
 
 #[test]
-fn accept_preface_within_validates_and_rejects_non_h2_or_timeout() {
+fn wait_preface_within_validates_and_rejects_non_h2_or_timeout() {
     // 1. Valid preface confirmed.
     FakeRuntime::enter(|rt| {
         let (io, peer) = mock_duplex();
-        let (_conn, mut driver) = handshake::<FakeRuntime, _, Empty<Bytes>>(io, None);
+        let (conn, driver) = handshake::<FakeRuntime, _, Empty<Bytes>>(io, None);
+        FakeRuntime::spawn_send(driver);
         peer.push_bytes(&settings_wire(&[]));
         let observed = rt
-            .block_on(driver.accept_preface_within(Duration::from_millis(200)))
+            .block_on(
+                conn.control()
+                    .wait_preface_within::<FakeRuntime>(Duration::from_millis(200)),
+            )
             .expect("valid SETTINGS preface");
         assert_eq!(observed, rt.now());
     });
@@ -888,10 +894,14 @@ fn accept_preface_within_validates_and_rejects_non_h2_or_timeout() {
     // 2. Non-HTTP/2 bytes rejected with PROTOCOL_ERROR.
     FakeRuntime::enter(|rt| {
         let (io, peer) = mock_duplex();
-        let (_conn, mut driver) = handshake::<FakeRuntime, _, Empty<Bytes>>(io, None);
+        let (conn, driver) = handshake::<FakeRuntime, _, Empty<Bytes>>(io, None);
+        FakeRuntime::spawn_send(driver);
         peer.push_bytes(b"HTTP/1.1 400 Bad Request\r\n\r\n");
         let err = rt
-            .block_on(driver.accept_preface_within(Duration::from_millis(200)))
+            .block_on(
+                conn.control()
+                    .wait_preface_within::<FakeRuntime>(Duration::from_millis(200)),
+            )
             .unwrap_err();
         assert!(matches!(
             err.http_protocol(),
@@ -905,18 +915,23 @@ fn accept_preface_within_validates_and_rejects_non_h2_or_timeout() {
     // 3. Silent peer times out at 200ms on virtual clock.
     FakeRuntime::enter(|rt| {
         let (io, _peer) = mock_duplex();
-        let (_conn, mut driver) = handshake::<FakeRuntime, _, Empty<Bytes>>(io, None);
-        let mut fut = Box::pin(driver.accept_preface_within(Duration::from_millis(200)));
+        let (conn, driver) = handshake::<FakeRuntime, _, Empty<Bytes>>(io, None);
+        FakeRuntime::spawn_send(driver);
+        let mut fut = Box::pin(
+            conn.control()
+                .wait_preface_within::<FakeRuntime>(Duration::from_millis(200)),
+        );
         assert!(rt.poll_until_stalled(fut.as_mut()).is_pending());
         rt.advance(Duration::from_millis(200));
         let err = match rt.poll_until_stalled(fut.as_mut()) {
             Poll::Ready(Err(e)) => e,
             other => panic!("expected preface timeout error, got {other:?}"),
         };
+        assert!(err.is_timeout(), "expected timeout, got {err:?}");
         assert!(matches!(
             err.http_protocol(),
-            Some(HttpProtocolError::Http2Protocol {
-                reason_code: Some(0x1),
+            Some(HttpProtocolError::Timeout {
+                version: Some(HttpProtocolVersion::Http2),
                 ..
             })
         ));
@@ -1410,7 +1425,7 @@ fn error_mapping_and_debug_formatters_cover_all_variants() {
 #[test]
 fn upgrade_io_body_and_control_state_edge_cases() {
     use super::body::H2RecvBody;
-    use super::state::{AdmissionPhase, H2Control, StreamChannel};
+    use super::state::StreamChannel;
     use super::upgrade::H2UpgradeIo;
 
     let mut cx = Context::from_waker(Waker::noop());
@@ -1420,18 +1435,35 @@ fn upgrade_io_body_and_control_state_edge_cases() {
     assert_eq!(empty_body.size_hint().exact(), Some(0));
     assert!(Pin::new(&mut empty_body).poll_frame(&mut cx).is_ready());
 
-    // H2Control edge transitions: release_recv_capacity(0), Invalid connect protocol,
-    // already-closed admission_closed() and already-decided wait_connect_protocol().
+    // H2Control edge transitions: release_recv_capacity(0), atomic Invalid connect protocol
+    // termination, already-closed admission_closed() and already-decided wait_connect_protocol().
     let ctrl = Arc::new(H2Control::new(16_384));
     ctrl.release_recv_capacity(1, 0);
-    ctrl.set_connect_protocol(PeerConnectProtocolState::Invalid);
-    assert_eq!(ctrl.admission_phase(), AdmissionPhase::TransportClosing);
     FakeRuntime::enter(|rt| {
+        ctrl.terminate_admission(
+            Some(AioductError::HttpProtocol(
+                HttpProtocolError::Http2Protocol {
+                    reason_code: Some(Reason::ProtocolError.code()),
+                    message: "invalid connect protocol".to_owned(),
+                },
+            )),
+            FakeRuntime::now(),
+            None,
+            Some(PeerConnectProtocolState::Invalid),
+        );
+        assert_eq!(ctrl.admission_phase(), AdmissionPhase::TransportClosing);
         rt.block_on(ctrl.admission_closed());
         assert_eq!(
             rt.block_on(ctrl.wait_connect_protocol()),
             PeerConnectProtocolState::Invalid
         );
+        assert!(matches!(
+            ctrl.rejection_error().http_protocol(),
+            Some(HttpProtocolError::Http2Protocol {
+                reason_code: Some(1),
+                ..
+            })
+        ));
     });
 
     // StreamChannel & H2UpgradeIo: partial reads into small ReadBuf, empty write,
@@ -1609,32 +1641,45 @@ fn driver_preface_write_zero_cancel_upload_and_tunnel_close_edges() {
         // Polling an already-finished driver immediately returns Ready(()).
         assert!(Pin::new(&mut drv_z).poll(&mut cx).is_ready());
 
-        // 3. accept_preface_within: already Valid, already Invalid, EOF before SETTINGS, timeout.
+        // 3. wait_preface_within: already Valid, already Invalid, and EOF before SETTINGS.
         let (io, peer) = mock_duplex();
-        let (_c, mut d) = handshake::<FakeRuntime, _, Empty<Bytes>>(io, None);
+        let (c, driver) = handshake::<FakeRuntime, _, Empty<Bytes>>(io, None);
+        FakeRuntime::spawn_send(driver);
         peer.push_bytes(&settings_wire(&[]));
-        let _ = Pin::new(&mut d).poll(&mut cx);
-        // Already Valid before entering accept_preface_within:
+        rt.run_until_stalled();
         assert!(
-            rt.block_on(d.accept_preface_within(Duration::from_secs(1)))
-                .is_ok()
+            rt.block_on(
+                c.control()
+                    .wait_preface_within::<FakeRuntime>(Duration::from_secs(1))
+            )
+            .is_ok()
         );
 
         let (io_inv, peer_inv) = mock_duplex();
-        let (_c, mut d_inv) = handshake::<FakeRuntime, _, Empty<Bytes>>(io_inv, None);
+        let (c_inv, driver_inv) = handshake::<FakeRuntime, _, Empty<Bytes>>(io_inv, None);
+        FakeRuntime::spawn_send(driver_inv);
         peer_inv.push_bytes(b"HTTP/1.1 200 OK\r\n\r\n");
-        let _ = Pin::new(&mut d_inv).poll(&mut cx);
+        rt.run_until_stalled();
         assert!(
-            rt.block_on(d_inv.accept_preface_within(Duration::from_secs(1)))
-                .is_err()
+            rt.block_on(
+                c_inv
+                    .control()
+                    .wait_preface_within::<FakeRuntime>(Duration::from_secs(1))
+            )
+            .is_err()
         );
 
         let (io_eof, peer_eof) = mock_duplex();
-        let (_c, mut d_eof) = handshake::<FakeRuntime, _, Empty<Bytes>>(io_eof, None);
+        let (c_eof, driver_eof) = handshake::<FakeRuntime, _, Empty<Bytes>>(io_eof, None);
+        FakeRuntime::spawn_send(driver_eof);
         peer_eof.close_eof();
         assert!(
-            rt.block_on(d_eof.accept_preface_within(Duration::from_secs(1)))
-                .is_err()
+            rt.block_on(
+                c_eof
+                    .control()
+                    .wait_preface_within::<FakeRuntime>(Duration::from_secs(1))
+            )
+            .is_err()
         );
 
         // 4. InvalidRequest (missing :scheme), dropped PendingH2Response before headers,
@@ -1835,5 +1880,198 @@ fn driver_preface_write_zero_cancel_upload_and_tunnel_close_edges() {
             pending.as_mut().poll(&mut cx),
             Poll::Ready(Err(H2SendOutcome::Failed(_)))
         ));
+    });
+}
+
+#[test]
+fn control_preface_goaway_and_post_finish_metrics_edge_cases() {
+    FakeRuntime::enter(|rt| {
+        let now = FakeRuntime::now();
+
+        // 1. Remote GOAWAY without terminal_error produces Http2GoAway rejection_error.
+        let ctrl_goaway = H2Control::new(16_384);
+        ctrl_goaway.mark_goaway(
+            RemoteGoAwayInfo {
+                last_stream_id: 3,
+                error_code: Reason::NoError.code(),
+            },
+            now,
+        );
+        let err = ctrl_goaway.rejection_error();
+        assert!(matches!(
+            err.http_protocol(),
+            Some(HttpProtocolError::Http2GoAway {
+                initiator: Http2Initiator::Remote,
+                reason_code: Some(0),
+                last_stream_id: Some(3),
+                ..
+            })
+        ));
+        assert!(
+            rt.block_on(ctrl_goaway.wait_preface_for_reuse())
+                .unwrap_err()
+                .http_protocol()
+                .is_some_and(HttpProtocolError::is_remote_h2_goaway)
+        );
+
+        // 2. PrefaceState::Invalid on still-open control rejects reuse cleanly,
+        //    and already-decided control resolves wait_preface_within immediately.
+        let ctrl_inv = H2Control::new(16_384);
+        ctrl_inv.set_preface(PrefaceState::Invalid {
+            reason: Reason::ProtocolError,
+            observed_at: now,
+            message: "bad preface",
+        });
+        assert!(matches!(
+            rt.block_on(ctrl_inv.wait_preface_for_reuse())
+                .unwrap_err()
+                .http_protocol(),
+            Some(HttpProtocolError::Http2Protocol {
+                reason_code: Some(1),
+                ..
+            })
+        ));
+        assert!(matches!(
+            rt.block_on(ctrl_inv.wait_preface_within::<FakeRuntime>(Duration::from_millis(200)))
+                .unwrap_err()
+                .http_protocol(),
+            Some(HttpProtocolError::Http2Protocol {
+                reason_code: Some(1),
+                ..
+            })
+        ));
+
+        // 3. attach_metrics_or_take_natural_close covers every admission phase cleanly.
+        let obs = RecordingConnObserver::default();
+        let metrics = make_metrics(&obs);
+
+        // Open -> attaches metrics.
+        let ctrl_open = H2Control::new(16_384);
+        assert!(matches!(
+            ctrl_open.attach_metrics_or_take_natural_close(Arc::clone(&metrics)),
+            MetricsAttachOutcome::AttachedOpen
+        ));
+
+        // GoAway(NO_ERROR) -> EmitClosed(None).
+        assert!(matches!(
+            ctrl_goaway.attach_metrics_or_take_natural_close(Arc::clone(&metrics)),
+            MetricsAttachOutcome::EmitClosed(None)
+        ));
+
+        // GoAway(ENHANCE_YOUR_CALM) -> EmitClosed(Some(Http2GoAway)).
+        let ctrl_goaway_err = H2Control::new(16_384);
+        ctrl_goaway_err.mark_goaway(
+            RemoteGoAwayInfo {
+                last_stream_id: 0,
+                error_code: Reason::EnhanceYourCalm.code(),
+            },
+            now,
+        );
+        assert!(matches!(
+            ctrl_goaway_err.attach_metrics_or_take_natural_close(Arc::clone(&metrics)),
+            MetricsAttachOutcome::EmitClosed(Some(ref e))
+                if e.http_protocol().is_some_and(HttpProtocolError::is_remote_h2_goaway)
+        ));
+
+        // TransportClosing -> EmitClosed(terminal_error).
+        let ctrl_closing = H2Control::new(16_384);
+        ctrl_closing.mark_transport_closing(
+            Some(AioductError::HttpProtocol(HttpProtocolError::Io {
+                kind: io::ErrorKind::BrokenPipe,
+                os_code: None,
+                message: "closing".to_owned(),
+            })),
+            now,
+        );
+        assert!(matches!(
+            ctrl_closing.attach_metrics_or_take_natural_close(Arc::clone(&metrics)),
+            MetricsAttachOutcome::EmitClosed(Some(ref e))
+                if e.http_protocol().and_then(HttpProtocolError::io_kind)
+                    == Some(io::ErrorKind::BrokenPipe)
+        ));
+
+        // LocalShutdown -> AlreadyCancelled.
+        let ctrl_local = H2Control::new(16_384);
+        ctrl_local.request_graceful_shutdown();
+        assert!(matches!(
+            ctrl_local.attach_metrics_or_take_natural_close(Arc::clone(&metrics)),
+            MetricsAttachOutcome::AlreadyCancelled
+        ));
+
+        // DriverFinished(Natural) -> emits once, then AlreadyCancelled.
+        let ctrl_nat = H2Control::new(16_384);
+        assert!(
+            ctrl_nat
+                .finish_driver(None, now, DriverExit::Natural)
+                .0
+                .is_none()
+        );
+        assert!(matches!(
+            ctrl_nat.attach_metrics_or_take_natural_close(Arc::clone(&metrics)),
+            MetricsAttachOutcome::EmitClosed(None)
+        ));
+        assert!(matches!(
+            ctrl_nat.attach_metrics_or_take_natural_close(Arc::clone(&metrics)),
+            MetricsAttachOutcome::AlreadyCancelled
+        ));
+
+        // DriverFinished(Cancelled) -> AlreadyCancelled.
+        let ctrl_cancel = H2Control::new(16_384);
+        assert!(
+            ctrl_cancel
+                .finish_driver(None, now, DriverExit::Cancelled)
+                .0
+                .is_none()
+        );
+        assert!(matches!(
+            ctrl_cancel.attach_metrics_or_take_natural_close(metrics),
+            MetricsAttachOutcome::AlreadyCancelled
+        ));
+
+        // 4. Write BrokenPipe followed by buffered peer GOAWAY(ENHANCE_YOUR_CALM)
+        //    reports identical Http2GoAway in both attached observe_closed() and
+        //    delayed attach_metrics_or_take_natural_close().
+        for attach_early in [true, false] {
+            let obs_pair = RecordingConnObserver::default();
+            let (io, peer) = mock_duplex();
+            let (conn, mut driver) = handshake::<FakeRuntime, _, Empty<Bytes>>(io, None);
+            if attach_early {
+                driver.set_metrics(make_metrics(&obs_pair));
+            }
+            FakeRuntime::spawn_send(driver);
+            peer.push_bytes(&settings_wire(&[]));
+            rt.run_until_stalled();
+
+            // Inject write failure on PING ACK while peer simultaneously buffers
+            // PING + GOAWAY(ENHANCE_YOUR_CALM) so driver sees write error AND GOAWAY.
+            peer.inject_write_error(io::ErrorKind::BrokenPipe);
+            let mut frames = Vec::new();
+            frames.extend_from_slice(&[0, 0, 8, 6, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8]);
+            frames.extend_from_slice(&goaway_wire(0, Reason::EnhanceYourCalm));
+            peer.push_bytes(&frames);
+            rt.run_until_stalled();
+
+            let observed = if attach_early {
+                let closed = obs_pair.closed.lock().unwrap();
+                assert_eq!(closed.len(), 1);
+                closed[0].clone()
+            } else {
+                match conn
+                    .control()
+                    .attach_metrics_or_take_natural_close(make_metrics(&obs_pair))
+                {
+                    MetricsAttachOutcome::EmitClosed(err) => err,
+                    other => panic!("expected EmitClosed, got {other:?}"),
+                }
+            };
+            assert!(
+                observed
+                    .as_ref()
+                    .and_then(AioductError::http_protocol)
+                    .is_some_and(HttpProtocolError::is_remote_h2_goaway),
+                "attach_early={attach_early}: expected Http2GoAway, got {observed:?}"
+            );
+            drop(conn);
+        }
     });
 }

@@ -215,7 +215,7 @@ pub(crate) struct ForwardDispatchPlan {
     request_version: http::Version,
     protocol_hint: ProtocolHint,
     deferred_te: Option<DeferredTe>,
-    negotiated_framing: bool,
+    egress: EgressProtocol,
     deferred_target: Option<DeferredForwardTarget>,
     h3_asterisk_authority: Option<ForwardAsteriskAuthority>,
     signing_target: ForwardSigningTarget,
@@ -471,10 +471,8 @@ impl ForwardDispatchPlan {
         }
 
         let protocol_hint = match egress {
-            EgressProtocol::Negotiated => match requested_hint {
-                ProtocolHint::AdaptiveH2c => ProtocolHint::AdaptiveH2c,
-                _ => ProtocolHint::Auto,
-            },
+            EgressProtocol::Negotiated if scheme == Scheme::HTTP => requested_hint,
+            EgressProtocol::Negotiated => ProtocolHint::Auto,
             EgressProtocol::Http1 => ProtocolHint::Http1,
             EgressProtocol::Http2 if scheme == Scheme::HTTP => ProtocolHint::H2c,
             EgressProtocol::Http2 => ProtocolHint::Http2,
@@ -634,7 +632,7 @@ impl ForwardDispatchPlan {
             request_version,
             protocol_hint,
             deferred_te,
-            negotiated_framing: egress == EgressProtocol::Negotiated,
+            egress,
             deferred_target,
             h3_asterisk_authority,
             signing_target: ForwardSigningTarget {
@@ -657,6 +655,10 @@ impl ForwardDispatchPlan {
 
     pub(crate) fn protocol_hint(&self) -> ProtocolHint {
         self.protocol_hint
+    }
+
+    pub(super) fn is_negotiated(&self) -> bool {
+        self.egress == EgressProtocol::Negotiated
     }
 
     pub(crate) fn response_header_policy(&self) -> ResponseHeaderPolicy {
@@ -691,7 +693,7 @@ impl ForwardDispatchPlan {
             has_body: !body_is_end_stream,
             has_trailer_declaration: parts.headers.contains_key(http::header::TRAILER),
         };
-        if self.negotiated_framing {
+        if self.is_negotiated() {
             parts.extensions.insert(framing);
             parts
                 .extensions

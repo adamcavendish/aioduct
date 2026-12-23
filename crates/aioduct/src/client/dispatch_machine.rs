@@ -78,6 +78,23 @@ pub(super) struct DispatchRoutePlan {
     pub(super) can_use_pooled_connection: bool,
 }
 
+#[cfg(unix)]
+impl<B> HttpEngineCore<B> {
+    // Check the final hint, not the preference: CONNECT and Upgrade can
+    // select a fixed protocol before either request path reaches dispatch.
+    pub(crate) fn validate_h2c_transport(
+        &self,
+        protocol: ProtocolHint,
+    ) -> Result<(), AioductError> {
+        if protocol == ProtocolHint::AdaptiveH2c && self.unix_socket.is_some() {
+            return Err(AioductError::Unsupported(
+                "adaptive h2c requires TCP, not a Unix socket".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl DispatchRoutePlan {
     #[inline]
     pub(super) fn resolve<B>(
@@ -113,6 +130,10 @@ impl DispatchRoutePlan {
 
         let protocol = if version_fallback {
             ProtocolHint::Http1
+        } else if protocol_hint == ProtocolHint::AdaptiveH2c
+            && original_uri.scheme() == Some(&Scheme::HTTPS)
+        {
+            ProtocolHint::Auto
         } else {
             protocol_hint
         };
@@ -131,7 +152,7 @@ impl DispatchRoutePlan {
         let authority = destination.authority();
         let is_https = scheme == &Scheme::HTTPS;
         let is_proxied = proxy_dispatch_route.is_proxied();
-        let use_adaptive_h2c = protocol == ProtocolHint::AdaptiveH2c && !(is_proxied && is_https);
+        let use_adaptive_h2c = protocol == ProtocolHint::AdaptiveH2c && !is_https;
         let effective_protocol = if use_adaptive_h2c {
             ProtocolHint::AdaptiveH2c
         } else {
@@ -169,15 +190,14 @@ impl DispatchRoutePlan {
                 (None, plan.map(|plan| ProxyPlan::Standard(Box::new(plan))))
             }
         } else {
-            let probe_key =
-                (effective_protocol == ProtocolHint::AdaptiveH2c && !is_https).then(|| {
-                    Box::new(H2cProbeKey::new(
-                        scheme.clone(),
-                        authority.clone(),
-                        proxy_dispatch_route.pool_identity(),
-                        force_addr,
-                    ))
-                });
+            let probe_key = (effective_protocol == ProtocolHint::AdaptiveH2c).then(|| {
+                Box::new(H2cProbeKey::new(
+                    scheme.clone(),
+                    authority.clone(),
+                    proxy_dispatch_route.pool_identity(),
+                    force_addr,
+                ))
+            });
             (probe_key, None)
         };
 
@@ -675,7 +695,11 @@ fn classify_pooled_send_error<B: 'static, M: ExecutionMode>(
 ) -> Result<PooledSendDecision<B, M>, AioductError> {
     match (error, saved_request) {
         (
-            PooledSendOutcome::Recovered {
+            PooledSendOutcome::PreSubmitRejected {
+                error,
+                request: recovered,
+            }
+            | PooledSendOutcome::Recovered {
                 error,
                 request: recovered,
             },
@@ -992,6 +1016,7 @@ pub(crate) mod fuzz_harness {
             automatic_content_digest: false,
             cache: None,
             hsts: None,
+            adaptive_h2c: false,
             h2c_probe_cache: H2cProbeCache::new(),
             connection_coalescing: false,
             sensitive_headers: HashSet::new(),

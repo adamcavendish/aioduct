@@ -26,5 +26,7 @@ mod request_targets;
 mod response_finalization;
 #[cfg(feature = "tokio")]
 mod trailers;
+#[cfg(all(unix, any(feature = "tokio", feature = "smol")))]
+mod unix;
 #[cfg(feature = "tokio")]
 mod upgrades;

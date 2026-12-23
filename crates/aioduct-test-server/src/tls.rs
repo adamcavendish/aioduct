@@ -1,8 +1,11 @@
 use std::convert::Infallible;
 use std::future::Future;
-use std::net::SocketAddr;
+use std::io::Write;
+use std::net::{SocketAddr, TcpListener as StdTcpListener, TcpStream as StdTcpStream};
 use std::pin::pin;
 use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use bytes::Bytes;
 use http::Method;
@@ -10,6 +13,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::service::service_fn;
 use hyper::{Request, Response};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::{ServerConnection, StreamOwned};
 use tokio::io::{AsyncWriteExt, copy, copy_bidirectional, sink};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::select;
@@ -19,6 +23,7 @@ use tokio_rustls::TlsAcceptor;
 use crate::ConnectionCounter;
 use crate::TokioExec;
 use crate::h1::ErasedH1Handler;
+use crate::h2::preface::{SETTINGS, expect_headers, read_preface, send_ok};
 
 pub struct TlsCert {
     pub cert_der: CertificateDer<'static>,
@@ -151,6 +156,39 @@ pub async fn with_tls_eof<T>(
         _ = &mut request => panic!("request finished before the TLS gate was released"),
     }
     request.await
+}
+
+/// Withhold SETTINGS until two requests arrive on the same ALPN h2 connection.
+pub fn tls_h2_before_settings(
+    first_headers: oneshot::Sender<()>,
+) -> (
+    SocketAddr,
+    CertificateDer<'static>,
+    JoinHandle<StdTcpStream>,
+) {
+    let cert = generate_self_signed(&["localhost"]);
+    let config = make_server_config(&cert, &[b"h2"]);
+    let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let peer = thread::spawn(move || {
+        let (socket, _) = listener.accept().unwrap();
+        socket.set_nodelay(true).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut stream = StreamOwned::new(ServerConnection::new(config).unwrap(), socket);
+        read_preface(&mut stream);
+        assert_eq!(stream.conn.alpn_protocol(), Some(b"h2".as_slice()));
+        expect_headers(&mut stream, 1);
+        first_headers.send(()).unwrap();
+        expect_headers(&mut stream, 3);
+        stream.write_all(SETTINGS).unwrap();
+        send_ok(&mut stream, 1);
+        send_ok(&mut stream, 3);
+        stream.flush().unwrap();
+        stream.sock
+    });
+    (addr, cert.cert_der, peer)
 }
 
 /// Echo a streaming POST so the caller can verify the entire upload.

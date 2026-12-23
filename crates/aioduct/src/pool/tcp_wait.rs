@@ -157,6 +157,9 @@ impl<B: 'static> ConnectionPool<B> {
                     }
                 },
                 stream: |source, ticket| {
+                    if source.is_multiplex_retired() {
+                        return Err(ExchangeUnavailable::Ineligible);
+                    }
                     let budget = source
                         .exchange_budget
                         .as_ref()

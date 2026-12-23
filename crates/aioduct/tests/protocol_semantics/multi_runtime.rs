@@ -6,7 +6,12 @@ use std::sync::{Arc, mpsc};
 use std::task::{Context, Poll};
 use std::thread;
 
-use aioduct::RuntimeCompletion;
+use aioduct::body::StreamingBody;
+use aioduct::observer::Instant;
+use aioduct::{
+    AioductError, ConnectionEstablishmentPhase, ConnectionObservation, ConnectionObservationEvent,
+    HttpProtocolError, RuntimeCompletion,
+};
 use aioduct_test_server::upgrade::{hyper_read_exact, hyper_write_all};
 use aioduct_test_server::{ConnectionCounter, TokioExec, TokioIo};
 use bytes::Bytes;
@@ -662,26 +667,66 @@ impl Drop for H2BodyLenServer {
     }
 }
 
+fn one_shot_body() -> StreamingBody {
+    StreamingBody::new(Full::new(Bytes::from_static(b"once")))
+}
+
+#[derive(Clone)]
+struct PrefaceObserver {
+    dials: mpsc::Sender<Instant>,
+    closed: mpsc::Sender<(Instant, Option<HttpProtocolError>)>,
+}
+
+aioduct_test_support::impl_connection_observer!(PrefaceObserver);
+
+impl ConnectionObservation for PrefaceObserver {
+    fn on_connection(&self, event: &ConnectionObservationEvent<'_>) {
+        if let ConnectionObservationEvent::PhaseStarted {
+            phase: ConnectionEstablishmentPhase::TcpConnect,
+            at,
+        } = *event
+        {
+            let _ = self.dials.send(at);
+        } else if let ConnectionObservationEvent::Closed { error, at } = *event {
+            let error = error.and_then(AioductError::http_protocol).cloned();
+            let _ = self.closed.send((at, error));
+        } else if let ConnectionObservationEvent::EstablishmentFailed { error, at } = *event {
+            let _ = self.closed.send((at, error.http_protocol().cloned()));
+        }
+    }
+}
+
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
 macro_rules! protocol_semantics_contract {
-    ($name:ident, $runtime:ident, $client:ident) => {
+    ($name:ident, $runtime:ident, $client:ident, $blocking:ident) => {
         mod $name {
             mod core {
+                use std::pin::pin;
+                use std::sync::mpsc;
                 use std::time::Duration;
 
-                use aioduct::$client as Client;
                 use aioduct::runtime::$runtime;
+                use aioduct::{
+                    $client as Client, AioductError, Http2Initiator, HttpProtocolError, Observer, RetryConfig,
+                };
+                use aioduct_test_server::h1::{H1Server, echo};
+                use aioduct_test_server::h2::preface::{
+                    PrefaceGate, ProbeClose, closed_after_settings_peer, delayed_settings_peer,
+                    invalid_settings_peer,
+                };
                 use aioduct_test_server::upgrade::{hyper_read_exact, hyper_write_all};
                 use bytes::Bytes;
                 use futures_channel::oneshot as futures_oneshot;
-                use futures_util::future::{join, join3};
+                use futures_util::future::{Either, join, join3, select};
+                use futures_util::poll;
                 use http::header::{HOST, HeaderValue};
                 use http::{Method, Request, StatusCode, Version};
                 use http_body_util::Full;
+                use tokio::sync::oneshot;
 
                 use super::super::super::{
                     H1UpgradeServer, H2BodyLenServer, H2CancelServer, H2ForwardServer, H2MuxServer,
-                    RuntimeCompletion, hyper_shutdown,
+                    PrefaceObserver, RuntimeCompletion, hyper_shutdown, one_shot_body,
                 };
 
                 //= references/rfc/rfc9110.txt#section-15.2.2
@@ -788,6 +833,240 @@ macro_rules! protocol_semantics_contract {
                     .unwrap();
 
                     assert_eq!(server.counter.requests(), 3);
+                }
+
+                #[test]
+                fn adaptive_h2c_ttl_does_not_opt_in_or_relax_prior_knowledge() {
+                    let server = H1Server::spawn(echo);
+                    let url = format!("http://{}/", server.addr);
+                    $runtime::block_on(async {
+                        let client = Client::builder()
+                            .h2c_probe_ttl(Duration::from_secs(10))
+                            .no_connection_reuse()
+                            .timeout(Duration::from_secs(5))
+                            .build()
+                            .unwrap();
+                        let get = || client.get(&url).unwrap();
+                        assert_eq!(get().send().await.unwrap().version(), Version::HTTP_11);
+                        assert_eq!(server.counter.connections(), 1);
+                        for enabled in [false, true] {
+                            for request in [
+                                get().adaptive_h2c(enabled).h2c_prior_knowledge(),
+                                get().h2c_prior_knowledge().adaptive_h2c(enabled),
+                            ] {
+                                let error = request.send().await.unwrap_err();
+                                assert!(!error.is_timeout(), "{error:?}");
+                            }
+                        }
+                    })
+                    .unwrap();
+                    assert_eq!((server.counter.connections(), server.counter.requests()), (5, 1));
+                }
+
+                #[test]
+                fn adaptive_h2c_client_and_request_reach_h2_without_replaying_uploads() {
+                    let server = H2BodyLenServer::spawn();
+                    let url = server.url("/upload");
+                    $runtime::block_on(async {
+                        for enabled in [false, true] {
+                            let client = Client::builder()
+                                .adaptive_h2c(enabled)
+                                .timeout(Duration::from_secs(5))
+                                .build()
+                                .unwrap();
+                            let post = || client.post(&url).unwrap().body("payload");
+                            let first = if enabled {
+                                post()
+                            } else {
+                                post().adaptive_h2c(true).try_clone().unwrap()
+                            };
+                            let second = post().adaptive_h2c(true).retry(RetryConfig::default());
+                            for req in [first, second] {
+                                let response = req.send().await.unwrap();
+                                assert_eq!(response.version(), Version::HTTP_2);
+                                assert_eq!(response.text().await.unwrap(), "7");
+                            }
+                        }
+                    })
+                    .unwrap();
+                    assert_eq!((server.counter.connections(), server.counter.requests()), (2, 4));
+                }
+
+                #[test]
+                fn adaptive_h2c_opt_out_skips_probe_and_fallback_preserves_one_shot_body() {
+                    let server = H1Server::spawn(echo);
+                    let url = format!("http://{}/upload", server.addr);
+                    $runtime::block_on(async {
+                        let client = Client::builder()
+                            .adaptive_h2c(true)
+                            .no_connection_reuse()
+                            .timeout(Duration::from_secs(5))
+                            .build()
+                            .unwrap();
+                        let post = || client.post(&url).unwrap().body_stream(one_shot_body());
+                        for (req, connections) in [
+                            (post().adaptive_h2c(false), 1),
+                            (post().version(Version::HTTP_11), 2),
+                            (post(), 4), // Probe then redial before sending the one-shot body.
+                            (post().adaptive_h2c(true), 5), // Cached HTTP/1.1.
+                        ] {
+                            let response = req.send().await.unwrap();
+                            assert_eq!(response.version(), Version::HTTP_11);
+                            assert!(response.text().await.unwrap().ends_with("body=once"));
+                            assert_eq!(server.counter.connections(), connections);
+                        }
+                    })
+                    .unwrap();
+                    assert_eq!(server.counter.requests(), 4);
+                }
+
+                // Return the prior GET's outcome. Whether that connection survives
+                // or is replaced, the adaptive upload must arrive intact exactly once.
+                async fn post_on_unconfirmed_sender(
+                    client: &Client<impl Observer>,
+                    url: &str,
+                    gate: PrefaceGate,
+                ) -> Result<StatusCode, AioductError> {
+                    let prior = client.get(url).unwrap().h2c_prior_knowledge().send();
+                    let adaptive = async {
+                        gate.ready.await.unwrap();
+                        let mut post = pin!(client
+                            .post(url)
+                            .unwrap()
+                            .adaptive_h2c(true)
+                            .body_stream(one_shot_body())
+                            .send());
+                        assert!(poll!(&mut post).is_pending());
+                        assert_eq!(client.pool_stats().checkout_hits, 1);
+                        gate.release.send(()).unwrap();
+                        post.await.unwrap()
+                    };
+                    let (prior, response) = join(prior, adaptive).await;
+                    assert_eq!(response.version(), Version::HTTP_2);
+                    assert_eq!(response.status(), StatusCode::OK);
+                    assert_eq!(client.pool_stats().waiters, 0);
+                    prior.map(|response| response.status())
+                }
+
+                #[test]
+                fn adaptive_h2c_late_settings_allow_reuse_at_the_physical_limit() {
+                    for balanced in [false, true] {
+                        let (addr, gate, peer) = delayed_settings_peer(Some(b"once"));
+                        let url = format!("http://jobs.test:{}/", addr.port());
+                        $runtime::block_on(async {
+                            let mut builder = Client::builder()
+                                .resolve("jobs.test", addr)
+                                .pool_max_connections_per_key(1)
+                                .pool_max_in_flight_requests_per_connection(3)
+                                .pool_connection_wait_timeout(Duration::from_millis(600))
+                                .connect_timeout(Duration::from_secs(2))
+                                .timeout(Duration::from_secs(3));
+                            if balanced {
+                                builder = builder.client_side_load_balancing(Default::default());
+                            }
+                            let client = builder.build().unwrap();
+                            let prior = post_on_unconfirmed_sender(&client, &url, gate).await;
+                            assert_eq!(prior.unwrap(), StatusCode::OK);
+                        })
+                        .unwrap();
+                        peer.join().unwrap();
+                    }
+                }
+
+                #[test]
+                fn adaptive_h2c_replaces_an_invalid_sender_without_replaying_the_upload() {
+                    let (addr, gate, peer) = invalid_settings_peer();
+                    let url = format!("http://{addr}/");
+                    let (dials, attempts) = mpsc::channel();
+                    let (closed, failures) = mpsc::channel();
+                    let err = $runtime::block_on(async {
+                        let client = Client::builder()
+                            .observer(PrefaceObserver { dials, closed })
+                            .pool_max_connections_per_key(1)
+                            .timeout(Duration::from_secs(3))
+                            .build()
+                            .unwrap();
+                        post_on_unconfirmed_sender(&client, &url, gate).await.unwrap_err()
+                    })
+                    .unwrap();
+                    drop(peer.join().unwrap());
+                    assert!(
+                        matches!(
+                            err.http_protocol(),
+                            Some(HttpProtocolError::Http2Protocol {
+                                reason_code: Some(HttpProtocolError::H2_PROTOCOL_ERROR), ..
+                            })
+                        ),
+                        "{err:?}"
+                    );
+                    // Use event timestamps, not callback order or the arrival of TCP
+                    // packets on different sockets, to check the single-slot limit.
+                    let (ended, cause) = failures.recv_timeout(Duration::from_secs(1)).unwrap();
+                    assert_eq!(cause.as_ref(), err.http_protocol());
+                    let dials = attempts.try_iter().collect::<Vec<_>>();
+                    assert_eq!(dials.len(), 2);
+                    assert!(ended <= dials[1], "replacement dialed before driver closure");
+                }
+
+                fn assert_fallback_after_settings(trigger: ProbeClose) {
+                    let remote_goaway = matches!(trigger, ProbeClose::GoAway);
+                    let (closed, retired) = oneshot::channel();
+                    let (addr, gate, peer) = closed_after_settings_peer(trigger, closed);
+                    let url = format!("http://{addr}/");
+                    let (dials, attempts) = mpsc::channel();
+                    let (closed, failures) = mpsc::channel();
+                    $runtime::block_on(async {
+                        let client = Client::builder()
+                            .observer(PrefaceObserver { dials, closed })
+                            .pool_max_connections_per_key(1)
+                            .timeout(Duration::from_secs(3))
+                            .build()
+                            .unwrap();
+                        let mut post = pin!(client
+                            .post(&url)
+                            .unwrap()
+                            .adaptive_h2c(true)
+                            .body_stream(one_shot_body())
+                            .send());
+                        match select(gate.ready, &mut post).await {
+                            Either::Left((started, _)) => started.unwrap(),
+                            Either::Right(_) => panic!("request finished before peer SETTINGS"),
+                        }
+                        // The driver must close the probe before we poll the POST again.
+                        gate.release.send(()).unwrap();
+                        retired.await.unwrap();
+                        let response = post.await.unwrap();
+                        assert_eq!(response.version(), Version::HTTP_11);
+                        assert_eq!(response.status(), StatusCode::OK);
+                        let echo = response.text().await.unwrap();
+                        assert!(echo.starts_with("method=POST\n"), "{echo}");
+                        assert!(echo.ends_with("\nbody=once"), "{echo}");
+                    })
+                    .unwrap();
+                    peer.join().unwrap();
+                    assert_eq!(attempts.try_iter().count(), 2);
+                    if remote_goaway {
+                        let (_, cause) = failures.recv_timeout(Duration::from_secs(1)).unwrap();
+                        assert!(matches!(cause, Some(HttpProtocolError::Http2GoAway {
+                            initiator: Http2Initiator::Remote,
+                            reason_code: Some(11), ..
+                        })), "{cause:?}");
+                    }
+                }
+
+                #[test]
+                fn adaptive_h2c_goaway_after_settings_falls_back_before_upload() {
+                    assert_fallback_after_settings(ProbeClose::GoAway);
+                }
+
+                #[test]
+                fn adaptive_h2c_eof_after_settings_falls_back_before_upload() {
+                    assert_fallback_after_settings(ProbeClose::Fin);
+                }
+
+                #[test]
+                fn adaptive_h2c_invalid_ping_after_settings_falls_back_before_upload() {
+                    assert_fallback_after_settings(ProbeClose::InvalidPing);
                 }
 
                 #[test]
@@ -1018,17 +1297,44 @@ macro_rules! protocol_semantics_contract {
                     assert_eq!(server.counter.requests(), 1);
                 }
             }
+
+            #[cfg(feature = "blocking")]
+            mod blocking {
+                use std::time::Duration;
+
+                use aioduct::{$blocking, $client};
+                use aioduct_test_server::h1::{H1Server, hello};
+
+                #[test]
+                fn adaptive_h2c_blocking_request_overrides_client_default() {
+                    let server = H1Server::spawn(hello);
+                    let url = format!("http://{}/", server.addr);
+                    let client = $client::builder()
+                        .adaptive_h2c(true)
+                        .no_connection_reuse()
+                        .timeout(Duration::from_secs(5))
+                        .build()
+                        .unwrap();
+                    let client = $blocking::new(client).unwrap();
+                    let get = || client.get(&url).unwrap();
+                    for (req, connections) in [(get().adaptive_h2c(false), 1), (get(), 3)] {
+                        assert_eq!(req.send().unwrap().text().unwrap(), "hello aioduct");
+                        assert_eq!(server.counter.connections(), connections);
+                    }
+                    assert_eq!(server.counter.requests(), 2);
+                }
+            }
         }
     };
 }
 
 mod contract {
     #[cfg(feature = "tokio")]
-    protocol_semantics_contract!(tokio, TokioRuntime, TokioClient);
+    protocol_semantics_contract!(tokio, TokioRuntime, TokioClient, BlockingTokioClient);
 
     #[cfg(feature = "smol")]
-    protocol_semantics_contract!(smol, SmolRuntime, SmolClient);
+    protocol_semantics_contract!(smol, SmolRuntime, SmolClient, BlockingSmolClient);
 
     #[cfg(feature = "compio")]
-    protocol_semantics_contract!(compio, CompioRuntime, CompioClient);
+    protocol_semantics_contract!(compio, CompioRuntime, CompioClient, BlockingCompioClient);
 }

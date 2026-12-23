@@ -89,6 +89,7 @@ fn empty_core_for<B: 'static>() -> HttpEngineCore<B> {
         automatic_content_digest: false,
         cache: None,
         hsts: None,
+        adaptive_h2c: false,
         h2c_probe_cache: H2cProbeCache::new(),
         connection_coalescing: false,
         sensitive_headers: HashSet::new(),
@@ -1563,12 +1564,13 @@ fn classify_pooled_send_result_covers_responses_coalesced_421_recovered_and_stal
     let post_key = test_pool_key("https://example.com/resource", ProtocolHint::Http2);
     let (h2_goaway_conn, h2_driver) = sync_h2_conn();
     if let crate::pool::HttpConnection::H2(sender) = &h2_goaway_conn.conn {
-        sender
-            .control()
-            .mark_goaway(crate::h2_transport::state::RemoteGoAwayInfo {
+        sender.control().mark_goaway(
+            crate::h2_transport::state::RemoteGoAwayInfo {
                 last_stream_id: 1,
                 error_code: 0,
-            });
+            },
+            std::time::Instant::now(),
+        );
     }
     let (mut h2_goaway_conn, _notify_post) = core.share_multiplex(&post_key, h2_goaway_conn, true);
     drop(h2_driver);
@@ -1673,12 +1675,13 @@ fn classify_fresh_send_result_covers_probe_confirmation_goaway_and_fatal_h2_evic
     let key = test_pool_key("https://fresh.example/", ProtocolHint::Http2);
     let (h2_goaway, h2_driver) = sync_h2_conn();
     if let crate::pool::HttpConnection::H2(sender) = &h2_goaway.conn {
-        sender
-            .control()
-            .mark_goaway(crate::h2_transport::state::RemoteGoAwayInfo {
+        sender.control().mark_goaway(
+            crate::h2_transport::state::RemoteGoAwayInfo {
                 last_stream_id: 1,
                 error_code: 0,
-            });
+            },
+            std::time::Instant::now(),
+        );
     }
     let (mut h2_goaway, _notify) = core.share_multiplex(&key, h2_goaway, true);
     drop(h2_driver);

@@ -1,4 +1,5 @@
-use http::{Request, Version};
+use http::header::UPGRADE;
+use http::{Method, Request, Version};
 use http_body::Body;
 
 use crate::auto_tune::AutoTuneConfig;
@@ -10,11 +11,11 @@ use crate::pool::ProtocolHint;
 pub(super) fn select_protocol<B: Body>(
     config: Option<&AutoTuneConfig>,
     explicit_version: Option<Version>,
-    explicit_hint: ProtocolHint,
+    hint: ProtocolHint,
     request: &Request<B>,
 ) -> ProtocolHint {
-    if explicit_hint != ProtocolHint::Auto {
-        return explicit_hint;
+    if !matches!(hint, ProtocolHint::Auto | ProtocolHint::AdaptiveH2c) {
+        return hint;
     }
     // HTTP/1.1 is also the request builder's implicit default. Only an
     // explicit choice pins that version. Dispatch validates HTTP/3 itself.
@@ -22,24 +23,21 @@ pub(super) fn select_protocol<B: Body>(
         Version::HTTP_11 if explicit_version.is_none() => {}
         Version::HTTP_10 | Version::HTTP_11 => return ProtocolHint::AutoHttp1,
         Version::HTTP_2 => return ProtocolHint::Http2,
-        _ => return explicit_hint,
+        _ => return ProtocolHint::Auto,
     }
-    let Some(config) = config else {
-        return explicit_hint;
-    };
-
-    if request.method() == http::Method::CONNECT
-        || request.headers().contains_key(http::header::UPGRADE)
+    if (hint == ProtocolHint::Auto && config.is_none())
+        || request.method() == Method::CONNECT
+        || request.headers().contains_key(UPGRADE)
     {
-        return explicit_hint;
+        return ProtocolHint::Auto;
     }
-
-    request
-        .body()
-        .size_hint()
-        .exact()
-        .filter(|size| *size >= config.large_body_threshold)
-        .map_or(ProtocolHint::Auto, |_| ProtocolHint::Http1)
+    if let Some(config) = config
+        && let Some(size) = request.body().size_hint().exact()
+        && size >= config.large_body_threshold
+    {
+        return ProtocolHint::Http1;
+    }
+    hint
 }
 
 #[cfg(test)]
@@ -177,18 +175,34 @@ mod tests {
             ] {
                 let mut req = request.clone();
                 *req.version_mut() = version;
-                assert_eq!(
-                    select_protocol(policy, Some(version), ProtocolHint::Auto, &req),
-                    hint
-                );
-                if version != Version::HTTP_11 {
+                for preference in [ProtocolHint::Auto, ProtocolHint::AdaptiveH2c] {
                     assert_eq!(
-                        select_protocol(policy, None, ProtocolHint::Auto, &req),
+                        select_protocol(policy, Some(version), preference, &req),
                         hint
                     );
+                    if version != Version::HTTP_11 {
+                        assert_eq!(select_protocol(policy, None, preference, &req), hint);
+                    }
                 }
             }
         }
+    }
+
+    #[test]
+    fn adaptive_h2c_only_replaces_automatic_cleartext_selection() {
+        let config = AutoTuneConfig::new().large_body_threshold(8);
+        let mut req = request(KnownBody(7));
+        let select = |req: &Request<KnownBody>| {
+            select_protocol(Some(&config), None, ProtocolHint::AdaptiveH2c, req)
+        };
+        assert_eq!(select(&req), ProtocolHint::AdaptiveH2c);
+        assert_eq!(select(&request(KnownBody(8))), ProtocolHint::Http1);
+        *req.method_mut() = Method::CONNECT;
+        assert_eq!(select(&req), ProtocolHint::Auto);
+        *req.method_mut() = Method::GET;
+        req.headers_mut()
+            .insert(UPGRADE, "websocket".parse().unwrap());
+        assert_eq!(select(&req), ProtocolHint::Auto);
     }
 
     #[test]

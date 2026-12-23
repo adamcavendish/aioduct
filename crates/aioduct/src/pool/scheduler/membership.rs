@@ -36,6 +36,16 @@ pub(in crate::pool) struct PoolMember {
     pub(super) generation: u64,
 }
 
+#[cfg(test)]
+impl PoolMember {
+    pub(in crate::pool) fn for_test(address: SocketAddr, generation: u64) -> Self {
+        Self {
+            address,
+            generation,
+        }
+    }
+}
+
 impl From<PoolMember> for EndpointIdentity {
     fn from(member: PoolMember) -> Self {
         Self {
@@ -120,7 +130,7 @@ impl TriedMembers {
 
 /// Endpoint history for configured retries of the same finalized hop.
 /// Keep the most recent selection inline until a retry is actually approved.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct RetryPeers {
     previous: RecoveryPeers,
     last: Option<(PoolMember, TransportKind)>,
@@ -129,6 +139,11 @@ pub(crate) struct RetryPeers {
 impl RetryPeers {
     pub(crate) fn previous(&self) -> RecoveryPeers {
         self.previous.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.last.is_none() && self.previous.0.is_none()
     }
 
     pub(crate) fn sending<B>(&mut self, conn: &PooledConnection<B>, prior: &mut RecoveryPeers) {

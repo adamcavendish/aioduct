@@ -7,10 +7,12 @@
 
 use std::future::Future;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use http::{Request, StatusCode, Uri};
+use http::uri::Scheme;
+use http::{Request, StatusCode, Uri, Version};
 use http_body::Body as _;
 
 use crate::body::ObserveRequestBodyMode;
@@ -21,7 +23,10 @@ use crate::observer::{
     AttemptObserver, ConnectionAcquisitionPhase, ConnectionEstablishmentPhase, Observer,
     PhaseSkipReason, PoolLookupResult,
 };
-use crate::pool::{ActiveReservation, DialCandidates, PoolKey, PooledConnection, RetryPeers};
+use crate::pool::{
+    ActiveReservation, DialCandidates, HttpConnection, PoolKey, PooledConnection, ProtocolHint,
+    RetryPeers,
+};
 use crate::response::{Response, ResponseBody};
 use crate::runtime::{RuntimeCompletion, RuntimeLocal, RuntimePoll};
 use crate::timeout::{FirstByte, TimeoutBodyMode, UploadProgress};
@@ -364,6 +369,7 @@ pub(super) struct PooledDispatchContext<'a> {
     pub(super) host: &'a str,
     pub(super) replay_body: Option<&'a Bytes>,
     pub(super) timeouts: AttemptTimeouts,
+    pub(super) connection_deadline: &'a mut ConnectionDeadline,
     pub(super) write_timeout: Option<Duration>,
     pub(super) first_byte_timeout: Option<&'a FirstByte>,
     pub(super) sign_stale_retries: bool,
@@ -385,6 +391,8 @@ pub(super) struct PooledDispatchContext<'a> {
 )]
 pub(super) enum PooledDispatchStep<M: ExecutionMode> {
     Outcome(DispatchOutcome<M::BoxBody, M>),
+    /// The sender withdrew before submission. Other senders remain eligible.
+    Reacquire(PoolKey, Request<M::BoxBody>),
     ContinueFresh {
         pool_key: PoolKey,
         request: Request<M::BoxBody>,
@@ -551,6 +559,19 @@ impl<R: RuntimeCompletion, C, O, M: ExecutionMode> HttpEngine<R, C, O, M> {
     }
 }
 
+fn reacquire_retired_h2<M: ExecutionMode>(
+    conn: &PooledConnection<M::BoxBody>,
+    connection_deadline: ConnectionDeadline,
+    pool_key: PoolKey,
+    request: Request<M::BoxBody>,
+) -> Result<PooledDispatchStep<M>, AioductError> {
+    connection_deadline.check()?;
+    // Drop this exchange before re-entering normal FIFO admission.
+    // The physical slot stays charged until actual disposal.
+    conn.retire_multiplex_transport();
+    Ok(PooledDispatchStep::Reacquire(pool_key, request))
+}
+
 impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O, M> {
     pub(super) async fn dispatch_pooled_connection(
         &self,
@@ -567,6 +588,7 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
             host,
             replay_body,
             timeouts,
+            connection_deadline,
             write_timeout,
             first_byte_timeout,
             sign_stale_retries,
@@ -578,17 +600,46 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
             recovery,
             attempt_observer,
             budget,
-            retry_peers,
+            mut retry_peers,
         } = context;
 
         let coalesced = M::record_pooled_checkout(&self.core, &conn, &pool_key, attempt_observer);
+        // A writable sender from a prior-knowledge dial is not evidence of a
+        // valid peer preface. Check the requesting hint, not the owner's key.
+        let adaptive_h2_reuse = pool_key.protocol == ProtocolHint::AdaptiveH2c
+            && original_uri.scheme() == Some(&Scheme::HTTP)
+            && conn.version() == Version::HTTP_2;
+        if adaptive_h2_reuse && let HttpConnection::H2(sender) = &conn.conn {
+            let control = Arc::clone(sender.control());
+            // Keep caller `connection_deadline` expiry separate from pooled
+            // transport errors (such as H2 keep-alive ping timeout or socket
+            // `TimedOut`) so a dead shared connection triggers reacquire
+            // rather than aborting the caller as a connect timeout.
+            let preface = connection_deadline
+                .run::<R, _, _>(async {
+                    Ok::<_, AioductError>(control.wait_preface_for_reuse().await)
+                })
+                .await?;
+            if preface.is_err() {
+                return reacquire_retired_h2(&conn, *connection_deadline, pool_key, request);
+            }
+        }
         let saved_request = can_stale_retry.then(|| ReplayableRequestHead::capture(&request));
         let req_method = request.method().clone();
         let req_body_empty = request.body().is_end_stream();
         observe_connection_acquired(&conn, ConnectionSource::Reused, attempt_observer);
+        // Close the micro-window across observation callbacks before touching
+        // `budget.sending`, `retry_peers`, `FirstByte`, or request headers.
+        if adaptive_h2_reuse
+            && matches!(&conn.conn, HttpConnection::H2(sender) if !sender.is_ready())
+        {
+            return reacquire_retired_h2(&conn, *connection_deadline, pool_key, request);
+        }
         M::guard_h3_opening(&conn, recovery, &mut request);
         recovery.check()?;
-        budget.sending(&conn, retry_peers);
+        let saved_peers =
+            adaptive_h2_reuse.then(|| (budget.peers.clone(), retry_peers.as_deref().cloned()));
+        budget.sending(&conn, retry_peers.as_deref_mut());
         let send_result = self
             .try_send_on_pooled_connection_with_first_byte_timeout(
                 &mut conn,
@@ -598,6 +649,26 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
                 first_byte_timeout,
             )
             .await;
+        // Close any remaining micro-window between the readiness check above
+        // and synchronous submission: if the connection closed before
+        // enqueueing, roll back peer history, clear request-scoped first-byte
+        // timer state, and reacquire under the original connection deadline
+        // without consuming stale-retry budget.
+        let send_result = match send_result {
+            Err(PooledSendOutcome::PreSubmitRejected { mut request, .. }) if adaptive_h2_reuse => {
+                if let Some((saved_budget_peers, saved_retry_peers)) = saved_peers {
+                    budget.peers = saved_budget_peers;
+                    if let (Some(target), Some(saved)) = (retry_peers, saved_retry_peers) {
+                        *target = saved;
+                    }
+                }
+                if let Some(clock) = first_byte_timeout {
+                    clock.clear_request(&mut request);
+                }
+                return reacquire_retired_h2(&conn, *connection_deadline, pool_key, *request);
+            }
+            other => other,
+        };
         let ctx = PooledSendContext {
             original_uri,
             host,
@@ -608,7 +679,7 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
             timeouts,
             first_byte_timeout,
         };
-        match classify_pooled_send_result(
+        let (request, recovery, clear_h3_alt_svc) = match classify_pooled_send_result(
             &self.core,
             &mut conn,
             send_result,
@@ -623,27 +694,26 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
                 {
                     pool_key = owner.clone();
                 }
-                Ok(PooledDispatchStep::Outcome(DispatchOutcome::Response(
+                return Ok(PooledDispatchStep::Outcome(DispatchOutcome::Response(
                     self.finish_response(pool_key, conn, resp, &req_method, req_body_empty)
                         .await,
-                )))
+                )));
             }
-            PooledSendDecision::Retry(prepared) => Ok(PooledDispatchStep::Outcome(
-                DispatchOutcome::Retry(prepared),
-            )),
-            PooledSendDecision::RecoverH2(h2_recovery) => Ok(PooledDispatchStep::Outcome(
-                DispatchOutcome::RecoverH2(h2_recovery),
-            )),
+            PooledSendDecision::Retry(prepared) => {
+                return Ok(PooledDispatchStep::Outcome(DispatchOutcome::Retry(
+                    prepared,
+                )));
+            }
+            PooledSendDecision::RecoverH2(h2_recovery) => {
+                return Ok(PooledDispatchStep::Outcome(DispatchOutcome::RecoverH2(
+                    h2_recovery,
+                )));
+            }
             PooledSendDecision::ContinueFresh {
-                request: recovered,
-                recovery: next_recovery,
+                request,
+                recovery,
                 clear_h3_alt_svc,
-            } => Ok(PooledDispatchStep::ContinueFresh {
-                pool_key,
-                request: recovered,
-                recovery: next_recovery,
-                clear_h3_alt_svc,
-            }),
+            } => (request, recovery, clear_h3_alt_svc),
             PooledSendDecision::RebuildAndRetry {
                 saved_request,
                 recovery: next_recovery,
@@ -663,17 +733,18 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
                     )
                     .await?;
                 if return_as_retry {
-                    Ok(PooledDispatchStep::Outcome(DispatchOutcome::Retry(rebuilt)))
-                } else {
-                    Ok(PooledDispatchStep::ContinueFresh {
-                        pool_key,
-                        request: rebuilt,
-                        recovery: next_recovery,
-                        clear_h3_alt_svc: false,
-                    })
+                    return Ok(PooledDispatchStep::Outcome(DispatchOutcome::Retry(rebuilt)));
                 }
+                (rebuilt, next_recovery, false)
             }
-        }
+        };
+        *connection_deadline = timeouts.start_connection_for(recovery);
+        Ok(PooledDispatchStep::ContinueFresh {
+            pool_key,
+            request,
+            recovery,
+            clear_h3_alt_svc,
+        })
     }
 
     pub(super) async fn establish_direct_or_proxy_tcp(

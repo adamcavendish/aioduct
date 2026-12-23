@@ -529,6 +529,8 @@ where
     }
 
     /// Set a timeout for establishing a forwarded upstream connection.
+    /// This overrides the client's connection timeout, including when waiting
+    /// for peer SETTINGS on a reused cleartext connection.
     pub fn connect_timeout(mut self, duration: Duration) -> Self {
         self.connect_timeout = Some(duration);
         self
@@ -617,9 +619,14 @@ where
         self
     }
 
-    /// Try HTTP/2 prior knowledge; fall back to HTTP/1.1 if the upstream rejects it.
+    /// Probe a cleartext upstream for HTTP/2 and fall back to HTTP/1.1 on rejection.
     ///
-    /// The result is cached per-authority — subsequent requests skip the probe.
+    /// Use only with out-of-band knowledge of upstream HTTP/2 support
+    /// (RFC 9113 §3.3). Results are scoped to the route and endpoint. The
+    /// connection timeout includes waiting for peer SETTINGS on reuse.
+    /// HTTPS retains normal ALPN and HTTP/3 selection without this probe or wait.
+    /// Selecting a probe on a Unix socket returns [`AioductError::Unsupported`]
+    /// before dialing.
     pub fn adaptive_h2c(mut self) -> Self {
         self.protocol_hint = ProtocolHint::AdaptiveH2c;
         self
@@ -928,6 +935,14 @@ where
         )?;
         plan.apply(&mut parts, body.is_end_stream())?;
         validate_forward_content_length(&mut parts.headers, body.size_hint())?;
+        #[cfg(unix)]
+        if plan.is_negotiated() {
+            // Unix sockets are cleartext even for HTTPS URIs. Check the negotiated
+            // preference before HTTPS normalization, but not a fixed egress.
+            self.client
+                .core
+                .validate_h2c_transport(self.protocol_hint)?;
+        }
         let full_uri = plan.full_uri().clone();
         let response_header_policy = plan.response_header_policy();
         let body_replayability = BodyReplayability::for_forwarded_body(&body);
@@ -968,7 +983,9 @@ where
                 read_timeout: self.read_timeout,
             },
             timeout,
-            connect_timeout: self.connect_timeout,
+            connect_timeout: self
+                .connect_timeout
+                .or(self.client.default_connect_timeout()),
             first_byte_timeout: self.first_byte_timeout,
             write_timeout: self.write_timeout,
             sign_final_request: self.sign_final_request,

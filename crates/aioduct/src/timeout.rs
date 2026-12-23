@@ -172,6 +172,14 @@ impl FirstByte {
         self.active.lock().take();
     }
 
+    /// Disarm the active first-byte clock and strip the completion signal from
+    /// an unsent request so a pre-submit reacquisition does not carry an armed
+    /// empty-body deadline across subsequent connection setup.
+    pub(crate) fn clear_request<B>(&self, request: &mut http::Request<B>) {
+        self.clear();
+        request.extensions_mut().remove::<Arc<CompletionSignal>>();
+    }
+
     #[cfg(test)]
     pub(crate) fn has_active(&self) -> bool {
         self.active.lock().is_some()

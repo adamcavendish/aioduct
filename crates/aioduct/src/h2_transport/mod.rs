@@ -38,7 +38,7 @@ pub(crate) use body::H2RecvBody;
 pub(crate) use driver::WallH2Clock;
 pub(crate) use driver::{H2Clock, H2Driver, RuntimeH2Clock};
 pub(crate) use error::IntoH2BodyError;
-pub(crate) use state::{H2Control, H2OpenedResponse};
+pub(crate) use state::{H2Control, H2OpenedResponse, MetricsAttachOutcome};
 use state::{H2SubmitQueue, StreamSubmitFailure, SubmittedRequest};
 pub(crate) use upgrade::H2UpgradeIo;
 
@@ -246,9 +246,6 @@ impl<B> Future for PendingH2Response<B> {
                 this.completed = true;
                 this.rx = None;
                 let outcome = match failure {
-                    StreamSubmitFailure::PreSubmitRejected { error, request } => {
-                        H2SendOutcome::PreSubmitRejected { error, request }
-                    }
                     StreamSubmitFailure::Recovered { error, request } => {
                         H2SendOutcome::Recovered { error, request }
                     }

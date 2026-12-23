@@ -837,8 +837,7 @@ impl<B> Drop for PoolInner<B> {
         let cached = self.physical.take_all_cached();
         for entry in cached.values().flatten() {
             if let Some(budget) = &entry.connection.exchange_budget {
-                budget.withdraw();
-                budget.close_if_unused();
+                budget.force_close_if_unused();
             }
             entry.connection.close_exclusive_h1(&self.physical);
         }

@@ -10,20 +10,20 @@ use crate::client::{
 };
 use crate::error::AioductError;
 use crate::mode::ExecutionMode;
-use crate::pool::RejectedAlias;
+use crate::pool::{ProtocolHint, RejectedAlias};
 use crate::retry::{
     RetryConfig, RetryDecision, is_idempotent, is_retryable_error, is_retryable_status,
     parse_retry_after,
 };
 
-/// Resolved per-request timeout and Content-Digest settings after applying
-/// client defaults and explicit per-request overrides.
+/// Request settings after applying client defaults and per-request overrides.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct EffectiveRequestOptions {
     pub(super) timeout: Option<Duration>,
     pub(super) connect_timeout: Option<Duration>,
     pub(super) write_timeout: Option<Duration>,
     pub(super) read_timeout: Option<Duration>,
+    pub(super) protocol_hint: ProtocolHint,
     pub(super) automatic_content_digest: bool,
 }
 

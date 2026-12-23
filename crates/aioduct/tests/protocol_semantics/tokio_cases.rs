@@ -1,8 +1,28 @@
+use std::io;
+use std::net::SocketAddr;
+use std::pin::{Pin, pin};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
-use aioduct::HttpEngine;
-use aioduct::runtime::TokioRuntime;
+use aioduct::body::StreamingBody;
 use aioduct::runtime::tokio_rt::TcpConnector;
+use aioduct::runtime::{ConnectorSend, TokioRuntime, TransportLifetime};
+use aioduct::{
+    AioductError, ConnectionObservation, ConnectionObservationEvent, HttpEngine, NoopObserver,
+    SendMode, SocketConfig,
+};
+use aioduct_test_server::h2::preface::{ReuseFallback, settings_ack_failure_reuse_peer};
+use bytes::Bytes;
+use futures_util::{poll, stream};
+use http::{StatusCode, Version};
+use http_body::Frame;
+use http_body_util::StreamBody;
+use hyper::rt::{Read, ReadBufCursor, Write};
+use tokio::runtime::Builder;
+use tokio::sync::Notify;
+use tokio::time::sleep;
 
 use crate::protocol_semantics::common::{h1_client, h2_client, valid_forward_request};
 
@@ -678,4 +698,253 @@ async fn adaptive_h2c_ttl_expiry_reprobes() {
         "TTL expiry should re-probe, got {} requests",
         counter.requests()
     );
+}
+
+#[test]
+fn adaptive_h2c_reuse_settings_ack_broken_pipe_both_poll_orders_current_thread() {
+    #[derive(Clone, Default)]
+    struct AckFailHarness {
+        dials: Arc<AtomicUsize>,
+        ack_failed: Arc<AtomicBool>,
+        ack_notify: Arc<Notify>,
+        driver_closed: Arc<AtomicBool>,
+        driver_closed_notify: Arc<Notify>,
+    }
+
+    impl AckFailHarness {
+        fn connector(&self, dial_delay: Duration) -> AckFailConnector {
+            AckFailConnector {
+                dial_delay,
+                harness: self.clone(),
+            }
+        }
+
+        fn observer(&self) -> CloseNotifyObserver {
+            CloseNotifyObserver(self.clone())
+        }
+
+        fn next_dial_is_first(&self) -> bool {
+            self.dials.fetch_add(1, Ordering::SeqCst) == 0
+        }
+
+        fn record_ack_failed(&self) {
+            self.ack_failed.store(true, Ordering::SeqCst);
+            self.ack_notify.notify_waiters();
+        }
+
+        fn record_driver_closed(&self) {
+            self.driver_closed.store(true, Ordering::SeqCst);
+            self.driver_closed_notify.notify_waiters();
+        }
+
+        fn ack_failed(&self) -> bool {
+            self.ack_failed.load(Ordering::SeqCst)
+        }
+
+        async fn wait_ack_failed(&self) {
+            while !self.ack_failed.load(Ordering::SeqCst) {
+                self.ack_notify.notified().await;
+            }
+        }
+
+        async fn wait_driver_closed(&self) {
+            while !self.driver_closed.load(Ordering::SeqCst) {
+                self.driver_closed_notify.notified().await;
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct CloseNotifyObserver(AckFailHarness);
+
+    aioduct_test_support::impl_connection_observer!(CloseNotifyObserver);
+
+    impl ConnectionObservation for CloseNotifyObserver {
+        fn on_connection(&self, event: &ConnectionObservationEvent<'_>) {
+            if matches!(event, ConnectionObservationEvent::Closed { .. }) {
+                self.0.record_driver_closed();
+            }
+        }
+    }
+
+    struct AckFailStream {
+        inner: <TcpConnector as ConnectorSend>::Stream,
+        fail_ack: bool,
+        harness: AckFailHarness,
+    }
+
+    impl SocketConfig for AckFailStream {
+        fn set_keepalive(
+            &self,
+            time: Duration,
+            interval: Option<Duration>,
+            retries: Option<u32>,
+        ) -> io::Result<()> {
+            self.inner.set_keepalive(time, interval, retries)
+        }
+    }
+
+    impl Read for AckFailStream {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: ReadBufCursor<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl Write for AckFailStream {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            const SETTINGS_ACK: [u8; 9] = [0, 0, 0, 4, 1, 0, 0, 0, 0];
+            if self.fail_ack && buf.starts_with(&SETTINGS_ACK) {
+                self.harness.record_ack_failed();
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "injected SETTINGS ACK failure",
+                )));
+            }
+            Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    #[derive(Clone)]
+    struct AckFailConnector {
+        dial_delay: Duration,
+        harness: AckFailHarness,
+    }
+
+    impl ConnectorSend for AckFailConnector {
+        type Stream = AckFailStream;
+
+        async fn connect(
+            &self,
+            addr: SocketAddr,
+            lifetime: TransportLifetime,
+        ) -> io::Result<Self::Stream> {
+            let is_first = self.harness.next_dial_is_first();
+            if !self.dial_delay.is_zero() {
+                sleep(self.dial_delay).await;
+            }
+            let inner = TcpConnector.connect(addr, lifetime).await?;
+            Ok(AckFailStream {
+                inner,
+                fail_ack: is_first,
+                harness: self.harness.clone(),
+            })
+        }
+    }
+
+    let rt = Builder::new_current_thread().enable_all().build().unwrap();
+
+    for fallback in [
+        ReuseFallback::NoReplacement,
+        ReuseFallback::ExpectReplacement,
+    ] {
+        let tight = fallback == ReuseFallback::NoReplacement;
+        for driver_first in [true, false] {
+            let (addr, gate, uploads, peer) = settings_ack_failure_reuse_peer(fallback);
+            let url = format!("http://{addr}/upload");
+            rt.block_on(async {
+                let harness = AckFailHarness::default();
+                let dial_delay = if tight {
+                    Duration::from_millis(360)
+                } else {
+                    Duration::ZERO
+                };
+                let client =
+                    HttpEngine::<TokioRuntime, AckFailConnector, NoopObserver, SendMode>::builder_with_connector(
+                        harness.connector(dial_delay),
+                    )
+                    .observer(harness.observer())
+                    .timeout(Duration::from_secs(3))
+                    .build()
+                    .unwrap();
+
+                let prior_client = client.clone();
+                let prior_url = url.clone();
+                let prior = tokio::spawn(async move {
+                    prior_client
+                        .get(&prior_url)
+                        .unwrap()
+                        .h2c_prior_knowledge()
+                        .connect_timeout(Duration::from_secs(2))
+                        .send()
+                        .await
+                });
+
+                gate.ready.await.unwrap();
+
+                let connect_budget = if tight {
+                    Duration::from_millis(400)
+                } else {
+                    Duration::from_secs(2)
+                };
+                let mut post = pin!(
+                    client
+                        .post(&url)
+                        .unwrap()
+                        .adaptive_h2c(true)
+                        .connect_timeout(connect_budget)
+                        .body_stream(StreamingBody::new(StreamBody::new(stream::iter([
+                            Ok::<_, io::Error>(Frame::data(Bytes::from_static(b"once"))),
+                        ]))))
+                        .send()
+                );
+                assert!(poll!(&mut post).is_pending());
+                assert_eq!(client.pool_stats().checkout_hits, 1);
+
+                if tight {
+                    sleep(Duration::from_millis(120)).await;
+                }
+                gate.release.send(()).unwrap();
+                // Wait until H2Driver hits the injected BrokenPipe on SETTINGS ACK.
+                harness.wait_ack_failed().await;
+                if driver_first {
+                    // Wait on the explicit observer Closed notification so H2Driver
+                    // has completely finished exiting before polling `post`.
+                    harness.wait_driver_closed().await;
+                }
+                let post_res = post.await;
+                let prior_res = prior.await.unwrap();
+                assert!(prior_res.is_err());
+                assert!(harness.ack_failed());
+                assert_eq!(
+                    client.pool_stats().stale_reuse_retries,
+                    0,
+                    "fallback={fallback:?} driver_first={driver_first}"
+                );
+                if tight {
+                    let err = post_res.unwrap_err();
+                    assert_eq!(
+                        err.inner(),
+                        Some(&AioductError::ConnectTimeout),
+                        "driver_first={driver_first}: {err:?}"
+                    );
+                } else {
+                    let resp = post_res.unwrap();
+                    assert_eq!(resp.version(), Version::HTTP_2);
+                    assert_eq!(resp.status(), StatusCode::OK);
+                }
+            });
+            peer.join().unwrap();
+            assert_eq!(
+                uploads.count(),
+                usize::from(!tight),
+                "fallback={fallback:?} driver_first={driver_first}"
+            );
+        }
+    }
 }

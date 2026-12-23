@@ -173,6 +173,12 @@ pub(super) enum AutomaticHost {
 }
 
 pub(super) enum PooledSendOutcome<B> {
+    /// Connection was already known closed/broken synchronously before
+    /// enqueueing the request onto the transport; original request is intact.
+    PreSubmitRejected {
+        error: AioductError,
+        request: Box<http::Request<B>>,
+    },
     Recovered {
         error: AioductError,
         request: Box<http::Request<B>>,
@@ -183,7 +189,9 @@ pub(super) enum PooledSendOutcome<B> {
 impl<B> PooledSendOutcome<B> {
     pub(super) fn into_error(self) -> AioductError {
         match self {
-            Self::Recovered { error, .. } | Self::Failed(error) => error,
+            Self::PreSubmitRejected { error, .. }
+            | Self::Recovered { error, .. }
+            | Self::Failed(error) => error,
         }
     }
 }
@@ -744,6 +752,18 @@ impl<B: 'static> HttpEngineCore<B> {
         result
     }
 
+    fn complete_unsent_h2_lease(conn: &mut PooledConnection<B>, error: &AioductError) {
+        if let Some(crate::pool::ActiveStreamPermit::H2(lease)) = &mut conn.active_stream_permit {
+            lease.complete();
+        }
+        if error
+            .http_protocol()
+            .is_some_and(crate::HttpProtocolError::is_remote_h2_goaway)
+        {
+            conn.h2_stream_proven_unprocessed = true;
+        }
+    }
+
     pub(super) async fn try_send_on_pooled_connection<M: ExecutionMode>(
         conn: &mut PooledConnection<B>,
         mut request: http::Request<B>,
@@ -753,6 +773,16 @@ impl<B: 'static> HttpEngineCore<B> {
         B: http_body::Body<Data = bytes::Bytes, Error = crate::error::AioductError>,
     {
         conn.h2_stream_proven_unprocessed = false;
+        if let HttpConnection::H2(sender) = &conn.conn
+            && !sender.is_ready()
+        {
+            let error = sender.control().rejection_error();
+            Self::complete_unsent_h2_lease(conn, &error);
+            return Err(PooledSendOutcome::PreSubmitRejected {
+                error,
+                request: Box::new(request),
+            });
+        }
         Self::finalize_deferred_request_headers(&mut request, conn)
             .map_err(PooledSendOutcome::Failed)?;
         let automatic_host = Self::prepare_request_target_for_connection(&mut request, conn, &url)
@@ -831,21 +861,18 @@ impl<B: 'static> HttpEngineCore<B> {
                         );
                         Ok((response, opened.upgrade))
                     }
-                    Err(
-                        crate::h2_transport::H2SendOutcome::PreSubmitRejected { error, request }
-                        | crate::h2_transport::H2SendOutcome::Recovered { error, request },
-                    ) => {
-                        if let Some(crate::pool::ActiveStreamPermit::H2(lease)) =
-                            &mut conn.active_stream_permit
-                        {
-                            lease.complete();
-                        }
-                        if error
-                            .http_protocol()
-                            .is_some_and(crate::HttpProtocolError::is_remote_h2_goaway)
-                        {
-                            conn.h2_stream_proven_unprocessed = true;
-                        }
+                    Err(crate::h2_transport::H2SendOutcome::PreSubmitRejected {
+                        error,
+                        request,
+                    }) => {
+                        Self::complete_unsent_h2_lease(conn, &error);
+                        Err(PooledSendOutcome::PreSubmitRejected {
+                            error,
+                            request: Box::new(request.map(crate::pool::H2Body::into_inner)),
+                        })
+                    }
+                    Err(crate::h2_transport::H2SendOutcome::Recovered { error, request }) => {
+                        Self::complete_unsent_h2_lease(conn, &error);
                         Err(PooledSendOutcome::Recovered {
                             error,
                             request: Box::new(request.map(crate::pool::H2Body::into_inner)),
@@ -864,7 +891,10 @@ impl<B: 'static> HttpEngineCore<B> {
             HttpConnection::H3(_) => unreachable!("HTTP/3 is dispatched above"),
         };
 
-        if !matches!(&result, Err(PooledSendOutcome::Recovered { .. })) {
+        if !matches!(
+            &result,
+            Err(PooledSendOutcome::PreSubmitRejected { .. } | PooledSendOutcome::Recovered { .. })
+        ) {
             conn.record_request(body_size);
         }
         let response = result.map(|(mut response, upgrade_io)| {

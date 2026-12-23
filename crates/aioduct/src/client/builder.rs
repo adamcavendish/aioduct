@@ -222,6 +222,7 @@ pub struct HttpEngineBuilder<R, C, O = crate::observer::NoopObserver, M: Executi
     automatic_content_digest: bool,
     cache: Option<HttpCache>,
     hsts: Option<crate::hsts::HstsStore>,
+    adaptive_h2c: bool,
     h2c_probe_ttl: Option<Duration>,
     connection_coalescing: bool,
     sensitive_headers: HashSet<HeaderName>,
@@ -312,6 +313,7 @@ impl<R, C, M: ExecutionMode> HttpEngineBuilder<R, C, crate::observer::NoopObserv
             automatic_content_digest: false,
             cache: None,
             hsts: None,
+            adaptive_h2c: false,
             h2c_probe_ttl: None,
             connection_coalescing: true,
             sensitive_headers: HashSet::new(),
@@ -550,6 +552,7 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
             automatic_content_digest: self.automatic_content_digest,
             cache: self.cache,
             hsts: self.hsts,
+            adaptive_h2c: self.adaptive_h2c,
             h2c_probe_ttl: self.h2c_probe_ttl,
             connection_coalescing: self.connection_coalescing,
             sensitive_headers: self.sensitive_headers,
@@ -680,6 +683,7 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
                 automatic_content_digest: self.automatic_content_digest,
                 cache: self.cache.inspect(|cache| cache.bind_clock::<R>()),
                 hsts: self.hsts.inspect(|store| store.bind_clock::<R>()),
+                adaptive_h2c: self.adaptive_h2c,
                 h2c_probe_cache: self
                     .h2c_probe_ttl
                     .map(|ttl| H2cProbeCache::with_ttl_and_clock(ttl, R::now))

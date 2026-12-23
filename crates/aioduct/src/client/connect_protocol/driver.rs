@@ -7,7 +7,7 @@ use hyper::rt::{Read, Write};
 
 use crate::body::{BoxBodyLocal, BoxBodySend};
 use crate::error::AioductError;
-use crate::h2_transport::{H2Driver, RuntimeH2Clock};
+use crate::h2_transport::{H2Driver, MetricsAttachOutcome, RuntimeH2Clock};
 use crate::http2::Http2Config;
 use crate::mode::{ExecutionMode, LocalMode, SendMode};
 #[cfg(feature = "rustls")]
@@ -245,23 +245,57 @@ where
     let close_guard = group.close_on_drop();
     let (sender, mut driver) =
         crate::h2_transport::handshake::<R, S, H2Body<M::BoxBody>>(stream, http2);
-    if settings.is_required() {
-        // Poll the single-task driver locally until the policy-required
-        // SETTINGS preface arrives. No association or lifecycle is published
-        // before acceptance.
-        if let Err(error) = driver.accept_preface_within(CONFIRMATION_TIMEOUT).await {
-            drop(driver);
-            return Err(fail_group_establishment(&group, observation.as_ref(), error).await);
-        }
-    } else if let Err(error) = driver.flush_initial_preface().await {
+    if let Err(error) = driver.flush_initial_preface().await {
         drop(driver);
         return Err(fail_group_establishment(&group, observation.as_ref(), error).await);
     }
 
+    let control = Arc::clone(sender.control());
+    let mut driver = Some(driver);
+    if settings.is_required() {
+        // Spawn the single-task driver before waiting on the peer SETTINGS
+        // preface so frame observation timestamps advance on socket readiness
+        // even when the caller is not actively polled. Lifecycle metrics stay
+        // detached until the connection is confirmed and still open.
+        if let Some(driver) = driver.take() {
+            M::spawn_h2(driver, &group);
+        }
+        if let Err(error) = control.wait_preface_within::<R>(CONFIRMATION_TIMEOUT).await {
+            return Err(fail_group_establishment(&group, observation.as_ref(), error).await);
+        }
+        if !control.is_accepting() {
+            return Err(fail_group_establishment(
+                &group,
+                observation.as_ref(),
+                control.rejection_error(),
+            )
+            .await);
+        }
+    }
+
     let mut pooled = PooledConnection::new_h2_with_observation(sender, observation, R::now());
     pooled.observe_established();
-    driver.set_metrics(Arc::clone(&pooled.metrics));
-    M::spawn_h2(driver, &group);
+    if let Some(mut driver) = driver {
+        driver.set_metrics(Arc::clone(&pooled.metrics));
+        M::spawn_h2(driver, &group);
+    } else {
+        match control.attach_metrics_or_take_natural_close(Arc::clone(&pooled.metrics)) {
+            MetricsAttachOutcome::AttachedOpen => {}
+            MetricsAttachOutcome::EmitClosed(natural_close_err) => {
+                pooled.metrics.observe_closed(natural_close_err.clone());
+                drop(pooled);
+                group.close();
+                group.drained().await;
+                return Err(natural_close_err.unwrap_or_else(|| control.rejection_error()));
+            }
+            MetricsAttachOutcome::AlreadyCancelled => {
+                drop(pooled);
+                group.close();
+                group.drained().await;
+                return Err(control.rejection_error());
+            }
+        }
+    }
     pooled.task_group = Some(group);
     close_guard.disarm();
     Ok(pooled)
@@ -1085,7 +1119,8 @@ mod tests {
 
     mod unified {
         use std::collections::VecDeque;
-        use std::future::Future;
+        use std::fmt;
+        use std::future::{Future, poll_fn};
         use std::io;
         use std::marker::PhantomData;
         use std::net::SocketAddr;
@@ -1093,17 +1128,20 @@ mod tests {
         use std::rc::Rc;
         use std::sync::{Arc, Mutex};
         use std::task::{Context, Poll, Waker};
-        use std::time::Duration;
+        use std::time::{Duration, Instant};
 
         use hyper::rt::{Read, ReadBufCursor, Write};
 
         use crate::client::{HttpEngine, HttpEngineBuilder};
-        use crate::error::AioductError;
+        use crate::error::{AioductError, HttpProtocolError, HttpProtocolVersion};
         use crate::http2::Http2Config;
         use crate::mode::{EngineMode, LocalMode, SendMode};
-        use crate::observer::{ConnectionObservationOwner, Interest, Observer};
+        use crate::observer::{
+            ConnectionObservation, ConnectionObservationEvent, ConnectionObservationOwner,
+            Interest, NoopRequestObservation, Observer, RequestInfo,
+        };
         use crate::pool::{HttpConnection, ProtocolHint};
-        use crate::runtime::fake::{FakeHandle, FakeLocalRuntime, FakeRuntime};
+        use crate::runtime::fake::{FakeClock, FakeHandle, FakeLocalRuntime, FakeRuntime};
         use crate::runtime::task_group::TaskGroup;
         use crate::runtime::transport::TransportLifetime;
         use crate::runtime::{
@@ -1148,8 +1186,27 @@ mod tests {
                 )
             }
 
+            fn close_read(&self) {
+                let _waker = {
+                    let mut incoming = self.incoming.lock().unwrap_or_else(|err| err.into_inner());
+                    incoming.read_closed = true;
+                    incoming.read_waker.take()
+                };
+            }
+
+            fn close_write(&self) {
+                let waker = {
+                    let mut outgoing = self.outgoing.lock().unwrap_or_else(|err| err.into_inner());
+                    outgoing.write_closed = true;
+                    outgoing.read_waker.take()
+                };
+                if let Some(waker) = waker {
+                    waker.wake();
+                }
+            }
+
             async fn read_chunk(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-                std::future::poll_fn(|cx| {
+                poll_fn(|cx| {
                     let mut incoming = self.incoming.lock().unwrap();
                     if incoming.buf.is_empty() {
                         if incoming.write_closed {
@@ -1169,14 +1226,12 @@ mod tests {
 
             async fn write_all_bytes(&mut self, mut data: &[u8]) -> io::Result<()> {
                 while !data.is_empty() {
-                    let n = std::future::poll_fn(|cx| Pin::new(&mut *self).poll_write(cx, data))
-                        .await?;
+                    let n = poll_fn(|cx| Pin::new(&mut *self).poll_write(cx, data)).await?;
                     data = &data[n..];
                 }
                 Ok(())
             }
 
-            #[cfg(feature = "rustls")]
             fn close_peer_handle(&self) -> impl FnOnce() + Send + use<> {
                 let incoming = Arc::clone(&self.incoming);
                 let outgoing = Arc::clone(&self.outgoing);
@@ -1199,25 +1254,8 @@ mod tests {
 
         impl Drop for MemoryDuplex {
             fn drop(&mut self) {
-                let waker = {
-                    let mut outgoing = self
-                        .outgoing
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    outgoing.write_closed = true;
-                    outgoing.read_waker.take()
-                };
-                let _incoming_waker = {
-                    let mut incoming = self
-                        .incoming
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    incoming.read_closed = true;
-                    incoming.read_waker.take()
-                };
-                if let Some(waker) = waker {
-                    waker.wake();
-                }
+                self.close_read();
+                self.close_write();
             }
         }
 
@@ -1274,14 +1312,7 @@ mod tests {
             }
 
             fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-                let waker = {
-                    let mut outgoing = self.outgoing.lock().unwrap();
-                    outgoing.write_closed = true;
-                    outgoing.read_waker.take()
-                };
-                if let Some(waker) = waker {
-                    waker.wake();
-                }
+                self.close_write();
                 Poll::Ready(Ok(()))
             }
         }
@@ -1677,6 +1708,69 @@ mod tests {
         }
 
         #[test]
+        fn probe_preserves_rejections_arriving_while_arming_the_timer() {
+            // Let the socket task process the peer's bytes while the caller
+            // is registering its timeout, not before or after that poll.
+            struct Interleaved;
+            impl RuntimeCompletion for Interleaved {
+                type Mode = SendMode;
+                type Sleep = <FakeRuntime as RuntimeCompletion>::Sleep;
+
+                fn now() -> Instant {
+                    FakeRuntime::now()
+                }
+
+                fn sleep(duration: Duration) -> Self::Sleep {
+                    FakeRuntime::sleep(duration)
+                }
+
+                fn sleep_until(deadline: Instant) -> Self::Sleep {
+                    FakeRuntime::block_on(FakeRuntime::sleep(Duration::from_nanos(1))).unwrap();
+                    FakeRuntime::sleep_until(deadline)
+                }
+
+                fn block_on<F: Future>(future: F) -> Result<F::Output, AioductError> {
+                    FakeRuntime::block_on(future)
+                }
+            }
+            impl RuntimePoll for Interleaved {
+                fn spawn_send<F: Future<Output = ()> + Send + 'static>(future: F) {
+                    FakeRuntime::spawn_send(future);
+                }
+            }
+
+            FakeRuntime::enter(|rt| {
+                for (wire, code) in [
+                    (b"HTTP/1.1 400 Bad Request\r\n\r\n".as_slice(), 1),
+                    (&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 128, 0, 0, 0], 3),
+                    (&[0, 0, 6, 4, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0], 6),
+                ] {
+                    let (engine, events) =
+                        build_engine::<Interleaved, SendMode>(Interest::CONNECTION_ESTABLISHMENT);
+                    let (client, mut peer) = MemoryDuplex::pair();
+                    rt.block_on(peer.write_all_bytes(wire)).unwrap();
+                    let err = rt
+                        .block_on(
+                            engine.connect_h2_prior_knowledge_confirmed_with_observation(
+                                client,
+                                engine.begin_connection_observation(),
+                                TaskGroup::default(),
+                            ),
+                        )
+                        .err()
+                        .expect("invalid server preface");
+                    assert!(
+                        matches!(err.http_protocol(), Some(HttpProtocolError::Http2Protocol {
+                            reason_code: Some(actual), ..
+                        }) if *actual == code),
+                        "{err:?}"
+                    );
+                    assert_eq!(*events.lock().unwrap(), [format!("failed:{err}")]);
+                }
+            });
+        }
+
+        #[test]
         fn connect_h2_prior_knowledge_handles_confirmed_settings_and_early_eof_in_both_modes() {
             // Empty HTTP/2 SETTINGS frame (length=0, type=0x04, flags=0, stream=0).
             const SERVER_SETTINGS_FRAME: &[u8] = &[0, 0, 0, 4, 0, 0, 0, 0, 0];
@@ -1694,6 +1788,15 @@ mod tests {
                 }
                 let mut buf = [0u8; 1024];
                 while server_io.read_chunk(&mut buf).await.unwrap_or(0) > 0 {}
+            }
+
+            async fn close_after_preface(mut io: MemoryDuplex) {
+                let mut buf = [0; 64];
+                assert!(io.read_chunk(&mut buf).await.unwrap() > 0);
+                // Half-close only. Dropping the read side as well can fail
+                // the client's pending writes with BrokenPipe before EOF.
+                io.close_write();
+                while io.read_chunk(&mut buf).await.unwrap() > 0 {}
             }
 
             fn run<R, M, S>(
@@ -1796,7 +1899,7 @@ mod tests {
                 rt.block_on(group.drained());
                 drop(pooled);
 
-                // 3a. Immediate peer drop fails `builder.handshake` directly with Hyper error,
+                // 3a. Immediate peer drop fails the first preface write directly,
                 //     closes/drains `group`, and emits EstablishmentFailed.
                 events.lock().unwrap().clear();
                 let (client_io, server_io) = MemoryDuplex::pair();
@@ -1814,8 +1917,14 @@ mod tests {
                     .err()
                     .expect("immediate peer drop must fail H2 handshake");
                 assert!(
-                    matches!(err, AioductError::HttpProtocol(_)),
-                    "expected immediate HttpProtocol H2 handshake error, got {err:?}"
+                    matches!(
+                        err.http_protocol(),
+                        Some(HttpProtocolError::Io {
+                            kind: io::ErrorKind::BrokenPipe,
+                            ..
+                        })
+                    ),
+                    "{err:?}"
                 );
                 assert!(group.is_closing(), "failed handshake must close TaskGroup");
                 assert!(
@@ -1870,6 +1979,76 @@ mod tests {
                     );
                 }
 
+                // Drive the socket task while withholding polls of the caller.
+                // Keep the peer alive until confirmation has consumed the result.
+                let paused_probe = |respond: &dyn Fn(&mut MemoryDuplex)| {
+                    events.lock().unwrap().clear();
+                    let (client_io, mut server_io) = MemoryDuplex::pair();
+                    let group = TaskGroup::default();
+                    let mut probe = pin!(
+                        engine.connect_h2_prior_knowledge_confirmed_with_observation(
+                            wrap(client_io),
+                            engine.begin_connection_observation(),
+                            group.clone(),
+                        )
+                    );
+                    assert!(rt.poll_until_stalled(probe.as_mut()).is_pending());
+                    respond(&mut server_io);
+                    rt.run_until_stalled();
+                    (group, rt.block_on(probe))
+                };
+
+                // A failed SETTINGS acknowledgment must retain its I/O cause.
+                let (group, result) = paused_probe(&|peer| {
+                    peer.close_read();
+                    rt.block_on(peer.write_all_bytes(SERVER_SETTINGS_FRAME))
+                        .unwrap();
+                });
+                let err = result.err().expect("failed ACK cannot confirm a probe");
+                assert_eq!(
+                    err.http_protocol().and_then(HttpProtocolError::io_kind),
+                    Some(io::ErrorKind::BrokenPipe),
+                    "{err:?}"
+                );
+                assert_eq!(*events.lock().unwrap(), [format!("failed:{err}")]);
+                assert!(is_ready_now(group.drained()));
+
+                // Keep the socket task running while the caller is not polled. Only
+                // the time the final SETTINGS byte arrives should decide the probe.
+                for delay_ms in [199, 200, 260] {
+                    let (group, result) = paused_probe(&|peer| {
+                        rt.block_on(peer.write_all_bytes(&SERVER_SETTINGS_FRAME[..8]))
+                            .unwrap();
+                        rt.run_until_stalled();
+                        rt.advance(Duration::from_millis(delay_ms));
+                        rt.block_on(peer.write_all_bytes(&SERVER_SETTINGS_FRAME[8..]))
+                            .unwrap();
+                        rt.run_until_stalled();
+                        rt.advance(Duration::from_millis(100));
+                    });
+                    if delay_ms < 200 {
+                        drop(result.expect("timely SETTINGS survives delayed polling"));
+                    } else {
+                        let err = result.err().expect("late SETTINGS must not win the race");
+                        assert!(err.is_timeout(), "{err:?}");
+                    }
+                    group.close();
+                    rt.block_on(group.drained());
+                }
+
+                // A late rejection or FIN cannot displace an already elapsed
+                // probe deadline just because the caller was not scheduled.
+                for late in [b"HTTP/1.1 400 Bad Request\r\n\r\n".as_slice(), b""] {
+                    let (group, result) = paused_probe(&|peer| {
+                        rt.advance(CONFIRMATION_TIMEOUT);
+                        rt.block_on(peer.write_all_bytes(late)).unwrap();
+                        peer.close_write();
+                    });
+                    let err = result.err().expect("probe must time out");
+                    assert!(err.is_timeout(), "late {late:?}: {err:?}");
+                    assert!(is_ready_now(group.drained()));
+                }
+
                 // 4. Silent open peer triggers `CONFIRMATION_TIMEOUT` on the runtime virtual clock.
                 events.lock().unwrap().clear();
                 let (client_io, server_io) = MemoryDuplex::pair();
@@ -1892,16 +2071,14 @@ mod tests {
                     };
                     err
                 };
-                assert!(
-                    matches!(
-                        err,
-                        AioductError::HttpProtocol(crate::HttpProtocolError::Http2Protocol {
-                            reason_code: Some(crate::HttpProtocolError::H2_PROTOCOL_ERROR),
-                            ref message,
-                        }) if message.contains("SETTINGS")
-                    ),
-                    "expected SETTINGS timeout error, got {err:?}"
-                );
+                assert!(err.is_timeout(), "expected SETTINGS timeout, got {err:?}");
+                assert!(matches!(
+                    err.http_protocol(),
+                    Some(HttpProtocolError::Timeout {
+                        version: Some(HttpProtocolVersion::Http2),
+                        ..
+                    })
+                ));
                 assert!(group.is_closing());
                 assert!(is_ready_now(group.drained()));
                 {
@@ -1955,12 +2132,7 @@ mod tests {
                             while io.read_chunk(&mut buf).await.unwrap_or(0) > 0 {}
                         });
                     },
-                    |mut io| {
-                        FakeRuntime::spawn_send(async move {
-                            let mut buf = [0u8; 64];
-                            let _ = io.read_chunk(&mut buf).await;
-                        });
-                    },
+                    |io| FakeRuntime::spawn_send(close_after_preface(io)),
                 );
                 rt.run_until_stalled();
                 assert_eq!(rt.pending_timers(), 0);
@@ -1981,12 +2153,7 @@ mod tests {
                             while io.read_chunk(&mut buf).await.unwrap_or(0) > 0 {}
                         });
                     },
-                    |mut io| {
-                        FakeLocalRuntime::spawn_local(async move {
-                            let mut buf = [0u8; 64];
-                            let _ = io.read_chunk(&mut buf).await;
-                        });
-                    },
+                    |io| FakeLocalRuntime::spawn_local(close_after_preface(io)),
                 );
                 rt.run_until_stalled();
                 assert_eq!(rt.pending_timers(), 0);
@@ -2537,6 +2704,495 @@ mod tests {
                     false,
                     true,
                 );
+                rt.run_until_stalled();
+                assert_eq!(rt.pending_timers(), 0);
+                assert_eq!(rt.pending_tasks(), 0);
+            });
+        }
+
+        #[test]
+        fn probe_connect_protocol_downgrade_reports_protocol_error_in_one_or_two_frames() {
+            // Single SETTINGS frame with SETTINGS_ENABLE_CONNECT_PROTOCOL 1 -> 0.
+            const ONE_FRAME: &[u8] = &[
+                0, 0, 12, 4, 0, 0, 0, 0, 0, // header: len=12, SETTINGS
+                0, 8, 0, 0, 0, 1, // ENABLE_CONNECT_PROTOCOL = 1
+                0, 8, 0, 0, 0, 0, // ENABLE_CONNECT_PROTOCOL = 0
+            ];
+            // Two consecutive SETTINGS frames: 1 then 0.
+            const FRAME_ENABLE: &[u8] = &[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 1];
+            const FRAME_DISABLE: &[u8] = &[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0];
+
+            fn run<R, M, S>(rt: &FakeHandle, wrap: impl Fn(MemoryDuplex) -> S)
+            where
+                R: RuntimeCompletion,
+                S: Read + Write + Unpin + 'static,
+                M: EngineMode<R, NoopConnector, RecordingObserver> + ConnectProtocolMode<R, S>,
+            {
+                let (engine, events) = build_engine::<R, M>(
+                    Interest::CONNECTION_ESTABLISHMENT | Interest::CONNECTION_LIFECYCLE,
+                );
+                let two_frames_coalesced = [FRAME_ENABLE, FRAME_DISABLE].concat();
+
+                // One-frame coalesced, one-frame split, two-frame coalesced,
+                // and two-frame split across separate reads must all reject
+                // with identical PROTOCOL_ERROR (code 1), never ConnectionClosed.
+                let cases: [(&str, Vec<&[u8]>); 4] = [
+                    ("one-frame-coalesced", vec![ONE_FRAME]),
+                    ("one-frame-split", vec![&ONE_FRAME[..15], &ONE_FRAME[15..]]),
+                    ("two-frame-coalesced", vec![&two_frames_coalesced]),
+                    ("two-frame-split", vec![FRAME_ENABLE, FRAME_DISABLE]),
+                ];
+                for (label, chunks) in cases {
+                    events.lock().unwrap().clear();
+                    let (client_io, mut peer) = MemoryDuplex::pair();
+                    let group = TaskGroup::default();
+                    let mut probe = pin!(
+                        engine.connect_h2_prior_knowledge_confirmed_with_observation(
+                            wrap(client_io),
+                            engine.begin_connection_observation(),
+                            group.clone(),
+                        )
+                    );
+                    assert!(rt.poll_until_stalled(probe.as_mut()).is_pending());
+                    for chunk in chunks {
+                        rt.block_on(peer.write_all_bytes(chunk)).unwrap();
+                        rt.run_until_stalled();
+                    }
+                    let err = rt
+                        .block_on(probe)
+                        .err()
+                        .expect("downgrade must reject probe");
+                    assert!(
+                        matches!(
+                            err.http_protocol(),
+                            Some(HttpProtocolError::Http2Protocol {
+                                reason_code: Some(HttpProtocolError::H2_PROTOCOL_ERROR),
+                                ..
+                            })
+                        ),
+                        "{label}: expected PROTOCOL_ERROR (code 1), got {err:?}"
+                    );
+                    assert!(is_ready_now(group.drained()), "{label}: group must drain");
+                    assert_eq!(
+                        *events.lock().unwrap(),
+                        [format!("failed:{err}")],
+                        "{label}: observer mismatch"
+                    );
+                }
+            }
+
+            FakeRuntime::enter(|rt| {
+                run::<FakeRuntime, SendMode, MemoryDuplex>(rt, |s| s);
+                rt.run_until_stalled();
+                assert_eq!(rt.pending_timers(), 0);
+                assert_eq!(rt.pending_tasks(), 0);
+            });
+            FakeLocalRuntime::enter(|rt| {
+                run::<FakeLocalRuntime, LocalMode, LocalStream<MemoryDuplex>>(rt, LocalStream::new);
+                rt.run_until_stalled();
+                assert_eq!(rt.pending_timers(), 0);
+                assert_eq!(rt.pending_tasks(), 0);
+            });
+        }
+
+        #[test]
+        fn probe_samples_io_error_timestamp_before_formatting_crosses_deadline() {
+            struct ClockAdvancingPayload {
+                clock: FakeClock,
+                advance_by: Duration,
+            }
+
+            impl fmt::Debug for ClockAdvancingPayload {
+                fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("clock-advancing-io-error")
+                }
+            }
+
+            impl fmt::Display for ClockAdvancingPayload {
+                fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    self.clock.advance(self.advance_by);
+                    f.write_str("slow formatted transport error")
+                }
+            }
+
+            impl std::error::Error for ClockAdvancingPayload {}
+
+            #[derive(Default)]
+            struct FaultTriggerInner {
+                read_kind: Option<io::ErrorKind>,
+                write_kind: Option<io::ErrorKind>,
+                read_waker: Option<Waker>,
+            }
+
+            #[derive(Clone, Default)]
+            struct FaultTrigger(Arc<Mutex<FaultTriggerInner>>);
+
+            impl FaultTrigger {
+                fn inject_read(&self, kind: io::ErrorKind) {
+                    let waker = {
+                        let mut guard = self.0.lock().unwrap();
+                        guard.read_kind = Some(kind);
+                        guard.read_waker.take()
+                    };
+                    if let Some(waker) = waker {
+                        waker.wake();
+                    }
+                }
+
+                fn inject_write(&self, kind: io::ErrorKind) {
+                    self.0.lock().unwrap().write_kind = Some(kind);
+                }
+
+                fn take_read_or_register(&self, waker: &Waker) -> Option<io::ErrorKind> {
+                    let mut guard = self.0.lock().unwrap();
+                    if let Some(kind) = guard.read_kind.take() {
+                        return Some(kind);
+                    }
+                    guard.read_waker = Some(waker.clone());
+                    None
+                }
+
+                fn take_write(&self) -> Option<io::ErrorKind> {
+                    self.0.lock().unwrap().write_kind.take()
+                }
+            }
+
+            struct FaultClockStream {
+                inner: MemoryDuplex,
+                clock: FakeClock,
+                advance_on_fmt: Duration,
+                trigger: FaultTrigger,
+            }
+
+            impl Read for FaultClockStream {
+                fn poll_read(
+                    mut self: Pin<&mut Self>,
+                    cx: &mut Context<'_>,
+                    buf: ReadBufCursor<'_>,
+                ) -> Poll<io::Result<()>> {
+                    if let Some(kind) = self.trigger.take_read_or_register(cx.waker()) {
+                        return Poll::Ready(Err(io::Error::new(
+                            kind,
+                            ClockAdvancingPayload {
+                                clock: self.clock.clone(),
+                                advance_by: self.advance_on_fmt,
+                            },
+                        )));
+                    }
+                    Pin::new(&mut self.inner).poll_read(cx, buf)
+                }
+            }
+
+            impl Write for FaultClockStream {
+                fn poll_write(
+                    mut self: Pin<&mut Self>,
+                    cx: &mut Context<'_>,
+                    buf: &[u8],
+                ) -> Poll<io::Result<usize>> {
+                    if let Some(kind) = self.trigger.take_write() {
+                        return Poll::Ready(Err(io::Error::new(
+                            kind,
+                            ClockAdvancingPayload {
+                                clock: self.clock.clone(),
+                                advance_by: self.advance_on_fmt,
+                            },
+                        )));
+                    }
+                    Pin::new(&mut self.inner).poll_write(cx, buf)
+                }
+
+                fn poll_flush(
+                    mut self: Pin<&mut Self>,
+                    cx: &mut Context<'_>,
+                ) -> Poll<io::Result<()>> {
+                    Pin::new(&mut self.inner).poll_flush(cx)
+                }
+
+                fn poll_shutdown(
+                    mut self: Pin<&mut Self>,
+                    cx: &mut Context<'_>,
+                ) -> Poll<io::Result<()>> {
+                    Pin::new(&mut self.inner).poll_shutdown(cx)
+                }
+            }
+
+            const SERVER_SETTINGS_FRAME: &[u8] = &[0, 0, 0, 4, 0, 0, 0, 0, 0];
+
+            fn run<R, M, S>(rt: &FakeHandle, wrap: impl Fn(FaultClockStream) -> S)
+            where
+                R: RuntimeCompletion,
+                S: Read + Write + Unpin + 'static,
+                M: EngineMode<R, NoopConnector, RecordingObserver> + ConnectProtocolMode<R, S>,
+            {
+                let (engine, _events) = build_engine::<R, M>(Interest::CONNECTION_ESTABLISHMENT);
+
+                // Read error at 199 ms whose Display formatting advances clock to 205 ms
+                // must preserve ConnectionReset; same error first observed at 200 ms must time out.
+                for (observe_ms, expect_timeout) in [(199, false), (200, true)] {
+                    let (client_io, _peer) = MemoryDuplex::pair();
+                    let trigger = FaultTrigger::default();
+                    let stream = FaultClockStream {
+                        inner: client_io,
+                        clock: rt.clock(),
+                        advance_on_fmt: Duration::from_millis(6),
+                        trigger: trigger.clone(),
+                    };
+                    let group = TaskGroup::default();
+                    let mut probe = pin!(
+                        engine.connect_h2_prior_knowledge_confirmed_with_observation(
+                            wrap(stream),
+                            engine.begin_connection_observation(),
+                            group.clone(),
+                        )
+                    );
+                    assert!(rt.poll_until_stalled(probe.as_mut()).is_pending());
+                    rt.advance(Duration::from_millis(observe_ms));
+                    trigger.inject_read(io::ErrorKind::ConnectionReset);
+                    rt.run_until_stalled();
+                    let err = rt.block_on(probe).err().expect("probe must fail");
+                    if expect_timeout {
+                        assert!(
+                            err.is_timeout(),
+                            "read error at {observe_ms}ms must time out, got {err:?}"
+                        );
+                    } else {
+                        assert!(
+                            !err.is_timeout(),
+                            "timely read error at {observe_ms}ms must not be overwritten by timeout: {err:?}"
+                        );
+                        assert_eq!(
+                            err.http_protocol().and_then(HttpProtocolError::io_kind),
+                            Some(io::ErrorKind::ConnectionReset),
+                            "{err:?}"
+                        );
+                    }
+                    assert!(is_ready_now(group.drained()));
+                }
+
+                // Write error on SETTINGS ACK at 199 ms whose Display advances clock to 205 ms
+                // must preserve BrokenPipe; same write error at 200 ms must time out.
+                for (observe_ms, expect_timeout) in [(199, false), (200, true)] {
+                    let (client_io, mut peer) = MemoryDuplex::pair();
+                    let trigger = FaultTrigger::default();
+                    let stream = FaultClockStream {
+                        inner: client_io,
+                        clock: rt.clock(),
+                        advance_on_fmt: Duration::from_millis(6),
+                        trigger: trigger.clone(),
+                    };
+                    let group = TaskGroup::default();
+                    let mut probe = pin!(
+                        engine.connect_h2_prior_knowledge_confirmed_with_observation(
+                            wrap(stream),
+                            engine.begin_connection_observation(),
+                            group.clone(),
+                        )
+                    );
+                    assert!(rt.poll_until_stalled(probe.as_mut()).is_pending());
+                    rt.advance(Duration::from_millis(observe_ms));
+                    trigger.inject_write(io::ErrorKind::BrokenPipe);
+                    rt.block_on(peer.write_all_bytes(SERVER_SETTINGS_FRAME))
+                        .unwrap();
+                    rt.run_until_stalled();
+                    let err = rt.block_on(probe).err().expect("probe must fail");
+                    if expect_timeout {
+                        assert!(
+                            err.is_timeout(),
+                            "write error at {observe_ms}ms must time out, got {err:?}"
+                        );
+                    } else {
+                        assert!(
+                            !err.is_timeout(),
+                            "timely write error at {observe_ms}ms must not be overwritten by timeout: {err:?}"
+                        );
+                        assert_eq!(
+                            err.http_protocol().and_then(HttpProtocolError::io_kind),
+                            Some(io::ErrorKind::BrokenPipe),
+                            "{err:?}"
+                        );
+                    }
+                    assert!(is_ready_now(group.drained()));
+                }
+            }
+
+            FakeRuntime::enter(|rt| {
+                run::<FakeRuntime, SendMode, FaultClockStream>(rt, |s| s);
+                rt.run_until_stalled();
+                assert_eq!(rt.pending_timers(), 0);
+                assert_eq!(rt.pending_tasks(), 0);
+            });
+            FakeLocalRuntime::enter(|rt| {
+                run::<FakeLocalRuntime, LocalMode, LocalStream<FaultClockStream>>(
+                    rt,
+                    LocalStream::new,
+                );
+                rt.run_until_stalled();
+                assert_eq!(rt.pending_timers(), 0);
+                assert_eq!(rt.pending_tasks(), 0);
+            });
+        }
+
+        #[test]
+        fn probe_closing_before_or_during_established_rejects_and_reports_cleanly() {
+            const SERVER_SETTINGS_FRAME: &[u8] = &[0, 0, 0, 4, 0, 0, 0, 0, 0];
+            const GOAWAY_CALM: &[u8] = &[0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 11];
+
+            type EstablishedHook = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+
+            #[derive(Clone, Default)]
+            struct HookedObserver {
+                events: Arc<Mutex<Vec<String>>>,
+                on_established: EstablishedHook,
+            }
+
+            impl HookedObserver {
+                fn set_on_established(&self, hook: impl FnOnce() + Send + 'static) {
+                    *self.on_established.lock().unwrap() = Some(Box::new(hook));
+                }
+
+                fn events_snapshot(&self) -> Vec<String> {
+                    self.events.lock().unwrap().clone()
+                }
+
+                fn clear_events(&self) {
+                    self.events.lock().unwrap().clear();
+                }
+            }
+
+            impl Observer for HookedObserver {
+                type Context = ();
+                type Observation = NoopRequestObservation;
+                type ConnectionObservation = Self;
+
+                fn begin(
+                    &self,
+                    _: RequestInfo<'_>,
+                    _: Option<()>,
+                ) -> (Interest, Self::Observation) {
+                    (Interest::EMPTY, NoopRequestObservation)
+                }
+
+                fn begin_connection(&self) -> (Interest, Self::ConnectionObservation) {
+                    (
+                        Interest::CONNECTION_ESTABLISHMENT | Interest::CONNECTION_LIFECYCLE,
+                        self.clone(),
+                    )
+                }
+            }
+
+            impl ConnectionObservation for HookedObserver {
+                fn on_connection(&self, event: &ConnectionObservationEvent<'_>) {
+                    match event {
+                        ConnectionObservationEvent::Established { version, .. } => {
+                            self.events
+                                .lock()
+                                .unwrap()
+                                .push(format!("established:{version:?}"));
+                            if let Some(cb) = self.on_established.lock().unwrap().take() {
+                                cb();
+                            }
+                        }
+                        ConnectionObservationEvent::EstablishmentFailed { error, .. } => {
+                            self.events.lock().unwrap().push(format!("failed:{error}"));
+                        }
+                        ConnectionObservationEvent::Closed { error, .. } => {
+                            let label = match error {
+                                Some(err) => format!("closed:err:{err}"),
+                                None => "closed:ok".to_owned(),
+                            };
+                            self.events.lock().unwrap().push(label);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            fn run<R, M, S>(rt: &FakeHandle, wrap: impl Fn(MemoryDuplex) -> S)
+            where
+                R: RuntimeCompletion,
+                S: Read + Write + Unpin + 'static,
+                M: EngineMode<R, NoopConnector, HookedObserver> + ConnectProtocolMode<R, S>,
+            {
+                let observer = HookedObserver::default();
+                let engine = HttpEngineBuilder::<R, _, _, M>::new(NoopConnector)
+                    .observer(observer.clone())
+                    .build()
+                    .unwrap();
+
+                // 1. Peer sends SETTINGS + GOAWAY before `observe_established()` runs:
+                //    probe fails with `EstablishmentFailed` (no `Established`) and drains.
+                let (client_io, mut peer) = MemoryDuplex::pair();
+                let group = TaskGroup::default();
+                let mut probe = pin!(
+                    engine.connect_h2_prior_knowledge_confirmed_with_observation(
+                        wrap(client_io),
+                        engine.begin_connection_observation(),
+                        group.clone(),
+                    )
+                );
+                assert!(rt.poll_until_stalled(probe.as_mut()).is_pending());
+                rt.block_on(peer.write_all_bytes(SERVER_SETTINGS_FRAME))
+                    .unwrap();
+                rt.run_until_stalled();
+                // Wait for SETTINGS to be accepted in control, then send GOAWAY
+                // before `probe` is polled again.
+                rt.block_on(peer.write_all_bytes(GOAWAY_CALM)).unwrap();
+                rt.run_until_stalled();
+                let err = rt
+                    .block_on(probe)
+                    .err()
+                    .expect("probe closing before Established must reject");
+                assert!(
+                    err.http_protocol()
+                        .is_some_and(HttpProtocolError::is_remote_h2_goaway),
+                    "expected GOAWAY error, got {err:?}"
+                );
+                assert!(is_ready_now(group.drained()));
+                let recorded = observer.events_snapshot();
+                assert_eq!(recorded.len(), 1, "unexpected events: {recorded:?}");
+                assert!(recorded[0].starts_with("failed:"), "{recorded:?}");
+
+                // 2. Peer closes INSIDE `on_connection(Established)`:
+                //    probe rejects (does not return dead connection / cache SupportsH2c),
+                //    emits `[established, closed]` exactly once, and drains `group`.
+                observer.clear_events();
+                let (client_io, mut peer) = MemoryDuplex::pair();
+                let close_peer = client_io.close_peer_handle();
+                observer.set_on_established(move || {
+                    close_peer();
+                    FakeHandle::run_current_until_stalled();
+                });
+                let group = TaskGroup::default();
+                let mut probe = pin!(
+                    engine.connect_h2_prior_knowledge_confirmed_with_observation(
+                        wrap(client_io),
+                        engine.begin_connection_observation(),
+                        group.clone(),
+                    )
+                );
+                assert!(rt.poll_until_stalled(probe.as_mut()).is_pending());
+                rt.block_on(peer.write_all_bytes(SERVER_SETTINGS_FRAME))
+                    .unwrap();
+                let err = rt
+                    .block_on(probe)
+                    .err()
+                    .expect("probe closing during Established must reject");
+                assert!(err.http_protocol().is_some(), "{err:?}");
+                assert!(is_ready_now(group.drained()));
+                assert_eq!(
+                    observer.events_snapshot(),
+                    vec!["established:HTTP/2.0", "closed:ok"]
+                );
+            }
+
+            FakeRuntime::enter(|rt| {
+                run::<FakeRuntime, SendMode, MemoryDuplex>(rt, |s| s);
+                rt.run_until_stalled();
+                assert_eq!(rt.pending_timers(), 0);
+                assert_eq!(rt.pending_tasks(), 0);
+            });
+            FakeLocalRuntime::enter(|rt| {
+                run::<FakeLocalRuntime, LocalMode, LocalStream<MemoryDuplex>>(rt, LocalStream::new);
                 rt.run_until_stalled();
                 assert_eq!(rt.pending_timers(), 0);
                 assert_eq!(rt.pending_tasks(), 0);
