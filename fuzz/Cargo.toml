@@ -432,3 +432,10 @@ path = "fuzz_targets/fuzz_upgrade_and_websocket.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_client_flow_and_auto_tune"
+path = "fuzz_targets/fuzz_client_flow_and_auto_tune.rs"
+test = false
+doc = false
+bench = false

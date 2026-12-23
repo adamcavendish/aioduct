@@ -1494,6 +1494,89 @@ fn trace_header_sensitivity_uses_scheme_and_effective_port() {
     }
 }
 
+//= references/rfc/rfc9110.txt#section-10.1.3
+//= type=test
+//# A user agent MUST NOT send a Referer header field in an
+//# unsecured HTTP request if the referring resource was accessed with a
+//# secure protocol.
+#[test]
+fn process_redirect_strips_referer_on_https_to_http_downgrade_after_prior_hop() {
+    for referer_enabled in [true, false] {
+        let core = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+            .referer(referer_enabled)
+            .build()
+            .unwrap()
+            .core;
+        let resp = make_redirect_response(StatusCode::FOUND, "http://other.example/plain");
+        let uri: Uri = "https://origin.example/step2".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::REFERER,
+            HeaderValue::from_static("https://origin.example/secret"),
+        );
+
+        let _ = core
+            .process_redirect(
+                &resp,
+                &uri,
+                Method::GET,
+                RedirectReplayBody::Empty,
+                &mut headers,
+                None,
+            )
+            .unwrap();
+        assert!(
+            !headers.contains_key(http::header::REFERER),
+            "Referer must be stripped on HTTPS->HTTP downgrade (referer_enabled={referer_enabled})"
+        );
+    }
+}
+
+#[test]
+fn apply_default_headers_with_preserves_multi_value_headers_when_non_empty() {
+    let mut defaults = HeaderMap::new();
+    defaults.append(
+        HeaderName::from_static("x-tag"),
+        HeaderValue::from_static("first"),
+    );
+    defaults.append(
+        HeaderName::from_static("x-tag"),
+        HeaderValue::from_static("second"),
+    );
+    let core = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+        .default_headers(defaults)
+        .build()
+        .unwrap()
+        .core;
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        HeaderName::from_static("x-caller"),
+        HeaderValue::from_static("1"),
+    );
+    core.apply_default_headers_with(&mut headers, true);
+    let tags: Vec<&str> = headers
+        .get_all("x-tag")
+        .iter()
+        .map(|v| v.to_str().unwrap())
+        .collect();
+    assert_eq!(tags, vec!["first", "second"]);
+
+    // Caller-supplied header still overrides all default values for that name.
+    let mut overridden = HeaderMap::new();
+    overridden.insert(
+        HeaderName::from_static("x-tag"),
+        HeaderValue::from_static("custom"),
+    );
+    core.apply_default_headers_with(&mut overridden, true);
+    let tags: Vec<&str> = overridden
+        .get_all("x-tag")
+        .iter()
+        .map(|v| v.to_str().unwrap())
+        .collect();
+    assert_eq!(tags, vec!["custom"]);
+}
+
 #[cfg(all(feature = "http3", feature = "rustls", feature = "tokio"))]
 #[tokio::test]
 async fn http3_convenience_constructors_configure_endpoint() {

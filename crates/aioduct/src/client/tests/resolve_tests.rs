@@ -143,6 +143,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn resolve_all_authority_raw_rejects_bracketed_ipv4_literal() {
+        let engine = engine_no_resolver();
+        let err = engine
+            .core
+            .resolve_all_authority_raw::<TokioRuntime>("[127.0.0.1]", 9090)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("no DNS resolver configured"),
+            "bracketed IPv4 must not bypass DNS as an IPv6 literal, got: {err}"
+        );
+    }
+
+    #[tokio::test]
     async fn resolve_authority_ipv6_literal() {
         let engine = engine_no_resolver();
         // IPv6 literal in authority uses brackets
