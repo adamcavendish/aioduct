@@ -10,7 +10,6 @@ use crate::mode::{
     ExecutionMode, LocalMode, SendMode,
     sealed::{LocalUpgradeIo, SendUpgradeIo},
 };
-use crate::pool::ActiveStreamPermit;
 use crate::response::{Response, ResponseBody};
 use crate::runtime::RuntimePoll;
 use crate::runtime::task_group::{CloseOnDrop, TaskGroup};
@@ -130,19 +129,17 @@ impl hyper::rt::Write for SendIo {
 }
 
 impl RawUpgraded<SendMode> {
-    fn from_hyper(io: hyper::upgrade::Upgraded, permit: Option<ActiveStreamPermit>) -> Self {
+    fn from_hyper(io: hyper::upgrade::Upgraded) -> Self {
         Self {
             io: SendUpgradeIo(SendIo(SendIoInner::Hyper(io))),
             close: None,
-            _active_stream_permit: permit,
         }
     }
 
-    fn from_h2(io: crate::h2_transport::H2UpgradeIo, permit: Option<ActiveStreamPermit>) -> Self {
+    fn from_h2(io: crate::h2_transport::H2UpgradeIo) -> Self {
         Self {
             io: SendUpgradeIo(SendIo(SendIoInner::H2(io))),
             close: None,
-            _active_stream_permit: permit,
         }
     }
 }
@@ -191,7 +188,6 @@ impl PendingUpgradeSend {
         Ok(RawUpgraded {
             io: SendUpgradeIo(SendIo(SendIoInner::Managed(io))),
             close: Some(self.close),
-            _active_stream_permit: None,
         })
     }
 
@@ -207,7 +203,7 @@ impl PendingUpgradeSend {
 impl Upgraded<SendMode> {
     fn new(inner: hyper::upgrade::Upgraded) -> Self {
         Self {
-            inner: RawUpgraded::<SendMode>::from_hyper(inner, None),
+            inner: RawUpgraded::<SendMode>::from_hyper(inner),
             continuation: None,
         }
     }
@@ -229,10 +225,10 @@ pub(crate) async fn on_upgrade(
         Some(PendingUpgrade::H1Local(..)) => Err(AioductError::Unsupported(
             "HTTP/1 tunnel requires the Local runtime".into(),
         )),
-        Some(PendingUpgrade::H2 { io, permit }) => Ok(RawUpgraded::<SendMode>::from_h2(io, permit)),
+        Some(PendingUpgrade::H2(io)) => Ok(RawUpgraded::<SendMode>::from_h2(io)),
         None => hyper::upgrade::on(&mut *response)
             .await
-            .map(|io| RawUpgraded::<SendMode>::from_hyper(io, None))
+            .map(RawUpgraded::<SendMode>::from_hyper)
             .map_err(AioductError::from),
     };
     finish_upgrade_handoff(response, handoff, result)
@@ -370,23 +366,20 @@ impl RawUpgraded<LocalMode> {
         Self {
             io: LocalUpgradeIo(LocalIo(LocalIoInner::Managed(io))),
             close: None,
-            _active_stream_permit: None,
         }
     }
 
-    fn from_hyper(io: hyper::upgrade::Upgraded, permit: Option<ActiveStreamPermit>) -> Self {
+    fn from_hyper(io: hyper::upgrade::Upgraded) -> Self {
         Self {
             io: LocalUpgradeIo(LocalIo(LocalIoInner::Hyper(io))),
             close: None,
-            _active_stream_permit: permit,
         }
     }
 
-    fn from_h2(io: crate::h2_transport::H2UpgradeIo, permit: Option<ActiveStreamPermit>) -> Self {
+    fn from_h2(io: crate::h2_transport::H2UpgradeIo) -> Self {
         Self {
             io: LocalUpgradeIo(LocalIo(LocalIoInner::H2(io))),
             close: None,
-            _active_stream_permit: permit,
         }
     }
 
@@ -399,7 +392,6 @@ impl RawUpgraded<LocalMode> {
                 io, read_buf,
             )))),
             close: None,
-            _active_stream_permit: None,
         }
     }
 }
@@ -428,9 +420,7 @@ pub(crate) async fn on_upgrade_local(
             .claim()
             .await
             .map(|io| RawUpgraded::<LocalMode>::new(io, Bytes::new())),
-        Some(PendingUpgrade::H2 { io, permit }) => {
-            Ok(RawUpgraded::<LocalMode>::from_h2(io, permit))
-        }
+        Some(PendingUpgrade::H2(io)) => Ok(RawUpgraded::<LocalMode>::from_h2(io)),
         None if response
             .extensions()
             .get::<hyper::upgrade::OnUpgrade>()
@@ -438,7 +428,7 @@ pub(crate) async fn on_upgrade_local(
         {
             hyper::upgrade::on(&mut *response)
                 .await
-                .map(|io| RawUpgraded::<LocalMode>::from_hyper(io, None))
+                .map(RawUpgraded::<LocalMode>::from_hyper)
                 .map_err(AioductError::from)
         }
         None => Err(AioductError::HttpProtocol(

@@ -1650,6 +1650,7 @@ struct DropProbeIo {
     events: Arc<Mutex<Vec<&'static str>>>,
     close: crate::runtime::task_group::CloseOnDrop,
     active: Arc<AtomicUsize>,
+    _permit: Option<ActiveStreamPermit>,
     obs: RecordingObserver,
     detached_via_into_inner: Arc<AtomicBool>,
     read_done: bool,
@@ -1743,6 +1744,7 @@ pub fn run_driver_and_drop_order_sequence(scenario: &FuzzDriverScenario) {
                     events: events.clone(),
                     close: group.close_on_drop(),
                     active: active.clone(),
+                    _permit: Some(permit),
                     obs: obs.clone(),
                     detached_via_into_inner: detached_via_into_inner.clone(),
                     read_done: false,
@@ -1752,7 +1754,6 @@ pub fn run_driver_and_drop_order_sequence(scenario: &FuzzDriverScenario) {
                 let clamped = &buffered_prefix[..buffered_prefix.len().min(MAX_PAYLOAD)];
                 let mut raw = RawUpgraded::<LocalMode>::new(probe, Bytes::copy_from_slice(clamped));
                 raw.close = Some(close);
-                raw._active_stream_permit = Some(permit);
                 let mut upgraded = Upgraded {
                     inner: raw,
                     continuation,
@@ -2450,7 +2451,7 @@ pub fn run_h2_extended_connect_sequence(scenario: &FuzzH2ConnectScenario) {
         obs.check_interest_gating();
         return;
     };
-    let Some(upgrade_io) = opened_resp.upgrade else {
+    let Some(mut upgrade_io) = opened_resp.upgrade else {
         clear_send_tasks();
         obs.check_interest_gating();
         return;
@@ -2460,10 +2461,8 @@ pub fn run_h2_extended_connect_sequence(scenario: &FuzzH2ConnectScenario) {
     let permit = ActiveStreamPermit::legacy_for_fuzz(active.clone());
     assert_eq!(active.load(Ordering::Acquire), 1);
 
-    let pending = PendingUpgrade::H2 {
-        io: upgrade_io,
-        permit: Some(permit),
-    };
+    upgrade_io.attach_permit(Some(permit));
+    let pending = PendingUpgrade::H2(upgrade_io);
     if scenario.drop_unclaimed {
         drop(pending);
         assert_eq!(

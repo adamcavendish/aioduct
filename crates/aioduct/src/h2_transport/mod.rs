@@ -36,7 +36,9 @@ use crate::http2::Http2Config;
 use crate::runtime::RuntimeCompletion;
 
 pub(crate) use body::H2RecvBody;
-#[cfg(any(feature = "doh", test, feature = "__fuzz"))]
+#[cfg(any(feature = "doh", all(feature = "dns", feature = "__fuzz")))]
+pub(crate) use driver::FnNowH2Clock;
+#[cfg(any(test, feature = "__fuzz"))]
 pub(crate) use driver::WallH2Clock;
 pub(crate) use driver::{H2Clock, H2Driver, RuntimeH2Clock};
 pub(crate) use error::IntoH2BodyError;
@@ -60,9 +62,16 @@ pub(crate) enum H2SendOutcome<B> {
         request: Box<http::Request<B>>,
     },
     /// Stream was opened, but the peer provably did not process it (RFC 9113
-    /// §6.8 `GOAWAY` with `stream_id > last_stream_id`, or §8.7
-    /// `RST_STREAM(REFUSED_STREAM)`).
+    /// §6.8 `GOAWAY` with `stream_id > last_stream_id`, §8.7
+    /// `RST_STREAM(REFUSED_STREAM)`, or stream-ID exhaustion before opening).
     ProvenUnprocessed(AioductError),
+    /// Single-stream failure cleanly removed from the connection while the
+    /// parent HTTP/2 connection remained healthy (local request validation
+    /// error, isolated upload error, oversized response headers, or
+    /// stream-local protocol error). Peer `RST_STREAM` resets use
+    /// `ProvenUnprocessed` (`REFUSED_STREAM`) or `Failed` so the pool's
+    /// reset-retirement policy still applies.
+    StreamRejected(AioductError),
     /// Stream or connection failed ambiguously or with a non-recoverable error.
     Failed(AioductError),
 }
@@ -80,6 +89,7 @@ impl<B> std::fmt::Debug for H2SendOutcome<B> {
             Self::ProvenUnprocessed(error) => {
                 f.debug_tuple("ProvenUnprocessed").field(error).finish()
             }
+            Self::StreamRejected(error) => f.debug_tuple("StreamRejected").field(error).finish(),
             Self::Failed(error) => f.debug_tuple("Failed").field(error).finish(),
         }
     }
@@ -91,6 +101,7 @@ impl<B> H2SendOutcome<B> {
             Self::PreSubmitRejected { error, .. }
             | Self::Recovered { error, .. }
             | Self::ProvenUnprocessed(error)
+            | Self::StreamRejected(error)
             | Self::Failed(error) => error,
         }
     }
@@ -189,9 +200,10 @@ impl<B> H2Connection<B> {
                         error,
                         request: Box::new(submitted.request),
                     }
-                } else if error
-                    .http_protocol()
-                    .is_some_and(crate::HttpProtocolError::is_remote_h2_goaway)
+                } else if control.is_stream_id_exhausted()
+                    || error
+                        .http_protocol()
+                        .is_some_and(crate::HttpProtocolError::is_remote_h2_goaway)
                 {
                     H2SendOutcome::ProvenUnprocessed(error)
                 } else {
@@ -254,6 +266,9 @@ impl<B> Future for PendingH2Response<B> {
                     StreamSubmitFailure::ProvenUnprocessed(error) => {
                         H2SendOutcome::ProvenUnprocessed(error)
                     }
+                    StreamSubmitFailure::StreamRejected(error) => {
+                        H2SendOutcome::StreamRejected(error)
+                    }
                     StreamSubmitFailure::Failed(error) => H2SendOutcome::Failed(error),
                 };
                 Poll::Ready(Err(outcome))
@@ -286,6 +301,8 @@ impl<B> Drop for PendingH2Response<B> {
         let stream_id = self.stream_id_slot.load(Ordering::SeqCst);
         if stream_id != 0 {
             self.control.reset_stream(stream_id, Reason::Cancel);
+        } else {
+            self.control.wake_driver();
         }
     }
 }
@@ -307,8 +324,26 @@ where
 }
 
 /// Construct an HTTP/2 client handle + single-task driver with an explicit
-/// [`H2Clock`] and [`LocalSettings`] (used by DoH and deterministic tests).
+/// default-constructible [`H2Clock`] and [`LocalSettings`] (used by DoH and
+/// deterministic tests).
 pub(crate) fn handshake_with_clock<C, S, B>(
+    io: S,
+    local: LocalSettings,
+) -> (H2Connection<B>, H2Driver<C, S, B>)
+where
+    C: H2Clock + Default,
+    S: Read + Write + Unpin,
+    B: Body + Unpin,
+    B::Data: Buf,
+    B::Error: IntoH2BodyError,
+{
+    handshake_with_clock_instance(C::default(), io, local)
+}
+
+/// Construct an HTTP/2 client handle + single-task driver with an explicit
+/// [`H2Clock`] value and [`LocalSettings`].
+pub(crate) fn handshake_with_clock_instance<C, S, B>(
+    clock: C,
     io: S,
     local: LocalSettings,
 ) -> (H2Connection<B>, H2Driver<C, S, B>)
@@ -321,7 +356,13 @@ where
 {
     let control = Arc::new(H2Control::new(local.max_send_buf_size));
     let submit_queue = Arc::new(H2SubmitQueue::new());
-    let driver = H2Driver::new(local, io, Arc::clone(&control), Arc::clone(&submit_queue));
+    let driver = H2Driver::new_with_clock(
+        clock,
+        local,
+        io,
+        Arc::clone(&control),
+        Arc::clone(&submit_queue),
+    );
     let conn = H2Connection {
         _sender_guard: Arc::new(SenderGuard {
             control: Arc::clone(&control),

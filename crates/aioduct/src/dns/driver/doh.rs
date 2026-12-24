@@ -20,8 +20,9 @@ pub(super) use super::doh_http::build_doh_request;
 use super::doh_http::build_doh_request;
 use super::doh_http::{
     ConnDriveState, DOH_HTTP1_MAX_BUF_BYTES, DOH_HTTP1_MAX_HEADER_BYTES, DOH_HTTP2_WINDOW_BYTES,
-    DohHttpVersion, collect_doh_h2_response_body, collect_doh_response_body, doh_h2_local_settings,
-    drive_connection_step, drive_h2_inline_step, map_h2_aioduct_error, map_hyper_error,
+    DnsTransportH2Clock, DohHttpVersion, collect_doh_h2_response_body, collect_doh_response_body,
+    doh_h2_local_settings, drive_connection_step, drive_h2_inline_step, map_h2_aioduct_error,
+    map_hyper_error,
 };
 #[cfg(test)]
 use super::doh_http::{MAX_CONSECUTIVE_DOH_BODY_FRAMES, MAX_INLINE_DRIVE_PASSES};
@@ -71,7 +72,7 @@ pub(super) async fn exchange_doh<T: DnsTransport>(
 
     match version {
         DohHttpVersion::Http1 => execute_doh_http1(tls_stream, request).await,
-        DohHttpVersion::Http2 => execute_doh_http2(tls_stream, request).await,
+        DohHttpVersion::Http2 => execute_doh_http2::<_, T>(tls_stream, request).await,
     }
 }
 
@@ -112,12 +113,13 @@ where
     .await
 }
 
-async fn execute_doh_http2<S>(
+async fn execute_doh_http2<S, T>(
     tls_stream: S,
     request: http::Request<Full<Bytes>>,
 ) -> Result<DohExchangeReply, DnsError>
 where
     S: hyper::rt::Read + hyper::rt::Write + Unpin,
+    T: DnsTransport,
 {
     //= references/rfc/rfc8484.txt#section-3
     //# A DoH client MUST NOT use a different URI simply because it was
@@ -127,7 +129,7 @@ where
     // Our in-house HTTP/2 client advertises SETTINGS_ENABLE_PUSH=0 and rejects
     // any PUSH_PROMISE frame with PROTOCOL_ERROR.
     let (sender, mut driver) = crate::h2_transport::handshake_with_clock::<
-        crate::h2_transport::WallH2Clock,
+        DnsTransportH2Clock<T>,
         _,
         Full<Bytes>,
     >(tls_stream, doh_h2_local_settings(DOH_HTTP2_WINDOW_BYTES));
@@ -1285,16 +1287,23 @@ mod tests {
 
         let ep = parse_doh_endpoint_url("https://dns.example.test/dns-query").unwrap();
         let query_wire = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
-        let reply = smol::block_on(async {
-            let req = build_doh_request(&ep, DohHttpVersion::Http2, &query_wire).unwrap();
-            execute_doh_http2(
-                ScriptedH2Stream {
-                    incoming: wire.iter().copied().collect(),
-                },
-                req,
-            )
-            .await
-            .unwrap()
+        let reply = crate::runtime::fake::FakeRuntime::enter(|rt| {
+            rt.block_on(async {
+                let req = build_doh_request(&ep, DohHttpVersion::Http2, &query_wire).unwrap();
+                execute_doh_http2::<
+                    _,
+                    crate::dns::driver::transport::AsyncIoTransport<
+                        crate::runtime::fake::FakeRuntime,
+                    >,
+                >(
+                    ScriptedH2Stream {
+                        incoming: wire.iter().copied().collect(),
+                    },
+                    req,
+                )
+                .await
+                .unwrap()
+            })
         });
         assert_eq!(reply.packet, dns_reply);
 

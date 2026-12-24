@@ -420,10 +420,15 @@ macro_rules! peer_credit_case {
                     poll_through_submission(cancelled.as_mut(), acquired).await;
                     assert_eq!(on_wire(), (1, 1));
                     drop(cancelled);
-                    // Its only remaining payload owner is in the transport, behind /timeout.
-                    assert!(dropped_owner.upgrade().is_some());
+                    // H2Driver wakes and prunes cancelled pending_open entries behind
+                    // /timeout promptly so their upload payloads are not retained until
+                    // connection close, while the submitted exchange's pool slot stays
+                    // charged (`Abandoned`) until connection 1 drains.
+                    until::<$rt>(|| dropped_owner.upgrade().is_none()).await;
                     assert_eq!(occupancy(), (1, 3, 0, 0));
                     assert_request_timeout(timed.await.unwrap_err());
+                    until::<$rt>(|| timed_owner.upgrade().is_none()).await;
+                    assert_eq!(occupancy(), (1, 3, 0, 0));
 
                     let cancel_queued_upload = async |waiters_ahead: usize, expire: bool| {
                         let (body, owner) = upload();

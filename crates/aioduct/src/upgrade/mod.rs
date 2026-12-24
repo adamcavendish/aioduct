@@ -20,11 +20,7 @@ impl<T: hyper::rt::Read + hyper::rt::Write + Unpin + 'static> UpgradeIo for T {}
 pub(crate) enum PendingUpgrade {
     H1Send(PendingUpgradeSend),
     H1Local(LocalUpgrade, crate::runtime::task_group::CloseOnDrop),
-    H2 {
-        // Drop the unclaimed HTTP/2 tunnel I/O before releasing its local permit.
-        io: crate::h2_transport::H2UpgradeIo,
-        permit: Option<crate::pool::ActiveStreamPermit>,
-    },
+    H2(crate::h2_transport::H2UpgradeIo),
 }
 
 /// Bidirectional I/O returned by [`Upgraded::into_inner`], parameterized by
@@ -40,10 +36,9 @@ pub(crate) enum PendingUpgrade {
 /// `AsyncRead`/`AsyncWrite` when the `tokio` feature is enabled).
 pub struct RawUpgraded<M: ExecutionMode = SendMode> {
     // Field drop order is significant: drop the upgraded I/O before releasing
-    // its task-group close guard or pooled H2 active-stream permit.
+    // its task-group close guard.
     pub(super) io: M::UpgradedIo,
     pub(super) close: Option<crate::runtime::task_group::CloseOnDrop>,
-    pub(super) _active_stream_permit: Option<crate::pool::ActiveStreamPermit>,
 }
 
 /// A bidirectional IO stream from an HTTP upgrade or CONNECT tunnel,

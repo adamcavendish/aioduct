@@ -173,8 +173,8 @@ pub(crate) enum ClientEvent {
     StreamEnded { stream_id: u32 },
     /// Stream failed with a structured fault.
     StreamFailed { stream_id: u32, fault: StreamFault },
-    /// Stream now has send-buffer room below `max_send_buf_size`.
-    SendCapacityAvailable { stream_id: u32 },
+    /// A stream now has send-buffer room below `max_send_buf_size`.
+    SendCapacityAvailable,
     /// Connection now has stream concurrency capacity to open queued requests.
     OpenCapacityAvailable,
     /// Connection reached a terminal state (after any final `GOAWAY` was queued
@@ -648,15 +648,24 @@ impl ClientConnection {
             && self.streams.len() < (self.peer.max_concurrent_streams as usize)
     }
 
+    pub(crate) fn is_stream_id_exhausted(&self) -> bool {
+        self.next_stream_id > MAX_STREAM_ID
+    }
+
+    pub(crate) fn out_buf_data_high_water(&self) -> usize {
+        OUT_BUF_DATA_HIGH_WATER.min(self.local.max_send_buf_size)
+    }
+
     /// True if `stream_id` has room for another request body chunk without
     /// buffering ahead of a zero peer flow-control window or a saturated wire
     /// output buffer.
     pub(crate) fn can_queue_data(&self, stream_id: u32) -> bool {
+        let high_water = self.out_buf_data_high_water();
         self.streams.get(&stream_id).is_some_and(|s| {
             if s.local_end_queued || s.local_closed {
                 return false;
             }
-            if self.out_buf.len() >= OUT_BUF_DATA_HIGH_WATER && s.send_buffered > 0 {
+            if self.out_buf.len() >= high_water && s.send_buffered > 0 {
                 return false;
             }
             if s.send_buffered == 0 {
@@ -726,7 +735,7 @@ impl ClientConnection {
                 break;
             }
         }
-        if !self.send_schedule.is_empty() && self.out_buf.len() < OUT_BUF_DATA_HIGH_WATER {
+        if !self.send_schedule.is_empty() && self.out_buf.len() < self.out_buf_data_high_water() {
             self.flush_outgoing_data();
         }
     }
@@ -2095,6 +2104,7 @@ impl ClientConnection {
             return;
         }
         let max_frame = self.peer.max_frame_size as usize;
+        let out_buf_high_water = self.out_buf_data_high_water();
         let mut remaining_rounds = self.send_schedule.len();
 
         while remaining_rounds > 0 {
@@ -2113,7 +2123,7 @@ impl ClientConnection {
             let was_full = stream.send_buffered >= self.local.max_send_buf_size;
             let mut progress = false;
 
-            if !stream.send_queue.is_empty() && self.out_buf.len() >= OUT_BUF_DATA_HIGH_WATER {
+            if !stream.send_queue.is_empty() && self.out_buf.len() >= out_buf_high_water {
                 stream.in_send_schedule = true;
                 self.send_schedule.push_front(stream_id);
                 break;
@@ -2202,8 +2212,7 @@ impl ClientConnection {
                 }
             }
             if now_has_room {
-                self.events
-                    .push_back(ClientEvent::SendCapacityAvailable { stream_id });
+                self.events.push_back(ClientEvent::SendCapacityAvailable);
             }
             if fully_closed {
                 self.streams.remove(&stream_id);

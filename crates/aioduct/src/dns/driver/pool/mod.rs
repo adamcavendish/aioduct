@@ -67,7 +67,7 @@ use parking_lot::Mutex;
     feature = "doh",
     any(feature = "tokio", feature = "smol", feature = "compio", test)
 ))]
-use self::doh::PooledH2Handle;
+use self::doh::{ActiveStreamGuard, PooledH2Handle};
 #[cfg(feature = "doh")]
 use self::doh::{
     DohSendOutcome, DohServerKey, IdleH1Conn, IdleInlineH2Conn, execute_doh_h1_reusable,
@@ -77,7 +77,7 @@ use self::doh::{
     feature = "doh",
     any(feature = "tokio", feature = "smol", feature = "compio")
 ))]
-use self::doh::{handshake_pooled_h2, send_doh_h2_request};
+use self::doh::{handshake_pooled_h2, send_doh_h2_request_with_guard};
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
 use self::framed::new_framed_mux;
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
@@ -968,11 +968,11 @@ fn validate_doh_query_packet_len(packet: &[u8]) -> Result<(), DnsError> {
     feature = "doh",
     any(feature = "tokio", feature = "smol", feature = "compio", test)
 ))]
-enum DohAcquire<S>
+enum DohAcquire<S, T: DnsTransport>
 where
     S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
 {
-    UseH2(PooledH2Handle),
+    UseH2(PooledH2Handle, ActiveStreamGuard<T>),
     UseIdleH1(IdleH1Conn<TlsStream<S>>),
     WaitDial(Arc<DialSlot>),
     LeadDial(Arc<DialSlot>),
@@ -982,20 +982,23 @@ where
     feature = "doh",
     any(feature = "tokio", feature = "smol", feature = "compio", test)
 ))]
-fn acquire_doh_from_bucket<S, B>(
+fn acquire_doh_from_bucket<S, T, B>(
     bucket: &B,
     key: &DohServerKey,
     now: Instant,
     config: DnsPoolConfig,
     dial_wait: DialWaitPolicy,
     idle_h1: IdleH1Policy,
-) -> DohAcquire<S>
+) -> DohAcquire<S, T>
 where
     S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    T: DnsTransport,
     B: BucketAccess<S>,
 {
     let mut expired = Vec::new();
     let mut evicted_entry = None;
+    let mut evicted_h2 = None;
+    let mut driver_waker = None;
     let decision = bucket.with_bucket(|b| {
         let touch = b.next_touch();
         evicted_entry = b.ensure_doh_capacity(key, config.max_server_buckets);
@@ -1003,10 +1006,14 @@ where
         entry.last_touched = touch;
 
         if let Some(h2) = &entry.h2 {
-            if h2.is_usable() {
-                return DohAcquire::UseH2(h2.clone());
+            if !h2.is_usable() {
+                evicted_h2 = entry.h2.take();
+            } else if let Some((guard, waker)) =
+                h2.try_acquire_stream::<T>(config.max_in_flight_per_conn)
+            {
+                driver_waker = waker;
+                return DohAcquire::UseH2(h2.clone(), guard);
             }
-            entry.h2 = None;
         }
         if idle_h1 == IdleH1Policy::AllowIdle {
             while let Some(h1) = entry.h1_idle.pop_back() {
@@ -1028,7 +1035,11 @@ where
         DohAcquire::LeadDial(slot)
     });
     drop(expired);
+    drop(evicted_h2);
     drop(evicted_entry);
+    if let Some(waker) = driver_waker {
+        waker.wake();
+    }
     decision
 }
 
@@ -1076,13 +1087,15 @@ where
     S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
     B: BucketAccess<S>,
 {
+    let mut evicted_h2 = None;
     bucket.with_bucket(|b| {
         if let Some(entry) = b.doh.get_mut(key)
             && entry.h2.as_ref().is_some_and(|h| h.id() == conn_id)
         {
-            entry.h2 = None;
+            evicted_h2 = entry.h2.take();
         }
     });
+    drop(evicted_h2);
 }
 
 #[cfg(all(
@@ -1099,13 +1112,15 @@ fn install_h2_handle<S, B>(
     B: BucketAccess<S>,
 {
     let mut evicted_entry = None;
+    let mut replaced_h2 = None;
     bucket.with_bucket(|b| {
         let touch = b.next_touch();
         evicted_entry = b.ensure_doh_capacity(key, config.max_server_buckets);
         let entry = b.doh.entry(key.clone()).or_default();
         entry.last_touched = touch;
-        entry.h2 = Some(h2);
+        replaced_h2 = entry.h2.replace(h2);
     });
+    drop(replaced_h2);
     drop(evicted_entry);
 }
 
@@ -1147,7 +1162,7 @@ trait DohH2Spawner<T: DnsTransport> {
         key: &DohServerKey,
         config: DnsPoolConfig,
         shutdown: Arc<ShutdownSignal>,
-    ) -> impl Future<Output = Result<PooledH2Handle, DnsError>>;
+    ) -> impl Future<Output = Result<(PooledH2Handle, ActiveStreamGuard<T>), DnsError>>;
 }
 
 #[cfg(all(
@@ -1181,9 +1196,18 @@ where
         } else {
             IdleH1Policy::AllowIdle
         };
-        match acquire_doh_from_bucket(bucket, &key, T::now(), config, dial_wait, idle_h1) {
-            DohAcquire::UseH2(h2) => {
-                match send_doh_h2_request::<T>(&h2, endpoint, packet, ConnReuse::Reused).await {
+        match acquire_doh_from_bucket::<_, T, _>(bucket, &key, T::now(), config, dial_wait, idle_h1)
+        {
+            DohAcquire::UseH2(h2, active_guard) => {
+                match send_doh_h2_request_with_guard::<T>(
+                    &h2,
+                    active_guard,
+                    endpoint,
+                    packet,
+                    ConnReuse::Reused,
+                )
+                .await
+                {
                     DohSendOutcome::Reply(reply) => return Ok(reply),
                     DohSendOutcome::Failed {
                         error,
@@ -1259,7 +1283,7 @@ where
 
                 match version {
                     DohHttpVersion::Http2 => {
-                        let h2 = match spawner
+                        let (h2, active_guard) = match spawner
                             .handshake_install_and_spawn(
                                 tls_stream,
                                 bucket,
@@ -1269,7 +1293,7 @@ where
                             )
                             .await
                         {
-                            Ok(handle) => handle,
+                            Ok(pair) => pair,
                             Err(err) => {
                                 guard.complete(DialOutcome::Failed(err.clone()));
                                 return Err(err);
@@ -1278,8 +1302,14 @@ where
 
                         guard.complete(DialOutcome::Ready);
 
-                        match send_doh_h2_request::<T>(&h2, endpoint, packet, ConnReuse::Fresh)
-                            .await
+                        match send_doh_h2_request_with_guard::<T>(
+                            &h2,
+                            active_guard,
+                            endpoint,
+                            packet,
+                            ConnReuse::Fresh,
+                        )
+                        .await
                         {
                             DohSendOutcome::Reply(reply) => return Ok(reply),
                             DohSendOutcome::Failed {
@@ -1374,7 +1404,13 @@ impl DohH2Spawner<super::transport::TokioTransport> for TokioDohSpawner {
         key: &DohServerKey,
         config: DnsPoolConfig,
         shutdown: Arc<ShutdownSignal>,
-    ) -> Result<PooledH2Handle, DnsError> {
+    ) -> Result<
+        (
+            PooledH2Handle,
+            ActiveStreamGuard<super::transport::TokioTransport>,
+        ),
+        DnsError,
+    > {
         let evict_bucket = Arc::clone(bucket);
         let evict_key = key.clone();
         let (h2, driver) = handshake_pooled_h2::<_, super::transport::TokioTransport, _>(
@@ -1384,9 +1420,10 @@ impl DohH2Spawner<super::transport::TokioTransport> for TokioDohSpawner {
             move |conn_id| evict_h2_id(&evict_bucket, &evict_key, conn_id),
         )
         .await?;
+        let active = h2.enter_initial_stream::<super::transport::TokioTransport>();
         install_h2_handle(bucket, key, h2.clone(), config);
         self.0.spawn(driver);
-        Ok(h2)
+        Ok((h2, active))
     }
 }
 
@@ -1548,7 +1585,13 @@ impl DohH2Spawner<super::transport::SmolTransport> for SmolDohSpawner {
         key: &DohServerKey,
         config: DnsPoolConfig,
         shutdown: Arc<ShutdownSignal>,
-    ) -> Result<PooledH2Handle, DnsError> {
+    ) -> Result<
+        (
+            PooledH2Handle,
+            ActiveStreamGuard<super::transport::SmolTransport>,
+        ),
+        DnsError,
+    > {
         let evict_bucket = Arc::clone(bucket);
         let evict_key = key.clone();
         let (h2, driver) = handshake_pooled_h2::<_, super::transport::SmolTransport, _>(
@@ -1558,9 +1601,10 @@ impl DohH2Spawner<super::transport::SmolTransport> for SmolDohSpawner {
             move |conn_id| evict_h2_id(&evict_bucket, &evict_key, conn_id),
         )
         .await?;
+        let active = h2.enter_initial_stream::<super::transport::SmolTransport>();
         install_h2_handle(bucket, key, h2.clone(), config);
         smol::spawn(driver).detach();
-        Ok(h2)
+        Ok((h2, active))
     }
 }
 
@@ -1704,7 +1748,13 @@ impl DohH2Spawner<super::transport::CompioTransport> for CompioDohSpawner {
         key: &DohServerKey,
         config: DnsPoolConfig,
         shutdown: Arc<ShutdownSignal>,
-    ) -> Result<PooledH2Handle, DnsError> {
+    ) -> Result<
+        (
+            PooledH2Handle,
+            ActiveStreamGuard<super::transport::CompioTransport>,
+        ),
+        DnsError,
+    > {
         let evict_bucket = Rc::clone(bucket);
         let evict_key = key.clone();
         let (h2, driver) = handshake_pooled_h2::<_, super::transport::CompioTransport, _>(
@@ -1714,9 +1764,10 @@ impl DohH2Spawner<super::transport::CompioTransport> for CompioDohSpawner {
             move |conn_id| evict_h2_id(&evict_bucket, &evict_key, conn_id),
         )
         .await?;
+        let active = h2.enter_initial_stream::<super::transport::CompioTransport>();
         install_h2_handle(bucket, key, h2.clone(), config);
         compio_runtime::spawn(driver).detach();
-        Ok(h2)
+        Ok((h2, active))
     }
 }
 
@@ -2181,7 +2232,9 @@ pub(super) async fn async_io_doh_exchange<R: crate::runtime::RuntimeCompletion>(
         let version = verify_doh_alpn(tls_stream.tls_connection().alpn_protocol())?;
         match version {
             DohHttpVersion::Http2 => {
-                let h2 = handshake_inline_h2(tls_stream, R::now()).await?;
+                let h2 =
+                    handshake_inline_h2::<_, super::transport::AsyncIoTransport<R>>(tls_stream)
+                        .await?;
                 let (reply, keep) = match execute_doh_inline_h2_reusable::<
                     _,
                     super::transport::AsyncIoTransport<R>,

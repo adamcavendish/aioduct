@@ -10,7 +10,7 @@ use std::mem;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::{Buf, Bytes};
 use futures_channel::oneshot;
@@ -19,7 +19,7 @@ use hyper::rt::{Read, ReadBuf, Write};
 
 use crate::error::{AioductError, HttpProtocolError};
 use crate::h2_proto::client::{
-    ClientConnection, ClientEvent, ConnectionFault, OpenStreamRejection, PrefaceState,
+    ClientConnection, ClientEvent, ConnectionFault, OpenStreamRejection, PrefaceState, StreamFault,
 };
 use crate::h2_proto::frame::Reason;
 use crate::h2_proto::settings::{LocalSettings, PeerConnectProtocolState};
@@ -34,7 +34,7 @@ use super::error::{
 };
 use super::state::{
     ControlCommand, DriverExit, H2Control, H2OpenedResponse, H2SubmitQueue, RemoteGoAwayInfo,
-    StreamChannel, StreamSubmitFailure, SubmittedRequest,
+    StreamChannel, StreamSubmitFailure, SubmittedRequest, TunnelFlushState,
 };
 use super::upgrade::H2UpgradeIo;
 
@@ -42,48 +42,97 @@ use super::upgrade::H2UpgradeIo;
 /// before cooperatively re-waking the executor so sibling tasks are never starved.
 const MAX_DRIVER_PASSES: usize = 32;
 
+/// Maximum upload body frames polled per stream inside one driver pass so a
+/// body yielding empty `Frame::data` chunks cannot spin an executor forever.
+const MAX_UPLOAD_FRAMES_PER_PASS: usize = 16;
+
+/// Maximum time the driver waits to flush a final local `GOAWAY` frame onto a
+/// stalled or blackholed socket before exiting and reclaiming resources.
+const TERMINAL_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Clock and timer interface abstracting `RuntimeCompletion` and custom
 /// drivers (such as DoH's `DnsTransport`) without runtime-specific branching.
 pub(crate) trait H2Clock {
     type Sleep: Future<Output = ()> + Unpin;
 
-    fn now() -> Instant;
-    fn sleep_until(deadline: Instant) -> Self::Sleep;
+    fn now(&self) -> Instant;
+    fn sleep_until(&self, deadline: Instant) -> Self::Sleep;
 }
 
 /// [`H2Clock`] backed by any [`RuntimeCompletion`] runtime.
 pub(crate) struct RuntimeH2Clock<R>(PhantomData<fn() -> R>);
 
+impl<R> Default for RuntimeH2Clock<R> {
+    #[inline]
+    fn default() -> Self {
+        Self(PhantomData)
+    }
+}
+
 impl<R: RuntimeCompletion> H2Clock for RuntimeH2Clock<R> {
     type Sleep = Pin<Box<SleepUntil<R>>>;
 
     #[inline]
-    fn now() -> Instant {
+    fn now(&self) -> Instant {
         R::now()
     }
 
     #[inline]
-    fn sleep_until(deadline: Instant) -> Self::Sleep {
+    fn sleep_until(&self, deadline: Instant) -> Self::Sleep {
         Box::pin(SleepUntil::<R>::new(deadline))
     }
 }
 
+/// [`H2Clock`] reading monotonic timestamps from a runtime-provided `now`
+/// function pointer with no background sleep timer (used by inline keep-alive
+/// DoH HTTP/2 connections whose exchanges are bounded externally by caller
+/// deadlines while remaining `Send` for `!Send` custom runtimes).
+#[cfg(any(feature = "doh", all(feature = "dns", feature = "__fuzz")))]
+#[derive(Clone, Copy)]
+pub(crate) struct FnNowH2Clock {
+    now: fn() -> Instant,
+}
+
+#[cfg(any(feature = "doh", all(feature = "dns", feature = "__fuzz")))]
+impl FnNowH2Clock {
+    #[inline]
+    pub(crate) const fn new(now: fn() -> Instant) -> Self {
+        Self { now }
+    }
+}
+
+#[cfg(any(feature = "doh", all(feature = "dns", feature = "__fuzz")))]
+impl H2Clock for FnNowH2Clock {
+    type Sleep = std::future::Pending<()>;
+
+    #[inline]
+    fn now(&self) -> Instant {
+        (self.now)()
+    }
+
+    #[inline]
+    fn sleep_until(&self, _deadline: Instant) -> Self::Sleep {
+        std::future::pending()
+    }
+}
+
 /// [`H2Clock`] backed by `std::time::Instant::now` with no keep-alive timer
-/// (used by DoH and synchronous mocks where `keep_alive_interval` is `None`).
-#[cfg(any(feature = "doh", test, feature = "__fuzz"))]
+/// (used by synchronous unit/fuzz mocks where `keep_alive_interval` is `None`).
+#[cfg(any(test, feature = "__fuzz"))]
+#[derive(Default)]
 pub(crate) struct WallH2Clock;
 
-#[cfg(any(feature = "doh", test, feature = "__fuzz"))]
+#[cfg(any(test, feature = "__fuzz"))]
 impl H2Clock for WallH2Clock {
     type Sleep = std::future::Pending<()>;
 
     #[inline]
-    fn now() -> Instant {
+    fn now(&self) -> Instant {
         Instant::now()
     }
 
     #[inline]
-    fn sleep_until(_deadline: Instant) -> Self::Sleep {
+    fn sleep_until(&self, _deadline: Instant) -> Self::Sleep {
         std::future::pending()
     }
 }
@@ -96,15 +145,91 @@ struct ActiveUpload<B: Body> {
     retained_data: Option<B::Data>,
     /// Monotonic `proto.outgoing_watermark()` recorded once `body` finished and
     /// `proto` closed the local stream side; `retained_data` is released once
-    /// `proto.bytes_written_out()` reaches this watermark.
+    /// `bytes_flushed_out` reaches this watermark.
     flush_watermark: Option<u64>,
+}
+
+/// Replay classification for requests rejected before opening a wire stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnsentDisposition {
+    /// Reject with `Failed` unless the error itself proves zero server
+    /// processing (e.g. remote `GOAWAY`).
+    Ambiguous,
+    /// Unconditionally report `ProvenUnprocessed` (e.g. remote `GOAWAY` or
+    /// local stream-ID exhaustion before stream open).
+    ProvenUnprocessed,
+}
+
+#[derive(Clone, Copy)]
+struct TunnelFlushSnapshot {
+    buffered: usize,
+    proto_local_closed: bool,
+    outgoing_watermark: u64,
+    bytes_flushed_out: u64,
+    write_failed: bool,
+}
+
+#[derive(Default)]
+struct TunnelWriteState {
+    shutdown_requested: bool,
+    shutdown_flushed: bool,
+    last_buffered: usize,
+    was_local_closed: bool,
+    flush_watermark: Option<u64>,
+}
+
+impl TunnelWriteState {
+    fn on_write(&mut self, end_stream: bool, snapshot: TunnelFlushSnapshot) -> TunnelFlushState {
+        if end_stream {
+            self.shutdown_requested = true;
+        }
+        self.advance(snapshot, true /* record watermark for new write */)
+    }
+
+    fn sync(&mut self, snapshot: TunnelFlushSnapshot) -> TunnelFlushState {
+        self.advance(snapshot, false /* inspect existing watermark */)
+    }
+
+    fn advance(
+        &mut self,
+        snapshot: TunnelFlushSnapshot,
+        force_watermark: bool,
+    ) -> TunnelFlushState {
+        if self.shutdown_flushed {
+            return TunnelFlushState::ShutdownFlushed;
+        }
+        let local_closed = self.shutdown_requested && snapshot.proto_local_closed;
+        if force_watermark
+            || snapshot.buffered != self.last_buffered
+            || (local_closed && !self.was_local_closed)
+        {
+            self.last_buffered = snapshot.buffered;
+            self.was_local_closed = local_closed;
+            self.flush_watermark = Some(snapshot.outgoing_watermark);
+        }
+        let wire_flushed = !snapshot.write_failed
+            && snapshot.buffered == 0
+            && (!self.shutdown_requested || local_closed)
+            && self
+                .flush_watermark
+                .is_none_or(|wm| snapshot.bytes_flushed_out >= wm);
+        if wire_flushed {
+            self.flush_watermark = None;
+            if local_closed {
+                self.shutdown_flushed = true;
+                return TunnelFlushState::ShutdownFlushed;
+            }
+            return TunnelFlushState::WireFlushed;
+        }
+        TunnelFlushState::Pending
+    }
 }
 
 struct ActiveStream<B: Body> {
     responder: Option<oneshot::Sender<Result<H2OpenedResponse, StreamSubmitFailure<B>>>>,
     channel: Option<Arc<StreamChannel>>,
     upload: Option<ActiveUpload<B>>,
-    is_tunnel: bool,
+    tunnel: Option<TunnelWriteState>,
 }
 
 /// Single-task HTTP/2 connection driver owning the Sans-IO protocol machine and
@@ -127,17 +252,20 @@ where
     cmd_scratch: Vec<ControlCommand>,
     upload_ids_scratch: Vec<u32>,
     keep_alive_sleep: Option<(Instant, C::Sleep)>,
+    terminal_flush_sleep: Option<C::Sleep>,
     pending_preface_valid: Option<Instant>,
     pending_invalid_connect_protocol: bool,
     transport_error: Option<(AioductError, Instant)>,
     eof_at: Option<Instant>,
     last_proto_at: Option<Instant>,
     protocol_terminal: Option<Option<ConnectionFault>>,
+    bytes_flushed_out: u64,
     write_failed: bool,
     needs_flush: bool,
     read_ended: bool,
+    has_tunnels: bool,
     finished: bool,
-    _clock: PhantomData<fn() -> C>,
+    clock: C,
 }
 
 impl<C, S, B> Unpin for H2Driver<C, S, B>
@@ -158,13 +286,14 @@ where
     B::Data: Buf,
     B::Error: IntoH2BodyError,
 {
-    pub(crate) fn new(
+    pub(crate) fn new_with_clock(
+        clock: C,
         local: LocalSettings,
         io: S,
         control: Arc<H2Control>,
         submit_queue: Arc<H2SubmitQueue<B>>,
     ) -> Self {
-        let now = C::now();
+        let now = clock.now();
         let proto = ClientConnection::new(local, now);
         Self {
             proto,
@@ -177,17 +306,20 @@ where
             cmd_scratch: Vec::with_capacity(16),
             upload_ids_scratch: Vec::with_capacity(8),
             keep_alive_sleep: None,
+            terminal_flush_sleep: None,
             pending_preface_valid: None,
             pending_invalid_connect_protocol: false,
             transport_error: None,
             eof_at: None,
             last_proto_at: None,
             protocol_terminal: None,
+            bytes_flushed_out: 0,
             write_failed: false,
             needs_flush: false,
             read_ended: false,
+            has_tunnels: false,
             finished: false,
-            _clock: PhantomData,
+            clock,
         }
     }
 
@@ -209,9 +341,14 @@ where
         self.streams.len()
     }
 
-    #[cfg(all(feature = "__fuzz", not(target_arch = "wasm32")))]
+    #[cfg(any(test, all(feature = "__fuzz", not(target_arch = "wasm32"))))]
     pub(super) fn pending_open_count(&self) -> usize {
         self.pending_open.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_next_stream_id_for_test(&mut self, next_stream_id: u32) {
+        self.proto.set_next_stream_id_for_test(next_stream_id);
     }
 
     #[cfg(all(feature = "__fuzz", not(target_arch = "wasm32")))]
@@ -272,15 +409,17 @@ where
         error: AioductError,
         request: http::Request<B>,
         recover_on_pre_submit: bool,
+        disposition: UnsentDisposition,
     ) -> StreamSubmitFailure<B> {
         if recover_on_pre_submit {
             StreamSubmitFailure::Recovered {
                 error,
                 request: Box::new(request),
             }
-        } else if error
-            .http_protocol()
-            .is_some_and(HttpProtocolError::is_remote_h2_goaway)
+        } else if disposition == UnsentDisposition::ProvenUnprocessed
+            || error
+                .http_protocol()
+                .is_some_and(HttpProtocolError::is_remote_h2_goaway)
         {
             StreamSubmitFailure::ProvenUnprocessed(error)
         } else {
@@ -288,7 +427,7 @@ where
         }
     }
 
-    fn reject_unsent_requests(&mut self, error: &AioductError) {
+    fn reject_unsent_requests(&mut self, error: &AioductError, disposition: UnsentDisposition) {
         let queued = self.submit_queue.close_and_drain(error.clone());
         let pending: Vec<_> = self.pending_open.drain(..).collect();
         for submitted in pending.into_iter().chain(queued) {
@@ -296,8 +435,21 @@ where
                 error.clone(),
                 submitted.request,
                 submitted.recover_on_pre_submit,
+                disposition,
             );
             let _ = submitted.responder.send(Err(failure));
+        }
+    }
+
+    fn fail_stream_channel(is_tunnel: bool, ch: Arc<StreamChannel>, err: AioductError) {
+        if is_tunnel {
+            if ch.is_remote_closed() {
+                ch.fail_tunnel_write(err);
+            } else {
+                ch.fail(err);
+            }
+        } else if !ch.is_remote_closed() {
+            ch.fail(err);
         }
     }
 
@@ -308,7 +460,7 @@ where
         if self.cmd_scratch.is_empty() {
             return false;
         }
-        let now = C::now();
+        let now = self.clock.now();
         let mut commands = mem::take(&mut self.cmd_scratch);
         for cmd in commands.drain(..) {
             match cmd {
@@ -317,23 +469,36 @@ where
                 }
                 ControlCommand::TunnelWrite {
                     stream_id,
+                    seq,
                     data,
                     end_stream,
                 } => {
                     let len = data.len();
                     self.proto.send_data(stream_id, data, end_stream);
-                    let buffered = self.proto.stream_send_buffered(stream_id);
+                    let snapshot = TunnelFlushSnapshot {
+                        buffered: self.proto.stream_send_buffered(stream_id),
+                        proto_local_closed: self.proto.is_local_closed(stream_id),
+                        outgoing_watermark: self.proto.outgoing_watermark(),
+                        bytes_flushed_out: self.bytes_flushed_out,
+                        write_failed: self.write_failed,
+                    };
                     let mut remove_closed_tunnel = false;
-                    if let Some(stream) = self.streams.get(&stream_id)
-                        && let Some(channel) = &stream.channel
+                    if let Some(stream) = self.streams.get_mut(&stream_id)
+                        && let Some(tunnel) = stream.tunnel.as_mut()
                     {
-                        channel.on_driver_took_tunnel_write(len, buffered);
-                        if stream.is_tunnel
-                            && channel.is_remote_closed()
-                            && self.proto.is_local_closed(stream_id)
-                            && buffered == 0
-                        {
-                            remove_closed_tunnel = true;
+                        let flush_state = tunnel.on_write(end_stream, snapshot);
+                        if let Some(channel) = &stream.channel {
+                            channel.on_driver_took_tunnel_write(
+                                seq,
+                                len,
+                                snapshot.buffered,
+                                flush_state,
+                            );
+                            if channel.is_remote_closed()
+                                && flush_state == TunnelFlushState::ShutdownFlushed
+                            {
+                                remove_closed_tunnel = true;
+                            }
                         }
                     }
                     if remove_closed_tunnel {
@@ -346,7 +511,7 @@ where
                 ControlCommand::GracefulShutdown => {
                     self.proto.begin_graceful_shutdown();
                     let err = connection_closed_error();
-                    self.reject_unsent_requests(&err);
+                    self.reject_unsent_requests(&err, UnsentDisposition::Ambiguous);
                 }
             }
         }
@@ -389,7 +554,8 @@ where
                     // leave an uncancelled stream on the wire.
                     stream_id_slot.store(stream_id, std::sync::atomic::Ordering::SeqCst);
                     if responder.is_canceled() {
-                        self.proto.reset_stream(stream_id, Reason::Cancel, C::now());
+                        self.proto
+                            .reset_stream(stream_id, Reason::Cancel, self.clock.now());
                     } else {
                         let upload = (!is_connect && !end_stream).then_some(ActiveUpload {
                             body: Some(body),
@@ -402,15 +568,20 @@ where
                                 responder: Some(responder),
                                 channel: None,
                                 upload,
-                                is_tunnel: false,
+                                tunnel: None,
                             },
                         );
                     }
                     if !self.proto.is_accepting_streams() {
                         let err = connection_closed_error();
-                        self.control
-                            .mark_transport_closing(Some(err.clone()), C::now());
-                        self.reject_unsent_requests(&err);
+                        if self.proto.is_stream_id_exhausted() {
+                            self.control.mark_stream_id_exhausted(self.clock.now());
+                            self.reject_unsent_requests(&err, UnsentDisposition::ProvenUnprocessed);
+                        } else {
+                            self.control
+                                .mark_transport_closing(Some(err.clone()), self.clock.now());
+                            self.reject_unsent_requests(&err, UnsentDisposition::Ambiguous);
+                        }
                     }
                     progressed = true;
                 }
@@ -422,21 +593,34 @@ where
                         stream_id_slot,
                         recover_on_pre_submit,
                     });
+                    // Prune any cancelled requests queued behind the front entry
+                    // so their request bodies and leases are released promptly.
+                    let before_len = self.pending_open.len();
+                    self.pending_open.retain(|req| !req.responder.is_canceled());
+                    if self.pending_open.len() < before_len {
+                        progressed = true;
+                    }
                     break;
                 }
                 Err(OpenStreamRejection::AdmissionClosed) => {
                     let (parts, ()) = head.into_parts();
                     let err = self.control.rejection_error();
+                    let disposition = if self.proto.is_stream_id_exhausted() {
+                        UnsentDisposition::ProvenUnprocessed
+                    } else {
+                        UnsentDisposition::Ambiguous
+                    };
                     let failure = Self::make_submit_failure(
                         err,
                         http::Request::from_parts(parts, body),
                         recover_on_pre_submit,
+                        disposition,
                     );
                     let _ = responder.send(Err(failure));
                     progressed = true;
                 }
                 Err(OpenStreamRejection::InvalidRequest(err)) => {
-                    let _ = responder.send(Err(StreamSubmitFailure::Failed(err)));
+                    let _ = responder.send(Err(StreamSubmitFailure::StreamRejected(err)));
                     progressed = true;
                 }
             }
@@ -460,12 +644,12 @@ where
         let watermark = *upload
             .flush_watermark
             .get_or_insert_with(|| self.proto.outgoing_watermark());
-        if !self.write_failed && self.proto.bytes_written_out() < watermark {
+        if !self.write_failed && self.bytes_flushed_out < watermark {
             return false;
         }
         stream.upload = None;
         let remove_stream = stream.responder.is_none()
-            && !stream.is_tunnel
+            && stream.tunnel.is_none()
             && stream
                 .channel
                 .as_ref()
@@ -491,7 +675,7 @@ where
 
         for &stream_id in &stream_ids {
             // Release retained upload handles once the stream's local side has
-            // been fully written out to the underlying socket.
+            // been fully written and flushed to the underlying socket.
             if self.try_release_finished_upload(stream_id) {
                 progressed = true;
                 continue;
@@ -504,7 +688,9 @@ where
                 continue;
             }
 
-            while self.proto.can_queue_data(stream_id) {
+            let mut frames_polled = 0usize;
+            while frames_polled < MAX_UPLOAD_FRAMES_PER_PASS && self.proto.can_queue_data(stream_id)
+            {
                 let poll_result = {
                     let Some(stream) = self.streams.get_mut(&stream_id) else {
                         break;
@@ -524,6 +710,7 @@ where
                     }
                 };
 
+                frames_polled += 1;
                 progressed = true;
                 match poll_result.0 {
                     Some(Ok(frame)) => match frame.into_data() {
@@ -590,16 +777,19 @@ where
     }
 
     fn fail_stream_from_upload_error(&mut self, stream_id: u32, error: AioductError) {
-        let now = C::now();
+        let now = self.clock.now();
         self.proto.reset_stream_for_upload_error(stream_id, now);
         if let Some(mut stream) = self.streams.remove(&stream_id) {
             stream.upload = None;
             if let Some(responder) = stream.responder.take() {
-                let _ = responder.send(Err(StreamSubmitFailure::Failed(error)));
-            } else if let Some(channel) = stream.channel.take()
-                && !channel.is_recv_end_stream()
-            {
-                channel.fail(error);
+                let failure = if self.proto.is_accepting_streams() {
+                    StreamSubmitFailure::StreamRejected(error)
+                } else {
+                    StreamSubmitFailure::Failed(error)
+                };
+                let _ = responder.send(Err(failure));
+            } else if let Some(channel) = stream.channel.take() {
+                Self::fail_stream_channel(stream.tunnel.is_some(), channel, error);
             }
         }
     }
@@ -614,13 +804,13 @@ where
             .as_ref()
             .is_none_or(|(existing, _)| *existing != deadline);
         if needs_reset {
-            self.keep_alive_sleep = Some((deadline, C::sleep_until(deadline)));
+            self.keep_alive_sleep = Some((deadline, self.clock.sleep_until(deadline)));
         }
         if let Some((_, sleep)) = self.keep_alive_sleep.as_mut()
             && Pin::new(sleep).poll(cx).is_ready()
         {
             self.keep_alive_sleep = None;
-            let now = C::now();
+            let now = self.clock.now();
             self.last_proto_at = Some(now);
             self.proto.handle_timeout(now);
             return true;
@@ -661,6 +851,7 @@ where
                 Poll::Pending => {}
                 Poll::Ready(Ok(())) => {
                     self.needs_flush = false;
+                    self.bytes_flushed_out = self.proto.bytes_written_out();
                     progressed = true;
                 }
                 Poll::Ready(Err(io_err)) => {
@@ -674,14 +865,14 @@ where
     }
 
     fn record_io_error(&mut self, io_err: &io::Error) {
-        let observed_at = C::now();
+        let observed_at = self.clock.now();
         let err = map_io_error(io_err);
         if self.transport_error.is_none() {
             self.transport_error = Some((err.clone(), observed_at));
         }
         self.control
             .mark_transport_closing(Some(err.clone()), observed_at);
-        self.reject_unsent_requests(&err);
+        self.reject_unsent_requests(&err, UnsentDisposition::Ambiguous);
     }
 
     fn on_write_error(&mut self, io_err: &io::Error) {
@@ -697,7 +888,7 @@ where
         match Pin::new(&mut self.io).poll_read(cx, read_buf.unfilled()) {
             Poll::Pending => false,
             Poll::Ready(Ok(())) => {
-                let now = C::now();
+                let now = self.clock.now();
                 self.last_proto_at = Some(now);
                 let filled = read_buf.filled();
                 if filled.is_empty() {
@@ -744,7 +935,7 @@ where
                     last_stream_id,
                     error_code,
                 } => {
-                    let observed_at = self.last_proto_at.unwrap_or_else(C::now);
+                    let observed_at = self.last_proto_at.unwrap_or_else(|| self.clock.now());
                     self.control.mark_goaway(
                         RemoteGoAwayInfo {
                             last_stream_id,
@@ -753,7 +944,7 @@ where
                         observed_at,
                     );
                     let err = remote_goaway_error(last_stream_id, error_code);
-                    self.reject_unsent_requests(&err);
+                    self.reject_unsent_requests(&err, UnsentDisposition::ProvenUnprocessed);
                 }
                 ClientEvent::ResponseHeaders {
                     stream_id,
@@ -783,7 +974,10 @@ where
                     };
                     let delivered = if let Some(stream) = self.streams.get_mut(&stream_id) {
                         stream.channel = Some(channel);
-                        stream.is_tunnel = is_tunnel;
+                        stream.tunnel = is_tunnel.then(TunnelWriteState::default);
+                        if is_tunnel {
+                            self.has_tunnels = true;
+                        }
                         stream
                             .responder
                             .take()
@@ -792,7 +986,8 @@ where
                         false
                     };
                     if !delivered {
-                        self.proto.reset_stream(stream_id, Reason::Cancel, C::now());
+                        self.proto
+                            .reset_stream(stream_id, Reason::Cancel, self.clock.now());
                         self.streams.remove(&stream_id);
                     }
                 }
@@ -832,20 +1027,28 @@ where
                     }
                 }
                 ClientEvent::StreamEnded { stream_id } => {
-                    if let Some(stream) = self.streams.get(&stream_id)
-                        && let Some(ch) = &stream.channel
-                    {
-                        ch.mark_recv_ended();
+                    let mut is_tunnel = false;
+                    if let Some(stream) = self.streams.get(&stream_id) {
+                        is_tunnel = stream.tunnel.is_some();
+                        if let Some(ch) = &stream.channel {
+                            ch.mark_recv_ended();
+                        }
                     }
-                    self.try_release_finished_upload(stream_id);
-                    let remove = self.streams.get(&stream_id).is_some_and(|stream| {
-                        stream.responder.is_none()
-                            && stream.upload.is_none()
-                            && self.proto.is_local_closed(stream_id)
-                            && self.proto.stream_send_buffered(stream_id) == 0
-                    });
-                    if remove {
-                        self.streams.remove(&stream_id);
+                    // Defer tunnel flush/retirement sync to `sync_all_tunnels`
+                    // after `drain_proto_events` so any same-packet `StreamFailed`
+                    // (e.g. `DATA(END_STREAM)` + `RST_STREAM`) always wins before
+                    // `poll_flush`/`poll_shutdown` can be woken with `Ok(())`.
+                    if !is_tunnel {
+                        self.try_release_finished_upload(stream_id);
+                        let remove = self.streams.get(&stream_id).is_some_and(|stream| {
+                            stream.responder.is_none()
+                                && stream.upload.is_none()
+                                && self.proto.is_local_closed(stream_id)
+                                && self.proto.stream_send_buffered(stream_id) == 0
+                        });
+                        if remove {
+                            self.streams.remove(&stream_id);
+                        }
                     }
                 }
                 ClientEvent::StreamFailed { stream_id, fault } => {
@@ -855,27 +1058,27 @@ where
                         let (err, evidence) =
                             map_stream_fault(&fault, self.transport_error(), awaiting_body);
                         if let Some(responder) = stream.responder.take() {
+                            let is_clean_single_stream = self.proto.is_accepting_streams()
+                                && matches!(
+                                    fault,
+                                    StreamFault::HeaderTooLarge | StreamFault::Protocol { .. }
+                                );
                             let failure = match evidence {
                                 H2ReplayEvidence::ProvenUnprocessed => {
                                     StreamSubmitFailure::ProvenUnprocessed(err)
+                                }
+                                H2ReplayEvidence::Ambiguous if is_clean_single_stream => {
+                                    StreamSubmitFailure::StreamRejected(err)
                                 }
                                 H2ReplayEvidence::Ambiguous => StreamSubmitFailure::Failed(err),
                             };
                             let _ = responder.send(Err(failure));
                         } else if let Some(ch) = stream.channel.take() {
-                            ch.fail(err);
+                            Self::fail_stream_channel(stream.tunnel.is_some(), ch, err);
                         }
                     }
                 }
-                ClientEvent::SendCapacityAvailable { stream_id } => {
-                    if let Some(stream) = self.streams.get(&stream_id)
-                        && stream.is_tunnel
-                        && let Some(ch) = &stream.channel
-                    {
-                        ch.sync_tunnel_driver_buffered(self.proto.stream_send_buffered(stream_id));
-                    }
-                }
-                ClientEvent::OpenCapacityAvailable => {}
+                ClientEvent::SendCapacityAvailable | ClientEvent::OpenCapacityAvailable => {}
                 ClientEvent::ConnectionTerminated { fault } => {
                     let mapped = fault.as_ref().map(map_connection_fault);
                     self.protocol_terminal = Some(fault);
@@ -883,7 +1086,7 @@ where
                         .last_proto_at
                         .or(self.eof_at)
                         .or_else(|| self.transport_error_at())
-                        .unwrap_or_else(C::now);
+                        .unwrap_or_else(|| self.clock.now());
                     let invalid_preface = match self.proto.preface_state() {
                         preface @ PrefaceState::Invalid {
                             observed_at: inv_at,
@@ -906,11 +1109,77 @@ where
                         invalid_preface,
                         connect_protocol,
                     );
-                    self.reject_unsent_requests(&close_err);
+                    let disposition = if self.proto.is_stream_id_exhausted() {
+                        UnsentDisposition::ProvenUnprocessed
+                    } else {
+                        UnsentDisposition::Ambiguous
+                    };
+                    self.reject_unsent_requests(&close_err, disposition);
                 }
             }
         }
         progressed
+    }
+
+    fn sync_all_tunnels(&mut self) {
+        if !self.has_tunnels {
+            return;
+        }
+        let mut closed_tunnels = Vec::new();
+        let mut remaining_tunnels = false;
+        let outgoing_watermark = self.proto.outgoing_watermark();
+        for (&stream_id, stream) in &mut self.streams {
+            if let Some(tunnel) = stream.tunnel.as_mut() {
+                let snapshot = TunnelFlushSnapshot {
+                    buffered: self.proto.stream_send_buffered(stream_id),
+                    proto_local_closed: self.proto.is_local_closed(stream_id),
+                    outgoing_watermark,
+                    bytes_flushed_out: self.bytes_flushed_out,
+                    write_failed: self.write_failed,
+                };
+                let flush_state = tunnel.sync(snapshot);
+                if let Some(ch) = &stream.channel {
+                    ch.sync_tunnel_state(snapshot.buffered, flush_state);
+                    if ch.is_remote_closed() && flush_state == TunnelFlushState::ShutdownFlushed {
+                        closed_tunnels.push(stream_id);
+                        continue;
+                    }
+                }
+                remaining_tunnels = true;
+            }
+        }
+        for stream_id in closed_tunnels {
+            self.streams.remove(&stream_id);
+        }
+        self.has_tunnels = remaining_tunnels;
+    }
+
+    fn requires_immediate_exit(&self) -> bool {
+        self.read_ended
+            || matches!(
+                self.protocol_terminal,
+                Some(Some(
+                    ConnectionFault::KeepAliveTimeout
+                        | ConnectionFault::PeerEof
+                        | ConnectionFault::RemoteGoAway { .. }
+                ))
+            )
+    }
+
+    fn poll_terminal_flush_timed_out(&mut self, cx: &mut Context<'_>) -> bool {
+        if self.terminal_flush_sleep.is_none() {
+            let now = self.clock.now();
+            if let Some(deadline) = now.checked_add(TERMINAL_FLUSH_TIMEOUT) {
+                self.terminal_flush_sleep = Some(self.clock.sleep_until(deadline));
+            }
+        }
+        if let Some(sleep) = self.terminal_flush_sleep.as_mut()
+            && Pin::new(sleep).poll(cx).is_ready()
+        {
+            self.terminal_flush_sleep = None;
+            return true;
+        }
+        false
     }
 
     fn maybe_publish_preface_valid(&mut self) {
@@ -929,6 +1198,7 @@ where
         }
         self.finished = true;
         self.keep_alive_sleep = None;
+        self.terminal_flush_sleep = None;
         self.pending_preface_valid = None;
         if mem::take(&mut self.pending_invalid_connect_protocol) {
             self.control
@@ -944,14 +1214,20 @@ where
         let close_err = terminal_error
             .clone()
             .unwrap_or_else(connection_closed_error);
-        self.reject_unsent_requests(&close_err);
+        self.reject_unsent_requests(&close_err, UnsentDisposition::Ambiguous);
 
         for (_, mut stream) in self.streams.drain() {
             stream.upload = None;
             if let Some(responder) = stream.responder.take() {
                 let _ = responder.send(Err(StreamSubmitFailure::Failed(close_err.clone())));
             } else if let Some(ch) = stream.channel.take() {
-                ch.fail(close_err.clone());
+                let tunnel_cleanly_done = stream
+                    .tunnel
+                    .as_ref()
+                    .is_some_and(|t| t.shutdown_flushed && ch.is_remote_closed());
+                if !tunnel_cleanly_done {
+                    Self::fail_stream_channel(stream.tunnel.is_some(), ch, close_err.clone());
+                }
             }
         }
 
@@ -959,7 +1235,7 @@ where
             .transport_error_at()
             .or(self.eof_at)
             .or(self.last_proto_at)
-            .unwrap_or_else(C::now);
+            .unwrap_or_else(|| self.clock.now());
         let (metrics, final_error) = self
             .control
             .finish_driver(terminal_error, observed_at, exit);
@@ -1011,38 +1287,26 @@ where
                 progressed |= extra_write;
             }
 
-            // Re-sync active tunnel write-buffer accounting whenever writes
-            // drain `out_buf` or incoming frames open flow-control windows, and
-            // prune any tunnel that finished both halves.
+            // Re-sync active tunnel write-buffer and flush accounting whenever
+            // writes drain/flush or incoming frames open flow-control windows.
             if read_progressed || write_progressed {
-                let mut closed_tunnels = Vec::new();
-                for (&stream_id, stream) in &this.streams {
-                    if stream.is_tunnel
-                        && let Some(ch) = &stream.channel
-                    {
-                        let buffered = this.proto.stream_send_buffered(stream_id);
-                        ch.sync_tunnel_driver_buffered(buffered);
-                        if ch.is_remote_closed()
-                            && this.proto.is_local_closed(stream_id)
-                            && buffered == 0
-                        {
-                            closed_tunnels.push(stream_id);
-                        }
-                    }
-                }
-                for stream_id in closed_tunnels {
-                    this.streams.remove(&stream_id);
-                }
+                this.sync_all_tunnels();
             }
 
             // Check natural termination conditions:
-            // 1. Protocol terminated (GOAWAY drained, clean EOF, local protocol error, keep-alive timeout)
-            //    and either no outgoing/buffered bytes remain or write side already failed.
-            if this.proto.is_terminated()
-                && (this.write_failed || (!this.proto.has_outgoing_bytes() && !this.needs_flush))
-            {
-                this.finish_driver(DriverExit::Natural);
-                return Poll::Ready(());
+            // 1. Protocol terminated: exit immediately on KeepAliveTimeout,
+            //    PeerEof, or RemoteGoAway (never hang on a blackholed socket);
+            //    for local GOAWAY / clean graceful shutdown, wait up to
+            //    TERMINAL_FLUSH_TIMEOUT for final wire flush.
+            if this.proto.is_terminated() {
+                let ready_to_exit = this.write_failed
+                    || this.requires_immediate_exit()
+                    || (!this.proto.has_outgoing_bytes() && !this.needs_flush)
+                    || this.poll_terminal_flush_timed_out(cx);
+                if ready_to_exit {
+                    this.finish_driver(DriverExit::Natural);
+                    return Poll::Ready(());
+                }
             }
 
             // 2. Socket read error (not clean EOF) -> fatal transport error.

@@ -8,8 +8,18 @@
 #![forbid(unsafe_code)]
 
 use std::future::{Future, poll_fn};
+use std::marker::PhantomData;
 use std::pin::Pin;
 use std::task::{Context, Poll};
+#[cfg(any(
+    feature = "tokio",
+    feature = "smol",
+    feature = "compio",
+    test,
+    feature = "__fuzz"
+))]
+use std::time::Duration;
+use std::time::Instant;
 
 use bytes::Bytes;
 use http_body::Body as _;
@@ -20,11 +30,39 @@ use crate::dns::doh_response::{
     DOH_MEDIA_TYPE, DohExchangeReply, MAX_DOH_RESPONSE_BYTES, append_bounded_dns_chunk,
     finalize_doh_reply, validate_doh_response_head,
 };
+use crate::dns::driver::engine::SleepUntil;
+use crate::dns::driver::transport::DnsTransport;
 use crate::dns::{DnsError, DnsHttpKind, DnsWireKind};
 use crate::error::{AioductError, Http2Initiator, HttpProtocolError};
 use crate::h2_proto::settings::LocalSettings;
-use crate::h2_transport::H2OpenedResponse;
+use crate::h2_transport::{H2Clock, H2OpenedResponse};
 use crate::http2::Http2Config;
+
+/// [`H2Clock`] backed by any [`DnsTransport`]'s monotonic clock and timer so
+/// DoH HTTP/2 drivers respect virtual clocks and custom `RuntimeCompletion`
+/// executors without hardcoding `Instant::now()` or `+ Send`.
+pub(super) struct DnsTransportH2Clock<T>(PhantomData<fn() -> T>);
+
+impl<T> Default for DnsTransportH2Clock<T> {
+    #[inline]
+    fn default() -> Self {
+        Self(PhantomData)
+    }
+}
+
+impl<T: DnsTransport> H2Clock for DnsTransportH2Clock<T> {
+    type Sleep = Pin<Box<SleepUntil<T>>>;
+
+    #[inline]
+    fn now(&self) -> Instant {
+        T::now()
+    }
+
+    #[inline]
+    fn sleep_until(&self, deadline: Instant) -> Self::Sleep {
+        Box::pin(SleepUntil::<T>::new(deadline))
+    }
+}
 
 /// Negotiated HTTP protocol version for a DNS-over-HTTPS session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,12 +96,38 @@ pub(super) const MAX_CONSECUTIVE_DOH_BODY_FRAMES: usize = 64;
 
 pub(super) const MAX_INLINE_DRIVE_PASSES: usize = 8;
 
-/// Construct bounded HTTP/2 [`LocalSettings`] for a DoH connection.
+/// Construct bounded HTTP/2 [`LocalSettings`] for a single-exchange or inline
+/// DoH connection.
 pub(super) fn doh_h2_local_settings(conn_window_bytes: u32) -> LocalSettings {
     let cfg = Http2Config::new()
         .initial_stream_window_size(DOH_HTTP2_WINDOW_BYTES)
         .initial_connection_window_size(conn_window_bytes)
         .max_send_buf_size(DOH_HTTP2_MAX_SEND_BUF_BYTES);
+    LocalSettings::from_config(Some(&cfg))
+}
+
+/// Construct bounded HTTP/2 [`LocalSettings`] for a pooled multiplexed DoH
+/// connection with active-stream keep-alive PING detection on blackholed links.
+#[cfg(any(
+    feature = "tokio",
+    feature = "smol",
+    feature = "compio",
+    test,
+    feature = "__fuzz"
+))]
+pub(super) fn doh_h2_pool_local_settings(
+    conn_window_bytes: u32,
+    idle_timeout: Duration,
+) -> LocalSettings {
+    let interval = (idle_timeout / 2).clamp(Duration::from_secs(5), Duration::from_secs(15));
+    let timeout = Duration::from_secs(5);
+    let cfg = Http2Config::new()
+        .initial_stream_window_size(DOH_HTTP2_WINDOW_BYTES)
+        .initial_connection_window_size(conn_window_bytes)
+        .max_send_buf_size(DOH_HTTP2_MAX_SEND_BUF_BYTES)
+        .keep_alive_interval(interval)
+        .keep_alive_timeout(timeout)
+        .keep_alive_while_idle(false);
     LocalSettings::from_config(Some(&cfg))
 }
 

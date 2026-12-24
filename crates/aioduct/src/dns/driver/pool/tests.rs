@@ -1570,7 +1570,7 @@ fn doh_pool_h1_keepalive_inline_h2_and_spawned_h2_virtual_clock_and_goaway() {
         });
 
         let inline_h2 = rt
-            .block_on(handshake_inline_h2(client, FakeRuntime::now()))
+            .block_on(handshake_inline_h2::<_, FakeDnsTransport>(client))
             .unwrap();
         let pkt1 = make_query_packet(0x5101, 1);
         let (reply1, kept1) = expect_doh_reply(rt.block_on(execute_doh_inline_h2_reusable::<
@@ -2008,7 +2008,7 @@ fn doh_pool_h1_keepalive_inline_h2_and_spawned_h2_virtual_clock_and_goaway() {
         // 3) Inline H2 handshake write-error cleanup + oversized query + reused closed socket + HTTP 503.
         let (ih2_bad_c, _ih2_bad_s) = MemoryDuplex::pair();
         ih2_bad_c.inject_write_error(io::ErrorKind::BrokenPipe);
-        let ih2_bad_res = rt.block_on(handshake_inline_h2(ih2_bad_c, FakeRuntime::now()));
+        let ih2_bad_res = rt.block_on(handshake_inline_h2::<_, FakeDnsTransport>(ih2_bad_c));
         assert!(
             ih2_bad_res.is_err(),
             "inline H2 handshake must propagate write errors and clear its executor"
@@ -2046,7 +2046,7 @@ fn doh_pool_h1_keepalive_inline_h2_and_spawned_h2_virtual_clock_and_goaway() {
         });
 
         let ih2 = rt
-            .block_on(handshake_inline_h2(ih2_c, FakeRuntime::now()))
+            .block_on(handshake_inline_h2::<_, FakeDnsTransport>(ih2_c))
             .unwrap();
         // Oversized packet rejected without touching wire.
         let (_, ih2_big_retry, _) = expect_doh_failed(rt.block_on(
@@ -2076,7 +2076,7 @@ fn doh_pool_h1_keepalive_inline_h2_and_spawned_h2_virtual_clock_and_goaway() {
                 .await;
         });
         let ih2_2 = rt
-            .block_on(handshake_inline_h2(ih2_c2, FakeRuntime::now()))
+            .block_on(handshake_inline_h2::<_, FakeDnsTransport>(ih2_c2))
             .unwrap();
         // First query hits HTTP 503 -> non-retryable, discards conn; test closed EOF on a third conn.
         let (_, ih2_503_retry, _) = expect_doh_failed(rt.block_on(
@@ -2118,7 +2118,7 @@ fn doh_pool_h1_keepalive_inline_h2_and_spawned_h2_virtual_clock_and_goaway() {
             .await;
         });
         let ih2_3 = rt
-            .block_on(handshake_inline_h2(ih2_c3, FakeRuntime::now()))
+            .block_on(handshake_inline_h2::<_, FakeDnsTransport>(ih2_c3))
             .unwrap();
         close_gate.trigger();
         ih2_s3_close.close_from_peer();
@@ -2856,7 +2856,7 @@ fn doh_refused_stream_unpolled_drop_idle_race_and_multi_idle_retry() {
         assert!(!h1_a.is_expired(FakeRuntime::now(), cfg.encrypted_idle_timeout));
         drop(h1_a);
 
-        let decision = super::acquire_doh_from_bucket(
+        let decision = super::acquire_doh_from_bucket::<_, FakeDnsTransport, _>(
             &bucket,
             &k1,
             FakeRuntime::now(),
@@ -2870,7 +2870,7 @@ fn doh_refused_stream_unpolled_drop_idle_race_and_multi_idle_retry() {
         super::clear_doh_dial(&bucket, &k1, slot.id());
 
         super::install_h2_handle(&bucket, &k1, handle.clone(), cfg);
-        let decision2 = super::acquire_doh_from_bucket(
+        let decision2 = super::acquire_doh_from_bucket::<_, FakeDnsTransport, _>(
             &bucket,
             &k1,
             FakeRuntime::now(),
@@ -3315,7 +3315,7 @@ fn reused_inline_h2_probes_idle_goaway_before_opening_stream() {
         });
 
         let h2 = rt
-            .block_on(handshake_inline_h2(c_io, FakeRuntime::now()))
+            .block_on(handshake_inline_h2::<_, FakeDnsTransport>(c_io))
             .unwrap();
         let (_reply, kept) = expect_doh_reply(rt.block_on(execute_doh_inline_h2_reusable::<
             _,
@@ -3356,5 +3356,363 @@ fn reused_inline_h2_probes_idle_goaway_before_opening_stream() {
             !saw_second_request.load(std::sync::atomic::Ordering::Acquire),
             "reused inline H2 probe must detect idle GOAWAY without sending a second request"
         );
+    });
+}
+
+#[cfg(feature = "doh")]
+#[test]
+fn doh_h2_eviction_drains_immediately_bounds_stalled_goaway_and_enforces_in_flight_cap() {
+    use super::doh::{
+        DohRequestPhase, DohServerKey, H2ConnState, classify_h2_error,
+        execute_doh_inline_h2_reusable, handshake_inline_h2, handshake_pooled_h2,
+        send_doh_h2_request,
+    };
+    use crate::dns::config::parse_doh_endpoint_url;
+    use crate::error::{AioductError, HttpProtocolError};
+
+    FakeRuntime::enter(|rt| {
+        let endpoint = parse_doh_endpoint_url("https://dns.lifecycle.test/dns-query").unwrap();
+
+        // 1. Dropping all PooledH2Handle clones terminates the background H2 driver
+        //    immediately (zero wait for the 30s idle timeout) because the driver holds
+        //    only `Arc<H2Control>`, not a cloned `H2Connection`.
+        let (c_evict, s_evict) = MemoryDuplex::pair();
+        FakeRuntime::spawn_send(async move {
+            let mut server = h2::server::handshake(TokioDuplex(s_evict)).await.unwrap();
+            let _ = server.accept().await;
+        });
+        let evicted = Arc::new(AtomicBool::new(false));
+        let evicted_bg = Arc::clone(&evicted);
+        let sh = Arc::new(ShutdownSignal::new());
+        let (handle, driver) = rt
+            .block_on(handshake_pooled_h2::<_, FakeDnsTransport, _>(
+                c_evict,
+                Duration::from_secs(30),
+                Arc::clone(&sh),
+                move |_| evicted_bg.store(true, Ordering::SeqCst),
+            ))
+            .unwrap();
+        let driver_done = Arc::new(AtomicBool::new(false));
+        let driver_done_bg = Arc::clone(&driver_done);
+        FakeRuntime::spawn_send(async move {
+            driver.await;
+            driver_done_bg.store(true, Ordering::SeqCst);
+        });
+        rt.run_until_stalled();
+        assert!(!driver_done.load(Ordering::SeqCst));
+        drop(handle);
+        rt.run_until_stalled();
+        assert!(
+            driver_done.load(Ordering::SeqCst),
+            "evicted DoH H2 driver must terminate immediately without waiting 30s idle timeout"
+        );
+        assert!(evicted.load(Ordering::SeqCst));
+
+        // 2. Stalled remote GOAWAY(NO_ERROR) with an accepted in-flight stream and
+        //    the peer keeping the socket open stays alive during the grace window
+        //    and exits cleanly once the 5s `DOH_H2_DRAIN_GRACE` elapses.
+        let (c_drain, s_drain) = MemoryDuplex::pair();
+        let (hold_tx, hold_rx) = futures_channel::oneshot::channel::<()>();
+        FakeRuntime::spawn_send(async move {
+            let mut server = h2::server::handshake(TokioDuplex(s_drain)).await.unwrap();
+            let accepted = server.accept().await;
+            // Send GOAWAY(NO_ERROR, last_stream_id >= 1) while holding stream 1 open.
+            server.graceful_shutdown();
+            let mut hold_rx = std::pin::pin!(hold_rx);
+            let _ = std::future::poll_fn(|cx| {
+                let _ = server.poll_accept(cx);
+                if hold_rx.as_mut().poll(cx).is_ready() {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await;
+            drop(accepted);
+        });
+        let drain_evicted = Arc::new(AtomicBool::new(false));
+        let drain_evicted_bg = Arc::clone(&drain_evicted);
+        let drain_done = Arc::new(AtomicBool::new(false));
+        let drain_done_bg = Arc::clone(&drain_done);
+        let sh2 = Arc::new(ShutdownSignal::new());
+        let (h_drain, d_drain) = rt
+            .block_on(handshake_pooled_h2::<_, FakeDnsTransport, _>(
+                c_drain,
+                Duration::from_secs(30),
+                Arc::clone(&sh2),
+                move |_| drain_evicted_bg.store(true, Ordering::SeqCst),
+            ))
+            .unwrap();
+        FakeRuntime::spawn_send(async move {
+            d_drain.await;
+            drain_done_bg.store(true, Ordering::SeqCst);
+        });
+        let drain_req_res = Arc::new(Mutex::new(None));
+        let drain_req_res_bg = Arc::clone(&drain_req_res);
+        let ep_drain = endpoint.clone();
+        let h_drain_req = h_drain.clone();
+        FakeRuntime::spawn_send(async move {
+            let out = send_doh_h2_request::<FakeDnsTransport>(
+                &h_drain_req,
+                &ep_drain,
+                &make_query_packet(0x7301, 1),
+                ConnReuse::Fresh,
+            )
+            .await;
+            *drain_req_res_bg.lock() = Some(out);
+        });
+        rt.run_until_stalled();
+        // Peer sent GOAWAY(NO_ERROR) so admission closed and the handle was evicted,
+        // while the accepted stream is still stalling inside the 5s drain window.
+        assert!(!h_drain.is_usable());
+        assert!(drain_evicted.load(Ordering::SeqCst));
+        assert!(
+            !drain_done.load(Ordering::SeqCst),
+            "draining DoH H2 driver must give accepted streams the 5s grace window"
+        );
+        rt.advance(Duration::from_secs(4));
+        rt.run_until_stalled();
+        assert!(!drain_done.load(Ordering::SeqCst));
+        // Advance to 5s drain grace -> driver must exit cleanly and fail the stalled stream.
+        rt.advance(Duration::from_secs(1));
+        rt.run_until_stalled();
+        assert!(
+            drain_done.load(Ordering::SeqCst),
+            "stalled GOAWAY DoH H2 driver must exit after 5s drain grace"
+        );
+        assert!(drain_req_res.lock().is_some());
+        let _ = hold_tx.send(());
+        drop(h_drain);
+
+        // 3. Bucket acquisition claims ActiveStreamGuard under lock, enforces
+        //    `max_in_flight_per_conn`, and blocks idle eviction while guards are held.
+        let (c_cap, s_cap) = MemoryDuplex::pair();
+        let (cap_stop_tx, cap_stop_rx) = futures_channel::oneshot::channel::<()>();
+        FakeRuntime::spawn_send(async move {
+            let mut server = h2::server::handshake(TokioDuplex(s_cap)).await.unwrap();
+            let mut stop = std::pin::pin!(cap_stop_rx);
+            let _ = std::future::poll_fn(|cx| {
+                let _ = server.poll_accept(cx);
+                if stop.as_mut().poll(cx).is_ready() {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await;
+        });
+        let cap_evicted = Arc::new(AtomicBool::new(false));
+        let cap_evicted_bg = Arc::clone(&cap_evicted);
+        let sh3 = Arc::new(ShutdownSignal::new());
+        let (h_cap, d_cap) = rt
+            .block_on(handshake_pooled_h2::<_, FakeDnsTransport, _>(
+                c_cap,
+                Duration::from_secs(10),
+                Arc::clone(&sh3),
+                move |_| cap_evicted_bg.store(true, Ordering::SeqCst),
+            ))
+            .unwrap();
+        FakeRuntime::spawn_send(d_cap);
+        rt.run_until_stalled();
+
+        let bucket = Arc::new(Mutex::new(RuntimeBucket::<MemoryDuplex>::new()));
+        let cfg = DnsPoolConfig {
+            max_in_flight_per_conn: 2,
+            encrypted_idle_timeout: Duration::from_secs(10),
+            ..Default::default()
+        };
+        let key = DohServerKey::from_endpoint("127.0.0.1:443".parse().unwrap(), &endpoint);
+        super::install_h2_handle(&bucket, &key, h_cap.clone(), cfg);
+
+        let g1 = match super::acquire_doh_from_bucket::<_, FakeDnsTransport, _>(
+            &bucket,
+            &key,
+            FakeRuntime::now(),
+            cfg,
+            DialWaitPolicy::WaitForInFlightDial,
+            IdleH1Policy::AllowIdle,
+        ) {
+            super::DohAcquire::UseH2(_, active_guard) => active_guard,
+            _ => panic!("expected UseH2 #1"),
+        };
+        let g2 = match super::acquire_doh_from_bucket::<_, FakeDnsTransport, _>(
+            &bucket,
+            &key,
+            FakeRuntime::now(),
+            cfg,
+            DialWaitPolicy::WaitForInFlightDial,
+            IdleH1Policy::AllowIdle,
+        ) {
+            super::DohAcquire::UseH2(_, active_guard) => active_guard,
+            _ => panic!("expected UseH2 #2"),
+        };
+
+        // At cap (2/2), a 3rd acquire must not overload the same H2 handle.
+        match super::acquire_doh_from_bucket::<_, FakeDnsTransport, _>(
+            &bucket,
+            &key,
+            FakeRuntime::now(),
+            cfg,
+            DialWaitPolicy::WaitForInFlightDial,
+            IdleH1Policy::AllowIdle,
+        ) {
+            super::DohAcquire::LeadDial(slot) => {
+                super::clear_doh_dial(&bucket, &key, slot.id());
+            }
+            _ => panic!("expected LeadDial once max_in_flight_per_conn is reached"),
+        }
+
+        // Advancing past idle_timeout while guards are held must NOT evict the handle.
+        rt.advance(Duration::from_secs(15));
+        rt.run_until_stalled();
+        assert!(
+            !cap_evicted.load(Ordering::SeqCst),
+            "active stream guards claimed under bucket lock must prevent idle eviction"
+        );
+        drop(g1);
+        // Once a slot frees up, bucket returns UseH2 again.
+        let g3 = match super::acquire_doh_from_bucket::<_, FakeDnsTransport, _>(
+            &bucket,
+            &key,
+            FakeRuntime::now(),
+            cfg,
+            DialWaitPolicy::WaitForInFlightDial,
+            IdleH1Policy::AllowIdle,
+        ) {
+            super::DohAcquire::UseH2(_, active_guard) => active_guard,
+            _ => panic!("expected UseH2 after slot freed"),
+        };
+        drop(g2);
+        drop(g3);
+        sh3.trigger();
+        let _ = cap_stop_tx.send(());
+        rt.run_until_stalled();
+
+        // 4. Pooled DoH H2 active-stream keep-alive PING timeout uses virtual DnsTransport clock.
+        let (c_ka, s_ka) = MemoryDuplex::pair();
+        // Raw peer that sends initial SETTINGS, accepts the request bytes, and then goes
+        // completely silent (never replies to keep-alive PINGs!).
+        let _silent_peer = s_ka.clone();
+        {
+            let mut settings = bytes::BytesMut::new();
+            crate::h2_proto::frame::encode_settings(&[], &mut settings);
+            // Send server SETTINGS into c_ka's rx side.
+            let mut s_mut = s_ka;
+            rt.block_on(std::future::poll_fn(|cx| {
+                hyper::rt::Write::poll_write(Pin::new(&mut s_mut), cx, &settings).map(|_| ())
+            }));
+            // Keep s_mut alive inside a background future that never answers PING.
+            let (ka_stop_tx, ka_stop_rx) = futures_channel::oneshot::channel::<()>();
+            FakeRuntime::spawn_send(async move {
+                let _hold = s_mut;
+                let _ = ka_stop_rx.await;
+            });
+            let sh4 = Arc::new(ShutdownSignal::new());
+            let (h_ka, d_ka) = rt
+                .block_on(handshake_pooled_h2::<_, FakeDnsTransport, _>(
+                    c_ka,
+                    Duration::from_secs(20),
+                    Arc::clone(&sh4),
+                    |_| {},
+                ))
+                .unwrap();
+            FakeRuntime::spawn_send(d_ka);
+            let req_res = Arc::new(Mutex::new(None));
+            let req_res_bg = Arc::clone(&req_res);
+            let ep_ka = endpoint.clone();
+            FakeRuntime::spawn_send(async move {
+                let out = send_doh_h2_request::<FakeDnsTransport>(
+                    &h_ka,
+                    &ep_ka,
+                    &make_query_packet(0x7401, 1),
+                    ConnReuse::Fresh,
+                )
+                .await;
+                *req_res_bg.lock() = Some(out);
+            });
+            rt.run_until_stalled();
+            assert!(req_res.lock().is_none());
+            // Keep-alive interval = clamp(idle/2 = 10s, 5s..30s) = 10s; timeout = 5s.
+            rt.advance(Duration::from_secs(10));
+            rt.run_until_stalled();
+            assert!(req_res.lock().is_none());
+            rt.advance(Duration::from_secs(5));
+            rt.run_until_stalled();
+            let (err, _, conn_action) = expect_doh_failed(
+                req_res
+                    .lock()
+                    .take()
+                    .expect("keep-alive timeout should fail request"),
+            );
+            assert!(
+                matches!(
+                    err,
+                    DnsError::Http {
+                        kind: crate::dns::DnsHttpKind::Transport,
+                        ref message,
+                    } if message.contains("keep-alive")
+                ),
+                "virtual-clock DoH keep-alive PING timeout must surface keep-alive transport error, got {err:?}"
+            );
+            assert_eq!(conn_action, H2ConnAction::Evict);
+            let _ = ka_stop_tx.send(());
+            sh4.trigger();
+            rt.run_until_stalled();
+        }
+
+        // 5. Fresh inline DoH H2 ambiguous GOAWAY (last_stream_id >= 1) is Terminal
+        //    (matching spawned H2), while reused PreSubmitRejected Http2Protocol is Retryable.
+        let (c_inl, s_inl) = MemoryDuplex::pair();
+        FakeRuntime::spawn_send(async move {
+            let mut server = h2::server::handshake(TokioDuplex(s_inl)).await.unwrap();
+            if let Some(Ok((_req, _keep_stream_open))) = server.accept().await {
+                // Abrupt shutdown after accepting stream 1 sends GOAWAY(last_stream_id = 1,
+                // ENHANCE_YOUR_CALM) so stream 1 is ambiguously in-flight (<= last_stream_id).
+                server.abrupt_shutdown(h2::Reason::ENHANCE_YOUR_CALM);
+                let _ = std::future::poll_fn(|cx| server.poll_closed(cx)).await;
+            }
+        });
+        let inl = rt
+            .block_on(handshake_inline_h2::<_, FakeDnsTransport>(c_inl))
+            .unwrap();
+        let (_, inl_retry, _) = expect_doh_failed(rt.block_on(execute_doh_inline_h2_reusable::<
+            _,
+            FakeDnsTransport,
+        >(
+            inl,
+            &endpoint,
+            &make_query_packet(0x7501, 1),
+            ConnReuse::Fresh,
+        )));
+        assert_eq!(
+            inl_retry,
+            RetryDisposition::Terminal,
+            "fresh inline DoH H2 must not retry ambiguous GOAWAY (last_stream_id >= stream_id)"
+        );
+
+        let stale_proto = AioductError::HttpProtocol(HttpProtocolError::Http2Protocol {
+            reason_code: Some(1),
+            message: "prior stream protocol error".to_owned(),
+        });
+        let disp_reused_pre = classify_h2_error(
+            &stale_proto,
+            true,
+            H2ConnState::Closed,
+            ConnReuse::Reused,
+            DohRequestPhase::BeforeHeaders,
+        );
+        assert_eq!(
+            (disp_reused_pre.retry, disp_reused_pre.conn),
+            (RetryDisposition::Retryable, H2ConnAction::Evict)
+        );
+
+        // Short non-zero idle timeout (< 2s) still enables active-stream keep-alive PINGs.
+        let short_ka = crate::dns::driver::doh_http::doh_h2_pool_local_settings(
+            65_535,
+            Duration::from_secs(1),
+        );
+        assert_eq!(short_ka.keep_alive_interval, Some(Duration::from_secs(5)));
+        assert_eq!(short_ka.keep_alive_timeout, Duration::from_secs(5));
+        assert!(!short_ka.keep_alive_while_idle);
     });
 }

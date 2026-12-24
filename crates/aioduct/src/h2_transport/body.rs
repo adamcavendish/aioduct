@@ -102,7 +102,7 @@ impl Body for H2RecvBody {
 impl Drop for H2RecvBody {
     fn drop(&mut self) {
         if let Some(channel) = self.channel.take() {
-            channel.close_recv_consumer(0, false);
+            channel.close_recv_consumer(0);
         }
     }
 }

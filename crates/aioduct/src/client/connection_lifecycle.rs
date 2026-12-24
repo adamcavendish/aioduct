@@ -694,11 +694,14 @@ impl<B: 'static> HttpEngineCore<B> {
                 let opened = match sender.send_request(request).await {
                     Ok(opened) => opened,
                     Err(outcome) => {
-                        if matches!(
-                            outcome,
-                            crate::h2_transport::H2SendOutcome::ProvenUnprocessed(_)
-                        ) {
-                            conn.h2_stream_proven_unprocessed = true;
+                        match &outcome {
+                            crate::h2_transport::H2SendOutcome::ProvenUnprocessed(_) => {
+                                conn.h2_stream_proven_unprocessed = true;
+                            }
+                            crate::h2_transport::H2SendOutcome::StreamRejected(_) => {
+                                Self::complete_h2_lease(&mut conn.active_stream_permit);
+                            }
+                            _ => {}
                         }
                         return Err(outcome.into_error());
                     }
@@ -710,7 +713,7 @@ impl<B: 'static> HttpEngineCore<B> {
                 );
                 let mut response = Response::new(resp, url);
                 if let Some(upgrade_io) = opened.upgrade {
-                    response.attach_h2_upgrade(upgrade_io, None);
+                    response.attach_h2_upgrade(upgrade_io);
                 }
                 Ok(response)
             }
@@ -752,10 +755,14 @@ impl<B: 'static> HttpEngineCore<B> {
         result
     }
 
-    fn complete_unsent_h2_lease(conn: &mut PooledConnection<B>, error: &AioductError) {
-        if let Some(crate::pool::ActiveStreamPermit::H2(lease)) = &mut conn.active_stream_permit {
+    fn complete_h2_lease(permit: &mut Option<crate::pool::ActiveStreamPermit>) {
+        if let Some(crate::pool::ActiveStreamPermit::H2(lease)) = permit {
             lease.complete();
         }
+    }
+
+    fn complete_unsent_h2_lease(conn: &mut PooledConnection<B>, error: &AioductError) {
+        Self::complete_h2_lease(&mut conn.active_stream_permit);
         if error
             .http_protocol()
             .is_some_and(crate::HttpProtocolError::is_remote_h2_goaway)
@@ -882,6 +889,10 @@ impl<B: 'static> HttpEngineCore<B> {
                         conn.h2_stream_proven_unprocessed = true;
                         Err(PooledSendOutcome::Failed(error))
                     }
+                    Err(crate::h2_transport::H2SendOutcome::StreamRejected(error)) => {
+                        Self::complete_h2_lease(&mut conn.active_stream_permit);
+                        Err(PooledSendOutcome::Failed(error))
+                    }
                     Err(crate::h2_transport::H2SendOutcome::Failed(error)) => {
                         Err(PooledSendOutcome::Failed(error))
                     }
@@ -911,7 +922,7 @@ impl<B: 'static> HttpEngineCore<B> {
             }
             let mut response = Response::new(response, url);
             if let Some(upgrade_io) = upgrade_io {
-                response.attach_h2_upgrade(upgrade_io, None);
+                response.attach_h2_upgrade(upgrade_io);
             }
             response
         });

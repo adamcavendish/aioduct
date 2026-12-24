@@ -614,10 +614,11 @@ macro_rules! forwarding_upgrades_contract {
                 use hyper::service::service_fn;
 
                 use super::super::super::{
-                    DOWNSTREAM_PAYLOAD, FuturesIo, TEST_TIMEOUT, UPSTREAM_ACK, UPSTREAM_GREETING,
-                    assert_upgrade_echo, await_report, await_with_timeout, h2_connect_request,
-                    hyper_shutdown, open_raw_h1_upgrade, send_report, start_h1_upgrade_upstream,
-                    start_h2_connect_echo_server, start_reusable_upgrade_server,
+                    DOWNSTREAM_PAYLOAD, FuturesIo, H2ConnectServer, TEST_TIMEOUT, UPSTREAM_ACK,
+                    UPSTREAM_GREETING, assert_upgrade_echo, await_report, await_with_timeout,
+                    h2_connect_request, hyper_shutdown, open_raw_h1_upgrade, send_report,
+                    start_h1_upgrade_upstream, start_h2_connect_echo_server,
+                    start_reusable_upgrade_server,
                 };
                 use crate::forwarding::common::valid_forward_request;
 
@@ -902,6 +903,87 @@ macro_rules! forwarding_upgrades_contract {
                     <$runtime as RuntimeCompletion>::block_on(assert_h2_connect_reuses_transport(
                         Some("websocket"),
                     ))
+                    .unwrap();
+                }
+
+                async fn assert_h2_connect_clean_close_reuses_budget(
+                    server: &H2ConnectServer,
+                    expected_protocol: Option<&'static str>,
+                ) {
+                    let upstream = server.address;
+                    let client = Client::builder()
+                        .timeout(TEST_TIMEOUT)
+                        .pool_max_in_flight_requests_per_connection(1)
+                        .pool_idle_timeout(Duration::from_secs(60))
+                        .build()
+                        .unwrap();
+
+                    for round in 0..3 {
+                        let response = client
+                            .forward(h2_connect_request(expected_protocol, "/tunnel"))
+                            .upstream(format!("http://{upstream}").parse::<Uri>().unwrap())
+                            .h2c()
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_eq!(response.status(), StatusCode::OK);
+
+                        let mut tunnel = await_with_timeout::<$runtime, _>(
+                            response.upgrade(),
+                            "H2 CONNECT upgrade",
+                        )
+                        .await
+                        .unwrap()
+                        .into_inner();
+                        let payload = format!("clean-tunnel-round-{round}");
+                        hyper_write_all(&mut tunnel, payload.as_bytes())
+                            .await
+                            .unwrap();
+                        hyper_shutdown(&mut tunnel).await.unwrap();
+                        let mut echoed = vec![0u8; payload.len()];
+                        hyper_read_exact(&mut tunnel, &mut echoed).await.unwrap();
+                        assert_eq!(echoed, payload.as_bytes());
+                        let mut eof = [0u8; 8];
+                        assert_eq!(
+                            hyper_read(&mut tunnel, &mut eof).await.unwrap(),
+                            0,
+                            "clean peer shutdown must deliver EOF"
+                        );
+                        drop(tunnel);
+                    }
+
+                    let ordinary = client
+                        .get(&format!("http://{upstream}/ordinary"))
+                        .unwrap()
+                        .h2c_prior_knowledge()
+                        .send()
+                        .await
+                        .unwrap();
+                    assert_eq!(ordinary.text().await.unwrap(), "ordinary");
+                    assert_eq!(
+                        server.connections.load(Ordering::SeqCst),
+                        1,
+                        "cleanly closed H2 CONNECT tunnels must return ExchangeBudget slots and reuse 1 TCP connection"
+                    );
+                    assert_eq!(client.pool_stats().reusable_connections, 1);
+                }
+
+                #[test]
+                fn h2_ordinary_connect_clean_close_releases_budget_and_reuses_connection() {
+                    let server = start_h2_connect_echo_server(None, Some("/tunnel"), None);
+                    <$runtime as RuntimeCompletion>::block_on(
+                        assert_h2_connect_clean_close_reuses_budget(&server, None),
+                    )
+                    .unwrap();
+                }
+
+                #[test]
+                fn h2_extended_connect_clean_close_releases_budget_and_reuses_connection() {
+                    let server =
+                        start_h2_connect_echo_server(Some("websocket"), Some("/tunnel"), None);
+                    <$runtime as RuntimeCompletion>::block_on(
+                        assert_h2_connect_clean_close_reuses_budget(&server, Some("websocket")),
+                    )
                     .unwrap();
                 }
 
