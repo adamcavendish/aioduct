@@ -2081,3 +2081,29 @@ fn control_preface_goaway_and_post_finish_metrics_edge_cases() {
         }
     });
 }
+
+#[test]
+fn finish_driver_cancels_keep_alive_timer_on_natural_exit() {
+    FakeRuntime::enter(|rt| {
+        let cfg = Http2Config::new()
+            .keep_alive_interval(Duration::from_secs(5))
+            .keep_alive_timeout(Duration::from_secs(2))
+            .keep_alive_while_idle(true);
+        let (io, peer) = mock_duplex();
+        let (conn, mut driver) = handshake::<FakeRuntime, _, Empty<Bytes>>(io, Some(&cfg));
+
+        peer.push_bytes(&settings_wire(&[]));
+        assert!(rt.poll_until_stalled(Pin::new(&mut driver)).is_pending());
+        assert_eq!(rt.pending_timers(), 1);
+
+        peer.close_eof();
+        assert!(rt.poll_until_stalled(Pin::new(&mut driver)).is_ready());
+        assert_eq!(
+            rt.pending_timers(),
+            0,
+            "keep-alive timer must be dropped immediately when driver completes naturally"
+        );
+        drop(conn);
+        drop(driver);
+    });
+}

@@ -204,6 +204,31 @@ where
         self.control.attach_metrics(metrics);
     }
 
+    #[cfg(all(feature = "__fuzz", not(target_arch = "wasm32")))]
+    pub(super) fn active_stream_count(&self) -> usize {
+        self.streams.len()
+    }
+
+    #[cfg(all(feature = "__fuzz", not(target_arch = "wasm32")))]
+    pub(super) fn pending_open_count(&self) -> usize {
+        self.pending_open.len()
+    }
+
+    #[cfg(all(feature = "__fuzz", not(target_arch = "wasm32")))]
+    pub(super) fn queued_submit_count(&self) -> usize {
+        self.submit_queue.len()
+    }
+
+    #[cfg(all(feature = "__fuzz", not(target_arch = "wasm32")))]
+    pub(super) fn has_keep_alive_timer(&self) -> bool {
+        self.keep_alive_sleep.is_some()
+    }
+
+    #[cfg(all(feature = "__fuzz", not(target_arch = "wasm32")))]
+    pub(super) fn is_finished(&self) -> bool {
+        self.finished
+    }
+
     /// Write the initial client HTTP/2 preface and `SETTINGS` frame onto the
     /// transport socket, surfacing immediate socket write failures (such as a
     /// closed peer) while leaving buffered TLS flush errors to the driver task.
@@ -903,6 +928,7 @@ where
             return;
         }
         self.finished = true;
+        self.keep_alive_sleep = None;
         self.pending_preface_valid = None;
         if mem::take(&mut self.pending_invalid_connect_protocol) {
             self.control

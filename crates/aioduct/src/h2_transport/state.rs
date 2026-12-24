@@ -603,6 +603,21 @@ impl H2Control {
         }
         out.extend(guard.commands.drain(..));
     }
+
+    #[cfg(all(feature = "__fuzz", not(target_arch = "wasm32")))]
+    pub(super) fn pending_command_count(&self) -> usize {
+        self.state.lock().commands.len()
+    }
+
+    #[cfg(all(feature = "__fuzz", not(target_arch = "wasm32")))]
+    pub(super) fn has_driver_waker(&self) -> bool {
+        self.state.lock().driver_waker.is_some()
+    }
+
+    #[cfg(all(feature = "__fuzz", not(target_arch = "wasm32")))]
+    pub(super) fn has_metrics(&self) -> bool {
+        self.state.lock().metrics.is_some()
+    }
 }
 
 /// Successful HTTP/2 stream response head plus body and optional `2xx CONNECT`
@@ -702,6 +717,11 @@ impl<B> H2SubmitQueue<B> {
             guard.closed_error = Some(error);
         }
         guard.queue.drain(..).collect()
+    }
+
+    #[cfg(all(feature = "__fuzz", not(target_arch = "wasm32")))]
+    pub(super) fn len(&self) -> usize {
+        self.inner.lock().queue.len()
     }
 }
 

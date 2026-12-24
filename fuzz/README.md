@@ -443,6 +443,17 @@ scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
   flow-control/BDP bounds (`<= 2^31 - 1`), DoS limits, `GOAWAY`
   `last_stream_id` replayability invariants, and clean teardown on
   `ClientConnection`.
+- `fuzz_h2_transport_lifecycle`: fuzzes internal in-house HTTP/2 transport
+  modules (`aioduct::h2_transport::{mod,state,driver,body,upgrade,error}`) across
+  both `SendMode` and `!Send` `LocalMode` using deterministic in-memory
+  fault-injecting duplex I/O and a virtual clock (zero OS sockets, zero sleeps,
+  zero TLS) covering concurrent stream open/upload/cancel/drop, Dekker-ordered
+  cancellation, socket-flushed upload lease retention, `GOAWAY` (`last_stream_id`
+  replayability), `RST_STREAM` (`REFUSED_STREAM` and `UploadAborted`), partial
+  reads/writes/`Pending`/EOF/I/O errors, HTTP/2 `CONNECT` and RFC 8441 Extended
+  `CONNECT` (`H2UpgradeIo`) tunnels, `H2Control` preface deadlines and
+  metrics-once delivery, and zero leaked streams, leases, bodies, wakers,
+  commands, or timers after teardown.
 
 ## Common commands
 

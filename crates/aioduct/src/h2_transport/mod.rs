@@ -13,6 +13,8 @@ pub(crate) mod error;
 pub(crate) mod state;
 mod upgrade;
 
+#[cfg(all(feature = "__fuzz", not(target_arch = "wasm32")))]
+pub(crate) mod fuzz_harness;
 #[cfg(test)]
 mod tests;
 
