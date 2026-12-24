@@ -1,14 +1,16 @@
 #![forbid(unsafe_code)]
 
 use std::collections::VecDeque;
+use std::future::poll_fn;
 use std::io;
 use std::pin::Pin;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
-use bytes::{Bytes, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use http::{HeaderValue, Method, Request, StatusCode, Version};
 use http_body::{Body, Frame};
 use http_body_util::{BodyExt, Empty, Full};
@@ -20,7 +22,8 @@ use crate::h2_proto::client::PrefaceState;
 use crate::h2_proto::frame::{self, CLIENT_PREFACE, FRAME_HEADER_LEN, FrameHeader, Reason};
 use crate::h2_proto::hpack::{Encoder, Indexing};
 use crate::h2_proto::settings::{
-    PeerConnectProtocolState, SETTINGS_ENABLE_CONNECT_PROTOCOL, SETTINGS_MAX_CONCURRENT_STREAMS,
+    PeerConnectProtocolState, SETTINGS_ENABLE_CONNECT_PROTOCOL, SETTINGS_INITIAL_WINDOW_SIZE,
+    SETTINGS_MAX_CONCURRENT_STREAMS,
 };
 use crate::http2::{Http2Config, Protocol};
 use crate::observer::{
@@ -31,7 +34,9 @@ use crate::pool::connection::ConnectionMetrics;
 use crate::runtime::fake::{FakeLocalRuntime, FakeRuntime};
 use crate::runtime::{RuntimeCompletion, RuntimeLocal, RuntimePoll};
 
-use super::state::{AdmissionPhase, DriverExit, H2Control, MetricsAttachOutcome, RemoteGoAwayInfo};
+use super::state::{
+    AdmissionPhase, DriverExit, H2Control, MetricsAttachOutcome, RemoteGoAwayInfo, TunnelFlushState,
+};
 use super::{H2SendOutcome, handshake};
 
 // ── Fault-injecting in-memory duplex ─────────────────────────────────────────
@@ -646,11 +651,15 @@ fn connect_201_and_extended_connect_tunnel_bidirectional_io() {
             other => panic!("expected write ok, got {other:?}"),
         };
         assert_eq!(written, b"ping-tunnel".len());
+        // poll_shutdown queues END_STREAM and waits until the driver flushes
+        // both the payload and END_STREAM onto the wire.
+        let mut shutdown_fut = Box::pin(std::future::poll_fn(|cx| {
+            Pin::new(&mut tunnel).poll_shutdown(cx)
+        }));
         assert!(matches!(
-            Pin::new(&mut tunnel).poll_shutdown(&mut cx),
+            rt.poll_until_stalled(shutdown_fut.as_mut()),
             Poll::Ready(Ok(()))
         ));
-        rt.run_until_stalled();
 
         // Peer sends tunnel DATA + END_STREAM back.
         peer.push_bytes(&data_wire(1, b"pong-tunnel", true));
@@ -732,15 +741,16 @@ fn upload_body_error_is_isolated_to_its_stream_and_keeps_connection_healthy() {
         let mut f_good = Box::pin(conn.send_request(good_req));
         rt.run_until_stalled();
 
-        // Stream 1 fails with isolated RequestBody error (NOT raw Io ConnectionReset!).
+        // Stream 1 fails with isolated RequestBody error (NOT raw Io ConnectionReset!)
+        // and returns StreamRejected so a healthy pooled connection retains its slot.
         match rt.poll_until_stalled(f_bad.as_mut()) {
-            Poll::Ready(Err(H2SendOutcome::Failed(err))) => {
+            Poll::Ready(Err(H2SendOutcome::StreamRejected(err))) => {
                 assert!(matches!(
                     err.http_protocol(),
                     Some(HttpProtocolError::RequestBody { .. })
                 ));
             }
-            other => panic!("expected isolated RequestBody error, got {other:?}"),
+            other => panic!("expected isolated RequestBody StreamRejected error, got {other:?}"),
         }
 
         // Connection remains healthy and stream 3 completes cleanly!
@@ -1405,7 +1415,7 @@ fn error_mapping_and_debug_formatters_cover_all_variants() {
             .body(Empty::<Bytes>::new())
             .unwrap()
     };
-    let outcomes: [H2SendOutcome<Empty<Bytes>>; 4] = [
+    let outcomes: [H2SendOutcome<Empty<Bytes>>; 5] = [
         H2SendOutcome::PreSubmitRejected {
             error: other_err.clone(),
             request: Box::new(req()),
@@ -1415,6 +1425,7 @@ fn error_mapping_and_debug_formatters_cover_all_variants() {
             request: Box::new(req()),
         },
         H2SendOutcome::ProvenUnprocessed(other_err.clone()),
+        H2SendOutcome::StreamRejected(other_err.clone()),
         H2SendOutcome::Failed(other_err),
     ];
     for o in &outcomes {
@@ -1506,11 +1517,14 @@ fn upgrade_io_body_and_control_state_edge_cases() {
     ));
     assert_eq!(rb3.filled(), b"6789");
 
-    // Empty write -> Ok(0); shutdown twice -> Ok(()); write after shutdown -> BrokenPipe.
+    // Empty write -> Ok(0); shutdown without driver flush -> Pending until driver flushes;
+    // second shutdown after driver confirms flush -> Ok(()); write after shutdown -> BrokenPipe.
     assert!(matches!(
         Pin::new(&mut upg).poll_write(&mut cx, b""),
         Poll::Ready(Ok(0))
     ));
+    assert!(Pin::new(&mut upg).poll_shutdown(&mut cx).is_pending());
+    ch.on_driver_took_tunnel_write(1, 0, 0, TunnelFlushState::ShutdownFlushed);
     assert!(matches!(
         Pin::new(&mut upg).poll_shutdown(&mut cx),
         Poll::Ready(Ok(()))
@@ -1566,7 +1580,7 @@ fn upgrade_io_body_and_control_state_edge_cases() {
         wake_ch2.poll_next_frame(&mut cx),
         Poll::Ready(None)
     ));
-    wake_ch2.close_recv_consumer(0, false);
+    wake_ch2.close_recv_consumer(0);
     assert!(!wake_ch2.push_data(Bytes::from_static(b"late"), false));
     wake_ch2.push_trailers(http::HeaderMap::new());
 }
@@ -1578,7 +1592,8 @@ fn driver_preface_write_zero_cancel_upload_and_tunnel_close_edges() {
 
     // 1. WallH2Clock::sleep_until returns Poll::Pending.
     let mut cx = Context::from_waker(Waker::noop());
-    let mut sleep = WallH2Clock::sleep_until(WallH2Clock::now());
+    let wall_clock = WallH2Clock;
+    let mut sleep = wall_clock.sleep_until(wall_clock.now());
     assert!(Pin::new(&mut sleep).poll(&mut cx).is_pending());
 
     // 2. flush_initial_preface: Pending once then Ok; WriteZero -> Err.
@@ -1706,7 +1721,7 @@ fn driver_preface_write_zero_cancel_upload_and_tunnel_close_edges() {
         let res = rt.block_on(conn.send_request(bad_req));
         assert!(matches!(
             res,
-            Err(H2SendOutcome::Failed(AioductError::InvalidUrl(_)))
+            Err(H2SendOutcome::StreamRejected(AioductError::InvalidUrl(_)))
         ));
 
         // Drop response future after opening stream -> response headers hit !delivered branch.
@@ -1795,7 +1810,7 @@ fn driver_preface_write_zero_cancel_upload_and_tunnel_close_edges() {
             .unwrap();
         assert!(matches!(
             rt.block_on(conn_u.send_request(req2)),
-            Err(H2SendOutcome::Failed(_))
+            Err(H2SendOutcome::StreamRejected(_))
         ));
 
         // 5c. Upload error arriving AFTER response headers delivered -> fails response body channel.
@@ -1870,11 +1885,13 @@ fn driver_preface_write_zero_cancel_upload_and_tunnel_close_edges() {
         let mut tun = topened.upgrade.unwrap();
         peer_t.push_bytes(&data_wire(1, b"", true));
         rt.run_until_stalled();
+        let mut tun_shutdown = Box::pin(std::future::poll_fn(|cx| {
+            Pin::new(&mut tun).poll_shutdown(cx)
+        }));
         assert!(matches!(
-            Pin::new(&mut tun).poll_shutdown(&mut cx),
+            rt.poll_until_stalled(tun_shutdown.as_mut()),
             Poll::Ready(Ok(()))
         ));
-        rt.run_until_stalled();
 
         // 7. Dropping unspawned driver cancels PendingH2Response cleanly.
         let (io_d, _peer_d) = mock_duplex();
@@ -2105,5 +2122,906 @@ fn finish_driver_cancels_keep_alive_timer_on_natural_exit() {
         );
         drop(conn);
         drop(driver);
+    });
+}
+
+#[test]
+fn tunnel_flush_and_shutdown_wait_for_socket_flush_and_avoid_cancel_race() {
+    FakeRuntime::enter(|rt| {
+        let (io, peer) = mock_duplex();
+        let (conn, driver) = handshake::<FakeRuntime, _, Empty<Bytes>>(io, None);
+        FakeRuntime::spawn_send(driver);
+
+        peer.push_bytes(&settings_wire(&[]));
+        rt.run_until_stalled();
+
+        // Open a CONNECT tunnel.
+        let req = Request::builder()
+            .method(Method::CONNECT)
+            .uri("https://tunnel.example:443")
+            .version(Version::HTTP_2)
+            .body(Empty::new())
+            .unwrap();
+        let mut send_fut = Box::pin(conn.send_request(req));
+        assert!(rt.poll_until_stalled(send_fut.as_mut()).is_pending());
+        peer.push_bytes(&response_headers_wire(1, StatusCode::OK, &[], false));
+        let opened = match rt.poll_until_stalled(send_fut.as_mut()) {
+            Poll::Ready(Ok(o)) => o,
+            other => panic!("expected CONNECT 200 OK, got {other:?}"),
+        };
+        let mut tunnel = opened.upgrade.expect("CONNECT 200 yields upgrade io");
+        let _ = peer.take_client_bytes();
+
+        // Pause socket writes: write buffers cleanly, poll_flush stays Pending.
+        peer.set_pause_writes(true);
+        let written = rt
+            .block_on(poll_fn(|cx| {
+                Pin::new(&mut tunnel).poll_write(cx, b"hello tunnel")
+            }))
+            .unwrap();
+        assert_eq!(written, 12);
+
+        let mut flush_fut = Box::pin(poll_fn(|cx| Pin::new(&mut tunnel).poll_flush(cx)));
+        assert!(
+            rt.poll_until_stalled(flush_fut.as_mut()).is_pending(),
+            "poll_flush must wait while socket writes are paused"
+        );
+
+        // Allow socket writes, but pause socket poll_flush: tunnel poll_flush must still wait.
+        peer.set_pause_flush(true);
+        peer.set_pause_writes(false);
+        assert!(
+            rt.poll_until_stalled(flush_fut.as_mut()).is_pending(),
+            "poll_flush must wait until socket poll_flush succeeds"
+        );
+
+        peer.set_pause_flush(false);
+        assert!(matches!(
+            rt.poll_until_stalled(flush_fut.as_mut()),
+            Poll::Ready(Ok(()))
+        ));
+        drop(flush_fut);
+        let frames = parse_client_frames(&peer.take_client_bytes());
+        assert!(
+            frames.iter().any(|(hdr, payload)| {
+                hdr.frame_type == 0x00 && hdr.stream_id == 1 && payload == b"hello tunnel"
+            }),
+            "flushed tunnel payload must appear on wire: {frames:?}"
+        );
+
+        // Write tail payload and pause flush; poll_shutdown must wait until END_STREAM flushes.
+        let n_tail = rt
+            .block_on(poll_fn(|cx| Pin::new(&mut tunnel).poll_write(cx, b"tail")))
+            .unwrap();
+        assert_eq!(n_tail, 4);
+        peer.set_pause_flush(true);
+        let mut shut_fut = Box::pin(poll_fn(|cx| Pin::new(&mut tunnel).poll_shutdown(cx)));
+        assert!(
+            rt.poll_until_stalled(shut_fut.as_mut()).is_pending(),
+            "poll_shutdown must wait until tail DATA + END_STREAM flush"
+        );
+        peer.set_pause_flush(false);
+        assert!(matches!(
+            rt.poll_until_stalled(shut_fut.as_mut()),
+            Poll::Ready(Ok(()))
+        ));
+        drop(shut_fut);
+
+        // Peer finishes its half; client drains to EOF and drops tunnel -> zero RST_STREAM.
+        peer.push_bytes(&data_wire(1, b"bye", true));
+        let mut buf = [0u8; 16];
+        let mut read_buf = ReadBuf::new(&mut buf);
+        rt.block_on(poll_fn(|cx| {
+            Pin::new(&mut tunnel).poll_read(cx, read_buf.unfilled())
+        }))
+        .unwrap();
+        assert_eq!(read_buf.filled(), b"bye");
+        let mut eof_buf = [0u8; 8];
+        let mut eof_read = ReadBuf::new(&mut eof_buf);
+        rt.block_on(poll_fn(|cx| {
+            Pin::new(&mut tunnel).poll_read(cx, eof_read.unfilled())
+        }))
+        .unwrap();
+        assert!(eof_read.filled().is_empty());
+        drop(tunnel);
+        rt.run_until_stalled();
+
+        let tail_frames = parse_client_frames(&peer.take_client_bytes());
+        assert!(
+            tail_frames.iter().any(|(hdr, _)| hdr.frame_type == 0x00
+                && hdr.stream_id == 1
+                && (hdr.flags & 0x1) != 0),
+            "shutdown must emit DATA(END_STREAM): {tail_frames:?}"
+        );
+        assert!(
+            !tail_frames.iter().any(|(hdr, _)| hdr.frame_type == 0x03),
+            "cleanly shut down + drained tunnel must not emit RST_STREAM(CANCEL): {tail_frames:?}"
+        );
+
+        // Error case: peer RST_STREAM wakes a pending poll_shutdown with an error instead of hanging.
+        let req2 = Request::builder()
+            .method(Method::CONNECT)
+            .uri("https://tunnel2.example:443")
+            .version(Version::HTTP_2)
+            .body(Empty::new())
+            .unwrap();
+        let mut send_fut2 = Box::pin(conn.send_request(req2));
+        assert!(rt.poll_until_stalled(send_fut2.as_mut()).is_pending());
+        peer.push_bytes(&response_headers_wire(3, StatusCode::OK, &[], false));
+        let mut tunnel2 = match rt.poll_until_stalled(send_fut2.as_mut()) {
+            Poll::Ready(Ok(o)) => o.upgrade.expect("CONNECT 200 yields upgrade"),
+            other => panic!("expected CONNECT 200 OK, got {other:?}"),
+        };
+        peer.set_pause_writes(true);
+        let _ = rt
+            .block_on(poll_fn(|cx| Pin::new(&mut tunnel2).poll_write(cx, b"x")))
+            .unwrap();
+        let mut shut_fut2 = Box::pin(poll_fn(|cx| Pin::new(&mut tunnel2).poll_shutdown(cx)));
+        assert!(rt.poll_until_stalled(shut_fut2.as_mut()).is_pending());
+        peer.push_bytes(&rst_wire(3, Reason::Cancel));
+        assert!(matches!(
+            rt.poll_until_stalled(shut_fut2.as_mut()),
+            Poll::Ready(Err(_))
+        ));
+        drop(shut_fut2);
+        drop(tunnel2);
+        drop(conn);
+    });
+}
+
+#[test]
+fn blackhole_terminal_exits_immediately_and_local_goaway_flush_is_bounded() {
+    FakeRuntime::enter(|rt| {
+        // 1. KeepAliveTimeout exits immediately even with paused socket writes & non-empty out_buf.
+        let cfg = Http2Config::new()
+            .keep_alive_interval(Duration::from_secs(5))
+            .keep_alive_timeout(Duration::from_secs(2))
+            .keep_alive_while_idle(true);
+        let (io, peer) = mock_duplex();
+        let (_conn, driver) = handshake::<FakeRuntime, _, Empty<Bytes>>(io, Some(&cfg));
+        let mut driver = Box::pin(driver);
+        peer.push_bytes(&settings_wire(&[]));
+        assert!(rt.poll_until_stalled(driver.as_mut()).is_pending());
+
+        peer.set_pause_writes(true);
+        rt.advance(Duration::from_secs(5));
+        assert!(rt.poll_until_stalled(driver.as_mut()).is_pending());
+        rt.advance(Duration::from_secs(2));
+        assert!(
+            rt.poll_until_stalled(driver.as_mut()).is_ready(),
+            "KeepAliveTimeout must exit immediately even when out_buf cannot flush"
+        );
+        assert_eq!(rt.pending_timers(), 0);
+        drop(driver);
+
+        // 2. PeerEof exits immediately even when outgoing request bytes are stuck in out_buf.
+        let (io2, peer2) = mock_duplex();
+        let (conn2, driver2) = handshake::<FakeRuntime, _, Empty<Bytes>>(io2, None);
+        let mut driver2 = Box::pin(driver2);
+        peer2.push_bytes(&settings_wire(&[]));
+        assert!(rt.poll_until_stalled(driver2.as_mut()).is_pending());
+        peer2.set_pause_writes(true);
+        let req2 = Request::builder()
+            .method(Method::GET)
+            .uri("https://example.com/eof-blackhole")
+            .version(Version::HTTP_2)
+            .body(Empty::new())
+            .unwrap();
+        let mut send2 = Box::pin(conn2.send_request(req2));
+        assert!(rt.poll_until_stalled(send2.as_mut()).is_pending());
+        assert!(rt.poll_until_stalled(driver2.as_mut()).is_pending());
+        peer2.close_eof();
+        assert!(
+            rt.poll_until_stalled(driver2.as_mut()).is_ready(),
+            "PeerEof must exit immediately without waiting for paused out_buf"
+        );
+        assert!(rt.poll_until_stalled(send2.as_mut()).is_ready());
+        drop(send2);
+        drop(conn2);
+        drop(driver2);
+
+        // 3. Fatal RemoteGoAway exits immediately even when socket poll_flush is paused.
+        let (io3, peer3) = mock_duplex();
+        let (_conn3, driver3) = handshake::<FakeRuntime, _, Empty<Bytes>>(io3, None);
+        let mut driver3 = Box::pin(driver3);
+        peer3.push_bytes(&settings_wire(&[]));
+        assert!(rt.poll_until_stalled(driver3.as_mut()).is_pending());
+        peer3.set_pause_flush(true);
+        peer3.push_bytes(&goaway_wire(0, Reason::EnhanceYourCalm));
+        assert!(
+            rt.poll_until_stalled(driver3.as_mut()).is_ready(),
+            "fatal RemoteGoAway must exit immediately despite paused flush"
+        );
+        drop(driver3);
+
+        // 4. Local graceful shutdown bounds flush wait with TERMINAL_FLUSH_TIMEOUT (2s).
+        let (io4, peer4) = mock_duplex();
+        let (conn4, driver4) = handshake::<FakeRuntime, _, Empty<Bytes>>(io4, None);
+        let mut driver4 = Box::pin(driver4);
+        peer4.push_bytes(&settings_wire(&[]));
+        assert!(rt.poll_until_stalled(driver4.as_mut()).is_pending());
+        peer4.set_pause_writes(true);
+        drop(conn4);
+        assert!(
+            rt.poll_until_stalled(driver4.as_mut()).is_pending(),
+            "local GOAWAY flush should wait briefly before timing out"
+        );
+        assert_eq!(rt.pending_timers(), 1);
+        rt.advance(Duration::from_secs(1));
+        assert!(rt.poll_until_stalled(driver4.as_mut()).is_pending());
+        rt.advance(Duration::from_secs(1));
+        assert!(
+            rt.poll_until_stalled(driver4.as_mut()).is_ready(),
+            "local GOAWAY flush must exit after 2s terminal flush timeout"
+        );
+        assert_eq!(rt.pending_timers(), 0);
+        drop(driver4);
+
+        // 5. Clean idle peer EOF exits immediately despite paused socket writes,
+        //    even under WallH2Clock where `sleep_until` never fires.
+        let (io5, peer5) = mock_duplex();
+        let (_conn5, driver5) = super::handshake_with_clock::<super::WallH2Clock, _, Empty<Bytes>>(
+            io5,
+            crate::h2_proto::settings::LocalSettings::default(),
+        );
+        let mut driver5 = Box::pin(driver5);
+        peer5.push_bytes(&settings_wire(&[]));
+        assert!(rt.poll_until_stalled(driver5.as_mut()).is_pending());
+        peer5.set_pause_writes(true);
+        // Push an unsolicited PING so out_buf has an unflushed PING ACK, then clean FIN.
+        peer5.push_bytes(&[0, 0, 8, 6, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8]);
+        peer5.close_eof();
+        assert!(
+            rt.poll_until_stalled(driver5.as_mut()).is_ready(),
+            "clean peer EOF must exit immediately without blocking on paused out_buf"
+        );
+        drop(driver5);
+    });
+}
+
+#[test]
+fn retained_upload_data_waits_for_socket_flush_not_only_write() {
+    struct TrackedChunk {
+        bytes: Bytes,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl Drop for TrackedChunk {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::Release);
+        }
+    }
+
+    impl Buf for TrackedChunk {
+        fn remaining(&self) -> usize {
+            self.bytes.len()
+        }
+        fn chunk(&self) -> &[u8] {
+            &self.bytes
+        }
+        fn advance(&mut self, cnt: usize) {
+            self.bytes.advance(cnt);
+        }
+        fn copy_to_bytes(&mut self, len: usize) -> Bytes {
+            self.bytes.split_to(len)
+        }
+    }
+
+    struct SingleTrackedBody {
+        chunk: Option<TrackedChunk>,
+    }
+
+    impl Body for SingleTrackedBody {
+        type Data = TrackedChunk;
+        type Error = AioductError;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<TrackedChunk>, AioductError>>> {
+            Poll::Ready(self.chunk.take().map(|c| Ok(Frame::data(c))))
+        }
+
+        fn is_end_stream(&self) -> bool {
+            self.chunk.is_none()
+        }
+    }
+
+    FakeRuntime::enter(|rt| {
+        let (io, peer) = mock_duplex();
+        let (conn, driver) = handshake::<FakeRuntime, _, SingleTrackedBody>(io, None);
+        FakeRuntime::spawn_send(driver);
+
+        peer.push_bytes(&settings_wire(&[]));
+        rt.run_until_stalled();
+
+        // Pause ONLY poll_flush (poll_write succeeds and empties out_buf).
+        peer.set_pause_flush(true);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("https://example.com/flush-retained")
+            .version(Version::HTTP_2)
+            .body(SingleTrackedBody {
+                chunk: Some(TrackedChunk {
+                    bytes: Bytes::from_static(b"wait-for-tls-flush"),
+                    dropped: Arc::clone(&dropped),
+                }),
+            })
+            .unwrap();
+        let mut fut = Box::pin(conn.send_request(req));
+        assert!(rt.poll_until_stalled(fut.as_mut()).is_pending());
+        // Even after early 200 OK END_STREAM, upload data stays retained until poll_flush finishes.
+        peer.push_bytes(&response_headers_wire(1, StatusCode::OK, &[], true));
+        let opened = match rt.poll_until_stalled(fut.as_mut()) {
+            Poll::Ready(Ok(o)) => o,
+            other => panic!("expected early 200 OK, got {other:?}"),
+        };
+        assert_eq!(opened.response.status(), StatusCode::OK);
+        assert!(
+            !dropped.load(Ordering::Acquire),
+            "retained upload chunk must stay alive while socket poll_flush is still pending"
+        );
+
+        peer.set_pause_flush(false);
+        rt.run_until_stalled();
+        assert!(
+            dropped.load(Ordering::Acquire),
+            "retained upload chunk must drop once socket poll_flush completes"
+        );
+    });
+}
+
+#[test]
+fn poll_uploads_caps_empty_data_frames_per_pass_and_honors_small_send_buf() {
+    struct EmptyFramesBody {
+        remaining: usize,
+        polls: Arc<AtomicUsize>,
+    }
+
+    impl Body for EmptyFramesBody {
+        type Data = Bytes;
+        type Error = AioductError;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, AioductError>>> {
+            self.polls.fetch_add(1, Ordering::AcqRel);
+            if self.remaining > 0 {
+                self.remaining -= 1;
+                Poll::Ready(Some(Ok(Frame::data(Bytes::new()))))
+            } else {
+                Poll::Ready(None)
+            }
+        }
+    }
+
+    FakeRuntime::enter(|rt| {
+        // 1. Single driver poll must not spin indefinitely on empty Frame::data chunks.
+        let (io, peer) = mock_duplex();
+        let (conn, driver) = handshake::<FakeRuntime, _, EmptyFramesBody>(io, None);
+        let mut driver = Box::pin(driver);
+        peer.push_bytes(&settings_wire(&[]));
+        assert!(rt.poll_until_stalled(driver.as_mut()).is_pending());
+
+        let polls = Arc::new(AtomicUsize::new(0));
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("https://example.com/empty-frames")
+            .version(Version::HTTP_2)
+            .body(EmptyFramesBody {
+                remaining: 1000,
+                polls: Arc::clone(&polls),
+            })
+            .unwrap();
+        let mut send_fut = Box::pin(conn.send_request(req));
+        let mut noop_cx = Context::from_waker(Waker::noop());
+        assert!(send_fut.as_mut().poll(&mut noop_cx).is_pending());
+
+        // One single poll of driver executes at most MAX_DRIVER_PASSES (32) *
+        // MAX_UPLOAD_FRAMES_PER_PASS (16) = 512 frames and yields cleanly.
+        assert!(driver.as_mut().poll(&mut noop_cx).is_pending());
+        let after_one_poll = polls.load(Ordering::Acquire);
+        assert!(
+            after_one_poll > 0 && after_one_poll <= 512,
+            "single driver poll must bound empty upload frames instead of spinning all 1000: {after_one_poll}"
+        );
+
+        // Subsequent polls drain all remaining empty frames cleanly and send END_STREAM.
+        assert!(rt.poll_until_stalled(driver.as_mut()).is_pending());
+        assert_eq!(polls.load(Ordering::Acquire), 1001);
+        peer.push_bytes(&response_headers_wire(1, StatusCode::OK, &[], true));
+        assert!(rt.poll_until_stalled(driver.as_mut()).is_pending());
+        assert!(matches!(
+            rt.poll_until_stalled(send_fut.as_mut()),
+            Poll::Ready(Ok(_))
+        ));
+
+        // 2. Small max_send_buf_size limits out_buf_data_high_water instead of buffering 64 KiB.
+        let local = crate::h2_proto::settings::LocalSettings {
+            max_send_buf_size: 1024,
+            ..Default::default()
+        };
+        let mut proto = crate::h2_proto::client::ClientConnection::new(local, FakeRuntime::now());
+        assert_eq!(proto.out_buf_data_high_water(), 1024);
+        proto.advance_outgoing(proto.outgoing_bytes().len());
+        let req_head = http::Request::builder()
+            .method(Method::POST)
+            .uri("https://example.com/small-buf")
+            .version(Version::HTTP_2)
+            .body(())
+            .unwrap();
+        let sid = proto.open_stream(&req_head, false, None).unwrap();
+        // Queue 4 KiB while out_buf is not drained: flush_outgoing_data must stop
+        // once out_buf reaches 1024 bytes rather than draining all 4 KiB into out_buf.
+        proto.send_data(sid, Bytes::from(vec![b'a'; 1024]), false);
+        proto.send_data(sid, Bytes::from(vec![b'b'; 1024]), false);
+        proto.send_data(sid, Bytes::from(vec![b'c'; 1024]), false);
+        proto.send_data(sid, Bytes::from(vec![b'd'; 1024]), true);
+        assert!(
+            proto.outgoing_bytes().len() < 2048,
+            "small max_send_buf_size must bound out_buf growth, got {}",
+            proto.outgoing_bytes().len()
+        );
+    });
+}
+
+#[test]
+fn completed_response_survives_upload_error_and_tunnel_read_eof_isolates_write_error() {
+    struct ControllableErrorBody {
+        fail: Arc<FastMutex<Option<Option<AioductError>>>>,
+        waker: Arc<FastMutex<Option<Waker>>>,
+    }
+
+    impl Body for ControllableErrorBody {
+        type Data = Bytes;
+        type Error = AioductError;
+
+        fn poll_frame(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, AioductError>>> {
+            if let Some(opt_err) = self.fail.lock().take() {
+                return match opt_err {
+                    Some(err) => Poll::Ready(Some(Err(err))),
+                    None => Poll::Ready(None),
+                };
+            }
+            *self.waker.lock() = Some(cx.waker().clone());
+            Poll::Pending
+        }
+    }
+
+    FakeRuntime::enter(|rt| {
+        // 1. Early complete response with unread bytes survives concurrent upload error + EOF.
+        let (io, peer) = mock_duplex();
+        let (conn, driver) = handshake::<FakeRuntime, _, ControllableErrorBody>(io, None);
+        FakeRuntime::spawn_send(driver);
+        peer.push_bytes(&settings_wire(&[]));
+        rt.run_until_stalled();
+
+        let fail = Arc::new(FastMutex::new(None));
+        let waker: Arc<FastMutex<Option<Waker>>> = Arc::new(FastMutex::new(None));
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("https://example.com/early-complete")
+            .version(Version::HTTP_2)
+            .body(ControllableErrorBody {
+                fail: Arc::clone(&fail),
+                waker: Arc::clone(&waker),
+            })
+            .unwrap();
+        let mut send_fut = Box::pin(conn.send_request(req));
+        assert!(rt.poll_until_stalled(send_fut.as_mut()).is_pending());
+
+        // Peer delivers full response headers + DATA(END_STREAM) before client reads body.
+        peer.push_bytes(&response_headers_wire(1, StatusCode::OK, &[], false));
+        peer.push_bytes(&data_wire(1, b"early-complete-payload", true));
+        let opened = match rt.poll_until_stalled(send_fut.as_mut()) {
+            Poll::Ready(Ok(o)) => o,
+            other => panic!("expected early 200 OK, got {other:?}"),
+        };
+
+        // Fail the upload body AND close the transport before caller reads any response chunk!
+        *fail.lock() = Some(Some(AioductError::InvalidUrl("upload boom".to_owned())));
+        if let Some(w) = waker.lock().take() {
+            w.wake();
+        }
+        rt.run_until_stalled();
+        peer.close_eof();
+        rt.run_until_stalled();
+
+        // Caller must still receive the complete unread response cleanly without any trailing error.
+        let body = rt.block_on(opened.body.collect()).unwrap().to_bytes();
+        assert_eq!(&body[..], b"early-complete-payload");
+
+        // 2. Tunnel with remote END_STREAM + unread bytes preserves read half while failing write half.
+        let (io2, peer2) = mock_duplex();
+        let (conn2, driver2) = handshake::<FakeRuntime, _, Empty<Bytes>>(io2, None);
+        FakeRuntime::spawn_send(driver2);
+        peer2.push_bytes(&settings_wire(&[]));
+        rt.run_until_stalled();
+
+        let creq = Request::builder()
+            .method(Method::CONNECT)
+            .uri("https://tunnel-eof.example:443")
+            .version(Version::HTTP_2)
+            .body(Empty::new())
+            .unwrap();
+        let mut csend = Box::pin(conn2.send_request(creq));
+        assert!(rt.poll_until_stalled(csend.as_mut()).is_pending());
+        peer2.push_bytes(&response_headers_wire(1, StatusCode::OK, &[], false));
+        let mut tunnel = match rt.poll_until_stalled(csend.as_mut()) {
+            Poll::Ready(Ok(o)) => o.upgrade.expect("CONNECT 200 yields upgrade"),
+            other => panic!("expected CONNECT 200, got {other:?}"),
+        };
+
+        // Peer sends DATA(END_STREAM) and then resets the stream before client reads.
+        peer2.push_bytes(&data_wire(1, b"final-read", true));
+        peer2.push_bytes(&rst_wire(1, Reason::InternalError));
+        rt.run_until_stalled();
+
+        // Read half must still deliver buffered bytes + clean EOF.
+        let mut buf = [0u8; 32];
+        let mut rbuf = ReadBuf::new(&mut buf);
+        rt.block_on(poll_fn(|cx| {
+            Pin::new(&mut tunnel).poll_read(cx, rbuf.unfilled())
+        }))
+        .unwrap();
+        assert_eq!(rbuf.filled(), b"final-read");
+        let mut eof_buf = [0u8; 8];
+        let mut eof_rbuf = ReadBuf::new(&mut eof_buf);
+        rt.block_on(poll_fn(|cx| {
+            Pin::new(&mut tunnel).poll_read(cx, eof_rbuf.unfilled())
+        }))
+        .unwrap();
+        assert!(eof_rbuf.filled().is_empty());
+
+        // Write half must surface the tunnel write error instead of hanging.
+        let write_err = rt.block_on(poll_fn(|cx| {
+            Pin::new(&mut tunnel).poll_write(cx, b"after-rst")
+        }));
+        assert!(write_err.is_err(), "tunnel write after RST must fail");
+    });
+}
+
+#[test]
+fn stream_id_exhaustion_closes_cleanly_and_returns_proven_unprocessed() {
+    FakeRuntime::enter(|rt| {
+        let obs = RecordingConnObserver::default();
+        let (io, peer) = mock_duplex();
+        let (conn, mut driver) = handshake::<FakeRuntime, _, Empty<Bytes>>(io, None);
+        driver.set_metrics(make_metrics(&obs));
+        driver.set_next_stream_id_for_test(0x7fff_ffff);
+        FakeRuntime::spawn_send(driver);
+
+        peer.push_bytes(&settings_wire(&[]));
+        rt.run_until_stalled();
+
+        let req1 = Request::builder()
+            .method(Method::GET)
+            .uri("https://example.com/last-stream")
+            .version(Version::HTTP_2)
+            .body(Empty::new())
+            .unwrap();
+        let mut fut1 = Box::pin(conn.send_request(req1));
+        assert!(rt.poll_until_stalled(fut1.as_mut()).is_pending());
+
+        // Second request after stream ID exhaustion must be rejected as ProvenUnprocessed
+        // (or PreSubmitRejected if checked synchronously).
+        let req2 = Request::builder()
+            .method(Method::GET)
+            .uri("https://example.com/after-exhaustion")
+            .version(Version::HTTP_2)
+            .body(Empty::new())
+            .unwrap();
+        let err2 = rt.block_on(conn.send_request(req2)).unwrap_err();
+        assert!(
+            matches!(err2, H2SendOutcome::ProvenUnprocessed(_)),
+            "stream ID exhaustion must report ProvenUnprocessed, got {err2:?}"
+        );
+
+        // Complete stream 0x7fff_ffff cleanly -> driver exits naturally with observe_closed(None).
+        peer.push_bytes(&response_headers_wire(
+            0x7fff_ffff,
+            StatusCode::OK,
+            &[],
+            true,
+        ));
+        let opened = match rt.poll_until_stalled(fut1.as_mut()) {
+            Poll::Ready(Ok(o)) => o,
+            other => panic!("expected last stream 200 OK, got {other:?}"),
+        };
+        let _ = rt.block_on(opened.body.collect()).unwrap();
+        rt.run_until_stalled();
+
+        let closed = obs.closed.lock().unwrap();
+        assert_eq!(closed.len(), 1);
+        assert!(
+            closed[0].is_none(),
+            "clean stream ID exhaustion must report observe_closed(None), got {:?}",
+            closed[0]
+        );
+    });
+}
+
+#[test]
+fn dropped_pending_open_request_wakes_driver_and_prunes_behind_concurrency_limit() {
+    FakeRuntime::enter(|rt| {
+        let (io, peer) = mock_duplex();
+        let (conn, driver) = handshake::<FakeRuntime, _, Empty<Bytes>>(io, None);
+        let mut driver = Box::pin(driver);
+
+        peer.push_bytes(&settings_wire(&[(SETTINGS_MAX_CONCURRENT_STREAMS, 1)]));
+        assert!(rt.poll_until_stalled(driver.as_mut()).is_pending());
+
+        let make_req = |path: &str| {
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("https://example.com{path}"))
+                .version(Version::HTTP_2)
+                .body(Empty::new())
+                .unwrap()
+        };
+
+        // Stream 1 occupies the sole concurrency slot; req2 and req3 wait in pending_open.
+        let mut fut1 = Box::pin(conn.send_request(make_req("/s1")));
+        let mut fut2 = Box::pin(conn.send_request(make_req("/s2")));
+        let mut fut3 = Box::pin(conn.send_request(make_req("/s3")));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(fut1.as_mut().poll(&mut cx).is_pending());
+        assert!(fut2.as_mut().poll(&mut cx).is_pending());
+        assert!(fut3.as_mut().poll(&mut cx).is_pending());
+        assert!(rt.poll_until_stalled(driver.as_mut()).is_pending());
+        assert_eq!(driver.pending_open_count(), 2);
+
+        // Drop fut3 while fut2 is still blocked behind ConcurrencyLimit: driver must wake
+        // and prune fut3 immediately without waiting for stream 1 to finish.
+        drop(fut3);
+        assert!(rt.poll_until_stalled(driver.as_mut()).is_pending());
+        assert_eq!(
+            driver.pending_open_count(),
+            1,
+            "cancelled pending_open entry behind ConcurrencyLimit must be pruned immediately"
+        );
+
+        // Finish stream 1 -> req2 opens as stream 3 and completes cleanly.
+        peer.push_bytes(&response_headers_wire(1, StatusCode::OK, &[], true));
+        assert!(rt.poll_until_stalled(driver.as_mut()).is_pending());
+        let _ = match rt.poll_until_stalled(fut1.as_mut()) {
+            Poll::Ready(Ok(o)) => o,
+            other => panic!("expected stream 1 200 OK, got {other:?}"),
+        };
+        assert_eq!(driver.pending_open_count(), 0);
+        peer.push_bytes(&response_headers_wire(3, StatusCode::OK, &[], true));
+        assert!(rt.poll_until_stalled(driver.as_mut()).is_pending());
+        assert!(matches!(
+            rt.poll_until_stalled(fut2.as_mut()),
+            Poll::Ready(Ok(_))
+        ));
+    });
+}
+
+#[test]
+fn header_too_large_returns_stream_rejected_while_remote_reset_returns_failed() {
+    FakeRuntime::enter(|rt| {
+        let cfg = Http2Config::new().max_header_list_size(64);
+        let (io, peer) = mock_duplex();
+        let (conn, driver) = handshake::<FakeRuntime, _, Empty<Bytes>>(io, Some(&cfg));
+        FakeRuntime::spawn_send(driver);
+
+        peer.push_bytes(&settings_wire(&[]));
+        rt.run_until_stalled();
+
+        // 1. Oversized response headers -> StreamRejected, connection remains healthy.
+        let req1 = Request::builder()
+            .method(Method::GET)
+            .uri("https://example.com/big-headers")
+            .version(Version::HTTP_2)
+            .body(Empty::new())
+            .unwrap();
+        let mut fut1 = Box::pin(conn.send_request(req1));
+        assert!(rt.poll_until_stalled(fut1.as_mut()).is_pending());
+        peer.push_bytes(&response_headers_wire(
+            1,
+            StatusCode::OK,
+            &[(
+                "x-oversized",
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            )],
+            true,
+        ));
+        match rt.poll_until_stalled(fut1.as_mut()) {
+            Poll::Ready(Err(H2SendOutcome::StreamRejected(err))) => {
+                assert!(matches!(
+                    err.http_protocol(),
+                    Some(HttpProtocolError::HeaderTooLarge { .. })
+                ));
+            }
+            other => panic!("expected StreamRejected(HeaderTooLarge), got {other:?}"),
+        }
+
+        // 2. Peer RST_STREAM(CANCEL) -> Failed (preserves pool reset-retirement contract).
+        let req2 = Request::builder()
+            .method(Method::GET)
+            .uri("https://example.com/reset-cancel")
+            .version(Version::HTTP_2)
+            .body(Empty::new())
+            .unwrap();
+        let mut fut2 = Box::pin(conn.send_request(req2));
+        assert!(rt.poll_until_stalled(fut2.as_mut()).is_pending());
+        peer.push_bytes(&rst_wire(3, Reason::Cancel));
+        assert!(matches!(
+            rt.poll_until_stalled(fut2.as_mut()),
+            Poll::Ready(Err(H2SendOutcome::Failed(_)))
+        ));
+
+        // 3. Subsequent request on the same healthy connection still succeeds.
+        let req3 = Request::builder()
+            .method(Method::GET)
+            .uri("https://example.com/still-healthy")
+            .version(Version::HTTP_2)
+            .body(Empty::new())
+            .unwrap();
+        let mut fut3 = Box::pin(conn.send_request(req3));
+        assert!(rt.poll_until_stalled(fut3.as_mut()).is_pending());
+        peer.push_bytes(&response_headers_wire(5, StatusCode::OK, &[], true));
+        assert!(matches!(
+            rt.poll_until_stalled(fut3.as_mut()),
+            Poll::Ready(Ok(_))
+        ));
+    });
+}
+
+#[test]
+fn tunnel_same_packet_end_stream_and_rst_fails_pending_shutdown_and_preserves_abandoned_lease() {
+    FakeRuntime::enter(|rt| {
+        let (io, peer) = mock_duplex();
+        let (conn, driver) = handshake::<FakeRuntime, _, Empty<Bytes>>(io, None);
+        FakeRuntime::spawn_send(driver);
+
+        // Peer sets stream initial send window to 0 so tunnel payload + shutdown
+        // remain queued inside proto's send_queue while out_buf is empty.
+        peer.push_bytes(&settings_wire(&[(SETTINGS_INITIAL_WINDOW_SIZE, 0)]));
+        rt.run_until_stalled();
+
+        let req = Request::builder()
+            .method(Method::CONNECT)
+            .uri("https://tunnel-race.example:443")
+            .version(Version::HTTP_2)
+            .body(Empty::new())
+            .unwrap();
+        let mut send_fut = Box::pin(conn.send_request(req));
+        assert!(rt.poll_until_stalled(send_fut.as_mut()).is_pending());
+        peer.push_bytes(&response_headers_wire(1, StatusCode::OK, &[], false));
+        let mut tunnel = match rt.poll_until_stalled(send_fut.as_mut()) {
+            Poll::Ready(Ok(o)) => o.upgrade.expect("CONNECT 200 yields upgrade"),
+            other => panic!("expected CONNECT 200 OK, got {other:?}"),
+        };
+        let _ = peer.take_client_bytes();
+
+        // Queue payload + poll_shutdown behind zero send window (out_buf stays empty).
+        let n = rt
+            .block_on(poll_fn(|cx| {
+                Pin::new(&mut tunnel).poll_write(cx, b"blocked")
+            }))
+            .unwrap();
+        assert_eq!(n, 7);
+        let mut shut_fut = Box::pin(poll_fn(|cx| Pin::new(&mut tunnel).poll_shutdown(cx)));
+        assert!(
+            rt.poll_until_stalled(shut_fut.as_mut()).is_pending(),
+            "poll_shutdown must wait while payload + END_STREAM are blocked on flow control"
+        );
+
+        // Peer delivers DATA(END_STREAM) + RST_STREAM(CANCEL) in the SAME packet!
+        let mut combined = data_wire(1, b"last-read", true);
+        combined.extend_from_slice(&rst_wire(1, Reason::Cancel));
+        peer.push_bytes(&combined);
+
+        // poll_shutdown MUST fail with Err (never Ok(()))!
+        assert!(
+            matches!(
+                rt.poll_until_stalled(shut_fut.as_mut()),
+                Poll::Ready(Err(_))
+            ),
+            "same-packet DATA(END_STREAM) + RST_STREAM must fail pending poll_shutdown"
+        );
+        drop(shut_fut);
+
+        // Unread response half is still preserved cleanly through EOF.
+        let mut buf = [0u8; 32];
+        let mut rbuf = ReadBuf::new(&mut buf);
+        rt.block_on(poll_fn(|cx| {
+            Pin::new(&mut tunnel).poll_read(cx, rbuf.unfilled())
+        }))
+        .unwrap();
+        assert_eq!(rbuf.filled(), b"last-read");
+        let mut eof = [0u8; 8];
+        let mut eof_rbuf = ReadBuf::new(&mut eof);
+        rt.block_on(poll_fn(|cx| {
+            Pin::new(&mut tunnel).poll_read(cx, eof_rbuf.unfilled())
+        }))
+        .unwrap();
+        assert!(eof_rbuf.filled().is_empty());
+
+        // Channel drop must report clean=false (do NOT complete pooled lease on peer RST)
+        // and must NOT emit a redundant client RST_STREAM.
+        let ch = Arc::new(super::state::StreamChannel::new(
+            99,
+            Arc::clone(conn.control()),
+            None,
+            true,
+        ));
+        ch.fail_tunnel_write(AioductError::HttpProtocol(HttpProtocolError::Http2Reset {
+            initiator: Http2Initiator::Remote,
+            reason_code: Some(Reason::Cancel.code()),
+            message: "peer reset".to_owned(),
+        }));
+        assert!(
+            !ch.close_tunnel_consumer(0),
+            "failed tunnel must not report clean completion for pooled H2Lease"
+        );
+
+        drop(tunnel);
+        rt.run_until_stalled();
+        let client_frames = parse_client_frames(&peer.take_client_bytes());
+        assert!(
+            !client_frames.iter().any(|(hdr, _)| hdr.frame_type == 0x03),
+            "dropping already-reset tunnel must not send redundant RST_STREAM: {client_frames:?}"
+        );
+
+        // Once a tunnel's local DATA(END_STREAM) has already flushed, a sibling
+        // write error in the same pass as remote DATA(END_STREAM) must NOT
+        // regress `tunnel_shutdown_flushed` or poison the completed tunnel.
+        let (io2, peer2) = mock_duplex();
+        let (conn2, driver2) = handshake::<FakeRuntime, _, Empty<Bytes>>(io2, None);
+        FakeRuntime::spawn_send(driver2);
+        peer2.push_bytes(&settings_wire(&[]));
+        rt.run_until_stalled();
+
+        let treq = Request::builder()
+            .method(Method::CONNECT)
+            .uri("https://tunnel-clean-done.example:443")
+            .version(Version::HTTP_2)
+            .body(Empty::new())
+            .unwrap();
+        let mut tsend = Box::pin(conn2.send_request(treq));
+        assert!(rt.poll_until_stalled(tsend.as_mut()).is_pending());
+        peer2.push_bytes(&response_headers_wire(1, StatusCode::OK, &[], false));
+        let mut t2 = match rt.poll_until_stalled(tsend.as_mut()) {
+            Poll::Ready(Ok(o)) => o.upgrade.expect("CONNECT 200 yields upgrade"),
+            other => panic!("expected CONNECT 200 OK, got {other:?}"),
+        };
+        rt.block_on(poll_fn(|cx| Pin::new(&mut t2).poll_shutdown(cx)))
+            .unwrap();
+
+        // Now inject a socket write failure (triggered by a PING ACK) in the same
+        // incoming batch as the tunnel's remote DATA(END_STREAM).
+        peer2.inject_write_error(io::ErrorKind::BrokenPipe);
+        let mut finish_batch = data_wire(1, b"done", true);
+        finish_batch.extend_from_slice(&[0, 0, 8, 6, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8]);
+        peer2.push_bytes(&finish_batch);
+        rt.run_until_stalled();
+
+        // Both halves completed cleanly: poll_shutdown stays Ok(()), read yields "done" + EOF.
+        rt.block_on(poll_fn(|cx| Pin::new(&mut t2).poll_shutdown(cx)))
+            .unwrap();
+        let mut b2 = [0u8; 16];
+        let mut rb2 = ReadBuf::new(&mut b2);
+        rt.block_on(poll_fn(|cx| {
+            Pin::new(&mut t2).poll_read(cx, rb2.unfilled())
+        }))
+        .unwrap();
+        assert_eq!(rb2.filled(), b"done");
+        let mut e2 = [0u8; 8];
+        let mut erb2 = ReadBuf::new(&mut e2);
+        rt.block_on(poll_fn(|cx| {
+            Pin::new(&mut t2).poll_read(cx, erb2.unfilled())
+        }))
+        .unwrap();
+        assert!(erb2.filled().is_empty());
+        drop(t2);
+        drop(conn2);
     });
 }

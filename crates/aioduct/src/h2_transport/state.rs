@@ -95,6 +95,7 @@ pub(crate) enum ControlCommand {
     /// Tunnel writer queued outgoing DATA bytes and/or `END_STREAM`.
     TunnelWrite {
         stream_id: u32,
+        seq: u64,
         data: Bytes,
         end_stream: bool,
     },
@@ -111,6 +112,7 @@ struct ControlState {
     remote_goaway: Option<RemoteGoAwayInfo>,
     terminal_error: Option<AioductError>,
     terminal_error_at: Option<Instant>,
+    stream_id_exhausted: bool,
     natural_close: bool,
     metrics: Option<Arc<ConnectionMetrics>>,
     commands: VecDeque<ControlCommand>,
@@ -203,6 +205,7 @@ impl H2Control {
                 remote_goaway: None,
                 terminal_error: None,
                 terminal_error_at: None,
+                stream_id_exhausted: false,
                 natural_close: false,
                 metrics: None,
                 commands: VecDeque::new(),
@@ -234,6 +237,10 @@ impl H2Control {
 
     pub(crate) fn terminal_error(&self) -> Option<AioductError> {
         self.state.lock().terminal_error.clone()
+    }
+
+    pub(crate) fn is_stream_id_exhausted(&self) -> bool {
+        self.state.lock().stream_id_exhausted
     }
 
     pub(crate) fn rejection_error(&self) -> AioductError {
@@ -488,6 +495,30 @@ impl H2Control {
         }
     }
 
+    /// Close new-stream admission cleanly after allocating `MAX_STREAM_ID`
+    /// without recording a synthetic transport error so natural close observes
+    /// `Ok(None)`.
+    pub(super) fn mark_stream_id_exhausted(&self, observed_at: Instant) {
+        let changed = {
+            let mut guard = self.state.lock();
+            guard.stream_id_exhausted = true;
+            if guard.terminal_error_at.is_none() {
+                guard.terminal_error_at = Some(observed_at);
+            }
+            if guard.admission == AdmissionPhase::Open {
+                guard.admission = AdmissionPhase::TransportClosing;
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.admission_changed.notify(usize::MAX);
+            self.preface_changed.notify(usize::MAX);
+            self.connect_protocol_changed.notify(usize::MAX);
+        }
+    }
+
     pub(crate) fn finish_driver(
         &self,
         error: Option<AioductError>,
@@ -647,6 +678,13 @@ pub(crate) enum StreamSubmitFailure<B> {
         request: Box<http::Request<B>>,
     },
     ProvenUnprocessed(AioductError),
+    /// Single-stream failure cleanly removed from both `ClientConnection` and
+    /// `H2Driver` while the parent HTTP/2 connection remained healthy (local
+    /// request validation error, isolated upload error, oversized response
+    /// headers, or single-stream protocol error). Peer `RST_STREAM` resets use
+    /// `ProvenUnprocessed` or `Failed` so the pool's reset-retirement policy
+    /// still applies.
+    StreamRejected(AioductError),
     Failed(AioductError),
 }
 
@@ -743,11 +781,31 @@ struct StreamChannelState {
     recv_open: bool,
 
     // Tunnel write tracking (used exclusively by H2UpgradeIo).
+    tunnel_write_seq: u64,
+    tunnel_taken_seq: u64,
     tunnel_queued_bytes: usize,
     tunnel_driver_buffered: usize,
+    tunnel_wire_flushed: bool,
     tunnel_write_shutdown: bool,
+    tunnel_shutdown_flushed: bool,
+    tunnel_stream_retired: bool,
     tunnel_write_error: Option<AioductError>,
     tunnel_write_waker: Option<Waker>,
+    tunnel_flush_waker: Option<Waker>,
+}
+
+/// Write/flush progress for a `CONNECT` / extended `CONNECT` tunnel stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TunnelFlushState {
+    /// Queued tunnel bytes or `DATA(END_STREAM)` are still waiting to drain
+    /// through the protocol buffer or underlying socket `poll_flush`.
+    Pending,
+    /// All queued tunnel payload bytes taken by the driver have flushed through
+    /// socket `poll_flush` (local write half still open).
+    WireFlushed,
+    /// Local `DATA(END_STREAM)` has been framed and flushed through socket
+    /// `poll_flush`.
+    ShutdownFlushed,
 }
 
 impl StreamChannel {
@@ -768,11 +826,17 @@ impl StreamChannel {
                 recv_error: None,
                 recv_waker: None,
                 recv_open: true,
+                tunnel_write_seq: 0,
+                tunnel_taken_seq: 0,
                 tunnel_queued_bytes: 0,
                 tunnel_driver_buffered: 0,
+                tunnel_wire_flushed: true,
                 tunnel_write_shutdown: false,
+                tunnel_shutdown_flushed: false,
+                tunnel_stream_retired: false,
                 tunnel_write_error: None,
                 tunnel_write_waker: None,
+                tunnel_flush_waker: None,
             }),
         }
     }
@@ -839,20 +903,51 @@ impl StreamChannel {
     }
 
     pub(crate) fn fail(&self, error: AioductError) {
-        let (recv_waker, write_waker) = {
+        let (recv_waker, write_waker, flush_waker) = {
             let mut guard = self.state.lock();
+            guard.tunnel_stream_retired = true;
             if guard.recv_error.is_none() {
                 guard.recv_error = Some(error.clone());
             }
             if guard.tunnel_write_error.is_none() {
                 guard.tunnel_write_error = Some(error);
             }
-            (guard.recv_waker.take(), guard.tunnel_write_waker.take())
+            (
+                guard.recv_waker.take(),
+                guard.tunnel_write_waker.take(),
+                guard.tunnel_flush_waker.take(),
+            )
         };
         if let Some(waker) = recv_waker {
             waker.wake();
         }
         if let Some(waker) = write_waker {
+            waker.wake();
+        }
+        if let Some(waker) = flush_waker {
+            waker.wake();
+        }
+    }
+
+    /// Fail only the tunnel write half (e.g. peer reset or connection close
+    /// after remote `END_STREAM`) so any unread incoming tunnel bytes and clean
+    /// read EOF remain intact.
+    pub(crate) fn fail_tunnel_write(&self, error: AioductError) {
+        let (write_waker, flush_waker) = {
+            let mut guard = self.state.lock();
+            guard.tunnel_stream_retired = true;
+            if guard.tunnel_write_error.is_none() {
+                guard.tunnel_write_error = Some(error);
+            }
+            (
+                guard.tunnel_write_waker.take(),
+                guard.tunnel_flush_waker.take(),
+            )
+        };
+        if let Some(waker) = write_waker {
+            waker.wake();
+        }
+        if let Some(waker) = flush_waker {
             waker.wake();
         }
     }
@@ -920,7 +1015,7 @@ impl StreamChannel {
         &self,
         cx: &mut Context<'_>,
         want: usize,
-    ) -> Poll<Result<usize, AioductError>> {
+    ) -> Poll<Result<(usize, u64), AioductError>> {
         let max_buf = self.control.max_send_buf_size();
         let mut guard = self.state.lock();
         if let Some(error) = guard
@@ -948,91 +1043,153 @@ impl StreamChannel {
         }
         let avail = (max_buf - in_flight).min(want).min(65_536);
         guard.tunnel_queued_bytes = guard.tunnel_queued_bytes.saturating_add(avail);
-        Poll::Ready(Ok(avail))
+        guard.tunnel_write_seq = guard.tunnel_write_seq.saturating_add(1);
+        guard.tunnel_wire_flushed = false;
+        let seq = guard.tunnel_write_seq;
+        Poll::Ready(Ok((avail, seq)))
     }
 
-    pub(crate) fn tunnel_error(&self) -> Option<AioductError> {
-        let guard = self.state.lock();
-        guard
-            .tunnel_write_error
-            .as_ref()
-            .or(guard.recv_error.as_ref())
-            .cloned()
-    }
-
-    pub(crate) fn mark_tunnel_shutdown(&self) -> Result<bool, AioductError> {
+    pub(crate) fn poll_tunnel_flush(&self, cx: &mut Context<'_>) -> Poll<Result<(), AioductError>> {
         let mut guard = self.state.lock();
         if let Some(error) = guard
             .tunnel_write_error
             .as_ref()
             .or(guard.recv_error.as_ref())
         {
-            return Err(error.clone());
+            return Poll::Ready(Err(error.clone()));
         }
-        if guard.tunnel_write_shutdown {
-            return Ok(false);
+        if guard.tunnel_taken_seq == guard.tunnel_write_seq
+            && guard.tunnel_queued_bytes == 0
+            && guard.tunnel_driver_buffered == 0
+            && guard.tunnel_wire_flushed
+        {
+            return Poll::Ready(Ok(()));
         }
-        guard.tunnel_write_shutdown = true;
-        Ok(true)
+        guard.tunnel_flush_waker = Some(cx.waker().clone());
+        drop(guard);
+        self.control.wake_driver();
+        Poll::Pending
     }
 
-    pub(crate) fn on_driver_took_tunnel_write(&self, len: usize, driver_buffered: usize) {
-        let max_buf = self.control.max_send_buf_size();
-        let waker = {
+    pub(crate) fn poll_tunnel_shutdown(
+        &self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(), AioductError>> {
+        let mut send_end_stream_seq = None;
+        {
             let mut guard = self.state.lock();
-            guard.tunnel_queued_bytes = guard.tunnel_queued_bytes.saturating_sub(len);
+            if let Some(error) = guard
+                .tunnel_write_error
+                .as_ref()
+                .or(guard.recv_error.as_ref())
+            {
+                return Poll::Ready(Err(error.clone()));
+            }
+            if !guard.tunnel_write_shutdown {
+                guard.tunnel_write_shutdown = true;
+                guard.tunnel_write_seq = guard.tunnel_write_seq.saturating_add(1);
+                guard.tunnel_wire_flushed = false;
+                send_end_stream_seq = Some(guard.tunnel_write_seq);
+            } else if guard.tunnel_taken_seq == guard.tunnel_write_seq
+                && guard.tunnel_queued_bytes == 0
+                && guard.tunnel_driver_buffered == 0
+                && guard.tunnel_shutdown_flushed
+            {
+                return Poll::Ready(Ok(()));
+            }
+            guard.tunnel_flush_waker = Some(cx.waker().clone());
+        }
+        if let Some(seq) = send_end_stream_seq {
+            self.control.push_command(ControlCommand::TunnelWrite {
+                stream_id: self.stream_id,
+                seq,
+                data: Bytes::new(),
+                end_stream: true,
+            });
+        } else {
+            self.control.wake_driver();
+        }
+        Poll::Pending
+    }
+
+    fn apply_tunnel_progress(
+        &self,
+        took: Option<(u64, usize)>,
+        driver_buffered: usize,
+        flush_state: TunnelFlushState,
+    ) {
+        let max_buf = self.control.max_send_buf_size();
+        let (write_waker, flush_waker) = {
+            let mut guard = self.state.lock();
+            if let Some((seq, len)) = took {
+                if seq > guard.tunnel_taken_seq {
+                    guard.tunnel_taken_seq = seq;
+                }
+                guard.tunnel_queued_bytes = guard.tunnel_queued_bytes.saturating_sub(len);
+            }
             guard.tunnel_driver_buffered = driver_buffered;
+            let caught_up = guard.tunnel_taken_seq == guard.tunnel_write_seq;
+            if caught_up && flush_state == TunnelFlushState::ShutdownFlushed {
+                guard.tunnel_shutdown_flushed = true;
+            }
+            guard.tunnel_wire_flushed = guard.tunnel_shutdown_flushed
+                || (caught_up && flush_state == TunnelFlushState::WireFlushed);
             let in_flight = guard
                 .tunnel_queued_bytes
                 .saturating_add(guard.tunnel_driver_buffered);
-            if in_flight < max_buf {
+            let write_waker = if in_flight < max_buf {
                 guard.tunnel_write_waker.take()
             } else {
                 None
-            }
+            };
+            let flush_ready = caught_up
+                && guard.tunnel_queued_bytes == 0
+                && guard.tunnel_driver_buffered == 0
+                && if guard.tunnel_write_shutdown {
+                    guard.tunnel_shutdown_flushed
+                } else {
+                    guard.tunnel_wire_flushed
+                };
+            let flush_waker = if flush_ready {
+                guard.tunnel_flush_waker.take()
+            } else {
+                None
+            };
+            (write_waker, flush_waker)
         };
-        if let Some(waker) = waker {
+        if let Some(waker) = write_waker {
+            waker.wake();
+        }
+        if let Some(waker) = flush_waker {
             waker.wake();
         }
     }
 
-    pub(crate) fn sync_tunnel_driver_buffered(&self, driver_buffered: usize) {
-        let max_buf = self.control.max_send_buf_size();
-        let waker = {
-            let mut guard = self.state.lock();
-            guard.tunnel_driver_buffered = driver_buffered;
-            let in_flight = guard
-                .tunnel_queued_bytes
-                .saturating_add(guard.tunnel_driver_buffered);
-            if in_flight < max_buf {
-                guard.tunnel_write_waker.take()
-            } else {
-                None
-            }
-        };
-        if let Some(waker) = waker {
-            waker.wake();
-        }
+    pub(crate) fn on_driver_took_tunnel_write(
+        &self,
+        seq: u64,
+        len: usize,
+        driver_buffered: usize,
+        flush_state: TunnelFlushState,
+    ) {
+        self.apply_tunnel_progress(Some((seq, len)), driver_buffered, flush_state);
     }
 
-    pub(crate) fn close_recv_consumer(&self, extra_unread_bytes: usize, check_tunnel_write: bool) {
+    pub(crate) fn sync_tunnel_state(&self, driver_buffered: usize, flush_state: TunnelFlushState) {
+        self.apply_tunnel_progress(None, driver_buffered, flush_state);
+    }
+
+    pub(crate) fn close_recv_consumer(&self, extra_unread_bytes: usize) {
         let (unread, needs_reset) = {
             let mut guard = self.state.lock();
             guard.recv_open = false;
             guard.recv_waker = None;
-            guard.tunnel_write_waker = None;
             let mut unread = extra_unread_bytes;
             for chunk in guard.recv_chunks.drain(..) {
                 unread = unread.saturating_add(chunk.len());
             }
             guard.recv_trailers = None;
-            let needs_reset = if check_tunnel_write {
-                (!guard.recv_ended || !guard.tunnel_write_shutdown)
-                    && guard.recv_error.is_none()
-                    && guard.tunnel_write_error.is_none()
-            } else {
-                !guard.recv_ended && guard.recv_error.is_none()
-            };
+            let needs_reset = !guard.recv_ended && guard.recv_error.is_none();
             (unread, needs_reset)
         };
         if unread > 0 {
@@ -1042,5 +1199,51 @@ impl StreamChannel {
         if needs_reset {
             self.control.reset_stream(self.stream_id, Reason::Cancel);
         }
+    }
+
+    /// Close a tunnel consumer (`H2UpgradeIo::drop`).
+    ///
+    /// Returns `true` ONLY when both halves completed cleanly without error
+    /// (remote `END_STREAM` drained with zero unread bytes and local shutdown
+    /// flushed to the wire) so a pooled exchange lease can be released cleanly.
+    /// Peer resets and transport failures still suppress redundant `RST_STREAM`
+    /// frames on drop, but return `false` so the pool's reset-retirement
+    /// policy applies consistently with ordinary HTTP/2 responses.
+    pub(crate) fn close_tunnel_consumer(&self, extra_unread_bytes: usize) -> bool {
+        let (unread, needs_reset, both_halves_clean) = {
+            let mut guard = self.state.lock();
+            guard.recv_open = false;
+            guard.recv_waker = None;
+            guard.tunnel_write_waker = None;
+            guard.tunnel_flush_waker = None;
+            let had_unread_chunks = !guard.recv_chunks.is_empty();
+            let mut unread = extra_unread_bytes;
+            for chunk in guard.recv_chunks.drain(..) {
+                unread = unread.saturating_add(chunk.len());
+            }
+            guard.recv_trailers = None;
+            let both_halves_clean = guard.recv_ended
+                && !had_unread_chunks
+                && extra_unread_bytes == 0
+                && guard.recv_error.is_none()
+                && guard.tunnel_write_error.is_none()
+                && guard.tunnel_shutdown_flushed
+                && guard.tunnel_taken_seq == guard.tunnel_write_seq
+                && guard.tunnel_queued_bytes == 0
+                && guard.tunnel_driver_buffered == 0;
+            let needs_reset = !both_halves_clean
+                && !guard.tunnel_stream_retired
+                && guard.recv_error.is_none()
+                && guard.tunnel_write_error.is_none();
+            (unread, needs_reset, both_halves_clean)
+        };
+        if unread > 0 {
+            let clamped = u32::try_from(unread).unwrap_or(u32::MAX);
+            self.control.release_recv_capacity(self.stream_id, clamped);
+        }
+        if needs_reset {
+            self.control.reset_stream(self.stream_id, Reason::Cancel);
+        }
+        both_halves_clean
     }
 }

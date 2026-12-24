@@ -215,16 +215,17 @@ impl Drop for VirtualSleep {
     }
 }
 
+#[derive(Default)]
 struct FuzzH2Clock;
 
 impl H2Clock for FuzzH2Clock {
     type Sleep = VirtualSleep;
 
-    fn now() -> Instant {
+    fn now(&self) -> Instant {
         active_clock().map(|c| c.now()).unwrap_or_else(Instant::now)
     }
 
-    fn sleep_until(deadline: Instant) -> Self::Sleep {
+    fn sleep_until(&self, deadline: Instant) -> Self::Sleep {
         VirtualSleep::new(deadline)
     }
 }
@@ -245,7 +246,7 @@ impl RuntimeCompletion for FuzzRuntime {
     }
 
     fn now() -> Instant {
-        FuzzH2Clock::now()
+        FuzzH2Clock.now()
     }
 
     fn block_on<F: Future>(future: F) -> Result<F::Output, AioductError> {
@@ -1155,6 +1156,7 @@ pub fn run_error_and_debug_invariants(spec: FuzzErrorSpec) {
             request: mk_req(),
         },
         H2SendOutcome::ProvenUnprocessed(u_goaway),
+        H2SendOutcome::StreamRejected(connection_closed_error()),
         H2SendOutcome::Failed(cancel_sf),
     ];
     for outcome in outcomes {

@@ -313,12 +313,8 @@ impl<M: ExecutionMode> Response<ResponseBody<M>> {
         }
     }
 
-    pub(crate) fn attach_h2_upgrade(
-        &mut self,
-        io: crate::h2_transport::H2UpgradeIo,
-        permit: Option<crate::pool::ActiveStreamPermit>,
-    ) {
-        self.pending_upgrade = Some(Box::new(crate::upgrade::PendingUpgrade::H2 { io, permit }));
+    pub(crate) fn attach_h2_upgrade(&mut self, io: crate::h2_transport::H2UpgradeIo) {
+        self.pending_upgrade = Some(Box::new(crate::upgrade::PendingUpgrade::H2(io)));
     }
 
     pub(crate) fn attach_h2_upgrade_permit(
@@ -326,9 +322,9 @@ impl<M: ExecutionMode> Response<ResponseBody<M>> {
         permit: Option<crate::pool::ActiveStreamPermit>,
     ) {
         if let Some(pending) = self.pending_upgrade.as_deref_mut()
-            && let crate::upgrade::PendingUpgrade::H2 { permit: slot, .. } = pending
+            && let crate::upgrade::PendingUpgrade::H2(io) = pending
         {
-            *slot = permit;
+            io.attach_permit(permit);
         }
     }
 }

@@ -11,6 +11,8 @@ use std::task::{Context, Poll};
 use bytes::{Buf, Bytes};
 use hyper::rt::{Read, ReadBufCursor, Write};
 
+use crate::pool::ActiveStreamPermit;
+
 use super::error::aioduct_error_to_io;
 use super::state::{ControlCommand, StreamChannel};
 
@@ -22,6 +24,7 @@ use super::state::{ControlCommand, StreamChannel};
 pub(crate) struct H2UpgradeIo {
     channel: Arc<StreamChannel>,
     read_buf: Bytes,
+    permit: Option<ActiveStreamPermit>,
 }
 
 impl H2UpgradeIo {
@@ -29,7 +32,12 @@ impl H2UpgradeIo {
         Self {
             channel,
             read_buf: Bytes::new(),
+            permit: None,
         }
+    }
+
+    pub(crate) fn attach_permit(&mut self, permit: Option<ActiveStreamPermit>) {
+        self.permit = permit;
     }
 }
 
@@ -94,12 +102,13 @@ impl Write for H2UpgradeIo {
         match this.channel.poll_tunnel_write_slot(cx, buf.len()) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Err(err)) => Poll::Ready(Err(aioduct_error_to_io(&err))),
-            Poll::Ready(Ok(n)) => {
+            Poll::Ready(Ok((n, seq))) => {
                 let data = Bytes::copy_from_slice(&buf[..n]);
                 this.channel
                     .control()
                     .push_command(ControlCommand::TunnelWrite {
                         stream_id: this.channel.stream_id(),
+                        seq,
                         data,
                         end_stream: false,
                     });
@@ -108,30 +117,21 @@ impl Write for H2UpgradeIo {
         }
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if let Some(err) = this.channel.tunnel_error() {
-            return Poll::Ready(Err(aioduct_error_to_io(&err)));
+        match this.channel.poll_tunnel_flush(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
+            Poll::Ready(Err(err)) => Poll::Ready(Err(aioduct_error_to_io(&err))),
         }
-        this.channel.control().wake_driver();
-        Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        match this.channel.mark_tunnel_shutdown() {
-            Err(err) => Poll::Ready(Err(aioduct_error_to_io(&err))),
-            Ok(true) => {
-                this.channel
-                    .control()
-                    .push_command(ControlCommand::TunnelWrite {
-                        stream_id: this.channel.stream_id(),
-                        data: Bytes::new(),
-                        end_stream: true,
-                    });
-                Poll::Ready(Ok(()))
-            }
-            Ok(false) => Poll::Ready(Ok(())),
+        match this.channel.poll_tunnel_shutdown(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
+            Poll::Ready(Err(err)) => Poll::Ready(Err(aioduct_error_to_io(&err))),
         }
     }
 }
@@ -140,6 +140,12 @@ impl Drop for H2UpgradeIo {
     fn drop(&mut self) {
         let unread = self.read_buf.len();
         self.read_buf = Bytes::new();
-        self.channel.close_recv_consumer(unread, true);
+        let cleanly_retired = self.channel.close_tunnel_consumer(unread);
+        if cleanly_retired && let Some(ActiveStreamPermit::H2(lease)) = self.permit.as_mut() {
+            lease.complete();
+        }
+        // Explicitly release any pooled stream permit AFTER closing the tunnel
+        // consumer so flow-control credit and resets enqueue first.
+        drop(self.permit.take());
     }
 }

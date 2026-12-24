@@ -1,5 +1,9 @@
+use std::convert::Infallible;
+use std::io;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::mpsc;
+use std::task::{Context, Poll};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -9,7 +13,8 @@ use aioduct_test_server::h1::H1Server;
 use bytes::Bytes;
 use futures_channel::oneshot as futures_oneshot;
 use http::header::CONNECTION;
-use http::{Response, StatusCode};
+use http::{HeaderValue, Response, StatusCode};
+use http_body::{Body, Frame};
 use http_body_util::Full;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -44,6 +49,26 @@ struct H2Server {
 
 impl H2Server {
     fn spawn() -> Self {
+        Self::spawn_future(aioduct_test_server::h2::h2_server())
+    }
+
+    fn spawn_stream_rejection() -> Self {
+        Self::spawn_future(aioduct_test_server::h2::h2_server_with(|req| async move {
+            if req.uri().path() == "/huge-headers" {
+                let mut resp = Response::new(Full::new(Bytes::from_static(b"big")));
+                resp.headers_mut()
+                    .insert("x-huge", HeaderValue::from_str(&"a".repeat(512)).unwrap());
+                Ok::<_, Infallible>(resp)
+            } else {
+                Ok(Response::new(Full::new(Bytes::from_static(b"ok"))))
+            }
+        }))
+    }
+
+    fn spawn_future<F>(server: F) -> Self
+    where
+        F: std::future::Future<Output = (SocketAddr, ConnectionCounter)> + Send + 'static,
+    {
         let (ready, started) = mpsc::channel();
         let (stop, stopped) = oneshot::channel();
         let thread = thread::spawn(move || {
@@ -52,7 +77,7 @@ impl H2Server {
                 .build()
                 .unwrap()
                 .block_on(async move {
-                    let (addr, counter) = aioduct_test_server::h2::h2_server().await;
+                    let (addr, counter) = server.await;
                     ready.send((addr, counter)).unwrap();
                     let _ = stopped.await;
                 });
@@ -69,6 +94,10 @@ impl H2Server {
     fn url(&self) -> String {
         format!("http://{}/", self.addr)
     }
+
+    fn url_path(&self, path: &str) -> String {
+        format!("http://{}{path}", self.addr)
+    }
 }
 
 impl Drop for H2Server {
@@ -76,6 +105,27 @@ impl Drop for H2Server {
         self.stop.take();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
+        }
+    }
+}
+
+struct FailingUploadBody {
+    failed: bool,
+}
+
+impl Body for FailingUploadBody {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        if !self.failed {
+            self.failed = true;
+            Poll::Ready(Some(Err(io::Error::other("local upload boom"))))
+        } else {
+            Poll::Ready(None)
         }
     }
 }
@@ -366,11 +416,12 @@ macro_rules! conn_lifecycle_contract {
                 use std::time::Duration;
 
                 use aioduct::$client as Client;
+                use aioduct::body::StreamingBody;
                 use aioduct::runtime::$runtime;
                 use http::{StatusCode, Version};
 
                 use super::super::super::{
-                    H2FirstResetPeer, H2Server, Instant, RuntimeCompletion,
+                    FailingUploadBody, H2FirstResetPeer, H2Server, Instant, RuntimeCompletion,
                     StalledFirstResponsePeer, StreamingDropPeer, spawn_connection_close_server,
                     spawn_keepalive_server,
                 };
@@ -598,6 +649,84 @@ macro_rules! conn_lifecycle_contract {
                         );
                         assert_eq!(server.counter.requests(), 3);
                         assert_eq!(client.pool_stats().checkout_hits, 2);
+                    })
+                    .unwrap();
+                }
+
+                #[test]
+                fn h2_pooled_stream_rejected_keeps_connection_reusable() {
+                    let server = H2Server::spawn_stream_rejection();
+                    let ok_url = server.url_path("/ok");
+                    let huge_url = server.url_path("/huge-headers");
+
+                    $runtime::block_on(async {
+                        let client = Client::builder()
+                            .pool_max_in_flight_requests_per_connection(1)
+                            .pool_idle_timeout(Duration::from_secs(60))
+                            .http2_max_header_list_size(256)
+                            .timeout(Duration::from_secs(5))
+                            .build()
+                            .unwrap();
+
+                        // 1. Warmup opens connection #1.
+                        let resp1 = client
+                            .get(&ok_url)
+                            .unwrap()
+                            .h2c_prior_knowledge()
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_eq!(resp1.text().await.unwrap(), "ok");
+                        assert_eq!(server.counter.connections(), 1);
+
+                        // 2. Oversized response headers fail single stream cleanly without
+                        //    retiring connection #1.
+                        let err_hdr = client
+                            .get(&huge_url)
+                            .unwrap()
+                            .h2c_prior_knowledge()
+                            .send()
+                            .await
+                            .unwrap_err();
+                        assert!(
+                            matches!(
+                                err_hdr.http_protocol(),
+                                Some(aioduct::HttpProtocolError::HeaderTooLarge { .. })
+                            ),
+                            "expected HeaderTooLarge, got {err_hdr:?}"
+                        );
+                        assert_eq!(client.pool_stats().reusable_connections, 1);
+
+                        // 3. Isolated local upload body error resets only that stream and
+                        //    returns its slot.
+                        let err_upload = client
+                            .post(&ok_url)
+                            .unwrap()
+                            .h2c_prior_knowledge()
+                            .body_stream(StreamingBody::new(FailingUploadBody { failed: false }))
+                            .send()
+                            .await
+                            .unwrap_err();
+                        assert!(
+                            err_upload.to_string().contains("local upload boom"),
+                            "expected local upload error, got {err_upload:?}"
+                        );
+                        assert_eq!(client.pool_stats().reusable_connections, 1);
+
+                        // 4. Subsequent request still reuses connection #1.
+                        let resp4 = client
+                            .get(&ok_url)
+                            .unwrap()
+                            .h2c_prior_knowledge()
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_eq!(resp4.text().await.unwrap(), "ok");
+                        assert_eq!(
+                            server.counter.connections(),
+                            1,
+                            "clean single-stream rejections must keep the healthy pooled H2 connection reusable"
+                        );
                     })
                     .unwrap();
                 }

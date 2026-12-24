@@ -363,10 +363,15 @@ windows. During concurrent uploads, a buffered request body can span several
 DATA frames as credit becomes available. [Stream concurrency](https://www.rfc-editor.org/rfc/rfc9113#section-5.1.2) · [Flow control](https://www.rfc-editor.org/rfc/rfc9113#section-5.2.1)
 
 An ordinary exchange releases its slot once the response has finished and
-the upload body and any buffered upload DATA have been released. A CONNECT
-tunnel claimed with `response.upgrade().await?`
-holds the slot through `Upgraded::into_inner()`. Dropping the tunnel
-ends the caller's use and closes the stream.
+the upload body and any buffered upload DATA have been flushed to the
+transport. A single-stream rejection cleanly retired on a healthy connection
+(such as invalid local headers, oversized response headers, a stream-local
+protocol rejection, or an isolated upload body error) also releases its slot;
+peer `RST_STREAM` resets retain their charge until the connection drains. A
+CONNECT tunnel claimed with `response.upgrade().await?` holds the slot through
+`Upgraded::into_inner()`; shutting down and draining both halves cleanly
+releases the slot so the pooled connection stays reusable, whereas dropping an
+active tunnel early resets the stream and leaves the slot charged.
 
 If a submitted exchange is abandoned before completion can be established,
 its slot stays charged. Other exchanges, including a live SSE response, can
