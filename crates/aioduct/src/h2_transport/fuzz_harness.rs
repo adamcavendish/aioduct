@@ -249,6 +249,10 @@ impl RuntimeCompletion for FuzzRuntime {
         FuzzH2Clock.now()
     }
 
+    fn system_time() -> std::time::SystemTime {
+        std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000)
+    }
+
     fn block_on<F: Future>(future: F) -> Result<F::Output, AioductError> {
         let mut fut = pin!(future);
         let mut cx = Context::from_waker(Waker::noop());

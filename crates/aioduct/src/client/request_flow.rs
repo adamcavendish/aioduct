@@ -340,12 +340,13 @@ impl<B> HttpEngineCore<B> {
         {
             let is_secure = uri.scheme() == Some(&http::uri::Scheme::HTTPS);
             let path = uri.path();
-            jar.apply_to_request_tracking(
+            jar.apply_to_request_tracking_at(
                 authority.host(),
                 is_secure,
                 path,
                 site_for_cookies,
                 headers,
+                self.wall_now_unix(),
             )
         } else {
             None
@@ -396,7 +397,12 @@ impl<B> HttpEngineCore<B> {
         if let Some(jar) = &self.cookie_jar
             && let Some(authority) = current_uri.authority()
         {
-            jar.store_from_response(authority.host(), current_uri.path(), resp.headers());
+            jar.store_from_response_at(
+                authority.host(),
+                current_uri.path(),
+                resp.headers(),
+                self.wall_now_unix(),
+            );
         }
 
         //= references/rfc/rfc6797.txt#section-8.1
@@ -614,6 +620,7 @@ impl<B> HttpEngineCore<B> {
                 &body_bytes,
                 &request_headers,
                 request_time,
+                self.wall_now_unix(),
             );
         }
         let cached_resp = boxed_response_from_bytes::<M>(status, headers, body_bytes);

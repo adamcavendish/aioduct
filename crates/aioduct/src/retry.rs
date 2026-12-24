@@ -1,11 +1,12 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use http::{HeaderMap, StatusCode};
 
+use crate::core::time::UnixTime;
 use crate::error::AioductError;
-use crate::http_date::{parse_strict_http_date_at, system_time_to_unix_secs_and_nanos};
+use crate::http_date::parse_strict_http_date_at;
 
 /// Configuration for automatic request retry with exponential backoff.
 ///
@@ -341,11 +342,15 @@ pub(crate) fn is_idempotent(method: &http::Method) -> bool {
     )
 }
 
-pub(crate) fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
-    parse_retry_after_at(headers, SystemTime::now())
+#[cfg(any(test, feature = "__fuzz"))]
+fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
+    parse_retry_after_at(
+        headers,
+        UnixTime::from_system_time_saturating(std::time::SystemTime::now()),
+    )
 }
 
-fn parse_retry_after_at(headers: &HeaderMap, now: SystemTime) -> Option<Duration> {
+pub(crate) fn parse_retry_after_at(headers: &HeaderMap, now: UnixTime) -> Option<Duration> {
     let mut values = headers.get_all(http::header::RETRY_AFTER).iter();
     let value = values.next()?;
     // RFC 9110 §5.3 / §10.2.3: Retry-After is a singleton field (not a `#`
@@ -378,18 +383,8 @@ fn parse_retry_after_at(headers: &HeaderMap, now: SystemTime) -> Option<Duration
     }
 
     // RFC 9110 §10.2.3 / §5.6.7: HTTP-date. Past dates yield Duration::ZERO.
-    let (now_secs, now_nanos) = system_time_to_unix_secs_and_nanos(now);
-    let parsed = parse_strict_http_date_at(trimmed, now_secs)?;
-    if parsed.unix_secs <= now_secs {
-        return Some(Duration::ZERO);
-    }
-    let delta_secs = parsed.unix_secs.abs_diff(now_secs);
-    let delay = if now_nanos == 0 {
-        Duration::from_secs(delta_secs)
-    } else {
-        Duration::new(delta_secs - 1, 1_000_000_000 - now_nanos)
-    };
-    Some(delay)
+    let parsed = parse_strict_http_date_at(trimmed, now.seconds())?;
+    Some(UnixTime::from_secs(parsed.unix_secs).saturating_duration_since(now))
 }
 
 /// A token-bucket retry budget that prevents retry storms.
@@ -475,7 +470,10 @@ pub(crate) mod fuzz_harness {
     }
 
     pub fn parse_retry_after_at(headers: &HeaderMap, now: SystemTime) -> Option<Duration> {
-        super::parse_retry_after_at(headers, now)
+        super::parse_retry_after_at(
+            headers,
+            crate::core::time::UnixTime::from_system_time_saturating(now),
+        )
     }
 }
 
@@ -1200,8 +1198,8 @@ mod tests {
         // Fixed reference time: 2026-12-11T00:00:00.000Z
         let now_secs = crate::http_date::assemble_http_date(2026, 12, 11, 0, 0, 0)
             .unwrap()
-            .unix_secs as u64;
-        let now = std::time::UNIX_EPOCH + Duration::from_secs(now_secs);
+            .unix_secs;
+        let now = UnixTime::from_secs(now_secs);
 
         // Future IMF-fixdate (with OWS) -> exact delta
         let mut h = HeaderMap::new();
@@ -1215,7 +1213,7 @@ mod tests {
         );
 
         // Subsecond `now` produces exact subsecond remaining delay.
-        let now_half = now + Duration::from_millis(250);
+        let now_half = now.checked_add(Duration::from_millis(250)).unwrap();
         assert_eq!(
             parse_retry_after_at(&h, now_half),
             Some(Duration::new(119, 750_000_000))

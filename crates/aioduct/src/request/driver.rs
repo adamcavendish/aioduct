@@ -258,8 +258,9 @@ impl<'a, R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> RequestBuilder<
         let options = self.effective_options();
         let first_attempt = part_attempt.as_deref().copied().unwrap_or(0);
         let mut peers = RetryPeers::default();
-        let mut machine = RetryMachine::<M>::with_clock(
+        let mut machine = RetryMachine::<M>::with_clocks(
             R::now,
+            R::system_time,
             &self.method,
             self.body,
             config,

@@ -1,46 +1,43 @@
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(any(test, feature = "__fuzz"))]
+use std::time::SystemTime;
 
 #[cfg(not(target_arch = "wasm32"))]
 use http::HeaderValue;
 
-pub(crate) fn parse_http_date(input: &str) -> Option<SystemTime> {
-    let now = system_time_to_unix_secs(SystemTime::now());
-    let seconds = parse_strict_http_date_at(input.trim_matches([' ', '\t']), now)?.unix_secs;
-    let offset = Duration::from_secs(seconds.unsigned_abs());
-    if seconds < 0 {
-        UNIX_EPOCH.checked_sub(offset)
-    } else {
-        UNIX_EPOCH.checked_add(offset)
-    }
+use crate::core::time::UnixTime;
+
+/// Parse an HTTP-date (RFC 9110 §5.6.7) using an explicit UTC reference time
+/// `now` for the RFC 850 50-year sliding window.
+pub(crate) fn parse_http_date_unix_at(input: &str, now: UnixTime) -> Option<UnixTime> {
+    let seconds =
+        parse_strict_http_date_at(input.trim_matches([' ', '\t']), now.seconds())?.unix_secs;
+    Some(UnixTime::from_secs(seconds))
 }
 
-pub(crate) fn system_time_to_unix_secs(time: SystemTime) -> i64 {
+#[cfg(any(test, feature = "__fuzz"))]
+fn parse_http_date_at(input: &str, now: UnixTime) -> Option<SystemTime> {
+    parse_http_date_unix_at(input, now)?.to_system_time()
+}
+
+#[cfg(any(test, feature = "__fuzz"))]
+pub(crate) fn parse_http_date(input: &str) -> Option<SystemTime> {
+    parse_http_date_at(
+        input,
+        UnixTime::from_system_time_saturating(SystemTime::now()),
+    )
+}
+
+#[cfg(test)]
+fn system_time_to_unix_secs(time: SystemTime) -> i64 {
     system_time_to_unix_secs_and_nanos(time).0
 }
 
 /// Convert `SystemTime` into floor Unix seconds plus non-negative subsecond
 /// nanoseconds in `0..1_000_000_000` (so `time == secs + nanos / 1e9`),
 /// saturating cleanly at `i64::MIN` / `i64::MAX`.
-pub(crate) fn system_time_to_unix_secs_and_nanos(time: SystemTime) -> (i64, u32) {
-    match time.duration_since(UNIX_EPOCH) {
-        Ok(d) => match i64::try_from(d.as_secs()) {
-            Ok(secs) => (secs, d.subsec_nanos()),
-            Err(_) => (i64::MAX, 999_999_999),
-        },
-        Err(e) => {
-            let d = e.duration();
-            if d.subsec_nanos() == 0 {
-                let secs = i64::try_from(d.as_secs()).map_or(i64::MIN, |s| -s);
-                (secs, 0)
-            } else {
-                let ceil_secs = d.as_secs().saturating_add(1);
-                match i64::try_from(ceil_secs) {
-                    Ok(s) => (-s, 1_000_000_000 - d.subsec_nanos()),
-                    Err(_) => (i64::MIN, 0),
-                }
-            }
-        }
-    }
+#[cfg(any(test, feature = "__fuzz"))]
+fn system_time_to_unix_secs_and_nanos(time: SystemTime) -> (i64, u32) {
+    UnixTime::from_system_time_saturating(time).parts()
 }
 
 fn is_leap_year(year: i64) -> bool {
@@ -401,6 +398,8 @@ pub(crate) mod fuzz_harness {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, UNIX_EPOCH};
+
     use super::*;
 
     //= references/rfc/rfc9110.txt#section-5.6.7
@@ -775,5 +774,57 @@ mod tests {
             epoch.format_imf_fixdate().unwrap(),
             HeaderValue::from_static("Thu, 01 Jan 1970 00:00:00 GMT")
         );
+    }
+
+    #[test]
+    fn parse_http_date_unix_at_obeys_explicit_reference_time_and_preserves_min_plus_1ns() {
+        let pivot = UnixTime::from_secs(
+            assemble_http_date(2026, 12, 11, 12, 30, 45)
+                .unwrap()
+                .unix_secs,
+        );
+        let pivot_plus_1s = pivot.checked_add(Duration::from_secs(1)).unwrap();
+
+        let d_2076 =
+            parse_http_date_unix_at(" \tFriday, 11-Dec-76 12:30:45 GMT\t ", pivot).unwrap();
+        assert_eq!(
+            d_2076,
+            UnixTime::from_secs(
+                assemble_http_date(2076, 12, 11, 12, 30, 45)
+                    .unwrap()
+                    .unix_secs
+            )
+        );
+        let d_1976 = parse_http_date_unix_at("Saturday, 11-Dec-76 12:30:46 GMT", pivot).unwrap();
+        assert_eq!(
+            d_1976,
+            UnixTime::from_secs(
+                assemble_http_date(1976, 12, 11, 12, 30, 46)
+                    .unwrap()
+                    .unix_secs
+            )
+        );
+        // Advancing the explicit wall clock by 1s shifts the cutoff so 12:30:46 resolves to 2076.
+        let shifted =
+            parse_http_date_unix_at("Saturday, 11-Dec-76 12:30:46 GMT", pivot_plus_1s).unwrap();
+        assert_eq!(
+            shifted,
+            UnixTime::from_secs(
+                assemble_http_date(2076, 12, 11, 12, 30, 46)
+                    .unwrap()
+                    .unix_secs
+            )
+        );
+
+        // `system_time_to_unix_secs_and_nanos` preserves `(i64::MIN, 1)` on hosts that
+        // can represent that instant without truncating the subsecond nanosecond to 0.
+        if let Some(min_plus_1ns) =
+            UnixTime::from_parts(i64::MIN, 1).and_then(UnixTime::to_system_time)
+        {
+            assert_eq!(
+                system_time_to_unix_secs_and_nanos(min_plus_1ns),
+                (i64::MIN, 1)
+            );
+        }
     }
 }

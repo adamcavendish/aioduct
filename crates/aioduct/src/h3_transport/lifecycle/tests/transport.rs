@@ -713,6 +713,9 @@ impl RuntimeCompletion for PausedH3Runtime {
     fn now() -> std::time::Instant {
         TokioRuntime::now()
     }
+    fn system_time() -> std::time::SystemTime {
+        TokioRuntime::system_time()
+    }
     fn sleep(duration: Duration) -> Self::Sleep {
         TokioRuntime::sleep(duration)
     }

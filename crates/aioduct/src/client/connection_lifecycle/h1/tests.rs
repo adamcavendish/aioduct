@@ -39,6 +39,10 @@ impl RuntimeCompletion for CountingRuntime {
         crate::runtime::resolve_plan::TestRuntime::now()
     }
 
+    fn system_time() -> std::time::SystemTime {
+        crate::runtime::resolve_plan::TestRuntime::system_time()
+    }
+
     fn sleep(duration: Duration) -> Self::Sleep {
         crate::runtime::resolve_plan::TestRuntime::sleep(duration)
     }

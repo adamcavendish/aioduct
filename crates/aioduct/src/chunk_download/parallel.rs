@@ -1361,6 +1361,10 @@ mod tests {
             Instant::now()
         }
 
+        fn system_time() -> std::time::SystemTime {
+            std::time::SystemTime::now()
+        }
+
         fn sleep(_duration: Duration) -> Self::Sleep {
             future::ready(())
         }
@@ -1389,6 +1393,10 @@ mod tests {
 
         fn now() -> Instant {
             Instant::now()
+        }
+
+        fn system_time() -> std::time::SystemTime {
+            std::time::SystemTime::now()
         }
 
         fn sleep(_duration: Duration) -> Self::Sleep {
@@ -1508,6 +1516,10 @@ mod tests {
 
         fn sleep(&self, _duration: Duration) -> Self::Sleep {
             future::ready(())
+        }
+
+        fn wall_now(&self) -> crate::core::time::UnixTime {
+            crate::core::time::UnixTime::from_secs(1_796_947_200)
         }
 
         fn accept_encoding(&self) -> AcceptEncoding {

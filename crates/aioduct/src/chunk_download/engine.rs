@@ -9,6 +9,7 @@ use http::{HeaderValue, Method, StatusCode, Uri};
 use http_body::Body;
 use http_body_util::BodyExt;
 
+use crate::core::time::UnixTime;
 use crate::decompress::{AcceptEncoding, decompress_slice, parse_content_encodings};
 use crate::error::{AioductError, ChunkDownloadError};
 use crate::message_framing::parse_content_length;
@@ -140,6 +141,7 @@ pub(super) trait DownloadTransport {
     ) -> Self::RequestFut<'a>;
 
     fn sleep(&self, duration: Duration) -> Self::Sleep;
+    fn wall_now(&self) -> UnixTime;
     fn accept_encoding(&self) -> AcceptEncoding;
     fn default_retry(&self) -> Option<&RetryConfig>;
 }
@@ -454,9 +456,13 @@ impl<T: DownloadTransport> DownloadCtx<'_, T> {
                         .send_head(self.url, self.config.retry.as_ref())
                         .await?;
                     let probe_url = head_resp.url().clone();
-                    let probe =
-                        finish_head_probe(head_resp, self.config.validator, self.config.max_bytes)
-                            .await?;
+                    let probe = finish_head_probe(
+                        head_resp,
+                        self.config.validator,
+                        self.config.max_bytes,
+                        self.transport.wall_now(),
+                    )
+                    .await?;
 
                     match probe {
                         HeadProbe::Ranged {
@@ -603,7 +609,9 @@ impl<T: DownloadTransport> DownloadCtx<'_, T> {
 
         let probe_encodings = parse_content_encodings(headers);
 
-        if let Some(validator) = extract_validator(headers, self.config.validator) {
+        if let Some(validator) =
+            extract_validator(headers, self.config.validator, self.transport.wall_now())
+        {
             let omitted_encoding = OmittedEncodingPolicy::for_plan(&validator, true);
             return Ok(ProbeDecision::Ranged(Box::new(RangedPlan {
                 probe_url,
@@ -957,9 +965,13 @@ impl<T: DownloadTransport> DownloadCtx<'_, T> {
                         )
                         .with_url(resp_url));
                     }
-                    let validated =
-                        validate_part_headers(resp.headers(), sub_range, policy.validator)
-                            .map_err(|err| err.with_url(resp_url.clone()))?;
+                    let validated = validate_part_headers(
+                        resp.headers(),
+                        sub_range,
+                        policy.validator,
+                        self.transport.wall_now(),
+                    )
+                    .map_err(|err| err.with_url(resp_url.clone()))?;
 
                     reconcile_part_encodings(
                         &mut part_encodings,
@@ -1352,6 +1364,10 @@ mod tests {
 
         fn sleep(&self, _duration: Duration) -> Self::Sleep {
             future::ready(())
+        }
+
+        fn wall_now(&self) -> UnixTime {
+            UnixTime::from_secs(1_796_947_200)
         }
 
         fn accept_encoding(&self) -> AcceptEncoding {

@@ -151,6 +151,7 @@ const DEFAULT_USER_AGENT: &str = concat!("aioduct/", env!("CARGO_PKG_VERSION"));
 /// - `LocalMode` uses `B = BoxBodyLocal` (inner body may be `!Send`)
 pub(crate) struct HttpEngineCore<B> {
     pub(crate) pool: ConnectionPool<B>,
+    pub(crate) wall_now: fn() -> std::time::SystemTime,
     pub(crate) base_url: Option<Arc<url::Url>>,
     pub(crate) address_family: crate::address_family::AddressFamily,
     pub(crate) redirect_policy: RedirectPolicy,
@@ -209,6 +210,7 @@ impl<B: 'static> Clone for HttpEngineCore<B> {
     fn clone(&self) -> Self {
         Self {
             pool: self.pool.clone(),
+            wall_now: self.wall_now,
             base_url: self.base_url.clone(),
             address_family: self.address_family,
             redirect_policy: self.redirect_policy.clone(),
@@ -309,6 +311,14 @@ impl<B: 'static> HttpEngineCore<B> {
     /// Take a snapshot of connection pool statistics.
     pub(crate) fn pool_stats(&self) -> crate::pool::PoolStats {
         self.pool.snapshot()
+    }
+}
+
+impl<B> HttpEngineCore<B> {
+    /// Sample this engine's runtime UTC wall clock as a [`UnixTime`](crate::core::time::UnixTime).
+    #[inline]
+    pub(crate) fn wall_now_unix(&self) -> crate::core::time::UnixTime {
+        crate::core::time::UnixTime::from_system_time_saturating((self.wall_now)())
     }
 }
 

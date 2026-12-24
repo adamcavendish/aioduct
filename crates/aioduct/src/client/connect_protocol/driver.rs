@@ -1720,6 +1720,10 @@ mod tests {
                     FakeRuntime::now()
                 }
 
+                fn system_time() -> std::time::SystemTime {
+                    FakeRuntime::system_time()
+                }
+
                 fn sleep(duration: Duration) -> Self::Sleep {
                     FakeRuntime::sleep(duration)
                 }

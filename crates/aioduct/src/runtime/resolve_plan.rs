@@ -702,6 +702,10 @@ impl RuntimeCompletion for TestRuntime {
         Instant::now()
     }
 
+    fn system_time() -> std::time::SystemTime {
+        std::time::SystemTime::now()
+    }
+
     fn sleep(duration: std::time::Duration) -> Self::Sleep {
         TestSleep(async_io::Timer::after(duration))
     }

@@ -10,6 +10,8 @@ use http::Version;
 #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
 use lru::LruCache;
 
+#[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
+use crate::core::time::UnixTime;
 use crate::http_field::{directive, is_token, parse_quoted_string_strict, split_unquoted};
 #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
 use crate::pool::{PoolKey, PoolOrigin};
@@ -67,11 +69,11 @@ impl RequestTime {
 
 // RFC 9111 §4.2.3: account for both the origin's Date and the cache's Age.
 #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
-pub(crate) fn response_age(headers: &http::HeaderMap, delay: Duration) -> Duration {
+pub(crate) fn response_age(headers: &http::HeaderMap, delay: Duration, now: UnixTime) -> Duration {
     let apparent = headers
         .get(http::header::DATE)
-        .and_then(|v| httpdate::parse_http_date(v.to_str().ok()?).ok())
-        .and_then(|date| std::time::SystemTime::now().duration_since(date).ok())
+        .and_then(|v| crate::http_date::parse_http_date_unix_at(v.to_str().ok()?, now))
+        .map(|date| now.saturating_duration_since(date))
         .unwrap_or_default();
     let age = headers
         .get(http::header::AGE)
@@ -689,9 +691,10 @@ mod tests {
     #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
     #[test]
     fn response_age_reduces_each_advertised_lifetime() {
+        let now = UnixTime::from_secs(1_700_000_000);
         let mut headers = http::HeaderMap::new();
         headers.insert(http::header::AGE, "29".parse().unwrap());
-        let age = response_age(&headers, Duration::from_secs(1));
+        let age = response_age(&headers, Duration::from_secs(1), now);
         let field = r#"h3=":443"; ma=30, h3=":8443"; ma=60"#;
         let entries = parse_alt_svc(field, age).unwrap();
         assert_eq!(entries.len(), 1);
@@ -705,16 +708,42 @@ mod tests {
             "Wed, 21 Oct 2015 07:28:00 GMT".parse().unwrap(),
         );
         assert!(
-            parse_alt_svc(field, response_age(&headers, Duration::ZERO))
+            parse_alt_svc(field, response_age(&headers, Duration::ZERO, now))
                 .unwrap()
                 .is_empty()
         );
         headers.remove(http::header::DATE);
         headers.insert(http::header::AGE, "18446744073709551616".parse().unwrap());
         assert!(
-            parse_alt_svc(field, response_age(&headers, Duration::from_secs(1)))
+            parse_alt_svc(field, response_age(&headers, Duration::from_secs(1), now))
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
+    #[test]
+    fn response_age_tracks_explicit_wall_time_including_backward_jump_and_rfc850() {
+        // 1994-11-06T08:50:00Z (23s after 08:49:37 GMT)
+        let now = UnixTime::from_secs(784_111_800);
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            http::header::DATE,
+            "Sunday, 06-Nov-94 08:49:37 GMT".parse().unwrap(),
+        );
+        headers.insert(http::header::AGE, "5".parse().unwrap());
+        // Apparent age (23s) exceeds Age + delay (5s + 2s = 7s).
+        assert_eq!(
+            response_age(&headers, Duration::from_secs(2), now),
+            Duration::from_secs(23)
+        );
+
+        // Simulated backward wall-clock jump before Date clamps apparent_age to 0,
+        // falling back to Age + delay.
+        let before_date = UnixTime::from_secs(784_111_700);
+        assert_eq!(
+            response_age(&headers, Duration::from_secs(2), before_date),
+            Duration::from_secs(7)
         );
     }
 

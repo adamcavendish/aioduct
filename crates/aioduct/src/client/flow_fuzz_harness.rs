@@ -208,6 +208,14 @@ impl RuntimeCompletion for FuzzRuntime {
         virtual_now()
     }
 
+    fn system_time() -> std::time::SystemTime {
+        let elapsed_ns =
+            VIRTUAL_CLOCK.with(|slot| slot.borrow().as_ref().map_or(0, |s| s.elapsed_ns));
+        std::time::SystemTime::UNIX_EPOCH
+            + Duration::from_secs(1_700_000_000)
+            + Duration::from_nanos(elapsed_ns)
+    }
+
     fn sleep(duration: Duration) -> Self::Sleep {
         let delta_ns = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
         let deadline_ns = VIRTUAL_CLOCK.with(|slot| {
@@ -274,6 +282,7 @@ fn poll_with_clock<F: Future>(clock: &VirtualClockGuard, fut: F) -> F::Output {
 fn build_empty_core() -> HttpEngineCore<()> {
     HttpEngineCore {
         pool: ConnectionPool::new_with_clock(virtual_now),
+        wall_now: FuzzRuntime::system_time,
         base_url: None,
         address_family: AddressFamily::default(),
         redirect_policy: RedirectPolicy::default(),
@@ -1087,8 +1096,10 @@ fn make_flow_core(cfg: &FuzzFlowConfig) -> HttpEngineCore<()> {
         let jar = CookieJar::new();
         let mut hdrs = HeaderMap::new();
         hdrs.append(SET_COOKIE, HeaderValue::from_static("jar_sid=abc; Path=/"));
-        jar.store_from_response("origin.example", "/", &hdrs);
-        jar.store_from_response("other.example", "/", &hdrs);
+        let wall_now =
+            crate::core::time::UnixTime::from_system_time_saturating(FuzzRuntime::system_time());
+        jar.store_from_response_at("origin.example", "/", &hdrs, wall_now);
+        jar.store_from_response_at("other.example", "/", &hdrs, wall_now);
         core.cookie_jar = Some(jar);
     }
     if cfg.enable_netrc {

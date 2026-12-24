@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use hyper::rt::{self, Read, Write};
 use pin_project_lite::pin_project;
@@ -24,7 +24,9 @@ use super::{
 /// automatically track `tokio::time::pause()` and `tokio::time::advance()`.
 /// Sleeps require an active Tokio runtime with its timer driver enabled, while
 /// `TokioRuntime::now()` safely falls back to [`std::time::Instant::now()`]
-/// outside a Tokio runtime context.
+/// outside a Tokio runtime context. [`RuntimeCompletion::system_time`]
+/// delegates to [`std::time::SystemTime::now()`] and does not freeze under
+/// `tokio::time::pause()`.
 pub struct TokioRuntime;
 
 #[derive(Clone)]
@@ -39,6 +41,10 @@ impl RuntimeCompletion for TokioRuntime {
 
     fn now() -> Instant {
         tokio::time::Instant::now().into_std()
+    }
+
+    fn system_time() -> SystemTime {
+        SystemTime::now()
     }
 
     fn sleep(duration: Duration) -> Self::Sleep {
@@ -410,6 +416,7 @@ mod tests {
     #[tokio::test]
     async fn runtime_completion_sleep() {
         use crate::runtime::RuntimeCompletion;
+        assert!(<TokioRuntime as RuntimeCompletion>::system_time() > SystemTime::UNIX_EPOCH);
         let start = <TokioRuntime as RuntimeCompletion>::now();
         <TokioRuntime as RuntimeCompletion>::sleep(Duration::from_millis(10)).await;
         assert!(

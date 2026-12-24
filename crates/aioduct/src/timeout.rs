@@ -751,6 +751,10 @@ pub(crate) mod fuzz_harness {
             runtime_now()
         }
 
+        fn system_time() -> std::time::SystemTime {
+            std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000)
+        }
+
         fn sleep(duration: Duration) -> Self::Sleep {
             runtime_sleep(duration)
         }
@@ -774,6 +778,10 @@ pub(crate) mod fuzz_harness {
 
         fn now() -> Instant {
             runtime_now()
+        }
+
+        fn system_time() -> std::time::SystemTime {
+            std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000)
         }
 
         fn sleep(duration: Duration) -> Self::Sleep {

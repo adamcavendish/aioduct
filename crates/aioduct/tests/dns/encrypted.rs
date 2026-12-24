@@ -2574,6 +2574,10 @@ mod custom_runtime_encrypted {
             Instant::now()
         }
 
+        fn system_time() -> std::time::SystemTime {
+            std::time::SystemTime::now()
+        }
+
         fn sleep(duration: Duration) -> Self::Sleep {
             BoxSleep(Box::pin(async move {
                 let _ = smol::Timer::after(duration).await;
@@ -2599,6 +2603,10 @@ mod custom_runtime_encrypted {
 
         fn now() -> Instant {
             Instant::now()
+        }
+
+        fn system_time() -> std::time::SystemTime {
+            std::time::SystemTime::now()
         }
 
         fn sleep(duration: Duration) -> Self::Sleep {

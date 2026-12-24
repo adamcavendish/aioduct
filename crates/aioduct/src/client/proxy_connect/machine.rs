@@ -923,6 +923,9 @@ pub(crate) mod fuzz_harness {
     fn empty_core() -> HttpEngineCore<()> {
         HttpEngineCore {
             pool: ConnectionPool::new_with_clock(std::time::Instant::now),
+            wall_now: || {
+                std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000)
+            },
             base_url: None,
             address_family: AddressFamily::default(),
             redirect_policy: RedirectPolicy::default(),

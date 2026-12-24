@@ -491,9 +491,14 @@ impl<B> Response<B> {
     }
 
     /// Parse all `Set-Cookie` response headers and return the cookies.
+    ///
+    /// Samples `std::time::SystemTime::now()` to evaluate `Max-Age` and
+    /// `Expires` attributes.
     pub fn cookies(&self) -> Vec<crate::Cookie> {
         let domain = self.url.host().unwrap_or("");
         let path = self.url.path();
+        let now =
+            crate::core::time::UnixTime::from_system_time_saturating(std::time::SystemTime::now());
         self.inner
             .headers()
             .get_all(SET_COOKIE)
@@ -501,7 +506,7 @@ impl<B> Response<B> {
             .filter_map(|val| {
                 val.to_str()
                     .ok()
-                    .and_then(|s| crate::cookie::parse_set_cookie(s, domain, path))
+                    .and_then(|s| crate::cookie::parse_set_cookie_at(s, domain, path, now))
             })
             .collect()
     }

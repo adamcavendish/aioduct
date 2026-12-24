@@ -2,7 +2,7 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use super::{Resolve, TransportLifetime};
 use crate::mode::{ExecutionMode, SendMode};
@@ -31,6 +31,19 @@ pub trait RuntimeCompletion: 'static {
     /// Callers must derive deadlines passed to [`Self::sleep_until`] from
     /// `Self::now()` rather than mixing in raw [`std::time::Instant::now()`].
     fn now() -> Instant;
+
+    /// Return the current UTC wall-clock time on this runtime's clock.
+    ///
+    /// Used for calendar-time protocol semantics such as HTTP-date parsing
+    /// (`Date`, `Expires`, `Retry-After` HTTP-dates, `Last-Modified` skew
+    /// checks) and cookie `Expires` / `Max-Age` calculations.
+    ///
+    /// Unlike [`Self::now`], wall-clock time is not guaranteed to be monotonic
+    /// and may jump forward or backward. Built-in native runtimes delegate to
+    /// [`SystemTime::now`]; deterministic or virtual-clock runtimes can supply
+    /// a controlled wall clock independently of or in lockstep with
+    /// [`Self::now`].
+    fn system_time() -> SystemTime;
 
     /// Sleep for the given duration on this runtime's clock.
     ///

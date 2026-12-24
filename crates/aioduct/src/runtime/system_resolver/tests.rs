@@ -26,6 +26,10 @@ fn custom_runtime_inherits_system_dns_without_a_tokio_context() {
             crate::runtime::resolve_plan::TestRuntime::now()
         }
 
+        fn system_time() -> std::time::SystemTime {
+            crate::runtime::resolve_plan::TestRuntime::system_time()
+        }
+
         fn sleep(duration: Duration) -> Self::Sleep {
             crate::runtime::resolve_plan::TestRuntime::sleep(duration)
         }

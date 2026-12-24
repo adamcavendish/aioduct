@@ -343,7 +343,7 @@ fn cached_response_generates_and_replaces_age_header_with_current_age() {
             body: Bytes::from_static(b"aged-body"),
             stored_at,
             clock: EntryClockMeta::wall_clock(),
-            response_date: SystemTime::now(),
+            response_date: UnixTime::from_secs(1_700_000_000),
             max_age: Some(Duration::from_secs(3600)),
             etag: None,
             last_modified: None,
@@ -638,7 +638,7 @@ fn vary_star_is_rejected_on_store_and_fails_match_in_custom_store() {
             body: Bytes::from_static(b"star-stored"),
             stored_at: Instant::now(),
             clock: EntryClockMeta::wall_clock(),
-            response_date: SystemTime::now(),
+            response_date: UnixTime::from_secs(1_700_000_000),
             max_age: Some(Duration::from_secs(3600)),
             etag: None,
             last_modified: None,
@@ -806,6 +806,7 @@ fn age_calculation_accounts_for_apparent_age_and_request_response_delay() {
             &Bytes::from_static(b"delayed"),
             &HeaderMap::new(),
             request_time,
+            UnixTime::from_secs(1_700_000_000),
         );
         assert!(
             matches!(

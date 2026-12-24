@@ -3,6 +3,10 @@ use std::time::{Duration, SystemTime};
 use bytes::Bytes;
 use http::{HeaderMap, Method, StatusCode, Uri};
 
+use crate::core::time::UnixTime;
+
+const FUZZ_WALL_TIME: UnixTime = UnixTime::from_secs(1_700_000_000);
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CacheDirectives {
     pub max_age: Option<Duration>,
@@ -48,7 +52,13 @@ pub fn cache_timing(
     max_age: Option<Duration>,
     now: SystemTime,
 ) -> (Duration, Option<Duration>) {
-    super::headers::cache_timing_with_receipt(headers, headers, max_age, now, Duration::ZERO)
+    super::headers::cache_timing_with_receipt(
+        headers,
+        headers,
+        max_age,
+        UnixTime::from_system_time_saturating(now),
+        Duration::ZERO,
+    )
 }
 
 pub fn sanitize_stored_headers(headers: &HeaderMap) -> HeaderMap {
@@ -196,6 +206,7 @@ impl FuzzHttpCache {
             body,
             request_headers,
             self.inner.now(),
+            FUZZ_WALL_TIME,
         );
     }
 
@@ -215,6 +226,7 @@ impl FuzzHttpCache {
                 not_modified_headers,
                 request_headers,
                 self.inner.now(),
+                FUZZ_WALL_TIME,
             ),
         }
     }

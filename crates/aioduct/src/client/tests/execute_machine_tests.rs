@@ -48,6 +48,7 @@ use crate::retry::RetryBudget;
 fn empty_core() -> HttpEngineCore<()> {
     HttpEngineCore {
         pool: ConnectionPool::new(),
+        wall_now: std::time::SystemTime::now,
         base_url: None,
         address_family: AddressFamily::default(),
         redirect_policy: RedirectPolicy::default(),
@@ -2911,7 +2912,7 @@ fn empty_bodies_produce_end_stream_zero_exact_bodies() {
     assert_eq!(local_empty.size_hint().exact(), Some(0));
 }
 
-fn action_name(action: &ExecuteAction) -> &'static str {
+fn action_name<M: crate::mode::ExecutionMode>(action: &ExecuteAction<M>) -> &'static str {
     match action {
         ExecuteAction::SignRequest(_) => "SignRequest",
         ExecuteAction::Dispatch(_) => "Dispatch",
@@ -2999,4 +3000,98 @@ fn execute_machine_cache_request_time_and_revalidation_follow_bound_runtime_cloc
         assert_eq!(pending.source, ResponseSource::CacheRevalidated);
         assert_eq!(pending.headers()["age"], "4");
     });
+}
+
+#[test]
+fn execute_machine_304_revalidation_uses_runtime_wall_clock_in_send_and_local_modes() {
+    use crate::mode::{ExecutionMode, LocalMode, SendMode};
+    use crate::runtime::RuntimeCompletion;
+    use crate::runtime::fake::{FakeLocalRuntime, FakeRuntime};
+
+    fn run<R: RuntimeCompletion, M: ExecutionMode>(mode: ExecuteMode) {
+        FakeRuntime::enter(|rt| {
+            // 2025-01-01T00:00:00Z
+            let base_wall = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_735_689_600);
+            rt.set_system_time(base_wall);
+
+            let cache = HttpCache::new();
+            cache.bind_clock::<R>();
+            let uri = "http://example.com/wall-reval";
+            let parsed_uri: Uri = uri.parse().unwrap();
+
+            let mut seed_headers = HeaderMap::new();
+            seed_headers.insert(CACHE_CONTROL, HeaderValue::from_static("max-age=10"));
+            seed_headers.insert(ETAG, HeaderValue::from_static("\"v1\""));
+            cache.store_with_request_time(
+                &Method::GET,
+                &parsed_uri,
+                StatusCode::OK,
+                &seed_headers,
+                &Bytes::from_static(b"cached-body"),
+                &HeaderMap::new(),
+                cache.now(),
+                rt.unix_time(),
+            );
+
+            // Expire entry monotonically (+10s -> wall is 00:00:10Z), then jump
+            // wall clock forward independently by +3600s -> 01:00:10Z.
+            rt.advance(Duration::from_secs(10));
+            rt.advance_system_time(Duration::from_secs(3600));
+
+            let mut core = empty_core();
+            core.wall_now = R::system_time;
+            core.cache = Some(cache);
+
+            let input = ExecuteInput::<M> {
+                method: Method::GET,
+                original_uri: parsed_uri.clone(),
+                headers: HeaderMap::new(),
+                body: None,
+                version: None,
+                timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                read_timeout: None,
+                no_decompression: false,
+                bypass_cache: false,
+                force_addr: None,
+                protocol_hint: ProtocolHint::Auto,
+                automatic_content_digest: false,
+                original_fragment: None,
+                finalized_request: None,
+                retry_peers: None,
+            };
+            let mut machine = ExecuteMachine::<_, M>::new(&core, input, mode);
+            let dispatched = match machine.step(ExecuteEvent::Start) {
+                ExecuteAction::Dispatch(dispatched) => dispatched,
+                other => panic!("expected Dispatch, got {}", action_name(&other)),
+            };
+            assert_eq!(dispatched.request.headers()["if-none-match"], "\"v1\"");
+
+            let reads_before = rt.wall_reads();
+            // 304 Date is 7s earlier than virtual wall clock (01:00:10Z - 01:00:03Z = 7s)
+            // while monotonic response_delay is 0s -> apparent_age = 7s.
+            let not_modified = http::Response::builder()
+                .status(StatusCode::NOT_MODIFIED)
+                .header("etag", "\"v1\"")
+                .header("date", "Wed, 01 Jan 2025 01:00:03 GMT")
+                .header("expires", "Wed, 01 Jan 2025 01:02:03 GMT")
+                .body(M::empty_body())
+                .unwrap();
+            let pending = match machine.step(ExecuteEvent::Dispatched(Ok(Response::from_boxed(
+                not_modified,
+                parsed_uri.clone(),
+            )))) {
+                ExecuteAction::Finish {
+                    result: Ok(pending),
+                    ..
+                } => pending,
+                other => panic!("expected Finish(Ok), got {}", action_name(&other)),
+            };
+            assert_eq!(rt.wall_reads() - reads_before, 1);
+            assert_eq!(pending.source, ResponseSource::CacheRevalidated);
+            assert_eq!(pending.headers()["age"], "7");
+        });
+    }
+
+    run::<FakeRuntime, SendMode>(ExecuteMode::Send);
+    run::<FakeLocalRuntime, LocalMode>(ExecuteMode::Local);
 }

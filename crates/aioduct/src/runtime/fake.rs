@@ -17,11 +17,12 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, Wake, Waker};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use parking_lot::Mutex;
 
 use super::{RuntimeCompletion, RuntimeLocal, RuntimePoll};
+use crate::core::time::UnixTime;
 use crate::error::AioductError;
 use crate::mode::{LocalMode, SendMode};
 
@@ -41,8 +42,95 @@ const MAX_BLOCK_ON_STEPS: usize = 256;
 
 // ── FakeClock & FakeSleep ────────────────────────────────────────────────────
 
+/// Deterministic initial wall-clock anchor (`2023-11-14T22:13:20Z`) used under
+/// Miri where ambient [`SystemTime::now`] is disallowed by isolation.
+#[cfg(miri)]
+const MIRI_INITIAL_WALL_SECS: u64 = 1_700_000_000;
+
+fn initial_wall_time() -> SystemTime {
+    #[cfg(not(miri))]
+    {
+        SystemTime::now()
+    }
+    #[cfg(miri)]
+    {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(MIRI_INITIAL_WALL_SECS)
+    }
+}
+
+/// Add `delta` to `base`, saturating at the host platform's maximum
+/// representable [`SystemTime`] without panicking.
+fn add_wall_time_saturating(base: SystemTime, delta: Duration) -> SystemTime {
+    if let Some(next) = base.checked_add(delta) {
+        return next;
+    }
+    let mut lo_secs = 0u64;
+    let mut hi_secs = delta.as_secs();
+    while lo_secs < hi_secs {
+        let mid = lo_secs + (hi_secs - lo_secs).div_ceil(2);
+        if base.checked_add(Duration::from_secs(mid)).is_some() {
+            lo_secs = mid;
+        } else {
+            hi_secs = mid - 1;
+        }
+    }
+    let mut lo_nanos = 0u32;
+    let mut hi_nanos = if lo_secs == delta.as_secs() {
+        delta.subsec_nanos()
+    } else {
+        999_999_999u32
+    };
+    while lo_nanos < hi_nanos {
+        let mid = lo_nanos + (hi_nanos - lo_nanos).div_ceil(2);
+        if base.checked_add(Duration::new(lo_secs, mid)).is_some() {
+            lo_nanos = mid;
+        } else {
+            hi_nanos = mid - 1;
+        }
+    }
+    base.checked_add(Duration::new(lo_secs, lo_nanos))
+        .unwrap_or(base)
+}
+
+/// Subtract `delta` from `base`, saturating at the host platform's minimum
+/// representable [`SystemTime`] without panicking.
+fn sub_wall_time_saturating(base: SystemTime, delta: Duration) -> SystemTime {
+    if let Some(prev) = base.checked_sub(delta) {
+        return prev;
+    }
+    let mut lo_secs = 0u64;
+    let mut hi_secs = delta.as_secs();
+    while lo_secs < hi_secs {
+        let mid = lo_secs + (hi_secs - lo_secs).div_ceil(2);
+        if base.checked_sub(Duration::from_secs(mid)).is_some() {
+            lo_secs = mid;
+        } else {
+            hi_secs = mid - 1;
+        }
+    }
+    let mut lo_nanos = 0u32;
+    let mut hi_nanos = if lo_secs == delta.as_secs() {
+        delta.subsec_nanos()
+    } else {
+        999_999_999u32
+    };
+    while lo_nanos < hi_nanos {
+        let mid = lo_nanos + (hi_nanos - lo_nanos).div_ceil(2);
+        if base.checked_sub(Duration::new(lo_secs, mid)).is_some() {
+            lo_nanos = mid;
+        } else {
+            hi_nanos = mid - 1;
+        }
+    }
+    base.checked_sub(Duration::new(lo_secs, lo_nanos))
+        .unwrap_or(base)
+}
+
 struct FakeClockState {
     elapsed: Duration,
+    wall_time: SystemTime,
+    mono_reads: u64,
+    wall_reads: u64,
     next_id: u64,
     timers: BTreeMap<(Instant, u64), Waker>,
     never_timers: usize,
@@ -113,13 +201,17 @@ pub(crate) struct FakeClock {
 }
 
 impl FakeClock {
-    /// Create a fresh virtual clock anchored at the current monotonic instant.
+    /// Create a fresh virtual clock anchored at the current monotonic instant
+    /// and a deterministic (under Miri) or current (native) UTC wall time.
     pub(crate) fn new() -> Self {
         Self {
             inner: Arc::new(FakeClockInner {
                 origin: Instant::now(),
                 state: Mutex::new(FakeClockState {
                     elapsed: Duration::ZERO,
+                    wall_time: initial_wall_time(),
+                    mono_reads: 0,
+                    wall_reads: 0,
                     next_id: 0,
                     timers: BTreeMap::new(),
                     never_timers: 0,
@@ -128,10 +220,70 @@ impl FakeClock {
         }
     }
 
-    /// Return the current virtual monotonic instant.
+    /// Return the current virtual monotonic instant without incrementing the
+    /// runtime monotonic read counter.
     pub(crate) fn now(&self) -> Instant {
         let state = self.inner.state.lock();
         current_instant(self.inner.origin, state.elapsed)
+    }
+
+    /// Sample the virtual monotonic clock on behalf of `RuntimeCompletion::now`
+    /// and increment `mono_reads`.
+    fn read_now(&self) -> Instant {
+        let mut state = self.inner.state.lock();
+        state.mono_reads = state.mono_reads.saturating_add(1);
+        current_instant(self.inner.origin, state.elapsed)
+    }
+
+    /// Return the current virtual UTC wall-clock time without incrementing the
+    /// runtime wall-clock read counter.
+    pub(crate) fn system_time(&self) -> SystemTime {
+        self.inner.state.lock().wall_time
+    }
+
+    /// Sample the virtual UTC wall clock on behalf of
+    /// `RuntimeCompletion::system_time` and increment `wall_reads`.
+    fn read_system_time(&self) -> SystemTime {
+        let mut state = self.inner.state.lock();
+        state.wall_reads = state.wall_reads.saturating_add(1);
+        state.wall_time
+    }
+
+    /// Return the current virtual UTC wall-clock time as a [`UnixTime`].
+    pub(crate) fn unix_time(&self) -> UnixTime {
+        UnixTime::from_system_time_saturating(self.system_time())
+    }
+
+    /// Set the virtual UTC wall-clock time directly without altering monotonic
+    /// time or waking monotonic timers.
+    pub(crate) fn set_system_time(&self, time: SystemTime) {
+        self.inner.state.lock().wall_time = time;
+    }
+
+    /// Jump the virtual UTC wall-clock time forward by `delta` without altering
+    /// monotonic time or waking monotonic timers.
+    pub(crate) fn advance_system_time(&self, delta: Duration) -> SystemTime {
+        let mut state = self.inner.state.lock();
+        state.wall_time = add_wall_time_saturating(state.wall_time, delta);
+        state.wall_time
+    }
+
+    /// Jump the virtual UTC wall-clock time backward by `delta` without
+    /// altering monotonic time or waking monotonic timers.
+    pub(crate) fn rewind_system_time(&self, delta: Duration) -> SystemTime {
+        let mut state = self.inner.state.lock();
+        state.wall_time = sub_wall_time_saturating(state.wall_time, delta);
+        state.wall_time
+    }
+
+    /// Return how many times `RuntimeCompletion::now` sampled this clock.
+    pub(crate) fn mono_reads(&self) -> u64 {
+        self.inner.state.lock().mono_reads
+    }
+
+    /// Return how many times `RuntimeCompletion::system_time` sampled this clock.
+    pub(crate) fn wall_reads(&self) -> u64 {
+        self.inner.state.lock().wall_reads
     }
 
     /// Return total virtual time elapsed since this clock was created.
@@ -146,8 +298,8 @@ impl FakeClock {
         u64::try_from(self.inner.state.lock().elapsed.as_nanos()).unwrap_or(u64::MAX)
     }
 
-    /// Advance virtual time by `duration` and wake all timers whose deadline is
-    /// now `<= self.now()`.
+    /// Advance virtual monotonic and wall-clock time in lockstep by `duration`
+    /// and wake all timers whose deadline is now `<= self.now()`.
     ///
     /// Releases the internal lock before calling [`Waker::wake`] so re-entrant
     /// wakers can inspect or schedule timers without deadlocking.
@@ -155,7 +307,10 @@ impl FakeClock {
         let mut wakers = Vec::new();
         let now = {
             let mut state = self.inner.state.lock();
+            let prev_elapsed = state.elapsed;
             let now = advance_elapsed(self.inner.origin, &mut state.elapsed, duration);
+            let actual_delta = state.elapsed.saturating_sub(prev_elapsed);
+            state.wall_time = add_wall_time_saturating(state.wall_time, actual_delta);
             drain_expired_timers(&mut state, now, &mut wakers);
             now
         };
@@ -165,8 +320,9 @@ impl FakeClock {
         now
     }
 
-    /// Advance virtual time to at least `target`, waking all timers with
-    /// `deadline <= new_now`, and return the duration actually advanced.
+    /// Advance virtual monotonic and wall-clock time in lockstep to at least
+    /// `target`, waking all timers with `deadline <= new_now`, and return the
+    /// duration actually advanced.
     ///
     /// Returns [`Duration::ZERO`] without modifying state if `target <= now()`.
     pub(crate) fn advance_to(&self, target: Instant) -> Duration {
@@ -178,9 +334,12 @@ impl FakeClock {
             if delta.is_zero() {
                 return Duration::ZERO;
             }
+            let prev_elapsed = state.elapsed;
             let now = advance_elapsed(self.inner.origin, &mut state.elapsed, delta);
+            let actual_delta = state.elapsed.saturating_sub(prev_elapsed);
+            state.wall_time = add_wall_time_saturating(state.wall_time, actual_delta);
             drain_expired_timers(&mut state, now, &mut wakers);
-            delta
+            actual_delta
         };
         for waker in wakers {
             waker.wake();
@@ -490,6 +649,45 @@ impl FakeHandle {
         self.ctx.clock.now()
     }
 
+    /// Return the current virtual UTC wall-clock time.
+    pub(crate) fn system_time(&self) -> SystemTime {
+        self.ctx.clock.system_time()
+    }
+
+    /// Return the current virtual UTC wall-clock time as a [`UnixTime`].
+    pub(crate) fn unix_time(&self) -> UnixTime {
+        self.ctx.clock.unix_time()
+    }
+
+    /// Set the virtual UTC wall-clock time directly without altering monotonic
+    /// time or waking monotonic timers.
+    pub(crate) fn set_system_time(&self, time: SystemTime) {
+        self.ctx.clock.set_system_time(time);
+    }
+
+    /// Jump the virtual UTC wall-clock time forward by `delta` without altering
+    /// monotonic time or waking monotonic timers.
+    pub(crate) fn advance_system_time(&self, delta: Duration) -> SystemTime {
+        self.ctx.clock.advance_system_time(delta)
+    }
+
+    /// Jump the virtual UTC wall-clock time backward by `delta` without
+    /// altering monotonic time or waking monotonic timers.
+    pub(crate) fn rewind_system_time(&self, delta: Duration) -> SystemTime {
+        self.ctx.clock.rewind_system_time(delta)
+    }
+
+    /// Return how many times `RuntimeCompletion::now` sampled this context.
+    pub(crate) fn mono_reads(&self) -> u64 {
+        self.ctx.clock.mono_reads()
+    }
+
+    /// Return how many times `RuntimeCompletion::system_time` sampled this
+    /// context.
+    pub(crate) fn wall_reads(&self) -> u64 {
+        self.ctx.clock.wall_reads()
+    }
+
     /// Return total virtual time elapsed since this context was entered.
     pub(crate) fn elapsed(&self) -> Duration {
         self.ctx.clock.elapsed()
@@ -721,7 +919,13 @@ impl RuntimeCompletion for FakeRuntime {
     type Sleep = FakeSleep;
 
     fn now() -> Instant {
-        current_context("FakeRuntime::now").clock.now()
+        current_context("FakeRuntime::now").clock.read_now()
+    }
+
+    fn system_time() -> SystemTime {
+        current_context("FakeRuntime::system_time")
+            .clock
+            .read_system_time()
     }
 
     fn sleep(duration: Duration) -> Self::Sleep {
@@ -763,7 +967,13 @@ impl RuntimeCompletion for FakeLocalRuntime {
     type Sleep = FakeSleep;
 
     fn now() -> Instant {
-        current_context("FakeLocalRuntime::now").clock.now()
+        current_context("FakeLocalRuntime::now").clock.read_now()
+    }
+
+    fn system_time() -> SystemTime {
+        current_context("FakeLocalRuntime::system_time")
+            .clock
+            .read_system_time()
     }
 
     fn sleep(duration: Duration) -> Self::Sleep {
@@ -1148,6 +1358,90 @@ mod tests {
                     .is_none_or(|next| next == max_now)
             );
             assert!(max_now.checked_add(Duration::from_micros(1)).is_none());
+        });
+    }
+
+    #[test]
+    fn dual_clock_advances_in_lockstep_supports_independent_wall_jumps_and_tracks_reads() {
+        use std::time::SystemTime;
+
+        FakeRuntime::enter(|rt| {
+            assert_eq!(rt.mono_reads(), 0);
+            assert_eq!(rt.wall_reads(), 0);
+
+            let anchor = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+            rt.set_system_time(anchor);
+            assert_eq!(rt.system_time(), anchor);
+            assert_eq!(rt.unix_time().seconds(), 1_700_000_000);
+            // Inspecting via `FakeHandle` does not inflate runtime read counters.
+            assert_eq!(rt.mono_reads(), 0);
+            assert_eq!(rt.wall_reads(), 0);
+
+            assert_eq!(FakeRuntime::system_time(), anchor);
+            assert_eq!(FakeLocalRuntime::system_time(), anchor);
+            assert_eq!(rt.wall_reads(), 2);
+
+            let t0 = FakeRuntime::now();
+            assert_eq!(FakeLocalRuntime::now(), t0);
+            assert_eq!(rt.mono_reads(), 2);
+
+            // Advancing monotonic time advances wall time in lockstep.
+            rt.advance(Duration::from_secs(30));
+            assert_eq!(rt.elapsed(), Duration::from_secs(30));
+            assert_eq!(FakeRuntime::system_time(), anchor + Duration::from_secs(30));
+            assert_eq!(rt.wall_reads(), 3);
+
+            // `advance_to` also advances wall time in lockstep.
+            let jumped = rt.advance_to(t0 + Duration::from_secs(90));
+            assert_eq!(jumped, Duration::from_secs(60));
+            assert_eq!(rt.system_time(), anchor + Duration::from_secs(90));
+
+            // Independent wall-clock jump forward and backward leaves monotonic
+            // time and registered monotonic timers untouched.
+            let mut timer = pin!(FakeRuntime::sleep(Duration::from_secs(10)));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(timer.as_mut().poll(&mut cx).is_pending());
+
+            let forward = rt.advance_system_time(Duration::from_secs(3600));
+            assert_eq!(forward, anchor + Duration::from_secs(3690));
+            assert_eq!(rt.elapsed(), Duration::from_secs(90));
+            assert!(timer.as_mut().poll(&mut cx).is_pending());
+
+            let rewound = rt.rewind_system_time(Duration::from_secs(3650));
+            assert_eq!(rewound, anchor + Duration::from_secs(40));
+            assert_eq!(rt.elapsed(), Duration::from_secs(90));
+            assert!(timer.as_mut().poll(&mut cx).is_pending());
+
+            // Saturating extreme wall-clock jumps exercise both `add_wall_time_saturating`
+            // and `sub_wall_time_saturating` binary-search paths without panicking or
+            // perturbing monotonic elapsed time.
+            rt.set_system_time(anchor);
+            let min_wall = rt.rewind_system_time(Duration::MAX);
+            assert!(min_wall < anchor);
+            assert!(min_wall.checked_sub(Duration::from_secs(1)).is_none());
+            assert_eq!(rt.rewind_system_time(Duration::from_nanos(1)), min_wall);
+            assert_eq!(rt.rewind_system_time(Duration::from_micros(1)), min_wall);
+            assert_eq!(rt.elapsed(), Duration::from_secs(90));
+            // Sub-second underflow saturation near platform min wall time.
+            let near_min = min_wall
+                .checked_add(Duration::from_millis(500))
+                .expect("500ms above min wall time");
+            rt.set_system_time(near_min);
+            assert_eq!(rt.rewind_system_time(Duration::from_millis(700)), min_wall);
+
+            rt.set_system_time(anchor);
+            let max_wall = rt.advance_system_time(Duration::MAX);
+            assert!(max_wall > anchor);
+            assert!(max_wall.checked_add(Duration::from_secs(1)).is_none());
+            assert_eq!(rt.advance_system_time(Duration::from_nanos(1)), max_wall);
+            assert_eq!(rt.advance_system_time(Duration::from_micros(1)), max_wall);
+            assert_eq!(rt.elapsed(), Duration::from_secs(90));
+            // Sub-second overflow saturation near platform max wall time.
+            let near_max = max_wall
+                .checked_sub(Duration::from_millis(500))
+                .expect("500ms below max wall time");
+            rt.set_system_time(near_max);
+            assert_eq!(rt.advance_system_time(Duration::from_millis(700)), max_wall);
         });
     }
 

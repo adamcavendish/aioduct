@@ -15,6 +15,7 @@ use http::{HeaderMap, HeaderValue, StatusCode, Uri};
 use http_body::{Body, Frame};
 
 use crate::content_range::is_multipart_byteranges;
+use crate::core::time::UnixTime;
 use crate::decompress::{AcceptEncoding, parse_content_encodings};
 use crate::error::{AioductError, ChunkDownloadError, IoError};
 use crate::http_date::fuzz_harness::{assemble_http_date, format_imf_fixdate};
@@ -48,6 +49,8 @@ const MAX_FUZZ_SINK_BYTES: u64 = 64 * 1024;
 const STRONG_ETAG_V1: &str = "\"fuzz-v1\"";
 const STRONG_LM_DATE: &str = "Wed, 21 Oct 2015 07:28:00 GMT";
 const STRONG_DATE_HEADER: &str = "Wed, 21 Oct 2015 07:29:05 GMT";
+const FUZZ_WALL_SECS: u64 = 1_796_947_200;
+const FUZZ_WALL_TIME: UnixTime = UnixTime::from_secs(FUZZ_WALL_SECS as i64);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FuzzProbe {
@@ -204,6 +207,10 @@ impl RuntimeCompletion for FuzzSendRuntime {
 
     fn now() -> Instant {
         Instant::now()
+    }
+
+    fn system_time() -> std::time::SystemTime {
+        std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(FUZZ_WALL_SECS)
     }
 
     fn sleep(_duration: Duration) -> Self::Sleep {
@@ -546,16 +553,19 @@ pub fn check_validator_invariants(
     lm_unix_secs: u64,
     date_delta_secs: i16,
 ) {
-    let strong = extract_validator(probe_headers, Validator::Strong);
-    let strong_etag = extract_validator(probe_headers, Validator::StrongEtag);
-    let unvalidated = extract_validator(probe_headers, Validator::None);
+    let strong = extract_validator(probe_headers, Validator::Strong, FUZZ_WALL_TIME);
+    let strong_etag = extract_validator(probe_headers, Validator::StrongEtag, FUZZ_WALL_TIME);
+    let unvalidated = extract_validator(probe_headers, Validator::None, FUZZ_WALL_TIME);
 
     // Validator::None always yields Unvalidated, sends no If-Range, and accepts any part headers.
     assert_eq!(unvalidated, Some(SelectedValidator::Unvalidated));
     if let Some(ref val) = unvalidated {
         assert!(!val.sends_if_range());
         assert!(val.if_range_header().is_none());
-        assert!(val.validate_part_headers(part_headers).is_ok());
+        assert!(
+            val.validate_part_headers(part_headers, FUZZ_WALL_TIME)
+                .is_ok()
+        );
     }
 
     // Validator::StrongEtag never returns StrongLastModified or Unvalidated.
@@ -596,13 +606,13 @@ pub fn check_validator_invariants(
             assert!(
                 strong
                     .as_ref()
-                    .is_some_and(|v| v.validate_part_headers(&exact).is_ok())
+                    .is_some_and(|v| v.validate_part_headers(&exact, FUZZ_WALL_TIME).is_ok())
             );
 
             // Missing ETag must fail with ValidatorMismatch.
             let empty_res = strong
                 .as_ref()
-                .map(|v| v.validate_part_headers(&HeaderMap::new()));
+                .map(|v| v.validate_part_headers(&HeaderMap::new(), FUZZ_WALL_TIME));
             assert!(matches!(empty_res, Some(Err(ref e)) if e.is_validator_mismatch()));
 
             // Weak version of the same opaque-tag must fail with ValidatorMismatch.
@@ -612,7 +622,9 @@ pub fn check_validator_invariants(
             if let Ok(weak_hv) = HeaderValue::from_bytes(&weak_bytes) {
                 let mut weak_map = HeaderMap::new();
                 weak_map.insert(ETAG, weak_hv);
-                let weak_res = strong.as_ref().map(|v| v.validate_part_headers(&weak_map));
+                let weak_res = strong
+                    .as_ref()
+                    .map(|v| v.validate_part_headers(&weak_map, FUZZ_WALL_TIME));
                 assert!(matches!(weak_res, Some(Err(ref e)) if e.is_validator_mismatch()));
             }
 
@@ -620,7 +632,9 @@ pub fn check_validator_invariants(
             let mut dup = HeaderMap::new();
             dup.append(ETAG, val.clone());
             dup.append(ETAG, val.clone());
-            let dup_res = strong.as_ref().map(|v| v.validate_part_headers(&dup));
+            let dup_res = strong
+                .as_ref()
+                .map(|v| v.validate_part_headers(&dup, FUZZ_WALL_TIME));
             assert!(matches!(dup_res, Some(Err(ref e)) if e.is_validator_mismatch()));
         }
         Some(SelectedValidator::StrongLastModified(val)) => {
@@ -642,11 +656,10 @@ pub fn check_validator_invariants(
             );
 
             // Omitted Last-Modified on 206 is allowed (RFC 9110 §15.3.7).
-            assert!(
-                strong
-                    .as_ref()
-                    .is_some_and(|v| v.validate_part_headers(&HeaderMap::new()).is_ok())
-            );
+            assert!(strong.as_ref().is_some_and(|v| {
+                v.validate_part_headers(&HeaderMap::new(), FUZZ_WALL_TIME)
+                    .is_ok()
+            }));
 
             // Matching Last-Modified is allowed.
             let mut same = HeaderMap::new();
@@ -654,21 +667,25 @@ pub fn check_validator_invariants(
             assert!(
                 strong
                     .as_ref()
-                    .is_some_and(|v| v.validate_part_headers(&same).is_ok())
+                    .is_some_and(|v| v.validate_part_headers(&same, FUZZ_WALL_TIME).is_ok())
             );
 
             // Unexpected ETag (strong, weak, or malformed) must fail.
             for bad_etag in ["\"v1\"", "W/\"v1\"", "not-an-etag"] {
                 let mut with_etag = same.clone();
                 with_etag.insert(ETAG, HeaderValue::from_static(bad_etag));
-                let res = strong.as_ref().map(|v| v.validate_part_headers(&with_etag));
+                let res = strong
+                    .as_ref()
+                    .map(|v| v.validate_part_headers(&with_etag, FUZZ_WALL_TIME));
                 assert!(matches!(res, Some(Err(ref e)) if e.is_validator_mismatch()));
             }
 
             // Duplicate Last-Modified must fail.
             let mut dup = same;
             dup.append(LAST_MODIFIED, val.clone());
-            let dup_res = strong.as_ref().map(|v| v.validate_part_headers(&dup));
+            let dup_res = strong
+                .as_ref()
+                .map(|v| v.validate_part_headers(&dup, FUZZ_WALL_TIME));
             assert!(matches!(dup_res, Some(Err(ref e)) if e.is_validator_mismatch()));
         }
         Some(SelectedValidator::Unvalidated) => {
@@ -684,7 +701,7 @@ pub fn check_validator_invariants(
 
     // Exercise validate_part_headers on fuzzed part_headers and verify postconditions.
     if let Some(ref sel) = strong {
-        let res = sel.validate_part_headers(part_headers);
+        let res = sel.validate_part_headers(part_headers, FUZZ_WALL_TIME);
         if res.is_ok() {
             match sel {
                 SelectedValidator::StrongEtag(exp) => {
@@ -705,13 +722,19 @@ pub fn check_validator_invariants(
 
     // Also exercise fixed StrongEtag and StrongLastModified validators against fuzzed part_headers.
     let fixed_etag = SelectedValidator::StrongEtag(HeaderValue::from_static(STRONG_ETAG_V1));
-    if fixed_etag.validate_part_headers(part_headers).is_ok() {
+    if fixed_etag
+        .validate_part_headers(part_headers, FUZZ_WALL_TIME)
+        .is_ok()
+    {
         let etags: Vec<_> = part_headers.get_all(ETAG).iter().collect();
         assert_eq!(etags.len(), 1);
         assert_eq!(trim_ows(etags[0].as_bytes()), STRONG_ETAG_V1.as_bytes());
     }
     let fixed_lm = SelectedValidator::StrongLastModified(HeaderValue::from_static(STRONG_LM_DATE));
-    if fixed_lm.validate_part_headers(part_headers).is_ok() {
+    if fixed_lm
+        .validate_part_headers(part_headers, FUZZ_WALL_TIME)
+        .is_ok()
+    {
         assert_eq!(part_headers.get_all(ETAG).iter().count(), 0);
         assert!(part_headers.get_all(LAST_MODIFIED).iter().count() <= 1);
     }
@@ -730,8 +753,8 @@ pub fn check_validator_invariants(
         h.insert(LAST_MODIFIED, lm_hv.clone());
         h.insert(DATE, date_hv);
 
-        assert!(extract_validator(&h, Validator::StrongEtag).is_none());
-        let got = extract_validator(&h, Validator::Strong);
+        assert!(extract_validator(&h, Validator::StrongEtag, FUZZ_WALL_TIME).is_none());
+        let got = extract_validator(&h, Validator::Strong, FUZZ_WALL_TIME);
         if delta >= 60 {
             assert_eq!(got, Some(SelectedValidator::StrongLastModified(lm_hv)));
         } else {
@@ -740,7 +763,10 @@ pub fn check_validator_invariants(
 
         // Weak ETag alongside qualifying Date/Last-Modified must still block fallback.
         h.insert(ETAG, HeaderValue::from_static("W/\"weak\""));
-        assert_eq!(extract_validator(&h, Validator::Strong), None);
+        assert_eq!(
+            extract_validator(&h, Validator::Strong, FUZZ_WALL_TIME),
+            None
+        );
     }
 }
 
@@ -888,7 +914,7 @@ pub fn check_planning_and_header_invariants(
     // 2e. classify_head_probe and finish_head_probe invariants.
     let status = StatusCode::from_u16(head_status).unwrap_or(StatusCode::OK);
     let policy: Validator = validator_policy.into();
-    let classified = classify_head_probe(status, head_headers, policy, max_bytes);
+    let classified = classify_head_probe(status, head_headers, policy, max_bytes, FUZZ_WALL_TIME);
 
     match &classified {
         Ok(HeadProbe::Ranged {
@@ -904,7 +930,7 @@ pub fn check_planning_and_header_invariants(
             assert!(max_bytes.is_none_or(|limit| *total_size <= limit));
             assert!(accept_ranges_supports_bytes(head_headers));
             assert_eq!(
-                extract_validator(head_headers, policy).as_ref(),
+                extract_validator(head_headers, policy, FUZZ_WALL_TIME).as_ref(),
                 Some(validator)
             );
         }
@@ -931,7 +957,12 @@ pub fn check_planning_and_header_invariants(
         head_headers.clone(),
         FuzzBody::from_slice(head_trailing_body, 2, false),
     ) {
-        let finished = block_on_cooperative(finish_head_probe(head_resp, policy, max_bytes));
+        let finished = block_on_cooperative(finish_head_probe(
+            head_resp,
+            policy,
+            max_bytes,
+            FUZZ_WALL_TIME,
+        ));
         assert!(finished.is_some());
         if let Some(fin_res) = finished {
             match (&classified, &fin_res) {
@@ -967,13 +998,16 @@ pub fn check_planning_and_header_invariants(
     let safe_start = range_start % safe_total;
     let safe_end = (safe_start + (range_end % (safe_total - safe_start))).min(safe_total - 1);
     if let Ok(expected) = ExpectedChunkRange::new(safe_start, safe_end, safe_total) {
-        let sel = extract_validator(head_headers, policy).unwrap_or_else(|| {
+        let sel = extract_validator(head_headers, policy, FUZZ_WALL_TIME).unwrap_or_else(|| {
             SelectedValidator::StrongEtag(HeaderValue::from_static(STRONG_ETAG_V1))
         });
-        if let Ok(validated) = validate_part_headers(part_headers, expected, &sel) {
+        if let Ok(validated) = validate_part_headers(part_headers, expected, &sel, FUZZ_WALL_TIME) {
             assert!(!is_multipart_byteranges(part_headers));
             assert_eq!(part_headers.get_all(CONTENT_RANGE).iter().count(), 1);
-            assert!(sel.validate_part_headers(part_headers).is_ok());
+            assert!(
+                sel.validate_part_headers(part_headers, FUZZ_WALL_TIME)
+                    .is_ok()
+            );
             assert!(expected.start() <= validated.last && validated.last <= expected.end());
             assert_eq!(validated.len, (validated.last - expected.start()) + 1);
             if let Ok(Some(cl)) = parse_content_length(part_headers, "chunk") {
@@ -1381,6 +1415,10 @@ impl DownloadTransport for OracleTransport {
         }
     }
 
+    fn wall_now(&self) -> UnixTime {
+        FUZZ_WALL_TIME
+    }
+
     fn accept_encoding(&self) -> AcceptEncoding {
         self.accept_encoding.clone()
     }
@@ -1687,7 +1725,7 @@ impl ScriptedTransport {
                 guard.saw_416_empty = true;
             } else if status == StatusCode::PARTIAL_CONTENT {
                 guard.part_206_count += 1;
-                if extract_validator(&spec.headers, Validator::Strong).is_some() {
+                if extract_validator(&spec.headers, Validator::Strong, FUZZ_WALL_TIME).is_some() {
                     guard.all_206_lacked_strong_validator = false;
                 }
             }
@@ -1789,6 +1827,10 @@ impl DownloadTransport for ScriptedTransport {
 
     fn sleep(&self, _duration: Duration) -> Self::Sleep {
         YieldOnceSleep { pending_left: 0 }
+    }
+
+    fn wall_now(&self) -> UnixTime {
+        FUZZ_WALL_TIME
     }
 
     fn accept_encoding(&self) -> AcceptEncoding {
