@@ -41,6 +41,12 @@ impl SendWindow {
         }
     }
 
+    #[cfg(feature = "__fuzz")]
+    #[inline]
+    pub(crate) const fn available_raw(&self) -> i64 {
+        self.available
+    }
+
     /// Consume `bytes` that have been framed into an outgoing `DATA` frame.
     #[inline]
     pub(crate) fn consume(&mut self, bytes: u32) {
@@ -121,6 +127,18 @@ impl RecvWindow {
     #[inline]
     pub(crate) const fn target(&self) -> u32 {
         self.target
+    }
+
+    #[cfg(feature = "__fuzz")]
+    #[inline]
+    pub(crate) const fn remaining(&self) -> u32 {
+        self.remaining
+    }
+
+    #[cfg(feature = "__fuzz")]
+    #[inline]
+    pub(crate) const fn unreleased(&self) -> u32 {
+        self.unreleased
     }
 
     /// Record `flow_controlled_len` octets received on the wire (including any

@@ -439,3 +439,10 @@ path = "fuzz_targets/fuzz_client_flow_and_auto_tune.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_h2_proto_hpack"
+path = "fuzz_targets/fuzz_h2_proto_hpack.rs"
+test = false
+doc = false
+bench = false

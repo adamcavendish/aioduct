@@ -432,6 +432,17 @@ scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
   `Content-Length` / `Transfer-Encoding` hygiene, owned protocol metadata
   preservation, and unknown extension exclusion) with zero TLS, OS sockets, or
   wall-clock sleeps.
+- `fuzz_h2_proto_hpack`: fuzzes the in-house Sans-IO HTTP/2 protocol engine
+  (`aioduct::h2_proto::{hpack/*, frame, settings, headers, flow_control,
+  client}`) with deterministic virtual clocks and zero OS sockets, sleeps, or
+  TLS across three tracks: HPACK raw decoding, Huffman EOS/padding rejection,
+  integer prefix overflow, dynamic-table resize/eviction, and encoder/decoder
+  round-trip parity (RFC 7541); raw wire frame parsing across arbitrary chunk
+  boundaries, frame round-trips, `SETTINGS` validation/atomicity, `CONTINUATION`
+  interleaving, and pseudo-header/trailer validation (RFC 9113, RFC 8441); and
+  flow-control/BDP bounds (`<= 2^31 - 1`), DoS limits, `GOAWAY`
+  `last_stream_id` replayability invariants, and clean teardown on
+  `ClientConnection`.
 
 ## Common commands
 

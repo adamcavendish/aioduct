@@ -382,14 +382,85 @@ impl ClientConnection {
         self.peer.connect_protocol
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "__fuzz"))]
     pub(crate) fn active_stream_count(&self) -> usize {
         self.streams.len()
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "__fuzz"))]
     pub(crate) fn set_next_stream_id_for_test(&mut self, next_stream_id: u32) {
         self.next_stream_id = next_stream_id;
+    }
+
+    #[cfg(feature = "__fuzz")]
+    pub(crate) fn conn_send_window_raw(&self) -> i64 {
+        self.conn_send_window.available_raw()
+    }
+
+    #[cfg(feature = "__fuzz")]
+    pub(crate) fn conn_recv_window_remaining(&self) -> u32 {
+        self.conn_recv_window.remaining()
+    }
+
+    #[cfg(feature = "__fuzz")]
+    pub(crate) fn stream_send_window_raw(&self, stream_id: u32) -> Option<i64> {
+        self.streams
+            .get(&stream_id)
+            .map(|s| s.send_window.available_raw())
+    }
+
+    #[cfg(feature = "__fuzz")]
+    pub(crate) fn stream_recv_window_remaining(&self, stream_id: u32) -> Option<u32> {
+        self.streams
+            .get(&stream_id)
+            .map(|s| s.recv_window.remaining())
+    }
+
+    #[cfg(feature = "__fuzz")]
+    pub(crate) fn active_stream_ids(&self) -> Vec<u32> {
+        self.streams.keys().copied().collect()
+    }
+
+    #[cfg(feature = "__fuzz")]
+    pub(crate) fn remote_goaway_last_stream_id(&self) -> Option<u32> {
+        self.remote_goaway.as_ref().map(|g| g.last_stream_id)
+    }
+
+    #[cfg(feature = "__fuzz")]
+    pub(crate) fn pending_continuation_count(&self) -> usize {
+        self.pending_headers
+            .as_ref()
+            .map_or(0, |p| p.continuation_count)
+    }
+
+    #[cfg(feature = "__fuzz")]
+    pub(crate) fn pending_control_responses(&self) -> usize {
+        self.pending_control_responses
+    }
+
+    #[cfg(feature = "__fuzz")]
+    pub(crate) fn consecutive_empty_data(&self) -> usize {
+        self.consecutive_empty_data
+    }
+
+    #[cfg(feature = "__fuzz")]
+    pub(crate) fn consecutive_ignored_frames(&self) -> usize {
+        self.consecutive_ignored_frames
+    }
+
+    #[cfg(feature = "__fuzz")]
+    pub(crate) fn recently_reset_len(&self) -> usize {
+        self.recently_reset.len()
+    }
+
+    #[cfg(feature = "__fuzz")]
+    pub(crate) fn peer_max_frame_size(&self) -> u32 {
+        self.peer.max_frame_size
+    }
+
+    #[cfg(feature = "__fuzz")]
+    pub(crate) fn next_stream_id(&self) -> u32 {
+        self.next_stream_id
     }
 
     pub(crate) fn is_terminated(&self) -> bool {

@@ -215,6 +215,16 @@ pub mod h2_peer_settings {
     };
 }
 
+pub mod h2_proto_hpack {
+    pub use crate::h2_proto::fuzz_harness::{
+        FuzzClientConfig, FuzzClientOp, FuzzDynTableOp, FuzzFlowControlOp, FuzzFrameEncodeOp,
+        FuzzH2Method, FuzzHeaderField, FuzzHpackField, FuzzHpackIndexing, FuzzHpackOp,
+        FuzzRequestHeaderSpec, check_flow_control_invariants, check_frame_roundtrips,
+        check_frames_raw, check_headers_invariants, check_hpack_raw, check_hpack_roundtrip,
+        check_hpack_static_and_dynamic_table, check_settings_invariants, run_h2_client_sequence,
+    };
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub mod h2c_probe {
     pub use crate::h2c_probe::fuzz_harness::{FuzzH2cOp, run_h2c_probe_sequence};
