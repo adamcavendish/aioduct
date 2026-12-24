@@ -351,6 +351,10 @@ impl RuntimeCompletion for FuzzSendRuntime {
         fuzz_now()
     }
 
+    fn system_time() -> std::time::SystemTime {
+        std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000)
+    }
+
     fn sleep(duration: Duration) -> Self::Sleep {
         fuzz_sleep(duration)
     }
@@ -385,6 +389,10 @@ impl RuntimeCompletion for FuzzLocalRuntime {
 
     fn now() -> Instant {
         fuzz_now()
+    }
+
+    fn system_time() -> std::time::SystemTime {
+        std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000)
     }
 
     fn sleep(duration: Duration) -> Self::Sleep {
@@ -598,6 +606,7 @@ impl Body for GatedUploadBody {
 fn empty_core<B: 'static>(no_reuse: bool) -> HttpEngineCore<B> {
     HttpEngineCore {
         pool: ConnectionPool::new_with_clock(fuzz_now).without_reaper(),
+        wall_now: FuzzSendRuntime::system_time,
         base_url: None,
         address_family: AddressFamily::default(),
         redirect_policy: RedirectPolicy::default(),

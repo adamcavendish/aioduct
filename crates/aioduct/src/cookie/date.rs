@@ -1,9 +1,8 @@
-use std::time::{Duration, SystemTime};
-
+use crate::core::time::UnixTime;
 use crate::http_date::assemble_http_date;
 
 /// Parse a cookie date per RFC 6265 §5.1.1.
-pub(super) fn parse_cookie_date(s: &str) -> Option<SystemTime> {
+pub(super) fn parse_cookie_date(s: &str) -> Option<UnixTime> {
     let mut time: Option<(u8, u8, u8)> = None;
     let mut day: Option<u8> = None;
     let mut month: Option<u8> = None;
@@ -184,7 +183,7 @@ pub(super) fn compute_unix_time(
     hour: u64,
     min: u64,
     sec: u64,
-) -> Option<SystemTime> {
+) -> Option<UnixTime> {
     // Cookie dates use the RFC 6265 two-digit year rules and exclude leap seconds.
     if year < 1601 || sec > 59 {
         return None;
@@ -197,6 +196,5 @@ pub(super) fn compute_unix_time(
         min.try_into().ok()?,
         sec.try_into().ok()?,
     )?;
-    let clamped_secs = u64::try_from(date.unix_secs.max(0)).ok()?;
-    SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(clamped_secs))
+    Some(UnixTime::from_secs(date.unix_secs.max(0)))
 }

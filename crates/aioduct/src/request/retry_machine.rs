@@ -1,5 +1,5 @@
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use http::{Method, StatusCode};
 
@@ -8,12 +8,13 @@ use crate::client::{
     AttemptTimeouts, BodyReplayability, FinalizedRequestState, PendingResponse, ReplayReason,
     RequestReplayPolicy,
 };
+use crate::core::time::UnixTime;
 use crate::error::AioductError;
 use crate::mode::ExecutionMode;
 use crate::pool::{ProtocolHint, RejectedAlias};
 use crate::retry::{
     RetryConfig, RetryDecision, is_idempotent, is_retryable_error, is_retryable_status,
-    parse_retry_after,
+    parse_retry_after_at,
 };
 
 /// Request settings after applying client defaults and per-request overrides.
@@ -86,6 +87,7 @@ pub(super) enum RetryStepOutcome<M: ExecutionMode> {
 /// [`LocalMode`](crate::LocalMode).
 pub(super) struct RetryMachine<M: ExecutionMode> {
     now: fn() -> Instant,
+    wall_now: fn() -> SystemTime,
     config: RetryConfig,
     connect_timeout: Option<Duration>,
     timeout: Option<Duration>,
@@ -109,8 +111,9 @@ impl<M: ExecutionMode> RetryMachine<M> {
         timeout: Option<Duration>,
         first_attempt: u32,
     ) -> Self {
-        Self::with_clock(
+        Self::with_clocks(
             Instant::now,
+            SystemTime::now,
             method,
             body,
             config,
@@ -120,8 +123,10 @@ impl<M: ExecutionMode> RetryMachine<M> {
         )
     }
 
-    pub(super) fn with_clock(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn with_clocks(
         now: fn() -> Instant,
+        wall_now: fn() -> SystemTime,
         method: &Method,
         body: Option<RequestBody<M>>,
         config: RetryConfig,
@@ -145,6 +150,7 @@ impl<M: ExecutionMode> RetryMachine<M> {
         );
         Self {
             now,
+            wall_now,
             config,
             connect_timeout,
             timeout,
@@ -300,7 +306,8 @@ impl<M: ExecutionMode> RetryMachine<M> {
             None
         };
         if let Some(next_attempt) = next_attempt {
-            self.retry_after_delay = parse_retry_after(resp.headers());
+            let now = UnixTime::from_system_time_saturating((self.wall_now)());
+            self.retry_after_delay = parse_retry_after_at(resp.headers(), now);
             self.attempt = next_attempt;
             return RetryStepOutcome::RetryResponse {
                 response: resp,
@@ -388,6 +395,9 @@ pub(crate) mod fuzz_harness {
 
     thread_local! {
         static FUZZ_CLOCK: Cell<Option<Instant>> = const { Cell::new(None) };
+        static FUZZ_WALL_CLOCK: Cell<std::time::SystemTime> = const {
+            Cell::new(std::time::SystemTime::UNIX_EPOCH)
+        };
     }
 
     fn fuzz_now() -> Instant {
@@ -398,8 +408,15 @@ pub(crate) mod fuzz_harness {
         })
     }
 
+    fn fuzz_wall_now() -> std::time::SystemTime {
+        FUZZ_WALL_CLOCK.with(Cell::get)
+    }
+
     fn reset_clock() {
         FUZZ_CLOCK.with(|cell| cell.set(Some(Instant::now())));
+        FUZZ_WALL_CLOCK.with(|cell| {
+            cell.set(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000));
+        });
     }
 
     fn advance_clock(delta: Duration) {
@@ -407,6 +424,11 @@ pub(crate) mod fuzz_harness {
             let base = cell.get().unwrap_or_else(Instant::now);
             if let Some(next) = base.checked_add(delta) {
                 cell.set(Some(next));
+            }
+        });
+        FUZZ_WALL_CLOCK.with(|cell| {
+            if let Some(next) = cell.get().checked_add(delta) {
+                cell.set(next);
             }
         });
     }
@@ -538,8 +560,9 @@ pub(crate) mod fuzz_harness {
             FuzzBodyKind::StreamingOneShot => BodyReplayability::OneShot,
         };
 
-        let mut machine = RetryMachine::<SendMode>::with_clock(
+        let mut machine = RetryMachine::<SendMode>::with_clocks(
             fuzz_now,
+            fuzz_wall_now,
             &method,
             body,
             config,
@@ -1533,8 +1556,9 @@ pub(super) mod tests {
             let config = RetryConfig::default()
                 .max_retries(2)
                 .initial_backoff(Duration::from_secs(5));
-            let mut machine = RetryMachine::<SendMode>::with_clock(
+            let mut machine = RetryMachine::<SendMode>::with_clocks(
                 FakeRuntime::now,
+                FakeRuntime::system_time,
                 &Method::POST,
                 None,
                 config,
@@ -1578,5 +1602,79 @@ pub(super) mod tests {
                 }
             );
         });
+    }
+
+    #[test]
+    fn retry_after_http_date_samples_virtual_wall_clock_in_send_and_local_modes() {
+        use crate::runtime::fake::FakeLocalRuntime;
+
+        fn run<R: RuntimeCompletion, M: ExecutionMode>() {
+            FakeRuntime::enter(|rt| {
+                // 2026-12-11T00:00:00.250Z
+                let wall_anchor =
+                    std::time::SystemTime::UNIX_EPOCH + Duration::new(1_796_947_200, 250_000_000);
+                rt.set_system_time(wall_anchor);
+                assert_eq!(rt.wall_reads(), 0);
+
+                let config = RetryConfig::default()
+                    .max_retries(3)
+                    .initial_backoff(Duration::from_secs(1));
+                let mut machine = RetryMachine::<M>::with_clocks(
+                    R::now,
+                    R::system_time,
+                    &Method::GET,
+                    None,
+                    config,
+                    None,
+                    None,
+                    0,
+                );
+                record_snapshot(&machine, Method::GET, BodyReplayability::Empty);
+
+                let attempt0 = machine.begin_attempt().unwrap();
+                let outcome0 = machine.on_attempt_result(
+                    attempt0.active,
+                    Ok(pending_response(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Some("Fri, 11 Dec 2026 00:00:10 GMT"),
+                        None,
+                    )),
+                    None,
+                );
+                assert!(matches!(outcome0, RetryStepOutcome::RetryResponse { .. }));
+                assert_eq!(rt.wall_reads(), 1);
+                assert_eq!(
+                    machine.next_backoff(),
+                    RetryBackoff::Sleep(Duration::new(9, 750_000_000))
+                );
+                assert!(
+                    machine
+                        .finalized_request()
+                        .lock()
+                        .unwrap()
+                        .take_pending_replay()
+                        .is_some()
+                );
+
+                // Jumping virtual wall clock past the Retry-After HTTP-date yields zero delay.
+                rt.advance_system_time(Duration::from_secs(20));
+                let attempt1 = machine.begin_attempt().unwrap();
+                let outcome1 = machine.on_attempt_result(
+                    attempt1.active,
+                    Ok(pending_response(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Some("Fri, 11 Dec 2026 00:00:10 GMT"),
+                        None,
+                    )),
+                    None,
+                );
+                assert!(matches!(outcome1, RetryStepOutcome::RetryResponse { .. }));
+                assert_eq!(rt.wall_reads(), 2);
+                assert_eq!(machine.next_backoff(), RetryBackoff::Sleep(Duration::ZERO));
+            });
+        }
+
+        run::<FakeRuntime, SendMode>();
+        run::<FakeLocalRuntime, LocalMode>();
     }
 }

@@ -31,6 +31,7 @@ on:
       - "crates/aioduct/src/client/request_replay.rs"
       - "crates/aioduct/src/client/resolve.rs"
       - "crates/aioduct/src/content_range.rs"
+      - "crates/aioduct/src/core/**"
       - "crates/aioduct/src/decompress.rs"
       - "crates/aioduct/src/digest_auth.rs"
       - "crates/aioduct/src/digest_auth/**"

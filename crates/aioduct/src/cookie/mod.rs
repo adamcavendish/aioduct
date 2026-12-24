@@ -5,12 +5,16 @@ use std::time::SystemTime;
 use http::header::{COOKIE, SET_COOKIE};
 use http::{HeaderMap, HeaderValue};
 
+use crate::core::time::UnixTime;
+
 mod date;
 mod matching;
 mod parse;
 
 use matching::{domain_matches, is_same_site, path_matches};
-pub(crate) use parse::parse_set_cookie;
+#[cfg(test)]
+use parse::parse_set_cookie;
+pub(crate) use parse::parse_set_cookie_at;
 
 #[cfg(test)]
 use date::{compute_unix_time, parse_cookie_date};
@@ -39,7 +43,7 @@ pub struct Cookie {
     http_only: bool,
     same_site: Option<SameSite>,
     expired: bool,
-    expires_at: Option<SystemTime>,
+    expires_at: Option<UnixTime>,
     host_only: bool,
     creation_order: u64,
 }
@@ -92,7 +96,7 @@ impl CookieJarInner {
     //= references/rfc/rfc6265.txt#section-5.3
     //# The user agent MUST evict all expired cookies from the cookie store
     //# if, at any time, an expired cookie exists in the cookie store.
-    fn evict_expired(&mut self, now: SystemTime) {
+    fn evict_expired(&mut self, now: UnixTime) {
         self.by_domain.retain(|_, cookies| {
             cookies.retain(|c| !c.expires_at.is_some_and(|exp| exp <= now));
             !cookies.is_empty()
@@ -119,17 +123,35 @@ impl CookieJar {
     }
 
     /// Extract and store cookies from response `Set-Cookie` headers.
+    ///
+    /// Standalone calls sample `std::time::SystemTime::now()` to evaluate
+    /// cookie expiration; client-managed requests use the runtime wall clock.
     pub fn store_from_response(&self, domain: &str, request_path: &str, headers: &HeaderMap) {
+        self.store_from_response_at(
+            domain,
+            request_path,
+            headers,
+            UnixTime::from_system_time_saturating(SystemTime::now()),
+        );
+    }
+
+    pub(crate) fn store_from_response_at(
+        &self,
+        domain: &str,
+        request_path: &str,
+        headers: &HeaderMap,
+        now: UnixTime,
+    ) {
         let Ok(mut jar_guard) = self.inner.lock() else {
             return;
         };
         let jar = &mut *jar_guard;
 
-        jar.evict_expired(SystemTime::now());
+        jar.evict_expired(now);
 
         for value in headers.get_all(SET_COOKIE) {
             if let Ok(s) = value.to_str()
-                && let Some(mut cookie) = parse_set_cookie(s, domain, request_path)
+                && let Some(mut cookie) = parse_set_cookie_at(s, domain, request_path, now)
             {
                 let effective_domain = cookie
                     .domain
@@ -182,6 +204,9 @@ impl CookieJar {
     /// is no concept of top-level navigation, so `SameSite=Lax` cookies are never
     /// sent cross-site. Same-site detection uses a simplified eTLD+1 heuristic that
     /// does not consult the public suffix list.
+    ///
+    /// Standalone calls sample `std::time::SystemTime::now()` to evict expired
+    /// cookies; client-managed requests use the runtime wall clock.
     pub fn apply_to_request(
         &self,
         domain: &str,
@@ -190,28 +215,30 @@ impl CookieJar {
         site_for_cookies: Option<&str>,
         headers: &mut HeaderMap,
     ) {
-        let _ = self.apply_to_request_tracking(
+        let _ = self.apply_to_request_tracking_at(
             domain,
             is_secure,
             request_path,
             site_for_cookies,
             headers,
+            UnixTime::from_system_time_saturating(SystemTime::now()),
         );
     }
 
-    pub(crate) fn apply_to_request_tracking(
+    pub(crate) fn apply_to_request_tracking_at(
         &self,
         domain: &str,
         is_secure: bool,
         request_path: &str,
         site_for_cookies: Option<&str>,
         headers: &mut HeaderMap,
+        now: UnixTime,
     ) -> Option<HeaderValue> {
         let Ok(mut jar) = self.inner.lock() else {
             return None;
         };
 
-        jar.evict_expired(SystemTime::now());
+        jar.evict_expired(now);
 
         let canonical_domain = domain.to_ascii_lowercase();
         let is_cross_site =
@@ -329,11 +356,18 @@ impl CookieJar {
     }
 
     /// Return all stored non-expired cookies.
+    ///
+    /// Samples `std::time::SystemTime::now()` to evict expired cookies before
+    /// returning the remaining entries.
     pub fn cookies(&self) -> Vec<Cookie> {
+        self.cookies_at(UnixTime::from_system_time_saturating(SystemTime::now()))
+    }
+
+    fn cookies_at(&self, now: UnixTime) -> Vec<Cookie> {
         let Ok(mut jar) = self.inner.lock() else {
             return Vec::new();
         };
-        jar.evict_expired(SystemTime::now());
+        jar.evict_expired(now);
         jar.by_domain.values().flatten().cloned().collect()
     }
 }

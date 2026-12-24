@@ -30,7 +30,7 @@ blocking = []
 tokio = ["dep:blocking", "dep:scoped-tls", "dep:socket2", "dep:tokio", "quinn?/runtime-tokio"]
 smol = ["dep:blocking", "dep:scoped-tls", "dep:socket2", "dep:smol", "dep:futures-io", "quinn?/runtime-smol"]
 compio = ["dep:blocking", "dep:scoped-tls", "dep:socket2", "dep:compio-runtime", "dep:compio-driver", "dep:compio-net", "dep:compio-io", "dep:compio-buf", "dep:futures-io"]
-http3 = ["dep:h3", "dep:httpdate", "dep:scoped-tls", "dep:socket2", "dep:quinn", "dep:libc", "dep:lru"]
+http3 = ["dep:h3", "dep:scoped-tls", "dep:socket2", "dep:quinn", "dep:libc", "dep:lru"]
 gzip = ["dep:flate2"]
 brotli = ["dep:brotli"]
 zstd = ["dep:zstd"]
@@ -70,7 +70,6 @@ x509-parser = { workspace = true, optional = true }
 http.workspace = true
 http-body.workspace = true
 http-body-util.workspace = true
-httpdate = { workspace = true, optional = true }
 httparse.workspace = true
 hyper = { workspace = true, features = ["client", "http1"] }
 lru = { workspace = true, optional = true }

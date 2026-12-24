@@ -977,6 +977,10 @@ pub(crate) mod fuzz_harness {
             current_ctx().map_or_else(Instant::now, |ctx| ctx.clock.now())
         }
 
+        fn system_time() -> std::time::SystemTime {
+            std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000)
+        }
+
         fn sleep(duration: Duration) -> Self::Sleep {
             current_ctx()
                 .map_or_else(FuzzClock::new, |ctx| ctx.clock.clone())

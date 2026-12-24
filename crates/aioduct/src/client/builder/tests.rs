@@ -1270,6 +1270,10 @@ fn custom_runtime_supplies_the_default_and_static_fallback() {
             FakeRuntime::now()
         }
 
+        fn system_time() -> std::time::SystemTime {
+            FakeRuntime::system_time()
+        }
+
         fn sleep(duration: Duration) -> Self::Sleep {
             FakeRuntime::sleep(duration)
         }
@@ -1398,6 +1402,159 @@ fn build_inner_configures_tls_variants_and_errors_in_both_modes() {
             matches!(err.tls(), Some(crate::tls::TlsError::InvalidConfig { .. })),
             "expected TlsError::InvalidConfig for malformed root cert, got {err:?}"
         );
+    }
+
+    run::<FakeRuntime, SendMode>();
+    run::<FakeLocalRuntime, LocalMode>();
+}
+
+#[test]
+fn engine_builder_wires_runtime_system_time_to_cookies_and_cache_across_send_and_local() {
+    use bytes::Bytes;
+    use http::header::{AGE, COOKIE, DATE, EXPIRES, SET_COOKIE};
+    use http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
+
+    use crate::cache::HttpCache;
+    use crate::client::ResponseProcessing;
+    use crate::client::request_flow::{CacheLookupOutcome, RedirectReplayBody};
+    use crate::cookie::CookieJar;
+    use crate::response::{Response, ResponseBody};
+
+    fn run<R, M>()
+    where
+        R: FakeBuilderTestRuntime,
+        M: crate::mode::EngineMode<R, R::Connector, NoopObserver>,
+    {
+        R::enter(|rt| {
+            // 2025-01-01T00:00:10Z
+            let wall_start = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_735_689_610);
+            rt.set_system_time(wall_start);
+
+            let jar = CookieJar::new();
+            let cache = HttpCache::new();
+            let engine = build_via_public_api(
+                HttpEngineBuilder::<R, R::Connector, NoopObserver, M>::new(R::Connector::default())
+                    .cookie_jar(jar.clone())
+                    .cache(cache.clone()),
+            )
+            .expect("build with cookie jar and cache");
+
+            let uri: Uri = "http://example.com/resource".parse().unwrap();
+            let raw = http::Response::builder()
+                .status(StatusCode::OK)
+                .header(SET_COOKIE, "sid=abc; Max-Age=60; Path=/")
+                .body(ResponseBody::<M>::from_boxed(M::empty_body()))
+                .unwrap();
+            let resp = Response::new(raw, uri.clone());
+
+            let reads_before = rt.wall_reads();
+            let mut req_headers = HeaderMap::new();
+            engine
+                .core
+                .post_execute(
+                    &resp,
+                    &Method::GET,
+                    &uri,
+                    &mut req_headers,
+                    RedirectReplayBody::Empty,
+                    None,
+                )
+                .expect("post_execute");
+            assert!(rt.wall_reads() > reads_before);
+
+            // Before wall clock reaches +60s, Cookie header is attached.
+            let mut out_headers = HeaderMap::new();
+            let applied =
+                engine
+                    .core
+                    .prepare_request_headers_tracking(&uri, None, &mut out_headers);
+            assert!(applied.is_some());
+            assert_eq!(out_headers[COOKIE], "sid=abc");
+
+            // Jumping ONLY virtual wall clock by 60s (0 monotonic elapsed) evicts cookie.
+            rt.advance_system_time(Duration::from_secs(60));
+            assert_eq!(rt.elapsed(), Duration::ZERO);
+            let mut after_headers = HeaderMap::new();
+            assert!(
+                engine
+                    .core
+                    .prepare_request_headers_tracking(&uri, None, &mut after_headers)
+                    .is_none()
+            );
+            assert!(!after_headers.contains_key(COOKIE));
+
+            // Store a response with Date/Expires via engine.core; wall clock is now
+            // 2025-01-01T00:01:10Z (10s after Date 00:01:00 GMT, lifetime 60s).
+            let mut cache_headers = HeaderMap::new();
+            cache_headers.insert(
+                DATE,
+                HeaderValue::from_static("Wed, 01 Jan 2025 00:01:00 GMT"),
+            );
+            cache_headers.insert(
+                EXPIRES,
+                HeaderValue::from_static("Wed, 01 Jan 2025 00:02:00 GMT"),
+            );
+            let req_time = cache.now();
+            let _stored = engine.core.store_cached_response::<M>(
+                ResponseProcessing {
+                    method: Method::GET,
+                    uri: uri.clone(),
+                    request_headers: HeaderMap::new(),
+                    request_time: req_time,
+                    read_timeout: None,
+                    no_decompression: false,
+                    bypass_cache: false,
+                },
+                StatusCode::OK,
+                &cache_headers,
+                Bytes::from_static(b"cached"),
+                None,
+            );
+            let mut lookup_headers = HeaderMap::new();
+            let (CacheLookupOutcome::Fresh(hit), _) =
+                engine
+                    .core
+                    .cache_lookup::<M>(&Method::GET, &uri, &mut lookup_headers)
+            else {
+                panic!("expected fresh cache hit");
+            };
+            assert_eq!(hit.headers()[AGE], "10");
+
+            #[cfg(all(feature = "http3", feature = "rustls"))]
+            {
+                use http::header::ALT_SVC;
+                use http::uri::Scheme;
+
+                let https_uri: Uri = "https://example.com/resource".parse().unwrap();
+                let mut alt_headers = HeaderMap::new();
+                // Wall clock is 2025-01-01T00:01:10Z; Date is 20s earlier -> apparent_age = 20s.
+                alt_headers.insert(
+                    DATE,
+                    HeaderValue::from_static("Wed, 01 Jan 2025 00:00:50 GMT"),
+                );
+                alt_headers.insert(ALT_SVC, HeaderValue::from_static(r#"h3=":8443"; ma=30"#));
+                engine
+                    .core
+                    .cache_alt_svc(&https_uri, &alt_headers, Duration::ZERO);
+
+                let origin = crate::pool::PoolOrigin::new(
+                    Scheme::HTTPS,
+                    https_uri.authority().expect("https authority"),
+                );
+                // Remaining ma = 30 - 20 = 10s on the virtual monotonic clock.
+                assert_eq!(
+                    engine.core.alt_svc_cache.lookup_h3(&origin),
+                    Some((None, 8443))
+                );
+                rt.advance(Duration::from_secs(9));
+                assert_eq!(
+                    engine.core.alt_svc_cache.lookup_h3(&origin),
+                    Some((None, 8443))
+                );
+                rt.advance(Duration::from_secs(1));
+                assert_eq!(engine.core.alt_svc_cache.lookup_h3(&origin), None);
+            }
+        });
     }
 
     run::<FakeRuntime, SendMode>();

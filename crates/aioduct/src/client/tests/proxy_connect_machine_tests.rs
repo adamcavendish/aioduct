@@ -33,6 +33,7 @@ fn addr(value: &str) -> SocketAddr {
 fn empty_core() -> HttpEngineCore<()> {
     HttpEngineCore {
         pool: ConnectionPool::new(),
+        wall_now: std::time::SystemTime::now,
         base_url: None,
         address_family: AddressFamily::default(),
         redirect_policy: RedirectPolicy::default(),

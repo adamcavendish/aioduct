@@ -333,6 +333,10 @@ mod tests {
                 CLOCK.with(|slot| slot.borrow().as_ref().unwrap().now())
             }
 
+            fn system_time() -> std::time::SystemTime {
+                CLOCK.with(|slot| slot.borrow().as_ref().unwrap().system_time())
+            }
+
             fn sleep(duration: Duration) -> Self::Sleep {
                 Self::sleep_until(Self::now().checked_add(duration).unwrap_or_else(Self::now))
             }

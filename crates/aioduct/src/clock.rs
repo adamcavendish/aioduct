@@ -9,17 +9,23 @@
 //!
 //! # Default: `coarsetime::Instant`
 //!
-//! `coarsetime` maintains a cached monotonic timestamp updated by a background
-//! thread (default ~1 ms resolution). `Instant::now()` reads an atomic — ~1 ns,
-//! 25x faster than the syscall. Trade-off: elapsed measurements have ~1 ms
-//! jitter, which is acceptable for network timing (DNS, TCP, TLS each take
-//! milliseconds anyway).
+//! `coarsetime::Instant::now()` reads the OS coarse monotonic clock (such as
+//! `CLOCK_MONOTONIC_COARSE` on Linux) and updates `coarsetime`'s internal
+//! cached timestamp on every call without spawning a background thread.
+//! `coarsetime::Instant::recent()` is never used here because it only returns
+//! the cached timestamp and stalls indefinitely unless an external
+//! `coarsetime::Updater` thread is running. Trade-off: coarse OS clock
+//! readings trade sub-millisecond precision (typically ~1–4 ms resolution on
+//! Linux) for lower read overhead, which is acceptable for observation
+//! milestones and standalone limiter timestamps.
 //!
 //! # `precise-timing` feature
 //!
-//! Enable this feature to switch back to `std::time::Instant` when sub-ms
-//! accuracy matters more than throughput (e.g., local benchmarking, sub-ms
-//! timeout enforcement).
+//! Enable this feature to switch observation timestamps and standalone
+//! limiter timestamps to `std::time::Instant` when sub-millisecond accuracy
+//! matters more than coarse-clock overhead (e.g., local benchmarking).
+//! Protocol deadlines and timers always use `RuntimeCompletion::now` rather
+//! than this coarse clock.
 //!
 //! # API
 //!
@@ -96,10 +102,10 @@ impl RuntimeClockTracker {
     }
 }
 
-/// Returns a monotonic nanosecond count suitable for token-bucket timing.
+/// Returns a monotonic nanosecond count suitable for standalone token-bucket timing.
 ///
-/// Uses coarsetime by default (~1ms resolution, ~1ns read cost) or
-/// `std::time::Instant` when `precise-timing` is enabled.
+/// Uses `coarsetime::Instant::now()` (the OS coarse monotonic clock) by
+/// default, or `std::time::Instant::now()` when `precise-timing` is enabled.
 #[inline]
 pub(crate) fn monotonic_nanos() -> u64 {
     #[cfg(not(test))]
@@ -443,6 +449,10 @@ mod tests {
             fn now() -> std::time::Instant {
                 let step = STEP.fetch_add(1, Ordering::SeqCst);
                 *BASE.get_or_init(std::time::Instant::now) + Duration::from_millis(step)
+            }
+
+            fn system_time() -> std::time::SystemTime {
+                std::time::SystemTime::UNIX_EPOCH
             }
 
             fn sleep(_duration: Duration) -> Self::Sleep {

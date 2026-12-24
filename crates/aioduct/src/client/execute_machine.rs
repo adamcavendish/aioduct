@@ -1277,6 +1277,7 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
                             resp.headers(),
                             &cache_hop.request_headers,
                             cache_hop.request_time,
+                            self.core.wall_now_unix(),
                         )
                     } else {
                         cached
@@ -1449,19 +1450,23 @@ pub(crate) mod fuzz_harness {
         let mut sensitive_headers = HashSet::new();
         sensitive_headers.insert(HeaderName::from_static("x-custom-secret"));
 
+        const FUZZ_WALL_SECS: i64 = 1_700_000_000;
+        let fuzz_wall = crate::core::time::UnixTime::from_secs(FUZZ_WALL_SECS);
         let cache = match cfg.cache_seed {
             FuzzCacheSeed::None => None,
             FuzzCacheSeed::Fresh => {
                 let c = HttpCache::new();
                 let mut hdrs = HeaderMap::new();
                 hdrs.insert(CACHE_CONTROL, HeaderValue::from_static("max-age=60"));
-                c.store(
+                c.store_with_request_time(
                     &Method::GET,
                     seed_uri,
                     StatusCode::OK,
                     &hdrs,
                     &Bytes::from_static(b"fresh-cached"),
                     &HeaderMap::new(),
+                    c.now(),
+                    fuzz_wall,
                 );
                 Some(c)
             }
@@ -1473,13 +1478,15 @@ pub(crate) mod fuzz_harness {
                     HeaderValue::from_static("max-age=0, stale-if-error=60"),
                 );
                 hdrs.insert(ETAG, HeaderValue::from_static("\"v1\""));
-                c.store(
+                c.store_with_request_time(
                     &Method::GET,
                     seed_uri,
                     StatusCode::OK,
                     &hdrs,
                     &Bytes::from_static(b"stale-cached"),
                     &HeaderMap::new(),
+                    c.now(),
+                    fuzz_wall,
                 );
                 Some(c)
             }
@@ -1492,10 +1499,11 @@ pub(crate) mod fuzz_harness {
                 SET_COOKIE,
                 HeaderValue::from_static("sid=jar-secret; Path=/"),
             );
-            jar.store_from_response(
+            jar.store_from_response_at(
                 seed_uri.host().unwrap_or("example.com"),
                 seed_uri.path(),
                 &cookie_headers,
+                fuzz_wall,
             );
             jar
         });
@@ -1518,6 +1526,10 @@ pub(crate) mod fuzz_harness {
 
         HttpEngineCore {
             pool: ConnectionPool::new_with_clock(Instant::now),
+            wall_now: || {
+                std::time::SystemTime::UNIX_EPOCH
+                    + std::time::Duration::from_secs(FUZZ_WALL_SECS as u64)
+            },
             base_url: None,
             address_family: AddressFamily::default(),
             redirect_policy,

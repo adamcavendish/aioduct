@@ -471,6 +471,10 @@ pub(crate) mod fuzz_harness {
             type Mode = SendMode;
             type Sleep = FuzzSleep;
 
+            fn system_time() -> std::time::SystemTime {
+                std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000)
+            }
+
             fn now() -> Instant {
                 FUZZ_CLOCK.with(|slot| {
                     if let Some(state) = slot.borrow().as_ref() {

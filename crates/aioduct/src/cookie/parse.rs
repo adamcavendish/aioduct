@@ -1,8 +1,12 @@
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use super::date::parse_cookie_date;
 use super::matching::{default_cookie_path, domain_matches};
 use super::{Cookie, SameSite};
+use crate::core::time::UnixTime;
+
+/// Latest four-digit RFC 6265 cookie date (`9999-12-31T23:59:59Z`).
+const MAX_COOKIE_EXPIRES: UnixTime = UnixTime::from_secs(253_402_300_799);
 
 /// Trim RFC 5234 / RFC 6265 `WSP` (`SP` / `HTAB`) from both ends.
 fn trim_wsp(s: &str) -> &str {
@@ -21,10 +25,25 @@ fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
         .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
 }
 
-pub(crate) fn parse_set_cookie(
+#[cfg(test)]
+pub(super) fn parse_set_cookie(
     header: &str,
     request_domain: &str,
     request_path: &str,
+) -> Option<Cookie> {
+    parse_set_cookie_at(
+        header,
+        request_domain,
+        request_path,
+        UnixTime::from_system_time_saturating(std::time::SystemTime::now()),
+    )
+}
+
+pub(crate) fn parse_set_cookie_at(
+    header: &str,
+    request_domain: &str,
+    request_path: &str,
+    now: UnixTime,
 ) -> Option<Cookie> {
     if has_forbidden_ctl(header) {
         return None;
@@ -174,12 +193,12 @@ pub(crate) fn parse_set_cookie(
     //#         Set the cookie's expiry-time to attribute-value of the last
     //#         attribute in the cookie-attribute-list with an attribute-name
     //#         of "Expires".
-    let now = SystemTime::now();
     if let Some(seconds) = max_age {
         // Bound the lifetime to the latest four-digit cookie date on overflow.
-        expires_at = now
-            .checked_add(Duration::from_secs(seconds))
-            .or_else(|| SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(253_402_300_799)));
+        expires_at = Some(
+            now.checked_add(Duration::from_secs(seconds))
+                .unwrap_or(MAX_COOKIE_EXPIRES),
+        );
     }
     let expired = expires_at.is_some_and(|date| date <= now);
     if expired {

@@ -179,7 +179,7 @@ impl<B> HttpEngineCore<B> {
             //# When an alternative service is advertised using Alt-Svc, it is
             //# considered fresh for 24 hours from generation of the message.  This
             //# can be modified with the "ma" (max-age) parameter.
-            let age = crate::alt_svc::response_age(headers, delay);
+            let age = crate::alt_svc::response_age(headers, delay, self.wall_now_unix());
             //= references/rfc/rfc7838.txt#section-3
             //# A field value containing the special value "clear" indicates that the
             //# origin requests all alternatives for that origin to be invalidated

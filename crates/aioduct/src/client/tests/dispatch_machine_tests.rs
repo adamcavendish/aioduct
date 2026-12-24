@@ -49,6 +49,7 @@ fn addr(value: &str) -> SocketAddr {
 fn empty_core_for<B: 'static>() -> HttpEngineCore<B> {
     HttpEngineCore {
         pool: ConnectionPool::new(),
+        wall_now: std::time::SystemTime::now,
         base_url: None,
         address_family: AddressFamily::default(),
         redirect_policy: RedirectPolicy::default(),
@@ -146,6 +147,10 @@ impl RuntimeCompletion for SyncTestRuntime {
 
     fn now() -> std::time::Instant {
         crate::runtime::resolve_plan::TestRuntime::now()
+    }
+
+    fn system_time() -> std::time::SystemTime {
+        crate::runtime::resolve_plan::TestRuntime::system_time()
     }
 
     fn sleep(duration: Duration) -> Self::Sleep {

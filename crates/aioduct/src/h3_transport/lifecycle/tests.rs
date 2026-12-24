@@ -232,6 +232,9 @@ impl RuntimeCompletion for DiscardUploadRuntime {
     fn now() -> std::time::Instant {
         TokioRuntime::now()
     }
+    fn system_time() -> std::time::SystemTime {
+        TokioRuntime::system_time()
+    }
     fn sleep(duration: Duration) -> Self::Sleep {
         TokioRuntime::sleep(duration)
     }
@@ -302,6 +305,9 @@ impl RuntimeCompletion for CapturedRuntime {
 
     fn now() -> std::time::Instant {
         TokioRuntime::now()
+    }
+    fn system_time() -> std::time::SystemTime {
+        TokioRuntime::system_time()
     }
     fn sleep(duration: Duration) -> Self::Sleep {
         TokioRuntime::sleep(duration)
@@ -399,6 +405,9 @@ impl RuntimeCompletion for DiscardTasks {
 
     fn now() -> std::time::Instant {
         TokioRuntime::now()
+    }
+    fn system_time() -> std::time::SystemTime {
+        TokioRuntime::system_time()
     }
     fn sleep(duration: Duration) -> Self::Sleep {
         TokioRuntime::sleep(duration)

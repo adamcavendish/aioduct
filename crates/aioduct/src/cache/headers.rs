@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use http::HeaderMap;
 use http::header::{
@@ -8,7 +8,8 @@ use http::header::{
     TRANSFER_ENCODING, UPGRADE,
 };
 
-use crate::http_date::parse_http_date;
+use crate::core::time::UnixTime;
+use crate::http_date::parse_http_date_unix_at;
 use crate::http_field::{directive, split_unquoted};
 
 const KEEP_ALIVE: HeaderName = HeaderName::from_static("keep-alive");
@@ -158,13 +159,13 @@ pub(crate) fn parse_age_header(headers: &HeaderMap) -> Option<Duration> {
     delta_seconds(first_member.trim_matches([' ', '\t']))
 }
 
-pub(super) fn response_date_or(headers: &HeaderMap, fallback: SystemTime) -> SystemTime {
+pub(super) fn response_date_or(headers: &HeaderMap, fallback: UnixTime) -> UnixTime {
     //= references/rfc/rfc9111.txt#section-4.2
     //# A cache recipient MUST NOT allow local time zones to influence the
     //# calculation or comparison of an age or expiration time.
     headers
         .get(DATE)
-        .and_then(|v| parse_http_date(v.to_str().ok()?))
+        .and_then(|v| parse_http_date_unix_at(v.to_str().ok()?, fallback))
         .unwrap_or(fallback)
 }
 
@@ -173,7 +174,7 @@ pub(super) fn response_date_or(headers: &HeaderMap, fallback: SystemTime) -> Sys
 pub(super) fn cache_timing(
     headers: &HeaderMap,
     max_age: Option<Duration>,
-    now: SystemTime,
+    now: UnixTime,
 ) -> (Duration, Option<Duration>) {
     cache_timing_with_receipt(headers, headers, max_age, now, Duration::ZERO)
 }
@@ -185,14 +186,14 @@ pub(super) fn cache_timing_with_receipt(
     effective_headers: &HeaderMap,
     receipt_headers: &HeaderMap,
     max_age: Option<Duration>,
-    now: SystemTime,
+    now: UnixTime,
     response_delay: Duration,
 ) -> (Duration, Option<Duration>) {
     let age_value = parse_age_header(receipt_headers).unwrap_or_default();
     let date = response_date_or(receipt_headers, now);
     //= references/rfc/rfc9111.txt#section-4.2.3
     //# apparent_age = max(0, response_time - date_value);
-    let apparent_age = now.duration_since(date).unwrap_or_default();
+    let apparent_age = now.saturating_duration_since(date);
     //= references/rfc/rfc9111.txt#section-4.2.3
     //# A cache MUST
     //# interpret this value relative to the time the request was
@@ -220,8 +221,8 @@ pub(super) fn cache_timing_with_receipt(
     //# A cache MUST NOT use heuristics to determine freshness when an
     //# explicit expiration time is present in the stored response.
     let lifetime = max_age.or_else(|| {
-        let expires = parse_http_date(effective_headers.get(EXPIRES)?.to_str().ok()?)?;
-        Some(expires.duration_since(date).unwrap_or_default())
+        let expires = parse_http_date_unix_at(effective_headers.get(EXPIRES)?.to_str().ok()?, now)?;
+        Some(expires.saturating_duration_since(date))
     });
     (apparent_age.max(corrected_age_value), lifetime)
 }

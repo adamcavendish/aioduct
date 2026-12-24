@@ -59,7 +59,6 @@ dependencies = [
  "http-body",
  "http-body-util",
  "httparse",
- "httpdate",
  "hyper",
  "libc",
  "lru 0.19.2",

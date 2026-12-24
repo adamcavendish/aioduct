@@ -20,6 +20,7 @@ use http_body::Body;
 
 use crate::client::HttpEngine;
 use crate::content_range::{ContentRange, is_multipart_byteranges};
+use crate::core::time::UnixTime;
 use crate::decompress::parse_content_encodings;
 use crate::error::AioductError;
 use crate::message_framing::parse_content_length;
@@ -638,6 +639,7 @@ fn classify_head_probe(
     headers: &HeaderMap,
     validator_policy: Validator,
     max_bytes: Option<u64>,
+    now: UnixTime,
 ) -> Result<HeadProbe, AioductError> {
     if !matches!(
         status,
@@ -667,7 +669,7 @@ fn classify_head_probe(
         return Ok(HeadProbe::FallbackGet);
     };
 
-    let Some(validator) = extract_validator(headers, validator_policy) else {
+    let Some(validator) = extract_validator(headers, validator_policy, now) else {
         return Ok(HeadProbe::FallbackGet);
     };
 
@@ -685,6 +687,7 @@ async fn finish_head_probe<B>(
     head_resp: Response<B>,
     validator_policy: Validator,
     max_bytes: Option<u64>,
+    now: UnixTime,
 ) -> Result<HeadProbe, AioductError>
 where
     B: Body<Data = Bytes, Error = AioductError>,
@@ -695,6 +698,7 @@ where
         head_resp.headers(),
         validator_policy,
         max_bytes,
+        now,
     )
     .map_err(|err| err.with_url(url));
     let _ = head_resp
@@ -962,13 +966,14 @@ fn validate_part_headers(
     headers: &HeaderMap,
     expected: ExpectedChunkRange,
     validator: &SelectedValidator,
+    now: UnixTime,
 ) -> Result<ValidatedPartHeaders, AioductError> {
     let parsed = parse_single_part_content_range(headers)?;
 
     // Check strong validator before comparing span/complete_length so a 206
     // from a replaced object that also changed size surfaces ValidatorMismatch
     // rather than a Content-Range span or total mismatch.
-    validator.validate_part_headers(headers)?;
+    validator.validate_part_headers(headers, now)?;
 
     if parsed.first != expected.start || parsed.last > expected.end {
         return Err(AioductError::ChunkDownload(
@@ -1006,6 +1011,25 @@ mod tests {
     use http::header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, DATE, ETAG, LAST_MODIFIED};
 
     use super::*;
+
+    const TEST_NOW: UnixTime = UnixTime::from_secs(1_796_947_200);
+
+    fn classify_head_probe(
+        status: StatusCode,
+        headers: &HeaderMap,
+        validator_policy: Validator,
+        max_bytes: Option<u64>,
+    ) -> Result<HeadProbe, AioductError> {
+        super::classify_head_probe(status, headers, validator_policy, max_bytes, TEST_NOW)
+    }
+
+    fn validate_part_headers(
+        headers: &HeaderMap,
+        expected: ExpectedChunkRange,
+        validator: &SelectedValidator,
+    ) -> Result<ValidatedPartHeaders, AioductError> {
+        super::validate_part_headers(headers, expected, validator, TEST_NOW)
+    }
 
     #[test]
     fn classify_head_probe_ranged_for_200_and_203_with_strong_validator() {

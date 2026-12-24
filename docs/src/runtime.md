@@ -13,6 +13,7 @@ pub trait RuntimeCompletion: 'static {
     type Sleep: Future<Output = ()>;
 
     fn now() -> std::time::Instant;
+    fn system_time() -> std::time::SystemTime;
     fn sleep(duration: Duration) -> Self::Sleep;
     fn sleep_until(deadline: std::time::Instant) -> Self::Sleep;
     // Provided by the trait. Custom runtimes may override it.
@@ -39,11 +40,12 @@ The foundation trait. It associates the runtime with an `ExecutionMode`
 (`SendMode` for poll-based runtimes such as `TokioRuntime` and `SmolRuntime`;
 `LocalMode` for thread-local completion runtimes such as `CompioRuntime`),
 requires a single coherent monotonic clock contract (`now`, `sleep`, and
-`sleep_until`, all required with no default implementations so custom or
-virtual-clock runtimes cannot silently mix wall-clock `std::time::Instant::now()`
-with virtual timers), and provides `block_on` to drive a future to completion on
-a new runtime instance. Runtime construction can fail, so `block_on` returns
-`Result`. Every native runtime implements this trait.
+`sleep_until`) plus an explicit UTC wall-clock source (`system_time`) — all
+required with no default implementations so custom or virtual-clock runtimes
+cannot silently mix ambient `std::time::Instant::now()` or
+`std::time::SystemTime::now()` with virtual clocks — and provides `block_on` to
+drive a future to completion on a new runtime instance. Runtime construction can
+fail, so `block_on` returns `Result`. Every native runtime implements this trait.
 
 ### Native DNS resolution
 
@@ -544,7 +546,9 @@ let client = TokioClient::new();
   blocking use from inside an active Tokio runtime, and implements
   `RuntimePoll` with `tokio::spawn` plus `tokio::time::Instant::now().into_std()`,
   `tokio::time::sleep`, and `tokio::time::sleep_until` (staying synchronized
-  with `tokio::time::pause()` and `tokio::time::advance()`).
+  with `tokio::time::pause()` and `tokio::time::advance()`), while
+  `system_time()` delegates to `std::time::SystemTime::now()` and does not
+  freeze under `tokio::time::pause()`.
 - `tokio_rt::TcpConnector` implements `ConnectorSend` using `tokio::net::TcpStream`. Sets `TCP_NODELAY` by default.
 - The `TokioIo` adapter bridges tokio's `AsyncRead`/`AsyncWrite` to hyper's `rt::Read`/`rt::Write`.
 
@@ -559,8 +563,8 @@ let client = SmolClient::new();
 ```
 
 - `SmolRuntime` implements `RuntimeCompletion` and `RuntimePoll` using
-  `smol::block_on`, `smol::spawn`, `std::time::Instant::now`, and
-  `async_io::Timer::{after, at}`.
+  `smol::block_on`, `smol::spawn`, `std::time::Instant::now`,
+  `std::time::SystemTime::now`, and `async_io::Timer::{after, at}`.
 - `smol_rt::TcpConnector` implements `ConnectorSend` using `smol::net::TcpStream`.
 - The `SmolIo` adapter bridges `futures_io::AsyncRead`/`AsyncWrite` to hyper's traits.
 
@@ -582,9 +586,9 @@ compio_runtime::Runtime::new().unwrap().block_on(async {
 Compio is a completion-based I/O runtime (io_uring on Linux, IOCP on Windows) with a thread-per-core execution model.
 
 - `CompioRuntime` creates a `compio_runtime::Runtime` for `block_on`, uses
-  `compio_runtime::spawn` for local tasks, and pairs `std::time::Instant::now`
-  with `async_io::Timer::{after, at}` for the shared runtime clock and sleep
-  contract.
+  `compio_runtime::spawn` for local tasks, pairs `std::time::Instant::now`
+  with `async_io::Timer::{after, at}` for the monotonic clock and sleep
+  contract, and delegates `system_time()` to `std::time::SystemTime::now()`.
 - `compio_rt::TcpConnector` implements `ConnectorLocal`. Streams are `!Send` since they are bound to the completion ring of the current thread.
 
 **Important**: compio futures are `!Send` (they cannot be sent between threads). The `CompioClient` type alias uses `HttpEngine<..., LocalMode>`, which does not require `Send` bounds on futures or streams. This is safe because compio's thread-per-core model guarantees futures never cross thread boundaries.
@@ -610,12 +614,12 @@ runtime trait contract.
 
 To add a new poll-based runtime:
 
-1. Implement `RuntimeCompletion` (with `type Mode = SendMode`) and `RuntimePoll` for your runtime marker type. Ensure `now()`, `sleep()`, and `sleep_until()` share the exact same monotonic clock, complete promptly on `Duration::ZERO` or past deadlines (`deadline <= Self::now()`), and clamp or park without panicking on overflowing durations such as `Duration::MAX`.
+1. Implement `RuntimeCompletion` (with `type Mode = SendMode`) and `RuntimePoll` for your runtime marker type. Ensure `now()`, `sleep()`, and `sleep_until()` share the exact same monotonic clock, complete promptly on `Duration::ZERO` or past deadlines (`deadline <= Self::now()`), clamp or park without panicking on overflowing durations such as `Duration::MAX`, and supply UTC wall-clock readings via `system_time()`.
 2. Implement `ConnectorSend` for a connector struct that establishes TCP connections using your runtime's networking primitives.
 3. Provide an IO adapter that implements `hyper::rt::Read` and `hyper::rt::Write` by delegating to your runtime's native async IO traits.
 
 For a thread-local runtime, implement `RuntimeCompletion` (with `type Mode = LocalMode`) and `RuntimeLocal` instead, with a `ConnectorLocal` implementation.
 
-> **Clock-domain boundary**: Request/connect/read/write/pool/DNS deadlines, Happy Eyeballs timers, connection pool expiration/reaping, runtime-driven rate/bandwidth limiting, TLS handshake duration tracking, and monotonic protocol caches (`H2cProbeCache`, `AltSvcCache`, `HstsStore`, and `HttpCache` monotonic `response_delay`, `resident_time`, `stale-*` windows, and `Age` accounting) all run on the active `RuntimeCompletion` clock. RFC 9111 calendar `Date` / `Expires` comparisons (`SystemTime`-anchored) and hyper's `KeepAliveTimer` remain intentionally wall-clock / `SystemTime`-based.
+> **Clock-domain boundary**: Request/connect/read/write/pool/DNS deadlines, Happy Eyeballs timers, connection pool expiration/reaping, runtime-driven rate/bandwidth limiting, TLS handshake duration tracking, and monotonic protocol caches (`H2cProbeCache`, `AltSvcCache`, `HstsStore`, and `HttpCache` monotonic `response_delay`, `resident_time`, `stale-*` windows, and `Age` accounting) all run on `RuntimeCompletion::now` / `sleep` / `sleep_until`. Calendar-time HTTP semantics (`Date` / `Expires` comparisons, `Retry-After` HTTP-dates, `Alt-Svc` response age, `Last-Modified` clock-skew validation, and engine-attached `CookieJar` expiration) run on `RuntimeCompletion::system_time`. Standalone `CookieJar` methods and `Response::cookies()` / `WasiResponse::cookies()` sample `std::time::SystemTime::now()` at their public entry points.
 
 See `src/runtime/tokio_rt.rs` for a reference `RuntimePoll` + `ConnectorSend` implementation.

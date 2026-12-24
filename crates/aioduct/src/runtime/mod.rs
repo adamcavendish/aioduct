@@ -222,6 +222,10 @@ mod plan_tests {
             TestRuntime::now()
         }
 
+        fn system_time() -> std::time::SystemTime {
+            TestRuntime::system_time()
+        }
+
         fn sleep(duration: Duration) -> Self::Sleep {
             LocalSleep {
                 inner: TestRuntime::sleep(duration),
@@ -249,6 +253,10 @@ mod plan_tests {
 
         fn now() -> Instant {
             Instant::now()
+        }
+
+        fn system_time() -> std::time::SystemTime {
+            std::time::SystemTime::UNIX_EPOCH
         }
 
         fn sleep(_duration: Duration) -> Self::Sleep {

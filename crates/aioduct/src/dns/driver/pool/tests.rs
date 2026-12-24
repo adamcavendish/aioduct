@@ -2956,6 +2956,9 @@ fn async_io_tcp_multi_idle_stale_retry_and_txid_mismatch_eviction() {
         fn now() -> Instant {
             Instant::now()
         }
+        fn system_time() -> std::time::SystemTime {
+            std::time::SystemTime::now()
+        }
         fn sleep(_duration: Duration) -> Self::Sleep {
             std::future::ready(())
         }

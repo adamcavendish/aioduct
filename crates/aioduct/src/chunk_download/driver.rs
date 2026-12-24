@@ -10,6 +10,7 @@ use http::header::{IF_RANGE, RANGE};
 use http_body::{Body, Frame, SizeHint};
 
 use crate::client::HttpEngine;
+use crate::core::time::UnixTime;
 use crate::decompress::AcceptEncoding;
 use crate::error::AioductError;
 use crate::mode::{ExecutionMode, LocalMode, SendMode};
@@ -373,6 +374,10 @@ where
 
     fn sleep(&self, duration: Duration) -> Self::Sleep {
         crate::runtime::time::DeadlineSleep::after(duration)
+    }
+
+    fn wall_now(&self) -> UnixTime {
+        UnixTime::from_system_time_saturating(R::system_time())
     }
 
     fn accept_encoding(&self) -> AcceptEncoding {
@@ -1417,6 +1422,46 @@ mod tests_dual_mode {
             assert_eq!(written, PAYLOAD.len() as u64);
             assert_eq!(*local_sink.0.borrow(), PAYLOAD);
             assert_eq!(active.get(), 0);
+        });
+    }
+
+    #[test]
+    fn engine_transport_wall_now_reads_runtime_system_time_in_send_and_local_modes() {
+        use std::time::SystemTime;
+
+        FakeRuntime::enter(|rt| {
+            let anchor = SystemTime::UNIX_EPOCH + Duration::from_secs(1_796_947_200);
+            rt.set_system_time(anchor);
+            assert_eq!(rt.wall_reads(), 0);
+
+            let send_engine =
+                HttpEngineBuilder::<FakeRuntime, RangeStubConnector, NoopObserver, SendMode>::new(
+                    RangeStubConnector,
+                )
+                .build()
+                .unwrap();
+            let send_transport = EngineTransport::new(send_engine);
+            assert_eq!(
+                send_transport.wall_now(),
+                UnixTime::from_secs(1_796_947_200)
+            );
+            assert_eq!(rt.wall_reads(), 1);
+
+            rt.advance_system_time(Duration::from_secs(42));
+            let local_engine = HttpEngineBuilder::<
+                FakeLocalRuntime,
+                LocalRangeStubConnector,
+                NoopObserver,
+                LocalMode,
+            >::new(LocalRangeStubConnector::default())
+            .build()
+            .unwrap();
+            let local_transport = EngineTransport::new(local_engine);
+            assert_eq!(
+                local_transport.wall_now(),
+                UnixTime::from_secs(1_796_947_242)
+            );
+            assert_eq!(rt.wall_reads(), 2);
         });
     }
 }

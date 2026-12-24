@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use hyper::rt::{self, Read, Write};
 use pin_project_lite::pin_project;
@@ -35,6 +35,10 @@ impl RuntimeCompletion for SmolRuntime {
 
     fn now() -> Instant {
         Instant::now()
+    }
+
+    fn system_time() -> SystemTime {
+        SystemTime::now()
     }
 
     fn sleep(duration: Duration) -> Self::Sleep {
@@ -397,6 +401,7 @@ mod tests {
     #[test]
     fn runtime_completion_sleep() {
         use crate::runtime::RuntimeCompletion;
+        assert!(<SmolRuntime as RuntimeCompletion>::system_time() > SystemTime::UNIX_EPOCH);
         smol::block_on(async {
             let start = <SmolRuntime as RuntimeCompletion>::now();
             <SmolRuntime as RuntimeCompletion>::sleep(Duration::from_millis(10)).await;

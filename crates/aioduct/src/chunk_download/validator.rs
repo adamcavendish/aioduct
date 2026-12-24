@@ -1,12 +1,12 @@
 use std::fmt::Write as _;
 use std::str;
-use std::time::SystemTime;
 
 use http::header::{DATE, ETAG, HeaderName, LAST_MODIFIED};
 use http::{HeaderMap, HeaderValue};
 
+use crate::core::time::UnixTime;
 use crate::error::{AioductError, ChunkDownloadError, ValidatorHeader, ValidatorMismatchKind};
-use crate::http_date::{parse_strict_http_date_at, system_time_to_unix_secs};
+use crate::http_date::parse_strict_http_date_at;
 
 // Without evidence of a shared clock, use the conservative skew allowance
 // discussed in RFC 9110 Appendix B.4. Section 8.8.2.2 leaves the margin to
@@ -181,11 +181,11 @@ fn single_trimmed_header(headers: &HeaderMap, name: HeaderName) -> Option<&str> 
 //= references/rfc/rfc9110.txt#section-13.1.5
 //# A valid entity-tag can be distinguished from a valid HTTP-date by
 //# examining the first three characters for a DQUOTE.
-fn extract_strong_last_modified(headers: &HeaderMap) -> Option<HeaderValue> {
+fn extract_strong_last_modified(headers: &HeaderMap, now: UnixTime) -> Option<HeaderValue> {
     let raw_lm = single_trimmed_header(headers, LAST_MODIFIED)?;
     let raw_date = single_trimmed_header(headers, DATE)?;
 
-    let now_secs = system_time_to_unix_secs(SystemTime::now());
+    let now_secs = now.seconds();
     let lm = parse_strict_http_date_at(raw_lm, now_secs)?;
     let date = parse_strict_http_date_at(raw_date, now_secs)?;
 
@@ -231,6 +231,7 @@ fn extract_strong_last_modified(headers: &HeaderMap) -> Option<HeaderValue> {
 pub(super) fn extract_validator(
     headers: &HeaderMap,
     policy: Validator,
+    now: UnixTime,
 ) -> Option<SelectedValidator> {
     match policy {
         Validator::None => Some(SelectedValidator::Unvalidated),
@@ -248,9 +249,8 @@ pub(super) fn extract_validator(
             EtagPresence::Multiple
             | EtagPresence::UnusableUtf8(_)
             | EtagPresence::UnusableNonUtf8(_) => None,
-            EtagPresence::Absent => {
-                extract_strong_last_modified(headers).map(SelectedValidator::StrongLastModified)
-            }
+            EtagPresence::Absent => extract_strong_last_modified(headers, now)
+                .map(SelectedValidator::StrongLastModified),
         },
     }
 }
@@ -296,7 +296,11 @@ impl SelectedValidator {
     //# A client that has received multiple partial responses to GET requests
     //# on a target resource MAY combine those responses into a larger
     //# continuous range if they share the same strong validator.
-    pub(super) fn validate_part_headers(&self, headers: &HeaderMap) -> Result<(), AioductError> {
+    pub(super) fn validate_part_headers(
+        &self,
+        headers: &HeaderMap,
+        now: UnixTime,
+    ) -> Result<(), AioductError> {
         match self {
             Self::Unvalidated => Ok(()),
             Self::StrongEtag(expected) => match parse_etag_presence(headers) {
@@ -416,7 +420,7 @@ impl SelectedValidator {
                 if trimmed == expected.as_bytes() {
                     return Ok(());
                 }
-                let now_secs = system_time_to_unix_secs(SystemTime::now());
+                let now_secs = now.seconds();
                 match str::from_utf8(trimmed) {
                     Ok(raw) => match parse_strict_http_date_at(raw, now_secs) {
                         Some(parsed) if parsed.format_imf_fixdate().as_ref() == Some(expected) => {
@@ -457,6 +461,12 @@ impl SelectedValidator {
 mod tests {
     use super::*;
     use crate::http_date::assemble_http_date;
+
+    const TEST_NOW: UnixTime = UnixTime::from_secs(1_796_947_200);
+
+    fn extract_validator(headers: &HeaderMap, policy: Validator) -> Option<SelectedValidator> {
+        super::extract_validator(headers, policy, TEST_NOW)
+    }
 
     //= references/rfc/rfc9110.txt#section-8.8.3
     //= type=test
@@ -698,7 +708,7 @@ mod tests {
 
         let mut matching = HeaderMap::new();
         matching.insert(ETAG, HeaderValue::from_static("\"v1\""));
-        assert!(etag_val.validate_part_headers(&matching).is_ok());
+        assert!(etag_val.validate_part_headers(&matching, TEST_NOW).is_ok());
 
         // RFC 9110 §8.8.3.2: strong comparison is character-by-character, case-sensitive,
         // and does not backslash-unescape opaque-tag.
@@ -706,7 +716,7 @@ mod tests {
         wrong_case.insert(ETAG, HeaderValue::from_static("\"V1\""));
         assert!(
             etag_val
-                .validate_part_headers(&wrong_case)
+                .validate_part_headers(&wrong_case, TEST_NOW)
                 .unwrap_err()
                 .is_validator_mismatch()
         );
@@ -716,7 +726,7 @@ mod tests {
         unescaped.insert(ETAG, HeaderValue::from_static("\"ab\""));
         assert!(
             backslash_val
-                .validate_part_headers(&unescaped)
+                .validate_part_headers(&unescaped, TEST_NOW)
                 .unwrap_err()
                 .is_validator_mismatch()
         );
@@ -724,13 +734,15 @@ mod tests {
         literal_backslash.insert(ETAG, HeaderValue::from_static("\"a\\b\""));
         assert!(
             backslash_val
-                .validate_part_headers(&literal_backslash)
+                .validate_part_headers(&literal_backslash, TEST_NOW)
                 .is_ok()
         );
 
         let mut changed = HeaderMap::new();
         changed.insert(ETAG, HeaderValue::from_static("\"v2\""));
-        let err = etag_val.validate_part_headers(&changed).unwrap_err();
+        let err = etag_val
+            .validate_part_headers(&changed, TEST_NOW)
+            .unwrap_err();
         assert!(matches!(
             err,
             AioductError::ChunkDownload(ChunkDownloadError::ValidatorMismatch {
@@ -743,7 +755,7 @@ mod tests {
 
         let mut weak = HeaderMap::new();
         weak.insert(ETAG, HeaderValue::from_static("W/\"v1\""));
-        let weak_err = etag_val.validate_part_headers(&weak).unwrap_err();
+        let weak_err = etag_val.validate_part_headers(&weak, TEST_NOW).unwrap_err();
         assert!(matches!(
             weak_err,
             AioductError::ChunkDownload(ChunkDownloadError::ValidatorMismatch {
@@ -755,7 +767,9 @@ mod tests {
         ));
 
         let missing = HeaderMap::new();
-        let err = etag_val.validate_part_headers(&missing).unwrap_err();
+        let err = etag_val
+            .validate_part_headers(&missing, TEST_NOW)
+            .unwrap_err();
         assert!(matches!(
             err,
             AioductError::ChunkDownload(ChunkDownloadError::ValidatorMismatch {
@@ -784,16 +798,26 @@ mod tests {
         let mut literal_sentinel = HeaderMap::new();
         literal_sentinel.insert(ETAG, HeaderValue::from_static("<multiple ETag headers>"));
 
-        let err_a = etag_val.validate_part_headers(&obs_a).unwrap_err();
-        let err_b = etag_val.validate_part_headers(&obs_b).unwrap_err();
-        let err_ff = etag_val.validate_part_headers(&obs_ff).unwrap_err();
-        let err_ascii = etag_val.validate_part_headers(&ascii_escaped).unwrap_err();
-        let err_malformed = etag_val
-            .validate_part_headers(&malformed_escaped)
+        let err_a = etag_val
+            .validate_part_headers(&obs_a, TEST_NOW)
             .unwrap_err();
-        let err_dup = etag_val.validate_part_headers(&duplicate).unwrap_err();
+        let err_b = etag_val
+            .validate_part_headers(&obs_b, TEST_NOW)
+            .unwrap_err();
+        let err_ff = etag_val
+            .validate_part_headers(&obs_ff, TEST_NOW)
+            .unwrap_err();
+        let err_ascii = etag_val
+            .validate_part_headers(&ascii_escaped, TEST_NOW)
+            .unwrap_err();
+        let err_malformed = etag_val
+            .validate_part_headers(&malformed_escaped, TEST_NOW)
+            .unwrap_err();
+        let err_dup = etag_val
+            .validate_part_headers(&duplicate, TEST_NOW)
+            .unwrap_err();
         let err_sentinel = etag_val
-            .validate_part_headers(&literal_sentinel)
+            .validate_part_headers(&literal_sentinel, TEST_NOW)
             .unwrap_err();
         assert!(
             err_ff.to_string().contains(r#""\xff" (non-UTF-8)"#),
@@ -823,14 +847,18 @@ mod tests {
             "Wed, 21 Oct 2015 07:28:00 GMT",
         ));
         // Omitted Last-Modified on 206 to If-Range is allowed (RFC 9110 §15.3.7).
-        assert!(lm_val.validate_part_headers(&HeaderMap::new()).is_ok());
+        assert!(
+            lm_val
+                .validate_part_headers(&HeaderMap::new(), TEST_NOW)
+                .is_ok()
+        );
 
         let mut same_lm = HeaderMap::new();
         same_lm.insert(
             LAST_MODIFIED,
             HeaderValue::from_static("Wed, 21 Oct 2015 07:28:00 GMT"),
         );
-        assert!(lm_val.validate_part_headers(&same_lm).is_ok());
+        assert!(lm_val.validate_part_headers(&same_lm, TEST_NOW).is_ok());
 
         // Pairwise non-collision matrix for StrongLastModified across ETag vs Last-Modified.
         let mut lm_unexpected_strong_etag = HeaderMap::new();
@@ -865,7 +893,9 @@ mod tests {
             HeaderValue::from_static("Thu, 22 Oct 2015 07:28:00 GMT"),
         );
 
-        let lm_diff_err = lm_val.validate_part_headers(&lm_diff_date).unwrap_err();
+        let lm_diff_err = lm_val
+            .validate_part_headers(&lm_diff_date, TEST_NOW)
+            .unwrap_err();
         assert!(matches!(
             lm_diff_err,
             AioductError::ChunkDownload(ChunkDownloadError::ValidatorMismatch {
@@ -875,7 +905,7 @@ mod tests {
             })
         ));
         let lm_malformed_err = lm_val
-            .validate_part_headers(&lm_malformed_date)
+            .validate_part_headers(&lm_malformed_date, TEST_NOW)
             .unwrap_err();
         assert!(matches!(
             lm_malformed_err,
@@ -888,21 +918,31 @@ mod tests {
 
         let lm_distinct = [
             lm_val
-                .validate_part_headers(&lm_unexpected_strong_etag)
+                .validate_part_headers(&lm_unexpected_strong_etag, TEST_NOW)
                 .unwrap_err(),
             lm_val
-                .validate_part_headers(&lm_unexpected_obs_etag)
+                .validate_part_headers(&lm_unexpected_obs_etag, TEST_NOW)
                 .unwrap_err(),
-            lm_val.validate_part_headers(&lm_weak_etag).unwrap_err(),
             lm_val
-                .validate_part_headers(&lm_malformed_etag)
+                .validate_part_headers(&lm_weak_etag, TEST_NOW)
                 .unwrap_err(),
-            lm_val.validate_part_headers(&lm_non_utf8_etag).unwrap_err(),
-            lm_val.validate_part_headers(&lm_dup_etag).unwrap_err(),
+            lm_val
+                .validate_part_headers(&lm_malformed_etag, TEST_NOW)
+                .unwrap_err(),
+            lm_val
+                .validate_part_headers(&lm_non_utf8_etag, TEST_NOW)
+                .unwrap_err(),
+            lm_val
+                .validate_part_headers(&lm_dup_etag, TEST_NOW)
+                .unwrap_err(),
             lm_diff_err,
             lm_malformed_err,
-            lm_val.validate_part_headers(&lm_non_utf8_date).unwrap_err(),
-            lm_val.validate_part_headers(&lm_dup_date).unwrap_err(),
+            lm_val
+                .validate_part_headers(&lm_non_utf8_date, TEST_NOW)
+                .unwrap_err(),
+            lm_val
+                .validate_part_headers(&lm_dup_date, TEST_NOW)
+                .unwrap_err(),
         ];
         for (i, left) in lm_distinct.iter().enumerate() {
             assert!(left.is_validator_mismatch());
@@ -924,7 +964,7 @@ mod tests {
         );
         assert!(
             lm_val
-                .validate_part_headers(&earlier_lm)
+                .validate_part_headers(&earlier_lm, TEST_NOW)
                 .unwrap_err()
                 .is_validator_mismatch()
         );
@@ -936,7 +976,7 @@ mod tests {
         );
         assert!(
             lm_val
-                .validate_part_headers(&changed_lm)
+                .validate_part_headers(&changed_lm, TEST_NOW)
                 .unwrap_err()
                 .is_validator_mismatch()
         );
@@ -949,7 +989,7 @@ mod tests {
         );
         assert!(
             lm_val
-                .validate_part_headers(&dup_lm)
+                .validate_part_headers(&dup_lm, TEST_NOW)
                 .unwrap_err()
                 .is_validator_mismatch()
         );
@@ -972,13 +1012,13 @@ mod tests {
         headers.insert(ETAG, obs_etag.clone());
         let selected = extract_validator(&headers, Validator::StrongEtag).unwrap();
         assert_eq!(selected, SelectedValidator::StrongEtag(obs_etag.clone()));
-        assert!(selected.validate_part_headers(&headers).is_ok());
+        assert!(selected.validate_part_headers(&headers, TEST_NOW).is_ok());
 
         let mut different_obs = HeaderMap::new();
         different_obs.insert(ETAG, HeaderValue::from_bytes(b"\"\x80\xfd\xff\"").unwrap());
         assert!(
             selected
-                .validate_part_headers(&different_obs)
+                .validate_part_headers(&different_obs, TEST_NOW)
                 .unwrap_err()
                 .is_validator_mismatch()
         );
@@ -1037,7 +1077,7 @@ mod tests {
             only_etag.insert(ETAG, HeaderValue::from_static(etag));
             assert!(
                 lm_val
-                    .validate_part_headers(&only_etag)
+                    .validate_part_headers(&only_etag, TEST_NOW)
                     .unwrap_err()
                     .is_validator_mismatch(),
                 "unexpected ETag `{etag}` must fail StrongLastModified validation"
@@ -1050,7 +1090,7 @@ mod tests {
             );
             assert!(
                 lm_val
-                    .validate_part_headers(&with_matching_lm)
+                    .validate_part_headers(&with_matching_lm, TEST_NOW)
                     .unwrap_err()
                     .is_validator_mismatch(),
                 "unexpected ETag `{etag}` with matching Last-Modified must fail"
@@ -1079,7 +1119,11 @@ mod tests {
             LAST_MODIFIED,
             HeaderValue::from_static("Saturday, 31-Dec-16 23:59:60 GMT"),
         );
-        assert!(leap_selected.validate_part_headers(&same_leap_obs).is_ok());
+        assert!(
+            leap_selected
+                .validate_part_headers(&same_leap_obs, TEST_NOW)
+                .is_ok()
+        );
 
         let mut next_midnight = HeaderMap::new();
         next_midnight.insert(
@@ -1088,7 +1132,7 @@ mod tests {
         );
         assert!(
             leap_selected
-                .validate_part_headers(&next_midnight)
+                .validate_part_headers(&next_midnight, TEST_NOW)
                 .unwrap_err()
                 .is_validator_mismatch(),
             "00:00:00 must not match leap second 23:59:60"
@@ -1163,14 +1207,14 @@ mod tests {
             // Echoed obs-date or IMF-fixdate both validate on 206; changed date fails.
             let mut echo_obs = HeaderMap::new();
             echo_obs.insert(LAST_MODIFIED, HeaderValue::from_static(obs));
-            assert!(selected.validate_part_headers(&echo_obs).is_ok());
+            assert!(selected.validate_part_headers(&echo_obs, TEST_NOW).is_ok());
 
             let mut echo_imf = HeaderMap::new();
             echo_imf.insert(
                 LAST_MODIFIED,
                 HeaderValue::from_static("Sun, 06 Nov 1994 08:49:37 GMT"),
             );
-            assert!(selected.validate_part_headers(&echo_imf).is_ok());
+            assert!(selected.validate_part_headers(&echo_imf, TEST_NOW).is_ok());
         }
     }
 
@@ -1224,5 +1268,69 @@ mod tests {
                 "malformed Last-Modified `{bad}` must not qualify for If-Range"
             );
         }
+    }
+
+    #[test]
+    fn rfc850_last_modified_validator_uses_explicit_wall_time_cutoff() {
+        let cutoff = UnixTime::from_secs(
+            assemble_http_date(2026, 12, 11, 12, 30, 45)
+                .unwrap()
+                .unix_secs,
+        );
+        let after_cutoff = cutoff
+            .checked_add(std::time::Duration::from_secs(1))
+            .unwrap();
+
+        // At 2026-12-11T12:30:45Z, `11-Dec-76 12:30:45` resolves to 2076; with
+        // Date = 2076-12-11 12:31:45 (+60s) it qualifies as 2076.
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            LAST_MODIFIED,
+            HeaderValue::from_static("Friday, 11-Dec-76 12:30:45 GMT"),
+        );
+        headers.insert(
+            DATE,
+            HeaderValue::from_static("Fri, 11 Dec 2076 12:31:45 GMT"),
+        );
+        let selected_2076 = super::extract_validator(&headers, Validator::Strong, cutoff).unwrap();
+        assert_eq!(
+            selected_2076.if_range_header(),
+            Some(HeaderValue::from_static("Fri, 11 Dec 2076 12:30:45 GMT"))
+        );
+
+        // One second earlier in `now` shifts the 50-year cutoff down by 1s,
+        // wrapping `11-Dec-76 12:30:45` back to 1976 in both extraction and
+        // 206 part validation!
+        let before_cutoff = cutoff
+            .checked_sub(std::time::Duration::from_secs(1))
+            .unwrap();
+        let selected_1976 =
+            super::extract_validator(&headers, Validator::Strong, before_cutoff).unwrap();
+        assert_eq!(
+            selected_1976.if_range_header(),
+            Some(HeaderValue::from_static("Sat, 11 Dec 1976 12:30:45 GMT"))
+        );
+
+        let mut part_headers = HeaderMap::new();
+        part_headers.insert(
+            LAST_MODIFIED,
+            HeaderValue::from_static("Friday, 11-Dec-76 12:30:45 GMT"),
+        );
+        assert!(
+            selected_2076
+                .validate_part_headers(&part_headers, cutoff)
+                .is_ok()
+        );
+        assert!(
+            selected_2076
+                .validate_part_headers(&part_headers, after_cutoff)
+                .is_ok()
+        );
+        assert!(
+            selected_2076
+                .validate_part_headers(&part_headers, before_cutoff)
+                .unwrap_err()
+                .is_validator_mismatch()
+        );
     }
 }

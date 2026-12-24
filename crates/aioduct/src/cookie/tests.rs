@@ -1,6 +1,6 @@
 use super::*;
 use http::header::HeaderValue;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 fn headers_with_cookies(cookies: &[&str]) -> HeaderMap {
     let mut headers = HeaderMap::new();
@@ -642,13 +642,13 @@ fn apply_to_request_merges_with_existing_cookie_header() {
 #[test]
 fn compute_unix_time_pre_1970_returns_epoch() {
     let result = compute_unix_time(1969, 12, 31, 23, 59, 59);
-    assert_eq!(result, Some(SystemTime::UNIX_EPOCH));
+    assert_eq!(result, Some(UnixTime::UNIX_EPOCH));
 }
 
 #[test]
 fn compute_unix_time_epoch_exactly() {
     let result = compute_unix_time(1970, 1, 1, 0, 0, 0).unwrap();
-    assert_eq!(result, SystemTime::UNIX_EPOCH);
+    assert_eq!(result, UnixTime::UNIX_EPOCH);
 }
 
 #[test]
@@ -684,16 +684,14 @@ fn parse_rfc850_two_digit_year_below_70() {
     let result = parse_cookie_date("Monday, 15-Jan-25 10:30:00 GMT");
     assert!(result.is_some(), "rfc850 with 2-digit year 25 should parse");
     let t = result.unwrap();
-    assert!(t > SystemTime::UNIX_EPOCH);
+    assert!(t > UnixTime::UNIX_EPOCH);
 }
 
 #[test]
 fn parse_rfc850_two_digit_year_exactly_69() {
-    // Year 69 < 70, so gets 2000 added -> 2069 (future).
+    // Year 69 < 70, so gets 2000 added -> 2069-03-01T00:00:00Z.
     let result = parse_cookie_date("Wednesday, 01-Mar-69 00:00:00 GMT");
-    assert!(result.is_some());
-    let t = result.unwrap();
-    assert!(t > SystemTime::now());
+    assert_eq!(result, Some(UnixTime::from_secs(3_129_321_600)));
 }
 
 #[test]
@@ -702,24 +700,21 @@ fn parse_rfc850_two_digit_year_70_gets_1900() {
     let result = parse_cookie_date("Thursday, 01-Jan-70 00:00:01 GMT");
     assert!(result.is_some());
     let t = result.unwrap();
-    assert_eq!(t, SystemTime::UNIX_EPOCH + Duration::from_secs(1));
+    assert_eq!(t, UnixTime::from_secs(1));
 }
 
 #[test]
 fn parse_asctime_valid_format() {
-    // Standard asctime format: "Wdy Mon DD HH:MM:SS YYYY"
+    // Standard asctime format: "Wdy Mon DD HH:MM:SS YYYY" -> 2099-01-01T00:00:00Z.
     let result = parse_cookie_date("Thu Jan  1 00:00:00 2099");
-    assert!(result.is_some());
-    let t = result.unwrap();
-    assert!(t > SystemTime::now(), "2099 should be in the future");
+    assert_eq!(result, Some(UnixTime::from_secs(4_070_908_800)));
 }
 
 #[test]
 fn parse_asctime_past_date() {
+    // 2020-01-01T00:00:00Z.
     let result = parse_cookie_date("Wed Jan  1 00:00:00 2020");
-    assert!(result.is_some());
-    let t = result.unwrap();
-    assert!(t < SystemTime::now(), "2020 should be in the past");
+    assert_eq!(result, Some(UnixTime::from_secs(1_577_836_800)));
 }
 
 #[test]
@@ -1139,7 +1134,9 @@ fn cookie_lifetime_uses_last_valid_max_age_before_expires() {
     ] {
         let cookie = parse_set_cookie(&format!("k=v; {attrs}"), "example.com", "/").unwrap();
         assert!(!cookie.expired, "{attrs}");
-        assert!(cookie.expires_at.unwrap() > SystemTime::now());
+        assert!(
+            cookie.expires_at.unwrap() > UnixTime::from_system_time_saturating(SystemTime::now())
+        );
     }
 }
 
@@ -1546,7 +1543,7 @@ fn max_age_rfc6265_edge_cases() {
     )
     .unwrap();
     assert!(!c.expired);
-    assert!(c.expires_at.unwrap() > SystemTime::now());
+    assert!(c.expires_at.unwrap() > UnixTime::from_system_time_saturating(SystemTime::now()));
 }
 
 #[test]
@@ -1600,7 +1597,7 @@ fn jar_evicts_expired_cookies_on_read() {
                 http_only: false,
                 same_site: None,
                 expired: false,
-                expires_at: Some(SystemTime::UNIX_EPOCH),
+                expires_at: Some(UnixTime::UNIX_EPOCH),
                 host_only: true,
                 creation_order: 1,
             }],
@@ -1609,4 +1606,45 @@ fn jar_evicts_expired_cookies_on_read() {
     assert!(jar.cookies().is_empty());
     let inner = jar.inner.lock().unwrap();
     assert!(inner.by_domain.is_empty());
+}
+
+#[test]
+fn cookie_jar_at_obeys_explicit_wall_clock_without_ambient_time() {
+    let jar = CookieJar::new();
+    // 2025-01-01T00:00:00Z
+    let t0 = UnixTime::from_secs(1_735_689_600);
+    let headers = headers_with_cookies(&[
+        "short=1; Max-Age=60; Path=/",
+        "dated=2; Expires=Wed, 01 Jan 2025 00:02:00 GMT; Path=/",
+        "forever=3; Max-Age=999999999999999999999999999999; Path=/",
+    ]);
+    jar.store_from_response_at("example.com", "/", &headers, t0);
+
+    let t59 = t0.checked_add(std::time::Duration::from_secs(59)).unwrap();
+    assert_eq!(jar.cookies_at(t59).len(), 3);
+
+    // At +60s `short` expires (`exp <= now`) while `dated` and `forever` stay live.
+    let t60 = t0.checked_add(std::time::Duration::from_secs(60)).unwrap();
+    let mut req_headers = HeaderMap::new();
+    let applied = jar
+        .apply_to_request_tracking_at("example.com", false, "/", None, &mut req_headers, t60)
+        .expect("dated and forever cookies should apply");
+    let cookie_str = applied.to_str().unwrap();
+    assert!(!cookie_str.contains("short=1"), "{cookie_str}");
+    assert!(cookie_str.contains("dated=2"), "{cookie_str}");
+    assert!(cookie_str.contains("forever=3"), "{cookie_str}");
+
+    // Backward wall-clock jump does not resurrect already-evicted `short`.
+    assert_eq!(jar.cookies_at(t0).len(), 2);
+
+    // At +120s `dated` expires while overflow-clamped `forever` remains valid
+    // up to 9999-12-31T23:59:59Z.
+    let t120 = t0.checked_add(std::time::Duration::from_secs(120)).unwrap();
+    let remaining = jar.cookies_at(t120);
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].name(), "forever");
+    assert_eq!(
+        remaining[0].expires_at,
+        Some(UnixTime::from_secs(253_402_300_799))
+    );
 }

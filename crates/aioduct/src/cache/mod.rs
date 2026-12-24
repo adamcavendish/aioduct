@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http::header::{
@@ -7,6 +7,8 @@ use http::header::{
     IF_NONE_MATCH, LAST_MODIFIED, LOCATION, RANGE, VARY,
 };
 use http::{HeaderMap, Method, StatusCode, Uri};
+
+use crate::core::time::UnixTime;
 
 mod clock;
 #[cfg(feature = "__fuzz")]
@@ -27,7 +29,9 @@ pub(crate) use policy::{allows_stale_on_error, can_store_response};
 pub use store::{CacheStore, InMemoryCacheStore};
 
 #[cfg(test)]
-use crate::http_date::parse_http_date as httpdate_parse;
+fn httpdate_parse(input: &str) -> Option<UnixTime> {
+    crate::http_date::parse_http_date_unix_at(input, UnixTime::from_secs(1_700_000_000))
+}
 #[cfg(test)]
 use headers::cache_timing;
 use headers::{
@@ -56,7 +60,7 @@ pub struct CacheEntry {
     pub(crate) body: Bytes,
     pub(crate) stored_at: Instant,
     pub(crate) clock: EntryClockMeta,
-    pub(crate) response_date: SystemTime,
+    pub(crate) response_date: UnixTime,
     pub(crate) max_age: Option<Duration>,
     pub(crate) etag: Option<String>,
     pub(crate) last_modified: Option<String>,
@@ -306,8 +310,7 @@ impl HttpCache {
         }
     }
 
-    #[cfg(any(test, not(target_arch = "wasm32")))]
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn store(
         &self,
         method: &Method,
@@ -325,6 +328,7 @@ impl HttpCache {
             body,
             request_headers,
             self.now(),
+            UnixTime::from_system_time_saturating(std::time::SystemTime::now()),
         );
     }
 
@@ -338,6 +342,7 @@ impl HttpCache {
         body: &Bytes,
         request_headers: &HeaderMap,
         request_time: Instant,
+        received_wall: UnixTime,
     ) {
         if !can_store_request(method, request_headers) || !is_cacheable_status(status) {
             return;
@@ -354,7 +359,7 @@ impl HttpCache {
             request_headers,
             stored_at,
             entry_clock,
-            SystemTime::now(),
+            received_wall,
             response_delay,
         ) else {
             return;
@@ -379,6 +384,7 @@ impl HttpCache {
             not_modified_headers,
             request_headers,
             self.now(),
+            UnixTime::from_system_time_saturating(std::time::SystemTime::now()),
         )
     }
 
@@ -386,6 +392,7 @@ impl HttpCache {
     //# For each stored response identified, the cache MUST update its header
     //# fields with the header fields provided in the 304 (Not Modified)
     //# response, as per Section 3.2.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn revalidate_with_request_time(
         &self,
         method: &Method,
@@ -394,6 +401,7 @@ impl HttpCache {
         not_modified_headers: &HeaderMap,
         request_headers: &HeaderMap,
         request_time: Instant,
+        received_wall: UnixTime,
     ) -> CachedResponse {
         if !validators_match_for_freshen(&cached.headers, not_modified_headers) {
             return cached;
@@ -402,13 +410,12 @@ impl HttpCache {
         let merged_headers = merge_revalidation_headers(&cached.headers, not_modified_headers);
         let (captured_at, entry_clock) = self.clock.capture_store();
         let response_delay = captured_at.saturating_duration_since(request_time);
-        let now = SystemTime::now();
         let directives = parse_cache_control(&merged_headers);
         let (initial_age, _max_age) = cache_timing_with_receipt(
             &merged_headers,
             not_modified_headers,
             directives.max_age,
-            now,
+            received_wall,
             response_delay,
         );
 
@@ -431,7 +438,7 @@ impl HttpCache {
                 request_headers,
                 captured_at,
                 entry_clock,
-                now,
+                received_wall,
                 response_delay,
             ) {
                 self.store.put(method, uri, entry);
@@ -594,7 +601,7 @@ fn build_cache_entry(
     request_headers: &HeaderMap,
     stored_at: Instant,
     clock: EntryClockMeta,
-    now: SystemTime,
+    now: UnixTime,
     response_delay: Duration,
 ) -> Option<CacheEntry> {
     let directives = parse_cache_control(&stored_headers);

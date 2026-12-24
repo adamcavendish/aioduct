@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use compio_driver::{ToSharedFd, op::Connect};
 use compio_runtime::FutureExt;
@@ -35,6 +35,10 @@ impl RuntimeCompletion for CompioRuntime {
 
     fn now() -> Instant {
         Instant::now()
+    }
+
+    fn system_time() -> SystemTime {
+        SystemTime::now()
     }
 
     fn sleep(duration: Duration) -> Self::Sleep {
@@ -612,6 +616,7 @@ mod tests {
     #[test]
     fn runtime_completion_sleep() {
         use crate::runtime::RuntimeCompletion;
+        assert!(<CompioRuntime as RuntimeCompletion>::system_time() > SystemTime::UNIX_EPOCH);
         compio_runtime::Runtime::new().unwrap().block_on(async {
             let start = <CompioRuntime as RuntimeCompletion>::now();
             <CompioRuntime as RuntimeCompletion>::sleep(Duration::from_millis(10)).await;

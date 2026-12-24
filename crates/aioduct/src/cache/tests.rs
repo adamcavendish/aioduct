@@ -1,7 +1,9 @@
 use super::*;
 
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::SystemTime;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http::header::{CACHE_CONTROL, ETAG, EXPIRES, LAST_MODIFIED};
@@ -989,7 +991,7 @@ fn test_poisoned_lock_put_is_noop() {
         body: Bytes::from("data"),
         stored_at: Instant::now(),
         clock: EntryClockMeta::wall_clock(),
-        response_date: SystemTime::now(),
+        response_date: UnixTime::from_secs(1_700_000_000),
         max_age: Some(Duration::from_secs(60)),
         etag: None,
         last_modified: None,
@@ -1262,7 +1264,7 @@ fn cache_age_is_preserved_and_replaced_once() {
 
 #[test]
 fn cache_dates_handle_pre_epoch_and_invalid_days() {
-    assert!(httpdate_parse("Wed, 31 Dec 1969 23:59:59 GMT").unwrap() < SystemTime::UNIX_EPOCH);
+    assert!(httpdate_parse("Wed, 31 Dec 1969 23:59:59 GMT").unwrap() < UnixTime::UNIX_EPOCH);
     assert!(httpdate_parse("Sun, 00 Mar 2020 00:00:00 GMT").is_none());
 }
 
@@ -1637,7 +1639,7 @@ fn delta_seconds_overflow_and_age_arithmetic_saturate_safely() {
             body: Bytes::from("max-age"),
             stored_at,
             clock: EntryClockMeta::wall_clock(),
-            response_date: SystemTime::now(),
+            response_date: UnixTime::from_secs(1_700_000_000),
             max_age: Some(max_secs),
             etag: Some("\"max\"".to_owned()),
             last_modified: None,
@@ -2357,7 +2359,7 @@ fn virtual_clock_controls_freshness_stale_windows_age_and_response_delay() {
                 body: Bytes::from_static(b"direct-body"),
                 stored_at: Instant::now(),
                 clock: EntryClockMeta::wall_clock(),
-                response_date: SystemTime::now(),
+                response_date: UnixTime::from_secs(1_700_000_000),
                 max_age: Some(Duration::from_secs(60)),
                 etag: Some("\"direct-v1\"".to_owned()),
                 last_modified: None,
@@ -2470,6 +2472,7 @@ fn virtual_clock_controls_freshness_stale_windows_age_and_response_delay() {
             &Bytes::from_static(b"delayed"),
             &HeaderMap::new(),
             req_start,
+            rt.unix_time(),
         );
 
         let CacheLookup::Fresh(hit) = cache.lookup(&Method::GET, &delay_uri, &HeaderMap::new())
@@ -2502,6 +2505,7 @@ fn virtual_clock_controls_freshness_stale_windows_age_and_response_delay() {
             &not_modified,
             &HeaderMap::new(),
             reval_start,
+            rt.unix_time(),
         );
         rt.advance(Duration::from_secs(5));
         let updated_resp = updated.into_http_response_with(|body| body);
@@ -2533,6 +2537,9 @@ fn virtual_clock_handles_multi_hop_reanchoring_tiebreak_and_cross_runtime_shared
         fn now() -> Instant {
             CLOCK_A.with(FakeClock::now)
         }
+        fn system_time() -> SystemTime {
+            CLOCK_A.with(FakeClock::system_time)
+        }
         fn sleep(duration: Duration) -> Self::Sleep {
             CLOCK_A.with(|c| c.sleep(duration))
         }
@@ -2551,6 +2558,9 @@ fn virtual_clock_handles_multi_hop_reanchoring_tiebreak_and_cross_runtime_shared
 
         fn now() -> Instant {
             CLOCK_B.with(FakeClock::now)
+        }
+        fn system_time() -> SystemTime {
+            CLOCK_B.with(FakeClock::system_time)
         }
         fn sleep(duration: Duration) -> Self::Sleep {
             CLOCK_B.with(|c| c.sleep(duration))
@@ -2680,4 +2690,79 @@ fn virtual_clock_handles_multi_hop_reanchoring_tiebreak_and_cross_runtime_shared
     CLOCK_A.with(|c| c.advance(Duration::from_secs(3)));
     let resp = cross_hit.into_http_response_with(|b| b);
     assert_eq!(resp.headers()[AGE], "28");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn cache_date_and_expires_use_explicit_wall_time_while_resident_time_stays_monotonic() {
+    use http::header::DATE;
+
+    use crate::runtime::fake::FakeRuntime;
+
+    FakeRuntime::enter(|rt| {
+        let cache = HttpCache::new();
+        cache.bind_clock::<FakeRuntime>();
+
+        // 2025-01-01T00:00:10Z (10 seconds after Date header below).
+        let base_wall = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_735_689_610);
+        rt.set_system_time(base_wall);
+
+        let uri: Uri = "http://example.com/wall-clock-expires".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(DATE, "Wed, 01 Jan 2025 00:00:00 GMT".parse().unwrap());
+        headers.insert(EXPIRES, "Wed, 01 Jan 2025 00:01:00 GMT".parse().unwrap());
+        headers.insert(ETAG, "\"wall-v1\"".parse().unwrap());
+
+        let req_start = cache.now();
+        cache.store_with_request_time(
+            &Method::GET,
+            &uri,
+            StatusCode::OK,
+            &headers,
+            &Bytes::from_static(b"wall-body"),
+            &HeaderMap::new(),
+            req_start,
+            rt.unix_time(),
+        );
+
+        // Initial apparent_age = 10s, freshness_lifetime = 60s -> fresh with Age: 10.
+        let CacheLookup::Fresh(hit) = cache.lookup(&Method::GET, &uri, &HeaderMap::new()) else {
+            panic!("expected fresh hit from Date/Expires");
+        };
+        assert_eq!(hit.into_http_response_with(|b| b).headers()[AGE], "10");
+
+        // Jumping wall clock forward by 1 hour does NOT prematurely expire the
+        // cached entry because resident_time advances on the monotonic clock.
+        rt.advance_system_time(Duration::from_secs(3600));
+        assert!(matches!(
+            cache.lookup(&Method::GET, &uri, &HeaderMap::new()),
+            CacheLookup::Fresh(_)
+        ));
+
+        // Advancing monotonic time by 50s reaches total age 60s -> Stale.
+        rt.advance(Duration::from_secs(50));
+        let CacheLookup::Stale { cached, .. } = cache.lookup(&Method::GET, &uri, &HeaderMap::new())
+        else {
+            panic!("expected stale entry after 50s monotonic resident time");
+        };
+
+        // Revalidating at the new wall clock (2025-01-01T01:01:00Z) uses the
+        // explicit received_wall to compute apparent_age on the 304 response.
+        let mut not_modified = HeaderMap::new();
+        not_modified.insert(ETAG, "\"wall-v1\"".parse().unwrap());
+        not_modified.insert(DATE, "Wed, 01 Jan 2025 01:00:55 GMT".parse().unwrap());
+        not_modified.insert(EXPIRES, "Wed, 01 Jan 2025 01:02:55 GMT".parse().unwrap());
+        let reval_start = cache.now();
+        let updated = cache.revalidate_with_request_time(
+            &Method::GET,
+            &uri,
+            cached,
+            &not_modified,
+            &HeaderMap::new(),
+            reval_start,
+            rt.unix_time(),
+        );
+        // 01:01:00 - 01:00:55 = 5s initial age (wall clock was 00:00:10 + 3600 + 50 = 01:01:00).
+        assert_eq!(updated.into_http_response_with(|b| b).headers()[AGE], "5");
+    });
 }

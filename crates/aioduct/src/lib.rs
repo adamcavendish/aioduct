@@ -57,6 +57,7 @@ mod clock;
 pub mod content_range;
 /// Cookie storage and automatic cookie handling.
 pub mod cookie;
+mod core;
 mod decompress;
 mod digest_auth;
 mod digest_fields;

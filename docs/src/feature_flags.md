@@ -27,7 +27,7 @@ aioduct uses feature flags to control runtime, TLS, and serialization dependenci
 | `dot`                 | `dns`, `rustls`                             | Stable       | Runtime-agnostic Sans-IO DNS-over-TLS (RFC 7858; requires one rustls provider, works across all native runtimes)   |
 | `tower`               | tower-service, tower-layer                  | Stable       | Tower Service/Layer integration                                                                                    |
 | `tracing`             | tracing                                     | Stable       | Transport tracing diagnostics                                                                                      |
-| `precise-timing`      | none                                        | Stable       | Use `std::time::Instant` instead of the default coarse clock for sub-millisecond observer and timeout measurements |
+| `precise-timing`      | none                                        | Stable       | Use `std::time::Instant` instead of the default coarse clock for sub-millisecond observation and standalone limiter timestamps |
 | `http3`               | [h3](https://crates.io/crates/h3), quinn    | Experimental | HTTP/3 transport; works with `tokio` or `smol`, `rustls`, and one rustls provider                                  |
 
 The native runtimes use the `blocking` crate for ordinary
