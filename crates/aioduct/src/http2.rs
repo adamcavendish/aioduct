@@ -2,6 +2,8 @@ use std::borrow::Cow;
 use std::fmt;
 use std::time::Duration;
 
+use crate::error::AioductError;
+
 /// Value for the HTTP/2 Extended CONNECT `:protocol` pseudo-header (RFC 8441).
 ///
 /// Insert into a `CONNECT` request's [`http::Extensions`] to initiate an
@@ -63,8 +65,13 @@ impl fmt::Display for Protocol {
 /// Configuration for HTTP/2 connections.
 ///
 /// These settings are applied during the HTTP/2 handshake when the client
-/// negotiates an h2 connection (e.g., via ALPN over TLS).
-#[derive(Clone, Debug)]
+/// negotiates an HTTP/2 connection (via ALPN over TLS, prior-knowledge h2c,
+/// or adaptive h2c).
+///
+/// Invalid values are validated lazily by [`Http2Config::validate`] and by
+/// `HttpEngineBuilder::build` rather than panicking in setters.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[must_use = "an Http2Config does nothing unless passed to HttpEngineBuilder::http2"]
 pub struct Http2Config {
     pub(crate) initial_stream_window_size: Option<u32>,
     pub(crate) initial_connection_window_size: Option<u32>,
@@ -78,144 +85,222 @@ pub struct Http2Config {
     pub(crate) max_concurrent_reset_streams: Option<usize>,
 }
 
-impl Default for Http2Config {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Http2Config {
+    /// Minimum allowed `SETTINGS_MAX_FRAME_SIZE` in octets (RFC 9113 §§4.2, 6.5.2).
     pub(crate) const MIN_MAX_FRAME_SIZE: u32 = 16_384;
+    /// Maximum allowed `SETTINGS_MAX_FRAME_SIZE` in octets (RFC 9113 §§4.2, 6.5.2).
     pub(crate) const MAX_MAX_FRAME_SIZE: u32 = 16_777_215;
+    /// Default HTTP/2 maximum frame payload size in octets.
     pub(crate) const DEFAULT_MAX_FRAME_SIZE: usize = Self::MIN_MAX_FRAME_SIZE as usize;
+    /// Minimum initial connection-level flow-control window size in octets (RFC 9113 §6.9.2).
+    pub(crate) const MIN_CONNECTION_WINDOW_SIZE: u32 = 65_535;
+    /// Maximum HTTP/2 flow-control window size in octets (`2^31 - 1`, RFC 9113 §§6.5.2, 6.9.1).
     pub(crate) const MAX_FLOW_CONTROL_WINDOW: u32 = 0x7fff_ffff;
 
-    /// Create a new HTTP/2 config with all fields set to `None` (use protocol defaults).
+    /// Create a new HTTP/2 config with all fields unset (use protocol defaults).
+    #[must_use = "an Http2Config does nothing unless passed to HttpEngineBuilder::http2"]
     pub fn new() -> Self {
-        Self {
-            initial_stream_window_size: None,
-            initial_connection_window_size: None,
-            max_frame_size: None,
-            adaptive_window: None,
-            keep_alive_interval: None,
-            keep_alive_timeout: None,
-            keep_alive_while_idle: None,
-            max_header_list_size: None,
-            max_send_buf_size: None,
-            max_concurrent_reset_streams: None,
-        }
+        Self::default()
     }
 
     /// Set the initial stream-level flow control window size (bytes).
     ///
-    /// Must be between 1 and 2,147,483,647 (`2^31 - 1`), inclusive (RFC 9113 Sections 6.5.2 and 6.9.1).
-    ///
-    /// # Panics
-    /// Panics if `size` is 0 or exceeds `2^31 - 1` (2,147,483,647).
+    /// Valid range: `1..=2_147_483_647` (must be at least 1 so responses can
+    /// make progress, and at most `2^31 - 1` per RFC 9113 §§6.5.2 and 6.9.1).
+    /// Out-of-range values fail [`validate`](Self::validate) and client `build()`
+    /// with [`AioductError::InvalidConfig`].
+    #[must_use = "an Http2Config does nothing unless passed to HttpEngineBuilder::http2"]
     pub fn initial_stream_window_size(mut self, size: u32) -> Self {
-        assert!(size > 0, "initial_stream_window_size must be > 0");
-        //= references/rfc/rfc9113.txt#section-6.5.2
-        //# Values above the maximum flow-control window size of 2^31-1 MUST
-        //# be treated as a connection error (Section 5.4.1) of type
-        //# FLOW_CONTROL_ERROR.
-        //
-        //= references/rfc/rfc9113.txt#section-6.9.1
-        //# A sender MUST NOT allow a flow-control window to exceed 2^31-1
-        //# octets.
-        assert!(
-            size <= Self::MAX_FLOW_CONTROL_WINDOW,
-            "initial_stream_window_size must be <= {}, got {size}",
-            Self::MAX_FLOW_CONTROL_WINDOW
-        );
         self.initial_stream_window_size = Some(size);
         self
     }
 
     /// Set the initial connection-level flow control window size (bytes).
     ///
-    /// Must be between 1 and 2,147,483,647 (`2^31 - 1`), inclusive (RFC 9113 Section 6.9.1).
+    /// Valid range: `65_535..=2_147_483_647` (`2^16 - 1..=2^31 - 1`, RFC 9113 §§6.9.1 and 6.9.2).
+    /// The HTTP/2 connection flow-control window starts at 65,535 octets and can
+    /// only be grown with `WINDOW_UPDATE`, never shrunk below 65,535.
     ///
-    /// # Panics
-    /// Panics if `size` is 0 or exceeds `2^31 - 1` (2,147,483,647).
+    /// When set explicitly, this value is applied independently of
+    /// [`initial_stream_window_size`](Self::initial_stream_window_size) (effective
+    /// receive flow control is bounded by `min(stream_window, connection_window)`).
+    /// When left unset, the default 5 MiB connection window is automatically raised
+    /// to at least `initial_stream_window_size`.
+    ///
+    /// Out-of-range values fail [`validate`](Self::validate) and client `build()`
+    /// with [`AioductError::InvalidConfig`].
+    #[must_use = "an Http2Config does nothing unless passed to HttpEngineBuilder::http2"]
     pub fn initial_connection_window_size(mut self, size: u32) -> Self {
-        assert!(size > 0, "initial_connection_window_size must be > 0");
-        //= references/rfc/rfc9113.txt#section-6.9.1
-        //# A sender MUST NOT allow a flow-control window to exceed 2^31-1
-        //# octets.
-        assert!(
-            size <= Self::MAX_FLOW_CONTROL_WINDOW,
-            "initial_connection_window_size must be <= {}, got {size}",
-            Self::MAX_FLOW_CONTROL_WINDOW
-        );
         self.initial_connection_window_size = Some(size);
         self
     }
 
-    /// Set the max HTTP/2 frame size (bytes). Must be between 16,384 and 16,777,215.
+    /// Set the max HTTP/2 frame size (bytes).
     ///
-    /// # Panics
-    /// Panics if `size` is outside the range 16,384..=16,777,215 (RFC 9113 Section 4.2).
+    /// Valid range: `16_384..=16_777_215` (`2^14..=2^24 - 1`, RFC 9113 §§4.2 and 6.5.2).
+    /// Out-of-range values fail [`validate`](Self::validate) and client `build()`
+    /// with [`AioductError::InvalidConfig`].
+    #[must_use = "an Http2Config does nothing unless passed to HttpEngineBuilder::http2"]
     pub fn max_frame_size(mut self, size: u32) -> Self {
-        //= references/rfc/rfc9113.txt#section-4.2
-        //# The size of a frame payload is limited by the maximum size that a
-        //# receiver advertises in the SETTINGS_MAX_FRAME_SIZE setting.  This
-        //# setting can have any value between 2^14 (16,384) and 2^24-1
-        //# (16,777,215) octets, inclusive.
-        //
-        //= references/rfc/rfc9113.txt#section-6.5.2
-        //# The initial value is 2^14 (16,384) octets.  The value advertised
-        //# by an endpoint MUST be between this initial value and the maximum
-        //# allowed frame size (2^24-1 or 16,777,215 octets), inclusive.
-        //# Values outside this range MUST be treated as a connection error
-        //# (Section 5.4.1) of type PROTOCOL_ERROR.
-        assert!(
-            (Self::MIN_MAX_FRAME_SIZE..=Self::MAX_MAX_FRAME_SIZE).contains(&size),
-            "max_frame_size must be between 16,384 and 16,777,215, got {size}"
-        );
         self.max_frame_size = Some(size);
         self
     }
 
-    /// Enable adaptive flow-control window sizing.
+    /// Enable or disable adaptive BDP flow-control window sizing.
+    #[must_use = "an Http2Config does nothing unless passed to HttpEngineBuilder::http2"]
     pub fn adaptive_window(mut self, enabled: bool) -> Self {
         self.adaptive_window = Some(enabled);
         self
     }
 
-    /// Set the interval for HTTP/2 PING frames to keep the connection alive.
-    pub fn keep_alive_interval(mut self, interval: Duration) -> Self {
-        self.keep_alive_interval = Some(interval);
+    /// Set the interval for HTTP/2 `PING` frames to keep the connection alive.
+    ///
+    /// Pass `None` to disable periodic keep-alive frames (the default).
+    /// `Some(Duration::ZERO)` fails [`validate`](Self::validate) and client
+    /// `build()` with [`AioductError::ZeroLimit`].
+    #[must_use = "an Http2Config does nothing unless passed to HttpEngineBuilder::http2"]
+    pub fn keep_alive_interval(mut self, interval: Option<Duration>) -> Self {
+        self.keep_alive_interval = interval;
         self
     }
 
-    /// Set the timeout for HTTP/2 PING acknowledgements (default: 20s).
+    /// Set the timeout for HTTP/2 `PING` acknowledgements (default: 20s).
+    ///
+    /// `Duration::ZERO` fails [`validate`](Self::validate) and client `build()`
+    /// with [`AioductError::ZeroLimit`].
+    #[must_use = "an Http2Config does nothing unless passed to HttpEngineBuilder::http2"]
     pub fn keep_alive_timeout(mut self, timeout: Duration) -> Self {
         self.keep_alive_timeout = Some(timeout);
         self
     }
 
-    /// Send keep-alive PINGs even when there are no open streams.
+    /// Send keep-alive `PING`s even when there are no open streams.
+    #[must_use = "an Http2Config does nothing unless passed to HttpEngineBuilder::http2"]
     pub fn keep_alive_while_idle(mut self, enabled: bool) -> Self {
         self.keep_alive_while_idle = Some(enabled);
         self
     }
 
-    /// Set the max size of received header list (bytes).
+    /// Set the max size of a received header list (bytes, RFC 9113 §6.5.2).
+    ///
+    /// Zero fails [`validate`](Self::validate) and client `build()` with
+    /// [`AioductError::ZeroLimit`].
+    #[must_use = "an Http2Config does nothing unless passed to HttpEngineBuilder::http2"]
     pub fn max_header_list_size(mut self, size: u32) -> Self {
         self.max_header_list_size = Some(size);
         self
     }
 
     /// Set the max write buffer size per stream (bytes).
+    ///
+    /// Applies uniformly to regular request uploads and `CONNECT` / Extended
+    /// `CONNECT` tunnels. Zero fails [`validate`](Self::validate) and client
+    /// `build()` with [`AioductError::ZeroLimit`].
+    #[must_use = "an Http2Config does nothing unless passed to HttpEngineBuilder::http2"]
     pub fn max_send_buf_size(mut self, size: usize) -> Self {
         self.max_send_buf_size = Some(size);
         self
     }
 
-    /// Set the max number of concurrent locally-reset streams.
+    /// Set the max number of concurrent locally-reset streams retained for
+    /// late-frame tolerance.
+    ///
+    /// Zero disables late-frame tracking for locally reset streams.
+    #[must_use = "an Http2Config does nothing unless passed to HttpEngineBuilder::http2"]
     pub fn max_concurrent_reset_streams(mut self, max: usize) -> Self {
         self.max_concurrent_reset_streams = Some(max);
         self
+    }
+
+    /// Validate all configured HTTP/2 parameters against RFC 9113 and safety bounds.
+    ///
+    /// Returns [`AioductError::InvalidConfig`] for out-of-range RFC protocol
+    /// settings and [`AioductError::ZeroLimit`] for positive-only settings set
+    /// to zero.
+    pub fn validate(&self) -> Result<(), AioductError> {
+        if let Some(size) = self.initial_stream_window_size {
+            //= references/rfc/rfc9113.txt#section-6.5.2
+            //# Values above the maximum flow-control window size of 2^31-1 MUST
+            //# be treated as a connection error (Section 5.4.1) of type
+            //# FLOW_CONTROL_ERROR.
+            //
+            //= references/rfc/rfc9113.txt#section-6.9.1
+            //# A sender MUST NOT allow a flow-control window to exceed 2^31-1
+            //# octets.
+            if !(1..=Self::MAX_FLOW_CONTROL_WINDOW).contains(&size) {
+                return Err(AioductError::InvalidConfig {
+                    field: "http2.initial_stream_window_size",
+                    message: format!(
+                        "must be between 1 and {} (max per RFC 9113 §§6.5.2, 6.9.1), got {size}",
+                        Self::MAX_FLOW_CONTROL_WINDOW
+                    ),
+                });
+            }
+        }
+        if let Some(size) = self.initial_connection_window_size {
+            //= references/rfc/rfc9113.txt#section-6.9.1
+            //# A sender MUST NOT allow a flow-control window to exceed 2^31-1
+            //# octets.
+            if !(Self::MIN_CONNECTION_WINDOW_SIZE..=Self::MAX_FLOW_CONTROL_WINDOW).contains(&size) {
+                return Err(AioductError::InvalidConfig {
+                    field: "http2.initial_connection_window_size",
+                    message: format!(
+                        "must be between {} and {} (RFC 9113 §§6.9.1, 6.9.2), got {size}",
+                        Self::MIN_CONNECTION_WINDOW_SIZE,
+                        Self::MAX_FLOW_CONTROL_WINDOW
+                    ),
+                });
+            }
+        }
+        if let Some(size) = self.max_frame_size {
+            //= references/rfc/rfc9113.txt#section-4.2
+            //# The size of a frame payload is limited by the maximum size that a
+            //# receiver advertises in the SETTINGS_MAX_FRAME_SIZE setting.  This
+            //# setting can have any value between 2^14 (16,384) and 2^24-1
+            //# (16,777,215) octets, inclusive.
+            //
+            //= references/rfc/rfc9113.txt#section-6.5.2
+            //# The initial value is 2^14 (16,384) octets.  The value advertised
+            //# by an endpoint MUST be between this initial value and the maximum
+            //# allowed frame size (2^24-1 or 16,777,215 octets), inclusive.
+            //# Values outside this range MUST be treated as a connection error
+            //# (Section 5.4.1) of type PROTOCOL_ERROR.
+            if !(Self::MIN_MAX_FRAME_SIZE..=Self::MAX_MAX_FRAME_SIZE).contains(&size) {
+                return Err(AioductError::InvalidConfig {
+                    field: "http2.max_frame_size",
+                    message: format!(
+                        "must be between {} and {} (RFC 9113 §§4.2, 6.5.2), got {size}",
+                        Self::MIN_MAX_FRAME_SIZE,
+                        Self::MAX_MAX_FRAME_SIZE
+                    ),
+                });
+            }
+        }
+        if let Some(interval) = self.keep_alive_interval
+            && interval.is_zero()
+        {
+            return Err(AioductError::ZeroLimit {
+                field: "http2.keep_alive_interval",
+            });
+        }
+        if let Some(timeout) = self.keep_alive_timeout
+            && timeout.is_zero()
+        {
+            return Err(AioductError::ZeroLimit {
+                field: "http2.keep_alive_timeout",
+            });
+        }
+        if self.max_header_list_size == Some(0) {
+            return Err(AioductError::ZeroLimit {
+                field: "http2.max_header_list_size",
+            });
+        }
+        if self.max_send_buf_size == Some(0) {
+            return Err(AioductError::ZeroLimit {
+                field: "http2.max_send_buf_size",
+            });
+        }
+        Ok(())
     }
 }
 
@@ -249,8 +334,9 @@ mod tests {
     }
 
     #[test]
-    fn default_all_none() {
+    fn default_all_none_and_valid() {
         let config = Http2Config::default();
+        assert_eq!(config, Http2Config::new());
         assert!(config.initial_stream_window_size.is_none());
         assert!(config.initial_connection_window_size.is_none());
         assert!(config.max_frame_size.is_none());
@@ -261,54 +347,48 @@ mod tests {
         assert!(config.max_header_list_size.is_none());
         assert!(config.max_send_buf_size.is_none());
         assert!(config.max_concurrent_reset_streams.is_none());
+        assert!(config.validate().is_ok());
     }
 
     #[test]
-    fn builder_chain() {
+    fn builder_chain_equality_and_clear_keep_alive() {
         let config = Http2Config::new()
-            .initial_stream_window_size(65535)
-            .initial_connection_window_size(1048576)
-            .max_frame_size(32768)
+            .initial_stream_window_size(65_535)
+            .initial_connection_window_size(1_048_576)
+            .max_frame_size(32_768)
             .adaptive_window(true)
-            .keep_alive_interval(Duration::from_secs(30))
+            .keep_alive_interval(Some(Duration::from_secs(30)))
             .keep_alive_timeout(Duration::from_secs(20))
             .keep_alive_while_idle(true)
-            .max_header_list_size(8192)
-            .max_send_buf_size(131072)
+            .max_header_list_size(8_192)
+            .max_send_buf_size(131_072)
             .max_concurrent_reset_streams(100);
 
-        assert_eq!(config.initial_stream_window_size, Some(65535));
-        assert_eq!(config.initial_connection_window_size, Some(1048576));
-        assert_eq!(config.max_frame_size, Some(32768));
+        assert_eq!(config.initial_stream_window_size, Some(65_535));
+        assert_eq!(config.initial_connection_window_size, Some(1_048_576));
+        assert_eq!(config.max_frame_size, Some(32_768));
         assert_eq!(config.adaptive_window, Some(true));
         assert_eq!(config.keep_alive_interval, Some(Duration::from_secs(30)));
         assert_eq!(config.keep_alive_timeout, Some(Duration::from_secs(20)));
         assert_eq!(config.keep_alive_while_idle, Some(true));
-        assert_eq!(config.max_header_list_size, Some(8192));
-        assert_eq!(config.max_send_buf_size, Some(131072));
+        assert_eq!(config.max_header_list_size, Some(8_192));
+        assert_eq!(config.max_send_buf_size, Some(131_072));
         assert_eq!(config.max_concurrent_reset_streams, Some(100));
+        assert!(config.validate().is_ok());
+        assert_eq!(config.clone(), config);
+
+        let disabled = config.clone().keep_alive_interval(None);
+        assert_ne!(disabled, config);
+        assert_eq!(disabled.keep_alive_interval, None);
+        assert!(disabled.validate().is_ok());
     }
 
     #[test]
     fn debug_format() {
-        let config = Http2Config::new().max_frame_size(16384);
+        let config = Http2Config::new().max_frame_size(16_384);
         let dbg = format!("{config:?}");
         assert!(dbg.contains("Http2Config"));
         assert!(dbg.contains("16384"));
-    }
-
-    #[test]
-    fn clone() {
-        let config = Http2Config::new().adaptive_window(false);
-        let cloned = config.clone();
-        assert_eq!(cloned.adaptive_window, Some(false));
-    }
-
-    #[test]
-    fn default_equals_new() {
-        let d = Http2Config::default();
-        let n = Http2Config::new();
-        assert_eq!(format!("{d:?}"), format!("{n:?}"));
     }
 
     //= references/rfc/rfc9113.txt#section-4.2
@@ -326,35 +406,28 @@ mod tests {
     //# Values outside this range MUST be treated as a connection error
     //# (Section 5.4.1) of type PROTOCOL_ERROR.
     #[test]
-    fn max_frame_size_boundaries_accepted() {
-        let min = Http2Config::new().max_frame_size(16_384);
-        assert_eq!(min.max_frame_size, Some(16_384));
-        let max = Http2Config::new().max_frame_size(16_777_215);
-        assert_eq!(max.max_frame_size, Some(16_777_215));
-    }
-
-    #[test]
-    #[should_panic(expected = "max_frame_size must be between")]
-    fn max_frame_size_too_small() {
-        Http2Config::new().max_frame_size(16_383);
-    }
-
-    #[test]
-    #[should_panic(expected = "max_frame_size must be between")]
-    fn max_frame_size_too_large() {
-        Http2Config::new().max_frame_size(16_777_216);
-    }
-
-    #[test]
-    #[should_panic(expected = "initial_stream_window_size must be > 0")]
-    fn stream_window_size_zero() {
-        Http2Config::new().initial_stream_window_size(0);
-    }
-
-    #[test]
-    #[should_panic(expected = "initial_connection_window_size must be > 0")]
-    fn connection_window_size_zero() {
-        Http2Config::new().initial_connection_window_size(0);
+    fn max_frame_size_validation_enforces_rfc9113_bounds() {
+        assert!(Http2Config::new().max_frame_size(16_384).validate().is_ok());
+        assert!(
+            Http2Config::new()
+                .max_frame_size(16_777_215)
+                .validate()
+                .is_ok()
+        );
+        assert!(matches!(
+            Http2Config::new().max_frame_size(16_383).validate(),
+            Err(AioductError::InvalidConfig {
+                field: "http2.max_frame_size",
+                ..
+            })
+        ));
+        assert!(matches!(
+            Http2Config::new().max_frame_size(16_777_216).validate(),
+            Err(AioductError::InvalidConfig {
+                field: "http2.max_frame_size",
+                ..
+            })
+        ));
     }
 
     //= references/rfc/rfc9113.txt#section-6.5.2
@@ -368,55 +441,109 @@ mod tests {
     //# A sender MUST NOT allow a flow-control window to exceed 2^31-1
     //# octets.
     #[test]
-    fn window_size_max_accepted() {
-        let config = Http2Config::new()
-            .initial_stream_window_size(0x7fff_ffff)
-            .initial_connection_window_size(0x7fff_ffff);
-        assert_eq!(config.initial_stream_window_size, Some(0x7fff_ffff));
-        assert_eq!(config.initial_connection_window_size, Some(0x7fff_ffff));
+    fn window_size_validation_enforces_rfc9113_bounds() {
+        assert!(
+            Http2Config::new()
+                .initial_stream_window_size(1)
+                .initial_connection_window_size(65_535)
+                .validate()
+                .is_ok()
+        );
+        assert!(
+            Http2Config::new()
+                .initial_stream_window_size(0x7fff_ffff)
+                .initial_connection_window_size(0x7fff_ffff)
+                .validate()
+                .is_ok()
+        );
+
+        assert!(matches!(
+            Http2Config::new().initial_stream_window_size(0).validate(),
+            Err(AioductError::InvalidConfig {
+                field: "http2.initial_stream_window_size",
+                ..
+            })
+        ));
+        assert!(matches!(
+            Http2Config::new()
+                .initial_stream_window_size(0x8000_0000)
+                .validate(),
+            Err(AioductError::InvalidConfig {
+                field: "http2.initial_stream_window_size",
+                ..
+            })
+        ));
+        assert!(matches!(
+            Http2Config::new()
+                .initial_connection_window_size(0)
+                .validate(),
+            Err(AioductError::InvalidConfig {
+                field: "http2.initial_connection_window_size",
+                ..
+            })
+        ));
+        assert!(matches!(
+            Http2Config::new()
+                .initial_connection_window_size(65_534)
+                .validate(),
+            Err(AioductError::InvalidConfig {
+                field: "http2.initial_connection_window_size",
+                ..
+            })
+        ));
+        assert!(matches!(
+            Http2Config::new()
+                .initial_connection_window_size(0x8000_0000)
+                .validate(),
+            Err(AioductError::InvalidConfig {
+                field: "http2.initial_connection_window_size",
+                ..
+            })
+        ));
     }
 
     #[test]
-    #[should_panic(expected = "initial_stream_window_size must be <=")]
-    fn stream_window_size_exceeds_max() {
-        Http2Config::new().initial_stream_window_size(0x8000_0000);
-    }
-
-    #[test]
-    #[should_panic(expected = "initial_connection_window_size must be <=")]
-    fn connection_window_size_exceeds_max() {
-        Http2Config::new().initial_connection_window_size(0x8000_0000);
-    }
-
-    #[cfg(all(not(target_arch = "wasm32"), feature = "tokio"))]
-    #[test]
-    fn engine_builder_http2_setters_enforce_rfc9113_bounds() {
-        assert!(
-            std::panic::catch_unwind(|| crate::TokioClient::builder().http2_max_frame_size(16_383))
-                .is_err()
-        );
-        assert!(
-            std::panic::catch_unwind(|| {
-                crate::TokioClient::builder().http2_max_frame_size(16_777_216)
+    fn keep_alive_and_limit_validation_rejects_zero() {
+        assert!(matches!(
+            Http2Config::new()
+                .keep_alive_interval(Some(Duration::ZERO))
+                .validate(),
+            Err(AioductError::ZeroLimit {
+                field: "http2.keep_alive_interval"
             })
-            .is_err()
-        );
+        ));
         assert!(
-            std::panic::catch_unwind(|| {
-                crate::TokioClient::builder().http2_initial_stream_window_size(0x8000_0000)
-            })
-            .is_err()
+            Http2Config::new()
+                .keep_alive_interval(None)
+                .validate()
+                .is_ok()
         );
+        assert!(matches!(
+            Http2Config::new()
+                .keep_alive_timeout(Duration::ZERO)
+                .validate(),
+            Err(AioductError::ZeroLimit {
+                field: "http2.keep_alive_timeout"
+            })
+        ));
+        assert!(matches!(
+            Http2Config::new().max_header_list_size(0).validate(),
+            Err(AioductError::ZeroLimit {
+                field: "http2.max_header_list_size"
+            })
+        ));
+        assert!(matches!(
+            Http2Config::new().max_send_buf_size(0).validate(),
+            Err(AioductError::ZeroLimit {
+                field: "http2.max_send_buf_size"
+            })
+        ));
+        // Zero max_concurrent_reset_streams disables late-frame tracking and is valid.
         assert!(
-            std::panic::catch_unwind(|| {
-                crate::TokioClient::builder().http2_initial_connection_window_size(0x8000_0000)
-            })
-            .is_err()
+            Http2Config::new()
+                .max_concurrent_reset_streams(0)
+                .validate()
+                .is_ok()
         );
-        let builder = crate::TokioClient::builder()
-            .http2_max_frame_size(16_384)
-            .http2_initial_stream_window_size(0x7fff_ffff)
-            .http2_initial_connection_window_size(0x7fff_ffff);
-        assert!(builder.build().is_ok());
     }
 }

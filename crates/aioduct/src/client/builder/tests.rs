@@ -331,6 +331,41 @@ fn build_inner_enforces_validation_and_error_precedence_in_both_modes() {
             "expected InvalidHeader from deferred builder_error, got {err:?}"
         );
 
+        // Invalid HTTP/2 config runs after deferred builder_error and before load-balancing & pool validation.
+        let err = build_via_public_api(
+            HttpEngineBuilder::<R, R::Connector, NoopObserver, M>::new(R::Connector::default())
+                .http2_keep_alive_timeout(Duration::ZERO)
+                .client_side_load_balancing(
+                    ClientSideLoadBalancingConfig::default().refresh_interval(Duration::ZERO),
+                ),
+        )
+        .expect_err("invalid HTTP/2 config must fail before load balancing");
+        assert!(
+            matches!(
+                err,
+                AioductError::ZeroLimit {
+                    field: "http2.keep_alive_timeout"
+                }
+            ),
+            "expected http2.keep_alive_timeout ZeroLimit, got {err:?}"
+        );
+
+        let err = build_via_public_api(
+            HttpEngineBuilder::<R, R::Connector, NoopObserver, M>::new(R::Connector::default())
+                .http2(Http2Config::new().initial_connection_window_size(65_534)),
+        )
+        .expect_err("connection window below 65,535 must fail");
+        assert!(
+            matches!(
+                err,
+                AioductError::InvalidConfig {
+                    field: "http2.initial_connection_window_size",
+                    ..
+                }
+            ),
+            "expected http2.initial_connection_window_size InvalidConfig, got {err:?}"
+        );
+
         // Client-side load balancing validation runs in build_resolver() before pool limits.
         let err = build_via_public_api(
             HttpEngineBuilder::<R, R::Connector, NoopObserver, M>::new(R::Connector::default())
@@ -441,6 +476,24 @@ fn build_inner_enforces_validation_and_error_precedence_in_both_modes() {
             err.tls(),
             Some(&crate::tls::TlsError::ConnectorNotConfigured),
             "unexpected alt_svc_h3(true) error: {err:?}"
+        );
+
+        // Invalid Http3Config fails in build() with structured Result errors (no panic).
+        let err = HttpEngineBuilder::<FakeRuntime, NoopSendConnector, NoopObserver, SendMode>::new(
+            NoopSendConnector,
+        )
+        .http3_config(crate::Http3Config::new().initial_mtu(1199))
+        .build()
+        .expect_err("invalid Http3Config must fail in build()");
+        assert!(
+            matches!(
+                err,
+                AioductError::InvalidConfig {
+                    field: "http3.initial_mtu",
+                    ..
+                }
+            ),
+            "expected http3.initial_mtu InvalidConfig, got {err:?}"
         );
 
         // Deferred builder_error takes precedence over h3_zero_rtt.

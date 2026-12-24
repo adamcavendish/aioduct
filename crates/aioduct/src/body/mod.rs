@@ -1,6 +1,6 @@
 //! HTTP request and response body types.
 //!
-//! This module provides the mode-parameterized [`StreamingBody`](crate::body::StreamingBody) wrapper, the
+//! This module provides the mode-parameterized [`StreamingBody`] wrapper, the
 //! [`RequestBody`] enum (buffered vs streaming), and (on native targets) the
 //! `BodyStream` async byte-stream iterator.
 

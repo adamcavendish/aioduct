@@ -485,7 +485,7 @@ async fn parked_opening<R: RuntimePoll>(
             http::HeaderValue::from_str(&"x".repeat(32768)).unwrap(),
         );
     }
-    let mut sending = Box::pin(send_on_h3::<R>(sender, request, uri.clone(), None, None));
+    let mut sending = std::pin::pin!(send_on_h3::<R>(sender, request, uri.clone(), None, None));
     if !matches!(mode, OpeningMode::Unpolled) {
         assert!(
             sending

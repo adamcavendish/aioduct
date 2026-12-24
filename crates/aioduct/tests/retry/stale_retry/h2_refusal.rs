@@ -178,10 +178,10 @@ fn is_peer_reset(error: &aioduct::AioductError, reason: h2::Reason) -> bool {
     matches!(
         error.http_protocol(),
         Some(aioduct::HttpProtocolError::Http2Reset {
-            initiator: aioduct::Http2Initiator::Remote,
-            reason_code: Some(code),
+            origin: aioduct::PeerOrigin::Remote,
+            reason_code,
             ..
-        }) if *code == u32::from(reason)
+        }) if *reason_code == u32::from(reason)
     )
 }
 
@@ -639,10 +639,10 @@ impl aioduct::ConnectionObservation for ReceivedGoaway {
             && matches!(
                 error.http_protocol(),
                 Some(aioduct::HttpProtocolError::Http2GoAway {
-                    initiator: aioduct::Http2Initiator::Remote,
-                    reason_code: Some(code),
+                    origin: aioduct::PeerOrigin::Remote,
+                    reason_code,
                     ..
-                }) if *code == u32::from(h2::Reason::INTERNAL_ERROR)
+                }) if *reason_code == u32::from(h2::Reason::INTERNAL_ERROR)
             )
         {
             self.0.notify_one();

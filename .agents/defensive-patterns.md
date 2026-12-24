@@ -15,7 +15,7 @@ reviewing a PR. For general Rust rules, see the
   across runtimes without adding `+ Send` bounds to local code.
 - **Never let Tokio's ambient runtime leak into `smol` or `compio`.** Enabling
   `tokio` in a combined build must not make `smol`/`compio` default DNS
-  lookups, timers (such as Hyper HTTP/2 keep-alive PINGs), or test helpers
+  lookups, timers (such as HTTP/2 keep-alive PINGs), or test helpers
   depend on a Tokio context. Keep test servers' Tokio executors separate from
   `smol`/`compio` client executors, gate `Send`-only test macros with
   `#[cfg(any(feature = "tokio", feature = "smol"))]`, and verify isolated

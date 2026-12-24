@@ -1,5 +1,6 @@
 use super::*;
 use std::future::{pending, ready};
+use std::pin::pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::Waker;
 
@@ -46,7 +47,7 @@ fn cancellation_waits_for_the_future_destructor() {
             pending::<()>().await;
         })
         .unwrap();
-    let mut drained = Box::pin(group.drained());
+    let mut drained = pin!(group.drained());
     assert!(poll_once(drained.as_mut()).is_pending());
     group.close();
     let worker = std::thread::spawn(move || drop(task));
@@ -67,7 +68,7 @@ fn normal_completion_does_not_retain_task_history() {
     let count = Arc::new(AtomicUsize::new(0));
     for _ in 0..1024 {
         let payload = Dropped(count.clone());
-        let mut task = Box::pin(
+        let mut task = pin!(
             group
                 .track(async move {
                     drop(payload);
@@ -80,19 +81,19 @@ fn normal_completion_does_not_retain_task_history() {
     assert_eq!(count.load(Ordering::SeqCst), 1024);
     assert!(!group.is_closing());
     group.close();
-    assert!(poll_once(Box::pin(group.drained()).as_mut()).is_ready());
+    assert!(poll_once(pin!(group.drained())).is_ready());
 }
 
 #[test]
 fn destroying_one_pending_task_cancels_its_siblings() {
     let group = TaskGroup::default();
     let first = group.track(pending()).unwrap();
-    let mut second = Box::pin(group.track(pending()).unwrap());
+    let mut second = pin!(group.track(pending()).unwrap());
     assert!(poll_once(second.as_mut()).is_pending());
     drop(first);
     assert!(group.is_closing());
     assert!(poll_once(second.as_mut()).is_ready());
-    assert!(poll_once(Box::pin(group.drained()).as_mut()).is_ready());
+    assert!(poll_once(pin!(group.drained())).is_ready());
 }
 
 #[test]
@@ -117,9 +118,9 @@ fn wrapping_identity_never_replaces_a_live_registration() {
     assert_eq!(group.0.lock().unwrap().tasks.len(), 3);
     group.close();
     for task in [first, last, wrapped] {
-        assert!(poll_once(Box::pin(task).as_mut()).is_ready());
+        assert!(poll_once(pin!(task)).is_ready());
     }
-    assert!(poll_once(Box::pin(group.drained()).as_mut()).is_ready());
+    assert!(poll_once(pin!(group.drained())).is_ready());
 }
 
 #[test]
@@ -137,7 +138,7 @@ fn close_racing_registration_destroys_every_future() {
                 if let Some(task) = group.track(async move {
                     drop(payload);
                 }) {
-                    assert!(poll_once(Box::pin(task).as_mut()).is_ready());
+                    assert!(poll_once(pin!(task)).is_ready());
                 }
             })
         })
@@ -148,7 +149,7 @@ fn close_racing_registration_destroys_every_future() {
         thread.join().unwrap();
     }
     assert_eq!(dropped.load(Ordering::SeqCst), 16);
-    assert!(poll_once(Box::pin(group.drained()).as_mut()).is_ready());
+    assert!(poll_once(pin!(group.drained())).is_ready());
     assert!(group.track(ready(())).is_none());
 }
 
@@ -163,7 +164,7 @@ fn local_tasks_can_retain_non_send_values() {
     let group = TaskGroup::default();
     let disposed = std::rc::Rc::new(std::cell::Cell::new(false));
     let payload = LocalDrop(disposed.clone());
-    let mut task = Box::pin(
+    let mut task = pin!(
         group
             .track(async move {
                 let _payload = payload;
@@ -175,7 +176,7 @@ fn local_tasks_can_retain_non_send_values() {
     group.close();
     assert!(poll_once(task.as_mut()).is_ready());
     assert!(disposed.get());
-    assert!(poll_once(Box::pin(group.drained()).as_mut()).is_ready());
+    assert!(poll_once(pin!(group.drained())).is_ready());
 }
 
 #[cfg(any(feature = "tokio", feature = "smol"))]

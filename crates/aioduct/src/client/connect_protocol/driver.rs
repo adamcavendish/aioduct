@@ -1765,8 +1765,8 @@ mod tests {
                         .expect("invalid server preface");
                     assert!(
                         matches!(err.http_protocol(), Some(HttpProtocolError::Http2Protocol {
-                            reason_code: Some(actual), ..
-                        }) if *actual == code),
+                            reason_code, ..
+                        }) if *reason_code == code),
                         "{err:?}"
                     );
                     assert_eq!(*events.lock().unwrap(), [format!("failed:{err}")]);
@@ -2770,7 +2770,7 @@ mod tests {
                         matches!(
                             err.http_protocol(),
                             Some(HttpProtocolError::Http2Protocol {
-                                reason_code: Some(HttpProtocolError::H2_PROTOCOL_ERROR),
+                                reason_code: HttpProtocolError::H2_PROTOCOL_ERROR,
                                 ..
                             })
                         ),

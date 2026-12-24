@@ -584,7 +584,7 @@ macro_rules! idle_h2_contract {
                                 matches!(
                                     failed_errors[0].http_protocol(),
                                     Some(HttpProtocolError::Http2Protocol {
-                                        reason_code: Some(HttpProtocolError::H2_PROTOCOL_ERROR),
+                                        reason_code: HttpProtocolError::H2_PROTOCOL_ERROR,
                                         ..
                                     })
                                 ),

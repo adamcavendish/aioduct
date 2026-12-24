@@ -59,10 +59,12 @@ See [Google's Rust ownership and borrowing guidance](https://google.github.io/st
   values. Callers should be able to pass literals and configuration values
   directly, as in `.chunk_bytes(1024).concurrency(4)`. Keep `NonZero*` types
   internal to represent validated values.
-- **Validate the final builder settings.** Check positive counts and sizes in
-  `build()`, or before I/O if there is no separate build step. Report invalid zero limits with `AioductError::ZeroLimit { field }`.
-  Preserve documented uses of zero, such as `pool_max_connections_per_key(0)`
-  for unlimited connections.
+- **Validate the final builder settings.** Check positive counts, sizes, and
+  protocol ranges in `build()`, or before I/O if there is no separate build
+  step. Report invalid zero limits with `AioductError::ZeroLimit { field }`,
+  and out-of-range RFC or protocol parameters with
+  `AioductError::InvalidConfig { field, message }`. Preserve documented uses of
+  zero, such as `pool_max_connections_per_key(0)` for unlimited connections.
 - **Use a named enum for an ambiguous `bool` parameter.** Retain `bool` only
   when its meaning is unmistakable; if a literal call site still reads poorly,
   name its purpose in an inline comment.

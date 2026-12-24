@@ -470,7 +470,7 @@ host manages connection pooling and DNS reuse for guest requests.
 
 ## Connection Health
 
-On checkout, the pool verifies each candidate connection is still ready using hyper's `SendRequest::is_ready()`. If a connection has been closed by the server (e.g., due to keep-alive timeout), it's discarded and the next pooled connection is tried. If no ready connection is found, a new one is established.
+On checkout, the pool verifies each candidate connection is still ready: Hyper's `SendRequest::is_ready()` for HTTP/1.1, aioduct's `H2Control::is_accepting()` for HTTP/2, and the QUIC/H3 connection state for HTTP/3. If a connection has been closed or is draining (e.g., due to keep-alive timeout or `GOAWAY`), it is discarded and the next pooled connection is tried. If no ready connection is found, a new one is established.
 
 ## Diagnostics
 

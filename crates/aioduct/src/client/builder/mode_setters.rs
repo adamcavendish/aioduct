@@ -103,6 +103,9 @@ impl<R, C, O> HttpEngineBuilder<R, C, O, SendMode> {
     #[cfg(all(feature = "http3", feature = "rustls"))]
     /// Configure HTTP/3 (QUIC) transport parameters such as flow-control windows,
     /// keep-alive interval, idle timeout, and MTU settings.
+    ///
+    /// Invalid values are validated when [`build`](Self::build) is called,
+    /// returning [`AioductError::InvalidConfig`] or [`AioductError::ZeroLimit`].
     pub fn http3_config(mut self, config: crate::http3::Http3Config) -> Self {
         self.h3_config = Some(config);
         self

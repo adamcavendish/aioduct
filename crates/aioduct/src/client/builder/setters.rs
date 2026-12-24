@@ -607,6 +607,9 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     }
 
     /// Configure HTTP/2 connection parameters (window sizes, keepalive, frame size).
+    ///
+    /// Invalid values are validated when [`build`](Self::build) is called,
+    /// returning [`AioductError::InvalidConfig`] or [`AioductError::ZeroLimit`].
     pub fn http2(mut self, config: Http2Config) -> Self {
         self.http2 = Some(config);
         self
@@ -623,98 +626,82 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
         self
     }
 
-    /// Set the HTTP/2 initial stream-level flow-control window size (bytes).
-    ///
-    /// # Panics
-    /// Panics if `size` is 0 or exceeds `2^31 - 1` (2,147,483,647) (RFC 9113 Sections 6.5.2 and 6.9.1).
-    pub fn http2_initial_stream_window_size(mut self, size: u32) -> Self {
-        let config = self
-            .http2
-            .take()
-            .unwrap_or_default()
-            .initial_stream_window_size(size);
+    fn update_http2(mut self, f: impl FnOnce(Http2Config) -> Http2Config) -> Self {
+        let config = f(self.http2.take().unwrap_or_default());
         self.http2 = Some(config);
         self
+    }
+
+    /// Set the HTTP/2 initial stream-level flow-control window size (bytes).
+    ///
+    /// Valid range: `1..=2_147_483_647` (RFC 9113 §§6.5.2, 6.9.1). Out-of-range
+    /// values fail [`build`](Self::build) with [`AioductError::InvalidConfig`].
+    pub fn http2_initial_stream_window_size(self, size: u32) -> Self {
+        self.update_http2(|cfg| cfg.initial_stream_window_size(size))
     }
 
     /// Set the HTTP/2 initial connection-level flow-control window size (bytes).
     ///
-    /// # Panics
-    /// Panics if `size` is 0 or exceeds `2^31 - 1` (2,147,483,647) (RFC 9113 Section 6.9.1).
-    pub fn http2_initial_connection_window_size(mut self, size: u32) -> Self {
-        let config = self
-            .http2
-            .take()
-            .unwrap_or_default()
-            .initial_connection_window_size(size);
-        self.http2 = Some(config);
-        self
+    /// Valid range: `65_535..=2_147_483_647` (RFC 9113 §§6.9.1, 6.9.2).
+    /// Out-of-range values fail [`build`](Self::build) with
+    /// [`AioductError::InvalidConfig`].
+    pub fn http2_initial_connection_window_size(self, size: u32) -> Self {
+        self.update_http2(|cfg| cfg.initial_connection_window_size(size))
     }
 
     /// Set the HTTP/2 max frame size (bytes).
     ///
-    /// # Panics
-    /// Panics if `size` is outside the range 16,384..=16,777,215 (RFC 9113 Section 4.2).
-    pub fn http2_max_frame_size(mut self, size: u32) -> Self {
-        let config = self.http2.take().unwrap_or_default().max_frame_size(size);
-        self.http2 = Some(config);
-        self
+    /// Valid range: `16_384..=16_777_215` (RFC 9113 §§4.2, 6.5.2).
+    /// Out-of-range values fail [`build`](Self::build) with
+    /// [`AioductError::InvalidConfig`].
+    pub fn http2_max_frame_size(self, size: u32) -> Self {
+        self.update_http2(|cfg| cfg.max_frame_size(size))
     }
 
-    /// Enable HTTP/2 adaptive flow-control window sizing.
-    pub fn http2_adaptive_window(mut self, enabled: bool) -> Self {
-        self.http2
-            .get_or_insert_with(Http2Config::new)
-            .adaptive_window = Some(enabled);
-        self
+    /// Enable or disable HTTP/2 adaptive flow-control window sizing.
+    pub fn http2_adaptive_window(self, enabled: bool) -> Self {
+        self.update_http2(|cfg| cfg.adaptive_window(enabled))
     }
 
-    /// Set the HTTP/2 PING keep-alive interval.
-    pub fn http2_keep_alive_interval(mut self, interval: Duration) -> Self {
-        self.http2
-            .get_or_insert_with(Http2Config::new)
-            .keep_alive_interval = Some(interval);
-        self
+    /// Set the HTTP/2 `PING` keep-alive interval, or `None` to disable.
+    ///
+    /// `Some(Duration::ZERO)` fails [`build`](Self::build) with
+    /// [`AioductError::ZeroLimit`].
+    pub fn http2_keep_alive_interval(self, interval: Option<Duration>) -> Self {
+        self.update_http2(|cfg| cfg.keep_alive_interval(interval))
     }
 
-    /// Set the HTTP/2 PING acknowledgement timeout.
-    pub fn http2_keep_alive_timeout(mut self, timeout: Duration) -> Self {
-        self.http2
-            .get_or_insert_with(Http2Config::new)
-            .keep_alive_timeout = Some(timeout);
-        self
+    /// Set the HTTP/2 `PING` acknowledgement timeout.
+    ///
+    /// `Duration::ZERO` fails [`build`](Self::build) with
+    /// [`AioductError::ZeroLimit`].
+    pub fn http2_keep_alive_timeout(self, timeout: Duration) -> Self {
+        self.update_http2(|cfg| cfg.keep_alive_timeout(timeout))
     }
 
-    /// Send HTTP/2 keep-alive PINGs even when idle.
-    pub fn http2_keep_alive_while_idle(mut self, enabled: bool) -> Self {
-        self.http2
-            .get_or_insert_with(Http2Config::new)
-            .keep_alive_while_idle = Some(enabled);
-        self
+    /// Send HTTP/2 keep-alive `PING`s even when idle.
+    pub fn http2_keep_alive_while_idle(self, enabled: bool) -> Self {
+        self.update_http2(|cfg| cfg.keep_alive_while_idle(enabled))
     }
 
     /// Set the HTTP/2 max header list size (bytes).
-    pub fn http2_max_header_list_size(mut self, size: u32) -> Self {
-        self.http2
-            .get_or_insert_with(Http2Config::new)
-            .max_header_list_size = Some(size);
-        self
+    ///
+    /// Zero fails [`build`](Self::build) with [`AioductError::ZeroLimit`].
+    pub fn http2_max_header_list_size(self, size: u32) -> Self {
+        self.update_http2(|cfg| cfg.max_header_list_size(size))
     }
 
     /// Set the HTTP/2 max send buffer size per stream (bytes).
-    pub fn http2_max_send_buf_size(mut self, size: usize) -> Self {
-        self.http2
-            .get_or_insert_with(Http2Config::new)
-            .max_send_buf_size = Some(size);
-        self
+    ///
+    /// Zero fails [`build`](Self::build) with [`AioductError::ZeroLimit`].
+    pub fn http2_max_send_buf_size(self, size: usize) -> Self {
+        self.update_http2(|cfg| cfg.max_send_buf_size(size))
     }
 
-    /// Set the max number of HTTP/2 locally-reset streams to keep in the reset state.
-    pub fn http2_max_concurrent_reset_streams(mut self, max: usize) -> Self {
-        self.http2
-            .get_or_insert_with(Http2Config::new)
-            .max_concurrent_reset_streams = Some(max);
-        self
+    /// Set the max number of HTTP/2 locally-reset streams retained for late-frame
+    /// tolerance.
+    pub fn http2_max_concurrent_reset_streams(self, max: usize) -> Self {
+        self.update_http2(|cfg| cfg.max_concurrent_reset_streams(max))
     }
 
     /// Enable adaptive HTTP/2 for ordinary cleartext TCP requests (default: off).

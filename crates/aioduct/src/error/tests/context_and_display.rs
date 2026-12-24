@@ -357,6 +357,14 @@ fn aioduct_error_clone_eq_and_source_contract() {
         },
         AioductError::Unsupported("not supported".to_owned()),
         AioductError::ZeroLimit { field: "max_bytes" },
+        AioductError::InvalidConfig {
+            field: "http2.max_frame_size",
+            message: "must be between 16384 and 16777215".to_owned(),
+        },
+        AioductError::InvalidConfig {
+            field: "http2.initial_connection_window_size",
+            message: "must be between 65535 and 2147483647".to_owned(),
+        },
         AioductError::PoolLimit {
             kind: PoolLimitKind::MaxWaiters,
             limit: Some(8),

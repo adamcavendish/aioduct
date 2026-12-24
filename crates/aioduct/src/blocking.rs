@@ -455,7 +455,7 @@ mod tests {
         use crate::runtime::tokio_rt::TcpConnector;
 
         let engine = crate::HttpEngine::<crate::runtime::TokioRuntime, TcpConnector>::builder()
-            .http2_keep_alive_interval(Duration::from_secs(30))
+            .http2_keep_alive_interval(Some(Duration::from_secs(30)))
             .http2_keep_alive_timeout(Duration::from_secs(10))
             .http2_keep_alive_while_idle(true)
             .timeout(Duration::from_secs(5))
@@ -476,7 +476,7 @@ mod tests {
         use crate::runtime::smol_rt::TcpConnector;
 
         let engine = crate::HttpEngine::<crate::runtime::SmolRuntime, TcpConnector>::builder()
-            .http2_keep_alive_interval(Duration::from_secs(30))
+            .http2_keep_alive_interval(Some(Duration::from_secs(30)))
             .http2_keep_alive_timeout(Duration::from_secs(10))
             .http2_keep_alive_while_idle(true)
             .timeout(Duration::from_secs(5))
@@ -495,7 +495,7 @@ mod tests {
     #[test]
     fn blocking_compio_wraps_http2_keep_alive_config() {
         let engine = crate::CompioClient::builder()
-            .http2_keep_alive_interval(Duration::from_secs(30))
+            .http2_keep_alive_interval(Some(Duration::from_secs(30)))
             .http2_keep_alive_timeout(Duration::from_secs(10))
             .http2_keep_alive_while_idle(true)
             .timeout(Duration::from_secs(5))

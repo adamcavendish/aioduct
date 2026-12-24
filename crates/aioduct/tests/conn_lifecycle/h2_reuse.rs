@@ -227,8 +227,8 @@ async fn reset_before_first_h2_response_removes_the_published_sender() {
         matches!(
             error.http_protocol(),
             Some(aioduct::HttpProtocolError::Http2Reset {
-                initiator: aioduct::Http2Initiator::Remote,
-                reason_code: Some(0x8),
+                origin: aioduct::PeerOrigin::Remote,
+                reason_code: aioduct::HttpProtocolError::H2_CANCEL,
                 ..
             })
         ),

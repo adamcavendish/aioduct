@@ -157,7 +157,7 @@ pulling in Tokio:
 
 Extends `RuntimeCompletion` with:
 
-- **`spawn_send`**: Spawn a `Send` future as a detached background task. Used for driving hyper connection futures on work-stealing schedulers.
+- **`spawn_send`**: Spawn a `Send` future as a detached background task. Used for driving HTTP/1.x, HTTP/2, and HTTP/3 connection futures on work-stealing schedulers.
 
 Its `RuntimeCompletion::Mode` must be `SendMode` and its `RuntimeCompletion::Sleep` future must be `Send`.
 
@@ -598,17 +598,14 @@ before handing a `&mut [u8]` to a reader. Only a successful read advances
 the cursor. A reader that reports more bytes than the available space gets
 an `InvalidData` error.
 
-## HTTP/2 Task Executors
+## HTTP/2 Connection Drivers
 
-hyper's HTTP/2 client handshake requires an `Executor` to drive background
-connection tasks. aioduct uses separate internal executors for the two runtime
-models: `PollExecutor<R>` delegates to `RuntimePoll::spawn_send`, while
-`CompletionExecutor<R>` delegates to `RuntimeLocal::spawn_local`.
-
-Both use `PhantomData<fn() -> R>` so the executor type does not inherit
-unnecessary ownership or auto-trait bounds from the runtime marker. These
-executors are internal connection-lifecycle machinery, not part of the public
-runtime trait contract.
+aioduct drives HTTP/2 with its own runtime-agnostic Sans-IO engine (`h2_proto`
++ `h2_transport`) without `hyper/http2`, the `h2` crate, or `hyper::rt::Executor`
+glue. Each established HTTP/2 connection spawns a single background driver task
+directly via `RuntimePoll::spawn_send` (`SendMode`) or
+`RuntimeLocal::spawn_local` (`LocalMode`), keeping request-body generic bounds
+isolated from the shared control plane.
 
 ## Implementing a Custom Runtime
 
@@ -620,6 +617,6 @@ To add a new poll-based runtime:
 
 For a thread-local runtime, implement `RuntimeCompletion` (with `type Mode = LocalMode`) and `RuntimeLocal` instead, with a `ConnectorLocal` implementation.
 
-> **Clock-domain boundary**: Request/connect/read/write/pool/DNS deadlines, Happy Eyeballs timers, connection pool expiration/reaping, runtime-driven rate/bandwidth limiting, TLS handshake duration tracking, and monotonic protocol caches (`H2cProbeCache`, `AltSvcCache`, `HstsStore`, and `HttpCache` monotonic `response_delay`, `resident_time`, `stale-*` windows, and `Age` accounting) all run on `RuntimeCompletion::now` / `sleep` / `sleep_until`. Calendar-time HTTP semantics (`Date` / `Expires` comparisons, `Retry-After` HTTP-dates, `Alt-Svc` response age, `Last-Modified` clock-skew validation, and engine-attached `CookieJar` expiration) run on `RuntimeCompletion::system_time`. Standalone `CookieJar` methods and `Response::cookies()` / `WasiResponse::cookies()` sample `std::time::SystemTime::now()` at their public entry points.
+> **Clock-domain boundary**: Request/connect/read/write/pool/DNS deadlines, HTTP/2 keep-alive PING and BDP timers, Happy Eyeballs timers, connection pool expiration/reaping, runtime-driven rate/bandwidth limiting, TLS handshake duration tracking, and monotonic protocol caches (`H2cProbeCache`, `AltSvcCache`, `HstsStore`, and `HttpCache` monotonic `response_delay`, `resident_time`, `stale-*` windows, and `Age` accounting) all run on `RuntimeCompletion::now` / `sleep` / `sleep_until`. Calendar-time HTTP semantics (`Date` / `Expires` comparisons, `Retry-After` HTTP-dates, `Alt-Svc` response age, `Last-Modified` clock-skew validation, and engine-attached `CookieJar` expiration) run on `RuntimeCompletion::system_time`. Standalone `CookieJar` methods and `Response::cookies()` / `WasiResponse::cookies()` sample `std::time::SystemTime::now()` at their public entry points.
 
 See `src/runtime/tokio_rt.rs` for a reference `RuntimePoll` + `ConnectorSend` implementation.

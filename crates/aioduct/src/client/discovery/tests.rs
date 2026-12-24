@@ -1,5 +1,6 @@
 use std::io;
 use std::net::SocketAddr;
+use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -464,7 +465,7 @@ mod contract {
                             assert!(first.as_mut().now_or_never().is_none());
                             assert_eq!(client.pool_stats().waiters, 1);
                             let driver = driver.lock().take().unwrap();
-                            let mut task = Box::pin(driver.run::<$runtime>(|_, _| false));
+                            let mut task = pin!(driver.run::<$runtime>(|_, _| false));
                             assert!(task.as_mut().now_or_never().is_none());
                             let lookup = calls.try_recv().unwrap();
                             assert_eq!(lookup.query.address_family, AddressFamily::Ipv4Only);
@@ -498,7 +499,7 @@ mod contract {
                             assert!(first.as_mut().now_or_never().is_none());
                             assert!(parked.as_mut().now_or_never().is_none());
                             let driver = driver.lock().take().unwrap();
-                            let mut task = Box::pin(driver.run::<$runtime>(|_, _| false));
+                            let mut task = pin!(driver.run::<$runtime>(|_, _| false));
                             assert!(task.as_mut().now_or_never().is_none());
                             let lookup = calls.try_recv().unwrap();
                             lookup.answers.try_send(Ok(positive(1))).unwrap();
@@ -877,7 +878,7 @@ async fn tokio_immediately_due_refresh_yields_before_another_round() {
     ));
     assert!(first.as_mut().now_or_never().is_none());
     let task = driver.lock().take().unwrap();
-    let mut task = Box::pin(task.run::<TokioRuntime>(|_, _| false));
+    let mut task = pin!(task.run::<TokioRuntime>(|_, _| false));
     assert!(task.as_mut().now_or_never().is_none());
     assert_eq!(count.load(Ordering::Relaxed), 1);
     assert_eq!(addresses(&first.await.unwrap().unwrap()), [address(1)]);

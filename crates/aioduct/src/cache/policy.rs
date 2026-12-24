@@ -20,6 +20,8 @@ pub(crate) fn is_stale_if_error_status(status: StatusCode) -> bool {
 pub(crate) fn allows_stale_on_error(error: &AioductError) -> bool {
     match error.unwrap_context() {
         AioductError::Unsupported(_)
+        | AioductError::ZeroLimit { .. }
+        | AioductError::InvalidConfig { .. }
         | AioductError::InvalidMethod(_)
         | AioductError::BodyEncode { .. }
         | AioductError::BodyStream { .. }
@@ -44,11 +46,11 @@ pub(crate) fn allows_stale_on_error(error: &AioductError) -> bool {
                 | crate::HttpProtocolError::BodyWriteAborted { .. }
                 | crate::HttpProtocolError::UpgradeUnavailable { .. }
                 | crate::HttpProtocolError::Http2Reset {
-                    initiator: crate::Http2Initiator::User,
+                    origin: crate::PeerOrigin::Local,
                     ..
                 }
                 | crate::HttpProtocolError::Http2GoAway {
-                    initiator: crate::Http2Initiator::User,
+                    origin: crate::PeerOrigin::Local,
                     ..
                 }
                 | crate::HttpProtocolError::QuicConnect {

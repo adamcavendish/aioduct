@@ -20,7 +20,7 @@ aioduct uses hyper 1.x **the way it was intended** — as a protocol engine you 
 
 ## Features
 
-- **No hyper-util** — custom IO adapters and executor directly against `hyper::rt` traits
+- **No hyper-util, no `h2` crate** — custom IO adapters directly against `hyper::rt` traits for HTTP/1.x, plus a built-in runtime-agnostic Sans-IO HTTP/2 engine (`h2_proto` + `h2_transport`)
 - **Multi-runtime** — tokio, smol, and compio (io_uring) via feature flags, plus a WASI Preview 2 guest client
 - **rustls TLS** — async handshake with ALPN-based HTTP/1.1 and HTTP/2 negotiation
 - **Connection pooling** — keyed by scheme, authority, protocol hint, proxy route, forced transport address, and effective HTTP/3 endpoint, with idle timeout and per-host limits plus `pool_stats()` diagnostics (hit/miss/eviction counters and per-host idle/active inventory)
@@ -45,7 +45,7 @@ aioduct uses hyper 1.x **the way it was intended** — as a protocol engine you 
 - **Custom & Encrypted DNS** — pluggable resolver via the `Resolve` trait; built-in runtime-agnostic Sans-IO `DnsResolver` (`dns`), DNS-over-HTTPS (`doh`), and DNS-over-TLS (`dot`) across Tokio, smol, compio, and blocking
 - **HTTP/2 tuning** — configurable window sizes, frame size, adaptive window, keepalive PINGs
 - **Per-request h2c** — `RequestBuilder` exposes `h2c_prior_knowledge()`, while adaptive h2c probes and caches by effective route and endpoint so one client can mix h1 and h2c targets
-- **Connection coalescing** — reuses h2/h3 connections whose TLS certificate SANs cover the target domain (RFC 7540 §9.1.1), matching browser behavior
+- **Connection coalescing** — reuses h2/h3 connections whose TLS certificate SANs cover the target domain (RFC 9113 §9.1.1), matching browser behavior
 - **TCP keepalive** — configurable keepalive interval for long-lived connections
 - **TCP Fast Open** — reduced connection latency on Linux via TCP_FASTOPEN_CONNECT
 - **Local address binding** — bind outgoing connections to a specific local IP
@@ -319,7 +319,7 @@ let client = TokioClient::builder()
         Http2Config::new()
             .initial_stream_window_size(2 * 1024 * 1024)
             .adaptive_window(true)
-            .keep_alive_interval(Duration::from_secs(20))
+            .keep_alive_interval(Some(Duration::from_secs(20)))
             .keep_alive_while_idle(true),
     )
     .build()?;

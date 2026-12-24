@@ -6,7 +6,9 @@ use std::convert::Infallible;
 use std::io;
 
 use crate::error::http_protocol::isolate_request_body_error;
-use crate::error::{AioductError, Http2Initiator, HttpProtocolError, HttpProtocolVersion};
+use crate::error::{
+    AioductError, Http2ErrorScope, HttpProtocolError, HttpProtocolVersion, PeerOrigin,
+};
 use crate::h2_proto::client::{ConnectionFault, StreamFault};
 use crate::h2_proto::frame::Reason;
 
@@ -78,15 +80,16 @@ pub(crate) fn map_connection_fault(fault: &ConnectionFault) -> AioductError {
                 )
             };
             AioductError::HttpProtocol(HttpProtocolError::Http2GoAway {
-                initiator: Http2Initiator::Remote,
-                reason_code: Some(*error_code),
-                last_stream_id: Some(*last_stream_id),
+                origin: PeerOrigin::Remote,
+                reason_code: *error_code,
+                last_stream_id: *last_stream_id,
                 message,
             })
         }
         ConnectionFault::LocalProtocol { reason, message } => {
             AioductError::HttpProtocol(HttpProtocolError::Http2Protocol {
-                reason_code: Some(reason.code()),
+                scope: Http2ErrorScope::Connection,
+                reason_code: reason.code(),
                 message: (*message).to_owned(),
             })
         }
@@ -117,9 +120,9 @@ pub(crate) fn map_stream_fault(
             error_code,
         } => (
             AioductError::HttpProtocol(HttpProtocolError::Http2GoAway {
-                initiator: Http2Initiator::Remote,
-                reason_code: Some(*error_code),
-                last_stream_id: Some(*last_stream_id),
+                origin: PeerOrigin::Remote,
+                reason_code: *error_code,
+                last_stream_id: *last_stream_id,
                 message: "remote peer sent GOAWAY before processing stream".to_owned(),
             }),
             H2ReplayEvidence::ProvenUnprocessed,
@@ -137,8 +140,8 @@ pub(crate) fn map_stream_fault(
             };
             (
                 AioductError::HttpProtocol(HttpProtocolError::Http2Reset {
-                    initiator: Http2Initiator::Remote,
-                    reason_code: Some(*error_code),
+                    origin: PeerOrigin::Remote,
+                    reason_code: *error_code,
                     message: "stream reset by peer".to_owned(),
                 }),
                 evidence,
@@ -154,7 +157,8 @@ pub(crate) fn map_stream_fault(
         ),
         StreamFault::Protocol { reason, message } => (
             AioductError::HttpProtocol(HttpProtocolError::Http2Protocol {
-                reason_code: Some(reason.code()),
+                scope: Http2ErrorScope::Stream,
+                reason_code: reason.code(),
                 message: (*message).to_owned(),
             }),
             H2ReplayEvidence::Ambiguous,
@@ -221,10 +225,11 @@ pub(crate) fn connection_closed_error() -> AioductError {
     })
 }
 
-/// Structured HTTP/2 protocol error with an explicit RFC 9113 reason code.
+/// Structured connection-scoped HTTP/2 protocol error with an explicit RFC 9113 reason code.
 pub(super) fn protocol_error(reason: Reason, message: &str) -> AioductError {
     AioductError::HttpProtocol(HttpProtocolError::Http2Protocol {
-        reason_code: Some(reason.code()),
+        scope: Http2ErrorScope::Connection,
+        reason_code: reason.code(),
         message: message.to_owned(),
     })
 }
@@ -232,9 +237,9 @@ pub(super) fn protocol_error(reason: Reason, message: &str) -> AioductError {
 /// Structured remote `GOAWAY` error carrying `last_stream_id` and `error_code`.
 pub(super) fn remote_goaway_error(last_stream_id: u32, error_code: u32) -> AioductError {
     AioductError::HttpProtocol(HttpProtocolError::Http2GoAway {
-        initiator: Http2Initiator::Remote,
-        reason_code: Some(error_code),
-        last_stream_id: Some(last_stream_id),
+        origin: PeerOrigin::Remote,
+        reason_code: error_code,
+        last_stream_id,
         message: "remote peer sent GOAWAY".to_owned(),
     })
 }

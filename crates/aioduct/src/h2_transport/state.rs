@@ -197,7 +197,7 @@ pub(crate) struct H2Control {
 impl H2Control {
     pub(crate) fn new(max_send_buf_size: usize) -> Self {
         Self {
-            max_send_buf_size: max_send_buf_size.max(16_384),
+            max_send_buf_size: max_send_buf_size.max(1),
             state: Mutex::new(ControlState {
                 admission: AdmissionPhase::Open,
                 preface: PrefaceState::Pending,
@@ -746,7 +746,7 @@ impl<B> H2SubmitQueue<B> {
 
     pub(crate) fn drain_into(&self, out: &mut VecDeque<SubmittedRequest<B>>) {
         let mut guard = self.inner.lock();
-        out.extend(guard.queue.drain(..));
+        out.append(&mut guard.queue);
     }
 
     pub(crate) fn close_and_drain(&self, error: AioductError) -> Vec<SubmittedRequest<B>> {

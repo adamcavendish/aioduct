@@ -374,7 +374,7 @@ mod unit_tests {
         FakeRuntime::enter(|_| {
             let body = boxed_body(Bytes::from("hello"));
             let bw = BandwidthLimiter::new(1024);
-            let mut wrapped = Box::pin(BandwidthBody::<_, FakeRuntime>::new(body, bw));
+            let mut wrapped = pin!(BandwidthBody::<_, FakeRuntime>::new(body, bw));
             let mut cx = Context::from_waker(Waker::noop());
 
             let result = wrapped.as_mut().poll_frame(&mut cx);
@@ -394,7 +394,7 @@ mod unit_tests {
         FakeLocalRuntime::enter(|_| {
             let body = local_body(Bytes::from("hello"));
             let bw = BandwidthLimiter::new(1024);
-            let mut wrapped = Box::pin(BandwidthBody::<_, FakeLocalRuntime>::new(body, bw));
+            let mut wrapped = pin!(BandwidthBody::<_, FakeLocalRuntime>::new(body, bw));
             let mut cx = Context::from_waker(Waker::noop());
 
             let result = wrapped.as_mut().poll_frame(&mut cx);
@@ -436,7 +436,7 @@ mod unit_tests {
             let body = boxed_body(Bytes::new());
             let bw = BandwidthLimiter::new(1);
             assert_eq!(bw.try_consume(1), 1);
-            let mut wrapped = Box::pin(BandwidthBody::<_, FakeRuntime>::new(body, bw));
+            let mut wrapped = pin!(BandwidthBody::<_, FakeRuntime>::new(body, bw));
             let mut cx = Context::from_waker(Waker::noop());
             let result = wrapped.as_mut().poll_frame(&mut cx);
             assert!(matches!(result, Poll::Ready(Some(Ok(_)))));
@@ -458,7 +458,7 @@ mod unit_tests {
         FakeRuntime::enter(|_| {
             let body = boxed_body(Bytes::from("ab"));
             let bw = BandwidthLimiter::new(10_000);
-            let mut wrapped = Box::pin(BandwidthBody::<_, FakeRuntime>::new(body, bw));
+            let mut wrapped = pin!(BandwidthBody::<_, FakeRuntime>::new(body, bw));
             let mut cx = Context::from_waker(Waker::noop());
 
             let result = wrapped.as_mut().poll_frame(&mut cx);
@@ -496,7 +496,7 @@ mod unit_tests {
         FakeRuntime::enter(|_| {
             let body: BoxBodySend = crate::body::box_send_body(TrailerBody { sent_data: false });
             let bw = BandwidthLimiter::new(1024);
-            let mut wrapped = Box::pin(BandwidthBody::<_, FakeRuntime>::new(body, bw));
+            let mut wrapped = pin!(BandwidthBody::<_, FakeRuntime>::new(body, bw));
             let mut cx = Context::from_waker(Waker::noop());
 
             let result = wrapped.as_mut().poll_frame(&mut cx);
@@ -544,7 +544,7 @@ mod unit_tests {
         FakeRuntime::enter(|_| {
             let body: BoxBodySend = crate::body::box_send_body(ErrorBody);
             let bw = BandwidthLimiter::new(1024);
-            let mut wrapped = Box::pin(BandwidthBody::<_, FakeRuntime>::new(body, bw));
+            let mut wrapped = pin!(BandwidthBody::<_, FakeRuntime>::new(body, bw));
             let mut cx = Context::from_waker(Waker::noop());
 
             let result = wrapped.as_mut().poll_frame(&mut cx);
@@ -574,7 +574,7 @@ mod unit_tests {
         FakeRuntime::enter(|_| {
             let body: BoxBodySend = crate::body::box_send_body(PendingBody);
             let bw = BandwidthLimiter::new(1024);
-            let mut wrapped = Box::pin(BandwidthBody::<_, FakeRuntime>::new(body, bw));
+            let mut wrapped = pin!(BandwidthBody::<_, FakeRuntime>::new(body, bw));
             let mut cx = Context::from_waker(Waker::noop());
 
             let result = wrapped.as_mut().poll_frame(&mut cx);

@@ -2,9 +2,11 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use http::uri::{Authority, Scheme};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::body::{BoxBodySend, StreamingBody};
 use crate::pool::{ConnectionPool, PoolKey, PooledConnection};
+use crate::runtime::tokio_rt::TokioIo;
 use crate::runtime::{RuntimeCompletion, TokioRuntime};
 
 pub struct BenchPool(ConnectionPool<BoxBodySend>);
@@ -21,23 +23,32 @@ pub fn new_pool(max_idle: usize, timeout: Duration) -> BenchPool {
 }
 
 pub async fn make_h2_conn() -> BenchConn {
-    use crate::runtime::tokio_rt::TokioIo;
-    let (client_io, server_io) = tokio::io::duplex(65536);
+    let (client_io, mut server_io) = tokio::io::duplex(65536);
 
     tokio::spawn(async move {
-        use hyper::server::conn::http2::Builder;
-        use hyper::service::service_fn;
-        let io = TokioIo::new(server_io);
-        let _ = Builder::new(crate::runtime::executor::poll_executor::<TokioRuntime>())
-            .serve_connection(
-                io,
-                service_fn(|_req| async {
-                    Ok::<_, std::convert::Infallible>(hyper::Response::new(
-                        http_body_util::Empty::<bytes::Bytes>::new(),
-                    ))
-                }),
-            )
-            .await;
+        let mut preface = [0u8; 24];
+        if server_io.read_exact(&mut preface).await.is_err() {
+            return;
+        }
+        // Empty server SETTINGS frame to complete the client HTTP/2 preface.
+        if server_io
+            .write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0])
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let mut header = [0u8; 9];
+        while server_io.read_exact(&mut header).await.is_ok() {
+            let len = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
+            let mut payload = vec![0u8; len];
+            if server_io.read_exact(&mut payload).await.is_err() {
+                break;
+            }
+            if header[3] == 0x04 && (header[4] & 0x01) == 0 {
+                let _ = server_io.write_all(&[0, 0, 0, 4, 1, 0, 0, 0, 0]).await;
+            }
+        }
     });
 
     let conn = crate::TokioClient::new()

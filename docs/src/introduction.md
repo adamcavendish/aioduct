@@ -14,7 +14,7 @@ aioduct fills this gap: a production-quality HTTP client that uses hyper 1.x **t
 
 ## Design Principles
 
-1. **No hyper-util** — custom executor and IO adapters directly against `hyper::rt` traits. ~50 lines each, zero legacy baggage.
+1. **No hyper-util** — custom IO adapters directly against `hyper::rt` traits. ~50 lines each, zero legacy baggage.
 2. **No default runtime** — the core crate is pure types, traits, and logic. Opt into a runtime via feature flags.
 3. **No default TLS** — plain HTTP works out of the box. Enable `rustls` for HTTPS.
 4. **Runtime-agnostic core** — `HttpEngine<R, C, O, M>` is generic over runtime, connector, observer, and execution mode (`SendMode` / `LocalMode`). All pool, TLS, and HTTP logic works with any conforming runtime.

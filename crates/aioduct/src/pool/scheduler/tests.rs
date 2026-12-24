@@ -1,4 +1,5 @@
 use std::future::pending;
+use std::pin::pin;
 use std::task::Wake;
 
 use super::*;
@@ -62,8 +63,7 @@ fn dial<T>(pool: &Scheduler<T>, key: &PoolKey) -> Candidate<T> {
 fn finish<T>(completion: &Completion<T>) {
     completion.io_disposed();
     assert!(
-        Box::pin(completion.tasks_disposed())
-            .as_mut()
+        pin!(completion.tasks_disposed())
             .poll(&mut Context::from_waker(Waker::noop()))
             .is_ready()
     );
@@ -215,8 +215,7 @@ fn unused_reservation_returns_immediately_but_cancelled_candidate_needs_both_rec
     drop(candidate);
     assert_eq!(charged(&pool), 1);
     assert!(
-        Box::pin(completion.tasks_disposed())
-            .as_mut()
+        pin!(completion.tasks_disposed())
             .poll(&mut Context::from_waker(Waker::noop()))
             .is_ready()
     );
@@ -464,7 +463,7 @@ fn delayed_future_disposal_keeps_slot_after_io_disposal() {
     let task = completion.group.track(pending()).unwrap();
     drop(candidate);
     completion.io_disposed();
-    let mut tasks = Box::pin(completion.tasks_disposed());
+    let mut tasks = pin!(completion.tasks_disposed());
     assert!(
         tasks
             .as_mut()
@@ -608,8 +607,7 @@ fn io_destructor_must_return_before_the_slot_can_be_reused() {
     .unwrap();
     drop(candidate);
     assert!(
-        Box::pin(completion.tasks_disposed())
-            .as_mut()
+        pin!(completion.tasks_disposed())
             .poll(&mut Context::from_waker(Waker::noop()))
             .is_ready()
     );
@@ -648,8 +646,7 @@ fn destructor_panic_does_not_certify_io_disposal() {
     drop(candidate);
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(io))).is_err());
     assert!(
-        Box::pin(completion.tasks_disposed())
-            .as_mut()
+        pin!(completion.tasks_disposed())
             .poll(&mut Context::from_waker(Waker::noop()))
             .is_ready()
     );

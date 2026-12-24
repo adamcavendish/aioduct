@@ -83,7 +83,7 @@ macro_rules! idle_reuse_contract {
                     let (url, ack, server) = spawn_keep_alive_peer();
                     aioduct::runtime::$runtime::block_on(async {
                         let client = aioduct::$client::builder()
-                            .http2_keep_alive_interval(Duration::from_millis(50))
+                            .http2_keep_alive_interval(Some(Duration::from_millis(50)))
                             .http2_keep_alive_while_idle(true)
                             .http2_keep_alive_timeout(Duration::from_secs(1))
                             .timeout(Duration::from_secs(2))

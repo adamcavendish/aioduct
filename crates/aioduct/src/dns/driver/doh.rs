@@ -1033,12 +1033,12 @@ mod tests {
         use std::task::{Context, Poll};
 
         use crate::dns::DnsTlsKind;
-        use crate::error::{AioductError, Http2Initiator, HttpProtocolError};
+        use crate::error::{AioductError, Http2ErrorScope, HttpProtocolError, PeerOrigin};
 
         // 1. Remote REFUSED_STREAM maps to StreamReset(7); local/protocol H2 errors map to Protocol.
         let refused_err = AioductError::HttpProtocol(HttpProtocolError::Http2Reset {
-            initiator: Http2Initiator::Remote,
-            reason_code: Some(HttpProtocolError::H2_REFUSED_STREAM),
+            origin: PeerOrigin::Remote,
+            reason_code: HttpProtocolError::H2_REFUSED_STREAM,
             message: "refused".to_owned(),
         });
         assert!(matches!(
@@ -1052,7 +1052,8 @@ mod tests {
         ));
         for proto_code in [0x1u32, 0x2, 0x6] {
             let err = AioductError::HttpProtocol(HttpProtocolError::Http2Protocol {
-                reason_code: Some(proto_code),
+                scope: Http2ErrorScope::Connection,
+                reason_code: proto_code,
                 message: "protocol error".to_owned(),
             });
             assert!(
@@ -1209,7 +1210,7 @@ mod tests {
         use std::io;
 
         use crate::dns::DnsTlsKind;
-        use crate::error::{AioductError, Http2Initiator, HttpProtocolError, HttpProtocolVersion};
+        use crate::error::{AioductError, HttpProtocolError, HttpProtocolVersion, PeerOrigin};
         use crate::h2_proto::frame::{self, FrameHeader, TYPE_DATA};
         use crate::h2_proto::hpack::{Encoder, Indexing};
 
@@ -1362,9 +1363,9 @@ mod tests {
         ));
         assert!(matches!(
             map_h2_aioduct_error(AioductError::HttpProtocol(HttpProtocolError::Http2GoAway {
-                initiator: Http2Initiator::Library,
-                reason_code: Some(1),
-                last_stream_id: Some(0),
+                origin: PeerOrigin::Local,
+                reason_code: HttpProtocolError::H2_PROTOCOL_ERROR,
+                last_stream_id: 0,
                 message: "local".to_owned(),
             })),
             DnsError::Http {
@@ -1374,8 +1375,8 @@ mod tests {
         ));
         assert!(matches!(
             map_h2_aioduct_error(AioductError::HttpProtocol(HttpProtocolError::Http2Reset {
-                initiator: Http2Initiator::Library,
-                reason_code: Some(8),
+                origin: PeerOrigin::Local,
+                reason_code: HttpProtocolError::H2_CANCEL,
                 message: "local rst".to_owned(),
             })),
             DnsError::Http {

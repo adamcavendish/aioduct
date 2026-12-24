@@ -112,7 +112,7 @@ use crate::dns::driver::doh_http::{DnsTransportH2Clock, doh_h2_pool_local_settin
 ))]
 use crate::dns::driver::engine::SleepUntil;
 use crate::dns::driver::transport::DnsTransport;
-use crate::error::{AioductError, Http2Initiator, HttpProtocolError};
+use crate::error::{AioductError, Http2ErrorScope, HttpProtocolError, PeerOrigin};
 #[cfg(any(
     feature = "tokio",
     feature = "smol",
@@ -638,8 +638,8 @@ fn classify_h2_pre_header_retry(
     match err.unwrap_context() {
         AioductError::Tls(_) => RetryDisposition::Terminal,
         AioductError::HttpProtocol(protocol) => match protocol {
-            HttpProtocolError::Http2GoAway { initiator, .. } => {
-                if *initiator == Http2Initiator::Remote
+            HttpProtocolError::Http2GoAway { origin, .. } => {
+                if *origin == PeerOrigin::Remote
                     && (proven_unprocessed || reuse == ConnReuse::Reused)
                 {
                     RetryDisposition::Retryable
@@ -648,14 +648,14 @@ fn classify_h2_pre_header_retry(
                 }
             }
             HttpProtocolError::Http2Reset {
-                initiator,
+                origin,
                 reason_code,
                 ..
             } => {
                 // RFC 9113 §8.7: only remote REFUSED_STREAM guarantees zero
                 // server processing; other single-stream resets stay Terminal.
-                if *initiator == Http2Initiator::Remote
-                    && *reason_code == Some(HttpProtocolError::H2_REFUSED_STREAM)
+                if *origin == PeerOrigin::Remote
+                    && *reason_code == HttpProtocolError::H2_REFUSED_STREAM
                 {
                     RetryDisposition::Retryable
                 } else {
@@ -778,7 +778,12 @@ pub(super) fn classify_h2_error(
         AioductError::Tls(_) | AioductError::Io(_) => true,
         AioductError::HttpProtocol(protocol) => !matches!(
             protocol,
-            HttpProtocolError::Http2Reset { .. } | HttpProtocolError::HeaderTooLarge { .. }
+            HttpProtocolError::Http2Reset { .. }
+                | HttpProtocolError::HeaderTooLarge { .. }
+                | HttpProtocolError::Http2Protocol {
+                    scope: Http2ErrorScope::Stream,
+                    ..
+                }
         ),
         _ => false,
     };
@@ -2494,7 +2499,7 @@ mod unit_tests {
     use super::{
         ConnReuse, DohRequestPhase, H2ConnAction, H2ConnState, RetryDisposition, classify_h2_error,
     };
-    use crate::error::{AioductError, HttpProtocolError};
+    use crate::error::{AioductError, Http2ErrorScope, HttpProtocolError};
 
     #[test]
     fn classify_h2_error_covers_tls_protocol_io_and_fallback_variants() {
@@ -2527,8 +2532,24 @@ mod unit_tests {
         assert_eq!(d_htl.retry, RetryDisposition::Terminal);
         assert_eq!(d_htl.conn, H2ConnAction::Keep);
 
+        let stream_proto = AioductError::HttpProtocol(HttpProtocolError::Http2Protocol {
+            scope: Http2ErrorScope::Stream,
+            reason_code: HttpProtocolError::H2_PROTOCOL_ERROR,
+            message: "stream error".to_owned(),
+        });
+        let d_stream_proto = classify_h2_error(
+            &stream_proto,
+            false,
+            H2ConnState::Open,
+            ConnReuse::Reused,
+            DohRequestPhase::BeforeHeaders,
+        );
+        assert_eq!(d_stream_proto.retry, RetryDisposition::Terminal);
+        assert_eq!(d_stream_proto.conn, H2ConnAction::Keep);
+
         let proto = AioductError::HttpProtocol(HttpProtocolError::Http2Protocol {
-            reason_code: Some(1),
+            scope: Http2ErrorScope::Connection,
+            reason_code: HttpProtocolError::H2_PROTOCOL_ERROR,
             message: "p".to_owned(),
         });
         let d_proto = classify_h2_error(

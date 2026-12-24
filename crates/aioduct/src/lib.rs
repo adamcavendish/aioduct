@@ -220,7 +220,7 @@ pub use digest_fields::{
 };
 pub use error::{
     AioductError, BodyDecodeKind, BodyEncodeKind, ChunkDownloadError, ChunkWorkerFailureKind,
-    ContentRangeErrorKind, DecompressEncoding, EndpointDiscoveryErrorKind, Http2Initiator,
+    ContentRangeErrorKind, DecompressEncoding, EndpointDiscoveryErrorKind, Http2ErrorScope,
     HttpProtocolError, HttpProtocolVersion, IoError, JsonErrorCategory, NoEndpointsReason,
     PeerOrigin, PoolLimitKind, QuicCloseKind, QuicConnectErrorKind, QuicDriverErrorKind,
     ValidatorHeader, ValidatorMismatchKind,

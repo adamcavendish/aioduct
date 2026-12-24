@@ -243,7 +243,7 @@ impl SharedEndpoints {
             Ok(endpoint)
         };
         Ok(Self {
-            ipv4: ipv4.map(&endpoint).transpose()?,
+            ipv4: ipv4.map(endpoint).transpose()?,
             ipv6: ipv6.map(endpoint).transpose()?,
         })
     }
