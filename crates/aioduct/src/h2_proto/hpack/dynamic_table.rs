@@ -110,6 +110,11 @@ impl DynamicTable {
     //# attempt to add an entry that is larger than the maximum size; an
     //# attempt to add an entry larger than the maximum size causes the table
     //# to be emptied of all existing entries and results in an empty table.
+    //= references/rfc/rfc7541.txt#section-2.3.2
+    //# The dynamic table consists of a list of header fields maintained in
+    //# first-in, first-out order.  The first and newest entry in a dynamic
+    //# table is at the lowest index, and the oldest entry of a dynamic table
+    //# is at the highest index.
     pub(super) fn insert(&mut self, name: Bytes, value: Bytes) {
         let added = entry_size(name.len(), value.len());
         if added > self.max_size {

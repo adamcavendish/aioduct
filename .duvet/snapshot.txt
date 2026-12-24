@@ -1069,70 +1069,96 @@ SPECIFICATION: references/rfc/rfc7323.txt
 
 SPECIFICATION: references/rfc/rfc7541.txt
   SECTION: [Static Table](#section-2.3.1)
-    TEXT[implementation]:    The static table consists of a predefined static list of header
-    TEXT[implementation]:    fields.  Its entries are defined in Appendix A.
+    TEXT[implementation,test]:    The static table consists of a predefined static list of header
+    TEXT[implementation,test]:    fields.  Its entries are defined in Appendix A.
+
+  SECTION: [Dynamic Table](#section-2.3.2)
+    TEXT[implementation,test]:    The dynamic table consists of a list of header fields maintained in
+    TEXT[implementation,test]:    first-in, first-out order.  The first and newest entry in a dynamic
+    TEXT[implementation,test]:    table is at the lowest index, and the oldest entry of a dynamic table
+    TEXT[implementation,test]:    is at the highest index.
 
   SECTION: [Index Address Space](#section-2.3.3)
-    TEXT[implementation,test]:    Indices strictly greater than the sum of the lengths of both tables
-    TEXT[implementation,test]:    MUST be treated as a decoding error.
+    TEXT[!MUST,implementation,test]:    Indices strictly greater than the sum of the lengths of both tables
+    TEXT[!MUST,implementation,test]:    MUST be treated as a decoding error.
 
   SECTION: [Calculating Table Size](#section-4.1)
-    TEXT[implementation]:    The size of an entry is the sum of its name's length in octets (as
-    TEXT[implementation]:    defined in Section 5.2), its value's length in octets, and 32.
+    TEXT[implementation,test]:    The size of an entry is the sum of its name's length in octets (as
+    TEXT[implementation,test]:    defined in Section 5.2), its value's length in octets, and 32.
 
   SECTION: [Maximum Table Size](#section-4.2)
-    TEXT[implementation,test]:    A change in the maximum size of the dynamic table is signaled via a
-    TEXT[implementation,test]:    dynamic table size update (see Section 6.3).  This dynamic table size
-    TEXT[implementation,test]:    update MUST occur at the beginning of the first header block
-    TEXT[implementation,test]:    following the change to the dynamic table size.
+    TEXT[!MUST,implementation,test]:    A change in the maximum size of the dynamic table is signaled via a
+    TEXT[!MUST,implementation,test]:    dynamic table size update (see Section 6.3).  This dynamic table size
+    TEXT[!MUST,implementation,test]:    update MUST occur at the beginning of the first header block
+    TEXT[!MUST,implementation,test]:    following the change to the dynamic table size.
+    TEXT[!MUST,implementation,test]:    Multiple updates to the maximum table size can occur between the
+    TEXT[!MUST,implementation,test]:    transmission of two header blocks.  In the case that this size is
+    TEXT[!MUST,implementation,test]:    changed more than once in this interval, the smallest maximum table
+    TEXT[!MUST,implementation,test]:    size that occurs in that interval MUST be signaled in a dynamic table
+    TEXT[!MUST,implementation,test]:    size update.  The final maximum size is always signaled, resulting in
+    TEXT[!MUST,implementation,test]:    at most two dynamic table size updates.
 
   SECTION: [Entry Eviction When Dynamic Table Size Changes](#section-4.3)
-    TEXT[implementation]:    Whenever the maximum size for the dynamic table is reduced, entries
-    TEXT[implementation]:    are evicted from the end of the dynamic table until the size of the
-    TEXT[implementation]:    dynamic table is less than or equal to the maximum size.
+    TEXT[implementation,test]:    Whenever the maximum size for the dynamic table is reduced, entries
+    TEXT[implementation,test]:    are evicted from the end of the dynamic table until the size of the
+    TEXT[implementation,test]:    dynamic table is less than or equal to the maximum size.
 
   SECTION: [Entry Eviction When Adding New Entries](#section-4.4)
-    TEXT[implementation]:    Before a new entry is added to the dynamic table, entries are evicted
-    TEXT[implementation]:    from the end of the dynamic table until the size of the dynamic table
-    TEXT[implementation]:    is less than or equal to (maximum size - new entry size) or until the
-    TEXT[implementation]:    table is empty.
-    TEXT[implementation]:    If the size of the new entry is less than or equal to the maximum
-    TEXT[implementation]:    size, that entry is added to the table.  It is not an error to
-    TEXT[implementation]:    attempt to add an entry that is larger than the maximum size; an
-    TEXT[implementation]:    attempt to add an entry larger than the maximum size causes the table
-    TEXT[implementation]:    to be emptied of all existing entries and results in an empty table.
+    TEXT[implementation,test]:    Before a new entry is added to the dynamic table, entries are evicted
+    TEXT[implementation,test]:    from the end of the dynamic table until the size of the dynamic table
+    TEXT[implementation,test]:    is less than or equal to (maximum size - new entry size) or until the
+    TEXT[implementation,test]:    table is empty.
+    TEXT[implementation,test]:    If the size of the new entry is less than or equal to the maximum
+    TEXT[implementation,test]:    size, that entry is added to the table.  It is not an error to
+    TEXT[implementation,test]:    attempt to add an entry that is larger than the maximum size; an
+    TEXT[implementation,test]:    attempt to add an entry larger than the maximum size causes the table
+    TEXT[implementation,test]:    to be emptied of all existing entries and results in an empty table.
+
+  SECTION: [Integer Representation](#section-5.1)
+    TEXT[implementation,test]:    If the integer value is small enough, i.e., strictly less than 2^N-1,
+    TEXT[implementation,test]:    it is encoded within the N-bit prefix.
 
   SECTION: [String Literal Representation](#section-5.2)
-    TEXT[implementation]:    As the Huffman-encoded data doesn't always end at an octet boundary,
-    TEXT[implementation]:    some padding is inserted after it, up to the next octet boundary.  To
-    TEXT[implementation]:    prevent this padding from being misinterpreted as part of the string
-    TEXT[implementation]:    literal, the most significant bits of the code corresponding to the
-    TEXT[implementation]:    EOS (end-of-string) symbol are used.
-    TEXT[implementation,test]:    Upon decoding, an incomplete code at the end of the encoded data is
-    TEXT[implementation,test]:    to be considered as padding and discarded.  A padding strictly longer
-    TEXT[implementation,test]:    than 7 bits MUST be treated as a decoding error.  A padding not
-    TEXT[implementation,test]:    corresponding to the most significant bits of the code for the EOS
-    TEXT[implementation,test]:    symbol MUST be treated as a decoding error.  A Huffman-encoded string
-    TEXT[implementation,test]:    literal containing the EOS symbol MUST be treated as a decoding
-    TEXT[implementation,test]:    error.
+    TEXT[implementation,test]:    As the Huffman-encoded data doesn't always end at an octet boundary,
+    TEXT[implementation,test]:    some padding is inserted after it, up to the next octet boundary.  To
+    TEXT[implementation,test]:    prevent this padding from being misinterpreted as part of the string
+    TEXT[implementation,test]:    literal, the most significant bits of the code corresponding to the
+    TEXT[implementation,test]:    EOS (end-of-string) symbol are used.
+    TEXT[!MUST,implementation,test]:    Upon decoding, an incomplete code at the end of the encoded data is
+    TEXT[!MUST,implementation,test]:    to be considered as padding and discarded.  A padding strictly longer
+    TEXT[!MUST,implementation,test]:    than 7 bits MUST be treated as a decoding error.  A padding not
+    TEXT[!MUST,implementation,test]:    corresponding to the most significant bits of the code for the EOS
+    TEXT[!MUST,implementation,test]:    symbol MUST be treated as a decoding error.  A Huffman-encoded string
+    TEXT[!MUST,implementation,test]:    literal containing the EOS symbol MUST be treated as a decoding
+    TEXT[!MUST,implementation,test]:    error.
 
   SECTION: [Indexed Header Field Representation](#section-6.1)
-    TEXT[implementation,test]:    The index value of 0 is not used.  It MUST be treated as a decoding
-    TEXT[implementation,test]:    error if found in an indexed header field representation.
+    TEXT[!MUST,implementation,test]:    The index value of 0 is not used.  It MUST be treated as a decoding
+    TEXT[!MUST,implementation,test]:    error if found in an indexed header field representation.
+
+  SECTION: [Literal Header Field with Incremental Indexing](#section-6.2.1)
+    TEXT[implementation,test]:    A literal header field with incremental indexing representation
+    TEXT[implementation,test]:    results in appending a header field to the decoded header list and
+    TEXT[implementation,test]:    inserting it as a new entry into the dynamic table.
+
+  SECTION: [Literal Header Field without Indexing](#section-6.2.2)
+    TEXT[implementation,test]:    A literal header field without indexing representation results in
+    TEXT[implementation,test]:    appending a header field to the decoded header list without altering
+    TEXT[implementation,test]:    the dynamic table.
 
   SECTION: [Literal Header Field Never Indexed](#section-6.2.3)
-    TEXT[implementation]:    A literal header field never-indexed representation starts with the
-    TEXT[implementation]:    '0001' 4-bit pattern.
-    TEXT[implementation]:    When a header field is represented as a literal header field never
-    TEXT[implementation]:    indexed, it MUST always be encoded with this specific literal
-    TEXT[implementation]:    representation.  In particular, when a peer sends a header field that
-    TEXT[implementation]:    it received represented as a literal header field never indexed, it
-    TEXT[implementation]:    MUST use the same representation to forward this header field.
+    TEXT[!MUST,implementation,test]:    A literal header field never-indexed representation starts with the
+    TEXT[!MUST,implementation,test]:    '0001' 4-bit pattern.
+    TEXT[!MUST,implementation,test]:    When a header field is represented as a literal header field never
+    TEXT[!MUST,implementation,test]:    indexed, it MUST always be encoded with this specific literal
+    TEXT[!MUST,implementation,test]:    representation.  In particular, when a peer sends a header field that
+    TEXT[!MUST,implementation,test]:    it received represented as a literal header field never indexed, it
+    TEXT[!MUST,implementation,test]:    MUST use the same representation to forward this header field.
 
   SECTION: [Dynamic Table Size Update](#section-6.3)
-    TEXT[implementation,test]:    The new maximum size MUST be lower than or equal to the limit
-    TEXT[implementation,test]:    determined by the protocol using HPACK.  A value that exceeds this
-    TEXT[implementation,test]:    limit MUST be treated as a decoding error.
+    TEXT[!MUST,implementation,test]:    The new maximum size MUST be lower than or equal to the limit
+    TEXT[!MUST,implementation,test]:    determined by the protocol using HPACK.  A value that exceeds this
+    TEXT[!MUST,implementation,test]:    limit MUST be treated as a decoding error.
 
 SPECIFICATION: references/rfc/rfc7578.txt
   SECTION: ["Boundary" Parameter of multipart/form-data](#section-4.1)
@@ -2582,82 +2608,118 @@ SPECIFICATION: references/rfc/rfc9113.txt
     TEXT[implementation,test]:    to change, for configurations to differ between instances in
     TEXT[implementation,test]:    clustered servers, or for network conditions to change.
 
+  SECTION: [HTTP/2 Connection Preface](#section-3.4)
+    TEXT[!MUST,implementation,test]:    The server connection preface consists of a potentially empty
+    TEXT[!MUST,implementation,test]:    SETTINGS frame (Section 6.5) that MUST be the first frame the server
+    TEXT[!MUST,implementation,test]:    sends in the HTTP/2 connection.
+    TEXT[!MUST,implementation,test]:    Clients and servers MUST treat an invalid connection preface as a
+    TEXT[!MUST,implementation,test]:    connection error (Section 5.4.1) of type PROTOCOL_ERROR.
+
   SECTION: [Frame Format](#section-4.1)
-    TEXT[implementation]: d:  A reserved 1-bit field.  The semantics of this bit are
-    TEXT[implementation]:       undefined, and the bit MUST remain unset (0x00) when sending and
-    TEXT[implementation]:       MUST be ignored when receiving.
+    TEXT[!MUST,implementation,test]: d:  A reserved 1-bit field.  The semantics of this bit are
+    TEXT[!MUST,implementation,test]:       undefined, and the bit MUST remain unset (0x00) when sending and
+    TEXT[!MUST,implementation,test]:       MUST be ignored when receiving.
 
   SECTION: [Frame Size](#section-4.2)
     TEXT[implementation,test]:    The size of a frame payload is limited by the maximum size that a
     TEXT[implementation,test]:    receiver advertises in the SETTINGS_MAX_FRAME_SIZE setting.  This
     TEXT[implementation,test]:    setting can have any value between 2^14 (16,384) and 2^24-1
     TEXT[implementation,test]:    (16,777,215) octets, inclusive.
+    TEXT[!MUST,implementation,test]:    An endpoint MUST send an error code of FRAME_SIZE_ERROR if a frame
+    TEXT[!MUST,implementation,test]:    exceeds the size defined in SETTINGS_MAX_FRAME_SIZE, exceeds any
+    TEXT[!MUST,implementation,test]:    limit defined for the frame type, or is too small to contain
+    TEXT[!MUST,implementation,test]:    mandatory frame data.
+
+  SECTION: [Field Section Compression and Decompression](#section-4.3)
+    TEXT[!MUST,implementation,test]:    A decoding error in a field block MUST be treated as a connection
+    TEXT[!MUST,implementation,test]:    error (Section 5.4.1) of type COMPRESSION_ERROR.
+
+  SECTION: [Stream States](#section-5.1)
+    TEXT[!MUST,implementation,test]:    half-closed (remote):  A stream that is "half-closed (remote)" is no
+    TEXT[!MUST,implementation,test]:       longer being used by the peer to send frames.  In this state, an
+    TEXT[!MUST,implementation,test]:       endpoint is no longer obligated to maintain a receiver flow-
+    TEXT[!MUST,implementation,test]:       control window.
+    TEXT[!MUST,implementation,test]:       If an endpoint receives additional frames, other than
+    TEXT[!MUST,implementation,test]:       WINDOW_UPDATE, PRIORITY, or RST_STREAM, for a stream that is in
+    TEXT[!MUST,implementation,test]:       this state, it MUST respond with a stream error (Section 5.4.2) of
+    TEXT[!MUST,implementation,test]:       type STREAM_CLOSED.
+
+  SECTION: [Stream Identifiers](#section-5.1.1)
+    TEXT[!MUST,implementation,test]:    Streams are identified by an unsigned 31-bit integer.  Streams
+    TEXT[!MUST,implementation,test]:    initiated by a client MUST use odd-numbered stream identifiers; those
+    TEXT[!MUST,implementation,test]:    initiated by the server MUST use even-numbered stream identifiers.  A
+    TEXT[!MUST,implementation,test]:    stream identifier of zero (0x00) is used for connection control
+    TEXT[!MUST,implementation,test]:    messages; the stream identifier of zero cannot be used to establish a
+    TEXT[!MUST,implementation,test]:    new stream.
 
   SECTION: [Connection Error Handling](#section-5.4.1)
-    TEXT[implementation]:    An endpoint that encounters a connection error SHOULD first send a
-    TEXT[implementation]:    GOAWAY frame (Section 6.8) with the stream identifier of the last
-    TEXT[implementation]:    stream that it successfully received from its peer.  The GOAWAY frame
-    TEXT[implementation]:    includes an error code (Section 7) that indicates why the connection
-    TEXT[implementation]:    is terminating.  After sending the GOAWAY frame for an error
-    TEXT[implementation]:    condition, the endpoint MUST close the TCP connection.
+    TEXT[!MUST,implementation,test]:    An endpoint that encounters a connection error SHOULD first send a
+    TEXT[!MUST,implementation,test]:    GOAWAY frame (Section 6.8) with the stream identifier of the last
+    TEXT[!MUST,implementation,test]:    stream that it successfully received from its peer.  The GOAWAY frame
+    TEXT[!MUST,implementation,test]:    includes an error code (Section 7) that indicates why the connection
+    TEXT[!MUST,implementation,test]:    is terminating.  After sending the GOAWAY frame for an error
+    TEXT[!MUST,implementation,test]:    condition, the endpoint MUST close the TCP connection.
 
   SECTION: [DATA](#section-6.1)
-    TEXT[implementation]: If a DATA frame is
-    TEXT[implementation]:    received whose Stream Identifier field is 0x00, the recipient MUST
-    TEXT[implementation]:    respond with a connection error (Section 5.4.1) of type
-    TEXT[implementation]:    PROTOCOL_ERROR.
-    TEXT[implementation]: If the length of the padding is the length of the
-    TEXT[implementation]:    frame payload or greater, the recipient MUST treat this as a
-    TEXT[implementation]:    connection error (Section 5.4.1) of type PROTOCOL_ERROR.
+    TEXT[!MUST,implementation,test]: If a DATA frame is
+    TEXT[!MUST,implementation,test]:    received whose Stream Identifier field is 0x00, the recipient MUST
+    TEXT[!MUST,implementation,test]:    respond with a connection error (Section 5.4.1) of type
+    TEXT[!MUST,implementation,test]:    PROTOCOL_ERROR.
+    TEXT[!MUST,implementation,test]: If the length of the padding is the length of the
+    TEXT[!MUST,implementation,test]:    frame payload or greater, the recipient MUST treat this as a
+    TEXT[!MUST,implementation,test]:    connection error (Section 5.4.1) of type PROTOCOL_ERROR.
 
   SECTION: [HEADERS](#section-6.2)
-    TEXT[implementation]: If a HEADERS frame
-    TEXT[implementation]:    is received whose Stream Identifier field is 0x00, the recipient MUST
-    TEXT[implementation]:    respond with a connection error (Section 5.4.1) of type
-    TEXT[implementation]:    PROTOCOL_ERROR.
-    TEXT[implementation]:    The total number of padding octets is determined by the value of the
-    TEXT[implementation]:    Pad Length field.  If the length of the padding is the length of the
-    TEXT[implementation]:    frame payload or greater, the recipient MUST treat this as a
-    TEXT[implementation]:    connection error (Section 5.4.1) of type PROTOCOL_ERROR.
+    TEXT[!MUST,implementation,test]: If a HEADERS frame
+    TEXT[!MUST,implementation,test]:    is received whose Stream Identifier field is 0x00, the recipient MUST
+    TEXT[!MUST,implementation,test]:    respond with a connection error (Section 5.4.1) of type
+    TEXT[!MUST,implementation,test]:    PROTOCOL_ERROR.
+    TEXT[!MUST,implementation,test]:    The total number of padding octets is determined by the value of the
+    TEXT[!MUST,implementation,test]:    Pad Length field.  If the length of the padding is the length of the
+    TEXT[!MUST,implementation,test]:    frame payload or greater, the recipient MUST treat this as a
+    TEXT[!MUST,implementation,test]:    connection error (Section 5.4.1) of type PROTOCOL_ERROR.
 
   SECTION: [PRIORITY](#section-6.3)
-    TEXT[implementation]: If a PRIORITY frame
-    TEXT[implementation]:    is received with a stream identifier of 0x00, the recipient MUST
-    TEXT[implementation]:    respond with a connection error (Section 5.4.1) of type
-    TEXT[implementation]:    PROTOCOL_ERROR.
-    TEXT[implementation]:    A PRIORITY frame with a length other than 5 octets MUST be treated as
-    TEXT[implementation]:    a stream error (Section 5.4.2) of type FRAME_SIZE_ERROR.
+    TEXT[!MUST,implementation,test]: If a PRIORITY frame
+    TEXT[!MUST,implementation,test]:    is received with a stream identifier of 0x00, the recipient MUST
+    TEXT[!MUST,implementation,test]:    respond with a connection error (Section 5.4.1) of type
+    TEXT[!MUST,implementation,test]:    PROTOCOL_ERROR.
+    TEXT[!MUST,implementation,test]:    A PRIORITY frame with a length other than 5 octets MUST be treated as
+    TEXT[!MUST,implementation,test]:    a stream error (Section 5.4.2) of type FRAME_SIZE_ERROR.
 
   SECTION: [RST_STREAM](#section-6.4)
-    TEXT[implementation]: If a RST_STREAM
-    TEXT[implementation]:    frame is received with a stream identifier of 0x00, the recipient
-    TEXT[implementation]:    MUST treat this as a connection error (Section 5.4.1) of type
-    TEXT[implementation]:    PROTOCOL_ERROR.
-    TEXT[implementation]:    RST_STREAM frames MUST NOT be sent for a stream in the "idle" state.
-    TEXT[implementation]:    If a RST_STREAM frame identifying an idle stream is received, the
-    TEXT[implementation]:    recipient MUST treat this as a connection error (Section 5.4.1) of
-    TEXT[implementation]:    type PROTOCOL_ERROR.
-    TEXT[implementation]:    A RST_STREAM frame with a length other than 4 octets MUST be treated
-    TEXT[implementation]:    as a connection error (Section 5.4.1) of type FRAME_SIZE_ERROR.
+    TEXT[!MUST,implementation,test]: If a RST_STREAM
+    TEXT[!MUST,implementation,test]:    frame is received with a stream identifier of 0x00, the recipient
+    TEXT[!MUST,implementation,test]:    MUST treat this as a connection error (Section 5.4.1) of type
+    TEXT[!MUST,implementation,test]:    PROTOCOL_ERROR.
+    TEXT[!MUST,implementation,test]:    RST_STREAM frames MUST NOT be sent for a stream in the "idle" state.
+    TEXT[!MUST,implementation,test]:    If a RST_STREAM frame identifying an idle stream is received, the
+    TEXT[!MUST,implementation,test]:    recipient MUST treat this as a connection error (Section 5.4.1) of
+    TEXT[!MUST,implementation,test]:    type PROTOCOL_ERROR.
+    TEXT[!MUST,implementation,test]:    A RST_STREAM frame with a length other than 4 octets MUST be treated
+    TEXT[!MUST,implementation,test]:    as a connection error (Section 5.4.1) of type FRAME_SIZE_ERROR.
 
   SECTION: [SETTINGS](#section-6.5)
-    TEXT[implementation]: Receipt of a SETTINGS frame with the ACK flag set and a
-    TEXT[implementation]:       length field value other than 0 MUST be treated as a connection
-    TEXT[implementation]:       error (Section 5.4.1) of type FRAME_SIZE_ERROR.
-    TEXT[implementation]: If
-    TEXT[implementation]:    an endpoint receives a SETTINGS frame whose Stream Identifier field
-    TEXT[implementation]:    is anything other than 0x00, the endpoint MUST respond with a
-    TEXT[implementation]:    connection error (Section 5.4.1) of type PROTOCOL_ERROR.
-    TEXT[implementation]:    A SETTINGS frame with a length other than a multiple of 6 octets MUST
-    TEXT[implementation]:    be treated as a connection error (Section 5.4.1) of type
-    TEXT[implementation]:    FRAME_SIZE_ERROR.
+    TEXT[!MUST,implementation,test]: Receipt of a SETTINGS frame with the ACK flag set and a
+    TEXT[!MUST,implementation,test]:       length field value other than 0 MUST be treated as a connection
+    TEXT[!MUST,implementation,test]:       error (Section 5.4.1) of type FRAME_SIZE_ERROR.
+    TEXT[!MUST,implementation,test]: If
+    TEXT[!MUST,implementation,test]:    an endpoint receives a SETTINGS frame whose Stream Identifier field
+    TEXT[!MUST,implementation,test]:    is anything other than 0x00, the endpoint MUST respond with a
+    TEXT[!MUST,implementation,test]:    connection error (Section 5.4.1) of type PROTOCOL_ERROR.
+    TEXT[!MUST,implementation,test]:    A SETTINGS frame with a length other than a multiple of 6 octets MUST
+    TEXT[!MUST,implementation,test]:    be treated as a connection error (Section 5.4.1) of type
+    TEXT[!MUST,implementation,test]:    FRAME_SIZE_ERROR.
 
   SECTION: [Defined Settings](#section-6.5.2)
-    TEXT[!MUST,implementation]:       A server MUST NOT explicitly set this value to 1.  A server MAY
-    TEXT[!MUST,implementation]:       choose to omit this setting when it sends a SETTINGS frame, but if
-    TEXT[!MUST,implementation]:       a server does include a value, it MUST be 0.  A client MUST treat
-    TEXT[!MUST,implementation]:       receipt of a SETTINGS frame with SETTINGS_ENABLE_PUSH set to 1 as
-    TEXT[!MUST,implementation]:       a connection error (Section 5.4.1) of type PROTOCOL_ERROR.
+    TEXT[!MUST,implementation,test]: A client that has both set this parameter to 0 and
+    TEXT[!MUST,implementation,test]:       had it acknowledged MUST treat the receipt of a PUSH_PROMISE frame
+    TEXT[!MUST,implementation,test]:       as a connection error (Section 5.4.1) of type PROTOCOL_ERROR.
+    TEXT[!MUST,implementation,test]:       A server MUST NOT explicitly set this value to 1.  A server MAY
+    TEXT[!MUST,implementation,test]:       choose to omit this setting when it sends a SETTINGS frame, but if
+    TEXT[!MUST,implementation,test]:       a server does include a value, it MUST be 0.  A client MUST treat
+    TEXT[!MUST,implementation,test]:       receipt of a SETTINGS frame with SETTINGS_ENABLE_PUSH set to 1 as
+    TEXT[!MUST,implementation,test]:       a connection error (Section 5.4.1) of type PROTOCOL_ERROR.
     TEXT[!MUST,implementation,test]:       Values above the maximum flow-control window size of 2^31-1 MUST
     TEXT[!MUST,implementation,test]:       be treated as a connection error (Section 5.4.1) of type
     TEXT[!MUST,implementation,test]:       FLOW_CONTROL_ERROR.
@@ -2666,78 +2728,117 @@ SPECIFICATION: references/rfc/rfc9113.txt
     TEXT[!MUST,implementation,test]:       allowed frame size (2^24-1 or 16,777,215 octets), inclusive.
     TEXT[!MUST,implementation,test]:       Values outside this range MUST be treated as a connection error
     TEXT[!MUST,implementation,test]:       (Section 5.4.1) of type PROTOCOL_ERROR.
+    TEXT[!MUST,implementation,test]:    An endpoint that receives a SETTINGS frame with any unknown or
+    TEXT[!MUST,implementation,test]:    unsupported identifier MUST ignore that setting.
+
+  SECTION: [Settings Synchronization](#section-6.5.3)
+    TEXT[!MUST,implementation,test]: Once all values have been processed, the
+    TEXT[!MUST,implementation,test]:    recipient MUST immediately emit a SETTINGS frame with the ACK flag
+    TEXT[!MUST,implementation,test]:    set.
 
   SECTION: [PING](#section-6.7)
-    TEXT[implementation]: If a PING
-    TEXT[implementation]:    frame is received with a Stream Identifier field value other than
-    TEXT[implementation]:    0x00, the recipient MUST respond with a connection error
-    TEXT[implementation]:    (Section 5.4.1) of type PROTOCOL_ERROR.
-    TEXT[implementation]:    Receipt of a PING frame with a length field value other than 8 MUST
-    TEXT[implementation]:    be treated as a connection error (Section 5.4.1) of type
-    TEXT[implementation]:    FRAME_SIZE_ERROR.
+    TEXT[!MUST,implementation,test]:    Receivers of a PING frame that does not include an ACK flag MUST send
+    TEXT[!MUST,implementation,test]:    a PING frame with the ACK flag set in response, with an identical
+    TEXT[!MUST,implementation,test]:    frame payload.
+    TEXT[!MUST,implementation,test]: An endpoint MUST NOT respond to PING frames containing
+    TEXT[!MUST,implementation,test]:       this flag.
+    TEXT[!MUST,implementation,test]: If a PING
+    TEXT[!MUST,implementation,test]:    frame is received with a Stream Identifier field value other than
+    TEXT[!MUST,implementation,test]:    0x00, the recipient MUST respond with a connection error
+    TEXT[!MUST,implementation,test]:    (Section 5.4.1) of type PROTOCOL_ERROR.
+    TEXT[!MUST,implementation,test]:    Receipt of a PING frame with a length field value other than 8 MUST
+    TEXT[!MUST,implementation,test]:    be treated as a connection error (Section 5.4.1) of type
+    TEXT[!MUST,implementation,test]:    FRAME_SIZE_ERROR.
 
   SECTION: [GOAWAY](#section-6.8)
-    TEXT[implementation]: Receivers of a
-    TEXT[implementation]:    GOAWAY frame MUST NOT open additional streams on the connection,
-    TEXT[implementation]:    although a new connection can be established for new streams.
-    TEXT[implementation]:    If the receiver of the GOAWAY has sent data on streams with a higher
-    TEXT[implementation]:    stream identifier than what is indicated in the GOAWAY frame, those
-    TEXT[implementation]:    streams are not or will not be processed.  The receiver of the GOAWAY
-    TEXT[implementation]:    frame can treat the streams as though they had never been created at
-    TEXT[implementation]:    all, thereby allowing those streams to be retried later on a new
-    TEXT[implementation]:    connection.
-    TEXT[implementation]:    An endpoint MUST treat a GOAWAY frame with a stream identifier other
-    TEXT[implementation]:    than 0x00 as a connection error (Section 5.4.1) of type
-    TEXT[implementation]:    PROTOCOL_ERROR.
-    TEXT[implementation]: Endpoints MUST NOT increase the
-    TEXT[implementation]:    value they send in the last stream identifier, since the peers might
-    TEXT[implementation]:    already have retried unprocessed requests on another connection.
+    TEXT[!MUST,implementation,test]: Receivers of a
+    TEXT[!MUST,implementation,test]:    GOAWAY frame MUST NOT open additional streams on the connection,
+    TEXT[!MUST,implementation,test]:    although a new connection can be established for new streams.
+    TEXT[!MUST,implementation,test]:    If the receiver of the GOAWAY has sent data on streams with a higher
+    TEXT[!MUST,implementation,test]:    stream identifier than what is indicated in the GOAWAY frame, those
+    TEXT[!MUST,implementation,test]:    streams are not or will not be processed.  The receiver of the GOAWAY
+    TEXT[!MUST,implementation,test]:    frame can treat the streams as though they had never been created at
+    TEXT[!MUST,implementation,test]:    all, thereby allowing those streams to be retried later on a new
+    TEXT[!MUST,implementation,test]:    connection.
+    TEXT[!MUST,implementation,test]:    An endpoint MUST treat a GOAWAY frame with a stream identifier other
+    TEXT[!MUST,implementation,test]:    than 0x00 as a connection error (Section 5.4.1) of type
+    TEXT[!MUST,implementation,test]:    PROTOCOL_ERROR.
+    TEXT[!MUST,implementation,test]: Endpoints MUST NOT increase the
+    TEXT[!MUST,implementation,test]:    value they send in the last stream identifier, since the peers might
+    TEXT[!MUST,implementation,test]:    already have retried unprocessed requests on another connection.
 
   SECTION: [WINDOW_UPDATE](#section-6.9)
-    TEXT[implementation]:    A receiver MUST treat the receipt of a WINDOW_UPDATE frame with a
-    TEXT[implementation]:    flow-control window increment of 0 as a stream error (Section 5.4.2)
-    TEXT[implementation]:    of type PROTOCOL_ERROR; errors on the connection flow-control window
-    TEXT[implementation]:    MUST be treated as a connection error (Section 5.4.1).
-    TEXT[implementation]:    A WINDOW_UPDATE frame with a length other than 4 octets MUST be
-    TEXT[implementation]:    treated as a connection error (Section 5.4.1) of type
-    TEXT[implementation]:    FRAME_SIZE_ERROR.
+    TEXT[!MUST,implementation,test]:    A receiver MUST treat the receipt of a WINDOW_UPDATE frame with a
+    TEXT[!MUST,implementation,test]:    flow-control window increment of 0 as a stream error (Section 5.4.2)
+    TEXT[!MUST,implementation,test]:    of type PROTOCOL_ERROR; errors on the connection flow-control window
+    TEXT[!MUST,implementation,test]:    MUST be treated as a connection error (Section 5.4.1).
+    TEXT[!MUST,implementation,test]:    A receiver that receives a flow-controlled frame MUST always account
+    TEXT[!MUST,implementation,test]:    for its contribution against the connection flow-control window,
+    TEXT[!MUST,implementation,test]:    unless the receiver treats this as a connection error
+    TEXT[!MUST,implementation,test]:    (Section 5.4.1).  This is necessary even if the frame is in error.
+    TEXT[!MUST,implementation,test]:    A WINDOW_UPDATE frame with a length other than 4 octets MUST be
+    TEXT[!MUST,implementation,test]:    treated as a connection error (Section 5.4.1) of type
+    TEXT[!MUST,implementation,test]:    FRAME_SIZE_ERROR.
 
   SECTION: [The Flow-Control Window](#section-6.9.1)
     TEXT[!MUST,implementation,test]:    A sender MUST NOT allow a flow-control window to exceed 2^31-1
     TEXT[!MUST,implementation,test]:    octets.
-    TEXT[implementation]:   If a sender receives a WINDOW_UPDATE that causes a flow-
-    TEXT[implementation]:    control window to exceed this maximum, it MUST terminate either the
-    TEXT[implementation]:    stream or the connection, as appropriate.  For streams, the sender
-    TEXT[implementation]:    sends a RST_STREAM with an error code of FLOW_CONTROL_ERROR; for the
-    TEXT[implementation]:    connection, a GOAWAY frame with an error code of FLOW_CONTROL_ERROR
-    TEXT[implementation]:    is sent.
+    TEXT[!MUST,implementation,test]: If a sender receives a WINDOW_UPDATE that causes a flow-
+    TEXT[!MUST,implementation,test]:    control window to exceed this maximum, it MUST terminate either the
+    TEXT[!MUST,implementation,test]:    stream or the connection, as appropriate.  For streams, the sender
+    TEXT[!MUST,implementation,test]:    sends a RST_STREAM with an error code of FLOW_CONTROL_ERROR; for the
+    TEXT[!MUST,implementation,test]:    connection, a GOAWAY frame with an error code of FLOW_CONTROL_ERROR
+    TEXT[!MUST,implementation,test]:    is sent.
 
   SECTION: [Initial Flow-Control Window Size](#section-6.9.2)
-    TEXT[implementation]:    In addition to changing the flow-control window for streams that are
-    TEXT[implementation]:    not yet active, a SETTINGS frame can alter the initial flow-control
-    TEXT[implementation]:    window size for streams with active flow-control windows (that is,
-    TEXT[implementation]:    streams in the "open" or "half-closed (remote)" state).  When the
-    TEXT[implementation]:    value of SETTINGS_INITIAL_WINDOW_SIZE changes, a receiver MUST adjust
-    TEXT[implementation]:    the size of all stream flow-control windows that it maintains by the
-    TEXT[implementation]:    difference between the new value and the old value.
-    TEXT[implementation]:    An endpoint MUST treat a change to SETTINGS_INITIAL_WINDOW_SIZE that
-    TEXT[implementation]:    causes any flow-control window to exceed the maximum size as a
-    TEXT[implementation]:    connection error (Section 5.4.1) of type FLOW_CONTROL_ERROR.
+    TEXT[!MUST,implementation,test]:    In addition to changing the flow-control window for streams that are
+    TEXT[!MUST,implementation,test]:    not yet active, a SETTINGS frame can alter the initial flow-control
+    TEXT[!MUST,implementation,test]:    window size for streams with active flow-control windows (that is,
+    TEXT[!MUST,implementation,test]:    streams in the "open" or "half-closed (remote)" state).  When the
+    TEXT[!MUST,implementation,test]:    value of SETTINGS_INITIAL_WINDOW_SIZE changes, a receiver MUST adjust
+    TEXT[!MUST,implementation,test]:    the size of all stream flow-control windows that it maintains by the
+    TEXT[!MUST,implementation,test]:    difference between the new value and the old value.
+    TEXT[!MUST,implementation,test]:    An endpoint MUST treat a change to SETTINGS_INITIAL_WINDOW_SIZE that
+    TEXT[!MUST,implementation,test]:    causes any flow-control window to exceed the maximum size as a
+    TEXT[!MUST,implementation,test]:    connection error (Section 5.4.1) of type FLOW_CONTROL_ERROR.
 
   SECTION: [CONTINUATION](#section-6.10)
-    TEXT[implementation]:    CONTINUATION frames MUST be associated with a stream.  If a
-    TEXT[implementation]:    CONTINUATION frame is received with a Stream Identifier field of
-    TEXT[implementation]:    0x00, the recipient MUST respond with a connection error
-    TEXT[implementation]:    (Section 5.4.1) of type PROTOCOL_ERROR.
+    TEXT[!MUST,implementation,test]:       If the END_HEADERS flag is not set, this frame MUST be followed by
+    TEXT[!MUST,implementation,test]:       another CONTINUATION frame.  A receiver MUST treat the receipt of
+    TEXT[!MUST,implementation,test]:       any other type of frame or a frame on a different stream as a
+    TEXT[!MUST,implementation,test]:       connection error (Section 5.4.1) of type PROTOCOL_ERROR.
+    TEXT[!MUST,implementation,test]:    CONTINUATION frames MUST be associated with a stream.  If a
+    TEXT[!MUST,implementation,test]:    CONTINUATION frame is received with a Stream Identifier field of
+    TEXT[!MUST,implementation,test]:    0x00, the recipient MUST respond with a connection error
+    TEXT[!MUST,implementation,test]:    (Section 5.4.1) of type PROTOCOL_ERROR.
 
   SECTION: [HTTP Message Framing](#section-8.1)
-    TEXT[implementation,test]: When this is true, a server MAY
-    TEXT[implementation,test]:    request that the client abort transmission of a request without error
-    TEXT[implementation,test]:    by sending a RST_STREAM with an error code of NO_ERROR after sending
-    TEXT[implementation,test]:    a complete response (i.e., a frame with the END_STREAM flag set).
-    TEXT[implementation,test]:    Clients MUST NOT discard responses as a result of receiving such a
-    TEXT[implementation,test]:    RST_STREAM, though clients can always discard responses at their
-    TEXT[implementation,test]:    discretion for other reasons.
+    TEXT[implementation,test]: A HEADERS frame with the END_STREAM flag set that carries
+    TEXT[implementation,test]:    an informational status code is malformed (Section 8.1.1).
+    TEXT[!MUST,implementation,test]: Trailers MUST NOT
+    TEXT[!MUST,implementation,test]:    include pseudo-header fields (Section 8.3).  An endpoint that
+    TEXT[!MUST,implementation,test]:    receives pseudo-header fields in trailers MUST treat the request or
+    TEXT[!MUST,implementation,test]:    response as malformed (Section 8.1.1).
+    TEXT[!MUST,implementation,test]:    An endpoint that receives a HEADERS frame without the END_STREAM flag
+    TEXT[!MUST,implementation,test]:    set after receiving the HEADERS frame that opens a request or after
+    TEXT[!MUST,implementation,test]:    receiving a final (non-informational) status code MUST treat the
+    TEXT[!MUST,implementation,test]:    corresponding request or response as malformed (Section 8.1.1).
+    TEXT[!MUST,implementation,test]: When this is true, a server MAY
+    TEXT[!MUST,implementation,test]:    request that the client abort transmission of a request without error
+    TEXT[!MUST,implementation,test]:    by sending a RST_STREAM with an error code of NO_ERROR after sending
+    TEXT[!MUST,implementation,test]:    a complete response (i.e., a frame with the END_STREAM flag set).
+    TEXT[!MUST,implementation,test]:    Clients MUST NOT discard responses as a result of receiving such a
+    TEXT[!MUST,implementation,test]:    RST_STREAM, though clients can always discard responses at their
+    TEXT[!MUST,implementation,test]:    discretion for other reasons.
+
+  SECTION: [Malformed Messages](#section-8.1.1)
+    TEXT[!MUST,implementation,test]: A request or response is also malformed
+    TEXT[!MUST,implementation,test]:    if the value of a content-length header field does not equal the sum
+    TEXT[!MUST,implementation,test]:    of the DATA frame payload lengths that form the content, unless the
+    TEXT[!MUST,implementation,test]:    message is defined as having no content.
+    TEXT[!MUST,implementation,test]: Malformed requests or responses that are
+    TEXT[!MUST,implementation,test]:    detected MUST be treated as a stream error (Section 5.4.2) of type
+    TEXT[!MUST,implementation,test]:    PROTOCOL_ERROR.
 
   SECTION: [HTTP Fields](#section-8.2)
     TEXT[!MUST,implementation,test]:    Field names MUST be converted to lowercase when constructing an
@@ -2773,10 +2874,10 @@ SPECIFICATION: references/rfc/rfc9113.txt
     TEXT[!MUST,implementation,test]:    HTTP/2 endpoints as malformed (Section 8.1.1).
 
   SECTION: [HTTP Control Data](#section-8.3)
-    TEXT[implementation]:    All pseudo-header fields MUST appear in a field block before all
-    TEXT[implementation]:    regular field lines.  Any request or response that contains a pseudo-
-    TEXT[implementation]:    header field that appears in a field block after a regular field line
-    TEXT[implementation]:    MUST be treated as malformed (Section 8.1.1).
+    TEXT[!MUST,implementation,test]:    All pseudo-header fields MUST appear in a field block before all
+    TEXT[!MUST,implementation,test]:    regular field lines.  Any request or response that contains a pseudo-
+    TEXT[!MUST,implementation,test]:    header field that appears in a field block after a regular field line
+    TEXT[!MUST,implementation,test]:    MUST be treated as malformed (Section 8.1.1).
 
   SECTION: [Request Pseudo-Header Fields](#section-8.3.1)
     TEXT[!MUST,implementation,test]:       Clients MUST NOT generate a request with a Host header field that
@@ -2785,11 +2886,11 @@ SPECIFICATION: references/rfc/rfc9113.txt
     TEXT[!MUST,implementation,test]:       for "http" or "https" schemed URIs.
 
   SECTION: [Response Pseudo-Header Fields](#section-8.3.2)
-    TEXT[implementation]:    For HTTP/2 responses, a single ":status" pseudo-header field is
-    TEXT[implementation]:    defined that carries the HTTP status code field (see Section 15 of
-    TEXT[implementation]:    [HTTP]).  This pseudo-header field MUST be included in all responses,
-    TEXT[implementation]:    including interim responses; otherwise, the response is malformed
-    TEXT[implementation]:    (Section 8.1.1).
+    TEXT[!MUST,implementation,test]:    For HTTP/2 responses, a single ":status" pseudo-header field is
+    TEXT[!MUST,implementation,test]:    defined that carries the HTTP status code field (see Section 15 of
+    TEXT[!MUST,implementation,test]:    [HTTP]).  This pseudo-header field MUST be included in all responses,
+    TEXT[!MUST,implementation,test]:    including interim responses; otherwise, the response is malformed
+    TEXT[!MUST,implementation,test]:    (Section 8.1.1).
 
   SECTION: [The CONNECT Method](#section-8.5)
     TEXT[!MUST,implementation,test]:    *  The ":method" pseudo-header field is set to CONNECT.
@@ -2799,10 +2900,20 @@ SPECIFICATION: references/rfc/rfc9113.txt
     TEXT[!MUST,implementation,test]:       of CONNECT requests; see Section 3.2.3 of [HTTP/1.1]).
     TEXT[!MUST,implementation,test]:    A CONNECT request that does not conform to these restrictions is
     TEXT[!MUST,implementation,test]:    malformed (Section 8.1.1).
-    TEXT[implementation,test]: Frame types other than DATA
-    TEXT[implementation,test]:    or stream management frames (RST_STREAM, WINDOW_UPDATE, and PRIORITY)
-    TEXT[implementation,test]:    MUST NOT be sent on a connected stream and MUST be treated as a
-    TEXT[implementation,test]:    stream error (Section 5.4.2) if received.
+    TEXT[!MUST,implementation,test]: Frame types other than DATA
+    TEXT[!MUST,implementation,test]:    or stream management frames (RST_STREAM, WINDOW_UPDATE, and PRIORITY)
+    TEXT[!MUST,implementation,test]:    MUST NOT be sent on a connected stream and MUST be treated as a
+    TEXT[!MUST,implementation,test]:    stream error (Section 5.4.2) if received.
+
+  SECTION: [The Upgrade Header Field](#section-8.6)
+    TEXT[implementation,test]:    HTTP/2 does not support the 101 (Switching Protocols) informational
+    TEXT[implementation,test]:    status code (Section 15.2.2 of [HTTP]).
+
+  SECTION: [Request Reliability](#section-8.7)
+    TEXT[implementation,test]: The REFUSED_STREAM error code can be included in a RST_STREAM
+    TEXT[implementation,test]:       frame to indicate that the stream is being closed prior to any
+    TEXT[implementation,test]:       processing having occurred.  Any request that was sent on the
+    TEXT[implementation,test]:       reset stream can be safely retried.
 
   SECTION: [Connection Reuse](#section-9.1.1)
     TEXT[!MAY,implementation,test]:    Connections that are made to an origin server, either directly or

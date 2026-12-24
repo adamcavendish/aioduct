@@ -191,10 +191,16 @@ pub(crate) fn decode_frame(header: FrameHeader, payload: Bytes) -> Result<Frame,
         TYPE_PRIORITY => decode_priority(header),
         TYPE_RST_STREAM => decode_rst_stream(header, &payload),
         TYPE_SETTINGS => decode_settings(header, &payload),
-        TYPE_PUSH_PROMISE => Err(FrameRejection::Connection {
-            reason: Reason::ProtocolError,
-            message: "server sent PUSH_PROMISE despite SETTINGS_ENABLE_PUSH=0",
-        }),
+        TYPE_PUSH_PROMISE => {
+            //= references/rfc/rfc9113.txt#section-6.5.2
+            //# A client that has both set this parameter to 0 and
+            //# had it acknowledged MUST treat the receipt of a PUSH_PROMISE frame
+            //# as a connection error (Section 5.4.1) of type PROTOCOL_ERROR.
+            Err(FrameRejection::Connection {
+                reason: Reason::ProtocolError,
+                message: "server sent PUSH_PROMISE despite SETTINGS_ENABLE_PUSH=0",
+            })
+        }
         TYPE_PING => decode_ping(header, &payload),
         TYPE_GOAWAY => decode_goaway(header, payload),
         TYPE_WINDOW_UPDATE => decode_window_update(header, &payload),

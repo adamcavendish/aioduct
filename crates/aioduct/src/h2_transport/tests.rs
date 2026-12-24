@@ -799,6 +799,12 @@ fn keep_alive_ping_timeout_closes_connection_on_virtual_clock() {
 
 #[test]
 fn local_runtime_non_send_body_and_refused_stream_work_identically() {
+    //= references/rfc/rfc9113.txt#section-8.7
+    //= type=test
+    //# The REFUSED_STREAM error code can be included in a RST_STREAM
+    //# frame to indicate that the stream is being closed prior to any
+    //# processing having occurred.  Any request that was sent on the
+    //# reset stream can be safely retried.
     struct LocalOnlyBody {
         payload: Option<Bytes>,
         _not_send: Rc<()>,

@@ -769,6 +769,11 @@ impl ClientConnection {
             }
 
             // Enforce local SETTINGS_MAX_FRAME_SIZE before waiting for the payload.
+            //= references/rfc/rfc9113.txt#section-4.2
+            //# An endpoint MUST send an error code of FRAME_SIZE_ERROR if a frame
+            //# exceeds the size defined in SETTINGS_MAX_FRAME_SIZE, exceeds any
+            //# limit defined for the frame type, or is too small to contain
+            //# mandatory frame data.
             if header.length > self.local.max_frame_size {
                 let msg = "incoming frame exceeds local SETTINGS_MAX_FRAME_SIZE";
                 self.fail_connection(ConnectionFault::LocalProtocol {
@@ -780,6 +785,11 @@ impl ClientConnection {
 
             // Enforce CONTINUATION frame continuity (RFC 9113 §6.10) before
             // accepting any other frame type or stream ID.
+            //= references/rfc/rfc9113.txt#section-6.10
+            //# If the END_HEADERS flag is not set, this frame MUST be followed by
+            //# another CONTINUATION frame.  A receiver MUST treat the receipt of
+            //# any other type of frame or a frame on a different stream as a
+            //# connection error (Section 5.4.1) of type PROTOCOL_ERROR.
             if let Some(pending) = &self.pending_headers
                 && (header.frame_type != TYPE_CONTINUATION || header.stream_id != pending.stream_id)
             {
@@ -954,6 +964,10 @@ impl ClientConnection {
         if !self.charge_control_response() {
             return;
         }
+        //= references/rfc/rfc9113.txt#section-6.5.3
+        //# Once all values have been processed, the
+        //# recipient MUST immediately emit a SETTINGS frame with the ACK flag
+        //# set.
         frame::encode_settings_ack(&mut self.out_buf);
 
         if self.peer.connect_protocol != prev_connect {
@@ -986,6 +1000,11 @@ impl ClientConnection {
     ) {
         // RFC 9113 §6.9.1: connection flow control applies to EVERY DATA frame,
         // even for closed or locally-reset streams.
+        //= references/rfc/rfc9113.txt#section-6.9
+        //# A receiver that receives a flow-controlled frame MUST always account
+        //# for its contribution against the connection flow-control window,
+        //# unless the receiver treats this as a connection error
+        //# (Section 5.4.1).  This is necessary even if the frame is in error.
         if self
             .conn_recv_window
             .record_received(flow_controlled_len)
@@ -1038,7 +1057,12 @@ impl ClientConnection {
             let Some(stream) = self.streams.get_mut(&stream_id) else {
                 return;
             };
-            if stream
+            if stream.recv_state == StreamRecvState::Closed {
+                Err((
+                    Reason::StreamClosed,
+                    "DATA frame received after remote END_STREAM",
+                ))
+            } else if stream
                 .recv_window
                 .record_received(flow_controlled_len)
                 .is_err()
@@ -1051,11 +1075,6 @@ impl ClientConnection {
                 Err((
                     Reason::ProtocolError,
                     "DATA frame received before response HEADERS",
-                ))
-            } else if stream.recv_state == StreamRecvState::Closed {
-                Err((
-                    Reason::StreamClosed,
-                    "DATA frame received after remote END_STREAM",
                 ))
             } else if stream.is_head && !data.is_empty() {
                 Err((
@@ -1077,6 +1096,11 @@ impl ClientConnection {
                 stream.received_body_bytes =
                     stream.received_body_bytes.saturating_add(data.len() as u64);
                 if let Some(expected) = stream.expected_content_length {
+                    //= references/rfc/rfc9113.txt#section-8.1.1
+                    //# A request or response is also malformed
+                    //# if the value of a content-length header field does not equal the sum
+                    //# of the DATA frame payload lengths that form the content, unless the
+                    //# message is defined as having no content.
                     if stream.received_body_bytes > expected {
                         Err((
                             Reason::ProtocolError,
@@ -1265,7 +1289,7 @@ impl ClientConnection {
 
         match recv_state {
             StreamRecvState::Closed => {
-                // Keep HPACK synchronized first, then reject stream-closed.
+                // Keep HPACK synchronized first, then reject half-closed (remote).
                 if let Err(err) = self.hpack_decoder.decode(block, max_list, |_| {})
                     && err != super::hpack::HpackRejection::HeaderListTooLarge
                 {
@@ -1275,10 +1299,22 @@ impl ClientConnection {
                     });
                     return;
                 }
-                self.fail_connection(ConnectionFault::LocalProtocol {
-                    reason: Reason::StreamClosed,
-                    message: "HEADERS frame received after remote END_STREAM",
-                });
+                //= references/rfc/rfc9113.txt#section-5.1
+                //# half-closed (remote):  A stream that is "half-closed (remote)" is no
+                //#       longer being used by the peer to send frames.  In this state, an
+                //#       endpoint is no longer obligated to maintain a receiver flow-
+                //#       control window.
+                //#
+                //#       If an endpoint receives additional frames, other than
+                //#       WINDOW_UPDATE, PRIORITY, or RST_STREAM, for a stream that is in
+                //#       this state, it MUST respond with a stream error (Section 5.4.2) of
+                //#       type STREAM_CLOSED.
+                self.fail_stream_with_rst(
+                    stream_id,
+                    Reason::StreamClosed,
+                    "HEADERS frame received after remote END_STREAM",
+                    now,
+                );
             }
             StreamRecvState::AwaitingHeaders => {
                 let decoded = match decode_response_headers(
@@ -1301,13 +1337,18 @@ impl ClientConnection {
                         return;
                     }
                     Err(HeaderBlockRejection::Malformed(msg)) => {
+                        //= references/rfc/rfc9113.txt#section-8.1.1
+                        //# Malformed requests or responses that are
+                        //# detected MUST be treated as a stream error (Section 5.4.2) of type
+                        //# PROTOCOL_ERROR.
                         self.fail_stream_with_rst(stream_id, Reason::ProtocolError, msg, now);
                         return;
                     }
                 };
 
-                // RFC 9113 §8.1: 1xx interim responses cannot set END_STREAM
-                // and are followed by the final response HEADERS block.
+                //= references/rfc/rfc9113.txt#section-8.1
+                //# A HEADERS frame with the END_STREAM flag set that carries
+                //# an informational status code is malformed (Section 8.1.1).
                 if decoded.status.is_informational() {
                     if end_stream {
                         self.fail_stream_with_rst(
@@ -1424,6 +1465,11 @@ impl ClientConnection {
                         }
                     };
 
+                //= references/rfc/rfc9113.txt#section-8.1
+                //# An endpoint that receives a HEADERS frame without the END_STREAM flag
+                //# set after receiving the HEADERS frame that opens a request or after
+                //# receiving a final (non-informational) status code MUST treat the
+                //# corresponding request or response as malformed (Section 8.1.1).
                 if !end_stream {
                     self.fail_stream_with_rst(
                         stream_id,
@@ -1519,6 +1565,9 @@ impl ClientConnection {
 
     fn handle_ping(&mut self, ack: bool, payload: [u8; 8], now: Instant) {
         if ack {
+            //= references/rfc/rfc9113.txt#section-6.7
+            //# An endpoint MUST NOT respond to PING frames containing
+            //# this flag.
             if self.keep_alive.on_ping_ack(payload, now) {
                 return;
             }
@@ -1550,6 +1599,10 @@ impl ClientConnection {
         if !self.charge_control_response() {
             return;
         }
+        //= references/rfc/rfc9113.txt#section-6.7
+        //# Receivers of a PING frame that does not include an ACK flag MUST send
+        //# a PING frame with the ACK flag set in response, with an identical
+        //# frame payload.
         frame::encode_ping(true, payload, &mut self.out_buf);
     }
 
@@ -1918,8 +1971,13 @@ impl ClientConnection {
     }
 
     fn is_idle_stream(&self, stream_id: u32) -> bool {
-        // Server-initiated streams are even (never opened because ENABLE_PUSH=0);
-        // client-initiated streams >= next_stream_id have not been opened yet.
+        //= references/rfc/rfc9113.txt#section-5.1.1
+        //# Streams are identified by an unsigned 31-bit integer.  Streams
+        //# initiated by a client MUST use odd-numbered stream identifiers; those
+        //# initiated by the server MUST use even-numbered stream identifiers.  A
+        //# stream identifier of zero (0x00) is used for connection control
+        //# messages; the stream identifier of zero cannot be used to establish a
+        //# new stream.
         stream_id == 0 || stream_id.is_multiple_of(2) || stream_id >= self.next_stream_id
     }
 
@@ -1954,6 +2012,14 @@ fn validate_preface_header(
     header: FrameHeader,
     max_frame_size: u32,
 ) -> Result<(), (Reason, &'static str)> {
+    //= references/rfc/rfc9113.txt#section-3.4
+    //# The server connection preface consists of a potentially empty
+    //# SETTINGS frame (Section 6.5) that MUST be the first frame the server
+    //# sends in the HTTP/2 connection.
+    //
+    //= references/rfc/rfc9113.txt#section-3.4
+    //# Clients and servers MUST treat an invalid connection preface as a
+    //# connection error (Section 5.4.1) of type PROTOCOL_ERROR.
     if header.frame_type != TYPE_SETTINGS || header.stream_id != 0 {
         return Err((
             Reason::ProtocolError,

@@ -1,0 +1,482 @@
+# Curated RFC 9113 HTTP/2 protocol-engine requirements covering
+# `crates/aioduct/src/h2_proto/` and `crates/aioduct/src/h2_transport/` tracked
+# by Duvet.
+#
+# Clauses already tracked in `rfc9113-coalescing-connect.toml`,
+# `rfc9113-h2c.toml`, and `rfc9113-http2-fields.toml` are intentionally not
+# duplicated here.
+# References point directly to the vendored canonical RFC text in references/rfc/.
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-3.4"
+level = "MUST"
+quote = '''
+The server connection preface consists of a potentially empty
+SETTINGS frame (Section 6.5) that MUST be the first frame the server
+sends in the HTTP/2 connection.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-3.4"
+level = "MUST"
+quote = '''
+Clients and servers MUST treat an invalid connection preface as a
+connection error (Section 5.4.1) of type PROTOCOL_ERROR.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-4.1"
+level = "MUST"
+quote = '''
+R: A reserved 1-bit field.  The semantics of this bit are undefined,
+   and the bit MUST remain unset (0x00) when sending and MUST be
+   ignored when receiving.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-4.2"
+level = "MUST"
+quote = '''
+An endpoint MUST send an error code of FRAME_SIZE_ERROR if a frame
+exceeds the size defined in SETTINGS_MAX_FRAME_SIZE, exceeds any
+limit defined for the frame type, or is too small to contain
+mandatory frame data.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-4.3"
+level = "MUST"
+quote = '''
+A decoding error in a field block MUST be treated as a connection
+error (Section 5.4.1) of type COMPRESSION_ERROR.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-5.1"
+level = "MUST"
+quote = '''
+half-closed (remote):  A stream that is "half-closed (remote)" is no
+      longer being used by the peer to send frames.  In this state, an
+      endpoint is no longer obligated to maintain a receiver flow-
+      control window.
+
+      If an endpoint receives additional frames, other than
+      WINDOW_UPDATE, PRIORITY, or RST_STREAM, for a stream that is in
+      this state, it MUST respond with a stream error (Section 5.4.2) of
+      type STREAM_CLOSED.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-5.1.1"
+level = "MUST"
+quote = '''
+Streams are identified by an unsigned 31-bit integer.  Streams
+initiated by a client MUST use odd-numbered stream identifiers; those
+initiated by the server MUST use even-numbered stream identifiers.  A
+stream identifier of zero (0x00) is used for connection control
+messages; the stream identifier of zero cannot be used to establish a
+new stream.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-5.4.1"
+level = "MUST"
+quote = '''
+An endpoint that encounters a connection error SHOULD first send a
+GOAWAY frame (Section 6.8) with the stream identifier of the last
+stream that it successfully received from its peer.  The GOAWAY frame
+includes an error code (Section 7) that indicates why the connection
+is terminating.  After sending the GOAWAY frame for an error
+condition, the endpoint MUST close the TCP connection.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-6.1"
+level = "MUST"
+quote = '''
+If a DATA frame is received whose Stream Identifier field is 0x00,
+the recipient MUST respond with a connection error (Section 5.4.1) of
+type PROTOCOL_ERROR.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-6.1"
+level = "MUST"
+quote = '''
+If the length of the padding is the length of the frame payload or
+greater, the recipient MUST treat this as a connection error
+(Section 5.4.1) of type PROTOCOL_ERROR.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-6.2"
+level = "MUST"
+quote = '''
+If a HEADERS frame is received whose Stream Identifier field is 0x00,
+the recipient MUST respond with a connection error (Section 5.4.1) of
+type PROTOCOL_ERROR.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-6.2"
+level = "MUST"
+quote = '''
+The total number of padding octets is determined by the value of the
+Pad Length field.  If the length of the padding is the length of the
+frame payload or greater, the recipient MUST treat this as a
+connection error (Section 5.4.1) of type PROTOCOL_ERROR.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-6.3"
+level = "MUST"
+quote = '''
+If a PRIORITY frame is received with a stream identifier of 0x00, the
+recipient MUST respond with a connection error (Section 5.4.1) of
+type PROTOCOL_ERROR.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-6.3"
+level = "MUST"
+quote = '''
+A PRIORITY frame with a length other than 5 octets MUST be treated as
+a stream error (Section 5.4.2) of type FRAME_SIZE_ERROR.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-6.4"
+level = "MUST"
+quote = '''
+If a RST_STREAM frame is received with a stream identifier of 0x00,
+the recipient MUST treat this as a connection error (Section 5.4.1)
+of type PROTOCOL_ERROR.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-6.4"
+level = "MUST"
+quote = '''
+A RST_STREAM frame with a length other than 4 octets MUST be treated
+as a connection error (Section 5.4.1) of type FRAME_SIZE_ERROR.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-6.4"
+level = "MUST"
+quote = '''
+RST_STREAM frames MUST NOT be sent for a stream in the "idle" state.
+If a RST_STREAM frame identifying an idle stream is received, the
+recipient MUST treat this as a connection error (Section 5.4.1) of
+type PROTOCOL_ERROR.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-6.5"
+level = "MUST"
+quote = '''
+If an endpoint receives a SETTINGS frame whose Stream Identifier
+field is anything other than 0x00, the endpoint MUST respond with a
+connection error (Section 5.4.1) of type PROTOCOL_ERROR.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-6.5"
+level = "MUST"
+quote = '''
+Receipt of a SETTINGS frame with the ACK flag set and a length field
+value other than 0 MUST be treated as a connection error
+(Section 5.4.1) of type FRAME_SIZE_ERROR.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-6.5"
+level = "MUST"
+quote = '''
+A SETTINGS frame with a length other than a multiple of 6 octets MUST
+be treated as a connection error (Section 5.4.1) of type
+FRAME_SIZE_ERROR.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-6.5.2"
+level = "MUST"
+quote = '''
+A client that has both set this parameter to 0 and
+had it acknowledged MUST treat the receipt of a PUSH_PROMISE frame
+as a connection error (Section 5.4.1) of type PROTOCOL_ERROR.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-6.5.2"
+level = "MUST"
+quote = '''
+An endpoint that receives a SETTINGS frame with any unknown or
+unsupported identifier MUST ignore that setting.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-6.5.3"
+level = "MUST"
+quote = '''
+Once all values have been processed, the
+recipient MUST immediately emit a SETTINGS frame with the ACK flag
+set.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-6.7"
+level = "MUST"
+quote = '''
+Receivers of a PING frame that does not include an ACK flag MUST send
+a PING frame with the ACK flag set in response, with an identical
+frame payload.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-6.7"
+level = "MUST"
+quote = '''
+An endpoint MUST NOT respond to PING frames containing
+this flag.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-6.7"
+level = "MUST"
+quote = '''
+If a PING frame is received with a Stream Identifier field value
+other than 0x00, the recipient MUST respond with a connection error
+(Section 5.4.1) of type PROTOCOL_ERROR.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-6.7"
+level = "MUST"
+quote = '''
+Receipt of a PING frame with a length field value other than 8 MUST
+be treated as a connection error (Section 5.4.1) of type
+FRAME_SIZE_ERROR.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-6.8"
+level = "MUST"
+quote = '''
+An endpoint MUST treat a GOAWAY frame with a stream identifier other
+than 0x00 as a connection error (Section 5.4.1) of type
+PROTOCOL_ERROR.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-6.8"
+level = "MUST"
+quote = '''
+Endpoints MUST NOT increase the
+value they send in the last stream identifier, since the peers might
+already have retried unprocessed requests on another connection.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-6.8"
+level = "MUST"
+quote = '''
+Receivers of a GOAWAY frame MUST NOT open additional streams on the
+connection, although a new connection can be established for new
+streams.
+
+If the receiver of the GOAWAY has sent data on streams with a higher
+stream identifier than what is indicated in the GOAWAY frame, those
+streams are not or will not be processed.  The receiver of the GOAWAY
+frame can treat the streams as though they had never been created at
+all, thereby allowing those streams to be retried later on a new
+connection.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-6.9"
+level = "MUST"
+quote = '''
+A WINDOW_UPDATE frame with a length other than 4 octets MUST be
+treated as a connection error (Section 5.4.1) of type
+FRAME_SIZE_ERROR.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-6.9"
+level = "MUST"
+quote = '''
+A receiver MUST treat the receipt of a WINDOW_UPDATE frame with a
+flow-control window increment of 0 as a stream error (Section 5.4.2)
+of type PROTOCOL_ERROR; errors on the connection flow-control window
+MUST be treated as a connection error (Section 5.4.1).
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-6.9.1"
+level = "MUST"
+quote = '''
+If a sender receives a WINDOW_UPDATE that causes a flow-
+control window to exceed this maximum, it MUST terminate either the
+stream or the connection, as appropriate.  For streams, the sender
+sends a RST_STREAM with an error code of FLOW_CONTROL_ERROR; for the
+connection, a GOAWAY frame with an error code of FLOW_CONTROL_ERROR
+is sent.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-6.9"
+level = "MUST"
+quote = '''
+A receiver that receives a flow-controlled frame MUST always account
+for its contribution against the connection flow-control window,
+unless the receiver treats this as a connection error
+(Section 5.4.1).  This is necessary even if the frame is in error.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-6.9.2"
+level = "MUST"
+quote = '''
+In addition to changing the flow-control window for streams that are
+not yet active, a SETTINGS frame can alter the initial flow-control
+window size for streams with active flow-control windows (that is,
+streams in the "open" or "half-closed (remote)" state).  When the
+value of SETTINGS_INITIAL_WINDOW_SIZE changes, a receiver MUST adjust
+the size of all stream flow-control windows that it maintains by the
+difference between the new value and the old value.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-6.9.2"
+level = "MUST"
+quote = '''
+An endpoint MUST treat a change to SETTINGS_INITIAL_WINDOW_SIZE that
+causes any flow-control window to exceed the maximum size as a
+connection error (Section 5.4.1) of type FLOW_CONTROL_ERROR.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-6.10"
+level = "MUST"
+quote = '''
+CONTINUATION frames MUST be associated with a stream.  If a
+CONTINUATION frame is received with a Stream Identifier field of
+0x00, the recipient MUST respond with a connection error
+(Section 5.4.1) of type PROTOCOL_ERROR.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-6.10"
+level = "MUST"
+quote = '''
+If the END_HEADERS flag is not set, this frame MUST be followed by
+another CONTINUATION frame.  A receiver MUST treat the receipt of
+any other type of frame or a frame on a different stream as a
+connection error (Section 5.4.1) of type PROTOCOL_ERROR.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-8.1"
+quote = '''
+A HEADERS frame with the END_STREAM flag set that carries
+an informational status code is malformed (Section 8.1.1).
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-8.1"
+level = "MUST"
+quote = '''
+Trailers MUST NOT
+include pseudo-header fields (Section 8.3).  An endpoint that
+receives pseudo-header fields in trailers MUST treat the request or
+response as malformed (Section 8.1.1).
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-8.1"
+level = "MUST"
+quote = '''
+An endpoint that receives a HEADERS frame without the END_STREAM flag
+set after receiving the HEADERS frame that opens a request or after
+receiving a final (non-informational) status code MUST treat the
+corresponding request or response as malformed (Section 8.1.1).
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-8.1"
+level = "MUST"
+quote = '''
+When this is true, a server MAY
+request that the client abort transmission of a request without error
+by sending a RST_STREAM with an error code of NO_ERROR after sending
+a complete response (i.e., a frame with the END_STREAM flag set).
+Clients MUST NOT discard responses as a result of receiving such a
+RST_STREAM, though clients can always discard responses at their
+discretion for other reasons.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-8.1.1"
+level = "MUST"
+quote = '''
+A request or response is also malformed
+if the value of a content-length header field does not equal the sum
+of the DATA frame payload lengths that form the content, unless the
+message is defined as having no content.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-8.1.1"
+level = "MUST"
+quote = '''
+Malformed requests or responses that are
+detected MUST be treated as a stream error (Section 5.4.2) of type
+PROTOCOL_ERROR.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-8.3"
+level = "MUST"
+quote = '''
+All pseudo-header fields MUST appear in a field block before all
+regular field lines.  Any request or response that contains a pseudo-
+header field that appears in a field block after a regular field line
+MUST be treated as malformed (Section 8.1.1).
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-8.3.2"
+level = "MUST"
+quote = '''
+For HTTP/2 responses, a single ":status" pseudo-header field is
+defined that carries the HTTP status code field (see Section 15 of
+[HTTP]).  This pseudo-header field MUST be included in all responses,
+including interim responses; otherwise, the response is malformed
+(Section 8.1.1).
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-8.5"
+level = "MUST"
+quote = '''
+Frame types other than DATA or stream management frames (RST_STREAM,
+WINDOW_UPDATE, and PRIORITY) MUST NOT be sent on a connected stream
+and MUST be treated as a stream error (Section 5.4.2) if received.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-8.6"
+quote = '''
+HTTP/2 does not support the 101 (Switching Protocols) informational
+status code (Section 15.2.2 of [HTTP]).
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-8.7"
+quote = '''
+The REFUSED_STREAM error code can be included in a RST_STREAM
+frame to indicate that the stream is being closed prior to any
+processing having occurred.  Any request that was sent on the
+reset stream can be safely retried.
+'''

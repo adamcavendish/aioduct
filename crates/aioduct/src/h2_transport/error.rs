@@ -125,6 +125,11 @@ pub(crate) fn map_stream_fault(
             H2ReplayEvidence::ProvenUnprocessed,
         ),
         StreamFault::RemoteReset { error_code } => {
+            //= references/rfc/rfc9113.txt#section-8.7
+            //# The REFUSED_STREAM error code can be included in a RST_STREAM
+            //# frame to indicate that the stream is being closed prior to any
+            //# processing having occurred.  Any request that was sent on the
+            //# reset stream can be safely retried.
             let evidence = if *error_code == Reason::RefusedStream.code() {
                 H2ReplayEvidence::ProvenUnprocessed
             } else {
