@@ -226,6 +226,15 @@ pub mod h2_proto_hpack {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+pub mod h2_transport_lifecycle {
+    pub use crate::h2_transport::fuzz_harness::{
+        FuzzBodySpec, FuzzControlOp, FuzzDriverOp, FuzzDriverScenario, FuzzErrorSpec,
+        FuzzInvariantSpec, FuzzMethod, run_control_lifecycle_sequence, run_dekker_and_lease_checks,
+        run_driver_lifecycle_sequence, run_error_and_debug_invariants,
+    };
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub mod h2c_probe {
     pub use crate::h2c_probe::fuzz_harness::{FuzzH2cOp, run_h2c_probe_sequence};
 }
