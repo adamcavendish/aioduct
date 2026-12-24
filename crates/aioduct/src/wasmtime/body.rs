@@ -84,21 +84,17 @@ fn error_may_originate_from_request_body(error: &crate::AioductError) -> bool {
             | WasiHostError::RequestTrailerDenied
             | WasiHostError::RequestTrailerHeaderLimit { .. },
         ) => true,
-        // On HTTP/2, hyper's PipeToSendStream resets the stream locally
-        // (`Initiator::User`) when the request body yields an error and
-        // reports `Kind::Http2` (`is_user() == false`) on `send_request`.
-        // Wrapped request-body failures and aborted body writes also originate
-        // from the outgoing request body pipeline.
-        crate::AioductError::HttpProtocol(protocol)
-            if protocol.is_local_h2_user_reset()
-                || matches!(
-                    protocol,
-                    crate::HttpProtocolError::RequestBody { .. }
-                        | crate::HttpProtocolError::BodyWriteAborted { .. }
-                ) =>
-        {
-            true
-        }
+        // Wrapped request-body failures, aborted body writes, and locally
+        // initiated HTTP/2 stream resets can all originate from the outgoing
+        // request body pipeline and should consult the typed WASI body slot.
+        crate::AioductError::HttpProtocol(
+            crate::HttpProtocolError::Http2Reset {
+                origin: crate::PeerOrigin::Local,
+                ..
+            }
+            | crate::HttpProtocolError::RequestBody { .. }
+            | crate::HttpProtocolError::BodyWriteAborted { .. },
+        ) => true,
         crate::AioductError::Context { source, .. } => {
             error_may_originate_from_request_body(source)
         }

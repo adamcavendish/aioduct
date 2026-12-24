@@ -94,7 +94,7 @@ All methods return `Result<RequestBuilder<'_, R, C, O, M>>` — the URL is parse
 | `netrc(Netrc)` | None | Apply explicitly loaded credentials to matching native request hosts |
 | `system_proxy()`        | —           | Read proxy from HTTP_PROXY/HTTPS_PROXY/NO_PROXY env vars |
 | `proxy_settings(ProxySettings)` | None | Fine-grained HTTP/HTTPS proxy with bypass rules |
-| `http2(Http2Config)`    | None   | Configure HTTP/2 parameters (window sizes, keepalive, frame size) |
+| `http2(Http2Config)`    | None   | Configure HTTP/2 parameters (window sizes, keepalive, frame size); validated at `build()` (`InvalidConfig` / `ZeroLimit`) |
 | `adaptive_h2c(bool)` | false | [Probe for HTTP/2](request_dispatch.md#adaptive-cleartext-http2) on ordinary cleartext TCP requests, with HTTP/1.1 fallback |
 | `h2c_probe_ttl(Duration)` | 5 min | Cache adaptive h2c results for requests and forwards; does not enable probing |
 | `auto_tune(AutoTuneConfig)` | Off | Use HTTP/1.1 for known request bodies at or above the configured threshold |
@@ -996,6 +996,7 @@ use aioduct::AioductError;
 // AioductError::BodyStream { message } — user-supplied or forwarded request body stream failed
 // AioductError::Unsupported(_)  — runtime or transport does not support an option
 // AioductError::ZeroLimit { field } — a builder option requiring a positive value was set to zero
+// AioductError::InvalidConfig { field, message } — an RFC or protocol configuration parameter was out of range
 // AioductError::PoolLimit { kind, limit } — a configured pool limit was reached
 // AioductError::PoolWaitTimeout — the pool wait deadline elapsed
 // AioductError::Blocking*       — blocking client misuse variants
@@ -1028,7 +1029,7 @@ use aioduct::AioductError;
 | `io()` | Returns the value-typed `IoError` detail payload, if any |
 | `tls()` | Returns the structured `TlsError` detail payload, if any |
 | `proxy()` | Returns the structured `ProxyError` detail payload, if any |
-| `http_protocol()` | Returns the structured `HttpProtocolError` detail payload, if any (including `h2_last_stream_id()` on `Http2GoAway`) |
+| `http_protocol()` | Returns the structured `HttpProtocolError` detail payload, if any (`PeerOrigin`, `Http2ErrorScope`, `h2_reason_code()`, `h2_last_stream_id()`, `is_remote_h2_goaway()`, `is_remote_h2_refused_stream()`, and RFC 9113 `H2_*` error code constants) |
 | `chunk_download()` | Returns the structured `ChunkDownloadError` detail payload, if any |
 | `dns()` | Returns the structured `DnsError` detail payload, if any (`dns` feature on native targets) |
 | `message_signature()` | Returns the RFC 9421 detail payload, if any |

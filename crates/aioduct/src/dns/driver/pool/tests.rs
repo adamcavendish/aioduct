@@ -3694,7 +3694,8 @@ fn doh_h2_eviction_drains_immediately_bounds_stalled_goaway_and_enforces_in_flig
         );
 
         let stale_proto = AioductError::HttpProtocol(HttpProtocolError::Http2Protocol {
-            reason_code: Some(1),
+            scope: crate::error::Http2ErrorScope::Connection,
+            reason_code: HttpProtocolError::H2_PROTOCOL_ERROR,
             message: "prior stream protocol error".to_owned(),
         });
         let disp_reused_pre = classify_h2_error(

@@ -159,9 +159,11 @@ with no preference. Endpoint availability never grants permission to
 ## One-Shot Bodies and Pooling
 
 A one-shot body may start on a ready pooled HTTP/1.1 or HTTP/2 connection.
-aioduct uses Hyper's request-returning dispatch operation for this path. If the
-connection rejects the request before serialization, Hyper returns the exact
-request and aioduct may dispatch that same request once on a fresh connection.
+aioduct uses request-returning dispatch for both transports (`hyper`'s
+`try_send_request` for HTTP/1.1 and aioduct's `H2Connection` pre-submit
+recovery for HTTP/2). If the connection rejects the request before
+serialization or opening a wire stream, the transport returns the exact request
+and aioduct may dispatch that same request once on a fresh connection.
 
 Once serialization is accepted, a later write or connection failure does not
 make the body replayable. An ordinary one-shot HTTP/3 upload can use an

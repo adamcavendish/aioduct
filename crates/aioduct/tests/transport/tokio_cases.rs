@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
+use http::{StatusCode, Version};
 use http_body_util::Full;
 use hyper::Response;
 use hyper::server::conn::http1 as server_http1;
@@ -36,7 +37,8 @@ async fn test_local_address_binding() {
 }
 #[tokio::test]
 async fn test_http2_config_accepted() {
-    let (addr, _counter) = h1_server().await;
+    let (h1_addr, _h1_counter) = h1_server().await;
+    let (h2_addr, _h2_counter) = h2_server_with(hello).await;
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .http2(
             aioduct::Http2Config::new()
@@ -44,7 +46,7 @@ async fn test_http2_config_accepted() {
                 .initial_connection_window_size(2 * 1024 * 1024)
                 .max_frame_size(32_768)
                 .adaptive_window(true)
-                .keep_alive_interval(Duration::from_secs(30))
+                .keep_alive_interval(Some(Duration::from_secs(30)))
                 .keep_alive_timeout(Duration::from_secs(10))
                 .keep_alive_while_idle(true)
                 .max_header_list_size(8192)
@@ -54,16 +56,28 @@ async fn test_http2_config_accepted() {
         .build()
         .unwrap();
 
-    // HTTP/1 request still works with h2 config set (config only applies to h2 connections)
-    let resp = client
-        .get(&format!("http://{addr}/"))
+    // HTTP/1 request still works with HTTP/2 config set.
+    let h1_resp = client
+        .get(&format!("http://{h1_addr}/"))
         .unwrap()
         .send()
         .await
         .unwrap();
+    assert_eq!(h1_resp.version(), Version::HTTP_11);
+    assert_eq!(h1_resp.status(), StatusCode::OK);
+    assert_eq!(h1_resp.text().await.unwrap(), "hello aioduct");
 
-    assert_eq!(resp.status(), http::StatusCode::OK);
-    assert_eq!(resp.text().await.unwrap(), "hello aioduct");
+    // Prior-knowledge HTTP/2 request exercises the configured HTTP/2 parameters.
+    let h2_resp = client
+        .get(&format!("http://{h2_addr}/"))
+        .unwrap()
+        .h2c_prior_knowledge()
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(h2_resp.version(), Version::HTTP_2);
+    assert_eq!(h2_resp.status(), StatusCode::OK);
+    assert_eq!(h2_resp.text().await.unwrap(), "hello aioduct");
 }
 #[tokio::test]
 async fn test_tcp_keepalive_with_interval_and_retries() {

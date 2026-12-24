@@ -7,6 +7,8 @@ mod dns_tests;
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
 mod endpoint_dispatch;
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
+mod http2_config;
+#[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
 mod http2_keep_alive;
 #[cfg(all(
     feature = "tokio",

@@ -1981,6 +1981,7 @@ pub(crate) mod fuzz_harness {
 
 #[cfg(test)]
 mod tests {
+    use std::pin::pin;
     use std::task::{Context, Poll};
 
     use super::*;
@@ -2083,7 +2084,7 @@ mod tests {
             http_body_util::Full::new(Bytes::from("data")).map_err(|never| match never {}),
         );
         let body = ReadTimeoutBody::<_, FakeRuntime>::new(inner, Duration::from_secs(1));
-        let mut boxed = Box::pin(body);
+        let mut boxed = pin!(body);
         let waker = std::task::Waker::noop();
         let mut cx = Context::from_waker(waker);
         let frame = boxed.as_mut().poll_frame(&mut cx);
@@ -2121,7 +2122,7 @@ mod tests {
         FakeRuntime::enter(|rt| {
             let inner: crate::body::BoxBodySend = crate::body::box_send_body(PendingBody);
             let body = ReadTimeoutBody::<_, FakeRuntime>::new(inner, Duration::from_millis(50));
-            let mut boxed = Box::pin(body);
+            let mut boxed = pin!(body);
 
             // Advancing before the first pending poll does not start the timer early.
             rt.advance(Duration::from_millis(100));
@@ -2157,7 +2158,7 @@ mod tests {
         );
         let resp_body = crate::response::ResponseBody::<crate::mode::SendMode>::from_boxed(inner);
         let body = ReadTimeoutBody::<_, FakeRuntime>::new(resp_body, Duration::from_secs(1));
-        let mut boxed = Box::pin(body);
+        let mut boxed = pin!(body);
         let waker = std::task::Waker::noop();
         let mut cx = Context::from_waker(waker);
         let frame = boxed.as_mut().poll_frame(&mut cx);
@@ -2181,7 +2182,7 @@ mod tests {
                     .map_err(|never| match never {}),
             ));
         let body = ReadTimeoutBody::<_, FakeLocalRuntime>::new(local_body, Duration::from_secs(1));
-        let mut boxed = Box::pin(body);
+        let mut boxed = pin!(body);
         let waker = std::task::Waker::noop();
         let mut cx = Context::from_waker(waker);
         let frame = boxed.as_mut().poll_frame(&mut cx);
@@ -2220,7 +2221,7 @@ mod tests {
             );
             let body =
                 ReadTimeoutBody::<_, FakeLocalRuntime>::new(local_body, Duration::from_millis(50));
-            let mut boxed = Box::pin(body);
+            let mut boxed = pin!(body);
 
             rt.advance(Duration::from_millis(100));
 
@@ -2254,7 +2255,7 @@ mod tests {
             http_body_util::Full::new(Bytes::from("data")).map_err(|never| match never {}),
         );
         let body = WriteTimeoutBody::<_, FakeRuntime>::new(inner, Duration::from_secs(1));
-        let mut boxed = Box::pin(body);
+        let mut boxed = pin!(body);
         let waker = std::task::Waker::noop();
         let mut cx = Context::from_waker(waker);
         let frame = boxed.as_mut().poll_frame(&mut cx);
@@ -2292,7 +2293,7 @@ mod tests {
         FakeRuntime::enter(|rt| {
             let inner: crate::body::BoxBodySend = crate::body::box_send_body(PendingBody);
             let body = WriteTimeoutBody::<_, FakeRuntime>::new(inner, Duration::from_millis(50));
-            let mut boxed = Box::pin(body);
+            let mut boxed = pin!(body);
 
             rt.advance(Duration::from_millis(100));
 

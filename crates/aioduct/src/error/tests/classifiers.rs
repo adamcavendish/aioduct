@@ -554,9 +554,9 @@ fn proxy_and_http_protocol_accessors_and_classifiers_unwrap_context() {
     assert!(!wrapped_proto.is_connect());
 
     let h2_goaway = AioductError::HttpProtocol(HttpProtocolError::Http2GoAway {
-        initiator: Http2Initiator::Remote,
-        reason_code: Some(0),
-        last_stream_id: Some(3),
+        origin: PeerOrigin::Remote,
+        reason_code: HttpProtocolError::H2_NO_ERROR,
+        last_stream_id: 3,
         message: "draining".to_owned(),
     });
     assert_eq!(
@@ -564,6 +564,17 @@ fn proxy_and_http_protocol_accessors_and_classifiers_unwrap_context() {
             .http_protocol()
             .and_then(HttpProtocolError::h2_last_stream_id),
         Some(3)
+    );
+    assert_eq!(
+        h2_goaway
+            .http_protocol()
+            .and_then(HttpProtocolError::h2_reason_code),
+        Some(HttpProtocolError::H2_NO_ERROR)
+    );
+    assert!(
+        h2_goaway
+            .http_protocol()
+            .is_some_and(HttpProtocolError::is_remote_h2_goaway)
     );
     assert!(with_url(h2_goaway, url.clone()).is_closed());
 

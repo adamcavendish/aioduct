@@ -607,8 +607,16 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
         if let Some(error) = self.builder_error.take() {
             return Err(error);
         }
+        if let Some(http2) = &self.http2 {
+            http2.validate()?;
+        }
         #[cfg(all(feature = "http3", feature = "rustls"))]
-        M::validate_h3_zero_rtt(self.h3_zero_rtt)?;
+        {
+            if let Some(h3_config) = &self.h3_config {
+                h3_config.validate()?;
+            }
+            M::validate_h3_zero_rtt(self.h3_zero_rtt)?;
+        }
         #[cfg(unix)]
         {
             self.unix_socket = M::resolve_unix_socket(self.unix_socket.take());

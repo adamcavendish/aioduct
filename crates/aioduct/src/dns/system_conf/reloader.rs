@@ -869,7 +869,7 @@ mod tests {
 
             // Advance 5s to start reload at `t0 + 5s`.
             rt.advance(Duration::from_secs(5));
-            let mut fut = Box::pin(cfg.reload_if_needed(FakeRuntime::now));
+            let mut fut = std::pin::pin!(cfg.reload_if_needed(FakeRuntime::now));
             let waker = std::task::Waker::noop();
             let mut cx = std::task::Context::from_waker(waker);
             assert!(matches!(
@@ -981,7 +981,7 @@ mod tests {
 
             // A second concurrent reload call (async or sync) must NOT spawn a
             // second OS call while the first worker is still blocked.
-            let mut second_fut = Box::pin(cfg.reload_if_needed(FakeRuntime::now));
+            let mut second_fut = std::pin::pin!(cfg.reload_if_needed(FakeRuntime::now));
             match std::future::Future::poll(second_fut.as_mut(), &mut cx) {
                 std::task::Poll::Ready(current) => assert_eq!(current.generation, 0),
                 std::task::Poll::Pending => {

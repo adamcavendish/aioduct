@@ -707,7 +707,8 @@ macro_rules! protocol_semantics_contract {
 
                 use aioduct::runtime::$runtime;
                 use aioduct::{
-                    $client as Client, AioductError, Http2Initiator, HttpProtocolError, Observer, RetryConfig,
+                    $client as Client, AioductError, HttpProtocolError, Observer, PeerOrigin,
+                    RetryConfig,
                 };
                 use aioduct_test_server::h1::{H1Server, echo};
                 use aioduct_test_server::h2::preface::{
@@ -994,7 +995,7 @@ macro_rules! protocol_semantics_contract {
                         matches!(
                             err.http_protocol(),
                             Some(HttpProtocolError::Http2Protocol {
-                                reason_code: Some(HttpProtocolError::H2_PROTOCOL_ERROR), ..
+                                reason_code: HttpProtocolError::H2_PROTOCOL_ERROR, ..
                             })
                         ),
                         "{err:?}"
@@ -1048,8 +1049,8 @@ macro_rules! protocol_semantics_contract {
                     if remote_goaway {
                         let (_, cause) = failures.recv_timeout(Duration::from_secs(1)).unwrap();
                         assert!(matches!(cause, Some(HttpProtocolError::Http2GoAway {
-                            initiator: Http2Initiator::Remote,
-                            reason_code: Some(11), ..
+                            origin: PeerOrigin::Remote,
+                            reason_code: HttpProtocolError::H2_ENHANCE_YOUR_CALM, ..
                         })), "{cause:?}");
                     }
                 }

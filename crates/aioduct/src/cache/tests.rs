@@ -1398,7 +1398,7 @@ fn stale_if_error_preserves_capability_errors_for_every_origin() {
 fn stale_if_error_rejects_local_config_and_allows_network_sub_enum_errors() {
     use crate::proxy::{ProxyError, ProxyProtocol, Socks5ReplyCode};
     use crate::tls::TlsError;
-    use crate::{Http2Initiator, HttpProtocolError, QuicConnectErrorKind};
+    use crate::{HttpProtocolError, PeerOrigin, QuicConnectErrorKind};
 
     let url: Uri = "https://example.com/resource".parse().unwrap();
 
@@ -1422,10 +1422,17 @@ fn stale_if_error_rejects_local_config_and_allows_network_sub_enum_errors() {
             message: "no upgrade".to_owned(),
         }),
         AioductError::HttpProtocol(HttpProtocolError::Http2Reset {
-            initiator: Http2Initiator::User,
-            reason_code: Some(HttpProtocolError::H2_CANCEL),
-            message: "user cancel".to_owned(),
+            origin: PeerOrigin::Local,
+            reason_code: HttpProtocolError::H2_CANCEL,
+            message: "local cancel".to_owned(),
         }),
+        AioductError::InvalidConfig {
+            field: "http2.max_frame_size",
+            message: "out of range".to_owned(),
+        },
+        AioductError::ZeroLimit {
+            field: "http2.keep_alive_timeout",
+        },
         AioductError::HttpProtocol(HttpProtocolError::QuicConnect {
             kind: QuicConnectErrorKind::InvalidServerName,
             message: "bad sni".to_owned(),
@@ -1507,8 +1514,8 @@ fn stale_if_error_rejects_local_config_and_allows_network_sub_enum_errors() {
             message: "closed".to_owned(),
         }),
         AioductError::HttpProtocol(HttpProtocolError::Http2Reset {
-            initiator: Http2Initiator::Remote,
-            reason_code: Some(HttpProtocolError::H2_REFUSED_STREAM),
+            origin: PeerOrigin::Remote,
+            reason_code: HttpProtocolError::H2_REFUSED_STREAM,
             message: "refused".to_owned(),
         }),
         AioductError::BodyDecode {

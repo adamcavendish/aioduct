@@ -430,9 +430,9 @@ impl ForwardDispatchPlan {
             && scheme == Scheme::HTTPS
         {
             match egress {
-                // h2 cannot represent an HTTPS scheme without URI authority.
-                // Negotiated forwarding therefore selects H1 rather than emit
-                // the h2 crate's HTTP/1 translation default of `:scheme=http`.
+                // HTTP/2 cannot represent an HTTPS `OPTIONS *` request without
+                // URI authority (RFC 9113 §8.3.1), so negotiated forwarding
+                // selects HTTP/1.1.
                 EgressProtocol::Negotiated => egress = EgressProtocol::Http1,
                 EgressProtocol::Http2 => {
                     return Err(AioductError::Unsupported(

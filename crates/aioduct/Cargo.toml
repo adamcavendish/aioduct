@@ -47,7 +47,7 @@ wasmtime = [
 # still requiring end users of aioduct itself to select an actual runtime.
 __internal-no-runtime = []
 # Internal: expose pool internals for benchmarking (not part of public API; implies tokio)
-__bench = ["tokio", "hyper/server", "hyper/http2"]
+__bench = ["tokio"]
 # Internal: expose private parsers for standalone fuzz targets (not part of public API)
 __fuzz = []
 

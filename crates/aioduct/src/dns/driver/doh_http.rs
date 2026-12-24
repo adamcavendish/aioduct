@@ -33,7 +33,7 @@ use crate::dns::doh_response::{
 use crate::dns::driver::engine::SleepUntil;
 use crate::dns::driver::transport::DnsTransport;
 use crate::dns::{DnsError, DnsHttpKind, DnsWireKind};
-use crate::error::{AioductError, Http2Initiator, HttpProtocolError};
+use crate::error::{AioductError, HttpProtocolError, PeerOrigin};
 use crate::h2_proto::settings::LocalSettings;
 use crate::h2_transport::{H2Clock, H2OpenedResponse};
 use crate::http2::Http2Config;
@@ -125,7 +125,7 @@ pub(super) fn doh_h2_pool_local_settings(
         .initial_stream_window_size(DOH_HTTP2_WINDOW_BYTES)
         .initial_connection_window_size(conn_window_bytes)
         .max_send_buf_size(DOH_HTTP2_MAX_SEND_BUF_BYTES)
-        .keep_alive_interval(interval)
+        .keep_alive_interval(Some(interval))
         .keep_alive_timeout(timeout)
         .keep_alive_while_idle(false);
     LocalSettings::from_config(Some(&cfg))
@@ -443,13 +443,13 @@ pub(super) fn map_h2_aioduct_error(err: AioductError) -> DnsError {
         }
         AioductError::HttpProtocol(protocol) => match protocol {
             HttpProtocolError::Http2GoAway {
-                initiator,
+                origin,
                 reason_code,
                 ..
             } => DnsError::Http {
-                kind: if *initiator == Http2Initiator::Remote {
+                kind: if *origin == PeerOrigin::Remote {
                     DnsHttpKind::GoAway {
-                        reason: *reason_code,
+                        reason: Some(*reason_code),
                     }
                 } else {
                     DnsHttpKind::Protocol
@@ -457,13 +457,13 @@ pub(super) fn map_h2_aioduct_error(err: AioductError) -> DnsError {
                 message: protocol.to_string(),
             },
             HttpProtocolError::Http2Reset {
-                initiator,
+                origin,
                 reason_code,
                 ..
             } => DnsError::Http {
-                kind: if *initiator == Http2Initiator::Remote {
+                kind: if *origin == PeerOrigin::Remote {
                     DnsHttpKind::StreamReset {
-                        reason: *reason_code,
+                        reason: Some(*reason_code),
                     }
                 } else {
                     DnsHttpKind::Protocol

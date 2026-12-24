@@ -16,7 +16,7 @@ pub use chunk_download::{
     ValidatorMismatchKind,
 };
 pub use http_protocol::{
-    Http2Initiator, HttpProtocolError, HttpProtocolVersion, PeerOrigin, QuicCloseKind,
+    Http2ErrorScope, HttpProtocolError, HttpProtocolVersion, PeerOrigin, QuicCloseKind,
     QuicConnectErrorKind, QuicDriverErrorKind,
 };
 pub use io::IoError;
@@ -173,6 +173,15 @@ pub enum AioductError {
         field: &'static str,
     },
 
+    /// A configuration field failed validation (for example an out-of-range
+    /// RFC protocol setting).
+    InvalidConfig {
+        /// Name of the configuration field that failed validation.
+        field: &'static str,
+        /// Diagnostic explaining the valid range or constraint.
+        message: String,
+    },
+
     /// A configured pool limit prevented a request from proceeding.
     PoolLimit {
         /// The specific limit that was reached.
@@ -287,6 +296,9 @@ impl std::fmt::Display for AioductError {
             Self::BodyStream { message } => write!(f, "request body stream error: {message}"),
             Self::Unsupported(message) => write!(f, "unsupported operation: {message}"),
             Self::ZeroLimit { field } => write!(f, "{field} must be greater than zero"),
+            Self::InvalidConfig { field, message } => {
+                write!(f, "invalid configuration for {field}: {message}")
+            }
             Self::PoolLimit { kind, limit } => f.write_str(&pool_limit_message(kind, limit)),
             Self::PoolWaitTimeout => f.write_str("connection pool wait timed out"),
             Self::BlockingInAsyncRuntime => {

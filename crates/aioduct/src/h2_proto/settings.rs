@@ -72,21 +72,34 @@ impl LocalSettings {
         };
         let initial_stream_window_size = cfg
             .initial_stream_window_size
-            .unwrap_or(defaults.initial_stream_window_size);
+            .unwrap_or(defaults.initial_stream_window_size)
+            .clamp(1, Http2Config::MAX_FLOW_CONTROL_WINDOW);
         let initial_connection_window_size = match cfg.initial_connection_window_size {
-            Some(size) => size.max(DEFAULT_INITIAL_WINDOW_SIZE),
+            Some(size) => size.clamp(
+                DEFAULT_INITIAL_WINDOW_SIZE,
+                Http2Config::MAX_FLOW_CONTROL_WINDOW,
+            ),
             None => defaults
                 .initial_connection_window_size
                 .max(initial_stream_window_size),
         };
+        let keep_alive_interval = cfg.keep_alive_interval.filter(|d| !d.is_zero());
+        let keep_alive_timeout = cfg
+            .keep_alive_timeout
+            .filter(|d| !d.is_zero())
+            .unwrap_or(defaults.keep_alive_timeout);
         Self {
             header_table_size: defaults.header_table_size,
             initial_stream_window_size,
             initial_connection_window_size,
-            max_frame_size: cfg.max_frame_size.unwrap_or(defaults.max_frame_size),
+            max_frame_size: cfg.max_frame_size.unwrap_or(defaults.max_frame_size).clamp(
+                Http2Config::MIN_MAX_FRAME_SIZE,
+                Http2Config::MAX_MAX_FRAME_SIZE,
+            ),
             max_header_list_size: cfg
                 .max_header_list_size
-                .unwrap_or(defaults.max_header_list_size),
+                .unwrap_or(defaults.max_header_list_size)
+                .max(1),
             max_send_buf_size: cfg
                 .max_send_buf_size
                 .unwrap_or(defaults.max_send_buf_size)
@@ -95,10 +108,8 @@ impl LocalSettings {
                 .max_concurrent_reset_streams
                 .unwrap_or(defaults.max_concurrent_reset_streams),
             adaptive_window: cfg.adaptive_window.unwrap_or(defaults.adaptive_window),
-            keep_alive_interval: cfg.keep_alive_interval,
-            keep_alive_timeout: cfg
-                .keep_alive_timeout
-                .unwrap_or(defaults.keep_alive_timeout),
+            keep_alive_interval,
+            keep_alive_timeout,
             keep_alive_while_idle: cfg
                 .keep_alive_while_idle
                 .unwrap_or(defaults.keep_alive_while_idle),

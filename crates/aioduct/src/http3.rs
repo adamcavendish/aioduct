@@ -21,7 +21,11 @@ pub(crate) const DEFAULT_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(15)
 /// These settings tune the underlying QUIC transport parameters applied when
 /// establishing HTTP/3 connections. Unset fields preserve aioduct's default
 /// QUIC settings (including a 15-second keep-alive interval).
+///
+/// Invalid values are validated lazily by [`Http3Config::validate`] and by
+/// `HttpEngineBuilder::build` rather than panicking in setters.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[must_use = "an Http3Config does nothing unless passed to HttpEngineBuilder::http3_config"]
 pub struct Http3Config {
     pub(crate) stream_receive_window: Option<u64>,
     pub(crate) receive_window: Option<u64>,
@@ -46,39 +50,32 @@ impl Http3Config {
 
     /// Set the per-stream QUIC receive flow-control window in bytes (RFC 9000 Section 4.1).
     ///
-    /// # Panics
-    /// Panics if `bytes` is 0 or exceeds `2^62 - 1`.
+    /// Valid range: `1..=2^62 - 1`. Out-of-range values fail
+    /// [`validate`](Self::validate) and client `build()` with
+    /// [`AioductError::InvalidConfig`].
     #[must_use = "an Http3Config does nothing unless passed to HttpEngineBuilder::http3_config"]
     pub fn stream_receive_window(mut self, bytes: u64) -> Self {
-        assert!(
-            bytes > 0 && bytes <= MAX_QUIC_VARINT,
-            "stream_receive_window must be in 1..={MAX_QUIC_VARINT}, got {bytes}"
-        );
         self.stream_receive_window = Some(bytes);
         self
     }
 
     /// Set the connection-wide QUIC receive flow-control window in bytes (RFC 9000 Section 4.1).
     ///
-    /// # Panics
-    /// Panics if `bytes` is 0 or exceeds `2^62 - 1`.
+    /// Valid range: `1..=2^62 - 1`. Out-of-range values fail
+    /// [`validate`](Self::validate) and client `build()` with
+    /// [`AioductError::InvalidConfig`].
     #[must_use = "an Http3Config does nothing unless passed to HttpEngineBuilder::http3_config"]
     pub fn receive_window(mut self, bytes: u64) -> Self {
-        assert!(
-            bytes > 0 && bytes <= MAX_QUIC_VARINT,
-            "receive_window must be in 1..={MAX_QUIC_VARINT}, got {bytes}"
-        );
         self.receive_window = Some(bytes);
         self
     }
 
     /// Set the connection-wide QUIC send buffer window in bytes.
     ///
-    /// # Panics
-    /// Panics if `bytes` is 0.
+    /// Zero fails [`validate`](Self::validate) and client `build()` with
+    /// [`AioductError::ZeroLimit`].
     #[must_use = "an Http3Config does nothing unless passed to HttpEngineBuilder::http3_config"]
     pub fn send_window(mut self, bytes: u64) -> Self {
-        assert!(bytes > 0, "send_window must be > 0");
         self.send_window = Some(bytes);
         self
     }
@@ -86,7 +83,9 @@ impl Http3Config {
     /// Set the QUIC keep-alive PING interval.
     ///
     /// Pass `None` to disable periodic keep-alive frames. When this setter is
-    /// not called, aioduct defaults to 15 seconds.
+    /// not called, aioduct defaults to 15 seconds. `Some(Duration::ZERO)` fails
+    /// [`validate`](Self::validate) and client `build()` with
+    /// [`AioductError::ZeroLimit`].
     #[must_use = "an Http3Config does nothing unless passed to HttpEngineBuilder::http3_config"]
     pub fn keep_alive_interval(mut self, interval: Option<Duration>) -> Self {
         self.keep_alive_interval = Some(interval);
@@ -95,18 +94,11 @@ impl Http3Config {
 
     /// Set the QUIC maximum idle timeout (RFC 9000 Section 10.1).
     ///
-    /// Pass `None` to disable the local idle timeout.
-    ///
-    /// # Panics
-    /// Panics if `Some(timeout)` exceeds `2^62 - 1` milliseconds.
+    /// Pass `None` to disable the local idle timeout. Values exceeding
+    /// `2^62 - 1` milliseconds fail [`validate`](Self::validate) and client
+    /// `build()` with [`AioductError::InvalidConfig`].
     #[must_use = "an Http3Config does nothing unless passed to HttpEngineBuilder::http3_config"]
     pub fn max_idle_timeout(mut self, timeout: Option<Duration>) -> Self {
-        if let Some(duration) = timeout {
-            assert!(
-                duration.as_millis() <= u128::from(MAX_QUIC_VARINT),
-                "max_idle_timeout exceeds QUIC VarInt milliseconds"
-            );
-        }
         self.max_idle_timeout = Some(timeout);
         self
     }
@@ -122,48 +114,30 @@ impl Http3Config {
     ///
     /// RFC 9114 Section 6.2 requires allowing at least three unidirectional streams
     /// for the HTTP/3 control stream and the QPACK encoder/decoder streams.
-    ///
-    /// # Panics
-    /// Panics if `count` is less than 3.
+    /// Values below 3 fail [`validate`](Self::validate) and client `build()`
+    /// with [`AioductError::InvalidConfig`].
     #[must_use = "an Http3Config does nothing unless passed to HttpEngineBuilder::http3_config"]
     pub fn max_concurrent_uni_streams(mut self, count: u32) -> Self {
-        //= references/rfc/rfc9114.txt#section-6.2
-        //# Therefore, the transport parameters sent by both clients
-        //# and servers MUST allow the peer to create at least three
-        //# unidirectional streams.
-        assert!(
-            count >= MIN_CONCURRENT_UNI_STREAMS,
-            "max_concurrent_uni_streams must be >= {MIN_CONCURRENT_UNI_STREAMS} per RFC 9114 Section 6.2, got {count}"
-        );
         self.max_concurrent_uni_streams = Some(count);
         self
     }
 
     /// Set the initial RTT estimate used before the first RTT sample arrives.
     ///
-    /// # Panics
-    /// Panics if `rtt` is zero.
+    /// `Duration::ZERO` fails [`validate`](Self::validate) and client `build()`
+    /// with [`AioductError::ZeroLimit`].
     #[must_use = "an Http3Config does nothing unless passed to HttpEngineBuilder::http3_config"]
     pub fn initial_rtt(mut self, rtt: Duration) -> Self {
-        assert!(!rtt.is_zero(), "initial_rtt must be non-zero");
         self.initial_rtt = Some(rtt);
         self
     }
 
     /// Set the initial maximum UDP payload size in bytes (RFC 9000 Section 14.1).
     ///
-    /// # Panics
-    /// Panics if `mtu` is less than 1200 bytes.
+    /// Values below 1200 bytes fail [`validate`](Self::validate) and client
+    /// `build()` with [`AioductError::InvalidConfig`].
     #[must_use = "an Http3Config does nothing unless passed to HttpEngineBuilder::http3_config"]
     pub fn initial_mtu(mut self, mtu: u16) -> Self {
-        //= references/rfc/rfc9000.txt#section-14.1
-        //# Datagrams containing Initial packets MAY exceed 1200 bytes if the
-        //# sender believes that the network path and peer both support the size
-        //# that it chooses.
-        assert!(
-            mtu >= MIN_INITIAL_MTU,
-            "initial_mtu must be >= {MIN_INITIAL_MTU}, got {mtu}"
-        );
         self.initial_mtu = Some(mtu);
         self
     }
@@ -189,21 +163,104 @@ impl Http3Config {
         self
     }
 
+    /// Validate all configured HTTP/3 and QUIC transport parameters against RFC
+    /// 9000 / RFC 9114 and safety bounds.
+    ///
+    /// Returns [`AioductError::InvalidConfig`] for out-of-range RFC protocol
+    /// settings and [`AioductError::ZeroLimit`] for positive-only settings set
+    /// to zero.
+    pub fn validate(&self) -> Result<(), AioductError> {
+        if let Some(bytes) = self.stream_receive_window
+            && !(1..=MAX_QUIC_VARINT).contains(&bytes)
+        {
+            return Err(AioductError::InvalidConfig {
+                field: "http3.stream_receive_window",
+                message: format!("must be in 1..={MAX_QUIC_VARINT}, got {bytes}"),
+            });
+        }
+        if let Some(bytes) = self.receive_window
+            && !(1..=MAX_QUIC_VARINT).contains(&bytes)
+        {
+            return Err(AioductError::InvalidConfig {
+                field: "http3.receive_window",
+                message: format!("must be in 1..={MAX_QUIC_VARINT}, got {bytes}"),
+            });
+        }
+        if self.send_window == Some(0) {
+            return Err(AioductError::ZeroLimit {
+                field: "http3.send_window",
+            });
+        }
+        if let Some(Some(interval)) = self.keep_alive_interval
+            && interval.is_zero()
+        {
+            return Err(AioductError::ZeroLimit {
+                field: "http3.keep_alive_interval",
+            });
+        }
+        if let Some(Some(duration)) = self.max_idle_timeout
+            && duration.as_millis() > u128::from(MAX_QUIC_VARINT)
+        {
+            return Err(AioductError::InvalidConfig {
+                field: "http3.max_idle_timeout",
+                message: format!(
+                    "must be <= {MAX_QUIC_VARINT} ms (QUIC VarInt range), got {} ms",
+                    duration.as_millis()
+                ),
+            });
+        }
+        if let Some(count) = self.max_concurrent_uni_streams {
+            //= references/rfc/rfc9114.txt#section-6.2
+            //# Therefore, the transport parameters sent by both clients
+            //# and servers MUST allow the peer to create at least three
+            //# unidirectional streams.
+            if count < MIN_CONCURRENT_UNI_STREAMS {
+                return Err(AioductError::InvalidConfig {
+                    field: "http3.max_concurrent_uni_streams",
+                    message: format!(
+                        "must be >= {MIN_CONCURRENT_UNI_STREAMS} per RFC 9114 Section 6.2, got {count}"
+                    ),
+                });
+            }
+        }
+        if let Some(rtt) = self.initial_rtt
+            && rtt.is_zero()
+        {
+            return Err(AioductError::ZeroLimit {
+                field: "http3.initial_rtt",
+            });
+        }
+        if let Some(mtu) = self.initial_mtu {
+            //= references/rfc/rfc9000.txt#section-14.1
+            //# Datagrams containing Initial packets MAY exceed 1200 bytes if the
+            //# sender believes that the network path and peer both support the size
+            //# that it chooses.
+            if mtu < MIN_INITIAL_MTU {
+                return Err(AioductError::InvalidConfig {
+                    field: "http3.initial_mtu",
+                    message: format!("must be >= {MIN_INITIAL_MTU} (RFC 9000 §14.1), got {mtu}"),
+                });
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn apply(&self, transport: &mut quinn::TransportConfig) -> Result<(), AioductError> {
+        self.validate()?;
         if let Some(bytes) = self.stream_receive_window {
-            let value = quinn::VarInt::try_from(bytes).map_err(|error| {
-                AioductError::Unsupported(format!(
-                    "HTTP/3 stream_receive_window exceeds QUIC VarInt range: {error}"
-                ))
-            })?;
+            let value =
+                quinn::VarInt::try_from(bytes).map_err(|error| AioductError::InvalidConfig {
+                    field: "http3.stream_receive_window",
+                    message: format!("exceeds QUIC VarInt range: {error}"),
+                })?;
             transport.stream_receive_window(value);
         }
         if let Some(bytes) = self.receive_window {
-            let value = quinn::VarInt::try_from(bytes).map_err(|error| {
-                AioductError::Unsupported(format!(
-                    "HTTP/3 receive_window exceeds QUIC VarInt range: {error}"
-                ))
-            })?;
+            let value =
+                quinn::VarInt::try_from(bytes).map_err(|error| AioductError::InvalidConfig {
+                    field: "http3.receive_window",
+                    message: format!("exceeds QUIC VarInt range: {error}"),
+                })?;
             transport.receive_window(value);
         }
         if let Some(bytes) = self.send_window {
@@ -221,9 +278,10 @@ impl Http3Config {
             let idle = timeout
                 .map(|duration| {
                     quinn::IdleTimeout::try_from(duration).map_err(|error| {
-                        AioductError::Unsupported(format!(
-                            "HTTP/3 max_idle_timeout exceeds QUIC VarInt range: {error}"
-                        ))
+                        AioductError::InvalidConfig {
+                            field: "http3.max_idle_timeout",
+                            message: format!("exceeds QUIC VarInt range: {error}"),
+                        }
                     })
                 })
                 .transpose()?;
@@ -301,33 +359,75 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "stream_receive_window must be in")]
-    fn zero_stream_receive_window_panics() {
-        let _ = Http3Config::new().stream_receive_window(0);
-    }
+    fn invalid_http3_settings_return_structured_errors() {
+        assert!(matches!(
+            Http3Config::new().stream_receive_window(0).validate(),
+            Err(AioductError::InvalidConfig {
+                field: "http3.stream_receive_window",
+                ..
+            })
+        ));
+        assert!(matches!(
+            Http3Config::new()
+                .receive_window(MAX_QUIC_VARINT + 1)
+                .validate(),
+            Err(AioductError::InvalidConfig {
+                field: "http3.receive_window",
+                ..
+            })
+        ));
+        assert!(matches!(
+            Http3Config::new().send_window(0).validate(),
+            Err(AioductError::ZeroLimit {
+                field: "http3.send_window"
+            })
+        ));
+        assert!(matches!(
+            Http3Config::new()
+                .keep_alive_interval(Some(Duration::ZERO))
+                .validate(),
+            Err(AioductError::ZeroLimit {
+                field: "http3.keep_alive_interval"
+            })
+        ));
+        assert!(matches!(
+            Http3Config::new()
+                .max_idle_timeout(Some(Duration::MAX))
+                .validate(),
+            Err(AioductError::InvalidConfig {
+                field: "http3.max_idle_timeout",
+                ..
+            })
+        ));
+        assert!(matches!(
+            Http3Config::new().initial_mtu(1199).validate(),
+            Err(AioductError::InvalidConfig {
+                field: "http3.initial_mtu",
+                ..
+            })
+        ));
+        assert!(matches!(
+            Http3Config::new().initial_rtt(Duration::ZERO).validate(),
+            Err(AioductError::ZeroLimit {
+                field: "http3.initial_rtt"
+            })
+        ));
+        assert!(matches!(
+            Http3Config::new().max_concurrent_uni_streams(2).validate(),
+            Err(AioductError::InvalidConfig {
+                field: "http3.max_concurrent_uni_streams",
+                ..
+            })
+        ));
 
-    #[test]
-    #[should_panic(expected = "receive_window must be in")]
-    fn oversized_receive_window_panics() {
-        let _ = Http3Config::new().receive_window(MAX_QUIC_VARINT + 1);
-    }
-
-    #[test]
-    #[should_panic(expected = "send_window must be > 0")]
-    fn zero_send_window_panics() {
-        let _ = Http3Config::new().send_window(0);
-    }
-
-    #[test]
-    #[should_panic(expected = "initial_mtu must be >=")]
-    fn initial_mtu_below_rfc_minimum_panics() {
-        let _ = Http3Config::new().initial_mtu(1199);
-    }
-
-    #[test]
-    #[should_panic(expected = "initial_rtt must be non-zero")]
-    fn zero_initial_rtt_panics() {
-        let _ = Http3Config::new().initial_rtt(Duration::ZERO);
+        let mut transport = quinn::TransportConfig::default();
+        assert!(matches!(
+            Http3Config::new().initial_mtu(1199).apply(&mut transport),
+            Err(AioductError::InvalidConfig {
+                field: "http3.initial_mtu",
+                ..
+            })
+        ));
     }
 
     //= references/rfc/rfc9114.txt#section-6.2
@@ -340,11 +440,5 @@ mod tests {
         let config = Http3Config::new().max_concurrent_uni_streams(3);
         let mut transport = quinn::TransportConfig::default();
         config.apply(&mut transport).unwrap();
-    }
-
-    #[test]
-    #[should_panic(expected = "max_concurrent_uni_streams must be >= 3")]
-    fn concurrent_uni_streams_below_rfc_minimum_panics() {
-        let _ = Http3Config::new().max_concurrent_uni_streams(2);
     }
 }

@@ -1,5 +1,5 @@
 //! Local exchange admission for native H2 and capped H3 connections.
-//! H2 tracks the upload body and buffered DATA held by Hyper and h2.
+//! H2 tracks the upload body, response body, and buffered DATA held by `h2_transport`.
 //! H3 also distinguishes cancellation before and after QUIC stream allocation.
 
 use std::future::poll_fn;

@@ -573,7 +573,7 @@ fn flow_control_negative_stream_window_and_window_update_overflow() {
 fn keep_alive_ping_interval_and_timeout_semantics() {
     let t0 = Instant::now();
     let cfg = Http2Config::new()
-        .keep_alive_interval(Duration::from_secs(10))
+        .keep_alive_interval(Some(Duration::from_secs(10)))
         .keep_alive_timeout(Duration::from_secs(5))
         .keep_alive_while_idle(true);
     let mut conn = ClientConnection::new(LocalSettings::from_config(Some(&cfg)), t0);
@@ -2819,7 +2819,7 @@ fn client_connection_adaptive_bdp_keepalive_and_reset_ttl_paths() {
 
     // 1. Keep-alive when idle with while_idle=false & early handle_timeout no-ops.
     let ka_cfg = Http2Config::new()
-        .keep_alive_interval(Duration::from_secs(10))
+        .keep_alive_interval(Some(Duration::from_secs(10)))
         .keep_alive_timeout(Duration::from_secs(5))
         .keep_alive_while_idle(false);
     let mut conn = ClientConnection::new(LocalSettings::from_config(Some(&ka_cfg)), t0);

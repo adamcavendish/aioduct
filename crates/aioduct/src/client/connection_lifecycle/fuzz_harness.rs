@@ -37,7 +37,7 @@ use crate::client::{
     AttemptTimeouts, BodyReplayability, DispatchDeadline, HttpEngine, RetryDispatch,
 };
 use crate::decompress::AcceptEncoding;
-use crate::error::{AioductError, Http2Initiator, HttpProtocolError, IoError};
+use crate::error::{AioductError, HttpProtocolError, IoError, PeerOrigin};
 use crate::h2c_probe::H2cProbeCache;
 use crate::mode::{ExecutionMode, LocalMode, SendMode};
 use crate::observer::{
@@ -2270,14 +2270,14 @@ impl FuzzLifecycleErrorKind {
             }
             Self::Timeout => AioductError::Timeout,
             Self::H2Goaway => AioductError::HttpProtocol(HttpProtocolError::Http2GoAway {
-                initiator: Http2Initiator::Remote,
-                reason_code: Some(0),
-                last_stream_id: None,
+                origin: PeerOrigin::Remote,
+                reason_code: HttpProtocolError::H2_NO_ERROR,
+                last_stream_id: 0,
                 message: "goaway".to_owned(),
             }),
             Self::H2Refused => AioductError::HttpProtocol(HttpProtocolError::Http2Reset {
-                initiator: Http2Initiator::Remote,
-                reason_code: Some(7), // REFUSED_STREAM
+                origin: PeerOrigin::Remote,
+                reason_code: HttpProtocolError::H2_REFUSED_STREAM,
                 message: "refused stream".to_owned(),
             }),
             Self::Status404 => AioductError::Status(StatusCode::NOT_FOUND),

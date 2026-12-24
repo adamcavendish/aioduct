@@ -2,7 +2,7 @@
 //!
 //! This module is unconditionally compiled across all targets (including
 //! `wasm32-wasip2`) and carries only owned value payloads with no foreign
-//! `hyper`, `h2`, `h3`, `quinn`, or `rustls` types.
+//! `hyper`, `h3`, `quinn`, or `rustls` types.
 
 use std::error::Error as StdError;
 use std::fmt;
@@ -35,33 +35,30 @@ impl fmt::Display for HttpProtocolVersion {
     }
 }
 
-/// Which side initiated an HTTP/2 `RST_STREAM` or `GOAWAY` frame.
+/// Scope of a locally detected HTTP/2 protocol violation (RFC 9113 §5.4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Http2Initiator {
-    /// Initiated by the remote peer.
-    Remote,
-    /// Initiated internally by the local HTTP/2 library.
-    Library,
-    /// Initiated by local caller or request-body code.
-    User,
+pub enum Http2ErrorScope {
+    /// Connection error terminating the entire HTTP/2 connection (RFC 9113 §5.4.1).
+    Connection,
+    /// Stream error isolated to a single HTTP/2 stream (RFC 9113 §5.4.2).
+    Stream,
 }
 
-impl fmt::Display for Http2Initiator {
+impl fmt::Display for Http2ErrorScope {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::Remote => "remote",
-            Self::Library => "library",
-            Self::User => "user",
+            Self::Connection => "connection",
+            Self::Stream => "stream",
         })
     }
 }
 
-/// Whether a QUIC or HTTP/3 failure originated locally or from the remote peer.
+/// Whether an HTTP/2, HTTP/3, or QUIC failure originated locally or from the remote peer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PeerOrigin {
     /// Originated locally (for example local validation or local transport error).
     Local,
-    /// Originated from the remote peer (for example `CONNECTION_CLOSE`).
+    /// Originated from the remote peer (for example `RST_STREAM`, `GOAWAY`, or `CONNECTION_CLOSE`).
     Remote,
 }
 
@@ -247,34 +244,36 @@ pub enum HttpProtocolError {
     },
 
     /// HTTP/2 `RST_STREAM` frame (RFC 9113 §6.4).
-    #[error("{}", h2_frame_message("stream reset", *.initiator, *.reason_code, .message))]
+    #[error("{}", h2_frame_message("stream reset", *.origin, *.reason_code, .message))]
     Http2Reset {
-        /// Which side initiated the stream reset.
-        initiator: Http2Initiator,
-        /// RFC 9113 error code, when present.
-        reason_code: Option<u32>,
+        /// Whether the stream reset originated locally or from the remote peer.
+        origin: PeerOrigin,
+        /// RFC 9113 §7 32-bit error code carried by the `RST_STREAM` frame.
+        reason_code: u32,
         /// Diagnostic message from the HTTP/2 stack.
         message: String,
     },
 
     /// HTTP/2 `GOAWAY` frame (RFC 9113 §6.8).
-    #[error("{}", h2_goaway_message(*.initiator, *.reason_code, *.last_stream_id, .message))]
+    #[error("{}", h2_goaway_message(*.origin, *.reason_code, *.last_stream_id, .message))]
     Http2GoAway {
-        /// Which side initiated the `GOAWAY` frame.
-        initiator: Http2Initiator,
-        /// RFC 9113 error code, when present.
-        reason_code: Option<u32>,
-        /// Highest stream identifier the sender might have processed (RFC 9113 §6.8), when known.
-        last_stream_id: Option<u32>,
+        /// Whether the `GOAWAY` frame originated locally or from the remote peer.
+        origin: PeerOrigin,
+        /// RFC 9113 §7 32-bit error code carried by the `GOAWAY` frame.
+        reason_code: u32,
+        /// Highest stream identifier the sender might have processed (RFC 9113 §6.8).
+        last_stream_id: u32,
         /// Diagnostic message from the HTTP/2 stack.
         message: String,
     },
 
-    /// Other HTTP/2 protocol error (bare reason code, preface mismatch, or user protocol error).
-    #[error("{}", h2_protocol_message(*.reason_code, .message))]
+    /// HTTP/2 protocol violation detected locally (RFC 9113 §5.4).
+    #[error("{}", h2_protocol_message(*.scope, *.reason_code, .message))]
     Http2Protocol {
-        /// RFC 9113 error code, when present.
-        reason_code: Option<u32>,
+        /// Whether the violation terminated the connection or only a single stream.
+        scope: Http2ErrorScope,
+        /// RFC 9113 §7 32-bit error code associated with the violation.
+        reason_code: u32,
         /// Diagnostic message from the HTTP/2 stack.
         message: String,
     },
@@ -366,12 +365,34 @@ pub enum HttpProtocolError {
 }
 
 impl HttpProtocolError {
+    /// RFC 9113 §7 `NO_ERROR` (`0x0`).
+    pub const H2_NO_ERROR: u32 = 0x0;
     /// RFC 9113 §7 `PROTOCOL_ERROR` (`0x1`).
     pub const H2_PROTOCOL_ERROR: u32 = 0x1;
+    /// RFC 9113 §7 `INTERNAL_ERROR` (`0x2`).
+    pub const H2_INTERNAL_ERROR: u32 = 0x2;
+    /// RFC 9113 §7 `FLOW_CONTROL_ERROR` (`0x3`).
+    pub const H2_FLOW_CONTROL_ERROR: u32 = 0x3;
+    /// RFC 9113 §7 `SETTINGS_TIMEOUT` (`0x4`).
+    pub const H2_SETTINGS_TIMEOUT: u32 = 0x4;
+    /// RFC 9113 §7 `STREAM_CLOSED` (`0x5`).
+    pub const H2_STREAM_CLOSED: u32 = 0x5;
+    /// RFC 9113 §7 `FRAME_SIZE_ERROR` (`0x6`).
+    pub const H2_FRAME_SIZE_ERROR: u32 = 0x6;
     /// RFC 9113 §7 `REFUSED_STREAM` (`0x7`).
     pub const H2_REFUSED_STREAM: u32 = 0x7;
     /// RFC 9113 §7 `CANCEL` (`0x8`).
     pub const H2_CANCEL: u32 = 0x8;
+    /// RFC 9113 §7 `COMPRESSION_ERROR` (`0x9`).
+    pub const H2_COMPRESSION_ERROR: u32 = 0x9;
+    /// RFC 9113 §7 `CONNECT_ERROR` (`0xa`).
+    pub const H2_CONNECT_ERROR: u32 = 0xa;
+    /// RFC 9113 §7 `ENHANCE_YOUR_CALM` (`0xb`).
+    pub const H2_ENHANCE_YOUR_CALM: u32 = 0xb;
+    /// RFC 9113 §7 `INADEQUATE_SECURITY` (`0xc`).
+    pub const H2_INADEQUATE_SECURITY: u32 = 0xc;
+    /// RFC 9113 §7 `HTTP_1_1_REQUIRED` (`0xd`).
+    pub const H2_HTTP_1_1_REQUIRED: u32 = 0xd;
 
     /// RFC 9297 §5.2 `H3_DATAGRAM_ERROR` (`0x0033`).
     pub const H3_DATAGRAM_ERROR: u64 = 0x0033;
@@ -508,44 +529,43 @@ impl HttpProtocolError {
         }
     }
 
+    /// Returns the RFC 9113 §7 32-bit error code carried by an HTTP/2 `RST_STREAM`,
+    /// `GOAWAY`, or protocol error, if any.
+    pub fn h2_reason_code(&self) -> Option<u32> {
+        match self {
+            Self::Http2Reset { reason_code, .. }
+            | Self::Http2GoAway { reason_code, .. }
+            | Self::Http2Protocol { reason_code, .. } => Some(*reason_code),
+            _ => None,
+        }
+    }
+
     /// Returns the `last_stream_id` carried by an HTTP/2 `GOAWAY` frame (RFC 9113 §6.8), if any.
     pub fn h2_last_stream_id(&self) -> Option<u32> {
         match self {
-            Self::Http2GoAway { last_stream_id, .. } => *last_stream_id,
+            Self::Http2GoAway { last_stream_id, .. } => Some(*last_stream_id),
             _ => None,
         }
     }
 
     /// Returns `true` for a peer-initiated HTTP/2 `GOAWAY` frame.
-    pub(crate) fn is_remote_h2_goaway(&self) -> bool {
+    pub fn is_remote_h2_goaway(&self) -> bool {
         matches!(
             self,
             Self::Http2GoAway {
-                initiator: Http2Initiator::Remote,
+                origin: PeerOrigin::Remote,
                 ..
             }
         )
     }
 
     /// Returns `true` for a peer-initiated HTTP/2 `RST_STREAM(REFUSED_STREAM)`.
-    pub(crate) fn is_remote_h2_refused_stream(&self) -> bool {
+    pub fn is_remote_h2_refused_stream(&self) -> bool {
         matches!(
             self,
             Self::Http2Reset {
-                initiator: Http2Initiator::Remote,
-                reason_code: Some(Self::H2_REFUSED_STREAM),
-                ..
-            }
-        )
-    }
-
-    /// Returns `true` for a locally initiated HTTP/2 user stream reset (for example upload body error).
-    #[cfg(any(all(feature = "wasmtime", not(target_arch = "wasm32")), test))]
-    pub(crate) fn is_local_h2_user_reset(&self) -> bool {
-        matches!(
-            self,
-            Self::Http2Reset {
-                initiator: Http2Initiator::User,
+                origin: PeerOrigin::Remote,
+                reason_code: Self::H2_REFUSED_STREAM,
                 ..
             }
         )
@@ -561,11 +581,11 @@ impl HttpProtocolError {
             | Self::DispatchGone { .. }
             | Self::Timeout { .. }
             | Self::Http2Reset {
-                initiator: Http2Initiator::Remote | Http2Initiator::Library,
+                origin: PeerOrigin::Remote,
                 ..
             }
             | Self::Http2GoAway {
-                initiator: Http2Initiator::Remote | Http2Initiator::Library,
+                origin: PeerOrigin::Remote,
                 ..
             }
             | Self::Http3GoAway { .. }
@@ -607,11 +627,11 @@ impl HttpProtocolError {
             | Self::BodyWriteAborted { .. }
             | Self::UpgradeUnavailable { .. }
             | Self::Http2Reset {
-                initiator: Http2Initiator::User,
+                origin: PeerOrigin::Local,
                 ..
             }
             | Self::Http2GoAway {
-                initiator: Http2Initiator::User,
+                origin: PeerOrigin::Local,
                 ..
             }
             | Self::Http2Protocol { .. }
@@ -908,20 +928,20 @@ fn versioned_message(version: Option<HttpProtocolVersion>, label: &str, message:
 
 fn h2_error_code_name(code: u32) -> Option<&'static str> {
     match code {
-        0x0 => Some("NO_ERROR"),
-        0x1 => Some("PROTOCOL_ERROR"),
-        0x2 => Some("INTERNAL_ERROR"),
-        0x3 => Some("FLOW_CONTROL_ERROR"),
-        0x4 => Some("SETTINGS_TIMEOUT"),
-        0x5 => Some("STREAM_CLOSED"),
-        0x6 => Some("FRAME_SIZE_ERROR"),
-        0x7 => Some("REFUSED_STREAM"),
-        0x8 => Some("CANCEL"),
-        0x9 => Some("COMPRESSION_ERROR"),
-        0xa => Some("CONNECT_ERROR"),
-        0xb => Some("ENHANCE_YOUR_CALM"),
-        0xc => Some("INADEQUATE_SECURITY"),
-        0xd => Some("HTTP_1_1_REQUIRED"),
+        HttpProtocolError::H2_NO_ERROR => Some("NO_ERROR"),
+        HttpProtocolError::H2_PROTOCOL_ERROR => Some("PROTOCOL_ERROR"),
+        HttpProtocolError::H2_INTERNAL_ERROR => Some("INTERNAL_ERROR"),
+        HttpProtocolError::H2_FLOW_CONTROL_ERROR => Some("FLOW_CONTROL_ERROR"),
+        HttpProtocolError::H2_SETTINGS_TIMEOUT => Some("SETTINGS_TIMEOUT"),
+        HttpProtocolError::H2_STREAM_CLOSED => Some("STREAM_CLOSED"),
+        HttpProtocolError::H2_FRAME_SIZE_ERROR => Some("FRAME_SIZE_ERROR"),
+        HttpProtocolError::H2_REFUSED_STREAM => Some("REFUSED_STREAM"),
+        HttpProtocolError::H2_CANCEL => Some("CANCEL"),
+        HttpProtocolError::H2_COMPRESSION_ERROR => Some("COMPRESSION_ERROR"),
+        HttpProtocolError::H2_CONNECT_ERROR => Some("CONNECT_ERROR"),
+        HttpProtocolError::H2_ENHANCE_YOUR_CALM => Some("ENHANCE_YOUR_CALM"),
+        HttpProtocolError::H2_INADEQUATE_SECURITY => Some("INADEQUATE_SECURITY"),
+        HttpProtocolError::H2_HTTP_1_1_REQUIRED => Some("HTTP_1_1_REQUIRED"),
         _ => None,
     }
 }
@@ -968,46 +988,29 @@ fn format_h3_code(code: u64) -> String {
 }
 
 fn h2_goaway_message(
-    initiator: Http2Initiator,
-    reason_code: Option<u32>,
-    last_stream_id: Option<u32>,
+    origin: PeerOrigin,
+    reason_code: u32,
+    last_stream_id: u32,
     message: &str,
 ) -> String {
-    match (reason_code, last_stream_id) {
-        (Some(code), Some(last_stream_id)) => format!(
-            "HTTP/2 GOAWAY ({initiator}, {}, last_stream_id={last_stream_id}): {message}",
-            format_h2_code(code)
-        ),
-        (None, Some(last_stream_id)) => {
-            format!("HTTP/2 GOAWAY ({initiator}, last_stream_id={last_stream_id}): {message}")
-        }
-        (_, None) => h2_frame_message("GOAWAY", initiator, reason_code, message),
-    }
+    format!(
+        "HTTP/2 GOAWAY ({origin}, {}, last_stream_id={last_stream_id}): {message}",
+        format_h2_code(reason_code)
+    )
 }
 
-fn h2_frame_message(
-    kind: &str,
-    initiator: Http2Initiator,
-    reason_code: Option<u32>,
-    message: &str,
-) -> String {
-    match reason_code {
-        Some(code) => format!(
-            "HTTP/2 {kind} ({initiator}, {}): {message}",
-            format_h2_code(code)
-        ),
-        None => format!("HTTP/2 {kind} ({initiator}): {message}"),
-    }
+fn h2_frame_message(kind: &str, origin: PeerOrigin, reason_code: u32, message: &str) -> String {
+    format!(
+        "HTTP/2 {kind} ({origin}, {}): {message}",
+        format_h2_code(reason_code)
+    )
 }
 
-fn h2_protocol_message(reason_code: Option<u32>, message: &str) -> String {
-    match reason_code {
-        Some(code) => format!(
-            "HTTP/2 protocol error ({}): {message}",
-            format_h2_code(code)
-        ),
-        None => format!("HTTP/2 protocol error: {message}"),
-    }
+fn h2_protocol_message(scope: Http2ErrorScope, reason_code: u32, message: &str) -> String {
+    format!(
+        "HTTP/2 {scope} protocol error ({}): {message}",
+        format_h2_code(reason_code)
+    )
 }
 
 fn h3_stream_reset_message(code: u64, message: &str) -> String {
@@ -1159,8 +1162,10 @@ impl From<hyper::Error> for AioductError {
             return Self::HttpProtocol(HttpProtocolError::Canceled { message });
         }
         if error.is_timeout() {
-            let version = (summary == "http2 error").then_some(HttpProtocolVersion::Http2);
-            return Self::HttpProtocol(HttpProtocolError::Timeout { version, message });
+            return Self::HttpProtocol(HttpProtocolError::Timeout {
+                version: None,
+                message,
+            });
         }
         if error.is_parse() {
             // `hyper::Error::is_parse_too_large` is gated on `hyper/server`, so
@@ -1238,30 +1243,36 @@ mod tests {
                 message: "no upgrade".to_owned(),
             },
             HttpProtocolError::Http2Reset {
-                initiator: Http2Initiator::Remote,
-                reason_code: Some(HttpProtocolError::H2_REFUSED_STREAM),
+                origin: PeerOrigin::Remote,
+                reason_code: HttpProtocolError::H2_REFUSED_STREAM,
                 message: "refused".to_owned(),
             },
             HttpProtocolError::Http2Reset {
-                initiator: Http2Initiator::User,
-                reason_code: Some(HttpProtocolError::H2_CANCEL),
+                origin: PeerOrigin::Local,
+                reason_code: HttpProtocolError::H2_CANCEL,
                 message: "cancelled".to_owned(),
             },
             HttpProtocolError::Http2GoAway {
-                initiator: Http2Initiator::Remote,
-                reason_code: Some(0),
-                last_stream_id: None,
+                origin: PeerOrigin::Remote,
+                reason_code: HttpProtocolError::H2_NO_ERROR,
+                last_stream_id: 0,
                 message: "draining".to_owned(),
             },
             HttpProtocolError::Http2GoAway {
-                initiator: Http2Initiator::Remote,
-                reason_code: Some(0),
-                last_stream_id: Some(7),
+                origin: PeerOrigin::Remote,
+                reason_code: HttpProtocolError::H2_NO_ERROR,
+                last_stream_id: 7,
                 message: "draining".to_owned(),
             },
             HttpProtocolError::Http2Protocol {
-                reason_code: Some(HttpProtocolError::H2_PROTOCOL_ERROR),
+                scope: Http2ErrorScope::Connection,
+                reason_code: HttpProtocolError::H2_PROTOCOL_ERROR,
                 message: "preface missing".to_owned(),
+            },
+            HttpProtocolError::Http2Protocol {
+                scope: Http2ErrorScope::Stream,
+                reason_code: HttpProtocolError::H2_PROTOCOL_ERROR,
+                message: "bad response header".to_owned(),
             },
             HttpProtocolError::Http3StreamReset {
                 code: HttpProtocolError::H3_REQUEST_REJECTED,
@@ -1428,15 +1439,90 @@ mod tests {
         assert!(!driver_protocol.is_retryable());
         assert!(!driver_protocol.is_connect());
 
-        let h2_user_reset = HttpProtocolError::Http2Reset {
-            initiator: Http2Initiator::User,
-            reason_code: Some(HttpProtocolError::H2_CANCEL),
+        let h2_local_reset = HttpProtocolError::Http2Reset {
+            origin: PeerOrigin::Local,
+            reason_code: HttpProtocolError::H2_CANCEL,
             message: "cancelled".to_owned(),
         };
-        assert!(h2_user_reset.is_local_h2_user_reset());
-        assert!(!h2_user_reset.is_remote_h2_refused_stream());
-        assert!(!h2_user_reset.is_retryable());
-        assert!(!h2_user_reset.is_h3_or_quic());
+        assert_eq!(
+            h2_local_reset.h2_reason_code(),
+            Some(HttpProtocolError::H2_CANCEL)
+        );
+        assert_eq!(h2_local_reset.h2_last_stream_id(), None);
+        assert!(!h2_local_reset.is_remote_h2_refused_stream());
+        assert!(!h2_local_reset.is_remote_h2_goaway());
+        assert!(!h2_local_reset.is_retryable());
+        assert!(!h2_local_reset.is_h3_or_quic());
+
+        let h2_remote_refused = HttpProtocolError::Http2Reset {
+            origin: PeerOrigin::Remote,
+            reason_code: HttpProtocolError::H2_REFUSED_STREAM,
+            message: "refused".to_owned(),
+        };
+        assert!(h2_remote_refused.is_remote_h2_refused_stream());
+        assert_eq!(
+            h2_remote_refused.h2_reason_code(),
+            Some(HttpProtocolError::H2_REFUSED_STREAM)
+        );
+        assert!(h2_remote_refused.is_retryable());
+
+        let h2_remote_goaway = HttpProtocolError::Http2GoAway {
+            origin: PeerOrigin::Remote,
+            reason_code: HttpProtocolError::H2_ENHANCE_YOUR_CALM,
+            last_stream_id: 9,
+            message: "slow down".to_owned(),
+        };
+        assert!(h2_remote_goaway.is_remote_h2_goaway());
+        assert_eq!(h2_remote_goaway.h2_last_stream_id(), Some(9));
+        assert_eq!(
+            h2_remote_goaway.h2_reason_code(),
+            Some(HttpProtocolError::H2_ENHANCE_YOUR_CALM)
+        );
+        assert!(h2_remote_goaway.to_string().contains("ENHANCE_YOUR_CALM"));
+        assert!(h2_remote_goaway.is_retryable());
+
+        let h2_stream_proto = HttpProtocolError::Http2Protocol {
+            scope: Http2ErrorScope::Stream,
+            reason_code: HttpProtocolError::H2_COMPRESSION_ERROR,
+            message: "bad header".to_owned(),
+        };
+        assert_eq!(
+            h2_stream_proto.h2_reason_code(),
+            Some(HttpProtocolError::H2_COMPRESSION_ERROR)
+        );
+        assert!(
+            h2_stream_proto
+                .to_string()
+                .contains("stream protocol error")
+        );
+        assert!(!h2_stream_proto.is_retryable());
+
+        // Verify all 14 RFC 9113 §7 error code constants map cleanly to names.
+        for (code, name) in [
+            (HttpProtocolError::H2_NO_ERROR, "NO_ERROR"),
+            (HttpProtocolError::H2_PROTOCOL_ERROR, "PROTOCOL_ERROR"),
+            (HttpProtocolError::H2_INTERNAL_ERROR, "INTERNAL_ERROR"),
+            (
+                HttpProtocolError::H2_FLOW_CONTROL_ERROR,
+                "FLOW_CONTROL_ERROR",
+            ),
+            (HttpProtocolError::H2_SETTINGS_TIMEOUT, "SETTINGS_TIMEOUT"),
+            (HttpProtocolError::H2_STREAM_CLOSED, "STREAM_CLOSED"),
+            (HttpProtocolError::H2_FRAME_SIZE_ERROR, "FRAME_SIZE_ERROR"),
+            (HttpProtocolError::H2_REFUSED_STREAM, "REFUSED_STREAM"),
+            (HttpProtocolError::H2_CANCEL, "CANCEL"),
+            (HttpProtocolError::H2_COMPRESSION_ERROR, "COMPRESSION_ERROR"),
+            (HttpProtocolError::H2_CONNECT_ERROR, "CONNECT_ERROR"),
+            (HttpProtocolError::H2_ENHANCE_YOUR_CALM, "ENHANCE_YOUR_CALM"),
+            (
+                HttpProtocolError::H2_INADEQUATE_SECURITY,
+                "INADEQUATE_SECURITY",
+            ),
+            (HttpProtocolError::H2_HTTP_1_1_REQUIRED, "HTTP_1_1_REQUIRED"),
+        ] {
+            assert_eq!(h2_error_code_name(code), Some(name));
+        }
+        assert_eq!(h2_error_code_name(0x99), None);
 
         assert!(driver_io.is_h3_or_quic());
         assert!(HttpProtocolError::is_tls_certificate_alert(42));

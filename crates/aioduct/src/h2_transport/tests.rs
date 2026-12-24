@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::io;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,7 +17,9 @@ use http_body_util::{BodyExt, Empty, Full};
 use hyper::rt::{Read, ReadBuf, ReadBufCursor, Write};
 use parking_lot::Mutex as FastMutex;
 
-use crate::error::{AioductError, Http2Initiator, HttpProtocolError, HttpProtocolVersion};
+use crate::error::{
+    AioductError, Http2ErrorScope, HttpProtocolError, HttpProtocolVersion, PeerOrigin,
+};
 use crate::h2_proto::client::PrefaceState;
 use crate::h2_proto::frame::{self, CLIENT_PREFACE, FRAME_HEADER_LEN, FrameHeader, Reason};
 use crate::h2_proto::hpack::{Encoder, Indexing};
@@ -361,7 +363,7 @@ fn request_response_with_streaming_body_and_trailers() {
             .body(Full::new(Bytes::from_static(b"hello server")))
             .unwrap();
 
-        let mut send_fut = Box::pin(conn.send_request(req));
+        let mut send_fut = pin!(conn.send_request(req));
         assert!(rt.poll_until_stalled(send_fut.as_mut()).is_pending());
 
         // Server responds on stream 1 with headers, two DATA frames, and trailers.
@@ -441,9 +443,9 @@ fn natural_close_emits_closed_once_and_drop_does_not_synthesize_closed() {
         assert!(matches!(
             closed[0].as_ref().and_then(AioductError::http_protocol),
             Some(HttpProtocolError::Http2GoAway {
-                initiator: Http2Initiator::Remote,
-                reason_code: Some(0x2),
-                last_stream_id: Some(0),
+                origin: PeerOrigin::Remote,
+                reason_code: 0x2,
+                last_stream_id: 0,
                 ..
             })
         ));
@@ -527,7 +529,7 @@ fn known_write_error_rejects_subsequent_reuse_synchronously_at_pre_submit() {
             .version(Version::HTTP_2)
             .body(Empty::new())
             .unwrap();
-        let mut fut = Box::pin(conn.try_send_request(req));
+        let mut fut = pin!(conn.try_send_request(req));
         let outcome = match rt.poll_until_stalled(fut.as_mut()) {
             Poll::Ready(Err(o)) => o,
             other => panic!("expected synchronous PreSubmitRejected, got {other:?}"),
@@ -570,8 +572,8 @@ fn goaway_last_stream_id_distinguishes_proven_unprocessed_from_surviving_stream(
                 .unwrap()
         };
 
-        let mut f1 = Box::pin(conn.try_send_request(mk_req("/s1")));
-        let mut f3 = Box::pin(conn.try_send_request(mk_req("/s3")));
+        let mut f1 = pin!(conn.try_send_request(mk_req("/s1")));
+        let mut f3 = pin!(conn.try_send_request(mk_req("/s3")));
         assert!(rt.poll_until_stalled(f1.as_mut()).is_pending());
         assert!(rt.poll_until_stalled(f3.as_mut()).is_pending());
 
@@ -587,9 +589,9 @@ fn goaway_last_stream_id_distinguishes_proven_unprocessed_from_surviving_stream(
                 assert!(matches!(
                     err.http_protocol(),
                     Some(HttpProtocolError::Http2GoAway {
-                        initiator: Http2Initiator::Remote,
-                        reason_code: Some(0),
-                        last_stream_id: Some(1),
+                        origin: PeerOrigin::Remote,
+                        reason_code: 0,
+                        last_stream_id: 1,
                         ..
                     })
                 ));
@@ -632,7 +634,7 @@ fn connect_201_and_extended_connect_tunnel_bidirectional_io() {
             .extensions_mut()
             .insert(Protocol::from_static("websocket"));
 
-        let mut fut = Box::pin(conn.send_request(ext_req));
+        let mut fut = pin!(conn.send_request(ext_req));
         assert!(rt.poll_until_stalled(fut.as_mut()).is_pending());
 
         peer.push_bytes(&response_headers_wire(1, StatusCode::CREATED, &[], false));
@@ -653,7 +655,7 @@ fn connect_201_and_extended_connect_tunnel_bidirectional_io() {
         assert_eq!(written, b"ping-tunnel".len());
         // poll_shutdown queues END_STREAM and waits until the driver flushes
         // both the payload and END_STREAM onto the wire.
-        let mut shutdown_fut = Box::pin(std::future::poll_fn(|cx| {
+        let mut shutdown_fut = pin!(std::future::poll_fn(|cx| {
             Pin::new(&mut tunnel).poll_shutdown(cx)
         }));
         assert!(matches!(
@@ -737,8 +739,8 @@ fn upload_body_error_is_isolated_to_its_stream_and_keeps_connection_healthy() {
             .body(FailingUploadBody { failed: true })
             .unwrap();
 
-        let mut f_bad = Box::pin(conn.send_request(bad_req));
-        let mut f_good = Box::pin(conn.send_request(good_req));
+        let mut f_bad = pin!(conn.send_request(bad_req));
+        let mut f_good = pin!(conn.send_request(good_req));
         rt.run_until_stalled();
 
         // Stream 1 fails with isolated RequestBody error (NOT raw Io ConnectionReset!)
@@ -769,7 +771,7 @@ fn keep_alive_ping_timeout_closes_connection_on_virtual_clock() {
     FakeRuntime::enter(|rt| {
         let obs = RecordingConnObserver::default();
         let cfg = Http2Config::new()
-            .keep_alive_interval(Duration::from_secs(5))
+            .keep_alive_interval(Some(Duration::from_secs(5)))
             .keep_alive_timeout(Duration::from_secs(2))
             .keep_alive_while_idle(true);
         let (io, peer) = mock_duplex();
@@ -857,8 +859,8 @@ fn local_runtime_non_send_body_and_refused_stream_work_identically() {
         };
 
         // Stream 1 occupies the single concurrent slot; stream 3 queues in pending_open.
-        let mut f1 = Box::pin(conn.try_send_request(mk_req("/s1", Some(b"local-body"))));
-        let mut f3 = Box::pin(conn.try_send_request(mk_req("/s3", None)));
+        let mut f1 = pin!(conn.try_send_request(mk_req("/s1", Some(b"local-body"))));
+        let mut f3 = pin!(conn.try_send_request(mk_req("/s3", None)));
         assert!(rt.poll_until_stalled(f1.as_mut()).is_pending());
         assert!(rt.poll_until_stalled(f3.as_mut()).is_pending());
 
@@ -871,8 +873,8 @@ fn local_runtime_non_send_body_and_refused_stream_work_identically() {
                 assert!(matches!(
                     err.http_protocol(),
                     Some(HttpProtocolError::Http2Reset {
-                        initiator: Http2Initiator::Remote,
-                        reason_code: Some(0x7),
+                        origin: PeerOrigin::Remote,
+                        reason_code: 0x7,
                         ..
                     })
                 ));
@@ -922,7 +924,8 @@ fn wait_preface_within_validates_and_rejects_non_h2_or_timeout() {
         assert!(matches!(
             err.http_protocol(),
             Some(HttpProtocolError::Http2Protocol {
-                reason_code: Some(0x1),
+                scope: Http2ErrorScope::Connection,
+                reason_code: 0x1,
                 ..
             })
         ));
@@ -933,7 +936,7 @@ fn wait_preface_within_validates_and_rejects_non_h2_or_timeout() {
         let (io, _peer) = mock_duplex();
         let (conn, driver) = handshake::<FakeRuntime, _, Empty<Bytes>>(io, None);
         FakeRuntime::spawn_send(driver);
-        let mut fut = Box::pin(
+        let mut fut = pin!(
             conn.control()
                 .wait_preface_within::<FakeRuntime>(Duration::from_millis(200)),
         );
@@ -1027,7 +1030,7 @@ fn retained_upload_data_stays_alive_until_out_buf_flushes_to_socket() {
                 }),
             })
             .unwrap();
-        let mut fut = Box::pin(conn.send_request(req));
+        let mut fut = pin!(conn.send_request(req));
         assert!(rt.poll_until_stalled(fut.as_mut()).is_pending());
         assert!(
             !dropped.load(Ordering::Acquire),
@@ -1051,7 +1054,7 @@ fn driver_waits_for_pending_flush_before_exiting_on_local_goaway() {
         let (io, peer) = mock_duplex();
         let (_conn, mut driver) = handshake::<FakeRuntime, _, Empty<Bytes>>(io, None);
         driver.set_metrics(make_metrics(&obs));
-        let mut driver = Box::pin(driver);
+        let mut driver = pin!(driver);
 
         peer.push_bytes(&settings_wire(&[]));
         assert!(rt.poll_until_stalled(driver.as_mut()).is_pending());
@@ -1103,7 +1106,7 @@ fn upload_aborted_with_unread_response_chunks_survives_later_connection_close() 
             .version(Version::HTTP_2)
             .body(StalledBody)
             .unwrap();
-        let mut fut = Box::pin(conn.send_request(req));
+        let mut fut = pin!(conn.send_request(req));
         assert!(rt.poll_until_stalled(fut.as_mut()).is_pending());
 
         // Server delivers full 413 response with body + RST_STREAM(NO_ERROR)
@@ -1150,7 +1153,7 @@ fn head_response_with_delayed_end_stream_does_not_report_content_length_size_hin
             .version(Version::HTTP_2)
             .body(Empty::new())
             .unwrap();
-        let mut fut = Box::pin(conn.send_request(req));
+        let mut fut = pin!(conn.send_request(req));
         assert!(rt.poll_until_stalled(fut.as_mut()).is_pending());
 
         peer.push_bytes(&response_headers_wire(
@@ -1196,7 +1199,7 @@ fn tunnel_write_backpressure_resumes_when_out_buf_drains_without_incoming_reads(
             .version(Version::HTTP_2)
             .body(Empty::new())
             .unwrap();
-        let mut fut = Box::pin(conn.send_request(req));
+        let mut fut = pin!(conn.send_request(req));
         assert!(rt.poll_until_stalled(fut.as_mut()).is_pending());
 
         peer.push_bytes(&response_headers_wire(1, StatusCode::OK, &[], false));
@@ -1230,7 +1233,7 @@ fn tunnel_write_backpressure_resumes_when_out_buf_drains_without_incoming_reads(
 
         // Now use a real future write so it registers a waker, then resume socket writes
         // with ZERO incoming reads — the writer MUST wake and finish!
-        let mut write_fut = Box::pin(std::future::poll_fn(|cx| {
+        let mut write_fut = pin!(std::future::poll_fn(|cx| {
             Pin::new(&mut tunnel).poll_write(cx, b"after-drain")
         }));
         assert!(rt.poll_until_stalled(write_fut.as_mut()).is_pending());
@@ -1264,8 +1267,8 @@ fn send_request_after_remote_goaway_before_open_returns_proven_unprocessed() {
         };
 
         // Stream 1 occupies the sole slot; second `send_request` stays queued in `pending_open`.
-        let mut f1 = Box::pin(conn.send_request(mk_req("/s1")));
-        let mut f2 = Box::pin(conn.send_request(mk_req("/queued")));
+        let mut f1 = pin!(conn.send_request(mk_req("/s1")));
+        let mut f2 = pin!(conn.send_request(mk_req("/queued")));
         assert!(rt.poll_until_stalled(f1.as_mut()).is_pending());
         assert!(rt.poll_until_stalled(f2.as_mut()).is_pending());
 
@@ -1278,8 +1281,8 @@ fn send_request_after_remote_goaway_before_open_returns_proven_unprocessed() {
                 assert!(matches!(
                     err.http_protocol(),
                     Some(HttpProtocolError::Http2GoAway {
-                        initiator: Http2Initiator::Remote,
-                        last_stream_id: Some(1),
+                        origin: PeerOrigin::Remote,
+                        last_stream_id: 1,
                         ..
                     })
                 ));
@@ -1290,7 +1293,7 @@ fn send_request_after_remote_goaway_before_open_returns_proven_unprocessed() {
         }
 
         // Subsequent `send_request` submitted after GOAWAY also reports ProvenUnprocessed.
-        let mut f3 = Box::pin(conn.send_request(mk_req("/after-goaway")));
+        let mut f3 = pin!(conn.send_request(mk_req("/after-goaway")));
         match rt.poll_until_stalled(f3.as_mut()) {
             Poll::Ready(Err(H2SendOutcome::ProvenUnprocessed(err))) => {
                 assert!(
@@ -1460,7 +1463,8 @@ fn upgrade_io_body_and_control_state_edge_cases() {
         ctrl.terminate_admission(
             Some(AioductError::HttpProtocol(
                 HttpProtocolError::Http2Protocol {
-                    reason_code: Some(Reason::ProtocolError.code()),
+                    scope: Http2ErrorScope::Connection,
+                    reason_code: Reason::ProtocolError.code(),
                     message: "invalid connect protocol".to_owned(),
                 },
             )),
@@ -1477,7 +1481,8 @@ fn upgrade_io_body_and_control_state_edge_cases() {
         assert!(matches!(
             ctrl.rejection_error().http_protocol(),
             Some(HttpProtocolError::Http2Protocol {
-                reason_code: Some(1),
+                scope: Http2ErrorScope::Connection,
+                reason_code: 1,
                 ..
             })
         ));
@@ -1740,7 +1745,7 @@ fn driver_preface_write_zero_cancel_upload_and_tunnel_close_edges() {
         rt.run_until_stalled();
 
         // Drop H2RecvBody before server DATA arrives -> !accepted branch releases window.
-        let mut fut2 = Box::pin(conn.send_request(ok_req()));
+        let mut fut2 = pin!(conn.send_request(ok_req()));
         assert!(rt.poll_until_stalled(fut2.as_mut()).is_pending());
         peer.push_bytes(&response_headers_wire(3, StatusCode::OK, &[], false));
         let opened2 = match rt.poll_until_stalled(fut2.as_mut()) {
@@ -1788,7 +1793,7 @@ fn driver_preface_write_zero_cancel_upload_and_tunnel_close_edges() {
             .version(Version::HTTP_2)
             .body(b1)
             .unwrap();
-        let mut f_u1 = Box::pin(conn_u.send_request(req1));
+        let mut f_u1 = pin!(conn_u.send_request(req1));
         assert!(rt.poll_until_stalled(f_u1.as_mut()).is_pending());
         peer_u.push_bytes(&response_headers_wire(1, StatusCode::OK, &[], true));
         assert!(matches!(
@@ -1850,7 +1855,7 @@ fn driver_preface_write_zero_cancel_upload_and_tunnel_close_edges() {
                 fired: false,
             })
             .unwrap();
-        let mut f_u3 = Box::pin(conn_u3.send_request(req3));
+        let mut f_u3 = pin!(conn_u3.send_request(req3));
         assert!(rt.poll_until_stalled(f_u3.as_mut()).is_pending());
         peer_u3.push_bytes(&response_headers_wire(1, StatusCode::OK, &[], false));
         let opened3 = match rt.poll_until_stalled(f_u3.as_mut()) {
@@ -1875,7 +1880,7 @@ fn driver_preface_write_zero_cancel_upload_and_tunnel_close_edges() {
             .version(Version::HTTP_2)
             .body(Empty::new())
             .unwrap();
-        let mut tfut = Box::pin(conn_t.send_request(treq));
+        let mut tfut = pin!(conn_t.send_request(treq));
         assert!(rt.poll_until_stalled(tfut.as_mut()).is_pending());
         peer_t.push_bytes(&response_headers_wire(1, StatusCode::OK, &[], false));
         let topened = match rt.poll_until_stalled(tfut.as_mut()) {
@@ -1885,7 +1890,7 @@ fn driver_preface_write_zero_cancel_upload_and_tunnel_close_edges() {
         let mut tun = topened.upgrade.unwrap();
         peer_t.push_bytes(&data_wire(1, b"", true));
         rt.run_until_stalled();
-        let mut tun_shutdown = Box::pin(std::future::poll_fn(|cx| {
+        let mut tun_shutdown = pin!(std::future::poll_fn(|cx| {
             Pin::new(&mut tun).poll_shutdown(cx)
         }));
         assert!(matches!(
@@ -1896,7 +1901,7 @@ fn driver_preface_write_zero_cancel_upload_and_tunnel_close_edges() {
         // 7. Dropping unspawned driver cancels PendingH2Response cleanly.
         let (io_d, _peer_d) = mock_duplex();
         let (conn_d, drv_d) = handshake::<FakeRuntime, _, Empty<Bytes>>(io_d, None);
-        let mut pending = Box::pin(conn_d.send_request(ok_req()));
+        let mut pending = pin!(conn_d.send_request(ok_req()));
         assert!(pending.as_mut().poll(&mut cx).is_pending());
         drop(drv_d);
         assert!(matches!(
@@ -1924,9 +1929,9 @@ fn control_preface_goaway_and_post_finish_metrics_edge_cases() {
         assert!(matches!(
             err.http_protocol(),
             Some(HttpProtocolError::Http2GoAway {
-                initiator: Http2Initiator::Remote,
-                reason_code: Some(0),
-                last_stream_id: Some(3),
+                origin: PeerOrigin::Remote,
+                reason_code: 0,
+                last_stream_id: 3,
                 ..
             })
         ));
@@ -1950,7 +1955,8 @@ fn control_preface_goaway_and_post_finish_metrics_edge_cases() {
                 .unwrap_err()
                 .http_protocol(),
             Some(HttpProtocolError::Http2Protocol {
-                reason_code: Some(1),
+                scope: Http2ErrorScope::Connection,
+                reason_code: 1,
                 ..
             })
         ));
@@ -1959,7 +1965,8 @@ fn control_preface_goaway_and_post_finish_metrics_edge_cases() {
                 .unwrap_err()
                 .http_protocol(),
             Some(HttpProtocolError::Http2Protocol {
-                reason_code: Some(1),
+                scope: Http2ErrorScope::Connection,
+                reason_code: 1,
                 ..
             })
         ));
@@ -2103,7 +2110,7 @@ fn control_preface_goaway_and_post_finish_metrics_edge_cases() {
 fn finish_driver_cancels_keep_alive_timer_on_natural_exit() {
     FakeRuntime::enter(|rt| {
         let cfg = Http2Config::new()
-            .keep_alive_interval(Duration::from_secs(5))
+            .keep_alive_interval(Some(Duration::from_secs(5)))
             .keep_alive_timeout(Duration::from_secs(2))
             .keep_alive_while_idle(true);
         let (io, peer) = mock_duplex();
@@ -2142,7 +2149,7 @@ fn tunnel_flush_and_shutdown_wait_for_socket_flush_and_avoid_cancel_race() {
             .version(Version::HTTP_2)
             .body(Empty::new())
             .unwrap();
-        let mut send_fut = Box::pin(conn.send_request(req));
+        let mut send_fut = pin!(conn.send_request(req));
         assert!(rt.poll_until_stalled(send_fut.as_mut()).is_pending());
         peer.push_bytes(&response_headers_wire(1, StatusCode::OK, &[], false));
         let opened = match rt.poll_until_stalled(send_fut.as_mut()) {
@@ -2245,7 +2252,7 @@ fn tunnel_flush_and_shutdown_wait_for_socket_flush_and_avoid_cancel_race() {
             .version(Version::HTTP_2)
             .body(Empty::new())
             .unwrap();
-        let mut send_fut2 = Box::pin(conn.send_request(req2));
+        let mut send_fut2 = pin!(conn.send_request(req2));
         assert!(rt.poll_until_stalled(send_fut2.as_mut()).is_pending());
         peer.push_bytes(&response_headers_wire(3, StatusCode::OK, &[], false));
         let mut tunnel2 = match rt.poll_until_stalled(send_fut2.as_mut()) {
@@ -2274,7 +2281,7 @@ fn blackhole_terminal_exits_immediately_and_local_goaway_flush_is_bounded() {
     FakeRuntime::enter(|rt| {
         // 1. KeepAliveTimeout exits immediately even with paused socket writes & non-empty out_buf.
         let cfg = Http2Config::new()
-            .keep_alive_interval(Duration::from_secs(5))
+            .keep_alive_interval(Some(Duration::from_secs(5)))
             .keep_alive_timeout(Duration::from_secs(2))
             .keep_alive_while_idle(true);
         let (io, peer) = mock_duplex();
@@ -2449,7 +2456,7 @@ fn retained_upload_data_waits_for_socket_flush_not_only_write() {
                 }),
             })
             .unwrap();
-        let mut fut = Box::pin(conn.send_request(req));
+        let mut fut = pin!(conn.send_request(req));
         assert!(rt.poll_until_stalled(fut.as_mut()).is_pending());
         // Even after early 200 OK END_STREAM, upload data stays retained until poll_flush finishes.
         peer.push_bytes(&response_headers_wire(1, StatusCode::OK, &[], true));
@@ -2501,7 +2508,7 @@ fn poll_uploads_caps_empty_data_frames_per_pass_and_honors_small_send_buf() {
         // 1. Single driver poll must not spin indefinitely on empty Frame::data chunks.
         let (io, peer) = mock_duplex();
         let (conn, driver) = handshake::<FakeRuntime, _, EmptyFramesBody>(io, None);
-        let mut driver = Box::pin(driver);
+        let mut driver = pin!(driver);
         peer.push_bytes(&settings_wire(&[]));
         assert!(rt.poll_until_stalled(driver.as_mut()).is_pending());
 
@@ -2515,7 +2522,7 @@ fn poll_uploads_caps_empty_data_frames_per_pass_and_honors_small_send_buf() {
                 polls: Arc::clone(&polls),
             })
             .unwrap();
-        let mut send_fut = Box::pin(conn.send_request(req));
+        let mut send_fut = pin!(conn.send_request(req));
         let mut noop_cx = Context::from_waker(Waker::noop());
         assert!(send_fut.as_mut().poll(&mut noop_cx).is_pending());
 
@@ -2538,7 +2545,11 @@ fn poll_uploads_caps_empty_data_frames_per_pass_and_honors_small_send_buf() {
             Poll::Ready(Ok(_))
         ));
 
-        // 2. Small max_send_buf_size limits out_buf_data_high_water instead of buffering 64 KiB.
+        // 2. Small max_send_buf_size limits out_buf_data_high_water instead of buffering 64 KiB,
+        //    and H2Control shares the exact same lower bound (>= 1) without clamping to 16 KiB.
+        assert_eq!(H2Control::new(0).max_send_buf_size(), 1);
+        assert_eq!(H2Control::new(1).max_send_buf_size(), 1);
+        assert_eq!(H2Control::new(4_096).max_send_buf_size(), 4_096);
         let local = crate::h2_proto::settings::LocalSettings {
             max_send_buf_size: 1024,
             ..Default::default()
@@ -2612,7 +2623,7 @@ fn completed_response_survives_upload_error_and_tunnel_read_eof_isolates_write_e
                 waker: Arc::clone(&waker),
             })
             .unwrap();
-        let mut send_fut = Box::pin(conn.send_request(req));
+        let mut send_fut = pin!(conn.send_request(req));
         assert!(rt.poll_until_stalled(send_fut.as_mut()).is_pending());
 
         // Peer delivers full response headers + DATA(END_STREAM) before client reads body.
@@ -2649,7 +2660,7 @@ fn completed_response_survives_upload_error_and_tunnel_read_eof_isolates_write_e
             .version(Version::HTTP_2)
             .body(Empty::new())
             .unwrap();
-        let mut csend = Box::pin(conn2.send_request(creq));
+        let mut csend = pin!(conn2.send_request(creq));
         assert!(rt.poll_until_stalled(csend.as_mut()).is_pending());
         peer2.push_bytes(&response_headers_wire(1, StatusCode::OK, &[], false));
         let mut tunnel = match rt.poll_until_stalled(csend.as_mut()) {
@@ -2705,7 +2716,7 @@ fn stream_id_exhaustion_closes_cleanly_and_returns_proven_unprocessed() {
             .version(Version::HTTP_2)
             .body(Empty::new())
             .unwrap();
-        let mut fut1 = Box::pin(conn.send_request(req1));
+        let mut fut1 = pin!(conn.send_request(req1));
         assert!(rt.poll_until_stalled(fut1.as_mut()).is_pending());
 
         // Second request after stream ID exhaustion must be rejected as ProvenUnprocessed
@@ -2766,8 +2777,8 @@ fn dropped_pending_open_request_wakes_driver_and_prunes_behind_concurrency_limit
         };
 
         // Stream 1 occupies the sole concurrency slot; req2 and req3 wait in pending_open.
-        let mut fut1 = Box::pin(conn.send_request(make_req("/s1")));
-        let mut fut2 = Box::pin(conn.send_request(make_req("/s2")));
+        let mut fut1 = pin!(conn.send_request(make_req("/s1")));
+        let mut fut2 = pin!(conn.send_request(make_req("/s2")));
         let mut fut3 = Box::pin(conn.send_request(make_req("/s3")));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(fut1.as_mut().poll(&mut cx).is_pending());
@@ -2821,7 +2832,7 @@ fn header_too_large_returns_stream_rejected_while_remote_reset_returns_failed() 
             .version(Version::HTTP_2)
             .body(Empty::new())
             .unwrap();
-        let mut fut1 = Box::pin(conn.send_request(req1));
+        let mut fut1 = pin!(conn.send_request(req1));
         assert!(rt.poll_until_stalled(fut1.as_mut()).is_pending());
         peer.push_bytes(&response_headers_wire(
             1,
@@ -2849,7 +2860,7 @@ fn header_too_large_returns_stream_rejected_while_remote_reset_returns_failed() 
             .version(Version::HTTP_2)
             .body(Empty::new())
             .unwrap();
-        let mut fut2 = Box::pin(conn.send_request(req2));
+        let mut fut2 = pin!(conn.send_request(req2));
         assert!(rt.poll_until_stalled(fut2.as_mut()).is_pending());
         peer.push_bytes(&rst_wire(3, Reason::Cancel));
         assert!(matches!(
@@ -2864,7 +2875,7 @@ fn header_too_large_returns_stream_rejected_while_remote_reset_returns_failed() 
             .version(Version::HTTP_2)
             .body(Empty::new())
             .unwrap();
-        let mut fut3 = Box::pin(conn.send_request(req3));
+        let mut fut3 = pin!(conn.send_request(req3));
         assert!(rt.poll_until_stalled(fut3.as_mut()).is_pending());
         peer.push_bytes(&response_headers_wire(5, StatusCode::OK, &[], true));
         assert!(matches!(
@@ -2892,7 +2903,7 @@ fn tunnel_same_packet_end_stream_and_rst_fails_pending_shutdown_and_preserves_ab
             .version(Version::HTTP_2)
             .body(Empty::new())
             .unwrap();
-        let mut send_fut = Box::pin(conn.send_request(req));
+        let mut send_fut = pin!(conn.send_request(req));
         assert!(rt.poll_until_stalled(send_fut.as_mut()).is_pending());
         peer.push_bytes(&response_headers_wire(1, StatusCode::OK, &[], false));
         let mut tunnel = match rt.poll_until_stalled(send_fut.as_mut()) {
@@ -2954,8 +2965,8 @@ fn tunnel_same_packet_end_stream_and_rst_fails_pending_shutdown_and_preserves_ab
             true,
         ));
         ch.fail_tunnel_write(AioductError::HttpProtocol(HttpProtocolError::Http2Reset {
-            initiator: Http2Initiator::Remote,
-            reason_code: Some(Reason::Cancel.code()),
+            origin: PeerOrigin::Remote,
+            reason_code: Reason::Cancel.code(),
             message: "peer reset".to_owned(),
         }));
         assert!(
@@ -2986,7 +2997,7 @@ fn tunnel_same_packet_end_stream_and_rst_fails_pending_shutdown_and_preserves_ab
             .version(Version::HTTP_2)
             .body(Empty::new())
             .unwrap();
-        let mut tsend = Box::pin(conn2.send_request(treq));
+        let mut tsend = pin!(conn2.send_request(treq));
         assert!(rt.poll_until_stalled(tsend.as_mut()).is_pending());
         peer2.push_bytes(&response_headers_wire(1, StatusCode::OK, &[], false));
         let mut t2 = match rt.poll_until_stalled(tsend.as_mut()) {

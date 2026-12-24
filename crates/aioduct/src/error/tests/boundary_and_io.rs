@@ -437,8 +437,8 @@ async fn from_hyper_error_user_body_passes_through_upload_local_and_isolates_tra
     assert!(!reset_body.is_closed());
 
     let refused_body = send_body_error(AioductError::HttpProtocol(HttpProtocolError::Http2Reset {
-        initiator: Http2Initiator::Remote,
-        reason_code: Some(HttpProtocolError::H2_REFUSED_STREAM),
+        origin: PeerOrigin::Remote,
+        reason_code: HttpProtocolError::H2_REFUSED_STREAM,
         message: "upstream refused".to_owned(),
     }))
     .await;

@@ -507,7 +507,7 @@ fn encrypted_dns_transport_errors_classify_tls_permanent_and_http_by_kind() {
 #[test]
 fn classify_maps_http_protocol_and_proxy_errors() {
     use crate::proxy::{ProxyError, ProxyProtocol, Socks5ReplyCode};
-    use crate::{Http2Initiator, HttpProtocolError, HttpProtocolVersion};
+    use crate::{HttpProtocolError, HttpProtocolVersion, PeerOrigin};
 
     let url: http::Uri = "https://resolver.example/dns-query".parse().unwrap();
 
@@ -531,9 +531,9 @@ fn classify_maps_http_protocol_and_proxy_errors() {
         ),
         (
             AioductError::HttpProtocol(HttpProtocolError::Http2GoAway {
-                initiator: Http2Initiator::Remote,
-                reason_code: Some(0),
-                last_stream_id: Some(0),
+                origin: PeerOrigin::Remote,
+                reason_code: HttpProtocolError::H2_NO_ERROR,
+                last_stream_id: 0,
                 message: "goaway".to_owned(),
             }),
             EndpointDiscoveryErrorKind::Transient,

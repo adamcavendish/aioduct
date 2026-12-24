@@ -1418,7 +1418,7 @@ mod tests {
             Socks5AuthFailure, Socks5ReplyCode,
         };
         use crate::{
-            Http2Initiator, HttpProtocolError, HttpProtocolVersion, PeerOrigin, QuicCloseKind,
+            Http2ErrorScope, HttpProtocolError, HttpProtocolVersion, PeerOrigin, QuicCloseKind,
             QuicConnectErrorKind, QuicDriverErrorKind,
         };
 
@@ -1448,21 +1448,15 @@ mod tests {
                 message: "idle".to_owned(),
             }),
             AioductError::HttpProtocol(HttpProtocolError::Http2Reset {
-                initiator: Http2Initiator::Remote,
-                reason_code: Some(HttpProtocolError::H2_REFUSED_STREAM),
+                origin: PeerOrigin::Remote,
+                reason_code: HttpProtocolError::H2_REFUSED_STREAM,
                 message: "refused".to_owned(),
             }),
             AioductError::HttpProtocol(HttpProtocolError::Http2GoAway {
-                initiator: Http2Initiator::Remote,
-                reason_code: Some(0),
-                last_stream_id: Some(1),
+                origin: PeerOrigin::Remote,
+                reason_code: HttpProtocolError::H2_NO_ERROR,
+                last_stream_id: 1,
                 message: "goaway".to_owned(),
-            }),
-            AioductError::HttpProtocol(HttpProtocolError::Http2GoAway {
-                initiator: Http2Initiator::Library,
-                reason_code: Some(0),
-                last_stream_id: None,
-                message: "library goaway".to_owned(),
             }),
             AioductError::HttpProtocol(HttpProtocolError::Http3GoAway {
                 message: "goaway".to_owned(),
@@ -1553,18 +1547,19 @@ mod tests {
                 message: "no upgrade".to_owned(),
             }),
             AioductError::HttpProtocol(HttpProtocolError::Http2Reset {
-                initiator: Http2Initiator::User,
-                reason_code: Some(HttpProtocolError::H2_CANCEL),
-                message: "user cancel".to_owned(),
+                origin: PeerOrigin::Local,
+                reason_code: HttpProtocolError::H2_CANCEL,
+                message: "local cancel".to_owned(),
             }),
             AioductError::HttpProtocol(HttpProtocolError::Http2GoAway {
-                initiator: Http2Initiator::User,
-                reason_code: Some(0),
-                last_stream_id: None,
-                message: "user goaway".to_owned(),
+                origin: PeerOrigin::Local,
+                reason_code: HttpProtocolError::H2_NO_ERROR,
+                last_stream_id: 0,
+                message: "local goaway".to_owned(),
             }),
             AioductError::HttpProtocol(HttpProtocolError::Http2Protocol {
-                reason_code: Some(1),
+                scope: Http2ErrorScope::Connection,
+                reason_code: HttpProtocolError::H2_PROTOCOL_ERROR,
                 message: "protocol error".to_owned(),
             }),
             AioductError::HttpProtocol(HttpProtocolError::Http3StreamReset {
