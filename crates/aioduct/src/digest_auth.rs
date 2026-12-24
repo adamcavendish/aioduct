@@ -199,6 +199,21 @@ impl DigestAuth {
         self.authorize_prepared(method, uri, &challenge)
     }
 
+    #[cfg(test)]
+    fn authorize_prepared(
+        &self,
+        method: &Method,
+        uri: &Uri,
+        challenge: &PreparedDigestChallenge,
+    ) -> Option<HeaderValue> {
+        static TEST_CNONCE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let seq = TEST_CNONCE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let cnonce_bytes = crate::core::entropy::SplitMix64::new(seq ^ 0xD16E_5700_0000_0001)
+            .next_u64()
+            .to_le_bytes();
+        self.authorize_prepared_with_cnonce(method, uri, challenge, cnonce_bytes)
+    }
+
     pub(crate) fn prepare(&self, headers: &HeaderMap) -> Option<PreparedDigestChallenge> {
         let mut best: Option<PreparedDigestChallenge> = None;
 
@@ -228,11 +243,36 @@ impl DigestAuth {
         best
     }
 
-    pub(crate) fn authorize_prepared(
+    /// Authorize a prepared challenge using an explicit fallible entropy
+    /// source for RFC 7616 `cnonce` generation.
+    ///
+    /// Samples entropy outside the internal `nonce_counts` mutex and only when
+    /// `challenge.qop == DigestQop::Auth`, failing closed with
+    /// [`crate::error::AioductError::Entropy`] without mutating `nc` if the
+    /// entropy source fails.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn authorize_prepared_with_entropy(
         &self,
         method: &Method,
         uri: &Uri,
         challenge: &PreparedDigestChallenge,
+        fill_random: fn(&mut [u8]) -> Result<(), crate::error::AioductError>,
+    ) -> Result<Option<HeaderValue>, crate::error::AioductError> {
+        if challenge.qop == DigestQop::None {
+            return Ok(self.authorization_value(method, uri, challenge, "00000001", ""));
+        }
+        let cnonce_bytes = crate::entropy::fill_array_with::<8>(fill_random)?;
+        Ok(self.authorize_prepared_with_cnonce(method, uri, challenge, cnonce_bytes))
+    }
+
+    /// Pure deterministic Digest authorization using explicit 64-bit `cnonce`
+    /// bytes.
+    fn authorize_prepared_with_cnonce(
+        &self,
+        method: &Method,
+        uri: &Uri,
+        challenge: &PreparedDigestChallenge,
+        cnonce_bytes: [u8; 8],
     ) -> Option<HeaderValue> {
         if challenge.qop == DigestQop::None {
             return self.authorization_value(method, uri, challenge, "00000001", "");
@@ -265,7 +305,7 @@ impl DigestAuth {
             .unwrap_or(0)
             .checked_add(1)?;
         let nc_str = format!("{nc:08x}");
-        let cnonce = format!("{:016x}", rand_u64());
+        let cnonce = format!("{:016x}", u64::from_le_bytes(cnonce_bytes));
 
         let value = self.authorization_value(method, uri, challenge, &nc_str, &cnonce)?;
         counts.insert(challenge.nonce.clone(), nc);
@@ -816,12 +856,6 @@ fn sha256_hex(input: &str) -> String {
         let _ = write!(hex, "{byte:02x}");
     }
     hex
-}
-
-fn rand_u64() -> u64 {
-    use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher, Hasher};
-    RandomState::new().build_hasher().finish()
 }
 
 impl std::fmt::Debug for DigestAuth {

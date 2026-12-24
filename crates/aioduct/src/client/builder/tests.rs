@@ -1613,3 +1613,91 @@ fn engine_builder_wires_runtime_system_time_to_cookies_and_cache_across_send_and
     run::<FakeRuntime, SendMode>();
     run::<FakeLocalRuntime, LocalMode>();
 }
+
+#[test]
+fn request_upgrade_uses_engine_entropy_deterministically_and_fails_closed_across_send_and_local() {
+    use base64::Engine as _;
+    use http::header::SEC_WEBSOCKET_KEY;
+
+    use crate::core::entropy::SplitMix64;
+
+    fn run<R, M>()
+    where
+        R: FakeBuilderTestRuntime,
+        M: crate::mode::EngineMode<R, R::Connector, NoopObserver>,
+    {
+        R::enter(|rt| {
+            rt.set_entropy_seed(0x5EED_0001);
+            let engine = build_via_public_api(
+                HttpEngineBuilder::<R, R::Connector, NoopObserver, M>::new(R::Connector::default()),
+            )
+            .expect("build engine");
+
+            let expected_nonce = SplitMix64::new(0x5EED_0001).next_array::<16>();
+            let expected_key = base64::engine::general_purpose::STANDARD.encode(expected_nonce);
+
+            let req = engine
+                .get("http://example.com/ws")
+                .expect("valid ws uri")
+                .upgrade()
+                .build()
+                .expect("upgrade request should build with virtual entropy");
+            assert_eq!(req.headers()[SEC_WEBSOCKET_KEY], expected_key.as_str());
+            assert_eq!(rt.entropy_reads(), 1);
+
+            // Failing OS entropy fails closed into `AioductError::Entropy` with
+            // no fallback key emitted, both via `build()` and `send()`.
+            rt.fail_entropy(Some(AioductError::Entropy {
+                os_code: Some(38),
+                message: "injected ws entropy failure".to_owned(),
+            }));
+            let err = engine
+                .get("http://example.com/ws")
+                .expect("valid ws uri")
+                .upgrade()
+                .build()
+                .unwrap_err();
+            assert_eq!(
+                err,
+                AioductError::Entropy {
+                    os_code: Some(38),
+                    message: "injected ws entropy failure".to_owned(),
+                }
+            );
+            assert_eq!(rt.entropy_reads(), 2);
+
+            let send_err = rt
+                .block_on(
+                    engine
+                        .get("http://example.com/ws")
+                        .expect("valid ws uri")
+                        .upgrade()
+                        .send(),
+                )
+                .unwrap_err();
+            assert_eq!(
+                send_err.inner(),
+                Some(&AioductError::Entropy {
+                    os_code: Some(38),
+                    message: "injected ws entropy failure".to_owned(),
+                })
+            );
+            assert_eq!(rt.entropy_reads(), 3);
+
+            // An earlier deferred builder error is preserved and short-circuits
+            // OS entropy sampling inside `upgrade()`.
+            let earlier_err = engine
+                .get("http://example.com/ws")
+                .expect("valid ws uri")
+                .bearer_auth("bad\r\ntoken")
+                .upgrade()
+                .build()
+                .unwrap_err();
+            assert!(matches!(earlier_err, AioductError::InvalidHeader(_)));
+            assert_eq!(rt.entropy_reads(), 3);
+        });
+    }
+
+    run::<FakeRuntime, SendMode>();
+    run::<FakeLocalRuntime, LocalMode>();
+}

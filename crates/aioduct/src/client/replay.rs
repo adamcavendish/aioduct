@@ -8,6 +8,7 @@ use http::{HeaderMap, Method, Uri};
 use http_body::Body;
 
 use super::request_replay::ReplayableRequestHead;
+use crate::error::AioductError;
 use crate::pool::{PooledConnection, RecoveryPeers, RetryPeers};
 
 /// Whether the bytes in a request body can be reproduced for another dispatch.
@@ -202,18 +203,31 @@ impl FinalizedRequestSnapshot {
     /// Refresh credentials only for a configured replay. Transport recovery
     /// retains the exact serialized authorization because the prior attempt is
     /// known or assumed not to have consumed its nonce count.
-    pub(crate) fn refresh_digest_authorization(&mut self, digest: &crate::digest_auth::DigestAuth) {
+    ///
+    /// Fails closed with [`AioductError::Entropy`] if `fill_random` fails while
+    /// generating a fresh `cnonce`.
+    pub(crate) fn refresh_digest_authorization(
+        &mut self,
+        digest: &crate::digest_auth::DigestAuth,
+        fill_random: fn(&mut [u8]) -> Result<(), AioductError>,
+    ) -> Result<(), AioductError> {
         let Some(challenge) = self.digest_challenge.as_ref() else {
-            return;
+            return Ok(());
         };
-        let Some(value) = digest.authorize_prepared(self.method(), self.request_uri(), challenge)
+        let Some(value) = digest.authorize_prepared_with_entropy(
+            self.method(),
+            self.request_uri(),
+            challenge,
+            fill_random,
+        )?
         else {
-            return;
+            return Ok(());
         };
         self.head.headers_mut().insert(AUTHORIZATION, value.clone());
         self.cache_state
             .request_headers
             .insert(AUTHORIZATION, value);
+        Ok(())
     }
 
     pub(crate) fn to_request<B>(&self, body: B) -> http::Request<B> {

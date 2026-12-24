@@ -989,7 +989,7 @@ mod tests {
                 .unwrap();
             let (sender, mut driver) =
                 crate::h2_transport::handshake_with_clock::<
-                    crate::h2_transport::WallH2Clock,
+                    DnsTransportH2Clock<TestAsyncIoTransport>,
                     _,
                     Full<Bytes>,
                 >(h2_stream, doh_h2_local_settings(DOH_HTTP2_WINDOW_BYTES));
@@ -1167,7 +1167,7 @@ mod tests {
 
         let proto_err = smol::block_on(async {
             let (sender, mut driver) = crate::h2_transport::handshake_with_clock::<
-                crate::h2_transport::WallH2Clock,
+                DnsTransportH2Clock<TestAsyncIoTransport>,
                 _,
                 Full<Bytes>,
             >(

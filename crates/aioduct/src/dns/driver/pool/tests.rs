@@ -3224,7 +3224,7 @@ fn reused_doh_error_policy_restricts_stream_reset_and_io_kinds() {
                 }
             });
             let (sender, mut conn) = crate::h2_transport::handshake_with_clock::<
-                crate::h2_transport::WallH2Clock,
+                crate::h2_transport::RuntimeH2Clock<FakeRuntime>,
                 _,
                 http_body_util::Full<bytes::Bytes>,
             >(

@@ -312,7 +312,7 @@ pub mod message_signatures {
 pub mod multipart {
     pub use crate::multipart::fuzz_harness::{
         buffered_encoded_len, check_boundary, check_header_value, check_part_content_type,
-        check_token, escape_disposition_param, into_bytes, into_streaming_bytes,
+        check_token, escape_disposition_param, into_bytes, into_streaming_bytes, new_deterministic,
         stream_part_from_chunks, validate,
     };
 }

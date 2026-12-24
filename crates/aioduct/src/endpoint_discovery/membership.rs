@@ -634,6 +634,9 @@ pub(crate) mod fuzz_harness {
         }
 
         let mut schedule = Schedule::default();
+        let mut jitter_rng = crate::core::entropy::SplitMix64::new(
+            refresh_ms ^ min_refresh_ms.rotate_left(17) ^ 0xED15_C000_0000_0001,
+        );
         let views = [
             EndpointView::new(),
             EndpointView::new(),
@@ -735,7 +738,7 @@ pub(crate) mod fuzz_harness {
                     if *use_stale_round && stale_round != active_round {
                         assert!(res.is_none(), "finishing a stale round must return None");
                     } else if let Some(round_result) = res {
-                        schedule.finish(&round_result, fuzz_now());
+                        schedule.finish(&round_result, fuzz_now(), || jitter_rng.next_u64());
                         stale_round = active_round.take();
                     }
                 }

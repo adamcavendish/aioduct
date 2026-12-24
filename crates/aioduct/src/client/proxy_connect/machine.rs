@@ -920,12 +920,30 @@ pub(crate) mod fuzz_harness {
         }
     }
 
+    const FUZZ_ENTROPY_SEED: u64 = 0x900C_0440_0000_0001;
+
+    thread_local! {
+        static FUZZ_RNG: std::cell::Cell<crate::core::entropy::SplitMix64> =
+            const { std::cell::Cell::new(crate::core::entropy::SplitMix64::new(FUZZ_ENTROPY_SEED)) };
+    }
+
+    fn fuzz_deterministic_random(dest: &mut [u8]) -> Result<(), AioductError> {
+        FUZZ_RNG.with(|cell| {
+            let mut rng = cell.get();
+            rng.fill_bytes(dest);
+            cell.set(rng);
+        });
+        Ok(())
+    }
+
     fn empty_core() -> HttpEngineCore<()> {
+        FUZZ_RNG.with(|cell| cell.set(crate::core::entropy::SplitMix64::new(FUZZ_ENTROPY_SEED)));
         HttpEngineCore {
             pool: ConnectionPool::new_with_clock(std::time::Instant::now),
             wall_now: || {
                 std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000)
             },
+            fill_random: fuzz_deterministic_random,
             base_url: None,
             address_family: AddressFamily::default(),
             redirect_policy: RedirectPolicy::default(),

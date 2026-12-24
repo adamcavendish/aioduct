@@ -196,6 +196,13 @@ fn non_connect_errors() {
         }
         .is_connect()
     );
+    assert!(
+        !AioductError::Entropy {
+            os_code: Some(38),
+            message: "enosys".into(),
+        }
+        .is_connect()
+    );
     assert!(!AioductError::Internal { message: "bug" }.is_connect());
 }
 
@@ -243,6 +250,20 @@ fn is_closed_false_for_non_io_errors() {
             message: "misc".into(),
         }
         .is_closed()
+    );
+    assert!(
+        !AioductError::Entropy {
+            os_code: None,
+            message: "unsupported".into(),
+        }
+        .is_closed()
+    );
+    assert!(
+        !AioductError::Entropy {
+            os_code: None,
+            message: "unsupported".into(),
+        }
+        .is_timeout()
     );
     assert!(!AioductError::Internal { message: "misc" }.is_closed());
     assert!(
@@ -299,6 +320,16 @@ fn is_dns_false_for_non_io_errors() {
     );
     assert!(!AioductError::Redirect("nope".into()).is_dns());
     assert!(!AioductError::TooManyRedirects(5).is_dns());
+    let entropy = AioductError::Entropy {
+        os_code: Some(38),
+        message: "enosys".into(),
+    };
+    assert!(!entropy.is_dns());
+    let wrapped = entropy.with_url("https://example.com/".parse().unwrap());
+    assert!(!wrapped.is_dns());
+    assert!(!wrapped.is_connect());
+    assert!(!wrapped.is_closed());
+    assert!(!wrapped.is_timeout());
 }
 
 #[test]

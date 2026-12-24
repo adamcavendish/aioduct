@@ -862,11 +862,11 @@ mod observer_helpers {
 
     fn sync_h2_conn() -> (PooledConnection<BoxBodySend>, Box<dyn Any>) {
         let (sender, driver) =
-            crate::h2_transport::handshake_with_clock::<
-                crate::h2_transport::WallH2Clock,
-                _,
-                H2Body<BoxBodySend>,
-            >(NullIo, crate::h2_proto::settings::LocalSettings::default());
+            crate::h2_transport::handshake_with_clock_instance::<_, _, H2Body<BoxBodySend>>(
+                crate::h2_transport::FixedH2Clock(std::time::Instant::now()),
+                NullIo,
+                crate::h2_proto::settings::LocalSettings::default(),
+            );
         (PooledConnection::new_h2(sender), Box::new(driver))
     }
 

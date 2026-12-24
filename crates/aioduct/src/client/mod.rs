@@ -152,6 +152,7 @@ const DEFAULT_USER_AGENT: &str = concat!("aioduct/", env!("CARGO_PKG_VERSION"));
 pub(crate) struct HttpEngineCore<B> {
     pub(crate) pool: ConnectionPool<B>,
     pub(crate) wall_now: fn() -> std::time::SystemTime,
+    pub(crate) fill_random: fn(&mut [u8]) -> Result<(), AioductError>,
     pub(crate) base_url: Option<Arc<url::Url>>,
     pub(crate) address_family: crate::address_family::AddressFamily,
     pub(crate) redirect_policy: RedirectPolicy,
@@ -211,6 +212,7 @@ impl<B: 'static> Clone for HttpEngineCore<B> {
         Self {
             pool: self.pool.clone(),
             wall_now: self.wall_now,
+            fill_random: self.fill_random,
             base_url: self.base_url.clone(),
             address_family: self.address_family,
             redirect_policy: self.redirect_policy.clone(),

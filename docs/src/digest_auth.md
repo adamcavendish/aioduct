@@ -47,4 +47,4 @@ let resp = client
 - The MD5 implementation is pure Rust with no external dependency.
 - The nonce counter is atomic, so digest auth is safe to use from concurrent requests.
 - Digest auth runs after the initial request completes but before redirect handling, so it works correctly with redirect-protected resources.
-- The client nonce is generated using `RandomState` for uniqueness without requiring a CSPRNG dependency.
+- The client nonce (`cnonce`) is generated from OS cryptographic entropy (`getrandom`), failing closed with `AioductError::Entropy` without advancing `nc` if the OS entropy source fails.

@@ -142,6 +142,7 @@ fn map_aioduct_error_ref(error: &crate::AioductError) -> ErrorCode {
         crate::AioductError::ChunkDownload(_) => {
             ErrorCode::InternalError(Some("chunk_download".into()))
         }
+        crate::AioductError::Entropy { .. } => ErrorCode::InternalError(Some("os entropy".into())),
         crate::AioductError::Internal { .. } => ErrorCode::InternalError(Some("internal".into())),
         crate::AioductError::PoolLimit { .. } => ErrorCode::ConnectionLimitReached,
         crate::AioductError::Io(error) => io_error_kind_code(error.kind()),

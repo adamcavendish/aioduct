@@ -1869,11 +1869,12 @@ pub(super) mod fuzz_mock {
             read_buf,
             closed: Arc::clone(&closed),
         };
-        let (sender, conn) = crate::h2_transport::handshake_with_clock::<
-            crate::h2_transport::driver::WallH2Clock,
-            _,
-            H2Body<BoxBodySend>,
-        >(io, crate::h2_proto::settings::LocalSettings::default());
+        let (sender, conn) =
+            crate::h2_transport::handshake_with_clock_instance::<_, _, H2Body<BoxBodySend>>(
+                crate::h2_transport::FixedH2Clock(created_at),
+                io,
+                crate::h2_proto::settings::LocalSettings::default(),
+            );
         let mut driver = MockDriver {
             closed,
             conn: Some(Box::pin(conn)),

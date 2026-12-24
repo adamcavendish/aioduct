@@ -422,6 +422,13 @@ fn aioduct_error_mapping_uses_wasi_error_codes() {
         ErrorCode::InternalError(Some(ref tag)) if tag == "chunk_download"
     ));
     assert!(matches!(
+        map_aioduct_error(crate::AioductError::Entropy {
+            os_code: Some(38),
+            message: "entropy failed".into(),
+        }),
+        ErrorCode::InternalError(Some(ref tag)) if tag == "os entropy"
+    ));
+    assert!(matches!(
         map_aioduct_error(crate::AioductError::Internal {
             message: "invariant",
         }),

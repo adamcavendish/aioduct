@@ -734,7 +734,8 @@ fn zero_ttl_and_backoff_do_not_move_the_stale_cutoff() {
     );
     let id = table.begin(Ipv4, None);
     table.observe(id, start, Err(AioductError::Timeout));
-    schedule.finish(&table.finish(id).unwrap(), start);
+    let mut jitter = crate::core::entropy::SplitMix64::new(1);
+    schedule.finish(&table.finish(id).unwrap(), start, || jitter.next_u64());
     assert_eq!(table.eligible(start, &config).count(), 0);
     assert_eq!(table.eligible(start, &Default::default()).count(), 1);
     assert_eq!(table.members()[0].generation, 1);
@@ -757,7 +758,8 @@ fn schedules_and_expires_sources_independently_including_mapped_addresses() {
         Ok(answer(&scope(Both), Ipv6, Addresses(vec![mapped, v6(1)]))),
     );
     let mut schedule = Schedule::default();
-    schedule.finish(&table.finish(id).unwrap(), now);
+    let mut jitter = crate::core::entropy::SplitMix64::new(2);
+    schedule.finish(&table.finish(id).unwrap(), now, || jitter.next_u64());
     assert_eq!(
         schedule.next(&table, &config, due),
         NextRefresh::Start(Ipv4)
@@ -783,11 +785,12 @@ fn scoped_negative_conflicts_retry_together_with_bounded_backoff() {
     let mut table = dual(now);
     let config = Default::default();
     let mut schedule = Schedule::default();
+    let mut jitter = crate::core::entropy::SplitMix64::new(3);
     let mut start = now;
     for round in 0..10 {
         let id = table.begin(Ipv4, None);
         table.observe(id, start, Ok(answer(&scope(Both), Ipv4, NxDomain)));
-        schedule.finish(&table.finish(id).unwrap(), start);
+        schedule.finish(&table.finish(id).unwrap(), start, || jitter.next_u64());
         let NextRefresh::Sleep(delay) = schedule.next(&table, &config, start) else {
             panic!("expected retry delay")
         };
@@ -801,10 +804,52 @@ fn scoped_negative_conflicts_retry_together_with_bounded_backoff() {
     }
     let id = table.begin(Both, None);
     table.observe(id, start, Ok(answer(&scope(Both), Both, NoData)));
-    schedule.finish(&table.finish(id).unwrap(), start);
+    schedule.finish(&table.finish(id).unwrap(), start, || jitter.next_u64());
     assert!(table.confirmed_empty());
     assert_eq!(
         schedule.next(&table, &config, start),
         NextRefresh::Sleep(Duration::from_secs(5))
+    );
+}
+
+#[test]
+fn retry_backoff_uses_explicit_jitter_deterministically() {
+    let now = Instant::now();
+    let config = Default::default();
+
+    // Jitter == 0 pins delay at exact half-ceiling (1000 ms on first failure).
+    let mut table_min = dual(now);
+    let mut schedule_min = Schedule::default();
+    let id = table_min.begin(Ipv4, None);
+    table_min.observe(id, now, Err(AioductError::Timeout));
+    schedule_min.finish(&table_min.finish(id).unwrap(), now, || 0);
+    assert_eq!(
+        schedule_min.next(&table_min, &config, now),
+        NextRefresh::Sleep(Duration::from_millis(1000))
+    );
+
+    // Jitter == half_ceiling - 1 pins delay at ceiling - 1 ms (1999 ms).
+    let mut table_max = dual(now);
+    let mut schedule_max = Schedule::default();
+    let id = table_max.begin(Ipv4, None);
+    table_max.observe(id, now, Err(AioductError::Timeout));
+    schedule_max.finish(&table_max.finish(id).unwrap(), now, || 999);
+    assert_eq!(
+        schedule_max.next(&table_max, &config, now),
+        NextRefresh::Sleep(Duration::from_millis(1999))
+    );
+
+    // Dual-family conflict uses the larger of the two per-family jitter draws.
+    let mut table_both = dual(now);
+    let mut schedule_both = Schedule::default();
+    let id = table_both.begin(Ipv4, None);
+    table_both.observe(id, now, Ok(answer(&scope(Both), Ipv4, NxDomain)));
+    let mut draws = [100u64, 750u64].into_iter();
+    schedule_both.finish(&table_both.finish(id).unwrap(), now, || {
+        draws.next().unwrap()
+    });
+    assert_eq!(
+        schedule_both.next(&table_both, &config, now),
+        NextRefresh::Sleep(Duration::from_millis(1750))
     );
 }

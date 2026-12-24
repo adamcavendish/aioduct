@@ -36,10 +36,10 @@ use crate::http2::Http2Config;
 use crate::runtime::RuntimeCompletion;
 
 pub(crate) use body::H2RecvBody;
-#[cfg(any(feature = "doh", all(feature = "dns", feature = "__fuzz")))]
-pub(crate) use driver::FnNowH2Clock;
 #[cfg(any(test, feature = "__fuzz"))]
-pub(crate) use driver::WallH2Clock;
+pub(crate) use driver::FixedH2Clock;
+#[cfg(any(test, feature = "__fuzz", feature = "doh"))]
+pub(crate) use driver::FnNowH2Clock;
 pub(crate) use driver::{H2Clock, H2Driver, RuntimeH2Clock};
 pub(crate) use error::IntoH2BodyError;
 pub(crate) use state::{H2Control, H2OpenedResponse, MetricsAttachOutcome};

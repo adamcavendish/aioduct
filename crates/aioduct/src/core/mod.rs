@@ -5,4 +5,5 @@
 
 #![forbid(unsafe_code)]
 
+pub(crate) mod entropy;
 pub(crate) mod time;

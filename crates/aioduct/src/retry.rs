@@ -1628,6 +1628,10 @@ mod tests {
                 message: "bad utf-8".to_owned(),
             },
             AioductError::ChunkDownload(crate::ChunkDownloadError::UnexpectedMultipartByteRanges),
+            AioductError::Entropy {
+                os_code: Some(38),
+                message: "entropy failed".to_owned(),
+            },
             AioductError::Internal {
                 message: "invariant",
             },

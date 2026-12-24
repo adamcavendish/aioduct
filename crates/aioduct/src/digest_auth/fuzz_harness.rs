@@ -133,8 +133,11 @@ pub fn check_structured_digest_auth(input: StructuredDigestInput) -> Result<(), 
         if auth.can_authorize_prepared(&method, &uri, &prepared) {
             return Err("CTL username or path must fail can_authorize_prepared".to_owned());
         }
-        if auth.authorize_prepared(&method, &uri, &prepared).is_some() {
-            return Err("CTL username or path must fail authorize_prepared".to_owned());
+        if auth
+            .authorize_prepared_with_cnonce(&method, &uri, &prepared, [0x11; 8])
+            .is_some()
+        {
+            return Err("CTL username or path must fail authorize_prepared_with_cnonce".to_owned());
         }
         return Ok(());
     }
@@ -223,12 +226,13 @@ fn exercise_www_authenticate_headers(headers: &HeaderMap) -> Result<(), String> 
     let ctl_auth = DigestAuth::new("alice\r\nX-Injected: 1".to_owned(), "secret".to_owned());
     if ctl_auth.can_authorize_prepared(&Method::GET, &uri, &prepared)
         || ctl_auth
-            .authorize_prepared(&Method::GET, &uri, &prepared)
+            .authorize_prepared_with_cnonce(&Method::GET, &uri, &prepared, [0x22; 8])
             .is_some()
     {
         return Err("CTL username was not rejected".to_owned());
     }
 
+    let mut fuzz_rng = crate::core::entropy::SplitMix64::new(0xD16E_57F0_2200_0001);
     for (username, password) in [
         ("alice\"\\user", "p:a:s:s"),
         ("Jäsøn Doe", "Secret, or not?"),
@@ -241,11 +245,11 @@ fn exercise_www_authenticate_headers(headers: &HeaderMap) -> Result<(), String> 
         }
 
         let first = auth
-            .authorize_prepared(&Method::GET, &uri, &prepared)
-            .ok_or_else(|| "first authorize_prepared returned None".to_owned())?;
+            .authorize_prepared_with_cnonce(&Method::GET, &uri, &prepared, fuzz_rng.next_array())
+            .ok_or_else(|| "first authorize_prepared_with_cnonce returned None".to_owned())?;
         let second = auth
-            .authorize_prepared(&Method::GET, &uri, &prepared)
-            .ok_or_else(|| "second authorize_prepared returned None".to_owned())?;
+            .authorize_prepared_with_cnonce(&Method::GET, &uri, &prepared, fuzz_rng.next_array())
+            .ok_or_else(|| "second authorize_prepared_with_cnonce returned None".to_owned())?;
 
         let expected_nc1 = (prepared.qop == DigestQop::Auth).then_some("00000001");
         let expected_nc2 = (prepared.qop == DigestQop::Auth).then_some("00000002");

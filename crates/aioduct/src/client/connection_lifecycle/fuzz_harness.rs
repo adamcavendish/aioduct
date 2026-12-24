@@ -603,10 +603,28 @@ impl Body for GatedUploadBody {
     }
 }
 
+const FUZZ_ENTROPY_SEED: u64 = 0xC044_11FE_0000_0001;
+
+thread_local! {
+    static FUZZ_RNG: std::cell::Cell<crate::core::entropy::SplitMix64> =
+        const { std::cell::Cell::new(crate::core::entropy::SplitMix64::new(FUZZ_ENTROPY_SEED)) };
+}
+
+fn fuzz_deterministic_random(dest: &mut [u8]) -> Result<(), AioductError> {
+    FUZZ_RNG.with(|cell| {
+        let mut rng = cell.get();
+        rng.fill_bytes(dest);
+        cell.set(rng);
+    });
+    Ok(())
+}
+
 fn empty_core<B: 'static>(no_reuse: bool) -> HttpEngineCore<B> {
+    FUZZ_RNG.with(|cell| cell.set(crate::core::entropy::SplitMix64::new(FUZZ_ENTROPY_SEED)));
     HttpEngineCore {
         pool: ConnectionPool::new_with_clock(fuzz_now).without_reaper(),
         wall_now: FuzzSendRuntime::system_time,
+        fill_random: fuzz_deterministic_random,
         base_url: None,
         address_family: AddressFamily::default(),
         redirect_policy: RedirectPolicy::default(),
@@ -787,11 +805,12 @@ fn make_h2_conn(created_at: Instant, with_task_group: bool) -> Option<H2ConnFixt
         0x00, 0x00, 0x00, 0x04, 0x01, 0x00, 0x00, 0x00, 0x00, // SETTINGS ACK
     ];
     let io = MockIo::new(&H2_INIT);
-    let (sender, conn) = crate::h2_transport::handshake_with_clock::<
-        crate::h2_transport::WallH2Clock,
+    let (sender, conn) = crate::h2_transport::handshake_with_clock_instance::<
+        _,
         _,
         crate::pool::H2Body<BoxBodySend>,
     >(
+        crate::h2_transport::FnNowH2Clock::new(fuzz_now),
         io.clone(),
         crate::h2_proto::settings::LocalSettings::default(),
     );

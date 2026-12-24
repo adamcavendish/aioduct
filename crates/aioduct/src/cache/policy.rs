@@ -26,6 +26,7 @@ pub(crate) fn allows_stale_on_error(error: &AioductError) -> bool {
         | AioductError::BodyEncode { .. }
         | AioductError::BodyStream { .. }
         | AioductError::ChunkDownload(_)
+        | AioductError::Entropy { .. }
         | AioductError::Internal { .. } => false,
         #[cfg(all(feature = "wasmtime", not(target_arch = "wasm32")))]
         AioductError::WasiHost(_) => false,
