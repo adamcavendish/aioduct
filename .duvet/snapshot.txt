@@ -2616,7 +2616,7 @@ SPECIFICATION: references/rfc/rfc9113.txt
     TEXT[!MUST,implementation,test]:    connection error (Section 5.4.1) of type PROTOCOL_ERROR.
 
   SECTION: [Frame Format](#section-4.1)
-    TEXT[!MUST,implementation,test]: d:  A reserved 1-bit field.  The semantics of this bit are
+    TEXT[!MUST,implementation,test]:    Reserved:  A reserved 1-bit field.  The semantics of this bit are
     TEXT[!MUST,implementation,test]:       undefined, and the bit MUST remain unset (0x00) when sending and
     TEXT[!MUST,implementation,test]:       MUST be ignored when receiving.
 

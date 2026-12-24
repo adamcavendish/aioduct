@@ -81,9 +81,9 @@ impl FrameHeader {
         let frame_type = raw[3];
         let flags = raw[4];
         //= references/rfc/rfc9113.txt#section-4.1
-        //# R: A reserved 1-bit field.  The semantics of this bit are undefined,
-        //#    and the bit MUST remain unset (0x00) when sending and MUST be
-        //#    ignored when receiving.
+        //# Reserved:  A reserved 1-bit field.  The semantics of this bit are
+        //#    undefined, and the bit MUST remain unset (0x00) when sending and
+        //#    MUST be ignored when receiving.
         let stream_id = u32::from_be_bytes([raw[5], raw[6], raw[7], raw[8]]) & MAX_STREAM_ID;
         Self {
             length,

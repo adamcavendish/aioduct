@@ -1,25 +1,31 @@
 //! RFC 9113 §8 and RFC 8441 §4 HTTP/2 header block encoding and strict decoding.
 
-use http::header::{CONTENT_LENGTH, HeaderName, HeaderValue, TE};
+use std::borrow::Cow;
+use std::net::IpAddr;
+
+use http::header::{
+    AUTHORIZATION, CONNECTION, CONTENT_LENGTH, COOKIE, HOST, HeaderName, HeaderValue,
+    PROXY_AUTHORIZATION, TE,
+};
+use http::uri::{Authority, PathAndQuery};
 use http::{HeaderMap, Method, Request, Response, StatusCode, Version};
 
 use crate::error::AioductError;
 use crate::h2_h3_field_policy::{
     FieldDirection, FieldProtocol, H2H3FieldPolicy, has_only_te_trailers,
-    is_valid_h2_h3_field_name, is_valid_h2_h3_field_value,
+    is_connection_specific_field, is_valid_h2_h3_field_name, is_valid_h2_h3_field_value,
 };
+use crate::http_field::is_token;
 use crate::http2::Protocol;
 
 use super::hpack::{DecodedField, Decoder, Encoder, HpackRejection, Indexing};
 
-const CONNECTION_SPECIFIC_HEADERS: &[&str] = &[
-    "connection",
-    "keep-alive",
-    "proxy-connection",
-    "transfer-encoding",
-    "upgrade",
-    "http2-settings",
-];
+/// Per-field HPACK / RFC 9113 §6.5.2 header list accounting overhead (octets).
+const HEADER_FIELD_OVERHEAD: usize = 32;
+
+/// RFC 7541 §7.1.3 threshold at or below which `Cookie` header values are
+/// encoded as never-indexed to avoid length side-channel leakage.
+const SENSITIVE_SHORT_COOKIE_MAX_LEN: usize = 20;
 
 /// Metadata extracted from a validated incoming response `HEADERS` block.
 #[derive(Clone, Debug)]
@@ -45,6 +51,7 @@ pub(crate) fn encode_request_headers(
     encoder: &mut Encoder,
     request: &Request<()>,
     exact_body_len: Option<u64>,
+    peer_max_header_list_size: Option<u32>,
     out: &mut Vec<u8>,
 ) -> Result<(), AioductError> {
     let method = request.method();
@@ -62,16 +69,16 @@ pub(crate) fn encode_request_headers(
         ExtendedConnect {
             protocol: &'a str,
             scheme: &'a str,
-            authority: &'a str,
-            path: &'a str,
+            authority: ValidatedAuthority<'a>,
+            path: Cow<'a, str>,
         },
         Connect {
-            authority: &'a str,
+            authority: ValidatedAuthority<'a>,
         },
         Standard {
             scheme: &'a str,
-            authority: Option<&'a str>,
-            path: &'a str,
+            authority: Option<ValidatedAuthority<'a>>,
+            path: Cow<'a, str>,
         },
     }
 
@@ -81,24 +88,35 @@ pub(crate) fn encode_request_headers(
                 "HTTP/2 CONNECT request requires :authority".to_owned(),
             ));
         };
+        let validated = ValidatedAuthority::validate(authority, UserinfoPolicy::Forbid)?;
         if let Some(proto) = protocol {
+            if !is_token(proto.as_str()) {
+                return Err(AioductError::InvalidHeader(
+                    "HTTP/2 extended CONNECT :protocol must be a non-empty HTTP token".to_owned(),
+                ));
+            }
             let Some(scheme) = uri.scheme() else {
                 return Err(AioductError::InvalidUrl(
                     "HTTP/2 extended CONNECT request requires :scheme".to_owned(),
                 ));
             };
-            let path = uri
-                .path_and_query()
-                .map_or("/", http::uri::PathAndQuery::as_str);
+            let path = normalize_outgoing_path(uri.path_and_query(), AsteriskPath::Forbid)?;
             PseudoHeaders::ExtendedConnect {
                 protocol: proto.as_str(),
                 scheme: scheme.as_str(),
-                authority: authority.as_str(),
+                authority: validated,
                 path,
             }
         } else {
+            // RFC 9110 §9.3.6 & RFC 9113 §8.5: plain CONNECT authority-form
+            // MUST include a valid explicit non-empty port.
+            if validated.port.is_none() {
+                return Err(AioductError::InvalidUrl(
+                    "HTTP/2 CONNECT :authority requires an explicit port".to_owned(),
+                ));
+            }
             PseudoHeaders::Connect {
-                authority: authority.as_str(),
+                authority: validated,
             }
         }
     } else {
@@ -112,17 +130,122 @@ pub(crate) fn encode_request_headers(
                 "HTTP/2 request requires :scheme".to_owned(),
             ));
         };
-        let path = match uri.path_and_query() {
-            Some(pq) if !pq.as_str().is_empty() => pq.as_str(),
-            _ if method == Method::OPTIONS => "*",
-            _ => "/",
+        let authority = if let Some(authority) = uri.authority() {
+            let userinfo =
+                if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
+                    UserinfoPolicy::Forbid
+                } else {
+                    UserinfoPolicy::Allow
+                };
+            Some(ValidatedAuthority::validate(authority, userinfo)?)
+        } else {
+            None
         };
+        let asterisk = if method == Method::OPTIONS {
+            AsteriskPath::Allow
+        } else {
+            AsteriskPath::Forbid
+        };
+        let path = normalize_outgoing_path(uri.path_and_query(), asterisk)?;
         PseudoHeaders::Standard {
             scheme,
-            authority: uri.authority().map(http::uri::Authority::as_str),
+            authority,
             path,
         }
     };
+
+    // Validate Host vs :authority consistency (RFC 9113 §8.3.1) and compute
+    // RFC 9113 §6.5.2 header list size before touching HPACK encoder state.
+    let mut header_list_size: usize = header_field_size(b":method".len(), method.as_str().len());
+    match &pseudo {
+        PseudoHeaders::ExtendedConnect {
+            protocol,
+            scheme,
+            authority,
+            path,
+        } => {
+            validate_outgoing_host(request.headers(), Some(*authority), Some(*scheme))?;
+            header_list_size = header_list_size
+                .saturating_add(header_field_size(b":protocol".len(), protocol.len()))
+                .saturating_add(header_field_size(b":scheme".len(), scheme.len()))
+                .saturating_add(header_field_size(
+                    b":authority".len(),
+                    authority.as_str().len(),
+                ))
+                .saturating_add(header_field_size(b":path".len(), path.len()));
+        }
+        PseudoHeaders::Connect { authority } => {
+            validate_outgoing_host(request.headers(), Some(*authority), None)?;
+            header_list_size = header_list_size.saturating_add(header_field_size(
+                b":authority".len(),
+                authority.as_str().len(),
+            ));
+        }
+        PseudoHeaders::Standard {
+            scheme,
+            authority,
+            path,
+        } => {
+            validate_outgoing_host(request.headers(), *authority, Some(*scheme))?;
+            if let Some(authority) = authority {
+                header_list_size = header_list_size.saturating_add(header_field_size(
+                    b":authority".len(),
+                    authority.as_str().len(),
+                ));
+            }
+            header_list_size = header_list_size
+                .saturating_add(header_field_size(b":scheme".len(), scheme.len()))
+                .saturating_add(header_field_size(b":path".len(), path.len()));
+        }
+    }
+
+    // Collect `Connection`-nominated headers before checking whether an
+    // explicit `Content-Length` header will actually survive onto the wire.
+    let mut nominated_connection_headers: Vec<&str> = Vec::new();
+    for value in request.headers().get_all(CONNECTION) {
+        if let Ok(s) = value.to_str() {
+            for token in s.split(',') {
+                let trimmed = token.trim();
+                if !trimmed.is_empty() {
+                    nominated_connection_headers.push(trimmed);
+                }
+            }
+        }
+    }
+    // RFC 9110 §5.3 & RFC 9113 §8.2.2: evaluate all `TE` field lines together;
+    // preserve `te: trailers` even when HTTP/1.1 `Connection: TE` nominated `te`.
+    let mut te_iter = request.headers().get_all(TE).iter().peekable();
+    let emit_te_trailers = te_iter.peek().is_some() && has_only_te_trailers(te_iter);
+
+    let has_emitted_content_length = request.headers().contains_key(CONTENT_LENGTH)
+        && !nominated_connection_headers
+            .iter()
+            .any(|nominated| nominated.eq_ignore_ascii_case("content-length"));
+    let mut cl_buf = [0u8; 20];
+    let synthesized_content_length = if !is_connect
+        && !has_emitted_content_length
+        && let Some(len) = exact_body_len
+        && (len != 0 || method_has_payload_semantics(method))
+    {
+        let rendered = format_u64(len, &mut cl_buf);
+        header_list_size = header_list_size
+            .saturating_add(header_field_size(b"content-length".len(), rendered.len()));
+        Some(rendered)
+    } else {
+        None
+    };
+
+    // Pre-validate every emitted regular header and check peer
+    // SETTINGS_MAX_HEADER_LIST_SIZE before calling `encoder.begin_block(out)`.
+    for (name, value) in request.headers() {
+        if !should_emit_request_header(name, emit_te_trailers, &nominated_connection_headers) {
+            continue;
+        }
+        validate_outgoing_regular_field(name, value)?;
+        header_list_size =
+            header_list_size.saturating_add(header_field_size(name.as_str().len(), value.len()));
+    }
+    check_peer_header_list_size(header_list_size, peer_max_header_list_size, "headers")?;
 
     encoder.begin_block(out);
 
@@ -134,7 +257,7 @@ pub(crate) fn encode_request_headers(
         out,
     );
 
-    match pseudo {
+    match &pseudo {
         PseudoHeaders::ExtendedConnect {
             protocol,
             scheme,
@@ -150,7 +273,7 @@ pub(crate) fn encode_request_headers(
             encoder.encode_field(b":scheme", scheme.as_bytes(), Indexing::Incremental, out);
             encoder.encode_field(
                 b":authority",
-                authority.as_bytes(),
+                authority.as_str().as_bytes(),
                 Indexing::Incremental,
                 out,
             );
@@ -167,7 +290,7 @@ pub(crate) fn encode_request_headers(
             //#    of CONNECT requests; see Section 3.2.3 of [HTTP/1.1]).
             encoder.encode_field(
                 b":authority",
-                authority.as_bytes(),
+                authority.as_str().as_bytes(),
                 Indexing::Incremental,
                 out,
             );
@@ -181,7 +304,7 @@ pub(crate) fn encode_request_headers(
             if let Some(authority) = authority {
                 encoder.encode_field(
                     b":authority",
-                    authority.as_bytes(),
+                    authority.as_str().as_bytes(),
                     Indexing::Incremental,
                     out,
                 );
@@ -191,73 +314,65 @@ pub(crate) fn encode_request_headers(
     }
 
     // 2. Synthesize Content-Length if missing and body has an exact size hint
-    //    (excluding CONNECT and zero-length payloadless methods like GET/HEAD).
-    let has_content_length = request.headers().contains_key(CONTENT_LENGTH);
-    if !is_connect
-        && !has_content_length
-        && let Some(len) = exact_body_len
-        && (len != 0 || method_has_payload_semantics(method))
-    {
-        let mut buf = [0u8; 20];
-        let rendered = format_u64(len, &mut buf);
+    //    (excluding CONNECT and zero-length payloadless methods like GET/HEAD/OPTIONS).
+    if let Some(rendered) = synthesized_content_length {
         encoder.encode_field(b"content-length", rendered, Indexing::Without, out);
     }
 
     // 3. Regular request headers: strip hop-by-hop connection headers (and any
     //    headers nominated in `Connection`), keep `te: trailers`, and preserve
     //    explicit validated `Host` headers (e.g. forwarded/signed requests).
-    let mut nominated_connection_headers: Vec<&str> = Vec::new();
-    for value in request.headers().get_all(http::header::CONNECTION) {
-        if let Ok(s) = value.to_str() {
-            for token in s.split(',') {
-                let trimmed = token.trim();
-                if !trimmed.is_empty() {
-                    nominated_connection_headers.push(trimmed);
-                }
-            }
-        }
-    }
     for (name, value) in request.headers() {
-        let name_str = name.as_str();
-        if is_connection_specific(name_str)
-            || nominated_connection_headers
-                .iter()
-                .any(|nominated| name_str.eq_ignore_ascii_case(nominated))
-        {
+        if !should_emit_request_header(name, emit_te_trailers, &nominated_connection_headers) {
             continue;
         }
-        if name == TE && !has_only_te_trailers(std::iter::once(value)) {
-            continue;
-        }
-        let indexing = if value.is_sensitive() {
-            Indexing::NeverIndexed
-        } else {
-            Indexing::Incremental
-        };
-        encoder.encode_field(name_str.as_bytes(), value.as_bytes(), indexing, out);
+        let indexing = request_field_indexing(name, value);
+        encoder.encode_field(name.as_str().as_bytes(), value.as_bytes(), indexing, out);
     }
 
     Ok(())
 }
 
-/// Encode outgoing HTTP/2 request trailers into `out` after validating them
-/// against [`H2H3FieldPolicy`].
-pub(crate) fn encode_request_trailers(
-    encoder: &mut Encoder,
+/// Validate outgoing HTTP/2 request trailers against [`H2H3FieldPolicy`] and
+/// the peer's advertised `SETTINGS_MAX_HEADER_LIST_SIZE`.
+pub(crate) fn validate_request_trailers(
     trailers: &HeaderMap,
-    out: &mut Vec<u8>,
+    peer_max_header_list_size: Option<u32>,
 ) -> Result<(), AioductError> {
     H2H3FieldPolicy::new(FieldProtocol::Http2, FieldDirection::Request)
         .validate_trailers(None, trailers)?;
+    let mut total_size: usize = 0;
+    for (name, value) in trailers {
+        total_size = total_size.saturating_add(header_field_size(name.as_str().len(), value.len()));
+    }
+    check_peer_header_list_size(total_size, peer_max_header_list_size, "trailers")
+}
+
+/// Encode pre-validated HTTP/2 request trailers into `out` without
+/// re-validating policy rules.
+pub(crate) fn encode_validated_request_trailers(
+    encoder: &mut Encoder,
+    trailers: &HeaderMap,
+    out: &mut Vec<u8>,
+) {
     encoder.begin_block(out);
     for (name, value) in trailers {
-        let indexing = if value.is_sensitive() {
-            Indexing::NeverIndexed
-        } else {
-            Indexing::Incremental
-        };
+        let indexing = request_field_indexing(name, value);
         encoder.encode_field(name.as_str().as_bytes(), value.as_bytes(), indexing, out);
     }
+}
+
+/// Encode outgoing HTTP/2 request trailers into `out` after validating them
+/// against [`H2H3FieldPolicy`] and `peer_max_header_list_size`.
+#[cfg(any(test, feature = "__fuzz"))]
+pub(crate) fn encode_request_trailers(
+    encoder: &mut Encoder,
+    trailers: &HeaderMap,
+    peer_max_header_list_size: Option<u32>,
+    out: &mut Vec<u8>,
+) -> Result<(), AioductError> {
+    validate_request_trailers(trailers, peer_max_header_list_size)?;
+    encode_validated_request_trailers(encoder, trailers, out);
     Ok(())
 }
 
@@ -453,7 +568,7 @@ fn validate_incoming_field(
         ));
     }
     if let Ok(name_str) = std::str::from_utf8(name)
-        && (is_connection_specific(name_str) || name_str == "te")
+        && (is_connection_specific_field(name_str) || name_str == "te")
     {
         return Err(HeaderBlockRejection::Malformed(if is_trailer {
             if name_str == "te" {
@@ -510,17 +625,290 @@ fn validate_connect_content_length(headers: &HeaderMap) -> Result<(), AioductErr
     Ok(())
 }
 
-fn is_connection_specific(name: &str) -> bool {
-    CONNECTION_SPECIFIC_HEADERS
-        .iter()
-        .any(|forbidden| name.eq_ignore_ascii_case(forbidden))
+#[inline]
+fn header_field_size(name_len: usize, value_len: usize) -> usize {
+    name_len
+        .saturating_add(value_len)
+        .saturating_add(HEADER_FIELD_OVERHEAD)
+}
+
+fn check_peer_header_list_size(
+    total_size: usize,
+    peer_max_header_list_size: Option<u32>,
+    section: &str,
+) -> Result<(), AioductError> {
+    if let Some(limit) = peer_max_header_list_size
+        && total_size > (limit as usize)
+    {
+        return Err(AioductError::InvalidHeader(format!(
+            "HTTP/2 request {section} size ({total_size} octets) exceeds peer SETTINGS_MAX_HEADER_LIST_SIZE ({limit} octets)"
+        )));
+    }
+    Ok(())
+}
+
+fn request_field_indexing(name: &HeaderName, value: &HeaderValue) -> Indexing {
+    if value.is_sensitive()
+        || name == AUTHORIZATION
+        || name == PROXY_AUTHORIZATION
+        || (name == COOKIE && value.len() <= SENSITIVE_SHORT_COOKIE_MAX_LEN)
+    {
+        Indexing::NeverIndexed
+    } else {
+        Indexing::Incremental
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum AsteriskPath {
+    Forbid,
+    Allow,
+}
+
+fn should_emit_request_header(
+    name: &HeaderName,
+    emit_te_trailers: bool,
+    nominated_connection_headers: &[&str],
+) -> bool {
+    if name == TE {
+        return emit_te_trailers;
+    }
+    let name_str = name.as_str();
+    !(is_connection_specific_field(name_str)
+        || nominated_connection_headers
+            .iter()
+            .any(|nominated| name_str.eq_ignore_ascii_case(nominated)))
+}
+
+fn validate_outgoing_regular_field(
+    name: &HeaderName,
+    value: &HeaderValue,
+) -> Result<(), AioductError> {
+    // `http::HeaderName` and `http::HeaderValue` already guarantee lowercase
+    // token names and exclude NUL/CR/LF bytes; RFC 9113 §8.2.1 additionally
+    // forbids leading or trailing ASCII SP / HTAB in field values.
+    debug_assert!(is_valid_h2_h3_field_name(name.as_str().as_bytes()));
+    let bytes = value.as_bytes();
+    debug_assert!(is_valid_h2_h3_field_value(bytes));
+    if matches!(bytes.first(), Some(b' ' | b'\t')) || matches!(bytes.last(), Some(b' ' | b'\t')) {
+        return Err(AioductError::InvalidHeader(format!(
+            "HTTP/2 request header `{name}` has leading or trailing whitespace"
+        )));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum UserinfoPolicy {
+    Forbid,
+    Allow,
+}
+
+#[derive(Clone, Copy)]
+struct ValidatedAuthority<'a> {
+    authority: &'a Authority,
+    port: Option<u16>,
+}
+
+impl<'a> ValidatedAuthority<'a> {
+    fn validate(authority: &'a Authority, userinfo: UserinfoPolicy) -> Result<Self, AioductError> {
+        if userinfo == UserinfoPolicy::Forbid && authority.as_str().contains('@') {
+            return Err(AioductError::InvalidUrl(
+                "HTTP/2 :authority must not contain userinfo".to_owned(),
+            ));
+        }
+        let port = parse_authority_port(authority)
+            .map_err(|msg| AioductError::InvalidUrl(format!("invalid HTTP/2 :authority: {msg}")))?;
+        Ok(Self { authority, port })
+    }
+
+    fn as_str(self) -> &'a str {
+        self.authority.as_str()
+    }
+}
+
+fn normalize_outgoing_path<'a>(
+    path_and_query: Option<&'a PathAndQuery>,
+    asterisk: AsteriskPath,
+) -> Result<Cow<'a, str>, AioductError> {
+    let default_path = if asterisk == AsteriskPath::Allow {
+        "*"
+    } else {
+        "/"
+    };
+    let Some(pq) = path_and_query.map(PathAndQuery::as_str) else {
+        return Ok(Cow::Borrowed(default_path));
+    };
+    if pq.is_empty() {
+        return Ok(Cow::Borrowed(default_path));
+    }
+    if pq == "*" {
+        return if asterisk == AsteriskPath::Allow {
+            Ok(Cow::Borrowed("*"))
+        } else {
+            Err(AioductError::InvalidUrl(
+                "HTTP/2 asterisk `:path` is permitted only for OPTIONS requests".to_owned(),
+            ))
+        };
+    }
+    if pq.starts_with('/') {
+        return Ok(Cow::Borrowed(pq));
+    }
+    if pq.starts_with('?') {
+        return Ok(Cow::Owned(format!("/{pq}")));
+    }
+    Err(AioductError::InvalidUrl(
+        "HTTP/2 `:path` must start with `/`".to_owned(),
+    ))
+}
+
+fn validate_outgoing_host(
+    headers: &HeaderMap,
+    authority: Option<ValidatedAuthority<'_>>,
+    scheme: Option<&str>,
+) -> Result<(), AioductError> {
+    let mut hosts = headers.get_all(HOST).iter();
+    let Some(host_val) = hosts.next() else {
+        return Ok(());
+    };
+    if hosts.next().is_some() {
+        return Err(AioductError::InvalidHeader(
+            "HTTP/2 request must not contain multiple Host headers".to_owned(),
+        ));
+    }
+    let host_str = host_val.to_str().map_err(|_| {
+        AioductError::InvalidHeader("HTTP/2 request Host header is not valid ASCII".to_owned())
+    })?;
+    if host_str.is_empty() {
+        return if authority.is_none() {
+            Ok(())
+        } else {
+            Err(AioductError::InvalidHeader(
+                "HTTP/2 authority and Host field disagree".to_owned(),
+            ))
+        };
+    }
+    let host_auth: Authority = host_str.parse().map_err(|_| {
+        AioductError::InvalidHeader(
+            "HTTP/2 request Host header is not a valid authority".to_owned(),
+        )
+    })?;
+    if host_auth.as_str().contains('@') {
+        return Err(AioductError::InvalidHeader(
+            "HTTP/2 request Host header must not contain userinfo".to_owned(),
+        ));
+    }
+    let host_port = parse_authority_port(&host_auth)
+        .map_err(|msg| AioductError::InvalidHeader(format!("invalid HTTP/2 Host header: {msg}")))?;
+    let validated_host = ValidatedAuthority {
+        authority: &host_auth,
+        port: host_port,
+    };
+    if let Some(authority) = authority
+        && !authorities_match(authority, validated_host, scheme)
+    {
+        return Err(AioductError::InvalidHeader(
+            "HTTP/2 authority and Host field disagree".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn parse_authority_port(authority: &Authority) -> Result<Option<u16>, &'static str> {
+    // Non-http/https URIs may legally carry a `userinfo@` subcomponent; strip
+    // it before validating host and port syntax (`http`/`https`, `CONNECT`,
+    // and `Host` reject `@` explicitly before calling this helper).
+    let raw = authority.as_str();
+    let endpoint = raw.rsplit_once('@').map_or(raw, |(_, host_port)| host_port);
+    let raw_port = if let Some(bracketed) = endpoint.strip_prefix('[') {
+        let Some(closing) = bracketed.find(']') else {
+            return Err("unclosed IPv6 literal");
+        };
+        if closing == 0 {
+            return Err("empty IPv6 literal");
+        }
+        match &bracketed[closing + 1..] {
+            "" => None,
+            suffix if suffix.starts_with(':') => Some(&suffix[1..]),
+            _ => return Err("unexpected trailing characters after IPv6 literal"),
+        }
+    } else {
+        if endpoint.is_empty() || endpoint.contains('[') || endpoint.contains(']') {
+            return Err("malformed host");
+        }
+        match endpoint.rsplit_once(':') {
+            Some((host, port)) if !host.is_empty() && !host.contains(':') => Some(port),
+            Some(_) => return Err("malformed host or port"),
+            None => None,
+        }
+    };
+
+    let Some(raw_port) = raw_port else {
+        return Ok(None);
+    };
+    if raw_port.is_empty() {
+        return Ok(None);
+    }
+    if !raw_port.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err("non-numeric port");
+    }
+    let port = raw_port.parse::<u16>().map_err(|_| "port out of range")?;
+    if authority.port_u16() != Some(port) {
+        return Err("invalid port");
+    }
+    Ok(Some(port))
+}
+
+fn authorities_match(
+    left: ValidatedAuthority<'_>,
+    right: ValidatedAuthority<'_>,
+    scheme: Option<&str>,
+) -> bool {
+    if left.as_str().contains('@') || right.as_str().contains('@') {
+        return false;
+    }
+    let default_port = scheme.and_then(|s| {
+        if s.eq_ignore_ascii_case("http") {
+            Some(80)
+        } else if s.eq_ignore_ascii_case("https") {
+            Some(443)
+        } else {
+            None
+        }
+    });
+    normalized_host(left.authority.host()) == normalized_host(right.authority.host())
+        && left.port.or(default_port) == right.port.or(default_port)
+}
+
+#[derive(Eq)]
+enum NormalizedHost<'a> {
+    Ip(IpAddr),
+    Name(&'a str),
+}
+
+impl PartialEq for NormalizedHost<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Ip(a), Self::Ip(b)) => a == b,
+            (Self::Name(a), Self::Name(b)) => a.eq_ignore_ascii_case(b),
+            _ => false,
+        }
+    }
+}
+
+fn normalized_host(host: &str) -> NormalizedHost<'_> {
+    let unbracketed = host
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(host);
+    unbracketed
+        .parse::<IpAddr>()
+        .map(NormalizedHost::Ip)
+        .unwrap_or(NormalizedHost::Name(unbracketed))
 }
 
 fn method_has_payload_semantics(method: &Method) -> bool {
-    matches!(
-        *method,
-        Method::POST | Method::PUT | Method::PATCH | Method::OPTIONS
-    )
+    matches!(*method, Method::POST | Method::PUT | Method::PATCH)
 }
 
 fn format_u64(mut value: u64, buf: &mut [u8; 20]) -> &[u8] {

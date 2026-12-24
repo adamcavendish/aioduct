@@ -8,17 +8,20 @@ use bytes::{Bytes, BytesMut};
 use http::{HeaderMap, Method, Request, Response, StatusCode};
 
 use crate::error::AioductError;
+use crate::http2::Http2Config;
 
-use super::flow_control::{BdpEstimator, RecvWindow, SendWindow};
+use super::flow_control::{
+    BdpEstimator, BdpPingAck, RecvWindow, SendFrameFit, SendWindow, WindowUpdateGuard,
+};
 use super::frame::{
     self, CLIENT_PREFACE, FLAG_ACK, FRAME_HEADER_LEN, Frame, FrameHeader, FrameRejection,
     MAX_STREAM_ID, Reason, TYPE_CONTINUATION, TYPE_SETTINGS,
 };
 use super::headers::{
     HeaderBlockRejection, build_response_head, decode_response_headers, decode_response_trailers,
-    encode_request_headers, encode_request_trailers,
+    encode_request_headers, encode_validated_request_trailers, validate_request_trailers,
 };
-use super::hpack::{Decoder, Encoder};
+use super::hpack::{Decoder, Encoder, HpackRejection};
 use super::settings::{
     DEFAULT_INITIAL_WINDOW_SIZE, LocalSettings, PeerConnectProtocolState, PeerSettings,
     SETTINGS_INITIAL_WINDOW_SIZE,
@@ -26,19 +29,34 @@ use super::settings::{
 
 /// Maximum number of `CONTINUATION` frames accepted for a single header block
 /// (DoS guard against CONTINUATION floods).
-const MAX_CONTINUATION_FRAMES: usize = 32;
+pub(super) const MAX_CONTINUATION_FRAMES: usize = 32;
 
-/// Maximum number of queued peer-triggered control responses (`PING ACK` /
-/// `SETTINGS ACK`) before treating the peer as flooding (`ENHANCE_YOUR_CALM`).
-const MAX_PENDING_CONTROL_RESPONSES: usize = 256;
+/// Maximum number of un-flushed peer-triggered control responses (`PING ACK`,
+/// `SETTINGS ACK`, peer-triggered `RST_STREAM`) before treating the peer as
+/// flooding (`ENHANCE_YOUR_CALM`).
+pub(super) const MAX_PENDING_CONTROL_RESPONSES: usize = 256;
 
-/// Maximum number of zero-length non-`END_STREAM` `DATA` frames accepted
-/// consecutively before treating the peer as flooding (`ENHANCE_YOUR_CALM`).
-const MAX_EMPTY_DATA_FRAMES: usize = 64;
+/// Maximum number of non-productive frames (empty non-`END_STREAM` `DATA`,
+/// `PRIORITY`, unknown frame types, unsolicited `SETTINGS`/`PING` ACKs,
+/// redundant `GOAWAY`s, or closed-stream control/malformed frames) tolerated
+/// without forward stream progress before failing with `ENHANCE_YOUR_CALM`.
+pub(super) const MAX_NON_PRODUCTIVE_FRAMES: usize = 64;
 
-/// Maximum number of consecutive ignored frames (`PRIORITY` / unknown types)
-/// accepted before treating the peer as flooding (`ENHANCE_YOUR_CALM`).
-const MAX_CONSECUTIVE_IGNORED_FRAMES: usize = 64;
+/// Maximum number of `HEADERS` blocks tolerated on a single locally-reset
+/// stream before treating the peer as flooding HPACK work (`ENHANCE_YOUR_CALM`).
+const MAX_HEADERS_PER_RESET_STREAM: u8 = 8;
+
+/// Upper cap on the number of late `DATA` frames tolerated on one locally-reset
+/// stream regardless of configured stream window size (prevents tiny-frame CPU
+/// floods on large windows).
+const MAX_DATA_FRAMES_PER_RESET_STREAM: u32 = 1_024;
+
+/// Initial connection-level `WINDOW_UPDATE` allowance prior to sending `DATA`
+/// (accommodates peer handshake connection-window expansion).
+const INITIAL_CONN_WU_ALLOWANCE: u32 = 4;
+
+/// Initial per-stream `WINDOW_UPDATE` allowance prior to sending `DATA`.
+const INITIAL_STREAM_WU_ALLOWANCE: u32 = 2;
 
 /// Maximum number of `1xx` informational responses accepted per stream before
 /// rejecting the stream (`ENHANCE_YOUR_CALM`).
@@ -198,6 +216,7 @@ struct StreamEntry {
     is_connect: bool,
     send_window: SendWindow,
     recv_window: RecvWindow,
+    wu_guard: WindowUpdateGuard,
     send_queue: VecDeque<Bytes>,
     send_buffered: usize,
     send_trailers: Option<HeaderMap>,
@@ -293,6 +312,149 @@ impl KeepAliveState {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ResetStreamRecord {
+    stream_id: u32,
+    reset_at: Instant,
+    remaining_data_budget: u64,
+    remaining_data_frames: u32,
+    tolerated_headers: u8,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ResetStreamDisposition {
+    NotFound,
+    Tolerated,
+    Flooded,
+}
+
+/// Bounded TTL cache of locally-reset stream IDs for tolerating legitimate
+/// in-flight frames while defending against late `DATA` and HPACK `HEADERS`
+/// floods.
+#[derive(Debug, Default)]
+struct RecentlyResetStreams {
+    entries: VecDeque<ResetStreamRecord>,
+}
+
+impl RecentlyResetStreams {
+    #[cfg(feature = "__fuzz")]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn prune(&mut self, now: Instant) {
+        while let Some(rec) = self.entries.front() {
+            if now.saturating_duration_since(rec.reset_at) >= RESET_STREAM_TTL {
+                self.entries.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn record(
+        &mut self,
+        stream_id: u32,
+        remaining_recv_window: u32,
+        max_frame_size: u32,
+        max_entries: usize,
+        now: Instant,
+    ) {
+        if max_entries == 0 {
+            return;
+        }
+        self.prune(now);
+        if let Some(pos) = self.entries.iter().position(|r| r.stream_id == stream_id) {
+            self.entries.remove(pos);
+        }
+        while self.entries.len() >= max_entries {
+            self.entries.pop_front();
+        }
+        let remaining_data_budget = u64::from(remaining_recv_window)
+            .saturating_add(u64::from(max_frame_size).saturating_mul(4));
+        let remaining_data_frames = (remaining_recv_window / Http2Config::MIN_MAX_FRAME_SIZE)
+            .saturating_add(32)
+            .min(MAX_DATA_FRAMES_PER_RESET_STREAM);
+        self.entries.push_back(ResetStreamRecord {
+            stream_id,
+            reset_at: now,
+            remaining_data_budget,
+            remaining_data_frames,
+            tolerated_headers: 0,
+        });
+    }
+
+    fn evict(&mut self, stream_id: u32, now: Instant) -> bool {
+        self.prune(now);
+        if let Some(pos) = self.entries.iter().position(|r| r.stream_id == stream_id) {
+            self.entries.remove(pos);
+            return true;
+        }
+        false
+    }
+
+    fn consume_data(
+        &mut self,
+        stream_id: u32,
+        flow_controlled_len: u32,
+        end_stream: bool,
+        now: Instant,
+    ) -> ResetStreamDisposition {
+        self.prune(now);
+        let Some((pos, rec)) = self
+            .entries
+            .iter_mut()
+            .enumerate()
+            .find(|(_, r)| r.stream_id == stream_id)
+        else {
+            return ResetStreamDisposition::NotFound;
+        };
+        let Some(next_budget) = rec
+            .remaining_data_budget
+            .checked_sub(u64::from(flow_controlled_len))
+        else {
+            self.entries.remove(pos);
+            return ResetStreamDisposition::Flooded;
+        };
+        if rec.remaining_data_frames == 0 {
+            self.entries.remove(pos);
+            return ResetStreamDisposition::Flooded;
+        }
+        rec.remaining_data_budget = next_budget;
+        rec.remaining_data_frames -= 1;
+        if end_stream {
+            self.entries.remove(pos);
+        }
+        ResetStreamDisposition::Tolerated
+    }
+
+    fn consume_headers(
+        &mut self,
+        stream_id: u32,
+        end_stream: bool,
+        now: Instant,
+    ) -> ResetStreamDisposition {
+        self.prune(now);
+        let Some((pos, rec)) = self
+            .entries
+            .iter_mut()
+            .enumerate()
+            .find(|(_, r)| r.stream_id == stream_id)
+        else {
+            return ResetStreamDisposition::NotFound;
+        };
+        rec.tolerated_headers = rec.tolerated_headers.saturating_add(1);
+        if rec.tolerated_headers > MAX_HEADERS_PER_RESET_STREAM {
+            self.entries.remove(pos);
+            return ResetStreamDisposition::Flooded;
+        }
+        if end_stream {
+            self.entries.remove(pos);
+        }
+        ResetStreamDisposition::Tolerated
+    }
+}
+
 /// Sans-IO RFC 9113 HTTP/2 client connection state machine.
 pub(crate) struct ClientConnection {
     local: LocalSettings,
@@ -305,20 +467,22 @@ pub(crate) struct ClientConnection {
     bytes_written_out: u64,
     conn_send_window: SendWindow,
     conn_recv_window: RecvWindow,
+    conn_wu_guard: WindowUpdateGuard,
     bdp: BdpEstimator,
     keep_alive: KeepAliveState,
     next_stream_id: u32,
     streams: BTreeMap<u32, StreamEntry>,
     send_schedule: VecDeque<u32>,
     pending_headers: Option<PendingHeaders>,
-    recently_reset: VecDeque<(u32, Instant)>,
+    recently_reset: RecentlyResetStreams,
     remote_goaway: Option<RemoteGoAway>,
+    goaway_aborted_processed_stream: bool,
     local_goaway_sent: bool,
     graceful_shutdown: bool,
     terminal: Option<Option<ConnectionFault>>,
-    pending_control_responses: usize,
-    consecutive_empty_data: usize,
-    consecutive_ignored_frames: usize,
+    pending_control_watermarks: VecDeque<u64>,
+    unacked_local_settings: usize,
+    non_productive_frames: usize,
     events: VecDeque<ClientEvent>,
 }
 
@@ -340,7 +504,10 @@ impl ClientConnection {
             frame::encode_window_update(0, inc, &mut out_buf);
         }
 
-        let bdp = BdpEstimator::new(local.adaptive_window, local.initial_stream_window_size, now);
+        let initial_bdp_window = local
+            .initial_stream_window_size
+            .min(local.initial_connection_window_size);
+        let bdp = BdpEstimator::new(local.adaptive_window, initial_bdp_window, now);
         let keep_alive = KeepAliveState::new(&local, now);
         let hpack_decoder = Decoder::new(local.header_table_size as usize);
 
@@ -355,20 +522,22 @@ impl ClientConnection {
             bytes_written_out: 0,
             conn_send_window: SendWindow::new(DEFAULT_INITIAL_WINDOW_SIZE),
             conn_recv_window,
+            conn_wu_guard: WindowUpdateGuard::new(INITIAL_CONN_WU_ALLOWANCE),
             bdp,
             keep_alive,
             next_stream_id: 1,
             streams: BTreeMap::new(),
             send_schedule: VecDeque::new(),
             pending_headers: None,
-            recently_reset: VecDeque::new(),
+            recently_reset: RecentlyResetStreams::default(),
             remote_goaway: None,
+            goaway_aborted_processed_stream: false,
             local_goaway_sent: false,
             graceful_shutdown: false,
             terminal: None,
-            pending_control_responses: 0,
-            consecutive_empty_data: 0,
-            consecutive_ignored_frames: 0,
+            pending_control_watermarks: VecDeque::new(),
+            unacked_local_settings: 1,
+            non_productive_frames: 0,
             events: VecDeque::new(),
         }
     }
@@ -435,17 +604,12 @@ impl ClientConnection {
 
     #[cfg(feature = "__fuzz")]
     pub(crate) fn pending_control_responses(&self) -> usize {
-        self.pending_control_responses
+        self.pending_control_watermarks.len()
     }
 
     #[cfg(feature = "__fuzz")]
-    pub(crate) fn consecutive_empty_data(&self) -> usize {
-        self.consecutive_empty_data
-    }
-
-    #[cfg(feature = "__fuzz")]
-    pub(crate) fn consecutive_ignored_frames(&self) -> usize {
-        self.consecutive_ignored_frames
+    pub(crate) fn non_productive_frames(&self) -> usize {
+        self.non_productive_frames
     }
 
     #[cfg(feature = "__fuzz")]
@@ -538,9 +702,9 @@ impl ClientConnection {
         if self.terminal.is_some() {
             return;
         }
-        if self.streams.remove(&stream_id).is_some() {
+        if let Some(stream) = self.streams.remove(&stream_id) {
             frame::encode_rst_stream(stream_id, Reason::Cancel, &mut self.out_buf);
-            self.record_recently_reset(stream_id, now);
+            self.record_recently_reset(stream_id, stream.recv_window.remaining(), now);
             self.on_stream_removed();
         }
     }
@@ -555,8 +719,12 @@ impl ClientConnection {
         let take = n.min(self.out_buf.len());
         let _ = self.out_buf.split_to(take);
         self.bytes_written_out = self.bytes_written_out.saturating_add(take as u64);
-        if self.out_buf.is_empty() {
-            self.pending_control_responses = 0;
+        while let Some(&watermark) = self.pending_control_watermarks.front() {
+            if watermark <= self.bytes_written_out {
+                self.pending_control_watermarks.pop_front();
+            } else {
+                break;
+            }
         }
         if !self.send_schedule.is_empty() && self.out_buf.len() < OUT_BUF_DATA_HIGH_WATER {
             self.flush_outgoing_data();
@@ -581,7 +749,7 @@ impl ClientConnection {
         if self.terminal.is_some() {
             return;
         }
-        self.prune_recently_reset(now);
+        self.recently_reset.prune(now);
         match self.keep_alive.poll_timeout(now, !self.streams.is_empty()) {
             Ok(Some(payload)) => {
                 frame::encode_ping(false, payload, &mut self.out_buf);
@@ -617,6 +785,7 @@ impl ClientConnection {
             &mut self.hpack_encoder,
             request,
             exact_body_len,
+            self.peer.max_header_list_size,
             &mut header_block,
         )
         .map_err(OpenStreamRejection::InvalidRequest)?;
@@ -640,6 +809,7 @@ impl ClientConnection {
                 self.local.initial_stream_window_size,
                 self.local.initial_stream_window_size,
             ),
+            wu_guard: WindowUpdateGuard::new(INITIAL_STREAM_WU_ALLOWANCE),
             send_queue: VecDeque::new(),
             send_buffered: 0,
             send_trailers: None,
@@ -696,12 +866,13 @@ impl ClientConnection {
         if stream.local_end_queued || stream.local_closed {
             return Ok(());
         }
+        if stream.is_connect {
+            return Err(AioductError::InvalidHeader(
+                "HTTP/2 CONNECT streams do not support trailers".to_owned(),
+            ));
+        }
         // Validate trailers before accepting them into the queue.
-        crate::h2_h3_field_policy::H2H3FieldPolicy::new(
-            crate::h2_h3_field_policy::FieldProtocol::Http2,
-            crate::h2_h3_field_policy::FieldDirection::Request,
-        )
-        .validate_trailers(None, &trailers)?;
+        validate_request_trailers(&trailers, self.peer.max_header_list_size)?;
         stream.send_trailers = Some(trailers);
         stream.local_end_queued = true;
         if !stream.in_send_schedule {
@@ -718,9 +889,9 @@ impl ClientConnection {
         if self.terminal.is_some() {
             return;
         }
-        if self.streams.remove(&stream_id).is_some() {
+        if let Some(stream) = self.streams.remove(&stream_id) {
             frame::encode_rst_stream(stream_id, reason, &mut self.out_buf);
-            self.record_recently_reset(stream_id, now);
+            self.record_recently_reset(stream_id, stream.recv_window.remaining(), now);
             self.events.push_back(ClientEvent::StreamFailed {
                 stream_id,
                 fault: StreamFault::Cancelled,
@@ -789,16 +960,12 @@ impl ClientConnection {
             });
             return;
         }
+        if !self.in_buf.is_empty() {
+            self.terminate_with_fault(ConnectionFault::PeerEof);
+            return;
+        }
         if let Some(goaway) = self.remote_goaway.clone() {
-            if goaway.error_code == Reason::NoError.code() && self.streams.is_empty() {
-                self.terminate_clean();
-            } else {
-                self.terminate_with_fault(ConnectionFault::RemoteGoAway {
-                    last_stream_id: goaway.last_stream_id,
-                    error_code: goaway.error_code,
-                    debug_data: goaway.debug_data,
-                });
-            }
+            self.terminate_for_remote_goaway(goaway);
             return;
         }
         if self.streams.is_empty()
@@ -897,7 +1064,20 @@ impl ClientConnection {
                     reason,
                     message,
                 }) => {
-                    self.fail_stream_with_rst(stream_id, reason, message, now);
+                    // RFC 9113 §§5.1, 6.4: never send RST_STREAM for an idle or
+                    // already-closed stream. Idle-stream errors escalate to a
+                    // connection error; closed-stream rejections are charged
+                    // against the connection flood guard without writing wire bytes.
+                    if self.is_idle_stream(stream_id) {
+                        self.fail_connection(ConnectionFault::LocalProtocol { reason, message });
+                        break;
+                    } else if self.streams.contains_key(&stream_id) {
+                        self.fail_stream_with_rst(stream_id, reason, message, now);
+                    } else if !self
+                        .charge_non_productive_frame("peer flooded malformed closed-stream frames")
+                    {
+                        break;
+                    }
                 }
             }
         }
@@ -906,21 +1086,11 @@ impl ClientConnection {
     }
 
     fn handle_frame(&mut self, frame: Frame, now: Instant) {
-        if !matches!(frame, Frame::Data { .. }) {
-            self.consecutive_empty_data = 0;
-        }
-        if matches!(frame, Frame::Priority { .. } | Frame::Unknown { .. }) {
-            self.consecutive_ignored_frames += 1;
-            if self.consecutive_ignored_frames > MAX_CONSECUTIVE_IGNORED_FRAMES {
-                self.fail_connection(ConnectionFault::LocalProtocol {
-                    reason: Reason::EnhanceYourCalm,
-                    message: "peer flooded ignored PRIORITY or unknown frames",
-                });
-            }
-            return;
-        }
-        self.consecutive_ignored_frames = 0;
         match frame {
+            Frame::Priority { .. } | Frame::Unknown { .. } => {
+                let _ = self
+                    .charge_non_productive_frame("peer flooded ignored PRIORITY or unknown frames");
+            }
             Frame::Settings { ack, entries } => self.handle_settings(ack, &entries, now),
             Frame::Data {
                 stream_id,
@@ -942,7 +1112,7 @@ impl ClientConnection {
             Frame::RstStream {
                 stream_id,
                 error_code,
-            } => self.handle_rst_stream(stream_id, error_code),
+            } => self.handle_rst_stream(stream_id, error_code, now),
             Frame::Ping { ack, payload } => self.handle_ping(ack, payload, now),
             Frame::GoAway {
                 last_stream_id,
@@ -953,12 +1123,17 @@ impl ClientConnection {
                 stream_id,
                 increment,
             } => self.handle_window_update(stream_id, increment, now),
-            Frame::Priority { .. } | Frame::Unknown { .. } => {}
         }
     }
 
     fn handle_settings(&mut self, ack: bool, entries: &[(u16, u32)], now: Instant) {
         if ack {
+            if self.unacked_local_settings > 0 {
+                self.unacked_local_settings -= 1;
+            } else {
+                let _ = self
+                    .charge_non_productive_frame("peer flooded unsolicited SETTINGS ACK frames");
+            }
             return;
         }
         let prev_connect = self.peer.connect_protocol;
@@ -1040,6 +1215,7 @@ impl ClientConnection {
         //# recipient MUST immediately emit a SETTINGS frame with the ACK flag
         //# set.
         frame::encode_settings_ack(&mut self.out_buf);
+        self.record_control_response_watermark();
 
         if self.peer.connect_protocol != prev_connect {
             self.events.push_back(ClientEvent::ConnectProtocolChanged(
@@ -1088,35 +1264,49 @@ impl ClientConnection {
             return;
         }
 
-        if data.is_empty() && !end_stream {
-            self.consecutive_empty_data += 1;
-            if self.consecutive_empty_data > MAX_EMPTY_DATA_FRAMES {
-                self.fail_connection(ConnectionFault::LocalProtocol {
-                    reason: Reason::EnhanceYourCalm,
-                    message: "peer flooded empty DATA frames",
-                });
-                return;
-            }
-        } else {
-            self.consecutive_empty_data = 0;
-        }
-
-        // Check if stream exists.
+        // Check if stream exists before empty-DATA flood accounting so RFC 9113
+        // §5.1 idle/closed stream-state errors always report PROTOCOL_ERROR or
+        // STREAM_CLOSED rather than ENHANCE_YOUR_CALM.
         if !self.streams.contains_key(&stream_id) {
-            // Release connection window immediately since no consumer owns this data.
-            if let Some(inc) = self.conn_recv_window.release(flow_controlled_len) {
-                frame::encode_window_update(0, inc, &mut self.out_buf);
-            }
             if self.is_idle_stream(stream_id) {
                 self.fail_connection(ConnectionFault::LocalProtocol {
                     reason: Reason::ProtocolError,
                     message: "DATA frame received for idle stream",
                 });
-            } else if !self.is_recently_reset(stream_id, now) {
-                self.fail_connection(ConnectionFault::LocalProtocol {
-                    reason: Reason::StreamClosed,
-                    message: "DATA frame received for closed stream",
-                });
+            } else {
+                match self.recently_reset.consume_data(
+                    stream_id,
+                    flow_controlled_len,
+                    end_stream,
+                    now,
+                ) {
+                    ResetStreamDisposition::Tolerated => {
+                        if data.is_empty()
+                            && !end_stream
+                            && !self.charge_non_productive_frame("peer flooded empty DATA frames")
+                        {
+                            return;
+                        }
+                        // Release connection window only when the connection
+                        // survives, avoiding a spurious WINDOW_UPDATE(0) ahead
+                        // of GOAWAY on protocol/flood termination.
+                        if let Some(inc) = self.conn_recv_window.release(flow_controlled_len) {
+                            frame::encode_window_update(0, inc, &mut self.out_buf);
+                        }
+                    }
+                    ResetStreamDisposition::Flooded => {
+                        self.fail_connection(ConnectionFault::LocalProtocol {
+                            reason: Reason::EnhanceYourCalm,
+                            message: "peer flooded late DATA on locally reset stream",
+                        });
+                    }
+                    ResetStreamDisposition::NotFound => {
+                        self.fail_connection(ConnectionFault::LocalProtocol {
+                            reason: Reason::StreamClosed,
+                            message: "DATA frame received for closed stream",
+                        });
+                    }
+                }
             }
             return;
         }
@@ -1128,7 +1318,15 @@ impl ClientConnection {
             let Some(stream) = self.streams.get_mut(&stream_id) else {
                 return;
             };
-            if stream.recv_state == StreamRecvState::Closed {
+            // RFC 9113 §5.1: validate stream receive state before checking the
+            // stream flow-control window so post-END_STREAM DATA always reports
+            // STREAM_CLOSED rather than FLOW_CONTROL_ERROR.
+            if stream.recv_state == StreamRecvState::AwaitingHeaders {
+                Err((
+                    Reason::ProtocolError,
+                    "DATA frame received before response HEADERS",
+                ))
+            } else if stream.recv_state == StreamRecvState::Closed {
                 Err((
                     Reason::StreamClosed,
                     "DATA frame received after remote END_STREAM",
@@ -1141,11 +1339,6 @@ impl ClientConnection {
                 Err((
                     Reason::FlowControlError,
                     "peer exceeded stream receive flow-control window",
-                ))
-            } else if stream.recv_state == StreamRecvState::AwaitingHeaders {
-                Err((
-                    Reason::ProtocolError,
-                    "DATA frame received before response HEADERS",
                 ))
             } else if stream.is_head && !data.is_empty() {
                 Err((
@@ -1192,11 +1385,31 @@ impl ClientConnection {
         };
 
         if let Err((reason, message)) = stream_check {
-            if let Some(inc) = self.conn_recv_window.release(flow_controlled_len) {
+            self.fail_stream_with_rst(stream_id, reason, message, now);
+            if self.terminal.is_none()
+                && let Some(inc) = self.conn_recv_window.release(flow_controlled_len)
+            {
                 frame::encode_window_update(0, inc, &mut self.out_buf);
             }
-            self.fail_stream_with_rst(stream_id, reason, message, now);
             return;
+        }
+
+        if data.is_empty()
+            && !end_stream
+            && !self.charge_non_productive_frame("peer flooded empty DATA frames")
+        {
+            return;
+        }
+
+        // Transition recv_state to Closed before releasing padding capacity so
+        // no redundant stream-level WINDOW_UPDATE is emitted on a closing stream
+        // (connection-level padding is still released).
+        let mut fully_closed = false;
+        if let Some(stream) = self.streams.get_mut(&stream_id) {
+            if end_stream {
+                stream.recv_state = StreamRecvState::Closed;
+            }
+            fully_closed = stream.is_fully_closed();
         }
 
         if padding_bytes > 0 {
@@ -1207,19 +1420,14 @@ impl ClientConnection {
             frame::encode_ping(false, bdp_ping, &mut self.out_buf);
         }
 
-        let mut fully_closed = false;
-        if let Some(stream) = self.streams.get_mut(&stream_id) {
-            if end_stream {
-                stream.recv_state = StreamRecvState::Closed;
-            }
-            fully_closed = stream.is_fully_closed();
+        if !data.is_empty() || end_stream {
+            self.non_productive_frames = 0;
+            self.events.push_back(ClientEvent::ResponseData {
+                stream_id,
+                data,
+                end_stream,
+            });
         }
-
-        self.events.push_back(ClientEvent::ResponseData {
-            stream_id,
-            data,
-            end_stream,
-        });
         if end_stream {
             self.events
                 .push_back(ClientEvent::StreamEnded { stream_id });
@@ -1326,7 +1534,7 @@ impl ClientConnection {
         // HPACK block to keep the connection-wide dynamic table in sync.
         if !self.streams.contains_key(&stream_id) {
             match self.hpack_decoder.decode(block, max_list, |_| {}) {
-                Ok(()) | Err(super::hpack::HpackRejection::HeaderListTooLarge) => {}
+                Ok(()) | Err(HpackRejection::HeaderListTooLarge) => {}
                 Err(_) => {
                     self.fail_connection(ConnectionFault::LocalProtocol {
                         reason: Reason::CompressionError,
@@ -1335,11 +1543,23 @@ impl ClientConnection {
                     return;
                 }
             }
-            if !self.is_recently_reset(stream_id, now) {
-                self.fail_connection(ConnectionFault::LocalProtocol {
-                    reason: Reason::StreamClosed,
-                    message: "HEADERS frame received for closed stream",
-                });
+            match self
+                .recently_reset
+                .consume_headers(stream_id, end_stream, now)
+            {
+                ResetStreamDisposition::Tolerated => {}
+                ResetStreamDisposition::Flooded => {
+                    self.fail_connection(ConnectionFault::LocalProtocol {
+                        reason: Reason::EnhanceYourCalm,
+                        message: "peer flooded HEADERS on locally reset stream",
+                    });
+                }
+                ResetStreamDisposition::NotFound => {
+                    self.fail_connection(ConnectionFault::LocalProtocol {
+                        reason: Reason::StreamClosed,
+                        message: "HEADERS frame received for closed stream",
+                    });
+                }
             }
             return;
         }
@@ -1362,7 +1582,7 @@ impl ClientConnection {
             StreamRecvState::Closed => {
                 // Keep HPACK synchronized first, then reject half-closed (remote).
                 if let Err(err) = self.hpack_decoder.decode(block, max_list, |_| {})
-                    && err != super::hpack::HpackRejection::HeaderListTooLarge
+                    && err != HpackRejection::HeaderListTooLarge
                 {
                     self.fail_connection(ConnectionFault::LocalProtocol {
                         reason: Reason::CompressionError,
@@ -1460,6 +1680,7 @@ impl ClientConnection {
                 }
 
                 let is_tunnel = is_connect && decoded.status.is_success();
+                let mut close_rejected_connect = false;
                 let mut fully_closed = false;
                 if let Some(stream) = self.streams.get_mut(&stream_id) {
                     stream.response_status = Some(decoded.status);
@@ -1471,9 +1692,21 @@ impl ClientConnection {
                     } else {
                         StreamRecvState::ReceivingBody
                     };
+                    if is_connect && !decoded.status.is_success() && !stream.local_closed {
+                        stream.send_queue.clear();
+                        stream.send_buffered = 0;
+                        stream.send_trailers = None;
+                        stream.local_end_queued = true;
+                        stream.local_closed = true;
+                        close_rejected_connect = true;
+                    }
                     fully_closed = stream.is_fully_closed();
                 }
+                if close_rejected_connect {
+                    frame::encode_data(stream_id, &[], true, &mut self.out_buf);
+                }
 
+                self.non_productive_frames = 0;
                 let response_content_length = decoded.content_length;
                 let response = build_response_head(decoded);
                 self.events.push_back(ClientEvent::ResponseHeaders {
@@ -1497,13 +1730,14 @@ impl ClientConnection {
                 //# Frame types other than DATA or stream management frames (RST_STREAM,
                 //# WINDOW_UPDATE, and PRIORITY) MUST NOT be sent on a connected stream
                 //# and MUST be treated as a stream error (Section 5.4.2) if received.
-                // Keep connection-wide HPACK dynamic table synchronized first.
-                if let Err(HeaderBlockRejection::Compression(msg)) =
-                    decode_response_trailers(&mut self.hpack_decoder, block, max_list)
+                // Keep connection-wide HPACK dynamic table synchronized first
+                // without allocating a discarded HeaderMap.
+                if let Err(err) = self.hpack_decoder.decode(block, max_list, |_| {})
+                    && err != HpackRejection::HeaderListTooLarge
                 {
                     self.fail_connection(ConnectionFault::LocalProtocol {
                         reason: Reason::CompressionError,
-                        message: msg,
+                        message: "HPACK decoding error on active CONNECT tunnel",
                     });
                     return;
                 }
@@ -1551,17 +1785,18 @@ impl ClientConnection {
                     return;
                 }
 
-                if matches!(
-                    response_status,
-                    Some(StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED)
-                ) && !trailers.is_empty()
+                if is_head
+                    || matches!(
+                        response_status,
+                        Some(StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED)
+                    )
                 {
-                    self.fail_stream_with_rst(
-                        stream_id,
-                        Reason::ProtocolError,
-                        "204/304 response must not contain trailers",
-                        now,
-                    );
+                    let msg = if is_head {
+                        "HEAD response must not contain trailers"
+                    } else {
+                        "204/304 response must not contain trailers"
+                    };
+                    self.fail_stream_with_rst(stream_id, Reason::ProtocolError, msg, now);
                     return;
                 }
 
@@ -1577,6 +1812,7 @@ impl ClientConnection {
                     return;
                 }
 
+                self.non_productive_frames = 0;
                 let mut fully_closed = false;
                 if let Some(stream) = self.streams.get_mut(&stream_id) {
                     stream.recv_state = StreamRecvState::Closed;
@@ -1598,7 +1834,7 @@ impl ClientConnection {
         }
     }
 
-    fn handle_rst_stream(&mut self, stream_id: u32, error_code: u32) {
+    fn handle_rst_stream(&mut self, stream_id: u32, error_code: u32, now: Instant) {
         //= references/rfc/rfc9113.txt#section-6.4
         //# RST_STREAM frames MUST NOT be sent for a stream in the "idle" state.
         //# If a RST_STREAM frame identifying an idle stream is received, the
@@ -1620,7 +1856,9 @@ impl ClientConnection {
             //# Clients MUST NOT discard responses as a result of receiving such a
             //# RST_STREAM, though clients can always discard responses at their
             //# discretion for other reasons.
-            if stream.recv_state == StreamRecvState::Closed && error_code == Reason::NoError.code()
+            if !stream.is_connect
+                && stream.recv_state == StreamRecvState::Closed
+                && error_code == Reason::NoError.code()
             {
                 self.events
                     .push_back(ClientEvent::UploadAborted { stream_id });
@@ -1631,6 +1869,8 @@ impl ClientConnection {
                 });
             }
             self.on_stream_removed();
+        } else if !self.recently_reset.evict(stream_id, now) {
+            let _ = self.charge_non_productive_frame("peer flooded RST_STREAM on closed stream");
         }
     }
 
@@ -1642,25 +1882,40 @@ impl ClientConnection {
             if self.keep_alive.on_ping_ack(payload, now) {
                 return;
             }
-            if let Some(new_window) = self.bdp.on_ping_ack(payload, now) {
-                let conn_target = new_window.max(self.conn_recv_window.target());
-                if let Some(inc) = self.conn_recv_window.set_target(conn_target) {
-                    frame::encode_window_update(0, inc, &mut self.out_buf);
+            match self.bdp.on_ping_ack(payload, now) {
+                BdpPingAck::NotMatched => {
+                    let _ = self
+                        .charge_non_productive_frame("peer flooded unsolicited PING ACK frames");
                 }
-                if new_window > self.local.initial_stream_window_size {
-                    let delta = new_window - self.local.initial_stream_window_size;
-                    self.local.initial_stream_window_size = new_window;
-                    frame::encode_settings(
-                        &[(SETTINGS_INITIAL_WINDOW_SIZE, new_window)],
-                        &mut self.out_buf,
-                    );
-                    // RFC 9113 §6.9.2: the remote peer adds `delta` to every
-                    // active stream's send window when it processes our
-                    // SETTINGS_INITIAL_WINDOW_SIZE update, so grow our receive
-                    // window tracking on already-open streams to match.
-                    for stream in self.streams.values_mut() {
-                        if stream.recv_state != StreamRecvState::Closed {
-                            stream.recv_window.grow_from_local_settings(delta);
+                BdpPingAck::MatchedNoChange => {}
+                BdpPingAck::WindowIncreased(new_window) => {
+                    let conn_target = new_window.max(self.conn_recv_window.target());
+                    if let Some(inc) = self.conn_recv_window.set_target(conn_target) {
+                        frame::encode_window_update(0, inc, &mut self.out_buf);
+                    }
+                    if new_window > self.local.initial_stream_window_size {
+                        let delta = new_window - self.local.initial_stream_window_size;
+                        let fits_all_streams = self.streams.values().all(|stream| {
+                            stream.recv_state == StreamRecvState::Closed
+                                || stream.recv_window.can_grow_from_local_settings(delta)
+                        });
+                        if fits_all_streams {
+                            self.local.initial_stream_window_size = new_window;
+                            frame::encode_settings(
+                                &[(SETTINGS_INITIAL_WINDOW_SIZE, new_window)],
+                                &mut self.out_buf,
+                            );
+                            self.unacked_local_settings =
+                                self.unacked_local_settings.saturating_add(1);
+                            // RFC 9113 §6.9.2: the remote peer adds `delta` to every
+                            // active stream's send window when it processes our
+                            // SETTINGS_INITIAL_WINDOW_SIZE update, so grow our receive
+                            // window tracking on already-open streams to match.
+                            for stream in self.streams.values_mut() {
+                                if stream.recv_state != StreamRecvState::Closed {
+                                    stream.recv_window.grow_from_local_settings(delta);
+                                }
+                            }
                         }
                     }
                 }
@@ -1675,6 +1930,7 @@ impl ClientConnection {
         //# a PING frame with the ACK flag set in response, with an identical
         //# frame payload.
         frame::encode_ping(true, payload, &mut self.out_buf);
+        self.record_control_response_watermark();
     }
 
     fn handle_goaway(&mut self, last_stream_id: u32, error_code: u32, debug_data: Bytes) {
@@ -1682,14 +1938,23 @@ impl ClientConnection {
         //# Endpoints MUST NOT increase the
         //# value they send in the last stream identifier, since the peers might
         //# already have retried unprocessed requests on another connection.
-        if let Some(prev) = &self.remote_goaway
-            && last_stream_id > prev.last_stream_id
-        {
-            self.fail_connection(ConnectionFault::LocalProtocol {
-                reason: Reason::ProtocolError,
-                message: "peer increased GOAWAY last_stream_id",
-            });
-            return;
+        if let Some(prev) = &self.remote_goaway {
+            if last_stream_id > prev.last_stream_id {
+                self.fail_connection(ConnectionFault::LocalProtocol {
+                    reason: Reason::ProtocolError,
+                    message: "peer increased GOAWAY last_stream_id",
+                });
+                return;
+            }
+            if last_stream_id == prev.last_stream_id && error_code == prev.error_code {
+                let _ = self.charge_non_productive_frame("peer flooded duplicate GOAWAY frames");
+                return;
+            }
+            if error_code == Reason::NoError.code()
+                && !self.charge_non_productive_frame("peer flooded redundant GOAWAY frames")
+            {
+                return;
+            }
         }
 
         self.remote_goaway = Some(RemoteGoAway {
@@ -1713,21 +1978,35 @@ impl ClientConnection {
         //# frame can treat the streams as though they had never been created at
         //# all, thereby allowing those streams to be retried later on a new
         //# connection.
-        let unprocessed: Vec<u32> = self
+        let above_last: Vec<u32> = self
             .streams
             .keys()
             .copied()
             .filter(|&id| id > last_stream_id)
             .collect();
-        for stream_id in unprocessed {
-            self.streams.remove(&stream_id);
-            self.events.push_back(ClientEvent::StreamFailed {
-                stream_id,
-                fault: StreamFault::UnprocessedGoAway {
-                    last_stream_id,
-                    error_code,
-                },
-            });
+        for stream_id in above_last {
+            if let Some(stream) = self.streams.remove(&stream_id) {
+                // Only classify a stream as provably unprocessed if the peer
+                // has never delivered any response (including 1xx interim
+                // responses) on it.
+                let fault = if stream.recv_state == StreamRecvState::AwaitingHeaders
+                    && stream.interim_responses == 0
+                {
+                    StreamFault::UnprocessedGoAway {
+                        last_stream_id,
+                        error_code,
+                    }
+                } else {
+                    self.goaway_aborted_processed_stream = true;
+                    StreamFault::ConnectionClosed(Some(ConnectionFault::RemoteGoAway {
+                        last_stream_id,
+                        error_code,
+                        debug_data: debug_data.clone(),
+                    }))
+                };
+                self.events
+                    .push_back(ClientEvent::StreamFailed { stream_id, fault });
+            }
         }
 
         if error_code != Reason::NoError.code() {
@@ -1747,12 +2026,17 @@ impl ClientConnection {
         }
 
         if self.streams.is_empty() {
-            self.terminate_clean();
+            self.terminate_for_remote_goaway(RemoteGoAway {
+                last_stream_id,
+                error_code,
+                debug_data,
+            });
         }
     }
 
     fn handle_window_update(&mut self, stream_id: u32, increment: u32, now: Instant) {
         if stream_id == 0 {
+            let was_blocked = self.conn_send_window.available() == 0;
             if self.conn_send_window.increase(increment).is_err() {
                 self.fail_connection(ConnectionFault::LocalProtocol {
                     reason: Reason::FlowControlError,
@@ -1760,8 +2044,12 @@ impl ClientConnection {
                 });
                 return;
             }
-            if self.conn_send_window.available() > 0 {
+            if was_blocked && self.conn_send_window.available() > 0 {
                 self.schedule_all_blocked_streams();
+            }
+            if !self.conn_wu_guard.on_window_update(increment) {
+                let _ = self
+                    .charge_non_productive_frame("peer flooded connection WINDOW_UPDATE frames");
             }
             return;
         }
@@ -1775,6 +2063,7 @@ impl ClientConnection {
         }
 
         let Some(stream) = self.streams.get_mut(&stream_id) else {
+            let _ = self.charge_non_productive_frame("peer flooded WINDOW_UPDATE on closed stream");
             return;
         };
         if stream.send_window.increase(increment).is_err() {
@@ -1786,12 +2075,18 @@ impl ClientConnection {
             );
             return;
         }
+        let productive = stream.wu_guard.on_window_update(increment);
         if !stream.in_send_schedule
-            && (!stream.send_queue.is_empty() || stream.local_end_queued)
             && !stream.local_closed
+            && (!stream.send_queue.is_empty() || stream.local_end_queued)
+            && stream.send_window.available() > 0
+            && self.conn_send_window.available() > 0
         {
             stream.in_send_schedule = true;
             self.send_schedule.push_back(stream_id);
+        }
+        if !productive {
+            let _ = self.charge_non_productive_frame("peer flooded stream WINDOW_UPDATE frames");
         }
     }
 
@@ -1834,6 +2129,11 @@ impl ClientConnection {
                     stream.send_queue.push_front(chunk);
                     continue;
                 }
+                let fit = if conn_avail.min(stream_avail) < stream.send_buffered.min(max_frame) {
+                    SendFrameFit::WindowTruncated
+                } else {
+                    SendFrameFit::Complete
+                };
                 let to_send = if chunk.len() > limit {
                     let head = chunk.split_to(limit);
                     stream.send_queue.push_front(chunk);
@@ -1845,6 +2145,8 @@ impl ClientConnection {
                 stream.send_buffered = stream.send_buffered.saturating_sub(sent_len);
                 self.conn_send_window.consume(sent_len as u32);
                 stream.send_window.consume(sent_len as u32);
+                self.conn_wu_guard.on_data_sent(sent_len, fit);
+                stream.wu_guard.on_data_sent(sent_len, fit);
 
                 let finish_with_data = stream.local_end_queued
                     && stream.send_queue.is_empty()
@@ -1859,19 +2161,19 @@ impl ClientConnection {
             if !stream.local_closed && stream.send_queue.is_empty() {
                 if let Some(trailers) = stream.send_trailers.take() {
                     let mut block = Vec::with_capacity(128);
-                    if encode_request_trailers(&mut self.hpack_encoder, &trailers, &mut block)
-                        .is_ok()
-                    {
-                        frame::encode_headers_block(
-                            stream_id,
-                            &block,
-                            true,
-                            max_frame,
-                            &mut self.out_buf,
-                        );
-                    } else {
-                        frame::encode_data(stream_id, &[], true, &mut self.out_buf);
-                    }
+                    // Trailers were already validated upon admission in `send_trailers`.
+                    encode_validated_request_trailers(
+                        &mut self.hpack_encoder,
+                        &trailers,
+                        &mut block,
+                    );
+                    frame::encode_headers_block(
+                        stream_id,
+                        &block,
+                        true,
+                        max_frame,
+                        &mut self.out_buf,
+                    );
                     stream.local_closed = true;
                 } else if stream.local_end_queued {
                     frame::encode_data(stream_id, &[], true, &mut self.out_buf);
@@ -1936,31 +2238,55 @@ impl ClientConnection {
             return;
         }
         if let Some(goaway) = self.remote_goaway.clone() {
-            if goaway.error_code == Reason::NoError.code() {
-                self.terminate_clean();
-            } else {
-                self.terminate_with_fault(ConnectionFault::RemoteGoAway {
-                    last_stream_id: goaway.last_stream_id,
-                    error_code: goaway.error_code,
-                    debug_data: goaway.debug_data,
-                });
-            }
+            self.terminate_for_remote_goaway(goaway);
         } else if self.graceful_shutdown || self.next_stream_id > MAX_STREAM_ID {
             self.send_local_goaway(Reason::NoError);
             self.terminate_clean();
         }
     }
 
-    fn fail_stream_too_large(&mut self, stream_id: u32, now: Instant) {
-        if self.streams.remove(&stream_id).is_some() {
-            frame::encode_rst_stream(stream_id, Reason::Cancel, &mut self.out_buf);
-            self.record_recently_reset(stream_id, now);
-            self.events.push_back(ClientEvent::StreamFailed {
-                stream_id,
-                fault: StreamFault::HeaderTooLarge,
+    fn terminate_for_remote_goaway(&mut self, goaway: RemoteGoAway) {
+        if goaway.error_code == Reason::NoError.code()
+            && !self.goaway_aborted_processed_stream
+            && self.streams.is_empty()
+        {
+            self.terminate_clean();
+        } else {
+            self.terminate_with_fault(ConnectionFault::RemoteGoAway {
+                last_stream_id: goaway.last_stream_id,
+                error_code: goaway.error_code,
+                debug_data: goaway.debug_data,
             });
+        }
+    }
+
+    fn fail_stream_with_charged_rst(
+        &mut self,
+        stream_id: u32,
+        reason: Reason,
+        fault: StreamFault,
+        now: Instant,
+    ) {
+        if !self.streams.contains_key(&stream_id) || !self.charge_control_response() {
+            return;
+        }
+        if let Some(stream) = self.streams.remove(&stream_id) {
+            frame::encode_rst_stream(stream_id, reason, &mut self.out_buf);
+            self.record_control_response_watermark();
+            self.record_recently_reset(stream_id, stream.recv_window.remaining(), now);
+            self.events
+                .push_back(ClientEvent::StreamFailed { stream_id, fault });
             self.on_stream_removed();
         }
+    }
+
+    fn fail_stream_too_large(&mut self, stream_id: u32, now: Instant) {
+        self.fail_stream_with_charged_rst(
+            stream_id,
+            Reason::Cancel,
+            StreamFault::HeaderTooLarge,
+            now,
+        );
     }
 
     fn fail_stream_with_rst(
@@ -1970,15 +2296,12 @@ impl ClientConnection {
         message: &'static str,
         now: Instant,
     ) {
-        frame::encode_rst_stream(stream_id, reason, &mut self.out_buf);
-        self.record_recently_reset(stream_id, now);
-        if self.streams.remove(&stream_id).is_some() {
-            self.events.push_back(ClientEvent::StreamFailed {
-                stream_id,
-                fault: StreamFault::Protocol { reason, message },
-            });
-            self.on_stream_removed();
-        }
+        self.fail_stream_with_charged_rst(
+            stream_id,
+            reason,
+            StreamFault::Protocol { reason, message },
+            now,
+        );
     }
 
     fn fail_connection(&mut self, fault: ConnectionFault) {
@@ -2024,14 +2347,30 @@ impl ClientConnection {
     }
 
     fn charge_control_response(&mut self) -> bool {
-        self.pending_control_responses += 1;
-        if self.pending_control_responses > MAX_PENDING_CONTROL_RESPONSES {
+        if self.pending_control_watermarks.len() >= MAX_PENDING_CONTROL_RESPONSES {
             self.fail_connection(ConnectionFault::LocalProtocol {
                 reason: Reason::EnhanceYourCalm,
                 message: "peer flooded control frames requiring responses",
             });
             return false;
         }
+        true
+    }
+
+    fn record_control_response_watermark(&mut self) {
+        self.pending_control_watermarks
+            .push_back(self.outgoing_watermark());
+    }
+
+    fn charge_non_productive_frame(&mut self, message: &'static str) -> bool {
+        if self.non_productive_frames >= MAX_NON_PRODUCTIVE_FRAMES {
+            self.fail_connection(ConnectionFault::LocalProtocol {
+                reason: Reason::EnhanceYourCalm,
+                message,
+            });
+            return false;
+        }
+        self.non_productive_frames += 1;
         true
     }
 
@@ -2052,30 +2391,14 @@ impl ClientConnection {
         stream_id == 0 || stream_id.is_multiple_of(2) || stream_id >= self.next_stream_id
     }
 
-    fn record_recently_reset(&mut self, stream_id: u32, now: Instant) {
-        if self.local.max_concurrent_reset_streams == 0 {
-            return;
-        }
-        self.prune_recently_reset(now);
-        while self.recently_reset.len() >= self.local.max_concurrent_reset_streams {
-            self.recently_reset.pop_front();
-        }
-        self.recently_reset.push_back((stream_id, now));
-    }
-
-    fn is_recently_reset(&mut self, stream_id: u32, now: Instant) -> bool {
-        self.prune_recently_reset(now);
-        self.recently_reset.iter().any(|&(id, _)| id == stream_id)
-    }
-
-    fn prune_recently_reset(&mut self, now: Instant) {
-        while let Some(&(_, at)) = self.recently_reset.front() {
-            if now.saturating_duration_since(at) >= RESET_STREAM_TTL {
-                self.recently_reset.pop_front();
-            } else {
-                break;
-            }
-        }
+    fn record_recently_reset(&mut self, stream_id: u32, remaining_recv_window: u32, now: Instant) {
+        self.recently_reset.record(
+            stream_id,
+            remaining_recv_window,
+            self.local.max_frame_size,
+            self.local.max_concurrent_reset_streams,
+            now,
+        );
     }
 }
 
