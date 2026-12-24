@@ -346,15 +346,15 @@ impl ExchangeBudget {
         // An opened H3 stream keeps its charge for this connection's lifetime.
         // After the last live owner leaves, waiting cannot recover a full budget.
         let exhausted = self.protocol == http::Version::HTTP_3 && state.charged == self.limit.get();
-        let close = state.live == 0
-            && (!self_closing || state.force_retire_on_idle)
+        let retire = state.live == 0
             && ((state.retire_on_idle && !state.accepting) || state.abandoned || exhausted);
+        let close = retire && (!self_closing || state.force_retire_on_idle);
         // Only a full budget can have requests waiting for local credit.
         // A wake covers all slots released before the scheduler runs.
-        let notify = close
+        let notify = retire
             || (was_full && state.charged < self.limit.get())
             || (state.live == 0 && state.reconcile_on_idle);
-        if close {
+        if retire {
             state.accepting = false;
         }
         ReleaseEffects { close, notify }
@@ -1018,6 +1018,7 @@ pub(crate) mod fuzz_harness {
         // Track permanently retained charges (H2 abandoned, H3 opened).
         let mut expected_permanent_charges: usize = 0;
         let mut any_abandoned = false;
+        let mut stopped_h2_driver = false;
 
         match initial_permit {
             ActiveStreamPermit::H2(lease) => h2_leases.push(TrackedH2Lease {
@@ -1345,6 +1346,7 @@ pub(crate) mod fuzz_harness {
                 FuzzExchangeOp::StopH2DriverAdmission => {
                     if let Some(control) = &budget.h2_control {
                         control.mark_transport_closing(None, fuzz_now());
+                        stopped_h2_driver = true;
                         assert!(
                             !budget.accepting(),
                             "draining H2Control must immediately stop admission"
@@ -1429,10 +1431,12 @@ pub(crate) mod fuzz_harness {
                 !state.accepting,
                 "abandoned or exhausted budget must stop accepting once live == 0"
             );
-            assert!(
-                group.is_closing(),
-                "abandoned or exhausted budget must retire TaskGroup once live == 0"
-            );
+            if !stopped_h2_driver {
+                assert!(
+                    group.is_closing(),
+                    "abandoned or exhausted budget must retire TaskGroup once live == 0"
+                );
+            }
         }
         drop(state);
         budget.withdraw();
@@ -1895,6 +1899,95 @@ mod tests {
             rt.run_until_stalled();
             rt.block_on(group.drained());
             assert!(obs.snapshot().is_empty());
+            drop(conn);
+        });
+    }
+
+    #[test]
+    fn abandoned_final_lease_on_self_closing_h2_stops_accepting_and_notifies_without_cancelling_driver()
+     {
+        use crate::pool::connection::ActiveStreamPermit;
+
+        FakeRuntime::enter(|rt| {
+            let obs = ClosedRecorder::default();
+            let (io, peer) = mock_duplex();
+            let (conn, mut driver) =
+                handshake::<FakeRuntime, _, super::H2Body<Empty<Bytes>>>(io, None);
+            driver.set_metrics(make_metrics(&obs));
+            let group = TaskGroup::default();
+            let (budget, first_permit) = ExchangeBudget::new(
+                Version::HTTP_2,
+                FakeRuntime::now,
+                group.clone(),
+                Some(Arc::clone(conn.control())),
+                NonZeroUsize::new(8).unwrap(),
+                None,
+                Duration::from_secs(60),
+                None,
+            );
+            FakeRuntime::spawn_send(group.track(driver).unwrap());
+
+            peer.push_bytes(&settings_empty());
+            rt.run_until_stalled();
+
+            let ActiveStreamPermit::H2(mut lease) = first_permit else {
+                panic!("expected H2 permit");
+            };
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri("https://example.com/in-flight")
+                .version(Version::HTTP_2)
+                .body(lease.submit(Empty::new()))
+                .unwrap();
+            let mut resp_fut = Box::pin(conn.send_request(req));
+            assert!(rt.poll_until_stalled(resp_fut.as_mut()).is_pending());
+
+            peer.push_bytes(&goaway_wire(1, Reason::NoError));
+            rt.run_until_stalled();
+            assert!(!conn.control().is_accepting());
+            assert!(obs.snapshot().is_empty());
+
+            let mut change = std::pin::pin!(budget.change());
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(change.as_mut().poll(&mut cx).is_pending());
+
+            // Abandon the final live exchange while the H2 transport is already
+            // self-closing (no prior `budget.withdraw()`).
+            drop(resp_fut);
+            drop(lease);
+
+            assert!(
+                !budget.accepting(),
+                "abandoned budget must stop accepting once live == 0"
+            );
+            assert!(
+                !budget.state.lock().accepting,
+                "abandoned budget must clear state.accepting even while self-closing"
+            );
+            assert!(
+                budget.idle_since().is_none(),
+                "abandoned budget must not appear idle-accepting"
+            );
+            assert!(
+                change.as_mut().poll(&mut cx).is_ready(),
+                "abandoned final lease release must notify the pool watcher"
+            );
+            assert!(
+                !group.is_closing(),
+                "self-closing H2 driver must not be cancelled before emitting Closed"
+            );
+
+            rt.run_until_stalled();
+            let closed = obs.snapshot();
+            assert_eq!(closed.len(), 1);
+            assert!(closed[0].is_none());
+            assert_eq!(rt.pending_tasks(), 0);
+
+            budget.withdraw();
+            budget.close_if_unused();
+            assert!(group.is_closing());
+            group.close();
+            rt.block_on(group.drained());
             drop(conn);
         });
     }

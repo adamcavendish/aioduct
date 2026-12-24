@@ -647,13 +647,18 @@ pub fn check_auto_tune_invariants(input: FuzzAutoTuneInput) {
     assert!(!req.body().polled.load(Ordering::Relaxed));
 
     // Reference oracle for `select_protocol`.
-    let expected = if explicit_hint != ProtocolHint::Auto {
+    let expected = if !matches!(
+        explicit_hint,
+        ProtocolHint::Auto | ProtocolHint::AdaptiveH2c
+    ) {
         explicit_hint
     } else {
         match (req.version(), explicit_version) {
             (Version::HTTP_11, None) => {
-                if !input.enabled || input.is_connect || input.has_upgrade_header {
+                if input.is_connect || input.has_upgrade_header {
                     ProtocolHint::Auto
+                } else if !input.enabled {
+                    explicit_hint
                 } else if req
                     .body()
                     .size_hint()
@@ -662,7 +667,7 @@ pub fn check_auto_tune_invariants(input: FuzzAutoTuneInput) {
                 {
                     ProtocolHint::Http1
                 } else {
-                    ProtocolHint::Auto
+                    explicit_hint
                 }
             }
             (Version::HTTP_10 | Version::HTTP_11, _) => ProtocolHint::AutoHttp1,
@@ -673,10 +678,13 @@ pub fn check_auto_tune_invariants(input: FuzzAutoTuneInput) {
     assert_eq!(selected, expected);
 
     // Monotonicity checks when auto-tuning can trigger:
-    // 1. Increasing exact body size cannot revert Http1 back to Auto.
-    // 2. Decreasing threshold cannot revert Http1 back to Auto.
+    // 1. Increasing exact body size cannot revert Http1 back to the automatic hint.
+    // 2. Decreasing threshold cannot revert Http1 back to the automatic hint.
     if input.enabled
-        && explicit_hint == ProtocolHint::Auto
+        && matches!(
+            explicit_hint,
+            ProtocolHint::Auto | ProtocolHint::AdaptiveH2c
+        )
         && req.version() == Version::HTTP_11
         && explicit_version.is_none()
         && !input.is_connect
@@ -688,27 +696,27 @@ pub fn check_auto_tune_invariants(input: FuzzAutoTuneInput) {
                 size.saturating_add(1),
             )));
             assert_eq!(
-                select_protocol(Some(&config), None, ProtocolHint::Auto, &larger_req),
+                select_protocol(Some(&config), None, explicit_hint, &larger_req),
                 ProtocolHint::Http1
             );
             let lower_cfg =
                 AutoTuneConfig::new().large_body_threshold(input.threshold.saturating_sub(1));
             assert_eq!(
-                select_protocol(Some(&lower_cfg), None, ProtocolHint::Auto, &req),
+                select_protocol(Some(&lower_cfg), None, explicit_hint, &req),
                 ProtocolHint::Http1
             );
         } else if size > 0 {
             let smaller_req = Request::new(CountingHintBody::new(SizeHint::with_exact(size - 1)));
             assert_eq!(
-                select_protocol(Some(&config), None, ProtocolHint::Auto, &smaller_req),
-                ProtocolHint::Auto
+                select_protocol(Some(&config), None, explicit_hint, &smaller_req),
+                explicit_hint
             );
         }
 
         // Virtual clock sanity: auto-tune decision is instantaneous and leaves no timers.
         let clock = VirtualClockGuard::enter();
         let before = virtual_now();
-        let _ = select_protocol(Some(&config), None, ProtocolHint::Auto, &req);
+        let _ = select_protocol(Some(&config), None, explicit_hint, &req);
         assert_eq!(virtual_now(), before);
         assert_eq!(clock.pending_timers(), 0);
     }
