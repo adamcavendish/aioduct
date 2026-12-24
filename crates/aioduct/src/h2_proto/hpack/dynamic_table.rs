@@ -51,12 +51,12 @@ impl DynamicTable {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "__fuzz"))]
     pub(super) fn len(&self) -> usize {
         self.entries.len()
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "__fuzz"))]
     pub(super) fn size(&self) -> usize {
         self.size
     }

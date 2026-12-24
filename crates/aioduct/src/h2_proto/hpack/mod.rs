@@ -101,10 +101,20 @@ impl Encoder {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "__fuzz"))]
     pub(crate) fn with_huffman(mut self, enabled: bool) -> Self {
         self.use_huffman = enabled;
         self
+    }
+
+    #[cfg(feature = "__fuzz")]
+    pub(crate) fn table_max_size(&self) -> usize {
+        self.table.max_size()
+    }
+
+    #[cfg(feature = "__fuzz")]
+    pub(crate) fn table_size(&self) -> usize {
+        self.table.size()
     }
 
     /// Update the maximum dynamic table size allowed by the remote peer's
@@ -273,6 +283,21 @@ impl Decoder {
             table: DynamicTable::new(max_table_size),
             max_allowed_table_size: max_table_size,
         }
+    }
+
+    #[cfg(feature = "__fuzz")]
+    pub(crate) fn table_max_size(&self) -> usize {
+        self.table.max_size()
+    }
+
+    #[cfg(feature = "__fuzz")]
+    pub(crate) fn table_size(&self) -> usize {
+        self.table.size()
+    }
+
+    #[cfg(feature = "__fuzz")]
+    pub(crate) fn max_allowed_table_size(&self) -> usize {
+        self.max_allowed_table_size
     }
 
     /// Update the maximum dynamic table size that the peer is permitted to
@@ -493,6 +518,104 @@ fn decode_integer(input: &mut &[u8], prefix_bits: u8) -> Result<u32, HpackReject
     }
 
     Err(HpackRejection::IntegerOverflow)
+}
+
+#[cfg(feature = "__fuzz")]
+pub(super) mod fuzz_access {
+    use bytes::Bytes;
+
+    use super::dynamic_table::{DynamicTable, ENTRY_OVERHEAD, entry_size};
+    use super::huffman;
+    use super::static_table::{
+        STATIC_TABLE_LEN, StaticMatch, find as static_find, get as static_get,
+    };
+    use super::{HpackRejection, decode_integer, decode_string, encode_integer};
+
+    pub(crate) const FUZZ_STATIC_TABLE_LEN: usize = STATIC_TABLE_LEN;
+    pub(crate) const FUZZ_ENTRY_OVERHEAD: usize = ENTRY_OVERHEAD;
+
+    pub(crate) fn fuzz_entry_size(name_len: usize, value_len: usize) -> usize {
+        entry_size(name_len, value_len)
+    }
+
+    pub(crate) fn fuzz_encode_integer(
+        value: u32,
+        prefix_bits: u8,
+        prefix_pattern: u8,
+        out: &mut Vec<u8>,
+    ) {
+        encode_integer(value, prefix_bits, prefix_pattern, out);
+    }
+
+    pub(crate) fn fuzz_decode_integer(
+        input: &mut &[u8],
+        prefix_bits: u8,
+    ) -> Result<u32, HpackRejection> {
+        decode_integer(input, prefix_bits)
+    }
+
+    pub(crate) fn fuzz_decode_string(input: &mut &[u8]) -> Result<Bytes, HpackRejection> {
+        decode_string(input)
+    }
+
+    pub(crate) fn fuzz_huffman_encoded_len(input: &[u8]) -> usize {
+        huffman::encoded_len(input)
+    }
+
+    pub(crate) fn fuzz_huffman_encode(input: &[u8], out: &mut Vec<u8>) {
+        huffman::encode(input, out);
+    }
+
+    pub(crate) fn fuzz_huffman_decode(input: &[u8]) -> Result<Vec<u8>, HpackRejection> {
+        huffman::decode(input)
+    }
+
+    pub(crate) fn fuzz_static_get(index: usize) -> Option<(&'static [u8], &'static [u8])> {
+        static_get(index)
+    }
+
+    pub(crate) fn fuzz_static_find_exact(name: &[u8], value: &[u8]) -> Option<(usize, bool)> {
+        static_find(name, value).map(|m| match m {
+            StaticMatch::Exact(i) => (i, true),
+            StaticMatch::NameOnly(i) => (i, false),
+        })
+    }
+
+    pub(crate) struct FuzzDynamicTable(DynamicTable);
+
+    impl FuzzDynamicTable {
+        pub(crate) fn new(max_size: usize) -> Self {
+            Self(DynamicTable::new(max_size))
+        }
+
+        pub(crate) fn len(&self) -> usize {
+            self.0.len()
+        }
+
+        pub(crate) fn size(&self) -> usize {
+            self.0.size()
+        }
+
+        pub(crate) fn max_size(&self) -> usize {
+            self.0.max_size()
+        }
+
+        pub(crate) fn get(&self, idx: usize) -> Option<(&Bytes, &Bytes)> {
+            self.0.get(idx)
+        }
+
+        pub(crate) fn find(&self, name: &[u8], value: &[u8]) -> Option<(usize, bool)> {
+            self.0.find(name, value)
+        }
+
+        pub(crate) fn set_max_size(&mut self, max_size: usize) {
+            self.0.set_max_size(max_size);
+        }
+
+        pub(crate) fn insert(&mut self, name: Bytes, value: Bytes) {
+            self.0.insert(name, value);
+        }
+    }
 }
 
 /// Decode an RFC 7541 §5.2 string literal (raw or Huffman-encoded).

@@ -12,5 +12,8 @@ pub(crate) mod headers;
 pub(crate) mod hpack;
 pub(crate) mod settings;
 
+#[cfg(feature = "__fuzz")]
+pub(crate) mod fuzz_harness;
+
 #[cfg(test)]
 mod tests;

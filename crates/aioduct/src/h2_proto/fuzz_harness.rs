@@ -1,0 +1,1993 @@
+//! Deterministic zero-TLS fuzz harness for the Sans-IO HTTP/2 protocol engine
+//! (`h2_proto::{hpack/*, frame, settings, headers, flow_control, client}`).
+//!
+//! Uses virtual `Instant` clocks and in-memory frame buffers with zero OS
+//! sockets, zero wall-clock sleeps, and zero `rustls`/`ring` dependencies.
+
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+use bytes::{BufMut, Bytes, BytesMut};
+use http::header::{CONNECTION, HeaderMap, HeaderName, HeaderValue, TE};
+use http::{Method, Request, StatusCode, Uri, Version};
+
+use crate::http2::{Http2Config, Protocol};
+
+use super::client::{
+    ClientConnection, ClientEvent, OpenStreamRejection, PrefaceState, StreamFault,
+};
+use super::flow_control::{BdpEstimator, MAX_WINDOW_SIZE, RecvWindow, SendWindow};
+use super::frame::{
+    self, CLIENT_PREFACE, FLAG_ACK, FLAG_END_HEADERS, FLAG_END_STREAM, FLAG_PADDED, FLAG_PRIORITY,
+    FRAME_HEADER_LEN, Frame, FrameHeader, FrameRejection, MAX_STREAM_ID, Reason, TYPE_CONTINUATION,
+    TYPE_DATA, TYPE_GOAWAY, TYPE_HEADERS, TYPE_PING, TYPE_PRIORITY, TYPE_PUSH_PROMISE,
+    TYPE_RST_STREAM, TYPE_SETTINGS, TYPE_WINDOW_UPDATE,
+};
+use super::headers::{
+    HeaderBlockRejection, build_response_head, decode_response_headers, decode_response_trailers,
+    encode_request_headers, encode_request_trailers,
+};
+use super::hpack::fuzz_access::{
+    FUZZ_ENTRY_OVERHEAD, FUZZ_STATIC_TABLE_LEN, FuzzDynamicTable, fuzz_decode_integer,
+    fuzz_decode_string, fuzz_encode_integer, fuzz_entry_size, fuzz_huffman_decode,
+    fuzz_huffman_encode, fuzz_huffman_encoded_len, fuzz_static_find_exact, fuzz_static_get,
+};
+use super::hpack::{Decoder, Encoder, HpackRejection, Indexing};
+use super::settings::{
+    DEFAULT_INITIAL_WINDOW_SIZE, LocalSettings, PeerConnectProtocolState, PeerSettings,
+    SETTINGS_ENABLE_PUSH, SETTINGS_MAX_CONCURRENT_STREAMS,
+};
+
+const MAX_ENCODER_TABLE_CAP: usize = 64 * 1024;
+const MAX_RETAINED_GOAWAY_DEBUG: usize = 256;
+const MAX_CONTINUATION_FRAMES: usize = 32;
+const MAX_PENDING_CONTROL_RESPONSES: usize = 256;
+const MAX_EMPTY_DATA_FRAMES: usize = 64;
+const MAX_CONSECUTIVE_IGNORED_FRAMES: usize = 64;
+const MAX_ADAPTIVE_WINDOW: u32 = 16 * 1024 * 1024;
+
+// ── Track A: HPACK types ────────────────────────────────────────────────────
+
+/// Indexing policy mirror for HPACK fuzz inputs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FuzzHpackIndexing {
+    /// Incremental dynamic-table indexing (RFC 7541 §6.2.1).
+    Incremental,
+    /// Literal without indexing (RFC 7541 §6.2.2).
+    Without,
+    /// Literal never indexed (RFC 7541 §6.2.3).
+    NeverIndexed,
+}
+
+impl FuzzHpackIndexing {
+    fn into_internal(self) -> Indexing {
+        match self {
+            Self::Incremental => Indexing::Incremental,
+            Self::Without => Indexing::Without,
+            Self::NeverIndexed => Indexing::NeverIndexed,
+        }
+    }
+}
+
+/// One header field for HPACK encoder/decoder round-trip fuzzing.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FuzzHpackField {
+    /// Raw field name bytes.
+    pub name: Vec<u8>,
+    /// Raw field value bytes.
+    pub value: Vec<u8>,
+    /// Indexing representation.
+    pub indexing: FuzzHpackIndexing,
+}
+
+/// Operation applied to a paired HPACK encoder and decoder.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum FuzzHpackOp {
+    /// Encode and decode one header block.
+    Block {
+        /// Fields in wire order.
+        fields: Vec<FuzzHpackField>,
+        /// Whether to allow Huffman coding for string literals.
+        use_huffman: bool,
+    },
+    /// Update the peer-advertised `SETTINGS_HEADER_TABLE_SIZE`.
+    Resize {
+        /// New advertised maximum table size.
+        new_max: u32,
+    },
+}
+
+/// Operation applied directly to `DynamicTable`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum FuzzDynTableOp {
+    /// Insert an entry.
+    Insert {
+        /// Entry name bytes.
+        name: Vec<u8>,
+        /// Entry value bytes.
+        value: Vec<u8>,
+    },
+    /// Resize the maximum dynamic table capacity.
+    SetMaxSize {
+        /// New maximum size in octets.
+        max_size: usize,
+    },
+    /// Look up by `(name, value)`.
+    Find {
+        /// Name bytes to match.
+        name: Vec<u8>,
+        /// Value bytes to match.
+        value: Vec<u8>,
+    },
+    /// Fetch by 0-based dynamic index.
+    Get {
+        /// 0-based index (0 = newest).
+        index: usize,
+    },
+}
+
+// ── Track B: Frame, Settings, Headers types ─────────────────────────────────
+
+/// Structured frame encoding operation for round-trip verification.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum FuzzFrameEncodeOp {
+    /// `SETTINGS` frame with entries.
+    Settings(Vec<(u16, u32)>),
+    /// Empty `SETTINGS ACK` frame.
+    SettingsAck,
+    /// `HEADERS` (and optional `CONTINUATION`) block.
+    HeadersBlock {
+        /// Non-zero stream identifier.
+        stream_id: u32,
+        /// Header block bytes.
+        block: Vec<u8>,
+        /// Whether `END_STREAM` is set.
+        end_stream: bool,
+        /// Peer max frame size for splitting into `CONTINUATION` frames.
+        max_frame_size: usize,
+    },
+    /// `DATA` frame.
+    Data {
+        /// Non-zero stream identifier.
+        stream_id: u32,
+        /// Payload bytes.
+        data: Vec<u8>,
+        /// Whether `END_STREAM` is set.
+        end_stream: bool,
+    },
+    /// `RST_STREAM` frame.
+    RstStream {
+        /// Non-zero stream identifier.
+        stream_id: u32,
+        /// Reason code selector.
+        reason_code: u8,
+    },
+    /// `PING` or `PING ACK` frame.
+    Ping {
+        /// Whether `ACK` is set.
+        ack: bool,
+        /// 8-byte opaque payload.
+        payload: [u8; 8],
+    },
+    /// `WINDOW_UPDATE` frame.
+    WindowUpdate {
+        /// Stream identifier (0 for connection).
+        stream_id: u32,
+        /// Non-zero increment (`1..=2^31 - 1`).
+        increment: u32,
+    },
+    /// `GOAWAY` frame.
+    GoAway {
+        /// Last stream identifier.
+        last_stream_id: u32,
+        /// Reason code selector.
+        reason_code: u8,
+    },
+}
+
+/// Request method choices for header encoding and client fuzzing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FuzzH2Method {
+    /// `GET`
+    Get,
+    /// `HEAD`
+    Head,
+    /// `POST`
+    Post,
+    /// `PUT`
+    Put,
+    /// `PATCH`
+    Patch,
+    /// `DELETE`
+    Delete,
+    /// `OPTIONS`
+    Options,
+    /// `CONNECT`
+    Connect,
+}
+
+impl FuzzH2Method {
+    fn into_http(self) -> Method {
+        match self {
+            Self::Get => Method::GET,
+            Self::Head => Method::HEAD,
+            Self::Post => Method::POST,
+            Self::Put => Method::PUT,
+            Self::Patch => Method::PATCH,
+            Self::Delete => Method::DELETE,
+            Self::Options => Method::OPTIONS,
+            Self::Connect => Method::CONNECT,
+        }
+    }
+}
+
+/// Raw header pair used in header validation fuzzing.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FuzzHeaderField {
+    /// Raw field name bytes.
+    pub name: Vec<u8>,
+    /// Raw field value bytes.
+    pub value: Vec<u8>,
+    /// Whether the field is marked sensitive (`NeverIndexed`).
+    pub sensitive: bool,
+}
+
+/// Request header construction spec for Track B.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FuzzRequestHeaderSpec {
+    /// HTTP method.
+    pub method: FuzzH2Method,
+    /// Optional URI scheme.
+    pub scheme: Option<String>,
+    /// Optional URI authority.
+    pub authority: Option<String>,
+    /// Optional path and query.
+    pub path: Option<String>,
+    /// Optional RFC 8441 `:protocol` extension value.
+    pub protocol: Option<String>,
+    /// Whether to mark request version as HTTP/1.1 (tests translation mode).
+    pub http1_version: bool,
+    /// Optional exact body size hint.
+    pub exact_body_len: Option<u64>,
+    /// Extra request headers (may include hop-by-hop, `TE`, `Connection`, `Content-Length`).
+    pub headers: Vec<FuzzHeaderField>,
+}
+
+// ── Track C: Flow Control & Sans-IO Client types ────────────────────────────
+
+/// Direct flow-control and BDP estimator operation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum FuzzFlowControlOp {
+    /// Consume bytes from the send window (only when `<= available`).
+    SendConsume(u32),
+    /// Increase send window via `WINDOW_UPDATE`.
+    SendIncrease(u32),
+    /// Apply signed `SETTINGS_INITIAL_WINDOW_SIZE` delta to send window.
+    SendInitialDelta(i64),
+    /// Record received bytes on recv window.
+    RecvRecord(u32),
+    /// Release consumed bytes on recv window.
+    RecvRelease(u32),
+    /// Adjust recv window target.
+    RecvSetTarget(u32),
+    /// Grow recv window from local `SETTINGS_INITIAL_WINDOW_SIZE`.
+    RecvGrowLocalSettings(u32),
+    /// Advance virtual clock by `ms` milliseconds.
+    AdvanceMs(u32),
+    /// Record incoming data in the BDP estimator.
+    BdpRecordData(usize),
+    /// Acknowledge a BDP ping (either the last emitted payload or an arbitrary one).
+    BdpPingAck {
+        /// When true, ACK the most recently emitted BDP ping payload if any.
+        match_last: bool,
+        /// Arbitrary payload when `match_last` is false.
+        payload: [u8; 8],
+    },
+}
+
+/// Configuration for a fuzzed `ClientConnection`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FuzzClientConfig {
+    /// Local initial stream receive window size.
+    pub initial_stream_window_size: u32,
+    /// Local initial connection receive window size.
+    pub initial_connection_window_size: u32,
+    /// Local advertised `SETTINGS_MAX_FRAME_SIZE`.
+    pub max_frame_size: u32,
+    /// Local advertised `SETTINGS_MAX_HEADER_LIST_SIZE`.
+    pub max_header_list_size: u32,
+    /// Local per-stream outgoing buffer cap.
+    pub max_send_buf_size: usize,
+    /// Maximum locally reset streams tracked for late-frame tolerance.
+    pub max_concurrent_reset_streams: usize,
+    /// Enable PING-based BDP adaptive receive window.
+    pub adaptive_window: bool,
+    /// Optional keep-alive PING interval in milliseconds.
+    pub keep_alive_interval_ms: Option<u32>,
+    /// Keep-alive PING timeout in milliseconds.
+    pub keep_alive_timeout_ms: u32,
+    /// Whether keep-alive PINGs run while idle.
+    pub keep_alive_while_idle: bool,
+    /// Optionally start `next_stream_id` near `MAX_STREAM_ID` to exercise exhaustion.
+    pub start_near_stream_id_limit: bool,
+}
+
+/// Interleaved client operation or server frame for `ClientConnection` fuzzing.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum FuzzClientOp {
+    /// Open a new client request stream.
+    OpenRequest {
+        /// Request method.
+        method: FuzzH2Method,
+        /// URI scheme.
+        scheme: String,
+        /// URI authority.
+        authority: String,
+        /// URI path and query.
+        path: String,
+        /// Optional RFC 8441 `:protocol` value.
+        extended_connect_protocol: Option<String>,
+        /// Whether to send `END_STREAM` on `HEADERS`.
+        end_stream: bool,
+        /// Optional exact body size hint.
+        exact_body_len: Option<u64>,
+        /// Extra headers.
+        headers: Vec<FuzzHeaderField>,
+    },
+    /// Queue outgoing `DATA` bytes on an open stream.
+    SendData {
+        /// Index into tracked stream IDs.
+        stream_idx: u8,
+        /// Payload bytes.
+        data: Vec<u8>,
+        /// Whether to close the send side with this chunk.
+        end_stream: bool,
+    },
+    /// Queue outgoing request trailers on an open stream.
+    SendTrailers {
+        /// Index into tracked stream IDs.
+        stream_idx: u8,
+        /// Trailer fields.
+        trailers: Vec<FuzzHeaderField>,
+    },
+    /// Locally reset/cancel a stream.
+    ResetStream {
+        /// Index into tracked stream IDs.
+        stream_idx: u8,
+        /// Use `reset_stream_for_upload_error` when true.
+        upload_error: bool,
+    },
+    /// Release consumed receive window capacity on a stream.
+    ReleaseRecv {
+        /// Index into tracked stream IDs.
+        stream_idx: u8,
+        /// Bytes to release.
+        bytes: u32,
+    },
+    /// Drain outgoing wire buffer bytes (simulating partial or full socket writes).
+    AdvanceOutgoing {
+        /// When true, drain the entire outgoing buffer.
+        drain_all: bool,
+        /// Maximum bytes to drain when `drain_all` is false.
+        max_bytes: usize,
+    },
+    /// Advance the virtual clock and run `handle_timeout`.
+    Tick {
+        /// Milliseconds to advance.
+        advance_ms: u32,
+    },
+    /// Initiate graceful client shutdown.
+    BeginGracefulShutdown,
+    /// Feed transport EOF.
+    FeedEof,
+    /// Feed arbitrary raw wire bytes across variable chunk boundaries.
+    ServerRawBytes {
+        /// Raw bytes to inject.
+        bytes: Vec<u8>,
+        /// Chunk size (`0` means single chunk).
+        chunk_size: u8,
+    },
+    /// Server `SETTINGS` frame.
+    ServerSettings {
+        /// `ACK` flag.
+        ack: bool,
+        /// Setting entries `(id, value)`.
+        entries: Vec<(u16, u32)>,
+        /// Chunk size (`0` means single chunk).
+        chunk_size: u8,
+    },
+    /// Server `HEADERS` frame (with optional padding, priority, and continuation splitting).
+    ServerHeaders {
+        /// Target stream ID.
+        stream_id: u32,
+        /// `END_STREAM` flag.
+        end_stream: bool,
+        /// `END_HEADERS` flag.
+        end_headers: bool,
+        /// Optional padding length.
+        pad_len: Option<u8>,
+        /// Set `PRIORITY` flag with 5 dependency bytes.
+        with_priority: bool,
+        /// Structured fields encoded with server HPACK encoder when non-empty;
+        /// otherwise `raw_fragment` is sent verbatim.
+        fields: Vec<FuzzHeaderField>,
+        /// Raw fragment fallback when `fields` is empty.
+        raw_fragment: Vec<u8>,
+        /// Chunk size (`0` means single chunk).
+        chunk_size: u8,
+    },
+    /// Server `CONTINUATION` frame.
+    ServerContinuation {
+        /// Target stream ID.
+        stream_id: u32,
+        /// `END_HEADERS` flag.
+        end_headers: bool,
+        /// Fragment payload.
+        fragment: Vec<u8>,
+        /// Chunk size (`0` means single chunk).
+        chunk_size: u8,
+    },
+    /// Server `DATA` frame.
+    ServerData {
+        /// Target stream ID.
+        stream_id: u32,
+        /// `END_STREAM` flag.
+        end_stream: bool,
+        /// Optional padding length.
+        pad_len: Option<u8>,
+        /// Payload bytes.
+        data: Vec<u8>,
+        /// Chunk size (`0` means single chunk).
+        chunk_size: u8,
+    },
+    /// Server `WINDOW_UPDATE` frame.
+    ServerWindowUpdate {
+        /// Target stream ID (0 for connection).
+        stream_id: u32,
+        /// Window increment.
+        increment: u32,
+    },
+    /// Server `PING` frame.
+    ServerPing {
+        /// `ACK` flag.
+        ack: bool,
+        /// Optional opaque payload.
+        payload: [u8; 8],
+        /// When true and `ack` is true, echo the last outgoing client `PING` payload.
+        ack_last_client_ping: bool,
+    },
+    /// Server `RST_STREAM` frame.
+    ServerRstStream {
+        /// Target stream ID.
+        stream_id: u32,
+        /// Error code.
+        error_code: u32,
+    },
+    /// Server `GOAWAY` frame.
+    ServerGoAway {
+        /// `last_stream_id` field.
+        last_stream_id: u32,
+        /// Error code.
+        error_code: u32,
+        /// Debug data payload.
+        debug_data: Vec<u8>,
+    },
+    /// Server `PUSH_PROMISE` frame (must always be rejected).
+    ServerPushPromise {
+        /// Target stream ID.
+        stream_id: u32,
+        /// Payload bytes.
+        payload: Vec<u8>,
+    },
+    /// Server `PRIORITY` frame.
+    ServerPriority {
+        /// Target stream ID.
+        stream_id: u32,
+        /// Payload bytes (normally 5; other lengths test STREAM FRAME_SIZE_ERROR).
+        payload: Vec<u8>,
+    },
+    /// Server unknown extension frame type (`>= 0x0a`).
+    ServerUnknown {
+        /// Frame type byte.
+        frame_type: u8,
+        /// Target stream ID.
+        stream_id: u32,
+        /// Payload bytes.
+        payload: Vec<u8>,
+    },
+}
+
+// ── Track A implementation ──────────────────────────────────────────────────
+
+/// Fuzz raw HPACK decoding, Huffman codec, integer prefix codec, and string decoding.
+pub fn check_hpack_raw(
+    raw: &[u8],
+    max_table_size: usize,
+    max_header_list_size: usize,
+    new_max_allowed: Option<usize>,
+) {
+    let bounded_table = max_table_size.min(MAX_ENCODER_TABLE_CAP);
+    let mut decoder = Decoder::new(bounded_table);
+    let mut emitted_size: usize = 0;
+
+    let res = decoder.decode(raw, max_header_list_size, |field| {
+        emitted_size =
+            emitted_size.saturating_add(fuzz_entry_size(field.name.len(), field.value.len()));
+    });
+    assert!(decoder.table_size() <= decoder.table_max_size());
+    assert!(decoder.table_max_size() <= decoder.max_allowed_table_size());
+    match res {
+        Ok(()) => assert!(emitted_size <= max_header_list_size),
+        Err(HpackRejection::HeaderListTooLarge) => assert!(emitted_size <= max_header_list_size),
+        Err(_) => {}
+    }
+
+    if let Some(next_max) = new_max_allowed {
+        let bounded_next = next_max.min(MAX_ENCODER_TABLE_CAP);
+        decoder.set_max_allowed_table_size(bounded_next);
+        assert!(decoder.table_max_size() <= bounded_next);
+        assert!(decoder.table_size() <= decoder.table_max_size());
+        let _ = decoder.decode(raw, max_header_list_size, |_| {});
+        assert!(decoder.table_size() <= decoder.table_max_size());
+    }
+
+    // Huffman decode/encode parity & invalid EOS/padding rejection.
+    if let Ok(decoded) = fuzz_huffman_decode(raw) {
+        let mut reencoded = Vec::with_capacity(decoded.len());
+        fuzz_huffman_encode(&decoded, &mut reencoded);
+        assert_eq!(reencoded.len(), fuzz_huffman_encoded_len(&decoded));
+        assert_eq!(fuzz_huffman_decode(&reencoded), Ok(decoded));
+    }
+
+    let mut encoded = Vec::with_capacity(raw.len() * 2);
+    fuzz_huffman_encode(raw, &mut encoded);
+    assert_eq!(encoded.len(), fuzz_huffman_encoded_len(raw));
+    assert_eq!(fuzz_huffman_decode(&encoded), Ok(raw.to_vec()));
+
+    // Appending the 30-bit EOS symbol (0x3fffffff << 2 = 0xff, 0xff, 0xff, 0xfc)
+    // to any valid Huffman string MUST fail decoding (RFC 7541 §5.2).
+    let mut with_eos = encoded.clone();
+    with_eos.extend_from_slice(&[0xff, 0xff, 0xff, 0xfc]);
+    assert_eq!(
+        fuzz_huffman_decode(&with_eos),
+        Err(HpackRejection::InvalidHuffman)
+    );
+
+    // Appending 0xff (8+ bits of padding) to any valid Huffman string MUST fail.
+    let mut with_overlong_pad = encoded;
+    with_overlong_pad.push(0xff);
+    assert_eq!(
+        fuzz_huffman_decode(&with_overlong_pad),
+        Err(HpackRejection::InvalidHuffman)
+    );
+
+    // Integer prefix codec across all widths 1..=8.
+    for prefix in 1..=8 {
+        let mut slice = raw;
+        if let Ok(value) = fuzz_decode_integer(&mut slice, prefix) {
+            let mut buf = Vec::new();
+            fuzz_encode_integer(value, prefix, 0x00, &mut buf);
+            let mut round = buf.as_slice();
+            assert_eq!(fuzz_decode_integer(&mut round, prefix), Ok(value));
+            assert!(round.is_empty());
+        }
+    }
+
+    // String literal decoder on raw input.
+    let mut str_slice = raw;
+    let _ = fuzz_decode_string(&mut str_slice);
+}
+
+/// Fuzz paired HPACK encoder/decoder round-trips, table resizes, and indexing modes.
+pub fn check_hpack_roundtrip(initial_max_table: usize, ops: &[FuzzHpackOp]) {
+    let init = initial_max_table.min(MAX_ENCODER_TABLE_CAP);
+    let mut encoder = Encoder::new(init);
+    let mut decoder = Decoder::new(init);
+    let mut protocol_max = init;
+    let mut pending_max_increase: Option<usize> = None;
+
+    for op in ops {
+        match op {
+            FuzzHpackOp::Resize { new_max } => {
+                let target = (*new_max as usize).min(MAX_ENCODER_TABLE_CAP);
+                encoder.update_max_table_size(*new_max as usize);
+                assert!(encoder.table_max_size() <= MAX_ENCODER_TABLE_CAP);
+                if target <= protocol_max {
+                    decoder.set_max_allowed_table_size(target);
+                    protocol_max = target;
+                    pending_max_increase = None;
+                } else {
+                    // When the peer raises SETTINGS_HEADER_TABLE_SIZE, the decoder
+                    // allows the new size before decoding the next header block.
+                    pending_max_increase = Some(target);
+                }
+                assert!(encoder.table_size() <= encoder.table_max_size());
+                assert!(decoder.table_size() <= decoder.table_max_size());
+            }
+            FuzzHpackOp::Block {
+                fields,
+                use_huffman,
+            } => {
+                encoder = encoder.with_huffman(*use_huffman);
+                if let Some(raised) = pending_max_increase.take() {
+                    decoder.set_max_allowed_table_size(raised);
+                    protocol_max = raised;
+                }
+                let mut wire = Vec::new();
+                encoder.begin_block(&mut wire);
+                for f in fields {
+                    encoder.encode_field(&f.name, &f.value, f.indexing.into_internal(), &mut wire);
+                }
+
+                let mut decoded = Vec::with_capacity(fields.len());
+                let res = decoder.decode(&wire, usize::MAX, |field| decoded.push(field));
+                assert_eq!(res, Ok(()), "HPACK round-trip failed for encoded block");
+                assert_eq!(decoded.len(), fields.len());
+                for (expected, actual) in fields.iter().zip(decoded.iter()) {
+                    assert_eq!(actual.name.as_ref(), expected.name.as_slice());
+                    assert_eq!(actual.value.as_ref(), expected.value.as_slice());
+                    if expected.indexing == FuzzHpackIndexing::NeverIndexed {
+                        assert!(actual.sensitive, "NeverIndexed lost sensitive flag");
+                    }
+                }
+                assert!(encoder.table_size() <= encoder.table_max_size());
+                assert!(decoder.table_size() <= decoder.table_max_size());
+                assert!(encoder.table_max_size() <= protocol_max.min(MAX_ENCODER_TABLE_CAP));
+            }
+        }
+    }
+}
+
+/// Fuzz HPACK static table consistency and dynamic table FIFO/eviction invariants.
+pub fn check_hpack_static_and_dynamic_table(initial_max_size: usize, ops: &[FuzzDynTableOp]) {
+    // Verify static table bounds and exact lookup bijection.
+    assert_eq!(fuzz_static_get(0), None);
+    assert_eq!(fuzz_static_get(FUZZ_STATIC_TABLE_LEN + 1), None);
+    for idx in 1..=FUZZ_STATIC_TABLE_LEN {
+        let Some((name, value)) = fuzz_static_get(idx) else {
+            #[allow(clippy::panic)]
+            {
+                panic!("missing static table entry at index {idx}");
+            }
+        };
+        assert_eq!(fuzz_static_find_exact(name, value), Some((idx, true)));
+    }
+
+    let mut table = FuzzDynamicTable::new(initial_max_size.min(MAX_ENCODER_TABLE_CAP));
+    let mut model: VecDeque<(Vec<u8>, Vec<u8>)> = VecDeque::new();
+
+    for op in ops {
+        match op {
+            FuzzDynTableOp::Insert { name, value } => {
+                let added = fuzz_entry_size(name.len(), value.len());
+                table.insert(Bytes::copy_from_slice(name), Bytes::copy_from_slice(value));
+                if added > table.max_size() {
+                    model.clear();
+                    assert_eq!(table.len(), 0);
+                    assert_eq!(table.size(), 0);
+                } else {
+                    while model_size(&model).saturating_add(added) > table.max_size() {
+                        model.pop_back();
+                    }
+                    model.push_front((name.clone(), value.clone()));
+                }
+            }
+            FuzzDynTableOp::SetMaxSize { max_size } => {
+                let bounded = (*max_size).min(MAX_ENCODER_TABLE_CAP);
+                table.set_max_size(bounded);
+                while model_size(&model) > bounded {
+                    model.pop_back();
+                }
+            }
+            FuzzDynTableOp::Find { name, value } => {
+                let got = table.find(name, value);
+                if let Some((idx, exact)) = got {
+                    let Some((entry_name, entry_value)) = table.get(idx) else {
+                        #[allow(clippy::panic)]
+                        {
+                            panic!("DynamicTable::find returned out-of-bounds index {idx}");
+                        }
+                    };
+                    assert_eq!(entry_name.as_ref(), name.as_slice());
+                    if exact {
+                        assert_eq!(entry_value.as_ref(), value.as_slice());
+                    }
+                }
+            }
+            FuzzDynTableOp::Get { index } => {
+                let got = table.get(*index);
+                match model.get(*index) {
+                    Some((exp_n, exp_v)) => {
+                        assert_eq!(
+                            got.map(|(n, v)| (n.as_ref(), v.as_ref())),
+                            Some((exp_n.as_slice(), exp_v.as_slice()))
+                        );
+                    }
+                    None => assert!(got.is_none()),
+                }
+            }
+        }
+
+        // Strict FIFO and octet-size invariants after every operation.
+        assert!(table.size() <= table.max_size());
+        assert_eq!(table.len(), model.len());
+        let expected_size = model_size(&model);
+        assert_eq!(table.size(), expected_size);
+        let mut recomputed: usize = 0;
+        for i in 0..table.len() {
+            let Some((n, v)) = table.get(i) else {
+                #[allow(clippy::panic)]
+                {
+                    panic!("DynamicTable::get({i}) missing while len={}", table.len());
+                }
+            };
+            recomputed = recomputed.saturating_add(n.len() + v.len() + FUZZ_ENTRY_OVERHEAD);
+        }
+        assert_eq!(recomputed, table.size());
+    }
+}
+
+fn model_size(model: &VecDeque<(Vec<u8>, Vec<u8>)>) -> usize {
+    model.iter().fold(0usize, |acc, (n, v)| {
+        acc.saturating_add(fuzz_entry_size(n.len(), v.len()))
+    })
+}
+
+// ── Track B implementation ──────────────────────────────────────────────────
+
+/// Fuzz raw HTTP/2 frame wire parsing across arbitrary chunk boundaries.
+pub fn check_frames_raw(raw: &[u8], chunk_sizes: &[u8]) {
+    let mut buf = BytesMut::new();
+    let mut offset = 0usize;
+    let mut chunk_idx = 0usize;
+
+    while offset < raw.len() {
+        let step = chunk_sizes
+            .get(chunk_idx)
+            .copied()
+            .map_or(raw.len() - offset, |c| usize::from(c).max(1));
+        chunk_idx = chunk_idx.wrapping_add(1);
+        let end = offset.saturating_add(step).min(raw.len());
+        buf.extend_from_slice(&raw[offset..end]);
+        offset = end;
+
+        while buf.len() >= FRAME_HEADER_LEN {
+            let mut raw_header = [0u8; FRAME_HEADER_LEN];
+            raw_header.copy_from_slice(&buf[..FRAME_HEADER_LEN]);
+            let header = FrameHeader::parse(&raw_header);
+            assert!(header.stream_id <= MAX_STREAM_ID);
+
+            if header.length > Http2Config::MIN_MAX_FRAME_SIZE {
+                // Skip oversized payloads without OOMing.
+                buf.clear();
+                break;
+            }
+            let total = FRAME_HEADER_LEN + (header.length as usize);
+            if buf.len() < total {
+                break;
+            }
+            let _ = buf.split_to(FRAME_HEADER_LEN);
+            let payload = buf.split_to(header.length as usize).freeze();
+
+            // Header encode/parse round-trip clears reserved bit and preserves fields.
+            let mut hdr_buf = BytesMut::with_capacity(FRAME_HEADER_LEN);
+            header.encode(&mut hdr_buf);
+            let mut encoded_hdr = [0u8; FRAME_HEADER_LEN];
+            encoded_hdr.copy_from_slice(&hdr_buf);
+            assert_eq!(FrameHeader::parse(&encoded_hdr), header);
+
+            let decoded = frame::decode_frame(header, payload);
+            assert_frame_decode_contract(header, &decoded);
+        }
+    }
+}
+
+fn assert_frame_decode_contract(header: FrameHeader, result: &Result<Frame, FrameRejection>) {
+    match header.frame_type {
+        TYPE_PUSH_PROMISE => assert_eq!(
+            result,
+            &Err(FrameRejection::Connection {
+                reason: Reason::ProtocolError,
+                message: "server sent PUSH_PROMISE despite SETTINGS_ENABLE_PUSH=0",
+            })
+        ),
+        TYPE_DATA | TYPE_HEADERS | TYPE_PRIORITY | TYPE_RST_STREAM | TYPE_CONTINUATION
+            if header.stream_id == 0 =>
+        {
+            assert!(matches!(
+                result,
+                Err(FrameRejection::Connection {
+                    reason: Reason::ProtocolError,
+                    ..
+                })
+            ));
+        }
+        TYPE_SETTINGS | TYPE_PING | TYPE_GOAWAY if header.stream_id != 0 => {
+            assert!(matches!(
+                result,
+                Err(FrameRejection::Connection {
+                    reason: Reason::ProtocolError,
+                    ..
+                })
+            ));
+        }
+        _ => {}
+    }
+
+    match result {
+        Ok(Frame::Data {
+            flow_controlled_len,
+            data,
+            ..
+        }) => {
+            assert_eq!(*flow_controlled_len, header.length);
+            assert!(data.len() <= header.length as usize);
+        }
+        Ok(Frame::GoAway {
+            last_stream_id,
+            debug_data,
+            ..
+        }) => {
+            assert!(*last_stream_id <= MAX_STREAM_ID);
+            assert!(debug_data.len() <= MAX_RETAINED_GOAWAY_DEBUG);
+        }
+        Ok(Frame::WindowUpdate { increment, .. }) => {
+            assert!(*increment > 0 && *increment <= MAX_STREAM_ID);
+        }
+        Ok(Frame::Settings { ack: true, entries }) => {
+            assert!(entries.is_empty());
+        }
+        _ => {}
+    }
+}
+
+/// Fuzz structured HTTP/2 frame encode/decode round-trips.
+pub fn check_frame_roundtrips(ops: &[FuzzFrameEncodeOp]) {
+    for op in ops {
+        let mut out = BytesMut::new();
+        match op {
+            FuzzFrameEncodeOp::Settings(entries) => {
+                let capped: Vec<(u16, u32)> = entries.iter().copied().take(64).collect();
+                frame::encode_settings(&capped, &mut out);
+                let frame = decode_single_frame(&mut out);
+                assert_eq!(
+                    frame,
+                    Ok(Frame::Settings {
+                        ack: false,
+                        entries: capped,
+                    })
+                );
+            }
+            FuzzFrameEncodeOp::SettingsAck => {
+                frame::encode_settings_ack(&mut out);
+                assert_eq!(
+                    decode_single_frame(&mut out),
+                    Ok(Frame::Settings {
+                        ack: true,
+                        entries: Vec::new(),
+                    })
+                );
+            }
+            FuzzFrameEncodeOp::HeadersBlock {
+                stream_id,
+                block,
+                end_stream,
+                max_frame_size,
+            } => {
+                let sid = sanitize_nonzero_stream_id(*stream_id);
+                let max_frame = (*max_frame_size).clamp(
+                    Http2Config::MIN_MAX_FRAME_SIZE as usize,
+                    Http2Config::DEFAULT_MAX_FRAME_SIZE * 4,
+                );
+                let capped = &block[..block.len().min(max_frame * 4)];
+                frame::encode_headers_block(sid, capped, *end_stream, max_frame, &mut out);
+
+                let mut reassembled = Vec::new();
+                let mut saw_end_headers = false;
+                let mut first = true;
+                while !out.is_empty() {
+                    let f = decode_single_frame(&mut out);
+                    match f {
+                        Ok(Frame::Headers {
+                            stream_id: fsid,
+                            end_stream: fes,
+                            end_headers,
+                            fragment,
+                        }) => {
+                            assert!(first);
+                            first = false;
+                            assert_eq!(fsid, sid);
+                            assert_eq!(fes, *end_stream);
+                            assert!(fragment.len() <= max_frame);
+                            reassembled.extend_from_slice(&fragment);
+                            saw_end_headers = end_headers;
+                        }
+                        Ok(Frame::Continuation {
+                            stream_id: fsid,
+                            end_headers,
+                            fragment,
+                        }) => {
+                            assert!(!first);
+                            assert!(!saw_end_headers);
+                            assert_eq!(fsid, sid);
+                            assert!(fragment.len() <= max_frame);
+                            reassembled.extend_from_slice(&fragment);
+                            saw_end_headers = end_headers;
+                        }
+                        other => {
+                            #[allow(clippy::panic)]
+                            {
+                                panic!("unexpected frame in HEADERS round-trip: {other:?}");
+                            }
+                        }
+                    }
+                }
+                assert!(saw_end_headers);
+                assert_eq!(reassembled, capped);
+            }
+            FuzzFrameEncodeOp::Data {
+                stream_id,
+                data,
+                end_stream,
+            } => {
+                let sid = sanitize_nonzero_stream_id(*stream_id);
+                let capped = &data[..data.len().min(Http2Config::DEFAULT_MAX_FRAME_SIZE)];
+                frame::encode_data(sid, capped, *end_stream, &mut out);
+                assert_eq!(
+                    decode_single_frame(&mut out),
+                    Ok(Frame::Data {
+                        stream_id: sid,
+                        end_stream: *end_stream,
+                        flow_controlled_len: capped.len() as u32,
+                        data: Bytes::copy_from_slice(capped),
+                    })
+                );
+            }
+            FuzzFrameEncodeOp::RstStream {
+                stream_id,
+                reason_code,
+            } => {
+                let sid = sanitize_nonzero_stream_id(*stream_id);
+                let reason = reason_from_byte(*reason_code);
+                frame::encode_rst_stream(sid, reason, &mut out);
+                assert_eq!(
+                    decode_single_frame(&mut out),
+                    Ok(Frame::RstStream {
+                        stream_id: sid,
+                        error_code: reason.code(),
+                    })
+                );
+            }
+            FuzzFrameEncodeOp::Ping { ack, payload } => {
+                frame::encode_ping(*ack, *payload, &mut out);
+                assert_eq!(
+                    decode_single_frame(&mut out),
+                    Ok(Frame::Ping {
+                        ack: *ack,
+                        payload: *payload,
+                    })
+                );
+            }
+            FuzzFrameEncodeOp::WindowUpdate {
+                stream_id,
+                increment,
+            } => {
+                let sid = stream_id & MAX_STREAM_ID;
+                let inc = (*increment & MAX_STREAM_ID).max(1);
+                frame::encode_window_update(sid, inc, &mut out);
+                assert_eq!(
+                    decode_single_frame(&mut out),
+                    Ok(Frame::WindowUpdate {
+                        stream_id: sid,
+                        increment: inc,
+                    })
+                );
+            }
+            FuzzFrameEncodeOp::GoAway {
+                last_stream_id,
+                reason_code,
+            } => {
+                let sid = last_stream_id & MAX_STREAM_ID;
+                let reason = reason_from_byte(*reason_code);
+                frame::encode_goaway(sid, reason, &mut out);
+                assert_eq!(
+                    decode_single_frame(&mut out),
+                    Ok(Frame::GoAway {
+                        last_stream_id: sid,
+                        error_code: reason.code(),
+                        debug_data: Bytes::new(),
+                    })
+                );
+            }
+        }
+    }
+}
+
+fn decode_single_frame(buf: &mut BytesMut) -> Result<Frame, FrameRejection> {
+    let mut raw_header = [0u8; FRAME_HEADER_LEN];
+    raw_header.copy_from_slice(&buf[..FRAME_HEADER_LEN]);
+    let _ = buf.split_to(FRAME_HEADER_LEN);
+    let header = FrameHeader::parse(&raw_header);
+    let payload = buf.split_to(header.length as usize).freeze();
+    frame::decode_frame(header, payload)
+}
+
+/// Fuzz `PeerSettings::apply_remote_settings` validation and atomicity.
+pub fn check_settings_invariants(initial: &[(u16, u32)], updates: &[Vec<(u16, u32)>]) {
+    let mut settings = PeerSettings::default();
+    let mut saw_initial = false;
+
+    for entries in std::iter::once(initial).chain(updates.iter().map(Vec::as_slice)) {
+        let prev_window = settings.initial_window_size;
+        let prev_max_frame = settings.max_frame_size;
+        let prev_connect = settings.connect_protocol;
+        let result = settings.apply_remote_settings(entries);
+
+        let expect_enable_push_err = entries
+            .iter()
+            .any(|&(id, val)| id == SETTINGS_ENABLE_PUSH && val != 0);
+        match result {
+            Ok(diff) => {
+                assert!(!expect_enable_push_err);
+                assert!(settings.initial_window_size <= Http2Config::MAX_FLOW_CONTROL_WINDOW);
+                assert!(
+                    (Http2Config::MIN_MAX_FRAME_SIZE..=Http2Config::MAX_MAX_FRAME_SIZE)
+                        .contains(&settings.max_frame_size)
+                );
+                assert_ne!(settings.connect_protocol, PeerConnectProtocolState::Pending);
+                assert_ne!(settings.connect_protocol, PeerConnectProtocolState::Invalid);
+                assert_eq!(
+                    diff.initial_window_delta,
+                    i64::from(settings.initial_window_size) - i64::from(prev_window)
+                );
+                if prev_connect == PeerConnectProtocolState::Enabled {
+                    assert_eq!(settings.connect_protocol, PeerConnectProtocolState::Enabled);
+                }
+                if !saw_initial
+                    && !entries
+                        .iter()
+                        .any(|&(id, _)| id == SETTINGS_MAX_CONCURRENT_STREAMS)
+                {
+                    assert_eq!(settings.max_concurrent_streams, u32::MAX);
+                }
+                saw_initial = true;
+            }
+            Err((reason, _)) => {
+                assert!(matches!(
+                    reason,
+                    Reason::ProtocolError | Reason::FlowControlError
+                ));
+                // Non-connect-protocol fields MUST remain unchanged on atomic failure.
+                assert_eq!(settings.initial_window_size, prev_window);
+                assert_eq!(settings.max_frame_size, prev_max_frame);
+                // Any SETTINGS error is connection-terminal (RFC 9113 §6.5).
+                break;
+            }
+        }
+    }
+}
+
+/// Fuzz request/response/trailer header encoding, pseudo-header ordering, and validation.
+pub fn check_headers_invariants(
+    req_spec: &FuzzRequestHeaderSpec,
+    resp_fields: &[FuzzHeaderField],
+    trailer_fields: &[FuzzHeaderField],
+    is_head: bool,
+    is_connect: bool,
+    max_list_size: usize,
+) {
+    // 1. Outgoing request header encoding -> HPACK decode verification.
+    if let Some(req) = build_fuzz_request(req_spec) {
+        let mut encoder = Encoder::default();
+        let mut block = Vec::new();
+        if encode_request_headers(&mut encoder, &req, req_spec.exact_body_len, &mut block).is_ok() {
+            let mut decoder = Decoder::default();
+            let mut decoded = Vec::new();
+            assert_eq!(
+                decoder.decode(&block, usize::MAX, |f| decoded.push(f)),
+                Ok(())
+            );
+            let mut saw_regular = false;
+            let mut saw_method = false;
+            let mut saw_scheme = false;
+            let mut saw_path = false;
+            let mut saw_protocol = false;
+            for f in &decoded {
+                if f.name.starts_with(b":") {
+                    assert!(!saw_regular, "encoded pseudo-header after regular header");
+                    match f.name.as_ref() {
+                        b":method" => saw_method = true,
+                        b":scheme" => saw_scheme = true,
+                        b":path" => saw_path = true,
+                        b":protocol" => saw_protocol = true,
+                        _ => {}
+                    }
+                } else {
+                    saw_regular = true;
+                    assert!(
+                        !matches!(
+                            f.name.as_ref(),
+                            b"connection"
+                                | b"keep-alive"
+                                | b"proxy-connection"
+                                | b"transfer-encoding"
+                                | b"upgrade"
+                                | b"http2-settings"
+                        ),
+                        "connection-specific header leaked into encoded H2 block"
+                    );
+                }
+            }
+            assert!(saw_method);
+            if req_spec.method == FuzzH2Method::Connect {
+                if req_spec.protocol.is_some() {
+                    assert!(saw_protocol && saw_scheme && saw_path);
+                } else {
+                    assert!(!saw_scheme && !saw_path);
+                }
+            } else {
+                assert!(saw_scheme && saw_path);
+            }
+        }
+    }
+
+    // 2. Outgoing request trailer encoding.
+    let mut trailer_map = HeaderMap::new();
+    for f in trailer_fields {
+        if let (Ok(name), Ok(mut val)) = (
+            HeaderName::from_bytes(&f.name),
+            HeaderValue::from_bytes(&f.value),
+        ) {
+            if f.sensitive {
+                val.set_sensitive(true);
+            }
+            trailer_map.append(name, val);
+        }
+    }
+    let mut t_enc = Encoder::default();
+    let mut t_block = Vec::new();
+    let _ = encode_request_trailers(&mut t_enc, &trailer_map, &mut t_block);
+
+    // 3. Incoming response header block validation.
+    let resp_block = encode_fuzz_fields(resp_fields);
+    let mut resp_dec = Decoder::default();
+    if let Ok(head) = decode_response_headers(
+        &mut resp_dec,
+        &resp_block,
+        max_list_size,
+        is_head,
+        is_connect,
+    ) {
+        assert_ne!(head.status, StatusCode::SWITCHING_PROTOCOLS);
+        if is_head
+            || head.status.is_informational()
+            || matches!(
+                head.status,
+                StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED
+            )
+            || (is_connect && head.status.is_success())
+        {
+            assert_eq!(head.content_length, None);
+        }
+        let response = build_response_head(head);
+        assert_eq!(response.version(), Version::HTTP_2);
+    }
+
+    // 4. Incoming response trailer block validation.
+    let resp_trailer_block = encode_fuzz_fields(trailer_fields);
+    let mut tr_dec = Decoder::default();
+    match decode_response_trailers(&mut tr_dec, &resp_trailer_block, max_list_size) {
+        Ok(trailers) => {
+            for (name, _) in &trailers {
+                assert!(!name.as_str().starts_with(':'));
+                assert_ne!(name, TE);
+                assert_ne!(name, CONNECTION);
+            }
+        }
+        Err(HeaderBlockRejection::Malformed(_))
+        | Err(HeaderBlockRejection::TooLarge)
+        | Err(HeaderBlockRejection::Compression(_)) => {}
+    }
+}
+
+fn build_fuzz_request(spec: &FuzzRequestHeaderSpec) -> Option<Request<()>> {
+    let mut uri_builder = Uri::builder();
+    if let Some(scheme) = &spec.scheme {
+        uri_builder = uri_builder.scheme(scheme.as_str());
+    }
+    if let Some(authority) = &spec.authority {
+        uri_builder = uri_builder.authority(authority.as_str());
+    }
+    if let Some(path) = &spec.path {
+        uri_builder = uri_builder.path_and_query(path.as_str());
+    }
+    let uri = uri_builder.build().ok()?;
+
+    let mut req = Request::builder()
+        .method(spec.method.into_http())
+        .uri(uri)
+        .version(if spec.http1_version {
+            Version::HTTP_11
+        } else {
+            Version::HTTP_2
+        })
+        .body(())
+        .ok()?;
+    for f in &spec.headers {
+        if let (Ok(name), Ok(mut val)) = (
+            HeaderName::from_bytes(&f.name),
+            HeaderValue::from_bytes(&f.value),
+        ) {
+            if f.sensitive {
+                val.set_sensitive(true);
+            }
+            req.headers_mut().append(name, val);
+        }
+    }
+    if let Some(proto) = &spec.protocol {
+        req.extensions_mut().insert(Protocol::from(proto.as_str()));
+    }
+    Some(req)
+}
+
+fn encode_fuzz_fields(fields: &[FuzzHeaderField]) -> Vec<u8> {
+    let mut enc = Encoder::default();
+    let mut out = Vec::new();
+    enc.begin_block(&mut out);
+    for f in fields {
+        let indexing = if f.sensitive {
+            Indexing::NeverIndexed
+        } else {
+            Indexing::Incremental
+        };
+        enc.encode_field(&f.name, &f.value, indexing, &mut out);
+    }
+    out
+}
+
+// ── Track C implementation ──────────────────────────────────────────────────
+
+/// Fuzz `SendWindow`, `RecvWindow`, and `BdpEstimator` invariants directly.
+pub fn check_flow_control_invariants(initial_window: u32, ops: &[FuzzFlowControlOp]) {
+    let init = initial_window.min(Http2Config::MAX_FLOW_CONTROL_WINDOW);
+    let mut send = SendWindow::new(init);
+    let mut recv = RecvWindow::new(DEFAULT_INITIAL_WINDOW_SIZE, init.max(1));
+    let mut now = Instant::now();
+    let mut bdp = BdpEstimator::new(true, init, now);
+    let mut last_bdp_ping: Option<[u8; 8]> = None;
+    let mut last_bdp_window = init.max(DEFAULT_INITIAL_WINDOW_SIZE);
+
+    for op in ops {
+        match op {
+            FuzzFlowControlOp::SendConsume(bytes) => {
+                let take = (*bytes).min(send.available() as u32);
+                let before = send.available_raw();
+                send.consume(take);
+                assert_eq!(send.available_raw(), before - i64::from(take));
+            }
+            FuzzFlowControlOp::SendIncrease(inc) => {
+                let before = send.available_raw();
+                match send.increase(*inc) {
+                    Ok(()) => {
+                        assert!(send.available_raw() <= MAX_WINDOW_SIZE);
+                        assert_eq!(send.available_raw(), before + i64::from(*inc));
+                    }
+                    Err(Reason::FlowControlError) => {
+                        assert_eq!(send.available_raw(), before);
+                        assert!(before.saturating_add(i64::from(*inc)) > MAX_WINDOW_SIZE);
+                    }
+                    Err(_) => {}
+                }
+            }
+            FuzzFlowControlOp::SendInitialDelta(delta) => {
+                let can = send.can_apply_initial_window_delta(*delta);
+                let before = send.available_raw();
+                let res = send.apply_initial_window_delta(*delta);
+                assert_eq!(res.is_ok(), can);
+                if res.is_ok() {
+                    assert!(send.available_raw() <= MAX_WINDOW_SIZE);
+                } else {
+                    assert_eq!(send.available_raw(), before);
+                }
+            }
+            FuzzFlowControlOp::RecvRecord(len) => {
+                let before = recv.remaining();
+                match recv.record_received(*len) {
+                    Ok(()) => assert_eq!(recv.remaining(), before - *len),
+                    Err(Reason::FlowControlError) => {
+                        assert_eq!(recv.remaining(), before);
+                        assert!(*len > before);
+                    }
+                    Err(_) => {}
+                }
+            }
+            FuzzFlowControlOp::RecvRelease(bytes) => {
+                if let Some(inc) = recv.release(*bytes) {
+                    assert!(inc > 0 && inc <= Http2Config::MAX_FLOW_CONTROL_WINDOW);
+                }
+                assert!(recv.remaining() <= Http2Config::MAX_FLOW_CONTROL_WINDOW);
+            }
+            FuzzFlowControlOp::RecvSetTarget(new_target) => {
+                if let Some(inc) = recv.set_target(*new_target) {
+                    assert!(inc > 0 && inc <= Http2Config::MAX_FLOW_CONTROL_WINDOW);
+                }
+                assert!(recv.target() <= Http2Config::MAX_FLOW_CONTROL_WINDOW);
+                assert!(recv.remaining() <= Http2Config::MAX_FLOW_CONTROL_WINDOW);
+            }
+            FuzzFlowControlOp::RecvGrowLocalSettings(delta) => {
+                recv.grow_from_local_settings(*delta);
+                assert!(recv.remaining() <= Http2Config::MAX_FLOW_CONTROL_WINDOW);
+                assert!(recv.target() <= Http2Config::MAX_FLOW_CONTROL_WINDOW);
+            }
+            FuzzFlowControlOp::AdvanceMs(ms) => {
+                now += Duration::from_millis(u64::from((*ms).min(60_000)));
+            }
+            FuzzFlowControlOp::BdpRecordData(bytes) => {
+                if let Some(payload) = bdp.record_data(*bytes, now) {
+                    assert_eq!(payload[0], 0xBD);
+                    last_bdp_ping = Some(payload);
+                }
+            }
+            FuzzFlowControlOp::BdpPingAck {
+                match_last,
+                payload,
+            } => {
+                let target_payload = if *match_last {
+                    last_bdp_ping.unwrap_or(*payload)
+                } else {
+                    *payload
+                };
+                if let Some(next_window) = bdp.on_ping_ack(target_payload, now) {
+                    assert!(next_window > last_bdp_window);
+                    assert!(next_window <= MAX_ADAPTIVE_WINDOW);
+                    last_bdp_window = next_window;
+                    last_bdp_ping = None;
+                } else if *match_last && last_bdp_ping == Some(target_payload) {
+                    last_bdp_ping = None;
+                }
+            }
+        }
+        assert!(send.available() <= Http2Config::MAX_FLOW_CONTROL_WINDOW as usize);
+        let _ = recv.unreleased();
+    }
+}
+
+/// Fuzz the Sans-IO `ClientConnection` state machine across arbitrary interleaved
+/// client operations and raw/structured server frames under a virtual clock.
+pub fn run_h2_client_sequence(config: FuzzClientConfig, ops: &[FuzzClientOp]) {
+    let initial_stream_window_size = config
+        .initial_stream_window_size
+        .clamp(1, Http2Config::MAX_FLOW_CONTROL_WINDOW);
+    let initial_connection_window_size = config.initial_connection_window_size.clamp(
+        initial_stream_window_size,
+        Http2Config::MAX_FLOW_CONTROL_WINDOW,
+    );
+    let max_frame_size = config.max_frame_size.clamp(
+        Http2Config::MIN_MAX_FRAME_SIZE,
+        Http2Config::MIN_MAX_FRAME_SIZE * 4,
+    );
+    let max_header_list_size = config.max_header_list_size.clamp(64, 64 * 1024);
+
+    let local = LocalSettings {
+        header_table_size: 4_096,
+        initial_stream_window_size,
+        initial_connection_window_size,
+        max_frame_size,
+        max_header_list_size,
+        max_send_buf_size: config.max_send_buf_size.clamp(1, 256 * 1024),
+        max_concurrent_reset_streams: config.max_concurrent_reset_streams.min(128),
+        adaptive_window: config.adaptive_window,
+        keep_alive_interval: config
+            .keep_alive_interval_ms
+            .map(|ms| Duration::from_millis(u64::from(ms.clamp(1, 10_000)))),
+        keep_alive_timeout: Duration::from_millis(u64::from(
+            config.keep_alive_timeout_ms.clamp(1, 20_000),
+        )),
+        keep_alive_while_idle: config.keep_alive_while_idle,
+    };
+
+    let mut now = Instant::now();
+    let mut conn = ClientConnection::new(local.clone(), now);
+    if config.start_near_stream_id_limit {
+        conn.set_next_stream_id_for_test(MAX_STREAM_ID - 4);
+    }
+
+    assert_eq!(conn.preface_state(), PrefaceState::Pending);
+    assert!(conn.outgoing_bytes().starts_with(CLIENT_PREFACE));
+
+    let mut out_scanner = OutgoingFrameScanner::new();
+    let mut server_hpack = Encoder::default();
+    let mut server_hpack_max: usize = 4_096;
+    let mut seen_stream_ids: Vec<u32> = Vec::new();
+    let mut stream_id_max_seen: u32 = 0;
+    let mut terminal_count: usize = 0;
+    let mut goaway_last_seen: Option<u32> = None;
+    let mut last_client_ping: Option<[u8; 8]> = None;
+
+    for op in ops {
+        match op {
+            FuzzClientOp::OpenRequest {
+                method,
+                scheme,
+                authority,
+                path,
+                extended_connect_protocol,
+                end_stream,
+                exact_body_len,
+                headers,
+            } => {
+                let spec = FuzzRequestHeaderSpec {
+                    method: *method,
+                    scheme: Some(scheme.clone()),
+                    authority: Some(authority.clone()),
+                    path: Some(path.clone()),
+                    protocol: extended_connect_protocol.clone(),
+                    http1_version: false,
+                    exact_body_len: *exact_body_len,
+                    headers: headers.clone(),
+                };
+                if let Some(req) = build_fuzz_request(&spec) {
+                    let res = conn.open_stream(&req, *end_stream, *exact_body_len);
+                    match res {
+                        Ok(stream_id) => {
+                            assert!(stream_id > 0 && stream_id <= MAX_STREAM_ID);
+                            assert_eq!(stream_id % 2, 1, "client stream IDs must be odd");
+                            assert!(stream_id > stream_id_max_seen);
+                            assert!(
+                                goaway_last_seen.is_none(),
+                                "opened stream after remote GOAWAY"
+                            );
+                            stream_id_max_seen = stream_id;
+                            seen_stream_ids.push(stream_id);
+                        }
+                        Err(OpenStreamRejection::AdmissionClosed) => {}
+                        Err(OpenStreamRejection::ConcurrencyLimit) => {
+                            assert!(goaway_last_seen.is_none());
+                        }
+                        Err(OpenStreamRejection::InvalidRequest(_)) => {}
+                    }
+                }
+            }
+            FuzzClientOp::SendData {
+                stream_idx,
+                data,
+                end_stream,
+            } => {
+                if let Some(sid) = pick_stream_id(&seen_stream_ids, &conn, *stream_idx) {
+                    let capped = if data.len() > 64 * 1024 {
+                        &data[..64 * 1024]
+                    } else {
+                        data.as_slice()
+                    };
+                    conn.send_data(sid, Bytes::copy_from_slice(capped), *end_stream);
+                }
+            }
+            FuzzClientOp::SendTrailers {
+                stream_idx,
+                trailers,
+            } => {
+                if let Some(sid) = pick_stream_id(&seen_stream_ids, &conn, *stream_idx) {
+                    let mut map = HeaderMap::new();
+                    for f in trailers {
+                        if let (Ok(n), Ok(mut v)) = (
+                            HeaderName::from_bytes(&f.name),
+                            HeaderValue::from_bytes(&f.value),
+                        ) {
+                            if f.sensitive {
+                                v.set_sensitive(true);
+                            }
+                            map.append(n, v);
+                        }
+                    }
+                    let _ = conn.send_trailers(sid, map);
+                }
+            }
+            FuzzClientOp::ResetStream {
+                stream_idx,
+                upload_error,
+            } => {
+                if let Some(sid) = pick_stream_id(&seen_stream_ids, &conn, *stream_idx) {
+                    if *upload_error {
+                        conn.reset_stream_for_upload_error(sid, now);
+                    } else {
+                        conn.reset_stream(sid, Reason::Cancel, now);
+                    }
+                }
+            }
+            FuzzClientOp::ReleaseRecv { stream_idx, bytes } => {
+                if let Some(sid) = pick_stream_id(&seen_stream_ids, &conn, *stream_idx) {
+                    conn.release_recv_capacity(sid, *bytes);
+                }
+            }
+            FuzzClientOp::AdvanceOutgoing {
+                drain_all,
+                max_bytes,
+            } => {
+                let avail = conn.outgoing_bytes().len();
+                let take = if *drain_all {
+                    avail
+                } else {
+                    (*max_bytes).min(avail)
+                };
+                if take > 0 {
+                    let chunk = conn.outgoing_bytes()[..take].to_vec();
+                    if let Some(ping) = out_scanner.feed(&chunk) {
+                        last_client_ping = Some(ping);
+                    }
+                    conn.advance_outgoing(take);
+                }
+            }
+            FuzzClientOp::Tick { advance_ms } => {
+                now += Duration::from_millis(u64::from((*advance_ms).min(35_000)));
+                let _ = conn.next_deadline();
+                conn.handle_timeout(now);
+            }
+            FuzzClientOp::BeginGracefulShutdown => {
+                conn.begin_graceful_shutdown();
+            }
+            FuzzClientOp::FeedEof => {
+                conn.feed_eof(now);
+            }
+            FuzzClientOp::ServerRawBytes { bytes, chunk_size } => {
+                feed_chunked(&mut conn, bytes, *chunk_size, now);
+            }
+            FuzzClientOp::ServerSettings {
+                ack,
+                entries,
+                chunk_size,
+            } => {
+                let mut frame_buf = BytesMut::new();
+                if *ack {
+                    frame::encode_settings_ack(&mut frame_buf);
+                } else {
+                    let capped: Vec<(u16, u32)> = entries.iter().copied().take(16).collect();
+                    frame::encode_settings(&capped, &mut frame_buf);
+                }
+                feed_chunked(&mut conn, &frame_buf, *chunk_size, now);
+            }
+            FuzzClientOp::ServerHeaders {
+                stream_id,
+                end_stream,
+                end_headers,
+                pad_len,
+                with_priority,
+                fields,
+                raw_fragment,
+                chunk_size,
+            } => {
+                let sid = resolve_server_stream_id(*stream_id, &seen_stream_ids);
+                let fragment = if !fields.is_empty() {
+                    if server_hpack_max != local.header_table_size as usize {
+                        server_hpack_max = local.header_table_size as usize;
+                        server_hpack.update_max_table_size(server_hpack_max);
+                    }
+                    let mut wire = Vec::new();
+                    server_hpack.begin_block(&mut wire);
+                    for f in fields {
+                        let idx = if f.sensitive {
+                            Indexing::NeverIndexed
+                        } else {
+                            Indexing::Incremental
+                        };
+                        server_hpack.encode_field(&f.name, &f.value, idx, &mut wire);
+                    }
+                    wire
+                } else {
+                    raw_fragment.clone()
+                };
+
+                let mut payload = BytesMut::new();
+                let mut flags = 0u8;
+                if *end_stream {
+                    flags |= FLAG_END_STREAM;
+                }
+                if *end_headers {
+                    flags |= FLAG_END_HEADERS;
+                }
+                if let Some(pad) = pad_len {
+                    flags |= FLAG_PADDED;
+                    payload.put_u8(*pad);
+                }
+                if *with_priority {
+                    flags |= FLAG_PRIORITY;
+                    payload.put_slice(&[0, 0, 0, 0, 16]);
+                }
+                payload.put_slice(&fragment);
+                if let Some(pad) = pad_len {
+                    payload.put_bytes(0, usize::from(*pad));
+                }
+
+                let mut frame_buf = BytesMut::new();
+                if payload.len() <= Http2Config::MAX_MAX_FRAME_SIZE as usize {
+                    FrameHeader {
+                        length: payload.len() as u32,
+                        frame_type: TYPE_HEADERS,
+                        flags,
+                        stream_id: sid & MAX_STREAM_ID,
+                    }
+                    .encode(&mut frame_buf);
+                    frame_buf.extend_from_slice(&payload);
+                    feed_chunked(&mut conn, &frame_buf, *chunk_size, now);
+                }
+            }
+            FuzzClientOp::ServerContinuation {
+                stream_id,
+                end_headers,
+                fragment,
+                chunk_size,
+            } => {
+                let sid = resolve_server_stream_id(*stream_id, &seen_stream_ids);
+                let capped = &fragment[..fragment.len().min(local.max_frame_size as usize)];
+                let mut frame_buf = BytesMut::new();
+                FrameHeader {
+                    length: capped.len() as u32,
+                    frame_type: TYPE_CONTINUATION,
+                    flags: if *end_headers { FLAG_END_HEADERS } else { 0 },
+                    stream_id: sid & MAX_STREAM_ID,
+                }
+                .encode(&mut frame_buf);
+                frame_buf.extend_from_slice(capped);
+                feed_chunked(&mut conn, &frame_buf, *chunk_size, now);
+            }
+            FuzzClientOp::ServerData {
+                stream_id,
+                end_stream,
+                pad_len,
+                data,
+                chunk_size,
+            } => {
+                let sid = resolve_server_stream_id(*stream_id, &seen_stream_ids);
+                let max_data = (local.max_frame_size as usize).saturating_sub(256);
+                let capped = &data[..data.len().min(max_data)];
+                let mut payload = BytesMut::new();
+                let mut flags = 0u8;
+                if *end_stream {
+                    flags |= FLAG_END_STREAM;
+                }
+                if let Some(pad) = pad_len {
+                    flags |= FLAG_PADDED;
+                    payload.put_u8(*pad);
+                }
+                payload.put_slice(capped);
+                if let Some(pad) = pad_len {
+                    payload.put_bytes(0, usize::from(*pad));
+                }
+                let mut frame_buf = BytesMut::new();
+                if payload.len() <= Http2Config::MAX_MAX_FRAME_SIZE as usize {
+                    FrameHeader {
+                        length: payload.len() as u32,
+                        frame_type: TYPE_DATA,
+                        flags,
+                        stream_id: sid & MAX_STREAM_ID,
+                    }
+                    .encode(&mut frame_buf);
+                    frame_buf.extend_from_slice(&payload);
+                    feed_chunked(&mut conn, &frame_buf, *chunk_size, now);
+                }
+            }
+            FuzzClientOp::ServerWindowUpdate {
+                stream_id,
+                increment,
+            } => {
+                let sid = if *stream_id == 0 {
+                    0
+                } else {
+                    resolve_server_stream_id(*stream_id, &seen_stream_ids)
+                };
+                let mut frame_buf = BytesMut::new();
+                FrameHeader {
+                    length: 4,
+                    frame_type: TYPE_WINDOW_UPDATE,
+                    flags: 0,
+                    stream_id: sid & MAX_STREAM_ID,
+                }
+                .encode(&mut frame_buf);
+                frame_buf.put_u32(*increment);
+                conn.feed_bytes(&frame_buf, now);
+            }
+            FuzzClientOp::ServerPing {
+                ack,
+                payload,
+                ack_last_client_ping,
+            } => {
+                let opaque = if *ack && *ack_last_client_ping {
+                    last_client_ping.unwrap_or(*payload)
+                } else {
+                    *payload
+                };
+                let mut frame_buf = BytesMut::new();
+                frame::encode_ping(*ack, opaque, &mut frame_buf);
+                conn.feed_bytes(&frame_buf, now);
+            }
+            FuzzClientOp::ServerRstStream {
+                stream_id,
+                error_code,
+            } => {
+                let sid = resolve_server_stream_id(*stream_id, &seen_stream_ids);
+                let mut frame_buf = BytesMut::new();
+                FrameHeader {
+                    length: 4,
+                    frame_type: TYPE_RST_STREAM,
+                    flags: 0,
+                    stream_id: sid & MAX_STREAM_ID,
+                }
+                .encode(&mut frame_buf);
+                frame_buf.put_u32(*error_code);
+                conn.feed_bytes(&frame_buf, now);
+            }
+            FuzzClientOp::ServerGoAway {
+                last_stream_id,
+                error_code,
+                debug_data,
+            } => {
+                let capped = &debug_data[..debug_data.len().min(512)];
+                let mut frame_buf = BytesMut::new();
+                FrameHeader {
+                    length: (8 + capped.len()) as u32,
+                    frame_type: TYPE_GOAWAY,
+                    flags: 0,
+                    stream_id: 0,
+                }
+                .encode(&mut frame_buf);
+                frame_buf.put_u32(*last_stream_id);
+                frame_buf.put_u32(*error_code);
+                frame_buf.put_slice(capped);
+                conn.feed_bytes(&frame_buf, now);
+            }
+            FuzzClientOp::ServerPushPromise { stream_id, payload } => {
+                let capped = &payload[..payload.len().min(128)];
+                let mut frame_buf = BytesMut::new();
+                FrameHeader {
+                    length: capped.len() as u32,
+                    frame_type: TYPE_PUSH_PROMISE,
+                    flags: 0,
+                    stream_id: stream_id & MAX_STREAM_ID,
+                }
+                .encode(&mut frame_buf);
+                frame_buf.put_slice(capped);
+                conn.feed_bytes(&frame_buf, now);
+            }
+            FuzzClientOp::ServerPriority { stream_id, payload } => {
+                let capped = &payload[..payload.len().min(16)];
+                let mut frame_buf = BytesMut::new();
+                FrameHeader {
+                    length: capped.len() as u32,
+                    frame_type: TYPE_PRIORITY,
+                    flags: 0,
+                    stream_id: stream_id & MAX_STREAM_ID,
+                }
+                .encode(&mut frame_buf);
+                frame_buf.put_slice(capped);
+                conn.feed_bytes(&frame_buf, now);
+            }
+            FuzzClientOp::ServerUnknown {
+                frame_type,
+                stream_id,
+                payload,
+            } => {
+                let ftype = (*frame_type).max(0x0a);
+                let capped = &payload[..payload.len().min(64)];
+                let mut frame_buf = BytesMut::new();
+                FrameHeader {
+                    length: capped.len() as u32,
+                    frame_type: ftype,
+                    flags: 0,
+                    stream_id: stream_id & MAX_STREAM_ID,
+                }
+                .encode(&mut frame_buf);
+                frame_buf.put_slice(capped);
+                conn.feed_bytes(&frame_buf, now);
+            }
+        }
+
+        // Drain events and check all protocol/DoS/GOAWAY invariants.
+        let _ = drain_and_verify_events(&mut conn, &mut terminal_count, &mut goaway_last_seen);
+        verify_connection_invariants(&conn, &local, goaway_last_seen);
+    }
+
+    // Verify clean teardown.
+    conn.begin_graceful_shutdown();
+    if !conn.is_terminated() {
+        conn.feed_eof(now);
+    }
+    let _ = drain_and_verify_events(&mut conn, &mut terminal_count, &mut goaway_last_seen);
+    assert!(conn.is_terminated());
+    assert_eq!(conn.active_stream_count(), 0);
+    assert_eq!(terminal_count, 1);
+
+    // Flush any remaining outgoing frames through our wire scanner.
+    let remaining = conn.outgoing_bytes().to_vec();
+    if !remaining.is_empty() {
+        let _ = out_scanner.feed(&remaining);
+        conn.advance_outgoing(remaining.len());
+    }
+    assert!(!conn.has_outgoing_bytes());
+}
+
+fn drain_and_verify_events(
+    conn: &mut ClientConnection,
+    terminal_count: &mut usize,
+    goaway_last_seen: &mut Option<u32>,
+) -> usize {
+    let mut count = 0usize;
+    while let Some(event) = conn.poll_event() {
+        count += 1;
+        match event {
+            ClientEvent::RemoteGoAway { last_stream_id, .. } => {
+                if let Some(prev) = *goaway_last_seen {
+                    assert!(
+                        last_stream_id <= prev,
+                        "accepted increasing GOAWAY last_stream_id"
+                    );
+                }
+                *goaway_last_seen = Some(last_stream_id);
+            }
+            ClientEvent::StreamFailed {
+                stream_id,
+                fault: StreamFault::UnprocessedGoAway { last_stream_id, .. },
+            } => {
+                assert!(
+                    stream_id > last_stream_id,
+                    "marked stream {stream_id} <= last_stream_id {last_stream_id} as unprocessed"
+                );
+            }
+            ClientEvent::ConnectionTerminated { .. } => {
+                *terminal_count += 1;
+                assert!(
+                    *terminal_count <= 1,
+                    "emitted duplicate ConnectionTerminated"
+                );
+            }
+            _ => {}
+        }
+    }
+    count
+}
+
+fn verify_connection_invariants(
+    conn: &ClientConnection,
+    local: &LocalSettings,
+    goaway_last_seen: Option<u32>,
+) {
+    assert!(conn.conn_send_window_raw() <= MAX_WINDOW_SIZE);
+    assert!(conn.conn_recv_window_remaining() <= Http2Config::MAX_FLOW_CONTROL_WINDOW);
+    assert!(conn.pending_continuation_count() <= MAX_CONTINUATION_FRAMES);
+    assert!(conn.pending_control_responses() <= MAX_PENDING_CONTROL_RESPONSES);
+    assert!(conn.consecutive_empty_data() <= MAX_EMPTY_DATA_FRAMES);
+    assert!(conn.consecutive_ignored_frames() <= MAX_CONSECUTIVE_IGNORED_FRAMES);
+    assert!(conn.recently_reset_len() <= local.max_concurrent_reset_streams);
+
+    if let Some(last_id) = conn.remote_goaway_last_stream_id() {
+        assert!(!conn.is_accepting_streams());
+        assert_eq!(goaway_last_seen, Some(last_id));
+        for sid in conn.active_stream_ids() {
+            assert!(
+                sid <= last_id,
+                "active stream {sid} survived GOAWAY last_stream_id={last_id}"
+            );
+        }
+    }
+
+    for sid in conn.active_stream_ids() {
+        assert!(sid > 0 && sid <= MAX_STREAM_ID && sid % 2 == 1);
+        if let Some(sw) = conn.stream_send_window_raw(sid) {
+            assert!(sw <= MAX_WINDOW_SIZE);
+        }
+        if let Some(rw) = conn.stream_recv_window_remaining(sid) {
+            assert!(rw <= Http2Config::MAX_FLOW_CONTROL_WINDOW);
+        }
+    }
+
+    let _ = conn.peer_max_frame_size();
+    let _ = conn.next_stream_id();
+}
+
+fn feed_chunked(conn: &mut ClientConnection, bytes: &[u8], chunk_size: u8, now: Instant) {
+    if chunk_size == 0 || bytes.len() <= usize::from(chunk_size) {
+        conn.feed_bytes(bytes, now);
+        return;
+    }
+    let step = usize::from(chunk_size);
+    for chunk in bytes.chunks(step) {
+        conn.feed_bytes(chunk, now);
+    }
+}
+
+fn pick_stream_id(seen: &[u32], conn: &ClientConnection, idx: u8) -> Option<u32> {
+    let active = conn.active_stream_ids();
+    if !active.is_empty() && (idx & 1) == 0 {
+        return Some(active[usize::from(idx / 2) % active.len()]);
+    }
+    if seen.is_empty() {
+        return None;
+    }
+    Some(seen[usize::from(idx) % seen.len()])
+}
+
+fn resolve_server_stream_id(raw: u32, seen: &[u32]) -> u32 {
+    if raw < 16 && !seen.is_empty() {
+        return seen[raw as usize % seen.len()];
+    }
+    raw
+}
+
+fn sanitize_nonzero_stream_id(raw: u32) -> u32 {
+    let masked = raw & MAX_STREAM_ID;
+    if masked == 0 { 1 } else { masked }
+}
+
+fn reason_from_byte(code: u8) -> Reason {
+    match code % 14 {
+        0 => Reason::NoError,
+        1 => Reason::ProtocolError,
+        2 => Reason::InternalError,
+        3 => Reason::FlowControlError,
+        4 => Reason::SettingsTimeout,
+        5 => Reason::StreamClosed,
+        6 => Reason::FrameSizeError,
+        7 => Reason::RefusedStream,
+        8 => Reason::Cancel,
+        9 => Reason::CompressionError,
+        10 => Reason::ConnectError,
+        11 => Reason::EnhanceYourCalm,
+        12 => Reason::InadequateSecurity,
+        _ => Reason::Http11Required,
+    }
+}
+
+struct OutgoingFrameScanner {
+    preface_remaining: usize,
+    buf: BytesMut,
+}
+
+impl OutgoingFrameScanner {
+    fn new() -> Self {
+        Self {
+            preface_remaining: CLIENT_PREFACE.len(),
+            buf: BytesMut::new(),
+        }
+    }
+
+    fn feed(&mut self, mut bytes: &[u8]) -> Option<[u8; 8]> {
+        if self.preface_remaining > 0 {
+            let take = bytes.len().min(self.preface_remaining);
+            let start = CLIENT_PREFACE.len() - self.preface_remaining;
+            assert_eq!(
+                &bytes[..take],
+                &CLIENT_PREFACE[start..start + take],
+                "client emitted invalid preface bytes"
+            );
+            self.preface_remaining -= take;
+            bytes = &bytes[take..];
+        }
+        self.buf.extend_from_slice(bytes);
+
+        let mut last_ping = None;
+        while self.buf.len() >= FRAME_HEADER_LEN {
+            let mut raw_header = [0u8; FRAME_HEADER_LEN];
+            raw_header.copy_from_slice(&self.buf[..FRAME_HEADER_LEN]);
+            // Client MUST keep reserved stream ID bit unset (RFC 9113 §4.1).
+            assert_eq!(
+                raw_header[5] & 0x80,
+                0,
+                "client set reserved stream ID bit in outgoing frame"
+            );
+            let header = FrameHeader::parse(&raw_header);
+            let total = FRAME_HEADER_LEN + (header.length as usize);
+            if self.buf.len() < total {
+                break;
+            }
+            let _ = self.buf.split_to(FRAME_HEADER_LEN);
+            let payload = self.buf.split_to(header.length as usize);
+            if header.frame_type == TYPE_PING
+                && (header.flags & FLAG_ACK) == 0
+                && payload.len() == 8
+            {
+                let mut opaque = [0u8; 8];
+                opaque.copy_from_slice(&payload);
+                last_ping = Some(opaque);
+            }
+        }
+        last_ping
+    }
+}
