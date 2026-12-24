@@ -71,10 +71,15 @@ struct VirtualClock {
     state: Mutex<VirtualClockState>,
 }
 
+fn fixed_origin() -> Instant {
+    static ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    *ORIGIN.get_or_init(Instant::now)
+}
+
 impl VirtualClock {
     fn new() -> Self {
         Self {
-            origin: Instant::now(),
+            origin: fixed_origin(),
             state: Mutex::new(VirtualClockState {
                 elapsed: Duration::ZERO,
                 next_id: 1,
@@ -222,7 +227,7 @@ impl H2Clock for FuzzH2Clock {
     type Sleep = VirtualSleep;
 
     fn now(&self) -> Instant {
-        active_clock().map(|c| c.now()).unwrap_or_else(Instant::now)
+        active_clock().map_or_else(fixed_origin, |c| c.now())
     }
 
     fn sleep_until(&self, deadline: Instant) -> Self::Sleep {

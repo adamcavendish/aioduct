@@ -276,7 +276,7 @@ let rb = client.get("http://example.com").unwrap()
 
 // HTTP upgrade (WebSocket)
 let rb = client.get("http://example.com/ws").unwrap()
-    .upgrade();  // sets Connection: Upgrade, Upgrade: websocket, HTTP/1.1
+    .upgrade();  // sets Connection: Upgrade, Upgrade: websocket, Sec-WebSocket-Version: 13, OS-entropy Sec-WebSocket-Key, HTTP/1.1 (AioductError::Entropy on OS entropy failure)
 ```
 
 ### Inspecting a builder
@@ -1000,6 +1000,7 @@ use aioduct::AioductError;
 // AioductError::PoolLimit { kind, limit } — a configured pool limit was reached
 // AioductError::PoolWaitTimeout — the pool wait deadline elapsed
 // AioductError::Blocking*       — blocking client misuse variants
+// AioductError::Entropy { os_code, message } — OS cryptographic entropy (`getrandom`) failed
 // AioductError::Internal { message } — internal invariant violation
 // AioductError::Context { url, remote_addr, source } — a failure with typed request context
 ```

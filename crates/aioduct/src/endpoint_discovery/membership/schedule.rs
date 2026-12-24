@@ -1,6 +1,5 @@
 //! Refresh attempts can move a retry deadline, never a confirmation's expiry.
 
-use std::hash::{BuildHasher, Hasher, RandomState};
 use std::time::{Duration, Instant};
 
 use super::{Confirmation, Member, Membership, RoundResult};
@@ -64,12 +63,18 @@ struct Retry {
 }
 
 impl Retry {
-    fn update(&mut self, family: EndpointFamilies, result: &RoundResult, now: Instant) {
+    fn update(
+        &mut self,
+        family: EndpointFamilies,
+        result: &RoundResult,
+        now: Instant,
+        mut next_u64: impl FnMut() -> u64,
+    ) {
         if result.retry.is_some_and(|retry| retry.contains(family)) {
             // Keep the first retry jittered even with the default one-second
             // minimum. Subsequent ceilings double up to 30 seconds.
             let ceiling_ms = (2000_u64 << self.failures.min(4)).min(30_000);
-            let random = RandomState::new().build_hasher().finish();
+            let random = next_u64();
             self.next = now.checked_add(Duration::from_millis(
                 ceiling_ms / 2 + random % (ceiling_ms / 2),
             ));
@@ -96,9 +101,14 @@ pub(crate) enum NextRefresh {
 }
 
 impl Schedule {
-    pub(crate) fn finish(&mut self, result: &RoundResult, now: Instant) {
-        self.ipv4.update(Ipv4, result, now);
-        self.ipv6.update(Ipv6, result, now);
+    pub(crate) fn finish(
+        &mut self,
+        result: &RoundResult,
+        now: Instant,
+        mut next_u64: impl FnMut() -> u64,
+    ) {
+        self.ipv4.update(Ipv4, result, now, &mut next_u64);
+        self.ipv6.update(Ipv6, result, now, &mut next_u64);
         // Conflicting NXDOMAIN evidence needs a single retry covering the
         // whole scope. Independent jitter must not split it into two rounds.
         if result.retry == Some(Both) {

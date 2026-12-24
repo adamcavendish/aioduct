@@ -70,6 +70,7 @@ pub mod dns;
 ))]
 pub(crate) mod dns;
 mod endpoint_discovery;
+mod entropy;
 /// Error types for HTTP operations.
 pub mod error;
 /// Forwarded header builder and parser (RFC 7239).

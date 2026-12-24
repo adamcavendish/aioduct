@@ -22,7 +22,7 @@ aioduct uses feature flags to control runtime, TLS, and serialization dependenci
 | `brotli`              | brotli                                      | Stable       | Brotli response decompression                                                                                      |
 | `zstd`                | zstd                                        | Stable       | Zstd response decompression                                                                                        |
 | `blocking`            | selected native runtime                     | Stable       | Synchronous wrapper for Tokio, smol, or compio clients                                                             |
-| `dns`                 | getrandom                                   | Stable       | Runtime-agnostic Sans-IO DNS resolver (UDP and TCP; works across tokio, smol, compio, and blocking)                |
+| `dns`                 | none                                        | Stable       | Runtime-agnostic Sans-IO DNS resolver (UDP and TCP; works across tokio, smol, compio, and blocking)                |
 | `doh`                 | `dns`, `rustls`                             | Stable       | Runtime-agnostic Sans-IO DNS-over-HTTPS (RFC 8484; requires one rustls provider, works across all native runtimes) |
 | `dot`                 | `dns`, `rustls`                             | Stable       | Runtime-agnostic Sans-IO DNS-over-TLS (RFC 7858; requires one rustls provider, works across all native runtimes)   |
 | `tower`               | tower-service, tower-layer                  | Stable       | Tower Service/Layer integration                                                                                    |
@@ -147,5 +147,6 @@ These are pulled in regardless of feature flags:
 - `bytes` — Zero-copy byte buffers
 - `pin-project-lite` — Safe pin projections
 - `thiserror` — Error derive macros
-- `base64` — Base64 encoding for basic auth
+- `base64` — Base64 encoding for basic auth and WebSocket handshake keys
+- `getrandom` — OS cryptographic entropy for Digest `cnonce`, WebSocket keys, multipart boundaries, DNS transaction IDs, and retry backoff jitter
 - `percent-encoding` — URL percent-encoding for query params and forms

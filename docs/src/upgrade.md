@@ -12,7 +12,7 @@ let client = TokioClient::new();
 
 let resp = client
     .get("http://example.com/ws")?
-    .upgrade()  // sets Connection: Upgrade + Upgrade: websocket + HTTP/1.1
+    .upgrade()  // sets Connection: Upgrade, Upgrade: websocket, Sec-WebSocket-Version: 13, OS-entropy Sec-WebSocket-Key, HTTP/1.1
     .send()
     .await?;
 
@@ -63,7 +63,7 @@ For proxy/gateway use cases, see [Request Forwarding](request_forwarding.md) whi
 ## How It Works
 
 1. **HTTP/1.1**: Call `.upgrade()` on `RequestBuilder` to set the required headers (`Connection: Upgrade`,
-   `Upgrade: websocket`) and force HTTP/1.1.
+   `Upgrade: websocket`, `Sec-WebSocket-Version: 13`, and a 16-byte OS-entropy `Sec-WebSocket-Key`) and force HTTP/1.1. If the OS entropy source fails, the error is deferred on the builder and returned as `AioductError::Entropy` from `build()` or `send()` without emitting a fallback key.
 2. **HTTP/2**: Insert a `Protocol` extension into the request and use `CONNECT` method. The server must have `SETTINGS_ENABLE_CONNECT_PROTOCOL` enabled.
 3. Send the request and check for `101` (H1) or any `2xx` status (H2 CONNECT).
 4. Consume the native aioduct response with `response.upgrade().await?`. On
@@ -131,4 +131,4 @@ let ws_stream = tokio_tungstenite::WebSocketStream::from_raw_socket(
 
 - HTTP/1.1 upgrades use `Connection: Upgrade` + `Upgrade: websocket` headers → 101
 - HTTP/2 extended CONNECT uses `CONNECT` method + `:protocol` pseudo-header → any `2xx` status (commonly `200`)
-- You can set additional WebSocket-specific headers (like `Sec-WebSocket-Key`) manually via `.header_str()`
+- `.upgrade()` generates a fresh 16-byte OS-entropy `Sec-WebSocket-Key` automatically (failing closed with `AioductError::Entropy` on OS entropy failure); you can still set additional WebSocket headers (such as `Sec-WebSocket-Protocol` or a custom `Sec-WebSocket-Key` override) after `.upgrade()` via `.header_str()`

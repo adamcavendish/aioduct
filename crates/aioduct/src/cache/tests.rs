@@ -1446,6 +1446,10 @@ fn stale_if_error_rejects_local_config_and_allows_network_sub_enum_errors() {
             message: "upload failed".to_owned(),
         },
         AioductError::ChunkDownload(crate::ChunkDownloadError::UnexpectedMultipartByteRanges),
+        AioductError::Entropy {
+            os_code: Some(38),
+            message: "entropy unavailable".to_owned(),
+        },
         AioductError::Internal {
             message: "invariant",
         },

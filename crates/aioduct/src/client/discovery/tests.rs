@@ -883,3 +883,161 @@ async fn tokio_immediately_due_refresh_yields_before_another_round() {
     assert_eq!(count.load(Ordering::Relaxed), 1);
     assert_eq!(addresses(&first.await.unwrap().unwrap()), [address(1)]);
 }
+
+#[test]
+fn discovery_seeds_per_origin_jitter_once_schedules_deterministically_and_falls_back_on_os_error() {
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    use hyper::rt::{Read, ReadBufCursor, Write};
+
+    use crate::client::HttpEngineBuilder;
+    use crate::core::entropy::SplitMix64;
+    use crate::mode::{EngineMode, LocalMode, SendMode};
+    use crate::observer::NoopObserver;
+    use crate::runtime::fake::{FakeLocalRuntime, FakeRuntime};
+    use crate::runtime::{ConnectorLocal, ConnectorSend, SocketConfig, TransportLifetime};
+
+    struct UnusedStream;
+
+    impl SocketConfig for UnusedStream {
+        fn set_keepalive(
+            &self,
+            _: Duration,
+            _: Option<Duration>,
+            _: Option<u32>,
+        ) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Read for UnusedStream {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: ReadBufCursor<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Write for UnusedStream {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct UnusedConnector;
+
+    impl ConnectorSend for UnusedConnector {
+        type Stream = UnusedStream;
+
+        async fn connect(&self, _: SocketAddr, _: TransportLifetime) -> io::Result<Self::Stream> {
+            Err(io::Error::other("unused in discovery jitter unit test"))
+        }
+    }
+
+    impl ConnectorLocal for UnusedConnector {
+        type Stream = UnusedStream;
+
+        async fn connect(&self, _: SocketAddr, _: TransportLifetime) -> io::Result<Self::Stream> {
+            Err(io::Error::other("unused in discovery jitter unit test"))
+        }
+    }
+
+    type EnterFakeContext = fn(Box<dyn FnOnce(&crate::runtime::fake::FakeHandle)>);
+
+    fn run<R, M>(enter: EnterFakeContext)
+    where
+        R: RuntimeCompletion<Mode = M>,
+        M: EngineMode<R, UnusedConnector, NoopObserver>
+            + crate::client::builder::BuildEngineMode<R>,
+    {
+        enter(Box::new(|rt| {
+            rt.set_entropy_seed(0xD15C_0001);
+            let mut expected_outer = SplitMix64::new(0xD15C_0001);
+            let expected_seed = u64::from_le_bytes(expected_outer.next_array::<8>());
+            let mut expected_origin_rng = SplitMix64::new(expected_seed);
+            let expected_j4 = expected_origin_rng.next_u64() % 1000;
+            let expected_j6 = expected_origin_rng.next_u64() % 1000;
+
+            let (resolver, _calls) = script();
+            let config = ClientSideLoadBalancingConfig::default()
+                .min_refresh_interval(Duration::from_nanos(1));
+            let engine =
+                HttpEngineBuilder::<R, UnusedConnector, NoopObserver, M>::new(UnusedConnector)
+                    .resolver(resolver)
+                    .client_side_load_balancing(config.clone())
+                    .build_inner()
+                    .expect("build discovery engine");
+            let discovery = engine.discovery.as_deref().expect("discovery enabled");
+
+            let primary_uri: Uri = "https://deterministic.test/".parse().unwrap();
+            let primary = registered(&engine.core, discovery, &primary_uri);
+            // Second lookup hits the cached origin without re-sampling entropy.
+            let primary_cached = registered(&engine.core, discovery, &primary_uri);
+            assert!(Arc::ptr_eq(&primary, &primary_cached));
+            assert_eq!(rt.entropy_reads(), 1);
+
+            // Failed dual-family round uses the origin's SplitMix64 stream
+            // deterministically without calling OS entropy inside the lock.
+            let now = rt.now();
+            let round_id = {
+                let mut state = primary.state.lock();
+                state.table.begin(EndpointFamilies::Both, None)
+            };
+            primary.finish(round_id, Some(AioductError::Timeout));
+            assert_eq!(rt.entropy_reads(), 1);
+
+            let expected_delay = Duration::from_millis(1000 + expected_j4.max(expected_j6));
+            let next = {
+                let state = primary.state.lock();
+                state.schedule.next(&state.table, &config, now)
+            };
+            assert_eq!(next, NextRefresh::Sleep(expected_delay));
+
+            // OS entropy failure falls back cleanly so Discovery::origin stays
+            // infallible and still schedules a bounded backoff delay.
+            rt.fail_entropy(Some(AioductError::Entropy {
+                os_code: Some(38),
+                message: "injected discovery entropy failure".to_owned(),
+            }));
+            let fallback_uri: Uri = "https://fallback.test/".parse().unwrap();
+            let fallback = registered(&engine.core, discovery, &fallback_uri);
+            assert_eq!(rt.entropy_reads(), 2);
+
+            let fb_round = {
+                let mut state = fallback.state.lock();
+                state.table.begin(EndpointFamilies::Both, None)
+            };
+            fallback.finish(fb_round, Some(AioductError::Timeout));
+            assert_eq!(rt.entropy_reads(), 2);
+            let NextRefresh::Sleep(fb_delay) = ({
+                let state = fallback.state.lock();
+                state.schedule.next(&state.table, &config, now)
+            }) else {
+                panic!("expected bounded fallback retry sleep");
+            };
+            assert!(
+                (Duration::from_millis(1000)..Duration::from_millis(2000)).contains(&fb_delay),
+                "fallback delay out of [1000ms, 2000ms): {fb_delay:?}"
+            );
+        }));
+    }
+
+    run::<FakeRuntime, SendMode>(|f| FakeRuntime::enter(f));
+    run::<FakeLocalRuntime, LocalMode>(|f| FakeLocalRuntime::enter(f));
+}

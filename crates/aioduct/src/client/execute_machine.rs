@@ -361,11 +361,6 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
         };
 
         if initial_error.is_none() {
-            if let (Some(snapshot), Some(digest)) =
-                (replay_snapshot.as_mut(), core.digest_auth.as_ref())
-            {
-                snapshot.refresh_digest_authorization(digest);
-            }
             if let Some(snapshot) = replay_snapshot.as_ref() {
                 force_addr = snapshot.force_addr;
                 original_fragment = snapshot.fragment().map(str::to_owned);
@@ -378,6 +373,13 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
                 initial_error = Some(AioductError::HttpsOnly(
                     first_uri.scheme_str().unwrap_or("none").to_owned(),
                 ));
+            }
+            if initial_error.is_none()
+                && let (Some(snapshot), Some(digest)) =
+                    (replay_snapshot.as_mut(), core.digest_auth.as_ref())
+                && let Err(error) = snapshot.refresh_digest_authorization(digest, core.fill_random)
+            {
+                initial_error = Some(error);
             }
         }
 
@@ -1129,14 +1131,19 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
                 message: "digest auth configuration unexpectedly missing",
             }));
         };
-        let Some(auth_value) = digest.authorize_prepared(
+        let auth_value = match digest.authorize_prepared_with_entropy(
             retry.snapshot.method(),
             retry.snapshot.request_uri(),
             &challenge,
-        ) else {
-            return Self::finish(Err(AioductError::Internal {
-                message: "digest authorization failed after replay quiescence",
-            }));
+            self.core.fill_random,
+        ) {
+            Ok(Some(value)) => value,
+            Ok(None) => {
+                return Self::finish(Err(AioductError::Internal {
+                    message: "digest authorization failed after replay quiescence",
+                }));
+            }
+            Err(error) => return Self::finish(Err(error)),
         };
 
         self.current_headers
@@ -1446,11 +1453,28 @@ pub(crate) mod fuzz_harness {
         pub discard_fails: bool,
     }
 
+    const FUZZ_WALL_SECS: i64 = 1_700_000_000;
+    const FUZZ_ENTROPY_SEED: u64 = 0xE8EC_F022_0000_0001;
+
+    thread_local! {
+        static FUZZ_RNG: std::cell::Cell<crate::core::entropy::SplitMix64> =
+            const { std::cell::Cell::new(crate::core::entropy::SplitMix64::new(FUZZ_ENTROPY_SEED)) };
+    }
+
+    fn fuzz_deterministic_random(dest: &mut [u8]) -> Result<(), AioductError> {
+        FUZZ_RNG.with(|cell| {
+            let mut rng = cell.get();
+            rng.fill_bytes(dest);
+            cell.set(rng);
+        });
+        Ok(())
+    }
+
     fn build_core(cfg: &FuzzExecuteConfig, seed_uri: &Uri) -> HttpEngineCore<()> {
         let mut sensitive_headers = HashSet::new();
         sensitive_headers.insert(HeaderName::from_static("x-custom-secret"));
 
-        const FUZZ_WALL_SECS: i64 = 1_700_000_000;
+        FUZZ_RNG.with(|cell| cell.set(crate::core::entropy::SplitMix64::new(FUZZ_ENTROPY_SEED)));
         let fuzz_wall = crate::core::time::UnixTime::from_secs(FUZZ_WALL_SECS);
         let cache = match cfg.cache_seed {
             FuzzCacheSeed::None => None,
@@ -1530,6 +1554,7 @@ pub(crate) mod fuzz_harness {
                 std::time::SystemTime::UNIX_EPOCH
                     + std::time::Duration::from_secs(FUZZ_WALL_SECS as u64)
             },
+            fill_random: fuzz_deterministic_random,
             base_url: None,
             address_family: AddressFamily::default(),
             redirect_policy,

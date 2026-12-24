@@ -1592,14 +1592,28 @@ fn upgrade_io_body_and_control_state_edge_cases() {
 
 #[test]
 fn driver_preface_write_zero_cancel_upload_and_tunnel_close_edges() {
-    use super::driver::{H2Clock, WallH2Clock};
+    use super::driver::{FixedH2Clock, FnNowH2Clock, H2Clock};
     use crate::h2_proto::settings::LocalSettings;
 
-    // 1. WallH2Clock::sleep_until returns Poll::Pending.
+    // 1. FnNowH2Clock tracks the virtual clock across advances while sleep_until
+    //    stays Pending; FixedH2Clock stays pinned across advances with Pending sleep.
     let mut cx = Context::from_waker(Waker::noop());
-    let wall_clock = WallH2Clock;
-    let mut sleep = wall_clock.sleep_until(wall_clock.now());
-    assert!(Pin::new(&mut sleep).poll(&mut cx).is_pending());
+    FakeRuntime::enter(|rt| {
+        let t0 = rt.now();
+        let fn_clock = FnNowH2Clock::new(FakeRuntime::now);
+        let fixed_clock = FixedH2Clock(t0);
+        assert_eq!(fn_clock.now(), t0);
+        assert_eq!(fixed_clock.now(), t0);
+
+        rt.advance(Duration::from_secs(5));
+        assert_eq!(fn_clock.now(), t0 + Duration::from_secs(5));
+        assert_eq!(fixed_clock.now(), t0);
+
+        let mut fn_sleep = fn_clock.sleep_until(fn_clock.now());
+        assert!(Pin::new(&mut fn_sleep).poll(&mut cx).is_pending());
+        let mut fixed_sleep = fixed_clock.sleep_until(t0);
+        assert!(Pin::new(&mut fixed_sleep).poll(&mut cx).is_pending());
+    });
 
     // 2. flush_initial_preface: Pending once then Ok; WriteZero -> Err.
     struct FlakyWriteIo {
@@ -1640,7 +1654,8 @@ fn driver_preface_write_zero_cancel_upload_and_tunnel_close_edges() {
     }
 
     FakeRuntime::enter(|rt| {
-        let (_conn, mut drv) = super::handshake_with_clock::<WallH2Clock, _, Empty<Bytes>>(
+        let (_conn, mut drv) = super::handshake_with_clock_instance::<_, _, Empty<Bytes>>(
+            FnNowH2Clock::new(FakeRuntime::now),
             FlakyWriteIo {
                 pending_once: true,
                 return_zero: false,
@@ -1649,7 +1664,8 @@ fn driver_preface_write_zero_cancel_upload_and_tunnel_close_edges() {
         );
         rt.block_on(drv.flush_initial_preface()).unwrap();
 
-        let (_conn_z, mut drv_z) = super::handshake_with_clock::<WallH2Clock, _, Empty<Bytes>>(
+        let (_conn_z, mut drv_z) = super::handshake_with_clock_instance::<_, _, Empty<Bytes>>(
+            FnNowH2Clock::new(FakeRuntime::now),
             FlakyWriteIo {
                 pending_once: false,
                 return_zero: true,
@@ -2365,9 +2381,10 @@ fn blackhole_terminal_exits_immediately_and_local_goaway_flush_is_bounded() {
         drop(driver4);
 
         // 5. Clean idle peer EOF exits immediately despite paused socket writes,
-        //    even under WallH2Clock where `sleep_until` never fires.
+        //    even under FnNowH2Clock where `sleep_until` never fires.
         let (io5, peer5) = mock_duplex();
-        let (_conn5, driver5) = super::handshake_with_clock::<super::WallH2Clock, _, Empty<Bytes>>(
+        let (_conn5, driver5) = super::handshake_with_clock_instance::<_, _, Empty<Bytes>>(
+            super::FnNowH2Clock::new(FakeRuntime::now),
             io5,
             crate::h2_proto::settings::LocalSettings::default(),
         );

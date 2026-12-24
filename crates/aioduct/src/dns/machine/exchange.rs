@@ -17,6 +17,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::core::entropy::SplitMix64;
 use crate::dns::config::{
     LookupOptions, NameServer, NameServerProtocol, ValidatedDohEndpoint, ValidatedTlsServerName,
 };
@@ -46,31 +47,25 @@ pub(crate) trait DnsRng {
 /// [`DnsRng`] implementation for live traffic.
 #[derive(Clone, Debug)]
 pub(crate) struct SeededDnsRng {
-    state: u64,
+    inner: SplitMix64,
 }
 
 impl SeededDnsRng {
     /// Create a new deterministic RNG seeded with `seed`.
     pub(crate) const fn new(seed: u64) -> Self {
-        Self { state: seed }
-    }
-
-    fn next_raw_u64(&mut self) -> u64 {
-        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
+        Self {
+            inner: SplitMix64::new(seed),
+        }
     }
 }
 
 impl DnsRng for SeededDnsRng {
     fn next_u16(&mut self) -> Result<u16, DnsError> {
-        Ok((self.next_raw_u64() >> 48) as u16)
+        Ok(self.inner.next_u16())
     }
 
     fn next_u64(&mut self) -> Result<u64, DnsError> {
-        Ok(self.next_raw_u64())
+        Ok(self.inner.next_u64())
     }
 }
 

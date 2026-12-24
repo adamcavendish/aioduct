@@ -581,6 +581,14 @@ fn classify_maps_http_protocol_and_proxy_errors() {
             EndpointDiscoveryErrorKind::Permanent,
             false,
         ),
+        (
+            AioductError::Entropy {
+                os_code: Some(38),
+                message: "entropy unavailable".to_owned(),
+            },
+            EndpointDiscoveryErrorKind::Permanent,
+            false,
+        ),
     ] {
         assert_eq!(EndpointDiscoveryErrorKind::classify(&source), expected);
         assert_eq!(expected.is_retryable(), retry);

@@ -3,7 +3,8 @@
 use aioduct::__fuzz::http_field::{is_token, parse_quoted_string_strict};
 use aioduct::__fuzz::multipart::{
     buffered_encoded_len, check_boundary, check_header_value, check_part_content_type, check_token,
-    escape_disposition_param, into_bytes, into_streaming_bytes, stream_part_from_chunks, validate,
+    escape_disposition_param, into_bytes, into_streaming_bytes, new_deterministic,
+    stream_part_from_chunks, validate,
 };
 use aioduct::{Multipart, Part};
 use arbitrary::Unstructured;
@@ -74,7 +75,9 @@ fn fuzz_raw_validators(data: &[u8]) {
         "boundary validation mismatch for {text:?}"
     );
     assert_eq!(
-        Multipart::new().with_boundary(text.as_ref()).is_ok(),
+        new_deterministic([0x11; 16])
+            .with_boundary(text.as_ref())
+            .is_ok(),
         expected_boundary_ok
     );
 
@@ -82,7 +85,7 @@ fn fuzz_raw_validators(data: &[u8]) {
     let expected_token_ok = is_token(&text);
     assert_eq!(check_token(&text), expected_token_ok);
     assert_eq!(
-        Multipart::new().subtype(text.as_ref()).is_ok(),
+        new_deterministic([0x22; 16]).subtype(text.as_ref()).is_ok(),
         expected_token_ok
     );
 
@@ -156,9 +159,19 @@ fn fuzz_structured_multipart(data: &[u8]) {
         specs.push(spec);
     }
 
+    let Ok(boundary_entropy) = u.arbitrary::<[u8; 16]>() else {
+        return;
+    };
+
     // Build buffered Multipart and two streaming Multiparts (one with buffered parts
     // via AsyncStream, one with real chunked Part::stream parts).
-    let mp_buf = build_multipart(custom_boundary.as_deref(), subtype, &specs, false);
+    let mp_buf = build_multipart(
+        custom_boundary.as_deref(),
+        boundary_entropy,
+        subtype,
+        &specs,
+        false,
+    );
     let boundary = mp_buf.boundary().to_owned();
     let content_type = mp_buf.content_type();
 
@@ -191,7 +204,7 @@ fn fuzz_structured_multipart(data: &[u8]) {
 
     // Streaming vs. buffered parity (both buffered-parts-through-AsyncStream and real
     // multi-chunk Part::stream bodies).
-    let mp_stream_buf = build_multipart(Some(&boundary), subtype, &specs, false);
+    let mp_stream_buf = build_multipart(Some(&boundary), boundary_entropy, subtype, &specs, false);
     let encoded_stream_buf =
         into_streaming_bytes(mp_stream_buf).expect("buffered streaming must succeed");
     assert_eq!(
@@ -199,7 +212,8 @@ fn fuzz_structured_multipart(data: &[u8]) {
         "streaming vs buffered mismatch (buffered parts)"
     );
 
-    let mp_stream_chunked = build_multipart(Some(&boundary), subtype, &specs, true);
+    let mp_stream_chunked =
+        build_multipart(Some(&boundary), boundary_entropy, subtype, &specs, true);
     assert_eq!(mp_stream_chunked.has_streaming_parts(), !specs.is_empty());
     let encoded_stream_chunked =
         into_streaming_bytes(mp_stream_chunked).expect("chunked streaming must succeed");
@@ -215,11 +229,14 @@ fn fuzz_structured_multipart(data: &[u8]) {
 
 fn build_multipart(
     custom_boundary: Option<&str>,
+    boundary_entropy: [u8; 16],
     subtype: &str,
     specs: &[PartSpec],
     use_streaming_parts: bool,
 ) -> Multipart {
-    let mut mp = Multipart::new().subtype(subtype).expect("valid subtype");
+    let mut mp = new_deterministic(boundary_entropy)
+        .subtype(subtype)
+        .expect("valid subtype");
     if let Some(b) = custom_boundary {
         mp = mp.with_boundary(b).expect("valid custom boundary");
     }

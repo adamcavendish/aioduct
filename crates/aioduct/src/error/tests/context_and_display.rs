@@ -282,6 +282,20 @@ fn display_all_variants() {
         .contains("stream broken")
     );
     assert!(
+        AioductError::Entropy {
+            os_code: Some(38),
+            message: "getrandom failed".into(),
+        }
+        .to_string()
+        .contains("getrandom failed")
+    );
+    let from_gr = AioductError::from_getrandom(getrandom::Error::UNSUPPORTED);
+    assert!(matches!(
+        from_gr,
+        AioductError::Entropy { os_code: None, .. }
+    ));
+    assert!(!from_gr.to_string().is_empty());
+    assert!(
         AioductError::Internal {
             message: "invariant",
         }
@@ -378,6 +392,14 @@ fn aioduct_error_clone_eq_and_source_contract() {
             crate::message_signatures::MessageSignatureError::InvalidLabel("bad sig".to_owned()),
         ),
         AioductError::ChunkDownload(ChunkDownloadError::UnexpectedMultipartByteRanges),
+        AioductError::Entropy {
+            os_code: Some(38),
+            message: "enosys".to_owned(),
+        },
+        AioductError::Entropy {
+            os_code: None,
+            message: "enosys".to_owned(),
+        },
         AioductError::Internal {
             message: "invariant violated",
         },

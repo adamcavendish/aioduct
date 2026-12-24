@@ -1,6 +1,4 @@
-use std::collections::hash_map::RandomState;
 use std::fmt::Write as _;
-use std::hash::{BuildHasher, Hasher};
 
 use bytes::{BufMut, Bytes, BytesMut};
 
@@ -132,7 +130,10 @@ impl Default for Multipart<SendMode> {
 }
 
 impl Multipart<SendMode> {
-    /// Create an empty [`SendMode`] multipart body.
+    /// Create an empty [`SendMode`] multipart body with a random 128-bit
+    /// boundary sampled from OS entropy, falling back to a non-cryptographic
+    /// counter-mixed PRNG if OS entropy is unavailable (use
+    /// [`Multipart::with_boundary`] for deterministic output).
     pub fn new() -> Self {
         Self::empty()
     }
@@ -149,7 +150,9 @@ impl Multipart<SendMode> {
 
 impl Multipart<LocalMode> {
     /// Create an empty [`LocalMode`] multipart body that accepts `!Send`
-    /// streaming parts.
+    /// streaming parts, with a random 128-bit boundary sampled from OS entropy,
+    /// falling back to a non-cryptographic counter-mixed PRNG if OS entropy is
+    /// unavailable (use [`Multipart::with_boundary`] for deterministic output).
     pub fn local() -> Self {
         Self::empty()
     }
@@ -164,8 +167,12 @@ impl From<Multipart<SendMode>> for Multipart<LocalMode> {
 
 impl<M: ExecutionMode> Multipart<M> {
     fn empty() -> Self {
+        Self::empty_with_entropy(crate::entropy::non_crypto_random_bytes::<16>())
+    }
+
+    fn empty_with_entropy(entropy: [u8; 16]) -> Self {
         Self {
-            boundary: generate_boundary(),
+            boundary: format_boundary(entropy),
             subtype: "form-data".to_owned(),
             parts: Vec::new(),
         }
@@ -568,9 +575,21 @@ fn escape_quote(s: &str) -> String {
     out
 }
 
-fn generate_boundary() -> String {
-    let r1 = RandomState::new().build_hasher().finish();
-    let r2 = RandomState::new().build_hasher().finish();
+fn format_boundary(entropy: [u8; 16]) -> String {
+    let r1 = u64::from_le_bytes([
+        entropy[0], entropy[1], entropy[2], entropy[3], entropy[4], entropy[5], entropy[6],
+        entropy[7],
+    ]);
+    let r2 = u64::from_le_bytes([
+        entropy[8],
+        entropy[9],
+        entropy[10],
+        entropy[11],
+        entropy[12],
+        entropy[13],
+        entropy[14],
+        entropy[15],
+    ]);
     format!("----aioduct{r1:016x}{r2:016x}")
 }
 
@@ -745,6 +764,10 @@ pub(crate) mod fuzz_harness {
                 }
             }
         }
+    }
+
+    pub fn new_deterministic(entropy: [u8; 16]) -> Multipart {
+        Multipart::empty_with_entropy(entropy)
     }
 
     pub fn escape_disposition_param(input: &str) -> String {
@@ -1470,6 +1493,79 @@ mod tests {
                 .any(|w| w == binary.as_slice())
         );
         assert!(encoded.ends_with(b"\r\ndone\r\n--BIN_BOUNDARY_123--\r\n"));
+    }
+
+    #[test]
+    fn empty_with_entropy_formats_deterministic_rfc2046_boundary() {
+        let mut bytes = [0u8; 16];
+        bytes[..8].copy_from_slice(&0x0123_4567_89ab_cdef_u64.to_le_bytes());
+        bytes[8..].copy_from_slice(&0xfedc_ba98_7654_3210_u64.to_le_bytes());
+
+        let send_mp = Multipart::<SendMode>::empty_with_entropy(bytes);
+        let local_mp = Multipart::<LocalMode>::empty_with_entropy(bytes);
+        assert_eq!(
+            send_mp.boundary(),
+            "----aioduct0123456789abcdeffedcba9876543210"
+        );
+        assert_eq!(send_mp.boundary(), local_mp.boundary());
+        assert!(send_mp.validate().is_ok());
+    }
+
+    #[test]
+    fn default_boundary_uses_entropy_hook_and_falls_back_cleanly_on_os_error() {
+        use std::sync::{Arc, Mutex};
+
+        use crate::core::entropy::SplitMix64;
+
+        let rng = Arc::new(Mutex::new(SplitMix64::new(0xCAFE_BABE)));
+        let rng_for_hook = Arc::clone(&rng);
+        let _guard = crate::entropy::install_test_entropy(Arc::new(move |dest| {
+            rng_for_hook.lock().unwrap().fill_bytes(dest);
+            Ok(())
+        }));
+
+        let mut expected = SplitMix64::new(0xCAFE_BABE);
+        let expected_send = format_boundary(expected.next_array::<16>());
+        let expected_local = format_boundary(expected.next_array::<16>());
+
+        let send_mp = Multipart::new();
+        let local_mp = Multipart::local();
+        assert_eq!(send_mp.boundary(), expected_send);
+        assert_eq!(local_mp.boundary(), expected_local);
+
+        // When OS entropy fails, standalone Multipart stays infallible and
+        // produces distinct valid boundaries via the non-crypto fallback.
+        let _fail_guard = crate::entropy::install_test_entropy(Arc::new(|_dest| {
+            Err(AioductError::Entropy {
+                os_code: Some(38),
+                message: "enosys".to_owned(),
+            })
+        }));
+        let fb1 = Multipart::new();
+        let fb2 = Multipart::local();
+        assert!(fb1.validate().is_ok());
+        assert!(fb2.validate().is_ok());
+        assert_ne!(fb1.boundary(), fb2.boundary());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn default_boundary_integrates_with_fake_runtime_virtual_entropy() {
+        use crate::core::entropy::SplitMix64;
+        use crate::runtime::fake::FakeRuntime;
+
+        FakeRuntime::enter(|rt| {
+            rt.set_entropy_seed(0xBEEF_CAFE);
+            let mut expected = SplitMix64::new(0xBEEF_CAFE);
+            let expected_send = format_boundary(expected.next_array::<16>());
+            let expected_local = format_boundary(expected.next_array::<16>());
+
+            let send_mp = Multipart::new();
+            let local_mp = Multipart::local();
+            assert_eq!(send_mp.boundary(), expected_send);
+            assert_eq!(local_mp.boundary(), expected_local);
+            assert_eq!(rt.entropy_reads(), 2);
+        });
     }
 }
 

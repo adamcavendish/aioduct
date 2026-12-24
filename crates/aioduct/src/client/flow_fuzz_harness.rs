@@ -279,10 +279,28 @@ fn poll_with_clock<F: Future>(clock: &VirtualClockGuard, fut: F) -> F::Output {
     }
 }
 
+const FUZZ_ENTROPY_SEED: u64 = 0xF100_F022_0000_0001;
+
+thread_local! {
+    static FUZZ_RNG: std::cell::Cell<crate::core::entropy::SplitMix64> =
+        const { std::cell::Cell::new(crate::core::entropy::SplitMix64::new(FUZZ_ENTROPY_SEED)) };
+}
+
+fn fuzz_deterministic_random(dest: &mut [u8]) -> Result<(), AioductError> {
+    FUZZ_RNG.with(|cell| {
+        let mut rng = cell.get();
+        rng.fill_bytes(dest);
+        cell.set(rng);
+    });
+    Ok(())
+}
+
 fn build_empty_core() -> HttpEngineCore<()> {
+    FUZZ_RNG.with(|cell| cell.set(crate::core::entropy::SplitMix64::new(FUZZ_ENTROPY_SEED)));
     HttpEngineCore {
         pool: ConnectionPool::new_with_clock(virtual_now),
         wall_now: FuzzRuntime::system_time,
+        fill_random: fuzz_deterministic_random,
         base_url: None,
         address_family: AddressFamily::default(),
         redirect_policy: RedirectPolicy::default(),

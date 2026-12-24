@@ -275,7 +275,12 @@ impl<B, S: AnswerStream> Origin<B, S> {
         };
         state.lookup = None;
         let now = (self.now)();
-        state.schedule.finish(&result, now);
+        let State {
+            schedule,
+            jitter_rng,
+            ..
+        } = &mut *state;
+        schedule.finish(&result, now, || jitter_rng.next_u64());
         let Some(batch) = &state.waiting else {
             return;
         };

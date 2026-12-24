@@ -49,6 +49,7 @@ fn empty_core() -> HttpEngineCore<()> {
     HttpEngineCore {
         pool: ConnectionPool::new(),
         wall_now: std::time::SystemTime::now,
+        fill_random: crate::entropy::fill_os_random,
         base_url: None,
         address_family: AddressFamily::default(),
         redirect_policy: RedirectPolicy::default(),
@@ -3094,4 +3095,413 @@ fn execute_machine_304_revalidation_uses_runtime_wall_clock_in_send_and_local_mo
 
     run::<FakeRuntime, SendMode>(ExecuteMode::Send);
     run::<FakeLocalRuntime, LocalMode>(ExecuteMode::Local);
+}
+
+#[test]
+fn execute_machine_digest_uses_engine_entropy_and_fails_closed_on_challenge_and_replay() {
+    use crate::core::entropy::SplitMix64;
+    use crate::mode::{ExecutionMode, LocalMode, SendMode};
+    use crate::runtime::RuntimeCompletion;
+    use crate::runtime::fake::{FakeLocalRuntime, FakeRuntime};
+
+    type EnterFakeContext = fn(Box<dyn FnOnce(&crate::runtime::fake::FakeHandle)>);
+
+    fn run<R, M>(mode: ExecuteMode, enter: EnterFakeContext)
+    where
+        R: RuntimeCompletion,
+        M: ExecutionMode,
+    {
+        enter(Box::new(move |rt| {
+            rt.set_entropy_seed(0xD16E_5701);
+            let mut expected_rng = SplitMix64::new(0xD16E_5701);
+            let expected_cnonce_1 = format!(
+                "cnonce=\"{:016x}\"",
+                u64::from_le_bytes(expected_rng.next_array::<8>())
+            );
+            let expected_cnonce_2 = format!(
+                "cnonce=\"{:016x}\"",
+                u64::from_le_bytes(expected_rng.next_array::<8>())
+            );
+
+            let mut core = empty_core();
+            core.wall_now = R::system_time;
+            core.digest_auth = Some(DigestAuth::new("alice".into(), random_password()));
+
+            let uri = Uri::from_static("http://example.com/protected");
+            let replay_budget = RetryBudget::new(3, 0);
+            let finalized = Mutex::new(FinalizedRequestState::new(
+                Method::GET,
+                BodyReplayability::Empty,
+                3,
+                Some(replay_budget.clone()),
+            ));
+
+            // 1. Challenge drain retry uses engine virtual entropy deterministically.
+            let input = ExecuteInput::<M> {
+                method: Method::GET,
+                original_uri: uri.clone(),
+                headers: HeaderMap::new(),
+                body: None,
+                version: None,
+                timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                read_timeout: None,
+                no_decompression: false,
+                bypass_cache: false,
+                force_addr: None,
+                protocol_hint: ProtocolHint::Auto,
+                automatic_content_digest: false,
+                original_fragment: None,
+                finalized_request: Some(&finalized),
+                retry_peers: None,
+            };
+            let mut machine = ExecuteMachine::<_, M>::new(&core, input, mode);
+            assert!(matches!(
+                machine.step(ExecuteEvent::Start),
+                ExecuteAction::Dispatch(_)
+            ));
+
+            let challenge_resp = http::Response::builder()
+                .status(StatusCode::UNAUTHORIZED)
+                .header(
+                    "www-authenticate",
+                    "Digest realm=\"test\", nonce=\"n1\", qop=\"auth\"",
+                )
+                .body(M::empty_body())
+                .unwrap();
+            assert!(matches!(
+                machine.step(ExecuteEvent::Dispatched(Ok(Response::from_boxed(
+                    challenge_resp,
+                    uri.clone(),
+                )))),
+                ExecuteAction::DiscardBody(_)
+            ));
+
+            let retry_dispatch = match machine.step(ExecuteEvent::BodyDiscarded(Ok(0))) {
+                ExecuteAction::Dispatch(dispatch) => dispatch,
+                other => panic!("expected Digest Dispatch, got {}", action_name(&other)),
+            };
+            let auth1 = retry_dispatch.request.headers()[AUTHORIZATION]
+                .to_str()
+                .unwrap();
+            assert!(auth1.contains(&expected_cnonce_1), "got: {auth1}");
+            assert!(auth1.contains("nc=00000001"), "got: {auth1}");
+
+            // Simulate retryable 503 after Digest authorization so `finalized`
+            // holds a pending replay snapshot with `digest_challenge`.
+            let retryable_503 = http::Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .body(M::empty_body())
+                .unwrap();
+            assert!(matches!(
+                machine.step(ExecuteEvent::Dispatched(Ok(Response::from_boxed(
+                    retryable_503,
+                    uri.clone(),
+                )))),
+                ExecuteAction::Finish { result: Ok(_), .. }
+            ));
+
+            // 2. Configured replay refreshes Digest Authorization with the next
+            // deterministic cnonce and incremented nc=00000002.
+            assert!(
+                finalized
+                    .lock()
+                    .unwrap()
+                    .try_start_configured_retry()
+                    .is_some()
+            );
+            let replay_input = ExecuteInput::<M> {
+                method: Method::GET,
+                original_uri: uri.clone(),
+                headers: HeaderMap::new(),
+                body: None,
+                version: None,
+                timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                read_timeout: None,
+                no_decompression: false,
+                bypass_cache: false,
+                force_addr: None,
+                protocol_hint: ProtocolHint::Auto,
+                automatic_content_digest: false,
+                original_fragment: None,
+                finalized_request: Some(&finalized),
+                retry_peers: None,
+            };
+            let mut replay_machine = ExecuteMachine::<_, M>::new(&core, replay_input, mode);
+            let replay_dispatch = match replay_machine.step(ExecuteEvent::Start) {
+                ExecuteAction::Dispatch(dispatch) => dispatch,
+                other => panic!("expected replay Dispatch, got {}", action_name(&other)),
+            };
+            let auth2 = replay_dispatch.request.headers()[AUTHORIZATION]
+                .to_str()
+                .unwrap();
+            assert!(auth2.contains(&expected_cnonce_2), "got: {auth2}");
+            assert!(auth2.contains("nc=00000002"), "got: {auth2}");
+            let retryable_503_again = http::Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .body(M::empty_body())
+                .unwrap();
+            assert!(matches!(
+                replay_machine.step(ExecuteEvent::Dispatched(Ok(Response::from_boxed(
+                    retryable_503_again,
+                    uri.clone(),
+                )))),
+                ExecuteAction::Finish { result: Ok(_), .. }
+            ));
+
+            // 3. Failing OS entropy during configured replay fails closed BEFORE
+            // dispatching anything on the wire, and in SendMode coalesced-421
+            // retries refunds the unsubmitted CoalescedRetryToken budget.
+            rt.fail_entropy(Some(AioductError::Entropy {
+                os_code: Some(38),
+                message: "replay entropy failed".to_owned(),
+            }));
+            let attempt = finalized
+                .lock()
+                .unwrap()
+                .try_start_configured_retry()
+                .expect("third retry reservation");
+            if matches!(mode, ExecuteMode::Send) {
+                finalized.lock().unwrap().rejected_alias =
+                    Some((attempt, Arc::new(RejectedAlias::for_test("alt.example"))));
+            }
+            // All 3 budget tokens are now withdrawn.
+            assert!(!replay_budget.try_withdraw());
+
+            let fail_replay_input = ExecuteInput::<M> {
+                method: Method::GET,
+                original_uri: uri.clone(),
+                headers: HeaderMap::new(),
+                body: None,
+                version: None,
+                timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                read_timeout: None,
+                no_decompression: false,
+                bypass_cache: false,
+                force_addr: None,
+                protocol_hint: ProtocolHint::Auto,
+                automatic_content_digest: false,
+                original_fragment: None,
+                finalized_request: Some(&finalized),
+                retry_peers: None,
+            };
+            let mut fail_replay_machine =
+                ExecuteMachine::<_, M>::new(&core, fail_replay_input, mode);
+            match fail_replay_machine.step(ExecuteEvent::Start) {
+                ExecuteAction::Finish {
+                    result: Err(err), ..
+                } => {
+                    assert_eq!(
+                        err,
+                        AioductError::Entropy {
+                            os_code: Some(38),
+                            message: "replay entropy failed".to_owned(),
+                        }
+                    );
+                }
+                other => panic!(
+                    "expected fail-closed Finish(Err(Entropy)), got {}",
+                    action_name(&other)
+                ),
+            }
+            if matches!(mode, ExecuteMode::Send) {
+                // `release_terminal_state()` dropped the unsubmitted
+                // `CoalescedRetryToken`, refunding its withdrawn budget token.
+                assert!(replay_budget.try_withdraw());
+            }
+
+            // 4. Failing OS entropy after draining a 401 Digest challenge fails
+            // closed with AioductError::Entropy, rolls back RetryEligibilityPermit
+            // (clearing pending eligibility, keeping retry_attempt == 0, and
+            // refunding the RetryBudget token) so a subsequent retry succeeds.
+            let challenge_budget = RetryBudget::new(1, 0);
+            let challenge_finalized = Mutex::new(FinalizedRequestState::new(
+                Method::GET,
+                BodyReplayability::Empty,
+                1,
+                Some(challenge_budget.clone()),
+            ));
+            let fresh_input = ExecuteInput::<M> {
+                method: Method::GET,
+                original_uri: uri.clone(),
+                headers: HeaderMap::new(),
+                body: None,
+                version: None,
+                timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                read_timeout: None,
+                no_decompression: false,
+                bypass_cache: false,
+                force_addr: None,
+                protocol_hint: ProtocolHint::Auto,
+                automatic_content_digest: false,
+                original_fragment: None,
+                finalized_request: Some(&challenge_finalized),
+                retry_peers: None,
+            };
+            let mut challenge_fail = ExecuteMachine::<_, M>::new(&core, fresh_input, mode);
+            assert!(matches!(
+                challenge_fail.step(ExecuteEvent::Start),
+                ExecuteAction::Dispatch(_)
+            ));
+            let challenge_resp_2 = http::Response::builder()
+                .status(StatusCode::UNAUTHORIZED)
+                .header(
+                    "www-authenticate",
+                    "Digest realm=\"test\", nonce=\"n2\", qop=\"auth\"",
+                )
+                .body(M::empty_body())
+                .unwrap();
+            assert!(matches!(
+                challenge_fail.step(ExecuteEvent::Dispatched(Ok(Response::from_boxed(
+                    challenge_resp_2,
+                    uri.clone(),
+                )))),
+                ExecuteAction::DiscardBody(_)
+            ));
+            // Permit holds the sole budget token while draining.
+            assert!(!challenge_budget.try_withdraw());
+
+            match challenge_fail.step(ExecuteEvent::BodyDiscarded(Ok(0))) {
+                ExecuteAction::Finish {
+                    result: Err(err), ..
+                } => {
+                    assert_eq!(
+                        err,
+                        AioductError::Entropy {
+                            os_code: Some(38),
+                            message: "replay entropy failed".to_owned(),
+                        }
+                    );
+                }
+                other => panic!(
+                    "expected fail-closed Finish(Err(Entropy)), got {}",
+                    action_name(&other)
+                ),
+            }
+            // Permit rolled back: retry_attempt is still 0, pending eligibility
+            // is cleared, and the budget token was refunded.
+            assert_eq!(challenge_finalized.lock().unwrap().retry_attempt(), 0);
+            assert!(challenge_budget.try_withdraw());
+            challenge_budget.refund();
+            assert!(
+                challenge_finalized
+                    .lock()
+                    .unwrap()
+                    .try_start_configured_retry()
+                    .is_some()
+            );
+
+            // 5. `https_only` rejection runs before `refresh_digest_authorization`
+            // so policy rejection does not sample CSPRNG or overwrite Entropy.
+            let mut https_core = empty_core();
+            https_core.wall_now = R::system_time;
+            https_core.https_only = true;
+            https_core.digest_auth = core.digest_auth.clone();
+            let https_finalized = Mutex::new(FinalizedRequestState::new(
+                Method::GET,
+                BodyReplayability::Empty,
+                2,
+                None,
+            ));
+            // Capture a replay snapshot with an active digest challenge on HTTP.
+            rt.fail_entropy(None);
+            let seed_input = ExecuteInput::<M> {
+                method: Method::GET,
+                original_uri: uri.clone(),
+                headers: HeaderMap::new(),
+                body: None,
+                version: None,
+                timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                read_timeout: None,
+                no_decompression: false,
+                bypass_cache: false,
+                force_addr: None,
+                protocol_hint: ProtocolHint::Auto,
+                automatic_content_digest: false,
+                original_fragment: None,
+                finalized_request: Some(&https_finalized),
+                retry_peers: None,
+            };
+            let mut seed_machine = ExecuteMachine::<_, M>::new(&core, seed_input, mode);
+            assert!(matches!(
+                seed_machine.step(ExecuteEvent::Start),
+                ExecuteAction::Dispatch(_)
+            ));
+            let ch = http::Response::builder()
+                .status(StatusCode::UNAUTHORIZED)
+                .header(
+                    "www-authenticate",
+                    "Digest realm=\"test\", nonce=\"n3\", qop=\"auth\"",
+                )
+                .body(M::empty_body())
+                .unwrap();
+            assert!(matches!(
+                seed_machine.step(ExecuteEvent::Dispatched(Ok(Response::from_boxed(
+                    ch,
+                    uri.clone(),
+                )))),
+                ExecuteAction::DiscardBody(_)
+            ));
+            assert!(matches!(
+                seed_machine.step(ExecuteEvent::BodyDiscarded(Ok(0))),
+                ExecuteAction::Dispatch(_)
+            ));
+            let s503 = http::Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .body(M::empty_body())
+                .unwrap();
+            assert!(matches!(
+                seed_machine.step(ExecuteEvent::Dispatched(Ok(Response::from_boxed(
+                    s503,
+                    uri.clone(),
+                )))),
+                ExecuteAction::Finish { result: Ok(_), .. }
+            ));
+
+            assert!(
+                https_finalized
+                    .lock()
+                    .unwrap()
+                    .try_start_configured_retry()
+                    .is_some()
+            );
+            rt.fail_entropy(Some(AioductError::Entropy {
+                os_code: Some(38),
+                message: "must not be called before https_only".to_owned(),
+            }));
+            let reads_before = rt.entropy_reads();
+            let https_replay_input = ExecuteInput::<M> {
+                method: Method::GET,
+                original_uri: uri.clone(),
+                headers: HeaderMap::new(),
+                body: None,
+                version: None,
+                timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                read_timeout: None,
+                no_decompression: false,
+                bypass_cache: false,
+                force_addr: None,
+                protocol_hint: ProtocolHint::Auto,
+                automatic_content_digest: false,
+                original_fragment: None,
+                finalized_request: Some(&https_finalized),
+                retry_peers: None,
+            };
+            let mut https_machine =
+                ExecuteMachine::<_, M>::new(&https_core, https_replay_input, mode);
+            match https_machine.step(ExecuteEvent::Start) {
+                ExecuteAction::Finish {
+                    result: Err(AioductError::HttpsOnly(scheme)),
+                    ..
+                } => assert_eq!(scheme, "http"),
+                other => panic!(
+                    "expected Finish(Err(HttpsOnly)), got {}",
+                    action_name(&other)
+                ),
+            }
+            assert_eq!(rt.entropy_reads(), reads_before);
+        }));
+    }
+
+    run::<FakeRuntime, SendMode>(ExecuteMode::Send, |f| FakeRuntime::enter(f));
+    run::<FakeLocalRuntime, LocalMode>(ExecuteMode::Local, |f| FakeLocalRuntime::enter(f));
 }

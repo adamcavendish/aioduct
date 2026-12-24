@@ -1330,3 +1330,83 @@ fn authorization_parameter_quoting_follows_rfc7616_section_3_4() {
     assert!(!text.contains(r#"nc=""#), "got: {text}");
     assert!(!text.contains(r#"algorithm=""#), "got: {text}");
 }
+
+fn www_auth_header(value: &'static str) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(WWW_AUTHENTICATE, HeaderValue::from_static(value));
+    headers
+}
+
+#[test]
+fn authorize_prepared_with_cnonce_is_deterministic_and_hex_formatted() {
+    let auth = DigestAuth::new("alice".into(), "secret".into());
+    let uri = Uri::from_static("http://example.org/private");
+    let headers = www_auth_header(r#"Digest realm="r", nonce="n1", qop="auth", algorithm=SHA-256"#);
+    let prepared = auth.prepare(&headers).unwrap();
+
+    let cnonce_bytes = 0x0123_4567_89ab_cdef_u64.to_le_bytes();
+    let value = auth
+        .authorize_prepared_with_cnonce(&Method::GET, &uri, &prepared, cnonce_bytes)
+        .unwrap();
+    let params = parse_auth_header(&value);
+    assert_eq!(
+        params.get("cnonce").map(String::as_str),
+        Some("0123456789abcdef")
+    );
+    assert_eq!(params.get("nc").map(String::as_str), Some("00000001"));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn authorize_prepared_with_entropy_fails_closed_without_advancing_nc_and_skips_qop_none() {
+    fn always_fail(_dest: &mut [u8]) -> Result<(), crate::error::AioductError> {
+        Err(crate::error::AioductError::Entropy {
+            os_code: Some(38),
+            message: "injected entropy failure".to_owned(),
+        })
+    }
+    fn fixed_bytes(dest: &mut [u8]) -> Result<(), crate::error::AioductError> {
+        for (i, slot) in dest.iter_mut().enumerate() {
+            *slot = (i as u8) + 1;
+        }
+        Ok(())
+    }
+
+    let auth = DigestAuth::new("alice".into(), "secret".into());
+    let uri = Uri::from_static("http://example.org/private");
+
+    // 1. qop=auth fails closed on OS entropy failure and does not increment `nc`.
+    let qop_headers =
+        www_auth_header(r#"Digest realm="r", nonce="n1", qop="auth", algorithm=SHA-256"#);
+    let qop_prepared = auth.prepare(&qop_headers).unwrap();
+    let err = auth
+        .authorize_prepared_with_entropy(&Method::GET, &uri, &qop_prepared, always_fail)
+        .unwrap_err();
+    assert_eq!(
+        err,
+        crate::error::AioductError::Entropy {
+            os_code: Some(38),
+            message: "injected entropy failure".to_owned(),
+        }
+    );
+
+    let ok_val = auth
+        .authorize_prepared_with_entropy(&Method::GET, &uri, &qop_prepared, fixed_bytes)
+        .unwrap()
+        .unwrap();
+    let params = parse_auth_header(&ok_val);
+    assert_eq!(params.get("nc").map(String::as_str), Some("00000001"));
+    assert_eq!(
+        params.get("cnonce").map(String::as_str),
+        Some("0807060504030201")
+    );
+
+    // 2. Legacy RFC 2617 (qop=None) sends no cnonce and never samples entropy.
+    let legacy_headers = www_auth_header(r#"Digest realm="r", nonce="n2""#);
+    let legacy_prepared = auth.prepare(&legacy_headers).unwrap();
+    let legacy_val = auth
+        .authorize_prepared_with_entropy(&Method::GET, &uri, &legacy_prepared, always_fail)
+        .unwrap()
+        .unwrap();
+    assert!(!legacy_val.to_str().unwrap().contains("cnonce="));
+}

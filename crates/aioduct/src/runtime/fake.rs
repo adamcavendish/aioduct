@@ -22,6 +22,7 @@ use std::time::{Duration, Instant, SystemTime};
 use parking_lot::Mutex;
 
 use super::{RuntimeCompletion, RuntimeLocal, RuntimePoll};
+use crate::core::entropy::SplitMix64;
 use crate::core::time::UnixTime;
 use crate::error::AioductError;
 use crate::mode::{LocalMode, SendMode};
@@ -126,6 +127,9 @@ fn sub_wall_time_saturating(base: SystemTime, delta: Duration) -> SystemTime {
         .unwrap_or(base)
 }
 
+/// Default deterministic seed for virtual entropy inside [`FakeClock`].
+const DEFAULT_FAKE_ENTROPY_SEED: u64 = 0xA10D_0C70_5EED_0001;
+
 struct FakeClockState {
     elapsed: Duration,
     wall_time: SystemTime,
@@ -136,9 +140,16 @@ struct FakeClockState {
     never_timers: usize,
 }
 
+struct FakeEntropyState {
+    rng: SplitMix64,
+    error: Option<AioductError>,
+    reads: u64,
+}
+
 struct FakeClockInner {
     origin: Instant,
     state: Mutex<FakeClockState>,
+    entropy: Mutex<FakeEntropyState>,
 }
 
 /// Computes `origin + elapsed` without panicking; `advance_elapsed` maintains
@@ -216,6 +227,11 @@ impl FakeClock {
                     timers: BTreeMap::new(),
                     never_timers: 0,
                 }),
+                entropy: Mutex::new(FakeEntropyState {
+                    rng: SplitMix64::new(DEFAULT_FAKE_ENTROPY_SEED),
+                    error: None,
+                    reads: 0,
+                }),
             }),
         }
     }
@@ -284,6 +300,35 @@ impl FakeClock {
     /// Return how many times `RuntimeCompletion::system_time` sampled this clock.
     pub(crate) fn wall_reads(&self) -> u64 {
         self.inner.state.lock().wall_reads
+    }
+
+    /// Reseed the virtual entropy PRNG installed while this clock is active.
+    pub(crate) fn set_entropy_seed(&self, seed: u64) {
+        self.inner.entropy.lock().rng = SplitMix64::new(seed);
+    }
+
+    /// Configure the virtual entropy hook to fail with `error` (or succeed when
+    /// `None`) so callers can deterministically test fail-closed OS entropy
+    /// handling and non-cryptographic fallbacks.
+    pub(crate) fn fail_entropy(&self, error: Option<AioductError>) {
+        self.inner.entropy.lock().error = error;
+    }
+
+    /// Return how many times virtual entropy filled a buffer on this clock.
+    pub(crate) fn entropy_reads(&self) -> u64 {
+        self.inner.entropy.lock().reads
+    }
+
+    /// Fill `dest` from this clock's deterministic virtual entropy source (or
+    /// return the injected error if configured).
+    fn fill_entropy(&self, dest: &mut [u8]) -> Result<(), AioductError> {
+        let mut entropy = self.inner.entropy.lock();
+        entropy.reads = entropy.reads.saturating_add(1);
+        if let Some(err) = entropy.error.clone() {
+            return Err(err);
+        }
+        entropy.rng.fill_bytes(dest);
+        Ok(())
     }
 
     /// Return total virtual time elapsed since this clock was created.
@@ -428,46 +473,54 @@ impl Future for FakeSleep {
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.as_mut().get_mut();
-        let mut state = this.clock.inner.state.lock();
-        match this.target {
-            SleepTarget::At(deadline) => {
-                let now = current_instant(this.clock.inner.origin, state.elapsed);
-                if now >= deadline {
-                    if let Some(id) = this.registered_id.take() {
-                        state.timers.remove(&(deadline, id));
+        let mut dropped_waker = None;
+        let outcome = {
+            let mut state = this.clock.inner.state.lock();
+            match this.target {
+                SleepTarget::At(deadline) => {
+                    let now = current_instant(this.clock.inner.origin, state.elapsed);
+                    if now >= deadline {
+                        if let Some(id) = this.registered_id.take() {
+                            dropped_waker = state.timers.remove(&(deadline, id));
+                        }
+                        Poll::Ready(())
+                    } else {
+                        let id = match this.registered_id {
+                            Some(id) => id,
+                            None => {
+                                let id = state.next_id;
+                                state.next_id = state.next_id.wrapping_add(1);
+                                this.registered_id = Some(id);
+                                id
+                            }
+                        };
+                        dropped_waker = state.timers.insert((deadline, id), cx.waker().clone());
+                        Poll::Pending
                     }
-                    return Poll::Ready(());
                 }
-                let id = match this.registered_id {
-                    Some(id) => id,
-                    None => {
-                        let id = state.next_id;
-                        state.next_id = state.next_id.wrapping_add(1);
-                        this.registered_id = Some(id);
-                        id
+                SleepTarget::Never => {
+                    if !this.registered_never {
+                        state.never_timers += 1;
+                        this.registered_never = true;
                     }
-                };
-                state.timers.insert((deadline, id), cx.waker().clone());
-                Poll::Pending
-            }
-            SleepTarget::Never => {
-                if !this.registered_never {
-                    state.never_timers += 1;
-                    this.registered_never = true;
+                    Poll::Pending
                 }
-                Poll::Pending
             }
-        }
+        };
+        drop(dropped_waker);
+        outcome
     }
 }
 
 impl Drop for FakeSleep {
     fn drop(&mut self) {
+        let mut dropped_waker = None;
         if let Some(id) = self.registered_id.take()
             && let SleepTarget::At(deadline) = self.target
         {
-            self.clock.inner.state.lock().timers.remove(&(deadline, id));
+            dropped_waker = self.clock.inner.state.lock().timers.remove(&(deadline, id));
         }
+        drop(dropped_waker);
         if self.registered_never {
             let mut state = self.clock.inner.state.lock();
             state.never_timers = state.never_timers.saturating_sub(1);
@@ -688,6 +741,21 @@ impl FakeHandle {
         self.ctx.clock.wall_reads()
     }
 
+    /// Reseed the deterministic virtual entropy source active in this context.
+    pub(crate) fn set_entropy_seed(&self, seed: u64) {
+        self.ctx.clock.set_entropy_seed(seed);
+    }
+
+    /// Inject (or clear) an OS entropy failure for this context.
+    pub(crate) fn fail_entropy(&self, error: Option<AioductError>) {
+        self.ctx.clock.fail_entropy(error);
+    }
+
+    /// Return how many times virtual entropy was sampled in this context.
+    pub(crate) fn entropy_reads(&self) -> u64 {
+        self.ctx.clock.entropy_reads()
+    }
+
     /// Return total virtual time elapsed since this context was entered.
     pub(crate) fn elapsed(&self) -> Duration {
         self.ctx.clock.elapsed()
@@ -844,6 +912,7 @@ fn enter_context<T>(f: impl FnOnce(&FakeHandle) -> T) -> T {
     struct RestoreContextGuard {
         previous: Option<Rc<FakeContext>>,
         _clock_hook: crate::clock::TestClockGuard,
+        _entropy_hook: crate::entropy::TestEntropyGuard,
     }
 
     impl Drop for RestoreContextGuard {
@@ -867,14 +936,19 @@ fn enter_context<T>(f: impl FnOnce(&FakeHandle) -> T) -> T {
     let ctx = Rc::new(FakeContext::new());
     let clock_for_hook = ctx.clock.clone();
     let clock_hook = crate::clock::install_test_clock(Arc::new(move || clock_for_hook.now_nanos()));
+    let entropy_for_hook = ctx.clock.clone();
+    let entropy_hook = crate::entropy::install_test_entropy(Arc::new(move |dest| {
+        entropy_for_hook.fill_entropy(dest)
+    }));
     let previous = CURRENT_CONTEXT.with(|slot| slot.borrow_mut().replace(Rc::clone(&ctx)));
 
     // Drop order: `_drain` drops first while `ctx` is still installed, then
-    // `_restore` restores the previous context and clock hook even if a task
-    // destructor panics.
+    // `_restore` restores the previous context, clock hook, and entropy hook
+    // even if a task destructor panics.
     let _restore = RestoreContextGuard {
         previous,
         _clock_hook: clock_hook,
+        _entropy_hook: entropy_hook,
     };
     let _drain = DrainTasksGuard {
         ctx: Rc::clone(&ctx),
@@ -906,9 +980,10 @@ pub(crate) struct FakeRuntime;
 impl FakeRuntime {
     /// Enter a thread-scoped deterministic virtual-clock and executor context.
     ///
-    /// Automatically hooks [`crate::clock::Instant`] and
-    /// [`crate::clock::monotonic_nanos`] to the same [`FakeClock`], and
-    /// restores any enclosing context on exit or panic unwind.
+    /// Automatically hooks [`crate::clock::Instant`],
+    /// [`crate::clock::monotonic_nanos`], and [`crate::entropy::fill_os_random`]
+    /// to this context's [`FakeClock`], and restores any enclosing context on
+    /// exit or panic unwind.
     pub(crate) fn enter<T>(f: impl FnOnce(&FakeHandle) -> T) -> T {
         enter_context(f)
     }
@@ -1121,6 +1196,62 @@ mod tests {
 
         clock.advance(Duration::from_secs(1));
         assert!(reentered.load(Ordering::SeqCst));
+        assert_eq!(clock.pending_timers(), 0);
+
+        // Re-entrant `Waker::drop` during both waker replacement (`poll`) and
+        // cancellation (`drop`) reads clock and virtual entropy without deadlocking.
+        struct ReentrantDropWaker {
+            clock: FakeClock,
+            dropped: Arc<AtomicBool>,
+            woken: Arc<AtomicBool>,
+        }
+
+        impl Wake for ReentrantDropWaker {
+            fn wake(self: Arc<Self>) {
+                self.woken.store(true, Ordering::SeqCst);
+            }
+        }
+
+        impl Drop for ReentrantDropWaker {
+            fn drop(&mut self) {
+                let _now = self.clock.now();
+                let mut buf = [0u8; 8];
+                self.clock.fill_entropy(&mut buf).unwrap();
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+
+        {
+            let dropped_on_replace = Arc::new(AtomicBool::new(false));
+            let woken_on_replace = Arc::new(AtomicBool::new(false));
+            let dropped_on_cancel = Arc::new(AtomicBool::new(false));
+            let woken_on_cancel = Arc::new(AtomicBool::new(false));
+            {
+                let mut sleep = pin!(clock.sleep(Duration::from_secs(10)));
+                {
+                    let w1 = Waker::from(Arc::new(ReentrantDropWaker {
+                        clock: clock.clone(),
+                        dropped: Arc::clone(&dropped_on_replace),
+                        woken: Arc::clone(&woken_on_replace),
+                    }));
+                    let mut cx1 = Context::from_waker(&w1);
+                    assert!(sleep.as_mut().poll(&mut cx1).is_pending());
+                }
+                {
+                    let w2 = Waker::from(Arc::new(ReentrantDropWaker {
+                        clock: clock.clone(),
+                        dropped: Arc::clone(&dropped_on_cancel),
+                        woken: Arc::clone(&woken_on_cancel),
+                    }));
+                    let mut cx2 = Context::from_waker(&w2);
+                    assert!(sleep.as_mut().poll(&mut cx2).is_pending());
+                }
+                assert!(dropped_on_replace.load(Ordering::SeqCst));
+                assert!(!woken_on_replace.load(Ordering::SeqCst));
+            }
+            assert!(dropped_on_cancel.load(Ordering::SeqCst));
+            assert!(!woken_on_cancel.load(Ordering::SeqCst));
+        }
         assert_eq!(clock.pending_timers(), 0);
 
         // Advancing by `Duration::MAX` clamps safely without panicking and fires
@@ -1442,6 +1573,66 @@ mod tests {
                 .expect("500ms below max wall time");
             rt.set_system_time(near_max);
             assert_eq!(rt.advance_system_time(Duration::from_millis(700)), max_wall);
+        });
+    }
+
+    #[test]
+    fn virtual_entropy_supports_seeding_fault_injection_reads_and_nested_unwind_restoration() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        use crate::core::entropy::SplitMix64;
+        use crate::error::AioductError;
+
+        FakeRuntime::enter(|outer| {
+            outer.set_entropy_seed(0x1111_2222);
+            assert_eq!(outer.entropy_reads(), 0);
+
+            let mut expected_outer = SplitMix64::new(0x1111_2222);
+            let mut buf = [0u8; 16];
+            crate::entropy::fill_os_random(&mut buf).unwrap();
+            assert_eq!(buf, expected_outer.next_array::<16>());
+            assert_eq!(outer.entropy_reads(), 1);
+
+            // Nested context installs its own entropy stream and restores outer
+            // cleanly even when unwinding from a panic.
+            let panicked = catch_unwind(AssertUnwindSafe(|| {
+                FakeLocalRuntime::enter(|inner| {
+                    assert_eq!(inner.entropy_reads(), 0);
+                    inner.fail_entropy(Some(AioductError::Entropy {
+                        os_code: Some(38),
+                        message: "nested entropy fail".to_owned(),
+                    }));
+                    let mut inner_buf = [0u8; 8];
+                    assert_eq!(
+                        crate::entropy::fill_os_random(&mut inner_buf),
+                        Err(AioductError::Entropy {
+                            os_code: Some(38),
+                            message: "nested entropy fail".to_owned(),
+                        })
+                    );
+                    assert_eq!(inner.entropy_reads(), 1);
+                    panic!("deliberate nested entropy unwind");
+                });
+            }));
+            assert!(panicked.is_err());
+
+            // Outer stream resumes uninterrupted from where it left off.
+            assert_eq!(outer.entropy_reads(), 1);
+            let mut next = [0u8; 16];
+            crate::entropy::fill_os_random(&mut next).unwrap();
+            assert_eq!(next, expected_outer.next_array::<16>());
+            assert_eq!(outer.entropy_reads(), 2);
+
+            // Clearing fault injection restores deterministic generation.
+            outer.fail_entropy(Some(AioductError::Entropy {
+                os_code: None,
+                message: "temporary failure".to_owned(),
+            }));
+            assert!(crate::entropy::fill_os_random(&mut next).is_err());
+            outer.fail_entropy(None);
+            crate::entropy::fill_os_random(&mut next).unwrap();
+            assert_eq!(next, expected_outer.next_array::<16>());
+            assert_eq!(outer.entropy_reads(), 4);
         });
     }
 

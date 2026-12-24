@@ -23,16 +23,9 @@ use retry_machine::EffectiveRequestOptions;
 pub(crate) use driver::RequestMode;
 pub(crate) use engine_ref::EngineRef;
 
-fn generate_websocket_key() -> String {
+fn encode_websocket_key(nonce: [u8; 16]) -> String {
     use base64::Engine;
-    use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher, Hasher};
-    let mut key = [0u8; 16];
-    for chunk in key.as_chunks_mut::<8>().0 {
-        let val = RandomState::new().build_hasher().finish();
-        chunk.copy_from_slice(&val.to_le_bytes());
-    }
-    base64::engine::general_purpose::STANDARD.encode(key)
+    base64::engine::general_purpose::STANDARD.encode(nonce)
 }
 
 /// Builder for configuring and sending an HTTP request.
@@ -580,7 +573,11 @@ impl<'a, R, C, O: crate::observer::Observer, M: ExecutionMode> RequestBuilder<'a
     /// Set upgrade headers for a WebSocket handshake.
     ///
     /// This sets `Connection: Upgrade`, `Upgrade: websocket`,
-    /// `Sec-WebSocket-Version: 13`, a random `Sec-WebSocket-Key`, and forces HTTP/1.1.
+    /// `Sec-WebSocket-Version: 13`, a cryptographically random 16-byte
+    /// `Sec-WebSocket-Key` sampled from OS entropy, and forces HTTP/1.1.
+    /// If the OS entropy source fails, the error is recorded on the builder
+    /// and returned as [`AioductError::Entropy`] from [`Self::build`] or
+    /// [`Self::send`] without emitting a fallback key.
     /// After calling `send()`, check for status 101 and call `response.upgrade()`.
     //= references/rfc/rfc9110.txt#section-7.8
     //# A client MAY send a list of protocol names in the Upgrade header
@@ -626,15 +623,24 @@ impl<'a, R, C, O: crate::observer::Observer, M: ExecutionMode> RequestBuilder<'a
             http::header::SEC_WEBSOCKET_VERSION,
             HeaderValue::from_static("13"),
         );
-        let key = generate_websocket_key();
-        match HeaderValue::from_str(&key) {
-            Ok(val) => {
-                self.headers.insert(http::header::SEC_WEBSOCKET_KEY, val);
+        if self.builder_error.is_none() {
+            match crate::entropy::fill_array_with::<16>(self.client.core.fill_random) {
+                Ok(nonce) => {
+                    let key = encode_websocket_key(nonce);
+                    match HeaderValue::from_str(&key) {
+                        Ok(val) => {
+                            self.headers.insert(http::header::SEC_WEBSOCKET_KEY, val);
+                        }
+                        Err(e) => AioductError::set_once(
+                            &mut self.builder_error,
+                            AioductError::InvalidHeader(format!(
+                                "invalid websocket key header value: {e}"
+                            )),
+                        ),
+                    }
+                }
+                Err(err) => AioductError::set_once(&mut self.builder_error, err),
             }
-            Err(e) => AioductError::set_once(
-                &mut self.builder_error,
-                AioductError::InvalidHeader(format!("invalid websocket key header value: {e}")),
-            ),
         }
         self.version = Some(Version::HTTP_11);
         self

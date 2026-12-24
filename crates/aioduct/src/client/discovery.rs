@@ -17,6 +17,7 @@ use parking_lot::Mutex;
 use self::driver::{Driver, Lookup};
 use super::resolve::check_direct;
 use super::{DispatchDeadline, HttpEngine, HttpEngineCore};
+use crate::core::entropy::SplitMix64;
 #[cfg(any(test, all(feature = "http3", feature = "rustls")))]
 use crate::endpoint_discovery::membership::Member;
 use crate::endpoint_discovery::membership::{Membership, NextRefresh, RoundId, Schedule};
@@ -43,6 +44,7 @@ impl<S> AnswerStream for S where S: Stream<Item = Result<EndpointAnswer, Aioduct
 
 pub(super) struct Discovery<B, S: AnswerStream> {
     now: fn() -> Instant,
+    jitter_seed: fn() -> u64,
     config: ClientSideLoadBalancingConfig,
     drive: fn(EndpointPlan) -> S,
     origins: Mutex<HashMap<PoolOrigin, Arc<Origin<B, S>>>>,
@@ -55,6 +57,7 @@ impl<B, S: AnswerStream> Discovery<B, S> {
     ) -> Self {
         Self {
             now: R::now,
+            jitter_seed: crate::entropy::non_crypto_jitter_u64,
             config,
             drive,
             origins: Mutex::default(),
@@ -66,6 +69,12 @@ impl<B, S: AnswerStream> Discovery<B, S> {
         key: &PoolOrigin,
         core: &HttpEngineCore<B>,
     ) -> Result<Arc<Origin<B, S>>, AioductError> {
+        if let Some(origin) = self.origins.lock().get(key) {
+            return Ok(origin.clone());
+        }
+        // Sample the per-origin jitter seed outside the `origins` mutex so no
+        // OS entropy syscall executes while holding a lock.
+        let jitter_seed = (self.jitter_seed)();
         let mut origins = self.origins.lock();
         if let Some(origin) = origins.get(key) {
             return Ok(origin.clone());
@@ -83,6 +92,7 @@ impl<B, S: AnswerStream> Discovery<B, S> {
             state: Mutex::new(State {
                 table: Membership::new(core.address_family, core.local_address)?,
                 schedule: Schedule::default(),
+                jitter_rng: SplitMix64::new(jitter_seed),
                 active: 0,
                 drivers: Vec::new(),
                 lookup: None,
@@ -130,6 +140,7 @@ struct Origin<B, S: AnswerStream> {
 struct State<B, S: AnswerStream> {
     table: Membership,
     schedule: Schedule,
+    jitter_rng: SplitMix64,
     active: usize,
     drivers: Vec<Session>,
     lookup: Option<Lookup<B, S>>,

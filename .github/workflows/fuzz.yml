@@ -47,6 +47,7 @@ on:
       - "crates/aioduct/src/dns/wire/**"
       - "crates/aioduct/src/endpoint_discovery/membership.rs"
       - "crates/aioduct/src/endpoint_discovery/membership/**"
+      - "crates/aioduct/src/entropy.rs"
       - "crates/aioduct/src/forward/**"
       - "crates/aioduct/src/h2_h3_field_policy.rs"
       - "crates/aioduct/src/h2_proto/**"

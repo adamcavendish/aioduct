@@ -230,6 +230,14 @@ pub enum AioductError {
     #[cfg(feature = "wasi-p2")]
     Wasi(crate::wasi_p2::WasiError),
 
+    /// An OS cryptographic entropy source call (`getrandom`) failed.
+    Entropy {
+        /// Raw OS error code reported by `getrandom`, when available.
+        os_code: Option<i32>,
+        /// Diagnostic text reported by `getrandom`.
+        message: String,
+    },
+
     /// An internal invariant violation inside aioduct.
     Internal {
         /// Static diagnostic describing the violated internal invariant.
@@ -319,6 +327,7 @@ impl std::fmt::Display for AioductError {
             Self::WasiHost(error) => error.fmt(f),
             #[cfg(feature = "wasi-p2")]
             Self::Wasi(error) => error.fmt(f),
+            Self::Entropy { message, .. } => write!(f, "OS entropy source failed: {message}"),
             Self::Internal { message } => write!(f, "internal error: {message}"),
             Self::Context {
                 url,
@@ -409,6 +418,15 @@ impl From<std::convert::Infallible> for AioductError {
 }
 
 impl AioductError {
+    /// Extract a value-typed [`AioductError::Entropy`] from a
+    /// [`getrandom::Error`].
+    pub(crate) fn from_getrandom(err: getrandom::Error) -> Self {
+        Self::Entropy {
+            os_code: err.raw_os_error(),
+            message: err.to_string(),
+        }
+    }
+
     /// Record the first deferred error on a fluent builder without overwriting
     /// an earlier failure.
     pub(crate) fn set_once(slot: &mut Option<Self>, error: Self) {

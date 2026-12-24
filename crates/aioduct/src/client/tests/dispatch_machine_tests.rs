@@ -50,6 +50,7 @@ fn empty_core_for<B: 'static>() -> HttpEngineCore<B> {
     HttpEngineCore {
         pool: ConnectionPool::new(),
         wall_now: std::time::SystemTime::now,
+        fill_random: crate::entropy::fill_os_random,
         base_url: None,
         address_family: AddressFamily::default(),
         redirect_policy: RedirectPolicy::default(),
@@ -193,11 +194,12 @@ fn sync_h1_conn() -> (PooledConnection<BoxBodySend>, Box<dyn Any>) {
 }
 
 fn sync_h2_conn() -> (PooledConnection<BoxBodySend>, Box<dyn Any>) {
-    let (sender, driver) = crate::h2_transport::handshake_with_clock::<
-        crate::h2_transport::WallH2Clock,
-        _,
-        H2Body<BoxBodySend>,
-    >(NullIo, crate::h2_proto::settings::LocalSettings::default());
+    let (sender, driver) =
+        crate::h2_transport::handshake_with_clock_instance::<_, _, H2Body<BoxBodySend>>(
+            crate::h2_transport::FixedH2Clock(std::time::Instant::now()),
+            NullIo,
+            crate::h2_proto::settings::LocalSettings::default(),
+        );
     let group = TaskGroup::default();
     let mut conn = PooledConnection::new_h2(sender);
     conn.task_group = Some(group);

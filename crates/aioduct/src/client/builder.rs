@@ -652,6 +652,7 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
             core: HttpEngineCore {
                 pool,
                 wall_now: R::system_time,
+                fill_random: crate::entropy::fill_os_random,
                 base_url: self.base_url,
                 address_family: self.address_family,
                 redirect_policy: self.redirect_policy,

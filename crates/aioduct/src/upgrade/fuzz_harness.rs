@@ -2354,11 +2354,8 @@ pub fn run_h2_extended_connect_sequence(scenario: &FuzzH2ConnectScenario) {
 
     let mock = MockIo::from_bytes(&wire, scenario.read_chunk_cap);
     let mut cx = Context::from_waker(Waker::noop());
-    let (sender, driver) = crate::h2_transport::handshake_with_clock::<
-        crate::h2_transport::WallH2Clock,
-        _,
-        Empty<Bytes>,
-    >(
+    let (sender, driver) = crate::h2_transport::handshake_with_clock_instance::<_, _, Empty<Bytes>>(
+        crate::h2_transport::FnNowH2Clock::new(FuzzPollRuntime::now),
         mock.handle(),
         crate::h2_proto::settings::LocalSettings::default(),
     );

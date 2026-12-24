@@ -86,14 +86,15 @@ impl<R: RuntimeCompletion> H2Clock for RuntimeH2Clock<R> {
 /// [`H2Clock`] reading monotonic timestamps from a runtime-provided `now`
 /// function pointer with no background sleep timer (used by inline keep-alive
 /// DoH HTTP/2 connections whose exchanges are bounded externally by caller
-/// deadlines while remaining `Send` for `!Send` custom runtimes).
-#[cfg(any(feature = "doh", all(feature = "dns", feature = "__fuzz")))]
+/// deadlines while remaining `Send` for `!Send` custom runtimes, as well as
+/// deterministic fuzz and test drivers).
+#[cfg(any(test, feature = "__fuzz", feature = "doh"))]
 #[derive(Clone, Copy)]
 pub(crate) struct FnNowH2Clock {
     now: fn() -> Instant,
 }
 
-#[cfg(any(feature = "doh", all(feature = "dns", feature = "__fuzz")))]
+#[cfg(any(test, feature = "__fuzz", feature = "doh"))]
 impl FnNowH2Clock {
     #[inline]
     pub(crate) const fn new(now: fn() -> Instant) -> Self {
@@ -101,7 +102,7 @@ impl FnNowH2Clock {
     }
 }
 
-#[cfg(any(feature = "doh", all(feature = "dns", feature = "__fuzz")))]
+#[cfg(any(test, feature = "__fuzz", feature = "doh"))]
 impl H2Clock for FnNowH2Clock {
     type Sleep = std::future::Pending<()>;
 
@@ -116,19 +117,20 @@ impl H2Clock for FnNowH2Clock {
     }
 }
 
-/// [`H2Clock`] backed by `std::time::Instant::now` with no keep-alive timer
-/// (used by synchronous unit/fuzz mocks where `keep_alive_interval` is `None`).
+/// [`H2Clock`] pinned to a fixed monotonic instant with no background sleep
+/// timer (used by synchronous unit-test and fuzz fixtures that never sample
+/// wall time).
 #[cfg(any(test, feature = "__fuzz"))]
-#[derive(Default)]
-pub(crate) struct WallH2Clock;
+#[derive(Clone, Copy)]
+pub(crate) struct FixedH2Clock(pub(crate) Instant);
 
 #[cfg(any(test, feature = "__fuzz"))]
-impl H2Clock for WallH2Clock {
+impl H2Clock for FixedH2Clock {
     type Sleep = std::future::Pending<()>;
 
     #[inline]
     fn now(&self) -> Instant {
-        Instant::now()
+        self.0
     }
 
     #[inline]
