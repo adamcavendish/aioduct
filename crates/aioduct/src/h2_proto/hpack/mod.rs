@@ -131,6 +131,13 @@ impl Encoder {
 
     /// Emit any pending RFC 7541 §6.3 dynamic table size updates at the start
     /// of a header block.
+    //= references/rfc/rfc7541.txt#section-4.2
+    //# Multiple updates to the maximum table size can occur between the
+    //# transmission of two header blocks.  In the case that this size is
+    //# changed more than once in this interval, the smallest maximum table
+    //# size that occurs in that interval MUST be signaled in a dynamic table
+    //# size update.  The final maximum size is always signaled, resulting in
+    //# at most two dynamic table size updates.
     pub(crate) fn begin_block(&mut self, out: &mut Vec<u8>) {
         if let Some(target) = self.pending_target_size.take() {
             if let Some(min_seen) = self.pending_min_size.take()
@@ -316,6 +323,10 @@ impl Decoder {
                 }
             } else if (first & 0x40) != 0 {
                 // 6.2.1. Literal Header Field with Incremental Indexing (01xxxxxx)
+                //= references/rfc/rfc7541.txt#section-6.2.1
+                //# A literal header field with incremental indexing representation
+                //# results in appending a header field to the decoded header list and
+                //# inserting it as a new entry into the dynamic table.
                 saw_header = true;
                 let name_index = decode_integer(&mut input, 6)? as usize;
                 let name = if name_index == 0 {
@@ -360,6 +371,10 @@ impl Decoder {
                 self.table.set_max_size(new_size);
             } else {
                 // 6.2.2 Without Indexing (0000xxxx) or 6.2.3 Never Indexed (0001xxxx)
+                //= references/rfc/rfc7541.txt#section-6.2.2
+                //# A literal header field without indexing representation results in
+                //# appending a header field to the decoded header list without altering
+                //# the dynamic table.
                 saw_header = true;
                 let sensitive = (first & 0x10) != 0;
                 let name_index = decode_integer(&mut input, 4)? as usize;
@@ -427,6 +442,9 @@ impl Decoder {
 }
 
 /// Encode an unsigned integer with an `N`-bit prefix (`1..=8`) per RFC 7541 §5.1.
+//= references/rfc/rfc7541.txt#section-5.1
+//# If the integer value is small enough, i.e., strictly less than 2^N-1,
+//# it is encoded within the N-bit prefix.
 fn encode_integer(value: u32, prefix_bits: u8, prefix_pattern: u8, out: &mut Vec<u8>) {
     debug_assert!((1..=8).contains(&prefix_bits));
     let max_prefix = ((1u32 << prefix_bits) - 1) as u8;

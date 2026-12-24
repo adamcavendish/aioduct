@@ -295,7 +295,9 @@ impl PeerSettings {
                         }
                     }
                 }
-                // RFC 9113 §6.5.2: unknown settings MUST be ignored.
+                //= references/rfc/rfc9113.txt#section-6.5.2
+                //# An endpoint that receives a SETTINGS frame with any unknown or
+                //# unsupported identifier MUST ignore that setting.
                 _ => {}
             }
         }

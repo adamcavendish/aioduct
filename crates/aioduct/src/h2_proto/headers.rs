@@ -342,24 +342,36 @@ pub(crate) fn decode_response_headers(
     };
 
     // RFC 9113 §8.1.1 / §8.6: 101 Switching Protocols is forbidden in HTTP/2.
+    //= references/rfc/rfc9113.txt#section-8.6
+    //# HTTP/2 does not support the 101 (Switching Protocols) informational
+    //# status code (Section 15.2.2 of [HTTP]).
     if status == StatusCode::SWITCHING_PROTOCOLS {
         return Err(HeaderBlockRejection::Malformed(
             "101 Switching Protocols is not permitted in HTTP/2",
         ));
     }
 
-    // Validate Content-Length syntax and consistency on all responses
-    // (RFC 9110 §8.6), then only bind it to expected body framing when the
-    // response actually carries a message body.
-    let parsed_content_length = parse_strict_response_content_length(&headers)?;
-    let content_length = if is_head
-        || status.is_informational()
-        || matches!(status, StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED)
-        || (is_connect && status.is_success())
-    {
+    // RFC 9110 §9.3.6: ignore any Content-Length header field in a 2xx response
+    // to CONNECT. Otherwise validate Content-Length syntax and consistency on
+    // all responses (RFC 9110 §8.6) and bind it only when the response carries
+    // a message body.
+    //= references/rfc/rfc9110.txt#section-9.3.6
+    //# A server MUST NOT send any Transfer-Encoding or Content-Length header
+    //# fields in a 2xx (Successful) response to CONNECT.  A client MUST
+    //# ignore any Content-Length or Transfer-Encoding header fields received
+    //# in a successful response to CONNECT.
+    let content_length = if is_connect && status.is_success() {
         None
     } else {
-        parsed_content_length
+        let parsed_content_length = parse_strict_response_content_length(&headers)?;
+        if is_head
+            || status.is_informational()
+            || matches!(status, StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED)
+        {
+            None
+        } else {
+            parsed_content_length
+        }
     };
 
     Ok(DecodedResponseHead {
@@ -387,6 +399,11 @@ pub(crate) fn decode_response_trailers(
         sensitive,
     } in raw_fields
     {
+        //= references/rfc/rfc9113.txt#section-8.1
+        //# Trailers MUST NOT
+        //# include pseudo-header fields (Section 8.3).  An endpoint that
+        //# receives pseudo-header fields in trailers MUST treat the request or
+        //# response as malformed (Section 8.1.1).
         if name.starts_with(b":") {
             return Err(HeaderBlockRejection::Malformed(
                 "pseudo-header not permitted in HTTP/2 trailers",
@@ -521,6 +538,9 @@ fn format_u64(mut value: u64, buf: &mut [u8; 20]) -> &[u8] {
 }
 
 fn map_hpack_rejection(err: HpackRejection) -> HeaderBlockRejection {
+    //= references/rfc/rfc9113.txt#section-4.3
+    //# A decoding error in a field block MUST be treated as a connection
+    //# error (Section 5.4.1) of type COMPRESSION_ERROR.
     match err {
         HpackRejection::HeaderListTooLarge => HeaderBlockRejection::TooLarge,
         HpackRejection::UnexpectedEof => HeaderBlockRejection::Compression("truncated HPACK block"),

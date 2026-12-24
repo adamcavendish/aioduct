@@ -29,6 +29,10 @@ fn field(name: &[u8], value: &[u8]) -> DecodedField {
 
 #[test]
 fn rfc7541_appendix_c1_integer_examples() {
+    //= references/rfc/rfc7541.txt#section-5.1
+    //= type=test
+    //# If the integer value is small enough, i.e., strictly less than 2^N-1,
+    //# it is encoded within the N-bit prefix.
     // C.1.1: Encoding 10 Using a 5-Bit Prefix -> 0x0a
     let mut out = Vec::new();
     encode_integer(10, 5, 0x00, &mut out);
@@ -81,6 +85,11 @@ fn rfc7541_appendix_c1_integer_examples() {
 
 #[test]
 fn rfc7541_appendix_c2_header_field_examples() {
+    //= references/rfc/rfc7541.txt#section-6.2.1
+    //= type=test
+    //# A literal header field with incremental indexing representation
+    //# results in appending a header field to the decoded header list and
+    //# inserting it as a new entry into the dynamic table.
     // C.2.1: Literal Header Field with Indexing (custom-key: custom-header)
     let mut dec = Decoder::default();
     let wire = decode_hex("400a 6375 7374 6f6d 2d6b 6579 0d63 7573 746f 6d2d 6865 6164 6572");
@@ -91,6 +100,11 @@ fn rfc7541_appendix_c2_header_field_examples() {
     assert_eq!(dec.table.len(), 1);
     assert_eq!(dec.table.size(), 55);
 
+    //= references/rfc/rfc7541.txt#section-6.2.2
+    //= type=test
+    //# A literal header field without indexing representation results in
+    //# appending a header field to the decoded header list without altering
+    //# the dynamic table.
     // C.2.2: Literal Header Field without Indexing (:path: /sample/path)
     let mut dec = Decoder::default();
     let wire = decode_hex("040c 2f73 616d 706c 652f 7061 7468");
@@ -124,6 +138,22 @@ fn rfc7541_appendix_c2_header_field_examples() {
 
 #[test]
 fn rfc7541_appendix_c3_and_c4_requests_with_and_without_huffman() {
+    //= references/rfc/rfc7541.txt#section-2.3.1
+    //= type=test
+    //# The static table consists of a predefined static list of header
+    //# fields.  Its entries are defined in Appendix A.
+    //
+    //= references/rfc/rfc7541.txt#section-2.3.2
+    //= type=test
+    //# The dynamic table consists of a list of header fields maintained in
+    //# first-in, first-out order.  The first and newest entry in a dynamic
+    //# table is at the lowest index, and the oldest entry of a dynamic table
+    //# is at the highest index.
+    //
+    //= references/rfc/rfc7541.txt#section-4.1
+    //= type=test
+    //# The size of an entry is the sum of its name's length in octets (as
+    //# defined in Section 5.2), its value's length in octets, and 32.
     let expected = [
         vec![
             field(b":method", b"GET"),
@@ -290,6 +320,13 @@ fn huffman_round_trips_all_256_bytes_and_rejects_invalid_padding_and_eos() {
         huffman::decode(&[0x06]),
         Err(HpackRejection::InvalidHuffman)
     );
+    //= references/rfc/rfc7541.txt#section-5.2
+    //= type=test
+    //# As the Huffman-encoded data doesn't always end at an octet boundary,
+    //# some padding is inserted after it, up to the next octet boundary.  To
+    //# prevent this padding from being misinterpreted as part of the string
+    //# literal, the most significant bits of the code corresponding to the
+    //# EOS (end-of-string) symbol are used.
     // Valid symbol '0' (00000) + exact 3-bit EOS padding (111 -> 0x07).
     assert_eq!(huffman::decode(&[0x07]), Ok(b"0".to_vec()));
     // Explicit EOS symbol (30 1-bits + 2 padding 1-bits = four 0xff bytes).
@@ -301,6 +338,24 @@ fn huffman_round_trips_all_256_bytes_and_rejects_invalid_padding_and_eos() {
 
 #[test]
 fn dynamic_table_eviction_and_oversized_entry_semantics() {
+    //= references/rfc/rfc7541.txt#section-4.3
+    //= type=test
+    //# Whenever the maximum size for the dynamic table is reduced, entries
+    //# are evicted from the end of the dynamic table until the size of the
+    //# dynamic table is less than or equal to the maximum size.
+    //
+    //= references/rfc/rfc7541.txt#section-4.4
+    //= type=test
+    //# Before a new entry is added to the dynamic table, entries are evicted
+    //# from the end of the dynamic table until the size of the dynamic table
+    //# is less than or equal to (maximum size - new entry size) or until the
+    //# table is empty.
+    //#
+    //# If the size of the new entry is less than or equal to the maximum
+    //# size, that entry is added to the table.  It is not an error to
+    //# attempt to add an entry that is larger than the maximum size; an
+    //# attempt to add an entry larger than the maximum size causes the table
+    //# to be emptied of all existing entries and results in an empty table.
     let mut table = DynamicTable::new(100);
     table.insert(
         bytes::Bytes::from_static(b"a"),
@@ -371,6 +426,25 @@ fn decoder_enforces_index_bounds_and_table_size_update_rules() {
 
 #[test]
 fn encoder_emits_min_and_target_size_updates_and_preserves_sensitive_never_indexed() {
+    //= references/rfc/rfc7541.txt#section-4.2
+    //= type=test
+    //# Multiple updates to the maximum table size can occur between the
+    //# transmission of two header blocks.  In the case that this size is
+    //# changed more than once in this interval, the smallest maximum table
+    //# size that occurs in that interval MUST be signaled in a dynamic table
+    //# size update.  The final maximum size is always signaled, resulting in
+    //# at most two dynamic table size updates.
+    //
+    //= references/rfc/rfc7541.txt#section-6.2.3
+    //= type=test
+    //# A literal header field never indexed representation starts with the
+    //# '0001' 4-bit pattern.
+    //#
+    //# When a header field is represented as a literal header field never
+    //# indexed, it MUST always be encoded with this specific literal
+    //# representation.  In particular, when a peer sends a header field that
+    //# it received represented as a literal header field never indexed, it
+    //# MUST use the same representation to forward this header field.
     let mut enc = Encoder::new(4096);
     let mut dec = Decoder::new(4096);
 

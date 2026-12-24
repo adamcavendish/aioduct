@@ -107,6 +107,11 @@ fn preface_accepts_valid_settings_and_records_observation_timestamp() {
     )));
 
     // Client queued SETTINGS ACK.
+    //= references/rfc/rfc9113.txt#section-6.5.3
+    //= type=test
+    //# Once all values have been processed, the
+    //# recipient MUST immediately emit a SETTINGS frame with the ACK flag
+    //# set.
     let ack = conn.outgoing_bytes();
     assert_eq!(ack.len(), 9);
     let hdr = FrameHeader::parse(ack.try_into().unwrap());
@@ -121,6 +126,16 @@ fn preface_rejections_and_consistent_connect_protocol_downgrade_across_one_or_tw
     let t1 = t0 + Duration::from_millis(10);
 
     // Non-SETTINGS first frame (HTTP/1.1 bytes) -> PROTOCOL_ERROR.
+    //= references/rfc/rfc9113.txt#section-3.4
+    //= type=test
+    //# The server connection preface consists of a potentially empty
+    //# SETTINGS frame (Section 6.5) that MUST be the first frame the server
+    //# sends in the HTTP/2 connection.
+    //
+    //= references/rfc/rfc9113.txt#section-3.4
+    //= type=test
+    //# Clients and servers MUST treat an invalid connection preface as a
+    //# connection error (Section 5.4.1) of type PROTOCOL_ERROR.
     let mut conn = ClientConnection::new(LocalSettings::default(), t0);
     conn.feed_bytes(b"HTTP/1.1 400 Bad Request\r\n\r\n", t1);
     assert!(matches!(
@@ -159,6 +174,13 @@ fn preface_rejections_and_consistent_connect_protocol_downgrade_across_one_or_tw
     ));
 
     // ENABLE_PUSH = 1 -> PROTOCOL_ERROR.
+    //= references/rfc/rfc9113.txt#section-6.5.2
+    //= type=test
+    //# A server MUST NOT explicitly set this value to 1.  A server MAY
+    //# choose to omit this setting when it sends a SETTINGS frame, but if
+    //# a server does include a value, it MUST be 0.  A client MUST treat
+    //# receipt of a SETTINGS frame with SETTINGS_ENABLE_PUSH set to 1 as
+    //# a connection error (Section 5.4.1) of type PROTOCOL_ERROR.
     let mut conn = ClientConnection::new(LocalSettings::default(), t0);
     conn.feed_bytes(&server_settings_frame(&[(SETTINGS_ENABLE_PUSH, 1)]), t1);
     assert!(matches!(
@@ -238,6 +260,33 @@ fn preface_rejections_and_consistent_connect_protocol_downgrade_across_one_or_tw
 
 #[test]
 fn goaway_last_stream_id_distinguishes_processed_and_unprocessed_streams() {
+    //= references/rfc/rfc9113.txt#section-5.1.1
+    //= type=test
+    //# Streams are identified by an unsigned 31-bit integer.  Streams
+    //# initiated by a client MUST use odd-numbered stream identifiers; those
+    //# initiated by the server MUST use even-numbered stream identifiers.  A
+    //# stream identifier of zero (0x00) is used for connection control
+    //# messages; the stream identifier of zero cannot be used to establish a
+    //# new stream.
+    //
+    //= references/rfc/rfc9113.txt#section-6.8
+    //= type=test
+    //# Endpoints MUST NOT increase the
+    //# value they send in the last stream identifier, since the peers might
+    //# already have retried unprocessed requests on another connection.
+    //
+    //= references/rfc/rfc9113.txt#section-6.8
+    //= type=test
+    //# Receivers of a GOAWAY frame MUST NOT open additional streams on the
+    //# connection, although a new connection can be established for new
+    //# streams.
+    //#
+    //# If the receiver of the GOAWAY has sent data on streams with a higher
+    //# stream identifier than what is indicated in the GOAWAY frame, those
+    //# streams are not or will not be processed.  The receiver of the GOAWAY
+    //# frame can treat the streams as though they had never been created at
+    //# all, thereby allowing those streams to be retried later on a new
+    //# connection.
     let t0 = Instant::now();
     let mut conn = ClientConnection::new(LocalSettings::default(), t0);
     conn.feed_bytes(&server_settings_frame(&[]), t0);
@@ -461,6 +510,15 @@ fn flow_control_negative_stream_window_and_window_update_overflow() {
     conn.advance_outgoing(conn.outgoing_bytes().len());
 
     // Peer lowers SETTINGS_INITIAL_WINDOW_SIZE to 50 -> stream send window becomes -50!
+    //= references/rfc/rfc9113.txt#section-6.9.2
+    //= type=test
+    //# In addition to changing the flow-control window for streams that are
+    //# not yet active, a SETTINGS frame can alter the initial flow-control
+    //# window size for streams with active flow-control windows (that is,
+    //# streams in the "open" or "half-closed (remote)" state).  When the
+    //# value of SETTINGS_INITIAL_WINDOW_SIZE changes, a receiver MUST adjust
+    //# the size of all stream flow-control windows that it maintains by the
+    //# difference between the new value and the old value.
     conn.feed_bytes(
         &server_settings_frame(&[(SETTINGS_INITIAL_WINDOW_SIZE, 50)]),
         t0,
@@ -482,6 +540,23 @@ fn flow_control_negative_stream_window_and_window_update_overflow() {
     assert_eq!(hdr.length, 7);
 
     // Connection WINDOW_UPDATE overflow -> FLOW_CONTROL_ERROR connection fault.
+    //= references/rfc/rfc9113.txt#section-6.9.1
+    //= type=test
+    //# If a sender receives a WINDOW_UPDATE that causes a flow-
+    //# control window to exceed this maximum, it MUST terminate either the
+    //# stream or the connection, as appropriate.  For streams, the sender
+    //# sends a RST_STREAM with an error code of FLOW_CONTROL_ERROR; for the
+    //# connection, a GOAWAY frame with an error code of FLOW_CONTROL_ERROR
+    //# is sent.
+    //
+    //= references/rfc/rfc9113.txt#section-5.4.1
+    //= type=test
+    //# An endpoint that encounters a connection error SHOULD first send a
+    //# GOAWAY frame (Section 6.8) with the stream identifier of the last
+    //# stream that it successfully received from its peer.  The GOAWAY frame
+    //# includes an error code (Section 7) that indicates why the connection
+    //# is terminating.  After sending the GOAWAY frame for an error
+    //# condition, the endpoint MUST close the TCP connection.
     let mut overflow = BytesMut::new();
     frame::encode_window_update(0, 0x7fff_ffff, &mut overflow);
     conn.feed_bytes(&overflow, t0);
@@ -513,6 +588,10 @@ fn keep_alive_ping_interval_and_timeout_semantics() {
     conn.advance_outgoing(17);
 
     // Acknowledge PING at t1 + 1s -> clears timeout and re-arms next interval.
+    //= references/rfc/rfc9113.txt#section-6.7
+    //= type=test
+    //# An endpoint MUST NOT respond to PING frames containing
+    //# this flag.
     let t2 = t1 + Duration::from_secs(1);
     let mut ack = BytesMut::new();
     frame::encode_ping(true, payload, &mut ack);
@@ -541,6 +620,11 @@ fn protocol_violations_enforce_rfc9113_rules() {
     let t0 = Instant::now();
 
     // 1. PUSH_PROMISE rejected with PROTOCOL_ERROR.
+    //= references/rfc/rfc9113.txt#section-6.5.2
+    //= type=test
+    //# A client that has both set this parameter to 0 and
+    //# had it acknowledged MUST treat the receipt of a PUSH_PROMISE frame
+    //# as a connection error (Section 5.4.1) of type PROTOCOL_ERROR.
     let mut conn = ClientConnection::new(LocalSettings::default(), t0);
     conn.feed_bytes(&server_settings_frame(&[]), t0);
     let mut push = BytesMut::new();
@@ -556,6 +640,12 @@ fn protocol_violations_enforce_rfc9113_rules() {
     assert!(conn.is_terminated());
 
     // 2. RST_STREAM on idle stream -> PROTOCOL_ERROR.
+    //= references/rfc/rfc9113.txt#section-6.4
+    //= type=test
+    //# RST_STREAM frames MUST NOT be sent for a stream in the "idle" state.
+    //# If a RST_STREAM frame identifying an idle stream is received, the
+    //# recipient MUST treat this as a connection error (Section 5.4.1) of
+    //# type PROTOCOL_ERROR.
     let mut conn = ClientConnection::new(LocalSettings::default(), t0);
     conn.feed_bytes(&server_settings_frame(&[]), t0);
     let mut rst = BytesMut::new();
@@ -564,6 +654,12 @@ fn protocol_violations_enforce_rfc9113_rules() {
     assert!(conn.is_terminated());
 
     // 3. Interleaved PING during CONTINUATION -> PROTOCOL_ERROR.
+    //= references/rfc/rfc9113.txt#section-6.10
+    //= type=test
+    //# If the END_HEADERS flag is not set, this frame MUST be followed by
+    //# another CONTINUATION frame.  A receiver MUST treat the receipt of
+    //# any other type of frame or a frame on a different stream as a
+    //# connection error (Section 5.4.1) of type PROTOCOL_ERROR.
     let mut conn = ClientConnection::new(LocalSettings::default(), t0);
     conn.feed_bytes(&server_settings_frame(&[]), t0);
     let req = Request::builder()
@@ -587,6 +683,10 @@ fn protocol_violations_enforce_rfc9113_rules() {
     assert!(conn.is_terminated());
 
     // 4. PRIORITY with invalid length on active stream -> stream error FRAME_SIZE_ERROR (conn survives).
+    //= references/rfc/rfc9113.txt#section-6.3
+    //= type=test
+    //# A PRIORITY frame with a length other than 5 octets MUST be treated as
+    //# a stream error (Section 5.4.2) of type FRAME_SIZE_ERROR.
     let mut conn = ClientConnection::new(LocalSettings::default(), t0);
     conn.feed_bytes(&server_settings_frame(&[]), t0);
     let sid = conn.open_stream(&req, true, None).unwrap();
@@ -879,6 +979,11 @@ fn duplicate_settings_header_table_size_preserves_minimum_and_failed_open_preser
 
 #[test]
 fn duplicate_settings_initial_window_size_intermediate_overflow_fails_connection() {
+    //= references/rfc/rfc9113.txt#section-6.9.2
+    //= type=test
+    //# An endpoint MUST treat a change to SETTINGS_INITIAL_WINDOW_SIZE that
+    //# causes any flow-control window to exceed the maximum size as a
+    //# connection error (Section 5.4.1) of type FLOW_CONTROL_ERROR.
     let t0 = Instant::now();
     let mut conn = ClientConnection::new(LocalSettings::default(), t0);
     conn.feed_bytes(&server_settings_frame(&[]), t0);
@@ -1249,6 +1354,39 @@ fn head_response_validates_content_length_and_connect_validates_all_content_leng
             }
         }
     )));
+
+    // 2xx response to CONNECT ignores Content-Length (RFC 9110 §9.3.6).
+    //= references/rfc/rfc9110.txt#section-9.3.6
+    //= type=test
+    //# A server MUST NOT send any Transfer-Encoding or Content-Length header
+    //# fields in a 2xx (Successful) response to CONNECT.  A client MUST
+    //# ignore any Content-Length or Transfer-Encoding header fields received
+    //# in a successful response to CONNECT.
+    let connect_ok_req = Request::builder()
+        .method(Method::CONNECT)
+        .uri("proxy.example:443")
+        .version(Version::HTTP_2)
+        .body(())
+        .unwrap();
+    let s5 = conn.open_stream(&connect_ok_req, false, None).unwrap();
+    let mut wire = BytesMut::new();
+    let connect_cl_block = encode_response_block(&[
+        (b":status", b"200"),
+        (b"content-length", b"invalid"),
+        (b"content-length", b"42"),
+    ]);
+    frame::encode_headers_block(s5, &connect_cl_block, false, 16_384, &mut wire);
+    conn.feed_bytes(&wire, t0);
+    let events = drain_events(&mut conn);
+    assert!(events.iter().any(|e| matches!(
+        e,
+        ClientEvent::ResponseHeaders {
+            stream_id,
+            content_length: None,
+            is_tunnel: true,
+            ..
+        } if *stream_id == s5
+    )));
 }
 
 #[test]
@@ -1339,6 +1477,18 @@ fn frame_codec_rejections_unknown_and_continuation_splitting() {
         stream_id,
     };
 
+    // Reserved R bit in frame header MUST be ignored on receive and unset on send.
+    //= references/rfc/rfc9113.txt#section-4.1
+    //= type=test
+    //# R: A reserved 1-bit field.  The semantics of this bit are undefined,
+    //#    and the bit MUST remain unset (0x00) when sending and MUST be
+    //#    ignored when receiving.
+    let parsed_r = FrameHeader::parse(&[0, 0, 0, TYPE_PING, 0, 0x80, 0, 0, 3]);
+    assert_eq!(parsed_r.stream_id, 3);
+    let mut r_out = BytesMut::new();
+    parsed_r.encode(&mut r_out);
+    assert_eq!(r_out[5] & 0x80, 0);
+
     // Unknown extension frame type (RFC 9113 §4.1).
     assert_eq!(
         decode_frame(hdr(0xfe, 0, 1, &[1, 2, 3]), Bytes::from_static(&[1, 2, 3])),
@@ -1349,6 +1499,11 @@ fn frame_codec_rejections_unknown_and_continuation_splitting() {
     );
 
     // DATA rejections.
+    //= references/rfc/rfc9113.txt#section-6.1
+    //= type=test
+    //# If a DATA frame is received whose Stream Identifier field is 0x00,
+    //# the recipient MUST respond with a connection error (Section 5.4.1) of
+    //# type PROTOCOL_ERROR.
     assert!(matches!(
         decode_frame(hdr(TYPE_DATA, 0, 0, b"x"), Bytes::from_static(b"x")),
         Err(FrameRejection::Connection {
@@ -1363,6 +1518,11 @@ fn frame_codec_rejections_unknown_and_continuation_splitting() {
             ..
         })
     ));
+    //= references/rfc/rfc9113.txt#section-6.1
+    //= type=test
+    //# If the length of the padding is the length of the frame payload or
+    //# greater, the recipient MUST treat this as a connection error
+    //# (Section 5.4.1) of type PROTOCOL_ERROR.
     assert!(matches!(
         decode_frame(
             hdr(TYPE_DATA, FLAG_PADDED, 1, &[5, 1, 2]),
@@ -1375,6 +1535,11 @@ fn frame_codec_rejections_unknown_and_continuation_splitting() {
     ));
 
     // HEADERS rejections + padded/priority decoding.
+    //= references/rfc/rfc9113.txt#section-6.2
+    //= type=test
+    //# If a HEADERS frame is received whose Stream Identifier field is 0x00,
+    //# the recipient MUST respond with a connection error (Section 5.4.1) of
+    //# type PROTOCOL_ERROR.
     assert!(matches!(
         decode_frame(hdr(TYPE_HEADERS, 0, 0, b""), Bytes::new()),
         Err(FrameRejection::Connection {
@@ -1399,6 +1564,12 @@ fn frame_codec_rejections_unknown_and_continuation_splitting() {
             ..
         })
     ));
+    //= references/rfc/rfc9113.txt#section-6.2
+    //= type=test
+    //# The total number of padding octets is determined by the value of the
+    //# Pad Length field.  If the length of the padding is the length of the
+    //# frame payload or greater, the recipient MUST treat this as a
+    //# connection error (Section 5.4.1) of type PROTOCOL_ERROR.
     assert!(matches!(
         decode_frame(
             hdr(
@@ -1435,6 +1606,11 @@ fn frame_codec_rejections_unknown_and_continuation_splitting() {
     );
 
     // PRIORITY rejections.
+    //= references/rfc/rfc9113.txt#section-6.3
+    //= type=test
+    //# If a PRIORITY frame is received with a stream identifier of 0x00, the
+    //# recipient MUST respond with a connection error (Section 5.4.1) of
+    //# type PROTOCOL_ERROR.
     assert!(matches!(
         decode_frame(
             hdr(TYPE_PRIORITY, 0, 0, &[0; 5]),
@@ -1458,6 +1634,11 @@ fn frame_codec_rejections_unknown_and_continuation_splitting() {
     ));
 
     // RST_STREAM rejections.
+    //= references/rfc/rfc9113.txt#section-6.4
+    //= type=test
+    //# If a RST_STREAM frame is received with a stream identifier of 0x00,
+    //# the recipient MUST treat this as a connection error (Section 5.4.1)
+    //# of type PROTOCOL_ERROR.
     assert!(matches!(
         decode_frame(
             hdr(TYPE_RST_STREAM, 0, 0, &[0; 4]),
@@ -1468,6 +1649,10 @@ fn frame_codec_rejections_unknown_and_continuation_splitting() {
             ..
         })
     ));
+    //= references/rfc/rfc9113.txt#section-6.4
+    //= type=test
+    //# A RST_STREAM frame with a length other than 4 octets MUST be treated
+    //# as a connection error (Section 5.4.1) of type FRAME_SIZE_ERROR.
     assert!(matches!(
         decode_frame(
             hdr(TYPE_RST_STREAM, 0, 1, &[0; 3]),
@@ -1480,6 +1665,11 @@ fn frame_codec_rejections_unknown_and_continuation_splitting() {
     ));
 
     // SETTINGS rejections.
+    //= references/rfc/rfc9113.txt#section-6.5
+    //= type=test
+    //# If an endpoint receives a SETTINGS frame whose Stream Identifier
+    //# field is anything other than 0x00, the endpoint MUST respond with a
+    //# connection error (Section 5.4.1) of type PROTOCOL_ERROR.
     assert!(matches!(
         decode_frame(hdr(TYPE_SETTINGS, 0, 1, b""), Bytes::new()),
         Err(FrameRejection::Connection {
@@ -1487,6 +1677,11 @@ fn frame_codec_rejections_unknown_and_continuation_splitting() {
             ..
         })
     ));
+    //= references/rfc/rfc9113.txt#section-6.5
+    //= type=test
+    //# Receipt of a SETTINGS frame with the ACK flag set and a length field
+    //# value other than 0 MUST be treated as a connection error
+    //# (Section 5.4.1) of type FRAME_SIZE_ERROR.
     assert!(matches!(
         decode_frame(
             hdr(TYPE_SETTINGS, FLAG_ACK, 0, &[0]),
@@ -1497,6 +1692,11 @@ fn frame_codec_rejections_unknown_and_continuation_splitting() {
             ..
         })
     ));
+    //= references/rfc/rfc9113.txt#section-6.5
+    //= type=test
+    //# A SETTINGS frame with a length other than a multiple of 6 octets MUST
+    //# be treated as a connection error (Section 5.4.1) of type
+    //# FRAME_SIZE_ERROR.
     assert!(matches!(
         decode_frame(
             hdr(TYPE_SETTINGS, 0, 0, &[0; 5]),
@@ -1521,6 +1721,11 @@ fn frame_codec_rejections_unknown_and_continuation_splitting() {
     ));
 
     // PING rejections.
+    //= references/rfc/rfc9113.txt#section-6.7
+    //= type=test
+    //# If a PING frame is received with a Stream Identifier field value
+    //# other than 0x00, the recipient MUST respond with a connection error
+    //# (Section 5.4.1) of type PROTOCOL_ERROR.
     assert!(matches!(
         decode_frame(hdr(TYPE_PING, 0, 1, &[0; 8]), Bytes::from_static(&[0; 8])),
         Err(FrameRejection::Connection {
@@ -1528,6 +1733,11 @@ fn frame_codec_rejections_unknown_and_continuation_splitting() {
             ..
         })
     ));
+    //= references/rfc/rfc9113.txt#section-6.7
+    //= type=test
+    //# Receipt of a PING frame with a length field value other than 8 MUST
+    //# be treated as a connection error (Section 5.4.1) of type
+    //# FRAME_SIZE_ERROR.
     assert!(matches!(
         decode_frame(hdr(TYPE_PING, 0, 0, &[0; 7]), Bytes::from_static(&[0; 7])),
         Err(FrameRejection::Connection {
@@ -1537,6 +1747,11 @@ fn frame_codec_rejections_unknown_and_continuation_splitting() {
     ));
 
     // GOAWAY rejections.
+    //= references/rfc/rfc9113.txt#section-6.8
+    //= type=test
+    //# An endpoint MUST treat a GOAWAY frame with a stream identifier other
+    //# than 0x00 as a connection error (Section 5.4.1) of type
+    //# PROTOCOL_ERROR.
     assert!(matches!(
         decode_frame(hdr(TYPE_GOAWAY, 0, 1, &[0; 8]), Bytes::from_static(&[0; 8])),
         Err(FrameRejection::Connection {
@@ -1553,6 +1768,18 @@ fn frame_codec_rejections_unknown_and_continuation_splitting() {
     ));
 
     // WINDOW_UPDATE rejections.
+    //= references/rfc/rfc9113.txt#section-6.9
+    //= type=test
+    //# A WINDOW_UPDATE frame with a length other than 4 octets MUST be
+    //# treated as a connection error (Section 5.4.1) of type
+    //# FRAME_SIZE_ERROR.
+    //
+    //= references/rfc/rfc9113.txt#section-6.9
+    //= type=test
+    //# A receiver MUST treat the receipt of a WINDOW_UPDATE frame with a
+    //# flow-control window increment of 0 as a stream error (Section 5.4.2)
+    //# of type PROTOCOL_ERROR; errors on the connection flow-control window
+    //# MUST be treated as a connection error (Section 5.4.1).
     assert!(matches!(
         decode_frame(
             hdr(TYPE_WINDOW_UPDATE, 0, 0, &[0; 3]),
@@ -1586,6 +1813,12 @@ fn frame_codec_rejections_unknown_and_continuation_splitting() {
     ));
 
     // CONTINUATION rejection on stream 0.
+    //= references/rfc/rfc9113.txt#section-6.10
+    //= type=test
+    //# CONTINUATION frames MUST be associated with a stream.  If a
+    //# CONTINUATION frame is received with a Stream Identifier field of
+    //# 0x00, the recipient MUST respond with a connection error
+    //# (Section 5.4.1) of type PROTOCOL_ERROR.
     assert!(matches!(
         decode_frame(
             hdr(TYPE_CONTINUATION, FLAG_END_HEADERS, 0, b""),
@@ -1735,6 +1968,18 @@ fn headers_encode_decode_validation_and_hpack_rejection_mapping() {
     ));
 
     // 4. Invalid `:status` length/digits/range (`20`, `000`).
+    //= references/rfc/rfc9113.txt#section-8.3
+    //= type=test
+    //# All pseudo-header fields MUST appear in a field block before all
+    //# regular field lines.  Any request or response that contains a pseudo-
+    //# header field that appears in a field block after a regular field line
+    //# MUST be treated as malformed (Section 8.1.1).
+    //
+    //= references/rfc/rfc9113.txt#section-8.1.1
+    //= type=test
+    //# Malformed requests or responses that are
+    //# detected MUST be treated as a stream error (Section 5.4.2) of type
+    //# PROTOCOL_ERROR.
     for bad_status in [&b"20"[..], b"000", b"20a"] {
         let b = encode_raw(&[(b":status", bad_status, Indexing::Without)]);
         assert!(matches!(
@@ -1744,11 +1989,22 @@ fn headers_encode_decode_validation_and_hpack_rejection_mapping() {
     }
 
     // 5. Missing `:status` & `101 Switching Protocols`.
+    //= references/rfc/rfc9113.txt#section-8.3.2
+    //= type=test
+    //# For HTTP/2 responses, a single ":status" pseudo-header field is
+    //# defined that carries the HTTP status code field (see Section 15 of
+    //# [HTTP]).  This pseudo-header field MUST be included in all responses,
+    //# including interim responses; otherwise, the response is malformed
+    //# (Section 8.1.1).
     let b = encode_raw(&[(b"x-only", b"1", Indexing::Without)]);
     assert!(matches!(
         decode_response_headers(&mut Decoder::default(), &b, 16_384, false, false),
         Err(HeaderBlockRejection::Malformed(_))
     ));
+    //= references/rfc/rfc9113.txt#section-8.6
+    //= type=test
+    //# HTTP/2 does not support the 101 (Switching Protocols) informational
+    //# status code (Section 15.2.2 of [HTTP]).
     let b = encode_raw(&[(b":status", b"101", Indexing::Without)]);
     assert!(matches!(
         decode_response_headers(&mut Decoder::default(), &b, 16_384, false, false),
@@ -1790,10 +2046,20 @@ fn headers_encode_decode_validation_and_hpack_rejection_mapping() {
     }
 
     // 7. Response trailers: HPACK error, pseudo-header, sensitive trailer, connection-specific, te.
+    //= references/rfc/rfc9113.txt#section-4.3
+    //= type=test
+    //# A decoding error in a field block MUST be treated as a connection
+    //# error (Section 5.4.1) of type COMPRESSION_ERROR.
     assert!(matches!(
         decode_response_trailers(&mut Decoder::default(), &[0x80], 16_384),
         Err(HeaderBlockRejection::Compression(_))
     ));
+    //= references/rfc/rfc9113.txt#section-8.1
+    //= type=test
+    //# Trailers MUST NOT
+    //# include pseudo-header fields (Section 8.3).  An endpoint that
+    //# receives pseudo-header fields in trailers MUST treat the request or
+    //# response as malformed (Section 8.1.1).
     let b = encode_raw(&[(b":status", b"200", Indexing::Without)]);
     assert!(matches!(
         decode_response_trailers(&mut Decoder::default(), &b, 16_384),
@@ -1887,6 +2153,10 @@ fn settings_initial_wire_and_peer_settings_edges() {
     assert!(entries.contains(&(SETTINGS_HEADER_TABLE_SIZE, 8_192)));
 
     let mut peer = PeerSettings::default();
+    //= references/rfc/rfc9113.txt#section-6.5.2
+    //= type=test
+    //# An endpoint that receives a SETTINGS frame with any unknown or
+    //# unsupported identifier MUST ignore that setting.
     let diff = peer
         .apply_remote_settings(&[
             (SETTINGS_ENABLE_PUSH, 0),
@@ -1927,6 +2197,12 @@ fn client_connection_protocol_violations_and_flow_control_paths() {
     };
 
     // 1. Incoming frame > local max_frame_size -> FrameSizeError.
+    //= references/rfc/rfc9113.txt#section-4.2
+    //= type=test
+    //# An endpoint MUST send an error code of FRAME_SIZE_ERROR if a frame
+    //# exceeds the size defined in SETTINGS_MAX_FRAME_SIZE, exceeds any
+    //# limit defined for the frame type, or is too small to contain
+    //# mandatory frame data.
     let mut conn = ClientConnection::new(LocalSettings::default(), t0);
     conn.feed_bytes(&server_settings_frame(&[]), t0);
     let _ = drain_events(&mut conn);
@@ -2115,6 +2391,12 @@ fn client_connection_protocol_violations_and_flow_control_paths() {
     frame::encode_headers_block(s_204, &h204, false, 16_384, &mut wire);
     frame::encode_data(s_204, b"x", true, &mut wire);
     // Content-Length overflow & underflow.
+    //= references/rfc/rfc9113.txt#section-8.1.1
+    //= type=test
+    //# A request or response is also malformed
+    //# if the value of a content-length header field does not equal the sum
+    //# of the DATA frame payload lengths that form the content, unless the
+    //# message is defined as having no content.
     let h_cl5 = encode_response_block(&[(b":status", b"200"), (b"content-length", b"5")]);
     frame::encode_headers_block(s_over, &h_cl5, false, 16_384, &mut wire);
     frame::encode_data(s_over, b"123456", true, &mut wire);
@@ -2335,23 +2617,63 @@ fn client_connection_headers_trailers_continuation_and_flood_guards() {
         }
     )));
 
-    // HEADERS after remote END_STREAM on still-local-open stream -> StreamClosed & HPACK error.
-    for (second_block, expected_reason) in [
-        (h200.as_slice(), Reason::StreamClosed),
-        (&[0x80u8][..], Reason::CompressionError),
-    ] {
+    // HEADERS after remote END_STREAM on still-local-open stream (half-closed remote):
+    // valid HPACK -> stream error STREAM_CLOSED (connection stays alive);
+    // invalid HPACK -> connection error COMPRESSION_ERROR.
+    //= references/rfc/rfc9113.txt#section-5.1
+    //= type=test
+    //# half-closed (remote):  A stream that is "half-closed (remote)" is no
+    //#       longer being used by the peer to send frames.  In this state, an
+    //#       endpoint is no longer obligated to maintain a receiver flow-
+    //#       control window.
+    //#
+    //#       If an endpoint receives additional frames, other than
+    //#       WINDOW_UPDATE, PRIORITY, or RST_STREAM, for a stream that is in
+    //#       this state, it MUST respond with a stream error (Section 5.4.2) of
+    //#       type STREAM_CLOSED.
+    {
+        let mut conn = ClientConnection::new(LocalSettings::default(), t0);
+        conn.feed_bytes(&server_settings_frame(&[]), t0);
+        let s1 = conn.open_stream(&mk_post(), false, None).unwrap();
+        let s3 = conn.open_stream(&mk_get(), true, None).unwrap();
+        let mut wire = BytesMut::new();
+        frame::encode_headers_block(s1, &h200, true, 16_384, &mut wire);
+        frame::encode_headers_block(s1, &h200, true, 16_384, &mut wire);
+        frame::encode_headers_block(s3, &h200, true, 16_384, &mut wire);
+        conn.feed_bytes(&wire, t0);
+        assert!(!conn.is_terminated());
+        let events = drain_events(&mut conn);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            ClientEvent::StreamFailed {
+                stream_id,
+                fault: StreamFault::Protocol {
+                    reason: Reason::StreamClosed,
+                    ..
+                }
+            } if *stream_id == s1
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            ClientEvent::ResponseHeaders { stream_id, .. } if *stream_id == s3
+        )));
+    }
+    {
         let mut conn = ClientConnection::new(LocalSettings::default(), t0);
         conn.feed_bytes(&server_settings_frame(&[]), t0);
         let s1 = conn.open_stream(&mk_post(), false, None).unwrap();
         let mut wire = BytesMut::new();
         frame::encode_headers_block(s1, &h200, true, 16_384, &mut wire);
-        frame::encode_headers_block(s1, second_block, true, 16_384, &mut wire);
+        frame::encode_headers_block(s1, &[0x80], true, 16_384, &mut wire);
         conn.feed_bytes(&wire, t0);
         assert!(drain_events(&mut conn).iter().any(|e| matches!(
             e,
             ClientEvent::ConnectionTerminated {
-                fault: Some(ConnectionFault::LocalProtocol { reason, .. })
-            } if *reason == expected_reason
+                fault: Some(ConnectionFault::LocalProtocol {
+                    reason: Reason::CompressionError,
+                    ..
+                })
+            }
         )));
     }
 
@@ -2366,11 +2688,21 @@ fn client_connection_headers_trailers_continuation_and_flood_guards() {
     let _ = drain_events(&mut conn);
 
     let mut wire = BytesMut::new();
+    //= references/rfc/rfc9113.txt#section-8.1
+    //= type=test
+    //# A HEADERS frame with the END_STREAM flag set that carries
+    //# an informational status code is malformed (Section 8.1.1).
     let h103 = encode_response_block(&[(b":status", b"103")]);
     frame::encode_headers_block(s_1xx, &h103, true, 16_384, &mut wire);
 
     let tr = encode_response_block(&[(b"x-tr", b"1")]);
     frame::encode_headers_block(s_tr_no_es, &h200, false, 16_384, &mut wire);
+    //= references/rfc/rfc9113.txt#section-8.1
+    //= type=test
+    //# An endpoint that receives a HEADERS frame without the END_STREAM flag
+    //# set after receiving the HEADERS frame that opens a request or after
+    //# receiving a final (non-informational) status code MUST treat the
+    //# corresponding request or response as malformed (Section 8.1.1).
     frame::encode_headers_block(s_tr_no_es, &tr, false, 16_384, &mut wire);
 
     let h_cl10 = encode_response_block(&[(b":status", b"200"), (b"content-length", b"10")]);
@@ -2574,4 +2906,71 @@ fn client_connection_adaptive_bdp_keepalive_and_reset_ttl_paths() {
     frame::encode_data(s3, b"expired", false, &mut late);
     conn.feed_bytes(&late, t0 + Duration::from_secs(35));
     assert!(conn.is_terminated());
+}
+
+#[test]
+fn ping_echo_and_conn_window_accounting_for_erroneous_stream_data() {
+    let t0 = Instant::now();
+    let cfg = Http2Config::new()
+        .initial_connection_window_size(65_535)
+        .initial_stream_window_size(65_535);
+    let mut conn = ClientConnection::new(LocalSettings::from_config(Some(&cfg)), t0);
+    conn.feed_bytes(&server_settings_frame(&[]), t0);
+    conn.advance_outgoing(conn.outgoing_bytes().len());
+
+    // Non-ACK PING MUST be answered with PING ACK carrying the identical 8-byte payload.
+    //= references/rfc/rfc9113.txt#section-6.7
+    //= type=test
+    //# Receivers of a PING frame that does not include an ACK flag MUST send
+    //# a PING frame with the ACK flag set in response, with an identical
+    //# frame payload.
+    let ping_payload = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+    let mut ping_wire = BytesMut::new();
+    frame::encode_ping(false, ping_payload, &mut ping_wire);
+    conn.feed_bytes(&ping_wire, t0);
+    let out = take_outgoing(&mut conn);
+    assert_eq!(out.len(), 17);
+    let hdr = FrameHeader::parse(out[..9].try_into().unwrap());
+    assert_eq!(hdr.frame_type, TYPE_PING);
+    assert_eq!(hdr.flags, FLAG_ACK);
+    assert_eq!(hdr.stream_id, 0);
+    assert_eq!(&out[9..17], &ping_payload);
+
+    // DATA on a recently-reset stream is still accounted against the connection
+    // receive flow-control window (overflow triggers connection FLOW_CONTROL_ERROR).
+    //= references/rfc/rfc9113.txt#section-6.9
+    //= type=test
+    //# A receiver that receives a flow-controlled frame MUST always account
+    //# for its contribution against the connection flow-control window,
+    //# unless the receiver treats this as a connection error
+    //# (Section 5.4.1).  This is necessary even if the frame is in error.
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("https://example.com/")
+        .version(Version::HTTP_2)
+        .body(())
+        .unwrap();
+    let s1 = conn.open_stream(&req, true, None).unwrap();
+    conn.reset_stream(s1, Reason::Cancel, t0);
+    let mut overflow = BytesMut::new();
+    // Live stream s3 consumes 3 * 16_384 = 49_152 of the 65_535 connection window
+    // (16_383 remaining), then DATA of 16_384 on the recently-reset stream s1
+    // overflows it -> connection FLOW_CONTROL_ERROR.
+    let s3 = conn.open_stream(&req, true, None).unwrap();
+    let h200 = encode_response_block(&[(b":status", b"200")]);
+    frame::encode_headers_block(s3, &h200, false, 16_384, &mut overflow);
+    for _ in 0..3 {
+        frame::encode_data(s3, &[b'a'; 16_384], false, &mut overflow);
+    }
+    frame::encode_data(s1, &[b'b'; 16_384], false, &mut overflow);
+    conn.feed_bytes(&overflow, t0);
+    assert!(drain_events(&mut conn).iter().any(|e| matches!(
+        e,
+        ClientEvent::ConnectionTerminated {
+            fault: Some(ConnectionFault::LocalProtocol {
+                reason: Reason::FlowControlError,
+                ..
+            })
+        }
+    )));
 }
