@@ -1,23 +1,29 @@
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
-use http::{HeaderMap, HeaderValue, Method, Request, StatusCode, Version};
+use http::{HeaderMap, HeaderValue, Method, Request, StatusCode, Uri, Version};
 
+use crate::error::AioductError;
 use crate::http2::{Http2Config, Protocol};
 
 use super::client::{
     ClientConnection, ClientEvent, ConnectionFault, OpenStreamRejection, PrefaceState, StreamFault,
 };
+use super::flow_control::{BdpEstimator, BdpPingAck, RecvWindow, SendWindow};
 use super::frame::{
     self, CLIENT_PREFACE, FLAG_ACK, FLAG_END_HEADERS, FLAG_END_STREAM, FLAG_PADDED, FrameHeader,
     Reason, TYPE_CONTINUATION, TYPE_DATA, TYPE_HEADERS, TYPE_PING, TYPE_PRIORITY,
     TYPE_PUSH_PROMISE, TYPE_SETTINGS, TYPE_WINDOW_UPDATE,
 };
-use super::hpack::{Encoder, Indexing};
+use super::headers::{
+    HeaderBlockRejection, decode_response_headers, decode_response_trailers,
+    encode_request_headers, encode_request_trailers,
+};
+use super::hpack::{Decoder, Encoder, Indexing};
 use super::settings::{
     LocalSettings, PeerConnectProtocolState, SETTINGS_ENABLE_CONNECT_PROTOCOL,
     SETTINGS_ENABLE_PUSH, SETTINGS_INITIAL_WINDOW_SIZE, SETTINGS_MAX_CONCURRENT_STREAMS,
-    SETTINGS_MAX_FRAME_SIZE,
+    SETTINGS_MAX_FRAME_SIZE, SETTINGS_MAX_HEADER_LIST_SIZE,
 };
 
 fn take_outgoing(conn: &mut ClientConnection) -> Vec<u8> {
@@ -1480,9 +1486,9 @@ fn frame_codec_rejections_unknown_and_continuation_splitting() {
     // Reserved R bit in frame header MUST be ignored on receive and unset on send.
     //= references/rfc/rfc9113.txt#section-4.1
     //= type=test
-    //# R: A reserved 1-bit field.  The semantics of this bit are undefined,
-    //#    and the bit MUST remain unset (0x00) when sending and MUST be
-    //#    ignored when receiving.
+    //# Reserved:  A reserved 1-bit field.  The semantics of this bit are
+    //#    undefined, and the bit MUST remain unset (0x00) when sending and
+    //#    MUST be ignored when receiving.
     let parsed_r = FrameHeader::parse(&[0, 0, 0, TYPE_PING, 0, 0x80, 0, 0, 3]);
     assert_eq!(parsed_r.stream_id, 3);
     let mut r_out = BytesMut::new();
@@ -1858,12 +1864,6 @@ fn frame_codec_rejections_unknown_and_continuation_splitting() {
 
 #[test]
 fn headers_encode_decode_validation_and_hpack_rejection_mapping() {
-    use super::headers::{
-        HeaderBlockRejection, decode_response_headers, decode_response_trailers,
-        encode_request_headers, encode_request_trailers,
-    };
-    use super::hpack::Decoder;
-
     let mut enc = Encoder::default();
     let mut out = Vec::new();
 
@@ -1874,7 +1874,7 @@ fn headers_encode_decode_validation_and_hpack_rejection_mapping() {
         .body(())
         .unwrap();
     assert!(matches!(
-        encode_request_headers(&mut enc, &bad_connect, None, &mut out),
+        encode_request_headers(&mut enc, &bad_connect, None, None, &mut out),
         Err(crate::error::AioductError::InvalidUrl(_))
     ));
 
@@ -1888,7 +1888,7 @@ fn headers_encode_decode_validation_and_hpack_rejection_mapping() {
         .extensions_mut()
         .insert(Protocol::from_static("websocket"));
     assert!(matches!(
-        encode_request_headers(&mut enc, &bad_ext_no_scheme, None, &mut out),
+        encode_request_headers(&mut enc, &bad_ext_no_scheme, None, None, &mut out),
         Err(crate::error::AioductError::InvalidUrl(_))
     ));
 
@@ -1912,7 +1912,7 @@ fn headers_encode_decode_validation_and_hpack_rejection_mapping() {
         .headers_mut()
         .insert("x-secret", secret_val.clone());
     out.clear();
-    encode_request_headers(&mut enc, &req_opts, Some(0), &mut out).unwrap();
+    encode_request_headers(&mut enc, &req_opts, Some(0), None, &mut out).unwrap();
 
     let req_get = Request::builder()
         .method(Method::GET)
@@ -1921,13 +1921,13 @@ fn headers_encode_decode_validation_and_hpack_rejection_mapping() {
         .body(())
         .unwrap();
     out.clear();
-    encode_request_headers(&mut enc, &req_get, Some(0), &mut out).unwrap();
+    encode_request_headers(&mut enc, &req_get, Some(0), None, &mut out).unwrap();
 
     // Sensitive request trailer encodes cleanly.
     let mut req_trailers = HeaderMap::new();
     req_trailers.insert("x-sig", secret_val);
     out.clear();
-    encode_request_trailers(&mut enc, &req_trailers, &mut out).unwrap();
+    encode_request_trailers(&mut enc, &req_trailers, None, &mut out).unwrap();
 
     // Response header validation error paths.
     let encode_raw = |fields: &[(&[u8], &[u8], Indexing)]| {
@@ -2096,8 +2096,6 @@ fn headers_encode_decode_validation_and_hpack_rejection_mapping() {
 
 #[test]
 fn flow_control_windows_and_bdp_estimator_edges() {
-    use super::flow_control::{BdpEstimator, RecvWindow, SendWindow};
-
     let mut sw = SendWindow::new(65_535);
     assert_eq!(sw.increase(0x7fff_ffff), Err(Reason::FlowControlError));
 
@@ -2111,7 +2109,10 @@ fn flow_control_windows_and_bdp_estimator_edges() {
 
     let t0 = Instant::now();
     let mut disabled = BdpEstimator::new(false, 65_535, t0);
-    assert_eq!(disabled.on_ping_ack([0xBD, 0, 0, 0, 0, 0, 0, 1], t0), None);
+    assert_eq!(
+        disabled.on_ping_ack([0xBD, 0, 0, 0, 0, 0, 0, 1], t0),
+        BdpPingAck::NotMatched
+    );
 
     let mut bdp = BdpEstimator::new(true, 65_535, t0);
     let t1 = t0 + Duration::from_millis(150);
@@ -2119,12 +2120,16 @@ fn flow_control_windows_and_bdp_estimator_edges() {
     // Mismatched PING payload ignored.
     assert_eq!(
         bdp.on_ping_ack([0; 8], t1 + Duration::from_millis(10)),
-        None
+        BdpPingAck::NotMatched
     );
-    // Zero bytes_since_ping -> None even with non-zero RTT.
-    assert_eq!(bdp.on_ping_ack(ping1, t1 + Duration::from_millis(10)), None);
+    // Zero bytes_since_ping -> MatchedNoChange even with non-zero RTT.
+    assert_eq!(
+        bdp.on_ping_ack(ping1, t1 + Duration::from_millis(10)),
+        BdpPingAck::MatchedNoChange
+    );
 
-    // Second RTT sample exercises EWMA smoothing (7*prev + sample)/8 and grows window.
+    // Second RTT sample exercises EWMA smoothing (7*10ms + 20ms)/8 = 11.25ms
+    // and scales throughput (100_000 / 20ms) by smoothed_rtt -> 56_250 * 2 = 112_500.
     let t2 = t1 + Duration::from_millis(200);
     let ping2 = bdp.record_data(30_000, t2).expect("second BDP ping");
     assert_eq!(
@@ -2132,13 +2137,16 @@ fn flow_control_windows_and_bdp_estimator_edges() {
         None
     );
     let grown = bdp.on_ping_ack(ping2, t2 + Duration::from_millis(20));
-    assert_eq!(grown, Some(200_000));
+    assert_eq!(grown, BdpPingAck::WindowIncreased(112_500));
 
-    // Third sample with small bytes_since_ping does not grow window -> None.
+    // Third sample with small bytes_since_ping does not grow window -> MatchedNoChange.
     let t3 = t2 + Duration::from_millis(200);
     let ping3 = bdp.record_data(80_000, t3).expect("third BDP ping");
     assert_eq!(bdp.record_data(1_000, t3 + Duration::from_millis(5)), None);
-    assert_eq!(bdp.on_ping_ack(ping3, t3 + Duration::from_millis(20)), None);
+    assert_eq!(
+        bdp.on_ping_ack(ping3, t3 + Duration::from_millis(20)),
+        BdpPingAck::MatchedNoChange
+    );
 }
 
 #[test]
@@ -2973,4 +2981,1761 @@ fn ping_echo_and_conn_window_accounting_for_erroneous_stream_data() {
             })
         }
     )));
+}
+
+fn parse_wire_headers(mut raw: &[u8]) -> Vec<FrameHeader> {
+    let mut headers = Vec::new();
+    while raw.len() >= 9 {
+        let h = FrameHeader::parse(raw[..9].try_into().unwrap());
+        let end = 9 + (h.length as usize);
+        assert!(end <= raw.len(), "truncated wire frame");
+        headers.push(h);
+        raw = &raw[end..];
+    }
+    assert!(raw.is_empty(), "trailing bytes after frames");
+    headers
+}
+
+#[test]
+fn malformed_priority_and_window_update_on_idle_or_closed_streams_never_amplify_out_buf() {
+    let t0 = Instant::now();
+    let mk_get = || {
+        Request::builder()
+            .method(Method::GET)
+            .uri("https://example.com/p")
+            .version(Version::HTTP_2)
+            .body(())
+            .unwrap()
+    };
+
+    // 1. Idle stream PRIORITY(len != 5) escalates to connection FRAME_SIZE_ERROR without RST_STREAM.
+    let mut conn = ClientConnection::new(LocalSettings::default(), t0);
+    conn.feed_bytes(&server_settings_frame(&[]), t0);
+    let _ = take_outgoing(&mut conn);
+    let _ = drain_events(&mut conn);
+    let mut wire = BytesMut::new();
+    FrameHeader {
+        length: 4,
+        frame_type: TYPE_PRIORITY,
+        flags: 0,
+        stream_id: 99,
+    }
+    .encode(&mut wire);
+    wire.extend_from_slice(&[0; 4]);
+    conn.feed_bytes(&wire, t0);
+    assert!(conn.is_terminated());
+    let out_frames = parse_wire_headers(&take_outgoing(&mut conn));
+    assert!(
+        out_frames
+            .iter()
+            .all(|h| h.frame_type != frame::TYPE_RST_STREAM),
+        "must never send RST_STREAM for idle stream"
+    );
+    assert!(drain_events(&mut conn).iter().any(|e| matches!(
+        e,
+        ClientEvent::ConnectionTerminated {
+            fault: Some(ConnectionFault::LocalProtocol {
+                reason: Reason::FrameSizeError,
+                ..
+            })
+        }
+    )));
+
+    // 2. Idle stream WINDOW_UPDATE(inc=0) escalates to connection PROTOCOL_ERROR without RST_STREAM.
+    let mut conn = ClientConnection::new(LocalSettings::default(), t0);
+    conn.feed_bytes(&server_settings_frame(&[]), t0);
+    let _ = take_outgoing(&mut conn);
+    let _ = drain_events(&mut conn);
+    let mut wire = BytesMut::new();
+    FrameHeader {
+        length: 4,
+        frame_type: TYPE_WINDOW_UPDATE,
+        flags: 0,
+        stream_id: 99,
+    }
+    .encode(&mut wire);
+    wire.extend_from_slice(&0u32.to_be_bytes());
+    conn.feed_bytes(&wire, t0);
+    assert!(conn.is_terminated());
+    let out_frames = parse_wire_headers(&take_outgoing(&mut conn));
+    assert!(
+        out_frames
+            .iter()
+            .all(|h| h.frame_type != frame::TYPE_RST_STREAM),
+        "must never send RST_STREAM for idle stream"
+    );
+    assert!(drain_events(&mut conn).iter().any(|e| matches!(
+        e,
+        ClientEvent::ConnectionTerminated {
+            fault: Some(ConnectionFault::LocalProtocol {
+                reason: Reason::ProtocolError,
+                ..
+            })
+        }
+    )));
+
+    // 3. Closed stream malformed PRIORITY / WINDOW_UPDATE(0) emits zero RST_STREAM bytes
+    //    and triggers ENHANCE_YOUR_CALM when flooded (> 64 frames).
+    let mut conn = ClientConnection::new(LocalSettings::default(), t0);
+    conn.feed_bytes(&server_settings_frame(&[]), t0);
+    let s1 = conn.open_stream(&mk_get(), true, None).unwrap();
+    let h200 = encode_response_block(&[(b":status", b"200")]);
+    let mut resp = BytesMut::new();
+    frame::encode_headers_block(s1, &h200, true, 16_384, &mut resp);
+    conn.feed_bytes(&resp, t0);
+    let _ = take_outgoing(&mut conn);
+    let _ = drain_events(&mut conn);
+
+    let mut bad = BytesMut::new();
+    for _ in 0..32 {
+        FrameHeader {
+            length: 0,
+            frame_type: TYPE_PRIORITY,
+            flags: 0,
+            stream_id: s1,
+        }
+        .encode(&mut bad);
+        FrameHeader {
+            length: 4,
+            frame_type: TYPE_WINDOW_UPDATE,
+            flags: 0,
+            stream_id: s1,
+        }
+        .encode(&mut bad);
+        bad.extend_from_slice(&0u32.to_be_bytes());
+    }
+    conn.feed_bytes(&bad, t0);
+    assert!(!conn.is_terminated());
+    assert!(
+        conn.outgoing_bytes().is_empty(),
+        "closed-stream malformed frames must not write RST_STREAM to out_buf"
+    );
+    // 65th malformed closed-stream frame triggers ENHANCE_YOUR_CALM.
+    let mut one_more = BytesMut::new();
+    FrameHeader {
+        length: 0,
+        frame_type: TYPE_PRIORITY,
+        flags: 0,
+        stream_id: s1,
+    }
+    .encode(&mut one_more);
+    conn.feed_bytes(&one_more, t0);
+    assert!(conn.is_terminated());
+    assert!(drain_events(&mut conn).iter().any(|e| matches!(
+        e,
+        ClientEvent::ConnectionTerminated {
+            fault: Some(ConnectionFault::LocalProtocol {
+                reason: Reason::EnhanceYourCalm,
+                ..
+            })
+        }
+    )));
+}
+
+#[test]
+fn non_2xx_connect_and_extended_connect_close_local_half_without_leaking_stream() {
+    let t0 = Instant::now();
+    let h407 = encode_response_block(&[(b":status", b"407")]);
+
+    for (extended, end_stream_on_headers) in
+        [(false, true), (false, false), (true, true), (true, false)]
+    {
+        let mut conn = ClientConnection::new(LocalSettings::default(), t0);
+        conn.feed_bytes(
+            &server_settings_frame(&[(SETTINGS_ENABLE_CONNECT_PROTOCOL, 1)]),
+            t0,
+        );
+        let req = if extended {
+            let mut r = Request::builder()
+                .method(Method::CONNECT)
+                .uri("https://proxy.example/ws")
+                .version(Version::HTTP_2)
+                .body(())
+                .unwrap();
+            r.extensions_mut()
+                .insert(Protocol::from_static("websocket"));
+            r
+        } else {
+            Request::builder()
+                .method(Method::CONNECT)
+                .uri("target.example:443")
+                .version(Version::HTTP_2)
+                .body(())
+                .unwrap()
+        };
+        let sid = conn.open_stream(&req, false, None).unwrap();
+        assert!(!conn.is_local_closed(sid));
+        let _ = take_outgoing(&mut conn);
+        let _ = drain_events(&mut conn);
+
+        let mut wire = BytesMut::new();
+        frame::encode_headers_block(sid, &h407, end_stream_on_headers, 16_384, &mut wire);
+        conn.feed_bytes(&wire, t0);
+
+        // Client immediately emitted empty DATA(END_STREAM) to close local half.
+        let out_frames = parse_wire_headers(&take_outgoing(&mut conn));
+        assert!(out_frames.iter().any(|h| {
+            h.frame_type == TYPE_DATA
+                && h.stream_id == sid
+                && h.length == 0
+                && (h.flags & FLAG_END_STREAM) != 0
+        }));
+        assert!(conn.is_local_closed(sid));
+
+        if end_stream_on_headers {
+            assert_eq!(conn.active_stream_count(), 0);
+        } else {
+            assert_eq!(conn.active_stream_count(), 1);
+            let mut body = BytesMut::new();
+            frame::encode_data(sid, b"auth required", true, &mut body);
+            conn.feed_bytes(&body, t0);
+            assert_eq!(conn.active_stream_count(), 0);
+        }
+
+        // Connection drains cleanly on GOAWAY(NO_ERROR) without hanging.
+        let mut goaway = BytesMut::new();
+        frame::encode_goaway(sid, Reason::NoError, &mut goaway);
+        conn.feed_bytes(&goaway, t0);
+        assert!(conn.is_terminated());
+        assert!(
+            drain_events(&mut conn)
+                .iter()
+                .any(|e| matches!(e, ClientEvent::ConnectionTerminated { fault: None }))
+        );
+    }
+}
+
+#[test]
+fn recv_window_small_target_bdp_growth_and_stale_ping_recovery() {
+    // 1. target < wire_initial: absorbs excess cleanly without 1:1 WINDOW_UPDATE spam.
+    let mut rw = RecvWindow::new(65_535, 16_384);
+    rw.record_received(10_000).unwrap();
+    assert_eq!(rw.release(10_000), None);
+    rw.record_received(40_000).unwrap();
+    // 39_151 absorbed into shrink_credit, 849 queued in unreleased (< 8_192 threshold).
+    assert_eq!(rw.release(40_000), None);
+    rw.record_received(8_000).unwrap();
+    // 849 + 8_000 = 8_849 >= 8_192 -> emits 8_849 so remaining returns to target (16_384).
+    assert_eq!(rw.release(8_000), Some(8_849));
+    assert_eq!(rw.remaining(), 16_384);
+
+    // 2. BDP growth between 25% and 99% emits WINDOW_UPDATE immediately via set_target.
+    let mut rw = RecvWindow::new(65_535, 65_535);
+    assert_eq!(rw.set_target(98_304), Some(98_304 - 65_535));
+    assert_eq!(rw.remaining(), 98_304);
+
+    // 3. Shrinking target cancels unreleased first, then records shrink_credit;
+    //    growing target back within shrink_credit absorbs credit without emitting WINDOW_UPDATE.
+    let mut rw = RecvWindow::new(65_535, 65_535);
+    rw.record_received(10_000).unwrap();
+    assert_eq!(rw.release(10_000), None);
+    assert_eq!(rw.set_target(45_535), None);
+    assert_eq!(rw.set_target(50_535), None);
+    rw.record_received(5_000).unwrap();
+    assert_eq!(rw.release(5_000), None);
+    assert_eq!(rw.remaining(), 50_535);
+
+    // 4. BdpEstimator: respects initial window below 65_535 and expires stale unacked ping.
+    let t0 = Instant::now();
+    let mut bdp = BdpEstimator::new(true, 32_768, t0);
+    let t1 = t0 + Duration::from_millis(150);
+    let ping1 = bdp.record_data(20_000, t1).expect("initial BDP ping");
+    // Unacked ping expires after >= 5s and allows a fresh probe.
+    let t_stale = t1 + Duration::from_secs(6);
+    let ping2 = bdp
+        .record_data(20_000, t_stale)
+        .expect("fresh BDP ping after stale timeout");
+    assert_ne!(ping1, ping2);
+    assert_eq!(
+        bdp.on_ping_ack(ping1, t_stale + Duration::from_millis(10)),
+        BdpPingAck::NotMatched
+    );
+    let _ = bdp.record_data(40_000, t_stale + Duration::from_millis(5));
+    assert_eq!(
+        bdp.on_ping_ack(ping2, t_stale + Duration::from_millis(15)),
+        BdpPingAck::WindowIncreased(80_000)
+    );
+
+    // 5. End-to-end BDP growth of +50% emits BOTH connection WINDOW_UPDATE(0) and SETTINGS.
+    let bdp_cfg = Http2Config::new()
+        .adaptive_window(true)
+        .initial_stream_window_size(65_535)
+        .initial_connection_window_size(65_535);
+    let mut conn = ClientConnection::new(LocalSettings::from_config(Some(&bdp_cfg)), t0);
+    conn.feed_bytes(&server_settings_frame(&[]), t0);
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("https://example.com/bdp-sync")
+        .version(Version::HTTP_2)
+        .body(())
+        .unwrap();
+    let sid = conn.open_stream(&req, true, None).unwrap();
+    let _ = take_outgoing(&mut conn);
+    let h200 = encode_response_block(&[(b":status", b"200")]);
+    let mut wire = BytesMut::new();
+    frame::encode_headers_block(sid, &h200, false, 16_384, &mut wire);
+    conn.feed_bytes(&wire, t0);
+    let mut d1 = BytesMut::new();
+    frame::encode_data(sid, &[b'a'; 16_384], false, &mut d1);
+    frame::encode_data(sid, &[b'b'; 16_384], false, &mut d1);
+    conn.feed_bytes(&d1, t1);
+    conn.release_recv_capacity(sid, 32_768);
+    let out = take_outgoing(&mut conn);
+    let mut bdp_ping = None;
+    let mut slice = out.as_slice();
+    while slice.len() >= 9 {
+        let h = FrameHeader::parse(slice[..9].try_into().unwrap());
+        if h.frame_type == TYPE_PING && h.flags == 0 && slice[9] == 0xBD {
+            let mut p = [0u8; 8];
+            p.copy_from_slice(&slice[9..17]);
+            bdp_ping = Some(p);
+        }
+        slice = &slice[9 + h.length as usize..];
+    }
+    let bdp_ping = bdp_ping.expect("BDP ping");
+    let mut d2 = BytesMut::new();
+    for _ in 0..3 {
+        frame::encode_data(sid, &[b'c'; 16_384], false, &mut d2);
+    }
+    conn.feed_bytes(&d2, t1 + Duration::from_millis(10));
+    conn.release_recv_capacity(sid, 3 * 16_384);
+    let _ = take_outgoing(&mut conn);
+    let mut ack = BytesMut::new();
+    frame::encode_ping(true, bdp_ping, &mut ack);
+    conn.feed_bytes(&ack, t1 + Duration::from_millis(25));
+    let growth_frames = parse_wire_headers(&take_outgoing(&mut conn));
+    assert!(
+        growth_frames
+            .iter()
+            .any(|h| h.frame_type == TYPE_WINDOW_UPDATE && h.stream_id == 0),
+        "BDP 50% growth MUST emit connection WINDOW_UPDATE(0)"
+    );
+    assert!(
+        growth_frames
+            .iter()
+            .any(|h| h.frame_type == TYPE_SETTINGS && h.flags == 0),
+        "BDP 50% growth MUST emit SETTINGS_INITIAL_WINDOW_SIZE"
+    );
+
+    // 6. LocalSettings connection window respects explicit size >= 65_535, clamps < 65_535,
+    //    and scales default connection window up when only stream window is raised.
+    let explicit = LocalSettings::from_config(Some(
+        &Http2Config::new().initial_connection_window_size(128 * 1024),
+    ));
+    assert_eq!(explicit.initial_connection_window_size, 128 * 1024);
+    let clamped = LocalSettings::from_config(Some(
+        &Http2Config::new().initial_connection_window_size(16_384),
+    ));
+    assert_eq!(clamped.initial_connection_window_size, 65_535);
+    let scaled = LocalSettings::from_config(Some(
+        &Http2Config::new().initial_stream_window_size(8 * 1024 * 1024),
+    ));
+    assert_eq!(scaled.initial_connection_window_size, 8 * 1024 * 1024);
+}
+
+#[test]
+fn connect_tunnel_rst_stream_no_error_after_remote_end_emits_stream_failed() {
+    let t0 = Instant::now();
+    let mut conn = ClientConnection::new(LocalSettings::default(), t0);
+    conn.feed_bytes(&server_settings_frame(&[]), t0);
+
+    let connect_req = Request::builder()
+        .method(Method::CONNECT)
+        .uri("tunnel.example:443")
+        .version(Version::HTTP_2)
+        .body(())
+        .unwrap();
+    let sid = conn.open_stream(&connect_req, false, None).unwrap();
+    let _ = drain_events(&mut conn);
+
+    let h200 = encode_response_block(&[(b":status", b"200")]);
+    let mut wire = BytesMut::new();
+    frame::encode_headers_block(sid, &h200, false, 16_384, &mut wire);
+    frame::encode_data(sid, b"bye", true, &mut wire);
+    frame::encode_rst_stream(sid, Reason::NoError, &mut wire);
+    conn.feed_bytes(&wire, t0);
+
+    let events = drain_events(&mut conn);
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, ClientEvent::UploadAborted { .. })),
+        "CONNECT tunnel RST_STREAM(NO_ERROR) must not be misclassified as UploadAborted"
+    );
+    assert!(events.iter().any(|e| matches!(
+        e,
+        ClientEvent::StreamFailed {
+            stream_id,
+            fault: StreamFault::RemoteReset { error_code: 0 }
+        } if *stream_id == sid
+    )));
+}
+
+#[test]
+fn continuous_upload_with_interleaved_pings_retires_control_watermarks() {
+    let t0 = Instant::now();
+    let mut conn = ClientConnection::new(LocalSettings::default(), t0);
+    conn.feed_bytes(
+        &server_settings_frame(&[(SETTINGS_INITIAL_WINDOW_SIZE, 8 * 1024 * 1024)]),
+        t0,
+    );
+    let mut wu = BytesMut::new();
+    frame::encode_window_update(0, 8 * 1024 * 1024, &mut wu);
+    conn.feed_bytes(&wu, t0);
+
+    let post_req = Request::builder()
+        .method(Method::POST)
+        .uri("https://example.com/big-upload")
+        .version(Version::HTTP_2)
+        .body(())
+        .unwrap();
+    let sid = conn.open_stream(&post_req, false, None).unwrap();
+    // Queue 4 MiB so out_buf stays non-empty across partial writes.
+    conn.send_data(sid, Bytes::from(vec![b'u'; 4 * 1024 * 1024]), false);
+    assert!(!conn.outgoing_bytes().is_empty());
+
+    // Interleave 300 PING frames (> 256) while draining partial chunks so out_buf
+    // is NEVER empty, yet every PING ACK watermark is retired cleanly.
+    for i in 0u64..300 {
+        let mut ping = BytesMut::new();
+        frame::encode_ping(false, i.to_be_bytes(), &mut ping);
+        conn.feed_bytes(&ping, t0);
+        let half = (conn.outgoing_bytes().len() / 2).max(1);
+        conn.advance_outgoing(half);
+        // Drain enough to pass each ping watermark while keeping upload data queued.
+        let more = conn.outgoing_bytes().len().saturating_sub(1024);
+        conn.advance_outgoing(more);
+        assert!(
+            !conn.outgoing_bytes().is_empty(),
+            "out_buf stayed continuously populated during upload"
+        );
+        assert!(
+            !conn.is_terminated(),
+            "continuous upload must not trip ENHANCE_YOUR_CALM on ping {i}"
+        );
+    }
+}
+
+#[test]
+fn flood_guards_block_interleaved_bypasses_duplicate_goaway_and_reset_stream_hpack_bomb() {
+    let t0 = Instant::now();
+    let mk_get = || {
+        Request::builder()
+            .method(Method::GET)
+            .uri("https://example.com/flood")
+            .version(Version::HTTP_2)
+            .body(())
+            .unwrap()
+    };
+    let h200 = encode_response_block(&[(b":status", b"200")]);
+
+    // 1. Interleaving PRIORITY with unsolicited SETTINGS ACK & PING ACK cannot reset flood counter.
+    let mut conn = ClientConnection::new(LocalSettings::default(), t0);
+    conn.feed_bytes(&server_settings_frame(&[]), t0);
+    // Consume the 1 expected initial SETTINGS ACK first.
+    let mut initial_ack = BytesMut::new();
+    frame::encode_settings_ack(&mut initial_ack);
+    conn.feed_bytes(&initial_ack, t0);
+    let _ = drain_events(&mut conn);
+
+    let mut wire = BytesMut::new();
+    for i in 0u64..33 {
+        // 1 PRIORITY + 1 unsolicited SETTINGS ACK = 2 non-productive frames per round -> 66 > 64.
+        wire.extend_from_slice(&[0, 0, 5, TYPE_PRIORITY, 0, 0, 0, 0, 1, 0, 0, 0, 0, 16]);
+        if i % 2 == 0 {
+            frame::encode_settings_ack(&mut wire);
+        } else {
+            frame::encode_ping(true, i.to_be_bytes(), &mut wire);
+        }
+    }
+    conn.feed_bytes(&wire, t0);
+    assert!(drain_events(&mut conn).iter().any(|e| matches!(
+        e,
+        ClientEvent::ConnectionTerminated {
+            fault: Some(ConnectionFault::LocalProtocol {
+                reason: Reason::EnhanceYourCalm,
+                ..
+            })
+        }
+    )));
+
+    // 2. Empty non-END_STREAM DATA emits no ResponseData event and shares flood budget with PRIORITY.
+    let mut conn = ClientConnection::new(LocalSettings::default(), t0);
+    conn.feed_bytes(&server_settings_frame(&[]), t0);
+    let sid = conn.open_stream(&mk_get(), true, None).unwrap();
+    let mut wire = BytesMut::new();
+    frame::encode_headers_block(sid, &h200, false, 16_384, &mut wire);
+    frame::encode_data(sid, &[], false, &mut wire);
+    conn.feed_bytes(&wire, t0);
+    let events = drain_events(&mut conn);
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, ClientEvent::ResponseData { .. })),
+        "empty non-END_STREAM DATA must not emit empty ResponseData event"
+    );
+
+    // 3. Duplicate identical GOAWAY deduplicates ClientEvent::RemoteGoAway and is flood-bounded.
+    let mut conn = ClientConnection::new(LocalSettings::default(), t0);
+    conn.feed_bytes(&server_settings_frame(&[]), t0);
+    let sid = conn.open_stream(&mk_get(), true, None).unwrap();
+    let _ = drain_events(&mut conn);
+    let mut wire = BytesMut::new();
+    for _ in 0..10 {
+        frame::encode_goaway(sid, Reason::NoError, &mut wire);
+    }
+    conn.feed_bytes(&wire, t0);
+    let goaway_events = drain_events(&mut conn)
+        .into_iter()
+        .filter(|e| matches!(e, ClientEvent::RemoteGoAway { .. }))
+        .count();
+    assert_eq!(goaway_events, 1, "duplicate GOAWAY must be deduplicated");
+    let mut more_goaway = BytesMut::new();
+    for _ in 0..60 {
+        frame::encode_goaway(sid, Reason::NoError, &mut more_goaway);
+    }
+    conn.feed_bytes(&more_goaway, t0);
+    assert!(drain_events(&mut conn).iter().any(|e| matches!(
+        e,
+        ClientEvent::ConnectionTerminated {
+            fault: Some(ConnectionFault::LocalProtocol {
+                reason: Reason::EnhanceYourCalm,
+                ..
+            })
+        }
+    )));
+
+    // Strictly-decreasing redundant GOAWAY(NO_ERROR) flood also hits ENHANCE_YOUR_CALM.
+    let mut conn = ClientConnection::new(LocalSettings::default(), t0);
+    conn.feed_bytes(&server_settings_frame(&[]), t0);
+    let _sid = conn.open_stream(&mk_get(), true, None).unwrap();
+    let _ = drain_events(&mut conn);
+    let mut dec_goaway = BytesMut::new();
+    for i in 0u32..66 {
+        frame::encode_goaway(frame::MAX_STREAM_ID - i, Reason::NoError, &mut dec_goaway);
+    }
+    conn.feed_bytes(&dec_goaway, t0);
+    assert!(drain_events(&mut conn).iter().any(|e| matches!(
+        e,
+        ClientEvent::ConnectionTerminated {
+            fault: Some(ConnectionFault::LocalProtocol {
+                reason: Reason::EnhanceYourCalm,
+                ..
+            })
+        }
+    )));
+
+    // Local send_data racing with a closed/reset stream never charges the peer flood guard.
+    let mut conn = ClientConnection::new(LocalSettings::default(), t0);
+    conn.feed_bytes(&server_settings_frame(&[]), t0);
+    let closed_sid = conn.open_stream(&mk_get(), true, None).unwrap();
+    let mut done = BytesMut::new();
+    frame::encode_headers_block(closed_sid, &h200, true, 16_384, &mut done);
+    conn.feed_bytes(&done, t0);
+    let _ = drain_events(&mut conn);
+    for _ in 0..100 {
+        conn.send_data(closed_sid, Bytes::from_static(b"late"), false);
+    }
+    assert!(
+        !conn.is_terminated(),
+        "local send_data on closed stream must never trip ENHANCE_YOUR_CALM"
+    );
+
+    // 4. recently_reset evicts on HEADERS(END_STREAM=1), evicts on RST_STREAM,
+    //    blocks > 8 HEADERS HPACK bombs, and enforces remaining stream recv window on late DATA.
+    let mut conn = ClientConnection::new(LocalSettings::default(), t0);
+    conn.feed_bytes(&server_settings_frame(&[]), t0);
+    let s1 = conn.open_stream(&mk_get(), true, None).unwrap();
+    conn.reset_stream(s1, Reason::Cancel, t0);
+    let _ = drain_events(&mut conn);
+    let mut wire = BytesMut::new();
+    // First HEADERS(END_STREAM=1) is tolerated and evicts s1 immediately.
+    frame::encode_headers_block(s1, &h200, true, 16_384, &mut wire);
+    conn.feed_bytes(&wire, t0);
+    assert!(!conn.is_terminated());
+    // Second HEADERS on evicted s1 fails with STREAM_CLOSED immediately.
+    let mut wire2 = BytesMut::new();
+    frame::encode_headers_block(s1, &h200, true, 16_384, &mut wire2);
+    conn.feed_bytes(&wire2, t0);
+    assert!(drain_events(&mut conn).iter().any(|e| matches!(
+        e,
+        ClientEvent::ConnectionTerminated {
+            fault: Some(ConnectionFault::LocalProtocol {
+                reason: Reason::StreamClosed,
+                ..
+            })
+        }
+    )));
+
+    // > 8 HEADERS without END_STREAM on one recently_reset stream -> ENHANCE_YOUR_CALM.
+    let mut conn = ClientConnection::new(LocalSettings::default(), t0);
+    conn.feed_bytes(&server_settings_frame(&[]), t0);
+    let s1 = conn.open_stream(&mk_get(), true, None).unwrap();
+    conn.reset_stream(s1, Reason::Cancel, t0);
+    let _ = drain_events(&mut conn);
+    let mut h103_flood = BytesMut::new();
+    let h103 = encode_response_block(&[(b":status", b"103")]);
+    for _ in 0..9 {
+        frame::encode_headers_block(s1, &h103, false, 16_384, &mut h103_flood);
+    }
+    conn.feed_bytes(&h103_flood, t0);
+    assert!(drain_events(&mut conn).iter().any(|e| matches!(
+        e,
+        ClientEvent::ConnectionTerminated {
+            fault: Some(ConnectionFault::LocalProtocol {
+                reason: Reason::EnhanceYourCalm,
+                ..
+            })
+        }
+    )));
+
+    // Late DATA flood on reset stream beyond remaining window + grace budget -> ENHANCE_YOUR_CALM.
+    let small_cfg = Http2Config::new()
+        .initial_stream_window_size(16_384)
+        .initial_connection_window_size(256 * 1024);
+    let mut conn = ClientConnection::new(LocalSettings::from_config(Some(&small_cfg)), t0);
+    conn.feed_bytes(&server_settings_frame(&[]), t0);
+    let s1 = conn.open_stream(&mk_get(), true, None).unwrap();
+    conn.reset_stream(s1, Reason::Cancel, t0);
+    let _ = drain_events(&mut conn);
+    let mut late_data = BytesMut::new();
+    for _ in 0..5 {
+        frame::encode_data(s1, &[b'a'; 16_384], false, &mut late_data);
+    }
+    conn.feed_bytes(&late_data, t0);
+    assert!(
+        !conn.is_terminated(),
+        "late DATA within window + grace budget is tolerated"
+    );
+    let mut overflow_data = BytesMut::new();
+    frame::encode_data(s1, b"x", false, &mut overflow_data);
+    conn.feed_bytes(&overflow_data, t0);
+    assert!(drain_events(&mut conn).iter().any(|e| matches!(
+        e,
+        ClientEvent::ConnectionTerminated {
+            fault: Some(ConnectionFault::LocalProtocol {
+                reason: Reason::EnhanceYourCalm,
+                ..
+            })
+        }
+    )));
+
+    // Tiny-frame DATA flood and DATA(END_STREAM=1) / RST_STREAM eviction on recently_reset.
+    let mut conn = ClientConnection::new(LocalSettings::from_config(Some(&small_cfg)), t0);
+    conn.feed_bytes(&server_settings_frame(&[]), t0);
+    let s_rst = conn.open_stream(&mk_get(), true, None).unwrap();
+    let s_es = conn.open_stream(&mk_get(), true, None).unwrap();
+    let s_tiny = conn.open_stream(&mk_get(), true, None).unwrap();
+    conn.reset_stream(s_rst, Reason::Cancel, t0);
+    conn.reset_stream(s_es, Reason::Cancel, t0);
+    conn.reset_stream(s_tiny, Reason::Cancel, t0);
+    let _ = drain_events(&mut conn);
+
+    // RST_STREAM on recently_reset evicts cleanly; DATA(END_STREAM=1) evicts cleanly.
+    let mut evict_wire = BytesMut::new();
+    frame::encode_rst_stream(s_rst, Reason::Cancel, &mut evict_wire);
+    frame::encode_data(s_es, b"ok", true, &mut evict_wire);
+    conn.feed_bytes(&evict_wire, t0);
+    assert!(!conn.is_terminated());
+
+    // > 33 tiny 1-byte DATA frames on s_tiny trigger ENHANCE_YOUR_CALM via frame-count cap.
+    let mut tiny_wire = BytesMut::new();
+    for _ in 0..34 {
+        frame::encode_data(s_tiny, b"x", false, &mut tiny_wire);
+    }
+    conn.feed_bytes(&tiny_wire, t0);
+    assert!(drain_events(&mut conn).iter().any(|e| matches!(
+        e,
+        ClientEvent::ConnectionTerminated {
+            fault: Some(ConnectionFault::LocalProtocol {
+                reason: Reason::EnhanceYourCalm,
+                ..
+            })
+        }
+    )));
+
+    // Peer RST_STREAM flood on already-closed stream -> ENHANCE_YOUR_CALM.
+    let mut conn = ClientConnection::new(LocalSettings::default(), t0);
+    conn.feed_bytes(&server_settings_frame(&[]), t0);
+    let s1 = conn.open_stream(&mk_get(), true, None).unwrap();
+    let mut done = BytesMut::new();
+    frame::encode_headers_block(s1, &h200, true, 16_384, &mut done);
+    conn.feed_bytes(&done, t0);
+    let _ = drain_events(&mut conn);
+    let mut rst_flood = BytesMut::new();
+    for _ in 0..65 {
+        frame::encode_rst_stream(s1, Reason::Cancel, &mut rst_flood);
+    }
+    conn.feed_bytes(&rst_flood, t0);
+    assert!(drain_events(&mut conn).iter().any(|e| matches!(
+        e,
+        ClientEvent::ConnectionTerminated {
+            fault: Some(ConnectionFault::LocalProtocol {
+                reason: Reason::EnhanceYourCalm,
+                ..
+            })
+        }
+    )));
+
+    // Peer-triggered stream RST_STREAM also respects MAX_PENDING_CONTROL_RESPONSES without OOM.
+    let mut conn = ClientConnection::new(LocalSettings::default(), t0);
+    conn.feed_bytes(&server_settings_frame(&[]), t0);
+    let s1 = conn.open_stream(&mk_get(), true, None).unwrap();
+    let _ = drain_events(&mut conn);
+    // Saturate pending_control_watermarks with 256 PINGs (without draining out_buf).
+    let mut fill = BytesMut::new();
+    for i in 0u64..255 {
+        // 1 already charged by initial server SETTINGS ACK -> 256 total pending.
+        frame::encode_ping(false, i.to_be_bytes(), &mut fill);
+    }
+    // 257th peer-triggered control response via malformed stream frame fails connection cleanly.
+    FrameHeader {
+        length: 4,
+        frame_type: TYPE_PRIORITY,
+        flags: 0,
+        stream_id: s1,
+    }
+    .encode(&mut fill);
+    fill.extend_from_slice(&[0; 4]);
+    conn.feed_bytes(&fill, t0);
+    let events = drain_events(&mut conn);
+    assert!(events.iter().any(|e| matches!(
+        e,
+        ClientEvent::StreamFailed {
+            stream_id,
+            fault: StreamFault::ConnectionClosed(Some(ConnectionFault::LocalProtocol {
+                reason: Reason::EnhanceYourCalm,
+                ..
+            }))
+        } if *stream_id == s1
+    )));
+}
+
+#[test]
+fn outgoing_request_validation_sensitive_headers_host_consistency_and_peer_header_limit() {
+    // 1. Authorization, Proxy-Authorization, and short Cookie default to NeverIndexed,
+    //    while long Cookie uses incremental indexing, and OPTIONS omits Content-Length: 0.
+    let mut enc = Encoder::default();
+    let mut out = Vec::new();
+    let req = Request::builder()
+        .method(Method::OPTIONS)
+        .uri("https://example.com:443/check")
+        .version(Version::HTTP_2)
+        .header("host", "EXAMPLE.COM")
+        .header("authorization", "Bearer top-secret")
+        .header("proxy-authorization", "Basic dXNlcjpwYXNz")
+        .header("cookie", "a=123456789012345678") // exact 20 bytes -> NeverIndexed
+        .header("cookie", "a=1234567890123456789") // 21 bytes -> Incremental
+        .body(())
+        .unwrap();
+    encode_request_headers(&mut enc, &req, Some(0), None, &mut out).unwrap();
+
+    let mut dec = Decoder::default();
+    let mut fields = Vec::new();
+    dec.decode(&out, 64 * 1024, |f| fields.push(f)).unwrap();
+    assert!(
+        fields
+            .iter()
+            .find(|f| f.name.as_ref() == b"authorization")
+            .unwrap()
+            .sensitive
+    );
+    assert!(
+        fields
+            .iter()
+            .find(|f| f.name.as_ref() == b"proxy-authorization")
+            .unwrap()
+            .sensitive
+    );
+    let cookies: Vec<_> = fields
+        .iter()
+        .filter(|f| f.name.as_ref() == b"cookie")
+        .collect();
+    assert_eq!(cookies.len(), 2);
+    assert!(
+        cookies[0].sensitive,
+        "short cookie (<= 20 bytes) must be NeverIndexed"
+    );
+    assert!(
+        !cookies[1].sensitive,
+        "long cookie (> 20 bytes) may be indexed"
+    );
+    assert!(
+        !fields.iter().any(|f| f.name.as_ref() == b"content-length"),
+        "OPTIONS with exact_body_len=Some(0) must not synthesize content-length: 0"
+    );
+
+    // 2. Reject userinfo in :authority, bad :protocol, OWS-padded headers (incl. `te: " trailers "`),
+    //    conflicting/multiple/empty Host headers.
+    let bad_userinfo = Request::builder()
+        .method(Method::GET)
+        .uri("https://user:pass@example.com/secret")
+        .version(Version::HTTP_2)
+        .body(())
+        .unwrap();
+    assert!(matches!(
+        encode_request_headers(&mut enc, &bad_userinfo, None, None, &mut out),
+        Err(AioductError::InvalidUrl(_))
+    ));
+
+    let bad_connect_userinfo = Request::builder()
+        .method(Method::CONNECT)
+        .uri("user@proxy.example:443")
+        .version(Version::HTTP_2)
+        .body(())
+        .unwrap();
+    assert!(matches!(
+        encode_request_headers(&mut enc, &bad_connect_userinfo, None, None, &mut out),
+        Err(AioductError::InvalidUrl(_))
+    ));
+
+    // Plain CONNECT requires an explicit valid non-empty port (RFC 9110 §9.3.6 / RFC 9113 §8.5).
+    for bad_connect_authority in [
+        "proxy.example",
+        "proxy.example:",
+        "proxy.example:99999",
+        "proxy.example:abc",
+        "[::1]",
+        "[::1]:",
+    ] {
+        let bad_connect = Request::builder()
+            .method(Method::CONNECT)
+            .uri(bad_connect_authority)
+            .version(Version::HTTP_2)
+            .body(())
+            .unwrap();
+        assert!(
+            matches!(
+                encode_request_headers(&mut enc, &bad_connect, None, None, &mut out),
+                Err(AioductError::InvalidUrl(_))
+            ),
+            "plain CONNECT accepted invalid authority {bad_connect_authority}"
+        );
+    }
+
+    // Malformed explicit ports on :authority or Host must be rejected (RFC 9110 §7.2).
+    for bad_port_host in [
+        "example.com:99999",
+        "example.com:abc",
+        "[::1]:99999",
+        "[::1]:bad",
+        ":443",
+    ] {
+        let bad_host_port = Request::builder()
+            .method(Method::GET)
+            .uri("https://example.com/")
+            .header("host", bad_port_host)
+            .body(())
+            .unwrap();
+        assert!(
+            matches!(
+                encode_request_headers(&mut enc, &bad_host_port, None, None, &mut out),
+                Err(AioductError::InvalidHeader(_))
+            ),
+            "accepted malformed Host port {bad_port_host}"
+        );
+        let bad_uri_port = Request::builder()
+            .method(Method::GET)
+            .uri(format!("https://{bad_port_host}/"))
+            .body(())
+            .unwrap();
+        assert!(
+            matches!(
+                encode_request_headers(&mut enc, &bad_uri_port, None, None, &mut out),
+                Err(AioductError::InvalidUrl(_))
+            ),
+            "accepted malformed URI :authority port {bad_port_host}"
+        );
+    }
+
+    // Non-http/https URIs with userinfo succeed without Host, but reject mismatched Host.
+    let ftp_userinfo = Request::builder()
+        .method(Method::GET)
+        .uri("ftp://user:pass@files.example:21/archive.tar")
+        .body(())
+        .unwrap();
+    out.clear();
+    encode_request_headers(&mut enc, &ftp_userinfo, None, None, &mut out).unwrap();
+
+    let ftp_userinfo_with_host = Request::builder()
+        .method(Method::GET)
+        .uri("ftp://user:pass@files.example:21/archive.tar")
+        .header("host", "files.example:21")
+        .body(())
+        .unwrap();
+    assert!(matches!(
+        encode_request_headers(&mut enc, &ftp_userinfo_with_host, None, None, &mut out),
+        Err(AioductError::InvalidHeader(_))
+    ));
+
+    // HTTP/1.1 `Connection: TE` + `TE: trailers` preserves `te: trailers`; split `TE: trailers` + `TE: gzip` strips all `TE`.
+    let conn_te_req = Request::builder()
+        .method(Method::GET)
+        .uri("https://example.com/te")
+        .header("connection", "te, close")
+        .header("te", "trailers")
+        .body(())
+        .unwrap();
+    let mut enc_te = Encoder::default();
+    let mut out_te = Vec::new();
+    encode_request_headers(&mut enc_te, &conn_te_req, None, None, &mut out_te).unwrap();
+    let mut dec_te = Decoder::default();
+    let mut te_fields = Vec::new();
+    dec_te
+        .decode(&out_te, 64 * 1024, |f| te_fields.push(f))
+        .unwrap();
+    assert!(
+        te_fields
+            .iter()
+            .any(|f| f.name.as_ref() == b"te" && f.value.as_ref() == b"trailers")
+    );
+
+    let split_te_req = Request::builder()
+        .method(Method::GET)
+        .uri("https://example.com/te")
+        .header("te", "trailers")
+        .header("te", "gzip")
+        .body(())
+        .unwrap();
+    let mut enc_te2 = Encoder::default();
+    let mut out_te2 = Vec::new();
+    encode_request_headers(&mut enc_te2, &split_te_req, None, None, &mut out_te2).unwrap();
+    let mut dec_te2 = Decoder::default();
+    let mut te_fields2 = Vec::new();
+    dec_te2
+        .decode(&out_te2, 64 * 1024, |f| te_fields2.push(f))
+        .unwrap();
+    assert!(!te_fields2.iter().any(|f| f.name.as_ref() == b"te"));
+
+    let query_no_slash = Request::builder()
+        .method(Method::GET)
+        .uri("https://example.com?q=1")
+        .body(())
+        .unwrap();
+    let mut enc_q = Encoder::default();
+    let mut out_q = Vec::new();
+    encode_request_headers(&mut enc_q, &query_no_slash, None, None, &mut out_q).unwrap();
+    let mut dec_q = Decoder::default();
+    let mut q_fields = Vec::new();
+    dec_q
+        .decode(&out_q, 64 * 1024, |f| q_fields.push(f))
+        .unwrap();
+    assert_eq!(
+        q_fields
+            .iter()
+            .find(|f| f.name.as_ref() == b":path")
+            .unwrap()
+            .value
+            .as_ref(),
+        b"/?q=1"
+    );
+
+    let bad_get_asterisk = Request::builder()
+        .method(Method::GET)
+        .uri("*")
+        .version(Version::HTTP_11)
+        .body(())
+        .unwrap();
+    assert!(matches!(
+        encode_request_headers(&mut enc, &bad_get_asterisk, None, None, &mut out),
+        Err(AioductError::InvalidUrl(_))
+    ));
+
+    let mut bad_ext_asterisk = Request::builder()
+        .method(Method::CONNECT)
+        .uri("https://example.com")
+        .body(())
+        .unwrap();
+    *bad_ext_asterisk.uri_mut() = Uri::builder()
+        .scheme("https")
+        .authority("example.com")
+        .path_and_query("*")
+        .build()
+        .unwrap();
+    bad_ext_asterisk
+        .extensions_mut()
+        .insert(Protocol::from_static("websocket"));
+    assert!(matches!(
+        encode_request_headers(&mut enc, &bad_ext_asterisk, None, None, &mut out),
+        Err(AioductError::InvalidUrl(_))
+    ));
+
+    // Connection: content-length strips explicit header, so exact_body_len must still synthesize it.
+    let conn_cl_req = Request::builder()
+        .method(Method::POST)
+        .uri("https://example.com/upload")
+        .header("connection", "content-length")
+        .header("content-length", "999")
+        .body(())
+        .unwrap();
+    let mut enc_cl = Encoder::default();
+    let mut out_cl = Vec::new();
+    encode_request_headers(&mut enc_cl, &conn_cl_req, Some(5), None, &mut out_cl).unwrap();
+    let mut dec_cl = Decoder::default();
+    let mut cl_fields = Vec::new();
+    dec_cl
+        .decode(&out_cl, 64 * 1024, |f| cl_fields.push(f))
+        .unwrap();
+    assert_eq!(
+        cl_fields
+            .iter()
+            .find(|f| f.name.as_ref() == b"content-length")
+            .unwrap()
+            .value
+            .as_ref(),
+        b"5"
+    );
+
+    // Rejected encode_request_headers must NOT consume pending HPACK dynamic table size updates.
+    let mut resize_enc = Encoder::default();
+    resize_enc.update_max_table_size(128);
+    let mut resize_out = Vec::new();
+    assert!(matches!(
+        encode_request_headers(&mut resize_enc, &req, None, Some(32), &mut resize_out),
+        Err(AioductError::InvalidHeader(_))
+    ));
+    assert!(resize_out.is_empty());
+    let valid_get = Request::builder()
+        .method(Method::GET)
+        .uri("https://example.com/ok")
+        .body(())
+        .unwrap();
+    encode_request_headers(&mut resize_enc, &valid_get, None, None, &mut resize_out).unwrap();
+    // First octet must carry the RFC 7541 §6.3 dynamic table size update prefix `001xxxxx`.
+    assert_eq!(
+        resize_out[0] & 0b1110_0000,
+        0b0010_0000,
+        "pending HPACK table size update must survive rejected request encoding"
+    );
+
+    // Authority-omitted OPTIONS * still validates Host multiplicity/userinfo/port, while allowing empty Host.
+    let ok_empty_host_asterisk = Request::builder()
+        .method(Method::OPTIONS)
+        .uri("*")
+        .version(Version::HTTP_11)
+        .header("host", "")
+        .body(())
+        .unwrap();
+    out.clear();
+    encode_request_headers(&mut enc, &ok_empty_host_asterisk, None, None, &mut out).unwrap();
+
+    for bad_asterisk_host in [
+        vec!["a.example", "b.example"],
+        vec!["user@a.example"],
+        vec!["a.example:99999"],
+    ] {
+        let mut builder = Request::builder()
+            .method(Method::OPTIONS)
+            .uri("*")
+            .version(Version::HTTP_11);
+        for h in bad_asterisk_host {
+            builder = builder.header("host", h);
+        }
+        let req = builder.body(()).unwrap();
+        assert!(encode_request_headers(&mut enc, &req, None, None, &mut out).is_err());
+    }
+
+    let mut bad_protocol = Request::builder()
+        .method(Method::CONNECT)
+        .uri("https://example.com/ws")
+        .version(Version::HTTP_2)
+        .body(())
+        .unwrap();
+    bad_protocol
+        .extensions_mut()
+        .insert(Protocol::from_static("bad proto"));
+    assert!(matches!(
+        encode_request_headers(&mut enc, &bad_protocol, None, None, &mut out),
+        Err(AioductError::InvalidHeader(_))
+    ));
+
+    let bad_te_ows = Request::builder()
+        .method(Method::GET)
+        .uri("https://example.com/")
+        .version(Version::HTTP_2)
+        .header("te", " trailers ")
+        .body(())
+        .unwrap();
+    assert!(matches!(
+        encode_request_headers(&mut enc, &bad_te_ows, None, None, &mut out),
+        Err(AioductError::InvalidHeader(_))
+    ));
+
+    let bad_header_ows = Request::builder()
+        .method(Method::GET)
+        .uri("https://example.com/")
+        .version(Version::HTTP_2)
+        .header("x-padded", " leading")
+        .body(())
+        .unwrap();
+    assert!(matches!(
+        encode_request_headers(&mut enc, &bad_header_ows, None, None, &mut out),
+        Err(AioductError::InvalidHeader(_))
+    ));
+
+    let bad_host = Request::builder()
+        .method(Method::GET)
+        .uri("https://example.com/")
+        .version(Version::HTTP_2)
+        .header("host", "evil.example")
+        .body(())
+        .unwrap();
+    assert!(matches!(
+        encode_request_headers(&mut enc, &bad_host, None, None, &mut out),
+        Err(AioductError::InvalidHeader(_))
+    ));
+
+    // Additional Host edge cases: multiple Host, empty Host, non-ASCII Host,
+    // invalid authority Host, userinfo in Host, plus valid HTTP default port 80,
+    // IPv6 canonicalization, and custom scheme matching.
+    let multi_host = Request::builder()
+        .method(Method::GET)
+        .uri("http://example.com/")
+        .header("host", "example.com")
+        .header("host", "example.com")
+        .body(())
+        .unwrap();
+    assert!(encode_request_headers(&mut enc, &multi_host, None, None, &mut out).is_err());
+
+    let empty_host = Request::builder()
+        .method(Method::GET)
+        .uri("http://example.com/")
+        .header("host", "")
+        .body(())
+        .unwrap();
+    assert!(encode_request_headers(&mut enc, &empty_host, None, None, &mut out).is_err());
+
+    let mut non_ascii_host = Request::builder()
+        .method(Method::GET)
+        .uri("http://example.com/")
+        .body(())
+        .unwrap();
+    non_ascii_host
+        .headers_mut()
+        .insert("host", HeaderValue::from_bytes(b"ex\xff.com").unwrap());
+    assert!(encode_request_headers(&mut enc, &non_ascii_host, None, None, &mut out).is_err());
+
+    let invalid_auth_host = Request::builder()
+        .method(Method::GET)
+        .uri("http://example.com/")
+        .header("host", "bad host")
+        .body(())
+        .unwrap();
+    assert!(encode_request_headers(&mut enc, &invalid_auth_host, None, None, &mut out).is_err());
+
+    let userinfo_host = Request::builder()
+        .method(Method::GET)
+        .uri("http://example.com/")
+        .header("host", "user@example.com")
+        .body(())
+        .unwrap();
+    assert!(encode_request_headers(&mut enc, &userinfo_host, None, None, &mut out).is_err());
+
+    for valid_req in [
+        Request::builder()
+            .method(Method::GET)
+            .uri("http://example.com:80/a")
+            .header("host", "example.com")
+            .body(())
+            .unwrap(),
+        Request::builder()
+            .method(Method::GET)
+            .uri("http://[::1]:8080/b")
+            .header("host", "[0:0:0:0:0:0:0:1]:8080")
+            .body(())
+            .unwrap(),
+        Request::builder()
+            .method(Method::GET)
+            .uri("ws://example.com:9000/c")
+            .header("host", "EXAMPLE.COM:9000")
+            .body(())
+            .unwrap(),
+    ] {
+        out.clear();
+        encode_request_headers(&mut enc, &valid_req, None, None, &mut out).unwrap();
+    }
+
+    // 3. Peer SETTINGS_MAX_HEADER_LIST_SIZE enforced on open_stream and send_trailers.
+    let t0 = Instant::now();
+    let mut conn = ClientConnection::new(LocalSettings::default(), t0);
+    conn.feed_bytes(
+        &server_settings_frame(&[(SETTINGS_MAX_HEADER_LIST_SIZE, 256)]),
+        t0,
+    );
+    let oversized_req = Request::builder()
+        .method(Method::POST)
+        .uri("https://example.com/upload")
+        .version(Version::HTTP_2)
+        .header("x-huge", "v".repeat(300))
+        .body(())
+        .unwrap();
+    assert!(matches!(
+        conn.open_stream(&oversized_req, false, None),
+        Err(OpenStreamRejection::InvalidRequest(
+            AioductError::InvalidHeader(_)
+        ))
+    ));
+
+    let small_post = Request::builder()
+        .method(Method::POST)
+        .uri("https://example.com/upload")
+        .version(Version::HTTP_2)
+        .body(())
+        .unwrap();
+    let sid = conn.open_stream(&small_post, false, None).unwrap();
+    let mut big_trailers = HeaderMap::new();
+    big_trailers.insert("x-big", HeaderValue::from_str(&"t".repeat(300)).unwrap());
+    assert!(matches!(
+        conn.send_trailers(sid, big_trailers.clone()),
+        Err(AioductError::InvalidHeader(_))
+    ));
+    assert!(matches!(
+        encode_request_trailers(&mut enc, &big_trailers, Some(256), &mut out),
+        Err(AioductError::InvalidHeader(_))
+    ));
+}
+
+#[test]
+fn padded_final_data_head_204_304_trailers_and_half_closed_state_ordering() {
+    let t0 = Instant::now();
+
+    // 1. Padded final DATA(END_STREAM=1) never emits stream-level WINDOW_UPDATE.
+    let cfg = Http2Config::new()
+        .initial_stream_window_size(64)
+        .initial_connection_window_size(65_535);
+    let mut conn = ClientConnection::new(LocalSettings::from_config(Some(&cfg)), t0);
+    conn.feed_bytes(&server_settings_frame(&[]), t0);
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("https://example.com/padded")
+        .version(Version::HTTP_2)
+        .body(())
+        .unwrap();
+    let sid = conn.open_stream(&req, true, None).unwrap();
+    let h200 = encode_response_block(&[(b":status", b"200")]);
+    let mut wire = BytesMut::new();
+    frame::encode_headers_block(sid, &h200, false, 16_384, &mut wire);
+    // Padded DATA(END_STREAM=1): pad_len=40, data="hi" (flow_controlled_len=43 >= 64/2=32).
+    FrameHeader {
+        length: 43,
+        frame_type: TYPE_DATA,
+        flags: FLAG_END_STREAM | FLAG_PADDED,
+        stream_id: sid,
+    }
+    .encode(&mut wire);
+    wire.extend_from_slice(&[40]);
+    wire.extend_from_slice(b"hi");
+    wire.extend_from_slice(&[0u8; 40]);
+    let _ = take_outgoing(&mut conn);
+    conn.feed_bytes(&wire, t0);
+    let out_frames = parse_wire_headers(&take_outgoing(&mut conn));
+    assert!(
+        !out_frames
+            .iter()
+            .any(|h| h.frame_type == TYPE_WINDOW_UPDATE && h.stream_id == sid),
+        "must not emit stream WINDOW_UPDATE for padded DATA with END_STREAM"
+    );
+
+    // 2. HEAD trailers (both non-empty and empty) and 204/304 empty trailers are rejected.
+    let mut conn = ClientConnection::new(LocalSettings::default(), t0);
+    conn.feed_bytes(&server_settings_frame(&[]), t0);
+    let head_req = Request::builder()
+        .method(Method::HEAD)
+        .uri("https://example.com/h")
+        .version(Version::HTTP_2)
+        .body(())
+        .unwrap();
+    let get_req = Request::builder()
+        .method(Method::GET)
+        .uri("https://example.com/g")
+        .version(Version::HTTP_2)
+        .body(())
+        .unwrap();
+    let s_head_tr = conn.open_stream(&head_req, true, None).unwrap();
+    let s_head_empty = conn.open_stream(&head_req, true, None).unwrap();
+    let s_204_empty = conn.open_stream(&get_req, true, None).unwrap();
+    let s_304_empty = conn.open_stream(&get_req, true, None).unwrap();
+    let _ = drain_events(&mut conn);
+
+    let h204 = encode_response_block(&[(b":status", b"204")]);
+    let h304 = encode_response_block(&[(b":status", b"304")]);
+    let tr = encode_response_block(&[(b"x-tr", b"1")]);
+    let mut wire = BytesMut::new();
+    frame::encode_headers_block(s_head_tr, &h200, false, 16_384, &mut wire);
+    frame::encode_headers_block(s_head_tr, &tr, true, 16_384, &mut wire);
+    frame::encode_headers_block(s_head_empty, &h200, false, 16_384, &mut wire);
+    frame::encode_headers_block(s_head_empty, &[], true, 16_384, &mut wire);
+    frame::encode_headers_block(s_204_empty, &h204, false, 16_384, &mut wire);
+    frame::encode_headers_block(s_204_empty, &[], true, 16_384, &mut wire);
+    frame::encode_headers_block(s_304_empty, &h304, false, 16_384, &mut wire);
+    frame::encode_headers_block(s_304_empty, &[], true, 16_384, &mut wire);
+    conn.feed_bytes(&wire, t0);
+    let events = drain_events(&mut conn);
+    for sid in [s_head_tr, s_head_empty, s_204_empty, s_304_empty] {
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                ClientEvent::StreamFailed {
+                    stream_id,
+                    fault: StreamFault::Protocol {
+                        reason: Reason::ProtocolError,
+                        ..
+                    }
+                } if *stream_id == sid
+            )),
+            "expected stream {sid} to reject forbidden trailers with PROTOCOL_ERROR"
+        );
+    }
+
+    // 3. Post-END_STREAM DATA on a stream with 0 remaining recv window reports STREAM_CLOSED
+    //    rather than FLOW_CONTROL_ERROR.
+    let zero_win_cfg = Http2Config::new()
+        .initial_stream_window_size(5)
+        .initial_connection_window_size(65_535);
+    let mut conn = ClientConnection::new(LocalSettings::from_config(Some(&zero_win_cfg)), t0);
+    conn.feed_bytes(&server_settings_frame(&[]), t0);
+    let post_req = Request::builder()
+        .method(Method::POST)
+        .uri("https://example.com/p")
+        .version(Version::HTTP_2)
+        .body(())
+        .unwrap();
+    let sid = conn.open_stream(&post_req, false, None).unwrap();
+    let _ = drain_events(&mut conn);
+    let mut wire = BytesMut::new();
+    frame::encode_headers_block(sid, &h200, false, 16_384, &mut wire);
+    frame::encode_data(sid, b"12345", true, &mut wire); // exhausts 5-byte stream window + closes remote
+    frame::encode_data(sid, b"extra", false, &mut wire);
+    conn.feed_bytes(&wire, t0);
+    assert!(drain_events(&mut conn).iter().any(|e| matches!(
+        e,
+        ClientEvent::StreamFailed {
+            stream_id,
+            fault: StreamFault::Protocol {
+                reason: Reason::StreamClosed,
+                ..
+            }
+        } if *stream_id == sid
+    )));
+}
+
+#[test]
+fn connect_stream_rejects_send_trailers() {
+    let t0 = Instant::now();
+    let mut conn = ClientConnection::new(LocalSettings::default(), t0);
+    conn.feed_bytes(&server_settings_frame(&[]), t0);
+    let connect_req = Request::builder()
+        .method(Method::CONNECT)
+        .uri("tunnel.example:443")
+        .version(Version::HTTP_2)
+        .body(())
+        .unwrap();
+    let c_sid = conn.open_stream(&connect_req, false, None).unwrap();
+    let mut tr = HeaderMap::new();
+    tr.insert("x-tr", HeaderValue::from_static("nope"));
+    assert!(matches!(
+        conn.send_trailers(c_sid, tr),
+        Err(AioductError::InvalidHeader(_))
+    ));
+}
+
+#[test]
+fn window_update_guard_blocks_floods_and_allows_conformant_uploads() {
+    let t0 = Instant::now();
+    let h200 = encode_response_block(&[(b":status", b"200")]);
+    let get_req = Request::builder()
+        .method(Method::GET)
+        .uri("https://example.com/get")
+        .version(Version::HTTP_2)
+        .body(())
+        .unwrap();
+    let post_req = Request::builder()
+        .method(Method::POST)
+        .uri("https://example.com/post")
+        .version(Version::HTTP_2)
+        .body(())
+        .unwrap();
+    let connect_req = Request::builder()
+        .method(Method::CONNECT)
+        .uri("tunnel.example:443")
+        .version(Version::HTTP_2)
+        .body(())
+        .unwrap();
+
+    // 1. WINDOW_UPDATE(0, 1) flood on idle connection trips ENHANCE_YOUR_CALM.
+    let mut conn = ClientConnection::new(LocalSettings::default(), t0);
+    conn.feed_bytes(&server_settings_frame(&[]), t0);
+    let _ = drain_events(&mut conn);
+    let mut wu0_flood = BytesMut::new();
+    for _ in 0..70 {
+        frame::encode_window_update(0, 1, &mut wu0_flood);
+    }
+    conn.feed_bytes(&wu0_flood, t0);
+    assert!(drain_events(&mut conn).iter().any(|e| matches!(
+        e,
+        ClientEvent::ConnectionTerminated {
+            fault: Some(ConnectionFault::LocalProtocol {
+                reason: Reason::EnhanceYourCalm,
+                ..
+            })
+        }
+    )));
+
+    // 2. WINDOW_UPDATE(sid, 1) flood on half-closed local stream trips ENHANCE_YOUR_CALM.
+    let mut conn = ClientConnection::new(LocalSettings::default(), t0);
+    conn.feed_bytes(&server_settings_frame(&[]), t0);
+    let s1 = conn.open_stream(&get_req, true, None).unwrap();
+    let _ = drain_events(&mut conn);
+    let mut wus_flood = BytesMut::new();
+    for _ in 0..68 {
+        frame::encode_window_update(s1, 1, &mut wus_flood);
+    }
+    conn.feed_bytes(&wus_flood, t0);
+    assert!(drain_events(&mut conn).iter().any(|e| matches!(
+        e,
+        ClientEvent::ConnectionTerminated {
+            fault: Some(ConnectionFault::LocalProtocol {
+                reason: Reason::EnhanceYourCalm,
+                ..
+            })
+        }
+    )));
+
+    // 3. Stream WINDOW_UPDATE(sid, 1) flood while blocked on conn_send_window == 0 trips ENHANCE_YOUR_CALM.
+    let mut conn = ClientConnection::new(LocalSettings::default(), t0);
+    conn.feed_bytes(&server_settings_frame(&[]), t0);
+    let sp = conn.open_stream(&post_req, false, None).unwrap();
+    conn.send_data(sp, Bytes::from(vec![b'p'; 70_000]), false);
+    let _ = take_outgoing(&mut conn);
+    let _ = drain_events(&mut conn);
+    let mut blocked_wu_flood = BytesMut::new();
+    for _ in 0..75 {
+        frame::encode_window_update(sp, 1, &mut blocked_wu_flood);
+    }
+    conn.feed_bytes(&blocked_wu_flood, t0);
+    assert!(drain_events(&mut conn).iter().any(|e| matches!(
+        e,
+        ClientEvent::ConnectionTerminated {
+            fault: Some(ConnectionFault::LocalProtocol {
+                reason: Reason::EnhanceYourCalm,
+                ..
+            })
+        }
+    )));
+
+    // 4. Connection 1-byte trickle attack while 1 MiB is queued trips ENHANCE_YOUR_CALM.
+    let mut conn = ClientConnection::new(LocalSettings::default(), t0);
+    conn.feed_bytes(&server_settings_frame(&[]), t0);
+    let sp = conn.open_stream(&post_req, false, None).unwrap();
+    conn.send_data(sp, Bytes::from(vec![b't'; 1_048_576]), false);
+    let _ = take_outgoing(&mut conn);
+    let _ = drain_events(&mut conn);
+    for _ in 0..75 {
+        let mut wu = BytesMut::new();
+        frame::encode_window_update(0, 1, &mut wu);
+        conn.feed_bytes(&wu, t0);
+        let _ = take_outgoing(&mut conn);
+        if conn.is_terminated() {
+            break;
+        }
+    }
+    assert!(drain_events(&mut conn).iter().any(|e| matches!(
+        e,
+        ClientEvent::ConnectionTerminated {
+            fault: Some(ConnectionFault::LocalProtocol {
+                reason: Reason::EnhanceYourCalm,
+                ..
+            })
+        }
+    )));
+
+    // 5. Honest server echoing sub-frame 8 KiB WINDOW_UPDATEs (2 per 16 KiB frame)
+    //    for 100 frames stays healthy without false positives.
+    let mut conn = ClientConnection::new(LocalSettings::default(), t0);
+    conn.feed_bytes(&server_settings_frame(&[]), t0);
+    let sp = conn.open_stream(&post_req, false, None).unwrap();
+    let _ = take_outgoing(&mut conn);
+    let _ = drain_events(&mut conn);
+    for _ in 0..100 {
+        conn.send_data(sp, Bytes::from(vec![b's'; 16_384]), false);
+        let _ = take_outgoing(&mut conn);
+        let mut wu = BytesMut::new();
+        frame::encode_window_update(0, 8_192, &mut wu);
+        frame::encode_window_update(sp, 8_192, &mut wu);
+        frame::encode_window_update(0, 8_192, &mut wu);
+        frame::encode_window_update(sp, 8_192, &mut wu);
+        conn.feed_bytes(&wu, t0);
+        assert!(
+            !conn.is_terminated(),
+            "sub-frame 8 KiB replenishment must not false-positive"
+        );
+    }
+
+    // 6. Large burst (> 256 frames: 350 * 16 KiB = 5.6 MiB) into an 8 MiB window
+    //    followed by 350 1:1 WINDOW_UPDATE(16_384) frames stays healthy.
+    let mut conn = ClientConnection::new(LocalSettings::default(), t0);
+    let mut setup = BytesMut::new();
+    frame::encode_settings(
+        &[(SETTINGS_INITIAL_WINDOW_SIZE, 8 * 1024 * 1024)],
+        &mut setup,
+    );
+    frame::encode_window_update(0, 8 * 1024 * 1024, &mut setup);
+    conn.feed_bytes(&setup, t0);
+    let sp = conn.open_stream(&post_req, false, None).unwrap();
+    let _ = take_outgoing(&mut conn);
+    let _ = drain_events(&mut conn);
+    for _ in 0..350 {
+        conn.send_data(sp, Bytes::from(vec![b'b'; 16_384]), false);
+        let _ = take_outgoing(&mut conn);
+    }
+    let mut ack_burst = BytesMut::new();
+    for _ in 0..350 {
+        frame::encode_window_update(0, 16_384, &mut ack_burst);
+        frame::encode_window_update(sp, 16_384, &mut ack_burst);
+    }
+    conn.feed_bytes(&ack_burst, t0);
+    assert!(
+        !conn.is_terminated(),
+        "large >256-frame burst replenishment must not false-positive"
+    );
+
+    // 7. Honest server echoing small 100-byte / 512-byte WINDOW_UPDATEs for 200
+    //    interactive CONNECT tunnel chunks (including split 50+50 replenishment) stays healthy.
+    let mut conn = ClientConnection::new(LocalSettings::default(), t0);
+    conn.feed_bytes(&server_settings_frame(&[]), t0);
+    let tun_sid = conn.open_stream(&connect_req, false, None).unwrap();
+    let mut ok_wire = BytesMut::new();
+    frame::encode_headers_block(tun_sid, &h200, false, 16_384, &mut ok_wire);
+    conn.feed_bytes(&ok_wire, t0);
+    let _ = take_outgoing(&mut conn);
+    let _ = drain_events(&mut conn);
+    for idx in 0..200 {
+        let len = if idx % 2 == 0 { 100 } else { 512 };
+        conn.send_data(tun_sid, Bytes::from(vec![b'm'; len]), false);
+        let _ = take_outgoing(&mut conn);
+        let mut wu = BytesMut::new();
+        if len == 100 {
+            frame::encode_window_update(0, 50, &mut wu);
+            frame::encode_window_update(0, 50, &mut wu);
+            frame::encode_window_update(tun_sid, 50, &mut wu);
+            frame::encode_window_update(tun_sid, 50, &mut wu);
+        } else {
+            frame::encode_window_update(0, 512, &mut wu);
+            frame::encode_window_update(tun_sid, 512, &mut wu);
+        }
+        conn.feed_bytes(&wu, t0);
+        assert!(
+            !conn.is_terminated(),
+            "interactive small-chunk tunnel replenishment must not false-positive"
+        );
+    }
+}
+
+#[test]
+fn goaway_processed_stream_and_truncated_eof_report_faults() {
+    let t0 = Instant::now();
+    let h200 = encode_response_block(&[(b":status", b"200")]);
+    let h103 = encode_response_block(&[(b":status", b"103")]);
+    let get_req = Request::builder()
+        .method(Method::GET)
+        .uri("https://example.com/get")
+        .version(Version::HTTP_2)
+        .body(())
+        .unwrap();
+
+    // 1. GOAWAY with last_stream_id < sid on a stream that already received 1xx or final HEADERS
+    //    must NOT report UnprocessedGoAway AND must terminate with RemoteGoAway (not fault: None).
+    let mut conn = ClientConnection::new(LocalSettings::default(), t0);
+    conn.feed_bytes(&server_settings_frame(&[]), t0);
+    let s_interim = conn.open_stream(&get_req, true, None).unwrap();
+    let s_headers = conn.open_stream(&get_req, true, None).unwrap();
+    let s_unseen = conn.open_stream(&get_req, true, None).unwrap();
+    let _ = drain_events(&mut conn);
+    let mut wire = BytesMut::new();
+    frame::encode_headers_block(s_interim, &h103, false, 16_384, &mut wire);
+    frame::encode_headers_block(s_headers, &h200, false, 16_384, &mut wire);
+    frame::encode_goaway(0, Reason::NoError, &mut wire);
+    conn.feed_bytes(&wire, t0);
+    let events = drain_events(&mut conn);
+    for processed_sid in [s_interim, s_headers] {
+        assert!(events.iter().any(|e| matches!(
+            e,
+            ClientEvent::StreamFailed {
+                stream_id,
+                fault: StreamFault::ConnectionClosed(Some(ConnectionFault::RemoteGoAway { .. }))
+            } if *stream_id == processed_sid
+        )));
+    }
+    assert!(events.iter().any(|e| matches!(
+        e,
+        ClientEvent::StreamFailed {
+            stream_id,
+            fault: StreamFault::UnprocessedGoAway {
+                last_stream_id: 0,
+                error_code: 0
+            }
+        } if *stream_id == s_unseen
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        ClientEvent::ConnectionTerminated {
+            fault: Some(ConnectionFault::RemoteGoAway { .. })
+        }
+    )));
+
+    // 2. Truncated frame bytes in in_buf on feed_eof after valid preface -> PeerEof (not clean).
+    let mut conn = ClientConnection::new(LocalSettings::default(), t0);
+    conn.feed_bytes(&server_settings_frame(&[]), t0);
+    let _ = drain_events(&mut conn);
+    conn.feed_bytes(&[0, 0, 8, 0x07], t0); // partial 4-byte frame header
+    conn.feed_eof(t0);
+    assert!(drain_events(&mut conn).iter().any(|e| matches!(
+        e,
+        ClientEvent::ConnectionTerminated {
+            fault: Some(ConnectionFault::PeerEof)
+        }
+    )));
+}
+
+#[test]
+fn idle_stream_data_priority_and_bdp_recv_window_edges() {
+    let t0 = Instant::now();
+    let h200 = encode_response_block(&[(b":status", b"200")]);
+    let get_req = Request::builder()
+        .method(Method::GET)
+        .uri("https://example.com/get")
+        .version(Version::HTTP_2)
+        .body(())
+        .unwrap();
+
+    // 1. DATA on idle stream emits GOAWAY without a spurious preceding WINDOW_UPDATE(0).
+    let small_cfg = Http2Config::new()
+        .initial_connection_window_size(65_535)
+        .initial_stream_window_size(65_535);
+    let mut conn = ClientConnection::new(LocalSettings::from_config(Some(&small_cfg)), t0);
+    conn.feed_bytes(&server_settings_frame(&[]), t0);
+    let _ = take_outgoing(&mut conn);
+    let mut idle_data = BytesMut::new();
+    frame::encode_data(99, &[b'z'; 40_000], false, &mut idle_data);
+    conn.feed_bytes(&idle_data, t0);
+    let frames = parse_wire_headers(&take_outgoing(&mut conn));
+    assert!(
+        frames.iter().all(|h| h.frame_type != TYPE_WINDOW_UPDATE),
+        "idle-stream DATA error must not emit spurious WINDOW_UPDATE(0) before GOAWAY"
+    );
+
+    // 2. Empty DATA on an idle stream after 63 non-productive frames still fails with
+    //    RFC 9113 §5.1 PROTOCOL_ERROR rather than ENHANCE_YOUR_CALM.
+    let mut conn = ClientConnection::new(LocalSettings::default(), t0);
+    conn.feed_bytes(&server_settings_frame(&[]), t0);
+    let _ = drain_events(&mut conn);
+    let mut near_limit = BytesMut::new();
+    for _ in 0..63 {
+        frame::encode_ping(true, [9; 8], &mut near_limit);
+    }
+    frame::encode_data(99, &[], false, &mut near_limit);
+    conn.feed_bytes(&near_limit, t0);
+    assert!(drain_events(&mut conn).iter().any(|e| matches!(
+        e,
+        ClientEvent::ConnectionTerminated {
+            fault: Some(ConnectionFault::LocalProtocol {
+                reason: Reason::ProtocolError,
+                ..
+            })
+        }
+    )));
+
+    // 3. Adaptive BDP with conn_window (65_535) < stream_window (2 MiB) seeds from min
+    //    and grows conn_recv_window instead of deadlocking at 65 KiB.
+    let asym_cfg = Http2Config::new()
+        .initial_connection_window_size(65_535)
+        .initial_stream_window_size(2 * 1024 * 1024)
+        .adaptive_window(true);
+    let mut conn = ClientConnection::new(LocalSettings::from_config(Some(&asym_cfg)), t0);
+    conn.feed_bytes(&server_settings_frame(&[]), t0);
+    let sid = conn.open_stream(&get_req, true, None).unwrap();
+    let _ = take_outgoing(&mut conn);
+    let mut resp = BytesMut::new();
+    frame::encode_headers_block(sid, &h200, false, 16_384, &mut resp);
+    frame::encode_data(sid, &[b'a'; 16_384], false, &mut resp);
+    frame::encode_data(sid, &[b'b'; 16_384], false, &mut resp);
+    let t1 = t0 + Duration::from_millis(200);
+    conn.feed_bytes(&resp, t1);
+    let sent = take_outgoing(&mut conn);
+    // Extract the BDP probe PING payload emitted by the connection.
+    let mut ping_payload = None;
+    let mut pos = 0;
+    while pos + 9 <= sent.len() {
+        let mut raw = [0u8; 9];
+        raw.copy_from_slice(&sent[pos..pos + 9]);
+        let hdr = FrameHeader::parse(&raw);
+        let body = &sent[pos + 9..pos + 9 + hdr.length as usize];
+        if hdr.frame_type == TYPE_PING && (hdr.flags & FLAG_ACK) == 0 && body.len() == 8 {
+            let mut p = [0u8; 8];
+            p.copy_from_slice(body);
+            ping_payload = Some(p);
+        }
+        pos += 9 + hdr.length as usize;
+    }
+    let ping_payload =
+        ping_payload.expect("BDP probe PING must fire even when conn_window < stream_window");
+    conn.release_recv_capacity(sid, 32_768);
+    let _ = take_outgoing(&mut conn);
+    // Deliver 50 KiB during the probe RTT (> 65_535 / 2) and acknowledge the PING.
+    let mut burst = BytesMut::new();
+    for _ in 0..3 {
+        frame::encode_data(sid, &[b'c'; 16_384], false, &mut burst);
+    }
+    frame::encode_ping(true, ping_payload, &mut burst);
+    conn.feed_bytes(&burst, t1 + Duration::from_millis(50));
+    let out_after = parse_wire_headers(&take_outgoing(&mut conn));
+    assert!(
+        out_after
+            .iter()
+            .any(|h| h.frame_type == TYPE_WINDOW_UPDATE && h.stream_id == 0),
+        "BDP must grow conn_recv_window when conn_window < stream_window"
+    );
+
+    // 4. BdpEstimator clamps tiny 1ns sample_rtt bursts and stops probing at MAX_ADAPTIVE_WINDOW.
+    let mut bdp = BdpEstimator::new(true, 65_535, t0);
+    let t1 = t0 + Duration::from_millis(150);
+    let p1 = bdp.record_data(30_000, t1).unwrap();
+    let _ = bdp.record_data(10_000, t1 + Duration::from_millis(50));
+    assert_eq!(
+        bdp.on_ping_ack(p1, t1 + Duration::from_millis(100)),
+        BdpPingAck::MatchedNoChange
+    );
+    let t2 = t1 + Duration::from_millis(300);
+    let p2 = bdp.record_data(30_000, t2).unwrap();
+    let _ = bdp.record_data(1_000, t2);
+    // 1ns sample_rtt with 100ms smoothed_rtt is clamped to 4x -> 1_000 * 4 * 2 = 8_000 < 65_535.
+    assert_eq!(
+        bdp.on_ping_ack(p2, t2 + Duration::from_nanos(1)),
+        BdpPingAck::MatchedNoChange
+    );
+    let mut maxed = BdpEstimator::new(true, 16 * 1024 * 1024, t0);
+    assert_eq!(
+        maxed.record_data(10 * 1024 * 1024, t0 + Duration::from_secs(1)),
+        None
+    );
+
+    // 5. RecvWindow::grow_from_local_settings preserves shrink_credit symmetrically near MAX.
+    let max_win = Http2Config::MAX_FLOW_CONTROL_WINDOW;
+    let mut rw = RecvWindow::new(max_win - 10, max_win - 100);
+    assert!(!rw.can_grow_from_local_settings(50));
+    assert!(rw.can_grow_from_local_settings(10));
+    rw.grow_from_local_settings(50);
+    assert_eq!(rw.remaining(), max_win);
+    assert_eq!(rw.target(), max_win - 50);
+    rw.record_received(50).unwrap();
+    assert_eq!(rw.release(50), None);
+
+    // Symmetric case: rem_gain > target_gain when target clamps at MAX while in_flight > 0.
+    let mut rw2 = RecvWindow::new(max_win - 10, max_win - 10);
+    rw2.record_received(100).unwrap();
+    rw2.grow_from_local_settings(50);
+    assert_eq!(rw2.remaining(), max_win - 60);
+    assert_eq!(rw2.target(), max_win);
+    assert_eq!(rw2.release(100), None);
+    assert_eq!(rw2.remaining(), max_win - 60);
 }

@@ -14,9 +14,13 @@ use http::{Method, Request, StatusCode, Uri, Version};
 use crate::http2::{Http2Config, Protocol};
 
 use super::client::{
-    ClientConnection, ClientEvent, OpenStreamRejection, PrefaceState, StreamFault,
+    ClientConnection, ClientEvent, MAX_CONTINUATION_FRAMES, MAX_NON_PRODUCTIVE_FRAMES,
+    MAX_PENDING_CONTROL_RESPONSES, OpenStreamRejection, PrefaceState, StreamFault,
 };
-use super::flow_control::{BdpEstimator, MAX_WINDOW_SIZE, RecvWindow, SendWindow};
+use super::flow_control::{
+    BDP_MIN_WINDOW, BdpEstimator, BdpPingAck, MAX_ADAPTIVE_WINDOW, MAX_WINDOW_SIZE, RecvWindow,
+    SendWindow,
+};
 use super::frame::{
     self, CLIENT_PREFACE, FLAG_ACK, FLAG_END_HEADERS, FLAG_END_STREAM, FLAG_PADDED, FLAG_PRIORITY,
     FRAME_HEADER_LEN, Frame, FrameHeader, FrameRejection, MAX_STREAM_ID, Reason, TYPE_CONTINUATION,
@@ -40,11 +44,6 @@ use super::settings::{
 
 const MAX_ENCODER_TABLE_CAP: usize = 64 * 1024;
 const MAX_RETAINED_GOAWAY_DEBUG: usize = 256;
-const MAX_CONTINUATION_FRAMES: usize = 32;
-const MAX_PENDING_CONTROL_RESPONSES: usize = 256;
-const MAX_EMPTY_DATA_FRAMES: usize = 64;
-const MAX_CONSECUTIVE_IGNORED_FRAMES: usize = 64;
-const MAX_ADAPTIVE_WINDOW: u32 = 16 * 1024 * 1024;
 
 // ── Track A: HPACK types ────────────────────────────────────────────────────
 
@@ -1080,11 +1079,22 @@ pub fn check_headers_invariants(
     if let Some(req) = build_fuzz_request(req_spec) {
         let mut encoder = Encoder::default();
         let mut block = Vec::new();
-        if encode_request_headers(&mut encoder, &req, req_spec.exact_body_len, &mut block).is_ok() {
+        let peer_limit =
+            (max_list_size != usize::MAX).then(|| u32::try_from(max_list_size).unwrap_or(u32::MAX));
+        if encode_request_headers(
+            &mut encoder,
+            &req,
+            req_spec.exact_body_len,
+            peer_limit,
+            &mut block,
+        )
+        .is_ok()
+        {
             let mut decoder = Decoder::default();
             let mut decoded = Vec::new();
+            let decode_limit = peer_limit.map_or(usize::MAX, |limit| limit as usize);
             assert_eq!(
-                decoder.decode(&block, usize::MAX, |f| decoded.push(f)),
+                decoder.decode(&block, decode_limit, |f| decoded.push(f)),
                 Ok(())
             );
             let mut saw_regular = false;
@@ -1116,6 +1126,20 @@ pub fn check_headers_invariants(
                         ),
                         "connection-specific header leaked into encoded H2 block"
                     );
+                    assert!(
+                        !matches!(f.value.first(), Some(b' ' | b'\t'))
+                            && !matches!(f.value.last(), Some(b' ' | b'\t')),
+                        "surrounding OWS leaked into encoded H2 header value"
+                    );
+                    if matches!(f.name.as_ref(), b"authorization" | b"proxy-authorization")
+                        || (f.name.as_ref() == b"cookie" && f.value.len() <= 20)
+                    {
+                        assert!(
+                            f.sensitive,
+                            "sensitive header {:?} must be encoded as NeverIndexed",
+                            String::from_utf8_lossy(&f.name)
+                        );
+                    }
                 }
             }
             assert!(saw_method);
@@ -1146,7 +1170,24 @@ pub fn check_headers_invariants(
     }
     let mut t_enc = Encoder::default();
     let mut t_block = Vec::new();
-    let _ = encode_request_trailers(&mut t_enc, &trailer_map, &mut t_block);
+    let peer_limit =
+        (max_list_size != usize::MAX).then(|| u32::try_from(max_list_size).unwrap_or(u32::MAX));
+    if encode_request_trailers(&mut t_enc, &trailer_map, peer_limit, &mut t_block).is_ok() {
+        let mut t_dec = Decoder::default();
+        let mut decoded_trailers = Vec::new();
+        let decode_limit = peer_limit.map_or(usize::MAX, |limit| limit as usize);
+        assert_eq!(
+            t_dec.decode(&t_block, decode_limit, |f| decoded_trailers.push(f)),
+            Ok(())
+        );
+        for f in &decoded_trailers {
+            assert!(!f.name.starts_with(b":"));
+            assert!(
+                !matches!(f.value.first(), Some(b' ' | b'\t'))
+                    && !matches!(f.value.last(), Some(b' ' | b'\t'))
+            );
+        }
+    }
 
     // 3. Incoming response header block validation.
     let resp_block = encode_fuzz_fields(resp_fields);
@@ -1252,10 +1293,19 @@ pub fn check_flow_control_invariants(initial_window: u32, ops: &[FuzzFlowControl
     let init = initial_window.min(Http2Config::MAX_FLOW_CONTROL_WINDOW);
     let mut send = SendWindow::new(init);
     let mut recv = RecvWindow::new(DEFAULT_INITIAL_WINDOW_SIZE, init.max(1));
+    // Parallel RecvWindow tracking exact in-flight bytes so every valid
+    // receive/release/set_target/grow_from_local_settings sequence verifies
+    // algebraic window conservation:
+    //   remaining + in_flight + unreleased + initial_gap == target + shrink_credit.
+    let mut exact_recv = RecvWindow::new(DEFAULT_INITIAL_WINDOW_SIZE, init.max(1));
+    let exact_initial_gap: i64 = i64::from(exact_recv.target())
+        + i64::from(exact_recv.shrink_credit())
+        - i64::from(exact_recv.remaining());
+    let mut exact_in_flight: i64 = 0;
     let mut now = Instant::now();
     let mut bdp = BdpEstimator::new(true, init, now);
     let mut last_bdp_ping: Option<[u8; 8]> = None;
-    let mut last_bdp_window = init.max(DEFAULT_INITIAL_WINDOW_SIZE);
+    let mut last_bdp_window = init.max(BDP_MIN_WINDOW);
 
     for op in ops {
         match op {
@@ -1300,12 +1350,20 @@ pub fn check_flow_control_invariants(initial_window: u32, ops: &[FuzzFlowControl
                     }
                     Err(_) => {}
                 }
+                if exact_recv.record_received(*len).is_ok() {
+                    exact_in_flight += i64::from(*len);
+                }
             }
             FuzzFlowControlOp::RecvRelease(bytes) => {
                 if let Some(inc) = recv.release(*bytes) {
                     assert!(inc > 0 && inc <= Http2Config::MAX_FLOW_CONTROL_WINDOW);
                 }
                 assert!(recv.remaining() <= Http2Config::MAX_FLOW_CONTROL_WINDOW);
+                let bounded = u32::try_from(i64::from(*bytes).min(exact_in_flight)).unwrap_or(0);
+                if bounded > 0 {
+                    exact_in_flight -= i64::from(bounded);
+                    let _ = exact_recv.release(bounded);
+                }
             }
             FuzzFlowControlOp::RecvSetTarget(new_target) => {
                 if let Some(inc) = recv.set_target(*new_target) {
@@ -1313,11 +1371,13 @@ pub fn check_flow_control_invariants(initial_window: u32, ops: &[FuzzFlowControl
                 }
                 assert!(recv.target() <= Http2Config::MAX_FLOW_CONTROL_WINDOW);
                 assert!(recv.remaining() <= Http2Config::MAX_FLOW_CONTROL_WINDOW);
+                let _ = exact_recv.set_target(*new_target);
             }
             FuzzFlowControlOp::RecvGrowLocalSettings(delta) => {
                 recv.grow_from_local_settings(*delta);
                 assert!(recv.remaining() <= Http2Config::MAX_FLOW_CONTROL_WINDOW);
                 assert!(recv.target() <= Http2Config::MAX_FLOW_CONTROL_WINDOW);
+                exact_recv.grow_from_local_settings(*delta);
             }
             FuzzFlowControlOp::AdvanceMs(ms) => {
                 now += Duration::from_millis(u64::from((*ms).min(60_000)));
@@ -1337,18 +1397,30 @@ pub fn check_flow_control_invariants(initial_window: u32, ops: &[FuzzFlowControl
                 } else {
                     *payload
                 };
-                if let Some(next_window) = bdp.on_ping_ack(target_payload, now) {
-                    assert!(next_window > last_bdp_window);
-                    assert!(next_window <= MAX_ADAPTIVE_WINDOW);
-                    last_bdp_window = next_window;
-                    last_bdp_ping = None;
-                } else if *match_last && last_bdp_ping == Some(target_payload) {
-                    last_bdp_ping = None;
+                match bdp.on_ping_ack(target_payload, now) {
+                    BdpPingAck::WindowIncreased(next_window) => {
+                        assert!(next_window > last_bdp_window);
+                        assert!(next_window <= MAX_ADAPTIVE_WINDOW);
+                        last_bdp_window = next_window;
+                        last_bdp_ping = None;
+                    }
+                    BdpPingAck::MatchedNoChange => {
+                        last_bdp_ping = None;
+                    }
+                    BdpPingAck::NotMatched => {}
                 }
             }
         }
         assert!(send.available() <= Http2Config::MAX_FLOW_CONTROL_WINDOW as usize);
         let _ = recv.unreleased();
+        assert_eq!(
+            i64::from(exact_recv.remaining())
+                + exact_in_flight
+                + i64::from(exact_recv.unreleased())
+                + exact_initial_gap,
+            i64::from(exact_recv.target()) + i64::from(exact_recv.shrink_credit()),
+            "RecvWindow conservation law violated"
+        );
     }
 }
 
@@ -1359,7 +1431,7 @@ pub fn run_h2_client_sequence(config: FuzzClientConfig, ops: &[FuzzClientOp]) {
         .initial_stream_window_size
         .clamp(1, Http2Config::MAX_FLOW_CONTROL_WINDOW);
     let initial_connection_window_size = config.initial_connection_window_size.clamp(
-        initial_stream_window_size,
+        DEFAULT_INITIAL_WINDOW_SIZE,
         Http2Config::MAX_FLOW_CONTROL_WINDOW,
     );
     let max_frame_size = config.max_frame_size.clamp(
@@ -1853,8 +1925,7 @@ fn verify_connection_invariants(
     assert!(conn.conn_recv_window_remaining() <= Http2Config::MAX_FLOW_CONTROL_WINDOW);
     assert!(conn.pending_continuation_count() <= MAX_CONTINUATION_FRAMES);
     assert!(conn.pending_control_responses() <= MAX_PENDING_CONTROL_RESPONSES);
-    assert!(conn.consecutive_empty_data() <= MAX_EMPTY_DATA_FRAMES);
-    assert!(conn.consecutive_ignored_frames() <= MAX_CONSECUTIVE_IGNORED_FRAMES);
+    assert!(conn.non_productive_frames() <= MAX_NON_PRODUCTIVE_FRAMES);
     assert!(conn.recently_reset_len() <= local.max_concurrent_reset_streams);
 
     if let Some(last_id) = conn.remote_goaway_last_stream_id() {

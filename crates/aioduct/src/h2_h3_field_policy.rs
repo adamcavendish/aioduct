@@ -290,12 +290,16 @@ pub(crate) fn is_forbidden_trailer_field(direction: FieldDirection, name: &Heade
                 .any(|forbidden| name.as_str().eq_ignore_ascii_case(forbidden)))
 }
 
+pub(crate) fn is_connection_specific_field(name: &str) -> bool {
+    CONNECTION_SPECIFIC_FIELDS
+        .iter()
+        .any(|field| name.eq_ignore_ascii_case(field))
+}
+
 fn connection_specific_field(headers: &HeaderMap) -> Option<&HeaderName> {
-    headers.keys().find(|name| {
-        CONNECTION_SPECIFIC_FIELDS
-            .iter()
-            .any(|field| name.as_str().eq_ignore_ascii_case(field))
-    })
+    headers
+        .keys()
+        .find(|name| is_connection_specific_field(name.as_str()))
 }
 
 //= references/rfc/rfc9113.txt#section-8.2

@@ -73,10 +73,12 @@ impl LocalSettings {
         let initial_stream_window_size = cfg
             .initial_stream_window_size
             .unwrap_or(defaults.initial_stream_window_size);
-        let initial_connection_window_size = cfg
-            .initial_connection_window_size
-            .unwrap_or(defaults.initial_connection_window_size)
-            .max(initial_stream_window_size);
+        let initial_connection_window_size = match cfg.initial_connection_window_size {
+            Some(size) => size.max(DEFAULT_INITIAL_WINDOW_SIZE),
+            None => defaults
+                .initial_connection_window_size
+                .max(initial_stream_window_size),
+        };
         Self {
             header_table_size: defaults.header_table_size,
             initial_stream_window_size,

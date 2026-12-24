@@ -28,9 +28,9 @@ connection error (Section 5.4.1) of type PROTOCOL_ERROR.
 target = "references/rfc/rfc9113.txt#section-4.1"
 level = "MUST"
 quote = '''
-R: A reserved 1-bit field.  The semantics of this bit are undefined,
-   and the bit MUST remain unset (0x00) when sending and MUST be
-   ignored when receiving.
+Reserved:  A reserved 1-bit field.  The semantics of this bit are
+   undefined, and the bit MUST remain unset (0x00) when sending and
+   MUST be ignored when receiving.
 '''
 
 [[spec]]
