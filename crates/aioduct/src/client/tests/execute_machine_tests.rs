@@ -7,9 +7,9 @@ use aioduct_test_support::random_password;
 use bytes::Bytes;
 use futures_util::FutureExt;
 use http::header::{
-    ACCEPT_ENCODING, AGE, AUTHORIZATION, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH,
-    CONTENT_TYPE, COOKIE, ETAG, HeaderMap, HeaderName, HeaderValue, IF_NONE_MATCH, LOCATION, RANGE,
-    SET_COOKIE, TRANSFER_ENCODING, USER_AGENT,
+    ACCEPT_ENCODING, AGE, AUTHORIZATION, CACHE_CONTROL, CONNECTION, CONTENT_ENCODING,
+    CONTENT_LENGTH, CONTENT_TYPE, COOKIE, ETAG, HeaderMap, HeaderName, HeaderValue, IF_NONE_MATCH,
+    LOCATION, RANGE, RETRY_AFTER, SET_COOKIE, TRANSFER_ENCODING, USER_AGENT, WWW_AUTHENTICATE,
 };
 use http::{Method, StatusCode, Uri, Version};
 use http_body::Body;
@@ -21,7 +21,7 @@ use super::super::execute_machine::{
 };
 use super::super::replay::{AppliedCookieHeader, FinalizedRequestState, RetryDispatch};
 use super::super::{
-    AttemptTimeouts, BodyReplayability, HttpEngineCore, ResponseProcessing,
+    AttemptTimeouts, BodyReplayability, HttpEngineCore, ResponseProcessing, RetryAfterReceivedAt,
     precompute_default_headers,
 };
 use crate::address_family::AddressFamily;
@@ -38,12 +38,16 @@ use crate::message_signatures::{
     AutomaticMessageSignature, MessageSignatureComponent, MessageSignatureConfig,
     MessageSignatureSigner,
 };
-use crate::mode::SendMode;
+use crate::mode::{ExecutionMode, LocalMode, SendMode};
 use crate::observer::{ResponseDisposition, ResponseSource};
 use crate::pool::{ConnectionPool, ProtocolHint, RejectedAlias};
 use crate::redirect::RedirectPolicy;
 use crate::response::Response;
 use crate::retry::RetryBudget;
+use crate::runtime::RuntimeCompletion;
+use crate::runtime::fake::{FakeHandle, FakeLocalRuntime, FakeRuntime};
+
+type EnterFakeContext = fn(Box<dyn FnOnce(&FakeHandle)>);
 
 fn empty_core() -> HttpEngineCore<()> {
     HttpEngineCore {
@@ -3499,6 +3503,706 @@ fn execute_machine_digest_uses_engine_entropy_and_fails_closed_on_challenge_and_
                 ),
             }
             assert_eq!(rt.entropy_reads(), reads_before);
+        }));
+    }
+
+    run::<FakeRuntime, SendMode>(ExecuteMode::Send, |f| FakeRuntime::enter(f));
+    run::<FakeLocalRuntime, LocalMode>(ExecuteMode::Local, |f| FakeLocalRuntime::enter(f));
+}
+
+#[test]
+fn execute_machine_captures_received_at_across_transport_digest_redirect_and_cache_paths() {
+    fn run<R, M>(mode: ExecuteMode, enter: EnterFakeContext)
+    where
+        R: RuntimeCompletion,
+        M: ExecutionMode,
+    {
+        enter(Box::new(move |rt| {
+            let core = empty_core();
+            let uri = Uri::from_static("http://example.com/retry-after");
+            let finalized = Mutex::new(FinalizedRequestState::new(
+                Method::GET,
+                BodyReplayability::Empty,
+                2,
+                None,
+            ));
+
+            // 1. Without finalized_request (no retry configured): received_at stays None,
+            //    no monotonic clock read is performed, and any pre-stamped extension is stripped.
+            let no_retry_input = ExecuteInput::<M> {
+                method: Method::GET,
+                original_uri: uri.clone(),
+                headers: HeaderMap::new(),
+                body: None,
+                version: None,
+                timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                read_timeout: None,
+                no_decompression: false,
+                bypass_cache: false,
+                force_addr: None,
+                protocol_hint: ProtocolHint::Auto,
+                automatic_content_digest: false,
+                original_fragment: None,
+                finalized_request: None,
+                retry_peers: None,
+            };
+            let mut no_retry_machine = ExecuteMachine::<_, M>::new(&core, no_retry_input, mode);
+            assert!(matches!(
+                no_retry_machine.step(ExecuteEvent::Start),
+                ExecuteAction::Dispatch(_)
+            ));
+            let reads_before = rt.mono_reads();
+            let mut resp_with_ra = http::Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .header(RETRY_AFTER, "5")
+                .body(M::empty_body())
+                .unwrap();
+            resp_with_ra
+                .extensions_mut()
+                .insert(RetryAfterReceivedAt(rt.now()));
+            let ExecuteAction::Finish {
+                result: Ok(pending),
+                ..
+            } = no_retry_machine.step(ExecuteEvent::Dispatched(Ok(Response::from_boxed(
+                resp_with_ra,
+                uri.clone(),
+            ))))
+            else {
+                panic!("expected Finish(Ok(pending))");
+            };
+            assert_eq!(pending.received_at, None);
+            assert!(
+                pending
+                    .response
+                    .extensions()
+                    .get::<RetryAfterReceivedAt>()
+                    .is_none()
+            );
+            assert_eq!(rt.mono_reads(), reads_before);
+
+            // 2. With finalized_request but no Retry-After: received_at stays None with zero reads.
+            let without_ra_input = ExecuteInput::<M> {
+                method: Method::GET,
+                original_uri: uri.clone(),
+                headers: HeaderMap::new(),
+                body: None,
+                version: None,
+                timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                read_timeout: None,
+                no_decompression: false,
+                bypass_cache: false,
+                force_addr: None,
+                protocol_hint: ProtocolHint::Auto,
+                automatic_content_digest: false,
+                original_fragment: None,
+                finalized_request: Some(&finalized),
+                retry_peers: None,
+            };
+            let mut without_ra_machine = ExecuteMachine::<_, M>::new(&core, without_ra_input, mode);
+            assert!(matches!(
+                without_ra_machine.step(ExecuteEvent::Start),
+                ExecuteAction::Dispatch(_)
+            ));
+            let reads_before = rt.mono_reads();
+            let resp_without_ra = http::Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .body(M::empty_body())
+                .unwrap();
+            let ExecuteAction::Finish {
+                result: Ok(pending),
+                ..
+            } = without_ra_machine.step(ExecuteEvent::Dispatched(Ok(Response::from_boxed(
+                resp_without_ra,
+                uri.clone(),
+            ))))
+            else {
+                panic!("expected Finish(Ok(pending))");
+            };
+            assert_eq!(pending.received_at, None);
+            assert_eq!(rt.mono_reads(), reads_before);
+
+            // 3. With finalized_request AND Retry-After: captures exact virtual receipt instant.
+            let with_ra_input = ExecuteInput::<M> {
+                method: Method::GET,
+                original_uri: uri.clone(),
+                headers: HeaderMap::new(),
+                body: None,
+                version: None,
+                timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                read_timeout: None,
+                no_decompression: false,
+                bypass_cache: false,
+                force_addr: None,
+                protocol_hint: ProtocolHint::Auto,
+                automatic_content_digest: false,
+                original_fragment: None,
+                finalized_request: Some(&finalized),
+                retry_peers: None,
+            };
+            let mut with_ra_machine = ExecuteMachine::<_, M>::new(&core, with_ra_input, mode);
+            assert!(matches!(
+                with_ra_machine.step(ExecuteEvent::Start),
+                ExecuteAction::Dispatch(_)
+            ));
+            rt.advance(Duration::from_secs(7));
+            let expected_receipt = rt.now();
+            let reads_before = rt.mono_reads();
+            let resp_with_ra = http::Response::builder()
+                .status(StatusCode::TOO_MANY_REQUESTS)
+                .header(RETRY_AFTER, "12")
+                .body(M::empty_body())
+                .unwrap();
+            let ExecuteAction::Finish {
+                result: Ok(pending),
+                ..
+            } = with_ra_machine.step(ExecuteEvent::Dispatched(Ok(Response::from_boxed(
+                resp_with_ra,
+                uri.clone(),
+            ))))
+            else {
+                panic!("expected Finish(Ok(pending))");
+            };
+            assert_eq!(pending.received_at, Some(expected_receipt));
+            assert_eq!(rt.mono_reads(), reads_before + 1);
+
+            // 4. Pre-stamped RetryAfterReceivedAt (from H1 finish_response_with_receipt before pending.await)
+            //    is preserved verbatim without re-reading the clock and stripped from extensions.
+            let pre_stamp_input = ExecuteInput::<M> {
+                method: Method::GET,
+                original_uri: uri.clone(),
+                headers: HeaderMap::new(),
+                body: None,
+                version: None,
+                timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                read_timeout: None,
+                no_decompression: false,
+                bypass_cache: false,
+                force_addr: None,
+                protocol_hint: ProtocolHint::Auto,
+                automatic_content_digest: false,
+                original_fragment: None,
+                finalized_request: Some(&finalized),
+                retry_peers: None,
+            };
+            let mut pre_stamp_machine = ExecuteMachine::<_, M>::new(&core, pre_stamp_input, mode);
+            assert!(matches!(
+                pre_stamp_machine.step(ExecuteEvent::Start),
+                ExecuteAction::Dispatch(_)
+            ));
+            let earlier_stamp = rt.now();
+            rt.advance(Duration::from_secs(2));
+            let reads_before = rt.mono_reads();
+            let mut pre_stamped = http::Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .header(RETRY_AFTER, "5")
+                .body(M::empty_body())
+                .unwrap();
+            pre_stamped
+                .extensions_mut()
+                .insert(RetryAfterReceivedAt(earlier_stamp));
+            let ExecuteAction::Finish {
+                result: Ok(pending),
+                ..
+            } = pre_stamp_machine.step(ExecuteEvent::Dispatched(Ok(Response::from_boxed(
+                pre_stamped,
+                uri.clone(),
+            ))))
+            else {
+                panic!("expected Finish(Ok(pending))");
+            };
+            assert_eq!(pending.received_at, Some(earlier_stamp));
+            assert!(
+                pending
+                    .response
+                    .extensions()
+                    .get::<RetryAfterReceivedAt>()
+                    .is_none()
+            );
+            assert_eq!(rt.mono_reads(), reads_before);
+
+            // 5. WaitingDigestDispatch: 401 challenge Retry-After is discarded and the
+            //    authenticated response captures the post-replay receipt instant.
+            let mut digest_core = empty_core();
+            digest_core.digest_auth = Some(DigestAuth::new("alice".into(), random_password()));
+            let digest_finalized = Mutex::new(FinalizedRequestState::new(
+                Method::GET,
+                BodyReplayability::Empty,
+                2,
+                None,
+            ));
+            let digest_input = ExecuteInput::<M> {
+                method: Method::GET,
+                original_uri: uri.clone(),
+                headers: HeaderMap::new(),
+                body: None,
+                version: None,
+                timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                read_timeout: None,
+                no_decompression: false,
+                bypass_cache: false,
+                force_addr: None,
+                protocol_hint: ProtocolHint::Auto,
+                automatic_content_digest: false,
+                original_fragment: None,
+                finalized_request: Some(&digest_finalized),
+                retry_peers: None,
+            };
+            let mut digest_machine = ExecuteMachine::<_, M>::new(&digest_core, digest_input, mode);
+            assert!(matches!(
+                digest_machine.step(ExecuteEvent::Start),
+                ExecuteAction::Dispatch(_)
+            ));
+            let challenge_401 = http::Response::builder()
+                .status(StatusCode::UNAUTHORIZED)
+                .header(
+                    WWW_AUTHENTICATE,
+                    r#"Digest realm="test", nonce="n1", qop="auth", algorithm=SHA-256"#,
+                )
+                .header(RETRY_AFTER, "99")
+                .body(M::empty_body())
+                .unwrap();
+            assert!(matches!(
+                digest_machine.step(ExecuteEvent::Dispatched(Ok(Response::from_boxed(
+                    challenge_401,
+                    uri.clone(),
+                )))),
+                ExecuteAction::DiscardBody(_)
+            ));
+            assert!(matches!(
+                digest_machine.step(ExecuteEvent::BodyDiscarded(Ok(0))),
+                ExecuteAction::Dispatch(_)
+            ));
+            rt.advance(Duration::from_secs(4));
+            let digest_receipt = rt.now();
+            let auth_503 = http::Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .header(RETRY_AFTER, "8")
+                .body(M::empty_body())
+                .unwrap();
+            let ExecuteAction::Finish {
+                result: Ok(pending),
+                ..
+            } = digest_machine.step(ExecuteEvent::Dispatched(Ok(Response::from_boxed(
+                auth_503,
+                uri.clone(),
+            ))))
+            else {
+                panic!("expected Finish(Ok(pending)) after Digest replay");
+            };
+            assert_eq!(pending.received_at, Some(digest_receipt));
+
+            // 6. Redirect hop: hop-0 302 Retry-After is discarded and hop-1 captures its own
+            //    receipt instant.
+            let redirect_finalized = Mutex::new(FinalizedRequestState::new(
+                Method::GET,
+                BodyReplayability::Empty,
+                2,
+                None,
+            ));
+            let redirect_input = ExecuteInput::<M> {
+                method: Method::GET,
+                original_uri: uri.clone(),
+                headers: HeaderMap::new(),
+                body: None,
+                version: None,
+                timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                read_timeout: None,
+                no_decompression: false,
+                bypass_cache: false,
+                force_addr: None,
+                protocol_hint: ProtocolHint::Auto,
+                automatic_content_digest: false,
+                original_fragment: None,
+                finalized_request: Some(&redirect_finalized),
+                retry_peers: None,
+            };
+            let mut redirect_machine = ExecuteMachine::<_, M>::new(&core, redirect_input, mode);
+            assert!(matches!(
+                redirect_machine.step(ExecuteEvent::Start),
+                ExecuteAction::Dispatch(_)
+            ));
+            let hop0_302 = http::Response::builder()
+                .status(StatusCode::FOUND)
+                .header(LOCATION, "http://example.com/final-target")
+                .header(RETRY_AFTER, "99")
+                .body(M::empty_body())
+                .unwrap();
+            assert!(matches!(
+                redirect_machine.step(ExecuteEvent::Dispatched(Ok(Response::from_boxed(
+                    hop0_302,
+                    uri.clone(),
+                )))),
+                ExecuteAction::DiscardBody(_)
+            ));
+            assert!(matches!(
+                redirect_machine.step(ExecuteEvent::BodyDiscarded(Ok(0))),
+                ExecuteAction::Dispatch(_)
+            ));
+            rt.advance(Duration::from_secs(3));
+            let hop1_receipt = rt.now();
+            let hop1_503 = http::Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .header(RETRY_AFTER, "6")
+                .body(M::empty_body())
+                .unwrap();
+            let ExecuteAction::Finish {
+                result: Ok(pending),
+                ..
+            } = redirect_machine.step(ExecuteEvent::Dispatched(Ok(Response::from_boxed(
+                hop1_503,
+                Uri::from_static("http://example.com/final-target"),
+            ))))
+            else {
+                panic!("expected Finish(Ok(pending)) after redirect");
+            };
+            assert_eq!(pending.received_at, Some(hop1_receipt));
+
+            // 7. 304 Not Modified (`CacheRevalidated`) preserves received_at both when the
+            //    304 carries Retry-After and when the stored entry carries Retry-After, and
+            //    `CacheStaleIfError` captures received_at when the stale entry carries Retry-After.
+            let cache = HttpCache::new();
+            cache.bind_clock::<R>();
+            let mut cache_core = empty_core();
+            cache_core.wall_now = R::system_time;
+            cache_core.cache = Some(cache.clone());
+            let mut stale_headers = HeaderMap::new();
+            stale_headers.insert(ETAG, HeaderValue::from_static("\"v1\""));
+            stale_headers.insert(
+                CACHE_CONTROL,
+                HeaderValue::from_static("max-age=1, stale-if-error=60"),
+            );
+            stale_headers.insert(RETRY_AFTER, HeaderValue::from_static("7"));
+            cache.store_with_request_time(
+                &Method::GET,
+                &uri,
+                StatusCode::NOT_IMPLEMENTED,
+                &stale_headers,
+                &Bytes::from_static(b"cached-501"),
+                &HeaderMap::new(),
+                R::now(),
+                crate::core::time::UnixTime::from_system_time_saturating(R::system_time()),
+            );
+            rt.advance(Duration::from_secs(5)); // now stale, within stale-if-error window
+
+            // 7a. 304 without its own Retry-After carrying pre-stamped RetryAfterReceivedAt
+            //     (from H1 keep-alive finish_response_with_receipt) preserves the pre-stamped
+            //     instant on the revalidated response and strips the extension from `superseded`.
+            let reval_finalized = Mutex::new(FinalizedRequestState::new(
+                Method::GET,
+                BodyReplayability::Empty,
+                2,
+                None,
+            ));
+            let reval_input = ExecuteInput::<M> {
+                method: Method::GET,
+                original_uri: uri.clone(),
+                headers: HeaderMap::new(),
+                body: None,
+                version: None,
+                timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                read_timeout: None,
+                no_decompression: false,
+                bypass_cache: false,
+                force_addr: None,
+                protocol_hint: ProtocolHint::Auto,
+                automatic_content_digest: false,
+                original_fragment: None,
+                finalized_request: Some(&reval_finalized),
+                retry_peers: None,
+            };
+            let mut reval_machine = ExecuteMachine::<_, M>::new(&cache_core, reval_input, mode);
+            assert!(matches!(
+                reval_machine.step(ExecuteEvent::Start),
+                ExecuteAction::Dispatch(_)
+            ));
+            let reval_pre_stamp = rt.now();
+            rt.advance(Duration::from_secs(1));
+            let mut resp_304 = http::Response::builder()
+                .status(StatusCode::NOT_MODIFIED)
+                .header(ETAG, "\"v1\"")
+                .body(M::empty_body())
+                .unwrap();
+            resp_304
+                .extensions_mut()
+                .insert(RetryAfterReceivedAt(reval_pre_stamp));
+            let ExecuteAction::Finish {
+                result: Ok(pending),
+                observation: Some(FinishObservation::CacheRevalidated { superseded }),
+            } = reval_machine.step(ExecuteEvent::Dispatched(Ok(Response::from_boxed(
+                resp_304,
+                uri.clone(),
+            ))))
+            else {
+                panic!("expected CacheRevalidated Finish");
+            };
+            assert_eq!(pending.source, ResponseSource::CacheRevalidated);
+            assert_eq!(pending.received_at, Some(reval_pre_stamp));
+            assert!(
+                superseded
+                    .extensions()
+                    .get::<RetryAfterReceivedAt>()
+                    .is_none(),
+                "RetryAfterReceivedAt must be stripped from superseded 304 response"
+            );
+
+            // 7a-ii. 304 without its own Retry-After and without a pre-stamp samples received_at.
+            rt.advance(Duration::from_secs(5)); // stale again
+            let reval_unstamped_input = ExecuteInput::<M> {
+                method: Method::GET,
+                original_uri: uri.clone(),
+                headers: HeaderMap::new(),
+                body: None,
+                version: None,
+                timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                read_timeout: None,
+                no_decompression: false,
+                bypass_cache: false,
+                force_addr: None,
+                protocol_hint: ProtocolHint::Auto,
+                automatic_content_digest: false,
+                original_fragment: None,
+                finalized_request: Some(&reval_finalized),
+                retry_peers: None,
+            };
+            let mut reval_unstamped_machine =
+                ExecuteMachine::<_, M>::new(&cache_core, reval_unstamped_input, mode);
+            assert!(matches!(
+                reval_unstamped_machine.step(ExecuteEvent::Start),
+                ExecuteAction::Dispatch(_)
+            ));
+            let reval_receipt = rt.now();
+            let resp_304_unstamped = http::Response::builder()
+                .status(StatusCode::NOT_MODIFIED)
+                .header(ETAG, "\"v1\"")
+                .body(M::empty_body())
+                .unwrap();
+            let ExecuteAction::Finish {
+                result: Ok(pending),
+                ..
+            } = reval_unstamped_machine.step(ExecuteEvent::Dispatched(Ok(Response::from_boxed(
+                resp_304_unstamped,
+                uri.clone(),
+            ))))
+            else {
+                panic!("expected CacheRevalidated Finish");
+            };
+            assert_eq!(pending.source, ResponseSource::CacheRevalidated);
+            assert_eq!(pending.received_at, Some(reval_receipt));
+
+            // 7b. 304 WITH pre-stamped RetryAfterReceivedAt and its own Retry-After preserves
+            //     the pre-stamped instant and strips the extension from `superseded`.
+            rt.advance(Duration::from_secs(5)); // stale again
+            let reval_stamp_input = ExecuteInput::<M> {
+                method: Method::GET,
+                original_uri: uri.clone(),
+                headers: HeaderMap::new(),
+                body: None,
+                version: None,
+                timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                read_timeout: None,
+                no_decompression: false,
+                bypass_cache: false,
+                force_addr: None,
+                protocol_hint: ProtocolHint::Auto,
+                automatic_content_digest: false,
+                original_fragment: None,
+                finalized_request: Some(&reval_finalized),
+                retry_peers: None,
+            };
+            let mut reval_stamp_machine =
+                ExecuteMachine::<_, M>::new(&cache_core, reval_stamp_input, mode);
+            assert!(matches!(
+                reval_stamp_machine.step(ExecuteEvent::Start),
+                ExecuteAction::Dispatch(_)
+            ));
+            let stamped_304_at = rt.now();
+            rt.advance(Duration::from_secs(1));
+            let mut resp_304_with_ra = http::Response::builder()
+                .status(StatusCode::NOT_MODIFIED)
+                .header(ETAG, "\"v1\"")
+                .header(RETRY_AFTER, "9")
+                .body(M::empty_body())
+                .unwrap();
+            resp_304_with_ra
+                .extensions_mut()
+                .insert(RetryAfterReceivedAt(stamped_304_at));
+            let ExecuteAction::Finish {
+                result: Ok(pending),
+                observation: Some(FinishObservation::CacheRevalidated { superseded }),
+            } = reval_stamp_machine.step(ExecuteEvent::Dispatched(Ok(Response::from_boxed(
+                resp_304_with_ra,
+                uri.clone(),
+            ))))
+            else {
+                panic!("expected CacheRevalidated Finish");
+            };
+            assert_eq!(pending.source, ResponseSource::CacheRevalidated);
+            assert_eq!(pending.received_at, Some(stamped_304_at));
+            assert!(
+                superseded
+                    .extensions()
+                    .get::<RetryAfterReceivedAt>()
+                    .is_none()
+            );
+
+            // 7c. CacheStaleIfError captures received_at when the stale entry has Retry-After.
+            rt.advance(Duration::from_secs(5)); // stale again
+            let sie_input = ExecuteInput::<M> {
+                method: Method::GET,
+                original_uri: uri.clone(),
+                headers: HeaderMap::new(),
+                body: None,
+                version: None,
+                timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                read_timeout: None,
+                no_decompression: false,
+                bypass_cache: false,
+                force_addr: None,
+                protocol_hint: ProtocolHint::Auto,
+                automatic_content_digest: false,
+                original_fragment: None,
+                finalized_request: Some(&reval_finalized),
+                retry_peers: None,
+            };
+            let mut sie_machine = ExecuteMachine::<_, M>::new(&cache_core, sie_input, mode);
+            assert!(matches!(
+                sie_machine.step(ExecuteEvent::Start),
+                ExecuteAction::Dispatch(_)
+            ));
+            let sie_receipt = rt.now();
+            let ExecuteAction::Finish {
+                result: Ok(pending),
+                ..
+            } = sie_machine.step(ExecuteEvent::Dispatched(Err(AioductError::Timeout)))
+            else {
+                panic!("expected CacheStaleIfError Finish");
+            };
+            assert_eq!(pending.source, ResponseSource::CacheStaleIfError);
+            assert_eq!(pending.received_at, Some(sie_receipt));
+
+            // 7d. Revalidated 304 whose Retry-After is stripped as hop-by-hop (`Connection: Retry-After`)
+            //     when the stored entry has no Retry-After yields `received_at == None`, and neither
+            //     entry carrying Retry-After yields `received_at == None` with zero leaked stamps.
+            let plain_uri = Uri::from_static("http://example.test/reval-no-ra");
+            let mut plain_cached_headers = HeaderMap::new();
+            plain_cached_headers.insert(ETAG, HeaderValue::from_static("\"p1\""));
+            plain_cached_headers.insert(CACHE_CONTROL, HeaderValue::from_static("max-age=1"));
+            cache.store_with_request_time(
+                &Method::GET,
+                &plain_uri,
+                StatusCode::OK,
+                &plain_cached_headers,
+                &Bytes::from_static(b"cached-200"),
+                &HeaderMap::new(),
+                R::now(),
+                crate::core::time::UnixTime::from_system_time_saturating(R::system_time()),
+            );
+            rt.advance(Duration::from_secs(5)); // stale
+            for with_hop_by_hop_ra in [true, false] {
+                let input = ExecuteInput::<M> {
+                    method: Method::GET,
+                    original_uri: plain_uri.clone(),
+                    headers: HeaderMap::new(),
+                    body: None,
+                    version: None,
+                    timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                    read_timeout: None,
+                    no_decompression: false,
+                    bypass_cache: false,
+                    force_addr: None,
+                    protocol_hint: ProtocolHint::Auto,
+                    automatic_content_digest: false,
+                    original_fragment: None,
+                    finalized_request: Some(&reval_finalized),
+                    retry_peers: None,
+                };
+                let mut machine = ExecuteMachine::<_, M>::new(&cache_core, input, mode);
+                assert!(matches!(
+                    machine.step(ExecuteEvent::Start),
+                    ExecuteAction::Dispatch(_)
+                ));
+                let mut builder = http::Response::builder()
+                    .status(StatusCode::NOT_MODIFIED)
+                    .header(ETAG, "\"p1\"");
+                if with_hop_by_hop_ra {
+                    builder = builder
+                        .header(CONNECTION, "Retry-After")
+                        .header(RETRY_AFTER, "9");
+                }
+                let mut resp = builder.body(M::empty_body()).unwrap();
+                resp.extensions_mut().insert(RetryAfterReceivedAt(rt.now()));
+                let ExecuteAction::Finish {
+                    result: Ok(pending),
+                    observation: Some(FinishObservation::CacheRevalidated { superseded }),
+                } = machine.step(ExecuteEvent::Dispatched(Ok(Response::from_boxed(
+                    resp,
+                    plain_uri.clone(),
+                ))))
+                else {
+                    panic!("expected CacheRevalidated Finish");
+                };
+                assert_eq!(pending.source, ResponseSource::CacheRevalidated);
+                assert_eq!(pending.received_at, None);
+                assert!(
+                    superseded
+                        .extensions()
+                        .get::<RetryAfterReceivedAt>()
+                        .is_none()
+                );
+                rt.advance(Duration::from_secs(5));
+            }
+
+            // 7e. Non-revalidated 304 without Retry-After (no cache) carrying pre-stamped
+            //     RetryAfterReceivedAt strips the extension and yields `received_at == None`.
+            let raw_304_input = ExecuteInput::<M> {
+                method: Method::GET,
+                original_uri: uri.clone(),
+                headers: HeaderMap::new(),
+                body: None,
+                version: None,
+                timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                read_timeout: None,
+                no_decompression: false,
+                bypass_cache: false,
+                force_addr: None,
+                protocol_hint: ProtocolHint::Auto,
+                automatic_content_digest: false,
+                original_fragment: None,
+                finalized_request: Some(&reval_finalized),
+                retry_peers: None,
+            };
+            let mut raw_304_machine = ExecuteMachine::<_, M>::new(&core, raw_304_input, mode);
+            assert!(matches!(
+                raw_304_machine.step(ExecuteEvent::Start),
+                ExecuteAction::Dispatch(_)
+            ));
+            let mut raw_304 = http::Response::builder()
+                .status(StatusCode::NOT_MODIFIED)
+                .body(M::empty_body())
+                .unwrap();
+            raw_304
+                .extensions_mut()
+                .insert(RetryAfterReceivedAt(rt.now()));
+            let ExecuteAction::Finish {
+                result: Ok(pending),
+                ..
+            } = raw_304_machine.step(ExecuteEvent::Dispatched(Ok(Response::from_boxed(
+                raw_304,
+                uri.clone(),
+            ))))
+            else {
+                panic!("expected Transport Finish for non-revalidated 304");
+            };
+            assert_eq!(pending.source, ResponseSource::Transport);
+            assert_eq!(pending.received_at, None);
+            assert!(
+                pending
+                    .response
+                    .extensions()
+                    .get::<RetryAfterReceivedAt>()
+                    .is_none(),
+                "RetryAfterReceivedAt must never leak onto non-revalidated 304"
+            );
         }));
     }
 

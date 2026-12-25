@@ -7,7 +7,7 @@ use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http::header::{CACHE_CONTROL, HeaderMap, HeaderValue};
@@ -16,7 +16,10 @@ use http_body::{Body, Frame};
 use hyper::rt::{Read, ReadBufCursor, Write};
 
 use crate::cache::HttpCache;
-use crate::client::{HttpEngine, HttpEngineBuilder, PendingResponse};
+use crate::client::{
+    BodyReplayability, FinalizedCacheState, FinalizedRequestSnapshot, HttpEngine,
+    HttpEngineBuilder, PendingResponse,
+};
 use crate::error::AioductError;
 use crate::mode::{EngineMode, ExecutionMode, LocalMode, SendMode};
 use crate::observer::{
@@ -25,9 +28,10 @@ use crate::observer::{
     RequestObservation, RequestObservationHandle, ResponseDisposition, ResponseHeaders,
     ResponseSource, RetryReason,
 };
+use crate::pool::RejectedAlias;
 use crate::request::RequestBuilder;
 use crate::retry::RetryConfig;
-use crate::runtime::fake::{FakeHandle, FakeLocalRuntime, FakeRuntime};
+use crate::runtime::fake::{FakeClock, FakeHandle, FakeLocalRuntime, FakeRuntime};
 use crate::runtime::tcp_transport::TcpTransport;
 use crate::runtime::{
     ConnectorLocal, ConnectorSend, RuntimeCompletion, RuntimeLocal, RuntimePoll, SocketConfig,
@@ -35,7 +39,7 @@ use crate::runtime::{
 };
 
 use super::super::retry_machine::tests::{pending_response, pending_response_with_body};
-use super::super::retry_machine::{RetryBackoff, RetryStepOutcome};
+use super::super::retry_machine::{RetryBackoff, RetryMachine, RetryStepOutcome};
 use super::{
     RequestMode, discard_ready_frames, handle_retry_outcome, sleep_backoff, with_optional_timeout,
 };
@@ -390,7 +394,10 @@ fn sleep_backoff_observes_completion_cancellation_and_deadline_exceeded() {
         // Sleep completes normally -> Started + Completed at exact virtual deadline.
         {
             let mut fut = pin!(sleep_backoff::<FakeRuntime>(
-                RetryBackoff::Sleep(Duration::from_millis(30)),
+                RetryBackoff::Sleep {
+                    delay: Duration::from_millis(30),
+                    end: Some(t0 + Duration::from_millis(30)),
+                },
                 Some(&observer),
             ));
             assert!(matches!(poll_once(fut.as_mut()), Poll::Pending));
@@ -417,10 +424,75 @@ fn sleep_backoff_observes_completion_cancellation_and_deadline_exceeded() {
         assert_eq!(rt.pending_timers(), 0);
         events.lock().unwrap().clear();
 
-        // Dropped mid-sleep -> Started + Cancelled, timer cleaned up.
+        // Sleep with `end: None` (overflow fallback) falls back to relative `delay`.
+        let t_rel_start = FakeRuntime::now();
+        rt.block_on(sleep_backoff::<FakeRuntime>(
+            RetryBackoff::Sleep {
+                delay: Duration::from_millis(15),
+                end: None,
+            },
+            Some(&observer),
+        ))
+        .unwrap();
+        assert_eq!(FakeRuntime::now(), t_rel_start + Duration::from_millis(15));
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                RecordedAttemptEvent::Backoff {
+                    delay: Duration::from_millis(15),
+                    state: "started",
+                },
+                RecordedAttemptEvent::Backoff {
+                    delay: Duration::from_millis(15),
+                    state: "completed",
+                },
+            ]
+        );
+        assert_eq!(rt.pending_timers(), 0);
+        events.lock().unwrap().clear();
+
+        // Zero-delay Sleep (e.g. Retry-After already elapsed during cleanup) observes
+        // Started + Completed immediately without arming a timer or reading the clock
+        // (even with a future `end`, proving `if !delay.is_zero()` skips `DeadlineSleep`).
+        let t_zero_start = FakeRuntime::now();
+        let future_end = t_zero_start + Duration::from_secs(10);
+        let reads_before = rt.mono_reads();
         {
             let mut fut = pin!(sleep_backoff::<FakeRuntime>(
-                RetryBackoff::Sleep(Duration::from_millis(45)),
+                RetryBackoff::Sleep {
+                    delay: Duration::ZERO,
+                    end: Some(future_end),
+                },
+                Some(&observer),
+            ));
+            assert!(matches!(poll_once(fut.as_mut()), Poll::Ready(Ok(()))));
+        }
+        assert_eq!(rt.mono_reads(), reads_before);
+        assert_eq!(FakeRuntime::now(), t_zero_start);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                RecordedAttemptEvent::Backoff {
+                    delay: Duration::ZERO,
+                    state: "started",
+                },
+                RecordedAttemptEvent::Backoff {
+                    delay: Duration::ZERO,
+                    state: "completed",
+                },
+            ]
+        );
+        assert_eq!(rt.pending_timers(), 0);
+        events.lock().unwrap().clear();
+
+        // Dropped mid-sleep -> Started + Cancelled, timer cleaned up.
+        let t_drop_start = FakeRuntime::now();
+        {
+            let mut fut = pin!(sleep_backoff::<FakeRuntime>(
+                RetryBackoff::Sleep {
+                    delay: Duration::from_millis(45),
+                    end: Some(t_drop_start + Duration::from_millis(45)),
+                },
                 Some(&observer),
             ));
             assert!(matches!(poll_once(fut.as_mut()), Poll::Pending));
@@ -511,6 +583,82 @@ fn sleep_backoff_observes_completion_cancellation_and_deadline_exceeded() {
             ]
         );
         assert_eq!(rt.pending_timers(), 0);
+        events.lock().unwrap().clear();
+
+        // DeadlineExceeded with zero remaining and zero delay fails immediately without
+        // arming a timer or reading the clock (even with a future `end`).
+        let t_zero_deadline = FakeRuntime::now();
+        let future_zero_end = t_zero_deadline + Duration::from_secs(10);
+        let reads_before = rt.mono_reads();
+        {
+            let mut fut = pin!(sleep_backoff::<FakeRuntime>(
+                RetryBackoff::DeadlineExceeded {
+                    delay: Duration::ZERO,
+                    remaining: Duration::ZERO,
+                    end: Some(future_zero_end),
+                },
+                Some(&observer),
+            ));
+            assert!(matches!(
+                poll_once(fut.as_mut()),
+                Poll::Ready(Err(AioductError::Timeout))
+            ));
+        }
+        assert_eq!(rt.mono_reads(), reads_before);
+        assert_eq!(FakeRuntime::now(), t_zero_deadline);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                RecordedAttemptEvent::Backoff {
+                    delay: Duration::ZERO,
+                    state: "started",
+                },
+                RecordedAttemptEvent::Backoff {
+                    delay: Duration::ZERO,
+                    state: "cancelled",
+                },
+            ]
+        );
+        assert_eq!(rt.pending_timers(), 0);
+        events.lock().unwrap().clear();
+
+        // DeadlineExceeded with non-zero delay and zero remaining (cleanup outlasted deadline
+        // while Retry-After is still in the future) reports `delay`, cancels immediately, and
+        // arms zero timers without reading the clock (even with a future `end`).
+        let t_nonzero_zero_rem = FakeRuntime::now();
+        let future_nonzero_end = t_nonzero_zero_rem + Duration::from_secs(10);
+        let reads_before = rt.mono_reads();
+        {
+            let mut fut = pin!(sleep_backoff::<FakeRuntime>(
+                RetryBackoff::DeadlineExceeded {
+                    delay: Duration::from_secs(5),
+                    remaining: Duration::ZERO,
+                    end: Some(future_nonzero_end),
+                },
+                Some(&observer),
+            ));
+            assert!(matches!(
+                poll_once(fut.as_mut()),
+                Poll::Ready(Err(AioductError::Timeout))
+            ));
+        }
+        assert_eq!(rt.mono_reads(), reads_before);
+        assert_eq!(FakeRuntime::now(), t_nonzero_zero_rem);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                RecordedAttemptEvent::Backoff {
+                    delay: Duration::from_secs(5),
+                    state: "started",
+                },
+                RecordedAttemptEvent::Backoff {
+                    delay: Duration::from_secs(5),
+                    state: "cancelled",
+                },
+            ]
+        );
+        assert_eq!(rt.pending_timers(), 0);
+        events.lock().unwrap().clear();
 
         // Non-ATTEMPT interest still sleeps for the requested virtual duration without events.
         let (acq_handle, acq_events) =
@@ -518,7 +666,10 @@ fn sleep_backoff_observes_completion_cancellation_and_deadline_exceeded() {
         let acq_observer = acq_handle.attempt_observer().unwrap();
         let t_non_attempt = FakeRuntime::now();
         rt.block_on(sleep_backoff::<FakeRuntime>(
-            RetryBackoff::Sleep(Duration::from_millis(2)),
+            RetryBackoff::Sleep {
+                delay: Duration::from_millis(2),
+                end: Some(t_non_attempt + Duration::from_millis(2)),
+            },
             Some(&acq_observer),
         ))
         .unwrap();
@@ -529,7 +680,10 @@ fn sleep_backoff_observes_completion_cancellation_and_deadline_exceeded() {
         // No observer still sleeps for the requested virtual duration.
         let t_unobserved = FakeRuntime::now();
         rt.block_on(sleep_backoff::<FakeRuntime>(
-            RetryBackoff::Sleep(Duration::from_millis(1)),
+            RetryBackoff::Sleep {
+                delay: Duration::from_millis(1),
+                end: Some(t_unobserved + Duration::from_millis(1)),
+            },
             None,
         ))
         .unwrap();
@@ -1794,4 +1948,562 @@ fn send_inner_drop_mid_backoff_and_mid_dispatch_preserve_cancellation_order_in_b
     FakeLocalRuntime::enter(|rt| {
         run::<FakeLocalRuntime, LocalMode>(rt, backoff_url, dispatch_url, forced, retry)
     });
+}
+
+#[test]
+fn send_inner_anchors_retry_after_at_received_at_and_keeps_backoff_after_cleanup_in_both_modes() {
+    struct SequenceStream {
+        responses: Arc<Mutex<VecDeque<&'static [u8]>>>,
+        request_times: Arc<Mutex<Vec<Instant>>>,
+        clock: FakeClock,
+        keep_alive: bool,
+        sent_response: bool,
+        current: Bytes,
+        write_buf: Vec<u8>,
+        read_waker: Option<Waker>,
+    }
+
+    impl Read for SequenceStream {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            mut buf: ReadBufCursor<'_>,
+        ) -> Poll<io::Result<()>> {
+            if self.current.is_empty() {
+                if !self.keep_alive && self.sent_response {
+                    return Poll::Ready(Ok(()));
+                }
+                self.read_waker = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            let n = self.current.len().min(buf.remaining());
+            let chunk = self.current.split_to(n);
+            buf.put_slice(&chunk);
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Write for SequenceStream {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.write_buf.extend_from_slice(buf);
+            if let Some(pos) = self.write_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                self.write_buf.drain(..pos + 4);
+                self.request_times.lock().unwrap().push(self.clock.now());
+                let next = self
+                    .responses
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .expect("scripted response");
+                self.current = Bytes::from_static(next);
+                self.sent_response = true;
+                if let Some(waker) = self.read_waker.take() {
+                    waker.wake();
+                }
+            }
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl SocketConfig for SequenceStream {
+        fn set_keepalive(
+            &self,
+            _time: Duration,
+            _interval: Option<Duration>,
+            _retries: Option<u32>,
+        ) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[derive(Clone)]
+    struct ScriptedSequenceConnector {
+        responses: Arc<Mutex<VecDeque<&'static [u8]>>>,
+        dial_times: Arc<Mutex<Vec<Instant>>>,
+        request_times: Arc<Mutex<Vec<Instant>>>,
+        clock: FakeClock,
+        keep_alive: bool,
+    }
+
+    impl ScriptedSequenceConnector {
+        async fn connect_impl(
+            &self,
+            _addr: SocketAddr,
+            lifetime: TransportLifetime,
+        ) -> io::Result<TcpTransport<SequenceStream>> {
+            self.dial_times.lock().unwrap().push(self.clock.now());
+            TcpTransport::connected(
+                Ok(SequenceStream {
+                    responses: Arc::clone(&self.responses),
+                    request_times: Arc::clone(&self.request_times),
+                    clock: self.clock.clone(),
+                    keep_alive: self.keep_alive,
+                    sent_response: false,
+                    current: Bytes::new(),
+                    write_buf: Vec::new(),
+                    read_waker: None,
+                }),
+                lifetime,
+            )
+        }
+    }
+
+    impl ConnectorSend for ScriptedSequenceConnector {
+        type Stream = TcpTransport<SequenceStream>;
+
+        async fn connect(
+            &self,
+            addr: SocketAddr,
+            lifetime: TransportLifetime,
+        ) -> io::Result<Self::Stream> {
+            self.connect_impl(addr, lifetime).await
+        }
+    }
+
+    impl ConnectorLocal for ScriptedSequenceConnector {
+        type Stream = TcpTransport<SequenceStream>;
+
+        async fn connect(
+            &self,
+            addr: SocketAddr,
+            lifetime: TransportLifetime,
+        ) -> io::Result<Self::Stream> {
+            self.connect_impl(addr, lifetime).await
+        }
+    }
+
+    struct AdvancingObserver {
+        clock: FakeClock,
+        cleanup_advance: Duration,
+        cleanup_wall_jump: Duration,
+        backoff_start_advance: Duration,
+        events: Arc<Mutex<Vec<RecordedAttemptEvent>>>,
+    }
+
+    struct AdvancingObservation {
+        clock: FakeClock,
+        cleanup_advance: Duration,
+        cleanup_wall_jump: Duration,
+        backoff_start_advance: Duration,
+        inner: AttemptObservation,
+    }
+
+    impl Observer for AdvancingObserver {
+        type Context = ();
+        type Observation = AdvancingObservation;
+        type ConnectionObservation = NoopConnectionObservation;
+
+        fn begin_connection(&self) -> (Interest, Self::ConnectionObservation) {
+            (Interest::EMPTY, NoopConnectionObservation)
+        }
+
+        fn begin(&self, _: RequestInfo<'_>, _: Option<()>) -> (Interest, Self::Observation) {
+            (
+                Interest::ATTEMPT | Interest::RESPONSE_HEADERS | Interest::REQUEST_FINISH,
+                AdvancingObservation {
+                    clock: self.clock.clone(),
+                    cleanup_advance: self.cleanup_advance,
+                    cleanup_wall_jump: self.cleanup_wall_jump,
+                    backoff_start_advance: self.backoff_start_advance,
+                    inner: AttemptObservation(Arc::clone(&self.events)),
+                },
+            )
+        }
+    }
+
+    impl RequestObservation for AdvancingObservation {
+        fn on_response_headers(&self, event: &ResponseHeaders) {
+            self.inner.on_response_headers(event);
+        }
+
+        fn on_request_finish(&self, event: &RequestFinish<'_>) {
+            self.inner.on_request_finish(event);
+        }
+
+        fn on_attempt(&self, event: &AttemptEvent<'_>) {
+            self.inner.on_attempt(event);
+            match event {
+                AttemptEvent::Cleanup { .. } => {
+                    if !self.cleanup_advance.is_zero() {
+                        self.clock.advance(self.cleanup_advance);
+                    }
+                    if !self.cleanup_wall_jump.is_zero() {
+                        self.clock.advance_system_time(self.cleanup_wall_jump);
+                    }
+                }
+                AttemptEvent::Backoff {
+                    state: BackoffState::Started,
+                    ..
+                } if !self.backoff_start_advance.is_zero() => {
+                    self.clock.advance(self.backoff_start_advance);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn run_case<R, M>(
+        rt: &FakeHandle,
+        responses: [&'static [u8]; 2],
+        retry: RetryConfig,
+        cleanup_advance: Duration,
+        cleanup_wall_jump: Duration,
+        backoff_start_advance: Duration,
+        reuse_connections: bool,
+    ) -> (Vec<Instant>, Vec<Instant>, Vec<RecordedAttemptEvent>)
+    where
+        R: RuntimeCompletion,
+        M: RequestMode<R, ScriptedSequenceConnector, AdvancingObserver>
+            + EngineMode<R, ScriptedSequenceConnector, AdvancingObserver>,
+    {
+        let dial_times = Arc::new(Mutex::new(Vec::new()));
+        let request_times = Arc::new(Mutex::new(Vec::new()));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let connector = ScriptedSequenceConnector {
+            responses: Arc::new(Mutex::new(responses.into_iter().collect())),
+            dial_times: Arc::clone(&dial_times),
+            request_times: Arc::clone(&request_times),
+            clock: rt.clock(),
+            keep_alive: reuse_connections,
+        };
+        let observer = AdvancingObserver {
+            clock: rt.clock(),
+            cleanup_advance,
+            cleanup_wall_jump,
+            backoff_start_advance,
+            events: Arc::clone(&events),
+        };
+        let mut builder = HttpEngineBuilder::<R, _, _, M>::new(connector).observer(observer);
+        if !reuse_connections {
+            builder = builder.no_connection_reuse();
+        }
+        let engine = builder.build().unwrap();
+        let forced: SocketAddr = "192.0.2.95:80".parse().unwrap();
+
+        let resp = rt
+            .block_on(
+                engine
+                    .get("http://example.test/retry-after-anchor")
+                    .unwrap()
+                    .force_addr(forced)
+                    .retry(retry)
+                    .send_inner(None),
+            )
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            rt.block_on(resp.bytes()).unwrap(),
+            Bytes::from_static(b"ok")
+        );
+        drop(engine);
+        rt.run_until_stalled();
+        assert_eq!(rt.pending_timers(), 0);
+        assert_eq!(rt.pending_tasks(), 0);
+
+        let dials = dial_times.lock().unwrap().clone();
+        let reqs = request_times.lock().unwrap().clone();
+        let recorded = events.lock().unwrap().clone();
+        (dials, reqs, recorded)
+    }
+
+    fn expected_retry_sequence(backoff_delay: Duration) -> Vec<RecordedAttemptEvent> {
+        vec![
+            RecordedAttemptEvent::ResponseDisposition(1, StatusCode::SERVICE_UNAVAILABLE, "retry"),
+            RecordedAttemptEvent::RetryScheduledStatus(1, 2, StatusCode::SERVICE_UNAVAILABLE),
+            RecordedAttemptEvent::CleanupStarted(1),
+            RecordedAttemptEvent::Cleanup(1, "stopped", None),
+            RecordedAttemptEvent::Backoff {
+                delay: backoff_delay,
+                state: "started",
+            },
+            RecordedAttemptEvent::Backoff {
+                delay: backoff_delay,
+                state: "completed",
+            },
+            RecordedAttemptEvent::ResponseHeaders {
+                status: StatusCode::OK,
+                source: ResponseSource::Transport,
+            },
+            RecordedAttemptEvent::RequestFinish {
+                reason: "ended",
+                has_response: true,
+                attempt_count: 2,
+                original_data_bytes: None,
+            },
+        ]
+    }
+
+    fn run_all<R, M>(rt: &FakeHandle)
+    where
+        R: RuntimeCompletion,
+        M: RequestMode<R, ScriptedSequenceConnector, AdvancingObserver>
+            + EngineMode<R, ScriptedSequenceConnector, AdvancingObserver>,
+    {
+        let retry_503_ra_5 = b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 5\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let retry_503_ra_2 = b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let retry_503_ra_date = b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: Fri, 11 Dec 2026 00:00:10 GMT\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let retry_503_plain =
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let retry_503_keepalive = b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 5\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n";
+        let ok_200 = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+        let ok_200_keepalive =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok";
+
+        // 1. Retry-After: 5 with 2s cleanup + 1s Backoff(Started) callback:
+        //    - Observer sees exact sequence with remaining wait = 3s after cleanup.
+        //    - Attempt 2 dials at exact received_at + 5s (not 7s or 8s).
+        let (dials, reqs, events) = run_case::<R, M>(
+            rt,
+            [retry_503_ra_5, ok_200],
+            RetryConfig::default()
+                .max_retries(1)
+                .initial_backoff(Duration::from_secs(60)),
+            Duration::from_secs(2),
+            Duration::ZERO,
+            Duration::from_secs(1),
+            false,
+        );
+        assert_eq!(dials.len(), 2);
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(dials[1].duration_since(dials[0]), Duration::from_secs(5));
+        assert_eq!(events, expected_retry_sequence(Duration::from_secs(3)));
+
+        // 2. Retry-After: 2 with 3s cleanup (already elapsed):
+        //    - Observer sees remaining wait = 0s, completes immediately without sleeping.
+        //    - Attempt 2 dials at received_at + 3s (exact end of cleanup).
+        let (dials, reqs, events) = run_case::<R, M>(
+            rt,
+            [retry_503_ra_2, ok_200],
+            RetryConfig::default()
+                .max_retries(1)
+                .initial_backoff(Duration::from_secs(60)),
+            Duration::from_secs(3),
+            Duration::ZERO,
+            Duration::ZERO,
+            false,
+        );
+        assert_eq!(dials.len(), 2);
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(dials[1].duration_since(dials[0]), Duration::from_secs(3));
+        assert_eq!(events, expected_retry_sequence(Duration::ZERO));
+
+        // 3. HTTP-date Retry-After with 3s cleanup + NTP wall jump during cleanup + 1s Backoff(Started):
+        //    - Wall anchor 2026-12-11T00:00:00Z -> target 00:00:10Z (10s).
+        //    - Cleanup takes 3s + wall jumps +500s -> observer sees remaining wait = 7s,
+        //      and attempt 2 dials at exact received_at + 10s (immune to wall jump during cleanup).
+        rt.set_system_time(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_796_947_200));
+        let (dials, reqs, events) = run_case::<R, M>(
+            rt,
+            [retry_503_ra_date, ok_200],
+            RetryConfig::default()
+                .max_retries(1)
+                .initial_backoff(Duration::from_secs(60)),
+            Duration::from_secs(3),
+            Duration::from_secs(500),
+            Duration::from_secs(1),
+            false,
+        );
+        assert_eq!(dials.len(), 2);
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(dials[1].duration_since(dials[0]), Duration::from_secs(10));
+        assert_eq!(events, expected_retry_sequence(Duration::from_secs(7)));
+
+        // 4. Configured exponential backoff (no Retry-After) with 2s cleanup:
+        //    - Configured backoff starts AFTER cleanup: observer sees full 5s,
+        //      and attempt 2 dials at received_at + 2s + 5s = 7s.
+        let (dials, reqs, events) = run_case::<R, M>(
+            rt,
+            [retry_503_plain, ok_200],
+            RetryConfig::default()
+                .max_retries(1)
+                .initial_backoff(Duration::from_secs(5)),
+            Duration::from_secs(2),
+            Duration::ZERO,
+            Duration::ZERO,
+            false,
+        );
+        assert_eq!(dials.len(), 2);
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(dials[1].duration_since(dials[0]), Duration::from_secs(7));
+        assert_eq!(events, expected_retry_sequence(Duration::from_secs(5)));
+
+        // 5. Default HTTP/1.1 keep-alive empty-body 503 with Retry-After: 5 reuses the
+        //    same H1 connection across retry (`dials.len() == 1`, `reqs.len() == 2`):
+        //    - Observer sees remaining wait = 3s after 2s cleanup, and attempt 2 writes
+        //      on the reused connection at exact received_at + 5s.
+        let (dials, reqs, events) = run_case::<R, M>(
+            rt,
+            [retry_503_keepalive, ok_200_keepalive],
+            RetryConfig::default()
+                .max_retries(1)
+                .initial_backoff(Duration::from_secs(60)),
+            Duration::from_secs(2),
+            Duration::ZERO,
+            Duration::ZERO,
+            true,
+        );
+        assert_eq!(
+            dials.len(),
+            1,
+            "keep-alive retry must reuse the H1 connection"
+        );
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[1].duration_since(reqs[0]), Duration::from_secs(5));
+        assert_eq!(events, expected_retry_sequence(Duration::from_secs(3)));
+
+        // 6. Coalesced 421 recovery through RetryMachine + sleep_backoff:
+        //    6a) retry_at (T0 + 8s) < deadline (T0 + 10s) after 3s cleanup succeeds at T0 + 8s
+        //        and emits Backoff(3s, Started -> Completed).
+        //    6b) retry_at (T0 + 10s) == deadline (T0 + 10s) after 3s cleanup times out at T0 + 10s
+        //        and emits Backoff(5s, Started -> Cancelled).
+        {
+            let alias = Arc::new(RejectedAlias::for_test("alt.example"));
+            let record_snapshot = |machine: &RetryMachine<M>| {
+                let uri: Uri = "https://example.test/421".parse().unwrap();
+                let req = http::Request::builder()
+                    .method(Method::POST)
+                    .uri("/421")
+                    .version(http::Version::HTTP_11)
+                    .body(http_body_util::Full::new(Bytes::new()))
+                    .unwrap();
+                let snapshot = FinalizedRequestSnapshot::capture(
+                    &req,
+                    &uri,
+                    None,
+                    None,
+                    BodyReplayability::Empty,
+                    FinalizedCacheState::new(None, None, HeaderMap::new()),
+                    None,
+                )
+                .unwrap();
+                machine
+                    .finalized_request()
+                    .lock()
+                    .unwrap()
+                    .record_finalized(Method::POST, BodyReplayability::Empty, Some(snapshot));
+            };
+
+            // 6a: succeeds before deadline.
+            let (handle_ok, ok_events) = test_observation_handle();
+            let obs_ok = handle_ok.attempt_observer().unwrap();
+            let mut machine_ok = RetryMachine::<M>::with_clocks(
+                R::now,
+                R::system_time,
+                &Method::POST,
+                None,
+                RetryConfig::default().max_retries(2),
+                None,
+                Some(Duration::from_secs(10)),
+                0,
+            );
+            record_snapshot(&machine_ok);
+            let t0 = R::now();
+            let attempt0 = machine_ok.begin_attempt().unwrap();
+            rt.advance(Duration::from_secs(2));
+            let t_recv = R::now();
+            assert!(matches!(
+                machine_ok.on_attempt_result(
+                    attempt0.active,
+                    Ok(pending_response(
+                        StatusCode::MISDIRECTED_REQUEST,
+                        Some("6"),
+                        Some(Arc::clone(&alias)),
+                    )
+                    .with_received_at(t_recv)),
+                    None,
+                ),
+                RetryStepOutcome::RetryResponse {
+                    coalesced_421: true,
+                    ..
+                }
+            ));
+            rt.advance(Duration::from_secs(3)); // cleanup -> T0 + 5s
+            rt.block_on(sleep_backoff::<R>(machine_ok.next_backoff(), Some(&obs_ok)))
+                .unwrap();
+            assert_eq!(R::now(), t0 + Duration::from_secs(8));
+            let attempt1 = machine_ok.begin_attempt().unwrap();
+            assert_eq!(attempt1.attempt_timeout, Some(Duration::from_secs(2)));
+            assert_eq!(
+                *ok_events.lock().unwrap(),
+                vec![
+                    RecordedAttemptEvent::Backoff {
+                        delay: Duration::from_secs(3),
+                        state: "started",
+                    },
+                    RecordedAttemptEvent::Backoff {
+                        delay: Duration::from_secs(3),
+                        state: "completed",
+                    },
+                ]
+            );
+
+            // 6b: exact equality retry_at == deadline times out at deadline.
+            let (handle_to, to_events) = test_observation_handle();
+            let obs_to = handle_to.attempt_observer().unwrap();
+            let mut machine_to = RetryMachine::<M>::with_clocks(
+                R::now,
+                R::system_time,
+                &Method::POST,
+                None,
+                RetryConfig::default().max_retries(2),
+                None,
+                Some(Duration::from_secs(10)),
+                0,
+            );
+            record_snapshot(&machine_to);
+            let t0 = R::now();
+            let attempt0 = machine_to.begin_attempt().unwrap();
+            rt.advance(Duration::from_secs(2));
+            let t_recv = R::now();
+            assert!(matches!(
+                machine_to.on_attempt_result(
+                    attempt0.active,
+                    Ok(
+                        pending_response(StatusCode::MISDIRECTED_REQUEST, Some("8"), Some(alias),)
+                            .with_received_at(t_recv)
+                    ),
+                    None,
+                ),
+                RetryStepOutcome::RetryResponse {
+                    coalesced_421: true,
+                    ..
+                }
+            ));
+            rt.advance(Duration::from_secs(3)); // cleanup -> T0 + 5s
+            let err = rt
+                .block_on(sleep_backoff::<R>(machine_to.next_backoff(), Some(&obs_to)))
+                .unwrap_err();
+            assert!(matches!(err, AioductError::Timeout));
+            assert_eq!(R::now(), t0 + Duration::from_secs(10));
+            assert_eq!(
+                *to_events.lock().unwrap(),
+                vec![
+                    RecordedAttemptEvent::Backoff {
+                        delay: Duration::from_secs(5),
+                        state: "started",
+                    },
+                    RecordedAttemptEvent::Backoff {
+                        delay: Duration::from_secs(5),
+                        state: "cancelled",
+                    },
+                ]
+            );
+            assert_eq!(rt.pending_timers(), 0);
+        }
+    }
+
+    FakeRuntime::enter(run_all::<FakeRuntime, SendMode>);
+    FakeLocalRuntime::enter(run_all::<FakeLocalRuntime, LocalMode>);
 }

@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http::header::{
-    AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH, COOKIE, HeaderMap, TRANSFER_ENCODING,
+    AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH, COOKIE, HeaderMap, RETRY_AFTER,
+    TRANSFER_ENCODING,
 };
 use http::uri::Scheme;
 use http::{Method, Request, StatusCode, Uri, Version};
@@ -28,7 +29,7 @@ use super::replay::{
 use super::request_flow::{CacheLookupOutcome, PostExecuteAction, RedirectReplayBody};
 use super::{
     AttemptTimeouts, BodyReplayability, DispatchDeadline, FinalizedRequestState, HttpEngineCore,
-    PendingResponse, ResponseProcessing,
+    PendingResponse, ResponseProcessing, RetryAfterReceivedAt,
 };
 use crate::body::{RequestBody, StreamingBody};
 use crate::cache::{CachedResponse, HttpCache, allows_stale_on_error};
@@ -638,7 +639,10 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
         let http_resp = cached.into_http_response::<M>();
         let mut response = Response::from_boxed(http_resp, self.current_uri.clone());
         response.set_fragment(self.original_fragment.clone());
-        PendingResponse::ready(response, ResponseSource::CacheStaleIfError)
+        let received_at = self.capture_retry_after_received_at(&mut response, false);
+        let mut pending = PendingResponse::ready(response, ResponseSource::CacheStaleIfError);
+        pending.received_at = received_at;
+        pending
     }
 
     fn prepare_hop(&mut self) -> ExecuteAction<M> {
@@ -1221,11 +1225,38 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
         })
     }
 
+    #[inline]
+    fn capture_retry_after_received_at<RB>(
+        &self,
+        resp: &mut Response<RB>,
+        has_cached_retry_after: bool,
+    ) -> Option<Instant> {
+        let pre_captured = resp
+            .extensions_mut()
+            .remove::<RetryAfterReceivedAt>()
+            .map(|stamp| stamp.0);
+        if self.finalized_request.is_some()
+            && (resp.headers().contains_key(RETRY_AFTER)
+                || (resp.status() == StatusCode::NOT_MODIFIED && has_cached_retry_after))
+        {
+            Some(pre_captured.unwrap_or_else(|| self.timeouts.now()))
+        } else {
+            None
+        }
+    }
+
     fn handle_post_execute(
         &mut self,
-        resp: Response<ResponseBody<M>>,
+        mut resp: Response<ResponseBody<M>>,
         mut hop: HopState,
     ) -> ExecuteAction<M> {
+        let has_cached_retry_after = resp.status() == StatusCode::NOT_MODIFIED
+            && hop
+                .cache
+                .as_ref()
+                .and_then(|cache_hop| cache_hop.entry.as_ref())
+                .is_some_and(|cached| cached.headers.contains_key(RETRY_AFTER));
+        let received_at = self.capture_retry_after_received_at(&mut resp, has_cached_retry_after);
         let cache_enabled = self.cache_enabled();
         if cache_enabled && let Some(value) = self.current_headers.get(AUTHORIZATION).cloned() {
             let request_time = self.cache_now();
@@ -1292,11 +1323,12 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
                     let http_resp = cached.into_http_response::<M>();
                     let mut final_resp = Response::from_boxed(http_resp, self.current_uri.clone());
                     final_resp.set_fragment(self.original_fragment.take());
+                    let mut pending =
+                        PendingResponse::ready(final_resp, ResponseSource::CacheRevalidated);
+                    pending.received_at =
+                        received_at.filter(|_| pending.headers().contains_key(RETRY_AFTER));
                     return ExecuteAction::Finish {
-                        result: Ok(PendingResponse::ready(
-                            final_resp,
-                            ResponseSource::CacheRevalidated,
-                        )),
+                        result: Ok(pending),
                         observation: Some(FinishObservation::CacheRevalidated {
                             superseded: Box::new(resp),
                         }),
@@ -1329,11 +1361,14 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
                             bypass_cache: self.bypass_cache,
                         })
                     });
+                let transport_received_at =
+                    received_at.filter(|_| final_resp.headers().contains_key(RETRY_AFTER));
                 Self::finish(Ok(PendingResponse {
                     response: final_resp,
                     source: ResponseSource::Transport,
                     processing_timeout: None,
                     processing_deadline: None,
+                    received_at: transport_received_at,
                     awaiting_handoff,
                     processing,
                 }))

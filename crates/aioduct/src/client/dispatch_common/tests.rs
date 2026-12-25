@@ -854,6 +854,136 @@ fn finish_response_handles_keepalive_close_no_reuse_deferred_upload_and_upgrade_
             );
         }
 
+        // 3a-ii. Keep-alive empty response while `exchange.complete()` parks on `pending.await`:
+        // stamps `RetryAfterReceivedAt` before `pending.await` strictly when capture is enabled
+        // and the response carries `Retry-After` or is `304 Not Modified` (which can inherit
+        // `Retry-After` from a cached entry), and performs zero extra monotonic reads otherwise.
+        // Uses an open streaming request body only to deterministically hold Hyper's H1
+        // `SendRequest::is_ready()` false while calling the `request_body_empty = true` branch.
+        {
+            const RETRY_AFTER_503: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nRetry-After: 5\r\nConnection: keep-alive\r\n\r\n";
+            const NOT_MODIFIED_304: &[u8] =
+                b"HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nConnection: keep-alive\r\n\r\n";
+            const OK_200: &[u8] =
+                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n";
+
+            for (label, response_bytes, expected_status, capture, expect_stamp) in [
+                (
+                    "capture-disabled-503",
+                    RETRY_AFTER_503,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    false,
+                    false,
+                ),
+                (
+                    "capture-disabled-304",
+                    NOT_MODIFIED_304,
+                    StatusCode::NOT_MODIFIED,
+                    false,
+                    false,
+                ),
+                (
+                    "capture-enabled-200-no-retry-after",
+                    OK_200,
+                    StatusCode::OK,
+                    true,
+                    false,
+                ),
+                (
+                    "capture-enabled-503-retry-after",
+                    RETRY_AFTER_503,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    true,
+                    true,
+                ),
+                (
+                    "capture-enabled-304-no-retry-after",
+                    NOT_MODIFIED_304,
+                    StatusCode::NOT_MODIFIED,
+                    true,
+                    true,
+                ),
+            ] {
+                let engine = build_engine(HttpEngineBuilder::<R, _, _, M>::new(
+                    ScriptedConnector::new([]),
+                ));
+                let stream = ScriptedHttpStream::new([
+                    ReadStep::WaitForWritten(b"\r\n\r\n"),
+                    ReadStep::Bytes(Bytes::from_static(response_bytes)),
+                    ReadStep::Pending,
+                ]);
+                let mut conn = rt
+                    .block_on(engine.connect_h1_with_observation(
+                        wrap_stream(stream),
+                        None,
+                        TaskGroup::default(),
+                    ))
+                    .unwrap();
+                let (req, body_tx) =
+                    make_post_stream_request::<M>("/item", "example.test", &box_stream_body);
+                let resp = rt
+                    .block_on(engine.send_on_connection_with_first_byte_timeout(
+                        &mut conn,
+                        req,
+                        uri.clone(),
+                        None,
+                        None,
+                    ))
+                    .unwrap();
+                assert!(
+                    !conn.is_ready(),
+                    "{label}: open upload must hold H1 connection not yet ready so pending.await parks"
+                );
+                let t_before = R::now();
+                let reads_before = rt.mono_reads();
+                let mut fin_fut = pin!(engine.finish_response_with_receipt(
+                    key.clone(),
+                    conn,
+                    resp,
+                    &Method::POST,
+                    true,
+                    crate::client::RetryAfterReceipt::from_bool(capture),
+                ));
+                assert!(
+                    rt.poll_until_stalled(fin_fut.as_mut()).is_pending(),
+                    "{label}: finish_response_with_receipt must park on pending.await before H1 becomes ready"
+                );
+                // While still parked on `pending.await`, exactly 1 monotonic read must have
+                // happened when stamping `RetryAfterReceivedAt`, and 0 otherwise.
+                assert_eq!(
+                    rt.mono_reads(),
+                    reads_before + u64::from(expect_stamp),
+                    "{label}: receipt capture clock-read count before pending.await"
+                );
+                rt.advance(Duration::from_secs(2));
+                drop(body_tx);
+                let Poll::Ready(finished) = rt.poll_until_stalled(fin_fut.as_mut()) else {
+                    panic!(
+                        "{label}: finish_response_with_receipt must resolve once H1 becomes ready"
+                    );
+                };
+                assert_eq!(finished.status(), expected_status);
+                assert!(
+                    engine.core.pool.checkout(&key).is_some(),
+                    "{label}: connection must return to pool once H1 becomes ready"
+                );
+                let stamp = finished
+                    .extensions()
+                    .get::<crate::client::RetryAfterReceivedAt>()
+                    .map(|s| s.0);
+                if expect_stamp {
+                    assert_eq!(stamp, Some(t_before), "{label}");
+                    assert_eq!(
+                        R::now().duration_since(t_before),
+                        Duration::from_secs(2),
+                        "{label}: stamp must precede the 2s pending.await delay"
+                    );
+                } else {
+                    assert_eq!(stamp, None, "{label}");
+                }
+            }
+        }
+
         // 3b. Connection: close (non-empty body) -> hits ready_to_finish() == true -> deferred = None
         // and must NOT check back in (RFC 9112 §9.6).
         {
@@ -1571,6 +1701,7 @@ fn dispatch_pooled_connection_handles_response_continue_rebuild_retry_and_recove
                         attempt_observer: Some(&attempt_observer),
                         budget: &mut budget,
                         retry_peers: None,
+                        capture_retry_after_receipt: false,
                     },
                 ))
                 .unwrap();
@@ -1636,6 +1767,7 @@ fn dispatch_pooled_connection_handles_response_continue_rebuild_retry_and_recove
                         attempt_observer: Some(&attempt_observer),
                         budget: &mut budget,
                         retry_peers: None,
+                        capture_retry_after_receipt: false,
                     },
                 ))
                 .unwrap();
@@ -1712,6 +1844,7 @@ fn dispatch_pooled_connection_handles_response_continue_rebuild_retry_and_recove
                             attempt_observer: Some(&attempt_observer),
                             budget: &mut budget,
                             retry_peers: None,
+                            capture_retry_after_receipt: false,
                         },
                     ),
                 )
@@ -1774,6 +1907,7 @@ fn dispatch_pooled_connection_handles_response_continue_rebuild_retry_and_recove
                         attempt_observer: None,
                         budget: &mut budget,
                         retry_peers: None,
+                        capture_retry_after_receipt: false,
                     },
                 ))
                 .unwrap();
@@ -1840,6 +1974,7 @@ fn dispatch_pooled_connection_handles_response_continue_rebuild_retry_and_recove
                             attempt_observer: Some(&attempt_observer),
                             budget: &mut budget,
                             retry_peers: None,
+                            capture_retry_after_receipt: false,
                         },
                     ),
                 )
@@ -1909,6 +2044,7 @@ fn dispatch_pooled_connection_handles_response_continue_rebuild_retry_and_recove
                         attempt_observer: None,
                         budget: &mut budget,
                         retry_peers: None,
+                        capture_retry_after_receipt: false,
                     },
                 ))
                 .err()
@@ -1966,6 +2102,7 @@ fn dispatch_pooled_connection_handles_response_continue_rebuild_retry_and_recove
                             attempt_observer: None,
                             budget: &mut budget,
                             retry_peers: None,
+                            capture_retry_after_receipt: false,
                         },
                     ),
                 )
@@ -2039,6 +2176,7 @@ fn dispatch_pooled_connection_send_mode_tracks_coalesced_421_and_auto_h1_owner()
                         attempt_observer: Some(&attempt_observer),
                         budget: &mut budget,
                         retry_peers: None,
+                        capture_retry_after_receipt: false,
                     },
                 ))
                 .unwrap();
@@ -2110,6 +2248,7 @@ fn dispatch_pooled_connection_send_mode_tracks_coalesced_421_and_auto_h1_owner()
                         attempt_observer: None,
                         budget: &mut budget,
                         retry_peers: None,
+                        capture_retry_after_receipt: false,
                     },
                 ))
                 .unwrap();
@@ -2165,6 +2304,7 @@ fn dispatch_pooled_connection_send_mode_tracks_coalesced_421_and_auto_h1_owner()
                         attempt_observer: None,
                         budget: &mut budget,
                         retry_peers: None,
+                        capture_retry_after_receipt: false,
                     },
                 ))
                 .unwrap();
@@ -2664,6 +2804,7 @@ fn publish_and_send_fresh_connection_shares_h2_multiplex_and_finishes_h1_in_both
                         attempt_observer: Some(&attempt_observer),
                         budget: &mut budget,
                         retry_peers: None,
+                        capture_retry_after_receipt: false,
                     },
                 ))
                 .unwrap();
@@ -2729,6 +2870,7 @@ fn publish_and_send_fresh_connection_shares_h2_multiplex_and_finishes_h1_in_both
                         attempt_observer: Some(&attempt_observer),
                         budget: &mut budget,
                         retry_peers: None,
+                        capture_retry_after_receipt: false,
                     },
                 ))
                 .unwrap();
@@ -2792,6 +2934,7 @@ fn publish_and_send_fresh_connection_shares_h2_multiplex_and_finishes_h1_in_both
                         attempt_observer: None,
                         budget: &mut budget,
                         retry_peers: None,
+                        capture_retry_after_receipt: false,
                     },
                 ))
                 .unwrap();
@@ -2845,6 +2988,7 @@ fn publish_and_send_fresh_connection_shares_h2_multiplex_and_finishes_h1_in_both
                         attempt_observer: None,
                         budget: &mut budget,
                         retry_peers: None,
+                        capture_retry_after_receipt: false,
                     },
                 ))
                 .unwrap();
@@ -2901,6 +3045,7 @@ fn publish_and_send_fresh_connection_shares_h2_multiplex_and_finishes_h1_in_both
                         attempt_observer: None,
                         budget: &mut budget,
                         retry_peers: None,
+                        capture_retry_after_receipt: false,
                     },
                 ))
                 .err()
@@ -2946,6 +3091,7 @@ fn publish_and_send_fresh_connection_shares_h2_multiplex_and_finishes_h1_in_both
                         attempt_observer: None,
                         budget: &mut budget,
                         retry_peers: None,
+                        capture_retry_after_receipt: false,
                     },
                 ))
                 .err()
@@ -3165,6 +3311,7 @@ fn dispatch_common_cancellation_and_local_handoff_error_cleanup_in_both_modes() 
                         attempt_observer: None,
                         budget: &mut budget,
                         retry_peers: None,
+                        capture_retry_after_receipt: false,
                     },
                 ));
                 assert!(rt.poll_until_stalled(fut.as_mut()).is_pending());
@@ -3623,6 +3770,7 @@ fn adaptive_h2c_reuse_settings_ack_broken_pipe_and_pre_submit_window_keep_deadli
                         attempt_observer: None,
                         budget: &mut budget,
                         retry_peers: None,
+                        capture_retry_after_receipt: false,
                     },
                 ));
                 assert!(
@@ -3751,6 +3899,7 @@ fn adaptive_h2c_reuse_settings_ack_broken_pipe_and_pre_submit_window_keep_deadli
                     attempt_observer: attempt_observer.as_ref(),
                     budget: &mut budget,
                     retry_peers: None,
+                    capture_retry_after_receipt: false,
                 },
             ))
             .expect("synchronous pre-submit rejection on adaptive reuse must Reacquire");
@@ -3851,6 +4000,7 @@ fn adaptive_h2c_reuse_settings_ack_broken_pipe_and_pre_submit_window_keep_deadli
                     attempt_observer: None,
                     budget: &mut budget_rb,
                     retry_peers: Some(&mut retry_peers),
+                    capture_retry_after_receipt: false,
                 },
             ))
             .expect("PreSubmitRejected after budget.sending must Reacquire");
@@ -3920,6 +4070,7 @@ fn adaptive_h2c_reuse_settings_ack_broken_pipe_and_pre_submit_window_keep_deadli
                     attempt_observer: None,
                     budget: &mut budget_sg,
                     retry_peers: None,
+                    capture_retry_after_receipt: false,
                 },
             ));
             assert!(rt.poll_until_stalled(dispatch_sg.as_mut()).is_pending());
@@ -3993,6 +4144,7 @@ fn adaptive_h2c_reuse_settings_ack_broken_pipe_and_pre_submit_window_keep_deadli
                 attempt_observer: None,
                 budget: &mut budget_ka,
                 retry_peers: None,
+                capture_retry_after_receipt: false,
             },
         ));
         assert!(rt.poll_until_stalled(dispatch_ka.as_mut()).is_pending());
@@ -4059,6 +4211,7 @@ fn adaptive_h2c_reuse_settings_ack_broken_pipe_and_pre_submit_window_keep_deadli
                 attempt_observer: None,
                 budget: &mut budget,
                 retry_peers: None,
+                capture_retry_after_receipt: false,
             },
         ));
         assert!(rt.poll_until_stalled(dispatch.as_mut()).is_pending());
@@ -4113,6 +4266,7 @@ fn adaptive_h2c_reuse_settings_ack_broken_pipe_and_pre_submit_window_keep_deadli
                 attempt_observer: None,
                 budget: &mut budget2,
                 retry_peers: None,
+                capture_retry_after_receipt: false,
             },
         ));
         assert!(rt.poll_until_stalled(dispatch2.as_mut()).is_pending());

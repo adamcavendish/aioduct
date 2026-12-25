@@ -165,6 +165,7 @@ pub(crate) struct ExecuteSingleContext<'a> {
     pub(crate) body_replayability: BodyReplayability,
     pub(crate) attempt_observer: Option<&'a AttemptObserver>,
     pub(crate) retry_peers: Option<&'a mut RetryPeers>,
+    pub(crate) capture_retry_after_receipt: bool,
 }
 
 /// Per-iteration dispatch inputs passed from [`HttpEngine::execute_single`] into
@@ -183,6 +184,7 @@ pub(crate) struct DispatchRequestContext<'a> {
     pub(super) attempt_observer: Option<&'a AttemptObserver>,
     pub(super) budget: &'a mut StaleReplayBudget,
     pub(super) retry_peers: Option<&'a mut RetryPeers>,
+    pub(super) capture_retry_after_receipt: bool,
 }
 
 /// Mode-specific dispatch seam for [`HttpEngine::execute`] and
@@ -277,6 +279,7 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
             body_replayability,
             attempt_observer,
             mut retry_peers,
+            capture_retry_after_receipt,
         } = context;
 
         HttpEngineCore::<M::BoxBody>::start_observed_attempt(&mut request, original_uri);
@@ -314,6 +317,7 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
                         attempt_observer,
                         budget: &mut budget,
                         retry_peers: retry_peers.as_deref_mut(),
+                        capture_retry_after_receipt,
                     },
                 ));
                 if first_byte.is_some() {
@@ -371,6 +375,7 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
         M: ExecuteDriverMode<R, C, O>,
     {
         let timeouts = input.timeouts;
+        let capture_retry_after_receipt = input.finalized_request.is_some();
         let mut machine = ExecuteMachine::<_, M>::new(&self.core, input, M::EXECUTE_MODE);
         let mut event = ExecuteEvent::Start;
 
@@ -411,6 +416,7 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
                                 body_replayability,
                                 attempt_observer,
                                 retry_peers,
+                                capture_retry_after_receipt,
                             },
                         )
                         .await;

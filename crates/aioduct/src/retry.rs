@@ -342,6 +342,24 @@ pub(crate) fn is_idempotent(method: &http::Method) -> bool {
     )
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ParsedRetryAfter {
+    /// RFC 9110 §10.2.3 `delay-seconds`, relative to response receipt.
+    DelaySeconds(Duration),
+    /// RFC 9110 §10.2.3 `HTTP-date`, converted to a remaining delay against
+    /// the wall-clock timestamp sampled during parsing.
+    HttpDateDelay(Duration),
+}
+
+impl ParsedRetryAfter {
+    #[cfg(any(test, feature = "__fuzz"))]
+    const fn delay(self) -> Duration {
+        match self {
+            Self::DelaySeconds(delay) | Self::HttpDateDelay(delay) => delay,
+        }
+    }
+}
+
 #[cfg(any(test, feature = "__fuzz"))]
 fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
     parse_retry_after_at(
@@ -350,7 +368,15 @@ fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
     )
 }
 
-pub(crate) fn parse_retry_after_at(headers: &HeaderMap, now: UnixTime) -> Option<Duration> {
+#[cfg(any(test, feature = "__fuzz"))]
+fn parse_retry_after_at(headers: &HeaderMap, now: UnixTime) -> Option<Duration> {
+    parse_retry_after_kind_with(headers, || now).map(ParsedRetryAfter::delay)
+}
+
+pub(crate) fn parse_retry_after_kind_with(
+    headers: &HeaderMap,
+    wall_now: impl FnOnce() -> UnixTime,
+) -> Option<ParsedRetryAfter> {
     let mut values = headers.get_all(http::header::RETRY_AFTER).iter();
     let value = values.next()?;
     // RFC 9110 §5.3 / §10.2.3: Retry-After is a singleton field (not a `#`
@@ -379,12 +405,15 @@ pub(crate) fn parse_retry_after_at(headers: &HeaderMap, now: UnixTime) -> Option
     //#   delay-seconds  = 1*DIGIT
     if trimmed.bytes().all(|b| b.is_ascii_digit()) {
         let secs = trimmed.parse::<u64>().unwrap_or(u64::MAX);
-        return Some(Duration::from_secs(secs));
+        return Some(ParsedRetryAfter::DelaySeconds(Duration::from_secs(secs)));
     }
 
     // RFC 9110 §10.2.3 / §5.6.7: HTTP-date. Past dates yield Duration::ZERO.
+    let now = wall_now();
     let parsed = parse_strict_http_date_at(trimmed, now.seconds())?;
-    Some(UnixTime::from_secs(parsed.unix_secs).saturating_duration_since(now))
+    Some(ParsedRetryAfter::HttpDateDelay(
+        UnixTime::from_secs(parsed.unix_secs).saturating_duration_since(now),
+    ))
 }
 
 /// A token-bucket retry budget that prevents retry storms.
@@ -465,6 +494,12 @@ pub(crate) mod fuzz_harness {
 
     use http::HeaderMap;
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum FuzzRetryAfterKind {
+        DelaySeconds(Duration),
+        HttpDateDelay(Duration),
+    }
+
     pub fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
         super::parse_retry_after(headers)
     }
@@ -475,10 +510,27 @@ pub(crate) mod fuzz_harness {
             crate::core::time::UnixTime::from_system_time_saturating(now),
         )
     }
+
+    pub fn parse_retry_after_kind_with(
+        headers: &HeaderMap,
+        wall_now: impl FnOnce() -> SystemTime,
+    ) -> Option<FuzzRetryAfterKind> {
+        super::parse_retry_after_kind_with(headers, || {
+            crate::core::time::UnixTime::from_system_time_saturating(wall_now())
+        })
+        .map(|parsed| match parsed {
+            super::ParsedRetryAfter::DelaySeconds(delay) => FuzzRetryAfterKind::DelaySeconds(delay),
+            super::ParsedRetryAfter::HttpDateDelay(delay) => {
+                FuzzRetryAfterKind::HttpDateDelay(delay)
+            }
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use super::*;
     use crate::http_date::parse_http_date;
 
@@ -870,6 +922,91 @@ mod tests {
             "Thu, 01 Jan 2099 00:00:00 GMT".parse().unwrap(),
         );
         assert!(parse_retry_after(&headers).is_some_and(|delay| !delay.is_zero()));
+    }
+
+    #[test]
+    fn parse_retry_after_kind_with_samples_wall_clock_only_for_non_digit_values() {
+        let wall_anchor = UnixTime::from_secs(1_796_947_200); // 2026-12-11T00:00:00Z
+        let calls = Cell::new(0_usize);
+        let sample_wall = || {
+            calls.set(calls.get() + 1);
+            wall_anchor
+        };
+
+        // Absent header -> None, zero wall reads.
+        let empty = HeaderMap::new();
+        assert_eq!(parse_retry_after_kind_with(&empty, sample_wall), None);
+        assert_eq!(calls.get(), 0);
+
+        // Empty and OWS-only values -> None, zero wall reads.
+        let mut blank = HeaderMap::new();
+        blank.insert(http::header::RETRY_AFTER, "".parse().unwrap());
+        assert_eq!(parse_retry_after_kind_with(&blank, sample_wall), None);
+        blank.insert(http::header::RETRY_AFTER, " \t ".parse().unwrap());
+        assert_eq!(parse_retry_after_kind_with(&blank, sample_wall), None);
+        assert_eq!(calls.get(), 0);
+
+        // Non-UTF-8 bytes -> None, zero wall reads.
+        let mut non_utf8 = HeaderMap::new();
+        non_utf8.insert(
+            http::header::RETRY_AFTER,
+            http::HeaderValue::from_bytes(b"\x80\xff").unwrap(),
+        );
+        assert_eq!(parse_retry_after_kind_with(&non_utf8, sample_wall), None);
+        assert_eq!(calls.get(), 0);
+
+        // Duplicate headers -> None, zero wall reads.
+        let mut dup = HeaderMap::new();
+        dup.append(http::header::RETRY_AFTER, "5".parse().unwrap());
+        dup.append(http::header::RETRY_AFTER, "5".parse().unwrap());
+        assert_eq!(parse_retry_after_kind_with(&dup, sample_wall), None);
+        assert_eq!(calls.get(), 0);
+
+        // delay-seconds -> DelaySeconds, zero wall reads (including saturation).
+        let mut seconds = HeaderMap::new();
+        seconds.insert(http::header::RETRY_AFTER, " \t42\t ".parse().unwrap());
+        assert_eq!(
+            parse_retry_after_kind_with(&seconds, sample_wall),
+            Some(ParsedRetryAfter::DelaySeconds(Duration::from_secs(42)))
+        );
+        assert_eq!(calls.get(), 0);
+
+        let mut overflow = HeaderMap::new();
+        overflow.insert(
+            http::header::RETRY_AFTER,
+            "99999999999999999999999999".parse().unwrap(),
+        );
+        assert_eq!(
+            parse_retry_after_kind_with(&overflow, sample_wall),
+            Some(ParsedRetryAfter::DelaySeconds(Duration::from_secs(
+                u64::MAX
+            )))
+        );
+        assert_eq!(calls.get(), 0);
+
+        // Future HTTP-date -> HttpDateDelay, samples wall clock exactly once.
+        let mut date = HeaderMap::new();
+        date.insert(
+            http::header::RETRY_AFTER,
+            "Fri, 11 Dec 2026 00:00:15 GMT".parse().unwrap(),
+        );
+        assert_eq!(
+            parse_retry_after_kind_with(&date, sample_wall),
+            Some(ParsedRetryAfter::HttpDateDelay(Duration::from_secs(15)))
+        );
+        assert_eq!(calls.get(), 1);
+
+        // Past HTTP-date -> HttpDateDelay(Duration::ZERO), samples wall clock once.
+        let mut past_date = HeaderMap::new();
+        past_date.insert(
+            http::header::RETRY_AFTER,
+            "Thu, 10 Dec 2026 23:59:59 GMT".parse().unwrap(),
+        );
+        assert_eq!(
+            parse_retry_after_kind_with(&past_date, sample_wall),
+            Some(ParsedRetryAfter::HttpDateDelay(Duration::ZERO))
+        );
+        assert_eq!(calls.get(), 2);
     }
 
     #[test]

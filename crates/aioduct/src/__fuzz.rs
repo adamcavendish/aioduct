@@ -394,7 +394,9 @@ pub mod response_body_transforms {
 }
 
 pub mod retry_after {
-    pub use crate::retry::fuzz_harness::{parse_retry_after, parse_retry_after_at};
+    pub use crate::retry::fuzz_harness::{
+        FuzzRetryAfterKind, parse_retry_after, parse_retry_after_at, parse_retry_after_kind_with,
+    };
 }
 
 #[cfg(not(target_arch = "wasm32"))]

@@ -190,7 +190,7 @@ both status responses and transport errors.
 
 When a server responds with a `Retry-After` header on a retryable status response (common on 429 and 503 responses), aioduct uses the server's requested delay instead of its own exponential backoff for that attempt. Both formats are supported:
 
-- **Seconds**: `Retry-After: 120` — wait 120 seconds
+- **Seconds**: `Retry-After: 120` — wait until 120 seconds after response receipt
 - **HTTP-date**: `Retry-After: Wed, 21 Oct 2026 07:28:00 GMT` — wait until the specified time
 
 The seconds form accepts decimal digits only (saturating on `u64` overflow).
@@ -198,6 +198,12 @@ HTTP dates may use IMF-fixdate, RFC 850, or asctime format; a date in the past
 yields a zero delay, matching `Retry-After: 0`. A missing value, a signed number
 such as `+10`, an invalid calendar date, or multiple `Retry-After` header lines
 uses the normal backoff delay.
+
+Server `Retry-After` delays are anchored at response receipt (`retry_at = received_at + delay`),
+so time spent on response cleanup and observer callbacks before backoff counts
+toward the requested wait and an already-elapsed `Retry-After` proceeds without
+extra sleep. Configured exponential backoff continues to start after cleanup.
+`AttemptEvent::Backoff` reports the remaining inter-attempt wait duration.
 
 `Retry-After` is only considered after a retryable status response. Transport
 errors and timeout retries use the configured exponential backoff.
@@ -213,7 +219,10 @@ Ordinary configured retries get a fresh `timeout()` per attempt, so backoff and
 later attempts can extend total time. A coalesced 421 recovery shares the deadline
 of the attempt that received the 421. Backoff, including `Retry-After`, pool
 waiting, re-signing and the replacement dispatch all consume its remaining
-time. A shared retry budget reserves a token during recovery. An error or
+time: recovery proceeds only when both the current time and the target retry
+instant fall strictly before the inherited deadline (leaving a non-empty
+`[max(now, retry_at), deadline)` recovery window), and otherwise fails with
+`AioductError::Timeout` at the deadline (or immediately if already elapsed). A shared retry budget reserves a token during recovery. An error or
 cancellation before transport submission returns the token to the budget.
 An intact request already returned by the HTTP/1.1 or HTTP/2 transport counts as unsent even if the
 caller cancels before polling that result. On HTTP/3 the first positive

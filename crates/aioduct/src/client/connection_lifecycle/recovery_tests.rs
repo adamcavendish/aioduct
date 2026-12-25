@@ -645,6 +645,7 @@ async fn exact_h1_recovery_dispatches_one_shot_body_fresh_once() {
                 body_replayability: BodyReplayability::OneShot,
                 attempt_observer: Some(&attempt_observer),
                 retry_peers: None,
+                capture_retry_after_receipt: false,
             },
         )
         .await

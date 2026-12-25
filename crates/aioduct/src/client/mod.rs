@@ -44,6 +44,28 @@ pub(crate) use h2_peer_settings::fuzz_harness as h2_peer_settings_fuzz_harness;
 #[cfg(feature = "__fuzz")]
 pub(crate) use proxy_connect::proxy_connect_fuzz_harness;
 
+/// Internal marker stamped before `finish_response_with_receipt`'s optional H1
+/// keep-alive `pending.await` on retry-eligible responses carrying
+/// `Retry-After` (or `304 Not Modified`), then stripped inside
+/// [`execute_machine::ExecuteMachine`].
+#[derive(Clone, Copy, Debug)]
+pub(in crate::client) struct RetryAfterReceivedAt(pub(in crate::client) std::time::Instant);
+
+/// Controls whether `HttpEngine::finish_response_with_receipt` stamps
+/// [`RetryAfterReceivedAt`] before awaiting H1 keep-alive completion.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::client) enum RetryAfterReceipt {
+    Skip,
+    Capture,
+}
+
+impl RetryAfterReceipt {
+    #[inline]
+    pub(in crate::client) fn from_bool(capture: bool) -> Self {
+        if capture { Self::Capture } else { Self::Skip }
+    }
+}
+
 /// A selected candidate whose body has not entered client response processing.
 /// Configured retry decides whether to accept it before decoding or pre-reading.
 #[derive(Debug)]
@@ -53,6 +75,11 @@ pub(crate) struct PendingResponse<M: ExecutionMode = SendMode> {
     pub(crate) processing: Option<Box<ResponseProcessing>>,
     pub(crate) processing_timeout: Option<std::time::Duration>,
     pub(crate) processing_deadline: Option<std::time::Instant>,
+    /// Monotonic receipt timestamp captured on retry-eligible responses
+    /// (`Transport`, `CacheRevalidated`, `CacheStaleIfError`) carrying
+    /// `Retry-After` so server `delay-seconds` anchors at response receipt
+    /// rather than after post-receipt H1 return, cache updates, or cleanup.
+    pub(crate) received_at: Option<std::time::Instant>,
     pub(crate) awaiting_handoff: bool,
 }
 
@@ -78,8 +105,15 @@ impl<M: ExecutionMode> PendingResponse<M> {
             processing: None,
             processing_timeout: None,
             processing_deadline: None,
+            received_at: None,
             awaiting_handoff: false,
         }
+    }
+
+    #[cfg(any(test, feature = "__fuzz"))]
+    pub(crate) fn with_received_at(mut self, received_at: std::time::Instant) -> Self {
+        self.received_at = Some(received_at);
+        self
     }
 
     pub(crate) fn info(&self) -> crate::observer::ResponseInfo {

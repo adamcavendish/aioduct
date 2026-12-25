@@ -1,9 +1,12 @@
 #![no_main]
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::cell::Cell;
+use std::time::{Duration, UNIX_EPOCH};
 
 use aioduct::__fuzz::http_date::{assemble_http_date, format_imf_fixdate};
-use aioduct::__fuzz::retry_after::{parse_retry_after, parse_retry_after_at};
+use aioduct::__fuzz::retry_after::{
+    FuzzRetryAfterKind, parse_retry_after, parse_retry_after_at, parse_retry_after_kind_with,
+};
 use arbitrary::Unstructured;
 use http::HeaderMap;
 use http::header::{HeaderValue, RETRY_AFTER};
@@ -44,6 +47,20 @@ fn fuzz_raw_retry_after(data: &[u8]) {
         }
     }
     if multi.get_all(RETRY_AFTER).iter().count() > 1 {
+        let multi_wall_calls = Cell::new(0usize);
+        assert_eq!(
+            parse_retry_after_kind_with(&multi, || {
+                multi_wall_calls.set(multi_wall_calls.get() + 1);
+                fixed_now
+            }),
+            None,
+            "duplicate Retry-After headers must return None"
+        );
+        assert_eq!(
+            multi_wall_calls.get(),
+            0,
+            "duplicate Retry-After headers must not sample wall clock"
+        );
         assert_eq!(
             parse_retry_after_at(&multi, fixed_now),
             None,
@@ -51,13 +68,22 @@ fn fuzz_raw_retry_after(data: &[u8]) {
         );
     }
 
-    // Non-UTF-8 bytes in Retry-After must return None.
+    // Non-UTF-8 bytes in Retry-After must return None without sampling wall time.
     let mut non_utf8 = HeaderMap::new();
     non_utf8.insert(
         RETRY_AFTER,
         HeaderValue::from_bytes(b"\x80\xff").expect("valid obs-text HeaderValue"),
     );
     assert_eq!(parse_retry_after_at(&non_utf8, fixed_now), None);
+    let wall_calls = Cell::new(0usize);
+    assert_eq!(
+        parse_retry_after_kind_with(&non_utf8, || {
+            wall_calls.set(wall_calls.get() + 1);
+            fixed_now
+        }),
+        None
+    );
+    assert_eq!(wall_calls.get(), 0);
 }
 
 fn fuzz_structured_retry_after(data: &[u8]) {
@@ -115,18 +141,42 @@ fn fuzz_structured_retry_after(data: &[u8]) {
 
             let raw = format!("{ows_left}{digits}{ows_right}");
             let headers = single_header(&raw);
+            let wall_calls = Cell::new(0usize);
+            assert_eq!(
+                parse_retry_after_kind_with(&headers, || {
+                    wall_calls.set(wall_calls.get() + 1);
+                    now
+                }),
+                Some(FuzzRetryAfterKind::DelaySeconds(Duration::from_secs(
+                    expected_secs
+                ))),
+                "delay-seconds kind mismatch for {raw:?}"
+            );
+            assert_eq!(
+                wall_calls.get(),
+                0,
+                "delay-seconds must never sample wall clock"
+            );
             assert_eq!(
                 parse_retry_after_at(&headers, now),
                 Some(Duration::from_secs(expected_secs)),
                 "delay-seconds mismatch for {raw:?}"
             );
 
-            // Adding a duplicate header must reject the entire field.
+            // Adding a duplicate header must reject the entire field without sampling wall time.
             let mut dup = headers.clone();
             dup.append(
                 RETRY_AFTER,
                 HeaderValue::from_str(&raw).expect("valid header"),
             );
+            assert_eq!(
+                parse_retry_after_kind_with(&dup, || {
+                    wall_calls.set(wall_calls.get() + 1);
+                    now
+                }),
+                None
+            );
+            assert_eq!(wall_calls.get(), 0);
             assert_eq!(parse_retry_after_at(&dup, now), None);
 
             // Signs and comma lists must be rejected.
@@ -169,21 +219,54 @@ fn fuzz_structured_retry_after(data: &[u8]) {
             };
 
             let headers = single_header(&padded);
+            let wall_calls = Cell::new(0usize);
+            assert_eq!(
+                parse_retry_after_kind_with(&headers, || {
+                    wall_calls.set(wall_calls.get() + 1);
+                    now
+                }),
+                Some(FuzzRetryAfterKind::HttpDateDelay(expected)),
+                "HTTP-date kind mismatch for {padded:?} at now=({now_secs}, {now_nanos})"
+            );
+            assert_eq!(
+                wall_calls.get(),
+                1,
+                "HTTP-date must sample wall clock exactly once"
+            );
             assert_eq!(
                 parse_retry_after_at(&headers, now),
                 Some(expected),
                 "HTTP-date Retry-After mismatch for {padded:?} at now=({now_secs}, {now_nanos})"
             );
 
-            // Duplicate date headers must return None.
+            // Duplicate date headers must return None without sampling wall time.
             let mut dup = headers;
             dup.append(RETRY_AFTER, imf);
+            wall_calls.set(0);
+            assert_eq!(
+                parse_retry_after_kind_with(&dup, || {
+                    wall_calls.set(wall_calls.get() + 1);
+                    now
+                }),
+                None
+            );
+            assert_eq!(wall_calls.get(), 0);
             assert_eq!(parse_retry_after_at(&dup, now), None);
         }
         _ => {
-            // Empty / OWS-only header must return None.
+            // Empty / OWS-only header must return None without sampling wall time.
             let blank = format!("{ows_left}{ows_right}");
-            assert_eq!(parse_retry_after_at(&single_header(&blank), now), None);
+            let blank_headers = single_header(&blank);
+            let wall_calls = Cell::new(0usize);
+            assert_eq!(
+                parse_retry_after_kind_with(&blank_headers, || {
+                    wall_calls.set(wall_calls.get() + 1);
+                    now
+                }),
+                None
+            );
+            assert_eq!(wall_calls.get(), 0);
+            assert_eq!(parse_retry_after_at(&blank_headers, now), None);
 
             // Pre-epoch `now` with epoch Retry-After date must compute exact positive delay.
             if let Some(pre_now) = UNIX_EPOCH.checked_sub(Duration::new(60, now_nanos)) {

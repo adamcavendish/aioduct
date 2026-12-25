@@ -18,9 +18,12 @@ use http_body::{Body, Frame};
 use http_body_util::{BodyExt, Full};
 use hyper::rt::{Read, ReadBufCursor, Write};
 
-use crate::body::{BoxBodyLocal, BoxBodySend, StreamingBody, box_send_body};
+use crate::body::{BoxBodyLocal, BoxBodySend, RequestBody, StreamingBody, box_send_body};
 use crate::cache::HttpCache;
-use crate::client::{BodyReplayability, ExecuteInput, HttpEngine, HttpEngineBuilder};
+use crate::client::replay::FinalizedRequestState;
+use crate::client::{
+    BodyReplayability, ExecuteInput, HttpEngine, HttpEngineBuilder, RetryAfterReceivedAt,
+};
 use crate::error::AioductError;
 use crate::message_signatures::{
     MessageSignatureBase, MessageSignatureComponent, MessageSignatureConfig,
@@ -964,6 +967,7 @@ fn unified_execute_driver_preserves_send_and_accepts_local_modes() {
                 body_replayability: BodyReplayability::Empty,
                 attempt_observer: observer,
                 retry_peers: None,
+                capture_retry_after_receipt: false,
             },
         ));
         assert_send(engine.rebuild_request(
@@ -990,6 +994,7 @@ fn unified_execute_driver_preserves_send_and_accepts_local_modes() {
                 attempt_observer: observer,
                 budget,
                 retry_peers: None,
+                capture_retry_after_receipt: false,
             },
         ));
     }
@@ -1021,6 +1026,7 @@ fn unified_execute_driver_preserves_send_and_accepts_local_modes() {
                 body_replayability: BodyReplayability::Empty,
                 attempt_observer: observer,
                 retry_peers: None,
+                capture_retry_after_receipt: false,
             },
         ));
         assert_future(engine.rebuild_request(
@@ -1047,6 +1053,7 @@ fn unified_execute_driver_preserves_send_and_accepts_local_modes() {
                 attempt_observer: observer,
                 budget,
                 retry_peers: None,
+                capture_retry_after_receipt: false,
             },
         ));
     }
@@ -1797,6 +1804,7 @@ fn execute_single_first_byte_timeout_fires_for_empty_body_in_both_modes() {
                     body_replayability: BodyReplayability::Empty,
                     attempt_observer: Some(&observer),
                     retry_peers: None,
+                    capture_retry_after_receipt: false,
                 },
             ));
             assert!(rt.poll_until_stalled(fut.as_mut()).is_pending());
@@ -1865,6 +1873,7 @@ fn execute_single_first_byte_timeout_waits_for_upload_completion_in_both_modes()
                     body_replayability: BodyReplayability::OneShot,
                     attempt_observer: Some(&observer),
                     retry_peers: None,
+                    capture_retry_after_receipt: false,
                 },
             ));
             assert!(rt.poll_until_stalled(fut.as_mut()).is_pending());
@@ -1954,6 +1963,7 @@ fn execute_single_rate_limits_before_first_byte_and_cancels_in_both_modes() {
                     body_replayability: BodyReplayability::OneShot,
                     attempt_observer: Some(&observer),
                     retry_peers: None,
+                    capture_retry_after_receipt: false,
                 },
             ));
             assert!(rt.poll_until_stalled(fut.as_mut()).is_pending());
@@ -2012,6 +2022,7 @@ fn execute_single_rate_limits_before_first_byte_and_cancels_in_both_modes() {
                     body_replayability: BodyReplayability::Empty,
                     attempt_observer: Some(&observer),
                     retry_peers: None,
+                    capture_retry_after_receipt: false,
                 },
             ));
             assert!(rt.poll_until_stalled(fut.as_mut()).is_pending());
@@ -2386,6 +2397,7 @@ fn execute_single_retries_exact_h2_return_in_both_modes() {
                     body_replayability: BodyReplayability::OneShot,
                     attempt_observer: Some(&observer),
                     retry_peers: None,
+                    capture_retry_after_receipt: false,
                 },
             ))
             .expect("H2 exact return should retry onto fresh connection");
@@ -2469,6 +2481,7 @@ fn execute_single_fresh_h2_refused_stream_clears_first_byte_in_both_modes() {
                     body_replayability: BodyReplayability::Empty,
                     attempt_observer: Some(&observer),
                     retry_peers: None,
+                    capture_retry_after_receipt: false,
                 },
             ))
             .expect("fresh H2 ProvenUnprocessed recovery should clear FirstByte and succeed");
@@ -2547,6 +2560,7 @@ fn execute_single_h2_goaway_keeps_first_byte_during_rebuild_in_both_modes() {
                     body_replayability: BodyReplayability::Empty,
                     attempt_observer: Some(&observer),
                     retry_peers: None,
+                    capture_retry_after_receipt: false,
                 },
             ));
             assert!(rt.poll_until_stalled(fut.as_mut()).is_pending());
@@ -2636,6 +2650,7 @@ fn execute_single_h2_goaway_unprocessed_clears_first_byte_in_both_modes() {
                     body_replayability: BodyReplayability::Empty,
                     attempt_observer: Some(&observer),
                     retry_peers: None,
+                    capture_retry_after_receipt: false,
                 },
             ));
             assert!(rt.poll_until_stalled(fut.as_mut()).is_pending());
@@ -2666,4 +2681,294 @@ fn execute_single_h2_goaway_unprocessed_clears_first_byte_in_both_modes() {
     FakeLocalRuntime::enter(|rt| {
         run::<FakeLocalRuntime, LocalMode>(rt, build_delayed_signed_local_engine);
     });
+}
+
+#[test]
+fn execute_preserves_pre_pending_await_retry_after_receipt_on_fresh_and_pooled_h1_in_both_modes() {
+    struct KeepAliveReplyState {
+        pending_response: Option<&'static [u8]>,
+        current_response: Bytes,
+        write_buf: Vec<u8>,
+        read_waker: Option<Waker>,
+    }
+
+    #[derive(Clone)]
+    struct KeepAliveReplyStream {
+        state: Arc<Mutex<KeepAliveReplyState>>,
+    }
+
+    impl KeepAliveReplyStream {
+        fn new(initial_response: &'static [u8]) -> Self {
+            Self {
+                state: Arc::new(Mutex::new(KeepAliveReplyState {
+                    pending_response: Some(initial_response),
+                    current_response: Bytes::new(),
+                    write_buf: Vec::new(),
+                    read_waker: None,
+                })),
+            }
+        }
+
+        fn arm_next(&self, response: &'static [u8]) {
+            let mut state = self.state.lock().unwrap();
+            state.pending_response = Some(response);
+            state.current_response = Bytes::new();
+            state.write_buf.clear();
+        }
+    }
+
+    impl Read for KeepAliveReplyStream {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            mut buf: ReadBufCursor<'_>,
+        ) -> Poll<io::Result<()>> {
+            let mut state = self.state.lock().unwrap();
+            if state.current_response.is_empty() {
+                state.read_waker = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            let n = state.current_response.len().min(buf.remaining());
+            let chunk = state.current_response.split_to(n);
+            buf.put_slice(&chunk);
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Write for KeepAliveReplyStream {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let waker = {
+                let mut state = self.state.lock().unwrap();
+                state.write_buf.extend_from_slice(buf);
+                if state.pending_response.is_some()
+                    && let Some(pos) = state.write_buf.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    state.write_buf.drain(..pos + 4);
+                    if let Some(resp) = state.pending_response.take() {
+                        state.current_response = Bytes::from_static(resp);
+                    }
+                    state.read_waker.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl SocketConfig for KeepAliveReplyStream {
+        fn set_keepalive(
+            &self,
+            _time: Duration,
+            _interval: Option<Duration>,
+            _retries: Option<u32>,
+        ) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Streaming body whose first `is_end_stream()` call (in `dispatch_common`)
+    /// reports `true` so `finish_response_with_receipt` enters the synchronous
+    /// `request_body_empty` `pending.await` branch, while Hyper's subsequent
+    /// `is_end_stream()` sees `false` and holds H1 readiness until `release()`
+    /// yields EOF `None`.
+    struct ParkH1Gate {
+        released: bool,
+        waker: Option<Waker>,
+    }
+
+    struct ParkH1Body {
+        end_stream_calls: AtomicUsize,
+        gate: Arc<Mutex<ParkH1Gate>>,
+    }
+
+    impl ParkH1Body {
+        fn new() -> (Self, Arc<Mutex<ParkH1Gate>>) {
+            let gate = Arc::new(Mutex::new(ParkH1Gate {
+                released: false,
+                waker: None,
+            }));
+            (
+                Self {
+                    end_stream_calls: AtomicUsize::new(0),
+                    gate: Arc::clone(&gate),
+                },
+                gate,
+            )
+        }
+    }
+
+    impl Body for ParkH1Body {
+        type Data = Bytes;
+        type Error = AioductError;
+
+        fn poll_frame(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+            let mut gate = self.gate.lock().unwrap();
+            if gate.released {
+                Poll::Ready(None)
+            } else {
+                gate.waker = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }
+
+        fn is_end_stream(&self) -> bool {
+            self.end_stream_calls.fetch_add(1, Ordering::Relaxed) == 0
+        }
+    }
+
+    #[derive(Clone)]
+    struct KeepAliveConnector {
+        stream: KeepAliveReplyStream,
+        dials: Arc<AtomicUsize>,
+    }
+
+    impl ConnectorSend for KeepAliveConnector {
+        type Stream = TcpTransport<KeepAliveReplyStream>;
+
+        async fn connect(
+            &self,
+            _addr: SocketAddr,
+            lifetime: TransportLifetime,
+        ) -> io::Result<Self::Stream> {
+            self.dials.fetch_add(1, Ordering::Relaxed);
+            TcpTransport::connected(Ok(self.stream.clone()), lifetime)
+        }
+    }
+
+    impl ConnectorLocal for KeepAliveConnector {
+        type Stream = TcpTransport<KeepAliveReplyStream>;
+
+        async fn connect(
+            &self,
+            _addr: SocketAddr,
+            lifetime: TransportLifetime,
+        ) -> io::Result<Self::Stream> {
+            self.dials.fetch_add(1, Ordering::Relaxed);
+            TcpTransport::connected(Ok(self.stream.clone()), lifetime)
+        }
+    }
+
+    fn run<R, M>(rt: &FakeHandle, wrap_body: impl Fn(ParkH1Body) -> StreamingBody<M>)
+    where
+        R: RuntimeCompletion,
+        M: ExecuteDriverMode<R, KeepAliveConnector, NoopObserver>
+            + EngineMode<R, KeepAliveConnector, NoopObserver>,
+    {
+        const RETRY_AFTER_503: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nRetry-After: 5\r\nConnection: keep-alive\r\n\r\n";
+
+        let uri = Uri::from_static("http://example.test/gated-h1");
+        let forced: SocketAddr = "192.0.2.74:80".parse().unwrap();
+        let stream = KeepAliveReplyStream::new(RETRY_AFTER_503);
+        let dials = Arc::new(AtomicUsize::new(0));
+        let connector = KeepAliveConnector {
+            stream: stream.clone(),
+            dials: Arc::clone(&dials),
+        };
+        let engine = HttpEngineBuilder::<R, _, _, M>::new(connector)
+            .build()
+            .unwrap();
+        let finalized = Mutex::new(FinalizedRequestState::new(
+            Method::POST,
+            BodyReplayability::OneShot,
+            2,
+            None,
+        ));
+
+        for (label, with_finalized, expect_stamp, expected_dials) in [
+            ("fresh-h1-with-retry", true, true, 1),
+            ("pooled-h1-with-retry", true, true, 1),
+            ("pooled-h1-without-retry", false, false, 1),
+        ] {
+            if label != "fresh-h1-with-retry" {
+                stream.arm_next(RETRY_AFTER_503);
+            }
+            let (body, gate) = ParkH1Body::new();
+            let t_before = R::now();
+            let input = ExecuteInput::<M> {
+                method: Method::POST,
+                original_uri: uri.clone(),
+                headers: HeaderMap::new(),
+                body: Some(RequestBody::Streaming(wrap_body(body))),
+                version: None,
+                timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                read_timeout: None,
+                no_decompression: false,
+                bypass_cache: false,
+                force_addr: Some(forced),
+                protocol_hint: ProtocolHint::Http1,
+                automatic_content_digest: false,
+                original_fragment: None,
+                finalized_request: with_finalized.then_some(&finalized),
+                retry_peers: None,
+            };
+            let mut exec_fut = pin!(engine.execute(input, None, None, None));
+            let poll = rt.poll_until_stalled(exec_fut.as_mut());
+            assert!(
+                poll.is_pending(),
+                "{label}: execute must park on finish_response_with_receipt pending.await, got {poll:?}"
+            );
+            rt.advance(Duration::from_secs(2));
+            {
+                let mut g = gate.lock().unwrap();
+                g.released = true;
+                if let Some(waker) = g.waker.take() {
+                    waker.wake();
+                }
+            }
+            let Poll::Ready(Ok(pending)) = rt.poll_until_stalled(exec_fut.as_mut()) else {
+                panic!("{label}: execute must resolve once H1 completes and returns to pool");
+            };
+            assert_eq!(pending.status(), StatusCode::SERVICE_UNAVAILABLE, "{label}");
+            assert_eq!(dials.load(Ordering::Relaxed), expected_dials, "{label}");
+            assert!(
+                pending
+                    .response
+                    .extensions()
+                    .get::<RetryAfterReceivedAt>()
+                    .is_none(),
+                "{label}: RetryAfterReceivedAt must never leak onto PendingResponse"
+            );
+            if expect_stamp {
+                assert_eq!(
+                    pending.received_at,
+                    Some(t_before),
+                    "{label}: received_at must preserve the pre-pending.await timestamp"
+                );
+                assert_eq!(
+                    R::now().duration_since(t_before),
+                    Duration::from_secs(2),
+                    "{label}: 2s must have elapsed during pending.await"
+                );
+            } else {
+                assert_eq!(pending.received_at, None, "{label}");
+            }
+        }
+
+        drop(engine);
+        rt.run_until_stalled();
+        assert_eq!(rt.pending_timers(), 0);
+        assert_eq!(rt.pending_tasks(), 0);
+    }
+
+    FakeRuntime::enter(|rt| run::<FakeRuntime, SendMode>(rt, StreamingBody::new));
+    FakeLocalRuntime::enter(|rt| run::<FakeLocalRuntime, LocalMode>(rt, StreamingBody::local));
 }
