@@ -15,6 +15,10 @@ use super::windows_parse::{
     extract_windows_name_servers, is_deprecated_site_local_ipv6, parse_windows_search_list,
 };
 use crate::AddressFamily;
+use crate::dns::addr_select::{
+    AddressSelectionPolicy, MAX_SCOPE_VALUE, SourceAddressInfo, SourceMobility,
+    normalize_probe_target, sort_destinations, source_info_from_probed_local,
+};
 use crate::dns::config::{
     DEFAULT_DNS_PORT, DomainRoute, LookupSource, MAX_ATTEMPTS, MAX_NDOTS, MAX_TIMEOUT_SECS,
     NameServer, NameServerProtocol, canonicalize_domain, parse_ip_stripping_zone,
@@ -139,12 +143,149 @@ fn check_raw_text(text: &str, hosts: HostsTable) -> Result<(), String> {
         verify_unique(&nss.lookup_order, "nss lookup_order")?;
     }
 
-    let snap = assemble_unix_snapshot(text, hosts, Some(text));
+    let snap = assemble_unix_snapshot(text, hosts, Some(text), Some(text));
     if !snap.topology_matches(&snap) {
         return Err("SystemConfigSnapshot::topology_matches is not reflexive".to_owned());
     }
     if snap.topology_fingerprint() != snap.topology_fingerprint() {
         return Err("SystemConfigSnapshot::topology_fingerprint is non-deterministic".to_owned());
+    }
+
+    // Exercise RFC 6724 gai.conf parser & two-pass destination sorting invariants.
+    let policy = AddressSelectionPolicy::parse_gai_conf(text);
+    let sample_addrs: Vec<SocketAddr> = vec![
+        SocketAddr::new(
+            IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 9, 0, 0, 0, 0, 1)),
+            443,
+        ),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)), 443),
+        SocketAddr::new(
+            IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, 0, 0, 0, 0, 1)),
+            443,
+        ),
+        SocketAddr::new(
+            IpAddr::V6(Ipv4Addr::new(198, 51, 100, 1).to_ipv6_mapped()),
+            443,
+        ),
+        SocketAddr::new(
+            IpAddr::V6(Ipv4Addr::new(203, 0, 113, 1).to_ipv6_mapped()),
+            443,
+        ),
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)), 443),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(169, 254, 1, 1)), 443),
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::new(0xfd11, 0, 0, 0, 0, 0, 0, 1)), 443),
+        SocketAddr::new(
+            IpAddr::V6(Ipv6Addr::new(0x2002, 0xc633, 0x6401, 0, 0, 0, 0, 1)),
+            443,
+        ),
+        SocketAddr::new(
+            IpAddr::V6(Ipv6Addr::new(0x2001, 0, 0x4136, 0xe378, 0, 0, 0, 1)),
+            443,
+        ),
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 1)), 443),
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::new(0x3ffe, 0, 0, 0, 0, 0, 0, 1)), 443),
+        SocketAddr::new(
+            IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0xc000, 0x0201)),
+            443,
+        ),
+        SocketAddr::new(
+            IpAddr::V6(Ipv6Addr::new(0x0064, 0xff9b, 0, 0, 0, 0, 0xc000, 0x0201)),
+            443,
+        ),
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 443),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 443),
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 443),
+        SocketAddr::new(IpAddr::V6(Ipv4Addr::UNSPECIFIED.to_ipv6_mapped()), 443),
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1)), 443),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(224, 0, 0, 1)), 443),
+        // Duplicate destination verifies multiset preservation.
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)), 443),
+    ];
+    for &addr in &sample_addrs {
+        if policy.scope(addr.ip()) > MAX_SCOPE_VALUE {
+            return Err(format!("RFC 6724 scope exceeded 0x0F for {addr}"));
+        }
+        if let Some(target) = normalize_probe_target(addr)
+            && (target.port() == 0 || target.ip().to_canonical().is_unspecified())
+        {
+            return Err(format!(
+                "normalize_probe_target produced invalid target {target}"
+            ));
+        }
+        if let Some(probed) = source_info_from_probed_local(addr.ip(), addr.ip())
+            && (probed.addr.to_canonical().is_unspecified()
+                || probed.addr.to_canonical().is_multicast())
+        {
+            return Err(format!(
+                "source_info_from_probed_local accepted forbidden source {:?}",
+                probed.addr
+            ));
+        }
+    }
+    let source_for = |idx: usize, dst: SocketAddr| -> Option<SourceAddressInfo> {
+        if idx % 7 == 0 {
+            return None;
+        }
+        match dst.ip() {
+            IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some() => Some(SourceAddressInfo::from_ip(
+                IpAddr::V6(Ipv4Addr::new(198, 51, 100, 2).to_ipv6_mapped()),
+            )),
+            IpAddr::V6(v6) if v6.is_loopback() => Some(SourceAddressInfo {
+                mobility: SourceMobility::HomeAndCareOf,
+                ..SourceAddressInfo::from_ip(IpAddr::V6(Ipv6Addr::LOCALHOST))
+            }),
+            IpAddr::V6(v6) if (v6.segments()[0] & 0xffc0) == 0xfe80 => Some(SourceAddressInfo {
+                deprecated: true,
+                mobility: SourceMobility::CareOf,
+                ..SourceAddressInfo::from_ip(IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 2)))
+            }),
+            IpAddr::V6(v6) if (v6.segments()[0] & 0xfe00) == 0xfc00 => Some(SourceAddressInfo {
+                mobility: SourceMobility::Home,
+                encapsulated: true,
+                ..SourceAddressInfo::from_ip(IpAddr::V6(Ipv6Addr::new(0xfd11, 0, 0, 0, 0, 0, 0, 2)))
+            }),
+            IpAddr::V6(v6) if v6.segments()[0] == 0x2002 => Some(SourceAddressInfo {
+                mobility: SourceMobility::CareOf,
+                ..SourceAddressInfo::from_ip(IpAddr::V6(Ipv6Addr::new(
+                    0x2002, 0xc633, 0x6401, 0, 0, 0, 0, 2,
+                )))
+            }),
+            IpAddr::V6(_) => Some(SourceAddressInfo::from_ip(IpAddr::V6(Ipv6Addr::new(
+                0x2001, 0xdb8, 1, 0, 0, 0, 0, 2,
+            )))),
+            IpAddr::V4(v4) if v4.is_loopback() => {
+                Some(SourceAddressInfo::from_ip(IpAddr::V4(Ipv4Addr::LOCALHOST)))
+            }
+            IpAddr::V4(_) => Some(SourceAddressInfo::from_ip(IpAddr::V4(Ipv4Addr::new(
+                198, 51, 100, 2,
+            )))),
+        }
+    };
+    let mut sorted_once = sample_addrs.clone();
+    sort_destinations(&mut sorted_once, &policy, |_, dst| source_for(1, dst));
+    let mut sorted_twice = sorted_once.clone();
+    sort_destinations(&mut sorted_twice, &policy, |_, dst| source_for(1, dst));
+    if sorted_once != sorted_twice {
+        return Err("RFC 6724 sort_destinations is not idempotent".to_owned());
+    }
+    // Also exercise None (unreachable) mix.
+    let mut sorted_mixed = sample_addrs.clone();
+    sort_destinations(&mut sorted_mixed, &policy, source_for);
+    let mut expected_set = sample_addrs;
+    let mut actual_set = sorted_once;
+    expected_set.sort_unstable();
+    actual_set.sort_unstable();
+    if expected_set != actual_set {
+        return Err("RFC 6724 sort_destinations did not preserve address multiset".to_owned());
+    }
+    let mut actual_mixed_set = sorted_mixed;
+    actual_mixed_set.sort_unstable();
+    if expected_set != actual_mixed_set {
+        return Err(
+            "RFC 6724 sort_destinations with unreachable entries did not preserve multiset"
+                .to_owned(),
+        );
     }
 
     let first_line = text.lines().next().unwrap_or("");
@@ -431,8 +572,27 @@ fn check_structured_resolv_and_nss(
         ));
     }
 
-    // Verify assemble_unix_snapshot precedence rules.
-    let snap = assemble_unix_snapshot(&resolv_text, HostsTable::default(), Some(&nss_text));
+    // Verify assemble_unix_snapshot precedence rules including structured gai.conf.
+    let gai_text = format!(
+        "{bom}reload yes{nl}precedence ::ffff:0:0/96 100{nl}precedence {}/128 80{nl}scopev4 {}/32 2{nl}",
+        input.ipv6_a, input.ipv4_a
+    );
+    let snap = assemble_unix_snapshot(
+        &resolv_text,
+        HostsTable::default(),
+        Some(&nss_text),
+        Some(&gai_text),
+    );
+    if snap
+        .config
+        .address_selection_policy()
+        .precedence(IpAddr::V6(input.ipv6_a))
+        != 80
+    {
+        return Err(
+            "assemble_unix_snapshot did not apply structured gai.conf precedence".to_owned(),
+        );
+    }
     if input.include_openbsd_lookup {
         let expected_openbsd = if input.lookup_bind_first {
             vec![LookupSource::Dns, LookupSource::Files]

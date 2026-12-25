@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use super::*;
 use crate::EndpointDiscoveryErrorKind;
 use crate::dns::DnsError;
+use crate::dns::addr_select::{AddressSelectionPolicy, SourceAddressInfo, SourceMobility};
 use crate::dns::cache::{
     CacheEntryMeta, CacheKey, CacheScope, DnsCache, DnsCacheConfig, NegativeEntryInput,
     NegativeKind, PositiveEntryInput,
@@ -37,6 +38,7 @@ const _: fn() = || {
     assert_send_static::<LookupAction>();
     assert_send_static::<LookupResult>();
     assert_send_static::<ExchangeId>();
+    assert_send_static::<RouteProbeId>();
     assert_send_static::<DnssecPolicy>();
     assert_send_static::<IdentityAddressSorter>();
 };
@@ -138,6 +140,54 @@ impl TestEnv {
     fn with_address_sorter(mut self, sorter: Arc<dyn AddressSorter>) -> Self {
         self.machine_config = self.machine_config.with_address_sorter(sorter);
         self
+    }
+
+    fn with_address_selection(mut self, enabled: bool) -> Self {
+        self.snapshot.config.address_selection = enabled;
+        self
+    }
+
+    fn with_address_selection_policy(mut self, policy: AddressSelectionPolicy) -> Self {
+        self.snapshot.config.address_selection_policy = policy;
+        self
+    }
+
+    fn complete_route_probe(
+        &mut self,
+        machine: &mut LookupMachine,
+        actions: Vec<LookupAction>,
+        sources_fn: impl Fn(SocketAddr) -> Option<SourceAddressInfo>,
+    ) -> Vec<LookupAction> {
+        assert_eq!(
+            actions.len(),
+            1,
+            "expected a single ProbeRoutes action, got {actions:?}"
+        );
+        let LookupAction::ProbeRoutes { id, destinations } = &actions[0] else {
+            panic!("expected ProbeRoutes, got {:?}", actions[0]);
+        };
+        let sources: Vec<Option<SourceAddressInfo>> =
+            destinations.iter().map(|&dst| sources_fn(dst)).collect();
+        self.deliver_route_probed(machine, *id, &sources)
+    }
+
+    fn deliver_route_probed(
+        &mut self,
+        machine: &mut LookupMachine,
+        id: RouteProbeId,
+        sources: &[Option<SourceAddressInfo>],
+    ) -> Vec<LookupAction> {
+        machine.handle_event(
+            LookupEvent::RouteProbed {
+                id,
+                sources,
+                now: self.now,
+            },
+            &mut self.cache,
+            &mut self.tracker,
+            &mut self.rng,
+        );
+        drain_actions(machine)
     }
 
     fn rotate_topology(&mut self, new_servers: Vec<NameServer>) {
@@ -639,9 +689,12 @@ fn localhost_honors_hosts_override_and_resolves_loopback_without_upstream_dns() 
 
     // Without hosts override, localhost and *.localhost resolve locally to loopback.
     for host in ["localhost", "LOCALHOST.", "api.localhost", "a.b.localhost."] {
-        let (_, actions) = env.start_resolve(
+        let (mut m, actions) = env.start_resolve(
             ResolveRequest::new(host, 8080).with_address_family(AddressFamily::PreferIpv4),
         );
+        let actions = env.complete_route_probe(&mut m, actions, |dst| {
+            Some(SourceAddressInfo::from_ip(dst.ip()))
+        });
         assert_eq!(
             expect_finish_addresses(actions).unwrap(),
             vec![
@@ -2225,6 +2278,9 @@ fn ordinary_mode_handles_partial_success_ordering_dedup_and_address_sorter() {
         ],
         Vec::new(),
     );
+    let actions = env.complete_route_probe(&mut m, actions, |_| {
+        Some(SourceAddressInfo::from_ip("198.51.100.10".parse().unwrap()))
+    });
     assert_eq!(
         expect_finish_addresses(actions).unwrap(),
         vec![
@@ -2255,6 +2311,9 @@ fn ordinary_mode_handles_partial_success_ordering_dedup_and_address_sorter() {
         vec![aaaa_rr("dual.example.", 30, "2001:db8::1")],
         Vec::new(),
     );
+    let actions = env.complete_route_probe(&mut m, actions, |dst| {
+        Some(SourceAddressInfo::from_ip(dst.ip()))
+    });
     assert_eq!(
         expect_finish_addresses(actions).unwrap(),
         vec![
@@ -2885,29 +2944,804 @@ fn rng_failure_aborts_dual_stack_lookup_without_emitting_queries_or_serving_stal
     m.start(&mut env.cache, &mut env.tracker, &mut rng, env.now);
     let actions = drain_actions(&mut m);
     assert!(
-        !actions
-            .iter()
-            .any(|action| matches!(action, LookupAction::SendQuery { .. })),
-        "unsent sibling query must be stripped when second family hits RNG error: {actions:?}"
+        actions.len() == 1
+            && matches!(
+                &actions[0],
+                LookupAction::Finish(LookupResult::Addresses(Err(err)))
+                    if err.dns()
+                        == Some(&DnsError::Entropy {
+                            os_code: None,
+                            message: "csprng unavailable".to_owned(),
+                        })
+            ),
+        "same-step abort_fatal must strip unsent SendQuery without emitting orphan CancelExchange: {actions:?}"
     );
-    let err = actions
-        .into_iter()
-        .find_map(|action| match action {
-            LookupAction::Finish(LookupResult::Addresses(Err(err))) => Some(err),
-            _ => None,
-        })
-        .expect("expected fatal RNG error");
-    assert_eq!(
-        err.dns(),
-        Some(&DnsError::Entropy {
-            os_code: None,
-            message: "csprng unavailable".to_owned(),
-        }),
-        "expected structured AioductError::Dns(DnsError::Entropy), got {err:?}"
-    );
+    let err = match actions.into_iter().next().unwrap() {
+        LookupAction::Finish(LookupResult::Addresses(Err(err))) => err,
+        _ => unreachable!(),
+    };
     assert!(err.is_dns());
     assert_eq!(
         EndpointDiscoveryErrorKind::classify(&err),
         EndpointDiscoveryErrorKind::Permanent
     );
+
+    // Same-step Endpoints abort_fatal: cached multi-address AAAA queues ProbeRoutes(1),
+    // then A hits RNG failure in the same step -> must strip ProbeRoutes(1) WITHOUT
+    // emitting an orphan CancelRouteProbe(1).
+    let mut env_ep =
+        TestEnv::new(true).with_cache_config(DnsCacheConfig::default().with_max_entries(64));
+    let ep_name = name("ep-fatal.test.");
+    let _ = env_ep.cache.insert_positive(
+        CacheKey::new(ep_name.clone(), RecordType::Aaaa, CacheScope::Global),
+        PositiveEntryInput {
+            records: vec![
+                aaaa_rr("ep-fatal.test.", 60, "2001:db8::1"),
+                aaaa_rr("ep-fatal.test.", 60, "2001:db8::2"),
+            ],
+            chain_min_ttl: None,
+            meta: CacheEntryMeta {
+                responder: "192.0.2.53:53".parse().unwrap(),
+                trust_negative_responses: true,
+                authenticated_data: false,
+            },
+        },
+        env_ep.now,
+    );
+    let mut fail_rng = LimitedRng {
+        remaining: 0,
+        inner: SeededDnsRng::new(7),
+    };
+    let mut m_ep = LookupMachine::new_endpoints(
+        endpoint_query("ep-fatal.test."),
+        env_ep.current(),
+        env_ep.machine_config.clone(),
+    );
+    m_ep.start(
+        &mut env_ep.cache,
+        &mut env_ep.tracker,
+        &mut fail_rng,
+        env_ep.now,
+    );
+    let ep_actions = drain_actions(&mut m_ep);
+    assert_eq!(
+        ep_actions.len(),
+        1,
+        "same-step abort_fatal must strip unsent ProbeRoutes without emitting orphan CancelRouteProbe: {ep_actions:?}"
+    );
+    assert!(matches!(
+        &ep_actions[0],
+        LookupAction::Finish(LookupResult::Endpoints(Err(err)))
+            if matches!(err.dns(), Some(DnsError::Entropy { .. }))
+    ));
+
+    // Subsequent-step Endpoints abort_fatal: AAAA returns 2 addresses on step 1
+    // (emitting and draining ProbeRoutes(1)), then A returns a CNAME hop on step 2
+    // whose follow-up query hits RNG failure -> MUST emit CancelRouteProbe(1) + Finish.
+    let mut env_step2 = TestEnv::new(true);
+    let mut step2_rng = LimitedRng {
+        remaining: 4, // 2 draws for initial AAAA + 2 draws for initial A; CNAME follow-up fails
+        inner: SeededDnsRng::new(13),
+    };
+    let mut m_step2 = LookupMachine::new_endpoints(
+        endpoint_query("step2-fatal.test."),
+        env_step2.current(),
+        env_step2.machine_config.clone(),
+    );
+    m_step2.start(
+        &mut env_step2.cache,
+        &mut env_step2.tracker,
+        &mut step2_rng,
+        env_step2.now,
+    );
+    let (a_q, aaaa_q) = take_dual_queries(drain_actions(&mut m_step2), "step2-fatal.test.");
+    let v6_pkt = encode_reply(
+        &aaaa_q.message,
+        Rcode::NoError,
+        false,
+        vec![
+            aaaa_rr("step2-fatal.test.", 60, "2001:db8::1"),
+            aaaa_rr("step2-fatal.test.", 60, "2001:db8::2"),
+        ],
+        Vec::new(),
+    );
+    m_step2.handle_event(
+        LookupEvent::ExchangeResponse {
+            id: aaaa_q.id,
+            from: aaaa_q.server.addr,
+            transport: aaaa_q.transport.kind(),
+            packet: &v6_pkt,
+            now: env_step2.now,
+        },
+        &mut env_step2.cache,
+        &mut env_step2.tracker,
+        &mut step2_rng,
+    );
+    let step1_actions = drain_actions(&mut m_step2);
+    let LookupAction::ProbeRoutes {
+        id: drained_probe_id,
+        ..
+    } = step1_actions[0]
+    else {
+        panic!("expected ProbeRoutes on step 1, got {step1_actions:?}");
+    };
+    assert!(m_step2.is_route_probe_active(drained_probe_id));
+
+    let cname_pkt = encode_reply(
+        &a_q.message,
+        Rcode::NoError,
+        false,
+        vec![cname_rr("step2-fatal.test.", 60, "target-fatal.test.")],
+        Vec::new(),
+    );
+    m_step2.handle_event(
+        LookupEvent::ExchangeResponse {
+            id: a_q.id,
+            from: a_q.server.addr,
+            transport: a_q.transport.kind(),
+            packet: &cname_pkt,
+            now: env_step2.now,
+        },
+        &mut env_step2.cache,
+        &mut env_step2.tracker,
+        &mut step2_rng,
+    );
+    let step2_actions = drain_actions(&mut m_step2);
+    assert!(m_step2.is_complete());
+    assert!(!m_step2.is_route_probe_active(drained_probe_id));
+    assert!(
+        matches!(
+            step2_actions.as_slice(),
+            [
+                LookupAction::CancelRouteProbe { id },
+                LookupAction::Finish(LookupResult::Endpoints(Err(err)))
+            ] if *id == drained_probe_id && matches!(err.dns(), Some(DnsError::Entropy { .. }))
+        ),
+        "subsequent-step abort_fatal must cancel previously-drained ProbeRoutes: {step2_actions:?}"
+    );
+}
+
+#[test]
+fn ordinary_resolve_probe_routes_applies_rfc6724_and_honors_explicit_family_preference() {
+    //= references/rfc/rfc6724.txt#section-1
+    //= type=test
+    //# The selection rules specified in this document MUST NOT be construed
+    //# to override an application or upper layer's explicit choice of a
+    //# legal destination or source address.
+    let mut env = TestEnv::new(true);
+
+    // 1. Default AddressFamily::Any: unreachable IPv6 loses to reachable IPv4 (Rule 1).
+    let (mut m, actions) = env.start_resolve(ResolveRequest::new("dual-probe.test.", 443));
+    let (a, aaaa) = take_dual_queries(actions, "dual-probe.test.");
+    assert!(
+        env.respond(
+            &mut m,
+            &aaaa,
+            Rcode::NoError,
+            vec![aaaa_rr("dual-probe.test.", 60, "2001:db8::1")],
+            Vec::new(),
+        )
+        .is_empty()
+    );
+    let actions = env.respond(
+        &mut m,
+        &a,
+        Rcode::NoError,
+        vec![a_rr("dual-probe.test.", 60, "198.51.100.1")],
+        Vec::new(),
+    );
+    assert!(m.is_route_probe_active(RouteProbeId(1)));
+    assert_eq!(RouteProbeId(1).as_u64(), 1);
+    let actions = env.complete_route_probe(&mut m, actions, |dst| match dst.ip() {
+        IpAddr::V6(_) => None,
+        IpAddr::V4(_) => Some(SourceAddressInfo::from_ip("198.51.100.2".parse().unwrap())),
+    });
+    assert!(m.is_complete());
+    assert!(!m.is_route_probe_active(RouteProbeId(1)));
+    assert_eq!(
+        expect_finish_addresses(actions).unwrap(),
+        vec![
+            "198.51.100.1:443".parse().unwrap(),
+            "[2001:db8::1]:443".parse().unwrap(),
+        ]
+    );
+
+    // 2. Explicit PreferIpv6 must not be overridden by RFC 6724 even when IPv6 is unreachable,
+    //    while intra-family RFC 6724 ordering is preserved within IPv6.
+    let (mut m, actions) = env.start_resolve(
+        ResolveRequest::new("explicit-pref.test.", 443)
+            .with_address_family(AddressFamily::PreferIpv6),
+    );
+    let (a, aaaa) = take_dual_queries(actions, "explicit-pref.test.");
+    assert!(
+        env.respond(
+            &mut m,
+            &aaaa,
+            Rcode::NoError,
+            vec![
+                aaaa_rr("explicit-pref.test.", 60, "fd11::1"),
+                aaaa_rr("explicit-pref.test.", 60, "2001:db8::1"),
+            ],
+            Vec::new(),
+        )
+        .is_empty()
+    );
+    let actions = env.respond(
+        &mut m,
+        &a,
+        Rcode::NoError,
+        vec![a_rr("explicit-pref.test.", 60, "198.51.100.1")],
+        Vec::new(),
+    );
+    let actions = env.complete_route_probe(&mut m, actions, |dst| match dst.ip() {
+        IpAddr::V6(_) => None,
+        IpAddr::V4(_) => Some(SourceAddressInfo::from_ip("198.51.100.2".parse().unwrap())),
+    });
+    assert_eq!(
+        expect_finish_addresses(actions).unwrap(),
+        vec![
+            "[2001:db8::1]:443".parse().unwrap(),
+            "[fd11::1]:443".parse().unwrap(),
+            "198.51.100.1:443".parse().unwrap(),
+        ]
+    );
+
+    // 3. Custom AddressSelectionPolicy (prefer IPv4 via ::ffff:0:0/96 -> 100) reorders Any.
+    let prefer_v4_policy = AddressSelectionPolicy::default()
+        .with_precedence(Ipv4Addr::UNSPECIFIED.into(), 0, 100)
+        .unwrap();
+    let mut env_custom = TestEnv::new(true).with_address_selection_policy(prefer_v4_policy);
+    let (mut m, actions) = env_custom.start_resolve(ResolveRequest::new("policy.test.", 443));
+    let (a, aaaa) = take_dual_queries(actions, "policy.test.");
+    assert!(
+        env_custom
+            .respond(
+                &mut m,
+                &aaaa,
+                Rcode::NoError,
+                vec![aaaa_rr("policy.test.", 60, "2001:db8::1")],
+                Vec::new(),
+            )
+            .is_empty()
+    );
+    let actions = env_custom.respond(
+        &mut m,
+        &a,
+        Rcode::NoError,
+        vec![a_rr("policy.test.", 60, "10.1.2.3")],
+        Vec::new(),
+    );
+    let actions = env_custom.complete_route_probe(&mut m, actions, |dst| match dst.ip() {
+        IpAddr::V6(_) => Some(SourceAddressInfo::from_ip("2001:db8::2".parse().unwrap())),
+        IpAddr::V4(_) => Some(SourceAddressInfo::from_ip("10.1.2.4".parse().unwrap())),
+    });
+    assert_eq!(
+        expect_finish_addresses(actions).unwrap(),
+        vec![
+            "10.1.2.3:443".parse().unwrap(),
+            "[2001:db8::1]:443".parse().unwrap(),
+        ]
+    );
+}
+
+#[test]
+fn single_address_and_disabled_address_selection_skip_route_probing() {
+    // 1. Single address never emits ProbeRoutes.
+    let mut env = TestEnv::new(true);
+    let (mut m, actions) = env.start_resolve(
+        ResolveRequest::new("single.test.", 443).with_address_family(AddressFamily::Ipv4Only),
+    );
+    let sent = take_single_query(actions);
+    let actions = env.respond(
+        &mut m,
+        &sent,
+        Rcode::NoError,
+        vec![a_rr("single.test.", 60, "192.0.2.1")],
+        Vec::new(),
+    );
+    assert!(m.is_complete());
+    assert_eq!(
+        expect_finish_addresses(actions).unwrap(),
+        vec!["192.0.2.1:443".parse().unwrap()]
+    );
+
+    // 2. Ipv4Only filters dual-stack hosts down to 1 address before probing.
+    let mut env_hosts = TestEnv::new(true).with_hosts("2001:db8::1 h.test\n192.0.2.1 h.test\n");
+    let (m, actions) = env_hosts.start_resolve(
+        ResolveRequest::new("h.test", 443).with_address_family(AddressFamily::Ipv4Only),
+    );
+    assert!(m.is_complete());
+    assert_eq!(
+        expect_finish_addresses(actions).unwrap(),
+        vec!["192.0.2.1:443".parse().unwrap()]
+    );
+
+    // 3. Disabled address_selection preserves raw wire order without emitting ProbeRoutes.
+    let mut env_disabled = TestEnv::new(true).with_address_selection(false);
+    let (mut m, actions) = env_disabled.start_resolve(ResolveRequest::new("raw.test.", 443));
+    let (a, aaaa) = take_dual_queries(actions, "raw.test.");
+    assert!(
+        env_disabled
+            .respond(
+                &mut m,
+                &aaaa,
+                Rcode::NoError,
+                vec![
+                    aaaa_rr("raw.test.", 60, "fd11::1"),
+                    aaaa_rr("raw.test.", 60, "2001:db8::1"),
+                ],
+                Vec::new(),
+            )
+            .is_empty()
+    );
+    let actions = env_disabled.respond(
+        &mut m,
+        &a,
+        Rcode::NoError,
+        vec![a_rr("raw.test.", 60, "192.0.2.1")],
+        Vec::new(),
+    );
+    assert!(m.is_complete());
+    assert_eq!(
+        expect_finish_addresses(actions).unwrap(),
+        vec![
+            "[fd11::1]:443".parse().unwrap(),
+            "[2001:db8::1]:443".parse().unwrap(),
+            "192.0.2.1:443".parse().unwrap(),
+        ]
+    );
+}
+
+#[test]
+fn endpoint_discovery_probe_routes_sorts_multi_address_family_and_locks_search_candidates() {
+    let mut env = TestEnv::new(true).with_search(&["corp.test", "prod.test"]);
+    let (mut m, actions) = env.start_endpoints(endpoint_query("api"));
+    let (a, aaaa) = take_dual_queries(actions, "api.corp.test.");
+
+    // A settles with NODATA (buffered because search candidate is unlocked).
+    assert!(
+        env.respond(
+            &mut m,
+            &a,
+            Rcode::NoError,
+            Vec::new(),
+            vec![soa_rr("corp.test.", 30, 30)],
+        )
+        .is_empty()
+    );
+
+    // AAAA settles with 2 addresses (ULA + global) -> emits ProbeRoutes, does NOT finalize yet.
+    let actions = env.respond(
+        &mut m,
+        &aaaa,
+        Rcode::NoError,
+        vec![
+            aaaa_rr("api.corp.test.", 60, "fd22::1"),
+            aaaa_rr("api.corp.test.", 60, "2001:db8:1::1"),
+        ],
+        Vec::new(),
+    );
+    assert!(!m.is_complete());
+    let LookupAction::ProbeRoutes {
+        id,
+        ref destinations,
+    } = actions[0]
+    else {
+        panic!("expected ProbeRoutes, got {actions:?}");
+    };
+    assert_eq!(destinations.len(), 2);
+    assert!(m.is_route_probe_active(id));
+
+    // Stale probe ID is ignored safely.
+    assert!(
+        env.deliver_route_probed(&mut m, RouteProbeId(999), &[])
+            .is_empty()
+    );
+    assert!(m.is_route_probe_active(id));
+
+    // Completing the probe sorts global before ULA, locks candidate, flushes buffered A NoData, and finishes.
+    let actions = env.complete_route_probe(&mut m, actions, |dst| {
+        if dst.ip() == "fd22::1".parse::<IpAddr>().unwrap() {
+            Some(SourceAddressInfo {
+                mobility: SourceMobility::CareOf,
+                ..SourceAddressInfo::from_ip("fd22::2".parse().unwrap())
+            })
+        } else {
+            Some(SourceAddressInfo::from_ip("2001:db8:1::2".parse().unwrap()))
+        }
+    });
+    assert!(m.is_complete());
+    assert!(!m.is_route_probe_active(id));
+    assert_eq!(
+        actions.len(),
+        3,
+        "expected AAAA answer + buffered A NoData + Finish: {actions:?}"
+    );
+    match &actions[0] {
+        LookupAction::EmitAnswer(ans) => {
+            assert_eq!(ans.families, EndpointFamilies::Ipv6);
+            assert!(matches!(
+                &ans.outcome,
+                EndpointOutcome::Addresses(addrs)
+                    if addrs == &[
+                        "[2001:db8:1::1]:8443".parse().unwrap(),
+                        "[fd22::1]:8443".parse().unwrap(),
+                    ]
+            ));
+        }
+        other => panic!("expected EmitAnswer(AAAA), got {other:?}"),
+    }
+    assert!(matches!(
+        &actions[1],
+        LookupAction::EmitAnswer(ans)
+            if ans.families == EndpointFamilies::Ipv4
+                && matches!(ans.outcome, EndpointOutcome::NoData)
+    ));
+    assert!(matches!(
+        &actions[2],
+        LookupAction::Finish(LookupResult::Endpoints(Ok(())))
+    ));
+}
+
+#[test]
+fn deadline_expiry_cancels_active_route_probes_in_both_ordinary_and_endpoint_modes() {
+    // 1. Ordinary resolve deadline expiry during ProbingRoutes emits CancelRouteProbe + Timeout.
+    let mut env = TestEnv::new(true);
+    let dl = env.now + Duration::from_secs(2);
+    let (mut m, actions) =
+        env.start_resolve(ResolveRequest::new("localhost", 443).with_deadline(Some(dl)));
+    let LookupAction::ProbeRoutes { id, .. } = actions[0] else {
+        panic!("expected ProbeRoutes for dual-stack localhost, got {actions:?}");
+    };
+    assert_eq!(m.next_deadline(), Some(dl));
+    assert!(m.is_route_probe_active(id));
+
+    env.now = dl;
+    let actions = env.expire_deadline(&mut m);
+    assert!(m.is_complete());
+    assert!(!m.is_route_probe_active(id));
+    assert_eq!(actions.len(), 2);
+    assert!(matches!(actions[0], LookupAction::CancelRouteProbe { id: cid } if cid == id));
+    assert!(matches!(
+        actions[1],
+        LookupAction::Finish(LookupResult::Addresses(Err(AioductError::Timeout)))
+    ));
+
+    // 2. Endpoint discovery deadline after emitting A while AAAA ProbeRoutes is pending returns Ok(()).
+    let mut q = endpoint_query("half-probe.test.");
+    q.deadline = Some(env.now + Duration::from_secs(2));
+    let (mut m, actions) = env.start_endpoints(q);
+    let (a, aaaa) = take_dual_queries(actions, "half-probe.test.");
+    let a_actions = env.respond(
+        &mut m,
+        &a,
+        Rcode::NoError,
+        vec![a_rr("half-probe.test.", 60, "192.0.2.1")],
+        Vec::new(),
+    );
+    let _a_ans = expect_single_answer(a_actions);
+    let probe_actions = env.respond(
+        &mut m,
+        &aaaa,
+        Rcode::NoError,
+        vec![
+            aaaa_rr("half-probe.test.", 60, "2001:db8::1"),
+            aaaa_rr("half-probe.test.", 60, "2001:db8::2"),
+        ],
+        Vec::new(),
+    );
+    let LookupAction::ProbeRoutes { id: v6_probe, .. } = probe_actions[0] else {
+        panic!("expected ProbeRoutes for AAAA, got {probe_actions:?}");
+    };
+    env.now += Duration::from_secs(2);
+    let actions = env.expire_deadline(&mut m);
+    assert!(m.is_complete());
+    assert!(!m.is_route_probe_active(v6_probe));
+    assert_eq!(actions.len(), 2);
+    assert!(matches!(
+        actions[0],
+        LookupAction::CancelRouteProbe { id } if id == v6_probe
+    ));
+    assert!(matches!(
+        actions[1],
+        LookupAction::Finish(LookupResult::Endpoints(Ok(())))
+    ));
+}
+
+#[test]
+fn route_probe_edge_cases_hosts_fallback_concurrent_probes_and_malformed_sources() {
+    // 1. `[Dns, Files]` fallback in Endpoints mode to multi-address HostsTable triggers
+    //    `ProbingRoutes(LocalEndpoints)` and handles both RouteProbed and DeadlineExpired.
+    let mut env = TestEnv::new(true)
+        .with_lookup_order(vec![LookupSource::Dns, LookupSource::Files])
+        .with_hosts("198.51.100.10 fallback.test\n2001:db8::10 fallback.test\n");
+    let (mut m, actions) = env.start_endpoints(endpoint_query("fallback.test."));
+    let (a, aaaa) = take_dual_queries(actions, "fallback.test.");
+    assert!(
+        env.respond(&mut m, &a, Rcode::NxDomain, Vec::new(), Vec::new())
+            .is_empty()
+    );
+    let probe_actions = env.respond(&mut m, &aaaa, Rcode::NxDomain, Vec::new(), Vec::new());
+    let LookupAction::ProbeRoutes {
+        id,
+        ref destinations,
+    } = probe_actions[0]
+    else {
+        panic!("expected ProbeRoutes for multi-address hosts fallback, got {probe_actions:?}");
+    };
+    assert_eq!(destinations.len(), 2);
+    assert!(m.is_route_probe_active(id));
+    // Short/mismatched sources slice (only 1 element for 2 destinations): entry 1 defaults to None
+    // so entry 0 (reachable) beats entry 1 without panicking.
+    let first_is_v4 = destinations[0].is_ipv4();
+    let single_src = if first_is_v4 {
+        vec![Some(SourceAddressInfo::from_ip(
+            "198.51.100.2".parse().unwrap(),
+        ))]
+    } else {
+        vec![Some(SourceAddressInfo::from_ip(
+            "2001:db8::2".parse().unwrap(),
+        ))]
+    };
+    let done = env.deliver_route_probed(&mut m, id, &single_src);
+    assert!(m.is_complete());
+    let ans = expect_single_answer_and_finish(done);
+    assert!(matches!(
+        ans.outcome,
+        EndpointOutcome::Addresses(ref addrs) if addrs.len() == 2 && addrs[0] == destinations[0]
+    ));
+    // Post-completion RouteProbed is a safe no-op.
+    assert!(env.deliver_route_probed(&mut m, id, &[]).is_empty());
+
+    // 2. Concurrent multi-address A and AAAA probes in unlocked search Endpoints mode
+    //    complete out-of-order cleanly, and RouteProbed arriving at `now >= deadline`
+    //    expires instead of emitting stale answers.
+    let mut env2 = TestEnv::new(true).with_search(&["a.test", "b.test"]);
+    let (mut m2, actions) = env2.start_endpoints(endpoint_query("svc"));
+    let (a, aaaa) = take_dual_queries(actions, "svc.a.test.");
+    let p_v6 = env2.respond(
+        &mut m2,
+        &aaaa,
+        Rcode::NoError,
+        vec![
+            aaaa_rr("svc.a.test.", 60, "fd11::1"),
+            aaaa_rr("svc.a.test.", 60, "2001:db8::1"),
+        ],
+        Vec::new(),
+    );
+    let LookupAction::ProbeRoutes { id: id_v6, .. } = p_v6[0] else {
+        panic!("expected ProbeRoutes for AAAA");
+    };
+    let p_v4 = env2.respond(
+        &mut m2,
+        &a,
+        Rcode::NoError,
+        vec![
+            a_rr("svc.a.test.", 60, "192.0.2.1"),
+            a_rr("svc.a.test.", 60, "198.51.100.1"),
+        ],
+        Vec::new(),
+    );
+    let LookupAction::ProbeRoutes { id: id_v4, .. } = p_v4[0] else {
+        panic!("expected ProbeRoutes for A");
+    };
+    // Complete IPv4 probe first -> locks candidate & emits IPv4, still waiting for IPv6 probe.
+    let a_done = env2.deliver_route_probed(
+        &mut m2,
+        id_v4,
+        &[
+            None,
+            Some(SourceAddressInfo::from_ip("198.51.100.2".parse().unwrap())),
+        ],
+    );
+    assert!(!m2.is_complete());
+    let a_ans = expect_single_answer(a_done);
+    assert!(matches!(
+        a_ans.outcome,
+        EndpointOutcome::Addresses(ref addrs)
+            if addrs == &[
+                "198.51.100.1:8443".parse().unwrap(),
+                "192.0.2.1:8443".parse().unwrap(),
+            ]
+    ));
+    // Complete IPv6 probe second -> emits IPv6 and finishes.
+    let v6_done = env2.deliver_route_probed(
+        &mut m2,
+        id_v6,
+        &[
+            Some(SourceAddressInfo::from_ip("fd11::2".parse().unwrap())),
+            Some(SourceAddressInfo::from_ip("2001:db8::2".parse().unwrap())),
+        ],
+    );
+    assert!(m2.is_complete());
+    let v6_ans = expect_single_answer_and_finish(v6_done);
+    assert!(matches!(
+        v6_ans.outcome,
+        EndpointOutcome::Addresses(ref addrs)
+            if addrs == &[
+                "[2001:db8::1]:8443".parse().unwrap(),
+                "[fd11::1]:8443".parse().unwrap(),
+            ]
+    ));
+
+    // 3. RouteProbed arriving at `now >= deadline` triggers expiry and CancelRouteProbe.
+    let dl = env.now + Duration::from_secs(1);
+    let (mut m3, actions) =
+        env.start_resolve(ResolveRequest::new("localhost", 443).with_deadline(Some(dl)));
+    let LookupAction::ProbeRoutes { id: id3, .. } = actions[0] else {
+        panic!("expected ProbeRoutes");
+    };
+    env.now = dl;
+    let expired = env.deliver_route_probed(&mut m3, id3, &[]);
+    assert!(m3.is_complete());
+    assert!(matches!(
+        expired.as_slice(),
+        [
+            LookupAction::CancelRouteProbe { id },
+            LookupAction::Finish(LookupResult::Addresses(Err(AioductError::Timeout)))
+        ] if *id == id3
+    ));
+
+    // 4. DNS Endpoints mode enforces explicit AddressFamily::PreferIpv6 / PreferIpv4
+    //    after RFC 6724 sorting (RFC 6724 §1) even when an AAAA RRset mixes native
+    //    IPv6 and IPv4-mapped IPv6 addresses.
+    let prefer_v4_gai = AddressSelectionPolicy::parse_gai_conf(
+        "precedence ::ffff:0:0/96 100\nprecedence ::/0 40\n",
+    );
+    let mut env_v6pref = TestEnv::new(true).with_address_selection_policy(prefer_v4_gai);
+    let mut q_v6pref = endpoint_query("mapped-aaaa.test.");
+    q_v6pref.address_family = AddressFamily::PreferIpv6;
+    let (mut m_v6pref, actions) = env_v6pref.start_endpoints(q_v6pref);
+    let (a_q, aaaa_q) = take_dual_queries(actions, "mapped-aaaa.test.");
+    let probe_v6 = env_v6pref.respond(
+        &mut m_v6pref,
+        &aaaa_q,
+        Rcode::NoError,
+        vec![
+            aaaa_rr("mapped-aaaa.test.", 60, "::ffff:192.0.2.1"),
+            aaaa_rr("mapped-aaaa.test.", 60, "2001:db8::1"),
+        ],
+        Vec::new(),
+    );
+    let v6_done = env_v6pref.complete_route_probe(&mut m_v6pref, probe_v6, |dst| {
+        if dst.ip() == "2001:db8::1".parse::<IpAddr>().unwrap() {
+            Some(SourceAddressInfo::from_ip("2001:db8::2".parse().unwrap()))
+        } else {
+            Some(SourceAddressInfo::from_ip(
+                "::ffff:192.0.2.2".parse().unwrap(),
+            ))
+        }
+    });
+    let v6_ans = expect_single_answer(v6_done);
+    assert!(
+        matches!(
+            v6_ans.outcome,
+            EndpointOutcome::Addresses(ref addrs)
+                if addrs == &[
+                    "[2001:db8::1]:8443".parse().unwrap(),
+                    "[::ffff:192.0.2.1]:8443".parse().unwrap(),
+                ]
+        ),
+        "PreferIpv6 in DNS Endpoints must not be inverted by IPv4-preferring gai.conf: {v6_ans:?}"
+    );
+    let _ = env_v6pref.respond(&mut m_v6pref, &a_q, Rcode::NoError, Vec::new(), Vec::new());
+
+    // Conversely, PreferIpv4 with default (IPv6-preferring) policy keeps mapped IPv4 ahead of native IPv6.
+    let mut env_v4pref = TestEnv::new(true);
+    let mut q_v4pref = endpoint_query("mapped-aaaa-v4.test.");
+    q_v4pref.address_family = AddressFamily::PreferIpv4;
+    let (mut m_v4pref, actions) = env_v4pref.start_endpoints(q_v4pref);
+    let (a_q2, aaaa_q2) = take_dual_queries(actions, "mapped-aaaa-v4.test.");
+    let probe_v4 = env_v4pref.respond(
+        &mut m_v4pref,
+        &aaaa_q2,
+        Rcode::NoError,
+        vec![
+            aaaa_rr("mapped-aaaa-v4.test.", 60, "2001:db8::1"),
+            aaaa_rr("mapped-aaaa-v4.test.", 60, "::ffff:192.0.2.1"),
+        ],
+        Vec::new(),
+    );
+    let v4_done = env_v4pref.complete_route_probe(&mut m_v4pref, probe_v4, |dst| {
+        if dst.ip() == "2001:db8::1".parse::<IpAddr>().unwrap() {
+            Some(SourceAddressInfo::from_ip("2001:db8::2".parse().unwrap()))
+        } else {
+            Some(SourceAddressInfo::from_ip(
+                "::ffff:192.0.2.2".parse().unwrap(),
+            ))
+        }
+    });
+    let v4_ans = expect_single_answer(v4_done);
+    assert!(
+        matches!(
+            v4_ans.outcome,
+            EndpointOutcome::Addresses(ref addrs)
+                if addrs == &[
+                    "[::ffff:192.0.2.1]:8443".parse().unwrap(),
+                    "[2001:db8::1]:8443".parse().unwrap(),
+                ]
+        ),
+        "PreferIpv4 in DNS Endpoints must not be inverted by IPv6-preferring default policy: {v4_ans:?}"
+    );
+    let _ = env_v4pref.respond(&mut m_v4pref, &a_q2, Rcode::NoError, Vec::new(), Vec::new());
+
+    // 5. Additional state-machine edge coverage:
+    //    - `is_route_probe_active` and `RouteProbed` in Idle / Running(Ordinary) / Completed
+    //    - stale `RouteProbeId` during `ProbingRoutes`
+    //    - `expire_deadline` during `ProbingRoutes(LocalEndpoints)` (`[Dns, Files]` fallback)
+    //    - `filter_allowed_family` deduplicating IPv4 + mapped IPv4 under `Ipv4Only`.
+    let mut idle_m = LookupMachine::new_resolve(
+        ResolveRequest::new("localhost", 443),
+        env.current(),
+        env.machine_config.clone(),
+    );
+    assert!(!idle_m.is_route_probe_active(RouteProbeId(1)));
+    assert!(
+        env.deliver_route_probed(&mut idle_m, RouteProbeId(1), &[])
+            .is_empty()
+    );
+
+    idle_m.start(&mut env.cache, &mut env.tracker, &mut env.rng, env.now);
+    let probe_acts = drain_actions(&mut idle_m);
+    let LookupAction::ProbeRoutes { id: local_id, .. } = probe_acts[0] else {
+        panic!("expected ProbeRoutes for localhost");
+    };
+    assert_eq!(idle_m.next_deadline(), None);
+    // Stale probe ID while in `ProbingRoutes` is ignored without completing.
+    assert!(
+        env.deliver_route_probed(&mut idle_m, RouteProbeId(999), &[])
+            .is_empty()
+    );
+    assert!(idle_m.is_route_probe_active(local_id));
+    let _ = env.complete_route_probe(&mut idle_m, probe_acts, |dst| {
+        Some(SourceAddressInfo::from_ip(dst.ip()))
+    });
+    assert!(idle_m.is_complete());
+
+    // `RouteProbed` while in `Running(Ordinary)` is a safe no-op.
+    let (mut ord_m, _) = env.start_resolve(ResolveRequest::new("running-ord.test.", 443));
+    assert!(!ord_m.is_route_probe_active(RouteProbeId(1)));
+    assert!(
+        env.deliver_route_probed(&mut ord_m, RouteProbeId(1), &[])
+            .is_empty()
+    );
+
+    // `expire_deadline` while in `ProbingRoutes(LocalEndpoints)` cancels probe and times out.
+    let mut env_fb = TestEnv::new(true)
+        .with_lookup_order(vec![LookupSource::Dns, LookupSource::Files])
+        .with_hosts("198.51.100.10 fb-dl.test\n2001:db8::10 fb-dl.test\n");
+    let mut fb_q = endpoint_query("fb-dl.test.");
+    let fb_dl = env_fb.now + Duration::from_secs(2);
+    fb_q.deadline = Some(fb_dl);
+    let (mut fb_m, fb_acts) = env_fb.start_endpoints(fb_q);
+    let (fb_a, fb_aaaa) = take_dual_queries(fb_acts, "fb-dl.test.");
+    assert!(
+        env_fb
+            .respond(&mut fb_m, &fb_a, Rcode::NxDomain, Vec::new(), Vec::new())
+            .is_empty()
+    );
+    let fb_probe = env_fb.respond(&mut fb_m, &fb_aaaa, Rcode::NxDomain, Vec::new(), Vec::new());
+    let LookupAction::ProbeRoutes { id: fb_pid, .. } = fb_probe[0] else {
+        panic!("expected ProbeRoutes for hosts fallback");
+    };
+    assert_eq!(fb_m.next_deadline(), Some(fb_dl));
+    env_fb.now = fb_dl;
+    let fb_expired = env_fb.expire_deadline(&mut fb_m);
+    assert!(matches!(
+        fb_expired.as_slice(),
+        [
+            LookupAction::CancelRouteProbe { id },
+            LookupAction::Finish(LookupResult::Endpoints(Err(AioductError::Timeout)))
+        ] if *id == fb_pid
+    ));
+
+    // `filter_allowed_family` canonicalizes IPv4-mapped IPv6 before deduplication.
+    let deduped_v4 = crate::dns::machine::lookup::plan::filter_allowed_family(
+        vec![
+            "192.0.2.1:443".parse().unwrap(),
+            "[::ffff:192.0.2.1]:443".parse().unwrap(),
+        ],
+        AddressFamily::Ipv4Only,
+    );
+    assert_eq!(deduped_v4, vec!["192.0.2.1:443".parse().unwrap()]);
 }

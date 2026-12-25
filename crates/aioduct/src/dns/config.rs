@@ -7,6 +7,7 @@ use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 use std::time::Duration;
 
+use super::addr_select::AddressSelectionPolicy;
 use super::cache::DEFAULT_MAX_ENTRIES;
 use super::hosts::HostsTable;
 use crate::AioductError;
@@ -472,6 +473,11 @@ pub struct DnsConfig {
     pub(crate) options: LookupOptions,
     /// Maximum cached positive and negative DNS entries (`0` disables caching).
     pub(crate) cache_max_entries: usize,
+    /// Enable RFC 6724 §6 destination address selection with kernel route
+    /// probing (`Source(D)`) when multiple addresses are returned (default `true`).
+    pub(crate) address_selection: bool,
+    /// RFC 6724 §2.1 address selection policy table and IPv4 scope rules.
+    pub(crate) address_selection_policy: AddressSelectionPolicy,
     /// Optional static hosts entries attached to this configuration snapshot.
     pub(crate) hosts: HostsTable,
 }
@@ -484,6 +490,8 @@ impl Default for DnsConfig {
             domain_routes: Vec::new(),
             options: LookupOptions::default(),
             cache_max_entries: DEFAULT_MAX_ENTRIES,
+            address_selection: true,
+            address_selection_policy: AddressSelectionPolicy::default(),
             hosts: HostsTable::default(),
         }
     }
@@ -663,6 +671,30 @@ impl DnsConfig {
         self
     }
 
+    /// Enable or disable RFC 6724 §6 destination address selection (default
+    /// `true`).
+    ///
+    /// When enabled and a lookup yields two or more addresses, the resolver
+    /// probes the OS routing table for each destination's source address
+    /// without transmitting network packets and orders destinations by RFC 6724
+    /// §6 rules using [`Self::address_selection_policy`]. Explicit
+    /// [`AddressFamily`](crate::AddressFamily) preferences (`PreferIpv4`,
+    /// `PreferIpv6`, `Ipv4Only`, `Ipv6Only`) are never overridden by RFC 6724
+    /// (RFC 6724 §1).
+    #[must_use = "returns the modified DnsConfig without mutating in place"]
+    pub fn with_address_selection(mut self, enabled: bool) -> Self {
+        self.address_selection = enabled;
+        self
+    }
+
+    /// Set a custom RFC 6724 §2.1 [`AddressSelectionPolicy`] table (for example
+    /// parsed from `gai.conf(5)` text or built programmatically).
+    #[must_use = "returns the modified DnsConfig without mutating in place"]
+    pub fn with_address_selection_policy(mut self, policy: AddressSelectionPolicy) -> Self {
+        self.address_selection_policy = policy;
+        self
+    }
+
     /// Parse static host entries in standard `hosts(5)` format into this
     /// configuration, replacing any prior hosts table.
     #[must_use = "returns the modified DnsConfig without mutating in place"]
@@ -735,6 +767,16 @@ impl DnsConfig {
     /// (`0` indicates caching is disabled).
     pub fn cache_max_entries(&self) -> usize {
         self.cache_max_entries
+    }
+
+    /// Return whether RFC 6724 §6 destination address selection is enabled.
+    pub fn address_selection(&self) -> bool {
+        self.address_selection
+    }
+
+    /// Return the configured RFC 6724 §2.1 address selection policy table.
+    pub fn address_selection_policy(&self) -> &AddressSelectionPolicy {
+        &self.address_selection_policy
     }
 
     /// Returns the most specific matching split-DNS [`DomainRoute`] for `host`,
@@ -1630,6 +1672,9 @@ mod tests {
             .with_timeout(Duration::MAX);
         assert_eq!(max_route.timeout(), Some(Duration::from_secs(30)));
 
+        let custom_policy = AddressSelectionPolicy::default()
+            .with_precedence(Ipv4Addr::UNSPECIFIED.into(), 0, 100)
+            .unwrap();
         let config = DnsConfig::from_name_servers([udp.clone()])
             .with_search(["", ".", "bad host", "SVC.LOCAL.", "svc.local", "corp.test."])
             .with_domain_route(route.clone())
@@ -1648,6 +1693,8 @@ mod tests {
                 LookupSource::Dns,
             ])
             .with_cache_max_entries(256)
+            .with_address_selection(false)
+            .with_address_selection_policy(custom_policy.clone())
             .with_hosts_text("127.0.0.1 demo.local\n");
 
         assert_eq!(config.name_servers(), &[udp]);
@@ -1669,9 +1716,16 @@ mod tests {
             &[LookupSource::Dns, LookupSource::Files]
         );
         assert_eq!(config.cache_max_entries(), 256);
+        assert!(!config.address_selection());
+        assert_eq!(config.address_selection_policy(), &custom_policy);
+        assert!(DnsConfig::default().address_selection());
+        assert_eq!(
+            DnsConfig::default().address_selection_policy(),
+            &AddressSelectionPolicy::default()
+        );
 
         // `with_name_servers` replaces primary upstream servers while preserving
-        // hosts, search domains, split-DNS routes, cache capacity, and options.
+        // hosts, search domains, split-DNS routes, cache capacity, address selection, and options.
         let replacement = NameServer::udp("9.9.9.9:53".parse().unwrap()).unwrap();
         let overridden = config.clone().with_name_servers([replacement.clone()]);
         assert_eq!(overridden.name_servers(), &[replacement]);
@@ -1687,6 +1741,11 @@ mod tests {
         assert_eq!(overridden.no_aaaa(), config.no_aaaa());
         assert_eq!(overridden.lookup_order(), config.lookup_order());
         assert_eq!(overridden.cache_max_entries(), config.cache_max_entries());
+        assert_eq!(overridden.address_selection(), config.address_selection());
+        assert_eq!(
+            overridden.address_selection_policy(),
+            config.address_selection_policy()
+        );
         assert!(overridden.hosts.lookup("demo.local", 80).is_some());
 
         // Builder clamping parity with effective resolver bounds.

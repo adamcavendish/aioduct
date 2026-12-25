@@ -7,14 +7,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::exchange::{
-    ExchangeAction, ExchangeConfig, ExchangeEvent, ExchangeMachine, QueryTransport,
+    DnsRng, ExchangeAction, ExchangeConfig, ExchangeEvent, ExchangeMachine, QueryTransport,
     QueryTransportKind, SeededDnsRng,
 };
 use super::lookup::{
     ExchangeId, LookupAction, LookupEvent, LookupMachine, LookupMachineConfig, LookupResult,
-    MAX_CNAME_HOPS,
+    MAX_CNAME_HOPS, RouteProbeId,
 };
 use crate::AddressFamily;
+use crate::dns::addr_select::{AddressSelectionPolicy, SourceAddressInfo, SourceMobility};
 use crate::dns::cache::{
     CacheEntry, CacheEntryMeta, CacheInsertOutcome, CacheKey, CacheScope, DnsCache, DnsCacheConfig,
     MAX_DNS_TTL_DURATION, NegativeEntryInput, NegativeKind, PositiveEntryInput,
@@ -592,6 +593,7 @@ pub fn check_raw_exchange_and_lookup(data: &[u8]) -> Result<(), String> {
             let mut now = base_now;
             let mut in_flight: BTreeMap<ExchangeId, (SocketAddr, QueryTransportKind, Instant)> =
                 BTreeMap::new();
+            let mut in_flight_probes: BTreeMap<RouteProbeId, Vec<SocketAddr>> = BTreeMap::new();
             let mut finish_count = 0usize;
             let mut steps = 0usize;
 
@@ -627,10 +629,22 @@ pub fn check_raw_exchange_and_lookup(data: &[u8]) -> Result<(), String> {
                         LookupAction::CancelExchange { id } => {
                             in_flight.remove(&id);
                         }
+                        LookupAction::ProbeRoutes { id, destinations } => {
+                            in_flight_probes.insert(id, destinations);
+                        }
+                        LookupAction::CancelRouteProbe { id } => {
+                            in_flight_probes.remove(&id);
+                        }
                         LookupAction::EmitAnswer(_) => {}
                         LookupAction::Finish(_) => {
+                            if !in_flight.is_empty() || !in_flight_probes.is_empty() {
+                                return Err(format!(
+                                    "raw LookupMachine emitted Finish with uncancelled in-flight work (exchanges={}, probes={})",
+                                    in_flight.len(),
+                                    in_flight_probes.len()
+                                ));
+                            }
                             finish_count += 1;
-                            in_flight.clear();
                         }
                     }
                 }
@@ -644,7 +658,24 @@ pub fn check_raw_exchange_and_lookup(data: &[u8]) -> Result<(), String> {
                     break;
                 }
 
-                if let Some((&id, &(addr, transport, q_deadline))) = in_flight.iter().next() {
+                if let Some((&probe_id, destinations)) = in_flight_probes.iter().next() {
+                    let sources: Vec<Option<SourceAddressInfo>> = destinations
+                        .iter()
+                        .map(|dst| Some(SourceAddressInfo::from_ip(dst.ip())))
+                        .collect();
+                    in_flight_probes.remove(&probe_id);
+                    machine.handle_event(
+                        LookupEvent::RouteProbed {
+                            id: probe_id,
+                            sources: &sources,
+                            now,
+                        },
+                        &mut cache,
+                        &mut tracker,
+                        &mut rng,
+                    );
+                } else if let Some((&id, &(addr, transport, q_deadline))) = in_flight.iter().next()
+                {
                     // Feed raw bytes first, then advance to timeout if still active.
                     machine.handle_event(
                         LookupEvent::ExchangeResponse {
@@ -1395,11 +1426,22 @@ pub fn check_structured_lookup(input: StructuredLookupInput) -> Result<(), Strin
         lookup_order,
     };
 
+    let address_selection = (input.pick_order_bits & 0x18) != 0x18;
+    let address_selection_policy = if (input.pick_order_bits & 0x18) == 0x10 {
+        AddressSelectionPolicy::default()
+            .with_precedence(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0, 100)
+            .unwrap_or_default()
+    } else {
+        AddressSelectionPolicy::default()
+    };
+
     let dns_config = DnsConfig {
         name_servers: servers.clone(),
         search: input.search.iter().take(4).cloned().collect(),
         domain_routes: domain_routes.clone(),
         options,
+        address_selection,
+        address_selection_policy,
         ..Default::default()
     };
     let hosts = HostsTable::parse(&input.hosts_text);
@@ -1500,6 +1542,59 @@ pub fn check_structured_lookup(input: StructuredLookupInput) -> Result<(), Strin
         return Err("topology generation sync did not advance cache/tracker".to_owned());
     }
 
+    // Periodically fuzz fatal RNG failures (`abort_fatal`) to verify zero orphan
+    // `CancelExchange` / `CancelRouteProbe` actions and clean probe/exchange cleanup.
+    if (input.rng_seed & 0x7) == 0 {
+        struct CountdownFuzzRng {
+            remaining: usize,
+            inner: SeededDnsRng,
+        }
+
+        impl DnsRng for CountdownFuzzRng {
+            fn next_u16(&mut self) -> Result<u16, DnsError> {
+                if self.remaining == 0 {
+                    return Err(DnsError::Entropy {
+                        os_code: None,
+                        message: "fuzz entropy failure".to_owned(),
+                    });
+                }
+                self.remaining -= 1;
+                self.inner.next_u16()
+            }
+
+            fn next_u64(&mut self) -> Result<u64, DnsError> {
+                if self.remaining == 0 {
+                    return Err(DnsError::Entropy {
+                        os_code: None,
+                        message: "fuzz entropy failure".to_owned(),
+                    });
+                }
+                self.remaining -= 1;
+                self.inner.next_u64()
+            }
+        }
+
+        let mut fail_rng = CountdownFuzzRng {
+            remaining: ((input.pick_order_bits >> 32) % 6) as usize,
+            inner: SeededDnsRng::new(input.rng_seed ^ 0xA5A5_5A5A),
+        };
+        let mut scratch_cache = DnsCache::with_generation(cache.config(), current.generation);
+        let mut scratch_tracker = ServerTracker::new();
+        scratch_tracker.sync_generation(current.generation);
+        let _ = run_single_lookup_pass(
+            &input,
+            &current,
+            &machine_cfg,
+            address_family,
+            &second_selection,
+            first_route_domain.as_deref(),
+            &mut scratch_cache,
+            &mut scratch_tracker,
+            &mut fail_rng,
+            second_end_now,
+        )?;
+    }
+
     // Verify cache invariants & purge_expired cleanup at far future.
     verify_cache_bounds(&cache)?;
     let far_future = add_duration_clamped(
@@ -1527,7 +1622,7 @@ fn run_single_lookup_pass(
     first_route_domain: Option<&str>,
     cache: &mut DnsCache,
     tracker: &mut ServerTracker,
-    rng: &mut SeededDnsRng,
+    rng: &mut impl DnsRng,
     start_now: Instant,
 ) -> Result<Instant, String> {
     let overall_deadline = input
@@ -1582,9 +1677,13 @@ fn run_single_lookup_pass(
     }
 
     let mut in_flight: BTreeMap<ExchangeId, InFlightLookupQuery> = BTreeMap::new();
+    let mut in_flight_probes: BTreeMap<RouteProbeId, Vec<SocketAddr>> = BTreeMap::new();
     let mut seen_ids: BTreeSet<ExchangeId> = BTreeSet::new();
+    let mut seen_probe_ids: BTreeSet<RouteProbeId> = BTreeSet::new();
     let mut cancelled_ids: BTreeSet<ExchangeId> = BTreeSet::new();
+    let mut cancelled_probe_ids: BTreeSet<RouteProbeId> = BTreeSet::new();
     let mut max_id_seen: u64 = 0;
+    let mut max_probe_id_seen: u64 = 0;
     let mut emitted_answers: Vec<EndpointAnswer> = Vec::new();
     let mut finish_result: Option<LookupResult> = None;
     let mut total_queries_emitted = 0usize;
@@ -1728,6 +1827,44 @@ fn run_single_lookup_pass(
                     }
                     in_flight.remove(&id);
                 }
+                LookupAction::ProbeRoutes { id, destinations } => {
+                    if !current.snapshot.config.address_selection {
+                        return Err(
+                            "LookupMachine emitted ProbeRoutes while address_selection=false"
+                                .to_owned(),
+                        );
+                    }
+                    if id.as_u64() <= max_probe_id_seen {
+                        return Err(format!(
+                            "LookupMachine emitted non-monotonic RouteProbeId {id:?} (prev max {max_probe_id_seen})"
+                        ));
+                    }
+                    max_probe_id_seen = id.as_u64();
+                    seen_probe_ids.insert(id);
+                    if !machine.is_route_probe_active(id) {
+                        return Err(format!(
+                            "LookupMachine emitted ProbeRoutes for {id:?} but is_route_probe_active returned false"
+                        ));
+                    }
+                    if destinations.len() < 2 {
+                        return Err(format!(
+                            "LookupMachine emitted ProbeRoutes for fewer than 2 destinations: {}",
+                            destinations.len()
+                        ));
+                    }
+                    in_flight_probes.insert(id, destinations);
+                }
+                LookupAction::CancelRouteProbe { id } => {
+                    if !seen_probe_ids.contains(&id) {
+                        return Err(format!(
+                            "LookupMachine cancelled unknown RouteProbeId {id:?}"
+                        ));
+                    }
+                    if !cancelled_probe_ids.insert(id) {
+                        return Err(format!("LookupMachine cancelled RouteProbeId {id:?} twice"));
+                    }
+                    in_flight_probes.remove(&id);
+                }
                 LookupAction::EmitAnswer(ans) => {
                     if !input.is_endpoints {
                         return Err("ResolveRequest LookupMachine emitted EmitAnswer".to_owned());
@@ -1736,8 +1873,14 @@ fn run_single_lookup_pass(
                     emitted_answers.push(ans);
                 }
                 LookupAction::Finish(res) => {
+                    if !in_flight.is_empty() || !in_flight_probes.is_empty() {
+                        return Err(format!(
+                            "LookupMachine emitted Finish with uncancelled in-flight work (exchanges={}, probes={})",
+                            in_flight.len(),
+                            in_flight_probes.len()
+                        ));
+                    }
                     finish_result = Some(res);
-                    in_flight.clear();
                 }
             }
         }
@@ -1746,11 +1889,18 @@ fn run_single_lookup_pass(
             let Some(result) = finish_result else {
                 return Err("LookupMachine is_complete() without emitting Finish".to_owned());
             };
-            // After completion, no exchange may remain active.
+            // After completion, no exchange or route probe may remain active.
             for &id in &seen_ids {
                 if machine.is_exchange_active(id) {
                     return Err(format!(
                         "ExchangeId {id:?} still reported active after LookupMachine completion"
+                    ));
+                }
+            }
+            for &id in &seen_probe_ids {
+                if machine.is_route_probe_active(id) {
+                    return Err(format!(
+                        "RouteProbeId {id:?} still reported active after LookupMachine completion"
                     ));
                 }
             }
@@ -1773,7 +1923,7 @@ fn run_single_lookup_pass(
             break;
         }
 
-        // Optionally inject a stale/unknown ExchangeId event to test ignore safety.
+        // Optionally inject stale/unknown IDs to test ignore safety.
         if input.inject_stale_id && step == 2 {
             machine.handle_event(
                 LookupEvent::ExchangeTimeout {
@@ -1784,6 +1934,82 @@ fn run_single_lookup_pass(
                 tracker,
                 rng,
             );
+            machine.handle_event(
+                LookupEvent::RouteProbed {
+                    id: RouteProbeId(max_probe_id_seen.saturating_add(77)),
+                    sources: &[],
+                    now,
+                },
+                cache,
+                tracker,
+                rng,
+            );
+        }
+
+        // Complete an active route probe (or expire the overall deadline while
+        // probing to fuzz `MachinePhase::ProbingRoutes` + `CancelRouteProbe`).
+        if !in_flight_probes.is_empty()
+            && (in_flight.is_empty() || ((input.pick_order_bits >> (step % 64)) & 1) == 0)
+        {
+            if let Some(dl) = machine.deadline()
+                && ((input.pick_order_bits >> ((step + 13) % 64)) & 0x3) == 0x3
+            {
+                now = dl.max(now);
+                machine.handle_event(LookupEvent::DeadlineExpired { now }, cache, tracker, rng);
+                continue;
+            }
+            let probe_keys: Vec<RouteProbeId> = in_flight_probes.keys().copied().collect();
+            let chosen_probe = probe_keys[step % probe_keys.len()];
+            if let Some(destinations) = in_flight_probes.remove(&chosen_probe) {
+                let mut sources: Vec<Option<SourceAddressInfo>> = destinations
+                    .iter()
+                    .enumerate()
+                    .map(
+                        |(i, dst)| match (input.pick_order_bits >> ((i * 3 + step) % 60)) & 0x7 {
+                            0 => None,
+                            1 => Some(SourceAddressInfo {
+                                deprecated: true,
+                                ..SourceAddressInfo::from_ip(dst.ip())
+                            }),
+                            2 => Some(SourceAddressInfo {
+                                mobility: SourceMobility::Home,
+                                ..SourceAddressInfo::from_ip(dst.ip())
+                            }),
+                            3 => Some(SourceAddressInfo {
+                                mobility: SourceMobility::CareOf,
+                                encapsulated: true,
+                                ..SourceAddressInfo::from_ip(dst.ip())
+                            }),
+                            // Deliberately inject invalid §4 source (unspecified/multicast) to verify sanitization.
+                            4 => Some(SourceAddressInfo::from_ip(IpAddr::V4(
+                                Ipv4Addr::UNSPECIFIED,
+                            ))),
+                            5 => Some(SourceAddressInfo::from_ip(IpAddr::V6(Ipv6Addr::new(
+                                0xff02, 0, 0, 0, 0, 0, 0, 1,
+                            )))),
+                            _ => Some(SourceAddressInfo::from_ip(dst.ip())),
+                        },
+                    )
+                    .collect();
+                // Occasionally truncate or extend `sources` to exercise mismatched slice lengths.
+                if ((input.pick_order_bits >> ((step + 7) % 64)) & 0x7) == 0 && !sources.is_empty()
+                {
+                    sources.pop();
+                } else if ((input.pick_order_bits >> ((step + 9) % 64)) & 0x7) == 0 {
+                    sources.push(None);
+                }
+                machine.handle_event(
+                    LookupEvent::RouteProbed {
+                        id: chosen_probe,
+                        sources: &sources,
+                        now,
+                    },
+                    cache,
+                    tracker,
+                    rng,
+                );
+                continue;
+            }
         }
 
         // Pick which in-flight exchange receives the next scripted event.

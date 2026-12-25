@@ -813,6 +813,79 @@ SPECIFICATION: references/rfc/rfc6691.txt
     TEXT[implementation,test]:    the fixed IPv4 header is 20 bytes [RFC791], and the size of the fixed
     TEXT[implementation,test]:    IPv6 header is 40 bytes [RFC2460].
 
+SPECIFICATION: references/rfc/rfc6724.txt
+  SECTION: [Introduction](#section-1)
+    TEXT[!MUST,implementation,test]:    The selection rules specified in this document MUST NOT be construed
+    TEXT[!MUST,implementation,test]:    to override an application or upper layer's explicit choice of a
+    TEXT[!MUST,implementation,test]:    legal destination or source address.
+
+  SECTION: [Policy Table](#section-2.1)
+    TEXT[!SHOULD,implementation,test]:    If an implementation is not configurable or has not been configured,
+    TEXT[!SHOULD,implementation,test]:    then it SHOULD operate according to the algorithms specified here in
+    TEXT[!SHOULD,implementation,test]:    conjunction with the following default policy table:
+    TEXT[!SHOULD,implementation,test]:       Prefix        Precedence Label
+    TEXT[!SHOULD,implementation,test]:       ::1/128               50     0
+    TEXT[!SHOULD,implementation,test]:       ::/0                  40     1
+    TEXT[!SHOULD,implementation,test]:       ::ffff:0:0/96         35     4
+    TEXT[!SHOULD,implementation,test]:       2002::/16             30     2
+    TEXT[!SHOULD,implementation,test]:       2001::/32              5     5
+    TEXT[!SHOULD,implementation,test]:       fc00::/7               3    13
+    TEXT[!SHOULD,implementation,test]:       ::/96                  1     3
+    TEXT[!SHOULD,implementation,test]:       fec0::/10              1    11
+    TEXT[!SHOULD,implementation,test]:       3ffe::/16              1    12
+
+  SECTION: [IPv4 Addresses and IPv4-Mapped Addresses](#section-3.2)
+    TEXT[!MUST,implementation,test]:    The destination address selection algorithm operates on both IPv6 and
+    TEXT[!MUST,implementation,test]:    IPv4 addresses.  For this purpose, IPv4 addresses MUST be represented
+    TEXT[!MUST,implementation,test]:    as IPv4-mapped addresses [RFC4291].
+    TEXT[implementation,test]:    IPv4 addresses are assigned scopes as follows.  IPv4 auto-
+    TEXT[implementation,test]:    configuration addresses [RFC3927], which have the prefix 169.254/16,
+    TEXT[implementation,test]:    are assigned link-local scope.  IPv4 loopback addresses (Section
+    TEXT[implementation,test]:    4.2.2.11 of [RFC1812]), which have the prefix 127/8, are assigned
+    TEXT[implementation,test]:    link-local scope (analogously to the treatment of the IPv6 loopback
+    TEXT[implementation,test]:    address (Section 4 of [RFC4007])).  Other IPv4 addresses (including
+    TEXT[implementation,test]:    IPv4 private addresses [RFC1918] and Shared Address Space addresses
+    TEXT[implementation,test]:    [RFC6598]) are assigned global scope.
+    TEXT[!MUST,implementation,test]:    IPv4 addresses MUST be treated as having "preferred" (in the RFC 4862
+    TEXT[!MUST,implementation,test]:    sense) configuration status.
+
+  SECTION: [Other IPv6 Addresses with Embedded IPv4 Addresses](#section-3.3)
+    TEXT[!MUST,implementation,test]:    IPv4-compatible addresses [RFC4291], IPv4-mapped [RFC4291], IPv4-
+    TEXT[!MUST,implementation,test]:    converted [RFC6145], IPv4-translatable [RFC6145], and 6to4 addresses
+    TEXT[!MUST,implementation,test]:    [RFC3056] contain an embedded IPv4 address.  For the purposes of this
+    TEXT[!MUST,implementation,test]:    document, these addresses MUST be treated as having global scope.
+    TEXT[!MUST,implementation,test]:    IPv4-compatible, IPv4-mapped, and IPv4-converted addresses MUST be
+    TEXT[!MUST,implementation,test]:    treated as having "preferred" (in the RFC 4862 sense) configuration
+    TEXT[!MUST,implementation,test]:    status.
+
+  SECTION: [IPv6 Loopback Address and Other Format Prefixes](#section-3.4)
+    TEXT[!MUST,implementation,test]:    The loopback address MUST be treated as having link-local scope
+    TEXT[!MUST,implementation,test]:    (Section 4 of [RFC4007]) and "preferred" (in the RFC 4862 sense)
+    TEXT[!MUST,implementation,test]:    configuration status.
+    TEXT[!MUST,implementation,test]:    NSAP addresses and other addresses with as-yet-undefined format
+    TEXT[!MUST,implementation,test]:    prefixes MUST be treated as having global scope and "preferred" (in
+    TEXT[!MUST,implementation,test]:    the RFC 4862) configuration status.
+
+  SECTION: [Candidate Source Addresses](#section-4)
+    TEXT[!MUST,implementation,test]:    In any case, multicast addresses and the unspecified address MUST NOT
+    TEXT[!MUST,implementation,test]:    be included in a candidate set.
+
+  SECTION: [Destination Address Selection](#section-6)
+    TEXT[!MUST,implementation,test]:    The algorithm sorts together both IPv6 and IPv4 addresses.  To find
+    TEXT[!MUST,implementation,test]:    the attributes of an IPv4 address in the policy table, the IPv4
+    TEXT[!MUST,implementation,test]:    address MUST be represented as an IPv4-mapped address.
+    TEXT[!MUST,implementation,test]:    The pair-wise comparison of destination addresses consists of ten
+    TEXT[!MUST,implementation,test]:    rules, which MUST be applied in order.  If a rule determines a
+    TEXT[!MUST,implementation,test]:    result, then the remaining rules are not relevant and MUST be
+    TEXT[!MUST,implementation,test]:    ignored.  Subsequent rules act as tiebreakers for earlier rules.
+
+  SECTION: [Implementation Considerations](#section-8)
+    TEXT[!MUST,implementation,test]:    In any case, if the implementation uses cached and possibly stale
+    TEXT[!MUST,implementation,test]:    information in its implementation of destination address selection or
+    TEXT[!MUST,implementation,test]:    if the ordering of a cached list of destination addresses is possibly
+    TEXT[!MUST,implementation,test]:    stale, then it MUST ensure that the destination address ordering
+    TEXT[!MUST,implementation,test]:    returned to the application is no more than one second out of date.
+
 SPECIFICATION: references/rfc/rfc6761.txt
   SECTION: [Domain Name Reservation Considerations for "localhost."](#section-6.3)
     TEXT[!SHOULD,implementation,test]: Name resolution APIs and libraries SHOULD recognize localhost

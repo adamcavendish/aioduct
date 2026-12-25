@@ -19,6 +19,9 @@ use crate::runtime::EndpointView;
 pub(crate) const MIN_RELOAD_INTERVAL: Duration = Duration::from_secs(5);
 /// Default interval between automatic system DNS configuration checks.
 pub(crate) const DEFAULT_RELOAD_INTERVAL: Duration = MIN_RELOAD_INTERVAL;
+/// Maximum staleness interval for actively watched `/etc/gai.conf` (`reload yes`)
+/// prefix policy table changes per RFC 6724 §8.
+const POLICY_RELOAD_INTERVAL: Duration = Duration::from_secs(1);
 
 trait SystemConfLoader: Send + Sync + 'static {
     fn reload_if_changed(
@@ -202,14 +205,42 @@ impl DynamicSystemConfig {
         if guard.snapshot.config.options.no_reload || guard.reload_in_flight {
             return ReloadAction::UseCurrent(guard.current());
         }
+        let fast_policy_reload = guard
+            .stamp
+            .as_ref()
+            .is_some_and(ReloadStamp::needs_fast_policy_reload);
         let Some(last_checked) = guard.last_checked else {
-            // Anchor lazily on the first runtime-clock check so constructors
-            // stay runtime-independent and virtual clocks that already advanced
-            // before construction do not trigger a spurious immediate reload.
-            guard.last_checked = Some(now);
-            return ReloadAction::UseCurrent(guard.current());
+            if !fast_policy_reload {
+                // Anchor lazily on the first runtime-clock check so constructors
+                // stay runtime-independent and virtual clocks that already advanced
+                // before construction do not trigger a spurious immediate reload.
+                guard.last_checked = Some(now);
+                return ReloadAction::UseCurrent(guard.current());
+            }
+            // RFC 6724 §8: when `/etc/gai.conf` explicitly enables `reload yes`,
+            // an idle resolver's very first lookup must not serve a policy older
+            // than 1 second, so run the lightweight stat check immediately
+            // (stamping `last_checked` upon completion).
+            guard.reload_in_flight = true;
+            let prev_stamp = guard.stamp.clone();
+            drop(guard);
+            return ReloadAction::RunReload {
+                prev_stamp,
+                guard: InFlightGuard::new(Arc::clone(&self.state)),
+            };
         };
-        if now.saturating_duration_since(last_checked) < self.reload_interval {
+        //= references/rfc/rfc6724.txt#section-8
+        //# In any case, if the implementation uses cached and possibly stale
+        //# information in its implementation of destination address selection or
+        //# if the ordering of a cached list of destination addresses is possibly
+        //# stale, then it MUST ensure that the destination address ordering
+        //# returned to the application is no more than one second out of date.
+        let effective_interval = if fast_policy_reload {
+            self.reload_interval.min(POLICY_RELOAD_INTERVAL)
+        } else {
+            self.reload_interval
+        };
+        if now.saturating_duration_since(last_checked) < effective_interval {
             return ReloadAction::UseCurrent(guard.current());
         }
         guard.reload_in_flight = true;
@@ -666,7 +697,7 @@ mod tests {
                 let resolv_bytes = fs::read(&self.resolv)?;
                 let resolv_text = String::from_utf8_lossy(&resolv_bytes);
                 let hosts = read_hosts_file_optional(&self.hosts);
-                let snapshot = assemble_unix_snapshot(&resolv_text, hosts, None);
+                let snapshot = assemble_unix_snapshot(&resolv_text, hosts, None, None);
                 Ok(ReloadOutcome::Updated {
                     snapshot: Box::new(snapshot),
                     stamp,
@@ -1098,6 +1129,146 @@ mod tests {
         let after = cfg.reload_sync_if_needed(t_first + Duration::from_secs(5));
         assert_eq!(after.generation, 1);
         assert_eq!(loader.call_count(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gai_conf_reload_updates_policy_without_rotating_view_and_preserves_prior_on_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct UnixFilesLoader {
+            resolv: PathBuf,
+            hosts: PathBuf,
+            nsswitch: PathBuf,
+            gai_conf: PathBuf,
+        }
+
+        impl SystemConfLoader for UnixFilesLoader {
+            fn reload_if_changed(
+                &self,
+                prev_stamp: Option<&ReloadStamp>,
+            ) -> Result<ReloadOutcome, AioductError> {
+                crate::dns::system_conf::unix::reload_unix_from_paths_if_changed(
+                    &self.resolv,
+                    &self.hosts,
+                    &self.nsswitch,
+                    &self.gai_conf,
+                    prev_stamp,
+                )
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let resolv = dir.path().join("resolv.conf");
+        let hosts = dir.path().join("hosts");
+        let nsswitch = dir.path().join("nsswitch.conf");
+        let gai_conf = dir.path().join("gai.conf");
+        fs::write(&resolv, "nameserver 192.0.2.53\n").unwrap();
+        fs::write(&hosts, "127.0.0.1 localhost\n").unwrap();
+        fs::write(&gai_conf, "reload yes\nprecedence ::ffff:0:0/96 100\n").unwrap();
+
+        let loader = Arc::new(UnixFilesLoader {
+            resolv: resolv.clone(),
+            hosts,
+            nsswitch,
+            gai_conf: gai_conf.clone(),
+        });
+        let t0 = Instant::now();
+        let cfg = SystemConfig::from_loader(loader as Arc<dyn SystemConfLoader>, t0).unwrap();
+        let initial = cfg.current();
+        assert_eq!(initial.generation, 0);
+        assert_eq!(
+            initial
+                .snapshot
+                .config
+                .address_selection_policy()
+                .precedence("198.51.100.1".parse().unwrap()),
+            100
+        );
+
+        // Editing gai.conf (`reload yes`) updates the policy within RFC 6724 §8's
+        // 1-second bound WITHOUT rotating EndpointView or bumping generation.
+        let gai_tmp = dir.path().join("gai.conf.tmp");
+        fs::write(&gai_tmp, "reload yes\nprecedence ::ffff:0:0/96 15\n").unwrap();
+        fs::rename(&gai_tmp, &gai_conf).unwrap();
+
+        let updated = cfg.reload_sync_if_needed(t0 + Duration::from_secs(1));
+        assert_eq!(updated.generation, 0);
+        assert_eq!(updated.view, initial.view);
+        assert_eq!(
+            updated
+                .snapshot
+                .config
+                .address_selection_policy()
+                .precedence("198.51.100.1".parse().unwrap()),
+            15
+        );
+
+        // Transient PermissionDenied on gai.conf preserves the prior confirmed
+        // policy WITHOUT blocking a simultaneous resolv.conf reload.
+        let mut perms = fs::metadata(&gai_conf).unwrap().permissions();
+        perms.set_mode(0o000);
+        fs::set_permissions(&gai_conf, perms).unwrap();
+        let resolv_tmp = dir.path().join("resolv.conf.tmp");
+        fs::write(&resolv_tmp, "nameserver 192.0.2.99\n").unwrap();
+        fs::rename(&resolv_tmp, &resolv).unwrap();
+        if fs::read(&gai_conf).is_err() {
+            let after_err = cfg.reload_sync_if_needed(t0 + Duration::from_secs(2));
+            assert_eq!(after_err.generation, 1);
+            assert_ne!(after_err.view, initial.view);
+            assert_eq!(
+                after_err.snapshot.config.name_servers()[0].addr(),
+                "192.0.2.99:53".parse().unwrap()
+            );
+            assert_eq!(
+                after_err
+                    .snapshot
+                    .config
+                    .address_selection_policy()
+                    .precedence("198.51.100.1".parse().unwrap()),
+                15
+            );
+        }
+        let mut restore = fs::metadata(&gai_conf).unwrap().permissions();
+        restore.set_mode(0o644);
+        fs::set_permissions(&gai_conf, restore).unwrap();
+
+        // Idle resolver constructed with `last_checked: None` (like `from_system()`)
+        // checks `reload yes` `/etc/gai.conf` immediately on its very first lookup
+        // (satisfying RFC 6724 §8's 1-second staleness bound even after long idle).
+        fs::write(&gai_conf, "reload yes\nprecedence ::ffff:0:0/96 100\n").unwrap();
+        let idle_loader = Arc::new(UnixFilesLoader {
+            resolv,
+            hosts: dir.path().join("hosts"),
+            nsswitch: dir.path().join("nsswitch.conf"),
+            gai_conf: gai_conf.clone(),
+        });
+        let idle_cfg =
+            SystemConfig::from_loader_with_initial(idle_loader as Arc<dyn SystemConfLoader>, None)
+                .unwrap();
+        assert_eq!(
+            idle_cfg
+                .current()
+                .snapshot
+                .config
+                .address_selection_policy()
+                .precedence("198.51.100.1".parse().unwrap()),
+            100
+        );
+        let gai_idle_tmp = dir.path().join("gai.conf.idle");
+        fs::write(&gai_idle_tmp, "reload yes\nprecedence ::ffff:0:0/96 42\n").unwrap();
+        fs::rename(&gai_idle_tmp, &gai_conf).unwrap();
+
+        let first_lookup = idle_cfg.reload_sync_if_needed(t0 + Duration::from_secs(60));
+        assert_eq!(
+            first_lookup
+                .snapshot
+                .config
+                .address_selection_policy()
+                .precedence("198.51.100.1".parse().unwrap()),
+            42,
+            "first lookup on idle resolver with reload yes must pick up gai.conf immediately"
+        );
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
