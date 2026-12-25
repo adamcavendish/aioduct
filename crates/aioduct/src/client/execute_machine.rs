@@ -32,7 +32,7 @@ use super::{
     PendingResponse, ResponseProcessing, RetryAfterReceivedAt,
 };
 use crate::body::{RequestBody, StreamingBody};
-use crate::cache::{CachedResponse, HttpCache, allows_stale_on_error};
+use crate::cache::{CachedResponse, allows_stale_on_error};
 use crate::digest_auth::PreparedDigestChallenge;
 use crate::digest_fields::ContentDigestBody;
 use crate::error::AioductError;
@@ -487,10 +487,7 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
 
     #[inline]
     fn cache_now(&self) -> Instant {
-        self.core
-            .cache
-            .as_ref()
-            .map_or_else(|| self.timeouts.now(), HttpCache::now)
+        self.timeouts.now()
     }
 
     #[cold]
@@ -1308,7 +1305,7 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
                     && let Some(cached) = cache_hop.entry.take()
                 {
                     let cached = if let Some(cache) = &self.core.cache {
-                        cache.revalidate_with_request_time(
+                        cache.revalidate_with_clock(
                             &self.current_method,
                             &self.current_uri,
                             cached,
@@ -1316,6 +1313,7 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
                             &cache_hop.request_headers,
                             cache_hop.request_time,
                             self.core.wall_now_unix(),
+                            (self.core.capture_cache_clock)(),
                         )
                     } else {
                         cached
@@ -1524,7 +1522,7 @@ pub(crate) mod fuzz_harness {
                     &hdrs,
                     &Bytes::from_static(b"fresh-cached"),
                     &HeaderMap::new(),
-                    c.now(),
+                    Instant::now(),
                     fuzz_wall,
                 );
                 Some(c)
@@ -1544,7 +1542,7 @@ pub(crate) mod fuzz_harness {
                     &hdrs,
                     &Bytes::from_static(b"stale-cached"),
                     &HeaderMap::new(),
-                    c.now(),
+                    Instant::now(),
                     fuzz_wall,
                 );
                 Some(c)
@@ -1589,6 +1587,7 @@ pub(crate) mod fuzz_harness {
                 std::time::SystemTime::UNIX_EPOCH
                     + std::time::Duration::from_secs(FUZZ_WALL_SECS as u64)
             },
+            capture_cache_clock: crate::cache::capture_system_clock,
             fill_random: fuzz_deterministic_random,
             base_url: None,
             address_family: AddressFamily::default(),

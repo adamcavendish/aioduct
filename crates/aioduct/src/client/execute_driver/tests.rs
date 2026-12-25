@@ -1382,8 +1382,25 @@ fn execute_cache_clock_controls_stale_if_error_expiry_and_age_in_send_and_local_
 
     let forced: SocketAddr = "192.0.2.56:80".parse().unwrap();
     let uri_str = "http://example.test/virtual-sie";
-    let make_prepopulated_cache = || {
-        let cache = HttpCache::new();
+    let wall_uri_str = "http://example.test/wall-no-migrate";
+
+    async fn run<R, M>(
+        forced: SocketAddr,
+        uri_str: &str,
+        wall_uri_str: &str,
+        wall_cache: HttpCache,
+        rt_unix_time: crate::core::time::UnixTime,
+        advance: impl Fn(Duration),
+    ) where
+        R: RuntimeCompletion,
+        M: ExecuteDriverMode<R, DelayedFailingConnector<R>, NoopObserver>
+            + EngineMode<R, DelayedFailingConnector<R>, NoopObserver>,
+    {
+        // Diverge virtual clock far ahead before building engine and writing
+        // the virtual-clock entry: the pre-populated SystemMonotonic entry
+        // must NOT implicitly migrate onto `R`.
+        advance(Duration::from_secs(600));
+
         let uri: Uri = uri_str.parse().unwrap();
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -1391,43 +1408,48 @@ fn execute_cache_clock_controls_stale_if_error_expiry_and_age_in_send_and_local_
             "max-age=10, stale-if-error=30".parse().unwrap(),
         );
         headers.insert(ETAG, "\"sie-clock-v1\"".parse().unwrap());
-        cache.store(
+        wall_cache.store_for_runtime::<R>(
             &Method::GET,
             &uri,
             StatusCode::OK,
             &headers,
             &Bytes::from_static(b"cached-v1"),
             &HeaderMap::new(),
+            R::now(),
+            rt_unix_time,
         );
-        cache
-    };
 
-    async fn run<R, M>(
-        forced: SocketAddr,
-        uri_str: &str,
-        cache: HttpCache,
-        advance: impl Fn(Duration),
-    ) where
-        R: RuntimeCompletion,
-        M: ExecuteDriverMode<R, DelayedFailingConnector<R>, NoopObserver>
-            + EngineMode<R, DelayedFailingConnector<R>, NoopObserver>,
-    {
-        // Diverge virtual clock far ahead before `build()` binds `cache`.
-        advance(Duration::from_secs(600));
         let connector = DelayedFailingConnector::<R>::new(Duration::ZERO);
-        let engine =
-            build_test_engine(HttpEngineBuilder::<R, _, _, M>::new(connector.clone()).cache(cache));
+        let engine = build_test_engine(
+            HttpEngineBuilder::<R, _, _, M>::new(connector.clone()).cache(wall_cache),
+        );
 
-        // 1. Pre-populated entry stays fresh after binding despite +600s offset.
+        // 1. Both the SystemMonotonic entry (still on wall clock, not migrated)
+        //    and the virtual-clock entry serve fresh hits.
+        let mut wall_input = base_execute_input(wall_uri_str, Some(forced));
+        wall_input.timeouts = AttemptTimeouts::for_runtime::<R>(None, None);
+        let wall_fresh = engine.execute(wall_input, None, None, None).await.unwrap();
+        assert_eq!(wall_fresh.source, ResponseSource::CacheHit);
+
         let mut input = base_execute_input(uri_str, Some(forced));
         input.timeouts = AttemptTimeouts::for_runtime::<R>(None, None);
         let fresh = engine.execute(input, None, None, None).await.unwrap();
         assert_eq!(fresh.source, ResponseSource::CacheHit);
         assert_eq!(connector.dial_count(), 0);
 
-        // 2. Advance 15s (5s stale). A 20s delayed dial failure stays within
-        //    the 30s stale-if-error window (5 + 20 = 25s <= 30s) and reports Age=35.
+        // 2. Advance 15s (5s stale on R's clock). A 20s delayed dial failure
+        //    stays within the 30s stale-if-error window (5 + 20 = 25s <= 30s)
+        //    and reports Age=35; meanwhile the SystemMonotonic entry stays fresh
+        //    because it did not migrate onto R.
         advance(Duration::from_secs(15));
+        let mut wall_still_fresh_input = base_execute_input(wall_uri_str, Some(forced));
+        wall_still_fresh_input.timeouts = AttemptTimeouts::for_runtime::<R>(None, None);
+        let wall_still_fresh = engine
+            .execute(wall_still_fresh_input, None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(wall_still_fresh.source, ResponseSource::CacheHit);
+
         connector.set_delay(Duration::from_secs(20));
         let mut within_input = base_execute_input(uri_str, Some(forced));
         within_input.timeouts = AttemptTimeouts::for_runtime::<R>(None, None);
@@ -1452,11 +1474,29 @@ fn execute_cache_clock_controls_stale_if_error_expiry_and_age_in_send_and_local_
         assert_eq!(connector.dial_count(), 2);
     }
 
+    let make_wall_cache = || {
+        let cache = HttpCache::new();
+        let wall_uri: Uri = wall_uri_str.parse().unwrap();
+        let mut wall_headers = HeaderMap::new();
+        wall_headers.insert(CACHE_CONTROL, "max-age=10".parse().unwrap());
+        cache.store(
+            &Method::GET,
+            &wall_uri,
+            StatusCode::OK,
+            &wall_headers,
+            &Bytes::from_static(b"wall-cached"),
+            &HeaderMap::new(),
+        );
+        cache
+    };
+
     FakeRuntime::enter(|rt| {
         rt.block_on(run::<FakeRuntime, SendMode>(
             forced,
             uri_str,
-            make_prepopulated_cache(),
+            wall_uri_str,
+            make_wall_cache(),
+            rt.unix_time(),
             |d| {
                 rt.advance(d);
             },
@@ -1466,7 +1506,9 @@ fn execute_cache_clock_controls_stale_if_error_expiry_and_age_in_send_and_local_
         rt.block_on(run::<FakeLocalRuntime, LocalMode>(
             forced,
             uri_str,
-            make_prepopulated_cache(),
+            wall_uri_str,
+            make_wall_cache(),
+            rt.unix_time(),
             |d| {
                 rt.advance(d);
             },

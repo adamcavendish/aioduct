@@ -300,6 +300,7 @@ fn build_empty_core() -> HttpEngineCore<()> {
     HttpEngineCore {
         pool: ConnectionPool::new_with_clock(virtual_now),
         wall_now: FuzzRuntime::system_time,
+        capture_cache_clock: crate::cache::capture_runtime_clock::<FuzzRuntime>,
         fill_random: fuzz_deterministic_random,
         base_url: None,
         address_family: AddressFamily::default(),

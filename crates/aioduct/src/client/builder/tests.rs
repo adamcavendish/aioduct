@@ -904,8 +904,36 @@ fn build_inner_assembles_shared_core_and_binds_virtual_clocks_in_both_modes() {
             assert!(engine.tower_connector.is_some());
 
             // Verify virtual clock binding across cache, HSTS, h2c probe cache, and Alt-Svc cache.
-            let cache = engine.core.cache.as_ref().expect("cache present");
-            let t0 = cache.now();
+            let (t0, entry_clock) = (engine.core.capture_cache_clock)();
+            let cache_uri: Uri = "https://example.test/clock-check".parse().expect("uri");
+            let mut cache_headers = HeaderMap::new();
+            cache_headers.insert(
+                http::header::CACHE_CONTROL,
+                HeaderValue::from_static("max-age=5"),
+            );
+            let _stored = engine.core.store_cached_response::<M>(
+                crate::client::ResponseProcessing {
+                    method: http::Method::GET,
+                    uri: cache_uri.clone(),
+                    request_headers: HeaderMap::new(),
+                    request_time: t0,
+                    read_timeout: None,
+                    no_decompression: false,
+                    bypass_cache: false,
+                },
+                http::StatusCode::OK,
+                &cache_headers,
+                bytes::Bytes::from_static(b"cached"),
+                None,
+            );
+            let mut cache_lookup_headers = HeaderMap::new();
+            assert!(matches!(
+                engine
+                    .core
+                    .cache_lookup::<M>(&http::Method::GET, &cache_uri, &mut cache_lookup_headers)
+                    .0,
+                crate::client::request_flow::CacheLookupOutcome::Fresh(_)
+            ));
 
             let hsts = engine.core.hsts.as_ref().expect("hsts present");
             let mut hsts_headers = HeaderMap::new();
@@ -963,7 +991,21 @@ fn build_inner_assembles_shared_core_and_binds_virtual_clocks_in_both_modes() {
 
             rt.advance(Duration::from_secs(6));
 
-            assert_eq!(cache.now().duration_since(t0), Duration::from_secs(6));
+            assert_eq!(
+                entry_clock
+                    .try_now()
+                    .expect("captured fake clock still live")
+                    .duration_since(t0),
+                Duration::from_secs(6)
+            );
+            let mut expired_lookup_headers = HeaderMap::new();
+            assert!(matches!(
+                engine
+                    .core
+                    .cache_lookup::<M>(&http::Method::GET, &cache_uri, &mut expired_lookup_headers)
+                    .0,
+                crate::client::request_flow::CacheLookupOutcome::Miss
+            ));
             assert!(
                 !hsts.should_upgrade("example.test"),
                 "HSTS entry must expire on bound runtime virtual clock"
@@ -1547,7 +1589,7 @@ fn engine_builder_wires_runtime_system_time_to_cookies_and_cache_across_send_and
                 EXPIRES,
                 HeaderValue::from_static("Wed, 01 Jan 2025 00:02:00 GMT"),
             );
-            let req_time = cache.now();
+            let req_time = R::now();
             let _stored = engine.core.store_cached_response::<M>(
                 ResponseProcessing {
                     method: Method::GET,

@@ -47,9 +47,15 @@ pub struct InMemoryCacheStore {
     pub(super) inner: Mutex<InMemoryInner>,
 }
 
+struct StoredEntry {
+    entry: CacheEntry,
+    order: u64,
+}
+
 pub(super) struct InMemoryInner {
-    entries: HashMap<CacheKey, Vec<CacheEntry>>,
+    entries: HashMap<CacheKey, Vec<StoredEntry>>,
     max_entries: usize,
+    next_order: u64,
 }
 
 impl InMemoryCacheStore {
@@ -59,6 +65,7 @@ impl InMemoryCacheStore {
             inner: Mutex::new(InMemoryInner {
                 entries: HashMap::new(),
                 max_entries,
+                next_order: 0,
             }),
         }
     }
@@ -82,7 +89,11 @@ impl CacheStore for InMemoryCacheStore {
         let Ok(inner) = self.inner.lock() else {
             return Vec::new();
         };
-        inner.entries.get(&key).cloned().unwrap_or_default()
+        inner
+            .entries
+            .get(&key)
+            .map(|variants| variants.iter().map(|stored| stored.entry.clone()).collect())
+            .unwrap_or_default()
     }
 
     fn put(&self, method: &Method, uri: &Uri, entry: CacheEntry) {
@@ -96,12 +107,18 @@ impl CacheStore for InMemoryCacheStore {
         if inner.max_entries == 0 {
             return;
         }
-        if let Some(existing) = inner.entries.get_mut(&key).and_then(|variants| {
-            variants.iter_mut().find(|e| {
-                super::policy::same_vary_key(&e.request_vary_headers, &entry.request_vary_headers)
+        let order = inner.next_order;
+        inner.next_order = inner.next_order.saturating_add(1);
+        if let Some(variants) = inner.entries.get_mut(&key)
+            && let Some(pos) = variants.iter().position(|stored| {
+                super::policy::same_vary_key(
+                    &stored.entry.request_vary_headers,
+                    &entry.request_vary_headers,
+                )
             })
-        }) {
-            *existing = entry;
+        {
+            variants.remove(pos);
+            variants.push(StoredEntry { entry, order });
             return;
         }
         let total_variants: usize = inner.entries.values().map(|v| v.len()).sum();
@@ -115,13 +132,17 @@ impl CacheStore for InMemoryCacheStore {
                 let oldest_idx = variants
                     .iter()
                     .enumerate()
-                    .min_by_key(|(_, e)| e.stored_at)
+                    .min_by_key(|(_, stored)| stored.order)
                     .map(|(i, _)| i)
                     .unwrap_or(0);
-                variants.swap_remove(oldest_idx);
+                variants.remove(oldest_idx);
             }
         }
-        inner.entries.entry(key).or_default().push(entry);
+        inner
+            .entries
+            .entry(key)
+            .or_default()
+            .push(StoredEntry { entry, order });
     }
 
     fn remove(&self, method: &Method, uri: &Uri) {
@@ -140,6 +161,7 @@ impl CacheStore for InMemoryCacheStore {
             return;
         };
         inner.entries.clear();
+        inner.next_order = 0;
     }
 
     fn len(&self) -> usize {
@@ -150,10 +172,16 @@ impl CacheStore for InMemoryCacheStore {
     }
 }
 
-fn find_oldest_entry(entries: &HashMap<CacheKey, Vec<CacheEntry>>) -> Option<CacheKey> {
+fn find_oldest_entry(entries: &HashMap<CacheKey, Vec<StoredEntry>>) -> Option<CacheKey> {
     entries
         .iter()
-        .filter_map(|(key, variants)| variants.iter().map(|e| e.stored_at).min().map(|t| (key, t)))
-        .min_by_key(|(_, t)| *t)
+        .filter_map(|(key, variants)| {
+            variants
+                .iter()
+                .map(|stored| stored.order)
+                .min()
+                .map(|order| (key, order))
+        })
+        .min_by_key(|(_, order)| *order)
         .map(|(key, _)| key.clone())
 }
