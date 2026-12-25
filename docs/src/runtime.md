@@ -111,12 +111,30 @@ that implements both `Resolve::resolve` and `Resolve::resolve_endpoints` across
 pulling in Tokio:
 
 - Configure a client with `.dns(config)` (using `DnsConfig`, `NameServer`,
-  `DomainRoute`, and `LookupSource` from `aioduct::dns`) or
-  `.dns_from_system()?` to load the host resolver configuration.
-- `DnsResolver::from_system()?` reloads OS DNS settings lazily (at most once
-  every five seconds) without blocking the async executor, rotating its
-  `EndpointView` generation whenever configuration changes so cached answers
-  and endpoint discovery never mix views across network changes.
+  `DomainRoute`, `LookupSource`, and `AddressSelectionPolicy` from
+  `aioduct::dns`) or `.dns_from_system()?` to load the host resolver
+  configuration.
+- By default (`DnsConfig::with_address_selection(true)`), `DnsResolver` applies
+  RFC 6724 §6 destination address selection whenever a lookup yields two or more
+  addresses: the runtime driver probes kernel source-address selection via a
+  short-lived connected UDP socket without transmitting network packets, orders
+  candidate destinations using the configured `AddressSelectionPolicy` (loaded
+  from `/etc/gai.conf` on Linux/BSD when present — honoring `gai.conf(5)`'s
+  `reload yes` / `reload no` directive, checking watched `reload yes` files at
+  most once per second to satisfy RFC 6724 §8's 1-second policy staleness bound
+  while keeping `reload no` frozen — or the RFC 6724 §2.1 default table
+  otherwise), and re-probes fresh kernel routes even on DNS cache hits so
+  routing and source-address ordering never goes stale across network changes
+  (RFC 6724 §8). Explicit `AddressFamily` preferences (`Ipv4Only`, `Ipv6Only`,
+  `PreferIpv4`, `PreferIpv6`) are always honored on top of RFC 6724 ordering
+  (RFC 6724 §1), and `DnsConfig::with_address_selection(false)` disables
+  sorting to preserve raw DNS wire order.
+- `DnsResolver::from_system()?` reloads OS DNS settings lazily — at most once
+  every five seconds, or at most once per second while `/etc/gai.conf` enables
+  `reload yes` (unless disabled by `resolv.conf` `options no-reload`) — without
+  blocking the async executor, rotating its `EndpointView` generation whenever
+  upstream topology (`name_servers` or `domain_routes`) changes so cached
+  answers and endpoint discovery never mix views across network changes.
 - `DnsResolver::from_config(config)` runs against a static `DnsConfig` with a
   stable `EndpointView`, per-query UDP source port randomization and 0x20
   transaction matching (RFC 5452 §9.1), automatic TCP fallback on truncation

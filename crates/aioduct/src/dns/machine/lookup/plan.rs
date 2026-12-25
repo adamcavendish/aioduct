@@ -171,29 +171,20 @@ pub(super) fn plan_candidates(
 }
 
 /// Looks up matching static hosts entries across `raw_name` first and then
-/// `candidates`, filtering by `allowed_families` and ordering by `sorter` and
-/// `address_family`.
-pub(super) fn lookup_hosts_candidates(
+/// `candidates`, deduplicating and filtering by `allowed_families` without
+/// sorting or applying cross-family preference reordering.
+pub(super) fn lookup_hosts_raw_candidates(
     hosts: &HostsTable,
     raw_name: &Name,
     candidates: &[Name],
     port: u16,
-    address_family: AddressFamily,
     allowed_families: EndpointFamilies,
-    sorter: Option<&dyn AddressSorter>,
 ) -> Option<(Name, Vec<SocketAddr>)> {
     if hosts.is_empty() {
         return None;
     }
 
-    if let Some(addrs) = lookup_hosts_single(
-        hosts,
-        raw_name,
-        port,
-        address_family,
-        allowed_families,
-        sorter,
-    ) {
+    if let Some(addrs) = lookup_hosts_single_raw(hosts, raw_name, port, allowed_families) {
         return Some((raw_name.clone(), addrs));
     }
 
@@ -201,14 +192,7 @@ pub(super) fn lookup_hosts_candidates(
         if candidate == raw_name {
             continue;
         }
-        if let Some(addrs) = lookup_hosts_single(
-            hosts,
-            candidate,
-            port,
-            address_family,
-            allowed_families,
-            sorter,
-        ) {
+        if let Some(addrs) = lookup_hosts_single_raw(hosts, candidate, port, allowed_families) {
             return Some((candidate.clone(), addrs));
         }
     }
@@ -216,13 +200,11 @@ pub(super) fn lookup_hosts_candidates(
     None
 }
 
-fn lookup_hosts_single(
+fn lookup_hosts_single_raw(
     hosts: &HostsTable,
     name: &Name,
     port: u16,
-    address_family: AddressFamily,
     allowed_families: EndpointFamilies,
-    sorter: Option<&dyn AddressSorter>,
 ) -> Option<Vec<SocketAddr>> {
     let ips = hosts.lookup_ips(&name.to_fqdn())?;
     let mut addrs = Vec::with_capacity(ips.len());
@@ -239,20 +221,15 @@ fn lookup_hosts_single(
             push_unique_addr(&mut addrs, SocketAddr::new(ip, port));
         }
     }
-    if addrs.is_empty() {
-        return None;
-    }
-    let ordered = finalize_addresses(addrs, address_family, sorter);
-    (!ordered.is_empty()).then_some(ordered)
+    (!addrs.is_empty()).then_some(addrs)
 }
 
-/// Synthesizes RFC 6761 §6.3 local loopback addresses (`127.0.0.1` / `::1`)
-/// respecting `query_families`, `address_family`, and optional `sorter`.
-pub(super) fn localhost_loopback_addrs(
+/// Synthesizes raw RFC 6761 §6.3 local loopback addresses (`::1` / `127.0.0.1`)
+/// matching `query_families` before address selection and family preference
+/// ordering.
+pub(super) fn localhost_raw_loopback_addrs(
     port: u16,
-    address_family: AddressFamily,
     query_families: EndpointFamilies,
-    sorter: Option<&dyn AddressSorter>,
 ) -> Vec<SocketAddr> {
     //= references/rfc/rfc6761.txt#section-6.3
     //# Name resolution APIs and libraries SHOULD recognize localhost
@@ -267,7 +244,26 @@ pub(super) fn localhost_loopback_addrs(
     if query_families.contains(EndpointFamilies::Ipv4) {
         addrs.push(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
     }
-    finalize_addresses(addrs, address_family, sorter)
+    addrs
+}
+
+/// Filters out families excluded by [`AddressFamily::Ipv4Only`] or
+/// [`AddressFamily::Ipv6Only`] (canonicalizing IPv4-mapped addresses under
+/// `Ipv4Only` before deduplication) and deduplicates `addrs` preserving
+/// first-seen order without applying cross-family preference reordering yet.
+pub(super) fn filter_allowed_family(
+    addrs: Vec<SocketAddr>,
+    address_family: AddressFamily,
+) -> Vec<SocketAddr> {
+    let filtered = match address_family {
+        AddressFamily::Ipv4Only | AddressFamily::Ipv6Only => address_family.apply(addrs),
+        AddressFamily::Any | AddressFamily::PreferIpv4 | AddressFamily::PreferIpv6 => addrs,
+    };
+    let mut deduped = Vec::with_capacity(filtered.len());
+    for addr in filtered {
+        push_unique_addr(&mut deduped, addr);
+    }
+    deduped
 }
 
 /// Deduplicates `addrs` (preserving first-seen order), invokes optional
@@ -277,13 +273,14 @@ pub(super) fn finalize_addresses(
     address_family: AddressFamily,
     sorter: Option<&dyn AddressSorter>,
 ) -> Vec<SocketAddr> {
-    let mut deduped = Vec::with_capacity(addrs.len());
-    for addr in addrs {
-        push_unique_addr(&mut deduped, addr);
-    }
+    let mut deduped = filter_allowed_family(addrs, address_family);
     if let Some(sorter) = sorter {
         sorter.sort(&mut deduped);
     }
+    //= references/rfc/rfc6724.txt#section-1
+    //# The selection rules specified in this document MUST NOT be construed
+    //# to override an application or upper layer's explicit choice of a
+    //# legal destination or source address.
     address_family.apply(deduped)
 }
 

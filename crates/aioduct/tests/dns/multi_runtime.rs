@@ -76,7 +76,8 @@ macro_rules! dns_contract_suite {
                 use std::time::{Duration, Instant};
 
                 use aioduct::dns::{
-                    DnsConfig, DnsResolver, DomainRoute, LookupSource, NameServer,
+                    AddressSelectionPolicy, DnsConfig, DnsResolver, DomainRoute, LookupSource,
+                    NameServer,
                 };
                 use aioduct::runtime::$runtime;
                 use aioduct::{
@@ -1746,6 +1747,146 @@ macro_rules! dns_contract_suite {
                     })
                     .unwrap();
                 }
+
+                #[test]
+                fn rfc6724_address_selection_policy_and_toggle() {
+                    let server = MockDnsServer::spawn(|q| match (q.qname_lower.as_str(), q.qtype) {
+                        ("ranked.example.", TYPE_A) => MockReply::noerror(vec![
+                            MockRecord::A {
+                                name: "ranked.example.".to_owned(),
+                                ttl: 60,
+                                ip: Ipv4Addr::new(192, 0, 2, 10),
+                            },
+                            MockRecord::A {
+                                name: "ranked.example.".to_owned(),
+                                ttl: 60,
+                                ip: Ipv4Addr::new(198, 51, 100, 20),
+                            },
+                        ]),
+                        ("ranked.example.", TYPE_AAAA) => MockReply::noerror(vec![]),
+                        ("dual-policy.example.", TYPE_A) => MockReply::noerror(vec![MockRecord::A {
+                            name: "dual-policy.example.".to_owned(),
+                            ttl: 60,
+                            ip: Ipv4Addr::new(127, 0, 0, 1),
+                        }]),
+                        ("dual-policy.example.", TYPE_AAAA) => {
+                            MockReply::noerror(vec![MockRecord::Aaaa {
+                                name: "dual-policy.example.".to_owned(),
+                                ttl: 60,
+                                ip: "fd11:1111:1111::1".parse::<Ipv6Addr>().unwrap(),
+                            }])
+                        }
+                        _ => MockReply::nxdomain_without_soa(),
+                    });
+
+                    let gai_policy = AddressSelectionPolicy::parse_gai_conf(
+                        "precedence ::ffff:198.51.100.0/120 200\n\
+                         precedence ::ffff:192.0.2.0/120 10\n\
+                         precedence ::/0 40\n",
+                    );
+
+                    // 1. Enabled RFC 6724 + custom gai.conf policy reorders multi-address A answers
+                    //    and streams sorted per-family EndpointAnswers across tokio/smol/compio.
+                    let ranked_resolver = DnsResolver::from_config(
+                        dns_config(server.addr())
+                            .with_address_selection(true)
+                            .with_address_selection_policy(gai_policy),
+                    );
+                    let raw_resolver = DnsResolver::from_config(
+                        dns_config(server.addr()).with_address_selection(false),
+                    );
+
+                    $runtime::block_on(async {
+                        let ranked = ranked_resolver
+                            .resolve(
+                                ResolveRequest::new("ranked.example.", 443)
+                                    .with_address_family(AddressFamily::Ipv4Only),
+                            )
+                            .drive::<$runtime>()
+                            .await
+                            .unwrap();
+                        assert_eq!(
+                            ranked,
+                            vec![
+                                "198.51.100.20:443".parse::<SocketAddr>().unwrap(),
+                                "192.0.2.10:443".parse::<SocketAddr>().unwrap(),
+                            ]
+                        );
+
+                        // Streaming endpoint discovery emits the same RFC 6724-sorted IPv4 set.
+                        let mut ep_query = endpoint_query("ranked.example.");
+                        ep_query.port = 443;
+                        ep_query.address_family = AddressFamily::Ipv4Only;
+                        let mut stream = ranked_resolver
+                            .resolve_endpoints(ep_query)
+                            .drive::<$runtime>();
+                        let mut discovered = None;
+                        while let Some(item) = stream.next().await {
+                            let ans = item.unwrap();
+                            if let EndpointOutcome::Addresses(addrs) = ans.outcome {
+                                discovered = Some(addrs);
+                            }
+                        }
+                        assert_eq!(
+                            discovered,
+                            Some(vec![
+                                "198.51.100.20:443".parse::<SocketAddr>().unwrap(),
+                                "192.0.2.10:443".parse::<SocketAddr>().unwrap(),
+                            ])
+                        );
+
+                        // 2. Disabling address_selection preserves DNS wire order verbatim.
+                        let raw = raw_resolver
+                            .resolve(
+                                ResolveRequest::new("ranked.example.", 443)
+                                    .with_address_family(AddressFamily::Ipv4Only),
+                            )
+                            .drive::<$runtime>()
+                            .await
+                            .unwrap();
+                        assert_eq!(
+                            raw,
+                            vec![
+                                "192.0.2.10:443".parse::<SocketAddr>().unwrap(),
+                                "198.51.100.20:443".parse::<SocketAddr>().unwrap(),
+                            ]
+                        );
+
+                        // 3. Default RFC 6724 prefers reachable loopback IPv4 (prec 35) over
+                        //    unreachable/lower-precedence ULA IPv6 (prec 3), while explicit
+                        //    AddressFamily::PreferIpv6 overrides cross-family preference (RFC 6724 §1).
+                        let default_resolver = DnsResolver::from_config(dns_config(server.addr()));
+                        let default_order = default_resolver
+                            .resolve(ResolveRequest::new("dual-policy.example.", 443))
+                            .drive::<$runtime>()
+                            .await
+                            .unwrap();
+                        assert_eq!(
+                            default_order,
+                            vec![
+                                "127.0.0.1:443".parse::<SocketAddr>().unwrap(),
+                                "[fd11:1111:1111::1]:443".parse::<SocketAddr>().unwrap(),
+                            ]
+                        );
+
+                        let explicit_v6 = default_resolver
+                            .resolve(
+                                ResolveRequest::new("dual-policy.example.", 443)
+                                    .with_address_family(AddressFamily::PreferIpv6),
+                            )
+                            .drive::<$runtime>()
+                            .await
+                            .unwrap();
+                        assert_eq!(
+                            explicit_v6,
+                            vec![
+                                "[fd11:1111:1111::1]:443".parse::<SocketAddr>().unwrap(),
+                                "127.0.0.1:443".parse::<SocketAddr>().unwrap(),
+                            ]
+                        );
+                    })
+                    .unwrap();
+                }
             }
         }
     };
@@ -1812,6 +1953,18 @@ mod blocking_dns {
 
                 let dns = MockDnsServer::spawn(|q| match (q.qname_lower.as_str(), q.qtype) {
                     ("timeout.blocking.test.", _) => MockReply::drop_silently(),
+                    ("ranked.blocking.test.", TYPE_A) => MockReply::noerror(vec![
+                        MockRecord::A {
+                            name: q.qname_lower.clone(),
+                            ttl: 60,
+                            ip: Ipv4Addr::new(198, 51, 100, 254),
+                        },
+                        MockRecord::A {
+                            name: q.qname_lower.clone(),
+                            ttl: 60,
+                            ip: Ipv4Addr::LOCALHOST,
+                        },
+                    ]),
                     (_, TYPE_A) => MockReply::noerror(vec![MockRecord::A {
                         name: q.qname_lower.clone(),
                         ttl: 60,
@@ -1825,8 +1978,14 @@ mod blocking_dns {
                 // session 1 before session 2 starts) to verify zero cross-session executor
                 // coupling, and keep DNS attempt timeout (5s) far above HTTP request timeout
                 // (200ms) so cancellation cleanly interrupts the in-flight lookup.
+                let blocking_policy = aioduct::dns::AddressSelectionPolicy::parse_gai_conf(
+                    "precedence ::ffff:127.0.0.1/128 200\n\
+                     precedence ::ffff:198.51.100.0/120 10\n",
+                );
                 let shared_resolver = aioduct::dns::DnsResolver::from_config(
-                    dns_config(dns.addr()).with_timeout(Duration::from_secs(5)),
+                    dns_config(dns.addr())
+                        .with_timeout(Duration::from_secs(5))
+                        .with_address_selection_policy(blocking_policy),
                 );
 
                 // 1. Session 1: sequential cached + uncached + mid-flight request-timeout
@@ -1866,6 +2025,17 @@ mod blocking_dns {
                     .unwrap();
                 assert_eq!(recovered.status(), StatusCode::OK);
                 assert_eq!(recovered.text().unwrap(), "hello aioduct");
+
+                // RFC 6724 policy ranks `127.0.0.1` ahead of `198.51.100.254` so
+                // blocking HTTP connects directly to the local test origin.
+                let ranked = client
+                    .get(&format!("http://ranked.blocking.test:{origin_port}/ranked"))
+                    .unwrap()
+                    .timeout(Duration::from_secs(1))
+                    .send()
+                    .unwrap();
+                assert_eq!(ranked.status(), StatusCode::OK);
+                assert_eq!(ranked.text().unwrap(), "hello aioduct");
 
                 drop(client);
 
@@ -2032,6 +2202,21 @@ mod custom_runtime_async_io {
                 ("udp.custom.test.", TYPE_AAAA, _) => {
                     MockReply::nodata_with_soa("custom.test.", 30)
                 }
+                ("ranked.custom.test.", TYPE_A, TransportKind::Udp) => MockReply::noerror(vec![
+                    MockRecord::A {
+                        name: "ranked.custom.test.".to_owned(),
+                        ttl: 30,
+                        ip: Ipv4Addr::new(192, 0, 2, 10),
+                    },
+                    MockRecord::A {
+                        name: "ranked.custom.test.".to_owned(),
+                        ttl: 30,
+                        ip: Ipv4Addr::new(198, 51, 100, 20),
+                    },
+                ]),
+                ("ranked.custom.test.", TYPE_AAAA, _) => {
+                    MockReply::nodata_with_soa("custom.test.", 30)
+                }
                 ("tcp.custom.test.", TYPE_A, TransportKind::Udp) => MockReply::truncated(),
                 ("tcp.custom.test.", TYPE_A, TransportKind::Tcp) => {
                     MockReply::noerror(vec![MockRecord::A {
@@ -2075,6 +2260,21 @@ mod custom_runtime_async_io {
 
         let resolver =
             DnsResolver::from_config(dns_config(server.addr()).with_cache_max_entries(0));
+        let custom_gai_policy = aioduct::dns::AddressSelectionPolicy::parse_gai_conf(
+            "precedence ::ffff:198.51.100.0/120 200\n\
+             precedence ::ffff:192.0.2.0/120 10\n",
+        );
+        let ranked_resolver = DnsResolver::from_config(
+            dns_config(server.addr())
+                .with_cache_max_entries(0)
+                .with_address_selection(true)
+                .with_address_selection_policy(custom_gai_policy),
+        );
+        let raw_resolver = DnsResolver::from_config(
+            dns_config(server.addr())
+                .with_cache_max_entries(0)
+                .with_address_selection(false),
+        );
         let tcp_failover_cfg = aioduct::dns::DnsConfig::from_name_servers([
             aioduct::dns::NameServer::tcp(faulty_tcp.addr()).unwrap(),
             aioduct::dns::NameServer::tcp(healthy_tcp.addr()).unwrap(),
@@ -2174,6 +2374,37 @@ mod custom_runtime_async_io {
                 }
             }
             assert!(saw_addr);
+
+            let ranked = ranked_resolver
+                .resolve(
+                    ResolveRequest::new("ranked.custom.test.", 443)
+                        .with_address_family(AddressFamily::Ipv4Only),
+                )
+                .drive::<CustomSendRuntime>()
+                .await
+                .unwrap();
+            assert_eq!(
+                ranked,
+                vec![
+                    "198.51.100.20:443".parse::<SocketAddr>().unwrap(),
+                    "192.0.2.10:443".parse::<SocketAddr>().unwrap(),
+                ]
+            );
+            let raw = raw_resolver
+                .resolve(
+                    ResolveRequest::new("ranked.custom.test.", 443)
+                        .with_address_family(AddressFamily::Ipv4Only),
+                )
+                .drive::<CustomSendRuntime>()
+                .await
+                .unwrap();
+            assert_eq!(
+                raw,
+                vec![
+                    "192.0.2.10:443".parse::<SocketAddr>().unwrap(),
+                    "198.51.100.20:443".parse::<SocketAddr>().unwrap(),
+                ]
+            );
         })
         .unwrap();
 
@@ -2226,6 +2457,37 @@ mod custom_runtime_async_io {
                 }
             }
             assert!(saw_addr);
+
+            let ranked = ranked_resolver
+                .resolve(
+                    ResolveRequest::new("ranked.custom.test.", 443)
+                        .with_address_family(AddressFamily::Ipv4Only),
+                )
+                .drive::<CustomLocalRuntime>()
+                .await
+                .unwrap();
+            assert_eq!(
+                ranked,
+                vec![
+                    "198.51.100.20:443".parse::<SocketAddr>().unwrap(),
+                    "192.0.2.10:443".parse::<SocketAddr>().unwrap(),
+                ]
+            );
+            let raw = raw_resolver
+                .resolve(
+                    ResolveRequest::new("ranked.custom.test.", 443)
+                        .with_address_family(AddressFamily::Ipv4Only),
+                )
+                .drive::<CustomLocalRuntime>()
+                .await
+                .unwrap();
+            assert_eq!(
+                raw,
+                vec![
+                    "192.0.2.10:443".parse::<SocketAddr>().unwrap(),
+                    "198.51.100.20:443".parse::<SocketAddr>().unwrap(),
+                ]
+            );
         })
         .unwrap();
 

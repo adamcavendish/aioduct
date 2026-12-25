@@ -7,6 +7,8 @@
 //! runtime is selected.
 
 #[cfg_attr(not(test), allow(dead_code))]
+pub(crate) mod addr_select;
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod cache;
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod config;
@@ -29,6 +31,8 @@ pub(crate) mod servers;
 pub(crate) mod system_conf;
 pub(crate) mod wire;
 
+#[cfg(all(feature = "dns", not(target_arch = "wasm32")))]
+pub use addr_select::AddressSelectionPolicy;
 #[cfg(all(feature = "dns", not(target_arch = "wasm32")))]
 pub use config::{DnsConfig, DomainRoute, LookupSource, NameServer};
 pub use error::{

@@ -34,12 +34,15 @@ pub(crate) mod windows_parse;
 #[cfg(all(not(target_arch = "wasm32"), any(feature = "dns", test)))]
 pub(crate) mod reloader;
 
-#[cfg(all(
-    unix,
-    not(target_os = "macos"),
-    not(target_os = "ios"),
-    not(target_os = "android"),
-    any(feature = "dns", test)
+#[cfg(any(
+    all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android"),
+        feature = "dns"
+    ),
+    all(unix, test)
 ))]
 mod unix;
 
@@ -126,6 +129,17 @@ use crate::AioductError;
     test,
     feature = "__fuzz"
 ))]
+use crate::dns::addr_select::AddressSelectionPolicy;
+#[cfg(any(
+    all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
+    ),
+    test,
+    feature = "__fuzz"
+))]
 use crate::dns::config::DnsConfig;
 #[cfg(any(
     all(not(target_arch = "wasm32"), feature = "dns"),
@@ -174,6 +188,21 @@ pub(crate) struct FileStamp {
     /// Unix inode number (detects atomic temp-file + `rename` replacements).
     #[cfg(unix)]
     pub(crate) ino: u64,
+    /// Unix permission/file-type mode bits (detects `chmod` readability changes).
+    #[cfg(unix)]
+    pub(crate) mode: u32,
+    /// Unix owner UID (detects `chown` readability changes).
+    #[cfg(unix)]
+    pub(crate) uid: u32,
+    /// Unix owner GID (detects `chgrp` readability changes).
+    #[cfg(unix)]
+    pub(crate) gid: u32,
+    /// Unix metadata change timestamp seconds (detects permission/ACL changes).
+    #[cfg(unix)]
+    pub(crate) ctime: i64,
+    /// Unix metadata change timestamp nanoseconds.
+    #[cfg(unix)]
+    pub(crate) ctime_nsec: i64,
 }
 
 #[cfg(all(
@@ -190,49 +219,232 @@ pub(crate) struct FileStamp {
     )
 ))]
 impl FileStamp {
-    /// Captures metadata for `path`, returning `None` if `path` cannot be
-    /// stated.
-    pub(crate) fn from_path(path: &Path) -> Option<Self> {
-        let meta = fs::metadata(path).ok()?;
+    /// Captures metadata from an already-fetched [`fs::Metadata`] (such as
+    /// `File::metadata` / `fstat` on an open descriptor).
+    pub(crate) fn from_metadata(meta: &fs::Metadata) -> Self {
         #[cfg(unix)]
-        let (dev, ino) = (
-            std::os::unix::fs::MetadataExt::dev(&meta),
-            std::os::unix::fs::MetadataExt::ino(&meta),
-        );
-        Some(Self {
+        let (dev, ino, mode, uid, gid, ctime, ctime_nsec) = {
+            use std::os::unix::fs::MetadataExt;
+            (
+                meta.dev(),
+                meta.ino(),
+                meta.mode(),
+                meta.uid(),
+                meta.gid(),
+                meta.ctime(),
+                meta.ctime_nsec(),
+            )
+        };
+        Self {
             modified: meta.modified().ok(),
             len: meta.len(),
             #[cfg(unix)]
             dev,
             #[cfg(unix)]
             ino,
-        })
+            #[cfg(unix)]
+            mode,
+            #[cfg(unix)]
+            uid,
+            #[cfg(unix)]
+            gid,
+            #[cfg(unix)]
+            ctime,
+            #[cfg(unix)]
+            ctime_nsec,
+        }
     }
+
+    /// Captures metadata for `path`, returning `None` if `path` cannot be
+    /// stated.
+    pub(crate) fn from_path(path: &Path) -> Option<Self> {
+        let meta = fs::metadata(path).ok()?;
+        Some(Self::from_metadata(&meta))
+    }
+}
+
+/// Metadata observation for `/etc/gai.conf` that explicitly distinguishes a
+/// missing file (`NotFound`) from `stat(2)` permission or I/O errors so a
+/// deleted `reload yes` policy can never alias an error stamp and get stranded.
+#[cfg(all(
+    unix,
+    any(
+        all(
+            not(target_os = "macos"),
+            not(target_os = "ios"),
+            not(target_os = "android"),
+            feature = "dns"
+        ),
+        test
+    )
+))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GaiFileStamp {
+    /// `/etc/gai.conf` does not exist (`NotFound`).
+    Missing,
+    /// `/etc/gai.conf` was stated successfully.
+    Present(FileStamp),
+    /// `stat(2)` failed with `PermissionDenied` (for example an unreadable
+    /// parent directory of a symlink target).
+    StatPermissionDenied,
+    /// `stat(2)` failed with another I/O error (for example `ELOOP`).
+    StatOtherError,
+}
+
+#[cfg(all(
+    unix,
+    any(
+        all(
+            not(target_os = "macos"),
+            not(target_os = "ios"),
+            not(target_os = "android"),
+            feature = "dns"
+        ),
+        test
+    )
+))]
+impl GaiFileStamp {
+    pub(crate) fn from_path(path: &Path) -> Self {
+        match fs::metadata(path) {
+            Ok(meta) => Self::Present(FileStamp::from_metadata(&meta)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Self::Missing,
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                Self::StatPermissionDenied
+            }
+            Err(_) => Self::StatOtherError,
+        }
+    }
+}
+
+/// Reload tracking state for Unix `/etc/gai.conf` respecting `gai.conf(5)`
+/// `reload yes` / `reload no` semantics.
+#[cfg(all(
+    unix,
+    any(
+        all(
+            not(target_os = "macos"),
+            not(target_os = "ios"),
+            not(target_os = "android"),
+            feature = "dns"
+        ),
+        test
+    )
+))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum GaiConfReloadState {
+    /// Watching `/etc/gai.conf` for edits, creation, removal, or readability
+    /// changes (`reload yes`, or file was absent / unreadable on initial load).
+    ///
+    /// Carries the last confirmed `policy` so transient `PermissionDenied`
+    /// errors on `/etc/gai.conf` never block `/etc/resolv.conf` reloads and
+    /// never silently reset a confirmed policy to defaults.
+    Watching {
+        stamp: GaiFileStamp,
+        policy: Box<AddressSelectionPolicy>,
+        reload_enabled: bool,
+    },
+    /// Frozen policy (`reload no`, or omitted `reload` default per `gai.conf(5)`):
+    /// retained across subsequent reloads without re-reading `/etc/gai.conf`.
+    Frozen(Box<AddressSelectionPolicy>),
 }
 
 /// Change-detection token produced by a system configuration loader.
 #[cfg(all(not(target_arch = "wasm32"), any(feature = "dns", test)))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ReloadStamp {
-    /// Watched file metadata snapshots (used on Unix).
-    #[cfg(any(
-        all(
-            unix,
-            not(target_os = "macos"),
-            not(target_os = "ios"),
-            not(target_os = "android")
-        ),
-        test
-    ))]
+    /// Unit-test helper stamp for generic file-stamp reloader tests.
+    #[cfg(test)]
     Files(Vec<Option<FileStamp>>),
+    /// Unix file metadata snapshots paired with `/etc/gai.conf` reload state.
+    #[cfg(all(
+        unix,
+        any(
+            all(
+                not(target_os = "macos"),
+                not(target_os = "ios"),
+                not(target_os = "android"),
+                feature = "dns"
+            ),
+            test
+        )
+    ))]
+    UnixFiles {
+        base_files: Vec<Option<FileStamp>>,
+        gai: GaiConfReloadState,
+    },
     /// Platform queries dynamic OS APIs directly whenever the reload interval
     /// elapses (used on macOS and Windows).
     #[cfg(any(target_os = "macos", target_os = "windows", test))]
     AlwaysRefresh,
 }
 
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "dns", test)))]
+impl ReloadStamp {
+    /// Returns `true` when an actively watched `/etc/gai.conf` has opted into
+    /// `reload yes`, requiring the RFC 6724 §8 `<= 1s` staleness bound for
+    /// prefix policy table changes.
+    pub(crate) const fn needs_fast_policy_reload(&self) -> bool {
+        #[cfg(all(
+            unix,
+            any(
+                all(
+                    not(target_os = "macos"),
+                    not(target_os = "ios"),
+                    not(target_os = "android"),
+                    feature = "dns"
+                ),
+                test
+            )
+        ))]
+        {
+            matches!(
+                self,
+                Self::UnixFiles {
+                    gai: GaiConfReloadState::Watching {
+                        reload_enabled: true,
+                        ..
+                    },
+                    ..
+                }
+            )
+        }
+        #[cfg(not(all(
+            unix,
+            any(
+                all(
+                    not(target_os = "macos"),
+                    not(target_os = "ios"),
+                    not(target_os = "android"),
+                    feature = "dns"
+                ),
+                test
+            )
+        )))]
+        {
+            let _ = self;
+            false
+        }
+    }
+}
+
 /// Result of checking whether system DNS configuration changed.
 #[cfg(all(not(target_arch = "wasm32"), any(feature = "dns", test)))]
+#[cfg_attr(
+    all(
+        not(test),
+        not(any(
+            all(
+                unix,
+                not(target_os = "macos"),
+                not(target_os = "ios"),
+                not(target_os = "android")
+            ),
+            target_os = "macos",
+            target_os = "windows"
+        ))
+    ),
+    allow(dead_code)
+)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ReloadOutcome {
     /// Watched configuration files were unchanged; caller retains current state.
@@ -256,7 +468,7 @@ pub(crate) enum ReloadOutcome {
 }
 
 /// Assembles a [`SystemConfigSnapshot`] from parsed Unix `resolv.conf`,
-/// `hosts`, and optional `nsswitch.conf` contents.
+/// `hosts`, optional `nsswitch.conf`, and optional `gai.conf` contents.
 #[cfg(any(
     all(
         unix,
@@ -271,6 +483,7 @@ pub(crate) fn assemble_unix_snapshot(
     resolv_input: &str,
     hosts: HostsTable,
     nsswitch_input: Option<&str>,
+    gai_conf_input: Option<&str>,
 ) -> SystemConfigSnapshot {
     let parsed_resolv = parse_resolv_conf(resolv_input);
     let mut options = parsed_resolv.options;
@@ -283,11 +496,16 @@ pub(crate) fn assemble_unix_snapshot(
         options.lookup_order = parsed_nss.lookup_order;
     }
 
+    let address_selection_policy = gai_conf_input
+        .map(AddressSelectionPolicy::parse_gai_conf)
+        .unwrap_or_default();
+
     let config = DnsConfig {
         name_servers: parsed_resolv.name_servers,
         search: parsed_resolv.search,
         domain_routes: Vec::new(),
         options,
+        address_selection_policy,
         ..DnsConfig::default()
     };
 
@@ -450,7 +668,12 @@ options ndots:5
         let hosts = HostsTable::parse("127.0.0.1 localhost\n");
         let nss = "hosts: files resolve [!UNAVAIL=return] dns\n";
 
-        let snap = assemble_unix_snapshot(resolv, hosts, Some(nss));
+        let snap = assemble_unix_snapshot(
+            resolv,
+            hosts,
+            Some(nss),
+            Some("precedence ::ffff:0:0/96 100\n"),
+        );
         assert_eq!(
             snap.config.name_servers,
             vec![NameServer::udp("127.0.0.53:53".parse().unwrap()).unwrap()]
@@ -459,12 +682,19 @@ options ndots:5
             snap.config.options.lookup_order,
             vec![LookupSource::Files, LookupSource::Dns]
         );
+        assert_eq!(
+            snap.config
+                .address_selection_policy()
+                .precedence("198.51.100.1".parse().unwrap()),
+            100
+        );
         assert!(snap.hosts.lookup("localhost", 80).is_some());
 
         let dns_first = assemble_unix_snapshot(
             "nameserver 8.8.8.8\n",
             HostsTable::default(),
             Some("hosts: resolve [!UNAVAIL=return] files\n"),
+            None,
         );
         assert_eq!(
             dns_first.config.options.lookup_order,
@@ -478,6 +708,7 @@ options ndots:5
             "lookup bind file\nnameserver 1.1.1.1\n",
             HostsTable::default(),
             Some("hosts: files dns\n"),
+            None,
         );
         assert_eq!(
             snap.config.options.lookup_order,

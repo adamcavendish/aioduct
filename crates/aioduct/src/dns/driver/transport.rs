@@ -15,6 +15,9 @@ use super::pool::DnsConnPool;
 #[cfg(any(feature = "dot", feature = "doh"))]
 use super::tls::DnsTlsConfig;
 use crate::dns::DnsError;
+use crate::dns::addr_select::{
+    SourceAddressInfo, normalize_probe_target, source_info_from_probed_local,
+};
 #[cfg(feature = "doh")]
 use crate::dns::config::ValidatedDohEndpoint;
 #[cfg(feature = "dot")]
@@ -156,6 +159,15 @@ pub(super) trait DnsTransport: 'static {
         sock: &Self::UdpSocket,
         buf: Vec<u8>,
     ) -> impl Future<Output = (io::Result<usize>, Vec<u8>)>;
+
+    /// Probe the kernel-selected local source address (`Source(D)`) for
+    /// `destination` without transmitting any network packets (RFC 6724 §6).
+    ///
+    /// Returns `None` if no route or valid candidate source address exists for
+    /// `destination`.
+    fn probe_route(_destination: SocketAddr) -> impl Future<Output = Option<SourceAddressInfo>> {
+        std::future::ready(None)
+    }
 
     /// Connect over TCP to `server`, transmit a pre-framed 2-byte length-prefixed
     /// DNS query, and read one complete 2-byte length-prefixed DNS response
@@ -422,6 +434,22 @@ where
     }
 }
 
+/// Probe the OS routing table for `destination`'s kernel-selected source
+/// address using a short-lived non-reactor UDP socket without sending any
+/// packets (RFC 6724 §6 `Source(D)`).
+///
+/// Using `std::net::UdpSocket` directly avoids epoll/kqueue/io_uring/IOCP
+/// reactor registration churn and works even on Tokio runtimes constructed
+/// without `.enable_io()`. `bind` + `connect` on a `SOCK_DGRAM` socket is a
+/// purely local kernel routing-table lookup and never transmits on the wire.
+fn probe_route_std_udp(destination: SocketAddr) -> Option<SourceAddressInfo> {
+    let probe_addr = normalize_probe_target(destination)?;
+    let sock = std::net::UdpSocket::bind(udp_ephemeral_bind_addr(probe_addr)).ok()?;
+    sock.connect(probe_addr).ok()?;
+    let local = sock.local_addr().ok()?;
+    source_info_from_probed_local(destination.ip(), local.ip())
+}
+
 // ── Tokio adapter ────────────────────────────────────────────────────────────
 
 #[cfg(feature = "tokio")]
@@ -459,6 +487,10 @@ impl DnsTransport for TokioTransport {
             buf.truncate(n);
         }
         (res, buf)
+    }
+
+    fn probe_route(destination: SocketAddr) -> impl Future<Output = Option<SourceAddressInfo>> {
+        std::future::ready(probe_route_std_udp(destination))
     }
 
     async fn tcp_exchange(server: SocketAddr, query: FramedDnsQuery) -> Result<Vec<u8>, DnsError> {
@@ -546,6 +578,10 @@ impl DnsTransport for SmolTransport {
         (res, buf)
     }
 
+    fn probe_route(destination: SocketAddr) -> impl Future<Output = Option<SourceAddressInfo>> {
+        std::future::ready(probe_route_std_udp(destination))
+    }
+
     async fn tcp_exchange(server: SocketAddr, query: FramedDnsQuery) -> Result<Vec<u8>, DnsError> {
         let stream = smol::net::TcpStream::connect(server)
             .await
@@ -631,6 +667,10 @@ impl DnsTransport for CompioTransport {
         }
         let res = sock.recv(buf).await;
         (res.0, res.1)
+    }
+
+    fn probe_route(destination: SocketAddr) -> impl Future<Output = Option<SourceAddressInfo>> {
+        std::future::ready(probe_route_std_udp(destination))
     }
 
     async fn tcp_exchange(server: SocketAddr, query: FramedDnsQuery) -> Result<Vec<u8>, DnsError> {
@@ -734,6 +774,10 @@ impl<R: crate::runtime::RuntimeCompletion> DnsTransport for AsyncIoTransport<R> 
             buf.truncate(n);
         }
         (res, buf)
+    }
+
+    fn probe_route(destination: SocketAddr) -> impl Future<Output = Option<SourceAddressInfo>> {
+        std::future::ready(probe_route_std_udp(destination))
     }
 
     async fn tcp_exchange(server: SocketAddr, query: FramedDnsQuery) -> Result<Vec<u8>, DnsError> {
@@ -1640,5 +1684,60 @@ mod tests {
                 DnsError::Io { .. }
             ));
         });
+    }
+
+    #[test]
+    fn probe_route_handles_loopback_port_zero_unspecified_and_mapped_ipv4() {
+        async fn verify_transport<T: DnsTransport>() {
+            // Loopback IPv4 (including port 0 normalization) resolves to loopback source.
+            let lo = T::probe_route("127.0.0.1:443".parse().unwrap())
+                .await
+                .expect("loopback IPv4 must be routable");
+            assert!(lo.addr.is_loopback());
+            let lo_port0 = T::probe_route("127.0.0.1:0".parse().unwrap())
+                .await
+                .expect("port 0 must normalize to non-zero port for probing");
+            assert!(lo_port0.addr.is_loopback());
+
+            // IPv4-mapped loopback probes over IPv4 and projects back to IPv4-mapped IPv6.
+            let mapped = T::probe_route("[::ffff:127.0.0.1]:443".parse().unwrap())
+                .await
+                .expect("IPv4-mapped loopback must probe via IPv4");
+            assert_eq!(
+                mapped.addr,
+                std::net::IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped())
+            );
+
+            // Unspecified targets (including IPv4-mapped) always return None.
+            assert_eq!(T::probe_route("0.0.0.0:443".parse().unwrap()).await, None);
+            assert_eq!(T::probe_route("[::]:443".parse().unwrap()).await, None);
+            assert_eq!(
+                T::probe_route("[::ffff:0.0.0.0]:443".parse().unwrap()).await,
+                None
+            );
+        }
+
+        // Verify AsyncIoTransport on FakeRuntime (no reactor threads required).
+        FakeRuntime::enter(|rt| {
+            rt.block_on(verify_transport::<TestAsyncIoTransport>());
+        });
+
+        // Verify TokioTransport works even on a time-only Tokio runtime (no enable_io).
+        #[cfg(feature = "tokio")]
+        {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+            rt.block_on(verify_transport::<TokioTransport>());
+        }
+
+        #[cfg(feature = "smol")]
+        smol::block_on(verify_transport::<SmolTransport>());
+
+        #[cfg(feature = "compio")]
+        compio_runtime::Runtime::new()
+            .unwrap()
+            .block_on(verify_transport::<CompioTransport>());
     }
 }

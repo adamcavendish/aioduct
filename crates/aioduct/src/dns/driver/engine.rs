@@ -31,6 +31,7 @@ use super::tls::DnsTlsConfig;
 use super::transport::{DnsTransport, FramedDnsQuery, UDP_RECV_BUF_LEN};
 use crate::AioductError;
 use crate::dns::DnsError;
+use crate::dns::addr_select::SourceAddressInfo;
 use crate::dns::config::NameServer;
 #[cfg(feature = "doh")]
 use crate::dns::config::ValidatedDohEndpoint;
@@ -38,7 +39,7 @@ use crate::dns::config::ValidatedDohEndpoint;
 use crate::dns::config::ValidatedTlsServerName;
 use crate::dns::machine::exchange::{QueryTransport, QueryTransportKind};
 use crate::dns::machine::lookup::{
-    ExchangeId, LookupAction, LookupEvent, LookupMachine, LookupResult,
+    ExchangeId, LookupAction, LookupEvent, LookupMachine, LookupResult, RouteProbeId,
 };
 use crate::dns::resolver::DnsResolverState;
 use crate::endpoint_discovery::types::{EndpointAnswer, EndpointQuery, ResolveRequest};
@@ -48,6 +49,11 @@ use crate::endpoint_discovery::types::{EndpointAnswer, EndpointQuery, ResolveReq
 /// spoofed or oversized UDP datagrams cannot starve sibling tasks on
 /// single-threaded executors (`CompioRuntime`, `SmolRuntime`, `AsyncIoTransport`).
 const MAX_CONSECUTIVE_UDP_CYCLES: u8 = 16;
+
+/// Maximum number of consecutive kernel route probes executed in one poll
+/// before cooperatively yielding back to the executor so very large multi-IP
+/// answers cannot starve sibling tasks on single-threaded executors.
+const MAX_CONSECUTIVE_ROUTE_PROBES: usize = 16;
 
 /// Drive one ordinary hostname resolution lookup to completion on transport `T`.
 pub(super) async fn run_resolve<T: DnsTransport>(
@@ -342,9 +348,56 @@ struct InFlightExchange<F> {
     fut: Pin<Box<F>>,
 }
 
+struct InFlightRouteProbe<F> {
+    id: RouteProbeId,
+    fut: Pin<Box<F>>,
+}
+
+enum RouteProbeOutcome {
+    Completed {
+        id: RouteProbeId,
+        sources: Vec<Option<SourceAddressInfo>>,
+    },
+    TimedOut,
+}
+
 enum DriverWake<T: DnsTransport> {
     Exchange(ExchangeStepOutcome<T>),
+    RouteProbe(RouteProbeOutcome),
     OverallDeadline,
+}
+
+async fn run_route_probe<T: DnsTransport>(
+    id: RouteProbeId,
+    destinations: Vec<SocketAddr>,
+    deadline: Option<Instant>,
+) -> RouteProbeOutcome {
+    // Re-probe kernel routes on every lookup (even DNS cache hits) so
+    // destination ordering reflects live routing/source-address state with zero
+    // staleness rather than caching pre-sorted lists.
+    //= references/rfc/rfc6724.txt#section-8
+    //# In any case, if the implementation uses cached and possibly stale
+    //# information in its implementation of destination address selection or
+    //# if the ordering of a cached list of destination addresses is possibly
+    //# stale, then it MUST ensure that the destination address ordering
+    //# returned to the application is no more than one second out of date.
+    //
+    // `LookupMachine` already deduplicates `destinations` with a single port
+    // per lookup, so every destination IP is distinct; the outer driver loop
+    // polls `overall_timer` concurrently so no inner per-address timer is needed.
+    let mut sources = Vec::with_capacity(destinations.len());
+
+    for (idx, dst) in destinations.into_iter().enumerate() {
+        if idx > 0 && idx % MAX_CONSECUTIVE_ROUTE_PROBES == 0 {
+            YieldToExecutor::new().await;
+        }
+        if deadline.is_some_and(|end| T::now() >= end) {
+            return RouteProbeOutcome::TimedOut;
+        }
+        sources.push(T::probe_route(dst).await);
+    }
+
+    RouteProbeOutcome::Completed { id, sources }
 }
 
 async fn run_exchange_step<T: DnsTransport>(step: ExchangeStep<T>) -> ExchangeStepOutcome<T> {
@@ -773,6 +826,7 @@ async fn drive_lookup_machine_with_rng<T: DnsTransport>(
     });
 
     let mut in_flight = Vec::new();
+    let mut in_flight_probes = Vec::new();
     let mut overall_timer = overall_deadline.map(|end| Box::pin(SleepUntil::<T>::new(end)));
     let mut poll_cursor: usize = 0;
     let mut consecutive_udp_continues: u8 = 0;
@@ -804,6 +858,15 @@ async fn drive_lookup_machine_with_rng<T: DnsTransport>(
                 LookupAction::CancelExchange { id } => {
                     in_flight.retain(|entry| entry.id != id);
                 }
+                LookupAction::ProbeRoutes { id, destinations } => {
+                    in_flight_probes.push(InFlightRouteProbe {
+                        id,
+                        fut: Box::pin(run_route_probe::<T>(id, destinations, overall_deadline)),
+                    });
+                }
+                LookupAction::CancelRouteProbe { id } => {
+                    in_flight_probes.retain(|entry| entry.id != id);
+                }
                 LookupAction::EmitAnswer(answer) => {
                     consecutive_udp_continues = 0;
                     if let Some(sink) = answer_sink.as_mut() {
@@ -812,6 +875,7 @@ async fn drive_lookup_machine_with_rng<T: DnsTransport>(
                 }
                 LookupAction::Finish(result) => {
                     in_flight.clear();
+                    in_flight_probes.clear();
                     if let LookupResult::Endpoints(Err(err)) = result {
                         if let Some(sink) = answer_sink.as_mut() {
                             sink.emit(Err(err)).await;
@@ -825,6 +889,7 @@ async fn drive_lookup_machine_with_rng<T: DnsTransport>(
 
         if machine.is_complete() {
             in_flight.clear();
+            in_flight_probes.clear();
             return if is_endpoints {
                 LookupResult::Endpoints(Ok(()))
             } else {
@@ -836,7 +901,7 @@ async fn drive_lookup_machine_with_rng<T: DnsTransport>(
             };
         }
 
-        if in_flight.is_empty() {
+        if in_flight.is_empty() && in_flight_probes.is_empty() {
             let err: AioductError = io::Error::new(
                 io::ErrorKind::AddrNotAvailable,
                 "DNS lookup stalled with no active exchanges",
@@ -848,6 +913,14 @@ async fn drive_lookup_machine_with_rng<T: DnsTransport>(
         let wake = poll_fn(|cx| {
             if overall_deadline.is_some_and(|end| T::now() >= end) {
                 return Poll::Ready(DriverWake::OverallDeadline);
+            }
+            for idx in 0..in_flight_probes.len() {
+                if let Some(entry) = in_flight_probes.get_mut(idx)
+                    && let Poll::Ready(outcome) = entry.fut.as_mut().poll(cx)
+                {
+                    in_flight_probes.swap_remove(idx);
+                    return Poll::Ready(DriverWake::RouteProbe(outcome));
+                }
             }
             let len = in_flight.len();
             if len > 0 {
@@ -877,11 +950,26 @@ async fn drive_lookup_machine_with_rng<T: DnsTransport>(
             rng.prefill();
         }
         match wake {
-            DriverWake::OverallDeadline => {
+            DriverWake::OverallDeadline | DriverWake::RouteProbe(RouteProbeOutcome::TimedOut) => {
                 consecutive_udp_continues = 0;
                 state.with_shared_state(|cache, tracker| {
                     machine.handle_event(
                         LookupEvent::DeadlineExpired { now: event_now },
+                        cache,
+                        tracker,
+                        &mut rng,
+                    );
+                });
+            }
+            DriverWake::RouteProbe(RouteProbeOutcome::Completed { id, sources }) => {
+                consecutive_udp_continues = 0;
+                state.with_shared_state(|cache, tracker| {
+                    machine.handle_event(
+                        LookupEvent::RouteProbed {
+                            id,
+                            sources: &sources,
+                            now: event_now,
+                        },
                         cache,
                         tracker,
                         &mut rng,
@@ -1025,7 +1113,7 @@ async fn drive_lookup_machine_with_rng<T: DnsTransport>(
 
 #[cfg(test)]
 mod tests {
-    use std::net::UdpSocket;
+    use std::net::{IpAddr, UdpSocket};
     use std::time::Duration;
 
     use futures_util::StreamExt;
@@ -2560,6 +2648,367 @@ mod tests {
         });
     }
 
+    #[test]
+    fn fake_runtime_route_probing_enforces_rfc6724_freshness_deadline_and_disabled_skip() {
+        //= references/rfc/rfc6724.txt#section-8
+        //= type=test
+        //# In any case, if the implementation uses cached and possibly stale
+        //# information in its implementation of destination address selection or
+        //# if the ordering of a cached list of destination addresses is possibly
+        //# stale, then it MUST ensure that the destination address ordering
+        //# returned to the application is no more than one second out of date.
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        use crate::dns::config::{DnsConfig, LookupSource, NameServer, SystemConfigSnapshot};
+        use crate::dns::wire::{
+            DnsClass, Header, Message, Opcode, Rcode, Rdata, Record, RecordType, WireMode,
+            decode_message, encode_message,
+        };
+        use crate::runtime::RuntimeCompletion;
+        use crate::runtime::fake::{FakeRuntime, FakeSleep};
+
+        struct ProbeTestState {
+            v6_reachable: AtomicBool,
+            hang_probe: AtomicBool,
+            udp_sends: AtomicUsize,
+            route_probes: AtomicUsize,
+        }
+
+        std::thread_local! {
+            static PROBE_STATE: std::cell::RefCell<Option<Arc<ProbeTestState>>> =
+                const { std::cell::RefCell::new(None) };
+        }
+
+        struct RouteProbeMockTransport;
+
+        struct RouteProbeMockUdp {
+            pending_reply: std::cell::RefCell<Option<Vec<u8>>>,
+        }
+
+        impl DnsTransport for RouteProbeMockTransport {
+            type UdpSocket = RouteProbeMockUdp;
+            type Sleep = FakeSleep;
+            type TcpStream = crate::dns::driver::transport::AsyncIoTcpStream;
+
+            fn now() -> Instant {
+                FakeRuntime::now()
+            }
+
+            fn sleep_until(deadline: Instant) -> Self::Sleep {
+                FakeRuntime::sleep_until(deadline)
+            }
+
+            async fn udp_connect(_server: SocketAddr) -> io::Result<Self::UdpSocket> {
+                Ok(RouteProbeMockUdp {
+                    pending_reply: std::cell::RefCell::new(None),
+                })
+            }
+
+            async fn udp_send(
+                sock: &Self::UdpSocket,
+                packet: Vec<u8>,
+            ) -> (io::Result<usize>, Vec<u8>) {
+                PROBE_STATE.with(|cell| {
+                    if let Some(st) = cell.borrow().as_ref() {
+                        st.udp_sends.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
+                let req = decode_message(&packet, WireMode::Unicast).expect("valid query");
+                let q = req.questions[0].clone();
+                let answers = match q.qtype {
+                    RecordType::A => vec![Record::new(
+                        q.qname.clone(),
+                        DnsClass::In,
+                        60,
+                        Rdata::A(std::net::Ipv4Addr::new(198, 51, 100, 10)),
+                    )],
+                    RecordType::Aaaa => vec![Record::new(
+                        q.qname.clone(),
+                        DnsClass::In,
+                        60,
+                        Rdata::Aaaa("2001:db8::10".parse().unwrap()),
+                    )],
+                    _ => Vec::new(),
+                };
+                let mut hdr = Header::new_query(req.header.id);
+                hdr.qr = true;
+                hdr.opcode = Opcode::Query;
+                hdr.rd = req.header.rd;
+                hdr.ra = true;
+                hdr.rcode = Rcode::NoError;
+                let reply = encode_message(
+                    &Message {
+                        header: hdr,
+                        questions: vec![q],
+                        answers,
+                        authorities: Vec::new(),
+                        additionals: Vec::new(),
+                        edns: None,
+                    },
+                    WireMode::Unicast,
+                )
+                .expect("encode reply");
+                *sock.pending_reply.borrow_mut() = Some(reply);
+                (Ok(packet.len()), packet)
+            }
+
+            async fn udp_recv(
+                sock: &Self::UdpSocket,
+                mut buf: Vec<u8>,
+            ) -> (io::Result<usize>, Vec<u8>) {
+                let bytes = sock
+                    .pending_reply
+                    .borrow_mut()
+                    .take()
+                    .expect("reply queued");
+                buf.clear();
+                buf.extend_from_slice(&bytes);
+                (Ok(bytes.len()), buf)
+            }
+
+            async fn probe_route(destination: SocketAddr) -> Option<SourceAddressInfo> {
+                let (v6_ok, hang) = PROBE_STATE.with(|cell| {
+                    let guard = cell.borrow();
+                    let st = guard.as_ref().expect("probe state installed");
+                    st.route_probes.fetch_add(1, Ordering::SeqCst);
+                    (
+                        st.v6_reachable.load(Ordering::SeqCst),
+                        st.hang_probe.load(Ordering::SeqCst),
+                    )
+                });
+                if hang {
+                    return std::future::pending().await;
+                }
+                match destination.ip() {
+                    IpAddr::V6(_) if v6_ok => {
+                        Some(SourceAddressInfo::from_ip("2001:db8::2".parse().unwrap()))
+                    }
+                    IpAddr::V6(_) => None,
+                    IpAddr::V4(_) => {
+                        Some(SourceAddressInfo::from_ip("198.51.100.2".parse().unwrap()))
+                    }
+                }
+            }
+
+            async fn tcp_exchange(
+                _server: SocketAddr,
+                _query: FramedDnsQuery,
+            ) -> Result<Vec<u8>, DnsError> {
+                Err(DnsError::UnsupportedTransport)
+            }
+
+            async fn tcp_connect(_server: SocketAddr) -> io::Result<Self::TcpStream> {
+                Err(io::Error::new(io::ErrorKind::Unsupported, "mock tcp"))
+            }
+        }
+
+        FakeRuntime::enter(|rt| {
+            let probe_state = Arc::new(ProbeTestState {
+                v6_reachable: AtomicBool::new(false),
+                hang_probe: AtomicBool::new(false),
+                udp_sends: AtomicUsize::new(0),
+                route_probes: AtomicUsize::new(0),
+            });
+            struct Reset;
+            impl Drop for Reset {
+                fn drop(&mut self) {
+                    PROBE_STATE.with(|cell| *cell.borrow_mut() = None);
+                }
+            }
+            PROBE_STATE.with(|cell| *cell.borrow_mut() = Some(Arc::clone(&probe_state)));
+            let _reset = Reset;
+
+            let server = NameServer::udp("192.0.2.53:53".parse().unwrap()).unwrap();
+            let config = DnsConfig::from_name_servers([server.clone()])
+                .with_lookup_order([LookupSource::Dns])
+                .with_timeout(Duration::from_secs(2))
+                .with_attempts(1)
+                .with_cache_max_entries(64);
+            let state = Arc::new(DnsResolverState {
+                system_config: SystemConfig::from_snapshot(SystemConfigSnapshot {
+                    config,
+                    hosts: Default::default(),
+                }),
+                cache: SharedDnsCache::new(DnsCacheConfig::default().with_max_entries(64)),
+                tracker: SharedServerTracker::new(),
+                machine_config: LookupMachineConfig::default(),
+                pool: Arc::new(DnsConnPool::new()),
+                #[cfg(any(feature = "dot", feature = "doh"))]
+                tls: Arc::new(DnsTlsConfig::default_lazy()),
+            });
+
+            // 1. Cold dual-stack lookup while IPv6 is unreachable: IPv4 sorts first (Rule 1).
+            let first = rt.block_on(drive_lookup_machine::<RouteProbeMockTransport>(
+                Arc::clone(&state),
+                DriverMode::Resolve(ResolveRequest::new("fresh.example.", 443)),
+                None,
+            ));
+            assert!(matches!(
+                first,
+                LookupResult::Addresses(Ok(ref addrs))
+                    if addrs == &[
+                        "198.51.100.10:443".parse().unwrap(),
+                        "[2001:db8::10]:443".parse().unwrap(),
+                    ]
+            ));
+            assert_eq!(probe_state.udp_sends.load(Ordering::SeqCst), 2);
+            assert_eq!(probe_state.route_probes.load(Ordering::SeqCst), 2);
+
+            // 2. Network regains IPv6 route while DNS answers are still cached:
+            //    zero wire packets sent, fresh route probe runs (0ms staleness), IPv6 now wins!
+            probe_state.v6_reachable.store(true, Ordering::SeqCst);
+            let second = rt.block_on(drive_lookup_machine::<RouteProbeMockTransport>(
+                Arc::clone(&state),
+                DriverMode::Resolve(ResolveRequest::new("fresh.example.", 443)),
+                None,
+            ));
+            assert!(matches!(
+                second,
+                LookupResult::Addresses(Ok(ref addrs))
+                    if addrs == &[
+                        "[2001:db8::10]:443".parse().unwrap(),
+                        "198.51.100.10:443".parse().unwrap(),
+                    ]
+            ));
+            assert_eq!(
+                probe_state.udp_sends.load(Ordering::SeqCst),
+                2,
+                "cached lookup must send zero DNS wire packets"
+            );
+            assert_eq!(
+                probe_state.route_probes.load(Ordering::SeqCst),
+                4,
+                "cached lookup must re-probe fresh kernel routes per RFC 6724 §8"
+            );
+
+            // 3. Stalled route probe is bounded by overall deadline and cancels cleanly.
+            probe_state.hang_probe.store(true, Ordering::SeqCst);
+            let deadline = FakeRuntime::now() + Duration::from_millis(50);
+            let mut timed_fut = std::pin::pin!(drive_lookup_machine::<RouteProbeMockTransport>(
+                Arc::clone(&state),
+                DriverMode::Resolve(
+                    ResolveRequest::new("fresh.example.", 443).with_deadline(Some(deadline)),
+                ),
+                None,
+            ));
+            assert!(rt.poll_until_stalled(timed_fut.as_mut()).is_pending());
+            rt.advance_and_drive(Duration::from_millis(50));
+            assert!(matches!(
+                rt.poll_until_stalled(timed_fut.as_mut()),
+                Poll::Ready(LookupResult::Addresses(Err(AioductError::Timeout)))
+            ));
+            assert_eq!(rt.pending_timers(), 0);
+
+            // 4. Disabling address_selection skips route probing completely.
+            probe_state.hang_probe.store(false, Ordering::SeqCst);
+            let before_probes = probe_state.route_probes.load(Ordering::SeqCst);
+            let disabled_cfg = DnsConfig::from_name_servers([server])
+                .with_lookup_order([LookupSource::Dns])
+                .with_address_selection(false);
+            let disabled_state = Arc::new(DnsResolverState {
+                system_config: SystemConfig::from_snapshot(SystemConfigSnapshot {
+                    config: disabled_cfg,
+                    hosts: Default::default(),
+                }),
+                cache: SharedDnsCache::new(DnsCacheConfig::default().with_max_entries(0)),
+                tracker: SharedServerTracker::new(),
+                machine_config: LookupMachineConfig::default(),
+                pool: Arc::new(DnsConnPool::new()),
+                #[cfg(any(feature = "dot", feature = "doh"))]
+                tls: Arc::new(DnsTlsConfig::default_lazy()),
+            });
+            let disabled_res = rt.block_on(drive_lookup_machine::<RouteProbeMockTransport>(
+                disabled_state,
+                DriverMode::Resolve(ResolveRequest::new("fresh.example.", 443)),
+                None,
+            ));
+            assert!(matches!(disabled_res, LookupResult::Addresses(Ok(ref a)) if a.len() == 2));
+            assert_eq!(
+                probe_state.route_probes.load(Ordering::SeqCst),
+                before_probes
+            );
+
+            // 5. Batches larger than `MAX_CONSECUTIVE_ROUTE_PROBES` (16) yield
+            //    cooperatively across batches and respect mid-batch deadlines.
+            let mut big_hosts_text = String::new();
+            for i in 1..=20u8 {
+                big_hosts_text.push_str(&format!("198.51.100.{i} many.example\n"));
+            }
+            let big_cfg =
+                DnsConfig::from_name_servers([
+                    NameServer::udp("192.0.2.53:53".parse().unwrap()).unwrap()
+                ])
+                .with_lookup_order([LookupSource::Files])
+                .with_address_selection(true);
+            let big_state = Arc::new(DnsResolverState {
+                system_config: SystemConfig::from_snapshot(SystemConfigSnapshot {
+                    config: big_cfg,
+                    hosts: crate::dns::hosts::HostsTable::parse(&big_hosts_text),
+                }),
+                cache: SharedDnsCache::new(DnsCacheConfig::default().with_max_entries(0)),
+                tracker: SharedServerTracker::new(),
+                machine_config: LookupMachineConfig::default(),
+                pool: Arc::new(DnsConnPool::new()),
+                #[cfg(any(feature = "dot", feature = "doh"))]
+                tls: Arc::new(DnsTlsConfig::default_lazy()),
+            });
+            let probes_before_big = probe_state.route_probes.load(Ordering::SeqCst);
+            let mut big_fut = std::pin::pin!(drive_lookup_machine::<RouteProbeMockTransport>(
+                Arc::clone(&big_state),
+                DriverMode::Resolve(ResolveRequest::new("many.example", 443)),
+                None,
+            ));
+            let waker = std::task::Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            // First poll probes 16 destinations then yields via YieldToExecutor -> Pending!
+            assert!(
+                big_fut.as_mut().poll(&mut cx).is_pending(),
+                "probing > MAX_CONSECUTIVE_ROUTE_PROBES (16) must yield cooperatively"
+            );
+            assert_eq!(
+                probe_state.route_probes.load(Ordering::SeqCst) - probes_before_big,
+                MAX_CONSECUTIVE_ROUTE_PROBES
+            );
+            // Subsequent poll completes the remaining 4 destinations cleanly.
+            assert!(matches!(
+                rt.poll_until_stalled(big_fut.as_mut()),
+                Poll::Ready(LookupResult::Addresses(Ok(ref a))) if a.len() == 20
+            ));
+            assert_eq!(
+                probe_state.route_probes.load(Ordering::SeqCst) - probes_before_big,
+                20
+            );
+
+            // Mid-batch deadline expiry after the cooperative yield cancels remaining probes.
+            let mid_deadline = FakeRuntime::now() + Duration::from_millis(10);
+            let mut mid_fut = std::pin::pin!(drive_lookup_machine::<RouteProbeMockTransport>(
+                Arc::clone(&big_state),
+                DriverMode::Resolve(
+                    ResolveRequest::new("many.example", 443).with_deadline(Some(mid_deadline)),
+                ),
+                None,
+            ));
+            assert!(mid_fut.as_mut().poll(&mut cx).is_pending());
+            rt.advance_and_drive(Duration::from_millis(10));
+            assert!(matches!(
+                rt.poll_until_stalled(mid_fut.as_mut()),
+                Poll::Ready(LookupResult::Addresses(Err(AioductError::Timeout)))
+            ));
+            assert_eq!(rt.pending_timers(), 0);
+
+            // Direct `run_route_probe` check when deadline is already reached returns TimedOut.
+            let past = FakeRuntime::now();
+            assert!(matches!(
+                rt.block_on(run_route_probe::<RouteProbeMockTransport>(
+                    RouteProbeId::from_raw(1),
+                    vec!["198.51.100.1:443".parse().unwrap()],
+                    Some(past),
+                )),
+                RouteProbeOutcome::TimedOut
+            ));
+        });
+    }
+
     #[cfg(feature = "tokio")]
     #[tokio::test(start_paused = true)]
     async fn tokio_paused_time_advances_dns_driver_without_busy_spin() {
@@ -2658,7 +3107,7 @@ pub(crate) mod fuzz_harness {
     use std::collections::VecDeque;
     use std::future::Future;
     use std::io;
-    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
     use std::pin::Pin;
     use std::sync::Arc;
     use std::task::{Context, Poll, Waker};
@@ -2669,6 +3118,7 @@ pub(crate) mod fuzz_harness {
     use super::{DnsTransport, FramedDnsQuery, drive_endpoints, run_resolve};
     use crate::AddressFamily;
     use crate::dns::DnsError;
+    use crate::dns::addr_select::SourceAddressInfo;
     use crate::dns::cache::{DnsCacheConfig, SharedDnsCache};
     use crate::dns::config::{
         DnsConfig, LookupSource, NameServer, NameServerProtocol, SystemConfigSnapshot,
@@ -2744,6 +3194,7 @@ pub(crate) mod fuzz_harness {
         now: Instant,
         active_udp_sockets: usize,
         active_timers: usize,
+        active_route_probes: usize,
         next_timer_deadline: Option<Instant>,
         servers: Vec<FuzzDnsServerSpec>,
         udp_queries_seen: usize,
@@ -2756,6 +3207,7 @@ pub(crate) mod fuzz_harness {
                 now: base,
                 active_udp_sockets: 0,
                 active_timers: 0,
+                active_route_probes: 0,
                 next_timer_deadline: None,
                 servers: Vec::new(),
                 udp_queries_seen: 0,
@@ -3008,6 +3460,37 @@ pub(crate) mod fuzz_harness {
             }
         }
 
+        async fn probe_route(destination: SocketAddr) -> Option<SourceAddressInfo> {
+            struct ProbeDropGuard;
+            impl ProbeDropGuard {
+                fn enter() -> Self {
+                    with_sim(|sim| {
+                        sim.active_route_probes = sim.active_route_probes.saturating_add(1);
+                    });
+                    Self
+                }
+            }
+            impl Drop for ProbeDropGuard {
+                fn drop(&mut self) {
+                    with_sim(|sim| {
+                        sim.active_route_probes = sim.active_route_probes.saturating_sub(1);
+                    });
+                }
+            }
+            let _guard = ProbeDropGuard::enter();
+            let selector = match destination.ip() {
+                IpAddr::V4(v4) => v4.octets()[3],
+                IpAddr::V6(v6) => v6.octets()[15],
+            };
+            if selector % 5 == 0 {
+                SimSleep::new(sim_now() + Duration::from_millis(5)).await;
+            }
+            if selector % 3 == 0 {
+                return None;
+            }
+            Some(SourceAddressInfo::from_ip(destination.ip()))
+        }
+
         async fn tcp_exchange(
             server: SocketAddr,
             query: FramedDnsQuery,
@@ -3178,12 +3661,40 @@ pub(crate) mod fuzz_harness {
 
         match mode {
             FuzzDnsReplyMode::ValidAnswer { ttl, last_octet } => {
+                let ttl = (*ttl).clamp(1, 3600);
                 msg.answers.push(Record::new(
-                    q.qname,
+                    q.qname.clone(),
                     DnsClass::In,
-                    (*ttl).clamp(1, 3600),
+                    ttl,
                     answer_rdata(q.qtype, *last_octet),
                 ));
+                // Emit multiple distinct addresses on even octets (and > 16 on
+                // multiples of 16 to exercise cooperative route-probe yielding).
+                if last_octet.is_multiple_of(16) {
+                    let base = (*last_octet).max(1);
+                    for delta in 1..=17u8 {
+                        let extra = base.wrapping_add(delta).max(1);
+                        if extra != base {
+                            msg.answers.push(Record::new(
+                                q.qname.clone(),
+                                DnsClass::In,
+                                ttl,
+                                answer_rdata(q.qtype, extra),
+                            ));
+                        }
+                    }
+                } else if last_octet.is_multiple_of(2) {
+                    let first = (*last_octet).max(1);
+                    let second = first.wrapping_add(1).max(1);
+                    if second != first {
+                        msg.answers.push(Record::new(
+                            q.qname,
+                            DnsClass::In,
+                            ttl,
+                            answer_rdata(q.qtype, second),
+                        ));
+                    }
+                }
             }
             FuzzDnsReplyMode::CnameChain {
                 hops,
@@ -3364,9 +3875,11 @@ pub(crate) mod fuzz_harness {
         if servers.is_empty() {
             return;
         }
-        let family = match scenario.family_sel % 3 {
+        let family = match scenario.family_sel % 5 {
             0 => AddressFamily::Ipv4Only,
             1 => AddressFamily::Ipv6Only,
+            2 => AddressFamily::PreferIpv4,
+            3 => AddressFamily::PreferIpv6,
             _ => AddressFamily::Any,
         };
         let port = if scenario.port == 0 {
@@ -3472,8 +3985,13 @@ pub(crate) mod fuzz_harness {
             drop(stream);
         }
 
-        let (leaked_sockets, leaked_timers) =
-            with_sim(|sim| (sim.active_udp_sockets, sim.active_timers));
+        let (leaked_sockets, leaked_timers, leaked_probes) = with_sim(|sim| {
+            (
+                sim.active_udp_sockets,
+                sim.active_timers,
+                sim.active_route_probes,
+            )
+        });
         assert_eq!(
             leaked_sockets, 0,
             "engine leaked {leaked_sockets} UDP socket(s) after teardown"
@@ -3481,6 +3999,10 @@ pub(crate) mod fuzz_harness {
         assert_eq!(
             leaked_timers, 0,
             "engine leaked {leaked_timers} sleep timer(s) after teardown"
+        );
+        assert_eq!(
+            leaked_probes, 0,
+            "engine leaked {leaked_probes} route probe(s) after teardown"
         );
     }
 }
