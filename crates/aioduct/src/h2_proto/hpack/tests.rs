@@ -1,5 +1,8 @@
+use bytes::Bytes;
+
 use super::dynamic_table::DynamicTable;
 use super::huffman;
+use super::static_table::{self, STATIC_TABLE_LEN, StaticMatch};
 use super::{
     DecodedField, Decoder, Encoder, HpackRejection, Indexing, decode_integer, encode_integer,
 };
@@ -626,4 +629,126 @@ fn static_table_and_hpack_edge_branches() {
         Err(HpackRejection::HeaderListTooLarge)
     );
     assert_eq!(out.len(), 1);
+}
+
+#[test]
+fn static_table_find_and_find_name_match_reference_table() {
+    for idx in 1..=STATIC_TABLE_LEN {
+        let (name, val) = static_table::get(idx).expect("valid static index");
+        let first_idx_for_name = (1..=STATIC_TABLE_LEN)
+            .find(|&i| static_table::get(i).unwrap().0 == name)
+            .unwrap();
+        assert_eq!(
+            static_table::find(name, val),
+            Some(StaticMatch::Exact(idx)),
+            "exact match mismatch for static index {idx}"
+        );
+        assert_eq!(
+            static_table::find(name, b"__non_matching_static_value__"),
+            Some(StaticMatch::NameOnly(first_idx_for_name)),
+            "name-only match mismatch for static index {idx}"
+        );
+        assert_eq!(
+            static_table::find_name(name),
+            Some(first_idx_for_name),
+            "find_name mismatch for static index {idx}"
+        );
+    }
+    assert_eq!(static_table::find(b"x-not-in-static-table", b"v"), None);
+    assert_eq!(static_table::find_name(b"x-not-in-static-table"), None);
+}
+
+#[test]
+fn indexed_dynamic_table_matches_linear_scan_across_evictions_and_rebuilds() {
+    let mut indexed = DynamicTable::new_indexed(256);
+    let mut reference = DynamicTable::new(256);
+    let mut rng: u64 = 0x5eed_cafe_1234_5678;
+    let mut next_u64 = || -> u64 {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+
+    let names: [&[u8]; 10] = [
+        b"x-a",
+        b"x-b",
+        b"x-tenant",
+        b"x-trace",
+        b"content-type",
+        b"cache-control",
+        b"x-dup",
+        b"x-long-header-name-0123456789",
+        b"accept",
+        b"x-rare",
+    ];
+    let values: [&[u8]; 8] = [
+        b"",
+        b"v1",
+        b"v2",
+        b"application/json",
+        b"public, max-age=60",
+        b"val-shared",
+        b"0123456789abcdef0123456789abcdef",
+        b"long-value-to-trigger-frequent-evictions-0123456789abcdefghijklmnopqrstuvwxyz",
+    ];
+
+    let steps = if cfg!(miri) { 120 } else { 2_000 };
+    for step in 0..steps {
+        let op = next_u64() % 10;
+        match op {
+            0..=5 => {
+                let n = names[(next_u64() as usize) % names.len()];
+                let v = values[(next_u64() as usize) % values.len()];
+                indexed.insert(Bytes::from_static(n), Bytes::from_static(v));
+                reference.insert(Bytes::from_static(n), Bytes::from_static(v));
+            }
+            6 => {
+                // Oversized entry triggers complete table clear (RFC 7541 §4.4).
+                let huge = vec![b'z'; indexed.max_size() + 64];
+                indexed.insert(Bytes::from_static(b"x-huge"), Bytes::from(huge.clone()));
+                reference.insert(Bytes::from_static(b"x-huge"), Bytes::from(huge));
+            }
+            7 => {
+                let sizes = [0usize, 64, 128, 256, 512, 2048, 4096];
+                let new_max = sizes[(next_u64() as usize) % sizes.len()];
+                indexed.set_max_size(new_max);
+                reference.set_max_size(new_max);
+            }
+            _ => {
+                // Insert unique values to force hash table load-factor rebuilds.
+                let n = names[(next_u64() as usize) % names.len()];
+                let v = format!("unique-val-{step}");
+                indexed.insert(Bytes::from_static(n), Bytes::copy_from_slice(v.as_bytes()));
+                reference.insert(Bytes::from_static(n), Bytes::copy_from_slice(v.as_bytes()));
+            }
+        }
+
+        assert_eq!(indexed.len(), reference.len(), "step {step}");
+        assert_eq!(indexed.size(), reference.size(), "step {step}");
+        assert_eq!(indexed.max_size(), reference.max_size(), "step {step}");
+
+        for i in 0..=reference.len() {
+            assert_eq!(indexed.get(i), reference.get(i), "step {step} idx {i}");
+        }
+        for &n in &names {
+            assert_eq!(
+                indexed.find_name(n),
+                reference.find_name(n),
+                "step {step} find_name {:?}",
+                std::str::from_utf8(n)
+            );
+            for &v in &values {
+                assert_eq!(
+                    indexed.find(n, v),
+                    reference.find(n, v),
+                    "step {step} find {:?}={:?}",
+                    std::str::from_utf8(n),
+                    std::str::from_utf8(v)
+                );
+            }
+        }
+        assert_eq!(indexed.find(b"x-missing", b"none"), None);
+        assert_eq!(indexed.find_name(b"x-missing"), None);
+    }
 }

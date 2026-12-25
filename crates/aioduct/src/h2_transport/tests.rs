@@ -8,7 +8,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::{Buf, Bytes, BytesMut};
 use http::{HeaderValue, Method, Request, StatusCode, Version};
@@ -24,8 +24,8 @@ use crate::h2_proto::client::PrefaceState;
 use crate::h2_proto::frame::{self, CLIENT_PREFACE, FRAME_HEADER_LEN, FrameHeader, Reason};
 use crate::h2_proto::hpack::{Encoder, Indexing};
 use crate::h2_proto::settings::{
-    PeerConnectProtocolState, SETTINGS_ENABLE_CONNECT_PROTOCOL, SETTINGS_INITIAL_WINDOW_SIZE,
-    SETTINGS_MAX_CONCURRENT_STREAMS,
+    LocalSettings, PeerConnectProtocolState, SETTINGS_ENABLE_CONNECT_PROTOCOL,
+    SETTINGS_INITIAL_WINDOW_SIZE, SETTINGS_MAX_CONCURRENT_STREAMS,
 };
 use crate::http2::{Http2Config, Protocol};
 use crate::observer::{
@@ -34,8 +34,10 @@ use crate::observer::{
 };
 use crate::pool::connection::ConnectionMetrics;
 use crate::runtime::fake::{FakeLocalRuntime, FakeRuntime};
+use crate::runtime::time::SleepUntil;
 use crate::runtime::{RuntimeCompletion, RuntimeLocal, RuntimePoll};
 
+use super::driver::H2Clock;
 use super::state::{
     AdmissionPhase, DriverExit, H2Control, MetricsAttachOutcome, RemoteGoAwayInfo, TunnelFlushState,
 };
@@ -3050,6 +3052,184 @@ fn tunnel_same_packet_end_stream_and_rst_fails_pending_shutdown_and_preserves_ab
         .unwrap();
         assert!(erb2.filled().is_empty());
         drop(t2);
+        drop(conn2);
+    });
+}
+
+#[test]
+fn keep_alive_lazy_rearm_avoids_reset_on_activity_and_fires_after_idle() {
+    struct CountingClock {
+        sleep_calls: Arc<AtomicUsize>,
+    }
+
+    impl H2Clock for CountingClock {
+        type Sleep = Pin<Box<SleepUntil<FakeRuntime>>>;
+
+        fn now(&self) -> Instant {
+            FakeRuntime::now()
+        }
+
+        fn sleep_until(&self, deadline: Instant) -> Self::Sleep {
+            self.sleep_calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(SleepUntil::<FakeRuntime>::new(deadline))
+        }
+    }
+
+    FakeRuntime::enter(|rt| {
+        let sleep_calls = Arc::new(AtomicUsize::new(0));
+        let cfg = Http2Config::new()
+            .keep_alive_interval(Some(Duration::from_millis(100)))
+            .keep_alive_timeout(Duration::from_millis(40))
+            .keep_alive_while_idle(true);
+
+        let (io, peer) = mock_duplex();
+        let clock = CountingClock {
+            sleep_calls: Arc::clone(&sleep_calls),
+        };
+        let (conn, driver) = super::handshake_with_clock_instance::<_, _, Empty<Bytes>>(
+            clock,
+            io,
+            LocalSettings::from_config(Some(&cfg)),
+        );
+        FakeRuntime::spawn_send(driver);
+
+        peer.push_bytes(&settings_wire(&[]));
+        rt.run_until_stalled();
+        let _ = peer.take_client_bytes();
+
+        // Initial keep-alive timer armed once.
+        let armed_after_handshake = sleep_calls.load(Ordering::SeqCst);
+        assert_eq!(armed_after_handshake, 1);
+
+        // Open a stream and push 10 incoming DATA chunks spaced 15 ms apart
+        // (150 ms total > 100 ms initial interval). Lazy re-arm must NOT
+        // allocate a new sleep on every read — at most 1 re-arm when the
+        // initial 100 ms timer fires and slides forward.
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("https://lazy-ka.example/stream")
+            .version(Version::HTTP_2)
+            .body(Empty::new())
+            .unwrap();
+        let mut send_fut = pin!(conn.send_request(req));
+        assert!(rt.poll_until_stalled(send_fut.as_mut()).is_pending());
+        peer.push_bytes(&response_headers_wire(1, StatusCode::OK, &[], false));
+        let opened = match rt.poll_until_stalled(send_fut.as_mut()) {
+            Poll::Ready(Ok(o)) => o,
+            other => panic!("expected 200 OK, got {other:?}"),
+        };
+
+        for _ in 0..10 {
+            rt.advance(Duration::from_millis(15));
+            peer.push_bytes(&data_wire(1, b"chunk", false));
+            rt.run_until_stalled();
+        }
+        let calls_after_10_reads = sleep_calls.load(Ordering::SeqCst);
+        assert!(
+            calls_after_10_reads <= 2,
+            "lazy keep-alive should not re-arm timer on every read; saw {calls_after_10_reads} allocations for 10 reads"
+        );
+        // No PING should have been emitted while chunks arrived every 15 ms.
+        let frames_during_activity = parse_client_frames(&peer.take_client_bytes());
+        assert!(
+            !frames_during_activity
+                .iter()
+                .any(|(hdr, _)| hdr.frame_type == 0x06),
+            "keep-alive PING must not fire while traffic is active: {frames_during_activity:?}"
+        );
+
+        // Now go completely idle: 100 ms after the last read (t = 150 + 100 = 250 ms),
+        // the keep-alive PING must fire, and 40 ms later (t = 290 ms) timeout closes the conn.
+        rt.advance(Duration::from_millis(100));
+        rt.run_until_stalled();
+        let frames_after_idle = parse_client_frames(&peer.take_client_bytes());
+        assert!(
+            frames_after_idle
+                .iter()
+                .any(|(hdr, _)| hdr.frame_type == 0x06 && (hdr.flags & 0x01) == 0),
+            "keep-alive PING must fire once idle interval elapses: {frames_after_idle:?}"
+        );
+
+        rt.advance(Duration::from_millis(40));
+        rt.run_until_stalled();
+        assert!(
+            !conn.is_ready(),
+            "connection must close after keep_alive_timeout with no PING ACK"
+        );
+        drop(opened);
+        drop(conn);
+    });
+}
+
+#[test]
+fn reads_progress_under_stalled_and_failed_large_outgoing_writes() {
+    FakeRuntime::enter(|rt| {
+        // 1. Stalled writes with >16 KiB queued in `out_buf` must still read an
+        //    early server response + RST_STREAM(NO_ERROR) (RFC 9113 §8.1).
+        let (io, peer) = mock_duplex();
+        let (conn, driver) = handshake::<FakeRuntime, _, Full<Bytes>>(io, None);
+        FakeRuntime::spawn_send(driver);
+
+        peer.push_bytes(&settings_wire(&[]));
+        rt.run_until_stalled();
+        let _ = peer.take_client_bytes();
+
+        peer.set_pause_writes(true);
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("https://stalled-write.example/upload")
+            .version(Version::HTTP_2)
+            .body(Full::new(Bytes::from(vec![b'u'; 32 * 1024])))
+            .unwrap();
+        let mut send_fut = pin!(conn.send_request(req));
+        assert!(rt.poll_until_stalled(send_fut.as_mut()).is_pending());
+
+        // Deliver early complete 200 OK + RST_STREAM(NO_ERROR) while writes stay paused.
+        let mut early = response_headers_wire(1, StatusCode::OK, &[], true);
+        early.extend_from_slice(&rst_wire(1, Reason::NoError));
+        peer.push_bytes(&early);
+        let opened = match rt.poll_until_stalled(send_fut.as_mut()) {
+            Poll::Ready(Ok(o)) => o,
+            other => panic!("expected early 200 OK under write backpressure, got {other:?}"),
+        };
+        assert_eq!(opened.response.status(), StatusCode::OK);
+        drop(opened);
+        drop(conn);
+        rt.run_until_stalled();
+
+        // 2. Write failure with >16 KiB queued in `out_buf` must still perform
+        //    the post-write read so a buffered peer GOAWAY is captured and
+        //    unprocessed streams remain retryable (RFC 9113 §6.8).
+        let (io2, peer2) = mock_duplex();
+        let (conn2, driver2) = handshake::<FakeRuntime, _, Full<Bytes>>(io2, None);
+        FakeRuntime::spawn_send(driver2);
+
+        peer2.push_bytes(&settings_wire(&[]));
+        rt.run_until_stalled();
+        let _ = peer2.take_client_bytes();
+
+        peer2.inject_write_error(io::ErrorKind::BrokenPipe);
+        peer2.push_bytes(&goaway_wire(0, Reason::EnhanceYourCalm));
+        let req2 = Request::builder()
+            .method(Method::POST)
+            .uri("https://failed-write.example/upload")
+            .version(Version::HTTP_2)
+            .body(Full::new(Bytes::from(vec![b'u'; 32 * 1024])))
+            .unwrap();
+        let outcome = match rt.poll_until_stalled(pin!(conn2.send_request(req2))) {
+            Poll::Ready(res) => res,
+            Poll::Pending => panic!("expected immediate resolution on write error + GOAWAY"),
+        };
+        match outcome {
+            Err(super::H2SendOutcome::ProvenUnprocessed(err)) => {
+                assert!(
+                    err.http_protocol()
+                        .is_some_and(HttpProtocolError::is_remote_h2_goaway),
+                    "expected remote GOAWAY error, got {err:?}"
+                );
+            }
+            other => panic!("expected ProvenUnprocessed(GOAWAY), got {other:?}"),
+        }
         drop(conn2);
     });
 }

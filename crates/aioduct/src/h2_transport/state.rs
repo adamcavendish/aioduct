@@ -612,17 +612,6 @@ impl H2Control {
         }
     }
 
-    pub(crate) fn register_driver_waker(&self, waker: &Waker) {
-        let mut guard = self.state.lock();
-        if guard
-            .driver_waker
-            .as_ref()
-            .is_none_or(|existing| !existing.will_wake(waker))
-        {
-            guard.driver_waker = Some(waker.clone());
-        }
-    }
-
     pub(crate) fn drain_commands(&self, out: &mut Vec<ControlCommand>, waker: &Waker) {
         let mut guard = self.state.lock();
         if guard

@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
-use http::{HeaderMap, HeaderValue, Method, Request, StatusCode, Uri, Version};
+use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, Uri, Version};
 
 use crate::error::AioductError;
 use crate::http2::{Http2Config, Protocol};
@@ -4738,4 +4738,347 @@ fn idle_stream_data_priority_and_bdp_recv_window_edges() {
     assert_eq!(rw2.target(), max_win);
     assert_eq!(rw2.release(100), None);
     assert_eq!(rw2.remaining(), max_win - 60);
+}
+
+#[test]
+fn query_path_is_not_indexed_and_preserves_dynamic_table() {
+    let mut enc = Encoder::new(512);
+    let mut dec = Decoder::new(512);
+
+    // First encode a queryless path + reusable custom headers to warm the table.
+    let base_req = Request::builder()
+        .method(Method::GET)
+        .uri("https://api.example.com/v1/items")
+        .version(Version::HTTP_2)
+        .header("x-tenant", "tenant-steady-01")
+        .header("user-agent", "aioduct-test/0.2.6")
+        .body(())
+        .unwrap();
+    let mut block = Vec::new();
+    encode_request_headers(&mut enc, &base_req, None, None, &mut block).unwrap();
+    let mut decoded_base = Vec::new();
+    dec.decode(&block, 16_384, |f| decoded_base.push(f))
+        .unwrap();
+    assert!(
+        decoded_base
+            .iter()
+            .any(|f| f.name.as_ref() == b":path" && f.value.as_ref() == b"/v1/items")
+    );
+
+    // Encode a steady-state queryless request: `:path` is now indexed (compact).
+    let mut block_steady = Vec::new();
+    encode_request_headers(&mut enc, &base_req, None, None, &mut block_steady).unwrap();
+    let mut check = Vec::new();
+    dec.decode(&block_steady, 16_384, |f| check.push(f))
+        .unwrap();
+    assert!(
+        block_steady.len() < block.len(),
+        "queryless :path should be indexed in dynamic table"
+    );
+
+    // Now send 32 requests with distinct query strings; they must NOT evict
+    // `:authority`, `x-tenant`, or `user-agent` from the 512-byte dynamic table.
+    for i in 0..32usize {
+        let query_req = Request::builder()
+            .method(Method::GET)
+            .uri(format!(
+                "https://api.example.com/v1/search?cursor=opaque-token-{i:04}&limit=50"
+            ))
+            .version(Version::HTTP_2)
+            .header("x-tenant", "tenant-steady-01")
+            .header("user-agent", "aioduct-test/0.2.6")
+            .body(())
+            .unwrap();
+        let mut qblock = Vec::new();
+        encode_request_headers(&mut enc, &query_req, None, None, &mut qblock).unwrap();
+        let mut fields = Vec::new();
+        dec.decode(&qblock, 16_384, |f| fields.push(f)).unwrap();
+        assert!(
+            fields
+                .iter()
+                .any(|f| f.name.as_ref() == b"x-tenant" && f.value.as_ref() == b"tenant-steady-01")
+        );
+    }
+
+    // Re-encoding `base_req` must still match the exact same compact size as
+    // before the 32 query-string requests because none of its entries were evicted.
+    let mut block_after = Vec::new();
+    encode_request_headers(&mut enc, &base_req, None, None, &mut block_after).unwrap();
+    assert_eq!(
+        block_after.len(),
+        block_steady.len(),
+        "query-string :path requests must not evict reusable dynamic table entries"
+    );
+}
+
+#[test]
+fn decode_response_headers_keeps_hpack_sync_after_malformed_field() {
+    let mut enc = Encoder::new(4_096);
+    let mut dec = Decoder::new(4_096);
+
+    // First block has a malformed uppercase header name followed by an
+    // incrementally-indexed valid header; direct-to-HeaderMap decoding must
+    // still finish HPACK decoding so the dynamic table stays in sync.
+    let mut bad_block = Vec::new();
+    enc.begin_block(&mut bad_block);
+    enc.encode_field(b":status", b"200", Indexing::Without, &mut bad_block);
+    enc.encode_field(b"X-Bad-Upper", b"oops", Indexing::Without, &mut bad_block);
+    enc.encode_field(
+        b"x-sync-marker",
+        b"synced-value",
+        Indexing::Incremental,
+        &mut bad_block,
+    );
+
+    let err = decode_response_headers(&mut dec, &bad_block, 16_384, false, false).unwrap_err();
+    assert!(matches!(err, HeaderBlockRejection::Malformed(_)));
+
+    // Second block references `x-sync-marker: synced-value` via the dynamic table.
+    let mut next_block = Vec::new();
+    enc.begin_block(&mut next_block);
+    enc.encode_field(b":status", b"200", Indexing::Without, &mut next_block);
+    enc.encode_field(
+        b"x-sync-marker",
+        b"synced-value",
+        Indexing::Incremental,
+        &mut next_block,
+    );
+    let head = decode_response_headers(&mut dec, &next_block, 16_384, false, false).unwrap();
+    assert_eq!(head.status, StatusCode::OK);
+    assert_eq!(
+        head.headers
+            .get("x-sync-marker")
+            .and_then(|v| v.to_str().ok()),
+        Some("synced-value")
+    );
+}
+
+#[test]
+fn queue_data_coalesces_adjacent_small_chunks_into_single_data_frame() {
+    fn parse_wire_frames(mut raw: &[u8]) -> Vec<(FrameHeader, Vec<u8>)> {
+        let mut out = Vec::new();
+        while raw.len() >= frame::FRAME_HEADER_LEN {
+            let mut h = [0u8; frame::FRAME_HEADER_LEN];
+            h.copy_from_slice(&raw[..frame::FRAME_HEADER_LEN]);
+            let hdr = FrameHeader::parse(&h);
+            let len = hdr.length as usize;
+            let payload = raw[frame::FRAME_HEADER_LEN..frame::FRAME_HEADER_LEN + len].to_vec();
+            out.push((hdr, payload));
+            raw = &raw[frame::FRAME_HEADER_LEN + len..];
+        }
+        assert!(raw.is_empty(), "trailing unparsed wire bytes");
+        out
+    }
+
+    let t0 = Instant::now();
+    let mut conn = ClientConnection::new(LocalSettings::default(), t0);
+    let _ = take_outgoing(&mut conn);
+    conn.feed_bytes(&server_settings_frame(&[]), t0);
+    let _ = take_outgoing(&mut conn);
+
+    // 1. Multiple small chunks fitting inside max_frame_size coalesce into 1 DATA frame.
+    let post = Request::builder()
+        .method(Method::POST)
+        .uri("https://coalesce.example/upload")
+        .version(Version::HTTP_2)
+        .body(())
+        .unwrap();
+    let s1 = conn.open_stream(&post, false, Some(256 * 8)).unwrap();
+    let _ = take_outgoing(&mut conn);
+
+    for i in 0..8usize {
+        conn.queue_data(s1, Bytes::from(vec![b'a' + (i as u8); 256]), i == 7);
+    }
+    conn.flush_queued_data();
+
+    let raw = take_outgoing(&mut conn);
+    let frames = parse_wire_frames(&raw);
+    assert_eq!(
+        frames.len(),
+        1,
+        "8x256B queued chunks should coalesce into 1 DATA frame: {frames:?}"
+    );
+    assert_eq!(frames[0].0.frame_type, TYPE_DATA);
+    assert_eq!(frames[0].0.stream_id, s1);
+    assert_eq!(frames[0].0.flags & FLAG_END_STREAM, FLAG_END_STREAM);
+    assert_eq!(frames[0].1.len(), 2048);
+    assert_eq!(&frames[0].1[..256], &[b'a'; 256]);
+    assert_eq!(&frames[0].1[1792..], &[b'h'; 256]);
+
+    // 2. Chunks exceeding default 16,384 max_frame_size split cleanly across frame boundary.
+    let s3 = conn.open_stream(&post, false, Some(20_000)).unwrap();
+    let _ = take_outgoing(&mut conn);
+    for _ in 0..20 {
+        conn.queue_data(s3, Bytes::from(vec![b'z'; 1000]), false);
+    }
+    conn.queue_data(s3, Bytes::new(), true);
+    conn.flush_queued_data();
+
+    let raw2 = take_outgoing(&mut conn);
+    let frames2 = parse_wire_frames(&raw2);
+    assert_eq!(
+        frames2.len(),
+        2,
+        "20x1000B queued chunks should coalesce into 16,384 + 3,616 DATA frames"
+    );
+    assert_eq!(frames2[0].0.length, 16_384);
+    assert_eq!(frames2[0].0.flags & FLAG_END_STREAM, 0);
+    assert_eq!(frames2[1].0.length, 3_616);
+    assert_eq!(frames2[1].0.flags & FLAG_END_STREAM, FLAG_END_STREAM);
+    assert_eq!(frames2[0].1.len() + frames2[1].1.len(), 20_000);
+}
+
+#[test]
+fn idle_wire_buffers_shrink_after_large_burst() {
+    let t0 = Instant::now();
+    let cfg = Http2Config::new()
+        .initial_stream_window_size(1024 * 1024)
+        .initial_connection_window_size(1024 * 1024)
+        .max_send_buf_size(1024 * 1024);
+    let mut conn = ClientConnection::new(LocalSettings::from_config(Some(&cfg)), t0);
+    let _ = take_outgoing(&mut conn);
+    conn.feed_bytes(
+        &server_settings_frame(&[(SETTINGS_INITIAL_WINDOW_SIZE, 1024 * 1024)]),
+        t0,
+    );
+    let _ = take_outgoing(&mut conn);
+
+    // Feed a > 300 KiB burst into `in_buf` across multiple DATA frames.
+    let get = Request::builder()
+        .method(Method::GET)
+        .uri("https://shrink.example/burst")
+        .version(Version::HTTP_2)
+        .body(())
+        .unwrap();
+    let s1 = conn.open_stream(&get, true, None).unwrap();
+    let _ = take_outgoing(&mut conn);
+
+    let mut huge_in = BytesMut::with_capacity(320 * 1024);
+    let h200 = encode_response_block(&[(b":status", b"200")]);
+    frame::encode_headers_block(s1, &h200, false, 16_384, &mut huge_in);
+    for i in 0..20 {
+        frame::encode_data(s1, &[b'b'; 16_384], i == 19, &mut huge_in);
+    }
+    // 1. Complete single-shot burst stays on the direct-slice fast path without
+    //    growing `in_buf` at all.
+    conn.feed_bytes(&huge_in, t0);
+    let _ = drain_events(&mut conn);
+    let (in_cap, _) = conn.wire_buffer_capacities();
+    assert!(
+        in_cap <= 64 * 1024,
+        "direct-slice fast path should not grow in_buf, got capacity {in_cap}"
+    );
+
+    // 2. Fragmented burst starting with a partial header forces `in_buf` to grow
+    //    above 256 KiB, then shrinks back once fully drained.
+    let s3 = conn.open_stream(&get, true, None).unwrap();
+    let _ = take_outgoing(&mut conn);
+    let mut split_in = BytesMut::with_capacity(320 * 1024);
+    frame::encode_headers_block(s3, &h200, false, 16_384, &mut split_in);
+    for i in 0..20 {
+        frame::encode_data(s3, &[b'c'; 16_384], i == 19, &mut split_in);
+    }
+    conn.feed_bytes(&split_in[..4], t0);
+    conn.feed_bytes(&split_in[4..], t0);
+    let _ = drain_events(&mut conn);
+    let (in_cap_after_split, _) = conn.wire_buffer_capacities();
+    assert!(
+        in_cap_after_split <= 64 * 1024,
+        "empty in_buf should shrink after >256 KiB fragmented burst, got capacity {in_cap_after_split}"
+    );
+
+    // 3. Large >256 KiB outgoing frame burst (a single large header block split
+    //    into CONTINUATION frames) grows `out_buf` past 256 KiB and shrinks it
+    //    back once drained. Using `'~'` (13-bit Huffman code) bypasses Huffman
+    //    compression and dynamic-table insertion so the test stays fast under Miri.
+    let mut big_req = Request::builder()
+        .method(Method::GET)
+        .uri("https://shrink.example/headers")
+        .version(Version::HTTP_2)
+        .body(())
+        .unwrap();
+    big_req.headers_mut().insert(
+        HeaderName::from_static("x-pad"),
+        HeaderValue::from_str(&"~".repeat(270 * 1024)).unwrap(),
+    );
+    let _ = conn.open_stream(&big_req, true, None).unwrap();
+    let (_, out_cap_before_drain) = conn.wire_buffer_capacities();
+    assert!(
+        out_cap_before_drain > 256 * 1024,
+        "expected out_buf capacity > 256 KiB before drain, got {out_cap_before_drain}"
+    );
+    let _ = take_outgoing(&mut conn);
+    let (_, out_cap) = conn.wire_buffer_capacities();
+    assert!(
+        out_cap <= 64 * 1024,
+        "empty out_buf should shrink after >256 KiB burst, got capacity {out_cap}"
+    );
+}
+
+#[test]
+fn direct_slice_fast_path_handles_padded_and_invalid_data_frames() {
+    let t0 = Instant::now();
+    let mut conn = ClientConnection::new(LocalSettings::default(), t0);
+    let _ = take_outgoing(&mut conn);
+    conn.feed_bytes(&server_settings_frame(&[]), t0);
+    let _ = take_outgoing(&mut conn);
+
+    let get = Request::builder()
+        .method(Method::GET)
+        .uri("https://fastpath.example/padded")
+        .version(Version::HTTP_2)
+        .body(())
+        .unwrap();
+    let s1 = conn.open_stream(&get, true, None).unwrap();
+    let _ = take_outgoing(&mut conn);
+
+    let mut wire = BytesMut::new();
+    let h200 = encode_response_block(&[(b":status", b"200")]);
+    frame::encode_headers_block(s1, &h200, false, 16_384, &mut wire);
+    // Valid padded DATA: pad_len=3, payload="hello", 3 pad bytes => length=9.
+    FrameHeader {
+        length: 9,
+        frame_type: TYPE_DATA,
+        flags: frame::FLAG_PADDED | FLAG_END_STREAM,
+        stream_id: s1,
+    }
+    .encode(&mut wire);
+    wire.extend_from_slice(&[3, b'h', b'e', b'l', b'l', b'o', 0, 0, 0]);
+
+    conn.feed_bytes(&wire, t0);
+    let events = drain_events(&mut conn);
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        ClientEvent::ResponseData {
+            stream_id,
+            data,
+            end_stream: true,
+        } if *stream_id == s1 && data.as_ref() == b"hello"
+    )));
+
+    // Invalid padded DATA (pad_len >= remaining payload) on direct-slice fast path
+    // triggers connection PROTOCOL_ERROR.
+    let s3 = conn.open_stream(&get, true, None).unwrap();
+    let _ = take_outgoing(&mut conn);
+    let mut bad = BytesMut::new();
+    frame::encode_headers_block(s3, &h200, false, 16_384, &mut bad);
+    FrameHeader {
+        length: 2,
+        frame_type: TYPE_DATA,
+        flags: frame::FLAG_PADDED,
+        stream_id: s3,
+    }
+    .encode(&mut bad);
+    bad.extend_from_slice(&[2, 0]);
+    conn.feed_bytes(&bad, t0);
+    assert!(conn.is_terminated());
+    assert!(drain_events(&mut conn).iter().any(|ev| matches!(
+        ev,
+        ClientEvent::ConnectionTerminated {
+            fault: Some(ConnectionFault::LocalProtocol {
+                reason: Reason::ProtocolError,
+                ..
+            })
+        }
+    )));
 }

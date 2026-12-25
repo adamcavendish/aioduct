@@ -201,16 +201,26 @@ impl Default for PeerSettings {
 impl PeerSettings {
     /// Validate and atomically apply one server `SETTINGS` frame (both initial
     /// preface and subsequent updates share this exact validation path).
+    #[cfg(any(test, feature = "__fuzz"))]
     pub(crate) fn apply_remote_settings(
         &mut self,
         entries: &[(u16, u32)],
+    ) -> Result<PeerSettingsDiff, (Reason, &'static str)> {
+        self.apply_remote_settings_iter(entries.iter().copied())
+    }
+
+    /// Validate and atomically apply one server `SETTINGS` frame from any
+    /// `(id, value)` iterator without requiring an intermediate `Vec`.
+    pub(crate) fn apply_remote_settings_iter(
+        &mut self,
+        entries: impl IntoIterator<Item = (u16, u32)>,
     ) -> Result<PeerSettingsDiff, (Reason, &'static str)> {
         let mut next = self.clone();
         let mut diff = PeerSettingsDiff::default();
         let mut saw_max_concurrent_streams = false;
         let mut saw_connect_protocol = false;
 
-        for &(id, value) in entries {
+        for (id, value) in entries {
             match id {
                 SETTINGS_HEADER_TABLE_SIZE => {
                     next.header_table_size = value;
