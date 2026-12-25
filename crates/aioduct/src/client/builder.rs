@@ -652,6 +652,7 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
             core: HttpEngineCore {
                 pool,
                 wall_now: R::system_time,
+                capture_cache_clock: crate::cache::capture_runtime_clock::<R>,
                 fill_random: crate::entropy::fill_os_random,
                 base_url: self.base_url,
                 address_family: self.address_family,
@@ -691,7 +692,7 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
                 digest_auth: self.digest_auth,
                 message_signature: self.message_signature,
                 automatic_content_digest: self.automatic_content_digest,
-                cache: self.cache.inspect(|cache| cache.bind_clock::<R>()),
+                cache: self.cache,
                 hsts: self.hsts.inspect(|store| store.bind_clock::<R>()),
                 adaptive_h2c: self.adaptive_h2c,
                 h2c_probe_cache: self

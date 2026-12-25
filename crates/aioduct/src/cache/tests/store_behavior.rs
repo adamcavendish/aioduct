@@ -82,7 +82,7 @@ fn test_in_memory_store_get_put_remove() {
         headers: HeaderMap::new(),
         body: Bytes::from("body"),
         stored_at: Instant::now(),
-        clock: EntryClockMeta::wall_clock(),
+        clock: EntryClock::system_monotonic(),
         response_date: UnixTime::from_secs(1_700_000_000),
         max_age: Some(Duration::from_secs(60)),
         etag: None,
@@ -138,7 +138,7 @@ fn test_in_memory_store_eviction_oldest() {
         headers: HeaderMap::new(),
         body: Bytes::from(body.to_owned()),
         stored_at: Instant::now(),
-        clock: EntryClockMeta::wall_clock(),
+        clock: EntryClock::system_monotonic(),
         response_date: UnixTime::from_secs(1_700_000_000),
         max_age: Some(Duration::from_secs(3600)),
         etag: None,
@@ -177,7 +177,7 @@ fn test_in_memory_store_put_existing_key_no_eviction() {
         headers: HeaderMap::new(),
         body: Bytes::from(body.to_owned()),
         stored_at: Instant::now(),
-        clock: EntryClockMeta::wall_clock(),
+        clock: EntryClock::system_monotonic(),
         response_date: UnixTime::from_secs(1_700_000_000),
         max_age: Some(Duration::from_secs(3600)),
         etag: None,
@@ -210,7 +210,7 @@ fn test_in_memory_store_separate_method_keys() {
         headers: HeaderMap::new(),
         body: Bytes::from("get-body"),
         stored_at: Instant::now(),
-        clock: EntryClockMeta::wall_clock(),
+        clock: EntryClock::system_monotonic(),
         response_date: UnixTime::from_secs(1_700_000_000),
         max_age: Some(Duration::from_secs(60)),
         etag: None,
@@ -494,4 +494,116 @@ fn test_with_store_clone_shares_backend() {
         }
         _ => panic!("cloned cache should see entries from original"),
     }
+}
+
+#[test]
+fn test_in_memory_store_eviction_uses_insertion_order_across_clocks() {
+    let store = InMemoryCacheStore::new(2);
+    let base = Instant::now();
+    let far_future = base + Duration::from_secs(10_000);
+
+    let make_entry = |body: &str, stored_at: Instant, vary: Option<&str>| CacheEntry {
+        status: StatusCode::OK,
+        headers: HeaderMap::new(),
+        body: Bytes::from(body.to_owned()),
+        stored_at,
+        clock: EntryClock::system_monotonic(),
+        response_date: UnixTime::from_secs(1_700_000_000),
+        max_age: Some(Duration::from_secs(3600)),
+        etag: None,
+        last_modified: None,
+        no_cache: false,
+        initial_age: Duration::ZERO,
+        stale_while_revalidate: None,
+        stale_if_error: None,
+        request_vary_headers: vary
+            .map(|v| vec![(http::header::ACCEPT_ENCODING, vec![v.parse().unwrap()])])
+            .unwrap_or_default(),
+    };
+
+    let uri_first: Uri = "http://example.com/first-future-clock".parse().unwrap();
+    let uri_second: Uri = "http://example.com/second-wall-clock".parse().unwrap();
+    let uri_third: Uri = "http://example.com/third".parse().unwrap();
+
+    // First entry has a far-future Instant (as from a virtual clock advanced ahead);
+    // second entry has an earlier wall Instant. Eviction must still evict the first
+    // inserted entry rather than comparing timestamps across clock domains.
+    store.put(
+        &Method::GET,
+        &uri_first,
+        make_entry("first", far_future, None),
+    );
+    store.put(&Method::GET, &uri_second, make_entry("second", base, None));
+    store.put(&Method::GET, &uri_third, make_entry("third", base, None));
+
+    assert_eq!(store.len(), 2);
+    assert!(
+        store.get(&Method::GET, &uri_first).is_empty(),
+        "first inserted entry must be evicted regardless of its cross-clock stored_at"
+    );
+    assert!(!store.get(&Method::GET, &uri_second).is_empty());
+    assert!(!store.get(&Method::GET, &uri_third).is_empty());
+
+    // Multi-variant same-key bucket: overwriting an existing variant moves it
+    // to the newest position, and eviction removes the oldest variant while
+    // preserving ascending recency order of remaining variants.
+    let multi = InMemoryCacheStore::new(3);
+    let uri_multi: Uri = "http://example.com/multi-variants".parse().unwrap();
+    multi.put(
+        &Method::GET,
+        &uri_multi,
+        make_entry("v-gzip-old", far_future, Some("gzip")),
+    );
+    multi.put(
+        &Method::GET,
+        &uri_multi,
+        make_entry("v-br", base, Some("br")),
+    );
+    multi.put(
+        &Method::GET,
+        &uri_multi,
+        make_entry("v-zstd", base, Some("zstd")),
+    );
+    // Refresh the oldest variant ("gzip") -> order becomes [br, zstd, gzip-new].
+    multi.put(
+        &Method::GET,
+        &uri_multi,
+        make_entry("v-gzip-new", far_future, Some("gzip")),
+    );
+    let bodies_after_refresh: Vec<Bytes> = multi
+        .get(&Method::GET, &uri_multi)
+        .into_iter()
+        .map(|e| e.body)
+        .collect();
+    assert_eq!(
+        bodies_after_refresh,
+        vec![
+            Bytes::from_static(b"v-br"),
+            Bytes::from_static(b"v-zstd"),
+            Bytes::from_static(b"v-gzip-new"),
+        ]
+    );
+    // Inserting a 4th variant must evict "br" (now oldest) without inverting
+    // the relative order of "zstd" and "gzip-new".
+    multi.put(
+        &Method::GET,
+        &uri_multi,
+        make_entry("v-deflate", base, Some("deflate")),
+    );
+    let bodies_after_evict: Vec<Bytes> = multi
+        .get(&Method::GET, &uri_multi)
+        .into_iter()
+        .map(|e| e.body)
+        .collect();
+    assert_eq!(
+        bodies_after_evict,
+        vec![
+            Bytes::from_static(b"v-zstd"),
+            Bytes::from_static(b"v-gzip-new"),
+            Bytes::from_static(b"v-deflate"),
+        ]
+    );
+
+    multi.clear();
+    assert_eq!(multi.len(), 0);
 }

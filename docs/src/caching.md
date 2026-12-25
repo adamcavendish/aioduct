@@ -138,6 +138,25 @@ let cache = HttpCache::new();
 let cache2 = cache.clone(); // shares the same data
 ```
 
+Each stored entry records the monotonic clock instance that wrote it and ages on
+that clock without implicitly migrating across clients on read:
+
+- Clients on multi-thread Tokio (`RuntimeFlavor::MultiThread`),
+  `BlockingTokioClient`, `smol` (`SmolClient` / `BlockingSmolClient`), and
+  `compio` (`CompioClient` / `BlockingCompioClient`) share the process-global OS
+  monotonic clock, so cached entries are reused directly across those clients
+  and runtimes.
+- Entries written on a `current_thread` Tokio runtime (including direct
+  `TokioRuntime::block_on` / `BlockingRuntime::block_on_session` calls, which
+  may pause time via `tokio::time::pause()`) are scoped to that runtime instance
+  so separate paused runtimes never conflate clocks.
+- If an entry's writing clock instance is destroyed or inaccessible from the
+  reading runtime, freshness and `stale-*` windows cannot be verified: the cache
+  disables `stale-if-error` fallback and triggers conditional revalidation when
+  `ETag` or `Last-Modified` validators are present (re-anchoring the entry onto
+  the reading runtime on a matching `304 Not Modified`), or treats the lookup as
+  a cache miss otherwise.
+
 ## Custom Cache Store
 
 Implement the `CacheStore` trait to plug in a custom backend (moka, foyer, Redis, etc.):

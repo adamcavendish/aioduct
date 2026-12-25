@@ -50,6 +50,7 @@ fn empty_core_for<B: 'static>() -> HttpEngineCore<B> {
     HttpEngineCore {
         pool: ConnectionPool::new(),
         wall_now: std::time::SystemTime::now,
+        capture_cache_clock: crate::cache::capture_system_clock,
         fill_random: crate::entropy::fill_os_random,
         base_url: None,
         address_family: AddressFamily::default(),

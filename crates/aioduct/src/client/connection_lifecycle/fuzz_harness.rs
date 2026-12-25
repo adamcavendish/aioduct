@@ -624,6 +624,7 @@ fn empty_core<B: 'static>(no_reuse: bool) -> HttpEngineCore<B> {
     HttpEngineCore {
         pool: ConnectionPool::new_with_clock(fuzz_now).without_reaper(),
         wall_now: FuzzSendRuntime::system_time,
+        capture_cache_clock: crate::cache::capture_runtime_clock::<FuzzSendRuntime>,
         fill_random: fuzz_deterministic_random,
         base_url: None,
         address_family: AddressFamily::default(),

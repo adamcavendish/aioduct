@@ -121,7 +121,7 @@ fn fuzz_structured_cache_machine(data: &[u8]) {
     };
 
     for _ in 0..steps {
-        let Ok(op) = u.int_in_range(0..=5u8) else {
+        let Ok(op) = u.int_in_range(0..=6u8) else {
             break;
         };
         let Ok(uri_idx) = u.int_in_range(0..=BASE_URIS.len() - 1) else {
@@ -384,6 +384,144 @@ fn fuzz_structured_cache_machine(data: &[u8]) {
                     cache.lookup(&Method::GET, &host_uri, &HeaderMap::new()),
                     FuzzCacheLookup::Miss
                 ));
+            }
+            5 => {
+                // Entry whose writing clock is destroyed/inaccessible must never
+                // return Fresh, must disable stale-if-error, and must revalidate
+                // iff conditional validators are present (otherwise Miss).
+                let dead_uri: Uri = "http://dead-clock.example/entry".parse().expect("uri");
+                let has_etag = u.arbitrary::<bool>().unwrap_or(false);
+                let has_lm = u.arbitrary::<bool>().unwrap_or(false);
+                let mut dead_resp = HeaderMap::new();
+                dead_resp.insert(
+                    CACHE_CONTROL,
+                    HeaderValue::from_static("max-age=600, stale-if-error=300"),
+                );
+                if has_etag {
+                    dead_resp.insert(ETAG, HeaderValue::from_static("\"dead-v1\""));
+                }
+                if has_lm {
+                    dead_resp.insert(
+                        LAST_MODIFIED,
+                        HeaderValue::from_static("Wed, 01 Jan 2025 00:00:00 GMT"),
+                    );
+                }
+                let dead_cache = FuzzHttpCache::with_capacity(4);
+                dead_cache.store_with_unavailable_clock(
+                    &Method::GET,
+                    &dead_uri,
+                    StatusCode::OK,
+                    &dead_resp,
+                    &Bytes::from_static(b"dead-body"),
+                    &HeaderMap::new(),
+                );
+                match dead_cache.lookup(&Method::GET, &dead_uri, &HeaderMap::new()) {
+                    FuzzCacheLookup::Fresh(_) => {
+                        panic!("unavailable-clock entry must never serve Fresh");
+                    }
+                    FuzzCacheLookup::Stale {
+                        validators,
+                        cached,
+                        stale_if_error,
+                    } => {
+                        assert!(
+                            has_etag || has_lm,
+                            "unavailable-clock Stale requires at least one conditional validator"
+                        );
+                        assert_eq!(
+                            stale_if_error, None,
+                            "unavailable-clock entry must disable stale-if-error"
+                        );
+                        if has_etag {
+                            assert_eq!(validators.etag(), Some("\"dead-v1\""));
+                        }
+                        if has_lm {
+                            assert_eq!(
+                                validators.last_modified(),
+                                Some("Wed, 01 Jan 2025 00:00:00 GMT")
+                            );
+                        }
+                        // A validator-mismatched 304 must leave the stored
+                        // unavailable-clock entry untouched (still Stale, no stale-if-error).
+                        let mut wrong_304 = HeaderMap::new();
+                        wrong_304.insert(CACHE_CONTROL, HeaderValue::from_static("max-age=600"));
+                        if has_etag {
+                            wrong_304.insert(ETAG, HeaderValue::from_static("\"wrong-etag\""));
+                        } else {
+                            wrong_304.insert(
+                                LAST_MODIFIED,
+                                HeaderValue::from_static("Tue, 31 Dec 2024 00:00:00 GMT"),
+                            );
+                        }
+                        let _ = dead_cache.revalidate(
+                            &Method::GET,
+                            &dead_uri,
+                            cached,
+                            &wrong_304,
+                            &HeaderMap::new(),
+                        );
+                        let FuzzCacheLookup::Stale {
+                            cached,
+                            stale_if_error: None,
+                            ..
+                        } = dead_cache.lookup(&Method::GET, &dead_uri, &HeaderMap::new())
+                        else {
+                            panic!(
+                                "mismatched 304 must leave unavailable-clock entry Stale with stale_if_error=None"
+                            );
+                        };
+                        // Revalidating with a matching 304 refreshes onto a live clock.
+                        let mut reval_304 = HeaderMap::new();
+                        reval_304.insert(CACHE_CONTROL, HeaderValue::from_static("max-age=600"));
+                        if has_etag {
+                            reval_304.insert(ETAG, HeaderValue::from_static("\"dead-v1\""));
+                        }
+                        if has_lm {
+                            reval_304.insert(
+                                LAST_MODIFIED,
+                                HeaderValue::from_static("Wed, 01 Jan 2025 00:00:00 GMT"),
+                            );
+                        }
+                        let _ = dead_cache.revalidate(
+                            &Method::GET,
+                            &dead_uri,
+                            cached,
+                            &reval_304,
+                            &HeaderMap::new(),
+                        );
+                        assert!(
+                            matches!(
+                                dead_cache.lookup(&Method::GET, &dead_uri, &HeaderMap::new()),
+                                FuzzCacheLookup::Fresh(_)
+                            ),
+                            "304 revalidation must restore entry onto a live clock"
+                        );
+                    }
+                    FuzzCacheLookup::Miss => {
+                        assert!(
+                            !has_etag && !has_lm,
+                            "unavailable-clock entry with validators must return Stale, not Miss"
+                        );
+                    }
+                }
+                // Also exercise unavailable-clock entries inside the shared
+                // multi-variant cache alongside live entries (both with and
+                // without Vary so live-vs-dead selection runs at both tiers).
+                if u.arbitrary::<bool>().unwrap_or(false) {
+                    let mut shared_req = HeaderMap::new();
+                    if u.arbitrary::<bool>().unwrap_or(false) {
+                        dead_resp.insert(VARY, HeaderValue::from_static("Accept-Encoding"));
+                        shared_req.insert(ACCEPT_ENCODING, HeaderValue::from_static("gzip, br"));
+                    }
+                    cache.store_with_unavailable_clock(
+                        &Method::GET,
+                        &uri,
+                        StatusCode::OK,
+                        &dead_resp,
+                        &Bytes::from_static(b"shared-dead"),
+                        &shared_req,
+                    );
+                }
             }
             _ => {
                 let len = cache.len();

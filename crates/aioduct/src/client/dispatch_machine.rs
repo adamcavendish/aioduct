@@ -994,6 +994,7 @@ pub(crate) mod fuzz_harness {
         HttpEngineCore {
             pool: ConnectionPool::new_with_clock(Instant::now),
             wall_now: || std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+            capture_cache_clock: crate::cache::capture_system_clock,
             fill_random: fuzz_deterministic_random,
             base_url: None,
             address_family: AddressFamily::default(),

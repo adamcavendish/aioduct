@@ -1,4 +1,4 @@
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
 use http::{HeaderMap, Method, StatusCode, Uri};
@@ -198,15 +198,40 @@ impl FuzzHttpCache {
         body: &Bytes,
         request_headers: &HeaderMap,
     ) {
-        self.inner.store_with_request_time(
+        let write_clock = super::capture_system_clock();
+        self.inner.store_with_clock(
             method,
             uri,
             status,
             headers,
             body,
             request_headers,
-            self.inner.now(),
+            write_clock.0,
             FUZZ_WALL_TIME,
+            write_clock,
+        );
+    }
+
+    pub fn store_with_unavailable_clock(
+        &self,
+        method: &Method,
+        uri: &Uri,
+        status: StatusCode,
+        headers: &HeaderMap,
+        body: &Bytes,
+        request_headers: &HeaderMap,
+    ) {
+        let now = Instant::now();
+        self.inner.store_with_clock(
+            method,
+            uri,
+            status,
+            headers,
+            body,
+            request_headers,
+            now,
+            FUZZ_WALL_TIME,
+            (now, super::EntryClock::unavailable()),
         );
     }
 
@@ -218,15 +243,17 @@ impl FuzzHttpCache {
         not_modified_headers: &HeaderMap,
         request_headers: &HeaderMap,
     ) -> FuzzCachedResponse {
+        let write_clock = super::capture_system_clock();
         FuzzCachedResponse {
-            inner: self.inner.revalidate_with_request_time(
+            inner: self.inner.revalidate_with_clock(
                 method,
                 uri,
                 cached.inner,
                 not_modified_headers,
                 request_headers,
-                self.inner.now(),
+                write_clock.0,
                 FUZZ_WALL_TIME,
+                write_clock,
             ),
         }
     }

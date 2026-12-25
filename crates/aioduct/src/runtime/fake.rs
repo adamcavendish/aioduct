@@ -14,8 +14,8 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -585,8 +585,45 @@ impl Wake for RootWaker {
 
 type BoxedLocalTask = Pin<Box<dyn Future<Output = ()> + 'static>>;
 
+/// Weak monotonic clock handle bound to a single [`FakeRuntime::enter`] /
+/// [`FakeLocalRuntime::enter`] scope.
+///
+/// Ages entries on the originating [`FakeClock`] while that scope is alive,
+/// and yields `None` once the scope exits without panicking.
+#[derive(Clone)]
+pub(crate) struct FakeClockWeak {
+    inner: Weak<FakeClockInner>,
+    liveness: Weak<()>,
+}
+
+impl FakeClockWeak {
+    pub(crate) fn try_now(&self) -> Option<Instant> {
+        let _alive = self.liveness.upgrade()?;
+        let inner = self.inner.upgrade()?;
+        let mut state = inner.state.lock();
+        state.mono_reads = state.mono_reads.saturating_add(1);
+        Some(current_instant(inner.origin, state.elapsed))
+    }
+}
+
+/// Capture the current active [`FakeRuntime`] / [`FakeLocalRuntime`] instant
+/// and a scope-bound weak clock handle, or return `None` when called outside
+/// an active scope.
+pub(crate) fn try_capture_current_clock() -> Option<(Instant, FakeClockWeak)> {
+    let ctx = try_current_context()?;
+    let now = ctx.clock.read_now();
+    Some((
+        now,
+        FakeClockWeak {
+            inner: Arc::downgrade(&ctx.clock.inner),
+            liveness: Arc::downgrade(&ctx.liveness),
+        },
+    ))
+}
+
 struct FakeContext {
     clock: FakeClock,
+    liveness: Arc<()>,
     next_task_id: Cell<u64>,
     spawned_count: Cell<usize>,
     polling_task: Cell<bool>,
@@ -606,6 +643,7 @@ impl FakeContext {
     fn new() -> Self {
         Self {
             clock: FakeClock::new(),
+            liveness: Arc::new(()),
             next_task_id: Cell::new(0),
             spawned_count: Cell::new(0),
             polling_task: Cell::new(false),

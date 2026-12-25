@@ -612,7 +612,7 @@ impl<B> HttpEngineCore<B> {
             ..
         } = processing;
         if let Some(ref cache) = self.cache {
-            cache.store_with_request_time(
+            cache.store_with_clock(
                 &method,
                 &uri,
                 status,
@@ -621,6 +621,7 @@ impl<B> HttpEngineCore<B> {
                 &request_headers,
                 request_time,
                 self.wall_now_unix(),
+                (self.capture_cache_clock)(),
             );
         }
         let cached_resp = boxed_response_from_bytes::<M>(status, headers, body_bytes);

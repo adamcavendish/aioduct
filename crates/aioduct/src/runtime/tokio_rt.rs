@@ -33,6 +33,13 @@ pub struct TokioRuntime;
 /// Persistent Tokio runtime used by the blocking client.
 pub struct TokioBlockingSession(std::sync::Arc<(tokio::runtime::Runtime, std::sync::Mutex<()>)>);
 
+#[cfg(feature = "blocking")]
+impl TokioBlockingSession {
+    pub(crate) fn runtime_id(&self) -> tokio::runtime::Id {
+        self.0.0.handle().id()
+    }
+}
+
 // ── New trait impls (v0.2) ──────────────────────────────────────────────────
 
 impl RuntimeCompletion for TokioRuntime {

@@ -11,6 +11,43 @@ use crate::error::AioductError;
 use crate::runtime::BlockingRuntime;
 use crate::traits::{HttpClient, RequestBuilderExt, ResponseExt, SseResponseExt, SseStreamExt};
 
+#[cfg(feature = "tokio")]
+thread_local! {
+    static TOKIO_BLOCKING_SEND_RUNTIME_ID: std::cell::Cell<Option<tokio::runtime::Id>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(feature = "tokio")]
+struct TokioBlockingSendGuard {
+    previous: Option<tokio::runtime::Id>,
+}
+
+#[cfg(feature = "tokio")]
+impl TokioBlockingSendGuard {
+    fn enter(runtime_id: tokio::runtime::Id) -> Self {
+        let previous = TOKIO_BLOCKING_SEND_RUNTIME_ID
+            .try_with(|slot| slot.replace(Some(runtime_id)))
+            .unwrap_or(None);
+        Self { previous }
+    }
+}
+
+#[cfg(feature = "tokio")]
+impl Drop for TokioBlockingSendGuard {
+    fn drop(&mut self) {
+        let _ = TOKIO_BLOCKING_SEND_RUNTIME_ID.try_with(|slot| slot.set(self.previous));
+    }
+}
+
+/// Returns `true` when `runtime_id` is the private, never-paused Tokio runtime
+/// actively executing [`BlockingRequestBuilder::send`] on the current thread.
+#[cfg(feature = "tokio")]
+pub(crate) fn in_tokio_blocking_send(runtime_id: tokio::runtime::Id) -> bool {
+    TOKIO_BLOCKING_SEND_RUNTIME_ID
+        .try_with(|slot| slot.get() == Some(runtime_id))
+        .unwrap_or(false)
+}
+
 /// A blocking HTTP client that wraps any async [`HttpClient`] implementor.
 ///
 /// Uses [`BlockingRuntime::block_on_session`] to execute async operations synchronously.
@@ -228,6 +265,10 @@ impl<C: HttpClient, R: BlockingRuntime> BlockingRequestBuilder<C, R> {
         self,
     ) -> Result<BlockingResponse<<C::RequestBuilder as RequestBuilderExt>::Response, R>, AioductError>
     {
+        #[cfg(feature = "tokio")]
+        let _tokio_blocking_send = (&self.session as &dyn std::any::Any)
+            .downcast_ref::<crate::runtime::tokio_rt::TokioBlockingSession>()
+            .map(|session| TokioBlockingSendGuard::enter(session.runtime_id()));
         let resp = R::block_on_session(&self.session, self.inner.send())??;
         Ok(BlockingResponse {
             inner: resp,
