@@ -34,12 +34,37 @@ pub static RT: LazyLock<Runtime> = LazyLock::new(|| Runtime::new().unwrap());
 
 pub static AIODUCT_H1: LazyLock<AioductClient> = LazyLock::new(aioduct::HttpEngine::new);
 
+pub fn bench_h2_config() -> aioduct::Http2Config {
+    aioduct::Http2Config::new()
+        .initial_stream_window_size(2 * 1024 * 1024)
+        .initial_connection_window_size(4 * 1024 * 1024)
+        .max_concurrent_reset_streams(1024)
+}
+
 pub static AIODUCT_H2: LazyLock<AioductClient> = LazyLock::new(|| {
+    aioduct::HttpEngine::builder()
+        .http2(bench_h2_config())
+        .build()
+        .unwrap()
+});
+
+pub static AIODUCT_H2_KEEP_ALIVE: LazyLock<AioductClient> = LazyLock::new(|| {
+    aioduct::HttpEngine::builder()
+        .http2(
+            bench_h2_config()
+                .keep_alive_interval(Some(Duration::from_secs(10)))
+                .keep_alive_timeout(Duration::from_secs(5)),
+        )
+        .build()
+        .unwrap()
+});
+
+pub static AIODUCT_H2_TIGHT_WINDOW: LazyLock<AioductClient> = LazyLock::new(|| {
     aioduct::HttpEngine::builder()
         .http2(
             aioduct::Http2Config::new()
-                .initial_stream_window_size(2 * 1024 * 1024)
-                .initial_connection_window_size(4 * 1024 * 1024)
+                .initial_stream_window_size(32 * 1024)
+                .initial_connection_window_size(65_535)
                 .max_concurrent_reset_streams(1024),
         )
         .build()
@@ -61,13 +86,15 @@ pub static HYPER_UTIL_H1: LazyLock<HyperUtilH1Client> = LazyLock::new(|| {
 });
 
 pub static HYPER_UTIL_H2: LazyLock<HyperUtilH2Client> = LazyLock::new(|| {
+    let mut connector = hyper_util::client::legacy::connect::HttpConnector::new();
+    connector.set_nodelay(true);
     hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
         .http2_only(true)
         .pool_idle_timeout(Duration::from_secs(90))
         .http2_initial_stream_window_size(2 * 1024 * 1024)
         .http2_initial_connection_window_size(4 * 1024 * 1024)
         .http2_max_concurrent_reset_streams(1024)
-        .build_http::<Full<Bytes>>()
+        .build(connector)
 });
 
 #[cfg(not(target_env = "musl"))]

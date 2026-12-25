@@ -1,10 +1,22 @@
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use bytes::{Bytes, BytesMut};
+use http::Request;
+use http::header::HeaderName;
 use http::uri::{Authority, Scheme};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::body::{BoxBodySend, StreamingBody};
+use crate::h2_h3_field_policy::{FieldDirection, is_forbidden_trailer_field};
+use crate::h2_proto::client::{ClientConnection, ClientEvent};
+use crate::h2_proto::frame::{
+    self, FLAG_END_HEADERS, FLAG_END_STREAM, FrameHeader, TYPE_DATA, TYPE_HEADERS,
+};
+use crate::h2_proto::headers::{decode_response_headers, encode_request_headers};
+use crate::h2_proto::hpack::{Decoder, Encoder, Indexing};
+use crate::h2_proto::settings::LocalSettings;
+use crate::http2::Http2Config;
 use crate::pool::{ConnectionPool, PoolKey, PooledConnection};
 use crate::runtime::tokio_rt::TokioIo;
 use crate::runtime::{RuntimeCompletion, TokioRuntime};
@@ -120,4 +132,272 @@ pub fn make_full_body(total_size: usize) -> crate::body::StreamingBody {
         b'X';
         total_size
     ])))
+}
+
+pub struct BenchHpackEncoder {
+    encoder: Encoder,
+    out: Vec<u8>,
+}
+
+impl BenchHpackEncoder {
+    pub fn new() -> Self {
+        Self {
+            encoder: Encoder::default(),
+            out: Vec::with_capacity(512),
+        }
+    }
+
+    pub fn encode_request(&mut self, request: &Request<()>) -> usize {
+        self.out.clear();
+        encode_request_headers(&mut self.encoder, request, None, None, &mut self.out)
+            .expect("valid bench request headers");
+        self.out.len()
+    }
+
+    pub fn encode_raw_fields(&mut self, fields: &[(&[u8], &[u8])]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(512);
+        self.encoder.begin_block(&mut out);
+        for &(name, value) in fields {
+            self.encoder
+                .encode_field(name, value, Indexing::Incremental, &mut out);
+        }
+        out
+    }
+}
+
+impl Default for BenchHpackEncoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub struct BenchHpackDecoder {
+    decoder: Decoder,
+}
+
+impl BenchHpackDecoder {
+    pub fn new() -> Self {
+        Self {
+            decoder: Decoder::default(),
+        }
+    }
+
+    pub fn decode_response(&mut self, block: &[u8]) -> usize {
+        let head = decode_response_headers(&mut self.decoder, block, 64 * 1024, false, false)
+            .expect("valid bench response headers");
+        head.headers.len()
+    }
+}
+
+impl Default for BenchHpackDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BenchFieldDirection {
+    Request,
+    Response,
+}
+
+pub fn count_forbidden_trailers(names: &[&HeaderName], direction: BenchFieldDirection) -> usize {
+    let dir = match direction {
+        BenchFieldDirection::Request => FieldDirection::Request,
+        BenchFieldDirection::Response => FieldDirection::Response,
+    };
+    names
+        .iter()
+        .filter(|name| is_forbidden_trailer_field(dir, name))
+        .count()
+}
+
+pub struct BenchH2Proto {
+    conn: ClientConnection,
+    now: Instant,
+    wire_in: BytesMut,
+    resp_block: Vec<u8>,
+    ok_block: Vec<u8>,
+}
+
+impl BenchH2Proto {
+    pub fn new() -> Self {
+        let now = Instant::now();
+        let cfg = Http2Config::new()
+            .initial_stream_window_size(2 * 1024 * 1024)
+            .initial_connection_window_size(4 * 1024 * 1024);
+        let mut conn = ClientConnection::new(LocalSettings::from_config(Some(&cfg)), now);
+        // Drain client preface + SETTINGS and feed peer SETTINGS + SETTINGS ACK.
+        let out_len = conn.outgoing_bytes().len();
+        conn.advance_outgoing(out_len);
+        let mut peer_init = BytesMut::with_capacity(64);
+        frame::encode_settings(&[], &mut peer_init);
+        frame::encode_settings_ack(&mut peer_init);
+        conn.feed_bytes(&peer_init, now);
+        let out_len = conn.outgoing_bytes().len();
+        conn.advance_outgoing(out_len);
+        while conn.poll_event().is_some() {}
+
+        // Pre-build a steady-state response header block (using Without indexing
+        // so the server block can be replayed identically across iterations).
+        let mut resp_encoder = Encoder::default();
+        let mut resp_block = Vec::with_capacity(256);
+        resp_encoder.begin_block(&mut resp_block);
+        for &(name, value) in &[
+            (b":status".as_slice(), b"200".as_slice()),
+            (b"content-type", b"application/json; charset=utf-8"),
+            (
+                b"cache-control",
+                b"public, max-age=60, stale-while-revalidate=30",
+            ),
+            (b"etag", b"\"bench-v1-abcdef0123456789\""),
+            (b"vary", b"accept-encoding, origin"),
+            (b"server", b"aioduct-bench/1.0"),
+            (b"x-request-id", b"req-0192837465abcdef"),
+            (b"x-ratelimit-remaining", b"998"),
+        ] {
+            resp_encoder.encode_field(name, value, Indexing::Without, &mut resp_block);
+        }
+
+        let mut ok_block = Vec::with_capacity(8);
+        resp_encoder.begin_block(&mut ok_block);
+        resp_encoder.encode_field(b":status", b"200", Indexing::Without, &mut ok_block);
+
+        Self {
+            conn,
+            now,
+            wire_in: BytesMut::with_capacity(8192),
+            resp_block,
+            ok_block,
+        }
+    }
+
+    fn maybe_reset_conn(&mut self) {
+        if self.conn.is_stream_id_exhausted() {
+            *self = Self::new();
+        }
+    }
+
+    pub fn roundtrip_control_and_data(&mut self, request: &Request<()>, body: &[u8]) -> usize {
+        self.maybe_reset_conn();
+        let req_payload = Bytes::from_static(&[b'r'; 1024]);
+        let stream_id = self
+            .conn
+            .open_stream(request, false, Some(req_payload.len() as u64))
+            .expect("open_stream");
+        self.conn.send_data(stream_id, req_payload.clone(), true);
+        let sent_req = self.conn.outgoing_bytes().len();
+        self.conn.advance_outgoing(sent_req);
+
+        self.wire_in.clear();
+        frame::encode_window_update(0, req_payload.len() as u32, &mut self.wire_in);
+        frame::encode_ping(false, *b"benchpng", &mut self.wire_in);
+        FrameHeader {
+            length: self.resp_block.len() as u32,
+            frame_type: TYPE_HEADERS,
+            flags: FLAG_END_HEADERS,
+            stream_id,
+        }
+        .encode(&mut self.wire_in);
+        self.wire_in.extend_from_slice(&self.resp_block);
+        FrameHeader {
+            length: body.len() as u32,
+            frame_type: TYPE_DATA,
+            flags: FLAG_END_STREAM,
+            stream_id,
+        }
+        .encode(&mut self.wire_in);
+        self.wire_in.extend_from_slice(body);
+
+        self.conn.feed_bytes(&self.wire_in, self.now);
+        let mut received = 0usize;
+        while let Some(ev) = self.conn.poll_event() {
+            if let ClientEvent::ResponseData { data, .. } = ev {
+                let len = data.len();
+                received += len;
+                if len > 0 {
+                    self.conn.release_recv_capacity(stream_id, len as u32);
+                }
+            }
+        }
+        let sent_ctrl = self.conn.outgoing_bytes().len();
+        self.conn.advance_outgoing(sent_ctrl);
+        received + sent_req + sent_ctrl
+    }
+
+    pub fn upload_small_chunks(&mut self, request: &Request<()>, chunks: &[Bytes]) -> usize {
+        self.upload_small_chunks_with_mode(request, chunks, UploadBatchMode::PerChunk)
+    }
+
+    pub fn upload_small_chunks_coalesced(
+        &mut self,
+        request: &Request<()>,
+        chunks: &[Bytes],
+    ) -> usize {
+        self.upload_small_chunks_with_mode(request, chunks, UploadBatchMode::Coalesced)
+    }
+
+    fn upload_small_chunks_with_mode(
+        &mut self,
+        request: &Request<()>,
+        chunks: &[Bytes],
+        mode: UploadBatchMode,
+    ) -> usize {
+        self.maybe_reset_conn();
+        let total: u64 = chunks.iter().map(|c| c.len() as u64).sum();
+        let stream_id = self
+            .conn
+            .open_stream(request, false, Some(total))
+            .expect("open_stream");
+        let last_idx = chunks.len().saturating_sub(1);
+        match mode {
+            UploadBatchMode::PerChunk => {
+                for (i, chunk) in chunks.iter().enumerate() {
+                    self.conn.send_data(stream_id, chunk.clone(), i == last_idx);
+                }
+            }
+            UploadBatchMode::Coalesced => {
+                for (i, chunk) in chunks.iter().enumerate() {
+                    self.conn
+                        .queue_data(stream_id, chunk.clone(), i == last_idx);
+                }
+                self.conn.flush_queued_data();
+            }
+        }
+        let mut wire_bytes = 0usize;
+        while !self.conn.outgoing_bytes().is_empty() {
+            let n = self.conn.outgoing_bytes().len();
+            wire_bytes += n;
+            self.conn.advance_outgoing(n);
+        }
+
+        // Complete response and replenish peer send window so steady-state iterations never stall.
+        self.wire_in.clear();
+        frame::encode_window_update(0, total as u32, &mut self.wire_in);
+        FrameHeader {
+            length: self.ok_block.len() as u32,
+            frame_type: TYPE_HEADERS,
+            flags: FLAG_END_HEADERS | FLAG_END_STREAM,
+            stream_id,
+        }
+        .encode(&mut self.wire_in);
+        self.wire_in.extend_from_slice(&self.ok_block);
+        self.conn.feed_bytes(&self.wire_in, self.now);
+        while self.conn.poll_event().is_some() {}
+        let ctrl = self.conn.outgoing_bytes().len();
+        self.conn.advance_outgoing(ctrl);
+        wire_bytes
+    }
+}
+
+impl Default for BenchH2Proto {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum UploadBatchMode {
+    PerChunk,
+    Coalesced,
 }

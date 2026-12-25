@@ -475,7 +475,12 @@ pub(super) fn encode(input: &[u8], out: &mut Vec<u8>) {
 //# error.
 /// Huffman-decode `input`, returning decoded bytes or [`HpackRejection::InvalidHuffman`].
 pub(super) fn decode(input: &[u8]) -> Result<Vec<u8>, HpackRejection> {
-    let mut out = Vec::with_capacity(input.len());
+    // Every RFC 7541 Appendix B Huffman code is at least 5 bits long, so
+    // `input.len()` octets (`8 * input.len()` bits) can emit at most
+    // `(input.len() * 8) / 5` decoded bytes. Pre-allocating this exact upper
+    // bound guarantees zero reallocations while staying linearly bounded by
+    // the wire input length.
+    let mut out = Vec::with_capacity(input.len().saturating_mul(8) / 5);
     let mut state: usize = 0;
     let mut accept = true;
 

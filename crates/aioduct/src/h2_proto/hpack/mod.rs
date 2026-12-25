@@ -93,7 +93,7 @@ impl Default for Encoder {
 impl Encoder {
     pub(crate) fn new(max_table_size: usize) -> Self {
         Self {
-            table: DynamicTable::new(max_table_size),
+            table: DynamicTable::new_indexed(max_table_size),
             protocol_max_size: max_table_size,
             pending_min_size: None,
             pending_target_size: None,
@@ -210,23 +210,27 @@ impl Encoder {
 
         if can_index {
             self.encode_literal(name_index, name, value, 6, 0x40, out);
+            let stored_name = match static_match {
+                Some(StaticMatch::NameOnly(idx)) => static_table::get(idx).map_or_else(
+                    || Bytes::copy_from_slice(name),
+                    |(n, _)| Bytes::from_static(n),
+                ),
+                _ => Bytes::copy_from_slice(name),
+            };
             self.table
-                .insert(Bytes::copy_from_slice(name), Bytes::copy_from_slice(value));
+                .insert(stored_name, Bytes::copy_from_slice(value));
         } else {
             self.encode_literal(name_index, name, value, 4, 0x00, out);
         }
     }
 
     fn find_name_index(&self, name: &[u8]) -> Option<usize> {
-        if let Some(m) = static_table::find(name, b"") {
-            let idx = match m {
-                StaticMatch::Exact(i) | StaticMatch::NameOnly(i) => i,
-            };
+        if let Some(idx) = static_table::find_name(name) {
             return Some(idx);
         }
         self.table
-            .find(name, b"")
-            .map(|(dyn_idx, _)| STATIC_TABLE_LEN + 1 + dyn_idx)
+            .find_name(name)
+            .map(|dyn_idx| STATIC_TABLE_LEN + 1 + dyn_idx)
     }
 
     fn encode_literal(
@@ -252,11 +256,13 @@ impl Encoder {
         if self.use_huffman {
             let huff_len = huffman::encoded_len(data);
             if huff_len < data.len() {
+                out.reserve(huff_len.saturating_add(5));
                 encode_integer(huff_len as u32, 7, 0x80, out);
                 huffman::encode(data, out);
                 return;
             }
         }
+        out.reserve(data.len().saturating_add(5));
         encode_integer(data.len() as u32, 7, 0x00, out);
         out.extend_from_slice(data);
     }
@@ -585,7 +591,7 @@ pub(super) mod fuzz_access {
 
     impl FuzzDynamicTable {
         pub(crate) fn new(max_size: usize) -> Self {
-            Self(DynamicTable::new(max_size))
+            Self(DynamicTable::new_indexed(max_size))
         }
 
         pub(crate) fn len(&self) -> usize {

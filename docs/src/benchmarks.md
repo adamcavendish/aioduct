@@ -133,49 +133,109 @@ GET a 1 MB response, read as bytes.
 | **aioduct** | **361.5 µs** | — |
 | reqwest | 425.0 µs | +17.6% |
 
-### HTTP/2 GET Request
+### HTTP/2 Benchmarks (Built-in Sans-IO Engine)
+
+Measured on loopback (macOS arm64, Rust 1.101, release profile) with **matching 2 MiB stream / 4 MiB connection flow-control windows and `TCP_NODELAY`** on both `aioduct` and `hyper-util`. Times are Criterion point-estimate **means** (lower is better).
+
+#### HTTP/2 GET Request
 
 GET via h2c (HTTP/2 over cleartext).
 
 | Client | Mean | vs aioduct |
 |--------|------|------------|
-| **aioduct** | **61.5 µs** | — |
-| hyper-util | 84.7 µs | +37.7% |
+| **aioduct** | **46.9 µs** | — |
+| hyper-util | 49.9 µs | +6.4% |
 
-### HTTP/2 Download (64 KB)
+#### HTTP/2 GET Request (Keep-Alive Enabled)
+
+GET via h2c with `keep_alive_interval(10s)` enabled, verifying lazy timer re-arm adds minimal steady-state overhead.
+
+| Client | Mean |
+|--------|------|
+| **aioduct** | **51.8 µs** |
+
+#### HTTP/2 POST with 4 KB Body
+
+POST a 4 KB payload via h2c to an echo server.
+
+| Client | Mean | vs aioduct |
+|--------|------|------------|
+| **aioduct** | **53.3 µs** | — |
+| hyper-util | 55.9 µs | +4.9% |
+
+#### HTTP/2 Streaming Small-Chunk Upload (64 × 256 B)
+
+Stream 64 adjacent 256-byte chunks (16 KiB total) to an h2c echo server, exercising outgoing `DATA` frame coalescing.
+
+| Client | Mean | Throughput |
+|--------|------|------------|
+| **aioduct** | **57.2 µs** | **276.6 MiB/s** |
+
+#### HTTP/2 Download (64 KB)
 
 GET a 64 KB response via h2c.
 
 | Client | Mean | vs aioduct |
 |--------|------|------------|
-| **aioduct** | **105.1 µs** | — |
-| hyper-util | 2,068 µs | +1868% |
+| hyper-util | **64.0 µs** | -12.4% |
+| **aioduct** | 73.1 µs (68.1 µs median) | — |
 
-*(hyper-util h2 uses default 64 KB window sizes, hitting flow-control bottlenecks on larger payloads. aioduct configures 2 MB stream / 4 MB connection windows.)*
+#### HTTP/2 Download (1 MB)
 
-### HTTP/2 Download (1 MB)
+GET a 1 MB response via h2c.
 
-GET a 1 MB response via h2c (aioduct only).
+| Client | Mean | Throughput | vs aioduct |
+|--------|------|------------|------------|
+| **aioduct** | **411.0 µs** | **2.40 GiB/s** | — |
+| hyper-util | 485.6 µs | 2.01 GiB/s | +18.2% |
 
-| Client | Mean |
-|--------|------|
-| **aioduct** | **734.0 µs** |
+#### HTTP/2 Tight-Window Multiplexing (10 × 64 KB)
 
-### HTTP/2 10 Concurrent Requests
+10 concurrent 64 KB downloads over a single h2c connection constrained to a 32 KiB stream / 65,535 B connection receive window (`e2e_h2/multiplex_tight_window_10x64k`), exercising frequent `WINDOW_UPDATE` scheduling.
 
-10 concurrent requests multiplexed over a single h2c connection (aioduct only).
+| Client | Mean (Median) | Throughput |
+|--------|---------------|------------|
+| **aioduct** | **809.3 µs** (743.5 µs) | **823.7 MiB/s** |
 
-| Client | Mean |
-|--------|------|
-| **aioduct** | **162.1 µs** |
+#### HTTP/2 10 Concurrent Requests
 
-### HTTP/2 POST with 4 KB Body
+10 concurrent requests multiplexed over a single h2c connection.
 
-POST a 4 KB payload via h2c (aioduct only).
+| Client | Mean | vs aioduct |
+|--------|------|------------|
+| **aioduct** | **181.3 µs** | — |
+| hyper-util | 192.1 µs | +6.0% |
 
-| Client | Mean |
-|--------|------|
-| **aioduct** | **87.7 µs** |
+#### HTTP/2 50 Concurrent Requests
+
+50 concurrent requests multiplexed over a single h2c connection.
+
+| Client | Mean | vs aioduct |
+|--------|------|------------|
+| **aioduct** | **697.8 µs** | — |
+| hyper-util | 820.0 µs | +17.5% |
+
+#### HTTP/2 Cross-Runtime (`tokio` / `smol` / `compio`)
+
+| Scenario | `tokio` | `smol` | `compio` |
+|----------|---------|--------|----------|
+| `runtime/h2_get_small` | **50.2 µs** | 55.4 µs | 59.2 µs |
+| `runtime/h2_download_64k` | **68.9 µs** | 75.2 µs | 76.7 µs |
+
+#### HTTP/2 & HPACK Microbenchmarks (`micro_h2`)
+
+Pure in-memory Sans-IO protocol, HPACK, and field-policy benchmarks (zero socket I/O).
+
+| Benchmark | Mean | Notes |
+|-----------|------|-------|
+| `micro_h2/hpack_encode/steady_12_headers` | **608 ns** | Static `match` + open-addressed dynamic-table index |
+| `micro_h2/hpack_encode/query_paths_x64` | **44.4 µs** | Unindexed query `:path` prevents dynamic-table eviction |
+| `micro_h2/hpack_decode/literal_12_headers` | **2.68 µs** | Direct-to-`HeaderMap`, zero-realloc Huffman decode |
+| `micro_h2/hpack_decode/steady_indexed_12_headers` | **712 ns** | Zero-copy `HeaderValue::from_maybe_shared` |
+| `micro_h2/proto/roundtrip_control_and_4k_data` | **2.66 µs** | Direct-slice frame parsing + control/DATA roundtrip |
+| `micro_h2/proto/upload_64x256b_chunks` | **2.15 µs** | Per-chunk outgoing framing & buffer reuse (`7.11 GiB/s`) |
+| `micro_h2/proto/upload_64x256b_chunks_coalesced` | **1.62 µs** | Batched `queue_data` + `flush_queued_data` coalescing (`9.39 GiB/s`) |
+| `micro_h2/field_policy/forbidden_trailer_check_x8` | **32.4 ns** | Compile-time length-switched trailer policy check |
 
 ### Connection Pool Overhead
 
@@ -245,8 +305,8 @@ Read a 64 KB response frame-by-frame vs collected as bytes (aioduct only).
 
 ## Analysis
 
-- **aioduct** is the fastest or tied for fastest in most benchmarks, sitting close to raw hyper-util while providing a much higher-level API (connection pooling, redirects, cookies, retry, etc.).
-- **hyper-util** (`legacy::Client`) is close to aioduct in H1 but struggles in H2 due to default flow-control window sizes.
+- **aioduct** is the fastest or tied for fastest in most benchmarks, sitting close to or ahead of raw `hyper-util` while providing a much higher-level API (connection pooling, redirects, cookies, retry, etc.).
+- **HTTP/2** (`e2e_h2` / `e2e_concurrent/h2_*`): with matching 2 MiB stream / 4 MiB connection windows and `TCP_NODELAY` on both clients, aioduct's built-in Sans-IO HTTP/2 engine beats `hyper-util` on small GETs, 4 KB POSTs, 1 MB downloads, and 10×/50× multiplexed concurrency while remaining runtime-agnostic across `tokio`, `smol`, and `compio`.
 - **reqwest** is 3–31% slower than aioduct in most scenarios. The gap widens for concurrent workloads and multipart uploads.
 - **isahc** is 43–112% slower due to the libcurl FFI boundary and curl's internal buffering.
 - **Connection pooling** provides a consistent ~2× speedup over fresh connections for both H1 and H2.
@@ -256,7 +316,7 @@ Read a 64 KB response frame-by-frame vs collected as bytes (aioduct only).
 - These benchmarks measure **loopback HTTP client overhead only**. In real-world usage, TLS handshakes and network latency dominate.
 - reqwest uses native-tls by default (disabled here since we test plain HTTP).
 - isahc uses libcurl which has its own connection pooling; the curl overhead is most visible on small payloads.
-- The H2 comparison is not apples-to-apples: aioduct configures larger flow-control windows. With matching configuration hyper-util would be closer.
+- The HTTP/1.1, features, and pooling tables above were captured on Linux 5.15 / Rust 1.85, whereas the HTTP/2 and `micro_h2` tables were captured on macOS arm64 / Rust 1.101 with matched flow-control windows on `aioduct` and `hyper-util`. Do not compare absolute numbers across different hosts.
 - Results vary by machine, OS, and Rust version. Run the benchmarks yourself for your environment.
 
 ## Benchmark Suites
@@ -264,11 +324,12 @@ Read a 64 KB response frame-by-frame vs collected as bytes (aioduct only).
 | Suite | Bench File | Scenarios |
 |-------|-----------|-----------|
 | `e2e_h1` | `benches/bench_main/e2e_h1.rs` | HTTP/1.1 GET bytes/text, POST 4K, download 64K/1M |
-| `e2e_h2` | `benches/bench_main/e2e_h2.rs` | HTTP/2 GET, POST 4K, download 64K/1M |
-| `e2e_concurrent` | `benches/bench_main/e2e_concurrent.rs` | HTTP/1.1 and HTTP/2 concurrent requests |
+| `e2e_h2` | `benches/bench_main/e2e_h2.rs` | HTTP/2 GET, keep-alive GET, POST 4K, 64×256 B upload, download 64K/1M, 10×64K tight-window multiplex |
+| `e2e_concurrent` | `benches/bench_main/e2e_concurrent.rs` | HTTP/1.1 and HTTP/2 (10× / 50×) concurrent requests |
 | `e2e_features` | `benches/bench_main/e2e_features.rs` | SSE, multipart, upload 1M, chunk download, body stream, JSON |
 | `e2e_pooling` | `benches/bench_main/e2e_pooling.rs` | HTTP/1.1 and HTTP/2 with-pool vs no-pool |
-| `runtime` | `benches/bench_main/e2e_runtime.rs` | Tokio, smol, and compio runtime comparisons |
+| `runtime` | `benches/bench_main/e2e_runtime.rs` | Tokio, smol, and compio runtime comparisons (HTTP/1.1 and HTTP/2) |
+| `micro_h2` | `benches/bench_main/micro_h2.rs` | HPACK encode/decode, Sans-IO HTTP/2 proto roundtrip & upload, forbidden trailer policy |
 | `micro_pool` | `benches/bench_main/micro_pool.rs` | Pool checkout/check-in and coalescing scans |
 | `micro_cookie` | `benches/bench_main/micro_cookie.rs` | Cookie request application and response storage |
 | `micro_body` | `benches/bench_main/micro_body.rs` | Body frame polling through transport wrappers |

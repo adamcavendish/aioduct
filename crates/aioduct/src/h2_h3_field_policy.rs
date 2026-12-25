@@ -3,83 +3,127 @@ use http::{HeaderMap, HeaderName, StatusCode, Version};
 
 use crate::error::AioductError;
 
-const CONNECTION_SPECIFIC_FIELDS: &[&str] = &[
-    "connection",
-    "keep-alive",
-    "proxy-connection",
-    "transfer-encoding",
-    "upgrade",
-    "http2-settings",
-];
+/// Define a compile-time O(1) lowercase string-literal matcher alongside its
+/// canonical test/fuzz slice from a single source of truth.
+macro_rules! define_lowercase_field_set {
+    ($const_vis:vis const $const_name:ident; fn $fn_name:ident; [ $($field:literal),+ $(,)? ]) => {
+        #[cfg(any(test, feature = "__fuzz"))]
+        $const_vis const $const_name: &[&str] = &[$($field),+];
+
+        #[inline]
+        fn $fn_name(name: &str) -> bool {
+            matches!(name, $($field)|+)
+        }
+    };
+}
+
+/// Define the connection-specific field set once for the test/fuzz table,
+/// case-insensitive `&str` lookup, and lowercase-ASCII `&[u8]` fast path.
+macro_rules! define_connection_specific_fields {
+    ([ $( ($len:literal, $str_lit:literal, $byte_lit:literal) ),+ $(,)? ]) => {
+        #[cfg(any(test, feature = "__fuzz"))]
+        const CONNECTION_SPECIFIC_FIELDS: &[&str] = &[$($str_lit),+];
+
+        #[inline]
+        pub(crate) fn is_connection_specific_field(name: &str) -> bool {
+            let len = name.len();
+            $( (len == $len && name.eq_ignore_ascii_case($str_lit)) )||+
+        }
+
+        /// Fast-path connection-specific check for pre-validated lowercase ASCII
+        /// HTTP/2 field names (avoids UTF-8 re-validation and ASCII case folding).
+        #[inline]
+        pub(crate) fn is_connection_specific_lowercase_bytes(name: &[u8]) -> bool {
+            matches!(name, $($byte_lit)|+)
+        }
+    };
+}
+
+define_connection_specific_fields!([
+    (10, "connection", b"connection"),
+    (10, "keep-alive", b"keep-alive"),
+    (16, "proxy-connection", b"proxy-connection"),
+    (17, "transfer-encoding", b"transfer-encoding"),
+    (7, "upgrade", b"upgrade"),
+    (14, "http2-settings", b"http2-settings"),
+]);
 
 // RFC 9110 section 6.5 excludes fields needed for framing, routing,
 // authentication, request processing, response control, or content handling.
-pub(crate) const FORBIDDEN_TRAILER_FIELDS: &[&str] = &[
-    "accept",
-    "accept-charset",
-    "accept-encoding",
-    "accept-language",
-    "age",
-    "allow",
-    "alt-svc",
-    "alt-used",
-    "authorization",
-    "cache-control",
-    "connection",
-    "content-disposition",
-    "content-encoding",
-    "content-language",
-    "content-length",
-    "content-location",
-    "content-range",
-    "content-type",
-    "cookie",
-    "date",
-    "early-data",
-    "expect",
-    "expires",
-    "forwarded",
-    "from",
-    "host",
-    "http2-settings",
-    "if-match",
-    "if-modified-since",
-    "if-none-match",
-    "if-range",
-    "if-unmodified-since",
-    "keep-alive",
-    "last-modified",
-    "location",
-    "max-forwards",
-    "pragma",
-    "proxy-authenticate",
-    "proxy-authorization",
-    "proxy-connection",
-    "range",
-    "referer",
-    "retry-after",
-    "server",
-    "set-cookie",
-    "strict-transport-security",
-    "te",
-    "trailer",
-    "transfer-encoding",
-    "upgrade",
-    "user-agent",
-    "vary",
-    "via",
-    "warning",
-    "www-authenticate",
-];
+define_lowercase_field_set!(
+    pub(crate) const FORBIDDEN_TRAILER_FIELDS;
+    fn is_common_forbidden_trailer;
+    [
+        "accept",
+        "accept-charset",
+        "accept-encoding",
+        "accept-language",
+        "age",
+        "allow",
+        "alt-svc",
+        "alt-used",
+        "authorization",
+        "cache-control",
+        "connection",
+        "content-disposition",
+        "content-encoding",
+        "content-language",
+        "content-length",
+        "content-location",
+        "content-range",
+        "content-type",
+        "cookie",
+        "date",
+        "early-data",
+        "expect",
+        "expires",
+        "forwarded",
+        "from",
+        "host",
+        "http2-settings",
+        "if-match",
+        "if-modified-since",
+        "if-none-match",
+        "if-range",
+        "if-unmodified-since",
+        "keep-alive",
+        "last-modified",
+        "location",
+        "max-forwards",
+        "pragma",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "proxy-connection",
+        "range",
+        "referer",
+        "retry-after",
+        "server",
+        "set-cookie",
+        "strict-transport-security",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+        "user-agent",
+        "vary",
+        "via",
+        "warning",
+        "www-authenticate",
+    ]
+);
 
 // These response-only fields have definitions that permit response-trailer
 // use, but they have no request-trailer meaning.
-pub(crate) const FORBIDDEN_REQUEST_TRAILER_FIELDS: &[&str] = &[
-    "accept-ranges",
-    "authentication-info",
-    "etag",
-    "proxy-authentication-info",
-];
+define_lowercase_field_set!(
+    pub(crate) const FORBIDDEN_REQUEST_TRAILER_FIELDS;
+    fn is_request_only_forbidden_trailer;
+    [
+        "accept-ranges",
+        "authentication-info",
+        "etag",
+        "proxy-authentication-info",
+    ]
+);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum FieldProtocol {
@@ -281,19 +325,10 @@ impl H2H3FieldPolicy {
 //# header field name's definition permits the field to be sent in
 //# trailers.
 pub(crate) fn is_forbidden_trailer_field(direction: FieldDirection, name: &HeaderName) -> bool {
-    FORBIDDEN_TRAILER_FIELDS
-        .iter()
-        .any(|forbidden| name.as_str().eq_ignore_ascii_case(forbidden))
-        || (direction == FieldDirection::Request
-            && FORBIDDEN_REQUEST_TRAILER_FIELDS
-                .iter()
-                .any(|forbidden| name.as_str().eq_ignore_ascii_case(forbidden)))
-}
-
-pub(crate) fn is_connection_specific_field(name: &str) -> bool {
-    CONNECTION_SPECIFIC_FIELDS
-        .iter()
-        .any(|field| name.eq_ignore_ascii_case(field))
+    // `HeaderName::as_str()` is guaranteed lowercase ASCII by `http::HeaderName`.
+    let key = name.as_str();
+    is_common_forbidden_trailer(key)
+        || (direction == FieldDirection::Request && is_request_only_forbidden_trailer(key))
 }
 
 fn connection_specific_field(headers: &HeaderMap) -> Option<&HeaderName> {
@@ -563,6 +598,56 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn forbidden_trailer_tables_are_sorted_and_match_fast_lookups() {
+        for table in [FORBIDDEN_TRAILER_FIELDS, FORBIDDEN_REQUEST_TRAILER_FIELDS] {
+            for pair in table.windows(2) {
+                assert!(
+                    pair[0] < pair[1],
+                    "forbidden trailer table must stay strictly sorted: {:?} >= {:?}",
+                    pair[0],
+                    pair[1]
+                );
+            }
+            for &entry in table {
+                assert!(
+                    entry.bytes().all(|b| !b.is_ascii_uppercase()),
+                    "forbidden trailer entry must be lowercase: {entry}"
+                );
+                let name = HeaderName::from_static(entry);
+                let in_common = FORBIDDEN_TRAILER_FIELDS.contains(&entry);
+                assert_eq!(
+                    is_forbidden_trailer_field(FieldDirection::Response, &name),
+                    in_common,
+                    "response trailer mismatch for {entry}"
+                );
+                assert!(is_forbidden_trailer_field(FieldDirection::Request, &name));
+            }
+        }
+        for allowed in [
+            "grpc-status",
+            "grpc-message",
+            "x-checksum-sha256",
+            "server-timing",
+            "x-custom-trailer",
+            "accept-patch",
+            "content-md5",
+        ] {
+            let name = HeaderName::from_static(allowed);
+            assert!(!is_forbidden_trailer_field(FieldDirection::Request, &name));
+            assert!(!is_forbidden_trailer_field(FieldDirection::Response, &name));
+        }
+        for &field in CONNECTION_SPECIFIC_FIELDS {
+            assert!(is_connection_specific_field(field));
+            assert!(is_connection_specific_field(&field.to_ascii_uppercase()));
+            assert!(is_connection_specific_lowercase_bytes(field.as_bytes()));
+        }
+        assert!(!is_connection_specific_field("content-type"));
+        assert!(!is_connection_specific_field("content-length"));
+        assert!(!is_connection_specific_lowercase_bytes(b"content-type"));
+        assert!(!is_connection_specific_lowercase_bytes(b"content-length"));
     }
 
     #[test]

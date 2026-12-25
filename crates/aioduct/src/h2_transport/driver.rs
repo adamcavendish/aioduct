@@ -42,9 +42,25 @@ use super::upgrade::H2UpgradeIo;
 /// before cooperatively re-waking the executor so sibling tasks are never starved.
 const MAX_DRIVER_PASSES: usize = 32;
 
-/// Maximum upload body frames polled per stream inside one driver pass so a
-/// body yielding empty `Frame::data` chunks cannot spin an executor forever.
-const MAX_UPLOAD_FRAMES_PER_PASS: usize = 16;
+/// Maximum upload body frames polled per stream inside one driver pass so
+/// adjacent small chunks coalesce into fewer `DATA` frames while keeping
+/// cooperative fairness across concurrent streams.
+const MAX_UPLOAD_FRAMES_PER_PASS: usize = 64;
+
+/// Maximum consecutive empty `Frame::data` chunks polled per stream in one pass
+/// so a body yielding empty chunks cannot spin an executor.
+const MAX_EMPTY_UPLOAD_FRAMES_PER_PASS: usize = 16;
+
+/// Size of the per-connection reusable socket read scratch buffer (32 KiB).
+const DRIVER_READ_BUF_LEN: usize = 32 * 1024;
+
+/// Maximum consecutive ready socket reads drained per driver pass before
+/// flushing control responses (`WINDOW_UPDATE`, `PING ACK`) and yielding.
+const MAX_READS_PER_PASS: usize = 4;
+
+/// Outgoing wire-buffer threshold above which [`H2Driver::poll_read_incoming`]
+/// stops draining additional reads so queued control responses flush promptly.
+const READ_DRAIN_OUTGOING_LIMIT: usize = 16 * 1024;
 
 /// Maximum time the driver waits to flush a final local `GOAWAY` frame onto a
 /// stalled or blackholed socket before exiting and reclaiming resources.
@@ -250,7 +266,7 @@ where
     submit_queue: Arc<H2SubmitQueue<B>>,
     pending_open: VecDeque<SubmittedRequest<B>>,
     streams: HashMap<u32, ActiveStream<B>>,
-    read_buf: Box<[u8; 16_384]>,
+    read_buf: Box<[u8; DRIVER_READ_BUF_LEN]>,
     cmd_scratch: Vec<ControlCommand>,
     upload_ids_scratch: Vec<u32>,
     keep_alive_sleep: Option<(Instant, C::Sleep)>,
@@ -304,7 +320,7 @@ where
             submit_queue,
             pending_open: VecDeque::new(),
             streams: HashMap::new(),
-            read_buf: Box::new([0u8; 16_384]),
+            read_buf: Box::new([0u8; DRIVER_READ_BUF_LEN]),
             cmd_scratch: Vec::with_capacity(16),
             upload_ids_scratch: Vec::with_capacity(8),
             keep_alive_sleep: None,
@@ -464,7 +480,8 @@ where
         }
         let now = self.clock.now();
         let mut commands = mem::take(&mut self.cmd_scratch);
-        for cmd in commands.drain(..) {
+        let mut iter = commands.drain(..).peekable();
+        while let Some(cmd) = iter.next() {
             match cmd {
                 ControlCommand::ReleaseRecvCapacity { stream_id, bytes } => {
                     self.proto.release_recv_capacity(stream_id, bytes);
@@ -476,7 +493,17 @@ where
                     end_stream,
                 } => {
                     let len = data.len();
-                    self.proto.send_data(stream_id, data, end_stream);
+                    let next_same_tunnel = matches!(
+                        iter.peek(),
+                        Some(ControlCommand::TunnelWrite {
+                            stream_id: next_id,
+                            ..
+                        }) if *next_id == stream_id
+                    );
+                    self.proto.queue_data(stream_id, data, end_stream);
+                    if !next_same_tunnel {
+                        self.proto.flush_queued_data();
+                    }
                     let snapshot = TunnelFlushSnapshot {
                         buffered: self.proto.stream_send_buffered(stream_id),
                         proto_local_closed: self.proto.is_local_closed(stream_id),
@@ -517,6 +544,7 @@ where
                 }
             }
         }
+        drop(iter);
         self.cmd_scratch = commands;
         true
     }
@@ -691,7 +719,12 @@ where
             }
 
             let mut frames_polled = 0usize;
-            while frames_polled < MAX_UPLOAD_FRAMES_PER_PASS && self.proto.can_queue_data(stream_id)
+            let mut empty_frames = 0usize;
+            let mut queued_any = false;
+            let mut ended_stream = false;
+            while frames_polled < MAX_UPLOAD_FRAMES_PER_PASS
+                && empty_frames < MAX_EMPTY_UPLOAD_FRAMES_PER_PASS
+                && self.proto.can_queue_data(stream_id)
             {
                 let poll_result = {
                     let Some(stream) = self.streams.get_mut(&stream_id) else {
@@ -721,6 +754,7 @@ where
                             let bytes = if len > 0 {
                                 data.copy_to_bytes(len)
                             } else {
+                                empty_frames += 1;
                                 Bytes::new()
                             };
                             let end_stream = poll_result.1;
@@ -733,10 +767,11 @@ where
                                 }
                             }
                             if !bytes.is_empty() || end_stream {
-                                self.proto.send_data(stream_id, bytes, end_stream);
+                                self.proto.queue_data(stream_id, bytes, end_stream);
+                                queued_any = true;
                             }
                             if end_stream {
-                                self.try_release_finished_upload(stream_id);
+                                ended_stream = true;
                                 break;
                             }
                         }
@@ -750,6 +785,7 @@ where
                                 if let Err(err) = self.proto.send_trailers(stream_id, trailers) {
                                     self.fail_stream_from_upload_error(stream_id, err);
                                 } else {
+                                    queued_any = false;
                                     self.try_release_finished_upload(stream_id);
                                 }
                                 break;
@@ -762,16 +798,24 @@ where
                         {
                             upload.body = None;
                         }
-                        self.proto.send_data(stream_id, Bytes::new(), true);
-                        self.try_release_finished_upload(stream_id);
+                        self.proto.queue_data(stream_id, Bytes::new(), true);
+                        queued_any = true;
+                        ended_stream = true;
                         break;
                     }
                     Some(Err(err)) => {
                         let isolated = isolate_upload_error(err);
                         self.fail_stream_from_upload_error(stream_id, isolated);
+                        queued_any = false;
                         break;
                     }
                 }
+            }
+            if queued_any {
+                self.proto.flush_queued_data();
+            }
+            if ended_stream {
+                self.try_release_finished_upload(stream_id);
             }
         }
         self.upload_ids_scratch = stream_ids;
@@ -801,10 +845,16 @@ where
             self.keep_alive_sleep = None;
             return false;
         };
+        // Lazy re-arm: when incoming traffic merely pushes the keep-alive
+        // deadline further into the future, keep the currently armed timer
+        // instead of allocating a new `Box::pin(SleepUntil)` on every read.
+        // Re-arm immediately only when no timer is armed or an earlier deadline
+        // is required (e.g., after sending a PING whose timeout precedes the
+        // previous interval deadline).
         let needs_reset = self
             .keep_alive_sleep
             .as_ref()
-            .is_none_or(|(existing, _)| *existing != deadline);
+            .is_none_or(|(armed, _)| deadline < *armed);
         if needs_reset {
             self.keep_alive_sleep = Some((deadline, self.clock.sleep_until(deadline)));
         }
@@ -886,30 +936,54 @@ where
         if self.read_ended || self.proto.is_terminated() {
             return false;
         }
-        let mut read_buf = ReadBuf::new(&mut *self.read_buf);
-        match Pin::new(&mut self.io).poll_read(cx, read_buf.unfilled()) {
-            Poll::Pending => false,
-            Poll::Ready(Ok(())) => {
-                let now = self.clock.now();
-                self.last_proto_at = Some(now);
-                let filled = read_buf.filled();
-                if filled.is_empty() {
-                    self.read_ended = true;
-                    if self.eof_at.is_none() {
-                        self.eof_at = Some(now);
-                    }
-                    self.proto.feed_eof(now);
-                } else {
-                    self.proto.feed_bytes(filled, now);
-                }
-                true
+        let mut progressed = false;
+        for read_idx in 0..MAX_READS_PER_PASS {
+            // Always attempt at least one socket read (`read_idx == 0`) so
+            // write-stalled or write-failed uploads still read early responses,
+            // flow-control updates, and buffered peer `GOAWAY` frames, and
+            // register the read waker. Only throttle *additional* speculative
+            // reads in the same pass once queued outgoing bytes exceed the limit.
+            if self.read_ended
+                || self.proto.is_terminated()
+                || (read_idx > 0 && self.proto.outgoing_bytes().len() >= READ_DRAIN_OUTGOING_LIMIT)
+            {
+                break;
             }
-            Poll::Ready(Err(io_err)) => {
-                self.read_ended = true;
-                self.record_io_error(&io_err);
-                true
+            let mut read_buf = ReadBuf::new(&mut *self.read_buf);
+            match Pin::new(&mut self.io).poll_read(cx, read_buf.unfilled()) {
+                Poll::Pending => break,
+                Poll::Ready(Ok(())) => {
+                    progressed = true;
+                    let now = self.clock.now();
+                    self.last_proto_at = Some(now);
+                    let filled = read_buf.filled();
+                    if filled.is_empty() {
+                        self.read_ended = true;
+                        if self.eof_at.is_none() {
+                            self.eof_at = Some(now);
+                        }
+                        self.proto.feed_eof(now);
+                        break;
+                    }
+                    let filled_len = filled.len();
+                    self.proto.feed_bytes(filled, now);
+                    // A short read (< full scratch buffer) indicates the kernel
+                    // socket buffer is already drained; break now so queued
+                    // response events and control replies flush immediately
+                    // before the next pass re-arms the reactor with `Pending`.
+                    if filled_len < DRIVER_READ_BUF_LEN {
+                        break;
+                    }
+                }
+                Poll::Ready(Err(io_err)) => {
+                    progressed = true;
+                    self.read_ended = true;
+                    self.record_io_error(&io_err);
+                    break;
+                }
             }
         }
+        progressed
     }
 
     fn drain_proto_events(&mut self) -> bool {
@@ -1268,7 +1342,8 @@ where
         for pass in 0..MAX_DRIVER_PASSES {
             let mut progressed = false;
 
-            this.control.register_driver_waker(cx.waker());
+            // `process_commands` unconditionally registers `cx.waker()` under
+            // the same `H2Control` mutex lock before draining commands.
             progressed |= this.process_commands(cx);
             progressed |= this.open_submitted_requests();
             progressed |= this.poll_uploads(cx);

@@ -1,5 +1,7 @@
 //! RFC 9113 §§4, 6 HTTP/2 frame codec and strict wire validation.
 
+use std::ops::Range;
+
 use bytes::{BufMut, Bytes, BytesMut};
 
 use crate::http2::Http2Config;
@@ -128,7 +130,8 @@ pub(crate) enum FrameRejection {
     },
 }
 
-/// Parsed incoming HTTP/2 frame.
+/// Parsed incoming HTTP/2 frame with owned payload buffers.
+#[cfg(any(test, feature = "__fuzz"))]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Frame {
     Data {
@@ -180,17 +183,74 @@ pub(crate) enum Frame {
     },
 }
 
-/// Parse one complete HTTP/2 frame payload whose length has already been
-/// validated against `local_max_frame_size`.
-pub(crate) fn decode_frame(header: FrameHeader, payload: Bytes) -> Result<Frame, FrameRejection> {
+/// Decoded incoming non-`DATA` frame borrowing its payload slice directly from
+/// the connection read buffer (zero `BytesMut::split_to` / `KIND_ARC` promotion).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum BorrowedFrame<'a> {
+    Headers {
+        stream_id: u32,
+        end_stream: bool,
+        end_headers: bool,
+        fragment: &'a [u8],
+    },
+    Priority {
+        stream_id: u32,
+    },
+    RstStream {
+        stream_id: u32,
+        error_code: u32,
+    },
+    Settings {
+        ack: bool,
+        raw_entries: &'a [[u8; SETTING_ENTRY_LEN]],
+    },
+    Ping {
+        ack: bool,
+        payload: [u8; 8],
+    },
+    GoAway {
+        last_stream_id: u32,
+        error_code: u32,
+        debug_data: &'a [u8],
+    },
+    WindowUpdate {
+        stream_id: u32,
+        increment: u32,
+    },
+    Continuation {
+        stream_id: u32,
+        end_headers: bool,
+        fragment: &'a [u8],
+    },
+    Unknown {
+        frame_type: u8,
+        stream_id: u32,
+    },
+}
+
+/// Decoded incoming `DATA` frame payload with owned zero-copy [`Bytes`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct DecodedDataFrame {
+    pub(crate) stream_id: u32,
+    pub(crate) end_stream: bool,
+    pub(crate) flow_controlled_len: u32,
+    pub(crate) data: Bytes,
+}
+
+/// Parse one complete non-`DATA` HTTP/2 frame payload directly from a borrowed
+/// slice whose length has already been validated against `local_max_frame_size`.
+pub(crate) fn decode_borrowed_frame<'a>(
+    header: FrameHeader,
+    payload: &'a [u8],
+) -> Result<BorrowedFrame<'a>, FrameRejection> {
     debug_assert_eq!(payload.len(), header.length as usize);
+    debug_assert_ne!(header.frame_type, TYPE_DATA);
 
     match header.frame_type {
-        TYPE_DATA => decode_data(header, payload),
-        TYPE_HEADERS => decode_headers(header, payload),
-        TYPE_PRIORITY => decode_priority(header),
-        TYPE_RST_STREAM => decode_rst_stream(header, &payload),
-        TYPE_SETTINGS => decode_settings(header, &payload),
+        TYPE_HEADERS => decode_headers_slice(header, payload),
+        TYPE_PRIORITY => decode_priority_borrowed(header),
+        TYPE_RST_STREAM => decode_rst_stream_borrowed(header, payload),
+        TYPE_SETTINGS => decode_settings_borrowed(header, payload),
         TYPE_PUSH_PROMISE => {
             //= references/rfc/rfc9113.txt#section-6.5.2
             //# A client that has both set this parameter to 0 and
@@ -201,18 +261,23 @@ pub(crate) fn decode_frame(header: FrameHeader, payload: Bytes) -> Result<Frame,
                 message: "server sent PUSH_PROMISE despite SETTINGS_ENABLE_PUSH=0",
             })
         }
-        TYPE_PING => decode_ping(header, &payload),
-        TYPE_GOAWAY => decode_goaway(header, payload),
-        TYPE_WINDOW_UPDATE => decode_window_update(header, &payload),
-        TYPE_CONTINUATION => decode_continuation(header, payload),
-        other => Ok(Frame::Unknown {
+        TYPE_PING => decode_ping_borrowed(header, payload),
+        TYPE_GOAWAY => decode_goaway_borrowed(header, payload),
+        TYPE_WINDOW_UPDATE => decode_window_update_borrowed(header, payload),
+        TYPE_CONTINUATION => decode_continuation_borrowed(header, payload),
+        other => Ok(BorrowedFrame::Unknown {
             frame_type: other,
             stream_id: header.stream_id,
         }),
     }
 }
 
-fn decode_data(header: FrameHeader, mut payload: Bytes) -> Result<Frame, FrameRejection> {
+/// Validate RFC 9113 §6.1 `DATA` frame framing/padding and return the unpadded
+/// payload byte range within `payload`.
+fn extract_data_payload_range(
+    header: FrameHeader,
+    payload: &[u8],
+) -> Result<Range<usize>, FrameRejection> {
     //= references/rfc/rfc9113.txt#section-6.1
     //# If a DATA frame is received whose Stream Identifier field is 0x00,
     //# the recipient MUST respond with a connection error (Section 5.4.1) of
@@ -223,13 +288,13 @@ fn decode_data(header: FrameHeader, mut payload: Bytes) -> Result<Frame, FrameRe
             message: "DATA frame on stream 0",
         });
     }
-    let flow_controlled_len = header.length;
-    let end_stream = (header.flags & FLAG_END_STREAM) != 0;
     if (header.flags & FLAG_PADDED) != 0 {
-        let (&pad_len, _) = payload.split_first().ok_or(FrameRejection::Connection {
-            reason: Reason::FrameSizeError,
-            message: "padded DATA frame missing pad length",
-        })?;
+        let Some(&pad_len) = payload.first() else {
+            return Err(FrameRejection::Connection {
+                reason: Reason::FrameSizeError,
+                message: "padded DATA frame missing pad length",
+            });
+        };
         let pad_len = usize::from(pad_len);
         //= references/rfc/rfc9113.txt#section-6.1
         //# If the length of the padding is the length of the frame payload or
@@ -241,18 +306,157 @@ fn decode_data(header: FrameHeader, mut payload: Bytes) -> Result<Frame, FrameRe
                 message: "DATA frame padding exceeds payload length",
             });
         }
-        let data_end = payload.len() - pad_len;
-        payload = payload.slice(1..data_end);
+        return Ok(1..(payload.len() - pad_len));
     }
-    Ok(Frame::Data {
+    Ok(0..payload.len())
+}
+
+/// Parse an empty (`header.length == 0`) `DATA` frame header without slicing `in_buf`.
+pub(crate) fn decode_empty_data_header(
+    header: FrameHeader,
+) -> Result<DecodedDataFrame, FrameRejection> {
+    debug_assert_eq!(header.frame_type, TYPE_DATA);
+    debug_assert_eq!(header.length, 0);
+    let _ = extract_data_payload_range(header, &[])?;
+    Ok(DecodedDataFrame {
         stream_id: header.stream_id,
-        end_stream,
-        flow_controlled_len,
-        data: payload,
+        end_stream: (header.flags & FLAG_END_STREAM) != 0,
+        flow_controlled_len: 0,
+        data: Bytes::new(),
     })
 }
 
-fn decode_headers(header: FrameHeader, payload: Bytes) -> Result<Frame, FrameRejection> {
+/// Parse a `DATA` frame directly from a borrowed slice, allocating an exact-sized
+/// [`Bytes`] copy of the unpadded payload without promoting an input `BytesMut`.
+pub(crate) fn decode_data_slice(
+    header: FrameHeader,
+    payload: &[u8],
+) -> Result<DecodedDataFrame, FrameRejection> {
+    let range = extract_data_payload_range(header, payload)?;
+    let data_slice = &payload[range];
+    let data = if data_slice.is_empty() {
+        Bytes::new()
+    } else {
+        Bytes::copy_from_slice(data_slice)
+    };
+    Ok(DecodedDataFrame {
+        stream_id: header.stream_id,
+        end_stream: (header.flags & FLAG_END_STREAM) != 0,
+        flow_controlled_len: header.length,
+        data,
+    })
+}
+
+/// Parse a `DATA` frame with an owned payload [`Bytes`] slice.
+pub(crate) fn decode_data_frame(
+    header: FrameHeader,
+    payload: Bytes,
+) -> Result<DecodedDataFrame, FrameRejection> {
+    let range = extract_data_payload_range(header, &payload)?;
+    let data = if range.start == 0 && range.end == payload.len() {
+        payload
+    } else {
+        payload.slice(range)
+    };
+    Ok(DecodedDataFrame {
+        stream_id: header.stream_id,
+        end_stream: (header.flags & FLAG_END_STREAM) != 0,
+        flow_controlled_len: header.length,
+        data,
+    })
+}
+
+/// Parse one complete HTTP/2 frame payload whose length has already been
+/// validated against `local_max_frame_size`.
+#[cfg(any(test, feature = "__fuzz"))]
+pub(crate) fn decode_frame(header: FrameHeader, payload: Bytes) -> Result<Frame, FrameRejection> {
+    debug_assert_eq!(payload.len(), header.length as usize);
+
+    if header.frame_type == TYPE_DATA {
+        let data = decode_data_frame(header, payload)?;
+        return Ok(Frame::Data {
+            stream_id: data.stream_id,
+            end_stream: data.end_stream,
+            flow_controlled_len: data.flow_controlled_len,
+            data: data.data,
+        });
+    }
+
+    match decode_borrowed_frame(header, &payload)? {
+        BorrowedFrame::Headers {
+            stream_id,
+            end_stream,
+            end_headers,
+            fragment,
+        } => {
+            let start = fragment.as_ptr() as usize - payload.as_ptr() as usize;
+            let end = start + fragment.len();
+            Ok(Frame::Headers {
+                stream_id,
+                end_stream,
+                end_headers,
+                fragment: payload.slice(start..end),
+            })
+        }
+        BorrowedFrame::Priority { stream_id } => Ok(Frame::Priority { stream_id }),
+        BorrowedFrame::RstStream {
+            stream_id,
+            error_code,
+        } => Ok(Frame::RstStream {
+            stream_id,
+            error_code,
+        }),
+        BorrowedFrame::Settings { ack, raw_entries } => {
+            let entries = raw_entries
+                .iter()
+                .map(|chunk| {
+                    let id = u16::from_be_bytes([chunk[0], chunk[1]]);
+                    let value = u32::from_be_bytes([chunk[2], chunk[3], chunk[4], chunk[5]]);
+                    (id, value)
+                })
+                .collect();
+            Ok(Frame::Settings { ack, entries })
+        }
+        BorrowedFrame::Ping { ack, payload } => Ok(Frame::Ping { ack, payload }),
+        BorrowedFrame::GoAway {
+            last_stream_id,
+            error_code,
+            debug_data,
+        } => Ok(Frame::GoAway {
+            last_stream_id,
+            error_code,
+            debug_data: Bytes::copy_from_slice(debug_data),
+        }),
+        BorrowedFrame::WindowUpdate {
+            stream_id,
+            increment,
+        } => Ok(Frame::WindowUpdate {
+            stream_id,
+            increment,
+        }),
+        BorrowedFrame::Continuation {
+            stream_id,
+            end_headers,
+            fragment: _,
+        } => Ok(Frame::Continuation {
+            stream_id,
+            end_headers,
+            fragment: payload,
+        }),
+        BorrowedFrame::Unknown {
+            frame_type,
+            stream_id,
+        } => Ok(Frame::Unknown {
+            frame_type,
+            stream_id,
+        }),
+    }
+}
+
+fn decode_headers_slice<'a>(
+    header: FrameHeader,
+    payload: &'a [u8],
+) -> Result<BorrowedFrame<'a>, FrameRejection> {
     //= references/rfc/rfc9113.txt#section-6.2
     //# If a HEADERS frame is received whose Stream Identifier field is 0x00,
     //# the recipient MUST respond with a connection error (Section 5.4.1) of
@@ -304,15 +508,15 @@ fn decode_headers(header: FrameHeader, payload: Bytes) -> Result<Frame, FrameRej
         });
     }
     let end = payload.len() - pad_len;
-    Ok(Frame::Headers {
+    Ok(BorrowedFrame::Headers {
         stream_id: header.stream_id,
         end_stream,
         end_headers,
-        fragment: payload.slice(start..end),
+        fragment: &payload[start..end],
     })
 }
 
-fn decode_priority(header: FrameHeader) -> Result<Frame, FrameRejection> {
+fn decode_priority_borrowed(header: FrameHeader) -> Result<BorrowedFrame<'static>, FrameRejection> {
     //= references/rfc/rfc9113.txt#section-6.3
     //# If a PRIORITY frame is received with a stream identifier of 0x00, the
     //# recipient MUST respond with a connection error (Section 5.4.1) of
@@ -333,12 +537,15 @@ fn decode_priority(header: FrameHeader) -> Result<Frame, FrameRejection> {
             message: "PRIORITY frame length must be 5 octets",
         });
     }
-    Ok(Frame::Priority {
+    Ok(BorrowedFrame::Priority {
         stream_id: header.stream_id,
     })
 }
 
-fn decode_rst_stream(header: FrameHeader, payload: &[u8]) -> Result<Frame, FrameRejection> {
+fn decode_rst_stream_borrowed(
+    header: FrameHeader,
+    payload: &[u8],
+) -> Result<BorrowedFrame<'static>, FrameRejection> {
     //= references/rfc/rfc9113.txt#section-6.4
     //# If a RST_STREAM frame is received with a stream identifier of 0x00,
     //# the recipient MUST treat this as a connection error (Section 5.4.1)
@@ -359,13 +566,16 @@ fn decode_rst_stream(header: FrameHeader, payload: &[u8]) -> Result<Frame, Frame
         });
     }
     let error_code = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
-    Ok(Frame::RstStream {
+    Ok(BorrowedFrame::RstStream {
         stream_id: header.stream_id,
         error_code,
     })
 }
 
-fn decode_settings(header: FrameHeader, payload: &[u8]) -> Result<Frame, FrameRejection> {
+fn decode_settings_borrowed<'a>(
+    header: FrameHeader,
+    payload: &'a [u8],
+) -> Result<BorrowedFrame<'a>, FrameRejection> {
     //= references/rfc/rfc9113.txt#section-6.5
     //# If an endpoint receives a SETTINGS frame whose Stream Identifier
     //# field is anything other than 0x00, the endpoint MUST respond with a
@@ -388,34 +598,32 @@ fn decode_settings(header: FrameHeader, payload: &[u8]) -> Result<Frame, FrameRe
                 message: "SETTINGS ACK frame must be empty",
             });
         }
-        return Ok(Frame::Settings {
+        return Ok(BorrowedFrame::Settings {
             ack: true,
-            entries: Vec::new(),
+            raw_entries: &[],
         });
     }
     //= references/rfc/rfc9113.txt#section-6.5
     //# A SETTINGS frame with a length other than a multiple of 6 octets MUST
     //# be treated as a connection error (Section 5.4.1) of type
     //# FRAME_SIZE_ERROR.
-    if !payload.len().is_multiple_of(SETTING_ENTRY_LEN) {
+    let (chunks, rem) = payload.as_chunks::<SETTING_ENTRY_LEN>();
+    if !rem.is_empty() {
         return Err(FrameRejection::Connection {
             reason: Reason::FrameSizeError,
             message: "SETTINGS frame length must be a multiple of 6 octets",
         });
     }
-    let mut entries = Vec::with_capacity(payload.len() / SETTING_ENTRY_LEN);
-    for chunk in payload.as_chunks::<SETTING_ENTRY_LEN>().0 {
-        let id = u16::from_be_bytes([chunk[0], chunk[1]]);
-        let value = u32::from_be_bytes([chunk[2], chunk[3], chunk[4], chunk[5]]);
-        entries.push((id, value));
-    }
-    Ok(Frame::Settings {
+    Ok(BorrowedFrame::Settings {
         ack: false,
-        entries,
+        raw_entries: chunks,
     })
 }
 
-fn decode_ping(header: FrameHeader, payload: &[u8]) -> Result<Frame, FrameRejection> {
+fn decode_ping_borrowed(
+    header: FrameHeader,
+    payload: &[u8],
+) -> Result<BorrowedFrame<'static>, FrameRejection> {
     //= references/rfc/rfc9113.txt#section-6.7
     //# If a PING frame is received with a Stream Identifier field value
     //# other than 0x00, the recipient MUST respond with a connection error
@@ -438,13 +646,16 @@ fn decode_ping(header: FrameHeader, payload: &[u8]) -> Result<Frame, FrameReject
     }
     let mut opaque = [0u8; 8];
     opaque.copy_from_slice(payload);
-    Ok(Frame::Ping {
+    Ok(BorrowedFrame::Ping {
         ack: (header.flags & FLAG_ACK) != 0,
         payload: opaque,
     })
 }
 
-fn decode_goaway(header: FrameHeader, payload: Bytes) -> Result<Frame, FrameRejection> {
+fn decode_goaway_borrowed<'a>(
+    header: FrameHeader,
+    payload: &'a [u8],
+) -> Result<BorrowedFrame<'a>, FrameRejection> {
     //= references/rfc/rfc9113.txt#section-6.8
     //# An endpoint MUST treat a GOAWAY frame with a stream identifier other
     //# than 0x00 as a connection error (Section 5.4.1) of type
@@ -465,17 +676,17 @@ fn decode_goaway(header: FrameHeader, payload: Bytes) -> Result<Frame, FrameReje
         u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]) & MAX_STREAM_ID;
     let error_code = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
     let debug_end = payload.len().min(8 + MAX_RETAINED_GOAWAY_DEBUG);
-    // Copy at most MAX_RETAINED_GOAWAY_DEBUG bytes instead of slicing so a
-    // large GOAWAY payload buffer is never kept pinned in memory.
-    let debug_data = Bytes::copy_from_slice(&payload[8..debug_end]);
-    Ok(Frame::GoAway {
+    Ok(BorrowedFrame::GoAway {
         last_stream_id,
         error_code,
-        debug_data,
+        debug_data: &payload[8..debug_end],
     })
 }
 
-fn decode_window_update(header: FrameHeader, payload: &[u8]) -> Result<Frame, FrameRejection> {
+fn decode_window_update_borrowed(
+    header: FrameHeader,
+    payload: &[u8],
+) -> Result<BorrowedFrame<'static>, FrameRejection> {
     //= references/rfc/rfc9113.txt#section-6.9
     //# A WINDOW_UPDATE frame with a length other than 4 octets MUST be
     //# treated as a connection error (Section 5.4.1) of type
@@ -506,13 +717,16 @@ fn decode_window_update(header: FrameHeader, payload: &[u8]) -> Result<Frame, Fr
             message: "stream WINDOW_UPDATE increment must be non-zero",
         });
     }
-    Ok(Frame::WindowUpdate {
+    Ok(BorrowedFrame::WindowUpdate {
         stream_id: header.stream_id,
         increment,
     })
 }
 
-fn decode_continuation(header: FrameHeader, payload: Bytes) -> Result<Frame, FrameRejection> {
+fn decode_continuation_borrowed<'a>(
+    header: FrameHeader,
+    payload: &'a [u8],
+) -> Result<BorrowedFrame<'a>, FrameRejection> {
     //= references/rfc/rfc9113.txt#section-6.10
     //# CONTINUATION frames MUST be associated with a stream.  If a
     //# CONTINUATION frame is received with a Stream Identifier field of
@@ -524,7 +738,7 @@ fn decode_continuation(header: FrameHeader, payload: Bytes) -> Result<Frame, Fra
             message: "CONTINUATION frame on stream 0",
         });
     }
-    Ok(Frame::Continuation {
+    Ok(BorrowedFrame::Continuation {
         stream_id: header.stream_id,
         end_headers: (header.flags & FLAG_END_HEADERS) != 0,
         fragment: payload,

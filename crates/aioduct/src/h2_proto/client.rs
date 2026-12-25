@@ -2,9 +2,10 @@
 //! (RFC 9113, RFC 7541, and RFC 8441).
 
 use std::collections::{BTreeMap, VecDeque};
+use std::mem;
 use std::time::{Duration, Instant};
 
-use bytes::{Bytes, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use http::{HeaderMap, Method, Request, Response, StatusCode};
 
 use crate::error::AioductError;
@@ -14,8 +15,9 @@ use super::flow_control::{
     BdpEstimator, BdpPingAck, RecvWindow, SendFrameFit, SendWindow, WindowUpdateGuard,
 };
 use super::frame::{
-    self, CLIENT_PREFACE, FLAG_ACK, FRAME_HEADER_LEN, Frame, FrameHeader, FrameRejection,
-    MAX_STREAM_ID, Reason, TYPE_CONTINUATION, TYPE_SETTINGS,
+    self, BorrowedFrame, CLIENT_PREFACE, FLAG_ACK, FLAG_END_STREAM, FRAME_HEADER_LEN, FrameHeader,
+    FrameRejection, MAX_STREAM_ID, Reason, SETTING_ENTRY_LEN, TYPE_CONTINUATION, TYPE_DATA,
+    TYPE_SETTINGS,
 };
 use super::headers::{
     HeaderBlockRejection, build_response_head, decode_response_headers, decode_response_trailers,
@@ -54,6 +56,18 @@ const MAX_DATA_FRAMES_PER_RESET_STREAM: u32 = 1_024;
 /// Initial connection-level `WINDOW_UPDATE` allowance prior to sending `DATA`
 /// (accommodates peer handshake connection-window expansion).
 const INITIAL_CONN_WU_ALLOWANCE: u32 = 4;
+
+/// Capacity threshold above which an empty `in_buf` or `out_buf` is reset to
+/// [`IDLE_BUF_RESET_CAPACITY`] so temporary bursts do not pin large buffers on
+/// idle pooled connections.
+const IDLE_BUF_SHRINK_THRESHOLD: usize = 256 * 1024;
+
+/// Baseline capacity restored when shrinking an oversized idle wire buffer.
+const IDLE_BUF_RESET_CAPACITY: usize = 8 * 1024;
+
+/// Capacity threshold above which the reusable HPACK encode scratch buffer is
+/// shrunk back down after encoding an unusually large header block.
+const SCRATCH_SHRINK_THRESHOLD: usize = 16 * 1024;
 
 /// Initial per-stream `WINDOW_UPDATE` allowance prior to sending `DATA`.
 const INITIAL_STREAM_WU_ALLOWANCE: u32 = 2;
@@ -462,6 +476,7 @@ pub(crate) struct ClientConnection {
     preface: PrefaceState,
     hpack_encoder: Encoder,
     hpack_decoder: Decoder,
+    header_block_scratch: Vec<u8>,
     in_buf: BytesMut,
     out_buf: BytesMut,
     bytes_written_out: u64,
@@ -517,7 +532,8 @@ impl ClientConnection {
             preface: PrefaceState::Pending,
             hpack_encoder: Encoder::default(),
             hpack_decoder,
-            in_buf: BytesMut::with_capacity(8 * 1024),
+            header_block_scratch: Vec::with_capacity(256),
+            in_buf: BytesMut::with_capacity(IDLE_BUF_RESET_CAPACITY),
             out_buf,
             bytes_written_out: 0,
             conn_send_window: SendWindow::new(DEFAULT_INITIAL_WINDOW_SIZE),
@@ -627,6 +643,11 @@ impl ClientConnection {
         self.next_stream_id
     }
 
+    #[cfg(test)]
+    pub(crate) fn wire_buffer_capacities(&self) -> (usize, usize) {
+        (self.in_buf.capacity(), self.out_buf.capacity())
+    }
+
     pub(crate) fn is_terminated(&self) -> bool {
         self.terminal.is_some()
     }
@@ -726,7 +747,13 @@ impl ClientConnection {
     /// Advance the outgoing wire buffer after `n` bytes were written to the socket.
     pub(crate) fn advance_outgoing(&mut self, n: usize) {
         let take = n.min(self.out_buf.len());
-        let _ = self.out_buf.split_to(take);
+        if take == self.out_buf.len() {
+            // Clearing on full drain keeps `BytesMut`'s base pointer pinned so
+            // subsequent writes avoid `reserve_inner` offset reclamation.
+            self.out_buf.clear();
+        } else {
+            self.out_buf.advance(take);
+        }
         self.bytes_written_out = self.bytes_written_out.saturating_add(take as u64);
         while let Some(&watermark) = self.pending_control_watermarks.front() {
             if watermark <= self.bytes_written_out {
@@ -737,6 +764,9 @@ impl ClientConnection {
         }
         if !self.send_schedule.is_empty() && self.out_buf.len() < self.out_buf_data_high_water() {
             self.flush_outgoing_data();
+        }
+        if self.out_buf.is_empty() && self.out_buf.capacity() > IDLE_BUF_SHRINK_THRESHOLD {
+            self.out_buf = BytesMut::with_capacity(IDLE_BUF_RESET_CAPACITY);
         }
     }
 
@@ -789,13 +819,13 @@ impl ClientConnection {
         let is_head = request.method() == Method::HEAD;
         let wire_end_stream = !is_connect && end_stream;
 
-        let mut header_block = Vec::with_capacity(256);
+        self.header_block_scratch.clear();
         encode_request_headers(
             &mut self.hpack_encoder,
             request,
             exact_body_len,
             self.peer.max_header_list_size,
-            &mut header_block,
+            &mut self.header_block_scratch,
         )
         .map_err(OpenStreamRejection::InvalidRequest)?;
 
@@ -804,11 +834,14 @@ impl ClientConnection {
 
         frame::encode_headers_block(
             stream_id,
-            &header_block,
+            &self.header_block_scratch,
             wire_end_stream,
             self.peer.max_frame_size as usize,
             &mut self.out_buf,
         );
+        if self.header_block_scratch.capacity() > SCRATCH_SHRINK_THRESHOLD {
+            self.header_block_scratch = Vec::with_capacity(256);
+        }
 
         let stream = StreamEntry {
             is_head,
@@ -835,8 +868,10 @@ impl ClientConnection {
         Ok(stream_id)
     }
 
-    /// Queue outgoing `DATA` bytes (and optional `end_stream`) on an open stream.
-    pub(crate) fn send_data(&mut self, stream_id: u32, data: Bytes, end_stream: bool) {
+    /// Queue outgoing `DATA` bytes (and optional `end_stream`) on an open stream
+    /// without immediately framing into `out_buf`. Call [`Self::flush_queued_data`]
+    /// after queuing a batch so adjacent small chunks coalesce into a single `DATA` frame.
+    pub(crate) fn queue_data(&mut self, stream_id: u32, data: Bytes, end_stream: bool) {
         if self.terminal.is_some() {
             return;
         }
@@ -857,6 +892,19 @@ impl ClientConnection {
             stream.in_send_schedule = true;
             self.send_schedule.push_back(stream_id);
         }
+    }
+
+    /// Frame queued outgoing stream data/trailers into `out_buf` within peer
+    /// flow-control windows and `max_frame_size`.
+    pub(crate) fn flush_queued_data(&mut self) {
+        self.flush_outgoing_data();
+    }
+
+    /// Queue outgoing `DATA` bytes (and optional `end_stream`) on an open stream
+    /// and immediately frame ready bytes into `out_buf`.
+    #[cfg(any(test, feature = "__fuzz", feature = "__bench"))]
+    pub(crate) fn send_data(&mut self, stream_id: u32, data: Bytes, end_stream: bool) {
+        self.queue_data(stream_id, data, end_stream);
         self.flush_outgoing_data();
     }
 
@@ -938,6 +986,42 @@ impl ClientConnection {
             return;
         }
         self.keep_alive.record_read(now);
+        if self.in_buf.is_empty() {
+            // Fast path: parse complete frames directly from the caller's read
+            // slice without copying into `in_buf` or promoting `in_buf` to
+            // shared Arc storage. Buffer only a trailing partial frame (if any).
+            let mut cursor = bytes;
+            while self.terminal.is_none() && cursor.len() >= FRAME_HEADER_LEN {
+                let mut raw_header = [0u8; FRAME_HEADER_LEN];
+                raw_header.copy_from_slice(&cursor[..FRAME_HEADER_LEN]);
+                let header = FrameHeader::parse(&raw_header);
+                if !self.validate_incoming_header(header, now) {
+                    break;
+                }
+                let total_len = FRAME_HEADER_LEN + header.length as usize;
+                if cursor.len() < total_len {
+                    break;
+                }
+                let payload = &cursor[FRAME_HEADER_LEN..total_len];
+                let rejection = if header.frame_type == TYPE_DATA {
+                    self.dispatch_decoded_data(frame::decode_data_slice(header, payload), now)
+                } else {
+                    self.dispatch_borrowed_frame(header, payload, now)
+                };
+                cursor = &cursor[total_len..];
+                if let Some(rejection) = rejection
+                    && !self.handle_frame_rejection(rejection, now)
+                {
+                    break;
+                }
+            }
+            if !cursor.is_empty() && self.terminal.is_none() {
+                self.in_buf.extend_from_slice(cursor);
+            }
+            self.flush_outgoing_data();
+            self.maybe_finish_graceful_shutdown();
+            return;
+        }
         self.in_buf.extend_from_slice(bytes);
         self.process_incoming(now);
     }
@@ -986,156 +1070,240 @@ impl ClientConnection {
         }
     }
 
-    fn process_incoming(&mut self, now: Instant) {
-        loop {
-            if self.terminal.is_some() || self.in_buf.len() < FRAME_HEADER_LEN {
-                break;
-            }
-            let mut raw_header = [0u8; FRAME_HEADER_LEN];
-            raw_header.copy_from_slice(&self.in_buf[..FRAME_HEADER_LEN]);
-            let header = FrameHeader::parse(&raw_header);
+    fn validate_incoming_header(&mut self, header: FrameHeader, now: Instant) -> bool {
+        // Early validation of the server's mandatory initial SETTINGS preface
+        // (RFC 9113 §3.4 & §6.5) before checking generic frame limits so
+        // non-HTTP/2 bytes (such as `HTTP/1.1 ...`, whose first 3 bytes look
+        // like a huge length) fail with PROTOCOL_ERROR rather than FRAME_SIZE_ERROR.
+        if self.preface == PrefaceState::Pending
+            && let Err((reason, msg)) = validate_preface_header(header, self.local.max_frame_size)
+        {
+            self.preface = PrefaceState::Invalid {
+                reason,
+                observed_at: now,
+                message: msg,
+            };
+            self.fail_connection(ConnectionFault::LocalProtocol {
+                reason,
+                message: msg,
+            });
+            return false;
+        }
 
-            // Early validation of the server's mandatory initial SETTINGS preface
-            // (RFC 9113 §3.4 & §6.5) before checking generic frame limits so
-            // non-HTTP/2 bytes (such as `HTTP/1.1 ...`, whose first 3 bytes look
-            // like a huge length) fail with PROTOCOL_ERROR rather than FRAME_SIZE_ERROR.
-            if self.preface == PrefaceState::Pending
-                && let Err((reason, msg)) =
-                    validate_preface_header(header, self.local.max_frame_size)
-            {
-                self.preface = PrefaceState::Invalid {
-                    reason,
-                    observed_at: now,
-                    message: msg,
-                };
-                self.fail_connection(ConnectionFault::LocalProtocol {
-                    reason,
-                    message: msg,
-                });
-                break;
-            }
+        // Enforce local SETTINGS_MAX_FRAME_SIZE before waiting for the payload.
+        //= references/rfc/rfc9113.txt#section-4.2
+        //# An endpoint MUST send an error code of FRAME_SIZE_ERROR if a frame
+        //# exceeds the size defined in SETTINGS_MAX_FRAME_SIZE, exceeds any
+        //# limit defined for the frame type, or is too small to contain
+        //# mandatory frame data.
+        if header.length > self.local.max_frame_size {
+            let msg = "incoming frame exceeds local SETTINGS_MAX_FRAME_SIZE";
+            self.fail_connection(ConnectionFault::LocalProtocol {
+                reason: Reason::FrameSizeError,
+                message: msg,
+            });
+            return false;
+        }
 
-            // Enforce local SETTINGS_MAX_FRAME_SIZE before waiting for the payload.
-            //= references/rfc/rfc9113.txt#section-4.2
-            //# An endpoint MUST send an error code of FRAME_SIZE_ERROR if a frame
-            //# exceeds the size defined in SETTINGS_MAX_FRAME_SIZE, exceeds any
-            //# limit defined for the frame type, or is too small to contain
-            //# mandatory frame data.
-            if header.length > self.local.max_frame_size {
-                let msg = "incoming frame exceeds local SETTINGS_MAX_FRAME_SIZE";
-                self.fail_connection(ConnectionFault::LocalProtocol {
-                    reason: Reason::FrameSizeError,
-                    message: msg,
-                });
-                break;
-            }
+        // Enforce CONTINUATION frame continuity (RFC 9113 §6.10) before
+        // accepting any other frame type or stream ID.
+        //= references/rfc/rfc9113.txt#section-6.10
+        //# If the END_HEADERS flag is not set, this frame MUST be followed by
+        //# another CONTINUATION frame.  A receiver MUST treat the receipt of
+        //# any other type of frame or a frame on a different stream as a
+        //# connection error (Section 5.4.1) of type PROTOCOL_ERROR.
+        if let Some(pending) = &self.pending_headers
+            && (header.frame_type != TYPE_CONTINUATION || header.stream_id != pending.stream_id)
+        {
+            self.fail_connection(ConnectionFault::LocalProtocol {
+                reason: Reason::ProtocolError,
+                message: "expected CONTINUATION frame for open header block",
+            });
+            return false;
+        }
+        true
+    }
 
-            // Enforce CONTINUATION frame continuity (RFC 9113 §6.10) before
-            // accepting any other frame type or stream ID.
-            //= references/rfc/rfc9113.txt#section-6.10
-            //# If the END_HEADERS flag is not set, this frame MUST be followed by
-            //# another CONTINUATION frame.  A receiver MUST treat the receipt of
-            //# any other type of frame or a frame on a different stream as a
-            //# connection error (Section 5.4.1) of type PROTOCOL_ERROR.
-            if let Some(pending) = &self.pending_headers
-                && (header.frame_type != TYPE_CONTINUATION || header.stream_id != pending.stream_id)
-            {
-                self.fail_connection(ConnectionFault::LocalProtocol {
-                    reason: Reason::ProtocolError,
-                    message: "expected CONTINUATION frame for open header block",
-                });
-                break;
-            }
-
-            let total_len = FRAME_HEADER_LEN + (header.length as usize);
-            if self.in_buf.len() < total_len {
-                break;
-            }
-
-            let _ = self.in_buf.split_to(FRAME_HEADER_LEN);
-            let payload = self.in_buf.split_to(header.length as usize).freeze();
-
-            match frame::decode_frame(header, payload) {
-                Ok(decoded) => self.handle_frame(decoded, now),
-                Err(FrameRejection::Connection { reason, message }) => {
-                    if self.preface == PrefaceState::Pending {
-                        self.preface = PrefaceState::Invalid {
-                            reason,
-                            observed_at: now,
-                            message,
-                        };
-                    }
-                    self.fail_connection(ConnectionFault::LocalProtocol { reason, message });
-                    break;
+    /// Handle a frame-level rejection; returns `true` if parsing may continue.
+    fn handle_frame_rejection(&mut self, rejection: FrameRejection, now: Instant) -> bool {
+        match rejection {
+            FrameRejection::Connection { reason, message } => {
+                if self.preface == PrefaceState::Pending {
+                    self.preface = PrefaceState::Invalid {
+                        reason,
+                        observed_at: now,
+                        message,
+                    };
                 }
-                Err(FrameRejection::Stream {
-                    stream_id,
-                    reason,
-                    message,
-                }) => {
-                    // RFC 9113 §§5.1, 6.4: never send RST_STREAM for an idle or
-                    // already-closed stream. Idle-stream errors escalate to a
-                    // connection error; closed-stream rejections are charged
-                    // against the connection flood guard without writing wire bytes.
-                    if self.is_idle_stream(stream_id) {
-                        self.fail_connection(ConnectionFault::LocalProtocol { reason, message });
-                        break;
-                    } else if self.streams.contains_key(&stream_id) {
-                        self.fail_stream_with_rst(stream_id, reason, message, now);
-                    } else if !self
-                        .charge_non_productive_frame("peer flooded malformed closed-stream frames")
-                    {
-                        break;
-                    }
+                self.fail_connection(ConnectionFault::LocalProtocol { reason, message });
+                false
+            }
+            FrameRejection::Stream {
+                stream_id,
+                reason,
+                message,
+            } => {
+                // RFC 9113 §§5.1, 6.4: never send RST_STREAM for an idle or
+                // already-closed stream. Idle-stream errors escalate to a
+                // connection error; closed-stream rejections are charged
+                // against the connection flood guard without writing wire bytes.
+                if self.is_idle_stream(stream_id) {
+                    self.fail_connection(ConnectionFault::LocalProtocol { reason, message });
+                    false
+                } else if self.streams.contains_key(&stream_id) {
+                    self.fail_stream_with_rst(stream_id, reason, message, now);
+                    true
+                } else {
+                    self.charge_non_productive_frame("peer flooded malformed closed-stream frames")
                 }
             }
         }
+    }
+
+    fn dispatch_decoded_data(
+        &mut self,
+        decoded: Result<frame::DecodedDataFrame, FrameRejection>,
+        now: Instant,
+    ) -> Option<FrameRejection> {
+        match decoded {
+            Ok(data_frame) => {
+                self.handle_data(
+                    data_frame.stream_id,
+                    data_frame.end_stream,
+                    data_frame.flow_controlled_len,
+                    data_frame.data,
+                    now,
+                );
+                None
+            }
+            Err(err) => Some(err),
+        }
+    }
+
+    fn dispatch_borrowed_frame(
+        &mut self,
+        header: FrameHeader,
+        payload: &[u8],
+        now: Instant,
+    ) -> Option<FrameRejection> {
+        match frame::decode_borrowed_frame(header, payload) {
+            Ok(frame) => {
+                self.handle_borrowed_frame(frame, now);
+                None
+            }
+            Err(err) => Some(err),
+        }
+    }
+
+    fn process_incoming(&mut self, now: Instant) {
+        // Move `in_buf` out locally for the parse loop so non-`DATA` frames can
+        // borrow `&in_buf[..]` directly across `&mut self` handlers with zero
+        // `split_to` / `KIND_ARC` promotion. Every loop exit uses `break` so
+        // `self.in_buf` is unconditionally restored below.
+        let mut in_buf = mem::take(&mut self.in_buf);
+        loop {
+            if self.terminal.is_some() || in_buf.len() < FRAME_HEADER_LEN {
+                break;
+            }
+            let mut raw_header = [0u8; FRAME_HEADER_LEN];
+            raw_header.copy_from_slice(&in_buf[..FRAME_HEADER_LEN]);
+            let header = FrameHeader::parse(&raw_header);
+            if !self.validate_incoming_header(header, now) {
+                break;
+            }
+
+            let payload_len = header.length as usize;
+            let total_len = FRAME_HEADER_LEN + payload_len;
+            if in_buf.len() < total_len {
+                break;
+            }
+
+            let rejection = if header.frame_type == TYPE_DATA {
+                let decoded = if payload_len == 0 {
+                    if in_buf.len() == FRAME_HEADER_LEN {
+                        in_buf.clear();
+                    } else {
+                        in_buf.advance(FRAME_HEADER_LEN);
+                    }
+                    frame::decode_empty_data_header(header)
+                } else {
+                    in_buf.advance(FRAME_HEADER_LEN);
+                    let payload = in_buf.split_to(payload_len).freeze();
+                    frame::decode_data_frame(header, payload)
+                };
+                self.dispatch_decoded_data(decoded, now)
+            } else {
+                let rej =
+                    self.dispatch_borrowed_frame(header, &in_buf[FRAME_HEADER_LEN..total_len], now);
+                if in_buf.len() == total_len {
+                    in_buf.clear();
+                } else {
+                    in_buf.advance(total_len);
+                }
+                rej
+            };
+
+            if let Some(rejection) = rejection
+                && !self.handle_frame_rejection(rejection, now)
+            {
+                break;
+            }
+        }
+        if in_buf.is_empty() && in_buf.capacity() > IDLE_BUF_SHRINK_THRESHOLD {
+            in_buf = BytesMut::with_capacity(IDLE_BUF_RESET_CAPACITY);
+        }
+        self.in_buf = in_buf;
         self.flush_outgoing_data();
         self.maybe_finish_graceful_shutdown();
     }
 
-    fn handle_frame(&mut self, frame: Frame, now: Instant) {
+    fn handle_borrowed_frame(&mut self, frame: BorrowedFrame<'_>, now: Instant) {
         match frame {
-            Frame::Priority { .. } | Frame::Unknown { .. } => {
+            BorrowedFrame::Priority { .. } | BorrowedFrame::Unknown { .. } => {
                 let _ = self
                     .charge_non_productive_frame("peer flooded ignored PRIORITY or unknown frames");
             }
-            Frame::Settings { ack, entries } => self.handle_settings(ack, &entries, now),
-            Frame::Data {
-                stream_id,
-                end_stream,
-                flow_controlled_len,
-                data,
-            } => self.handle_data(stream_id, end_stream, flow_controlled_len, data, now),
-            Frame::Headers {
+            BorrowedFrame::Settings { ack, raw_entries } => {
+                self.handle_settings(ack, raw_entries, now);
+            }
+            BorrowedFrame::Headers {
                 stream_id,
                 end_stream,
                 end_headers,
                 fragment,
             } => self.handle_headers(stream_id, end_stream, end_headers, fragment, now),
-            Frame::Continuation {
+            BorrowedFrame::Continuation {
                 stream_id,
                 end_headers,
                 fragment,
             } => self.handle_continuation(stream_id, end_headers, fragment, now),
-            Frame::RstStream {
+            BorrowedFrame::RstStream {
                 stream_id,
                 error_code,
             } => self.handle_rst_stream(stream_id, error_code, now),
-            Frame::Ping { ack, payload } => self.handle_ping(ack, payload, now),
-            Frame::GoAway {
+            BorrowedFrame::Ping { ack, payload } => self.handle_ping(ack, payload, now),
+            BorrowedFrame::GoAway {
                 last_stream_id,
                 error_code,
                 debug_data,
-            } => self.handle_goaway(last_stream_id, error_code, debug_data),
-            Frame::WindowUpdate {
+            } => self.handle_goaway(
+                last_stream_id,
+                error_code,
+                Bytes::copy_from_slice(debug_data),
+            ),
+            BorrowedFrame::WindowUpdate {
                 stream_id,
                 increment,
             } => self.handle_window_update(stream_id, increment, now),
         }
     }
 
-    fn handle_settings(&mut self, ack: bool, entries: &[(u16, u32)], now: Instant) {
+    fn handle_settings(
+        &mut self,
+        ack: bool,
+        raw_entries: &[[u8; SETTING_ENTRY_LEN]],
+        now: Instant,
+    ) {
         if ack {
             if self.unacked_local_settings > 0 {
                 self.unacked_local_settings -= 1;
@@ -1146,7 +1314,12 @@ impl ClientConnection {
             return;
         }
         let prev_connect = self.peer.connect_protocol;
-        let diff = match self.peer.apply_remote_settings(entries) {
+        let entries = raw_entries.iter().map(|chunk| {
+            let id = u16::from_be_bytes([chunk[0], chunk[1]]);
+            let value = u32::from_be_bytes([chunk[2], chunk[3], chunk[4], chunk[5]]);
+            (id, value)
+        });
+        let diff = match self.peer.apply_remote_settings_iter(entries) {
             Ok(diff) => diff,
             Err((reason, message)) => {
                 if self.peer.connect_protocol != prev_connect {
@@ -1273,10 +1446,114 @@ impl ClientConnection {
             return;
         }
 
-        // Check if stream exists before empty-DATA flood accounting so RFC 9113
-        // §5.1 idle/closed stream-state errors always report PROTOCOL_ERROR or
-        // STREAM_CLOSED rather than ENHANCE_YOUR_CALM.
-        if !self.streams.contains_key(&stream_id) {
+        enum StreamDataOutcome {
+            EmptyContinue,
+            Deliver {
+                fully_closed: bool,
+            },
+            Reset {
+                reason: Reason,
+                message: &'static str,
+            },
+        }
+
+        // Single `BTreeMap` lookup for the active-stream fast path: check
+        // idle/closed/recently-reset only on miss, and perform validation,
+        // state transition, and padding release under one mutable borrow.
+        let padding_bytes = flow_controlled_len.saturating_sub(data.len() as u32);
+        let is_empty_non_end = data.is_empty() && !end_stream;
+
+        let stream_outcome = if let Some(stream) = self.streams.get_mut(&stream_id) {
+            // RFC 9113 §5.1: validate stream receive state before checking the
+            // stream flow-control window so post-END_STREAM DATA always reports
+            // STREAM_CLOSED rather than FLOW_CONTROL_ERROR.
+            if stream.recv_state == StreamRecvState::AwaitingHeaders {
+                StreamDataOutcome::Reset {
+                    reason: Reason::ProtocolError,
+                    message: "DATA frame received before response HEADERS",
+                }
+            } else if stream.recv_state == StreamRecvState::Closed {
+                StreamDataOutcome::Reset {
+                    reason: Reason::StreamClosed,
+                    message: "DATA frame received after remote END_STREAM",
+                }
+            } else if stream
+                .recv_window
+                .record_received(flow_controlled_len)
+                .is_err()
+            {
+                StreamDataOutcome::Reset {
+                    reason: Reason::FlowControlError,
+                    message: "peer exceeded stream receive flow-control window",
+                }
+            } else if stream.is_head && !data.is_empty() {
+                StreamDataOutcome::Reset {
+                    reason: Reason::ProtocolError,
+                    message: "non-empty DATA frame received on HEAD response",
+                }
+            } else if stream.recv_state != StreamRecvState::TunnelActive
+                && matches!(
+                    stream.response_status,
+                    Some(StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED)
+                )
+                && !data.is_empty()
+            {
+                StreamDataOutcome::Reset {
+                    reason: Reason::ProtocolError,
+                    message: "non-empty DATA frame received on 204/304 response",
+                }
+            } else {
+                stream.received_body_bytes =
+                    stream.received_body_bytes.saturating_add(data.len() as u64);
+                let cl_err = if let Some(expected) = stream.expected_content_length {
+                    //= references/rfc/rfc9113.txt#section-8.1.1
+                    //# A request or response is also malformed
+                    //# if the value of a content-length header field does not equal the sum
+                    //# of the DATA frame payload lengths that form the content, unless the
+                    //# message is defined as having no content.
+                    if stream.received_body_bytes > expected {
+                        Some((
+                            Reason::ProtocolError,
+                            "DATA exceeds response Content-Length",
+                        ))
+                    } else if end_stream && stream.received_body_bytes < expected {
+                        Some((
+                            Reason::ProtocolError,
+                            "response ended before advertised Content-Length",
+                        ))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                if let Some((reason, message)) = cl_err {
+                    StreamDataOutcome::Reset { reason, message }
+                } else if is_empty_non_end {
+                    StreamDataOutcome::EmptyContinue
+                } else {
+                    // Transition recv_state to Closed before releasing padding
+                    // capacity so no redundant stream-level WINDOW_UPDATE is
+                    // emitted on a closing stream.
+                    if end_stream {
+                        stream.recv_state = StreamRecvState::Closed;
+                    }
+                    let fully_closed = stream.is_fully_closed();
+                    if padding_bytes > 0 {
+                        if let Some(inc) = self.conn_recv_window.release(padding_bytes) {
+                            frame::encode_window_update(0, inc, &mut self.out_buf);
+                        }
+                        if stream.recv_state != StreamRecvState::Closed
+                            && let Some(inc) = stream.recv_window.release(padding_bytes)
+                        {
+                            frame::encode_window_update(stream_id, inc, &mut self.out_buf);
+                        }
+                    }
+                    StreamDataOutcome::Deliver { fully_closed }
+                }
+            }
+        } else {
             if self.is_idle_stream(stream_id) {
                 self.fail_connection(ConnectionFault::LocalProtocol {
                     reason: Reason::ProtocolError,
@@ -1290,8 +1567,7 @@ impl ClientConnection {
                     now,
                 ) {
                     ResetStreamDisposition::Tolerated => {
-                        if data.is_empty()
-                            && !end_stream
+                        if is_empty_non_end
                             && !self.charge_non_productive_frame("peer flooded empty DATA frames")
                         {
                             return;
@@ -1318,125 +1594,40 @@ impl ClientConnection {
                 }
             }
             return;
-        }
-
-        // Padding octets are immediately released to both windows (RFC 9113 §6.9.1).
-        let padding_bytes = flow_controlled_len.saturating_sub(data.len() as u32);
-
-        let stream_check = {
-            let Some(stream) = self.streams.get_mut(&stream_id) else {
-                return;
-            };
-            // RFC 9113 §5.1: validate stream receive state before checking the
-            // stream flow-control window so post-END_STREAM DATA always reports
-            // STREAM_CLOSED rather than FLOW_CONTROL_ERROR.
-            if stream.recv_state == StreamRecvState::AwaitingHeaders {
-                Err((
-                    Reason::ProtocolError,
-                    "DATA frame received before response HEADERS",
-                ))
-            } else if stream.recv_state == StreamRecvState::Closed {
-                Err((
-                    Reason::StreamClosed,
-                    "DATA frame received after remote END_STREAM",
-                ))
-            } else if stream
-                .recv_window
-                .record_received(flow_controlled_len)
-                .is_err()
-            {
-                Err((
-                    Reason::FlowControlError,
-                    "peer exceeded stream receive flow-control window",
-                ))
-            } else if stream.is_head && !data.is_empty() {
-                Err((
-                    Reason::ProtocolError,
-                    "non-empty DATA frame received on HEAD response",
-                ))
-            } else if stream.recv_state != StreamRecvState::TunnelActive
-                && matches!(
-                    stream.response_status,
-                    Some(StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED)
-                )
-                && !data.is_empty()
-            {
-                Err((
-                    Reason::ProtocolError,
-                    "non-empty DATA frame received on 204/304 response",
-                ))
-            } else {
-                stream.received_body_bytes =
-                    stream.received_body_bytes.saturating_add(data.len() as u64);
-                if let Some(expected) = stream.expected_content_length {
-                    //= references/rfc/rfc9113.txt#section-8.1.1
-                    //# A request or response is also malformed
-                    //# if the value of a content-length header field does not equal the sum
-                    //# of the DATA frame payload lengths that form the content, unless the
-                    //# message is defined as having no content.
-                    if stream.received_body_bytes > expected {
-                        Err((
-                            Reason::ProtocolError,
-                            "DATA exceeds response Content-Length",
-                        ))
-                    } else if end_stream && stream.received_body_bytes < expected {
-                        Err((
-                            Reason::ProtocolError,
-                            "response ended before advertised Content-Length",
-                        ))
-                    } else {
-                        Ok(())
-                    }
-                } else {
-                    Ok(())
-                }
-            }
         };
 
-        if let Err((reason, message)) = stream_check {
-            self.fail_stream_with_rst(stream_id, reason, message, now);
-            if self.terminal.is_none()
-                && let Some(inc) = self.conn_recv_window.release(flow_controlled_len)
-            {
-                frame::encode_window_update(0, inc, &mut self.out_buf);
+        let fully_closed = match stream_outcome {
+            StreamDataOutcome::Reset { reason, message } => {
+                self.fail_stream_with_rst(stream_id, reason, message, now);
+                if self.terminal.is_none()
+                    && let Some(inc) = self.conn_recv_window.release(flow_controlled_len)
+                {
+                    frame::encode_window_update(0, inc, &mut self.out_buf);
+                }
+                return;
             }
-            return;
-        }
-
-        if data.is_empty()
-            && !end_stream
-            && !self.charge_non_productive_frame("peer flooded empty DATA frames")
-        {
-            return;
-        }
-
-        // Transition recv_state to Closed before releasing padding capacity so
-        // no redundant stream-level WINDOW_UPDATE is emitted on a closing stream
-        // (connection-level padding is still released).
-        let mut fully_closed = false;
-        if let Some(stream) = self.streams.get_mut(&stream_id) {
-            if end_stream {
-                stream.recv_state = StreamRecvState::Closed;
+            StreamDataOutcome::EmptyContinue => {
+                if !self.charge_non_productive_frame("peer flooded empty DATA frames") {
+                    return;
+                }
+                if padding_bytes > 0 {
+                    self.release_recv_capacity(stream_id, padding_bytes);
+                }
+                return;
             }
-            fully_closed = stream.is_fully_closed();
-        }
-
-        if padding_bytes > 0 {
-            self.release_recv_capacity(stream_id, padding_bytes);
-        }
+            StreamDataOutcome::Deliver { fully_closed } => fully_closed,
+        };
 
         if let Some(bdp_ping) = self.bdp.record_data(data.len(), now) {
             frame::encode_ping(false, bdp_ping, &mut self.out_buf);
         }
 
-        if !data.is_empty() || end_stream {
-            self.non_productive_frames = 0;
-            self.events.push_back(ClientEvent::ResponseData {
-                stream_id,
-                data,
-                end_stream,
-            });
-        }
+        self.non_productive_frames = 0;
+        self.events.push_back(ClientEvent::ResponseData {
+            stream_id,
+            data,
+            end_stream,
+        });
         if end_stream {
             self.events
                 .push_back(ClientEvent::StreamEnded { stream_id });
@@ -1452,7 +1643,7 @@ impl ClientConnection {
         stream_id: u32,
         end_stream: bool,
         end_headers: bool,
-        fragment: Bytes,
+        fragment: &[u8],
         now: Instant,
     ) {
         if self.is_idle_stream(stream_id) {
@@ -1473,10 +1664,10 @@ impl ClientConnection {
         }
 
         if end_headers {
-            self.finish_header_block(stream_id, end_stream, &fragment, now);
+            self.finish_header_block(stream_id, end_stream, fragment, now);
         } else {
             let mut buf = BytesMut::with_capacity(fragment.len().saturating_mul(2));
-            buf.extend_from_slice(&fragment);
+            buf.extend_from_slice(fragment);
             self.pending_headers = Some(PendingHeaders {
                 stream_id,
                 end_stream,
@@ -1490,7 +1681,7 @@ impl ClientConnection {
         &mut self,
         stream_id: u32,
         end_headers: bool,
-        fragment: Bytes,
+        fragment: &[u8],
         now: Instant,
     ) {
         let Some(mut pending) = self.pending_headers.take() else {
@@ -1522,7 +1713,7 @@ impl ClientConnection {
             });
             return;
         }
-        pending.buf.extend_from_slice(&fragment);
+        pending.buf.extend_from_slice(fragment);
         if end_headers {
             self.finish_header_block(pending.stream_id, pending.end_stream, &pending.buf, now);
         } else {
@@ -2129,14 +2320,14 @@ impl ClientConnection {
                 break;
             }
 
-            if let Some(mut chunk) = stream.send_queue.pop_front() {
+            if let Some(mut first) = stream.send_queue.pop_front() {
                 let conn_avail = self.conn_send_window.available();
                 let stream_avail = stream.send_window.available();
                 let limit = conn_avail.min(stream_avail).min(max_frame);
                 if limit == 0 {
                     // Blocked on flow control; restore chunk and leave unscheduled
                     // until WINDOW_UPDATE / SETTINGS raises the window.
-                    stream.send_queue.push_front(chunk);
+                    stream.send_queue.push_front(first);
                     continue;
                 }
                 let fit = if conn_avail.min(stream_avail) < stream.send_buffered.min(max_frame) {
@@ -2144,46 +2335,55 @@ impl ClientConnection {
                 } else {
                     SendFrameFit::Complete
                 };
-                let to_send = if chunk.len() > limit {
-                    let head = chunk.split_to(limit);
-                    stream.send_queue.push_front(chunk);
-                    head
+
+                let sent_len = if first.len() >= limit || stream.send_queue.is_empty() {
+                    let to_send = if first.len() > limit {
+                        let head = first.split_to(limit);
+                        stream.send_queue.push_front(first);
+                        head
+                    } else {
+                        first
+                    };
+                    let len = to_send.len();
+                    let finish_with_data = stream.local_end_queued
+                        && stream.send_queue.is_empty()
+                        && stream.send_trailers.is_none();
+                    frame::encode_data(stream_id, &to_send, finish_with_data, &mut self.out_buf);
+                    if finish_with_data {
+                        stream.local_closed = true;
+                    }
+                    len
                 } else {
-                    chunk
+                    encode_coalesced_data_frame(stream_id, first, stream, limit, &mut self.out_buf)
                 };
-                let sent_len = to_send.len();
+
                 stream.send_buffered = stream.send_buffered.saturating_sub(sent_len);
                 self.conn_send_window.consume(sent_len as u32);
                 stream.send_window.consume(sent_len as u32);
                 self.conn_wu_guard.on_data_sent(sent_len, fit);
                 stream.wu_guard.on_data_sent(sent_len, fit);
-
-                let finish_with_data = stream.local_end_queued
-                    && stream.send_queue.is_empty()
-                    && stream.send_trailers.is_none();
-                frame::encode_data(stream_id, &to_send, finish_with_data, &mut self.out_buf);
-                if finish_with_data {
-                    stream.local_closed = true;
-                }
                 progress = true;
             }
 
             if !stream.local_closed && stream.send_queue.is_empty() {
                 if let Some(trailers) = stream.send_trailers.take() {
-                    let mut block = Vec::with_capacity(128);
+                    self.header_block_scratch.clear();
                     // Trailers were already validated upon admission in `send_trailers`.
                     encode_validated_request_trailers(
                         &mut self.hpack_encoder,
                         &trailers,
-                        &mut block,
+                        &mut self.header_block_scratch,
                     );
                     frame::encode_headers_block(
                         stream_id,
-                        &block,
+                        &self.header_block_scratch,
                         true,
                         max_frame,
                         &mut self.out_buf,
                     );
+                    if self.header_block_scratch.capacity() > SCRATCH_SHRINK_THRESHOLD {
+                        self.header_block_scratch = Vec::with_capacity(256);
+                    }
                     stream.local_closed = true;
                 } else if stream.local_end_queued {
                     frame::encode_data(stream_id, &[], true, &mut self.out_buf);
@@ -2409,6 +2609,63 @@ impl ClientConnection {
             now,
         );
     }
+}
+
+/// Coalesce `first` with adjacent queued chunks on `stream` up to `limit` bytes
+/// into a single `DATA` frame so small streaming uploads avoid redundant 9-byte
+/// frame headers.
+#[inline(never)]
+fn encode_coalesced_data_frame(
+    stream_id: u32,
+    first: Bytes,
+    stream: &mut StreamEntry,
+    limit: usize,
+    out_buf: &mut BytesMut,
+) -> usize {
+    let mut coalesced_len = first.len();
+    let mut full_extra_chunks = 0usize;
+    let mut partial_tail_len = 0usize;
+    for queued in &stream.send_queue {
+        let rem = limit - coalesced_len;
+        if rem == 0 {
+            break;
+        }
+        if queued.len() <= rem {
+            coalesced_len += queued.len();
+            full_extra_chunks += 1;
+        } else {
+            coalesced_len += rem;
+            partial_tail_len = rem;
+            break;
+        }
+    }
+    let queue_will_be_empty = partial_tail_len == 0 && full_extra_chunks == stream.send_queue.len();
+    let finish_with_data =
+        stream.local_end_queued && queue_will_be_empty && stream.send_trailers.is_none();
+    out_buf.reserve(FRAME_HEADER_LEN + coalesced_len);
+    FrameHeader {
+        length: coalesced_len as u32,
+        frame_type: TYPE_DATA,
+        flags: if finish_with_data { FLAG_END_STREAM } else { 0 },
+        stream_id,
+    }
+    .encode(out_buf);
+    out_buf.extend_from_slice(&first);
+    for _ in 0..full_extra_chunks {
+        if let Some(chunk) = stream.send_queue.pop_front() {
+            out_buf.extend_from_slice(&chunk);
+        }
+    }
+    if partial_tail_len > 0
+        && let Some(front) = stream.send_queue.front_mut()
+    {
+        let head = front.split_to(partial_tail_len);
+        out_buf.extend_from_slice(&head);
+    }
+    if finish_with_data {
+        stream.local_closed = true;
+    }
+    coalesced_len
 }
 
 fn validate_preface_header(

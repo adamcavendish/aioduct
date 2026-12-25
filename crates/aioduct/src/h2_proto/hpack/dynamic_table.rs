@@ -1,4 +1,5 @@
-//! RFC 7541 §4 FIFO dynamic header table with strict octet-size accounting.
+//! RFC 7541 §4 FIFO dynamic header table with strict octet-size accounting
+//! and optional O(1) hash indexing for the HPACK encoder.
 
 use std::collections::VecDeque;
 
@@ -9,6 +10,15 @@ pub(super) const ENTRY_OVERHEAD: usize = 32;
 
 /// Default HPACK dynamic table size limit (RFC 9113 §6.5.2: 4,096 octets).
 pub(super) const DEFAULT_MAX_TABLE_SIZE: usize = 4_096;
+
+/// Sentinel sequence number indicating an empty hash slot or chain end.
+const NO_SEQ: u64 = u64::MAX;
+
+/// Initial power-of-two slot capacity for open-addressed encoder hash tables.
+const INITIAL_HASH_SLOTS: usize = 64;
+
+/// FxHash 64-bit mixing constant.
+const FX_K: u64 = 0x517c_c1b7_2722_0a95;
 
 #[derive(Clone, Debug)]
 struct DynamicEntry {
@@ -33,6 +43,296 @@ pub(super) fn entry_size(name_len: usize, value_len: usize) -> usize {
         .saturating_add(ENTRY_OVERHEAD)
 }
 
+#[inline]
+fn fx_mix(state: u64, word: u64) -> u64 {
+    (state.rotate_left(5) ^ word).wrapping_mul(FX_K)
+}
+
+#[inline]
+fn fx_hash_bytes(mut bytes: &[u8]) -> u64 {
+    let mut hash = bytes.len() as u64;
+    while let Some((chunk, rest)) = bytes.split_first_chunk::<8>() {
+        hash = fx_mix(hash, u64::from_le_bytes(*chunk));
+        bytes = rest;
+    }
+    if let Some((chunk, rest)) = bytes.split_first_chunk::<4>() {
+        hash = fx_mix(hash, u64::from(u32::from_le_bytes(*chunk)));
+        bytes = rest;
+    }
+    for &b in bytes {
+        hash = fx_mix(hash, u64::from(b));
+    }
+    hash
+}
+
+#[inline]
+fn fx_hash_pair(name_hash: u64, value: &[u8]) -> u64 {
+    fx_mix(name_hash ^ 0x9e37_79b9_7f4a_7c15, fx_hash_bytes(value))
+}
+
+#[derive(Clone, Copy, Debug)]
+struct HashSlot {
+    hash: u64,
+    head_seq: u64,
+}
+
+impl HashSlot {
+    const EMPTY: Self = Self {
+        hash: 0,
+        head_seq: NO_SEQ,
+    };
+}
+
+/// Compact open-addressed table mapping a 64-bit hash to the newest sequence
+/// number inserted with that hash.
+#[derive(Debug)]
+struct HashTable {
+    slots: Vec<HashSlot>,
+    occupied: usize,
+}
+
+impl HashTable {
+    fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            occupied: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        if self.occupied > 0 {
+            self.slots.fill(HashSlot::EMPTY);
+            self.occupied = 0;
+        }
+    }
+
+    #[inline]
+    fn needs_rebuild(&self, live_entries: usize) -> bool {
+        if self.slots.is_empty() {
+            return true;
+        }
+        // Rebuild when occupied slots (including stale evicted heads) exceed
+        // 66% load factor, or when live entries outgrow half the table.
+        self.occupied.saturating_mul(3) >= self.slots.len().saturating_mul(2)
+            || live_entries.saturating_mul(2) >= self.slots.len()
+    }
+
+    fn reset_for_live_count(&mut self, live_entries: usize) {
+        let min_slots = live_entries
+            .saturating_mul(2)
+            .saturating_add(16)
+            .next_power_of_two()
+            .max(INITIAL_HASH_SLOTS);
+        if self.slots.len() < min_slots {
+            self.slots.resize(min_slots, HashSlot::EMPTY);
+        }
+        self.slots.fill(HashSlot::EMPTY);
+        self.occupied = 0;
+    }
+
+    #[inline]
+    fn lookup_head(&self, hash: u64, oldest_live_seq: u64) -> u64 {
+        let len = self.slots.len();
+        if len == 0 {
+            return NO_SEQ;
+        }
+        let mask = len - 1;
+        let mut pos = (hash as usize) & mask;
+        loop {
+            let slot = self.slots[pos];
+            if slot.head_seq == NO_SEQ {
+                return NO_SEQ;
+            }
+            if slot.hash == hash {
+                return if slot.head_seq >= oldest_live_seq {
+                    slot.head_seq
+                } else {
+                    NO_SEQ
+                };
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    /// Insert `seq` as the newest head for `hash`, returning the prior live
+    /// head sequence number (or `NO_SEQ` if none was live).
+    #[inline]
+    fn insert_head(&mut self, hash: u64, seq: u64, oldest_live_seq: u64) -> u64 {
+        debug_assert!(!self.slots.is_empty());
+        let mask = self.slots.len() - 1;
+        let mut pos = (hash as usize) & mask;
+        let mut first_stale: Option<usize> = None;
+        loop {
+            let slot = self.slots[pos];
+            if slot.head_seq == NO_SEQ {
+                let target = first_stale.unwrap_or(pos);
+                if first_stale.is_none() {
+                    self.occupied += 1;
+                }
+                self.slots[target] = HashSlot {
+                    hash,
+                    head_seq: seq,
+                };
+                return NO_SEQ;
+            }
+            if slot.hash == hash {
+                let prev = if slot.head_seq >= oldest_live_seq {
+                    slot.head_seq
+                } else {
+                    NO_SEQ
+                };
+                self.slots[pos].head_seq = seq;
+                return prev;
+            }
+            if first_stale.is_none() && slot.head_seq < oldest_live_seq {
+                first_stale = Some(pos);
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct EntryLinks {
+    prev_pair: u64,
+    prev_name: u64,
+}
+
+/// Optional O(1) encoder lookup index kept in lockstep with `DynamicTable.entries`.
+///
+/// The HPACK decoder never calls `find` or `find_name`, so decoder tables omit
+/// this index and pay zero hashing or metadata overhead.
+#[derive(Debug)]
+struct EncoderIndex {
+    next_seq: u64,
+    links: VecDeque<EntryLinks>,
+    pairs: HashTable,
+    names: HashTable,
+}
+
+impl EncoderIndex {
+    fn new() -> Self {
+        Self {
+            next_seq: 0,
+            links: VecDeque::new(),
+            pairs: HashTable::new(),
+            names: HashTable::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.links.clear();
+        self.pairs.clear();
+        self.names.clear();
+    }
+
+    fn pop_back(&mut self) {
+        let _ = self.links.pop_back();
+    }
+
+    fn rebuild(&mut self, entries: &VecDeque<DynamicEntry>) {
+        let live = entries.len();
+        let oldest_live_seq = self.next_seq - (live as u64);
+        self.pairs.reset_for_live_count(live);
+        self.names.reset_for_live_count(live);
+        debug_assert_eq!(self.links.len(), live);
+
+        // Rebuild oldest-to-newest so newest entries end up at the head of each chain.
+        for offset in (0..live).rev() {
+            let entry = &entries[offset];
+            let seq = self.next_seq - 1 - (offset as u64);
+            let name_hash = fx_hash_bytes(&entry.name);
+            let pair_hash = fx_hash_pair(name_hash, &entry.value);
+            let prev_pair = self.pairs.insert_head(pair_hash, seq, oldest_live_seq);
+            let prev_name = self.names.insert_head(name_hash, seq, oldest_live_seq);
+            self.links[offset] = EntryLinks {
+                prev_pair,
+                prev_name,
+            };
+        }
+    }
+
+    fn on_insert(&mut self, entries: &VecDeque<DynamicEntry>) {
+        let live = entries.len();
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let oldest_live_seq = self.next_seq - (live as u64);
+
+        if self.pairs.needs_rebuild(live) || self.names.needs_rebuild(live) {
+            self.links.push_front(EntryLinks {
+                prev_pair: NO_SEQ,
+                prev_name: NO_SEQ,
+            });
+            self.rebuild(entries);
+            return;
+        }
+
+        let entry = &entries[0];
+        let name_hash = fx_hash_bytes(&entry.name);
+        let pair_hash = fx_hash_pair(name_hash, &entry.value);
+        let prev_pair = self.pairs.insert_head(pair_hash, seq, oldest_live_seq);
+        let prev_name = self.names.insert_head(name_hash, seq, oldest_live_seq);
+        self.links.push_front(EntryLinks {
+            prev_pair,
+            prev_name,
+        });
+    }
+
+    fn find(
+        &self,
+        entries: &VecDeque<DynamicEntry>,
+        name: &[u8],
+        value: &[u8],
+    ) -> Option<(usize, bool)> {
+        let live = entries.len();
+        if live == 0 {
+            return None;
+        }
+        let oldest_live_seq = self.next_seq - (live as u64);
+        let name_hash = fx_hash_bytes(name);
+        let pair_hash = fx_hash_pair(name_hash, value);
+
+        let mut seq = self.pairs.lookup_head(pair_hash, oldest_live_seq);
+        while seq != NO_SEQ && seq >= oldest_live_seq {
+            let idx = (self.next_seq - 1 - seq) as usize;
+            let entry = &entries[idx];
+            if entry.name.as_ref() == name && entry.value.as_ref() == value {
+                return Some((idx, true));
+            }
+            seq = self.links[idx].prev_pair;
+        }
+
+        let mut seq = self.names.lookup_head(name_hash, oldest_live_seq);
+        while seq != NO_SEQ && seq >= oldest_live_seq {
+            let idx = (self.next_seq - 1 - seq) as usize;
+            if entries[idx].name.as_ref() == name {
+                return Some((idx, false));
+            }
+            seq = self.links[idx].prev_name;
+        }
+
+        None
+    }
+
+    fn find_name(&self, entries: &VecDeque<DynamicEntry>, name: &[u8]) -> Option<usize> {
+        let live = entries.len();
+        if live == 0 {
+            return None;
+        }
+        let oldest_live_seq = self.next_seq - (live as u64);
+        let name_hash = fx_hash_bytes(name);
+        let mut seq = self.names.lookup_head(name_hash, oldest_live_seq);
+        while seq != NO_SEQ && seq >= oldest_live_seq {
+            let idx = (self.next_seq - 1 - seq) as usize;
+            if entries[idx].name.as_ref() == name {
+                return Some(idx);
+            }
+            seq = self.links[idx].prev_name;
+        }
+        None
+    }
+}
+
 /// FIFO dynamic table ordered newest-first (`entries[0]` is dynamic index 0,
 /// i.e., HPACK index 62).
 #[derive(Debug)]
@@ -40,14 +340,27 @@ pub(super) struct DynamicTable {
     entries: VecDeque<DynamicEntry>,
     size: usize,
     max_size: usize,
+    index: Option<Box<EncoderIndex>>,
 }
 
 impl DynamicTable {
+    /// Create an unindexed dynamic table (for HPACK decoding).
     pub(super) fn new(max_size: usize) -> Self {
         Self {
             entries: VecDeque::new(),
             size: 0,
             max_size,
+            index: None,
+        }
+    }
+
+    /// Create a hash-indexed dynamic table (for O(1) HPACK encoding lookups).
+    pub(super) fn new_indexed(max_size: usize) -> Self {
+        Self {
+            entries: VecDeque::new(),
+            size: 0,
+            max_size,
+            index: Some(Box::new(EncoderIndex::new())),
         }
     }
 
@@ -76,6 +389,12 @@ impl DynamicTable {
     /// Search the dynamic table for an exact `(name, value)` match or first name match.
     /// Returns `(0-based dynamic index, exact_value_match)`.
     pub(super) fn find(&self, name: &[u8], value: &[u8]) -> Option<(usize, bool)> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        if let Some(index) = &self.index {
+            return index.find(&self.entries, name, value);
+        }
         let mut name_match = None;
         for (idx, entry) in self.entries.iter().enumerate() {
             if entry.name.as_ref() == name {
@@ -88,6 +407,19 @@ impl DynamicTable {
             }
         }
         name_match.map(|idx| (idx, false))
+    }
+
+    /// Search the dynamic table for the newest entry matching `name`, ignoring value.
+    pub(super) fn find_name(&self, name: &[u8]) -> Option<usize> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        if let Some(index) = &self.index {
+            return index.find_name(&self.entries, name);
+        }
+        self.entries
+            .iter()
+            .position(|entry| entry.name.as_ref() == name)
     }
 
     //= references/rfc/rfc7541.txt#section-4.3
@@ -120,11 +452,17 @@ impl DynamicTable {
         if added > self.max_size {
             self.entries.clear();
             self.size = 0;
+            if let Some(index) = &mut self.index {
+                index.clear();
+            }
             return;
         }
         self.evict_to_fit(added);
         self.entries.push_front(DynamicEntry { name, value });
         self.size += added;
+        if let Some(index) = &mut self.index {
+            index.on_insert(&self.entries);
+        }
     }
 
     fn evict_to_fit(&mut self, needed: usize) {
@@ -134,6 +472,14 @@ impl DynamicTable {
                 break;
             };
             self.size -= evicted.size();
+            if let Some(index) = &mut self.index {
+                index.pop_back();
+            }
+        }
+        if self.entries.is_empty()
+            && let Some(index) = &mut self.index
+        {
+            index.clear();
         }
     }
 }

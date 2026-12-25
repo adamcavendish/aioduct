@@ -8,6 +8,7 @@ mod e2e_pooling;
 mod e2e_runtime;
 mod micro_body;
 mod micro_cookie;
+mod micro_h2;
 mod micro_pool;
 
 criterion::criterion_main!(
@@ -20,4 +21,5 @@ criterion::criterion_main!(
     micro_pool::benches,
     micro_cookie::benches,
     micro_body::benches,
+    micro_h2::benches,
 );

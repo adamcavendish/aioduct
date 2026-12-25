@@ -88,14 +88,20 @@ pub(super) enum StaticMatch {
     NameOnly(usize),
 }
 
+#[inline]
+fn match_empty_value(index: usize, value: &[u8]) -> StaticMatch {
+    if value.is_empty() {
+        StaticMatch::Exact(index)
+    } else {
+        StaticMatch::NameOnly(index)
+    }
+}
+
 /// Search the static table for an exact `(name, value)` match or first name match.
+#[inline]
 pub(super) fn find(name: &[u8], value: &[u8]) -> Option<StaticMatch> {
     match name {
-        b":authority" => Some(if value.is_empty() {
-            StaticMatch::Exact(1)
-        } else {
-            StaticMatch::NameOnly(1)
-        }),
+        b":authority" => Some(match_empty_value(1, value)),
         b":method" => Some(match value {
             b"GET" => StaticMatch::Exact(2),
             b"POST" => StaticMatch::Exact(3),
@@ -121,24 +127,67 @@ pub(super) fn find(name: &[u8], value: &[u8]) -> Option<StaticMatch> {
             b"500" => StaticMatch::Exact(14),
             _ => StaticMatch::NameOnly(8),
         }),
+        b"accept-charset" => Some(match_empty_value(15, value)),
         b"accept-encoding" => Some(if value == b"gzip, deflate" {
             StaticMatch::Exact(16)
         } else {
             StaticMatch::NameOnly(16)
         }),
-        _ => {
-            let mut name_match = None;
-            for (idx, &(entry_name, entry_value)) in STATIC_TABLE.iter().enumerate().skip(14) {
-                if entry_name == name {
-                    if entry_value == value {
-                        return Some(StaticMatch::Exact(idx + 1));
-                    }
-                    if name_match.is_none() {
-                        name_match = Some(idx + 1);
-                    }
-                }
-            }
-            name_match.map(StaticMatch::NameOnly)
-        }
+        b"accept-language" => Some(match_empty_value(17, value)),
+        b"accept-ranges" => Some(match_empty_value(18, value)),
+        b"accept" => Some(match_empty_value(19, value)),
+        b"access-control-allow-origin" => Some(match_empty_value(20, value)),
+        b"age" => Some(match_empty_value(21, value)),
+        b"allow" => Some(match_empty_value(22, value)),
+        b"authorization" => Some(match_empty_value(23, value)),
+        b"cache-control" => Some(match_empty_value(24, value)),
+        b"content-disposition" => Some(match_empty_value(25, value)),
+        b"content-encoding" => Some(match_empty_value(26, value)),
+        b"content-language" => Some(match_empty_value(27, value)),
+        b"content-length" => Some(match_empty_value(28, value)),
+        b"content-location" => Some(match_empty_value(29, value)),
+        b"content-range" => Some(match_empty_value(30, value)),
+        b"content-type" => Some(match_empty_value(31, value)),
+        b"cookie" => Some(match_empty_value(32, value)),
+        b"date" => Some(match_empty_value(33, value)),
+        b"etag" => Some(match_empty_value(34, value)),
+        b"expect" => Some(match_empty_value(35, value)),
+        b"expires" => Some(match_empty_value(36, value)),
+        b"from" => Some(match_empty_value(37, value)),
+        b"host" => Some(match_empty_value(38, value)),
+        b"if-match" => Some(match_empty_value(39, value)),
+        b"if-modified-since" => Some(match_empty_value(40, value)),
+        b"if-none-match" => Some(match_empty_value(41, value)),
+        b"if-range" => Some(match_empty_value(42, value)),
+        b"if-unmodified-since" => Some(match_empty_value(43, value)),
+        b"last-modified" => Some(match_empty_value(44, value)),
+        b"link" => Some(match_empty_value(45, value)),
+        b"location" => Some(match_empty_value(46, value)),
+        b"max-forwards" => Some(match_empty_value(47, value)),
+        b"proxy-authenticate" => Some(match_empty_value(48, value)),
+        b"proxy-authorization" => Some(match_empty_value(49, value)),
+        b"range" => Some(match_empty_value(50, value)),
+        b"referer" => Some(match_empty_value(51, value)),
+        b"refresh" => Some(match_empty_value(52, value)),
+        b"retry-after" => Some(match_empty_value(53, value)),
+        b"server" => Some(match_empty_value(54, value)),
+        b"set-cookie" => Some(match_empty_value(55, value)),
+        b"strict-transport-security" => Some(match_empty_value(56, value)),
+        b"transfer-encoding" => Some(match_empty_value(57, value)),
+        b"user-agent" => Some(match_empty_value(58, value)),
+        b"vary" => Some(match_empty_value(59, value)),
+        b"via" => Some(match_empty_value(60, value)),
+        b"www-authenticate" => Some(match_empty_value(61, value)),
+        _ => None,
     }
+}
+
+/// Return the first 1-based static table index matching `name`, ignoring value.
+#[inline]
+pub(super) fn find_name(name: &[u8]) -> Option<usize> {
+    // Passing a constant empty value lets LLVM constant-fold every value check
+    // away while sharing a single static-table dispatch table with `find`.
+    find(name, b"").map(|matched| match matched {
+        StaticMatch::Exact(idx) | StaticMatch::NameOnly(idx) => idx,
+    })
 }
