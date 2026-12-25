@@ -600,7 +600,7 @@ impl<'a, B> DirectConnectMachine<'a, B> {
     reason = "Transient return value consumed immediately; avoid boxing Response on the hot path"
 )]
 pub(super) enum PooledSendDecision<B, M: ExecutionMode = SendMode> {
-    /// Transport returned a response ready for `HttpEngine::finish_response`.
+    /// Transport returned a response ready for `HttpEngine::finish_response_with_receipt`.
     Response(Response<ResponseBody<M>>),
     /// Return `DispatchOutcome::Retry(request)` to the outer dispatch loop.
     Retry(Request<B>),

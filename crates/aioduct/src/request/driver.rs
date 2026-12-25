@@ -337,9 +337,11 @@ async fn sleep_backoff<R: RuntimeCompletion>(
 ) -> Result<(), AioductError> {
     match backoff {
         RetryBackoff::None => Ok(()),
-        RetryBackoff::Sleep(delay) => {
+        RetryBackoff::Sleep { delay, end } => {
             let guard = attempt_observer.and_then(|observer| observer.backoff(delay));
-            DeadlineSleep::<R>::new(R::now().checked_add(delay), delay).await;
+            if !delay.is_zero() {
+                DeadlineSleep::<R>::new(end, delay).await;
+            }
             if let Some(guard) = guard {
                 guard.complete();
             }
@@ -351,7 +353,9 @@ async fn sleep_backoff<R: RuntimeCompletion>(
             end,
         } => {
             let _guard = attempt_observer.and_then(|observer| observer.backoff(delay));
-            DeadlineSleep::<R>::new(end, remaining).await;
+            if !remaining.is_zero() {
+                DeadlineSleep::<R>::new(end, remaining).await;
+            }
             Err(AioductError::Timeout)
         }
     }

@@ -40,6 +40,7 @@ struct Records {
     body_events: Mutex<Vec<BodyFact>>,
     attempts: Mutex<Vec<AttemptFact>>,
     diagnostics: Mutex<Vec<DiagnosticFact>>,
+    backoff_delays: Mutex<Vec<(u64, Duration, aioduct::BackoffState)>>,
     backoff_started: tokio::sync::Notify,
     cleanup_started: tokio::sync::Notify,
     rate_limit_started: tokio::sync::Notify,
@@ -165,7 +166,17 @@ impl RequestObservation for Observation {
                 }
                 _ => None,
             },
-            AttemptEvent::Backoff { attempt, state, .. } => {
+            AttemptEvent::Backoff {
+                attempt,
+                delay,
+                state,
+                ..
+            } => {
+                self.0
+                    .backoff_delays
+                    .lock()
+                    .unwrap()
+                    .push((*attempt, *delay, *state));
                 if *state == aioduct::BackoffState::Started {
                     self.0.backoff_started.notify_one();
                 }
@@ -1775,4 +1786,57 @@ async fn upgrade_candidate_is_not_completed_by_its_empty_body() {
     drop(upgraded);
     assert_eq!(records.finishes.lock().unwrap().len(), 1);
     server.abort();
+}
+
+#[tokio::test]
+async fn retry_after_zero_reports_zero_backoff_delay_in_attempt_observer() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_srv = attempts.clone();
+    let (addr, _) = aioduct_test_server::h1::h1_server_with(move |_| {
+        let n = attempts_srv.fetch_add(1, Ordering::SeqCst);
+        async move {
+            if n == 0 {
+                Ok::<_, Infallible>(
+                    http::Response::builder()
+                        .status(503)
+                        .header(http::header::RETRY_AFTER, "0")
+                        .body(Full::new(Bytes::from_static(b"busy")))
+                        .unwrap(),
+                )
+            } else {
+                Ok(http::Response::builder()
+                    .status(200)
+                    .body(Full::new(Bytes::from_static(b"ok")))
+                    .unwrap())
+            }
+        }
+    })
+    .await;
+
+    let records = Arc::new(Records::default());
+    let client = client(&records, interests());
+    let resp = tokio::time::timeout(
+        Duration::from_secs(2),
+        client
+            .get(&format!("http://{addr}/"))
+            .unwrap()
+            .retry(
+                aioduct::RetryConfig::default()
+                    .max_retries(1)
+                    .initial_backoff(Duration::from_secs(60)),
+            )
+            .send(),
+    )
+    .await
+    .expect("Retry-After: 0 must override 60s initial_backoff")
+    .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.bytes().await.unwrap(), "ok");
+    assert_eq!(
+        *records.backoff_delays.lock().unwrap(),
+        vec![
+            (1, Duration::ZERO, aioduct::BackoffState::Started),
+            (1, Duration::ZERO, aioduct::BackoffState::Completed),
+        ]
+    );
 }

@@ -59,6 +59,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
             attempt_observer,
             budget: stale_replay_budget,
             mut retry_peers,
+            capture_retry_after_receipt,
         } = context;
         let fresh_connection_required = request
             .extensions()
@@ -496,6 +497,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                         attempt_observer,
                         budget: stale_replay_budget,
                         retry_peers: retry_peers.as_deref_mut(),
+                        capture_retry_after_receipt,
                     },
                 )
                 .await?
@@ -755,12 +757,13 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                         resp.set_remote_addr(pooled.remote_addr);
                         resp.set_tls_info(pooled.tls_info.clone());
                         return Ok(DispatchOutcome::Response(
-                            self.finish_response(
+                            self.finish_response_with_receipt(
                                 pool_key,
                                 pooled,
                                 resp,
                                 &req_method,
                                 req_body_empty,
+                                super::RetryAfterReceipt::from_bool(capture_retry_after_receipt),
                             )
                             .await,
                         ));
@@ -867,6 +870,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                         attempt_observer,
                         budget: stale_replay_budget,
                         retry_peers: None,
+                        capture_retry_after_receipt,
                     },
                 )
                 .await?
@@ -1021,6 +1025,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                 attempt_observer,
                 budget: stale_replay_budget,
                 retry_peers,
+                capture_retry_after_receipt,
             },
         )
         .await

@@ -30,9 +30,13 @@ const RETRY_AFTER_SAMPLES: &[&str] = &[
     "1",
     "3",
     "60",
+    "18446744073709551615",
+    "99999999999999999999",
     "invalid",
     "",
     "Wed, 21 Oct 2015 07:28:00 GMT",
+    "Tue, 14 Nov 2023 22:13:21 GMT",
+    "Tue, 14 Nov 2023 22:13:25 GMT",
     "Fri, 31 Dec 2099 23:59:59 GMT",
 ];
 
@@ -105,6 +109,9 @@ fuzz_target!(|data: &[u8]| {
     let mut steps = Vec::with_capacity(step_count);
     for idx in 0..step_count {
         let advance_ms = u.int_in_range(0..=2_000).unwrap_or(0);
+        let pre_decision_advance_ms = u.int_in_range(0..=1_000).unwrap_or(0);
+        let cleanup_advance_ms = u.int_in_range(0..=2_000).unwrap_or(0);
+        let stamp_received_at = u.arbitrary().unwrap_or(true);
         // Bias toward recording a finalized snapshot on the first step so retry
         // transitions are explored thoroughly alongside missing-snapshot cases.
         let record_snapshot = if idx == 0 {
@@ -147,6 +154,9 @@ fuzz_target!(|data: &[u8]| {
 
         steps.push(FuzzRetryStep {
             advance_ms,
+            pre_decision_advance_ms,
+            cleanup_advance_ms,
+            stamp_received_at,
             record_snapshot,
             outcome,
         });

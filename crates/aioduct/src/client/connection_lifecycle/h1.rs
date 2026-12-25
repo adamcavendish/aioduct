@@ -328,7 +328,7 @@ impl<B: 'static> HttpEngineCore<B> {
     }
 }
 
-/// Mode-specific synchronous hooks for [`HttpEngine::finish_response`].
+/// Mode-specific synchronous hooks for [`HttpEngine::finish_response_with_receipt`].
 pub(in crate::client) trait FinishResponseMode<R: RuntimeCompletion>:
     ExecutionMode
 {
@@ -419,13 +419,37 @@ impl<R: RuntimeLocal> FinishResponseMode<R> for LocalMode {
 }
 
 impl<R: RuntimeCompletion, C, O, M: ExecutionMode> HttpEngine<R, C, O, M> {
+    #[cfg(any(test, feature = "__fuzz"))]
     pub(in crate::client) async fn finish_response(
+        &self,
+        key: PoolKey,
+        conn: PooledConnection<M::BoxBody>,
+        resp: Response<ResponseBody<M>>,
+        method: &http::Method,
+        request_body_empty: bool,
+    ) -> Response<ResponseBody<M>>
+    where
+        M: FinishResponseMode<R>,
+    {
+        self.finish_response_with_receipt(
+            key,
+            conn,
+            resp,
+            method,
+            request_body_empty,
+            crate::client::RetryAfterReceipt::Skip,
+        )
+        .await
+    }
+
+    pub(in crate::client) async fn finish_response_with_receipt(
         &self,
         key: PoolKey,
         mut conn: PooledConnection<M::BoxBody>,
         resp: Response<ResponseBody<M>>,
         method: &http::Method,
         request_body_empty: bool,
+        retry_after_receipt: crate::client::RetryAfterReceipt,
     ) -> Response<ResponseBody<M>>
     where
         M: FinishResponseMode<R>,
@@ -441,6 +465,13 @@ impl<R: RuntimeCompletion, C, O, M: ExecutionMode> HttpEngine<R, C, O, M> {
         if resp.body_mut().is_end_stream() {
             if request_body_empty {
                 if let Some(pending) = exchange.complete() {
+                    if retry_after_receipt == crate::client::RetryAfterReceipt::Capture
+                        && (resp.headers().contains_key(http::header::RETRY_AFTER)
+                            || resp.status() == http::StatusCode::NOT_MODIFIED)
+                    {
+                        resp.extensions_mut()
+                            .insert(crate::client::RetryAfterReceivedAt(R::now()));
+                    }
                     pending.await;
                 }
             } else {

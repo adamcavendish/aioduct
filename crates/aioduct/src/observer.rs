@@ -628,7 +628,7 @@ pub enum RetryReason<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum BackoffState {
-    /// The configured wait has begun.
+    /// The inter-attempt wait has begun.
     Started,
     /// The wait completed; this does not mean another attempt has begun.
     Completed,
@@ -697,10 +697,25 @@ pub enum AttemptEvent<'a> {
         reason: RetryReason<'a>,
         at: Instant,
     },
+    /// Inter-attempt backoff lifecycle transition.
     Backoff {
+        /// One-based attempt index that triggered the backoff wait.
         attempt: u64,
+        /// Remaining wait duration after response cleanup: for server
+        /// `Retry-After` responses this is `retry_at - now` (clamped to
+        /// [`Duration::ZERO`](std::time::Duration::ZERO) when already elapsed,
+        /// still emitting [`BackoffState::Started`] followed by
+        /// [`BackoffState::Completed`]); for configured exponential backoff it
+        /// is the full computed delay; when an inherited deadline (such as
+        /// coalesced `421` recovery) has already expired or expires at or
+        /// before the target retry instant, both [`BackoffState::Started`] and
+        /// [`BackoffState::Cancelled`] carry that remaining target wait
+        /// (including [`Duration::ZERO`](std::time::Duration::ZERO) when
+        /// `Retry-After` already elapsed before the deadline expired).
         delay: std::time::Duration,
+        /// Lifecycle state of this backoff wait.
         state: BackoffState,
+        /// Monotonic observation timestamp.
         at: Instant,
     },
     CleanupStarted {

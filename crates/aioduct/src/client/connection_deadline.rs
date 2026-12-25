@@ -53,10 +53,22 @@ impl AttemptTimeouts {
         (self.now)()
     }
 
-    pub(crate) fn request_remaining(self) -> Option<Duration> {
-        let now = (self.now)();
+    pub(crate) fn request_budget(self) -> Option<(Instant, Duration)> {
         self.request
-            .map(|(start, limit)| limit.saturating_sub(now.saturating_duration_since(start)))
+    }
+
+    pub(crate) fn request_remaining(self) -> Option<Duration> {
+        self.request_remaining_at((self.now)())
+    }
+
+    fn request_remaining_at(self, now: Instant) -> Option<Duration> {
+        self.request.map(|(start, limit)| {
+            if now >= start {
+                limit.saturating_sub(now.saturating_duration_since(start))
+            } else {
+                limit.saturating_add(start.saturating_duration_since(now))
+            }
+        })
     }
 
     pub(crate) fn request_deadline(self) -> DispatchDeadline {
