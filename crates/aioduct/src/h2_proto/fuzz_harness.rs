@@ -1288,20 +1288,112 @@ fn encode_fuzz_fields(fields: &[FuzzHeaderField]) -> Vec<u8> {
 
 // ── Track C implementation ──────────────────────────────────────────────────
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ExactRecvScope {
+    Stream,
+    Connection,
+}
+
+struct ExactRecvTracker {
+    scope: ExactRecvScope,
+    window: RecvWindow,
+    initial_gap: i64,
+    in_flight: i64,
+}
+
+impl ExactRecvTracker {
+    fn new_stream(wire_initial: u32, target: u32) -> Self {
+        Self::new(
+            ExactRecvScope::Stream,
+            RecvWindow::new_stream(wire_initial, target),
+        )
+    }
+
+    fn new_connection(wire_initial: u32, target: u32) -> Self {
+        Self::new(
+            ExactRecvScope::Connection,
+            RecvWindow::new_connection(wire_initial, target),
+        )
+    }
+
+    fn new(scope: ExactRecvScope, window: RecvWindow) -> Self {
+        let initial_gap = i64::from(window.target()) + i64::from(window.shrink_credit())
+            - i64::from(window.remaining());
+        Self {
+            scope,
+            window,
+            initial_gap,
+            in_flight: 0,
+        }
+    }
+
+    fn record(&mut self, len: u32) {
+        if self.window.record_received(len).is_ok() {
+            self.in_flight += i64::from(len);
+            if self.scope == ExactRecvScope::Connection {
+                let _ = self.window.flush_if_low();
+            }
+        }
+    }
+
+    fn release(&mut self, bytes: u32) {
+        let bounded = u32::try_from(i64::from(bytes).min(self.in_flight)).unwrap_or(0);
+        if bounded > 0 {
+            self.in_flight -= i64::from(bounded);
+            if let Some(inc) = self.window.release(bounded) {
+                assert!(inc > 0 && inc <= Http2Config::MAX_FLOW_CONTROL_WINDOW);
+            }
+        }
+    }
+
+    fn set_target(&mut self, new_target: u32) {
+        let _ = self.window.set_target(new_target);
+        if self.scope == ExactRecvScope::Connection {
+            let _ = self.window.flush_if_low();
+        }
+    }
+
+    fn grow_from_local_settings(&mut self, delta: u32) {
+        if self.scope == ExactRecvScope::Stream {
+            self.window.grow_from_local_settings(delta);
+        }
+    }
+
+    fn assert_invariants(&self) {
+        let label = match self.scope {
+            ExactRecvScope::Stream => "stream",
+            ExactRecvScope::Connection => "connection",
+        };
+        assert_eq!(
+            i64::from(self.window.remaining())
+                + self.in_flight
+                + i64::from(self.window.unreleased())
+                + self.initial_gap,
+            i64::from(self.window.target()) + i64::from(self.window.shrink_credit()),
+            "{label} RecvWindow conservation law violated"
+        );
+        if self.scope == ExactRecvScope::Connection
+            && self.window.remaining() < Http2Config::MAX_FLOW_CONTROL_WINDOW
+        {
+            assert!(
+                self.window.unreleased() == 0 || self.window.unreleased() < self.window.remaining(),
+                "connection RecvWindow stalled with unreleased >= remaining"
+            );
+        }
+    }
+}
+
 /// Fuzz `SendWindow`, `RecvWindow`, and `BdpEstimator` invariants directly.
 pub fn check_flow_control_invariants(initial_window: u32, ops: &[FuzzFlowControlOp]) {
     let init = initial_window.min(Http2Config::MAX_FLOW_CONTROL_WINDOW);
     let mut send = SendWindow::new(init);
-    let mut recv = RecvWindow::new(DEFAULT_INITIAL_WINDOW_SIZE, init.max(1));
-    // Parallel RecvWindow tracking exact in-flight bytes so every valid
-    // receive/release/set_target/grow_from_local_settings sequence verifies
-    // algebraic window conservation:
-    //   remaining + in_flight + unreleased + initial_gap == target + shrink_credit.
-    let mut exact_recv = RecvWindow::new(DEFAULT_INITIAL_WINDOW_SIZE, init.max(1));
-    let exact_initial_gap: i64 = i64::from(exact_recv.target())
-        + i64::from(exact_recv.shrink_credit())
-        - i64::from(exact_recv.remaining());
-    let mut exact_in_flight: i64 = 0;
+    let mut recv = RecvWindow::new_stream(DEFAULT_INITIAL_WINDOW_SIZE, init.max(1));
+    // Parallel stream and connection RecvWindows tracking exact in-flight bytes
+    // so every valid sequence verifies algebraic window conservation:
+    //   remaining + in_flight + unreleased + initial_gap == target + shrink_credit
+    // and the shared connection window never stalls with `unreleased >= remaining`.
+    let mut exact_stream = ExactRecvTracker::new_stream(DEFAULT_INITIAL_WINDOW_SIZE, init.max(1));
+    let mut exact_conn = ExactRecvTracker::new_connection(DEFAULT_INITIAL_WINDOW_SIZE, init.max(1));
     let mut now = Instant::now();
     let mut bdp = BdpEstimator::new(true, init, now);
     let mut last_bdp_ping: Option<[u8; 8]> = None;
@@ -1350,20 +1442,16 @@ pub fn check_flow_control_invariants(initial_window: u32, ops: &[FuzzFlowControl
                     }
                     Err(_) => {}
                 }
-                if exact_recv.record_received(*len).is_ok() {
-                    exact_in_flight += i64::from(*len);
-                }
+                exact_stream.record(*len);
+                exact_conn.record(*len);
             }
             FuzzFlowControlOp::RecvRelease(bytes) => {
                 if let Some(inc) = recv.release(*bytes) {
                     assert!(inc > 0 && inc <= Http2Config::MAX_FLOW_CONTROL_WINDOW);
                 }
                 assert!(recv.remaining() <= Http2Config::MAX_FLOW_CONTROL_WINDOW);
-                let bounded = u32::try_from(i64::from(*bytes).min(exact_in_flight)).unwrap_or(0);
-                if bounded > 0 {
-                    exact_in_flight -= i64::from(bounded);
-                    let _ = exact_recv.release(bounded);
-                }
+                exact_stream.release(*bytes);
+                exact_conn.release(*bytes);
             }
             FuzzFlowControlOp::RecvSetTarget(new_target) => {
                 if let Some(inc) = recv.set_target(*new_target) {
@@ -1371,13 +1459,14 @@ pub fn check_flow_control_invariants(initial_window: u32, ops: &[FuzzFlowControl
                 }
                 assert!(recv.target() <= Http2Config::MAX_FLOW_CONTROL_WINDOW);
                 assert!(recv.remaining() <= Http2Config::MAX_FLOW_CONTROL_WINDOW);
-                let _ = exact_recv.set_target(*new_target);
+                exact_stream.set_target(*new_target);
+                exact_conn.set_target(*new_target);
             }
             FuzzFlowControlOp::RecvGrowLocalSettings(delta) => {
                 recv.grow_from_local_settings(*delta);
                 assert!(recv.remaining() <= Http2Config::MAX_FLOW_CONTROL_WINDOW);
                 assert!(recv.target() <= Http2Config::MAX_FLOW_CONTROL_WINDOW);
-                exact_recv.grow_from_local_settings(*delta);
+                exact_stream.grow_from_local_settings(*delta);
             }
             FuzzFlowControlOp::AdvanceMs(ms) => {
                 now += Duration::from_millis(u64::from((*ms).min(60_000)));
@@ -1413,14 +1502,8 @@ pub fn check_flow_control_invariants(initial_window: u32, ops: &[FuzzFlowControl
         }
         assert!(send.available() <= Http2Config::MAX_FLOW_CONTROL_WINDOW as usize);
         let _ = recv.unreleased();
-        assert_eq!(
-            i64::from(exact_recv.remaining())
-                + exact_in_flight
-                + i64::from(exact_recv.unreleased())
-                + exact_initial_gap,
-            i64::from(exact_recv.target()) + i64::from(exact_recv.shrink_credit()),
-            "RecvWindow conservation law violated"
-        );
+        exact_stream.assert_invariants();
+        exact_conn.assert_invariants();
     }
 }
 
@@ -1568,7 +1651,7 @@ pub fn run_h2_client_sequence(config: FuzzClientConfig, ops: &[FuzzClientOp]) {
             }
             FuzzClientOp::ReleaseRecv { stream_idx, bytes } => {
                 if let Some(sid) = pick_stream_id(&seen_stream_ids, &conn, *stream_idx) {
-                    conn.release_recv_capacity(sid, *bytes);
+                    conn.release_recv_capacity(sid, *bytes, now);
                 }
             }
             FuzzClientOp::AdvanceOutgoing {
@@ -1923,6 +2006,15 @@ fn verify_connection_invariants(
 ) {
     assert!(conn.conn_send_window_raw() <= MAX_WINDOW_SIZE);
     assert!(conn.conn_recv_window_remaining() <= Http2Config::MAX_FLOW_CONTROL_WINDOW);
+    if !conn.is_terminated()
+        && conn.conn_recv_window_remaining() < Http2Config::MAX_FLOW_CONTROL_WINDOW
+    {
+        assert!(
+            conn.conn_recv_window_unreleased() == 0
+                || conn.conn_recv_window_unreleased() < conn.conn_recv_window_remaining(),
+            "connection RecvWindow stalled with unreleased >= remaining"
+        );
+    }
     assert!(conn.pending_continuation_count() <= MAX_CONTINUATION_FRAMES);
     assert!(conn.pending_control_responses() <= MAX_PENDING_CONTROL_RESPONSES);
     assert!(conn.non_productive_frames() <= MAX_NON_PRODUCTIVE_FRAMES);

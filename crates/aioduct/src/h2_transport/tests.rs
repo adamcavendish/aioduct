@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::VecDeque;
+use std::convert::Infallible;
 use std::future::poll_fn;
 use std::io;
 use std::pin::{Pin, pin};
@@ -39,8 +40,10 @@ use crate::runtime::{RuntimeCompletion, RuntimeLocal, RuntimePoll};
 
 use super::driver::H2Clock;
 use super::state::{
-    AdmissionPhase, DriverExit, H2Control, MetricsAttachOutcome, RemoteGoAwayInfo, TunnelFlushState,
+    AdmissionPhase, ControlCommand, DriverExit, H2Control, MetricsAttachOutcome, RecvReleaseSource,
+    RemoteGoAwayInfo, StreamChannel, TunnelFlushState,
 };
+use super::upgrade::H2UpgradeIo;
 use super::{H2SendOutcome, handshake};
 
 // ── Fault-injecting in-memory duplex ─────────────────────────────────────────
@@ -1459,8 +1462,8 @@ fn upgrade_io_body_and_control_state_edge_cases() {
 
     // H2Control edge transitions: release_recv_capacity(0), atomic Invalid connect protocol
     // termination, already-closed admission_closed() and already-decided wait_connect_protocol().
-    let ctrl = Arc::new(H2Control::new(16_384));
-    ctrl.release_recv_capacity(1, 0);
+    let ctrl = Arc::new(H2Control::new(16_384, 16_384));
+    ctrl.release_recv_capacity(1, 0, RecvReleaseSource::Consumed);
     FakeRuntime::enter(|rt| {
         ctrl.terminate_admission(
             Some(AioductError::HttpProtocol(
@@ -1492,7 +1495,7 @@ fn upgrade_io_body_and_control_state_edge_cases() {
 
     // StreamChannel & H2UpgradeIo: partial reads into small ReadBuf, empty write,
     // double shutdown, write after shutdown, and error propagation across Read/Write/Flush/Shutdown.
-    let ctrl2 = Arc::new(H2Control::new(16_384));
+    let ctrl2 = Arc::new(H2Control::new(16_384, 16_384));
     let ch = Arc::new(StreamChannel::new(1, Arc::clone(&ctrl2), None, false));
     assert!(ch.push_data(Bytes::from_static(b"0123456789"), false));
     let mut upg = H2UpgradeIo::new(Arc::clone(&ch));
@@ -1935,7 +1938,7 @@ fn control_preface_goaway_and_post_finish_metrics_edge_cases() {
         let now = FakeRuntime::now();
 
         // 1. Remote GOAWAY without terminal_error produces Http2GoAway rejection_error.
-        let ctrl_goaway = H2Control::new(16_384);
+        let ctrl_goaway = H2Control::new(16_384, 16_384);
         ctrl_goaway.mark_goaway(
             RemoteGoAwayInfo {
                 last_stream_id: 3,
@@ -1962,7 +1965,7 @@ fn control_preface_goaway_and_post_finish_metrics_edge_cases() {
 
         // 2. PrefaceState::Invalid on still-open control rejects reuse cleanly,
         //    and already-decided control resolves wait_preface_within immediately.
-        let ctrl_inv = H2Control::new(16_384);
+        let ctrl_inv = H2Control::new(16_384, 16_384);
         ctrl_inv.set_preface(PrefaceState::Invalid {
             reason: Reason::ProtocolError,
             observed_at: now,
@@ -1994,7 +1997,7 @@ fn control_preface_goaway_and_post_finish_metrics_edge_cases() {
         let metrics = make_metrics(&obs);
 
         // Open -> attaches metrics.
-        let ctrl_open = H2Control::new(16_384);
+        let ctrl_open = H2Control::new(16_384, 16_384);
         assert!(matches!(
             ctrl_open.attach_metrics_or_take_natural_close(Arc::clone(&metrics)),
             MetricsAttachOutcome::AttachedOpen
@@ -2007,7 +2010,7 @@ fn control_preface_goaway_and_post_finish_metrics_edge_cases() {
         ));
 
         // GoAway(ENHANCE_YOUR_CALM) -> EmitClosed(Some(Http2GoAway)).
-        let ctrl_goaway_err = H2Control::new(16_384);
+        let ctrl_goaway_err = H2Control::new(16_384, 16_384);
         ctrl_goaway_err.mark_goaway(
             RemoteGoAwayInfo {
                 last_stream_id: 0,
@@ -2022,7 +2025,7 @@ fn control_preface_goaway_and_post_finish_metrics_edge_cases() {
         ));
 
         // TransportClosing -> EmitClosed(terminal_error).
-        let ctrl_closing = H2Control::new(16_384);
+        let ctrl_closing = H2Control::new(16_384, 16_384);
         ctrl_closing.mark_transport_closing(
             Some(AioductError::HttpProtocol(HttpProtocolError::Io {
                 kind: io::ErrorKind::BrokenPipe,
@@ -2039,7 +2042,7 @@ fn control_preface_goaway_and_post_finish_metrics_edge_cases() {
         ));
 
         // LocalShutdown -> AlreadyCancelled.
-        let ctrl_local = H2Control::new(16_384);
+        let ctrl_local = H2Control::new(16_384, 16_384);
         ctrl_local.request_graceful_shutdown();
         assert!(matches!(
             ctrl_local.attach_metrics_or_take_natural_close(Arc::clone(&metrics)),
@@ -2047,7 +2050,7 @@ fn control_preface_goaway_and_post_finish_metrics_edge_cases() {
         ));
 
         // DriverFinished(Natural) -> emits once, then AlreadyCancelled.
-        let ctrl_nat = H2Control::new(16_384);
+        let ctrl_nat = H2Control::new(16_384, 16_384);
         assert!(
             ctrl_nat
                 .finish_driver(None, now, DriverExit::Natural)
@@ -2064,7 +2067,7 @@ fn control_preface_goaway_and_post_finish_metrics_edge_cases() {
         ));
 
         // DriverFinished(Cancelled) -> AlreadyCancelled.
-        let ctrl_cancel = H2Control::new(16_384);
+        let ctrl_cancel = H2Control::new(16_384, 16_384);
         assert!(
             ctrl_cancel
                 .finish_driver(None, now, DriverExit::Cancelled)
@@ -2566,9 +2569,10 @@ fn poll_uploads_caps_empty_data_frames_per_pass_and_honors_small_send_buf() {
 
         // 2. Small max_send_buf_size limits out_buf_data_high_water instead of buffering 64 KiB,
         //    and H2Control shares the exact same lower bound (>= 1) without clamping to 16 KiB.
-        assert_eq!(H2Control::new(0).max_send_buf_size(), 1);
-        assert_eq!(H2Control::new(1).max_send_buf_size(), 1);
-        assert_eq!(H2Control::new(4_096).max_send_buf_size(), 4_096);
+        assert_eq!(H2Control::new(0, 0).max_send_buf_size(), 1);
+        assert_eq!(H2Control::new(0, 0).recv_release_batch(), 1);
+        assert_eq!(H2Control::new(1, 1).max_send_buf_size(), 1);
+        assert_eq!(H2Control::new(4_096, 4_096).max_send_buf_size(), 4_096);
         let local = crate::h2_proto::settings::LocalSettings {
             max_send_buf_size: 1024,
             ..Default::default()
@@ -3231,5 +3235,727 @@ fn reads_progress_under_stalled_and_failed_large_outgoing_writes() {
             other => panic!("expected ProvenUnprocessed(GOAWAY), got {other:?}"),
         }
         drop(conn2);
+    });
+}
+
+#[test]
+fn recv_capacity_releases_batch_and_flush_on_pending_eof_low_window_and_drop() {
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut cmds = Vec::new();
+
+    // 1. H2RecvBody (via StreamChannel::poll_next_frame): batches small chunks
+    //    across Poll::Pending without waking the driver, flushes on batch
+    //    threshold, flushes immediately when conn_window_low is set, and
+    //    exposes pending credits lock-free via reap_pending_release().
+    let ctrl = Arc::new(H2Control::new(64 * 1024, 16_384));
+    let ch = Arc::new(StreamChannel::new(1, Arc::clone(&ctrl), None, false));
+    for _ in 0..4 {
+        assert!(ch.push_data(Bytes::from(vec![b'a'; 2_048]), false));
+    }
+    for _ in 0..4 {
+        assert!(matches!(
+            ch.poll_next_frame(&mut cx),
+            Poll::Ready(Some(Ok(_)))
+        ));
+    }
+    assert!(ch.poll_next_frame(&mut cx).is_pending());
+    cmds.clear();
+    ctrl.drain_commands(&mut cmds, cx.waker());
+    assert!(
+        cmds.is_empty(),
+        "8 KiB < 16 KiB batch should not wake driver even on Pending when conn window is healthy"
+    );
+    // Driver can reap un-flushed credits lock-free if conn window drops low.
+    assert_eq!(ch.reap_pending_release(), 8_192);
+    assert_eq!(ch.reap_pending_release(), 0);
+
+    // Reaching batch threshold (4 * 4 KiB = 16 KiB) emits a single coalesced release.
+    for _ in 0..5 {
+        assert!(ch.push_data(Bytes::from(vec![b'b'; 4_096]), false));
+    }
+    for _ in 0..4 {
+        assert!(matches!(
+            ch.poll_next_frame(&mut cx),
+            Poll::Ready(Some(Ok(_)))
+        ));
+    }
+    cmds.clear();
+    ctrl.drain_commands(&mut cmds, cx.waker());
+    assert_eq!(cmds.len(), 1);
+    assert!(matches!(
+        cmds[0],
+        ControlCommand::ReleaseRecvCapacity {
+            stream_id: 1,
+            bytes: 16_384,
+            source: RecvReleaseSource::Consumed,
+        }
+    ));
+
+    // When conn_window_low is true, even a small chunk flushes immediately.
+    ctrl.set_conn_window_low(true);
+    assert!(matches!(
+        ch.poll_next_frame(&mut cx),
+        Poll::Ready(Some(Ok(_)))
+    ));
+    cmds.clear();
+    ctrl.drain_commands(&mut cmds, cx.waker());
+    assert_eq!(cmds.len(), 1);
+    assert!(matches!(
+        cmds[0],
+        ControlCommand::ReleaseRecvCapacity {
+            stream_id: 1,
+            bytes: 4_096,
+            source: RecvReleaseSource::Consumed,
+        }
+    ));
+
+    // 2. H2UpgradeIo: 64 small 256-byte reads from a 16 KiB chunk emit only 2
+    //    batched releases (at 8 KiB threshold) instead of 64, and flush on
+    //    conn_window_low or EOF.
+    let ctrl_t = Arc::new(H2Control::new(64 * 1024, 8_192));
+    let ch_t = Arc::new(StreamChannel::new(3, Arc::clone(&ctrl_t), None, false));
+    assert!(ch_t.push_data(Bytes::from(vec![b't'; 16_384]), false));
+    let mut upg = H2UpgradeIo::new(Arc::clone(&ch_t));
+    let mut small = [0u8; 256];
+    for _ in 0..64 {
+        let mut rb = ReadBuf::new(&mut small);
+        assert!(matches!(
+            Pin::new(&mut upg).poll_read(&mut cx, rb.unfilled()),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(rb.filled().len(), 256);
+    }
+    cmds.clear();
+    ctrl_t.drain_commands(&mut cmds, cx.waker());
+    assert_eq!(
+        cmds.len(),
+        2,
+        "64 x 256B tunnel reads should batch into 2 releases at 8 KiB threshold"
+    );
+    for cmd in &cmds {
+        assert!(matches!(
+            cmd,
+            ControlCommand::ReleaseRecvCapacity {
+                stream_id: 3,
+                bytes: 8_192,
+                source: RecvReleaseSource::Consumed,
+            }
+        ));
+    }
+
+    // Partial read stays batched until conn_window_low flips true on Pending.
+    assert!(ch_t.push_data(Bytes::from(vec![b'z'; 512]), false));
+    let mut buf512 = [0u8; 512];
+    let mut rb = ReadBuf::new(&mut buf512);
+    assert!(matches!(
+        Pin::new(&mut upg).poll_read(&mut cx, rb.unfilled()),
+        Poll::Ready(Ok(()))
+    ));
+    let mut rb2 = ReadBuf::new(&mut buf512);
+    assert!(
+        Pin::new(&mut upg)
+            .poll_read(&mut cx, rb2.unfilled())
+            .is_pending()
+    );
+    cmds.clear();
+    ctrl_t.drain_commands(&mut cmds, cx.waker());
+    assert!(cmds.is_empty());
+
+    ctrl_t.set_conn_window_low(true);
+    let mut rb3 = ReadBuf::new(&mut buf512);
+    assert!(
+        Pin::new(&mut upg)
+            .poll_read(&mut cx, rb3.unfilled())
+            .is_pending()
+    );
+    cmds.clear();
+    ctrl_t.drain_commands(&mut cmds, cx.waker());
+    assert_eq!(cmds.len(), 1);
+    assert!(matches!(
+        cmds[0],
+        ControlCommand::ReleaseRecvCapacity {
+            stream_id: 3,
+            bytes: 512,
+            source: RecvReleaseSource::Consumed,
+        }
+    ));
+
+    // 3. End-to-end: two sleeping streams holding < batch pending_release plus
+    //    a paused third stream pinning the rest of conn_recv_window must not
+    //    deadlock because H2Driver reaps pending_release lock-free when low!
+    FakeRuntime::enter(|rt| {
+        let cfg = Http2Config::new()
+            .initial_connection_window_size(65_535)
+            .initial_stream_window_size(65_535);
+        let (io, peer) = mock_duplex();
+        let (conn, driver) = handshake::<FakeRuntime, _, Empty<Bytes>>(io, Some(&cfg));
+        FakeRuntime::spawn_send(driver);
+
+        peer.push_bytes(&settings_wire(&[]));
+        rt.run_until_stalled();
+        let _ = peer.take_client_bytes();
+
+        let mk_get = |path: &str| {
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("https://reap-low.example{path}"))
+                .version(Version::HTTP_2)
+                .body(Empty::new())
+                .unwrap()
+        };
+        let mut f1 = pin!(conn.send_request(mk_get("/1")));
+        let mut f2 = pin!(conn.send_request(mk_get("/2")));
+        let mut f3 = pin!(conn.send_request(mk_get("/3")));
+        assert!(rt.poll_until_stalled(f1.as_mut()).is_pending());
+        assert!(rt.poll_until_stalled(f2.as_mut()).is_pending());
+        assert!(rt.poll_until_stalled(f3.as_mut()).is_pending());
+
+        // Deliver 15 KiB (< 16,383 batch) on stream 1 and stream 3; consumers read and go Pending.
+        let mut w = response_headers_wire(1, StatusCode::OK, &[], false);
+        w.extend_from_slice(&data_wire(1, &vec![b'1'; 15_000], false));
+        w.extend_from_slice(&response_headers_wire(3, StatusCode::OK, &[], false));
+        w.extend_from_slice(&data_wire(3, &vec![b'3'; 15_000], false));
+        w.extend_from_slice(&response_headers_wire(5, StatusCode::OK, &[], false));
+        peer.push_bytes(&w);
+
+        let mut o1 = match rt.poll_until_stalled(f1.as_mut()) {
+            Poll::Ready(Ok(o)) => o,
+            other => panic!("expected s1, got {other:?}"),
+        };
+        let mut o2 = match rt.poll_until_stalled(f2.as_mut()) {
+            Poll::Ready(Ok(o)) => o,
+            other => panic!("expected s3, got {other:?}"),
+        };
+        let o3 = match rt.poll_until_stalled(f3.as_mut()) {
+            Poll::Ready(Ok(o)) => o,
+            other => panic!("expected s5, got {other:?}"),
+        };
+        // Read 15,000 bytes from s1 and s3, then park both at Pending.
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            Pin::new(&mut o1.body).poll_frame(&mut cx),
+            Poll::Ready(Some(Ok(_)))
+        ));
+        assert!(Pin::new(&mut o1.body).poll_frame(&mut cx).is_pending());
+        assert!(matches!(
+            Pin::new(&mut o2.body).poll_frame(&mut cx),
+            Poll::Ready(Some(Ok(_)))
+        ));
+        assert!(Pin::new(&mut o2.body).poll_frame(&mut cx).is_pending());
+        rt.run_until_stalled();
+        let _ = peer.take_client_bytes();
+
+        // Stream 5 now receives the remaining 35,535 bytes and PAUSES (never read!).
+        // H2Driver MUST reap s1+s3's 30,000 pending_release bytes and emit ONE
+        // connection WINDOW_UPDATE(0, 30_000)!
+        let mut pin_s5 = Vec::new();
+        for n in [16_384, 16_384, 2_767] {
+            pin_s5.extend_from_slice(&data_wire(5, &vec![b'5'; n], false));
+        }
+        peer.push_bytes(&pin_s5);
+        rt.run_until_stalled();
+
+        let frames = parse_client_frames(&peer.take_client_bytes());
+        let conn_wus: Vec<u32> = frames
+            .iter()
+            .filter(|(hdr, _)| hdr.frame_type == 0x08 && hdr.stream_id == 0)
+            .map(|(_, body)| u32::from_be_bytes(body[..4].try_into().unwrap()) & 0x7fff_ffff)
+            .collect();
+        assert_eq!(
+            conn_wus,
+            vec![30_000],
+            "H2Driver must lock-free reap s1+s3 pending credits into one WINDOW_UPDATE(0, 30_000)"
+        );
+        drop(o1);
+        drop(o2);
+        drop(o3);
+        drop(conn);
+        rt.run_until_stalled();
+
+        // 4. Retiring a stream (e.g. remote END_STREAM arriving while consumer
+        //    still holds < batch pending_release without polling EOF yet) MUST
+        //    reap pending_release on retirement so credit is never stranded.
+        let (io2, peer2) = mock_duplex();
+        let (conn2, driver2) = handshake::<FakeRuntime, _, Empty<Bytes>>(io2, Some(&cfg));
+        FakeRuntime::spawn_send(driver2);
+        peer2.push_bytes(&settings_wire(&[]));
+        rt.run_until_stalled();
+        let _ = peer2.take_client_bytes();
+
+        let mut rf1 = pin!(conn2.send_request(mk_get("/retire-1")));
+        let mut rf2 = pin!(conn2.send_request(mk_get("/retire-2")));
+        assert!(rt.poll_until_stalled(rf1.as_mut()).is_pending());
+        assert!(rt.poll_until_stalled(rf2.as_mut()).is_pending());
+
+        let mut rw = response_headers_wire(1, StatusCode::OK, &[], false);
+        rw.extend_from_slice(&data_wire(1, &vec![b'r'; 15_000], false));
+        rw.extend_from_slice(&response_headers_wire(3, StatusCode::OK, &[], false));
+        peer2.push_bytes(&rw);
+        let mut ro1 = match rt.poll_until_stalled(rf1.as_mut()) {
+            Poll::Ready(Ok(o)) => o,
+            other => panic!("expected retire stream 1, got {other:?}"),
+        };
+        let ro2 = match rt.poll_until_stalled(rf2.as_mut()) {
+            Poll::Ready(Ok(o)) => o,
+            other => panic!("expected retire stream 3, got {other:?}"),
+        };
+        // Read 15,000 bytes (< 16,383 batch) while recv_ended == false, then pause!
+        assert!(matches!(
+            Pin::new(&mut ro1.body).poll_frame(&mut cx),
+            Poll::Ready(Some(Ok(_)))
+        ));
+        rt.run_until_stalled();
+        let _ = peer2.take_client_bytes();
+
+        // Server ends stream 1 (retiring it from H2Driver::streams!) and pins
+        // the remaining 50,535 bytes on paused stream 3. Stream 1's 15,000
+        // bytes MUST be reaped on retirement and flushed via WINDOW_UPDATE(0)!
+        let mut finish_and_pin = data_wire(1, &[], true);
+        for n in [16_384, 16_384, 16_384, 1_383] {
+            finish_and_pin.extend_from_slice(&data_wire(3, &vec![b'p'; n], false));
+        }
+        peer2.push_bytes(&finish_and_pin);
+        rt.run_until_stalled();
+
+        let rframes = parse_client_frames(&peer2.take_client_bytes());
+        let r_conn_wus: u32 = rframes
+            .iter()
+            .filter(|(hdr, _)| hdr.frame_type == 0x08 && hdr.stream_id == 0)
+            .map(|(_, body)| u32::from_be_bytes(body[..4].try_into().unwrap()) & 0x7fff_ffff)
+            .sum();
+        assert_eq!(
+            r_conn_wus, 15_000,
+            "retired stream must reap buffered pending_release before leaving H2Driver::streams"
+        );
+        drop(ro1);
+        drop(ro2);
+        drop(conn2);
+        rt.run_until_stalled();
+
+        // 5. Adaptive BDP window growth dynamically raises H2Control::recv_release_batch().
+        let bdp_cfg = Http2Config::new()
+            .adaptive_window(true)
+            .initial_connection_window_size(65_535)
+            .initial_stream_window_size(65_535);
+        let (io3, peer3) = mock_duplex();
+        let (conn3, driver3) = handshake::<FakeRuntime, _, Empty<Bytes>>(io3, Some(&bdp_cfg));
+        assert_eq!(conn3.control().recv_release_batch(), 16_383);
+        FakeRuntime::spawn_send(driver3);
+        peer3.push_bytes(&settings_wire(&[]));
+        rt.run_until_stalled();
+        let _ = peer3.take_client_bytes();
+
+        let mut bf = pin!(conn3.send_request(mk_get("/bdp-batch")));
+        assert!(rt.poll_until_stalled(bf.as_mut()).is_pending());
+        let mut bh = response_headers_wire(1, StatusCode::OK, &[], false);
+        bh.extend_from_slice(&data_wire(1, &[b'a'; 16_384], false));
+        bh.extend_from_slice(&data_wire(1, &[b'b'; 16_384], false));
+        rt.advance(Duration::from_millis(200));
+        peer3.push_bytes(&bh);
+        let mut bo = match rt.poll_until_stalled(bf.as_mut()) {
+            Poll::Ready(Ok(o)) => o,
+            other => panic!("expected BDP response, got {other:?}"),
+        };
+        for _ in 0..2 {
+            assert!(matches!(
+                Pin::new(&mut bo.body).poll_frame(&mut cx),
+                Poll::Ready(Some(Ok(_)))
+            ));
+        }
+        rt.run_until_stalled();
+        let out_bdp = parse_client_frames(&peer3.take_client_bytes());
+        let ping_payload = out_bdp
+            .iter()
+            .find_map(|(hdr, body)| {
+                (hdr.frame_type == 0x06 && hdr.flags == 0 && body.len() == 8 && body[0] == 0xBD)
+                    .then(|| <[u8; 8]>::try_from(body.as_slice()).unwrap())
+            })
+            .expect("expected BDP probe PING");
+
+        rt.advance(Duration::from_millis(10));
+        let mut burst = Vec::new();
+        for _ in 0..3 {
+            burst.extend_from_slice(&data_wire(1, &[b'c'; 16_384], false));
+        }
+        peer3.push_bytes(&burst);
+        rt.run_until_stalled();
+        for _ in 0..3 {
+            assert!(matches!(
+                Pin::new(&mut bo.body).poll_frame(&mut cx),
+                Poll::Ready(Some(Ok(_)))
+            ));
+        }
+        rt.run_until_stalled();
+        let _ = peer3.take_client_bytes();
+
+        rt.advance(Duration::from_millis(15));
+        let mut ack = BytesMut::new();
+        frame::encode_ping(true, ping_payload, &mut ack);
+        peer3.push_bytes(&ack);
+        rt.run_until_stalled();
+        assert!(
+            conn3.control().recv_release_batch() > 16_383,
+            "BDP growth must dynamically raise recv_release_batch (got {})",
+            conn3.control().recv_release_batch()
+        );
+        drop(bo);
+        drop(conn3);
+        rt.run_until_stalled();
+    });
+}
+
+#[test]
+fn dropping_unread_body_or_tunnel_omits_stream_window_update_before_rst() {
+    FakeRuntime::enter(|rt| {
+        let cfg = Http2Config::new()
+            .initial_stream_window_size(16_384)
+            .initial_connection_window_size(65_535);
+        let (io, peer) = mock_duplex();
+        let (conn, driver) = handshake::<FakeRuntime, _, Empty<Bytes>>(io, Some(&cfg));
+        FakeRuntime::spawn_send(driver);
+
+        peer.push_bytes(&settings_wire(&[]));
+        rt.run_until_stalled();
+        let _ = peer.take_client_bytes();
+
+        // 1. Ordinary response body dropped unread after 16 KiB arrives (100% of stream window).
+        let req1 = Request::builder()
+            .method(Method::GET)
+            .uri("https://drop-order.example/body")
+            .version(Version::HTTP_2)
+            .body(Empty::new())
+            .unwrap();
+        let mut fut1 = pin!(conn.send_request(req1));
+        assert!(rt.poll_until_stalled(fut1.as_mut()).is_pending());
+
+        let mut resp1 = response_headers_wire(1, StatusCode::OK, &[], false);
+        resp1.extend_from_slice(&data_wire(1, &vec![b'd'; 16_384], false));
+        peer.push_bytes(&resp1);
+        let opened1 = match rt.poll_until_stalled(fut1.as_mut()) {
+            Poll::Ready(Ok(o)) => o,
+            other => panic!("expected 200 OK, got {other:?}"),
+        };
+        let _ = peer.take_client_bytes();
+
+        drop(opened1);
+        rt.run_until_stalled();
+        let frames1 = parse_client_frames(&peer.take_client_bytes());
+        assert!(
+            frames1
+                .iter()
+                .any(|(hdr, _)| hdr.frame_type == 0x03 && hdr.stream_id == 1),
+            "expected RST_STREAM(1, CANCEL): {frames1:?}"
+        );
+        assert!(
+            !frames1
+                .iter()
+                .any(|(hdr, _)| hdr.frame_type == 0x08 && hdr.stream_id == 1),
+            "dropped body must not emit stream WINDOW_UPDATE ahead of RST_STREAM: {frames1:?}"
+        );
+
+        // 2. CONNECT tunnel dropped with unread bytes after 16 KiB arrives.
+        let req2 = Request::builder()
+            .method(Method::CONNECT)
+            .uri("tunnel.example:443")
+            .version(Version::HTTP_2)
+            .body(Empty::new())
+            .unwrap();
+        let mut fut2 = pin!(conn.send_request(req2));
+        assert!(rt.poll_until_stalled(fut2.as_mut()).is_pending());
+
+        let mut resp2 = response_headers_wire(3, StatusCode::OK, &[], false);
+        resp2.extend_from_slice(&data_wire(3, &vec![b't'; 16_384], false));
+        peer.push_bytes(&resp2);
+        let opened2 = match rt.poll_until_stalled(fut2.as_mut()) {
+            Poll::Ready(Ok(o)) => o,
+            other => panic!("expected 200 CONNECT, got {other:?}"),
+        };
+        let _ = peer.take_client_bytes();
+
+        drop(opened2);
+        rt.run_until_stalled();
+        let frames2 = parse_client_frames(&peer.take_client_bytes());
+        assert!(
+            frames2
+                .iter()
+                .any(|(hdr, _)| hdr.frame_type == 0x03 && hdr.stream_id == 3),
+            "expected RST_STREAM(3, CANCEL): {frames2:?}"
+        );
+        assert!(
+            !frames2
+                .iter()
+                .any(|(hdr, _)| hdr.frame_type == 0x08 && hdr.stream_id == 3),
+            "dropped tunnel must not emit stream WINDOW_UPDATE ahead of RST_STREAM: {frames2:?}"
+        );
+        // Combined 32 KiB discarded across streams 1 and 3 must still return
+        // connection-level WINDOW_UPDATE(0) so the connection window stays healthy!
+        assert!(
+            frames2
+                .iter()
+                .any(|(hdr, _)| hdr.frame_type == 0x08 && hdr.stream_id == 0),
+            "discarded bytes must still return connection WINDOW_UPDATE(0): {frames2:?}"
+        );
+
+        drop(conn);
+        rt.run_until_stalled();
+    });
+}
+
+#[test]
+fn concurrent_uploads_and_tunnels_interleave_fairly_under_tight_send_window() {
+    struct ChunkedBody {
+        chunks_left: usize,
+        chunk_size: usize,
+        byte: u8,
+    }
+
+    impl Body for ChunkedBody {
+        type Data = Bytes;
+        type Error = Infallible;
+
+        fn poll_frame(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+            let this = self.get_mut();
+            if this.chunks_left == 0 {
+                return Poll::Ready(None);
+            }
+            this.chunks_left -= 1;
+            Poll::Ready(Some(Ok(Frame::data(Bytes::from(vec![
+                this.byte;
+                this.chunk_size
+            ])))))
+        }
+
+        fn is_end_stream(&self) -> bool {
+            self.chunks_left == 0
+        }
+    }
+
+    FakeRuntime::enter(|rt| {
+        // 1. Two concurrent multi-chunk streaming uploads under default 65,535
+        //    connection send window must interleave fairly without starvation.
+        let (io, peer) = mock_duplex();
+        let (conn, driver) = handshake::<FakeRuntime, _, ChunkedBody>(io, None);
+        FakeRuntime::spawn_send(driver);
+
+        peer.push_bytes(&settings_wire(&[]));
+        rt.run_until_stalled();
+        let _ = peer.take_client_bytes();
+
+        let mk_post = |path: &str, byte: u8| {
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("https://fair-upload.example{path}"))
+                .version(Version::HTTP_2)
+                .body(ChunkedBody {
+                    chunks_left: 16,
+                    chunk_size: 8 * 1024,
+                    byte,
+                })
+                .unwrap()
+        };
+        {
+            let mut fut1 = pin!(conn.send_request(mk_post("/a", b'a')));
+            let mut fut2 = pin!(conn.send_request(mk_post("/b", b'b')));
+            assert!(rt.poll_until_stalled(fut1.as_mut()).is_pending());
+            assert!(rt.poll_until_stalled(fut2.as_mut()).is_pending());
+
+            let frames = parse_client_frames(&peer.take_client_bytes());
+            let s1_bytes: usize = frames
+                .iter()
+                .filter(|(hdr, _)| hdr.frame_type == 0x00 && hdr.stream_id == 1)
+                .map(|(hdr, _)| hdr.length as usize)
+                .sum();
+            let s3_bytes: usize = frames
+                .iter()
+                .filter(|(hdr, _)| hdr.frame_type == 0x00 && hdr.stream_id == 3)
+                .map(|(hdr, _)| hdr.length as usize)
+                .sum();
+            assert!(
+                s1_bytes >= 16_384 && s3_bytes >= 16_384,
+                "both concurrent uploads must share conn_send_window fairly: s1={s1_bytes}, s3={s3_bytes}"
+            );
+        }
+        drop(conn);
+        rt.run_until_stalled();
+
+        // 2. Two concurrent CONNECT tunnels writing in the same pass must also
+        //    interleave DATA frames fairly across the shared connection window.
+        let (io2, peer2) = mock_duplex();
+        let (conn2, driver2) = handshake::<FakeRuntime, _, Empty<Bytes>>(io2, None);
+        FakeRuntime::spawn_send(driver2);
+
+        peer2.push_bytes(&settings_wire(&[]));
+        rt.run_until_stalled();
+        let _ = peer2.take_client_bytes();
+
+        let mk_connect = || {
+            Request::builder()
+                .method(Method::CONNECT)
+                .uri("fair-tunnel.example:443")
+                .version(Version::HTTP_2)
+                .body(Empty::new())
+                .unwrap()
+        };
+        let mut tfut1 = pin!(conn2.send_request(mk_connect()));
+        let mut tfut2 = pin!(conn2.send_request(mk_connect()));
+        assert!(rt.poll_until_stalled(tfut1.as_mut()).is_pending());
+        assert!(rt.poll_until_stalled(tfut2.as_mut()).is_pending());
+
+        let mut resp = response_headers_wire(1, StatusCode::OK, &[], false);
+        resp.extend_from_slice(&response_headers_wire(3, StatusCode::OK, &[], false));
+        peer2.push_bytes(&resp);
+        let mut t1 = match rt.poll_until_stalled(tfut1.as_mut()) {
+            Poll::Ready(Ok(o)) => o.upgrade.expect("tunnel 1"),
+            other => panic!("expected tunnel 1, got {other:?}"),
+        };
+        let mut t3 = match rt.poll_until_stalled(tfut2.as_mut()) {
+            Poll::Ready(Ok(o)) => o.upgrade.expect("tunnel 3"),
+            other => panic!("expected tunnel 3, got {other:?}"),
+        };
+        let _ = peer2.take_client_bytes();
+
+        // Enqueue 48 KiB on each tunnel before the driver polls so both arrive in one batch.
+        let mut cx = Context::from_waker(Waker::noop());
+        let payload_a = vec![b'a'; 48 * 1024];
+        let payload_b = vec![b'b'; 48 * 1024];
+        assert!(matches!(
+            Pin::new(&mut t1).poll_write(&mut cx, &payload_a),
+            Poll::Ready(Ok(49_152))
+        ));
+        assert!(matches!(
+            Pin::new(&mut t3).poll_write(&mut cx, &payload_b),
+            Poll::Ready(Ok(49_152))
+        ));
+        rt.run_until_stalled();
+
+        let tframes = parse_client_frames(&peer2.take_client_bytes());
+        let t1_bytes: usize = tframes
+            .iter()
+            .filter(|(hdr, _)| hdr.frame_type == 0x00 && hdr.stream_id == 1)
+            .map(|(hdr, _)| hdr.length as usize)
+            .sum();
+        let t3_bytes: usize = tframes
+            .iter()
+            .filter(|(hdr, _)| hdr.frame_type == 0x00 && hdr.stream_id == 3)
+            .map(|(hdr, _)| hdr.length as usize)
+            .sum();
+        assert!(
+            t1_bytes >= 16_384 && t3_bytes >= 16_384,
+            "both concurrent tunnels must share conn_send_window fairly: t1={t1_bytes}, t3={t3_bytes}"
+        );
+        drop(t1);
+        drop(t3);
+        drop(conn2);
+        rt.run_until_stalled();
+    });
+}
+
+#[test]
+fn bounded_write_pass_allows_reads_during_large_ready_upload() {
+    struct CappedWriteIo {
+        inner: MockClientIo,
+        cap_per_write: usize,
+        writes_count: Arc<AtomicUsize>,
+        writes_before_first_read: Arc<AtomicUsize>,
+        saw_read: Arc<AtomicBool>,
+    }
+
+    impl Read for CappedWriteIo {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: ReadBufCursor<'_>,
+        ) -> Poll<io::Result<()>> {
+            if !self.saw_read.swap(true, Ordering::SeqCst) {
+                self.writes_before_first_read
+                    .store(self.writes_count.load(Ordering::SeqCst), Ordering::SeqCst);
+            }
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl Write for CappedWriteIo {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let cap = buf.len().min(self.cap_per_write);
+            let res = Pin::new(&mut self.inner).poll_write(cx, &buf[..cap]);
+            if matches!(res, Poll::Ready(Ok(n)) if n > 0) {
+                self.writes_count.fetch_add(1, Ordering::SeqCst);
+            }
+            res
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    FakeRuntime::enter(|rt| {
+        let (raw_io, peer) = mock_duplex();
+        let writes_count = Arc::new(AtomicUsize::new(0));
+        let writes_before_first_read = Arc::new(AtomicUsize::new(0));
+        let saw_read = Arc::new(AtomicBool::new(false));
+        let io = CappedWriteIo {
+            inner: raw_io,
+            cap_per_write: 1_024,
+            writes_count: Arc::clone(&writes_count),
+            writes_before_first_read: Arc::clone(&writes_before_first_read),
+            saw_read: Arc::clone(&saw_read),
+        };
+        let (conn, mut driver) = handshake::<FakeRuntime, _, Full<Bytes>>(io, None);
+
+        // Complete preface + grant large peer windows (512 KiB).
+        let mut peer_init = settings_wire(&[(SETTINGS_INITIAL_WINDOW_SIZE, 512 * 1024)]);
+        let mut wu = BytesMut::new();
+        frame::encode_window_update(0, 512 * 1024, &mut wu);
+        peer_init.extend_from_slice(&wu);
+        peer.push_bytes(&peer_init);
+
+        let mut cx = Context::from_waker(Waker::noop());
+        let _ = Pin::new(&mut driver).poll(&mut cx);
+        let _ = peer.take_client_bytes();
+
+        // Reset counters, submit a 256 KiB upload while peer immediately sends
+        // a 200 OK + RST_STREAM(NO_ERROR) on the read side.
+        writes_count.store(0, Ordering::SeqCst);
+        writes_before_first_read.store(0, Ordering::SeqCst);
+        saw_read.store(false, Ordering::SeqCst);
+
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("https://bounded-write.example/upload")
+            .version(Version::HTTP_2)
+            .body(Full::new(Bytes::from(vec![b'u'; 256 * 1024])))
+            .unwrap();
+        let mut send_fut = pin!(conn.send_request(req));
+        let mut early = response_headers_wire(1, StatusCode::OK, &[], true);
+        early.extend_from_slice(&rst_wire(1, Reason::NoError));
+        peer.push_bytes(&early);
+
+        // One driver poll must yield writes after <= 8 write calls (8 KiB) to
+        // read the incoming response instead of draining all 256 KiB first!
+        let _ = Pin::new(&mut driver).poll(&mut cx);
+        assert!(saw_read.load(Ordering::SeqCst));
+        let writes_before = writes_before_first_read.load(Ordering::SeqCst);
+        assert!(
+            writes_before <= 8,
+            "poll_write_outgoing should yield after <= 8 writes before reading, did {writes_before}"
+        );
+        assert!(matches!(
+            rt.poll_until_stalled(send_fut.as_mut()),
+            Poll::Ready(Ok(_))
+        ));
+        drop(driver);
+        drop(conn);
     });
 }

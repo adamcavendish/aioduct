@@ -987,7 +987,7 @@ pub(crate) mod fuzz_harness {
         let handoff_seq = config.handoff_only.then(|| Arc::new(AtomicU64::new(1)));
         let group = TaskGroup::default();
         let h2_control = (!config.is_h3 && config.register_h2_driver)
-            .then(|| Arc::new(crate::h2_transport::H2Control::new(1024 * 1024)));
+            .then(|| Arc::new(crate::h2_transport::H2Control::new(1024 * 1024, 256 * 1024)));
 
         let (budget, initial_permit) = ExchangeBudget::new(
             protocol,

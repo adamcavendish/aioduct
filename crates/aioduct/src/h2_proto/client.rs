@@ -12,7 +12,8 @@ use crate::error::AioductError;
 use crate::http2::Http2Config;
 
 use super::flow_control::{
-    BdpEstimator, BdpPingAck, RecvWindow, SendFrameFit, SendWindow, WindowUpdateGuard,
+    BdpEstimator, BdpPingAck, MAX_ADAPTIVE_CONN_WINDOW, RecvWindow, SendFrameFit, SendWindow,
+    WindowUpdateGuard, WindowUpdateVerdict,
 };
 use super::frame::{
     self, BorrowedFrame, CLIENT_PREFACE, FLAG_ACK, FLAG_END_STREAM, FRAME_HEADER_LEN, FrameHeader,
@@ -47,6 +48,11 @@ pub(super) const MAX_NON_PRODUCTIVE_FRAMES: usize = 64;
 /// Maximum number of `HEADERS` blocks tolerated on a single locally-reset
 /// stream before treating the peer as flooding HPACK work (`ENHANCE_YOUR_CALM`).
 const MAX_HEADERS_PER_RESET_STREAM: u8 = 8;
+
+/// Maximum number of late `WINDOW_UPDATE` frames tolerated on a single
+/// locally-reset stream before treating the peer as flooding
+/// (`ENHANCE_YOUR_CALM`).
+const MAX_WINDOW_UPDATES_PER_RESET_STREAM: u8 = 4;
 
 /// Upper cap on the number of late `DATA` frames tolerated on one locally-reset
 /// stream regardless of configured stream window size (prevents tiny-frame CPU
@@ -333,6 +339,7 @@ struct ResetStreamRecord {
     remaining_data_budget: u64,
     remaining_data_frames: u32,
     tolerated_headers: u8,
+    tolerated_window_updates: u8,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -395,6 +402,7 @@ impl RecentlyResetStreams {
             remaining_data_budget,
             remaining_data_frames,
             tolerated_headers: 0,
+            tolerated_window_updates: 0,
         });
     }
 
@@ -407,6 +415,18 @@ impl RecentlyResetStreams {
         false
     }
 
+    fn find_entry_mut(
+        &mut self,
+        stream_id: u32,
+        now: Instant,
+    ) -> Option<(usize, &mut ResetStreamRecord)> {
+        self.prune(now);
+        self.entries
+            .iter_mut()
+            .enumerate()
+            .find(|(_, r)| r.stream_id == stream_id)
+    }
+
     fn consume_data(
         &mut self,
         stream_id: u32,
@@ -414,13 +434,7 @@ impl RecentlyResetStreams {
         end_stream: bool,
         now: Instant,
     ) -> ResetStreamDisposition {
-        self.prune(now);
-        let Some((pos, rec)) = self
-            .entries
-            .iter_mut()
-            .enumerate()
-            .find(|(_, r)| r.stream_id == stream_id)
-        else {
+        let Some((pos, rec)) = self.find_entry_mut(stream_id, now) else {
             return ResetStreamDisposition::NotFound;
         };
         let Some(next_budget) = rec
@@ -448,13 +462,7 @@ impl RecentlyResetStreams {
         end_stream: bool,
         now: Instant,
     ) -> ResetStreamDisposition {
-        self.prune(now);
-        let Some((pos, rec)) = self
-            .entries
-            .iter_mut()
-            .enumerate()
-            .find(|(_, r)| r.stream_id == stream_id)
-        else {
+        let Some((pos, rec)) = self.find_entry_mut(stream_id, now) else {
             return ResetStreamDisposition::NotFound;
         };
         rec.tolerated_headers = rec.tolerated_headers.saturating_add(1);
@@ -464,6 +472,18 @@ impl RecentlyResetStreams {
         }
         if end_stream {
             self.entries.remove(pos);
+        }
+        ResetStreamDisposition::Tolerated
+    }
+
+    fn consume_window_update(&mut self, stream_id: u32, now: Instant) -> ResetStreamDisposition {
+        let Some((pos, rec)) = self.find_entry_mut(stream_id, now) else {
+            return ResetStreamDisposition::NotFound;
+        };
+        rec.tolerated_window_updates = rec.tolerated_window_updates.saturating_add(1);
+        if rec.tolerated_window_updates > MAX_WINDOW_UPDATES_PER_RESET_STREAM {
+            self.entries.remove(pos);
+            return ResetStreamDisposition::Flooded;
         }
         ResetStreamDisposition::Tolerated
     }
@@ -511,7 +531,7 @@ impl ClientConnection {
         let wire_settings = local.initial_wire_entries();
         frame::encode_settings(&wire_settings, &mut out_buf);
 
-        let mut conn_recv_window = RecvWindow::new(
+        let mut conn_recv_window = RecvWindow::new_connection(
             DEFAULT_INITIAL_WINDOW_SIZE,
             local.initial_connection_window_size,
         );
@@ -585,6 +605,11 @@ impl ClientConnection {
     #[cfg(feature = "__fuzz")]
     pub(crate) fn conn_recv_window_remaining(&self) -> u32 {
         self.conn_recv_window.remaining()
+    }
+
+    #[cfg(feature = "__fuzz")]
+    pub(crate) fn conn_recv_window_unreleased(&self) -> u32 {
+        self.conn_recv_window.unreleased()
     }
 
     #[cfg(feature = "__fuzz")]
@@ -675,6 +700,22 @@ impl ClientConnection {
 
     pub(crate) fn out_buf_data_high_water(&self) -> usize {
         OUT_BUF_DATA_HIGH_WATER.min(self.local.max_send_buf_size)
+    }
+
+    /// True when the shared connection receive window has fallen below a
+    /// quarter of its target size (for example, while paused streams pin
+    /// unread data).
+    pub(crate) fn is_conn_recv_window_low(&self) -> bool {
+        self.conn_recv_window.is_low()
+    }
+
+    /// Current local stream and connection receive window targets (may grow
+    /// dynamically under adaptive BDP estimation).
+    pub(crate) fn local_recv_window_targets(&self) -> (u32, u32) {
+        (
+            self.local.initial_stream_window_size,
+            self.conn_recv_window.target(),
+        )
     }
 
     /// True if `stream_id` has room for another request body chunk without
@@ -847,7 +888,7 @@ impl ClientConnection {
             is_head,
             is_connect,
             send_window: SendWindow::new(self.peer.initial_window_size),
-            recv_window: RecvWindow::new(
+            recv_window: RecvWindow::new_stream(
                 self.local.initial_stream_window_size,
                 self.local.initial_stream_window_size,
             ),
@@ -908,8 +949,10 @@ impl ClientConnection {
         self.flush_outgoing_data();
     }
 
-    /// Queue outgoing request trailers (implicitly sets `END_STREAM`) on an open stream.
-    pub(crate) fn send_trailers(
+    /// Validate and queue outgoing request trailers (implicitly sets
+    /// `END_STREAM`) on an open stream without immediately flushing into
+    /// `out_buf`. Call [`Self::flush_queued_data`] after queuing a batch.
+    pub(crate) fn queue_trailers(
         &mut self,
         stream_id: u32,
         trailers: HeaderMap,
@@ -936,6 +979,18 @@ impl ClientConnection {
             stream.in_send_schedule = true;
             self.send_schedule.push_back(stream_id);
         }
+        Ok(())
+    }
+
+    /// Queue outgoing request trailers (implicitly sets `END_STREAM`) on an
+    /// open stream and immediately flush ready bytes into `out_buf`.
+    #[cfg(any(test, feature = "__fuzz"))]
+    pub(crate) fn send_trailers(
+        &mut self,
+        stream_id: u32,
+        trailers: HeaderMap,
+    ) -> Result<(), AioductError> {
+        self.queue_trailers(stream_id, trailers)?;
         self.flush_outgoing_data();
         Ok(())
     }
@@ -957,14 +1012,13 @@ impl ClientConnection {
         }
     }
 
-    /// Release consumed response `DATA` bytes for stream-level receive flow
-    /// control (emitting `WINDOW_UPDATE` frames when thresholds are met).
-    pub(crate) fn release_recv_capacity(&mut self, stream_id: u32, bytes: u32) {
+    /// Release stream-level receive capacity for `stream_id` without yet
+    /// updating `conn_recv_window`, allowing callers processing a batch of
+    /// stream releases to emit at most one connection `WINDOW_UPDATE(0)` via
+    /// [`Self::finish_recv_capacity_batch`].
+    pub(crate) fn release_stream_recv_capacity_only(&mut self, stream_id: u32, bytes: u32) {
         if bytes == 0 || self.terminal.is_some() {
             return;
-        }
-        if let Some(inc) = self.conn_recv_window.release(bytes) {
-            frame::encode_window_update(0, inc, &mut self.out_buf);
         }
         if let Some(stream) = self.streams.get_mut(&stream_id)
             && stream.recv_state != StreamRecvState::Closed
@@ -972,6 +1026,53 @@ impl ClientConnection {
         {
             frame::encode_window_update(stream_id, inc, &mut self.out_buf);
         }
+    }
+
+    /// Release accumulated connection-level receive capacity for a batch of
+    /// stream releases, emitting at most one connection `WINDOW_UPDATE(0)` and
+    /// advancing BDP estimation once for the application-consumed portion.
+    pub(crate) fn finish_recv_capacity_batch(
+        &mut self,
+        total_bytes: u32,
+        consumed_bytes: u32,
+        now: Instant,
+    ) {
+        if total_bytes == 0 || self.terminal.is_some() {
+            return;
+        }
+        if let Some(inc) = self.conn_recv_window.release(total_bytes) {
+            frame::encode_window_update(0, inc, &mut self.out_buf);
+        }
+        if consumed_bytes > 0
+            && let Some(bdp_ping) = self.bdp.record_data(consumed_bytes as usize, now)
+        {
+            frame::encode_ping(false, bdp_ping, &mut self.out_buf);
+        }
+    }
+
+    /// Release application-consumed response `DATA` bytes for connection and
+    /// stream receive flow control (emitting `WINDOW_UPDATE` frames when
+    /// thresholds are met) and advance BDP estimation from real consumption
+    /// rather than wire arrival.
+    #[cfg(any(test, feature = "__fuzz", feature = "__bench"))]
+    pub(crate) fn release_recv_capacity(&mut self, stream_id: u32, bytes: u32, now: Instant) {
+        if bytes == 0 || self.terminal.is_some() {
+            return;
+        }
+        self.release_stream_recv_capacity_only(stream_id, bytes);
+        self.finish_recv_capacity_batch(bytes, bytes, now);
+    }
+
+    /// Release discarded `DATA` or padding bytes (such as padding or unread
+    /// chunks from a dropped body) without driving BDP window growth.
+    pub(crate) fn release_discarded_recv_capacity(&mut self, stream_id: u32, bytes: u32) {
+        if bytes == 0 || self.terminal.is_some() {
+            return;
+        }
+        if let Some(inc) = self.conn_recv_window.release(bytes) {
+            frame::encode_window_update(0, inc, &mut self.out_buf);
+        }
+        self.release_stream_recv_capacity_only(stream_id, bytes);
     }
 
     /// Stop accepting new streams and close gracefully once all active streams finish.
@@ -1549,6 +1650,8 @@ impl ClientConnection {
                         {
                             frame::encode_window_update(stream_id, inc, &mut self.out_buf);
                         }
+                    } else if let Some(inc) = self.conn_recv_window.flush_if_low() {
+                        frame::encode_window_update(0, inc, &mut self.out_buf);
                     }
                     StreamDataOutcome::Deliver { fully_closed }
                 }
@@ -1611,16 +1714,12 @@ impl ClientConnection {
                     return;
                 }
                 if padding_bytes > 0 {
-                    self.release_recv_capacity(stream_id, padding_bytes);
+                    self.release_discarded_recv_capacity(stream_id, padding_bytes);
                 }
                 return;
             }
             StreamDataOutcome::Deliver { fully_closed } => fully_closed,
         };
-
-        if let Some(bdp_ping) = self.bdp.record_data(data.len(), now) {
-            frame::encode_ping(false, bdp_ping, &mut self.out_buf);
-        }
 
         self.non_productive_frames = 0;
         self.events.push_back(ClientEvent::ResponseData {
@@ -2089,7 +2188,13 @@ impl ClientConnection {
                 }
                 BdpPingAck::MatchedNoChange => {}
                 BdpPingAck::WindowIncreased(new_window) => {
-                    let conn_target = new_window.max(self.conn_recv_window.target());
+                    // Maintain 2:1 connection-to-stream window headroom so one
+                    // paused stream cannot pin more than half of the shared
+                    // connection window.
+                    let conn_target = new_window
+                        .saturating_mul(2)
+                        .min(MAX_ADAPTIVE_CONN_WINDOW)
+                        .max(self.conn_recv_window.target());
                     if let Some(inc) = self.conn_recv_window.set_target(conn_target) {
                         frame::encode_window_update(0, inc, &mut self.out_buf);
                     }
@@ -2234,6 +2339,20 @@ impl ClientConnection {
         }
     }
 
+    fn apply_window_update_verdict(
+        &mut self,
+        verdict: WindowUpdateVerdict,
+        flood_message: &'static str,
+    ) {
+        match verdict {
+            WindowUpdateVerdict::Replenished => self.non_productive_frames = 0,
+            WindowUpdateVerdict::InitialAllowance => {}
+            WindowUpdateVerdict::NonProductive => {
+                let _ = self.charge_non_productive_frame(flood_message);
+            }
+        }
+    }
+
     fn handle_window_update(&mut self, stream_id: u32, increment: u32, now: Instant) {
         if stream_id == 0 {
             let was_blocked = self.conn_send_window.available() == 0;
@@ -2247,10 +2366,11 @@ impl ClientConnection {
             if was_blocked && self.conn_send_window.available() > 0 {
                 self.schedule_all_blocked_streams();
             }
-            if !self.conn_wu_guard.on_window_update(increment) {
-                let _ = self
-                    .charge_non_productive_frame("peer flooded connection WINDOW_UPDATE frames");
-            }
+            let verdict = self.conn_wu_guard.on_window_update(increment);
+            self.apply_window_update_verdict(
+                verdict,
+                "peer flooded connection WINDOW_UPDATE frames",
+            );
             return;
         }
 
@@ -2263,7 +2383,19 @@ impl ClientConnection {
         }
 
         let Some(stream) = self.streams.get_mut(&stream_id) else {
-            let _ = self.charge_non_productive_frame("peer flooded WINDOW_UPDATE on closed stream");
+            match self.recently_reset.consume_window_update(stream_id, now) {
+                ResetStreamDisposition::Tolerated => {}
+                ResetStreamDisposition::Flooded => {
+                    self.fail_connection(ConnectionFault::LocalProtocol {
+                        reason: Reason::EnhanceYourCalm,
+                        message: "peer flooded WINDOW_UPDATE on locally reset stream",
+                    });
+                }
+                ResetStreamDisposition::NotFound => {
+                    let _ = self
+                        .charge_non_productive_frame("peer flooded WINDOW_UPDATE on closed stream");
+                }
+            }
             return;
         };
         if stream.send_window.increase(increment).is_err() {
@@ -2275,7 +2407,7 @@ impl ClientConnection {
             );
             return;
         }
-        let productive = stream.wu_guard.on_window_update(increment);
+        let verdict = stream.wu_guard.on_window_update(increment);
         if !stream.in_send_schedule
             && !stream.local_closed
             && (!stream.send_queue.is_empty() || stream.local_end_queued)
@@ -2285,9 +2417,7 @@ impl ClientConnection {
             stream.in_send_schedule = true;
             self.send_schedule.push_back(stream_id);
         }
-        if !productive {
-            let _ = self.charge_non_productive_frame("peer flooded stream WINDOW_UPDATE frames");
-        }
+        self.apply_window_update_verdict(verdict, "peer flooded stream WINDOW_UPDATE frames");
     }
 
     fn flush_outgoing_data(&mut self) {
@@ -2296,6 +2426,11 @@ impl ClientConnection {
         }
         let max_frame = self.peer.max_frame_size as usize;
         let out_buf_high_water = self.out_buf_data_high_water();
+        // Cap each outgoing DATA frame at `out_buf_high_water` even when a peer
+        // advertises a multi-megabyte `SETTINGS_MAX_FRAME_SIZE` so one stream
+        // cannot monopolize `out_buf` and HOL-block sibling streams or control
+        // frames (PING ACK, RST_STREAM, WINDOW_UPDATE).
+        let max_data_frame = max_frame.min(out_buf_high_water).max(1);
         let mut remaining_rounds = self.send_schedule.len();
 
         while remaining_rounds > 0 {
@@ -2323,14 +2458,15 @@ impl ClientConnection {
             if let Some(mut first) = stream.send_queue.pop_front() {
                 let conn_avail = self.conn_send_window.available();
                 let stream_avail = stream.send_window.available();
-                let limit = conn_avail.min(stream_avail).min(max_frame);
+                let limit = conn_avail.min(stream_avail).min(max_data_frame);
                 if limit == 0 {
                     // Blocked on flow control; restore chunk and leave unscheduled
                     // until WINDOW_UPDATE / SETTINGS raises the window.
                     stream.send_queue.push_front(first);
                     continue;
                 }
-                let fit = if conn_avail.min(stream_avail) < stream.send_buffered.min(max_frame) {
+                let fit = if conn_avail.min(stream_avail) < stream.send_buffered.min(max_data_frame)
+                {
                     SendFrameFit::WindowTruncated
                 } else {
                     SendFrameFit::Complete
@@ -2360,8 +2496,10 @@ impl ClientConnection {
                 stream.send_buffered = stream.send_buffered.saturating_sub(sent_len);
                 self.conn_send_window.consume(sent_len as u32);
                 stream.send_window.consume(sent_len as u32);
-                self.conn_wu_guard.on_data_sent(sent_len, fit);
-                stream.wu_guard.on_data_sent(sent_len, fit);
+                let peer_init_win = self.peer.initial_window_size;
+                self.conn_wu_guard
+                    .on_data_sent(sent_len, fit, peer_init_win);
+                stream.wu_guard.on_data_sent(sent_len, fit, peer_init_win);
                 progress = true;
             }
 

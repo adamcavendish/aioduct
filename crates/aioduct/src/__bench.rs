@@ -316,7 +316,8 @@ impl BenchH2Proto {
                 let len = data.len();
                 received += len;
                 if len > 0 {
-                    self.conn.release_recv_capacity(stream_id, len as u32);
+                    self.conn
+                        .release_recv_capacity(stream_id, len as u32, self.now);
                 }
             }
         }

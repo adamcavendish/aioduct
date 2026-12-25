@@ -33,8 +33,9 @@ use super::error::{
     map_connection_fault, map_io_error, map_stream_fault, remote_goaway_error,
 };
 use super::state::{
-    ControlCommand, DriverExit, H2Control, H2OpenedResponse, H2SubmitQueue, RemoteGoAwayInfo,
-    StreamChannel, StreamSubmitFailure, SubmittedRequest, TunnelFlushState,
+    ControlCommand, DriverExit, H2Control, H2OpenedResponse, H2SubmitQueue, RecvReleaseSource,
+    RemoteGoAwayInfo, StreamChannel, StreamSubmitFailure, SubmittedRequest, TunnelFlushState,
+    recv_release_batch_for_windows,
 };
 use super::upgrade::H2UpgradeIo;
 
@@ -57,6 +58,14 @@ const DRIVER_READ_BUF_LEN: usize = 32 * 1024;
 /// Maximum consecutive ready socket reads drained per driver pass before
 /// flushing control responses (`WINDOW_UPDATE`, `PING ACK`) and yielding.
 const MAX_READS_PER_PASS: usize = 4;
+
+/// Maximum consecutive ready socket writes per driver pass before yielding to
+/// read incoming frames and process control commands.
+const MAX_WRITES_PER_PASS: usize = 8;
+
+/// Maximum outgoing wire bytes written per driver pass before yielding to read
+/// incoming frames and process control commands (256 KiB).
+const MAX_WRITE_BYTES_PER_PASS: usize = 256 * 1024;
 
 /// Outgoing wire-buffer threshold above which [`H2Driver::poll_read_incoming`]
 /// stops draining additional reads so queued control responses flush promptly.
@@ -193,29 +202,23 @@ struct TunnelWriteState {
     shutdown_flushed: bool,
     last_buffered: usize,
     was_local_closed: bool,
+    watermark_dirty: bool,
     flush_watermark: Option<u64>,
 }
 
 impl TunnelWriteState {
-    fn on_write(&mut self, end_stream: bool, snapshot: TunnelFlushSnapshot) -> TunnelFlushState {
+    fn on_queued(&mut self, end_stream: bool) {
         if end_stream {
             self.shutdown_requested = true;
         }
-        self.advance(snapshot, true /* record watermark for new write */)
+        self.watermark_dirty = true;
     }
 
     fn sync(&mut self, snapshot: TunnelFlushSnapshot) -> TunnelFlushState {
-        self.advance(snapshot, false /* inspect existing watermark */)
-    }
-
-    fn advance(
-        &mut self,
-        snapshot: TunnelFlushSnapshot,
-        force_watermark: bool,
-    ) -> TunnelFlushState {
         if self.shutdown_flushed {
             return TunnelFlushState::ShutdownFlushed;
         }
+        let force_watermark = mem::take(&mut self.watermark_dirty);
         let local_closed = self.shutdown_requested && snapshot.proto_local_closed;
         if force_watermark
             || snapshot.buffered != self.last_buffered
@@ -240,6 +243,44 @@ impl TunnelWriteState {
             return TunnelFlushState::WireFlushed;
         }
         TunnelFlushState::Pending
+    }
+}
+
+/// Accumulates connection-level receive-capacity releases across a batch of
+/// streams so `H2Driver` emits at most one connection `WINDOW_UPDATE(0)` and
+/// feeds BDP once per batch.
+#[derive(Default)]
+struct RecvCapacityBatch {
+    total: u32,
+    consumed: u32,
+}
+
+impl RecvCapacityBatch {
+    fn add(
+        &mut self,
+        proto: &mut ClientConnection,
+        bytes: u32,
+        source: RecvReleaseSource,
+        now: Instant,
+    ) {
+        if bytes == 0 {
+            return;
+        }
+        if self.total.checked_add(bytes).is_none() {
+            self.flush(proto, now);
+        }
+        self.total += bytes;
+        if source == RecvReleaseSource::Consumed {
+            self.consumed = self.consumed.saturating_add(bytes);
+        }
+    }
+
+    fn flush(&mut self, proto: &mut ClientConnection, now: Instant) {
+        if self.total > 0 {
+            proto.finish_recv_capacity_batch(self.total, self.consumed, now);
+            self.total = 0;
+            self.consumed = 0;
+        }
     }
 }
 
@@ -269,6 +310,7 @@ where
     read_buf: Box<[u8; DRIVER_READ_BUF_LEN]>,
     cmd_scratch: Vec<ControlCommand>,
     upload_ids_scratch: Vec<u32>,
+    upload_rr_cursor: u32,
     keep_alive_sleep: Option<(Instant, C::Sleep)>,
     terminal_flush_sleep: Option<C::Sleep>,
     pending_preface_valid: Option<Instant>,
@@ -323,6 +365,7 @@ where
             read_buf: Box::new([0u8; DRIVER_READ_BUF_LEN]),
             cmd_scratch: Vec::with_capacity(16),
             upload_ids_scratch: Vec::with_capacity(8),
+            upload_rr_cursor: 0,
             keep_alive_sleep: None,
             terminal_flush_sleep: None,
             pending_preface_valid: None,
@@ -471,6 +514,66 @@ where
         }
     }
 
+    #[inline]
+    fn sync_recv_window_hints(&self) {
+        self.control
+            .set_conn_window_low(self.proto.is_conn_recv_window_low());
+        let (stream_target, conn_target) = self.proto.local_recv_window_targets();
+        self.control
+            .set_recv_release_batch(recv_release_batch_for_windows(stream_target, conn_target));
+    }
+
+    /// Retire a stream from `self.streams`, marking its [`StreamChannel`] as
+    /// driver-retired (`SeqCst`) and reaping any buffered `pending_release`
+    /// credits so retired streams can never strand connection-window credit.
+    fn retire_stream(&mut self, stream_id: u32) -> Option<ActiveStream<B>> {
+        let stream = self.streams.remove(&stream_id)?;
+        if let Some(ch) = &stream.channel {
+            let reaped = ch.retire_from_driver_and_reap();
+            if reaped > 0 {
+                let now = self.last_proto_at.unwrap_or_else(|| self.clock.now());
+                self.proto.finish_recv_capacity_batch(reaped, reaped, now);
+            }
+        }
+        Some(stream)
+    }
+
+    /// Reap un-flushed application-consumed receive credits directly from
+    /// active stream channels after `H2Driver` published `conn_window_low = true`
+    /// (`SeqCst`) so sleeping consumers can never strand credit.
+    fn reap_low_window_pending_releases(&mut self) {
+        if self.streams.is_empty() {
+            return;
+        }
+        let mut batch = RecvCapacityBatch::default();
+        let now = self.last_proto_at.unwrap_or_else(|| self.clock.now());
+        for (&stream_id, stream) in &self.streams {
+            if let Some(ch) = &stream.channel {
+                let bytes = ch.reap_pending_release();
+                if bytes > 0 {
+                    self.proto
+                        .release_stream_recv_capacity_only(stream_id, bytes);
+                    batch.add(&mut self.proto, bytes, RecvReleaseSource::Consumed, now);
+                }
+            }
+        }
+        batch.flush(&mut self.proto, now);
+    }
+
+    fn flush_command_batches(
+        &mut self,
+        recv_batch: &mut RecvCapacityBatch,
+        pending_tunnel_flush: &mut bool,
+        now: Instant,
+    ) {
+        recv_batch.flush(&mut self.proto, now);
+        if *pending_tunnel_flush {
+            self.proto.flush_queued_data();
+            self.sync_all_tunnels();
+            *pending_tunnel_flush = false;
+        }
+    }
+
     fn process_commands(&mut self, cx: &mut Context<'_>) -> bool {
         self.cmd_scratch.clear();
         self.control
@@ -481,10 +584,31 @@ where
         let now = self.clock.now();
         let mut commands = mem::take(&mut self.cmd_scratch);
         let mut iter = commands.drain(..).peekable();
+        let mut pending_tunnel_flush = false;
+        let mut recv_batch = RecvCapacityBatch::default();
         while let Some(cmd) = iter.next() {
             match cmd {
-                ControlCommand::ReleaseRecvCapacity { stream_id, bytes } => {
-                    self.proto.release_recv_capacity(stream_id, bytes);
+                ControlCommand::ReleaseRecvCapacity {
+                    stream_id,
+                    mut bytes,
+                    source,
+                } => {
+                    while let Some(ControlCommand::ReleaseRecvCapacity {
+                        stream_id: next_id,
+                        bytes: next_bytes,
+                        source: next_source,
+                    }) = iter.peek()
+                    {
+                        if *next_id == stream_id && *next_source == source {
+                            bytes = bytes.saturating_add(*next_bytes);
+                            let _ = iter.next();
+                        } else {
+                            break;
+                        }
+                    }
+                    self.proto
+                        .release_stream_recv_capacity_only(stream_id, bytes);
+                    recv_batch.add(&mut self.proto, bytes, source, now);
                 }
                 ControlCommand::TunnelWrite {
                     stream_id,
@@ -493,51 +617,29 @@ where
                     end_stream,
                 } => {
                     let len = data.len();
-                    let next_same_tunnel = matches!(
-                        iter.peek(),
-                        Some(ControlCommand::TunnelWrite {
-                            stream_id: next_id,
-                            ..
-                        }) if *next_id == stream_id
-                    );
                     self.proto.queue_data(stream_id, data, end_stream);
-                    if !next_same_tunnel {
-                        self.proto.flush_queued_data();
-                    }
-                    let snapshot = TunnelFlushSnapshot {
-                        buffered: self.proto.stream_send_buffered(stream_id),
-                        proto_local_closed: self.proto.is_local_closed(stream_id),
-                        outgoing_watermark: self.proto.outgoing_watermark(),
-                        bytes_flushed_out: self.bytes_flushed_out,
-                        write_failed: self.write_failed,
-                    };
-                    let mut remove_closed_tunnel = false;
+                    pending_tunnel_flush = true;
+                    let buffered = self.proto.stream_send_buffered(stream_id);
                     if let Some(stream) = self.streams.get_mut(&stream_id)
                         && let Some(tunnel) = stream.tunnel.as_mut()
                     {
-                        let flush_state = tunnel.on_write(end_stream, snapshot);
+                        tunnel.on_queued(end_stream);
                         if let Some(channel) = &stream.channel {
                             channel.on_driver_took_tunnel_write(
                                 seq,
                                 len,
-                                snapshot.buffered,
-                                flush_state,
+                                buffered,
+                                TunnelFlushState::Pending,
                             );
-                            if channel.is_remote_closed()
-                                && flush_state == TunnelFlushState::ShutdownFlushed
-                            {
-                                remove_closed_tunnel = true;
-                            }
                         }
-                    }
-                    if remove_closed_tunnel {
-                        self.streams.remove(&stream_id);
                     }
                 }
                 ControlCommand::ResetStream { stream_id, reason } => {
+                    self.flush_command_batches(&mut recv_batch, &mut pending_tunnel_flush, now);
                     self.proto.reset_stream(stream_id, reason, now);
                 }
                 ControlCommand::GracefulShutdown => {
+                    self.flush_command_batches(&mut recv_batch, &mut pending_tunnel_flush, now);
                     self.proto.begin_graceful_shutdown();
                     let err = connection_closed_error();
                     self.reject_unsent_requests(&err, UnsentDisposition::Ambiguous);
@@ -546,6 +648,8 @@ where
         }
         drop(iter);
         self.cmd_scratch = commands;
+        self.flush_command_batches(&mut recv_batch, &mut pending_tunnel_flush, now);
+        self.sync_recv_window_hints();
         true
     }
 
@@ -685,7 +789,7 @@ where
                 .as_ref()
                 .is_some_and(|ch| ch.is_remote_closed());
         if remove_stream {
-            self.streams.remove(&stream_id);
+            let _ = self.retire_stream(stream_id);
         }
         true
     }
@@ -702,7 +806,22 @@ where
                 .iter()
                 .filter_map(|(&id, stream)| stream.upload.is_some().then_some(id)),
         );
+        if stream_ids.is_empty() {
+            self.upload_ids_scratch = stream_ids;
+            return false;
+        }
+        let multiple_uploads = stream_ids.len() > 1;
+        if multiple_uploads {
+            stream_ids.sort_unstable();
+            let start = stream_ids.partition_point(|&id| id <= self.upload_rr_cursor);
+            if start < stream_ids.len() {
+                stream_ids.rotate_left(start);
+            }
+        }
 
+        let per_stream_byte_cap = self.proto.out_buf_data_high_water();
+        let mut any_queued = false;
+        let mut any_ended = false;
         for &stream_id in &stream_ids {
             // Release retained upload handles once the stream's local side has
             // been fully written and flushed to the underlying socket.
@@ -720,10 +839,10 @@ where
 
             let mut frames_polled = 0usize;
             let mut empty_frames = 0usize;
-            let mut queued_any = false;
-            let mut ended_stream = false;
+            let mut queued_bytes = 0usize;
             while frames_polled < MAX_UPLOAD_FRAMES_PER_PASS
                 && empty_frames < MAX_EMPTY_UPLOAD_FRAMES_PER_PASS
+                && (!multiple_uploads || queued_bytes < per_stream_byte_cap)
                 && self.proto.can_queue_data(stream_id)
             {
                 let poll_result = {
@@ -767,11 +886,12 @@ where
                                 }
                             }
                             if !bytes.is_empty() || end_stream {
+                                queued_bytes = queued_bytes.saturating_add(bytes.len());
                                 self.proto.queue_data(stream_id, bytes, end_stream);
-                                queued_any = true;
+                                any_queued = true;
                             }
                             if end_stream {
-                                ended_stream = true;
+                                any_ended = true;
                                 break;
                             }
                         }
@@ -782,11 +902,11 @@ where
                                 {
                                     upload.body = None;
                                 }
-                                if let Err(err) = self.proto.send_trailers(stream_id, trailers) {
+                                if let Err(err) = self.proto.queue_trailers(stream_id, trailers) {
                                     self.fail_stream_from_upload_error(stream_id, err);
                                 } else {
-                                    queued_any = false;
-                                    self.try_release_finished_upload(stream_id);
+                                    any_queued = true;
+                                    any_ended = true;
                                 }
                                 break;
                             }
@@ -799,24 +919,30 @@ where
                             upload.body = None;
                         }
                         self.proto.queue_data(stream_id, Bytes::new(), true);
-                        queued_any = true;
-                        ended_stream = true;
+                        any_queued = true;
+                        any_ended = true;
                         break;
                     }
                     Some(Err(err)) => {
                         let isolated = isolate_upload_error(err);
                         self.fail_stream_from_upload_error(stream_id, isolated);
-                        queued_any = false;
                         break;
                     }
                 }
             }
-            if queued_any {
-                self.proto.flush_queued_data();
+        }
+        if any_queued {
+            self.proto.flush_queued_data();
+        }
+        if any_ended {
+            for &stream_id in &stream_ids {
+                if self.try_release_finished_upload(stream_id) {
+                    progressed = true;
+                }
             }
-            if ended_stream {
-                self.try_release_finished_upload(stream_id);
-            }
+        }
+        if multiple_uploads && progressed {
+            self.upload_rr_cursor = stream_ids[0];
         }
         self.upload_ids_scratch = stream_ids;
         progressed
@@ -825,7 +951,7 @@ where
     fn fail_stream_from_upload_error(&mut self, stream_id: u32, error: AioductError) {
         let now = self.clock.now();
         self.proto.reset_stream_for_upload_error(stream_id, now);
-        if let Some(mut stream) = self.streams.remove(&stream_id) {
+        if let Some(mut stream) = self.retire_stream(stream_id) {
             stream.upload = None;
             if let Some(responder) = stream.responder.take() {
                 let failure = if self.proto.is_accepting_streams() {
@@ -875,7 +1001,12 @@ where
             return false;
         }
         let mut progressed = false;
-        while !self.proto.outgoing_bytes().is_empty() {
+        let mut writes = 0usize;
+        let mut bytes_written = 0usize;
+        while !self.proto.outgoing_bytes().is_empty()
+            && writes < MAX_WRITES_PER_PASS
+            && bytes_written < MAX_WRITE_BYTES_PER_PASS
+        {
             let poll = Pin::new(&mut self.io).poll_write(cx, self.proto.outgoing_bytes());
             match poll {
                 Poll::Pending => break,
@@ -891,6 +1022,8 @@ where
                     self.proto.advance_outgoing(n);
                     self.needs_flush = true;
                     progressed = true;
+                    writes += 1;
+                    bytes_written = bytes_written.saturating_add(n);
                 }
                 Poll::Ready(Err(io_err)) => {
                     self.on_write_error(&io_err);
@@ -1064,7 +1197,7 @@ where
                     if !delivered {
                         self.proto
                             .reset_stream(stream_id, Reason::Cancel, self.clock.now());
-                        self.streams.remove(&stream_id);
+                        let _ = self.retire_stream(stream_id);
                     }
                 }
                 ClientEvent::ResponseData {
@@ -1079,7 +1212,7 @@ where
                         .and_then(|s| s.channel.as_ref())
                         .is_some_and(|ch| ch.push_data(data, end_stream));
                     if !accepted && len > 0 {
-                        self.proto.release_recv_capacity(stream_id, len);
+                        self.proto.release_discarded_recv_capacity(stream_id, len);
                     }
                 }
                 ClientEvent::ResponseTrailers {
@@ -1098,7 +1231,7 @@ where
                     // RFC 9113 §8.1: peer sent RST_STREAM(NO_ERROR) after a
                     // complete response, so the wire stream is completely
                     // closed even if unread response chunks remain in channel.
-                    if let Some(mut stream) = self.streams.remove(&stream_id) {
+                    if let Some(mut stream) = self.retire_stream(stream_id) {
                         stream.upload = None;
                     }
                 }
@@ -1123,12 +1256,12 @@ where
                                 && self.proto.stream_send_buffered(stream_id) == 0
                         });
                         if remove {
-                            self.streams.remove(&stream_id);
+                            let _ = self.retire_stream(stream_id);
                         }
                     }
                 }
                 ClientEvent::StreamFailed { stream_id, fault } => {
-                    if let Some(mut stream) = self.streams.remove(&stream_id) {
+                    if let Some(mut stream) = self.retire_stream(stream_id) {
                         stream.upload = None;
                         let awaiting_body = stream.responder.is_none();
                         let (err, evidence) =
@@ -1225,7 +1358,7 @@ where
             }
         }
         for stream_id in closed_tunnels {
-            self.streams.remove(&stream_id);
+            let _ = self.retire_stream(stream_id);
         }
         self.has_tunnels = remaining_tunnels;
     }
@@ -1354,7 +1487,22 @@ where
 
             let read_progressed = this.poll_read_incoming(cx);
             progressed |= read_progressed;
-            progressed |= this.drain_proto_events();
+            if read_progressed {
+                if this.proto.is_conn_recv_window_low() {
+                    // Dekker barrier: publish `conn_window_low = true` (SeqCst)
+                    // BEFORE reaping `pending_release` (SeqCst) so a concurrent
+                    // consumer in `StreamChannel::record_consumed` cannot miss
+                    // the low-window transition and leave credit stranded.
+                    this.control.set_conn_window_low(true);
+                    this.reap_low_window_pending_releases();
+                }
+                this.sync_recv_window_hints();
+            }
+            let events_progressed = this.drain_proto_events();
+            progressed |= events_progressed;
+            if events_progressed {
+                this.sync_recv_window_hints();
+            }
 
             // Flush any control frames generated in response to incoming frames
             // (SETTINGS ACK, PING ACK, WINDOW_UPDATE, RST_STREAM, GOAWAY).

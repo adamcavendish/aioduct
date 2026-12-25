@@ -1,5 +1,6 @@
 //! RFC 9113 §6.9 HTTP/2 flow-control windows and BDP adaptive receive window.
 
+use std::mem;
 use std::time::{Duration, Instant};
 
 use crate::http2::Http2Config;
@@ -10,8 +11,12 @@ use super::settings::DEFAULT_INITIAL_WINDOW_SIZE;
 /// Maximum RFC 9113 flow-control window size (`2^31 - 1`).
 pub(crate) const MAX_WINDOW_SIZE: i64 = Http2Config::MAX_FLOW_CONTROL_WINDOW as i64;
 
-/// Maximum BDP adaptive window ceiling (16 MiB).
+/// Maximum BDP adaptive stream window ceiling (16 MiB).
 pub(super) const MAX_ADAPTIVE_WINDOW: u32 = 16 * 1024 * 1024;
+
+/// Maximum BDP adaptive connection window ceiling (32 MiB), preserving 2:1
+/// headroom above [`MAX_ADAPTIVE_WINDOW`].
+pub(super) const MAX_ADAPTIVE_CONN_WINDOW: u32 = 32 * 1024 * 1024;
 
 /// Minimum BDP adaptive window floor (RFC 9113 minimum frame size).
 pub(super) const BDP_MIN_WINDOW: u32 = 16_384;
@@ -19,6 +24,21 @@ pub(super) const BDP_MIN_WINDOW: u32 = 16_384;
 /// Minimum `WINDOW_UPDATE` increment treated as a productive partial
 /// replenishment against unreplenished sent `DATA` octets.
 const MIN_PRODUCTIVE_WINDOW_UPDATE: u32 = 512;
+
+/// Compute the productive `WINDOW_UPDATE` floor for bytes sent while the peer's
+/// `SETTINGS_INITIAL_WINDOW_SIZE` is `peer_initial_window`.
+const fn productive_floor_for_window(peer_initial_window: u32) -> u32 {
+    if peer_initial_window == 0 {
+        return MIN_PRODUCTIVE_WINDOW_UPDATE;
+    }
+    let half = peer_initial_window / 2;
+    let scaled = if half > 0 { half } else { 1 };
+    if scaled < MIN_PRODUCTIVE_WINDOW_UPDATE {
+        scaled
+    } else {
+        MIN_PRODUCTIVE_WINDOW_UPDATE
+    }
+}
 
 /// Minimum elapsed time between BDP window adjustments (100 ms).
 const BDP_MIN_INTERVAL: Duration = Duration::from_millis(100);
@@ -36,6 +56,20 @@ pub(crate) enum SendFrameFit {
     WindowTruncated,
 }
 
+/// Outcome of evaluating an incoming `WINDOW_UPDATE` against
+/// [`WindowUpdateGuard`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum WindowUpdateVerdict {
+    /// Update replenished previously sent unreplenished `DATA` bytes
+    /// (productive forward upload progress).
+    Replenished,
+    /// Update was covered by the initial handshake window-expansion allowance.
+    InitialAllowance,
+    /// Update was tiny or unsolicited and should be charged against the
+    /// non-productive frame flood budget.
+    NonProductive,
+}
+
 /// Per-window replenishment tracker distinguishing conformant peer
 /// `WINDOW_UPDATE` frames (large bursts, sub-frame updates, small interactive
 /// writes, and trailing remainders) from tiny or unsolicited floods.
@@ -44,6 +78,15 @@ pub(crate) struct WindowUpdateGuard {
     initial_credits: u32,
     unreplenished_bytes: u64,
     small_frame_credits: u32,
+    /// Highest send-time productive floor among currently unreplenished sent
+    /// bytes (resets to `0` once `unreplenished_bytes` drains to `0`).
+    ///
+    /// Recording the floor at send time lets arbitrary concurrent uploads to a
+    /// conformant small-window peer (e.g. `SETTINGS_INITIAL_WINDOW_SIZE = 1000`
+    /// replenishing in 500-byte increments on both stream and connection
+    /// windows) succeed without weakening flood protection when an attacker
+    /// lowers `SETTINGS_INITIAL_WINDOW_SIZE` after a large burst.
+    min_productive_floor: u32,
 }
 
 impl WindowUpdateGuard {
@@ -52,10 +95,22 @@ impl WindowUpdateGuard {
             initial_credits,
             unreplenished_bytes: 0,
             small_frame_credits: 0,
+            min_productive_floor: 0,
         }
     }
 
-    pub(crate) fn on_data_sent(&mut self, sent_len: usize, fit: SendFrameFit) {
+    pub(crate) fn on_data_sent(
+        &mut self,
+        sent_len: usize,
+        fit: SendFrameFit,
+        peer_initial_window: u32,
+    ) {
+        let floor = productive_floor_for_window(peer_initial_window);
+        self.min_productive_floor = if self.unreplenished_bytes == 0 {
+            floor
+        } else {
+            self.min_productive_floor.max(floor)
+        };
         self.unreplenished_bytes = self.unreplenished_bytes.saturating_add(sent_len as u64);
         if sent_len < MIN_PRODUCTIVE_WINDOW_UPDATE as usize && fit == SendFrameFit::Complete {
             self.small_frame_credits = self.small_frame_credits.saturating_add(1);
@@ -63,35 +118,33 @@ impl WindowUpdateGuard {
     }
 
     /// Record a non-zero incoming `WINDOW_UPDATE(increment)`.
-    ///
-    /// Returns `true` when the update is justified by unreplenished sent data
-    /// or initial window expansion, and `false` when it should be charged
-    /// against the non-productive frame flood budget.
-    pub(crate) fn on_window_update(&mut self, increment: u32) -> bool {
+    pub(crate) fn on_window_update(&mut self, increment: u32) -> WindowUpdateVerdict {
         let inc = u64::from(increment);
         if self.unreplenished_bytes > 0 {
+            let min_productive = self.min_productive_floor.max(1);
             let completes_unreplenished = inc >= self.unreplenished_bytes;
-            if increment >= MIN_PRODUCTIVE_WINDOW_UPDATE || completes_unreplenished {
+            if increment >= min_productive || completes_unreplenished {
                 self.consume_unreplenished(inc);
-                return true;
+                return WindowUpdateVerdict::Replenished;
             }
             if self.small_frame_credits > 0 {
                 self.small_frame_credits -= 1;
                 self.consume_unreplenished(inc);
-                return true;
+                return WindowUpdateVerdict::Replenished;
             }
         }
         if self.initial_credits > 0 {
             self.initial_credits -= 1;
-            return true;
+            return WindowUpdateVerdict::InitialAllowance;
         }
-        false
+        WindowUpdateVerdict::NonProductive
     }
 
     fn consume_unreplenished(&mut self, inc: u64) {
         self.unreplenished_bytes = self.unreplenished_bytes.saturating_sub(inc);
         if self.unreplenished_bytes == 0 {
             self.small_frame_credits = 0;
+            self.min_productive_floor = 0;
         }
     }
 }
@@ -180,11 +233,23 @@ impl SendWindow {
     }
 }
 
+/// Whether a [`RecvWindow`] tracks the shared connection receive window or an
+/// individual stream's receive window.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RecvWindowScope {
+    /// Connection-wide receive window shared across all streams (stream 0).
+    Connection,
+    /// Per-stream receive window dedicated to a single stream.
+    Stream,
+}
+
 /// Policy controlling when [`RecvWindow`] flushes accumulated `unreleased`
 /// receive capacity into a wire `WINDOW_UPDATE` frame.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum WindowUpdateMode {
-    /// Batch updates until at least half of `target` has been released.
+    /// Batch updates until at least half of `target` (or, for the shared
+    /// connection window, at least half of the unpinned usable window, i.e.
+    /// `unreleased >= remaining`) has been released.
     Threshold,
     /// Flush immediately after target window growth (e.g. adaptive BDP).
     Immediate,
@@ -194,6 +259,7 @@ enum WindowUpdateMode {
 /// batching to avoid excessive tiny control frames.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct RecvWindow {
+    scope: RecvWindowScope,
     /// Bytes the peer is still permitted to send before violating flow control.
     remaining: u32,
     /// Bytes consumed by the local endpoint that have not yet been returned to
@@ -207,10 +273,21 @@ pub(crate) struct RecvWindow {
 }
 
 impl RecvWindow {
-    /// Create a receive window starting at `wire_initial` (what the peer
-    /// currently believes our window is) with desired `target`.
-    pub(crate) const fn new(wire_initial: u32, target: u32) -> Self {
+    /// Create a shared connection receive window starting at `wire_initial`
+    /// with desired `target`.
+    pub(crate) const fn new_connection(wire_initial: u32, target: u32) -> Self {
+        Self::new_with_scope(RecvWindowScope::Connection, wire_initial, target)
+    }
+
+    /// Create a per-stream receive window starting at `wire_initial` with
+    /// desired `target`.
+    pub(crate) const fn new_stream(wire_initial: u32, target: u32) -> Self {
+        Self::new_with_scope(RecvWindowScope::Stream, wire_initial, target)
+    }
+
+    const fn new_with_scope(scope: RecvWindowScope, wire_initial: u32, target: u32) -> Self {
         Self {
+            scope,
             remaining: wire_initial,
             unreleased: 0,
             shrink_credit: wire_initial.saturating_sub(target),
@@ -226,6 +303,22 @@ impl RecvWindow {
     #[inline]
     pub(crate) const fn remaining(&self) -> u32 {
         self.remaining
+    }
+
+    /// True when the remaining peer send credit has fallen below one quarter
+    /// of the target window size.
+    #[inline]
+    pub(crate) const fn is_low(&self) -> bool {
+        let quarter = self.target / 4;
+        let threshold = if quarter > 0 { quarter } else { 1 };
+        self.remaining < threshold
+    }
+
+    /// Flush any already-released credit if incoming data drove `remaining`
+    /// down to or below `unreleased` on the shared connection window.
+    #[inline]
+    pub(crate) fn flush_if_low(&mut self) -> Option<u32> {
+        self.take_window_update(WindowUpdateMode::Threshold)
     }
 
     #[cfg(feature = "__fuzz")]
@@ -350,7 +443,15 @@ impl RecvWindow {
             return None;
         }
         let threshold = (self.target / 2).max(1);
-        if mode == WindowUpdateMode::Immediate || self.unreleased >= threshold {
+        // For the shared connection window, if slow/paused streams pin `H`
+        // unread bytes (`remaining == target - H - unreleased`), flushing when
+        // `unreleased >= remaining` replenishes at 50% of the *unpinned*
+        // window `(target - H)` instead of stalling permanently at `remaining == 0`,
+        // while preserving exact `target / 2` batching whenever `H == 0`.
+        let should_emit = mode == WindowUpdateMode::Immediate
+            || self.unreleased >= threshold
+            || (self.scope == RecvWindowScope::Connection && self.unreleased >= self.remaining);
+        if should_emit {
             let max_add = Http2Config::MAX_FLOW_CONTROL_WINDOW.saturating_sub(self.remaining);
             let inc = self.unreleased.min(max_add);
             if inc > 0 {
@@ -402,8 +503,8 @@ impl BdpEstimator {
         }
     }
 
-    /// Record incoming `DATA` bytes; returns a BDP `PING` payload to send when
-    /// a new RTT sample should be started.
+    /// Record application-consumed `DATA` bytes; returns a BDP `PING` payload
+    /// to send when a new RTT sample should be started.
     pub(crate) fn record_data(&mut self, bytes: usize, now: Instant) -> Option<[u8; 8]> {
         if !self.enabled || self.current_window >= MAX_ADAPTIVE_WINDOW {
             return None;
@@ -414,6 +515,7 @@ impl BdpEstimator {
             });
             if now.saturating_duration_since(sent_at) >= stale_after {
                 self.ping_sent_at = None;
+                self.bytes_since_ping = 0;
             }
         }
         self.bytes_since_ping = self.bytes_since_ping.saturating_add(bytes);
@@ -455,8 +557,14 @@ impl BdpEstimator {
         }
         self.ping_sent_at = None;
         self.last_adjusted = now;
+        let bytes_measured = mem::take(&mut self.bytes_since_ping);
 
         let sample_rtt = now.saturating_duration_since(sent_at);
+        // Ignore zero-duration samples (loopback or coarse clocks) before
+        // updating EWMA so a single 0-ns ACK cannot poison `smoothed_rtt` to 0.
+        if sample_rtt.is_zero() {
+            return BdpPingAck::MatchedNoChange;
+        }
         let rtt = match self.smoothed_rtt {
             Some(prev) => {
                 // 7/8 * prev + 1/8 * sample_rtt in integer nanoseconds to avoid
@@ -474,16 +582,16 @@ impl BdpEstimator {
         };
         self.smoothed_rtt = Some(rtt);
 
-        if sample_rtt.is_zero() || rtt.is_zero() || self.bytes_since_ping == 0 {
+        if rtt.is_zero() || bytes_measured == 0 {
             return BdpPingAck::MatchedNoChange;
         }
-        // Estimated BDP ≈ (bytes_since_ping / sample_rtt) * smoothed_rtt,
+        // Estimated BDP ≈ (bytes_measured / sample_rtt) * smoothed_rtt,
         // doubled for headroom, computed in integer nanoseconds. Clamp the
         // smoothed_rtt / sample_rtt scaling factor to 4x so a transient sub-µs
         // clock burst cannot jump the window straight to MAX_ADAPTIVE_WINDOW.
         let effective_rtt_nanos = rtt.as_nanos().min(sample_rtt.as_nanos().saturating_mul(4));
-        let bdp_bytes = (self.bytes_since_ping as u128).saturating_mul(effective_rtt_nanos)
-            / sample_rtt.as_nanos();
+        let bdp_bytes =
+            (bytes_measured as u128).saturating_mul(effective_rtt_nanos) / sample_rtt.as_nanos();
         let estimated = bdp_bytes
             .saturating_mul(2)
             .min(u128::from(MAX_ADAPTIVE_WINDOW)) as u32;
