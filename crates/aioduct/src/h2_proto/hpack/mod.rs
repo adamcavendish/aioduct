@@ -308,7 +308,7 @@ impl Decoder {
 
     /// Update the maximum dynamic table size that the peer is permitted to
     /// signal via RFC 7541 §6.3 dynamic table size updates.
-    #[allow(dead_code)]
+    #[cfg(any(test, feature = "__fuzz"))]
     pub(crate) fn set_max_allowed_table_size(&mut self, max_size: usize) {
         self.max_allowed_table_size = max_size;
         if self.table.max_size() > max_size {

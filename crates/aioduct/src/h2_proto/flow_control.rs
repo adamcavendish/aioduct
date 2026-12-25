@@ -60,9 +60,9 @@ pub(crate) enum SendFrameFit {
 /// [`WindowUpdateGuard`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum WindowUpdateVerdict {
-    /// Update replenished previously sent unreplenished `DATA` bytes
+    /// Update replenished `u32` previously sent unreplenished `DATA` bytes
     /// (productive forward upload progress).
-    Replenished,
+    Replenished(u32),
     /// Update was covered by the initial handshake window-expansion allowance.
     InitialAllowance,
     /// Update was tiny or unsolicited and should be charged against the
@@ -124,13 +124,13 @@ impl WindowUpdateGuard {
             let min_productive = self.min_productive_floor.max(1);
             let completes_unreplenished = inc >= self.unreplenished_bytes;
             if increment >= min_productive || completes_unreplenished {
-                self.consume_unreplenished(inc);
-                return WindowUpdateVerdict::Replenished;
+                let replenished = self.consume_unreplenished(inc);
+                return WindowUpdateVerdict::Replenished(replenished);
             }
             if self.small_frame_credits > 0 {
                 self.small_frame_credits -= 1;
-                self.consume_unreplenished(inc);
-                return WindowUpdateVerdict::Replenished;
+                let replenished = self.consume_unreplenished(inc);
+                return WindowUpdateVerdict::Replenished(replenished);
             }
         }
         if self.initial_credits > 0 {
@@ -140,12 +140,14 @@ impl WindowUpdateGuard {
         WindowUpdateVerdict::NonProductive
     }
 
-    fn consume_unreplenished(&mut self, inc: u64) {
+    fn consume_unreplenished(&mut self, inc: u64) -> u32 {
+        let consumed = inc.min(self.unreplenished_bytes) as u32;
         self.unreplenished_bytes = self.unreplenished_bytes.saturating_sub(inc);
         if self.unreplenished_bytes == 0 {
             self.small_frame_credits = 0;
             self.min_productive_floor = 0;
         }
+        consumed
     }
 }
 

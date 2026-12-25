@@ -8,9 +8,10 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use bytes::{BufMut, Bytes, BytesMut};
-use http::header::{CONNECTION, HeaderMap, HeaderName, HeaderValue, TE};
+use http::header::{CONNECTION, CONTENT_LENGTH, COOKIE, HeaderMap, HeaderName, HeaderValue, TE};
 use http::{Method, Request, StatusCode, Uri, Version};
 
+use crate::h2_h3_field_policy::{FieldDirection, is_forbidden_trailer_field};
 use crate::http2::{Http2Config, Protocol};
 
 use super::client::{
@@ -28,8 +29,8 @@ use super::frame::{
     TYPE_RST_STREAM, TYPE_SETTINGS, TYPE_WINDOW_UPDATE,
 };
 use super::headers::{
-    HeaderBlockRejection, build_response_head, decode_response_headers, decode_response_trailers,
-    encode_request_headers, encode_request_trailers,
+    HeaderBlockRejection, OutgoingBodyLength, build_response_head, decode_response_headers,
+    decode_response_trailers, encode_request_headers, encode_request_trailers,
 };
 use super::hpack::fuzz_access::{
     FUZZ_ENTRY_OVERHEAD, FUZZ_STATIC_TABLE_LEN, FuzzDynamicTable, fuzz_decode_integer,
@@ -1084,7 +1085,7 @@ pub fn check_headers_invariants(
         if encode_request_headers(
             &mut encoder,
             &req,
-            req_spec.exact_body_len,
+            OutgoingBodyLength::from_exact(req_spec.exact_body_len),
             peer_limit,
             &mut block,
         )
@@ -1200,14 +1201,19 @@ pub fn check_headers_invariants(
         is_connect,
     ) {
         assert_ne!(head.status, StatusCode::SWITCHING_PROTOCOLS);
-        if is_head
+        assert!(
+            head.headers.get_all(COOKIE).iter().count() <= 1,
+            "multiple Cookie headers must be concatenated per RFC 9113 §8.2.3"
+        );
+        if (is_connect && head.status.is_success())
             || head.status.is_informational()
-            || matches!(
-                head.status,
-                StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED
-            )
-            || (is_connect && head.status.is_success())
+            || head.status == StatusCode::NO_CONTENT
         {
+            assert_eq!(head.content_length, None);
+            assert!(!head.headers.contains_key(CONTENT_LENGTH));
+        } else if head.status == StatusCode::RESET_CONTENT {
+            assert!(head.content_length.is_none_or(|len| len == 0));
+        } else if is_head || head.status == StatusCode::NOT_MODIFIED {
             assert_eq!(head.content_length, None);
         }
         let response = build_response_head(head);
@@ -1223,6 +1229,10 @@ pub fn check_headers_invariants(
                 assert!(!name.as_str().starts_with(':'));
                 assert_ne!(name, TE);
                 assert_ne!(name, CONNECTION);
+                assert!(
+                    !is_forbidden_trailer_field(FieldDirection::Response, name),
+                    "forbidden response trailer `{name}` leaked past decode_response_trailers"
+                );
             }
         }
         Err(HeaderBlockRejection::Malformed(_))

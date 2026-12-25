@@ -127,26 +127,27 @@ pub(crate) fn map_stream_fault(
             }),
             H2ReplayEvidence::ProvenUnprocessed,
         ),
-        StreamFault::RemoteReset { error_code } => {
+        StreamFault::UnprocessedRefusedStream => (
             //= references/rfc/rfc9113.txt#section-8.7
             //# The REFUSED_STREAM error code can be included in a RST_STREAM
             //# frame to indicate that the stream is being closed prior to any
             //# processing having occurred.  Any request that was sent on the
             //# reset stream can be safely retried.
-            let evidence = if *error_code == Reason::RefusedStream.code() {
-                H2ReplayEvidence::ProvenUnprocessed
-            } else {
-                H2ReplayEvidence::Ambiguous
-            };
-            (
-                AioductError::HttpProtocol(HttpProtocolError::Http2Reset {
-                    origin: PeerOrigin::Remote,
-                    reason_code: *error_code,
-                    message: "stream reset by peer".to_owned(),
-                }),
-                evidence,
-            )
-        }
+            AioductError::HttpProtocol(HttpProtocolError::Http2Reset {
+                origin: PeerOrigin::Remote,
+                reason_code: Reason::RefusedStream.code(),
+                message: "stream reset by peer".to_owned(),
+            }),
+            H2ReplayEvidence::ProvenUnprocessed,
+        ),
+        StreamFault::RemoteReset { error_code } => (
+            AioductError::HttpProtocol(HttpProtocolError::Http2Reset {
+                origin: PeerOrigin::Remote,
+                reason_code: *error_code,
+                message: "stream reset by peer".to_owned(),
+            }),
+            H2ReplayEvidence::Ambiguous,
+        ),
         StreamFault::HeaderTooLarge => (
             AioductError::HttpProtocol(HttpProtocolError::HeaderTooLarge {
                 version: Some(HttpProtocolVersion::Http2),
@@ -159,7 +160,7 @@ pub(crate) fn map_stream_fault(
             AioductError::HttpProtocol(HttpProtocolError::Http2Protocol {
                 scope: Http2ErrorScope::Stream,
                 reason_code: reason.code(),
-                message: (*message).to_owned(),
+                message: message.as_ref().to_owned(),
             }),
             H2ReplayEvidence::Ambiguous,
         ),

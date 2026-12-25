@@ -617,7 +617,7 @@ where
                     end_stream,
                 } => {
                     let len = data.len();
-                    self.proto.queue_data(stream_id, data, end_stream);
+                    let _ = self.proto.queue_data(stream_id, data, end_stream);
                     pending_tunnel_flush = true;
                     let buffered = self.proto.stream_send_buffered(stream_id);
                     if let Some(stream) = self.streams.get_mut(&stream_id)
@@ -877,6 +877,17 @@ where
                                 Bytes::new()
                             };
                             let end_stream = poll_result.1;
+                            if !bytes.is_empty() || end_stream {
+                                let chunk_len = bytes.len();
+                                if let Err(err) =
+                                    self.proto.queue_data(stream_id, bytes, end_stream)
+                                {
+                                    self.fail_stream_from_upload_error(stream_id, err);
+                                    break;
+                                }
+                                queued_bytes = queued_bytes.saturating_add(chunk_len);
+                                any_queued = true;
+                            }
                             if let Some(stream) = self.streams.get_mut(&stream_id)
                                 && let Some(upload) = stream.upload.as_mut()
                             {
@@ -884,11 +895,6 @@ where
                                 if end_stream {
                                     upload.body = None;
                                 }
-                            }
-                            if !bytes.is_empty() || end_stream {
-                                queued_bytes = queued_bytes.saturating_add(bytes.len());
-                                self.proto.queue_data(stream_id, bytes, end_stream);
-                                any_queued = true;
                             }
                             if end_stream {
                                 any_ended = true;
@@ -918,9 +924,12 @@ where
                         {
                             upload.body = None;
                         }
-                        self.proto.queue_data(stream_id, Bytes::new(), true);
-                        any_queued = true;
-                        any_ended = true;
+                        if let Err(err) = self.proto.queue_data(stream_id, Bytes::new(), true) {
+                            self.fail_stream_from_upload_error(stream_id, err);
+                        } else {
+                            any_queued = true;
+                            any_ended = true;
+                        }
                         break;
                     }
                     Some(Err(err)) => {
