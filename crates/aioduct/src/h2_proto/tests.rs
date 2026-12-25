@@ -1068,7 +1068,7 @@ fn bdp_adaptive_window_grows_existing_open_streams_recv_window() {
         frame::encode_data(sid, &vec![b'a'; 16_384], false, &mut wire);
     }
     conn.feed_bytes(&wire, t1);
-    conn.release_recv_capacity(sid, 32_768);
+    conn.release_recv_capacity(sid, 32_768, t1);
     let out = take_outgoing(&mut conn);
 
     // Extract the BDP PING payload from outgoing frames.
@@ -1096,7 +1096,7 @@ fn bdp_adaptive_window_grows_existing_open_streams_recv_window() {
     }
     frame::encode_data(sid, &vec![b'b'; 16_383], false, &mut wire2);
     conn.feed_bytes(&wire2, t1 + Duration::from_millis(5));
-    conn.release_recv_capacity(sid, 65_535);
+    conn.release_recv_capacity(sid, 65_535, t1 + Duration::from_millis(5));
     let _ = take_outgoing(&mut conn);
 
     // Now acknowledge the BDP PING -> client raises SETTINGS_INITIAL_WINDOW_SIZE
@@ -2099,7 +2099,7 @@ fn flow_control_windows_and_bdp_estimator_edges() {
     let mut sw = SendWindow::new(65_535);
     assert_eq!(sw.increase(0x7fff_ffff), Err(Reason::FlowControlError));
 
-    let mut rw = RecvWindow::new(65_535, 65_535);
+    let mut rw = RecvWindow::new_connection(65_535, 65_535);
     assert_eq!(rw.initial_connection_increment(), None);
     assert_eq!(rw.release(0), None);
     assert_eq!(rw.record_received(65_536), Err(Reason::FlowControlError));
@@ -2230,7 +2230,7 @@ fn client_connection_protocol_violations_and_flow_control_paths() {
     conn.send_data(1, Bytes::from_static(b"x"), false);
     assert!(conn.send_trailers(1, HeaderMap::new()).is_ok());
     conn.reset_stream(1, Reason::Cancel, t0);
-    conn.release_recv_capacity(1, 100);
+    conn.release_recv_capacity(1, 100, t0);
     conn.feed_bytes(b"ignored", t0);
     conn.feed_eof(t0);
     conn.handle_timeout(t0);
@@ -2859,7 +2859,7 @@ fn client_connection_adaptive_bdp_keepalive_and_reset_ttl_paths() {
     frame::encode_data(s1, &[b'a'; 16_384], false, &mut data_wire);
     frame::encode_data(s1, &[b'b'; 16_384], false, &mut data_wire);
     conn.feed_bytes(&data_wire, t1);
-    conn.release_recv_capacity(s1, 32_768);
+    conn.release_recv_capacity(s1, 32_768, t1);
     let out = take_outgoing(&mut conn);
 
     // Find the 0xBD-prefixed BDP PING payload in outgoing frames.
@@ -2883,7 +2883,7 @@ fn client_connection_adaptive_bdp_keepalive_and_reset_ttl_paths() {
         frame::encode_data(s1, &[b'c'; 16_384], false, &mut more_data);
     }
     conn.feed_bytes(&more_data, t1 + Duration::from_millis(10));
-    conn.release_recv_capacity(s1, 3 * 16_384);
+    conn.release_recv_capacity(s1, 3 * 16_384, t1 + Duration::from_millis(10));
     let _ = take_outgoing(&mut conn);
 
     let mut ping_ack = BytesMut::new();
@@ -3208,7 +3208,7 @@ fn non_2xx_connect_and_extended_connect_close_local_half_without_leaking_stream(
 #[test]
 fn recv_window_small_target_bdp_growth_and_stale_ping_recovery() {
     // 1. target < wire_initial: absorbs excess cleanly without 1:1 WINDOW_UPDATE spam.
-    let mut rw = RecvWindow::new(65_535, 16_384);
+    let mut rw = RecvWindow::new_stream(65_535, 16_384);
     rw.record_received(10_000).unwrap();
     assert_eq!(rw.release(10_000), None);
     rw.record_received(40_000).unwrap();
@@ -3220,13 +3220,13 @@ fn recv_window_small_target_bdp_growth_and_stale_ping_recovery() {
     assert_eq!(rw.remaining(), 16_384);
 
     // 2. BDP growth between 25% and 99% emits WINDOW_UPDATE immediately via set_target.
-    let mut rw = RecvWindow::new(65_535, 65_535);
+    let mut rw = RecvWindow::new_stream(65_535, 65_535);
     assert_eq!(rw.set_target(98_304), Some(98_304 - 65_535));
     assert_eq!(rw.remaining(), 98_304);
 
     // 3. Shrinking target cancels unreleased first, then records shrink_credit;
     //    growing target back within shrink_credit absorbs credit without emitting WINDOW_UPDATE.
-    let mut rw = RecvWindow::new(65_535, 65_535);
+    let mut rw = RecvWindow::new_stream(65_535, 65_535);
     rw.record_received(10_000).unwrap();
     assert_eq!(rw.release(10_000), None);
     assert_eq!(rw.set_target(45_535), None);
@@ -3279,7 +3279,7 @@ fn recv_window_small_target_bdp_growth_and_stale_ping_recovery() {
     frame::encode_data(sid, &[b'a'; 16_384], false, &mut d1);
     frame::encode_data(sid, &[b'b'; 16_384], false, &mut d1);
     conn.feed_bytes(&d1, t1);
-    conn.release_recv_capacity(sid, 32_768);
+    conn.release_recv_capacity(sid, 32_768, t1);
     let out = take_outgoing(&mut conn);
     let mut bdp_ping = None;
     let mut slice = out.as_slice();
@@ -3298,7 +3298,7 @@ fn recv_window_small_target_bdp_growth_and_stale_ping_recovery() {
         frame::encode_data(sid, &[b'c'; 16_384], false, &mut d2);
     }
     conn.feed_bytes(&d2, t1 + Duration::from_millis(10));
-    conn.release_recv_capacity(sid, 3 * 16_384);
+    conn.release_recv_capacity(sid, 3 * 16_384, t1 + Duration::from_millis(10));
     let _ = take_outgoing(&mut conn);
     let mut ack = BytesMut::new();
     frame::encode_ping(true, bdp_ping, &mut ack);
@@ -4661,6 +4661,7 @@ fn idle_stream_data_priority_and_bdp_recv_window_edges() {
     frame::encode_data(sid, &[b'b'; 16_384], false, &mut resp);
     let t1 = t0 + Duration::from_millis(200);
     conn.feed_bytes(&resp, t1);
+    conn.release_recv_capacity(sid, 32_768, t1);
     let sent = take_outgoing(&mut conn);
     // Extract the BDP probe PING payload emitted by the connection.
     let mut ping_payload = None;
@@ -4679,15 +4680,17 @@ fn idle_stream_data_priority_and_bdp_recv_window_edges() {
     }
     let ping_payload =
         ping_payload.expect("BDP probe PING must fire even when conn_window < stream_window");
-    conn.release_recv_capacity(sid, 32_768);
-    let _ = take_outgoing(&mut conn);
-    // Deliver 50 KiB during the probe RTT (> 65_535 / 2) and acknowledge the PING.
+    // Deliver and consume 48 KiB during the probe RTT (> 65_535 / 2), then acknowledge the PING.
     let mut burst = BytesMut::new();
     for _ in 0..3 {
         frame::encode_data(sid, &[b'c'; 16_384], false, &mut burst);
     }
-    frame::encode_ping(true, ping_payload, &mut burst);
-    conn.feed_bytes(&burst, t1 + Duration::from_millis(50));
+    conn.feed_bytes(&burst, t1 + Duration::from_millis(25));
+    conn.release_recv_capacity(sid, 3 * 16_384, t1 + Duration::from_millis(25));
+    let _ = take_outgoing(&mut conn);
+    let mut ack = BytesMut::new();
+    frame::encode_ping(true, ping_payload, &mut ack);
+    conn.feed_bytes(&ack, t1 + Duration::from_millis(50));
     let out_after = parse_wire_headers(&take_outgoing(&mut conn));
     assert!(
         out_after
@@ -4721,7 +4724,7 @@ fn idle_stream_data_priority_and_bdp_recv_window_edges() {
 
     // 5. RecvWindow::grow_from_local_settings preserves shrink_credit symmetrically near MAX.
     let max_win = Http2Config::MAX_FLOW_CONTROL_WINDOW;
-    let mut rw = RecvWindow::new(max_win - 10, max_win - 100);
+    let mut rw = RecvWindow::new_stream(max_win - 10, max_win - 100);
     assert!(!rw.can_grow_from_local_settings(50));
     assert!(rw.can_grow_from_local_settings(10));
     rw.grow_from_local_settings(50);
@@ -4731,7 +4734,7 @@ fn idle_stream_data_priority_and_bdp_recv_window_edges() {
     assert_eq!(rw.release(50), None);
 
     // Symmetric case: rem_gain > target_gain when target clamps at MAX while in_flight > 0.
-    let mut rw2 = RecvWindow::new(max_win - 10, max_win - 10);
+    let mut rw2 = RecvWindow::new_stream(max_win - 10, max_win - 10);
     rw2.record_received(100).unwrap();
     rw2.grow_from_local_settings(50);
     assert_eq!(rw2.remaining(), max_win - 60);
@@ -5077,6 +5080,557 @@ fn direct_slice_fast_path_handles_padded_and_invalid_data_frames() {
         ClientEvent::ConnectionTerminated {
             fault: Some(ConnectionFault::LocalProtocol {
                 reason: Reason::ProtocolError,
+                ..
+            })
+        }
+    )));
+}
+
+#[test]
+fn shared_connection_recv_window_avoids_deadlock_with_paused_streams() {
+    let t0 = Instant::now();
+    let mk_get = |path: &str| {
+        Request::builder()
+            .method(Method::GET)
+            .uri(format!("https://conn-window.example{path}"))
+            .version(Version::HTTP_2)
+            .body(())
+            .unwrap()
+    };
+    let h200 = encode_response_block(&[(b":status", b"200")]);
+
+    // 1. Steady-state with no paused streams preserves exact 50% batching.
+    let mut conn_win = RecvWindow::new_connection(65_535, 65_535);
+    conn_win.record_received(32_766).unwrap();
+    assert_eq!(conn_win.release(32_766), None);
+    conn_win.record_received(1).unwrap();
+    assert_eq!(conn_win.release(1), Some(32_767));
+    assert_eq!(conn_win.remaining(), 65_535);
+
+    // 2. Paused streams pinning >50% of the shared connection window must not
+    //    stall active sibling streams (both default-ratio and 1:1 windows).
+    for (conn_cap, stream_cap, pin_bytes, chunk_bytes, rounds) in [
+        (
+            256 * 1024u32,
+            100 * 1024u32,
+            196 * 1024usize,
+            16_384usize,
+            16usize,
+        ),
+        (65_535, 65_535, 50_000, 10_000, 12),
+    ] {
+        let cfg = Http2Config::new()
+            .initial_connection_window_size(conn_cap)
+            .initial_stream_window_size(stream_cap);
+        let mut conn = ClientConnection::new(LocalSettings::from_config(Some(&cfg)), t0);
+        let _ = take_outgoing(&mut conn);
+        conn.feed_bytes(&server_settings_frame(&[]), t0);
+        let _ = drain_events(&mut conn);
+        let _ = take_outgoing(&mut conn);
+
+        let paused_a = conn.open_stream(&mk_get("/paused-a"), true, None).unwrap();
+        let paused_b = conn.open_stream(&mk_get("/paused-b"), true, None).unwrap();
+        let active = conn.open_stream(&mk_get("/active"), true, None).unwrap();
+        let _ = take_outgoing(&mut conn);
+
+        // Pin >50% of conn_cap across paused streams (never calling release_recv_capacity).
+        let mut pin_wire = BytesMut::new();
+        frame::encode_headers_block(paused_a, &h200, false, 16_384, &mut pin_wire);
+        frame::encode_headers_block(paused_b, &h200, false, 16_384, &mut pin_wire);
+        frame::encode_headers_block(active, &h200, false, 16_384, &mut pin_wire);
+        let pin_a = (stream_cap as usize).min(pin_bytes);
+        let pin_b = pin_bytes.saturating_sub(pin_a);
+        for (sid, mut rem) in [(paused_a, pin_a), (paused_b, pin_b)] {
+            while rem > 0 {
+                let n = rem.min(16_384);
+                frame::encode_data(sid, &vec![b'p'; n], false, &mut pin_wire);
+                rem -= n;
+            }
+        }
+        conn.feed_bytes(&pin_wire, t0);
+        let _ = drain_events(&mut conn);
+        let _ = take_outgoing(&mut conn);
+        assert!(conn.is_conn_recv_window_low());
+
+        // Track peer's view of connection send window; it must stay > 0 across all rounds.
+        let mut peer_conn_window = conn_cap - pin_bytes as u32;
+        let mut total_active_received = 0usize;
+        for _ in 0..rounds {
+            assert!(
+                peer_conn_window >= chunk_bytes as u32,
+                "shared connection window deadlocked: peer_conn_window={peer_conn_window} < {chunk_bytes}"
+            );
+            let mut data_wire = BytesMut::new();
+            frame::encode_data(active, &vec![b'a'; chunk_bytes], false, &mut data_wire);
+            peer_conn_window -= chunk_bytes as u32;
+            conn.feed_bytes(&data_wire, t0);
+            for ev in drain_events(&mut conn) {
+                if let ClientEvent::ResponseData {
+                    stream_id, data, ..
+                } = ev
+                    && stream_id == active
+                {
+                    total_active_received += data.len();
+                }
+            }
+            conn.release_recv_capacity(active, chunk_bytes as u32, t0);
+            let out = take_outgoing(&mut conn);
+            let mut pos = 0usize;
+            while pos + 9 <= out.len() {
+                let hdr = FrameHeader::parse(out[pos..pos + 9].try_into().unwrap());
+                if hdr.frame_type == TYPE_WINDOW_UPDATE && hdr.stream_id == 0 {
+                    let inc = u32::from_be_bytes(out[pos + 9..pos + 13].try_into().unwrap())
+                        & 0x7fff_ffff;
+                    peer_conn_window += inc;
+                }
+                pos += 9 + hdr.length as usize;
+            }
+        }
+        assert!(!conn.is_terminated());
+        assert_eq!(total_active_received, chunk_bytes * rounds);
+    }
+
+    // 3. Proactive flush_if_low when a sibling stream consumes the rest of the
+    //    connection window after another stream already released unreleased credit.
+    let cfg = Http2Config::new()
+        .initial_connection_window_size(65_535)
+        .initial_stream_window_size(65_535);
+    let mut conn = ClientConnection::new(LocalSettings::from_config(Some(&cfg)), t0);
+    let _ = take_outgoing(&mut conn);
+    conn.feed_bytes(&server_settings_frame(&[]), t0);
+    let _ = drain_events(&mut conn);
+    let _ = take_outgoing(&mut conn);
+
+    let s1 = conn.open_stream(&mk_get("/s1"), true, None).unwrap();
+    let s3 = conn.open_stream(&mk_get("/s3"), true, None).unwrap();
+    let s5 = conn.open_stream(&mk_get("/s5"), true, None).unwrap();
+    let _ = take_outgoing(&mut conn);
+
+    let mut wire = BytesMut::new();
+    for sid in [s1, s3, s5] {
+        frame::encode_headers_block(sid, &h200, false, 16_384, &mut wire);
+    }
+    // s1 pins 50,000 bytes (remaining = 15,535).
+    for n in [16_384, 16_384, 16_384, 848] {
+        frame::encode_data(s1, &vec![b'1'; n], false, &mut wire);
+    }
+    // s3 receives and releases 7,000 bytes (remaining = 8,535, unreleased = 7,000 -> held).
+    frame::encode_data(s3, &vec![b'3'; 7_000], false, &mut wire);
+    conn.feed_bytes(&wire, t0);
+    conn.release_recv_capacity(s3, 7_000, t0);
+    assert!(
+        parse_wire_headers(&take_outgoing(&mut conn)).is_empty(),
+        "7,000 < remaining 8,535 should still batch before s5 arrives"
+    );
+
+    // s5 receives 8,535 bytes (remaining drops to 0) and pauses without releasing.
+    // handle_data MUST immediately flush the 7,000 bytes already released by s3!
+    let mut wire_s5 = BytesMut::new();
+    frame::encode_data(s5, &vec![b'5'; 8_535], false, &mut wire_s5);
+    conn.feed_bytes(&wire_s5, t0);
+    let out = take_outgoing(&mut conn);
+    let mut flushed_conn_wu = 0u32;
+    let mut pos = 0usize;
+    while pos + 9 <= out.len() {
+        let hdr = FrameHeader::parse(out[pos..pos + 9].try_into().unwrap());
+        if hdr.frame_type == TYPE_WINDOW_UPDATE && hdr.stream_id == 0 {
+            flushed_conn_wu +=
+                u32::from_be_bytes(out[pos + 9..pos + 13].try_into().unwrap()) & 0x7fff_ffff;
+        }
+        pos += 9 + hdr.length as usize;
+    }
+    assert_eq!(flushed_conn_wu, 7_000);
+}
+
+#[test]
+fn bdp_estimator_resets_bytes_ignores_zero_rtt_and_tracks_consumption_with_headroom() {
+    let t0 = Instant::now();
+
+    // 1. bytes_since_ping resets on matched ACK and on stale ping abandonment.
+    let mut bdp = BdpEstimator::new(true, 65_535, t0);
+    let t1 = t0 + Duration::from_millis(150);
+    let p1 = bdp.record_data(30_000, t1).expect("first BDP ping");
+    assert_eq!(
+        bdp.record_data(100_000, t1 + Duration::from_millis(5)),
+        None
+    );
+    assert_eq!(
+        bdp.on_ping_ack(p1, t1 + Duration::from_millis(20)),
+        BdpPingAck::WindowIncreased(200_000)
+    );
+    // Tiny post-ACK consumption must NOT inherit pre-ACK bytes_since_ping.
+    let t2 = t1 + Duration::from_millis(200);
+    assert_eq!(bdp.record_data(1_000, t2), None);
+
+    // Trigger second ping, accumulate bytes, expire stale after 6s, then feed tiny chunk.
+    let p2 = bdp.record_data(80_000, t2).expect("second BDP ping");
+    assert_eq!(
+        bdp.record_data(150_000, t2 + Duration::from_millis(10)),
+        None
+    );
+    let t_stale = t2 + Duration::from_secs(6);
+    assert_eq!(
+        bdp.record_data(1_000, t_stale),
+        None,
+        "stale ping abandonment must reset bytes_since_ping"
+    );
+    assert_eq!(bdp.on_ping_ack(p2, t_stale), BdpPingAck::NotMatched);
+
+    // 2. Zero sample_rtt must not poison smoothed_rtt (neither initial None nor existing Some).
+    let mut bdp_zero = BdpEstimator::new(true, 65_535, t0);
+    let t1 = t0 + Duration::from_millis(150);
+    let pz1 = bdp_zero
+        .record_data(30_000, t1)
+        .expect("ping before 0ns ack");
+    let _ = bdp_zero.record_data(100_000, t1);
+    assert_eq!(bdp_zero.on_ping_ack(pz1, t1), BdpPingAck::MatchedNoChange);
+
+    // Next non-zero RTT sample MUST still grow the window cleanly.
+    let t2 = t1 + Duration::from_millis(150);
+    let pz2 = bdp_zero
+        .record_data(30_000, t2)
+        .expect("ping after 0ns ack");
+    let _ = bdp_zero.record_data(100_000, t2 + Duration::from_millis(5));
+    assert_eq!(
+        bdp_zero.on_ping_ack(pz2, t2 + Duration::from_millis(20)),
+        BdpPingAck::WindowIncreased(200_000)
+    );
+
+    // Existing non-zero smoothed_rtt (20ms) is preserved across a 0ns sample.
+    let t3 = t2 + Duration::from_millis(150);
+    let pz3 = bdp_zero
+        .record_data(80_000, t3)
+        .expect("ping for 0ns preservation check");
+    let _ = bdp_zero.record_data(200_000, t3);
+    assert_eq!(bdp_zero.on_ping_ack(pz3, t3), BdpPingAck::MatchedNoChange);
+    let t4 = t3 + Duration::from_millis(150);
+    let pz4 = bdp_zero
+        .record_data(80_000, t4)
+        .expect("ping after 0ns preservation");
+    let _ = bdp_zero.record_data(200_000, t4 + Duration::from_millis(10));
+    // With smoothed_rtt intact at 20ms and sample_rtt = 20ms, BDP*2 = 400_000.
+    assert_eq!(
+        bdp_zero.on_ping_ack(pz4, t4 + Duration::from_millis(20)),
+        BdpPingAck::WindowIncreased(400_000)
+    );
+
+    // 3. Consumption-driven BDP & 2:1 connection/stream window headroom.
+    let cfg = Http2Config::new()
+        .adaptive_window(true)
+        .initial_connection_window_size(65_535)
+        .initial_stream_window_size(65_535);
+    let mut conn = ClientConnection::new(LocalSettings::from_config(Some(&cfg)), t0);
+    let _ = take_outgoing(&mut conn);
+    conn.feed_bytes(&server_settings_frame(&[]), t0);
+    let _ = drain_events(&mut conn);
+    let _ = take_outgoing(&mut conn);
+
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("https://bdp-consume.example/data")
+        .version(Version::HTTP_2)
+        .body(())
+        .unwrap();
+    let sid = conn.open_stream(&req, true, None).unwrap();
+    let _ = take_outgoing(&mut conn);
+
+    let h200 = encode_response_block(&[(b":status", b"200")]);
+    let mut wire = BytesMut::new();
+    frame::encode_headers_block(sid, &h200, false, 16_384, &mut wire);
+    for _ in 0..3 {
+        frame::encode_data(sid, &[b'x'; 16_384], false, &mut wire);
+    }
+    let t1 = t0 + Duration::from_millis(200);
+    conn.feed_bytes(&wire, t1);
+    assert!(
+        parse_wire_headers(&take_outgoing(&mut conn))
+            .iter()
+            .all(|h| h.frame_type != TYPE_PING),
+        "wire arrival without consumption must not emit a BDP probe PING"
+    );
+
+    // Discarded bytes (e.g. padding or dropped unread body) must also not drive BDP.
+    conn.release_discarded_recv_capacity(sid, 16_384);
+    assert!(
+        parse_wire_headers(&take_outgoing(&mut conn))
+            .iter()
+            .all(|h| h.frame_type != TYPE_PING),
+        "discarded receive capacity must not emit a BDP probe PING"
+    );
+
+    // Application consumption DOES emit the BDP probe PING.
+    conn.release_recv_capacity(sid, 32_768, t1);
+    let out = take_outgoing(&mut conn);
+    let mut ping_payload = None;
+    let mut pos = 0usize;
+    while pos + 9 <= out.len() {
+        let hdr = FrameHeader::parse(out[pos..pos + 9].try_into().unwrap());
+        if hdr.frame_type == TYPE_PING && hdr.flags == 0 && hdr.length == 8 {
+            let mut p = [0u8; 8];
+            p.copy_from_slice(&out[pos + 9..pos + 17]);
+            ping_payload = Some(p);
+        }
+        pos += 9 + hdr.length as usize;
+    }
+    let ping_payload = ping_payload.expect("application consumption must emit BDP PING");
+
+    // Consume 49,152 bytes during RTT -> new_window = 98,304, conn_target = 196,608 (2:1 headroom).
+    let mut wire2 = BytesMut::new();
+    for _ in 0..3 {
+        frame::encode_data(sid, &[b'y'; 16_384], false, &mut wire2);
+    }
+    conn.feed_bytes(&wire2, t1 + Duration::from_millis(10));
+    conn.release_recv_capacity(sid, 49_152, t1 + Duration::from_millis(10));
+    let _ = take_outgoing(&mut conn);
+
+    let mut ack = BytesMut::new();
+    frame::encode_ping(true, ping_payload, &mut ack);
+    conn.feed_bytes(&ack, t1 + Duration::from_millis(25));
+    let out_growth = take_outgoing(&mut conn);
+
+    let mut conn_wu = 0u32;
+    let mut new_stream_win = None;
+    let mut pos = 0usize;
+    while pos + 9 <= out_growth.len() {
+        let hdr = FrameHeader::parse(out_growth[pos..pos + 9].try_into().unwrap());
+        let body = &out_growth[pos + 9..pos + 9 + hdr.length as usize];
+        if hdr.frame_type == TYPE_WINDOW_UPDATE && hdr.stream_id == 0 {
+            conn_wu += u32::from_be_bytes(body[..4].try_into().unwrap()) & 0x7fff_ffff;
+        } else if hdr.frame_type == TYPE_SETTINGS && hdr.flags == 0 {
+            for entry in body.as_chunks::<6>().0 {
+                let id = u16::from_be_bytes([entry[0], entry[1]]);
+                let val = u32::from_be_bytes([entry[2], entry[3], entry[4], entry[5]]);
+                if id == SETTINGS_INITIAL_WINDOW_SIZE {
+                    new_stream_win = Some(val);
+                }
+            }
+        }
+        pos += 9 + hdr.length as usize;
+    }
+    assert_eq!(new_stream_win, Some(98_304));
+    // Connection target jumped from 65,535 to 2 * 98,304 = 196,608 (2:1 headroom).
+    assert_eq!(conn_wu, 196_608 - 65_535);
+}
+
+#[test]
+fn outgoing_data_caps_frame_size_to_high_water_under_large_peer_max_frame_size() {
+    let t0 = Instant::now();
+    let mut conn = ClientConnection::new(LocalSettings::default(), t0);
+    let _ = take_outgoing(&mut conn);
+
+    // Peer advertises a 1 MiB max frame size and large send windows.
+    let mut peer_init = BytesMut::new();
+    frame::encode_settings(
+        &[
+            (SETTINGS_MAX_FRAME_SIZE, 1024 * 1024),
+            (SETTINGS_INITIAL_WINDOW_SIZE, 1024 * 1024),
+        ],
+        &mut peer_init,
+    );
+    frame::encode_window_update(0, 1024 * 1024, &mut peer_init);
+    conn.feed_bytes(&peer_init, t0);
+    let _ = drain_events(&mut conn);
+    let _ = take_outgoing(&mut conn);
+
+    let post = Request::builder()
+        .method(Method::POST)
+        .uri("https://large-frame.example/upload")
+        .version(Version::HTTP_2)
+        .body(())
+        .unwrap();
+    let s1 = conn.open_stream(&post, false, None).unwrap();
+    let s3 = conn.open_stream(&post, false, None).unwrap();
+    let _ = take_outgoing(&mut conn);
+
+    // Queue 256 KiB on s1 and 8 KiB on s3, then flush once.
+    conn.queue_data(s1, Bytes::from(vec![b'1'; 256 * 1024]), true);
+    conn.queue_data(s3, Bytes::from(vec![b'3'; 8 * 1024]), true);
+    conn.flush_queued_data();
+
+    let first_batch = take_outgoing(&mut conn);
+    let first_headers = parse_wire_headers(&first_batch);
+    assert!(
+        first_headers
+            .iter()
+            .filter(|h| h.frame_type == TYPE_DATA)
+            .all(|h| h.length <= 64 * 1024),
+        "outgoing DATA frame exceeded 64 KiB high-water cap: {first_headers:?}"
+    );
+    assert_eq!(
+        first_headers
+            .iter()
+            .find(|h| h.frame_type == TYPE_DATA && h.stream_id == s1)
+            .map(|h| h.length),
+        Some(64 * 1024)
+    );
+
+    // After draining the first batch, s3's 8 KiB frame is sent right away
+    // instead of waiting behind all 256 KiB of s1.
+    let second_batch = take_outgoing(&mut conn);
+    let second_headers = parse_wire_headers(&second_batch);
+    assert_eq!(
+        second_headers
+            .first()
+            .map(|h| (h.frame_type, h.stream_id, h.length)),
+        Some((TYPE_DATA, s3, 8 * 1024)),
+        "sibling stream s3 should interleave immediately after s1's 64 KiB slice: {second_headers:?}"
+    );
+}
+
+#[test]
+fn small_peer_initial_window_and_recently_reset_window_updates_avoid_false_calm() {
+    let t0 = Instant::now();
+    let post = Request::builder()
+        .method(Method::POST)
+        .uri("https://small-window.example/upload")
+        .version(Version::HTTP_2)
+        .body(())
+        .unwrap();
+
+    // 1. Conformant peer with SETTINGS_INITIAL_WINDOW_SIZE = 1000 replenishing
+    //    both stream and connection windows in paired 500-byte increments must
+    //    complete > 64 updates without ENHANCE_YOUR_CALM.
+    let mut conn = ClientConnection::new(LocalSettings::default(), t0);
+    let _ = take_outgoing(&mut conn);
+    let mut peer_init = BytesMut::new();
+    frame::encode_settings(&[(SETTINGS_INITIAL_WINDOW_SIZE, 1_000)], &mut peer_init);
+    conn.feed_bytes(&peer_init, t0);
+    let _ = take_outgoing(&mut conn);
+
+    let s1 = conn.open_stream(&post, false, None).unwrap();
+    let _ = take_outgoing(&mut conn);
+    let total_upload = 45_000usize;
+    conn.send_data(s1, Bytes::from(vec![b'w'; total_upload]), true);
+    let mut sent_payload = 0usize;
+    let count_data = |wire: &[u8]| -> usize {
+        parse_wire_headers(wire)
+            .into_iter()
+            .filter(|h| h.frame_type == TYPE_DATA && h.stream_id == s1)
+            .map(|h| h.length as usize)
+            .sum()
+    };
+    sent_payload += count_data(&take_outgoing(&mut conn));
+    for _ in 0..90 {
+        if sent_payload >= total_upload {
+            break;
+        }
+        let mut wu = BytesMut::new();
+        frame::encode_window_update(0, 500, &mut wu);
+        frame::encode_window_update(s1, 500, &mut wu);
+        conn.feed_bytes(&wu, t0);
+        sent_payload += count_data(&take_outgoing(&mut conn));
+    }
+    assert!(!conn.is_terminated());
+    assert_eq!(sent_payload, total_upload);
+
+    // 1b. 65 concurrent 1,000-byte END_STREAM POSTs against a small-window peer
+    //     (SETTINGS_INITIAL_WINDOW_SIZE = 1000) where the peer sends only
+    //     connection WINDOW_UPDATE(0, 500) frames must also succeed without
+    //     tripping ENHANCE_YOUR_CALM.
+    let mut conn_multi = ClientConnection::new(LocalSettings::default(), t0);
+    let _ = take_outgoing(&mut conn_multi);
+    conn_multi.feed_bytes(
+        &server_settings_frame(&[
+            (SETTINGS_INITIAL_WINDOW_SIZE, 1_000),
+            (SETTINGS_MAX_CONCURRENT_STREAMS, 128),
+        ]),
+        t0,
+    );
+    let _ = take_outgoing(&mut conn_multi);
+    for _ in 0..65 {
+        let sid = conn_multi.open_stream(&post, false, None).unwrap();
+        conn_multi.send_data(sid, Bytes::from(vec![b'm'; 1_000]), true);
+    }
+    let _ = take_outgoing(&mut conn_multi);
+    let mut conn_wus = BytesMut::new();
+    for _ in 0..130 {
+        frame::encode_window_update(0, 500, &mut conn_wus);
+    }
+    conn_multi.feed_bytes(&conn_wus, t0);
+    assert!(
+        !conn_multi.is_terminated(),
+        "concurrent small-window POSTs replenished by WINDOW_UPDATE(0, 500) must succeed"
+    );
+
+    // 2. Peer shrinking SETTINGS_INITIAL_WINDOW_SIZE to 2 after a 65,535-byte
+    //    or 1,000-byte burst cannot abuse the send-time floor for 1-byte floods.
+    for (initial_win, burst_len) in [(65_535u32, 65_535usize), (1_000u32, 1_000usize)] {
+        let mut conn2 = ClientConnection::new(LocalSettings::default(), t0);
+        let _ = take_outgoing(&mut conn2);
+        conn2.feed_bytes(
+            &server_settings_frame(&[(SETTINGS_INITIAL_WINDOW_SIZE, initial_win)]),
+            t0,
+        );
+        let _ = take_outgoing(&mut conn2);
+        let sid = conn2.open_stream(&post, false, None).unwrap();
+        conn2.send_data(sid, Bytes::from(vec![b'a'; burst_len]), false);
+        let _ = take_outgoing(&mut conn2);
+
+        conn2.feed_bytes(
+            &server_settings_frame(&[(SETTINGS_INITIAL_WINDOW_SIZE, 2)]),
+            t0,
+        );
+        let _ = take_outgoing(&mut conn2);
+        let mut flood = BytesMut::new();
+        for _ in 0..70 {
+            frame::encode_window_update(sid, 1, &mut flood);
+        }
+        conn2.feed_bytes(&flood, t0);
+        assert!(conn2.is_terminated());
+        assert!(drain_events(&mut conn2).iter().any(|ev| matches!(
+            ev,
+            ClientEvent::ConnectionTerminated {
+                fault: Some(ConnectionFault::LocalProtocol {
+                    reason: Reason::EnhanceYourCalm,
+                    ..
+                })
+            }
+        )));
+    }
+
+    // 3. Cancelling 70 concurrent uploading streams tolerates in-flight stream
+    //    WINDOW_UPDATEs without tripping ENHANCE_YOUR_CALM, while >4 late
+    //    WINDOW_UPDATEs on a single reset stream still terminate the connection.
+    let cfg = Http2Config::new().max_concurrent_reset_streams(128);
+    let mut conn3 = ClientConnection::new(LocalSettings::from_config(Some(&cfg)), t0);
+    let _ = take_outgoing(&mut conn3);
+    conn3.feed_bytes(
+        &server_settings_frame(&[(SETTINGS_MAX_CONCURRENT_STREAMS, 128)]),
+        t0,
+    );
+    let _ = take_outgoing(&mut conn3);
+
+    let mut reset_ids = Vec::with_capacity(70);
+    for _ in 0..70 {
+        let id = conn3.open_stream(&post, false, None).unwrap();
+        conn3.reset_stream(id, Reason::Cancel, t0);
+        reset_ids.push(id);
+    }
+    let _ = take_outgoing(&mut conn3);
+
+    let mut late_wus = BytesMut::new();
+    for &id in &reset_ids {
+        frame::encode_window_update(id, 16_384, &mut late_wus);
+    }
+    conn3.feed_bytes(&late_wus, t0);
+    assert!(
+        !conn3.is_terminated(),
+        "one late WINDOW_UPDATE per locally reset stream must be tolerated"
+    );
+
+    // 4 more on the first reset stream (total 5 > MAX_WINDOW_UPDATES_PER_RESET_STREAM = 4)
+    // must fail with ENHANCE_YOUR_CALM.
+    let mut excess = BytesMut::new();
+    for _ in 0..4 {
+        frame::encode_window_update(reset_ids[0], 16_384, &mut excess);
+    }
+    conn3.feed_bytes(&excess, t0);
+    assert!(conn3.is_terminated());
+    assert!(drain_events(&mut conn3).iter().any(|ev| matches!(
+        ev,
+        ClientEvent::ConnectionTerminated {
+            fault: Some(ConnectionFault::LocalProtocol {
+                reason: Reason::EnhanceYourCalm,
                 ..
             })
         }

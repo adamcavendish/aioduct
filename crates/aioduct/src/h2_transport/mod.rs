@@ -43,7 +43,7 @@ pub(crate) use driver::FnNowH2Clock;
 pub(crate) use driver::{H2Clock, H2Driver, RuntimeH2Clock};
 pub(crate) use error::IntoH2BodyError;
 pub(crate) use state::{H2Control, H2OpenedResponse, MetricsAttachOutcome};
-use state::{H2SubmitQueue, StreamSubmitFailure, SubmittedRequest};
+use state::{H2SubmitQueue, StreamSubmitFailure, SubmittedRequest, recv_release_batch_for_windows};
 pub(crate) use upgrade::H2UpgradeIo;
 
 /// Structured error outcome of submitting a request on an [`H2Connection`].
@@ -354,7 +354,11 @@ where
     B::Data: Buf,
     B::Error: IntoH2BodyError,
 {
-    let control = Arc::new(H2Control::new(local.max_send_buf_size));
+    let recv_release_batch = recv_release_batch_for_windows(
+        local.initial_stream_window_size,
+        local.initial_connection_window_size,
+    );
+    let control = Arc::new(H2Control::new(local.max_send_buf_size, recv_release_batch));
     let submit_queue = Arc::new(H2SubmitQueue::new());
     let driver = H2Driver::new_with_clock(
         clock,

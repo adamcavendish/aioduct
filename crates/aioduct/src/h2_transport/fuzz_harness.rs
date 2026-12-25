@@ -1260,7 +1260,7 @@ pub enum FuzzControlOp {
 /// admission monotonicity, metrics-once delivery, and zero leaked timers/wakers.
 pub fn run_control_lifecycle_sequence(ops: Vec<FuzzControlOp>) {
     with_virtual_clock(|clock| {
-        let control = Arc::new(H2Control::new(1024));
+        let control = Arc::new(H2Control::new(1024, 16_384));
         let obs = RecordingConnObserver::default();
         let mut metrics_emitted_closed = 0usize;
         let mut driver_finished = false;

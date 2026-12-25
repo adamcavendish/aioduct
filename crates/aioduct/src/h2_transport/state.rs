@@ -13,7 +13,7 @@ use std::collections::VecDeque;
 use std::future::{Future, poll_fn};
 use std::pin::pin;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
@@ -87,11 +87,68 @@ pub(crate) struct RemoteGoAwayInfo {
     pub(crate) error_code: u32,
 }
 
+/// Maximum per-stream receive-capacity release batch before pushing a
+/// coalesced [`ControlCommand::ReleaseRecvCapacity`] to `H2Driver` (256 KiB).
+const MAX_RECV_RELEASE_BATCH: u32 = 256 * 1024;
+
+/// Compute the per-stream receive-capacity release batch threshold from the
+/// configured initial stream and connection receive windows.
+pub(crate) const fn recv_release_batch_for_windows(
+    initial_stream_window_size: u32,
+    initial_connection_window_size: u32,
+) -> u32 {
+    let min_window = if initial_stream_window_size < initial_connection_window_size {
+        initial_stream_window_size
+    } else {
+        initial_connection_window_size
+    };
+    let quarter = min_window / 4;
+    if quarter < 1 {
+        1
+    } else if quarter > MAX_RECV_RELEASE_BATCH {
+        MAX_RECV_RELEASE_BATCH
+    } else {
+        quarter
+    }
+}
+
+/// Whether a consumer's consumed receive-capacity update may stay batched or
+/// must be flushed immediately to `H2Driver`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RecvReleaseFlush {
+    /// Batch in `StreamChannel::pending_release` until `recv_release_batch`,
+    /// low connection window, or driver stream retirement triggers a flush.
+    Deferred,
+    /// Flush immediately (stream reached EOF, trailers, or error).
+    Immediate,
+}
+
+/// One incoming chunk popped from a `CONNECT` tunnel's [`StreamChannel`].
+pub(crate) struct TunnelReadChunk {
+    pub(crate) data: Bytes,
+    pub(crate) remote_ended: bool,
+}
+
+/// Whether released receive capacity came from application consumption
+/// (eligible to advance BDP estimation) or discarded unread bytes (such as
+/// dropped bodies, which must only return flow-control window credit).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RecvReleaseSource {
+    /// Bytes were read/consumed by the application.
+    Consumed,
+    /// Bytes were dropped unread (must not drive BDP growth).
+    Discarded,
+}
+
 /// Asynchronous command pushed from a stream consumer (`H2RecvBody`,
 /// `H2UpgradeIo`, cancellation guard, or `H2Connection`) to `H2Driver`.
 pub(crate) enum ControlCommand {
-    /// Consumer drained `bytes` of response DATA; release flow-control credit.
-    ReleaseRecvCapacity { stream_id: u32, bytes: u32 },
+    /// Consumer released `bytes` of response DATA; return flow-control credit.
+    ReleaseRecvCapacity {
+        stream_id: u32,
+        bytes: u32,
+        source: RecvReleaseSource,
+    },
     /// Tunnel writer queued outgoing DATA bytes and/or `END_STREAM`.
     TunnelWrite {
         stream_id: u32,
@@ -187,6 +244,8 @@ impl ControlState {
 /// `H2Connection`, `H2Driver`, `H2RecvBody`, `H2UpgradeIo`, and pool budgets.
 pub(crate) struct H2Control {
     max_send_buf_size: usize,
+    recv_release_batch: AtomicU32,
+    conn_window_low: AtomicBool,
     state: Mutex<ControlState>,
     admission_changed: Event,
     preface_changed: Event,
@@ -195,9 +254,11 @@ pub(crate) struct H2Control {
 }
 
 impl H2Control {
-    pub(crate) fn new(max_send_buf_size: usize) -> Self {
+    pub(crate) fn new(max_send_buf_size: usize, recv_release_batch: u32) -> Self {
         Self {
             max_send_buf_size: max_send_buf_size.max(1),
+            recv_release_batch: AtomicU32::new(recv_release_batch.max(1)),
+            conn_window_low: AtomicBool::new(false),
             state: Mutex::new(ControlState {
                 admission: AdmissionPhase::Open,
                 preface: PrefaceState::Pending,
@@ -221,6 +282,34 @@ impl H2Control {
     #[inline]
     pub(crate) fn max_send_buf_size(&self) -> usize {
         self.max_send_buf_size
+    }
+
+    #[inline]
+    pub(crate) fn recv_release_batch(&self) -> u32 {
+        self.recv_release_batch.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(crate) fn set_recv_release_batch(&self, batch: u32) {
+        let clamped = batch.max(1);
+        if self.recv_release_batch.load(Ordering::Relaxed) != clamped {
+            self.recv_release_batch.store(clamped, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_conn_window_low(&self) -> bool {
+        self.conn_window_low.load(Ordering::SeqCst)
+    }
+
+    /// Update the low-window signal. When `low` is `true`, always executes a
+    /// `SeqCst` store so a subsequent `reap_pending_release` (`SeqCst`) pairs
+    /// as a Dekker barrier with `StreamChannel::record_consumed`.
+    #[inline]
+    pub(crate) fn set_conn_window_low(&self, low: bool) {
+        if low || self.conn_window_low.load(Ordering::Relaxed) {
+            self.conn_window_low.store(low, Ordering::SeqCst);
+        }
     }
 
     pub(crate) fn is_accepting(&self) -> bool {
@@ -569,15 +658,73 @@ impl H2Control {
         }
     }
 
-    pub(crate) fn release_recv_capacity(&self, stream_id: u32, bytes: u32) {
+    pub(crate) fn release_recv_capacity(
+        &self,
+        stream_id: u32,
+        bytes: u32,
+        source: RecvReleaseSource,
+    ) {
         if bytes == 0 {
             return;
         }
-        self.push_command(ControlCommand::ReleaseRecvCapacity { stream_id, bytes });
+        self.push_command(ControlCommand::ReleaseRecvCapacity {
+            stream_id,
+            bytes,
+            source,
+        });
     }
 
     pub(crate) fn reset_stream(&self, stream_id: u32, reason: Reason) {
         self.push_command(ControlCommand::ResetStream { stream_id, reason });
+    }
+
+    /// Atomically enqueue stream teardown commands (`ResetStream` BEFORE any
+    /// `ReleaseRecvCapacity`) under a single lock so the driver removes the
+    /// stream before releasing connection-level credit and never emits a
+    /// spurious stream `WINDOW_UPDATE` ahead of `RST_STREAM(CANCEL)`.
+    pub(crate) fn close_stream_consumer(
+        &self,
+        stream_id: u32,
+        reset_reason: Option<Reason>,
+        consumed_bytes: u32,
+        discarded_bytes: u32,
+    ) {
+        if reset_reason.is_none() && consumed_bytes == 0 && discarded_bytes == 0 {
+            return;
+        }
+        let waker = {
+            let mut guard = self.state.lock();
+            if guard.admission == AdmissionPhase::DriverFinished {
+                return;
+            }
+            if let Some(reason) = reset_reason {
+                guard
+                    .commands
+                    .push_back(ControlCommand::ResetStream { stream_id, reason });
+            }
+            if consumed_bytes > 0 {
+                guard
+                    .commands
+                    .push_back(ControlCommand::ReleaseRecvCapacity {
+                        stream_id,
+                        bytes: consumed_bytes,
+                        source: RecvReleaseSource::Consumed,
+                    });
+            }
+            if discarded_bytes > 0 {
+                guard
+                    .commands
+                    .push_back(ControlCommand::ReleaseRecvCapacity {
+                        stream_id,
+                        bytes: discarded_bytes,
+                        source: RecvReleaseSource::Discarded,
+                    });
+            }
+            guard.driver_waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
     }
 
     pub(crate) fn request_graceful_shutdown(&self) {
@@ -756,6 +903,8 @@ impl<B> H2SubmitQueue<B> {
 /// `H2RecvBody` or `H2UpgradeIo`.
 pub(crate) struct StreamChannel {
     stream_id: u32,
+    pending_release: AtomicU32,
+    driver_retired: AtomicBool,
     control: Arc<H2Control>,
     content_length: Option<u64>,
     state: Mutex<StreamChannelState>,
@@ -806,6 +955,8 @@ impl StreamChannel {
     ) -> Self {
         Self {
             stream_id,
+            pending_release: AtomicU32::new(0),
+            driver_retired: AtomicBool::new(false),
             control,
             content_length,
             state: Mutex::new(StreamChannelState {
@@ -827,6 +978,100 @@ impl StreamChannel {
                 tunnel_write_waker: None,
                 tunnel_flush_waker: None,
             }),
+        }
+    }
+
+    /// Driver-side Dekker reap of any un-flushed application-consumed receive
+    /// credits after `H2Driver` published `conn_window_low = true` or
+    /// `driver_retired = true` with `SeqCst`.
+    #[inline]
+    pub(crate) fn reap_pending_release(&self) -> u32 {
+        if self.pending_release.load(Ordering::SeqCst) == 0 {
+            return 0;
+        }
+        self.pending_release.swap(0, Ordering::SeqCst)
+    }
+
+    /// Mark this stream as retired from `H2Driver::streams` (`SeqCst`) and
+    /// immediately reap any previously buffered `pending_release` credits so
+    /// retiring a stream can never strand connection-window credit.
+    #[inline]
+    pub(crate) fn retire_from_driver_and_reap(&self) -> u32 {
+        self.driver_retired.store(true, Ordering::SeqCst);
+        self.reap_pending_release()
+    }
+
+    /// Consumer-side claim of any previously buffered `pending_release` bytes.
+    #[inline]
+    fn take_pending_release_local(&self) -> u32 {
+        if self.pending_release.load(Ordering::Relaxed) == 0 {
+            return 0;
+        }
+        self.pending_release.swap(0, Ordering::SeqCst)
+    }
+
+    /// Flush any accumulated `pending_release` bytes unconditionally (used on
+    /// EOF, trailers, or stream error).
+    #[inline]
+    pub(crate) fn flush_pending_release(&self) {
+        let bytes = self.take_pending_release_local();
+        if bytes > 0 {
+            self.control
+                .release_recv_capacity(self.stream_id, bytes, RecvReleaseSource::Consumed);
+        }
+    }
+
+    /// Flush accumulated `pending_release` bytes if the shared connection
+    /// window is currently low or this stream has already been retired by the
+    /// driver.
+    #[inline]
+    pub(crate) fn flush_pending_release_if_needed(&self) {
+        if self.control.is_conn_window_low() || self.driver_retired.load(Ordering::SeqCst) {
+            self.flush_pending_release();
+        }
+    }
+
+    /// Record `bytes` consumed by the application and push a coalesced
+    /// [`ControlCommand::ReleaseRecvCapacity`] once `flush == Immediate`,
+    /// `recv_release_batch` is met, `conn_window_low` is set, or the driver
+    /// has retired this stream.
+    ///
+    /// Uses a `SeqCst` `fetch_add` on `pending_release` followed by `SeqCst`
+    /// loads of `conn_window_low` and `driver_retired` (Dekker pairing with
+    /// `H2Driver`'s `SeqCst` store + `reap_pending_release`).
+    #[inline]
+    pub(crate) fn record_consumed(&self, bytes: u32, flush: RecvReleaseFlush) {
+        if flush == RecvReleaseFlush::Immediate {
+            let total = self.take_pending_release_local().saturating_add(bytes);
+            if total > 0 {
+                self.control.release_recv_capacity(
+                    self.stream_id,
+                    total,
+                    RecvReleaseSource::Consumed,
+                );
+            }
+            return;
+        }
+        if bytes == 0 {
+            self.flush_pending_release_if_needed();
+            return;
+        }
+        let pending = self
+            .pending_release
+            .fetch_add(bytes, Ordering::SeqCst)
+            .saturating_add(bytes);
+        if pending >= self.control.recv_release_batch()
+            || self.control.is_conn_window_low()
+            || self.driver_retired.load(Ordering::SeqCst)
+        {
+            let total = self.pending_release.swap(0, Ordering::SeqCst);
+            if total > 0 {
+                self.control.release_recv_capacity(
+                    self.stream_id,
+                    total,
+                    RecvReleaseSource::Consumed,
+                );
+            }
         }
     }
 
@@ -945,27 +1190,42 @@ impl StreamChannel {
         &self,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<http_body::Frame<Bytes>, AioductError>>> {
-        let mut guard = self.state.lock();
-        if let Some(chunk) = guard.recv_chunks.pop_front() {
-            let len = u32::try_from(chunk.len()).unwrap_or(u32::MAX);
-            drop(guard);
-            if len > 0 {
-                self.control.release_recv_capacity(self.stream_id, len);
+        let (result, chunk_len, flush) = {
+            let mut guard = self.state.lock();
+            if let Some(chunk) = guard.recv_chunks.pop_front() {
+                let len = u32::try_from(chunk.len()).unwrap_or(u32::MAX);
+                let flush = if guard.recv_ended {
+                    RecvReleaseFlush::Immediate
+                } else {
+                    RecvReleaseFlush::Deferred
+                };
+                (
+                    Poll::Ready(Some(Ok(http_body::Frame::data(chunk)))),
+                    len,
+                    flush,
+                )
+            } else if let Some(trailers) = guard.recv_trailers.take() {
+                (
+                    Poll::Ready(Some(Ok(http_body::Frame::trailers(trailers)))),
+                    0,
+                    RecvReleaseFlush::Immediate,
+                )
+            } else if let Some(error) = guard.recv_error.take() {
+                guard.recv_ended = true;
+                (
+                    Poll::Ready(Some(Err(error))),
+                    0,
+                    RecvReleaseFlush::Immediate,
+                )
+            } else if guard.recv_ended {
+                (Poll::Ready(None), 0, RecvReleaseFlush::Immediate)
+            } else {
+                guard.recv_waker = Some(cx.waker().clone());
+                (Poll::Pending, 0, RecvReleaseFlush::Deferred)
             }
-            return Poll::Ready(Some(Ok(http_body::Frame::data(chunk))));
-        }
-        if let Some(trailers) = guard.recv_trailers.take() {
-            return Poll::Ready(Some(Ok(http_body::Frame::trailers(trailers))));
-        }
-        if let Some(error) = guard.recv_error.take() {
-            guard.recv_ended = true;
-            return Poll::Ready(Some(Err(error)));
-        }
-        if guard.recv_ended {
-            return Poll::Ready(None);
-        }
-        guard.recv_waker = Some(cx.waker().clone());
-        Poll::Pending
+        };
+        self.record_consumed(chunk_len, flush);
+        result
     }
 
     pub(crate) fn is_recv_end_stream(&self) -> bool {
@@ -985,10 +1245,13 @@ impl StreamChannel {
     pub(crate) fn poll_tunnel_read_chunk(
         &self,
         cx: &mut Context<'_>,
-    ) -> Poll<Result<Option<Bytes>, AioductError>> {
+    ) -> Poll<Result<Option<TunnelReadChunk>, AioductError>> {
         let mut guard = self.state.lock();
-        if let Some(chunk) = guard.recv_chunks.pop_front() {
-            return Poll::Ready(Ok(Some(chunk)));
+        if let Some(data) = guard.recv_chunks.pop_front() {
+            return Poll::Ready(Ok(Some(TunnelReadChunk {
+                data,
+                remote_ended: guard.recv_ended,
+            })));
         }
         if let Some(error) = guard.recv_error.clone() {
             return Poll::Ready(Err(error));
@@ -1169,7 +1432,7 @@ impl StreamChannel {
     }
 
     pub(crate) fn close_recv_consumer(&self, extra_unread_bytes: usize) {
-        let (unread, needs_reset) = {
+        let (discarded, needs_reset) = {
             let mut guard = self.state.lock();
             guard.recv_open = false;
             guard.recv_waker = None;
@@ -1179,15 +1442,16 @@ impl StreamChannel {
             }
             guard.recv_trailers = None;
             let needs_reset = !guard.recv_ended && guard.recv_error.is_none();
-            (unread, needs_reset)
+            let discarded = u32::try_from(unread).unwrap_or(u32::MAX);
+            (discarded, needs_reset)
         };
-        if unread > 0 {
-            let clamped = u32::try_from(unread).unwrap_or(u32::MAX);
-            self.control.release_recv_capacity(self.stream_id, clamped);
-        }
-        if needs_reset {
-            self.control.reset_stream(self.stream_id, Reason::Cancel);
-        }
+        let consumed = self.take_pending_release_local();
+        self.control.close_stream_consumer(
+            self.stream_id,
+            needs_reset.then_some(Reason::Cancel),
+            consumed,
+            discarded,
+        );
     }
 
     /// Close a tunnel consumer (`H2UpgradeIo::drop`).
@@ -1199,7 +1463,7 @@ impl StreamChannel {
     /// frames on drop, but return `false` so the pool's reset-retirement
     /// policy applies consistently with ordinary HTTP/2 responses.
     pub(crate) fn close_tunnel_consumer(&self, extra_unread_bytes: usize) -> bool {
-        let (unread, needs_reset, both_halves_clean) = {
+        let (discarded, needs_reset, both_halves_clean) = {
             let mut guard = self.state.lock();
             guard.recv_open = false;
             guard.recv_waker = None;
@@ -1224,15 +1488,16 @@ impl StreamChannel {
                 && !guard.tunnel_stream_retired
                 && guard.recv_error.is_none()
                 && guard.tunnel_write_error.is_none();
-            (unread, needs_reset, both_halves_clean)
+            let discarded = u32::try_from(unread).unwrap_or(u32::MAX);
+            (discarded, needs_reset, both_halves_clean)
         };
-        if unread > 0 {
-            let clamped = u32::try_from(unread).unwrap_or(u32::MAX);
-            self.control.release_recv_capacity(self.stream_id, clamped);
-        }
-        if needs_reset {
-            self.control.reset_stream(self.stream_id, Reason::Cancel);
-        }
+        let consumed = self.take_pending_release_local();
+        self.control.close_stream_consumer(
+            self.stream_id,
+            needs_reset.then_some(Reason::Cancel),
+            consumed,
+            discarded,
+        );
         both_halves_clean
     }
 }
