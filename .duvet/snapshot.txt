@@ -1958,6 +1958,10 @@ SPECIFICATION: references/rfc/rfc9110.txt
     TEXT[!SHOULD,implementation,test]:    program [RFC1952].  A recipient SHOULD consider "x-gzip" to be
     TEXT[!SHOULD,implementation,test]:    equivalent to "gzip".
 
+  SECTION: [Content-Length](#section-8.6)
+    TEXT[implementation,test]:    A server MUST NOT send a Content-Length header field in any response
+    TEXT[implementation,test]:    with a status code of 1xx (Informational) or 204 (No Content).
+
   SECTION: [Weak versus Strong](#section-8.8.1)
     TEXT[implementation,test]:    strong validator is unique across all versions of all representations
     TEXT[implementation,test]:    associated with a particular resource over time.  However, there is
@@ -2160,6 +2164,10 @@ SPECIFICATION: references/rfc/rfc9110.txt
   SECTION: [204 No Content](#section-15.3.5)
     TEXT[implementation,test]:    A 204 response is terminated by the end of the header section; it
     TEXT[implementation,test]:    cannot contain content or trailers.
+
+  SECTION: [205 Reset Content](#section-15.3.6)
+    TEXT[implementation,test]:    Since the 205 status code implies that no additional content will be
+    TEXT[implementation,test]:    provided, a server MUST NOT generate content in a 205 response.
 
   SECTION: [206 Partial Content](#section-15.3.7)
     TEXT[!MUST,implementation,test]:    A client MUST inspect a 206 response's Content-Type and Content-Range
@@ -2635,6 +2643,10 @@ SPECIFICATION: references/rfc/rfc9113.txt
     TEXT[!MUST,implementation,test]:    error (Section 5.4.1) of type COMPRESSION_ERROR.
 
   SECTION: [Stream States](#section-5.1)
+    TEXT[implementation,test]: In this
+    TEXT[implementation,test]:       state, a receiver can ignore WINDOW_UPDATE frames, which might
+    TEXT[implementation,test]:       arrive for a short period after a frame with the END_STREAM flag
+    TEXT[implementation,test]:       set is sent.
     TEXT[!MUST,implementation,test]:    half-closed (remote):  A stream that is "half-closed (remote)" is no
     TEXT[!MUST,implementation,test]:       longer being used by the peer to send frames.  In this state, an
     TEXT[!MUST,implementation,test]:       endpoint is no longer obligated to maintain a receiver flow-
@@ -2760,6 +2772,10 @@ SPECIFICATION: references/rfc/rfc9113.txt
     TEXT[!MUST,implementation,test]:    frame can treat the streams as though they had never been created at
     TEXT[!MUST,implementation,test]:    all, thereby allowing those streams to be retried later on a new
     TEXT[!MUST,implementation,test]:    connection.
+    TEXT[implementation,test]:    A GOAWAY frame might not immediately precede closing of the
+    TEXT[implementation,test]:    connection; a receiver of a GOAWAY that has no more use for the
+    TEXT[implementation,test]:    connection SHOULD still send a GOAWAY frame before terminating the
+    TEXT[implementation,test]:    connection.
     TEXT[!MUST,implementation,test]:    An endpoint MUST treat a GOAWAY frame with a stream identifier other
     TEXT[!MUST,implementation,test]:    than 0x00 as a connection error (Section 5.4.1) of type
     TEXT[!MUST,implementation,test]:    PROTOCOL_ERROR.
@@ -2872,6 +2888,13 @@ SPECIFICATION: references/rfc/rfc9113.txt
     TEXT[!MUST,implementation,test]:    remove connection-specific header fields as discussed in
     TEXT[!MUST,implementation,test]:    Section 7.6.1 of [HTTP], or their messages will be treated by other
     TEXT[!MUST,implementation,test]:    HTTP/2 endpoints as malformed (Section 8.1.1).
+
+  SECTION: [Compressing the Cookie Header Field](#section-8.2.3)
+    TEXT[implementation,test]: If there are multiple Cookie header fields after
+    TEXT[implementation,test]:    decompression, these MUST be concatenated into a single octet string
+    TEXT[implementation,test]:    using the two-octet delimiter of 0x3b, 0x20 (the ASCII string "; ")
+    TEXT[implementation,test]:    before being passed into a non-HTTP/2 context, such as an HTTP/1.1
+    TEXT[implementation,test]:    connection, or a generic HTTP server application.
 
   SECTION: [HTTP Control Data](#section-8.3)
     TEXT[!MUST,implementation,test]:    All pseudo-header fields MUST appear in a field block before all

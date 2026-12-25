@@ -1,6 +1,7 @@
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
+use http::header::{CONTENT_LENGTH, COOKIE, SET_COOKIE};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, Uri, Version};
 
 use crate::error::AioductError;
@@ -16,8 +17,8 @@ use super::frame::{
     TYPE_PUSH_PROMISE, TYPE_SETTINGS, TYPE_WINDOW_UPDATE,
 };
 use super::headers::{
-    HeaderBlockRejection, decode_response_headers, decode_response_trailers,
-    encode_request_headers, encode_request_trailers,
+    HeaderBlockRejection, OutgoingBodyLength, decode_response_headers, decode_response_trailers,
+    encode_request_headers as encode_request_headers_with_framing, encode_request_trailers,
 };
 use super::hpack::{Decoder, Encoder, Indexing};
 use super::settings::{
@@ -25,6 +26,23 @@ use super::settings::{
     SETTINGS_ENABLE_PUSH, SETTINGS_INITIAL_WINDOW_SIZE, SETTINGS_MAX_CONCURRENT_STREAMS,
     SETTINGS_MAX_FRAME_SIZE, SETTINGS_MAX_HEADER_LIST_SIZE,
 };
+
+fn encode_request_headers(
+    encoder: &mut Encoder,
+    request: &Request<()>,
+    exact_body_len: Option<u64>,
+    peer_max_header_list_size: Option<u32>,
+    out: &mut Vec<u8>,
+) -> Result<(), AioductError> {
+    encode_request_headers_with_framing(
+        encoder,
+        request,
+        OutgoingBodyLength::from_exact(exact_body_len),
+        peer_max_header_list_size,
+        out,
+    )
+    .map(|_| ())
+}
 
 fn take_outgoing(conn: &mut ClientConnection) -> Vec<u8> {
     let out = conn.outgoing_bytes().to_vec();
@@ -2433,16 +2451,18 @@ fn client_connection_protocol_violations_and_flow_control_paths() {
         );
     }
 
-    // 6. WINDOW_UPDATE: idle stream, closed stream (ignored), stream overflow, connection unblock.
+    // 6. WINDOW_UPDATE: half-closed (local) ignored, open stream overflow, closed stream ignored,
+    //    idle stream ProtocolError, connection unblock.
     let mut conn = ClientConnection::new(LocalSettings::default(), t0);
     conn.feed_bytes(&server_settings_frame(&[]), t0);
     let s1 = conn.open_stream(&mk_post(), false, None).unwrap();
     let s3 = conn.open_stream(&mk_post(), false, None).unwrap();
+    let s5 = conn.open_stream(&mk_post(), false, None).unwrap();
     let _ = drain_events(&mut conn);
     // Send body filling connection window, then open window with connection WINDOW_UPDATE.
     conn.send_data(s1, Bytes::from(vec![b'x'; 40_000]), false);
     conn.send_data(s3, Bytes::from(vec![b'y'; 40_000]), true);
-    // Empty END_STREAM after prior data on s1.
+    // Empty END_STREAM after prior data on s1 transitions s1 to half-closed (local).
     conn.send_data(s1, Bytes::new(), true);
     assert!(!conn.can_queue_data(s1));
     // Sending on closed/unknown stream is a no-op.
@@ -2453,10 +2473,19 @@ fn client_connection_protocol_violations_and_flow_control_paths() {
 
     let mut wire = BytesMut::new();
     frame::encode_window_update(0, 65_535, &mut wire);
-    // Stream WINDOW_UPDATE overflow on s1 -> stream FlowControlError.
+    // WINDOW_UPDATE on half-closed (local) s1 is ignored per RFC 9113 §5.1.
     frame::encode_window_update(s1, 0x7fff_ffff, &mut wire);
+    // Stream WINDOW_UPDATE overflow on open s5 -> stream FlowControlError.
+    frame::encode_window_update(s5, 0x7fff_ffff, &mut wire);
     conn.feed_bytes(&wire, t0);
-    assert!(drain_events(&mut conn).iter().any(|e| matches!(
+    let events = drain_events(&mut conn);
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, ClientEvent::StreamFailed { stream_id, .. } if *stream_id == s1)),
+        "half-closed (local) stream s1 must ignore WINDOW_UPDATE"
+    );
+    assert!(events.iter().any(|e| matches!(
         e,
         ClientEvent::StreamFailed {
             stream_id,
@@ -2464,11 +2493,11 @@ fn client_connection_protocol_violations_and_flow_control_paths() {
                 reason: Reason::FlowControlError,
                 ..
             }
-        } if *stream_id == s1
+        } if *stream_id == s5
     )));
-    // WINDOW_UPDATE on closed s1 is ignored.
+    // WINDOW_UPDATE on closed s5 is ignored.
     let mut wire = BytesMut::new();
-    frame::encode_window_update(s1, 1024, &mut wire);
+    frame::encode_window_update(s5, 1024, &mut wire);
     conn.feed_bytes(&wire, t0);
     assert!(!conn.is_terminated());
     // WINDOW_UPDATE on idle stream 99 -> connection ProtocolError.
@@ -3394,12 +3423,14 @@ fn continuous_upload_with_interleaved_pings_retires_control_watermarks() {
     conn.send_data(sid, Bytes::from(vec![b'u'; 4 * 1024 * 1024]), false);
     assert!(!conn.outgoing_bytes().is_empty());
 
-    // Interleave 300 PING frames (> 256) while draining partial chunks so out_buf
-    // is NEVER empty, yet every PING ACK watermark is retired cleanly.
+    // Interleave 300 time-spaced PING frames (> 256) while draining partial
+    // chunks so out_buf is NEVER empty, yet every PING ACK watermark is retired
+    // cleanly without tripping the slow-read watermark limit.
     for i in 0u64..300 {
+        let now = t0 + Duration::from_millis(i * 50);
         let mut ping = BytesMut::new();
         frame::encode_ping(false, i.to_be_bytes(), &mut ping);
-        conn.feed_bytes(&ping, t0);
+        conn.feed_bytes(&ping, now);
         let half = (conn.outgoing_bytes().len() / 2).max(1);
         conn.advance_outgoing(half);
         // Drain enough to pass each ping watermark while keeping upload data queued.
@@ -3682,22 +3713,27 @@ fn flood_guards_block_interleaved_bypasses_duplicate_goaway_and_reset_stream_hpa
     conn.feed_bytes(&server_settings_frame(&[]), t0);
     let s1 = conn.open_stream(&mk_get(), true, None).unwrap();
     let _ = drain_events(&mut conn);
-    // Saturate pending_control_watermarks with 256 PINGs (without draining out_buf).
-    let mut fill = BytesMut::new();
+    // Saturate pending_control_watermarks with 256 time-spaced PINGs (passing
+    // the rate limiter, without draining out_buf) so the slow-read watermark
+    // limit specifically fires on the 257th peer-triggered RST_STREAM.
     for i in 0u64..255 {
         // 1 already charged by initial server SETTINGS ACK -> 256 total pending.
-        frame::encode_ping(false, i.to_be_bytes(), &mut fill);
+        let mut ping = BytesMut::new();
+        frame::encode_ping(false, i.to_be_bytes(), &mut ping);
+        conn.feed_bytes(&ping, t0 + Duration::from_millis((i + 1) * 50));
     }
+    assert!(!conn.is_terminated());
     // 257th peer-triggered control response via malformed stream frame fails connection cleanly.
+    let mut bad_frame = BytesMut::new();
     FrameHeader {
         length: 4,
         frame_type: TYPE_PRIORITY,
         flags: 0,
         stream_id: s1,
     }
-    .encode(&mut fill);
-    fill.extend_from_slice(&[0; 4]);
-    conn.feed_bytes(&fill, t0);
+    .encode(&mut bad_frame);
+    bad_frame.extend_from_slice(&[0; 4]);
+    conn.feed_bytes(&bad_frame, t0 + Duration::from_millis(256 * 50));
     let events = drain_events(&mut conn);
     assert!(events.iter().any(|e| matches!(
         e,
@@ -4856,23 +4892,23 @@ fn decode_response_headers_keeps_hpack_sync_after_malformed_field() {
     );
 }
 
+fn parse_wire_frames(mut raw: &[u8]) -> Vec<(FrameHeader, Vec<u8>)> {
+    let mut out = Vec::new();
+    while raw.len() >= frame::FRAME_HEADER_LEN {
+        let mut h = [0u8; frame::FRAME_HEADER_LEN];
+        h.copy_from_slice(&raw[..frame::FRAME_HEADER_LEN]);
+        let hdr = FrameHeader::parse(&h);
+        let len = hdr.length as usize;
+        let payload = raw[frame::FRAME_HEADER_LEN..frame::FRAME_HEADER_LEN + len].to_vec();
+        out.push((hdr, payload));
+        raw = &raw[frame::FRAME_HEADER_LEN + len..];
+    }
+    assert!(raw.is_empty(), "trailing unparsed wire bytes");
+    out
+}
+
 #[test]
 fn queue_data_coalesces_adjacent_small_chunks_into_single_data_frame() {
-    fn parse_wire_frames(mut raw: &[u8]) -> Vec<(FrameHeader, Vec<u8>)> {
-        let mut out = Vec::new();
-        while raw.len() >= frame::FRAME_HEADER_LEN {
-            let mut h = [0u8; frame::FRAME_HEADER_LEN];
-            h.copy_from_slice(&raw[..frame::FRAME_HEADER_LEN]);
-            let hdr = FrameHeader::parse(&h);
-            let len = hdr.length as usize;
-            let payload = raw[frame::FRAME_HEADER_LEN..frame::FRAME_HEADER_LEN + len].to_vec();
-            out.push((hdr, payload));
-            raw = &raw[frame::FRAME_HEADER_LEN + len..];
-        }
-        assert!(raw.is_empty(), "trailing unparsed wire bytes");
-        out
-    }
-
     let t0 = Instant::now();
     let mut conn = ClientConnection::new(LocalSettings::default(), t0);
     let _ = take_outgoing(&mut conn);
@@ -4890,7 +4926,8 @@ fn queue_data_coalesces_adjacent_small_chunks_into_single_data_frame() {
     let _ = take_outgoing(&mut conn);
 
     for i in 0..8usize {
-        conn.queue_data(s1, Bytes::from(vec![b'a' + (i as u8); 256]), i == 7);
+        conn.queue_data(s1, Bytes::from(vec![b'a' + (i as u8); 256]), i == 7)
+            .unwrap();
     }
     conn.flush_queued_data();
 
@@ -4912,9 +4949,10 @@ fn queue_data_coalesces_adjacent_small_chunks_into_single_data_frame() {
     let s3 = conn.open_stream(&post, false, Some(20_000)).unwrap();
     let _ = take_outgoing(&mut conn);
     for _ in 0..20 {
-        conn.queue_data(s3, Bytes::from(vec![b'z'; 1000]), false);
+        conn.queue_data(s3, Bytes::from(vec![b'z'; 1000]), false)
+            .unwrap();
     }
-    conn.queue_data(s3, Bytes::new(), true);
+    conn.queue_data(s3, Bytes::new(), true).unwrap();
     conn.flush_queued_data();
 
     let raw2 = take_outgoing(&mut conn);
@@ -5443,8 +5481,10 @@ fn outgoing_data_caps_frame_size_to_high_water_under_large_peer_max_frame_size()
     let _ = take_outgoing(&mut conn);
 
     // Queue 256 KiB on s1 and 8 KiB on s3, then flush once.
-    conn.queue_data(s1, Bytes::from(vec![b'1'; 256 * 1024]), true);
-    conn.queue_data(s3, Bytes::from(vec![b'3'; 8 * 1024]), true);
+    conn.queue_data(s1, Bytes::from(vec![b'1'; 256 * 1024]), true)
+        .unwrap();
+    conn.queue_data(s3, Bytes::from(vec![b'3'; 8 * 1024]), true)
+        .unwrap();
     conn.flush_queued_data();
 
     let first_batch = take_outgoing(&mut conn);
@@ -5635,4 +5675,1039 @@ fn small_peer_initial_window_and_recently_reset_window_updates_avoid_false_calm(
             })
         }
     )));
+}
+
+#[test]
+fn rst_stream_refused_stream_is_unprocessed_only_before_any_response_headers() {
+    let t0 = Instant::now();
+    let mut conn = ClientConnection::new(LocalSettings::default(), t0);
+    conn.feed_bytes(&server_settings_frame(&[]), t0);
+    let _ = drain_events(&mut conn);
+
+    let post = Request::builder()
+        .method(Method::POST)
+        .uri("https://example.com/submit")
+        .version(Version::HTTP_2)
+        .body(())
+        .unwrap();
+    let s_unprocessed = conn.open_stream(&post, true, None).unwrap();
+    let s_after_1xx = conn.open_stream(&post, true, None).unwrap();
+    let s_after_200 = conn.open_stream(&post, true, None).unwrap();
+    let _ = take_outgoing(&mut conn);
+
+    let h100 = encode_response_block(&[(b":status", b"100")]);
+    let h200 = encode_response_block(&[(b":status", b"200")]);
+    let mut wire = BytesMut::new();
+    frame::encode_rst_stream(s_unprocessed, Reason::RefusedStream, &mut wire);
+    frame::encode_headers_block(s_after_1xx, &h100, false, 16_384, &mut wire);
+    frame::encode_rst_stream(s_after_1xx, Reason::RefusedStream, &mut wire);
+    frame::encode_headers_block(s_after_200, &h200, false, 16_384, &mut wire);
+    frame::encode_rst_stream(s_after_200, Reason::RefusedStream, &mut wire);
+    conn.feed_bytes(&wire, t0);
+
+    let events = drain_events(&mut conn);
+    assert!(events.iter().any(|e| matches!(
+        e,
+        ClientEvent::StreamFailed {
+            stream_id,
+            fault: StreamFault::UnprocessedRefusedStream,
+        } if *stream_id == s_unprocessed
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        ClientEvent::StreamFailed {
+            stream_id,
+            fault: StreamFault::RemoteReset { error_code },
+        } if *stream_id == s_after_1xx && *error_code == Reason::RefusedStream.code()
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        ClientEvent::StreamFailed {
+            stream_id,
+            fault: StreamFault::RemoteReset { error_code },
+        } if *stream_id == s_after_200 && *error_code == Reason::RefusedStream.code()
+    )));
+}
+
+//= references/rfc/rfc9113.txt#section-5.1
+//= type=test
+//# In this
+//# state, a receiver can ignore WINDOW_UPDATE frames, which might
+//# arrive for a short period after a frame with the END_STREAM flag
+//# set is sent.
+#[test]
+fn half_closed_local_window_update_avoids_settings_desync_and_blocks_floods() {
+    let t0 = Instant::now();
+    let mut conn = ClientConnection::new(LocalSettings::default(), t0);
+    // Pipeline GET (half-closed local immediately) BEFORE server's initial SETTINGS.
+    let get = Request::builder()
+        .method(Method::GET)
+        .uri("https://example.com/pipelined")
+        .version(Version::HTTP_2)
+        .body(())
+        .unwrap();
+    let sid = conn.open_stream(&get, true, None).unwrap();
+    let _ = take_outgoing(&mut conn);
+
+    // Server advertises INITIAL_WINDOW_SIZE=0 (skipped on half-closed local stream)
+    // and sends a valid in-flight WINDOW_UPDATE(sid, 2^31-1) + 200 OK.
+    let mut wire = BytesMut::new();
+    wire.extend_from_slice(&server_settings_frame(&[(SETTINGS_INITIAL_WINDOW_SIZE, 0)]));
+    frame::encode_window_update(sid, 0x7fff_ffff, &mut wire);
+    let h200 = encode_response_block(&[(b":status", b"200")]);
+    frame::encode_headers_block(sid, &h200, true, 16_384, &mut wire);
+    conn.feed_bytes(&wire, t0);
+    assert!(!conn.is_terminated());
+    let events = drain_events(&mut conn);
+    assert!(events.iter().any(|e| matches!(
+        e,
+        ClientEvent::ResponseHeaders {
+            stream_id,
+            response,
+            end_stream: true,
+            ..
+        } if *stream_id == sid && response.status() == StatusCode::OK
+    )));
+
+    // Flooding WINDOW_UPDATE frames on a half-closed (local) stream still trips ENHANCE_YOUR_CALM.
+    let s2 = conn.open_stream(&get, true, None).unwrap();
+    let mut flood = BytesMut::new();
+    for _ in 0..70 {
+        frame::encode_window_update(s2, 1024, &mut flood);
+    }
+    conn.feed_bytes(&flood, t0);
+    assert!(conn.is_terminated());
+    assert!(drain_events(&mut conn).iter().any(|e| matches!(
+        e,
+        ClientEvent::ConnectionTerminated {
+            fault: Some(ConnectionFault::LocalProtocol {
+                reason: Reason::EnhanceYourCalm,
+                ..
+            })
+        }
+    )));
+}
+
+#[test]
+fn leaky_bucket_non_productive_and_tiny_data_flood_guards_resist_bypass_without_false_positives() {
+    let t0 = Instant::now();
+    let get = Request::builder()
+        .method(Method::GET)
+        .uri("https://example.com/stream")
+        .version(Version::HTTP_2)
+        .body(())
+        .unwrap();
+    let h200 = encode_response_block(&[(b":status", b"200")]);
+
+    // 1. Interleaving 63 PRIORITY frames with a 1-byte DATA frame must NOT reset
+    //    `non_productive_frames` to 0: the next pair fails with ENHANCE_YOUR_CALM.
+    let mut conn = ClientConnection::new(LocalSettings::default(), t0);
+    conn.feed_bytes(&server_settings_frame(&[]), t0);
+    let sid = conn.open_stream(&get, true, None).unwrap();
+    let mut wire = BytesMut::new();
+    frame::encode_headers_block(sid, &h200, false, 16_384, &mut wire);
+    for _ in 0..63 {
+        wire.extend_from_slice(&[0, 0, 5, TYPE_PRIORITY, 0, 0, 0, 0, 1, 0, 0, 0, 0, 16]);
+    }
+    frame::encode_data(sid, b"x", false, &mut wire);
+    for _ in 0..2 {
+        wire.extend_from_slice(&[0, 0, 5, TYPE_PRIORITY, 0, 0, 0, 0, 1, 0, 0, 0, 0, 16]);
+    }
+    conn.feed_bytes(&wire, t0);
+    assert!(conn.is_terminated());
+    assert!(drain_events(&mut conn).iter().any(|e| matches!(
+        e,
+        ClientEvent::ConnectionTerminated {
+            fault: Some(ConnectionFault::LocalProtocol {
+                reason: Reason::EnhanceYourCalm,
+                ..
+            })
+        }
+    )));
+
+    // 2. Pure sustained 1-byte non-END_STREAM DATA flood in 0 ms on an unconstrained
+    //    HTTP response fails with ENHANCE_YOUR_CALM once burst (256) + budget (64) exhaust.
+    let mut conn2 = ClientConnection::new(LocalSettings::default(), t0);
+    conn2.feed_bytes(&server_settings_frame(&[]), t0);
+    let s1 = conn2.open_stream(&get, true, None).unwrap();
+    let mut wire = BytesMut::new();
+    frame::encode_headers_block(s1, &h200, false, 16_384, &mut wire);
+    for _ in 0..325 {
+        frame::encode_data(s1, b"a", false, &mut wire);
+    }
+    conn2.feed_bytes(&wire, t0);
+    assert!(conn2.is_terminated());
+    assert!(drain_events(&mut conn2).iter().any(|e| matches!(
+        e,
+        ClientEvent::ConnectionTerminated {
+            fault: Some(ConnectionFault::LocalProtocol {
+                reason: Reason::EnhanceYourCalm,
+                ..
+            })
+        }
+    )));
+
+    // 3. Legitimate time-paced SSE stream (400 x 16-byte events at 10 ms intervals = 100/s)
+    //    must succeed without false positives.
+    let mut conn3 = ClientConnection::new(LocalSettings::default(), t0);
+    conn3.feed_bytes(&server_settings_frame(&[]), t0);
+    let s1 = conn3.open_stream(&get, true, None).unwrap();
+    let mut hdr = BytesMut::new();
+    frame::encode_headers_block(s1, &h200, false, 16_384, &mut hdr);
+    conn3.feed_bytes(&hdr, t0);
+    for i in 0u64..400 {
+        let mut chunk = BytesMut::new();
+        frame::encode_data(s1, b"data: hello\n\n   ", false, &mut chunk);
+        conn3.feed_bytes(&chunk, t0 + Duration::from_millis((i + 1) * 10));
+        assert!(!conn3.is_terminated(), "SSE event {i} must not fail");
+    }
+
+    // 4. Interactive CONNECT tunnel sending 400 x 1-byte DATA frames in 0 ms must succeed.
+    let mut conn4 = ClientConnection::new(LocalSettings::default(), t0);
+    conn4.feed_bytes(&server_settings_frame(&[]), t0);
+    let connect = Request::builder()
+        .method(Method::CONNECT)
+        .uri("tunnel.example:443")
+        .version(Version::HTTP_2)
+        .body(())
+        .unwrap();
+    let sc = conn4.open_stream(&connect, false, None).unwrap();
+    let mut tunnel_wire = BytesMut::new();
+    frame::encode_headers_block(sc, &h200, false, 16_384, &mut tunnel_wire);
+    for _ in 0..400 {
+        frame::encode_data(sc, b"k", false, &mut tunnel_wire);
+    }
+    conn4.feed_bytes(&tunnel_wire, t0);
+    assert!(
+        !conn4.is_terminated(),
+        "CONNECT tunnel must allow many small DATA frames"
+    );
+
+    // 5. Window-constrained stream (initial_stream_window_size = 64 < 128) sending
+    //    400 x 32-byte chunks as capacity is released must succeed.
+    let tight_cfg = Http2Config::new().initial_stream_window_size(64);
+    let mut conn5 = ClientConnection::new(LocalSettings::from_config(Some(&tight_cfg)), t0);
+    conn5.feed_bytes(&server_settings_frame(&[]), t0);
+    let st = conn5.open_stream(&get, true, None).unwrap();
+    let mut hdr = BytesMut::new();
+    frame::encode_headers_block(st, &h200, false, 16_384, &mut hdr);
+    conn5.feed_bytes(&hdr, t0);
+    for i in 0..400 {
+        let mut chunk = BytesMut::new();
+        frame::encode_data(st, &[b'w'; 32], false, &mut chunk);
+        conn5.feed_bytes(&chunk, t0);
+        conn5.release_recv_capacity(st, 32, t0);
+        assert!(
+            !conn5.is_terminated(),
+            "window-constrained chunk {i} must not trip tiny DATA guard"
+        );
+    }
+}
+
+#[test]
+fn ping_and_settings_flood_guards_block_writable_socket_floods_and_oversized_settings() {
+    let t0 = Instant::now();
+
+    // 1. Initial server SETTINGS frame with 65 entries (> 64) fails with ENHANCE_YOUR_CALM.
+    let mut conn = ClientConnection::new(LocalSettings::default(), t0);
+    let oversized: Vec<(u16, u32)> = (0..65u16).map(|i| (0x1000 + i, u32::from(i))).collect();
+    conn.feed_bytes(&server_settings_frame(&oversized), t0);
+    assert!(conn.is_terminated());
+    assert!(matches!(
+        conn.preface_state(),
+        PrefaceState::Invalid {
+            reason: Reason::EnhanceYourCalm,
+            ..
+        }
+    ));
+
+    // 2. PING(ack=false) flood on a fully writable socket (draining out_buf after
+    //    every single frame so pending_control_watermarks stays 0) fails after burst (64).
+    let mut conn2 = ClientConnection::new(LocalSettings::default(), t0);
+    conn2.feed_bytes(&server_settings_frame(&[]), t0);
+    let _ = take_outgoing(&mut conn2);
+    let _ = drain_events(&mut conn2);
+    for i in 0u64..65 {
+        let mut ping = BytesMut::new();
+        frame::encode_ping(false, i.to_be_bytes(), &mut ping);
+        conn2.feed_bytes(&ping, t0);
+        let _ = take_outgoing(&mut conn2);
+    }
+    assert!(conn2.is_terminated());
+    assert!(drain_events(&mut conn2).iter().any(|e| matches!(
+        e,
+        ClientEvent::ConnectionTerminated {
+            fault: Some(ConnectionFault::LocalProtocol {
+                reason: Reason::EnhanceYourCalm,
+                ..
+            })
+        }
+    )));
+
+    // 3. Post-preface SETTINGS(ack=false) flood on a fully writable socket fails after burst (64).
+    let mut conn3 = ClientConnection::new(LocalSettings::default(), t0);
+    conn3.feed_bytes(&server_settings_frame(&[]), t0);
+    let _ = take_outgoing(&mut conn3);
+    let _ = drain_events(&mut conn3);
+    for i in 0u32..65 {
+        let settings = server_settings_frame(&[(SETTINGS_MAX_CONCURRENT_STREAMS, 100 + i)]);
+        conn3.feed_bytes(&settings, t0);
+        let _ = take_outgoing(&mut conn3);
+    }
+    assert!(conn3.is_terminated());
+    assert!(drain_events(&mut conn3).iter().any(|e| matches!(
+        e,
+        ClientEvent::ConnectionTerminated {
+            fault: Some(ConnectionFault::LocalProtocol {
+                reason: Reason::EnhanceYourCalm,
+                ..
+            })
+        }
+    )));
+
+    // 4. Time-spaced post-preface empty SETTINGS frames (50 ms apart, passing
+    //    rate budget) still exhaust non_productive_frames and fail with ENHANCE_YOUR_CALM.
+    let mut conn4 = ClientConnection::new(LocalSettings::default(), t0);
+    conn4.feed_bytes(&server_settings_frame(&[]), t0);
+    let _ = take_outgoing(&mut conn4);
+    let _ = drain_events(&mut conn4);
+    for i in 0u64..65 {
+        let empty = server_settings_frame(&[]);
+        conn4.feed_bytes(&empty, t0 + Duration::from_millis((i + 1) * 50));
+        let _ = take_outgoing(&mut conn4);
+    }
+    assert!(conn4.is_terminated());
+    assert!(drain_events(&mut conn4).iter().any(|e| matches!(
+        e,
+        ClientEvent::ConnectionTerminated {
+            fault: Some(ConnectionFault::LocalProtocol {
+                reason: Reason::EnhanceYourCalm,
+                ..
+            })
+        }
+    )));
+}
+
+//= references/rfc/rfc8441.txt#section-3
+//= type=test
+//# Upon receipt of SETTINGS_ENABLE_CONNECT_PROTOCOL with a value of 1, a
+//# client MAY use the Extended CONNECT as defined in this document when
+//# creating new streams.
+#[test]
+fn extended_connect_open_stream_requires_peer_enable_connect_protocol_setting() {
+    let t0 = Instant::now();
+    let mut req = Request::builder()
+        .method(Method::CONNECT)
+        .uri("https://example.com/ws")
+        .version(Version::HTTP_2)
+        .body(())
+        .unwrap();
+    req.extensions_mut()
+        .insert(Protocol::from_static("websocket"));
+
+    // Pending (before initial server SETTINGS) -> rejected with Unsupported.
+    let mut conn = ClientConnection::new(LocalSettings::default(), t0);
+    assert!(matches!(
+        conn.open_stream(&req, false, None),
+        Err(OpenStreamRejection::InvalidRequest(
+            AioductError::Unsupported(_)
+        ))
+    ));
+
+    // Disabled (initial server SETTINGS omitted ENABLE_CONNECT_PROTOCOL) -> rejected.
+    conn.feed_bytes(&server_settings_frame(&[]), t0);
+    assert!(matches!(
+        conn.open_stream(&req, false, None),
+        Err(OpenStreamRejection::InvalidRequest(
+            AioductError::Unsupported(_)
+        ))
+    ));
+
+    // Enabled (SETTINGS_ENABLE_CONNECT_PROTOCOL = 1) -> accepted.
+    conn.feed_bytes(
+        &server_settings_frame(&[(SETTINGS_ENABLE_CONNECT_PROTOCOL, 1)]),
+        t0,
+    );
+    assert_eq!(conn.open_stream(&req, false, None), Ok(1));
+}
+
+#[test]
+fn incoming_response_trailers_reject_forbidden_fields_while_preserving_hpack_sync() {
+    let t0 = Instant::now();
+    let mut conn = ClientConnection::new(LocalSettings::default(), t0);
+    conn.feed_bytes(&server_settings_frame(&[]), t0);
+    let get = Request::builder()
+        .method(Method::GET)
+        .uri("https://example.com/trailers")
+        .version(Version::HTTP_2)
+        .body(())
+        .unwrap();
+    let s1 = conn.open_stream(&get, true, None).unwrap();
+    let s3 = conn.open_stream(&get, true, None).unwrap();
+    let s5 = conn.open_stream(&get, true, None).unwrap();
+    let _ = drain_events(&mut conn);
+
+    // Direct decoder check across forbidden vs response-allowed trailer names.
+    for forbidden in [
+        &b"content-length"[..],
+        b"set-cookie",
+        b"cache-control",
+        b"location",
+        b"trailer",
+        b"authorization",
+        b"cookie",
+        b"host",
+        b"www-authenticate",
+    ] {
+        let block = encode_response_block(&[(forbidden, b"1")]);
+        assert!(
+            matches!(
+                decode_response_trailers(&mut Decoder::default(), &block, 16_384),
+                Err(HeaderBlockRejection::Malformed(_))
+            ),
+            "forbidden response trailer `{}` must be rejected",
+            String::from_utf8_lossy(forbidden)
+        );
+    }
+    let allowed_block = encode_response_block(&[
+        (b"etag", b"\"v1\""),
+        (b"accept-ranges", b"bytes"),
+        (b"grpc-status", b"0"),
+    ]);
+    let allowed = decode_response_trailers(&mut Decoder::default(), &allowed_block, 16_384)
+        .expect("response-permitted trailers must decode");
+    assert_eq!(allowed.get("etag").unwrap(), "\"v1\"");
+    assert_eq!(allowed.get("grpc-status").unwrap(), "0");
+
+    // On a live connection, a forbidden trailer rejects only stream s1 with
+    // PROTOCOL_ERROR while keeping HPACK dynamic table synchronized for s3.
+    let mut server_enc = Encoder::default();
+    let mut h_s1 = Vec::new();
+    server_enc.begin_block(&mut h_s1);
+    server_enc.encode_field(b":status", b"200", Indexing::Incremental, &mut h_s1);
+
+    let mut bad_tr = Vec::new();
+    server_enc.begin_block(&mut bad_tr);
+    server_enc.encode_field(b"set-cookie", b"a=b", Indexing::Incremental, &mut bad_tr);
+    server_enc.encode_field(
+        b"x-synced-after-bad-trailer",
+        b"synced-val",
+        Indexing::Incremental,
+        &mut bad_tr,
+    );
+
+    let mut h_s3 = Vec::new();
+    server_enc.begin_block(&mut h_s3);
+    server_enc.encode_field(b":status", b"200", Indexing::Incremental, &mut h_s3);
+    server_enc.encode_field(
+        b"x-synced-after-bad-trailer",
+        b"synced-val",
+        Indexing::Incremental,
+        &mut h_s3,
+    );
+
+    let mut h_s5 = Vec::new();
+    server_enc.begin_block(&mut h_s5);
+    server_enc.encode_field(b":status", b"200", Indexing::Incremental, &mut h_s5);
+    let mut ok_tr = Vec::new();
+    server_enc.begin_block(&mut ok_tr);
+    server_enc.encode_field(b"etag", b"\"ok\"", Indexing::Incremental, &mut ok_tr);
+
+    let mut wire = BytesMut::new();
+    frame::encode_headers_block(s1, &h_s1, false, 16_384, &mut wire);
+    frame::encode_headers_block(s1, &bad_tr, true, 16_384, &mut wire);
+    frame::encode_headers_block(s3, &h_s3, true, 16_384, &mut wire);
+    frame::encode_headers_block(s5, &h_s5, false, 16_384, &mut wire);
+    frame::encode_headers_block(s5, &ok_tr, true, 16_384, &mut wire);
+    conn.feed_bytes(&wire, t0);
+
+    assert!(!conn.is_terminated());
+    let events = drain_events(&mut conn);
+    assert!(events.iter().any(|e| matches!(
+        e,
+        ClientEvent::StreamFailed {
+            stream_id,
+            fault: StreamFault::Protocol {
+                reason: Reason::ProtocolError,
+                ..
+            }
+        } if *stream_id == s1
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        ClientEvent::ResponseHeaders {
+            stream_id,
+            response,
+            ..
+        } if *stream_id == s3
+            && response.headers().get("x-synced-after-bad-trailer")
+                == Some(&HeaderValue::from_static("synced-val"))
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        ClientEvent::ResponseTrailers {
+            stream_id,
+            trailers,
+        } if *stream_id == s5 && trailers.get("etag") == Some(&HeaderValue::from_static("\"ok\""))
+    )));
+}
+
+#[test]
+fn outgoing_request_content_length_validation_and_streaming_body_enforcement() {
+    let t0 = Instant::now();
+    let mut conn = ClientConnection::new(LocalSettings::default(), t0);
+    conn.feed_bytes(&server_settings_frame(&[]), t0);
+    let _ = drain_events(&mut conn);
+
+    // 1. Invalid, comma-separated, overflow, duplicate, or conflicting Content-Length rejected.
+    for bad_values in [
+        vec!["abc"],
+        vec!["-5"],
+        vec!["+5"],
+        vec!["5, 5"],
+        vec!["9999999999999999999999999"],
+        vec!["5", "5"],
+        vec!["05", "5"],
+        vec!["5", "10"],
+    ] {
+        let mut builder = Request::builder()
+            .method(Method::POST)
+            .uri("https://example.com/upload")
+            .version(Version::HTTP_2);
+        for val in bad_values {
+            builder = builder.header("content-length", val);
+        }
+        let req = builder.body(()).unwrap();
+        assert!(matches!(
+            conn.open_stream(&req, false, None),
+            Err(OpenStreamRejection::InvalidRequest(
+                AioductError::InvalidHeader(_)
+            ))
+        ));
+    }
+
+    // 2. CONNECT also rejects duplicate Content-Length: 0 headers (RFC 9110 §5.3 / §8.6).
+    let mut dup_connect_cl = Request::builder()
+        .method(Method::CONNECT)
+        .uri("proxy.example:443")
+        .version(Version::HTTP_2)
+        .body(())
+        .unwrap();
+    dup_connect_cl
+        .headers_mut()
+        .append(CONTENT_LENGTH, HeaderValue::from_static("0"));
+    dup_connect_cl
+        .headers_mut()
+        .append(CONTENT_LENGTH, HeaderValue::from_static("0"));
+    assert!(matches!(
+        conn.open_stream(&dup_connect_cl, false, None),
+        Err(OpenStreamRejection::InvalidRequest(
+            AioductError::InvalidHeader(_)
+        ))
+    ));
+
+    // 3. Mismatch against exact_body_len or non-zero CL on end_stream=true rejected.
+    let mismatch_req = Request::builder()
+        .method(Method::POST)
+        .uri("https://example.com/upload")
+        .version(Version::HTTP_2)
+        .header("content-length", "10")
+        .body(())
+        .unwrap();
+    assert!(matches!(
+        conn.open_stream(&mismatch_req, false, Some(5)),
+        Err(OpenStreamRejection::InvalidRequest(
+            AioductError::InvalidHeader(_)
+        ))
+    ));
+    assert!(matches!(
+        conn.open_stream(&mismatch_req, true, None),
+        Err(OpenStreamRejection::InvalidRequest(
+            AioductError::InvalidHeader(_)
+        ))
+    ));
+
+    // 4. Connection: content-length strips invalid explicit Content-Length before synthesis.
+    let stripped_invalid_cl = Request::builder()
+        .method(Method::POST)
+        .uri("https://example.com/upload")
+        .version(Version::HTTP_2)
+        .header("connection", "content-length")
+        .header("content-length", "not-a-number")
+        .body(())
+        .unwrap();
+    let mut enc_stripped = Encoder::default();
+    let mut out_stripped = Vec::new();
+    encode_request_headers(
+        &mut enc_stripped,
+        &stripped_invalid_cl,
+        Some(5),
+        None,
+        &mut out_stripped,
+    )
+    .unwrap();
+    let mut dec_stripped = Decoder::default();
+    let mut stripped_fields = Vec::new();
+    dec_stripped
+        .decode(&out_stripped, 16_384, |f| stripped_fields.push(f))
+        .unwrap();
+    let stripped_cls: Vec<&[u8]> = stripped_fields
+        .iter()
+        .filter(|f| f.name.as_ref() == b"content-length")
+        .map(|f| f.value.as_ref())
+        .collect();
+    assert_eq!(stripped_cls, vec![&b"5"[..]]);
+
+    // 5. Single valid Content-Length matching exact_body_len succeeds and emits one line.
+    let single_ok = Request::builder()
+        .method(Method::POST)
+        .uri("https://example.com/upload")
+        .version(Version::HTTP_2)
+        .header("content-length", "5")
+        .body(())
+        .unwrap();
+    let s_single = conn.open_stream(&single_ok, false, Some(5)).unwrap();
+    assert!(
+        conn.queue_data(s_single, Bytes::from_static(b"hello"), true)
+            .is_ok()
+    );
+
+    // 6. Streaming body with explicit Content-Length: 5 enforces overflow and early end.
+    let stream_req = Request::builder()
+        .method(Method::POST)
+        .uri("https://example.com/stream-cl")
+        .version(Version::HTTP_2)
+        .header("content-length", "5")
+        .body(())
+        .unwrap();
+    let s_stream = conn.open_stream(&stream_req, false, None).unwrap();
+    assert!(
+        conn.queue_data(s_stream, Bytes::from_static(b"hel"), false)
+            .is_ok()
+    );
+    // Exceeding Content-Length (3 + 3 > 5) is rejected without mutating byte count.
+    assert!(matches!(
+        conn.queue_data(s_stream, Bytes::from_static(b"loo"), false),
+        Err(AioductError::InvalidHeader(_))
+    ));
+    // Early END_STREAM (3 + 0 < 5) and early trailers (3 < 5) are rejected.
+    assert!(matches!(
+        conn.queue_data(s_stream, Bytes::new(), true),
+        Err(AioductError::InvalidHeader(_))
+    ));
+    assert!(matches!(
+        conn.queue_trailers(s_stream, HeaderMap::new()),
+        Err(AioductError::InvalidHeader(_))
+    ));
+    // Exact remaining 2 bytes + trailers succeed.
+    assert!(
+        conn.queue_data(s_stream, Bytes::from_static(b"lo"), false)
+            .is_ok()
+    );
+    assert!(conn.queue_trailers(s_stream, HeaderMap::new()).is_ok());
+}
+
+//= references/rfc/rfc9110.txt#section-8.6
+//= type=test
+//# A server MUST NOT send a Content-Length header field in any response
+//# with a status code of 1xx (Informational) or 204 (No Content).
+//
+//= references/rfc/rfc9110.txt#section-15.3.6
+//= type=test
+//# Since the 205 status code implies that no additional content will be
+//# provided, a server MUST NOT generate content in a 205 response.
+#[test]
+fn response_content_length_rules_align_with_rfc_for_1xx_204_205_and_2xx_connect() {
+    let t0 = Instant::now();
+    let mut conn = ClientConnection::new(LocalSettings::default(), t0);
+    conn.feed_bytes(&server_settings_frame(&[]), t0);
+    let get = Request::builder()
+        .method(Method::GET)
+        .uri("https://example.com/rfc-cl")
+        .version(Version::HTTP_2)
+        .body(())
+        .unwrap();
+    let connect = Request::builder()
+        .method(Method::CONNECT)
+        .uri("proxy.example:443")
+        .version(Version::HTTP_2)
+        .body(())
+        .unwrap();
+
+    let s_1xx_cl = conn.open_stream(&get, true, None).unwrap();
+    let s_204_cl = conn.open_stream(&get, true, None).unwrap();
+    let s_205_cl_nz = conn.open_stream(&get, true, None).unwrap();
+    let s_205_data = conn.open_stream(&get, true, None).unwrap();
+    let s_205_ok = conn.open_stream(&get, true, None).unwrap();
+    let s_205_empty_data = conn.open_stream(&get, true, None).unwrap();
+    let s_205_empty_trailers = conn.open_stream(&get, true, None).unwrap();
+    let s_304_ok = conn.open_stream(&get, true, None).unwrap();
+    let s_304_bad_cl = conn.open_stream(&get, true, None).unwrap();
+    let s_connect_200 = conn.open_stream(&connect, false, None).unwrap();
+    let s_connect_204 = conn.open_stream(&connect, false, None).unwrap();
+    let _ = drain_events(&mut conn);
+
+    let mut wire = BytesMut::new();
+    // 103 with Content-Length: 0 -> stream PROTOCOL_ERROR.
+    frame::encode_headers_block(
+        s_1xx_cl,
+        &encode_response_block(&[(b":status", b"103"), (b"content-length", b"0")]),
+        false,
+        16_384,
+        &mut wire,
+    );
+    // 204 with Content-Length: 0 -> stream PROTOCOL_ERROR.
+    frame::encode_headers_block(
+        s_204_cl,
+        &encode_response_block(&[(b":status", b"204"), (b"content-length", b"0")]),
+        true,
+        16_384,
+        &mut wire,
+    );
+    // 205 with Content-Length: 1 -> stream PROTOCOL_ERROR.
+    frame::encode_headers_block(
+        s_205_cl_nz,
+        &encode_response_block(&[(b":status", b"205"), (b"content-length", b"1")]),
+        true,
+        16_384,
+        &mut wire,
+    );
+    // 205 with no Content-Length + non-empty DATA -> stream PROTOCOL_ERROR.
+    frame::encode_headers_block(
+        s_205_data,
+        &encode_response_block(&[(b":status", b"205")]),
+        false,
+        16_384,
+        &mut wire,
+    );
+    frame::encode_data(s_205_data, b"x", true, &mut wire);
+    // 205 with Content-Length: 0 + END_STREAM -> succeeds.
+    frame::encode_headers_block(
+        s_205_ok,
+        &encode_response_block(&[(b":status", b"205"), (b"content-length", b"0")]),
+        true,
+        16_384,
+        &mut wire,
+    );
+    // 205 with empty DATA(END_STREAM) -> succeeds.
+    frame::encode_headers_block(
+        s_205_empty_data,
+        &encode_response_block(&[(b":status", b"205")]),
+        false,
+        16_384,
+        &mut wire,
+    );
+    frame::encode_data(s_205_empty_data, b"", true, &mut wire);
+    // 205 with trailing empty HEADERS(END_STREAM) -> succeeds.
+    frame::encode_headers_block(
+        s_205_empty_trailers,
+        &encode_response_block(&[(b":status", b"205")]),
+        false,
+        16_384,
+        &mut wire,
+    );
+    frame::encode_headers_block(s_205_empty_trailers, &[], true, 16_384, &mut wire);
+    // 304 Not Modified with valid non-zero Content-Length -> allowed with content_length: None.
+    frame::encode_headers_block(
+        s_304_ok,
+        &encode_response_block(&[(b":status", b"304"), (b"content-length", b"999")]),
+        true,
+        16_384,
+        &mut wire,
+    );
+    // 304 Not Modified with conflicting Content-Length -> stream PROTOCOL_ERROR.
+    frame::encode_headers_block(
+        s_304_bad_cl,
+        &encode_response_block(&[
+            (b":status", b"304"),
+            (b"content-length", b"5"),
+            (b"content-length", b"9"),
+        ]),
+        true,
+        16_384,
+        &mut wire,
+    );
+    // 200 & 204 to CONNECT with malformed Content-Length -> tunnel succeeds & strips CL.
+    frame::encode_headers_block(
+        s_connect_200,
+        &encode_response_block(&[(b":status", b"200"), (b"content-length", b"invalid")]),
+        false,
+        16_384,
+        &mut wire,
+    );
+    frame::encode_headers_block(
+        s_connect_204,
+        &encode_response_block(&[(b":status", b"204"), (b"content-length", b"42")]),
+        false,
+        16_384,
+        &mut wire,
+    );
+    frame::encode_data(s_connect_204, b"tunnel-bytes", false, &mut wire);
+
+    conn.feed_bytes(&wire, t0);
+    assert!(!conn.is_terminated());
+    let events = drain_events(&mut conn);
+    for bad_sid in [s_1xx_cl, s_204_cl, s_205_cl_nz, s_205_data, s_304_bad_cl] {
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                ClientEvent::StreamFailed {
+                    stream_id,
+                    fault: StreamFault::Protocol {
+                        reason: Reason::ProtocolError,
+                        ..
+                    }
+                } if *stream_id == bad_sid
+            )),
+            "expected PROTOCOL_ERROR on stream {bad_sid}"
+        );
+    }
+    assert!(events.iter().any(|e| matches!(
+        e,
+        ClientEvent::ResponseHeaders {
+            stream_id,
+            response,
+            content_length: Some(0),
+            end_stream: true,
+            ..
+        } if *stream_id == s_205_ok && response.status() == StatusCode::RESET_CONTENT
+    )));
+    for ok_205_sid in [s_205_empty_data, s_205_empty_trailers] {
+        assert!(events.iter().any(|e| matches!(
+            e,
+            ClientEvent::StreamEnded { stream_id } if *stream_id == ok_205_sid
+        )));
+    }
+    assert!(events.iter().any(|e| matches!(
+        e,
+        ClientEvent::ResponseHeaders {
+            stream_id,
+            response,
+            content_length: None,
+            end_stream: true,
+            ..
+        } if *stream_id == s_304_ok
+            && response.status() == StatusCode::NOT_MODIFIED
+            && response.headers().get(CONTENT_LENGTH) == Some(&HeaderValue::from_static("999"))
+    )));
+    for tunnel_sid in [s_connect_200, s_connect_204] {
+        assert!(events.iter().any(|e| matches!(
+            e,
+            ClientEvent::ResponseHeaders {
+                stream_id,
+                response,
+                content_length: None,
+                is_tunnel: true,
+                ..
+            } if *stream_id == tunnel_sid
+                && !response.headers().contains_key(CONTENT_LENGTH)
+        )));
+    }
+    assert!(events.iter().any(|e| matches!(
+        e,
+        ClientEvent::ResponseData {
+            stream_id,
+            data,
+            ..
+        } if *stream_id == s_connect_204 && data.as_ref() == b"tunnel-bytes"
+    )));
+}
+
+#[test]
+fn http1_origin_form_translation_derives_authority_from_host_header() {
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/items?page=2")
+        .version(Version::HTTP_11)
+        .header("host", "api.example.com:8443")
+        .body(())
+        .unwrap();
+    let mut enc = Encoder::default();
+    let mut block = Vec::new();
+    encode_request_headers(&mut enc, &req, None, None, &mut block).unwrap();
+
+    let mut dec = Decoder::default();
+    let mut fields = Vec::new();
+    dec.decode(&block, 16_384, |f| fields.push(f)).unwrap();
+    assert_eq!(
+        fields
+            .iter()
+            .find(|f| f.name.as_ref() == b":authority")
+            .map(|f| f.value.as_ref()),
+        Some(&b"api.example.com:8443"[..])
+    );
+    assert_eq!(
+        fields
+            .iter()
+            .find(|f| f.name.as_ref() == b":scheme")
+            .map(|f| f.value.as_ref()),
+        Some(&b"http"[..])
+    );
+    assert_eq!(
+        fields
+            .iter()
+            .find(|f| f.name.as_ref() == b":path")
+            .map(|f| f.value.as_ref()),
+        Some(&b"/items?page=2"[..])
+    );
+
+    // Asterisk-form `OPTIONS *` omits `:authority` per RFC 9113 §8.3.1 even
+    // when a non-empty `Host` header is present (as well as when `Host` is empty).
+    for host in ["", "api.example.com:8443"] {
+        let opts = Request::builder()
+            .method(Method::OPTIONS)
+            .uri("*")
+            .version(Version::HTTP_11)
+            .header("host", host)
+            .body(())
+            .unwrap();
+        let mut opts_block = Vec::new();
+        encode_request_headers(&mut enc, &opts, None, None, &mut opts_block).unwrap();
+        let mut opts_fields = Vec::new();
+        dec.decode(&opts_block, 16_384, |f| opts_fields.push(f))
+            .unwrap();
+        assert!(
+            !opts_fields.iter().any(|f| f.name.as_ref() == b":authority"),
+            "OPTIONS * with Host `{host}` must omit :authority"
+        );
+    }
+}
+
+//= references/rfc/rfc9113.txt#section-6.8
+//= type=test
+//# A GOAWAY frame might not immediately precede closing of the
+//# connection; a receiver of a GOAWAY that has no more use for the
+//# connection SHOULD still send a GOAWAY frame before terminating the
+//# connection.
+#[test]
+fn clean_remote_goaway_emits_reciprocal_local_goaway() {
+    let t0 = Instant::now();
+    let mut conn = ClientConnection::new(LocalSettings::default(), t0);
+    conn.feed_bytes(&server_settings_frame(&[]), t0);
+    let _ = take_outgoing(&mut conn);
+    let _ = drain_events(&mut conn);
+    let mut goaway = BytesMut::new();
+    frame::encode_goaway(0, Reason::NoError, &mut goaway);
+    conn.feed_bytes(&goaway, t0);
+    assert!(conn.is_terminated());
+    let out_frames = parse_wire_frames(&take_outgoing(&mut conn));
+    assert!(
+        out_frames
+            .iter()
+            .any(|(hdr, payload)| hdr.frame_type == frame::TYPE_GOAWAY
+                && hdr.stream_id == 0
+                && payload.len() >= 8
+                && u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]) == 0
+                && u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]])
+                    == Reason::NoError.code()),
+        "clean remote GOAWAY close should emit local GOAWAY(0, NO_ERROR): {out_frames:?}"
+    );
+}
+
+#[test]
+fn half_closed_remote_reset_rejects_late_data_with_stream_closed() {
+    let t0 = Instant::now();
+    let post = Request::builder()
+        .method(Method::POST)
+        .uri("https://example.com/upload")
+        .version(Version::HTTP_2)
+        .body(())
+        .unwrap();
+    let h200 = encode_response_block(&[(b":status", b"200")]);
+
+    // 1. Post-END_STREAM violation on half-closed (remote) stream sends stream
+    //    RST_STREAM(STREAM_CLOSED) WITHOUT entering `recently_reset`, so a
+    //    second illegal DATA immediately triggers connection STREAM_CLOSED.
+    let mut conn = ClientConnection::new(LocalSettings::default(), t0);
+    conn.feed_bytes(&server_settings_frame(&[]), t0);
+    let sid = conn.open_stream(&post, false, None).unwrap();
+    let _ = drain_events(&mut conn);
+    let mut wire = BytesMut::new();
+    frame::encode_headers_block(sid, &h200, true, 16_384, &mut wire);
+    frame::encode_data(sid, b"illegal-1", false, &mut wire);
+    conn.feed_bytes(&wire, t0);
+    assert!(!conn.is_terminated());
+    assert!(drain_events(&mut conn).iter().any(|e| matches!(
+        e,
+        ClientEvent::StreamFailed {
+            stream_id,
+            fault: StreamFault::Protocol {
+                reason: Reason::StreamClosed,
+                ..
+            }
+        } if *stream_id == sid
+    )));
+    let mut wire2 = BytesMut::new();
+    frame::encode_data(sid, b"illegal-2", false, &mut wire2);
+    conn.feed_bytes(&wire2, t0);
+    assert!(conn.is_terminated());
+    assert!(drain_events(&mut conn).iter().any(|e| matches!(
+        e,
+        ClientEvent::ConnectionTerminated {
+            fault: Some(ConnectionFault::LocalProtocol {
+                reason: Reason::StreamClosed,
+                ..
+            })
+        }
+    )));
+
+    // 2. Locally resetting a half-closed (remote) stream (uploading after early
+    //    complete response) tolerates in-flight WINDOW_UPDATE, but illegal late
+    //    DATA (even 0-byte) fails immediately with connection STREAM_CLOSED.
+    let mut conn2 = ClientConnection::new(LocalSettings::default(), t0);
+    conn2.feed_bytes(&server_settings_frame(&[]), t0);
+    let sid2 = conn2.open_stream(&post, false, None).unwrap();
+    let _ = drain_events(&mut conn2);
+    let mut early_resp = BytesMut::new();
+    frame::encode_headers_block(sid2, &h200, true, 16_384, &mut early_resp);
+    conn2.feed_bytes(&early_resp, t0);
+    conn2.reset_stream(sid2, Reason::Cancel, t0);
+    let _ = drain_events(&mut conn2);
+    let mut wu_wire = BytesMut::new();
+    frame::encode_window_update(sid2, 1024, &mut wu_wire);
+    conn2.feed_bytes(&wu_wire, t0);
+    assert!(
+        !conn2.is_terminated(),
+        "in-flight WINDOW_UPDATE after local reset of half-closed (remote) upload must be tolerated"
+    );
+    let mut illegal_data = BytesMut::new();
+    frame::encode_data(sid2, b"", false, &mut illegal_data);
+    conn2.feed_bytes(&illegal_data, t0);
+    assert!(conn2.is_terminated());
+    assert!(drain_events(&mut conn2).iter().any(|e| matches!(
+        e,
+        ClientEvent::ConnectionTerminated {
+            fault: Some(ConnectionFault::LocalProtocol {
+                reason: Reason::StreamClosed,
+                ..
+            })
+        }
+    )));
+}
+
+//= references/rfc/rfc9113.txt#section-8.2.3
+//= type=test
+//# If there are multiple Cookie header fields after
+//# decompression, these MUST be concatenated into a single octet string
+//# using the two-octet delimiter of 0x3b, 0x20 (the ASCII string "; ")
+//# before being passed into a non-HTTP/2 context, such as an HTTP/1.1
+//# connection, or a generic HTTP server application.
+#[test]
+fn decoded_response_cookie_headers_concatenate_with_semicolon_space() {
+    let mut enc = Encoder::default();
+    let mut block = Vec::new();
+    enc.begin_block(&mut block);
+    enc.encode_field(b":status", b"200", Indexing::Without, &mut block);
+    enc.encode_field(b"cookie", b"a=1", Indexing::Without, &mut block);
+    enc.encode_field(b"cookie", b"b=2", Indexing::NeverIndexed, &mut block);
+    enc.encode_field(b"cookie", b"c=3", Indexing::Without, &mut block);
+    enc.encode_field(b"set-cookie", b"s1=x", Indexing::Without, &mut block);
+    enc.encode_field(b"set-cookie", b"s2=y", Indexing::Without, &mut block);
+    let decoded = decode_response_headers(&mut Decoder::default(), &block, 16_384, false, false)
+        .expect("concatenated cookie headers must decode");
+    let cookies: Vec<&HeaderValue> = decoded.headers.get_all(COOKIE).iter().collect();
+    assert_eq!(cookies.len(), 1);
+    assert_eq!(cookies[0], "a=1; b=2; c=3");
+    assert!(cookies[0].is_sensitive());
+    assert_eq!(decoded.headers.get_all(SET_COOKIE).iter().count(), 2);
 }

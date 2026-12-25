@@ -3959,3 +3959,127 @@ fn bounded_write_pass_allows_reads_during_large_ready_upload() {
         drop(conn);
     });
 }
+
+#[test]
+fn refused_stream_after_1xx_is_classified_as_ambiguous_failed_not_proven_unprocessed() {
+    FakeRuntime::enter(|rt| {
+        let (io, peer) = mock_duplex();
+        let (conn, driver) = handshake::<FakeRuntime, _, Empty<Bytes>>(io, None);
+        FakeRuntime::spawn_send(driver);
+
+        peer.push_bytes(&settings_wire(&[]));
+        rt.run_until_stalled();
+        let _ = peer.take_client_bytes();
+
+        let mk_post = |path: &str| {
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("https://retry-safety.example{path}"))
+                .version(Version::HTTP_2)
+                .body(Empty::new())
+                .unwrap()
+        };
+
+        let mut f_unprocessed = pin!(conn.send_request(mk_post("/unprocessed")));
+        let mut f_after_1xx = pin!(conn.send_request(mk_post("/after-1xx")));
+        assert!(rt.poll_until_stalled(f_unprocessed.as_mut()).is_pending());
+        assert!(rt.poll_until_stalled(f_after_1xx.as_mut()).is_pending());
+
+        let mut wire = rst_wire(1, Reason::RefusedStream);
+        wire.extend_from_slice(&response_headers_wire(
+            3,
+            StatusCode::EARLY_HINTS,
+            &[],
+            false,
+        ));
+        wire.extend_from_slice(&rst_wire(3, Reason::RefusedStream));
+        peer.push_bytes(&wire);
+
+        assert!(matches!(
+            rt.poll_until_stalled(f_unprocessed.as_mut()),
+            Poll::Ready(Err(H2SendOutcome::ProvenUnprocessed(err)))
+                if err.http_protocol().is_some_and(|p| p.is_remote_h2_refused_stream())
+        ));
+        assert!(matches!(
+            rt.poll_until_stalled(f_after_1xx.as_mut()),
+            Poll::Ready(Err(H2SendOutcome::Failed(err)))
+                if err.http_protocol().is_some_and(|p| p.is_remote_h2_refused_stream())
+        ));
+        drop(conn);
+        rt.run_until_stalled();
+    });
+}
+
+#[test]
+fn streaming_upload_violating_content_length_resets_only_that_stream() {
+    struct ChunkedBody {
+        chunks: VecDeque<Bytes>,
+    }
+
+    impl Body for ChunkedBody {
+        type Data = Bytes;
+        type Error = Infallible;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+            Poll::Ready(self.chunks.pop_front().map(|b| Ok(Frame::data(b))))
+        }
+    }
+
+    FakeRuntime::enter(|rt| {
+        let (io, peer) = mock_duplex();
+        let (conn, driver) = handshake::<FakeRuntime, _, ChunkedBody>(io, None);
+        FakeRuntime::spawn_send(driver);
+
+        peer.push_bytes(&settings_wire(&[]));
+        rt.run_until_stalled();
+        let _ = peer.take_client_bytes();
+
+        // Stream 1 advertises Content-Length: 5 but produces 8 bytes -> isolated StreamRejected + RST_STREAM(CANCEL).
+        let bad_req = Request::builder()
+            .method(Method::POST)
+            .uri("https://upload-cl.example/overflow")
+            .version(Version::HTTP_2)
+            .header("content-length", "5")
+            .body(ChunkedBody {
+                chunks: VecDeque::from([Bytes::from_static(b"123"), Bytes::from_static(b"45678")]),
+            })
+            .unwrap();
+        let mut bad_fut = pin!(conn.send_request(bad_req));
+        assert!(matches!(
+            rt.poll_until_stalled(bad_fut.as_mut()),
+            Poll::Ready(Err(H2SendOutcome::StreamRejected(
+                AioductError::InvalidHeader(_)
+            )))
+        ));
+        let client_frames = parse_client_frames(&peer.take_client_bytes());
+        assert!(
+            client_frames
+                .iter()
+                .any(|(hdr, _)| hdr.frame_type == 0x03 && hdr.stream_id == 1),
+            "expected RST_STREAM for stream 1 after Content-Length overflow: {client_frames:?}"
+        );
+
+        // Stream 3 on the same connection advertises Content-Length: 5 and sends 5 bytes -> succeeds cleanly.
+        let ok_req = Request::builder()
+            .method(Method::POST)
+            .uri("https://upload-cl.example/exact")
+            .version(Version::HTTP_2)
+            .header("content-length", "5")
+            .body(ChunkedBody {
+                chunks: VecDeque::from([Bytes::from_static(b"he"), Bytes::from_static(b"llo")]),
+            })
+            .unwrap();
+        let mut ok_fut = pin!(conn.send_request(ok_req));
+        assert!(rt.poll_until_stalled(ok_fut.as_mut()).is_pending());
+        peer.push_bytes(&response_headers_wire(3, StatusCode::OK, &[], true));
+        assert!(matches!(
+            rt.poll_until_stalled(ok_fut.as_mut()),
+            Poll::Ready(Ok(opened)) if opened.response.status() == StatusCode::OK
+        ));
+        drop(conn);
+        rt.run_until_stalled();
+    });
+}

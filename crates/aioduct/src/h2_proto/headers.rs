@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::net::IpAddr;
 
+use bytes::BytesMut;
 use http::header::{
     AUTHORIZATION, CONNECTION, CONTENT_LENGTH, COOKIE, HOST, HeaderName, HeaderValue,
     PROXY_AUTHORIZATION, TE,
@@ -14,7 +15,7 @@ use crate::error::AioductError;
 use crate::h2_h3_field_policy::{
     FieldDirection, FieldProtocol, H2H3FieldPolicy, has_only_te_trailers,
     is_connection_specific_field, is_connection_specific_lowercase_bytes,
-    is_valid_h2_h3_field_name, is_valid_h2_h3_field_value,
+    is_forbidden_trailer_field, is_valid_h2_h3_field_name, is_valid_h2_h3_field_value,
 };
 use crate::http_field::is_token;
 use crate::http2::Protocol;
@@ -44,17 +45,46 @@ pub(crate) enum HeaderBlockRejection {
     /// Decoded header block exceeded `SETTINGS_MAX_HEADER_LIST_SIZE`.
     TooLarge,
     /// Malformed HTTP/2 message headers or trailers (RFC 9113 §8.1.1 -> stream `PROTOCOL_ERROR`).
-    Malformed(&'static str),
+    Malformed(Cow<'static, str>),
 }
 
-/// Encode an outgoing HTTP/2 request header block into `out` using `encoder`.
+/// Caller-known outgoing request body framing passed to
+/// [`encode_request_headers`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum OutgoingBodyLength {
+    /// Exact byte length known ahead of time; validates any surviving explicit
+    /// `Content-Length` and synthesizes one when absent (if non-zero or for
+    /// payload-bearing methods).
+    Exact(u64),
+    /// Request stream ends on `HEADERS` (`END_STREAM`) without a caller size
+    /// hint; validates any surviving explicit `Content-Length` equals `0`
+    /// without synthesizing a header.
+    EmptyHeadersOnly,
+    /// Streaming body whose total byte length is not known upfront; validates
+    /// explicit `Content-Length` syntax/consistency and returns it so the
+    /// connection enforces exact length as `DATA` frames are queued.
+    Streaming,
+}
+
+impl OutgoingBodyLength {
+    #[cfg(any(test, feature = "__fuzz"))]
+    pub(crate) const fn from_exact(exact_body_len: Option<u64>) -> Self {
+        match exact_body_len {
+            Some(len) => Self::Exact(len),
+            None => Self::Streaming,
+        }
+    }
+}
+
+/// Encode an outgoing HTTP/2 request header block into `out` using `encoder`,
+/// returning any validated wire `Content-Length` bound to the request body.
 pub(crate) fn encode_request_headers(
     encoder: &mut Encoder,
     request: &Request<()>,
-    exact_body_len: Option<u64>,
+    body_length: OutgoingBodyLength,
     peer_max_header_list_size: Option<u32>,
     out: &mut Vec<u8>,
-) -> Result<(), AioductError> {
+) -> Result<Option<u64>, AioductError> {
     let method = request.method();
     let uri = request.uri();
     let is_connect = method == Method::CONNECT;
@@ -62,23 +92,19 @@ pub(crate) fn encode_request_headers(
 
     // Validate all fallible inputs BEFORE mutating the HPACK encoder
     // (`begin_block` consumes pending RFC 7541 §4.2 table size updates).
-    if is_connect {
-        validate_connect_content_length(request.headers())?;
-    }
-
     enum PseudoHeaders<'a> {
         ExtendedConnect {
             protocol: &'a str,
             scheme: &'a str,
-            authority: ValidatedAuthority<'a>,
+            authority: &'a str,
             path: Cow<'a, str>,
         },
         Connect {
-            authority: ValidatedAuthority<'a>,
+            authority: &'a str,
         },
         Standard {
             scheme: &'a str,
-            authority: Option<ValidatedAuthority<'a>>,
+            authority: Option<&'a str>,
             path: Cow<'a, str>,
         },
     }
@@ -102,10 +128,11 @@ pub(crate) fn encode_request_headers(
                 ));
             };
             let path = normalize_outgoing_path(uri.path_and_query(), AsteriskPath::Forbid)?;
+            validate_outgoing_host(request.headers(), validated, Some(scheme.as_str()))?;
             PseudoHeaders::ExtendedConnect {
                 protocol: proto.as_str(),
                 scheme: scheme.as_str(),
-                authority: validated,
+                authority: validated.as_str(),
                 path,
             }
         } else {
@@ -116,31 +143,21 @@ pub(crate) fn encode_request_headers(
                     "HTTP/2 CONNECT :authority requires an explicit port".to_owned(),
                 ));
             }
+            validate_outgoing_host(request.headers(), validated, None)?;
             PseudoHeaders::Connect {
-                authority: validated,
+                authority: validated.as_str(),
             }
         }
     } else {
         let scheme = if let Some(scheme) = uri.scheme() {
             scheme.as_str()
         } else if uri.authority().is_none() && request.version() != Version::HTTP_2 {
-            // HTTP/1.1 translation mode (e.g. authority-omitted `OPTIONS *`).
+            // HTTP/1.1 translation mode (e.g. origin-form or authority-omitted `OPTIONS *`).
             "http"
         } else {
             return Err(AioductError::InvalidUrl(
                 "HTTP/2 request requires :scheme".to_owned(),
             ));
-        };
-        let authority = if let Some(authority) = uri.authority() {
-            let userinfo =
-                if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
-                    UserinfoPolicy::Forbid
-                } else {
-                    UserinfoPolicy::Allow
-                };
-            Some(ValidatedAuthority::validate(authority, userinfo)?)
-        } else {
-            None
         };
         let asterisk = if method == Method::OPTIONS {
             AsteriskPath::Allow
@@ -148,6 +165,27 @@ pub(crate) fn encode_request_headers(
             AsteriskPath::Forbid
         };
         let path = normalize_outgoing_path(uri.path_and_query(), asterisk)?;
+        let authority = if let Some(authority) = uri.authority() {
+            let userinfo =
+                if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
+                    UserinfoPolicy::Forbid
+                } else {
+                    UserinfoPolicy::Allow
+                };
+            let validated = ValidatedAuthority::validate(authority, userinfo)?;
+            validate_outgoing_host(request.headers(), validated, Some(scheme))?;
+            Some(validated.as_str())
+        } else if path == "*" {
+            // RFC 9113 §8.3.1: asterisk-form `OPTIONS *` has no target URI
+            // authority even when `Host` is present, so validate `Host`
+            // without synthesizing `:authority`.
+            validate_outgoing_host_syntax(request.headers())?;
+            None
+        } else {
+            // RFC 9113 §8.3.1 & RFC 9112 §3.2.1: derive `:authority` from a
+            // validated non-empty `Host` header for origin-form translation.
+            resolve_outgoing_host_authority(request.headers())?
+        };
         PseudoHeaders::Standard {
             scheme,
             authority,
@@ -155,8 +193,7 @@ pub(crate) fn encode_request_headers(
         }
     };
 
-    // Validate Host vs :authority consistency (RFC 9113 §8.3.1) and compute
-    // RFC 9113 §6.5.2 header list size before touching HPACK encoder state.
+    // Compute RFC 9113 §6.5.2 header list size before touching HPACK encoder state.
     let mut header_list_size: usize = header_field_size(b":method".len(), method.as_str().len());
     match &pseudo {
         PseudoHeaders::ExtendedConnect {
@@ -165,34 +202,24 @@ pub(crate) fn encode_request_headers(
             authority,
             path,
         } => {
-            validate_outgoing_host(request.headers(), Some(*authority), Some(*scheme))?;
             header_list_size = header_list_size
                 .saturating_add(header_field_size(b":protocol".len(), protocol.len()))
                 .saturating_add(header_field_size(b":scheme".len(), scheme.len()))
-                .saturating_add(header_field_size(
-                    b":authority".len(),
-                    authority.as_str().len(),
-                ))
+                .saturating_add(header_field_size(b":authority".len(), authority.len()))
                 .saturating_add(header_field_size(b":path".len(), path.len()));
         }
         PseudoHeaders::Connect { authority } => {
-            validate_outgoing_host(request.headers(), Some(*authority), None)?;
-            header_list_size = header_list_size.saturating_add(header_field_size(
-                b":authority".len(),
-                authority.as_str().len(),
-            ));
+            header_list_size = header_list_size
+                .saturating_add(header_field_size(b":authority".len(), authority.len()));
         }
         PseudoHeaders::Standard {
             scheme,
             authority,
             path,
         } => {
-            validate_outgoing_host(request.headers(), *authority, Some(*scheme))?;
             if let Some(authority) = authority {
-                header_list_size = header_list_size.saturating_add(header_field_size(
-                    b":authority".len(),
-                    authority.as_str().len(),
-                ));
+                header_list_size = header_list_size
+                    .saturating_add(header_field_size(b":authority".len(), authority.len()));
             }
             header_list_size = header_list_size
                 .saturating_add(header_field_size(b":scheme".len(), scheme.len()))
@@ -223,17 +250,46 @@ pub(crate) fn encode_request_headers(
             .iter()
             .any(|nominated| nominated.eq_ignore_ascii_case("content-length"));
     let mut cl_buf = [0u8; 20];
-    let synthesized_content_length = if !is_connect
-        && !has_emitted_content_length
-        && let Some(len) = exact_body_len
+    let (synthesized_content_length, emitted_content_length) = if has_emitted_content_length {
+        // RFC 9110 §5.3, §8.6 & RFC 9113 §8.1.1: validate surviving outgoing
+        // `Content-Length` syntax, single-header uniqueness, and body-length match.
+        let explicit_cl = parse_strict_outgoing_content_length(request.headers())?;
+        if is_connect {
+            if explicit_cl != 0 {
+                return Err(AioductError::InvalidHeader(
+                    "HTTP/2 CONNECT request with non-zero Content-Length is not supported"
+                        .to_owned(),
+                ));
+            }
+            (None, None)
+        } else {
+            match body_length {
+                OutgoingBodyLength::Exact(exact) if exact != explicit_cl => {
+                    return Err(AioductError::InvalidHeader(format!(
+                        "HTTP/2 request body length {exact} does not match Content-Length {explicit_cl}"
+                    )));
+                }
+                OutgoingBodyLength::EmptyHeadersOnly if explicit_cl != 0 => {
+                    return Err(AioductError::InvalidHeader(format!(
+                        "HTTP/2 empty request cannot send non-zero Content-Length {explicit_cl}"
+                    )));
+                }
+                OutgoingBodyLength::Exact(_)
+                | OutgoingBodyLength::EmptyHeadersOnly
+                | OutgoingBodyLength::Streaming => {}
+            }
+            (None, Some(explicit_cl))
+        }
+    } else if !is_connect
+        && let OutgoingBodyLength::Exact(len) = body_length
         && (len != 0 || method_has_payload_semantics(method))
     {
         let rendered = format_u64(len, &mut cl_buf);
         header_list_size = header_list_size
             .saturating_add(header_field_size(b"content-length".len(), rendered.len()));
-        Some(rendered)
+        (Some(rendered), Some(len))
     } else {
-        None
+        (None, None)
     };
 
     // Pre-validate every emitted regular header and check peer
@@ -274,7 +330,7 @@ pub(crate) fn encode_request_headers(
             encoder.encode_field(b":scheme", scheme.as_bytes(), Indexing::Incremental, out);
             encoder.encode_field(
                 b":authority",
-                authority.as_str().as_bytes(),
+                authority.as_bytes(),
                 Indexing::Incremental,
                 out,
             );
@@ -292,7 +348,7 @@ pub(crate) fn encode_request_headers(
             //#    of CONNECT requests; see Section 3.2.3 of [HTTP/1.1]).
             encoder.encode_field(
                 b":authority",
-                authority.as_str().as_bytes(),
+                authority.as_bytes(),
                 Indexing::Incremental,
                 out,
             );
@@ -306,7 +362,7 @@ pub(crate) fn encode_request_headers(
             if let Some(authority) = authority {
                 encoder.encode_field(
                     b":authority",
-                    authority.as_str().as_bytes(),
+                    authority.as_bytes(),
                     Indexing::Incremental,
                     out,
                 );
@@ -333,7 +389,7 @@ pub(crate) fn encode_request_headers(
         encoder.encode_field(name.as_str().as_bytes(), value.as_bytes(), indexing, out);
     }
 
-    Ok(())
+    Ok(emitted_content_length)
 }
 
 /// Validate outgoing HTTP/2 request trailers against [`H2H3FieldPolicy`] and
@@ -391,6 +447,7 @@ pub(crate) fn decode_response_headers(
     let mut status: Option<StatusCode> = None;
     let mut saw_regular = false;
     let mut saw_content_length = false;
+    let mut cookie_count: usize = 0;
     let mut headers = HeaderMap::with_capacity(16);
     let mut malformed: Option<&'static str> = None;
 
@@ -406,6 +463,7 @@ pub(crate) fn decode_response_headers(
             &mut status,
             &mut saw_regular,
             &mut saw_content_length,
+            &mut cookie_count,
             &mut headers,
         ) {
             malformed = Some(msg);
@@ -414,13 +472,13 @@ pub(crate) fn decode_response_headers(
         return Err(map_hpack_rejection(err));
     }
     if let Some(msg) = malformed {
-        return Err(HeaderBlockRejection::Malformed(msg));
+        return Err(HeaderBlockRejection::Malformed(Cow::Borrowed(msg)));
     }
 
     let Some(status) = status else {
-        return Err(HeaderBlockRejection::Malformed(
+        return Err(HeaderBlockRejection::Malformed(Cow::Borrowed(
             "HTTP/2 response missing :status pseudo-header",
-        ));
+        )));
     };
 
     // RFC 9113 §8.1.1 / §8.6: 101 Switching Protocols is forbidden in HTTP/2.
@@ -428,33 +486,54 @@ pub(crate) fn decode_response_headers(
     //# HTTP/2 does not support the 101 (Switching Protocols) informational
     //# status code (Section 15.2.2 of [HTTP]).
     if status == StatusCode::SWITCHING_PROTOCOLS {
-        return Err(HeaderBlockRejection::Malformed(
+        return Err(HeaderBlockRejection::Malformed(Cow::Borrowed(
             "101 Switching Protocols is not permitted in HTTP/2",
-        ));
+        )));
     }
 
-    // RFC 9110 §9.3.6: ignore any Content-Length header field in a 2xx response
-    // to CONNECT. Otherwise validate Content-Length syntax and consistency on
-    // all responses (RFC 9110 §8.6) and bind it only when the response carries
-    // a message body.
+    // RFC 9110 §9.3.6: ignore and strip any Content-Length header field in a
+    // 2xx response to CONNECT. Otherwise enforce RFC 9110 §8.6 (no
+    // Content-Length on 1xx/204), RFC 9110 §15.3.6 (205 Content-Length must be
+    // 0 if present), and strict Content-Length syntax/consistency on all other
+    // responses, binding body length only when the response carries content.
     //= references/rfc/rfc9110.txt#section-9.3.6
     //# A server MUST NOT send any Transfer-Encoding or Content-Length header
     //# fields in a 2xx (Successful) response to CONNECT.  A client MUST
     //# ignore any Content-Length or Transfer-Encoding header fields received
     //# in a successful response to CONNECT.
-    let content_length = if !saw_content_length || (is_connect && status.is_success()) {
+    let content_length = if is_connect && status.is_success() {
+        headers.remove(CONTENT_LENGTH);
         None
+    } else if !saw_content_length {
+        None
+    } else if status.is_informational() || status == StatusCode::NO_CONTENT {
+        //= references/rfc/rfc9110.txt#section-8.6
+        //# A server MUST NOT send a Content-Length header field in any response
+        //# with a status code of 1xx (Informational) or 204 (No Content).
+        return Err(HeaderBlockRejection::Malformed(Cow::Borrowed(
+            "1xx/204 HTTP/2 response must not contain Content-Length",
+        )));
     } else {
         let parsed_content_length = parse_strict_response_content_length(&headers)?;
-        if is_head
-            || status.is_informational()
-            || matches!(status, StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED)
+        //= references/rfc/rfc9110.txt#section-15.3.6
+        //# Since the 205 status code implies that no additional content will be
+        //# provided, a server MUST NOT generate content in a 205 response.
+        if status == StatusCode::RESET_CONTENT && parsed_content_length.is_some_and(|len| len != 0)
         {
+            return Err(HeaderBlockRejection::Malformed(Cow::Borrowed(
+                "205 Reset Content HTTP/2 response Content-Length must be zero",
+            )));
+        }
+        if is_head || status == StatusCode::NOT_MODIFIED {
             None
         } else {
             parsed_content_length
         }
     };
+
+    if cookie_count > 1 {
+        concatenate_response_cookies(&mut headers)?;
+    }
 
     Ok(DecodedResponseHead {
         status,
@@ -468,6 +547,7 @@ fn apply_response_header_field(
     status: &mut Option<StatusCode>,
     saw_regular: &mut bool,
     saw_content_length: &mut bool,
+    cookie_count: &mut usize,
     headers: &mut HeaderMap,
 ) -> Result<(), &'static str> {
     let DecodedField {
@@ -515,8 +595,49 @@ fn apply_response_header_field(
     }
     if header_name == CONTENT_LENGTH {
         *saw_content_length = true;
+    } else if header_name == COOKIE {
+        *cookie_count += 1;
     }
     headers.append(header_name, header_value);
+    Ok(())
+}
+
+/// Concatenate multiple decoded `Cookie` header fields into one `; `-delimited
+/// field per RFC 9113 §8.2.3 before handing headers to generic HTTP consumers.
+//= references/rfc/rfc9113.txt#section-8.2.3
+//# If there are multiple Cookie header fields after
+//# decompression, these MUST be concatenated into a single octet string
+//# using the two-octet delimiter of 0x3b, 0x20 (the ASCII string "; ")
+//# before being passed into a non-HTTP/2 context, such as an HTTP/1.1
+//# connection, or a generic HTTP server application.
+fn concatenate_response_cookies(headers: &mut HeaderMap) -> Result<(), HeaderBlockRejection> {
+    let mut total_len: usize = 0;
+    let mut count: usize = 0;
+    let mut sensitive = false;
+    for val in headers.get_all(COOKIE) {
+        total_len = total_len.saturating_add(val.len());
+        count += 1;
+        sensitive |= val.is_sensitive();
+    }
+    if count <= 1 {
+        return Ok(());
+    }
+    let sep_len = (count - 1).saturating_mul(2);
+    let mut joined = BytesMut::with_capacity(total_len.saturating_add(sep_len));
+    for (idx, val) in headers.get_all(COOKIE).iter().enumerate() {
+        if idx > 0 {
+            joined.extend_from_slice(b"; ");
+        }
+        joined.extend_from_slice(val.as_bytes());
+    }
+    let mut combined = HeaderValue::from_maybe_shared(joined.freeze()).map_err(|_| {
+        HeaderBlockRejection::Malformed(Cow::Borrowed("invalid concatenated Cookie header value"))
+    })?;
+    if sensitive {
+        combined.set_sensitive(true);
+    }
+    headers.remove(COOKIE);
+    headers.insert(COOKIE, combined);
     Ok(())
 }
 
@@ -527,7 +648,7 @@ pub(crate) fn decode_response_trailers(
     max_header_list_size: usize,
 ) -> Result<HeaderMap, HeaderBlockRejection> {
     let mut trailers = HeaderMap::new();
-    let mut malformed: Option<&'static str> = None;
+    let mut malformed: Option<Cow<'static, str>> = None;
     if let Err(err) = decoder.decode(block, max_header_list_size, |field| {
         if malformed.is_some() {
             return;
@@ -547,7 +668,7 @@ pub(crate) fn decode_response_trailers(
 fn apply_response_trailer_field(
     field: DecodedField,
     trailers: &mut HeaderMap,
-) -> Result<(), &'static str> {
+) -> Result<(), Cow<'static, str>> {
     let DecodedField {
         name,
         value,
@@ -559,12 +680,20 @@ fn apply_response_trailer_field(
     //# receives pseudo-header fields in trailers MUST treat the request or
     //# response as malformed (Section 8.1.1).
     if name.starts_with(b":") {
-        return Err("pseudo-header not permitted in HTTP/2 trailers");
+        return Err(Cow::Borrowed(
+            "pseudo-header not permitted in HTTP/2 trailers",
+        ));
     }
-    validate_incoming_field(&name, &value, true)?;
-    let header_name = HeaderName::from_bytes(&name).map_err(|_| "invalid HTTP/2 trailer name")?;
-    let mut header_value =
-        HeaderValue::from_maybe_shared(value).map_err(|_| "invalid HTTP/2 trailer value")?;
+    validate_incoming_field(&name, &value, true).map_err(Cow::Borrowed)?;
+    let header_name =
+        HeaderName::from_bytes(&name).map_err(|_| Cow::Borrowed("invalid HTTP/2 trailer name"))?;
+    if is_forbidden_trailer_field(FieldDirection::Response, &header_name) {
+        return Err(Cow::Owned(format!(
+            "HTTP/2 response trailers contain forbidden field `{header_name}`"
+        )));
+    }
+    let mut header_value = HeaderValue::from_maybe_shared(value)
+        .map_err(|_| Cow::Borrowed("invalid HTTP/2 trailer value"))?;
     debug_assert!(is_valid_h2_h3_field_value(header_value.as_bytes()));
     if sensitive {
         header_value.set_sensitive(true);
@@ -614,46 +743,52 @@ fn validate_incoming_field(
     Ok(())
 }
 
+fn parse_single_content_length_value(value: &HeaderValue) -> Result<u64, &'static str> {
+    let s = value
+        .to_str()
+        .map_err(|_| "non-ASCII Content-Length in HTTP/2 message")?;
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("invalid Content-Length in HTTP/2 message");
+    }
+    s.parse::<u64>()
+        .map_err(|_| "Content-Length overflow in HTTP/2 message")
+}
+
 fn parse_strict_response_content_length(
     headers: &HeaderMap,
 ) -> Result<Option<u64>, HeaderBlockRejection> {
     let mut parsed: Option<u64> = None;
     for value in headers.get_all(CONTENT_LENGTH) {
-        let s = value.to_str().map_err(|_| {
-            HeaderBlockRejection::Malformed("non-ASCII Content-Length in HTTP/2 response")
-        })?;
-        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(HeaderBlockRejection::Malformed(
-                "invalid Content-Length in HTTP/2 response",
-            ));
-        }
-        let len = s.parse::<u64>().map_err(|_| {
-            HeaderBlockRejection::Malformed("Content-Length overflow in HTTP/2 response")
-        })?;
+        let len = parse_single_content_length_value(value)
+            .map_err(|msg| HeaderBlockRejection::Malformed(Cow::Borrowed(msg)))?;
         if let Some(prev) = parsed
             && prev != len
         {
-            return Err(HeaderBlockRejection::Malformed(
+            return Err(HeaderBlockRejection::Malformed(Cow::Borrowed(
                 "conflicting Content-Length fields in HTTP/2 response",
-            ));
+            )));
         }
         parsed = Some(len);
     }
     Ok(parsed)
 }
 
-fn validate_connect_content_length(headers: &HeaderMap) -> Result<(), AioductError> {
-    for value in headers.get_all(CONTENT_LENGTH) {
-        let valid_zero = value.to_str().ok().is_some_and(|s| {
-            !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u64>() == Ok(0)
-        });
-        if !valid_zero {
-            return Err(AioductError::InvalidHeader(
-                "HTTP/2 CONNECT request with non-zero Content-Length is not supported".to_owned(),
-            ));
-        }
+fn parse_strict_outgoing_content_length(headers: &HeaderMap) -> Result<u64, AioductError> {
+    let mut values = headers.get_all(CONTENT_LENGTH).iter();
+    let Some(first) = values.next() else {
+        return Err(AioductError::InvalidHeader(
+            "missing Content-Length in HTTP/2 request".to_owned(),
+        ));
+    };
+    // RFC 9110 §5.3 & §8.6: a sender MUST NOT generate multiple Content-Length
+    // field lines (even with identical values).
+    if values.next().is_some() {
+        return Err(AioductError::InvalidHeader(
+            "HTTP/2 request must not contain multiple Content-Length headers".to_owned(),
+        ));
     }
-    Ok(())
+    parse_single_content_length_value(first)
+        .map_err(|msg| AioductError::InvalidHeader(msg.to_owned()))
 }
 
 #[inline]
@@ -804,14 +939,24 @@ fn normalize_outgoing_path<'a>(
     ))
 }
 
-fn validate_outgoing_host(
+struct ParsedOutgoingHost<'a> {
+    raw: &'a str,
+    authority: Authority,
+    port: Option<u16>,
+}
+
+enum OutgoingHostPresence<'a> {
+    Absent,
+    Empty,
+    Present(ParsedOutgoingHost<'a>),
+}
+
+fn parse_single_outgoing_host(
     headers: &HeaderMap,
-    authority: Option<ValidatedAuthority<'_>>,
-    scheme: Option<&str>,
-) -> Result<(), AioductError> {
+) -> Result<OutgoingHostPresence<'_>, AioductError> {
     let mut hosts = headers.get_all(HOST).iter();
     let Some(host_val) = hosts.next() else {
-        return Ok(());
+        return Ok(OutgoingHostPresence::Absent);
     };
     if hosts.next().is_some() {
         return Err(AioductError::InvalidHeader(
@@ -822,38 +967,62 @@ fn validate_outgoing_host(
         AioductError::InvalidHeader("HTTP/2 request Host header is not valid ASCII".to_owned())
     })?;
     if host_str.is_empty() {
-        return if authority.is_none() {
-            Ok(())
-        } else {
-            Err(AioductError::InvalidHeader(
-                "HTTP/2 authority and Host field disagree".to_owned(),
-            ))
-        };
+        return Ok(OutgoingHostPresence::Empty);
     }
-    let host_auth: Authority = host_str.parse().map_err(|_| {
+    let authority: Authority = host_str.parse().map_err(|_| {
         AioductError::InvalidHeader(
             "HTTP/2 request Host header is not a valid authority".to_owned(),
         )
     })?;
-    if host_auth.as_str().contains('@') {
+    if authority.as_str().contains('@') {
         return Err(AioductError::InvalidHeader(
             "HTTP/2 request Host header must not contain userinfo".to_owned(),
         ));
     }
-    let host_port = parse_authority_port(&host_auth)
+    let port = parse_authority_port(&authority)
         .map_err(|msg| AioductError::InvalidHeader(format!("invalid HTTP/2 Host header: {msg}")))?;
-    let validated_host = ValidatedAuthority {
-        authority: &host_auth,
-        port: host_port,
-    };
-    if let Some(authority) = authority
-        && !authorities_match(authority, validated_host, scheme)
-    {
-        return Err(AioductError::InvalidHeader(
+    Ok(OutgoingHostPresence::Present(ParsedOutgoingHost {
+        raw: host_str,
+        authority,
+        port,
+    }))
+}
+
+fn validate_outgoing_host(
+    headers: &HeaderMap,
+    authority: ValidatedAuthority<'_>,
+    scheme: Option<&str>,
+) -> Result<(), AioductError> {
+    match parse_single_outgoing_host(headers)? {
+        OutgoingHostPresence::Absent => Ok(()),
+        OutgoingHostPresence::Empty => Err(AioductError::InvalidHeader(
             "HTTP/2 authority and Host field disagree".to_owned(),
-        ));
+        )),
+        OutgoingHostPresence::Present(host) => {
+            let validated_host = ValidatedAuthority {
+                authority: &host.authority,
+                port: host.port,
+            };
+            if !authorities_match(authority, validated_host, scheme) {
+                return Err(AioductError::InvalidHeader(
+                    "HTTP/2 authority and Host field disagree".to_owned(),
+                ));
+            }
+            Ok(())
+        }
     }
+}
+
+fn validate_outgoing_host_syntax(headers: &HeaderMap) -> Result<(), AioductError> {
+    parse_single_outgoing_host(headers)?;
     Ok(())
+}
+
+fn resolve_outgoing_host_authority(headers: &HeaderMap) -> Result<Option<&str>, AioductError> {
+    match parse_single_outgoing_host(headers)? {
+        OutgoingHostPresence::Absent | OutgoingHostPresence::Empty => Ok(None),
+        OutgoingHostPresence::Present(host) => Ok(Some(host.raw)),
+    }
 }
 
 fn parse_authority_port(authority: &Authority) -> Result<Option<u16>, &'static str> {

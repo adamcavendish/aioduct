@@ -469,7 +469,7 @@ async fn forwarded_h2_stream_enforces_post_hook_content_length_at_body_end() {
             .unwrap_err();
 
         assert!(
-            matches!(error, aioduct::AioductError::HttpProtocol(_)),
+            matches!(error, aioduct::AioductError::InvalidHeader(_)),
             "{error}"
         );
         tokio::task::yield_now().await;

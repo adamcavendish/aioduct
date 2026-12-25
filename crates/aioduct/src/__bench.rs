@@ -13,7 +13,9 @@ use crate::h2_proto::client::{ClientConnection, ClientEvent};
 use crate::h2_proto::frame::{
     self, FLAG_END_HEADERS, FLAG_END_STREAM, FrameHeader, TYPE_DATA, TYPE_HEADERS,
 };
-use crate::h2_proto::headers::{decode_response_headers, encode_request_headers};
+use crate::h2_proto::headers::{
+    OutgoingBodyLength, decode_response_headers, encode_request_headers,
+};
 use crate::h2_proto::hpack::{Decoder, Encoder, Indexing};
 use crate::h2_proto::settings::LocalSettings;
 use crate::http2::Http2Config;
@@ -149,8 +151,14 @@ impl BenchHpackEncoder {
 
     pub fn encode_request(&mut self, request: &Request<()>) -> usize {
         self.out.clear();
-        encode_request_headers(&mut self.encoder, request, None, None, &mut self.out)
-            .expect("valid bench request headers");
+        encode_request_headers(
+            &mut self.encoder,
+            request,
+            OutgoingBodyLength::Streaming,
+            None,
+            &mut self.out,
+        )
+        .expect("valid bench request headers");
         self.out.len()
     }
 
@@ -359,7 +367,8 @@ impl BenchH2Proto {
             }
             UploadBatchMode::Coalesced => {
                 for (i, chunk) in chunks.iter().enumerate() {
-                    self.conn
+                    let _ = self
+                        .conn
                         .queue_data(stream_id, chunk.clone(), i == last_idx);
                 }
                 self.conn.flush_queued_data();

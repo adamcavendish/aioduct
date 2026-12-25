@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
@@ -785,6 +786,14 @@ pub struct FuzzBodySpec {
 }
 
 impl FuzzBodySpec {
+    fn data_step_len(raw: u8, rem: usize) -> usize {
+        if rem == 0 {
+            0
+        } else {
+            (usize::from(raw) % rem.min(64)).max(1)
+        }
+    }
+
     fn into_steps(self) -> (bool, Option<u64>, VecDeque<BodyStep>, bool) {
         if self.initially_empty {
             return (true, Some(0), VecDeque::new(), self.track_lease);
@@ -796,12 +805,7 @@ impl FuzzBodySpec {
             let is_last = idx + 1 == self.steps.len().min(8);
             match raw % 6 {
                 0..=2 => {
-                    let take = if offset < payload_len {
-                        let rem = payload_len - offset;
-                        ((*raw as usize) % rem.min(64)).max(1)
-                    } else {
-                        0
-                    };
+                    let take = Self::data_step_len(*raw, payload_len.saturating_sub(offset));
                     let slice = if take > 0 {
                         let s = self.payload[offset..offset + take].to_vec();
                         offset += take;
@@ -1073,6 +1077,17 @@ pub fn run_error_and_debug_invariants(spec: FuzzErrorSpec) {
         io::ErrorKind::BrokenPipe
     );
 
+    let (refused_err, refused_ev) = map_stream_fault(
+        &StreamFault::UnprocessedRefusedStream,
+        None,
+        spec.awaiting_body,
+    );
+    assert_eq!(refused_ev, H2ReplayEvidence::ProvenUnprocessed);
+    assert_eq!(
+        aioduct_error_to_io(&refused_err).kind(),
+        io::ErrorKind::BrokenPipe
+    );
+
     let (rst_err, rst_ev) = map_stream_fault(
         &StreamFault::RemoteReset {
             error_code: reason.code(),
@@ -1080,11 +1095,7 @@ pub fn run_error_and_debug_invariants(spec: FuzzErrorSpec) {
         None,
         spec.awaiting_body,
     );
-    if reason == Reason::RefusedStream {
-        assert_eq!(rst_ev, H2ReplayEvidence::ProvenUnprocessed);
-    } else {
-        assert_eq!(rst_ev, H2ReplayEvidence::Ambiguous);
-    }
+    assert_eq!(rst_ev, H2ReplayEvidence::Ambiguous);
     assert_eq!(
         aioduct_error_to_io(&rst_err).kind(),
         io::ErrorKind::BrokenPipe
@@ -1097,7 +1108,7 @@ pub fn run_error_and_debug_invariants(spec: FuzzErrorSpec) {
     let (proto_sf, ev) = map_stream_fault(
         &StreamFault::Protocol {
             reason,
-            message: "bad frame",
+            message: Cow::Borrowed("bad frame"),
         },
         None,
         spec.awaiting_body,
@@ -2275,12 +2286,13 @@ where
         } else {
             spec.payload[..spec.payload.len().min(64)].to_vec()
         };
+        let emitted_len = FuzzBodySpec::data_step_len(0x08, payload.len());
         let req = build_request(
             &FuzzMethod::Post,
             make_body(
                 FuzzBodySpec {
                     initially_empty: false,
-                    exact_hint: Some(payload.len() as u64),
+                    exact_hint: Some(emitted_len as u64),
                     steps: vec![0x08], // single data frame with end_stream
                     payload,
                     track_lease: true,
