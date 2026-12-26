@@ -7,6 +7,7 @@ use super::record::{
     DnsClass, EdnsOption, OptRecord, Question, Rdata, Record, RecordType, SoaRecord, WireMode,
     effective_ttl,
 };
+use super::svcb::{decode_svcb_rdata, encode_svcb_rdata};
 use super::validate::negative_ttl;
 use crate::dns::{DnsError, DnsRdataLengthExpectation, DnsSection, DnsWireKind};
 
@@ -218,8 +219,8 @@ pub(crate) fn encode_message(message: &Message, mode: WireMode) -> Result<Vec<u8
 /// with exact-case suffix matching.
 ///
 /// Compresses question names, RR owner names, and RFC 1035 well-known embedded
-/// names (`CNAME`, `SOA`). Never compresses OPT owner names or opaque unknown
-/// RDATA (RFC 3597 §4).
+/// names (`CNAME`, `SOA`). Never compresses OPT owner names, `SVCB`/`HTTPS`
+/// `TargetName`s (RFC 9460 §2.2), or opaque unknown RDATA (RFC 3597 §4).
 pub(crate) fn encode_message_compressed(
     message: &Message,
     mode: WireMode,
@@ -673,6 +674,30 @@ fn decode_rdata(
                 minimum: read_be_u32(packet, after_rname + 16)?,
             }))
         }
+        (RecordType::Svcb, DnsClass::In) => {
+            //= references/rfc/rfc9460.txt#section-2.1
+            //# The SVCB record is defined specifically within the Internet ("IN")
+            //# Class ([RFC1035], Section 3.2.4).
+            decode_svcb_rdata(packet, RecordType::Svcb, rdata_start, rdata_end).map(Rdata::Svcb)
+        }
+        (RecordType::Https, DnsClass::In) => {
+            //= references/rfc/rfc9460.txt#section-6
+            //# An RR type is called "SVCB-compatible" if it permits an
+            //# implementation that is identical to SVCB in its:
+            //#
+            //# *  RDATA presentation format
+            //#
+            //# *  RDATA wire format
+            //#
+            //# *  IANA registry used for SvcParamKeys
+            //#
+            //# *  Authoritative server Additional section processing
+            //#
+            //# *  Recursive resolution process
+            //#
+            //# *  Relevant Class (i.e., Internet ("IN") [RFC1035])
+            decode_svcb_rdata(packet, RecordType::Https, rdata_start, rdata_end).map(Rdata::Https)
+        }
         _ => {
             //= references/rfc/rfc3597.txt#section-3
             //# To enable new RR types to be deployed without server changes, name
@@ -767,7 +792,11 @@ fn encode_record(
             DnsError::Wire(DnsWireKind::OptOutsideAdditionalSection { section })
         });
     }
-    if matches!(record.rdata, Rdata::A(_) | Rdata::Aaaa(_)) && record.class != DnsClass::In {
+    if matches!(
+        record.rdata,
+        Rdata::A(_) | Rdata::Aaaa(_) | Rdata::Svcb(_) | Rdata::Https(_)
+    ) && record.class != DnsClass::In
+    {
         return Err(DnsError::Wire(DnsWireKind::InvalidClassForRdata {
             rtype: rtype.to_u16(),
             class: record.class.to_u16(),
@@ -797,6 +826,11 @@ fn encode_record(
             out.extend_from_slice(&soa.retry.to_be_bytes());
             out.extend_from_slice(&soa.expire.to_be_bytes());
             out.extend_from_slice(&soa.minimum.to_be_bytes());
+        }
+        Rdata::Svcb(svcb) | Rdata::Https(svcb) => {
+            // Never pass `compressor`: RFC 9460 §2.2 & RFC 3597 §4 require
+            // TargetName to be encoded uncompressed.
+            encode_svcb_rdata(svcb, out)?;
         }
         Rdata::Unknown { data, .. } => {
             //= references/rfc/rfc3597.txt#section-4

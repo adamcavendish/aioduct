@@ -13,6 +13,7 @@ use super::record::{
     DnsClass, EdnsOption, OptRecord, Question, Rdata, Record, RecordType, SoaRecord, WireMode,
     effective_ttl,
 };
+use super::svcb::{SvcParam, SvcParamKey, SvcbRecord, decode_svcb_rdata, encode_svcb_rdata};
 use super::validate::{negative_ttl, validate_response_matches_query};
 use crate::dns::{DnsError, DnsResponseMismatchKind, DnsWireKind};
 
@@ -47,6 +48,14 @@ pub struct StructuredWireInput {
     pub dnssec_ok: bool,
     pub edns_opt_code: u16,
     pub edns_opt_data: Vec<u8>,
+    pub svcb_priority: u16,
+    pub svcb_use_https: bool,
+    pub svcb_root_target: bool,
+    pub svcb_param_mask: u16,
+    pub svcb_port: u16,
+    pub svcb_unknown_key: u16,
+    pub svcb_dohpath_variant: u8,
+    pub svcb_alpn_extra: Vec<u8>,
 }
 
 pub fn check_raw_packet(data: &[u8]) -> Result<(), String> {
@@ -61,6 +70,32 @@ pub fn check_raw_packet(data: &[u8]) -> Result<(), String> {
     for mode in [WireMode::Unicast, WireMode::Multicast] {
         if let Ok(msg) = decode_message(data, mode) {
             verify_decoded_message(&msg, mode)?;
+        }
+    }
+    Ok(())
+}
+
+/// Directly exercise SVCB and HTTPS RDATA decoding, round-trip re-encoding, and
+/// semantic getters against arbitrary fuzz bytes.
+pub fn check_svcb_rdata(data: &[u8]) -> Result<(), String> {
+    let owner = Name::from_ascii("owner.example.test.")
+        .map_err(|err| format!("static owner name failed: {err}"))?;
+    for rtype in [RecordType::Svcb, RecordType::Https] {
+        let Ok(decoded) = decode_svcb_rdata(data, rtype, 0, data.len()) else {
+            continue;
+        };
+        verify_svcb_invariants(&decoded, &owner)?;
+
+        let mut reencoded = Vec::new();
+        encode_svcb_rdata(&decoded, &mut reencoded)
+            .map_err(|err| format!("re-encoding decoded SVCB RDATA failed: {err}"))?;
+        if reencoded != data {
+            return Err("SVCB RDATA canonical re-encoding differed from wire bytes".to_owned());
+        }
+        let redecoded = decode_svcb_rdata(&reencoded, rtype, 0, reencoded.len())
+            .map_err(|err| format!("re-decoding re-encoded SVCB RDATA failed: {err}"))?;
+        if redecoded != decoded || !redecoded.target_name.eq_exact_case(&decoded.target_name) {
+            return Err("SVCB RDATA decode/encode/decode mismatch".to_owned());
         }
     }
     Ok(())
@@ -210,8 +245,146 @@ pub fn check_structured_roundtrip(input: StructuredWireInput) -> Result<(), Stri
         | RecordType::Aaaa
         | RecordType::Cname
         | RecordType::Soa
-        | RecordType::Opt => RecordType::Https,
+        | RecordType::Opt
+        | RecordType::Svcb
+        | RecordType::Https => RecordType::Unknown(65_280),
         other => other,
+    };
+
+    // RFC 9848 Figure 1 valid 0xfe0d ECHConfigList (74 bytes).
+    const SAMPLE_ECH: &[u8] = &[
+        0x00, 0x48, 0xfe, 0x0d, 0x00, 0x44, 0x01, 0x00, 0x20, 0x00, 0x20, 0x1d, 0x77, 0xeb, 0x1c,
+        0x52, 0x2d, 0x08, 0x60, 0x5b, 0x17, 0x9d, 0x42, 0x14, 0xee, 0x4a, 0x36, 0x35, 0xdf, 0x7e,
+        0x17, 0xc3, 0x36, 0xea, 0x90, 0x06, 0x65, 0x5a, 0x73, 0xfc, 0xaa, 0xd6, 0x3e, 0x00, 0x04,
+        0x00, 0x01, 0x00, 0x01, 0x64, 0x15, b'e', b'c', b'h', b'-', b's', b'i', b't', b'e', b's',
+        b'.', b'e', b'x', b'a', b'm', b'p', b'l', b'e', b'.', b'n', b'e', b't', 0x00, 0x00,
+    ];
+    const DOH_TEMPLATES: &[&str] = &[
+        "/dns-query{?dns}",
+        "/q{?dns}",
+        "/{?dns}",
+        "/dns-query?v=1{&dns}",
+        "{/dns}/query",
+    ];
+
+    let mask = input.svcb_param_mask;
+    let allow_alias_inconsistent = input.svcb_priority == 0 && (mask & 0x0200) != 0;
+    let include_no_default_alpn = (mask & 0x02) != 0;
+    let include_alpn = (mask & 0x01) != 0 || (include_no_default_alpn && !allow_alias_inconsistent);
+    let include_port = (mask & 0x04) != 0;
+    let include_ipv4 = (mask & 0x08) != 0;
+    let include_ech = (mask & 0x10) != 0;
+    let include_ipv6 = (mask & 0x20) != 0;
+    let include_dohpath = (mask & 0x40) != 0;
+    let include_unknown = (mask & 0x80) != 0;
+    let include_mandatory = (mask & 0x100) != 0;
+    let partial_mandatory = (mask & 0x0400) != 0;
+    let multi_entry_ech = (mask & 0x0800) != 0;
+
+    let unknown_param_key = {
+        let clamped = input.svcb_unknown_key.clamp(8, 65_534);
+        SvcParamKey::from_u16(clamped).map_err(|err| format!("unknown key failed: {err}"))?
+    };
+
+    let mut svcb_params = Vec::new();
+    let mut present_keys = Vec::new();
+    if include_alpn {
+        present_keys.push(SvcParamKey::ALPN);
+    }
+    if include_no_default_alpn {
+        present_keys.push(SvcParamKey::NO_DEFAULT_ALPN);
+    }
+    if include_port {
+        present_keys.push(SvcParamKey::PORT);
+    }
+    if include_ipv4 {
+        present_keys.push(SvcParamKey::IPV4HINT);
+    }
+    if include_ech {
+        present_keys.push(SvcParamKey::ECH);
+    }
+    if include_ipv6 {
+        present_keys.push(SvcParamKey::IPV6HINT);
+    }
+    if include_dohpath {
+        present_keys.push(SvcParamKey::DOHPATH);
+    }
+    if include_unknown {
+        present_keys.push(unknown_param_key);
+    }
+
+    if include_mandatory {
+        let mut mandatory_keys: Vec<SvcParamKey> = if partial_mandatory {
+            present_keys.iter().step_by(2).copied().collect()
+        } else {
+            present_keys.clone()
+        };
+        if allow_alias_inconsistent && mandatory_keys.is_empty() {
+            mandatory_keys.push(unknown_param_key);
+        }
+        if !mandatory_keys.is_empty() {
+            svcb_params.push(SvcParam::Mandatory(mandatory_keys));
+        }
+    }
+    if include_alpn {
+        let mut alpns = vec![b"h3".to_vec(), b"f\\oo,bar".to_vec()];
+        if !input.svcb_alpn_extra.is_empty() && input.svcb_alpn_extra.len() <= usize::from(u8::MAX)
+        {
+            alpns.push(input.svcb_alpn_extra.clone());
+        }
+        svcb_params.push(SvcParam::Alpn(alpns));
+    }
+    if include_no_default_alpn {
+        svcb_params.push(SvcParam::NoDefaultAlpn);
+    }
+    if include_port {
+        svcb_params.push(SvcParam::Port(input.svcb_port));
+    }
+    if include_ipv4 {
+        svcb_params.push(SvcParam::Ipv4Hint(vec![input.ipv4, Ipv4Addr::LOCALHOST]));
+    }
+    if include_ech {
+        let ech_bytes = if multi_entry_ech {
+            let mut multi = Vec::with_capacity(SAMPLE_ECH.len() + 5);
+            let total_list_len = (SAMPLE_ECH.len() - 2 + 5) as u16;
+            multi.extend_from_slice(&total_list_len.to_be_bytes());
+            multi.extend_from_slice(&SAMPLE_ECH[2..]);
+            multi.extend_from_slice(&[0xfe, 0xff, 0x00, 0x01, 0x42]);
+            multi
+        } else {
+            SAMPLE_ECH.to_vec()
+        };
+        svcb_params.push(SvcParam::Ech(ech_bytes));
+    }
+    if include_ipv6 {
+        svcb_params.push(SvcParam::Ipv6Hint(vec![input.ipv6, Ipv6Addr::LOCALHOST]));
+    }
+    if include_dohpath {
+        let tpl = DOH_TEMPLATES[usize::from(input.svcb_dohpath_variant) % DOH_TEMPLATES.len()];
+        svcb_params.push(SvcParam::DohPath(tpl.to_owned()));
+    }
+    if include_unknown {
+        svcb_params.push(SvcParam::Unknown {
+            key: unknown_param_key,
+            value: input.edns_opt_data.clone(),
+        });
+    }
+
+    let svcb_target = if input.svcb_root_target {
+        Name::root()
+    } else {
+        cname_target.clone()
+    };
+    let svcb_primary = SvcbRecord {
+        priority: input.svcb_priority,
+        target_name: svcb_target,
+        params: svcb_params,
+    };
+    let svcb_secondary = SvcbRecord::alias(qname.clone());
+    let (primary_rdata, secondary_rdata) = if input.svcb_use_https {
+        (Rdata::Https(svcb_primary), Rdata::Svcb(svcb_secondary))
+    } else {
+        (Rdata::Svcb(svcb_primary), Rdata::Https(svcb_secondary))
     };
 
     let soa_record = Record::new(
@@ -262,6 +435,15 @@ pub fn check_structured_roundtrip(input: StructuredWireInput) -> Result<(), Stri
             },
         )
         .with_cache_flush(flush),
+        Record::new(qname.clone(), DnsClass::In, input.answer_ttl, primary_rdata)
+            .with_cache_flush(flush),
+        Record::new(
+            qname.clone(),
+            DnsClass::In,
+            input.answer_ttl,
+            secondary_rdata,
+        )
+        .with_cache_flush(flush),
     ];
     let authorities = vec![soa_record.clone()];
     resp_header.ancount = answers.len() as u16;
@@ -303,10 +485,12 @@ pub fn check_structured_roundtrip(input: StructuredWireInput) -> Result<(), Stri
     if dec_plain != response || dec_comp != response {
         return Err("structured response round-trip mismatch".to_owned());
     }
-    if !dec_plain.questions[0].qname.eq_exact_case(&qname)
-        || !dec_comp.questions[0].qname.eq_exact_case(&qname)
-    {
-        return Err("structured response lost 0x20 QNAME case".to_owned());
+    verify_equivalent(&response, &dec_plain)?;
+    verify_equivalent(&response, &dec_comp)?;
+    for rr in &dec_comp.answers {
+        if let Some(svcb) = rr.rdata.as_svcb() {
+            verify_svcb_invariants(svcb, &rr.name)?;
+        }
     }
 
     if let Err(err) = validate_response_matches_query(&query, &dec_comp) {
@@ -375,6 +559,16 @@ fn verify_decoded_message(msg: &Message, mode: WireMode) -> Result<(), String> {
     for q in &msg.questions {
         let _ = q.qname.to_fqdn();
         let _ = msg.negative_ttl(&q.qname);
+    }
+    for rr in msg
+        .answers
+        .iter()
+        .chain(&msg.authorities)
+        .chain(&msg.additionals)
+    {
+        if let Some(svcb) = rr.rdata.as_svcb() {
+            verify_svcb_invariants(svcb, &rr.name)?;
+        }
     }
     let _ = validate_response_matches_query(msg, msg);
 
@@ -457,10 +651,65 @@ fn verify_equivalent(orig: &Message, roundtrip: &Message) -> Result<(), String> 
                 {
                     return Err("SOA name lost case after round-trip".to_owned());
                 }
+                (Rdata::Svcb(sa), Rdata::Svcb(sb)) | (Rdata::Https(sa), Rdata::Https(sb))
+                    if !sa.target_name.eq_exact_case(&sb.target_name) =>
+                {
+                    return Err("SVCB/HTTPS target_name lost case after round-trip".to_owned());
+                }
                 _ => {}
             }
         }
     }
 
+    Ok(())
+}
+
+fn verify_svcb_invariants(rec: &SvcbRecord, owner: &Name) -> Result<(), String> {
+    if rec.is_alias_mode() {
+        let expected_target = (!rec.target_name.is_root()).then_some(&rec.target_name);
+        if rec.effective_target(owner) != expected_target {
+            return Err("AliasMode effective_target mismatch".to_owned());
+        }
+        if !rec.service_params().is_empty()
+            || rec.mandatory().is_some()
+            || rec.alpn().is_some()
+            || rec.no_default_alpn()
+            || rec.port().is_some()
+            || rec.ipv4_hints().is_some()
+            || rec.ech().is_some()
+            || rec.ipv6_hints().is_some()
+            || rec.dohpath().is_some()
+            || rec.supports_mandatory_keys(&[SvcParamKey::ALPN, SvcParamKey::PORT], &[])
+        {
+            return Err("AliasMode failed to ignore SvcParams semantically".to_owned());
+        }
+    } else {
+        let expected_target = if rec.target_name.is_root() {
+            owner
+        } else {
+            &rec.target_name
+        };
+        if rec.effective_target(owner) != Some(expected_target) {
+            return Err("ServiceMode effective_target mismatch".to_owned());
+        }
+        if rec.no_default_alpn() && rec.alpn().is_none() {
+            return Err("ServiceMode decoded no-default-alpn without alpn".to_owned());
+        }
+        if let Some(mandatory_keys) = rec.mandatory() {
+            for &key in mandatory_keys {
+                if rec.param(key).is_none() {
+                    return Err(format!("ServiceMode missing mandatory key {key}"));
+                }
+            }
+        }
+        let present_keys: Vec<SvcParamKey> =
+            rec.service_params().iter().map(SvcParam::key).collect();
+        if !rec.supports_mandatory_keys(
+            &present_keys,
+            &[SvcParamKey::PORT, SvcParamKey::NO_DEFAULT_ALPN],
+        ) {
+            return Err("ServiceMode supports_mandatory_keys rejected full key set".to_owned());
+        }
+    }
     Ok(())
 }

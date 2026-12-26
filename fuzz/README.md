@@ -50,12 +50,16 @@ scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
   rule strings and structure-aware domain, wildcard, and IPv4/IPv6 CIDR
   generators verifying strict port/CIDR validation, bracketed IPv6 CIDRs,
   label-boundary and IP-suffix isolation, and ASCII case-insensitivity.
-- `parse_dns_wire`: fuzzes internal `aioduct::dns::wire` (RFC 1035/2181/2308/3596/3597/4343/5452/6762/6891/7766)
-  with raw wire packets, TCP 2-byte framed streams, ASCII names, and
-  structure-aware query/response generators verifying compression pointer safety,
-  uncompressed/compressed round-trips, 0x20 case preservation, `Unicast` vs
-  `Multicast` bit-15 isolation, EDNS0 OPT constraints, RFC 5452 response
-  matching, and RFC 2308 negative TTL zone ownership.
+- `parse_dns_wire`: fuzzes internal `aioduct::dns::wire` (RFC 1035/2181/2308/3596/3597/4343/5452/6762/6891/7766/9460/9461/9848)
+  with raw wire packets, raw `SVCB`/`HTTPS` RDATA (`check_svcb_rdata`), TCP
+  2-byte framed streams, ASCII names, and structure-aware query/response
+  generators verifying compression pointer safety, uncompressed/compressed
+  round-trips, uncompressed case-preserved `SVCB`/`HTTPS` `TargetName`s and
+  `SvcParam` invariants (`mandatory`, `alpn`, `no-default-alpn`, `port`,
+  `ipv4hint`, `ech`, `ipv6hint`, `dohpath`, unknown/private keys), 0x20 case
+  preservation, `Unicast` vs `Multicast` bit-15 isolation, EDNS0 OPT
+  constraints, RFC 5452 response matching, and RFC 2308 negative TTL zone
+  ownership.
 - `parse_digest_auth`: fuzzes internal `aioduct::digest_auth` (RFC 7616 / RFC 9110 §11.6.1)
   with raw `WWW-Authenticate` / `Authentication-Info`-shaped inputs and
   structure-aware multi-challenge generators verifying SHA-256 vs MD5 preference,

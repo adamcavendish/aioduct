@@ -202,6 +202,65 @@ impl Name {
         }
     }
 
+    /// Decode an uncompressed DNS wire name starting at `offset` within
+    /// `packet`, restricting reads to `offset..max_end` and rejecting any
+    /// compression pointer (RFC 3597 §4, RFC 9460 §2.2).
+    pub(crate) fn decode_wire_uncompressed(
+        packet: &[u8],
+        offset: usize,
+        max_end: usize,
+    ) -> Result<(Self, usize), DnsError> {
+        let max_end = max_end.min(packet.len());
+        if offset >= max_end {
+            return Err(DnsError::Wire(DnsWireKind::UnexpectedEof));
+        }
+
+        let mut buf = [0u8; MAX_NAME_WIRE_LEN];
+        let mut out_len = 0usize;
+        let mut cursor = offset;
+
+        loop {
+            if cursor >= max_end {
+                return Err(DnsError::Wire(DnsWireKind::UnexpectedEof));
+            }
+            let len_byte = packet[cursor];
+            match len_byte & LABEL_TYPE_MASK {
+                LABEL_TYPE_NORMAL => {
+                    if len_byte == 0 {
+                        let name = finalize_wire_name(&mut buf, out_len)?;
+                        return Ok((name, cursor + 1));
+                    }
+
+                    let label_len = usize::from(len_byte);
+                    let data_start = cursor + 1;
+                    let data_end = data_start
+                        .checked_add(label_len)
+                        .ok_or(DnsError::Wire(DnsWireKind::UnexpectedEof))?;
+                    if data_end > max_end {
+                        return Err(DnsError::Wire(DnsWireKind::UnexpectedEof));
+                    }
+
+                    out_len = push_wire_label(&mut buf, out_len, &packet[data_start..data_end])?;
+                    cursor = data_end;
+                }
+                LABEL_TYPE_POINTER => {
+                    //= references/rfc/rfc9460.txt#section-2.2
+                    //# *  the uncompressed, fully qualified TargetName, represented as a
+                    //#    sequence of length-prefixed labels per Section 3.1 of [RFC1035].
+                    return Err(DnsError::Wire(DnsWireKind::CompressedNameNotAllowed {
+                        offset: cursor,
+                    }));
+                }
+                _ => {
+                    return Err(DnsError::Wire(DnsWireKind::InvalidLabelType {
+                        byte: len_byte,
+                        offset: cursor,
+                    }));
+                }
+            }
+        }
+    }
+
     /// Append this domain name in uncompressed wire format (preserving ASCII
     /// case) to `out`.
     pub(crate) fn encode_uncompressed(&self, out: &mut Vec<u8>) {

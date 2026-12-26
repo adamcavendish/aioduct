@@ -350,6 +350,8 @@ SPECIFICATION: references/rfc/rfc3597.txt
     TEXT[!MUST,implementation,test]:    That is, they must treat the RDATA section of such RRs as
     TEXT[!MUST,implementation,test]:    unstructured binary data, storing and transmitting it without change
     TEXT[!MUST,implementation,test]:    [RFC1123].
+    TEXT[!MUST,implementation,test]: In particular, the character case of domain names that
+    TEXT[!MUST,implementation,test]:    are not subject to compression MUST be preserved.
 
   SECTION: [Domain Name Compression](#section-4)
     TEXT[!MUST,implementation,test]:    To avoid such corruption, servers MUST NOT compress domain names
@@ -3370,6 +3372,111 @@ SPECIFICATION: references/rfc/rfc9457.txt
     TEXT[!MUST,implementation,test]:    that they don't recognize; this allows problem types to evolve and
     TEXT[!MUST,implementation,test]:    include additional information in the future.
 
+SPECIFICATION: references/rfc/rfc9460.txt
+  SECTION: [Zone-File Presentation Format](#section-2.1)
+    TEXT[implementation,test]:    The SVCB record is defined specifically within the Internet ("IN")
+    TEXT[implementation,test]:    Class ([RFC1035], Section 3.2.4).
+
+  SECTION: [RDATA Wire Format](#section-2.2)
+    TEXT[implementation,test]:    *  the uncompressed, fully qualified TargetName, represented as a
+    TEXT[implementation,test]:       sequence of length-prefixed labels per Section 3.1 of [RFC1035].
+    TEXT[!MUST,implementation,test]:    SvcParamKeys SHALL appear in increasing numeric order.
+    TEXT[!MUST,implementation,test]:    Clients MUST consider an RR malformed if:
+    TEXT[!MUST,implementation,test]:    *  the end of the RDATA occurs within a SvcParam.
+    TEXT[!MUST,implementation,test]:    *  SvcParamKeys are not in strictly increasing numeric order.
+    TEXT[!MUST,implementation,test]:    *  the SvcParamValue for a SvcParamKey does not have the expected
+    TEXT[!MUST,implementation,test]:       format.
+
+  SECTION: [SvcPriority](#section-2.4.1)
+    TEXT[implementation,test]:    When SvcPriority is 0, the SVCB record is in AliasMode
+    TEXT[implementation,test]:    (Section 2.4.2).  Otherwise, it is in ServiceMode (Section 2.4.3).
+
+  SECTION: [AliasMode](#section-2.4.2)
+    TEXT[!MUST,implementation,test]: In AliasMode, recipients MUST ignore
+    TEXT[!MUST,implementation,test]:    any SvcParams that are present.
+
+  SECTION: [ServiceMode](#section-2.4.3)
+    TEXT[!MUST,implementation,test]: Unless specified otherwise by the protocol mapping, clients
+    TEXT[!MUST,implementation,test]:    MUST ignore any SvcParam that they do not recognize.
+    TEXT[!MUST,implementation,test]: Clients MUST reject any RR
+    TEXT[!MUST,implementation,test]:    whose recognized SvcParams are not self-consistent and MAY reject the
+    TEXT[!MUST,implementation,test]:    entire RRset.
+
+  SECTION: [ServiceMode](#section-2.5.2)
+    TEXT[!MUST,implementation,test]:    For ServiceMode SVCB RRs, if TargetName has the value ".", then the
+    TEXT[!MUST,implementation,test]:    owner name of this record MUST be used as the effective TargetName.
+
+  SECTION: [SVCB-Compatible RR Types](#section-6)
+    TEXT[implementation,test]:    An RR type is called "SVCB-compatible" if it permits an
+    TEXT[implementation,test]:    implementation that is identical to SVCB in its:
+    TEXT[implementation,test]:    *  RDATA presentation format
+    TEXT[implementation,test]:    *  RDATA wire format
+    TEXT[implementation,test]:    *  IANA registry used for SvcParamKeys
+    TEXT[implementation,test]:    *  Authoritative server Additional section processing
+    TEXT[implementation,test]:    *  Recursive resolution process
+    TEXT[implementation,test]:    *  Relevant Class (i.e., Internet ("IN") [RFC1035])
+
+  SECTION: [Representation](#section-7.1.1)
+    TEXT[!MUST,implementation,test]:    The wire-format value for "alpn" consists of at least one alpn-id
+    TEXT[!MUST,implementation,test]:    prefixed by its length as a single octet, and these length-value
+    TEXT[!MUST,implementation,test]:    pairs are concatenated to form the SvcParamValue.  These pairs MUST
+    TEXT[!MUST,implementation,test]:    exactly fill the SvcParamValue; otherwise, the SvcParamValue is
+    TEXT[!MUST,implementation,test]:    malformed.
+    TEXT[!MUST,implementation,test]:    For "no-default-alpn", the presentation and wire-format values MUST
+    TEXT[!MUST,implementation,test]:    be empty.
+    TEXT[!MUST,implementation,test]: When "no-default-alpn" is specified in an RR, "alpn" must
+    TEXT[!MUST,implementation,test]:    also be specified in order for the RR to be "self-consistent"
+    TEXT[!MUST,implementation,test]:    (Section 2.4.3).
+
+  SECTION: ["port"](#section-7.2)
+    TEXT[implementation,test]:    The wire format of the SvcParamValue is the corresponding 2-octet
+    TEXT[implementation,test]:    numeric value in network byte order.
+
+  SECTION: ["ipv4hint" and "ipv6hint"](#section-7.3)
+    TEXT[implementation,test]:    The wire format for each parameter is a sequence of IP addresses in
+    TEXT[implementation,test]:    network byte order (for the respective address family).
+    TEXT[implementation,test]: An empty
+    TEXT[implementation,test]:    list of addresses is invalid.
+
+  SECTION: [ServiceMode RR Compatibility and Mandatory Keys](#section-8)
+    TEXT[implementation,test]: The SvcParamKey "mandatory" is used to indicate
+    TEXT[implementation,test]:    any mandatory keys for this RR, in addition to any automatically
+    TEXT[implementation,test]:    mandatory keys that are present.
+    TEXT[!MUST,implementation,test]: For self-consistency
+    TEXT[!MUST,implementation,test]:    (Section 2.4.3), listed keys MUST also appear in the SvcParams.
+    TEXT[!MUST,implementation,test]:    In wire format, the keys are represented by their numeric values in
+    TEXT[!MUST,implementation,test]:    network byte order, concatenated in strictly increasing numeric
+    TEXT[!MUST,implementation,test]:    order.
+    TEXT[!MUST,implementation,test]:    This SvcParamKey is always automatically mandatory and MUST NOT
+    TEXT[!MUST,implementation,test]:    appear in its own value-list.
+
+  SECTION: [SVCB RR Type](#section-14.1)
+    TEXT[implementation,test]:    Type:  SVCB
+    TEXT[implementation,test]:    Value:  64
+
+  SECTION: [HTTPS RR Type](#section-14.2)
+    TEXT[implementation,test]:    Type:  HTTPS
+    TEXT[implementation,test]:    Value:  65
+
+  SECTION: [Initial Contents](#section-14.3.2)
+    TEXT[implementation,test]:    |   65535   | N/A             | Reserved       |RFC 9460 |IETF      |
+    TEXT[implementation,test]:    |           |                 | ("Invalid      |         |          |
+    TEXT[implementation,test]:    |           |                 | key")          |         |          |
+
+SPECIFICATION: references/rfc/rfc9461.txt
+  SECTION: [New SvcParamKey: "dohpath"](#section-5)
+    TEXT[!MUST,implementation,test]:    "dohpath" is a single-valued SvcParamKey whose value (in both
+    TEXT[!MUST,implementation,test]:    presentation format and wire format) MUST be a URI Template in
+    TEXT[!MUST,implementation,test]:    relative form ([RFC6570], Section 1.1) encoded in UTF-8 [RFC3629].
+    TEXT[!MUST,implementation,test]: The URI Template MUST contain a "dns" variable, and MUST be
+    TEXT[!MUST,implementation,test]:    chosen such that the result after DoH URI Template expansion
+    TEXT[!MUST,implementation,test]:    (Section 6 of [RFC8484]) is always a valid and functional ":path"
+    TEXT[!MUST,implementation,test]:    value ([RFC9113], Section 8.3.1).
+
+  SECTION: [IANA Considerations](#section-9)
+    TEXT[implementation,test]:    |  7   |dohpath| DNS-over-HTTPS |RFC 9461 | IETF       | RFC 9461  |
+    TEXT[implementation,test]:    |      |       | path template  |         |            |           |
+
 SPECIFICATION: references/rfc/rfc9530.txt
   SECTION: [The Content-Digest Field](#section-2)
     TEXT[implementation,test]:    The Content-Digest HTTP field can be used in requests and responses
@@ -3517,3 +3624,12 @@ SPECIFICATION: references/rfc/rfc9651.txt
     TEXT[implementation,test]:                as a UTF-8 string (Section 3 of [UTF8]).  Fail parsing if
     TEXT[implementation,test]:                decoding fails.
     TEXT[implementation,test]:            2.  Return unicode_sequence.
+
+SPECIFICATION: references/rfc/rfc9848.txt
+  SECTION: [SvcParam for ECH Configuration](#section-3)
+    TEXT[implementation,test]:    In wire format, the value of the parameter is an ECHConfigList
+    TEXT[implementation,test]:    (Section 4 of [ECH]), including the redundant length prefix.
+
+  SECTION: [IANA Considerations](#section-9)
+    TEXT[implementation,test]:       | 5      | ech  | TLS Encrypted      | IETF       | RFC 9848  |
+    TEXT[implementation,test]:       |        |      | ClientHello Config |            |           |

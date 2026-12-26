@@ -2,7 +2,9 @@ use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use super::*;
-use crate::dns::{DnsError, DnsResponseMismatchKind, DnsSection, DnsWireKind};
+use crate::dns::{
+    DnsError, DnsRdataLengthExpectation, DnsResponseMismatchKind, DnsSection, DnsWireKind,
+};
 
 fn sample_soa(owner: &str, ttl: u32, minimum: u32) -> Record {
     Record::new(
@@ -655,7 +657,8 @@ fn rdata_validation_a_aaaa_cname_soa_unknown_and_ttl_msb() {
     //# known.
     // Embed literal wire encoding of earlier name `example.com.` inside Unknown RDATA
     // to verify `encode_message_compressed` never compresses unknown RR types (RFC 3597 §4).
-    let https_payload = b"\x00\x01\x07example\x03com\x00\x00\x01\x00\x03\x02h2".to_vec();
+    let custom_rtype = RecordType::Unknown(65_280);
+    let custom_payload = b"\x00\x01\x07example\x03com\x00\x00\x01\x00\x03\x02h2".to_vec();
     let aaaa_addr = Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1);
     //= references/rfc/rfc3596.txt#section-2.1
     //= type=test
@@ -683,8 +686,8 @@ fn rdata_validation_a_aaaa_cname_soa_unknown_and_ttl_msb() {
                 DnsClass::In,
                 300,
                 Rdata::Unknown {
-                    rtype: RecordType::Https,
-                    data: https_payload.clone(),
+                    rtype: custom_rtype,
+                    data: custom_payload.clone(),
                 },
             ),
         ],
@@ -694,7 +697,7 @@ fn rdata_validation_a_aaaa_cname_soa_unknown_and_ttl_msb() {
     };
     let wire_comp = encode_message_compressed(&unknown_msg, WireMode::Unicast).unwrap();
     assert!(
-        wire_comp.ends_with(&https_payload),
+        wire_comp.ends_with(&custom_payload),
         "compressed encoding must preserve exact uncompressed Unknown RDATA bytes"
     );
     let decoded_unknown = decode_message(&wire_comp, WireMode::Unicast).unwrap();
@@ -713,8 +716,8 @@ fn rdata_validation_a_aaaa_cname_soa_unknown_and_ttl_msb() {
     assert_eq!(
         decoded_unknown.answers[1].rdata,
         Rdata::Unknown {
-            rtype: RecordType::Https,
-            data: https_payload,
+            rtype: custom_rtype,
+            data: custom_payload,
         }
     );
 
@@ -1577,12 +1580,15 @@ fn fuzz_harness_replays_all_committed_seeds_and_structured_checks() {
         .filter(|path| path.is_file())
         .collect();
     entries.sort();
-    assert!(entries.len() >= 6, "expected committed DNS wire seeds");
+    assert!(entries.len() >= 9, "expected committed DNS wire seeds");
 
     for path in &entries {
         let bytes = std::fs::read(path).unwrap();
         super::fuzz_harness::check_raw_packet(&bytes).unwrap_or_else(|err| {
             panic!("seed `{}` failed check_raw_packet: {err}", path.display());
+        });
+        super::fuzz_harness::check_svcb_rdata(&bytes).unwrap_or_else(|err| {
+            panic!("seed `{}` failed check_svcb_rdata: {err}", path.display());
         });
         super::fuzz_harness::check_tcp_framing(&bytes).unwrap_or_else(|err| {
             panic!("seed `{}` failed check_tcp_framing: {err}", path.display());
@@ -1620,10 +1626,37 @@ fn fuzz_harness_replays_all_committed_seeds_and_structured_checks() {
         ))
     ));
 
+    let s7 = std::fs::read(seeds_dir.join("07_svcb_https_service_and_alias.bin")).unwrap();
+    let m7 = decode_message(&s7, WireMode::Unicast).unwrap();
+    assert_eq!(m7.answers.len(), 2);
+    assert!(matches!(m7.answers[0].rdata, Rdata::Https(_)));
+    assert!(matches!(m7.answers[1].rdata, Rdata::Svcb(_)));
+
+    let s8 = std::fs::read(seeds_dir.join("08_svcb_malformed_params.bin")).unwrap();
+    assert!(matches!(
+        decode_message(&s8, WireMode::Unicast),
+        Err(DnsError::Wire(
+            DnsWireKind::SvcbParamKeysNotAscending { .. }
+        ))
+    ));
+
+    let s9 = std::fs::read(seeds_dir.join("09_raw_svcb_rdata.bin")).unwrap();
+    super::fuzz_harness::check_svcb_rdata(&s9).unwrap();
+    super::fuzz_harness::check_svcb_rdata(b"\x00\x00\x03svc\x07example\x03net\x00").unwrap();
+    // Oversized >65,535-byte structurally valid SVCB buffer is rejected cleanly by decode_svcb_rdata.
+    let mut oversized_svcb = vec![0x00, 0x01, 0x00, 0x00, 0x08, 0x80, 0x00];
+    oversized_svcb.resize(7 + 32_768, 0x11);
+    oversized_svcb.extend_from_slice(&[0x00, 0x09, 0x7F, 0xF5]);
+    oversized_svcb.resize(65_536, 0x22);
+    super::fuzz_harness::check_svcb_rdata(&oversized_svcb).unwrap();
+
     super::fuzz_harness::check_name_from_ascii("wWw.ExAmPlE.CoM.").unwrap();
     super::fuzz_harness::check_name_from_ascii("invalid host").unwrap();
 
-    for multicast in [false, true] {
+    for (multicast, svcb_priority, svcb_use_https, svcb_root_target, svcb_param_mask) in [
+        (false, 1u16, true, false, 0x0DFFu16),
+        (true, 0u16, false, true, 0x0342u16),
+    ] {
         super::fuzz_harness::check_structured_roundtrip(super::fuzz_harness::StructuredWireInput {
             id: 0x1357,
             multicast,
@@ -1653,6 +1686,14 @@ fn fuzz_harness_replays_all_committed_seeds_and_structured_checks() {
             dnssec_ok: true,
             edns_opt_code: 10,
             edns_opt_data: vec![0xDE, 0xAD, 0xBE, 0xEF],
+            svcb_priority,
+            svcb_use_https,
+            svcb_root_target,
+            svcb_param_mask,
+            svcb_port: 8443,
+            svcb_unknown_key: 65_300,
+            svcb_dohpath_variant: 0,
+            svcb_alpn_extra: vec![0x00, 0xFF, b'x'],
         })
         .unwrap();
     }
@@ -1723,4 +1764,1325 @@ fn apply_age_secs_reduces_positive_and_soa_negative_ttls_and_saturates_at_zero()
     msg.apply_age_secs(10_000);
     assert_eq!(msg.answers[0].ttl(), 0);
     assert_eq!(msg.negative_ttl(&target), Some(0));
+}
+
+fn wrap_single_rr_packet(owner: &str, rtype: RecordType, class: DnsClass, rdata: &[u8]) -> Vec<u8> {
+    let mut header = Header::new_query(0x9460);
+    header.qr = true;
+    let mut wire = Vec::new();
+    header.encode_with_counts(0, 1, 0, 0, &mut wire).unwrap();
+    Name::from_ascii(owner)
+        .unwrap()
+        .encode_uncompressed(&mut wire);
+    wire.extend_from_slice(&rtype.to_u16().to_be_bytes());
+    wire.extend_from_slice(&class.to_u16().to_be_bytes());
+    wire.extend_from_slice(&300u32.to_be_bytes());
+    wire.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+    wire.extend_from_slice(rdata);
+    wire
+}
+
+fn decode_single_svcb_rdata(rtype: RecordType, rdata: &[u8]) -> Result<SvcbRecord, DnsError> {
+    let packet = wrap_single_rr_packet("example.com.", rtype, DnsClass::In, rdata);
+    let msg = decode_message(&packet, WireMode::Unicast)?;
+    let rec = msg.answers[0].rdata.as_svcb().unwrap().clone();
+    assert_eq!(msg.answers[0].rtype(), rtype);
+    Ok(rec)
+}
+
+fn encode_single_svcb_rdata(rtype: RecordType, svcb: &SvcbRecord) -> Result<Vec<u8>, DnsError> {
+    let rdata = match rtype {
+        RecordType::Svcb => Rdata::Svcb(svcb.clone()),
+        RecordType::Https => Rdata::Https(svcb.clone()),
+        _ => panic!("expected SVCB or HTTPS"),
+    };
+    let mut header = Header::new_query(0x9460);
+    header.qr = true;
+    let msg = Message {
+        header,
+        questions: Vec::new(),
+        answers: vec![Record::new(
+            Name::from_ascii("example.com.").unwrap(),
+            DnsClass::In,
+            300,
+            rdata,
+        )],
+        authorities: Vec::new(),
+        additionals: Vec::new(),
+        edns: None,
+    };
+    let wire = encode_message(&msg, WireMode::Unicast)?;
+    // Header (12) + `example.com.` (13) + TYPE(2) + CLASS(2) + TTL(4) + RDLEN(2) = 35.
+    let rdlen = usize::from(u16::from_be_bytes([wire[33], wire[34]]));
+    assert_eq!(wire.len(), 35 + rdlen);
+    Ok(wire[35..].to_vec())
+}
+
+#[test]
+fn svcb_https_rfc9460_appendix_d_test_vectors() {
+    //= references/rfc/rfc9460.txt#section-14.1
+    //= type=test
+    //# Type:  SVCB
+    //# Value:  64
+    assert_eq!(RecordType::Svcb.to_u16(), 64);
+    assert_eq!(RecordType::from_u16(64), RecordType::Svcb);
+
+    //= references/rfc/rfc9460.txt#section-14.2
+    //= type=test
+    //# Type:  HTTPS
+    //# Value:  65
+    assert_eq!(RecordType::Https.to_u16(), 65);
+    assert_eq!(RecordType::from_u16(65), RecordType::Https);
+
+    //= references/rfc/rfc9460.txt#section-2.4.1
+    //= type=test
+    //# When SvcPriority is 0, the SVCB record is in AliasMode
+    //# (Section 2.4.2).  Otherwise, it is in ServiceMode (Section 2.4.3).
+    //
+    //= references/rfc/rfc9460.txt#section-6
+    //= type=test
+    //# An RR type is called "SVCB-compatible" if it permits an
+    //# implementation that is identical to SVCB in its:
+    //#
+    //# *  RDATA presentation format
+    //#
+    //# *  RDATA wire format
+    //#
+    //# *  IANA registry used for SvcParamKeys
+    //#
+    //# *  Authoritative server Additional section processing
+    //#
+    //# *  Recursive resolution process
+    //#
+    //# *  Relevant Class (i.e., Internet ("IN") [RFC1035])
+    //
+    //= references/rfc/rfc9460.txt#section-7.1.1
+    //= type=test
+    //# The wire-format value for "alpn" consists of at least one alpn-id
+    //# prefixed by its length as a single octet, and these length-value
+    //# pairs are concatenated to form the SvcParamValue.  These pairs MUST
+    //# exactly fill the SvcParamValue; otherwise, the SvcParamValue is
+    //# malformed.
+    //
+    //= references/rfc/rfc9460.txt#section-7.2
+    //= type=test
+    //# The wire format of the SvcParamValue is the corresponding 2-octet
+    //# numeric value in network byte order.
+    //
+    //= references/rfc/rfc9460.txt#section-7.3
+    //= type=test
+    //# The wire format for each parameter is a sequence of IP addresses in
+    //# network byte order (for the respective address family).
+    //
+    //= references/rfc/rfc9460.txt#section-2.5.2
+    //= type=test
+    //# For ServiceMode SVCB RRs, if TargetName has the value ".", then the
+    //# owner name of this record MUST be used as the effective TargetName.
+
+    // RFC 9460 Appendix D.1, Figure 2: AliasMode (`example.com. HTTPS 0 foo.example.com.`).
+    let fig2: &[u8] = &[
+        0x00, 0x00, // priority = 0
+        0x03, 0x66, 0x6f, 0x6f, 0x07, 0x65, 0x78, 0x61, 0x6d, 0x70, 0x6c, 0x65, 0x03, 0x63, 0x6f,
+        0x6d, 0x00, // target = foo.example.com.
+    ];
+    let rec2 = decode_single_svcb_rdata(RecordType::Https, fig2).unwrap();
+    assert!(rec2.is_alias_mode());
+    assert!(!rec2.is_service_mode());
+    assert_eq!(
+        rec2,
+        SvcbRecord::alias(Name::from_ascii("foo.example.com.").unwrap())
+    );
+    assert_eq!(
+        encode_single_svcb_rdata(RecordType::Https, &rec2).unwrap(),
+        fig2
+    );
+
+    // RFC 9460 Appendix D.2, Figure 3: TargetName is "." (`example.com. SVCB 1 .`).
+    let fig3: &[u8] = &[0x00, 0x01, 0x00];
+    let rec3 = decode_single_svcb_rdata(RecordType::Svcb, fig3).unwrap();
+    assert!(rec3.is_service_mode());
+    assert!(rec3.target_name.is_root());
+    let owner = Name::from_ascii("example.com.").unwrap();
+    assert_eq!(rec3.effective_target(&owner), Some(&owner));
+    assert_eq!(
+        encode_single_svcb_rdata(RecordType::Svcb, &rec3).unwrap(),
+        fig3
+    );
+
+    // RFC 9460 Appendix D.2, Figure 4: `example.com. SVCB 16 foo.example.com. port=53`.
+    let fig4: &[u8] = &[
+        0x00, 0x10, // priority = 16
+        0x03, 0x66, 0x6f, 0x6f, 0x07, 0x65, 0x78, 0x61, 0x6d, 0x70, 0x6c, 0x65, 0x03, 0x63, 0x6f,
+        0x6d, 0x00, // foo.example.com.
+        0x00, 0x03, // key 3 (port)
+        0x00, 0x02, // length 2
+        0x00, 0x35, // 53
+    ];
+    let rec4 = decode_single_svcb_rdata(RecordType::Svcb, fig4).unwrap();
+    assert_eq!(rec4.priority, 16);
+    assert_eq!(rec4.port(), Some(53));
+    assert_eq!(
+        encode_single_svcb_rdata(RecordType::Svcb, &rec4).unwrap(),
+        fig4
+    );
+
+    // RFC 9460 Appendix D.2, Figure 5: `example.com. SVCB 1 foo.example.com. key667=hello`.
+    let fig5: &[u8] = &[
+        0x00, 0x01, // priority = 1
+        0x03, 0x66, 0x6f, 0x6f, 0x07, 0x65, 0x78, 0x61, 0x6d, 0x70, 0x6c, 0x65, 0x03, 0x63, 0x6f,
+        0x6d, 0x00, // foo.example.com.
+        0x02, 0x9b, // key 667
+        0x00, 0x05, // length 5
+        0x68, 0x65, 0x6c, 0x6c, 0x6f, // "hello"
+    ];
+    let rec5 = decode_single_svcb_rdata(RecordType::Svcb, fig5).unwrap();
+    assert_eq!(
+        rec5.param(SvcParamKey::from_u16(667).unwrap()),
+        Some(&SvcParam::Unknown {
+            key: SvcParamKey::from_u16(667).unwrap(),
+            value: b"hello".to_vec(),
+        })
+    );
+    assert_eq!(
+        encode_single_svcb_rdata(RecordType::Svcb, &rec5).unwrap(),
+        fig5
+    );
+
+    // RFC 9460 Appendix D.2, Figure 6: `key667="hello\210qoo"`.
+    let fig6: &[u8] = &[
+        0x00, 0x01, 0x03, 0x66, 0x6f, 0x6f, 0x07, 0x65, 0x78, 0x61, 0x6d, 0x70, 0x6c, 0x65, 0x03,
+        0x63, 0x6f, 0x6d, 0x00, 0x02, 0x9b, 0x00, 0x09, 0x68, 0x65, 0x6c, 0x6c, 0x6f, 0xd2, 0x71,
+        0x6f, 0x6f,
+    ];
+    let rec6 = decode_single_svcb_rdata(RecordType::Svcb, fig6).unwrap();
+    assert_eq!(
+        rec6.param(SvcParamKey::from_u16(667).unwrap()),
+        Some(&SvcParam::Unknown {
+            key: SvcParamKey::from_u16(667).unwrap(),
+            value: b"hello\xd2qoo".to_vec(),
+        })
+    );
+    assert_eq!(
+        encode_single_svcb_rdata(RecordType::Svcb, &rec6).unwrap(),
+        fig6
+    );
+
+    // RFC 9460 Appendix D.2, Figure 7: two IPv6 hints.
+    let fig7: &[u8] = &[
+        0x00, 0x01, 0x03, 0x66, 0x6f, 0x6f, 0x07, 0x65, 0x78, 0x61, 0x6d, 0x70, 0x6c, 0x65, 0x03,
+        0x63, 0x6f, 0x6d, 0x00, 0x00, 0x06, 0x00, 0x20, 0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x53, 0x00, 0x01,
+    ];
+    let rec7 = decode_single_svcb_rdata(RecordType::Svcb, fig7).unwrap();
+    assert_eq!(
+        rec7.ipv6_hints(),
+        Some(
+            [
+                "2001:db8::1".parse::<Ipv6Addr>().unwrap(),
+                "2001:db8::53:1".parse::<Ipv6Addr>().unwrap(),
+            ]
+            .as_slice()
+        )
+    );
+    assert_eq!(
+        encode_single_svcb_rdata(RecordType::Svcb, &rec7).unwrap(),
+        fig7
+    );
+
+    // RFC 9460 Appendix D.2, Figure 8: IPv6 hint with embedded IPv4 syntax.
+    let fig8: &[u8] = &[
+        0x00, 0x01, 0x07, 0x65, 0x78, 0x61, 0x6d, 0x70, 0x6c, 0x65, 0x03, 0x63, 0x6f, 0x6d, 0x00,
+        0x00, 0x06, 0x00, 0x10, 0x20, 0x01, 0x0d, 0xb8, 0x01, 0x22, 0x03, 0x44, 0x00, 0x00, 0x00,
+        0x00, 0xc0, 0x00, 0x02, 0x21,
+    ];
+    let rec8 = decode_single_svcb_rdata(RecordType::Svcb, fig8).unwrap();
+    assert_eq!(
+        rec8.ipv6_hints(),
+        Some(["2001:db8:122:344::192.0.2.33".parse::<Ipv6Addr>().unwrap()].as_slice())
+    );
+    assert_eq!(
+        encode_single_svcb_rdata(RecordType::Svcb, &rec8).unwrap(),
+        fig8
+    );
+
+    // RFC 9460 Appendix D.2, Figure 9: mandatory + alpn + ipv4hint sorted on wire.
+    let fig9: &[u8] = &[
+        0x00, 0x10, 0x03, 0x66, 0x6f, 0x6f, 0x07, 0x65, 0x78, 0x61, 0x6d, 0x70, 0x6c, 0x65, 0x03,
+        0x6f, 0x72, 0x67, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x01, 0x00, 0x04, 0x00, 0x01, 0x00,
+        0x09, 0x02, 0x68, 0x32, 0x05, 0x68, 0x33, 0x2d, 0x31, 0x39, 0x00, 0x04, 0x00, 0x04, 0xc0,
+        0x00, 0x02, 0x01,
+    ];
+    let rec9 = decode_single_svcb_rdata(RecordType::Svcb, fig9).unwrap();
+    assert_eq!(rec9.priority, 16);
+    assert_eq!(
+        rec9.mandatory(),
+        Some([SvcParamKey::ALPN, SvcParamKey::IPV4HINT].as_slice())
+    );
+    assert_eq!(
+        rec9.alpn(),
+        Some([b"h2".to_vec(), b"h3-19".to_vec()].as_slice())
+    );
+    assert_eq!(
+        rec9.ipv4_hints(),
+        Some([Ipv4Addr::new(192, 0, 2, 1)].as_slice())
+    );
+    assert_eq!(
+        encode_single_svcb_rdata(RecordType::Svcb, &rec9).unwrap(),
+        fig9
+    );
+    // Identical RDATA also decodes cleanly under HTTPS (RFC 9460 §6).
+    let rec9_https = decode_single_svcb_rdata(RecordType::Https, fig9).unwrap();
+    assert_eq!(rec9_https, rec9);
+    assert_eq!(
+        encode_single_svcb_rdata(RecordType::Https, &rec9_https).unwrap(),
+        fig9
+    );
+
+    // RFC 9460 Appendix D.2, Figure 10: alpn with comma and backslash (`f\oo,bar`, `h2`).
+    let fig10: &[u8] = &[
+        0x00, 0x10, 0x03, 0x66, 0x6f, 0x6f, 0x07, 0x65, 0x78, 0x61, 0x6d, 0x70, 0x6c, 0x65, 0x03,
+        0x6f, 0x72, 0x67, 0x00, 0x00, 0x01, 0x00, 0x0c, 0x08, 0x66, 0x5c, 0x6f, 0x6f, 0x2c, 0x62,
+        0x61, 0x72, 0x02, 0x68, 0x32,
+    ];
+    let rec10 = decode_single_svcb_rdata(RecordType::Svcb, fig10).unwrap();
+    assert_eq!(
+        rec10.alpn(),
+        Some([b"f\\oo,bar".to_vec(), b"h2".to_vec()].as_slice())
+    );
+    assert_eq!(
+        encode_single_svcb_rdata(RecordType::Svcb, &rec10).unwrap(),
+        fig10
+    );
+}
+
+#[test]
+fn svcb_https_rfc9460_appendix_d3_and_wire_failure_cases() {
+    //= references/rfc/rfc9460.txt#section-2.2
+    //= type=test
+    //# Clients MUST consider an RR malformed if:
+    //#
+    //# *  the end of the RDATA occurs within a SvcParam.
+    //#
+    //# *  SvcParamKeys are not in strictly increasing numeric order.
+    //#
+    //# *  the SvcParamValue for a SvcParamKey does not have the expected
+    //#    format.
+    //
+    //= references/rfc/rfc9460.txt#section-2.4.3
+    //= type=test
+    //# Clients MUST reject any RR
+    //# whose recognized SvcParams are not self-consistent and MAY reject the
+    //# entire RRset.
+    //
+    //= references/rfc/rfc9460.txt#section-7.1.1
+    //= type=test
+    //# The wire-format value for "alpn" consists of at least one alpn-id
+    //# prefixed by its length as a single octet, and these length-value
+    //# pairs are concatenated to form the SvcParamValue.  These pairs MUST
+    //# exactly fill the SvcParamValue; otherwise, the SvcParamValue is
+    //# malformed.
+    //
+    //= references/rfc/rfc9460.txt#section-7.1.1
+    //= type=test
+    //# For "no-default-alpn", the presentation and wire-format values MUST
+    //# be empty.
+    //
+    //= references/rfc/rfc9460.txt#section-7.1.1
+    //= type=test
+    //# When "no-default-alpn" is specified in an RR, "alpn" must
+    //# also be specified in order for the RR to be "self-consistent"
+    //# (Section 2.4.3).
+    //
+    //= references/rfc/rfc9460.txt#section-7.3
+    //= type=test
+    //# An empty
+    //# list of addresses is invalid.
+    //
+    //= references/rfc/rfc9460.txt#section-8
+    //= type=test
+    //# For self-consistency
+    //# (Section 2.4.3), listed keys MUST also appear in the SvcParams.
+    //
+    //= references/rfc/rfc9460.txt#section-8
+    //= type=test
+    //# In wire format, the keys are represented by their numeric values in
+    //# network byte order, concatenated in strictly increasing numeric
+    //# order.
+    //#
+    //# This SvcParamKey is always automatically mandatory and MUST NOT
+    //# appear in its own value-list.
+    //
+    //= references/rfc/rfc9460.txt#section-14.3.2
+    //= type=test
+    //# |   65535   | N/A             | Reserved       |RFC 9460 |IETF      |
+    //# |           |                 | ("Invalid      |         |          |
+    //# |           |                 | key")          |         |          |
+
+    let base: &[u8] = &[0x00, 0x01, 0x00]; // priority=1, target="."
+    let with_params = |tail: &[u8]| {
+        let mut buf = base.to_vec();
+        buf.extend_from_slice(tail);
+        buf
+    };
+
+    // Header / TargetName truncation (including complete label missing root 0x00).
+    for short in [
+        &[][..],
+        &[0x00][..],
+        &[0x00, 0x01][..],
+        &[0x00, 0x01, 0x01, b'a'][..],
+        &[0x00, 0x01, 0x05, b'a', b'b'][..],
+    ] {
+        assert_eq!(
+            decode_single_svcb_rdata(RecordType::Https, short),
+            Err(DnsError::Wire(DnsWireKind::InvalidRdataLength {
+                rtype: RecordType::Https.to_u16(),
+                expected: DnsRdataLengthExpectation::SvcbHeader,
+                actual: short.len(),
+            }))
+        );
+    }
+
+    // Direct Name::decode_wire_uncompressed edge cases (offset >= max_end, exact 255-byte
+    // max valid TargetName, and 256-byte NameTooLong boundary).
+    assert_eq!(
+        Name::decode_wire_uncompressed(&[0x00], 1, 1),
+        Err(DnsError::Wire(DnsWireKind::UnexpectedEof))
+    );
+    let mut max_valid_target = vec![0x00, 0x01];
+    for len in [63usize, 63, 63, 61] {
+        max_valid_target.push(len as u8);
+        max_valid_target.extend(std::iter::repeat_n(b'a', len));
+    }
+    max_valid_target.push(0x00); // 64*3 + 62 + 1 = 255 bytes exact TargetName
+    let decoded_max = decode_single_svcb_rdata(RecordType::Svcb, &max_valid_target).unwrap();
+    assert_eq!(decoded_max.target_name.as_wire().len(), MAX_NAME_WIRE_LEN);
+    assert_eq!(
+        encode_single_svcb_rdata(RecordType::Svcb, &decoded_max).unwrap(),
+        max_valid_target
+    );
+
+    let mut target_256 = vec![0x00, 0x01];
+    for len in [63usize, 63, 63, 62] {
+        target_256.push(len as u8);
+        target_256.extend(std::iter::repeat_n(b'a', len));
+    }
+    target_256.push(0x00); // 64*3 + 63 + 1 = 256 bytes -> NameTooLong
+    assert_eq!(
+        decode_single_svcb_rdata(RecordType::Svcb, &target_256),
+        Err(DnsError::Wire(DnsWireKind::NameTooLong { len: 256 }))
+    );
+
+    // Direct decode_svcb_rdata bounds checks: out-of-range span and >u16::MAX RDATA.
+    assert_eq!(
+        super::svcb::decode_svcb_rdata(&[0x00, 0x01], RecordType::Svcb, 0, 5),
+        Err(DnsError::Wire(DnsWireKind::UnexpectedEof))
+    );
+    let mut over_u16_rdata = vec![0x00, 0x01, 0x00, 0x00, 0x08, 0x80, 0x00];
+    over_u16_rdata.resize(7 + 32_768, 0x11);
+    over_u16_rdata.extend_from_slice(&[0x00, 0x09, 0x7F, 0xF5]);
+    over_u16_rdata.resize(65_536, 0x22);
+    assert_eq!(
+        super::svcb::decode_svcb_rdata(&over_u16_rdata, RecordType::Svcb, 0, over_u16_rdata.len()),
+        Err(DnsError::Wire(DnsWireKind::MessageTooLarge {
+            len: 65_536,
+            max: 65_535,
+        }))
+    );
+
+    // Compressed TargetName rejected (pointer to earlier owner name at offset 12).
+    let compressed_target: &[u8] = &[0x00, 0x01, 0xC0, 0x0C];
+    assert_eq!(
+        decode_single_svcb_rdata(RecordType::Https, compressed_target),
+        Err(DnsError::Wire(DnsWireKind::CompressedNameNotAllowed {
+            offset: 37,
+        }))
+    );
+
+    // Reserved label type inside TargetName rejected cleanly.
+    let bad_label_type: &[u8] = &[0x00, 0x01, 0x40, 0x00];
+    assert_eq!(
+        decode_single_svcb_rdata(RecordType::Svcb, bad_label_type),
+        Err(DnsError::Wire(DnsWireKind::InvalidLabelType {
+            byte: 0x40,
+            offset: 37,
+        }))
+    );
+
+    // Truncated SvcParam header (1, 2, 3 trailing bytes) and payload.
+    for trunc_hdr in [&[0x00][..], &[0x00, 0x03][..], &[0x00, 0x03, 0x00][..]] {
+        assert_eq!(
+            decode_single_svcb_rdata(RecordType::Svcb, &with_params(trunc_hdr)),
+            Err(DnsError::Wire(DnsWireKind::InvalidRdataLength {
+                rtype: RecordType::Svcb.to_u16(),
+                expected: DnsRdataLengthExpectation::SvcbParamHeader,
+                actual: trunc_hdr.len(),
+            }))
+        );
+    }
+    assert_eq!(
+        decode_single_svcb_rdata(
+            RecordType::Svcb,
+            &with_params(&[0x00, 0x03, 0x00, 0x02, 0x01]),
+        ),
+        Err(DnsError::Wire(DnsWireKind::InvalidRdataLength {
+            rtype: RecordType::Svcb.to_u16(),
+            expected: DnsRdataLengthExpectation::SvcbParamValue {
+                key: 3,
+                expected: 2,
+            },
+            actual: 1,
+        }))
+    );
+
+    // Appendix D.3 Figure 11: duplicate SvcParamKey (`key123` twice) and unsorted keys.
+    let dup_key = with_params(&[
+        0x00, 0x7b, 0x00, 0x03, b'a', b'b', b'c', 0x00, 0x7b, 0x00, 0x03, b'd', b'e', b'f',
+    ]);
+    assert_eq!(
+        decode_single_svcb_rdata(RecordType::Svcb, &dup_key),
+        Err(DnsError::Wire(DnsWireKind::SvcbParamKeysNotAscending {
+            previous: 123,
+            current: 123,
+        }))
+    );
+    let unsorted_keys = with_params(&[
+        0x00, 0x03, 0x00, 0x02, 0x00, 0x50, 0x00, 0x01, 0x00, 0x03, 0x02, b'h', b'2',
+    ]);
+    assert_eq!(
+        decode_single_svcb_rdata(RecordType::Https, &unsorted_keys),
+        Err(DnsError::Wire(DnsWireKind::SvcbParamKeysNotAscending {
+            previous: 3,
+            current: 1,
+        }))
+    );
+
+    // Appendix D.3 Figure 12: empty mandatory, alpn, port, ipv4hint, ipv6hint.
+    for key in [0u16, 1, 3, 4, 5, 6, 7] {
+        let mut tail = Vec::new();
+        tail.extend_from_slice(&key.to_be_bytes());
+        tail.extend_from_slice(&0u16.to_be_bytes());
+        assert_eq!(
+            decode_single_svcb_rdata(RecordType::Svcb, &with_params(&tail)),
+            Err(DnsError::Wire(DnsWireKind::InvalidSvcbParamValue { key }))
+        );
+    }
+
+    // Appendix D.3 Figure 13: non-empty `no-default-alpn`.
+    let bad_no_default = with_params(&[
+        0x00, 0x01, 0x00, 0x03, 0x02, b'h', b'2', // alpn=h2
+        0x00, 0x02, 0x00, 0x03, b'a', b'b', b'c', // no-default-alpn=abc
+    ]);
+    assert_eq!(
+        decode_single_svcb_rdata(RecordType::Svcb, &bad_no_default),
+        Err(DnsError::Wire(DnsWireKind::InvalidSvcbParamValue {
+            key: 2
+        }))
+    );
+
+    // ServiceMode self-consistency: `no-default-alpn` without `alpn`.
+    let no_default_without_alpn = with_params(&[0x00, 0x02, 0x00, 0x00]);
+    assert_eq!(
+        decode_single_svcb_rdata(RecordType::Https, &no_default_without_alpn),
+        Err(DnsError::Wire(DnsWireKind::SvcbNoDefaultAlpnWithoutAlpn))
+    );
+
+    // Appendix D.3 Figure 14: `mandatory=key123` with missing `key123`.
+    let missing_mandatory = with_params(&[0x00, 0x00, 0x00, 0x02, 0x00, 0x7b]);
+    assert_eq!(
+        decode_single_svcb_rdata(RecordType::Svcb, &missing_mandatory),
+        Err(DnsError::Wire(DnsWireKind::SvcbMissingMandatoryParam {
+            key: 123
+        }))
+    );
+
+    // Appendix D.3 Figure 15: `mandatory=mandatory` (self-reference).
+    let self_mandatory = with_params(&[0x00, 0x00, 0x00, 0x02, 0x00, 0x00]);
+    assert_eq!(
+        decode_single_svcb_rdata(RecordType::Svcb, &self_mandatory),
+        Err(DnsError::Wire(DnsWireKind::InvalidSvcbParamValue {
+            key: 0
+        }))
+    );
+
+    // Appendix D.3 Figure 16: duplicate/unsorted/odd-length keys in `mandatory`.
+    for bad_mandatory in [
+        &[0x00, 0x00, 0x00, 0x04, 0x00, 0x7b, 0x00, 0x7b][..], // duplicate 123,123
+        &[0x00, 0x00, 0x00, 0x04, 0x00, 0xc8, 0x00, 0x64][..], // descending 200,100
+        &[0x00, 0x00, 0x00, 0x03, 0x00, 0x01, 0x00][..],       // odd byte length 3
+    ] {
+        assert_eq!(
+            decode_single_svcb_rdata(RecordType::Svcb, &with_params(bad_mandatory)),
+            Err(DnsError::Wire(DnsWireKind::InvalidSvcbParamValue {
+                key: 0
+            }))
+        );
+    }
+
+    // Reserved key 65535 ("Invalid key") rejected as outer key (InvalidSvcbParamKey)
+    // and inside `mandatory` (InvalidSvcbParamValue for key 0).
+    assert_eq!(
+        SvcParamKey::from_u16(INVALID_SVC_PARAM_KEY),
+        Err(DnsError::Wire(DnsWireKind::InvalidSvcbParamKey {
+            key: 65_535
+        }))
+    );
+    let outer_invalid_key = with_params(&[0xFF, 0xFF, 0x00, 0x00]);
+    assert_eq!(
+        decode_single_svcb_rdata(RecordType::Svcb, &outer_invalid_key),
+        Err(DnsError::Wire(DnsWireKind::InvalidSvcbParamKey {
+            key: 65_535
+        }))
+    );
+    let mandatory_invalid_key = with_params(&[0x00, 0x00, 0x00, 0x02, 0xFF, 0xFF]);
+    assert_eq!(
+        decode_single_svcb_rdata(RecordType::Svcb, &mandatory_invalid_key),
+        Err(DnsError::Wire(DnsWireKind::InvalidSvcbParamValue {
+            key: 0
+        }))
+    );
+
+    // Malformed `alpn` (zero-length ID, truncated ID), `port` (1 or 3 bytes),
+    // `ipv4hint` (3 or 5 bytes), `ipv6hint` (15 or 17 bytes).
+    for (key, bad_val) in [
+        (1u16, &[0x00][..]),
+        (1, &[0x03, b'h', b'2'][..]),
+        (1, &[0x02, b'h', b'2', 0x04, b'h', b'3'][..]),
+        (3, &[0x01][..]),
+        (3, &[0x00, 0x50, 0x00][..]),
+        (4, &[192, 0, 2][..]),
+        (4, &[192, 0, 2, 1, 9][..]),
+        (6, &[0u8; 15][..]),
+        (6, &[0u8; 17][..]),
+    ] {
+        let mut tail = Vec::new();
+        tail.extend_from_slice(&key.to_be_bytes());
+        tail.extend_from_slice(&(bad_val.len() as u16).to_be_bytes());
+        tail.extend_from_slice(bad_val);
+        assert_eq!(
+            decode_single_svcb_rdata(RecordType::Svcb, &with_params(&tail)),
+            Err(DnsError::Wire(DnsWireKind::InvalidSvcbParamValue { key }))
+        );
+    }
+
+    // Valid edge ports (0 and 65535) and empty unknown/private key value are accepted.
+    for port in [0u16, 65_535] {
+        let mut tail = vec![0x00, 0x03, 0x00, 0x02];
+        tail.extend_from_slice(&port.to_be_bytes());
+        tail.extend_from_slice(&[0xFF, 0x14, 0x00, 0x00]); // key 65300 with empty value
+        let rec = decode_single_svcb_rdata(RecordType::Https, &with_params(&tail)).unwrap();
+        assert_eq!(rec.port(), Some(port));
+        assert_eq!(
+            rec.param(SvcParamKey::from_u16(65_300).unwrap()),
+            Some(&SvcParam::Unknown {
+                key: SvcParamKey::from_u16(65_300).unwrap(),
+                value: Vec::new(),
+            })
+        );
+    }
+}
+
+#[test]
+fn svcb_https_ech_rfc9848_and_dohpath_rfc9461_codec() {
+    //= references/rfc/rfc9848.txt#section-3
+    //= type=test
+    //# In wire format, the value of the parameter is an ECHConfigList
+    //# (Section 4 of [ECH]), including the redundant length prefix.
+    //
+    //= references/rfc/rfc9848.txt#section-9
+    //= type=test
+    //# | 5      | ech  | TLS Encrypted      | IETF       | RFC 9848  |
+    //# |        |      | ClientHello Config |            |           |
+    //
+    //= references/rfc/rfc9461.txt#section-5
+    //= type=test
+    //# "dohpath" is a single-valued SvcParamKey whose value (in both
+    //# presentation format and wire format) MUST be a URI Template in
+    //# relative form ([RFC6570], Section 1.1) encoded in UTF-8 [RFC3629].
+    //
+    //= references/rfc/rfc9461.txt#section-5
+    //= type=test
+    //# The URI Template MUST contain a "dns" variable, and MUST be chosen
+    //# such that the result after DoH URI Template expansion (Section 6 of
+    //# [RFC8484]) is always a valid and functional ":path" value ([RFC9113],
+    //# Section 8.3.1).
+    //
+    //= references/rfc/rfc9461.txt#section-9
+    //= type=test
+    //# |  7   |dohpath| DNS-over-HTTPS |RFC 9461 | IETF       | RFC 9461  |
+    //# |      |       | path template  |         |            |           |
+
+    assert_eq!(SvcParamKey::ECH.to_u16(), 5);
+    assert_eq!(SvcParamKey::DOHPATH.to_u16(), 7);
+
+    // RFC 9848 Figure 1 ECHConfigList (public_name = "ech-sites.example.net").
+    let rfc9848_fig1_ech: Vec<u8> = vec![
+        0x00, 0x48, // ECHConfigList length = 72
+        0xfe, 0x0d, // ECHConfig.version = 0xfe0d
+        0x00, 0x44, // ECHConfig.length = 68
+        0x01, 0x00, 0x20, 0x00, 0x20, 0x1d, 0x77, 0xeb, 0x1c, 0x52, 0x2d, 0x08, 0x60, 0x5b, 0x17,
+        0x9d, 0x42, 0x14, 0xee, 0x4a, 0x36, 0x35, 0xdf, 0x7e, 0x17, 0xc3, 0x36, 0xea, 0x90, 0x06,
+        0x65, 0x5a, 0x73, 0xfc, 0xaa, 0xd6, 0x3e, 0x00, 0x04, 0x00, 0x01, 0x00, 0x01, 0x64, 0x15,
+        b'e', b'c', b'h', b'-', b's', b'i', b't', b'e', b's', b'.', b'e', b'x', b'a', b'm', b'p',
+        b'l', b'e', b'.', b'n', b'e', b't', 0x00, 0x00,
+    ];
+    assert_eq!(rfc9848_fig1_ech.len(), 74);
+
+    // Multi-entry ECHConfigList: valid RFC 9848 0xfe0d entry + unknown future version 0xfeff.
+    let mut multi_ech = Vec::new();
+    multi_ech.extend_from_slice(&((72u16 + 5u16).to_be_bytes())); // list_len = 77
+    multi_ech.extend_from_slice(&rfc9848_fig1_ech[2..]); // valid 72-byte 0xfe0d entry
+    multi_ech.extend_from_slice(&[0xfe, 0xff, 0x00, 0x01, 0x99]); // future version entry (5 bytes)
+
+    for ech_bytes in [&rfc9848_fig1_ech, &multi_ech] {
+        let mut rdata = vec![0x00, 0x01, 0x00, 0x00, 0x05];
+        rdata.extend_from_slice(&(ech_bytes.len() as u16).to_be_bytes());
+        rdata.extend_from_slice(ech_bytes);
+        let decoded = decode_single_svcb_rdata(RecordType::Https, &rdata).unwrap();
+        assert_eq!(decoded.ech(), Some(ech_bytes.as_slice()));
+        assert_eq!(
+            encode_single_svcb_rdata(RecordType::Https, &decoded).unwrap(),
+            rdata
+        );
+    }
+
+    // Invalid ECHConfigList framings rejected cleanly.
+    for bad_ech in [
+        &[][..],
+        &[0x00][..],
+        &[0x00, 0x00][..],
+        &[0x00, 0x03, 0xfe, 0x0d, 0x00][..],       // < 6 bytes
+        &[0x00, 0x03, 0xfe, 0x0d, 0x00, 0x00][..], // list_len != value.len() - 2
+        &[0x00, 0x04, 0xfe, 0x0d, 0x00, 0x00, 0x99][..], // trailing byte past list_len
+        &[0x00, 0x08, 0xfe, 0x0d, 0x00, 0x00][..], // list_len exceeds slice
+        &[0x00, 0x05, 0xfe, 0x0d, 0x00, 0x00, 0xaa][..], // trailing 1 byte inside list
+        &[0x00, 0x06, 0xfe, 0x0d, 0x00, 0x04, 0x01, 0x02][..], // entry overflows list
+    ] {
+        let mut rdata = vec![0x00, 0x01, 0x00, 0x00, 0x05];
+        rdata.extend_from_slice(&(bad_ech.len() as u16).to_be_bytes());
+        rdata.extend_from_slice(bad_ech);
+        assert_eq!(
+            decode_single_svcb_rdata(RecordType::Https, &rdata),
+            Err(DnsError::Wire(DnsWireKind::InvalidSvcbParamValue {
+                key: 5
+            })),
+            "expected invalid ech for {bad_ech:02x?}"
+        );
+    }
+
+    // Valid RFC 9461 `dohpath` URI Templates (valid `:path` on both GET and POST expansion).
+    for valid_path in [
+        "/dns-query{?dns}",
+        "/q{?dns}",
+        "/{?dns}",
+        "/{dns}",
+        "{/dns}/query",
+        "/dns-query?v=1{&dns}",
+        "/v1/dns/{dns}",
+        "/v1/dns{/dns}",
+        "{/prefix}/dns-query{?dns}",
+        "/dns-query{?a,dns,b}",
+        "/dns-query{?dns*}",
+        "/dns-query{?dns:100}",
+        "/dns-query{;dns}",
+        "/dns-query{.dns}",
+        "/dns-query{+dns}",
+        "/%E6%9F%A5%E8%AF%A2{?dns}",
+        "/\u{67e5}\u{8be2}{?dns}",
+        "/\u{E1000}{?dns}",
+        "/dns-query{?foo.bar,dns}",
+        "/dns-query{?a%20b,dns}",
+        "/dns-query{?dns}{#other}",
+    ] {
+        let mut rdata = vec![0x00, 0x01, 0x00, 0x00, 0x07];
+        rdata.extend_from_slice(&(valid_path.len() as u16).to_be_bytes());
+        rdata.extend_from_slice(valid_path.as_bytes());
+        let decoded = decode_single_svcb_rdata(RecordType::Svcb, &rdata).unwrap();
+        assert_eq!(decoded.dohpath(), Some(valid_path));
+        assert_eq!(
+            encode_single_svcb_rdata(RecordType::Svcb, &decoded).unwrap(),
+            rdata
+        );
+    }
+
+    // Invalid `dohpath` values (non-UTF-8, missing `dns`, absolute URI, network-path,
+    // invalid GET or POST `:path`, `[`/`]`, forbidden Plane 14 tags, fragments, bad RFC 6570).
+    let invalid_dohpaths: &[&[u8]] = &[
+        b"",
+        &[b'/', 0xFF, b'{', b'?', b'd', b'n', b's', b'}'],
+        b"/dns-query",
+        b"/dns-query{?query}",
+        b"https://doh.example/dns-query{?dns}",
+        b"//doh.example/dns-query{?dns}",
+        b"{prefix}//doh.example/dns-query{?dns}",
+        b"{/dns}",
+        b"{/a}{/dns}",
+        b"{/dns}dns-query",
+        b"{/dns}?v=1",
+        b"/{dns}/query",
+        b"/{+dns}/query",
+        b"{/dns}//evil.example/query",
+        b"dns-query{?dns}",
+        b"{?dns}",
+        b"{+dns}",
+        b"{.dns}",
+        b"{;dns}",
+        b"{&dns}",
+        b"%2Fdns{?dns}",
+        "\u{67e5}{?dns}".as_bytes(),
+        b"/dns[0]{?dns}",
+        b"/dns-query?k=[1]{&dns}",
+        b"/a]{?dns}",
+        b"/dns-query{?dns}#frag",
+        b"/dns-query{#dns}",
+        b"/dns-query{#other,dns}",
+        b"/dns-query{=dns}",
+        b"/dns-query{?dns",
+        b"/dns-query}?dns",
+        b"/dns-query{}",
+        b"/dns-query{?}",
+        b"/dns-query{?dns,}",
+        b"/dns-query{?*,dns}",
+        b"/dns-query{?:10,dns}",
+        b"/dns-query{?.dns}",
+        b"/dns-query{?dns.}",
+        b"/dns-query{?a..b,dns}",
+        b"/dns-query{?a-b,dns}",
+        b"/dns-query{?a%2,dns}",
+        b"/dns-query{?a%ZZ,dns}",
+        b"/dns-query{?dns:0}",
+        b"/dns-query{?dns:10000}",
+        b"/dns-query{?dns:1a}",
+        b"/dns-query{?dns:}",
+        b"/dns query{?dns}",
+        b"/dns\"q{?dns}",
+        b"/dns%2{?dns}",
+        b"/dns%ZZ{?dns}",
+        "/\u{0085}{?dns}".as_bytes(),
+        "/\u{FDD0}{?dns}".as_bytes(),
+        "/\u{E0001}{?dns}".as_bytes(),
+        "/\u{E0FFF}{?dns}".as_bytes(),
+    ];
+    for &bad_path in invalid_dohpaths {
+        let mut rdata = vec![0x00, 0x01, 0x00, 0x00, 0x07];
+        rdata.extend_from_slice(&(bad_path.len() as u16).to_be_bytes());
+        rdata.extend_from_slice(bad_path);
+        assert_eq!(
+            decode_single_svcb_rdata(RecordType::Svcb, &rdata),
+            Err(DnsError::Wire(DnsWireKind::InvalidSvcbParamValue {
+                key: 7
+            })),
+            "expected invalid dohpath for {:?}",
+            String::from_utf8_lossy(bad_path)
+        );
+    }
+}
+
+#[test]
+fn svcb_https_compression_class_alias_compatibility_and_encode_validation() {
+    //= references/rfc/rfc3597.txt#section-3
+    //= type=test
+    //# In particular, the character case of domain names that
+    //# are not subject to compression MUST be preserved.
+    //
+    //= references/rfc/rfc9460.txt#section-2.1
+    //= type=test
+    //# The SVCB record is defined specifically within the Internet ("IN")
+    //# Class ([RFC1035], Section 3.2.4).
+    //
+    //= references/rfc/rfc9460.txt#section-2.2
+    //= type=test
+    //# *  the uncompressed, fully qualified TargetName, represented as a
+    //#    sequence of length-prefixed labels per Section 3.1 of [RFC1035].
+    //
+    //= references/rfc/rfc9460.txt#section-2.2
+    //= type=test
+    //# SvcParamKeys SHALL appear in increasing numeric order.
+    //
+    //= references/rfc/rfc9460.txt#section-2.4.2
+    //= type=test
+    //# In AliasMode, recipients MUST ignore any SvcParams that are present.
+    //
+    //= references/rfc/rfc9460.txt#section-2.4.3
+    //= type=test
+    //# Unless specified otherwise by the protocol mapping, clients
+    //# MUST ignore any SvcParam that they do not recognize.
+    //
+    //= references/rfc/rfc9460.txt#section-8
+    //= type=test
+    //# The SvcParamKey "mandatory" is used to indicate
+    //# any mandatory keys for this RR, in addition to any automatically
+    //# mandatory keys that are present.
+
+    // 1. Compressed encoding MUST NOT compress TargetName in SVCB or HTTPS even when
+    //    TargetName matches an earlier QNAME/owner name, and MUST preserve exact ASCII case.
+    let qname = Name::from_ascii("SvC.ExAmPlE.CoM.").unwrap();
+    let mut header = Header::new_query(0x4321);
+    header.qr = true;
+    header.ancount = 2;
+    let svcb_rec = SvcbRecord {
+        priority: 1,
+        target_name: qname.clone(),
+        params: vec![
+            SvcParam::Alpn(vec![b"h3".to_vec(), b"h2".to_vec()]),
+            SvcParam::NoDefaultAlpn,
+            SvcParam::Port(8443),
+        ],
+    };
+    let msg = Message {
+        header,
+        questions: vec![Question::new(
+            qname.clone(),
+            RecordType::Https,
+            DnsClass::In,
+        )],
+        answers: vec![
+            Record::new(
+                qname.clone(),
+                DnsClass::In,
+                300,
+                Rdata::Https(svcb_rec.clone()),
+            ),
+            Record::new(qname.clone(), DnsClass::In, 300, Rdata::Svcb(svcb_rec)),
+        ],
+        authorities: Vec::new(),
+        additionals: Vec::new(),
+        edns: None,
+    };
+    let wire_comp = encode_message_compressed(&msg, WireMode::Unicast).unwrap();
+    let expected_uncompressed_target = qname.as_wire();
+    // Uncompressed TargetName wire bytes appear in the question AND inside both RDATA payloads.
+    let target_occurrences = wire_comp
+        .windows(expected_uncompressed_target.len())
+        .filter(|w| *w == expected_uncompressed_target)
+        .count();
+    assert_eq!(
+        target_occurrences, 3,
+        "QNAME plus both SVCB/HTTPS TargetNames must remain uncompressed with exact case"
+    );
+    let decoded = decode_message(&wire_comp, WireMode::Unicast).unwrap();
+    assert_eq!(decoded, msg);
+    assert!(
+        decoded.answers[0]
+            .rdata
+            .as_svcb()
+            .unwrap()
+            .target_name
+            .eq_exact_case(&qname)
+    );
+    assert!(
+        decoded.answers[1]
+            .rdata
+            .as_svcb()
+            .unwrap()
+            .target_name
+            .eq_exact_case(&qname)
+    );
+    assert_eq!(Rdata::A(Ipv4Addr::LOCALHOST).as_svcb(), None);
+
+    // 2. Non-IN class SVCB and HTTPS decode opaquely as Unknown, and encoding typed Rdata
+    //    with non-IN class fails with InvalidClassForRdata.
+    let raw_non_in = b"\xde\xad\xbe\xef";
+    for (rtype, rdata) in [
+        (
+            RecordType::Svcb,
+            Rdata::Svcb(SvcbRecord::alias(Name::root())),
+        ),
+        (
+            RecordType::Https,
+            Rdata::Https(SvcbRecord::alias(Name::root())),
+        ),
+    ] {
+        let ch_packet = wrap_single_rr_packet("example.com.", rtype, DnsClass::Ch, raw_non_in);
+        let ch_decoded = decode_message(&ch_packet, WireMode::Unicast).unwrap();
+        assert_eq!(
+            ch_decoded.answers[0].rdata,
+            Rdata::Unknown {
+                rtype,
+                data: raw_non_in.to_vec(),
+            }
+        );
+        let bad_class_msg = Message {
+            header: Header::new_query(1),
+            questions: Vec::new(),
+            answers: vec![Record::new(
+                Name::from_ascii("example.com.").unwrap(),
+                DnsClass::Ch,
+                300,
+                rdata,
+            )],
+            authorities: Vec::new(),
+            additionals: Vec::new(),
+            edns: None,
+        };
+        assert_eq!(
+            encode_message(&bad_class_msg, WireMode::Unicast),
+            Err(DnsError::Wire(DnsWireKind::InvalidClassForRdata {
+                rtype: rtype.to_u16(),
+                class: DnsClass::Ch.to_u16(),
+            }))
+        );
+    }
+
+    // 3. AliasMode ignores SvcParams semantically (even ServiceMode-inconsistent ones
+    //    whose individual wire encodings are valid) and returns None for TargetName ".".
+    let alias_with_params_wire: &[u8] = &[
+        0x00, 0x00, // priority = 0 (AliasMode)
+        0x00, // target = "."
+        0x00, 0x00, 0x00, 0x02, 0x00, 0x7b, // mandatory=key123 (no key123 present)
+        0x00, 0x02, 0x00, 0x00, // no-default-alpn (no alpn present)
+        0x00, 0x03, 0x00, 0x02, 0x20, 0xfb, // port=8443
+    ];
+    let alias_rec = decode_single_svcb_rdata(RecordType::Https, alias_with_params_wire).unwrap();
+    assert!(alias_rec.is_alias_mode());
+    assert_eq!(alias_rec.effective_target(&qname), None);
+    assert!(alias_rec.service_params().is_empty());
+    assert_eq!(alias_rec.mandatory(), None);
+    assert_eq!(alias_rec.alpn(), None);
+    assert!(!alias_rec.no_default_alpn());
+    assert_eq!(alias_rec.port(), None);
+    assert_eq!(alias_rec.ipv4_hints(), None);
+    assert_eq!(alias_rec.ech(), None);
+    assert_eq!(alias_rec.ipv6_hints(), None);
+    assert_eq!(alias_rec.dohpath(), None);
+    assert_eq!(alias_rec.param(SvcParamKey::PORT), None);
+    assert!(!alias_rec.supports_mandatory_keys(&[SvcParamKey::PORT], &[]));
+    assert_eq!(
+        encode_single_svcb_rdata(RecordType::Https, &alias_rec).unwrap(),
+        alias_with_params_wire
+    );
+    let alias_named = SvcbRecord::alias(Name::from_ascii("target.example.net.").unwrap());
+    assert_eq!(
+        alias_named.effective_target(&qname),
+        Some(&Name::from_ascii("target.example.net.").unwrap())
+    );
+
+    // 4. ServiceMode compatibility (RFC 9460 §8): unknown non-mandatory key is allowed;
+    //    unknown mandatory key renders record incompatible without failing wire decode.
+    let key_65333 = SvcParamKey::from_u16(65_333).unwrap();
+    let key_65444 = SvcParamKey::from_u16(65_444).unwrap();
+    assert!(!SvcParamKey::from_u16(65_279).unwrap().is_private_use());
+    assert!(SvcParamKey::from_u16(65_280).unwrap().is_private_use());
+    assert!(SvcParamKey::from_u16(65_534).unwrap().is_private_use());
+    assert!(key_65333.is_private_use());
+    assert!(!key_65333.is_known());
+    assert_eq!(
+        SvcbRecord {
+            priority: 1,
+            target_name: Name::from_ascii("alt.example.net.").unwrap(),
+            params: Vec::new(),
+        }
+        .effective_target(&qname),
+        Some(&Name::from_ascii("alt.example.net.").unwrap())
+    );
+    assert_eq!(key_65333.to_string(), "key65333");
+    assert_eq!(SvcParamKey::MANDATORY.to_string(), "mandatory");
+    assert_eq!(SvcParamKey::ALPN.to_string(), "alpn");
+    assert_eq!(SvcParamKey::NO_DEFAULT_ALPN.to_string(), "no-default-alpn");
+    assert_eq!(SvcParamKey::PORT.to_string(), "port");
+    assert_eq!(SvcParamKey::IPV4HINT.to_string(), "ipv4hint");
+    assert_eq!(SvcParamKey::ECH.to_string(), "ech");
+    assert_eq!(SvcParamKey::IPV6HINT.to_string(), "ipv6hint");
+    assert_eq!(SvcParamKey::DOHPATH.to_string(), "dohpath");
+
+    let compat_rec = SvcbRecord {
+        priority: 1,
+        target_name: Name::root(),
+        params: vec![
+            SvcParam::Mandatory(vec![SvcParamKey::IPV6HINT, key_65444]),
+            SvcParam::Port(8443),
+            SvcParam::Ipv6Hint(vec!["2001:db8::1".parse().unwrap()]),
+            SvcParam::Unknown {
+                key: key_65333,
+                value: b"ex1".to_vec(),
+            },
+            SvcParam::Unknown {
+                key: key_65444,
+                value: b"ex2".to_vec(),
+            },
+        ],
+    };
+    let compat_wire = encode_single_svcb_rdata(RecordType::Https, &compat_rec).unwrap();
+    let compat_dec = decode_single_svcb_rdata(RecordType::Https, &compat_wire).unwrap();
+    assert_eq!(compat_dec, compat_rec);
+    // Client that does not recognize key65444 sees the RR as incompatible.
+    assert!(!compat_dec.supports_mandatory_keys(
+        &[SvcParamKey::PORT, SvcParamKey::IPV6HINT],
+        &[SvcParamKey::PORT, SvcParamKey::NO_DEFAULT_ALPN],
+    ));
+    // Client that recognizes key65444 and ipv6hint, but NOT automatically-mandatory `port`.
+    assert!(!compat_dec.supports_mandatory_keys(
+        &[SvcParamKey::IPV6HINT, key_65444],
+        &[SvcParamKey::PORT, SvcParamKey::NO_DEFAULT_ALPN],
+    ));
+    // Client that recognizes ipv6hint, key65444, and port ignores unknown non-mandatory key65333.
+    assert!(compat_dec.supports_mandatory_keys(
+        &[SvcParamKey::PORT, SvcParamKey::IPV6HINT, key_65444],
+        &[SvcParamKey::PORT, SvcParamKey::NO_DEFAULT_ALPN],
+    ));
+    // Record without mandatory list still checks automatically-mandatory keys.
+    let no_mandatory_rec = SvcbRecord {
+        priority: 1,
+        target_name: Name::root(),
+        params: vec![
+            SvcParam::Alpn(vec![b"h2".to_vec()]),
+            SvcParam::NoDefaultAlpn,
+        ],
+    };
+    assert!(no_mandatory_rec.no_default_alpn());
+    assert!(!no_mandatory_rec.supports_mandatory_keys(
+        &[SvcParamKey::ALPN],
+        &[SvcParamKey::PORT, SvcParamKey::NO_DEFAULT_ALPN],
+    ));
+    assert!(no_mandatory_rec.supports_mandatory_keys(
+        &[SvcParamKey::ALPN, SvcParamKey::NO_DEFAULT_ALPN],
+        &[SvcParamKey::PORT, SvcParamKey::NO_DEFAULT_ALPN],
+    ));
+
+    // Unsorted manually constructed SvcbRecord still resolves params & mandatory checks safely.
+    let unsorted_rec = SvcbRecord {
+        priority: 1,
+        target_name: Name::root(),
+        params: vec![
+            SvcParam::Alpn(vec![b"h2".to_vec()]),
+            SvcParam::Port(8443),
+            SvcParam::Mandatory(vec![SvcParamKey::PORT]),
+        ],
+    };
+    assert_eq!(
+        unsorted_rec.mandatory(),
+        Some([SvcParamKey::PORT].as_slice())
+    );
+    assert_eq!(unsorted_rec.port(), Some(8443));
+    assert!(!unsorted_rec.supports_mandatory_keys(&[], &[]));
+    assert!(unsorted_rec.supports_mandatory_keys(&[SvcParamKey::PORT], &[]));
+
+    // 5. Encode-side validation catches every malformed manually constructed SvcbRecord.
+    let encode_err = |params: Vec<SvcParam>| {
+        let rec = SvcbRecord {
+            priority: 1,
+            target_name: Name::root(),
+            params,
+        };
+        encode_single_svcb_rdata(RecordType::Svcb, &rec)
+    };
+    assert_eq!(
+        encode_err(vec![
+            SvcParam::Port(443),
+            SvcParam::Alpn(vec![b"h2".to_vec()])
+        ]),
+        Err(DnsError::Wire(DnsWireKind::SvcbParamKeysNotAscending {
+            previous: 3,
+            current: 1,
+        }))
+    );
+    assert_eq!(
+        encode_err(vec![SvcParam::Mandatory(Vec::new())]),
+        Err(DnsError::Wire(DnsWireKind::InvalidSvcbParamValue {
+            key: 0
+        }))
+    );
+    assert_eq!(
+        encode_err(vec![SvcParam::Mandatory(vec![SvcParamKey::MANDATORY])]),
+        Err(DnsError::Wire(DnsWireKind::InvalidSvcbParamValue {
+            key: 0
+        }))
+    );
+    assert_eq!(
+        encode_err(vec![SvcParam::Mandatory(vec![
+            SvcParamKey::PORT,
+            SvcParamKey::ALPN,
+        ])]),
+        Err(DnsError::Wire(DnsWireKind::InvalidSvcbParamValue {
+            key: 0
+        }))
+    );
+    assert_eq!(
+        encode_err(vec![SvcParam::Mandatory(vec![
+            SvcParamKey::PORT,
+            SvcParamKey::PORT,
+        ])]),
+        Err(DnsError::Wire(DnsWireKind::InvalidSvcbParamValue {
+            key: 0
+        }))
+    );
+    assert_eq!(
+        encode_err(vec![SvcParam::Mandatory(vec![SvcParamKey::PORT])]),
+        Err(DnsError::Wire(DnsWireKind::SvcbMissingMandatoryParam {
+            key: 3
+        }))
+    );
+    assert_eq!(
+        encode_err(vec![SvcParam::Alpn(Vec::new())]),
+        Err(DnsError::Wire(DnsWireKind::InvalidSvcbParamValue {
+            key: 1
+        }))
+    );
+    assert_eq!(
+        encode_err(vec![SvcParam::Alpn(vec![Vec::new()])]),
+        Err(DnsError::Wire(DnsWireKind::InvalidSvcbParamValue {
+            key: 1
+        }))
+    );
+    assert_eq!(
+        encode_err(vec![SvcParam::Alpn(vec![vec![b'a'; 256]])]),
+        Err(DnsError::Wire(DnsWireKind::InvalidSvcbParamValue {
+            key: 1
+        }))
+    );
+    assert_eq!(
+        encode_err(vec![SvcParam::NoDefaultAlpn]),
+        Err(DnsError::Wire(DnsWireKind::SvcbNoDefaultAlpnWithoutAlpn))
+    );
+    assert_eq!(
+        encode_err(vec![SvcParam::Ipv4Hint(Vec::new())]),
+        Err(DnsError::Wire(DnsWireKind::InvalidSvcbParamValue {
+            key: 4
+        }))
+    );
+    assert_eq!(
+        encode_err(vec![SvcParam::Ech(vec![0, 0])]),
+        Err(DnsError::Wire(DnsWireKind::InvalidSvcbParamValue {
+            key: 5
+        }))
+    );
+    assert_eq!(
+        encode_err(vec![SvcParam::Ipv6Hint(Vec::new())]),
+        Err(DnsError::Wire(DnsWireKind::InvalidSvcbParamValue {
+            key: 6
+        }))
+    );
+    assert_eq!(
+        encode_err(vec![SvcParam::DohPath("/no-var".to_owned())]),
+        Err(DnsError::Wire(DnsWireKind::InvalidSvcbParamValue {
+            key: 7
+        }))
+    );
+    assert_eq!(
+        encode_err(vec![SvcParam::Unknown {
+            key: SvcParamKey::PORT,
+            value: vec![0, 53],
+        }]),
+        Err(DnsError::Wire(DnsWireKind::SvcbKnownKeyAsUnknown {
+            key: 3
+        }))
+    );
+    assert_eq!(
+        encode_err(vec![SvcParam::Unknown {
+            key: key_65333,
+            value: vec![0u8; usize::from(u16::MAX) + 1],
+        }]),
+        Err(DnsError::Wire(DnsWireKind::MessageTooLarge {
+            len: usize::from(u16::MAX) + 1,
+            max: usize::from(u16::MAX),
+        }))
+    );
+
+    assert_eq!(
+        encode_err(vec![SvcParam::Alpn(vec![vec![b'a'; 255]; 260])]),
+        Err(DnsError::Wire(DnsWireKind::MessageTooLarge {
+            len: 260 * 256,
+            max: usize::from(u16::MAX),
+        }))
+    );
+
+    // Pre-validation leaves the output buffer untouched on encode error (both single-param
+    // overflow and cumulative RDATA overflow across multiple individually valid params).
+    let mut untouched = vec![0xAA, 0xBB];
+    let oversized_param = SvcbRecord {
+        priority: 1,
+        target_name: Name::root(),
+        params: vec![
+            SvcParam::Port(443),
+            SvcParam::Unknown {
+                key: key_65333,
+                value: vec![0u8; usize::from(u16::MAX) + 1],
+            },
+        ],
+    };
+    assert_eq!(
+        super::svcb::encode_svcb_rdata(&oversized_param, &mut untouched),
+        Err(DnsError::Wire(DnsWireKind::MessageTooLarge {
+            len: usize::from(u16::MAX) + 1,
+            max: usize::from(u16::MAX),
+        }))
+    );
+    assert_eq!(untouched, vec![0xAA, 0xBB]);
+
+    let two_large = SvcbRecord {
+        priority: 1,
+        target_name: Name::root(),
+        params: vec![
+            SvcParam::Unknown {
+                key: key_65333,
+                value: vec![0x11; 40_000],
+            },
+            SvcParam::Unknown {
+                key: key_65444,
+                value: vec![0x22; 40_000],
+            },
+        ],
+    };
+    assert_eq!(
+        super::svcb::encode_svcb_rdata(&two_large, &mut untouched),
+        Err(DnsError::Wire(DnsWireKind::MessageTooLarge {
+            len: 2 + 1 + 2 * (4 + 40_000),
+            max: usize::from(u16::MAX),
+        }))
+    );
+    assert_eq!(untouched, vec![0xAA, 0xBB]);
+    assert_eq!(
+        encode_single_svcb_rdata(RecordType::Svcb, &two_large),
+        Err(DnsError::Wire(DnsWireKind::MessageTooLarge {
+            len: 2 + 1 + 2 * (4 + 40_000),
+            max: usize::from(u16::MAX),
+        }))
+    );
+
+    // 6. Additional-section HTTPS/SVCB coexists cleanly with EDNS0 OPT and multicast cache_flush.
+    let mut addl_hdr = Header::new_query(0x9462);
+    addl_hdr.qr = true;
+    addl_hdr.qdcount = 0;
+    addl_hdr.ancount = 1;
+    addl_hdr.arcount = 2;
+    let addl_msg = Message {
+        header: addl_hdr,
+        questions: Vec::new(),
+        answers: vec![
+            Record::new(
+                qname.clone(),
+                DnsClass::In,
+                300,
+                Rdata::Https(SvcbRecord::alias(
+                    Name::from_ascii("pool.example.net.").unwrap(),
+                )),
+            )
+            .with_cache_flush(true),
+        ],
+        authorities: Vec::new(),
+        additionals: vec![
+            Record::new(
+                Name::from_ascii("pool.example.net.").unwrap(),
+                DnsClass::In,
+                300,
+                Rdata::Https(SvcbRecord {
+                    priority: 1,
+                    target_name: Name::root(),
+                    params: vec![SvcParam::Alpn(vec![b"h3".to_vec()])],
+                }),
+            )
+            .with_cache_flush(true),
+        ],
+        edns: Some(OptRecord::new(1232).with_dnssec_ok(true)),
+    };
+    let addl_wire = encode_message_compressed(&addl_msg, WireMode::Multicast).unwrap();
+    let addl_dec = decode_message(&addl_wire, WireMode::Multicast).unwrap();
+    assert_eq!(addl_dec, addl_msg);
+    assert!(addl_dec.answers[0].cache_flush);
+    assert!(addl_dec.additionals[0].cache_flush);
+    assert_eq!(
+        addl_dec.additionals[0].rdata.as_svcb().unwrap().alpn(),
+        Some([b"h3".to_vec()].as_slice())
+    );
 }
