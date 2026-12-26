@@ -8,7 +8,7 @@ use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
 use aioduct::{AioductError, MessageSignatureComponent, MessageSignatureConfig};
 use bytes::Bytes;
-use http::header::TE;
+use http::header::{COOKIE, TE};
 use http_body_util::Full;
 use hyper::{Request, Response};
 
@@ -227,4 +227,121 @@ async fn forward_signature_covers_te_after_tls_negotiates_http2() {
     let bases = bases.lock().unwrap();
     assert_eq!(bases.len(), 1);
     assert!(bases[0].contains(r#""te": trailers"#), "{}", bases[0]);
+}
+
+#[tokio::test]
+async fn forward_h2_split_cookies_concatenate_for_negotiated_http11() {
+    aioduct_test_server::tls::install_crypto_provider();
+    let (addr, cert, _) =
+        aioduct_test_server::tls::tls_server_with(&[b"http/1.1"], |request| async move {
+            let cookies: Vec<&str> = request
+                .headers()
+                .get_all(COOKIE)
+                .iter()
+                .map(|value| value.to_str().unwrap())
+                .collect();
+            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(format!(
+                "{:?}|{}|{}",
+                request.version(),
+                cookies.len(),
+                cookies.join(",")
+            )))))
+        })
+        .await;
+    let connector =
+        aioduct::tls::RustlsConnector::new(aioduct_test_server::tls::make_client_config(&cert));
+    let client: HttpEngine<TokioRuntime, TcpConnector> =
+        HttpEngine::builder().tls(connector).build().unwrap();
+    let request = Request::builder()
+        .version(http::Version::HTTP_2)
+        .method(http::Method::GET)
+        .uri("https://downstream.example/cookies")
+        .header(COOKIE, "a=1")
+        .header(COOKIE, "b=2")
+        .header(COOKIE, "c=3")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+
+    let response = client
+        .forward(request)
+        .upstream(
+            format!("https://localhost:{}", addr.port())
+                .parse::<http::Uri>()
+                .unwrap(),
+        )
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(response.text().await.unwrap(), "HTTP/1.1|1|a=1; b=2; c=3");
+}
+
+#[tokio::test]
+async fn forward_h2_split_cookies_sign_and_deliver_consistently_on_http11() {
+    aioduct_test_server::tls::install_crypto_provider();
+    let (addr, cert, _) =
+        aioduct_test_server::tls::tls_server_with(&[b"http/1.1"], |request| async move {
+            let cookies: Vec<&str> = request
+                .headers()
+                .get_all(COOKIE)
+                .iter()
+                .map(|value| value.to_str().unwrap())
+                .collect();
+            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(format!(
+                "{}|{}",
+                cookies.len(),
+                cookies.join(",")
+            )))))
+        })
+        .await;
+
+    for force_http1 in [true, false] {
+        let bases = Arc::new(Mutex::new(Vec::new()));
+        let signer_bases = bases.clone();
+        let signer = move |base: &[u8]| -> Result<Vec<u8>, AioductError> {
+            signer_bases
+                .lock()
+                .unwrap()
+                .push(String::from_utf8(base.to_vec()).unwrap());
+            Ok(b"signed".to_vec())
+        };
+        let config = MessageSignatureConfig::new("sig1")
+            .unwrap()
+            .component(MessageSignatureComponent::header(COOKIE));
+        let connector =
+            aioduct::tls::RustlsConnector::new(aioduct_test_server::tls::make_client_config(&cert));
+        let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
+            .tls(connector)
+            .message_signature(config, signer)
+            .build()
+            .unwrap();
+        let request = Request::builder()
+            .version(http::Version::HTTP_2)
+            .method(http::Method::GET)
+            .uri("https://downstream.example/signed-cookies")
+            .header(COOKIE, "a=1")
+            .header(COOKIE, "b=2")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let mut forward = client.forward(request).upstream(
+            format!("https://localhost:{}", addr.port())
+                .parse::<http::Uri>()
+                .unwrap(),
+        );
+        if force_http1 {
+            forward = forward.on_request(|parts| {
+                parts.version = http::Version::HTTP_11;
+            });
+        }
+
+        let response = forward.send().await.unwrap();
+        assert_eq!(response.text().await.unwrap(), "1|a=1; b=2");
+        let bases = bases.lock().unwrap();
+        assert_eq!(bases.len(), 1);
+        assert!(
+            bases[0].contains(r#""cookie": a=1; b=2"#),
+            "force_http1={force_http1}: {}",
+            bases[0]
+        );
+    }
 }

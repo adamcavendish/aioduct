@@ -3,7 +3,6 @@
 use std::borrow::Cow;
 use std::net::IpAddr;
 
-use bytes::BytesMut;
 use http::header::{
     AUTHORIZATION, CONNECTION, CONTENT_LENGTH, COOKIE, HOST, HeaderName, HeaderValue,
     PROXY_AUTHORIZATION, TE,
@@ -13,8 +12,8 @@ use http::{HeaderMap, Method, Request, Response, StatusCode, Version};
 
 use crate::error::AioductError;
 use crate::h2_h3_field_policy::{
-    FieldDirection, FieldProtocol, H2H3FieldPolicy, has_only_te_trailers,
-    is_connection_specific_field, is_connection_specific_lowercase_bytes,
+    FieldDirection, FieldProtocol, H2H3FieldPolicy, concatenate_cookie_headers,
+    has_only_te_trailers, is_connection_specific_field, is_connection_specific_lowercase_bytes,
     is_forbidden_trailer_field, is_valid_h2_h3_field_name, is_valid_h2_h3_field_value,
 };
 use crate::http_field::is_token;
@@ -540,7 +539,11 @@ pub(crate) fn decode_response_headers(
     };
 
     if cookie_count > 1 {
-        concatenate_response_cookies(&mut headers)?;
+        concatenate_cookie_headers(&mut headers).map_err(|_| {
+            HeaderBlockRejection::Malformed(Cow::Borrowed(
+                "invalid concatenated Cookie header value",
+            ))
+        })?;
     }
 
     Ok(DecodedResponseHead {
@@ -572,6 +575,15 @@ fn apply_response_header_field(
         if *saw_regular {
             return Err("pseudo-header appeared after regular header");
         }
+        //= references/rfc/rfc9113.txt#section-8.3
+        //# Pseudo-header fields are only valid in the context in which they are
+        //# defined.  Pseudo-header fields defined for requests MUST NOT appear
+        //# in responses; pseudo-header fields defined for responses MUST NOT
+        //# appear in requests.  Pseudo-header fields MUST NOT appear in a
+        //# trailer section.  Endpoints MUST treat a request or response that
+        //# contains undefined or invalid pseudo-header fields as malformed
+        //# (Section 8.1.1).
+        //
         //= references/rfc/rfc9113.txt#section-8.3.2
         //# For HTTP/2 responses, a single ":status" pseudo-header field is
         //# defined that carries the HTTP status code field (see Section 15 of
@@ -581,6 +593,11 @@ fn apply_response_header_field(
         if name.as_ref() != b":status" {
             return Err("unexpected pseudo-header in HTTP/2 response");
         }
+        //= references/rfc/rfc9113.txt#section-8.3
+        //# The same pseudo-header field name MUST NOT appear more than once in a
+        //# field block.  A field block for an HTTP request or response that
+        //# contains a repeated pseudo-header field name MUST be treated as
+        //# malformed (Section 8.1.1).
         if status.is_some() {
             return Err("duplicate :status pseudo-header in HTTP/2 response");
         }
@@ -607,45 +624,6 @@ fn apply_response_header_field(
         *cookie_count += 1;
     }
     headers.append(header_name, header_value);
-    Ok(())
-}
-
-/// Concatenate multiple decoded `Cookie` header fields into one `; `-delimited
-/// field per RFC 9113 §8.2.3 before handing headers to generic HTTP consumers.
-//= references/rfc/rfc9113.txt#section-8.2.3
-//# If there are multiple Cookie header fields after
-//# decompression, these MUST be concatenated into a single octet string
-//# using the two-octet delimiter of 0x3b, 0x20 (the ASCII string "; ")
-//# before being passed into a non-HTTP/2 context, such as an HTTP/1.1
-//# connection, or a generic HTTP server application.
-fn concatenate_response_cookies(headers: &mut HeaderMap) -> Result<(), HeaderBlockRejection> {
-    let mut total_len: usize = 0;
-    let mut count: usize = 0;
-    let mut sensitive = false;
-    for val in headers.get_all(COOKIE) {
-        total_len = total_len.saturating_add(val.len());
-        count += 1;
-        sensitive |= val.is_sensitive();
-    }
-    if count <= 1 {
-        return Ok(());
-    }
-    let sep_len = (count - 1).saturating_mul(2);
-    let mut joined = BytesMut::with_capacity(total_len.saturating_add(sep_len));
-    for (idx, val) in headers.get_all(COOKIE).iter().enumerate() {
-        if idx > 0 {
-            joined.extend_from_slice(b"; ");
-        }
-        joined.extend_from_slice(val.as_bytes());
-    }
-    let mut combined = HeaderValue::from_maybe_shared(joined.freeze()).map_err(|_| {
-        HeaderBlockRejection::Malformed(Cow::Borrowed("invalid concatenated Cookie header value"))
-    })?;
-    if sensitive {
-        combined.set_sensitive(true);
-    }
-    headers.remove(COOKIE);
-    headers.insert(COOKIE, combined);
     Ok(())
 }
 

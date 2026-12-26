@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, Uri, Version};
 use http_body::{Body, Frame, SizeHint};
 use hyper::rt::{Read, ReadBuf, ReadBufCursor, Write};
@@ -27,12 +27,18 @@ use parking_lot::Mutex as FastMutex;
 
 use crate::error::{AioductError, HttpProtocolError, HttpProtocolVersion};
 use crate::h2_proto::client::{ConnectionFault, PrefaceState, StreamFault};
-use crate::h2_proto::frame::{self, CLIENT_PREFACE, FRAME_HEADER_LEN, FrameHeader, Reason};
+use crate::h2_proto::frame::{
+    self, CLIENT_PREFACE, FLAG_ACK, FRAME_HEADER_LEN, FrameHeader, Reason, TYPE_PING,
+    TYPE_WINDOW_UPDATE,
+};
+use crate::h2_proto::fuzz_harness::validate_outgoing_client_frame;
 use crate::h2_proto::hpack::{Encoder, Indexing};
 use crate::h2_proto::settings::{
-    LocalSettings, PeerConnectProtocolState, SETTINGS_ENABLE_CONNECT_PROTOCOL,
-    SETTINGS_INITIAL_WINDOW_SIZE, SETTINGS_MAX_CONCURRENT_STREAMS, SETTINGS_MAX_FRAME_SIZE,
+    DEFAULT_INITIAL_WINDOW_SIZE, LocalSettings, PeerConnectProtocolState,
+    SETTINGS_ENABLE_CONNECT_PROTOCOL, SETTINGS_INITIAL_WINDOW_SIZE,
+    SETTINGS_MAX_CONCURRENT_STREAMS, SETTINGS_MAX_FRAME_SIZE,
 };
+use crate::http2::Http2Config;
 use crate::mode::SendMode;
 use crate::observer::{
     ConnectionObservation, ConnectionObservationEvent, ConnectionObservationOwner, Interest,
@@ -57,7 +63,7 @@ use super::{H2Connection, H2SendOutcome, handshake_with_clock};
 
 const MAX_OPS: usize = 64;
 const MAX_STREAMS_OPEN: usize = 16;
-const MAX_DATA_CHUNK: usize = 512;
+const MAX_DATA_CHUNK: usize = 4_096;
 const MAX_DRIVER_POLLS: usize = 16;
 
 // ── Deterministic virtual clock & RuntimeCompletion ─────────────────────────
@@ -695,27 +701,73 @@ fn ping_wire(ack: bool, payload: [u8; 8]) -> Vec<u8> {
 }
 
 fn window_update_wire(stream_id: u32, increment: u32) -> Vec<u8> {
-    let mut out = BytesMut::new();
-    frame::encode_window_update(stream_id, increment, &mut out);
+    let mut out = BytesMut::with_capacity(FRAME_HEADER_LEN + 4);
+    FrameHeader {
+        length: 4,
+        frame_type: TYPE_WINDOW_UPDATE,
+        flags: 0,
+        stream_id: stream_id & 0x7fff_ffff,
+    }
+    .encode(&mut out);
+    out.put_u32(increment & 0x7fff_ffff);
     out.to_vec()
 }
 
 fn parse_client_frames(wire: &[u8]) -> Vec<(FrameHeader, Vec<u8>)> {
-    let mut rest = wire.strip_prefix(CLIENT_PREFACE).unwrap_or(wire);
+    if wire.is_empty() {
+        return Vec::new();
+    }
+    let preface_check_len = wire.len().min(CLIENT_PREFACE.len());
+    assert_eq!(
+        &wire[..preface_check_len],
+        &CLIENT_PREFACE[..preface_check_len],
+        "client wire stream began with invalid HTTP/2 preface bytes"
+    );
+    if wire.len() < CLIENT_PREFACE.len() {
+        return Vec::new();
+    }
+    let mut rest = &wire[CLIENT_PREFACE.len()..];
     let mut out = Vec::new();
+    let mut open_header_stream: Option<u32> = None;
     while rest.len() >= FRAME_HEADER_LEN {
         let mut raw = [0u8; FRAME_HEADER_LEN];
         raw.copy_from_slice(&rest[..FRAME_HEADER_LEN]);
+        assert_eq!(
+            raw[5] & 0x80,
+            0,
+            "client set reserved bit on outgoing frame stream_id"
+        );
         let hdr = FrameHeader::parse(&raw);
+        assert!(
+            hdr.length <= Http2Config::MAX_MAX_FRAME_SIZE,
+            "client emitted frame exceeding protocol max length: {}",
+            hdr.length
+        );
         let len = hdr.length as usize;
         if rest.len() < FRAME_HEADER_LEN + len {
             break;
         }
         let payload = rest[FRAME_HEADER_LEN..FRAME_HEADER_LEN + len].to_vec();
         rest = &rest[FRAME_HEADER_LEN + len..];
+        validate_outgoing_client_frame(hdr, &payload, &mut open_header_stream);
         out.push((hdr, payload));
     }
     out
+}
+
+fn last_client_ping_payload(wire: &[u8]) -> Option<[u8; 8]> {
+    parse_client_frames(wire)
+        .into_iter()
+        .rev()
+        .find_map(|(hdr, payload)| {
+            if hdr.frame_type == TYPE_PING && (hdr.flags & FLAG_ACK) == 0 && payload.len() == 8 {
+                let mut opaque = [0u8; 8];
+                opaque.copy_from_slice(&payload);
+                Some(opaque)
+            } else {
+                None
+            }
+        })
 }
 
 // ── Upload lease tokens & Send/Local request bodies ──────────────────────────
@@ -1564,6 +1616,9 @@ pub enum FuzzDriverOp {
         stream_id: u8,
         /// Frame payload bytes.
         payload: Vec<u8>,
+        /// Optional synthetic payload length (capped to `MAX_DATA_CHUNK`) to
+        /// exercise receive flow-control exhaustion and BDP growth cheaply.
+        fill_len: Option<u16>,
         /// Set `END_STREAM`.
         end_stream: bool,
     },
@@ -1571,6 +1626,8 @@ pub enum FuzzDriverOp {
     PeerSendTrailers {
         /// Target odd stream id.
         stream_id: u8,
+        /// When true, include a forbidden response trailer field.
+        forbidden: bool,
     },
     /// Peer pushes `RST_STREAM`.
     PeerSendRstStream {
@@ -1592,6 +1649,9 @@ pub enum FuzzDriverOp {
         ack: bool,
         /// 8-byte opaque payload.
         payload: [u8; 8],
+        /// When `ack` is true, echo the latest client non-ACK `PING` payload
+        /// (exercising `BdpEstimator::on_ping_ack` and keep-alive ack matching).
+        ack_last_client_ping: bool,
     },
     /// Peer pushes `WINDOW_UPDATE`.
     PeerSendWindowUpdate {
@@ -1676,6 +1736,12 @@ pub struct FuzzDriverScenario {
     pub keep_alive_while_idle: bool,
     /// Override `max_send_buf_size` (`0` uses default).
     pub max_send_buf_size: usize,
+    /// Override `initial_stream_window_size` (`0` uses default).
+    pub initial_stream_window_size: u32,
+    /// Override `initial_connection_window_size` (`0` uses default).
+    pub initial_connection_window_size: u32,
+    /// Enable PING-based BDP adaptive receive window.
+    pub adaptive_window: bool,
     /// Pre-seed valid empty server `SETTINGS` frame before running ops.
     pub seed_server_settings: bool,
     /// Attach lifecycle metrics observer to the driver.
@@ -1753,6 +1819,17 @@ fn build_local_settings(scenario: &FuzzDriverScenario) -> LocalSettings {
     if scenario.max_send_buf_size > 0 {
         local.max_send_buf_size = scenario.max_send_buf_size.min(64 * 1024);
     }
+    if scenario.initial_stream_window_size > 0 {
+        local.initial_stream_window_size = scenario
+            .initial_stream_window_size
+            .clamp(1_024, 2 * 1024 * 1024);
+    }
+    if scenario.initial_connection_window_size > 0 {
+        local.initial_connection_window_size = scenario
+            .initial_connection_window_size
+            .clamp(DEFAULT_INITIAL_WINDOW_SIZE, 5 * 1024 * 1024);
+    }
+    local.adaptive_window = scenario.adaptive_window;
     local
 }
 
@@ -1987,16 +2064,31 @@ fn run_driver_lifecycle_generic<B, F>(
                 FuzzDriverOp::PeerSendData {
                     stream_id,
                     payload,
+                    fill_len,
                     end_stream,
                 } => {
-                    let capped = &payload[..payload.len().min(MAX_DATA_CHUNK)];
-                    peer.push_bytes(&data_wire(odd_stream_id(stream_id), capped, end_stream));
-                }
-                FuzzDriverOp::PeerSendTrailers { stream_id } => {
-                    peer.push_bytes(&trailers_wire(
+                    let wire_payload = if let Some(target_len) = fill_len {
+                        let len = usize::from(target_len).min(MAX_DATA_CHUNK);
+                        vec![payload.first().copied().unwrap_or(b'd'); len]
+                    } else {
+                        payload[..payload.len().min(MAX_DATA_CHUNK)].to_vec()
+                    };
+                    peer.push_bytes(&data_wire(
                         odd_stream_id(stream_id),
-                        &[("x-trailer", "value")],
+                        &wire_payload,
+                        end_stream,
                     ));
+                }
+                FuzzDriverOp::PeerSendTrailers {
+                    stream_id,
+                    forbidden,
+                } => {
+                    let fields: &[(&str, &str)] = if forbidden {
+                        &[("content-length", "4")]
+                    } else {
+                        &[("x-trailer", "value")]
+                    };
+                    peer.push_bytes(&trailers_wire(odd_stream_id(stream_id), fields));
                 }
                 FuzzDriverOp::PeerSendRstStream { stream_id, reason } => {
                     peer.push_bytes(&rst_wire(
@@ -2013,8 +2105,17 @@ fn run_driver_lifecycle_generic<B, F>(
                         reason_from_byte(reason),
                     ));
                 }
-                FuzzDriverOp::PeerSendPing { ack, payload } => {
-                    peer.push_bytes(&ping_wire(ack, payload));
+                FuzzDriverOp::PeerSendPing {
+                    ack,
+                    payload,
+                    ack_last_client_ping,
+                } => {
+                    let opaque = if ack && ack_last_client_ping {
+                        last_client_ping_payload(&peer.snapshot_client_bytes()).unwrap_or(payload)
+                    } else {
+                        payload
+                    };
+                    peer.push_bytes(&ping_wire(ack, opaque));
                 }
                 FuzzDriverOp::PeerSendWindowUpdate {
                     stream_id,
@@ -2023,10 +2124,10 @@ fn run_driver_lifecycle_generic<B, F>(
                     let id = if stream_id == 0 {
                         0
                     } else {
-                        odd_stream_id(stream_id)
+                        odd_stream_id(stream_id - 1)
                     };
                     let inc = increment & 0x7fff_ffff;
-                    peer.push_bytes(&window_update_wire(id, inc.max(1)));
+                    peer.push_bytes(&window_update_wire(id, inc));
                 }
                 FuzzDriverOp::PeerSendRaw { bytes } => {
                     let capped = &bytes[..bytes.len().min(MAX_DATA_CHUNK)];
@@ -2343,12 +2444,17 @@ where
         assert!(!control.has_driver_waker());
     });
 
-    // 3. GOAWAY last_stream_id replayability split.
+    // 3. GOAWAY last_stream_id replayability split & clean remote close invariant.
     if spec.check_goaway_split {
         with_virtual_clock(|_clock| {
             let (io, peer) = mock_duplex(0, 0);
             let (conn, mut driver) =
                 handshake_with_clock::<FuzzH2Clock, _, B>(io, LocalSettings::default());
+            let control = Arc::clone(conn.control());
+            let obs = RecordingConnObserver::default();
+            if let Some(metrics) = make_metrics(&obs) {
+                driver.set_metrics(metrics);
+            }
             let live_leases = Arc::new(AtomicUsize::new(0));
             let body_drops = Arc::new(AtomicUsize::new(0));
             let (waker, _) = counting_waker();
@@ -2399,10 +2505,48 @@ where
 
             peer.push_bytes(&response_headers_wire(1, StatusCode::OK, Some(2), false));
             peer.push_bytes(&data_wire(1, b"ok", true));
+            if spec.inject_write_error_mid_flush {
+                // Peer closing TCP right after GOAWAY(NO_ERROR) + final stream
+                // response must NOT turn the clean GOAWAY close into BrokenPipe.
+                peer.inject_write_error(Some(io::ErrorKind::BrokenPipe));
+                peer.close_eof();
+            }
             let _ = Pin::new(&mut driver).poll(&mut cx);
-            assert!(matches!(f1.as_mut().poll(&mut cx), Poll::Ready(Ok(_))));
+            let Poll::Ready(Ok(mut opened1)) = f1.as_mut().poll(&mut cx) else {
+                #[allow(clippy::panic)]
+                {
+                    panic!("stream 1 <= GOAWAY last_stream_id must survive");
+                }
+            };
+            while let Poll::Ready(Some(Ok(_))) = Pin::new(&mut opened1.body).poll_frame(&mut cx) {}
+            drop(opened1);
 
-            // New request after GOAWAY is rejected synchronously.
+            for _ in 0..8 {
+                if Pin::new(&mut driver).poll(&mut cx).is_ready() {
+                    break;
+                }
+            }
+            assert!(
+                driver.is_finished(),
+                "driver must finish cleanly after GOAWAY(NO_ERROR) drains active streams"
+            );
+            let closed = obs.closed_events();
+            assert_eq!(closed.len(), 1);
+            assert!(
+                closed[0].is_none(),
+                "clean remote GOAWAY(NO_ERROR) close must report None, got {:?}",
+                closed[0]
+            );
+            assert!(
+                control
+                    .rejection_error()
+                    .http_protocol()
+                    .is_some_and(HttpProtocolError::is_remote_h2_goaway),
+                "post-GOAWAY rejection_error must preserve RemoteGoAway, got {:?}",
+                control.rejection_error()
+            );
+
+            // New request after GOAWAY is rejected synchronously with RemoteGoAway.
             let mut f5 = Box::pin(conn.try_send_request(build_request(
                 &FuzzMethod::Get,
                 make_body(
@@ -2419,7 +2563,10 @@ where
             )));
             assert!(matches!(
                 f5.as_mut().poll(&mut cx),
-                Poll::Ready(Err(H2SendOutcome::PreSubmitRejected { .. }))
+                Poll::Ready(Err(H2SendOutcome::PreSubmitRejected { ref error, .. }))
+                    if error
+                        .http_protocol()
+                        .is_some_and(HttpProtocolError::is_remote_h2_goaway)
             ));
 
             drop(f1);
@@ -2428,6 +2575,7 @@ where
             drop(conn);
             drop(driver);
             assert_eq!(live_leases.load(Ordering::SeqCst), 0);
+            let _ = parse_client_frames(&peer.snapshot_client_bytes());
         });
     }
 

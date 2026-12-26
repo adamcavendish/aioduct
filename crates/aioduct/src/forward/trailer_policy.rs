@@ -20,6 +20,7 @@ pub(crate) struct TrailerPolicy {
     response_status: Option<http::StatusCode>,
     native_source: Option<FieldProtocol>,
     strict_protocol: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    permanently_disallowed: bool,
 }
 
 impl Default for TrailerPolicy {
@@ -38,6 +39,7 @@ impl TrailerPolicy {
             response_status: None,
             native_source: None,
             strict_protocol: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            permanently_disallowed: false,
         }
     }
 
@@ -91,12 +93,18 @@ impl TrailerPolicy {
         }
         if other_mode == UNSUPPORTED_H3_TRAILERS {
             self.set_mode(UNSUPPORTED_H3_TRAILERS);
-        } else if other_mode == DISALLOW_TRAILERS && self.mode() != UNSUPPORTED_H3_TRAILERS {
+            if other.native_source == Some(FieldProtocol::Http3) || other.permanently_disallowed {
+                self.permanently_disallowed = true;
+            }
+        } else if other.permanently_disallowed
+            || (other_mode == DISALLOW_TRAILERS && self.mode() != UNSUPPORTED_H3_TRAILERS)
+        {
             self.disallow_trailers();
         }
     }
 
     pub(crate) fn disallow_trailers(&mut self) {
+        self.permanently_disallowed = true;
         if self.mode() != UNSUPPORTED_H3_TRAILERS {
             self.set_mode(DISALLOW_TRAILERS);
         }
@@ -104,28 +112,29 @@ impl TrailerPolicy {
 
     pub(crate) fn restrict_to_declaration(&mut self, headers: &HeaderMap) {
         self.declared_names = self.declared_names(headers);
-        if !matches!(self.mode(), UNSUPPORTED_H3_TRAILERS | DISALLOW_TRAILERS) {
+        if !self.permanently_disallowed
+            && !matches!(self.mode(), UNSUPPORTED_H3_TRAILERS | DISALLOW_TRAILERS)
+        {
             self.set_mode(DECLARED_TRAILERS_ONLY);
         }
     }
 
     pub(crate) fn defer_to_connection(&mut self, headers: &HeaderMap) {
         self.declared_names = self.declared_names(headers);
-        if !matches!(self.mode(), UNSUPPORTED_H3_TRAILERS | DISALLOW_TRAILERS) {
+        if !self.permanently_disallowed
+            && !matches!(self.mode(), UNSUPPORTED_H3_TRAILERS | DISALLOW_TRAILERS)
+        {
             self.set_mode(DEFER_TRAILER_POLICY);
         }
     }
 
     pub(crate) fn select_for_version(&self, version: http::Version) {
-        if matches!(self.mode(), UNSUPPORTED_H3_TRAILERS | DISALLOW_TRAILERS) {
+        if self.native_source == Some(FieldProtocol::Http3) || self.permanently_disallowed {
             return;
         }
         let mode = match version {
             http::Version::HTTP_10 => {
-                if self.native_source.is_none() {
-                    self.strict_protocol
-                        .store(0, std::sync::atomic::Ordering::Release);
-                }
+                self.restore_native_strict_protocol();
                 DISALLOW_TRAILERS
             }
             http::Version::HTTP_2 => {
@@ -137,10 +146,7 @@ impl TrailerPolicy {
                 UNSUPPORTED_H3_TRAILERS
             }
             _ => {
-                if self.native_source.is_none() {
-                    self.strict_protocol
-                        .store(0, std::sync::atomic::Ordering::Release);
-                }
+                self.restore_native_strict_protocol();
                 DECLARED_TRAILERS_ONLY
             }
         };
@@ -313,28 +319,44 @@ impl TrailerPolicy {
     }
 
     fn strict_protocol(&self) -> Option<FieldProtocol> {
-        match self
-            .strict_protocol
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            2 => Some(FieldProtocol::Http2),
-            3 => Some(FieldProtocol::Http3),
-            _ => None,
-        }
+        decode_strict_protocol(
+            self.strict_protocol
+                .load(std::sync::atomic::Ordering::Acquire),
+        )
     }
 
     fn require_strict_field_values(&self, protocol: FieldProtocol) {
         self.strict_protocol.store(
-            match protocol {
-                FieldProtocol::Http2 => 2,
-                FieldProtocol::Http3 => 3,
-            },
+            encode_strict_protocol(Some(protocol)),
+            std::sync::atomic::Ordering::Release,
+        );
+    }
+
+    fn restore_native_strict_protocol(&self) {
+        self.strict_protocol.store(
+            encode_strict_protocol(self.native_source),
             std::sync::atomic::Ordering::Release,
         );
     }
 
     fn set_mode(&self, mode: u8) {
         self.mode.store(mode, std::sync::atomic::Ordering::Release);
+    }
+}
+
+const fn encode_strict_protocol(protocol: Option<FieldProtocol>) -> u8 {
+    match protocol {
+        None => 0,
+        Some(FieldProtocol::Http2) => 2,
+        Some(FieldProtocol::Http3) => 3,
+    }
+}
+
+const fn decode_strict_protocol(encoded: u8) -> Option<FieldProtocol> {
+    match encoded {
+        2 => Some(FieldProtocol::Http2),
+        3 => Some(FieldProtocol::Http3),
+        _ => None,
     }
 }
 
@@ -872,5 +894,117 @@ mod tests {
         h2_source.select_for_version(http::Version::HTTP_2);
         h2_source.select_for_version(http::Version::HTTP_11);
         assert_eq!(h2_source.strict_protocol(), Some(FieldProtocol::Http2));
+    }
+
+    #[test]
+    fn select_for_version_recovers_from_transient_h3_selection_onto_h2_and_h1() {
+        let mut headers = HeaderMap::new();
+        headers.insert(TRAILER, HeaderValue::from_static("x-checksum"));
+
+        // Pooled H3 recovery onto fresh H2 must re-enable H2 request trailers.
+        let mut h1_to_h3_then_h2 = TrailerPolicy::capture(&headers);
+        h1_to_h3_then_h2.defer_to_connection(&headers);
+        h1_to_h3_then_h2.select_for_version(http::Version::HTTP_3);
+        let mut h3_trailers = HeaderMap::new();
+        h3_trailers.insert("x-checksum", HeaderValue::from_static("sha256=1"));
+        assert!(matches!(
+            h1_to_h3_then_h2
+                .sanitize_frame(http_body::Frame::<bytes::Bytes>::trailers(h3_trailers)),
+            Err(AioductError::Unsupported(_))
+        ));
+
+        h1_to_h3_then_h2.select_for_version(http::Version::HTTP_2);
+        assert_eq!(
+            h1_to_h3_then_h2.strict_protocol(),
+            Some(FieldProtocol::Http2)
+        );
+        let mut h2_trailers = HeaderMap::new();
+        h2_trailers.insert("x-checksum", HeaderValue::from_static("sha256=1"));
+        h2_trailers.insert("x-extra", HeaderValue::from_static("preserved"));
+        let retained = h1_to_h3_then_h2
+            .sanitize_frame(http_body::Frame::<bytes::Bytes>::trailers(h2_trailers))
+            .unwrap()
+            .unwrap()
+            .into_trailers()
+            .unwrap();
+        assert_eq!(retained["x-checksum"], "sha256=1");
+        assert_eq!(retained["x-extra"], "preserved");
+
+        // Pooled H3 recovery onto fresh H1.1 restores H1 strictness (`None`)
+        // for an H1 inbound request and enforces declared trailers only.
+        let mut h1_to_h3_then_h1 = TrailerPolicy::capture(&headers);
+        h1_to_h3_then_h1.defer_to_connection(&headers);
+        h1_to_h3_then_h1.select_for_version(http::Version::HTTP_3);
+        h1_to_h3_then_h1.select_for_version(http::Version::HTTP_11);
+        assert_eq!(h1_to_h3_then_h1.strict_protocol(), None);
+        let mut h1_trailers = HeaderMap::new();
+        h1_trailers.insert(
+            "x-checksum",
+            HeaderValue::from_bytes(b" leading-space-h1").unwrap(),
+        );
+        h1_trailers.insert("x-undeclared", HeaderValue::from_static("drop"));
+        let retained = h1_to_h3_then_h1
+            .sanitize_frame(http_body::Frame::<bytes::Bytes>::trailers(h1_trailers))
+            .unwrap()
+            .unwrap()
+            .into_trailers()
+            .unwrap();
+        assert_eq!(retained.len(), 1);
+        assert_eq!(retained["x-checksum"].as_bytes(), b" leading-space-h1");
+
+        // Native H2 inbound falling back from pooled H3 onto H1.1 restores
+        // `strict_protocol` to `Http2` (not leaving it stuck at `Http3`).
+        let mut h2_to_h3_then_h1 =
+            TrailerPolicy::capture_request_for_version(&headers, http::Version::HTTP_2);
+        h2_to_h3_then_h1.defer_to_connection(&headers);
+        h2_to_h3_then_h1.select_for_version(http::Version::HTTP_3);
+        assert_eq!(
+            h2_to_h3_then_h1.strict_protocol(),
+            Some(FieldProtocol::Http3)
+        );
+        h2_to_h3_then_h1.select_for_version(http::Version::HTTP_11);
+        assert_eq!(
+            h2_to_h3_then_h1.strict_protocol(),
+            Some(FieldProtocol::Http2)
+        );
+        let mut declared = HeaderMap::new();
+        declared.insert("x-checksum", HeaderValue::from_static("sha256=2"));
+        let retained = h2_to_h3_then_h1
+            .sanitize_frame(http_body::Frame::<bytes::Bytes>::trailers(declared))
+            .unwrap()
+            .unwrap()
+            .into_trailers()
+            .unwrap();
+        assert_eq!(retained["x-checksum"], "sha256=2");
+
+        // Transient HTTP/1.0 selection can recover onto HTTP/2 unless
+        // `disallow_trailers()` permanently disabled trailers.
+        let mut h10_then_h2 = TrailerPolicy::capture(&headers);
+        h10_then_h2.defer_to_connection(&headers);
+        h10_then_h2.select_for_version(http::Version::HTTP_10);
+        h10_then_h2.select_for_version(http::Version::HTTP_2);
+        let mut recovered = HeaderMap::new();
+        recovered.insert("x-checksum", HeaderValue::from_static("sha256=3"));
+        assert!(
+            h10_then_h2
+                .sanitize_frame(http_body::Frame::<bytes::Bytes>::trailers(recovered))
+                .unwrap()
+                .is_some()
+        );
+
+        // Native HTTP/3 inbound stays permanently unsupported even if
+        // `select_for_version(HTTP_2)` is invoked later.
+        let mut native_h3 =
+            TrailerPolicy::capture_request_for_version(&headers, http::Version::HTTP_3);
+        native_h3.defer_to_connection(&headers);
+        native_h3.select_for_version(http::Version::HTTP_2);
+        let mut native_h3_trailers = HeaderMap::new();
+        native_h3_trailers.insert("x-checksum", HeaderValue::from_static("sha256=4"));
+        assert!(matches!(
+            native_h3.sanitize_frame(http_body::Frame::<bytes::Bytes>::trailers(
+                native_h3_trailers
+            )),
+            Err(AioductError::Unsupported(_))
+        ));
     }
 }

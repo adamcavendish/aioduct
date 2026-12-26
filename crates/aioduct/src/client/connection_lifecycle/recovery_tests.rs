@@ -160,6 +160,158 @@ async fn pooled_h1_recovery_strips_synthesized_host_and_keeps_explicit_host() {
 
 #[cfg(feature = "tokio")]
 #[tokio::test]
+async fn pooled_h1_recovery_strips_synthesized_te_connection_for_h2_and_h1_retry() {
+    let make_closed_h1 = || async {
+        let (client_io, server_io) = tokio::io::duplex(8192);
+        let (sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(client_io))
+            .await
+            .expect("h1 handshake");
+        drop(connection);
+        drop(server_io);
+        PooledConnection::new_h1(sender)
+    };
+
+    let uri: http::Uri = "https://example.com/trailers".parse().unwrap();
+
+    // 1. Recovering a DeferredTe::Trailers request from a closed pooled H1
+    //    connection strips the synthesized `Connection: TE` so a subsequent
+    //    HTTP/2 attempt succeeds without failing header validation.
+    let mut closed_h1 = make_closed_h1().await;
+    let request = http::Request::get("/trailers")
+        .extension(crate::forward::dispatch_plan::DeferredTe::Trailers)
+        .body(test_request_body(b""))
+        .unwrap();
+    let Err(PooledSendOutcome::Recovered { request, .. }) = Core::try_send_on_pooled_connection::<
+        crate::mode::SendMode,
+    >(
+        &mut closed_h1, request, uri.clone()
+    )
+    .await
+    else {
+        panic!("closed H1 sender should recover unsent request");
+    };
+    assert!(
+        !request.headers().contains_key(http::header::CONNECTION),
+        "synthesized Connection: TE must be stripped on H1 recovery"
+    );
+
+    let (client_io, server_io) = tokio::io::duplex(65536);
+    let server = tokio::spawn(async move {
+        let _ = hyper::server::conn::http2::Builder::new(poll_executor::<TokioRuntime>())
+            .serve_connection(
+                TokioIo::new(server_io),
+                hyper::service::service_fn(
+                    |req: http::Request<hyper::body::Incoming>| async move {
+                        assert!(!req.headers().contains_key(http::header::CONNECTION));
+                        assert_eq!(req.headers()[http::header::TE], "trailers");
+                        Ok::<_, std::convert::Infallible>(hyper::Response::new(
+                            http_body_util::Full::new(bytes::Bytes::from_static(b"h2-ok")),
+                        ))
+                    },
+                ),
+            )
+            .await;
+    });
+    let (h2_sender, h2_driver) = crate::h2_transport::handshake::<
+        TokioRuntime,
+        _,
+        crate::pool::H2Body<BoxBodySend>,
+    >(TokioIo::new(client_io), None);
+    let driver_task = tokio::spawn(h2_driver);
+    let mut pooled_h2 = PooledConnection::new_h2(h2_sender);
+    let response = Core::try_send_on_pooled_connection::<crate::mode::SendMode>(
+        &mut pooled_h2,
+        *request,
+        uri.clone(),
+    )
+    .await
+    .unwrap_or_else(|err| panic!("H2 retry after H1 recovery failed: {}", err.into_error()));
+    assert_eq!(response.text().await.unwrap(), "h2-ok");
+    drop(pooled_h2);
+    let _ = driver_task.await;
+    let _ = server.await;
+
+    // 2. Recovering onto another healthy H1 connection re-synthesizes
+    //    `Connection: TE` + `TE: trailers`.
+    let mut closed_h1 = make_closed_h1().await;
+    let request = http::Request::get("/trailers")
+        .extension(crate::forward::dispatch_plan::DeferredTe::Trailers)
+        .body(test_request_body(b""))
+        .unwrap();
+    let Err(PooledSendOutcome::Recovered { request, .. }) = Core::try_send_on_pooled_connection::<
+        crate::mode::SendMode,
+    >(
+        &mut closed_h1, request, uri.clone()
+    )
+    .await
+    else {
+        panic!("closed H1 sender should recover unsent request");
+    };
+    let (h1_client_io, h1_server_io) = tokio::io::duplex(8192);
+    let h1_server = tokio::spawn(async move {
+        let _ = hyper::server::conn::http1::Builder::new()
+            .serve_connection(
+                TokioIo::new(h1_server_io),
+                hyper::service::service_fn(
+                    |req: http::Request<hyper::body::Incoming>| async move {
+                        assert_eq!(req.headers()[http::header::CONNECTION], "TE");
+                        assert_eq!(req.headers()[http::header::TE], "trailers");
+                        Ok::<_, std::convert::Infallible>(hyper::Response::new(
+                            http_body_util::Full::new(bytes::Bytes::from_static(b"h1-ok")),
+                        ))
+                    },
+                ),
+            )
+            .await;
+    });
+    let (h1_sender, h1_conn) = hyper::client::conn::http1::handshake(TokioIo::new(h1_client_io))
+        .await
+        .expect("h1 handshake");
+    let h1_conn_task = tokio::spawn(h1_conn);
+    let mut pooled_h1 = PooledConnection::new_h1(h1_sender);
+    let response = Core::try_send_on_pooled_connection::<crate::mode::SendMode>(
+        &mut pooled_h1,
+        *request,
+        uri.clone(),
+    )
+    .await
+    .unwrap_or_else(|err| panic!("H1 retry after H1 recovery failed: {}", err.into_error()));
+    assert_eq!(response.text().await.unwrap(), "h1-ok");
+    drop(pooled_h1);
+    let _ = h1_conn_task.await;
+    let _ = h1_server.await;
+
+    // 3. A pre-existing Connection header (e.g. injected by a request hook)
+    //    is NOT stripped on recovery so HTTP/2 still rejects it as invalid.
+    let mut closed_h1 = make_closed_h1().await;
+    let request = http::Request::get("/trailers")
+        .header(http::header::CONNECTION, "keep-alive")
+        .extension(crate::forward::dispatch_plan::DeferredTe::Trailers)
+        .body(test_request_body(b""))
+        .unwrap();
+    let Err(PooledSendOutcome::Recovered { mut request, .. }) =
+        Core::try_send_on_pooled_connection::<crate::mode::SendMode>(&mut closed_h1, request, uri)
+            .await
+    else {
+        panic!("closed H1 sender should recover unsent request");
+    };
+    assert!(request.headers().contains_key(http::header::CONNECTION));
+    let (client_io, _server_io) = tokio::io::duplex(65536);
+    let (h2_sender, _h2_driver) = crate::h2_transport::handshake::<
+        TokioRuntime,
+        _,
+        crate::pool::H2Body<BoxBodySend>,
+    >(TokioIo::new(client_io), None);
+    let pooled_h2 = PooledConnection::new_h2(h2_sender);
+    let err = Core::finalize_deferred_request_headers(&mut request, &pooled_h2).unwrap_err();
+    assert!(
+        matches!(err, AioductError::InvalidHeader(_)),
+        "expected InvalidHeader for pre-existing Connection header on H2, got {err}"
+    );
+}
+
+#[cfg(feature = "tokio")]
+#[tokio::test]
 async fn pooled_h2_rejection_recovers_exact_unsent_request() {
     let (client_io, server_io) = tokio::io::duplex(65536);
     let server = tokio::spawn(async move {

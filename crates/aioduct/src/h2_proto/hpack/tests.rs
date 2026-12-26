@@ -72,6 +72,10 @@ fn rfc7541_appendix_c1_integer_examples() {
     }
 
     // Overflow & excessive continuation bytes rejected.
+    //= references/rfc/rfc7541.txt#section-5.1
+    //= type=test
+    //# Integer encodings that exceed implementation limits -- in
+    //# value or octet length -- MUST be treated as decoding errors.
     let overflow = [0x1f, 0xff, 0xff, 0xff, 0xff, 0x10];
     let mut slice = overflow.as_slice();
     assert_eq!(
@@ -751,4 +755,56 @@ fn indexed_dynamic_table_matches_linear_scan_across_evictions_and_rebuilds() {
         assert_eq!(indexed.find(b"x-missing", b"none"), None);
         assert_eq!(indexed.find_name(b"x-missing"), None);
     }
+}
+
+//= references/rfc/rfc7541.txt#section-2.3.2
+//= type=test
+//# The dynamic table can contain duplicate entries (i.e., entries with
+//# the same name and same value).  Therefore, duplicate entries MUST NOT
+//# be treated as an error by a decoder.
+#[test]
+fn decoder_accepts_duplicate_dynamic_table_entries() {
+    // Two literal-with-incremental-indexing representations for the identical
+    // header `x-dup: same`, followed by indexed lookups of both table slots
+    // (62 = newest duplicate, 63 = older duplicate).
+    let wire = [
+        0x40,
+        5,
+        b'x',
+        b'-',
+        b'd',
+        b'u',
+        b'p',
+        4,
+        b's',
+        b'a',
+        b'm',
+        b'e',
+        0x40,
+        5,
+        b'x',
+        b'-',
+        b'd',
+        b'u',
+        b'p',
+        4,
+        b's',
+        b'a',
+        b'm',
+        b'e',
+        0x80 | 62,
+        0x80 | 63,
+    ];
+    let mut dec = Decoder::default();
+    let decoded = decode_all(&mut dec, &wire).expect("duplicate entries must decode cleanly");
+    assert_eq!(
+        decoded,
+        vec![
+            field(b"x-dup", b"same"),
+            field(b"x-dup", b"same"),
+            field(b"x-dup", b"same"),
+            field(b"x-dup", b"same"),
+        ]
+    );
+    assert_eq!(dec.table.len(), 2);
 }

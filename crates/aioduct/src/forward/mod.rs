@@ -21,6 +21,7 @@ use http_body::Body;
 
 use crate::client::{BodyReplayability, FreshConnectionRequired, HttpEngine, HttpEngineCore};
 use crate::error::AioductError;
+use crate::h2_h3_field_policy::concatenate_cookie_headers;
 use crate::message_signatures::{
     AutomaticMessageSignature, MessageSignatureConfig, MessageSignatureSigner,
 };
@@ -76,7 +77,9 @@ pub(crate) fn restore_h1_te_trailers(headers: &mut HeaderMap) {
     hop_by_hop::restore_h1_te_trailers(headers);
 }
 
-fn project_deferred_headers_for_signature<B>(request: &mut http::Request<B>) {
+fn project_deferred_headers_for_signature<B>(
+    request: &mut http::Request<B>,
+) -> Result<(), AioductError> {
     if let Some(deferred_te) = request
         .extensions()
         .get::<dispatch_plan::DeferredTe>()
@@ -84,6 +87,18 @@ fn project_deferred_headers_for_signature<B>(request: &mut http::Request<B>) {
     {
         deferred_te.project_for_signature(request.headers_mut());
     }
+    if request
+        .extensions()
+        .get::<dispatch_plan::DeferredForwardFraming>()
+        .is_some()
+    {
+        // Canonicalize split Cookie fields before RFC 9421 signing on
+        // negotiated forwards so HTTP/1.x wire concatenation matches the
+        // signed field value identically (and remains semantically equivalent
+        // on HTTP/2 and HTTP/3 per RFC 9113 §8.2.3).
+        concatenate_cookie_headers(request.headers_mut())?;
+    }
+    Ok(())
 }
 
 async fn sanitize_forward_response_body<R: RuntimeCompletion, M: ExecutionMode>(
@@ -837,7 +852,7 @@ async fn sign_final_forward_request<M: ExecutionMode>(
     if !sign_final_request || core.message_signature.is_none() {
         return Ok(());
     }
-    project_deferred_headers_for_signature(request);
+    project_deferred_headers_for_signature(request)?;
     if let Some(signature) = core.prepare_final_request_signature(full_uri, request)? {
         let signature_headers = signature.sign_for_mode::<M>().await?;
         signature_headers.insert_into(request.headers_mut())?;

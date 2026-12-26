@@ -615,6 +615,26 @@ impl RecentlyResetStreams {
     }
 }
 
+/// Peer settings and window credit event recorded at the exact client outgoing
+/// wire offset where it took effect, enabling exact fuzz-oracle verification
+/// across arbitrary raw chunks and same-frame flushes.
+#[cfg(feature = "__fuzz")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FuzzPeerWireEvent {
+    pub(crate) wire_offset: usize,
+    pub(crate) kind: FuzzPeerWireEventKind,
+}
+
+#[cfg(feature = "__fuzz")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum FuzzPeerWireEventKind {
+    MaxFrameSize(u32),
+    HeaderTableSize(usize),
+    InitialWindowSize(u32),
+    ConnWindowUpdate(u32),
+    StreamWindowUpdate { stream_id: u32, increment: u32 },
+}
+
 /// Sans-IO RFC 9113 HTTP/2 client connection state machine.
 pub(crate) struct ClientConnection {
     local: LocalSettings,
@@ -648,6 +668,8 @@ pub(crate) struct ClientConnection {
     non_productive_frames: usize,
     productive_byte_remainder: usize,
     events: VecDeque<ClientEvent>,
+    #[cfg(feature = "__fuzz")]
+    fuzz_wire_events: Vec<FuzzPeerWireEvent>,
 }
 
 impl ClientConnection {
@@ -711,6 +733,8 @@ impl ClientConnection {
             non_productive_frames: 0,
             productive_byte_remainder: 0,
             events: VecDeque::new(),
+            #[cfg(feature = "__fuzz")]
+            fuzz_wire_events: Vec::new(),
         }
     }
 
@@ -797,6 +821,18 @@ impl ClientConnection {
     #[cfg(feature = "__fuzz")]
     pub(crate) fn peer_max_frame_size(&self) -> u32 {
         self.peer.max_frame_size
+    }
+
+    #[cfg(feature = "__fuzz")]
+    pub(crate) fn drain_fuzz_wire_events(&mut self) -> Vec<FuzzPeerWireEvent> {
+        std::mem::take(&mut self.fuzz_wire_events)
+    }
+
+    #[cfg(feature = "__fuzz")]
+    fn record_fuzz_wire_event(&mut self, kind: FuzzPeerWireEventKind) {
+        let wire_offset = (self.bytes_written_out as usize).saturating_add(self.out_buf.len());
+        self.fuzz_wire_events
+            .push(FuzzPeerWireEvent { wire_offset, kind });
     }
 
     #[cfg(feature = "__fuzz")]
@@ -988,6 +1024,8 @@ impl ClientConnection {
         if !self.is_accepting_streams() {
             return Err(OpenStreamRejection::AdmissionClosed);
         }
+        //= references/rfc/rfc9113.txt#section-5.1.2
+        //# Endpoints MUST NOT exceed the limit set by their peer.
         if self.streams.len() >= (self.peer.max_concurrent_streams as usize) {
             return Err(OpenStreamRejection::ConcurrencyLimit);
         }
@@ -1730,6 +1768,19 @@ impl ClientConnection {
             }
         }
 
+        #[cfg(feature = "__fuzz")]
+        {
+            self.record_fuzz_wire_event(FuzzPeerWireEventKind::MaxFrameSize(
+                self.peer.max_frame_size,
+            ));
+            self.record_fuzz_wire_event(FuzzPeerWireEventKind::HeaderTableSize(
+                self.peer.header_table_size as usize,
+            ));
+            self.record_fuzz_wire_event(FuzzPeerWireEventKind::InitialWindowSize(
+                self.peer.initial_window_size,
+            ));
+        }
+
         // Enqueue SETTINGS ACK (guard against SETTINGS floods).
         if !self.charge_control_response() {
             return;
@@ -2019,6 +2070,13 @@ impl ClientConnection {
         fragment: &[u8],
         now: Instant,
     ) {
+        //= references/rfc/rfc9113.txt#section-5.1
+        //# Receiving any frame other than HEADERS or PRIORITY on a stream in
+        //# this state MUST be treated as a connection error (Section 5.4.1)
+        //# of type PROTOCOL_ERROR.  If this stream is initiated by the
+        //# server, as described in Section 5.1.1, then receiving a HEADERS
+        //# frame MUST also be treated as a connection error (Section 5.4.1)
+        //# of type PROTOCOL_ERROR.
         if self.is_idle_stream(stream_id) {
             self.fail_connection(ConnectionFault::LocalProtocol {
                 reason: Reason::ProtocolError,
@@ -2449,6 +2507,9 @@ impl ClientConnection {
             });
             return;
         }
+        //= references/rfc/rfc9113.txt#section-5.4.2
+        //# To avoid looping, an endpoint MUST NOT send a RST_STREAM in response
+        //# to a RST_STREAM frame.
         if let Some(stream) = self.streams.remove(&stream_id) {
             //= references/rfc/rfc9113.txt#section-8.1
             //# When this is true, a server MAY
@@ -2677,6 +2738,8 @@ impl ClientConnection {
                 });
                 return;
             }
+            #[cfg(feature = "__fuzz")]
+            self.record_fuzz_wire_event(FuzzPeerWireEventKind::ConnWindowUpdate(increment));
             if was_blocked && self.conn_send_window.available() > 0 {
                 self.schedule_all_blocked_streams();
             }
@@ -2696,6 +2759,12 @@ impl ClientConnection {
             return;
         }
 
+        //= references/rfc/rfc9113.txt#section-6.9
+        //# WINDOW_UPDATE can be sent by a peer that has sent a frame with the
+        //# END_STREAM flag set.  This means that a receiver could receive a
+        //# WINDOW_UPDATE frame on a stream in a "half-closed (remote)" or
+        //# "closed" state.  A receiver MUST NOT treat this as an error (see
+        //# Section 5.1).
         let Some(stream) = self.streams.get_mut(&stream_id) else {
             match self.recently_reset.consume_window_update(stream_id, now) {
                 ResetStreamDisposition::Tolerated => {}
@@ -2747,6 +2816,11 @@ impl ClientConnection {
             stream.in_send_schedule = true;
             self.send_schedule.push_back(stream_id);
         }
+        #[cfg(feature = "__fuzz")]
+        self.record_fuzz_wire_event(FuzzPeerWireEventKind::StreamWindowUpdate {
+            stream_id,
+            increment,
+        });
         self.apply_window_update_verdict(verdict, "peer flooded stream WINDOW_UPDATE frames");
     }
 

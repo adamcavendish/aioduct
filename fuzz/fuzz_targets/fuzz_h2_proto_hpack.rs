@@ -28,6 +28,12 @@ const HEADER_NAMES: &[&[u8]] = &[
     b"te",
     b"authorization",
     b"cookie",
+    b"set-cookie",
+    b"host",
+    b"etag",
+    b"trailer",
+    b"x-checksum",
+    b"x-bad:colon",
     b"accept-encoding",
     b"x-custom",
     b"X-Upper",
@@ -37,6 +43,7 @@ const HEADER_VALUES: &[&[u8]] = &[
     b"",
     b"200",
     b"204",
+    b"205",
     b"304",
     b"100",
     b"101",
@@ -45,8 +52,16 @@ const HEADER_VALUES: &[&[u8]] = &[
     b"0",
     b"5",
     b"10",
+    b"5, 5",
+    b"5, 6",
+    b"0, 0",
     b"999999999999999999999999",
     b"trailers",
+    b"trailers, trailers",
+    b"a=1",
+    b"b=2",
+    b"example.com",
+    b"other.example:8443",
     b"gzip, deflate",
     b"text/plain",
     b"websocket",
@@ -57,7 +72,16 @@ const HEADER_VALUES: &[&[u8]] = &[
 ];
 
 const SCHEMES: &[&str] = &["http", "https", "ws"];
-const AUTHORITIES: &[&str] = &["example.com", "example.com:8443", "[::1]:8080"];
+const AUTHORITIES: &[&str] = &[
+    "example.com",
+    "example.com:8443",
+    "example.com:80",
+    "example.com:443",
+    "[::1]:8080",
+    "user@example.com",
+    "example.com:",
+    "",
+];
 const PATHS: &[&str] = &["/", "/index.html", "/api?a=1", "*", ""];
 const PROTOCOLS: &[&str] = &["websocket", "connect-udp", "h3"];
 
@@ -161,6 +185,14 @@ fn pick_window_value(u: &mut Unstructured<'_>) -> u32 {
     }
 }
 
+fn pick_burst_repeat(u: &mut Unstructured<'_>, min: u16, max: u16, fallback: u16) -> u16 {
+    if u.int_in_range(0..=7).unwrap_or(1) == 0 {
+        u.int_in_range(min..=max).unwrap_or(fallback)
+    } else {
+        1
+    }
+}
+
 fn run_track_a(u: &mut Unstructured<'_>) {
     let raw = pick_bytes(u, 256);
     let max_table = pick_table_size(u) as usize;
@@ -205,10 +237,13 @@ fn run_track_a(u: &mut Unstructured<'_>) {
     }
     check_hpack_roundtrip(max_table, &ops);
 
-    let dyn_count = u.int_in_range(0..=16).unwrap_or(4);
+    let dyn_count = u.int_in_range(0..=64).unwrap_or(8);
     let mut dyn_ops = Vec::with_capacity(dyn_count);
     for _ in 0..dyn_count {
-        let op = match u.int_in_range(0..=3).unwrap_or(0) {
+        if u.is_empty() {
+            break;
+        }
+        let op = match u.int_in_range(0..=4).unwrap_or(0) {
             0 => {
                 let hf = pick_header_field(u);
                 FuzzDynTableOp::Insert {
@@ -226,8 +261,12 @@ fn run_track_a(u: &mut Unstructured<'_>) {
                     value: hf.value,
                 }
             }
+            3 => {
+                let hf = pick_header_field(u);
+                FuzzDynTableOp::FindName { name: hf.name }
+            }
             _ => FuzzDynTableOp::Get {
-                index: u.int_in_range(0..=16).unwrap_or(0),
+                index: u.int_in_range(0..=32).unwrap_or(0),
             },
         };
         dyn_ops.push(op);
@@ -330,6 +369,7 @@ fn run_track_b(u: &mut Unstructured<'_>) {
             .arbitrary::<bool>()
             .unwrap_or(false)
             .then(|| u.arbitrary().unwrap_or(0)),
+        empty_headers_only: u.arbitrary().unwrap_or(false),
         headers: req_headers,
     };
     let resp_n = u.int_in_range(0..=8).unwrap_or(3);
@@ -423,9 +463,12 @@ fn run_track_c(u: &mut Unstructured<'_>) {
         start_near_stream_id_limit: u.int_in_range(0..=7).unwrap_or(1) == 0,
     };
 
-    let op_n = u.int_in_range(1..=24).unwrap_or(8);
+    let op_n = u.int_in_range(1..=96).unwrap_or(16);
     let mut ops = Vec::with_capacity(op_n);
     for _ in 0..op_n {
+        if u.is_empty() {
+            break;
+        }
         let op = match u.int_in_range(0..=20).unwrap_or(0) {
             0 | 1 => {
                 let h_n = u.int_in_range(0..=4).unwrap_or(1);
@@ -488,10 +531,18 @@ fn run_track_c(u: &mut Unstructured<'_>) {
                 chunk_size: u.int_in_range(0..=16).unwrap_or(0),
             },
             11 => {
-                let n = u.int_in_range(0..=6).unwrap_or(1);
+                let n = match u.int_in_range(0..=5).unwrap_or(1) {
+                    0 => u.int_in_range(64..=80).unwrap_or(65),
+                    _ => u.int_in_range(0..=12).unwrap_or(1),
+                };
                 let mut entries = Vec::with_capacity(n);
+                let fill_entry = pick_setting_entry(u);
                 for _ in 0..n {
-                    entries.push(pick_setting_entry(u));
+                    if u.is_empty() {
+                        entries.push(fill_entry);
+                    } else {
+                        entries.push(pick_setting_entry(u));
+                    }
                 }
                 FuzzClientOp::ServerSettings {
                     ack: u.arbitrary().unwrap_or(false),
@@ -530,6 +581,7 @@ fn run_track_c(u: &mut Unstructured<'_>) {
                 end_headers: u.arbitrary().unwrap_or(true),
                 fragment: pick_bytes(u, 64),
                 chunk_size: u.int_in_range(0..=16).unwrap_or(0),
+                repeat: pick_burst_repeat(u, 32, 40, 34) as u8,
             },
             15 => FuzzClientOp::ServerData {
                 stream_id: u.int_in_range(0..=19).unwrap_or(0),
@@ -540,19 +592,23 @@ fn run_track_c(u: &mut Unstructured<'_>) {
                     .then(|| u.int_in_range(0..=16).unwrap_or(0)),
                 data: pick_bytes(u, 256),
                 chunk_size: u.int_in_range(0..=16).unwrap_or(0),
+                repeat: pick_burst_repeat(u, 64, 270, 260),
             },
             16 => FuzzClientOp::ServerWindowUpdate {
                 stream_id: u.int_in_range(0..=19).unwrap_or(0),
                 increment: pick_window_value(u),
+                repeat: pick_burst_repeat(u, 64, 80, 68) as u8,
             },
             17 => FuzzClientOp::ServerPing {
                 ack: u.arbitrary().unwrap_or(false),
                 payload: u.arbitrary().unwrap_or([0; 8]),
                 ack_last_client_ping: u.arbitrary().unwrap_or(true),
+                repeat: pick_burst_repeat(u, 64, 270, 260),
             },
             18 => FuzzClientOp::ServerRstStream {
                 stream_id: u.int_in_range(0..=19).unwrap_or(0),
                 error_code: u.arbitrary().unwrap_or(0),
+                repeat: pick_burst_repeat(u, 64, 80, 68) as u8,
             },
             19 => FuzzClientOp::ServerGoAway {
                 last_stream_id: u.int_in_range(0..=19).unwrap_or(0),

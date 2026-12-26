@@ -1,4 +1,5 @@
-use http::header::TE;
+use bytes::BytesMut;
+use http::header::{COOKIE, HeaderValue, TE};
 use http::{HeaderMap, HeaderName, StatusCode, Version};
 
 use crate::error::AioductError;
@@ -378,6 +379,46 @@ pub(crate) fn has_only_te_trailers<'a>(
             && first.eq_ignore_ascii_case(b"trailers")
             && tokens.all(|token| !token.is_empty() && token.eq_ignore_ascii_case(b"trailers"))
     })
+}
+
+/// Concatenate multiple `Cookie` header fields into a single `; `-delimited
+/// field per RFC 9113 §8.2.3 (and RFC 6265 §5.4 / RFC 9114 §4.2) before
+/// handing headers to an HTTP/1.x connection or generic HTTP consumer.
+//= references/rfc/rfc9113.txt#section-8.2.3
+//# If there are multiple Cookie header fields after
+//# decompression, these MUST be concatenated into a single octet string
+//# using the two-octet delimiter of 0x3b, 0x20 (the ASCII string "; ")
+//# before being passed into a non-HTTP/2 context, such as an HTTP/1.1
+//# connection, or a generic HTTP server application.
+pub(crate) fn concatenate_cookie_headers(headers: &mut HeaderMap) -> Result<(), AioductError> {
+    let mut total_len: usize = 0;
+    let mut count: usize = 0;
+    let mut sensitive = false;
+    for val in headers.get_all(COOKIE) {
+        total_len = total_len.saturating_add(val.len());
+        count += 1;
+        sensitive |= val.is_sensitive();
+    }
+    if count <= 1 {
+        return Ok(());
+    }
+    let sep_len = (count - 1).saturating_mul(2);
+    let mut joined = BytesMut::with_capacity(total_len.saturating_add(sep_len));
+    for (idx, val) in headers.get_all(COOKIE).iter().enumerate() {
+        if idx > 0 {
+            joined.extend_from_slice(b"; ");
+        }
+        joined.extend_from_slice(val.as_bytes());
+    }
+    let mut combined = HeaderValue::from_maybe_shared(joined.freeze()).map_err(|_| {
+        AioductError::InvalidHeader("invalid concatenated Cookie header value".to_owned())
+    })?;
+    if sensitive {
+        combined.set_sensitive(true);
+    }
+    headers.remove(COOKIE);
+    headers.insert(COOKIE, combined);
+    Ok(())
 }
 
 fn trim_ows(mut value: &[u8]) -> &[u8] {
@@ -929,5 +970,47 @@ mod tests {
                 );
             }
         }
+    }
+
+    //= references/rfc/rfc9113.txt#section-8.2.3
+    //= type=test
+    //# If there are multiple Cookie header fields after
+    //# decompression, these MUST be concatenated into a single octet string
+    //# using the two-octet delimiter of 0x3b, 0x20 (the ASCII string "; ")
+    //# before being passed into a non-HTTP/2 context, such as an HTTP/1.1
+    //# connection, or a generic HTTP server application.
+    #[test]
+    fn concatenate_cookie_headers_joins_multiple_fields_and_preserves_sensitivity() {
+        let mut empty = HeaderMap::new();
+        concatenate_cookie_headers(&mut empty).unwrap();
+        assert!(!empty.contains_key(COOKIE));
+
+        let mut single = HeaderMap::new();
+        let mut single_val = HeaderValue::from_static("a=1");
+        single_val.set_sensitive(true);
+        single.insert(COOKIE, single_val);
+        concatenate_cookie_headers(&mut single).unwrap();
+        assert_eq!(single.get_all(COOKIE).iter().count(), 1);
+        assert_eq!(single[COOKIE], "a=1");
+        assert!(single[COOKIE].is_sensitive());
+
+        let mut multi = HeaderMap::new();
+        multi.append(COOKIE, HeaderValue::from_static("a=1"));
+        let mut secret = HeaderValue::from_static("sid=secret");
+        secret.set_sensitive(true);
+        multi.append(COOKIE, secret);
+        multi.append(COOKIE, HeaderValue::from_static("c=3"));
+        concatenate_cookie_headers(&mut multi).unwrap();
+        assert_eq!(multi.get_all(COOKIE).iter().count(), 1);
+        assert_eq!(multi[COOKIE], "a=1; sid=secret; c=3");
+        assert!(multi[COOKIE].is_sensitive());
+
+        let mut non_sensitive = HeaderMap::new();
+        non_sensitive.append(COOKIE, HeaderValue::from_static("x=1"));
+        non_sensitive.append(COOKIE, HeaderValue::from_static("y=2"));
+        concatenate_cookie_headers(&mut non_sensitive).unwrap();
+        assert_eq!(non_sensitive.get_all(COOKIE).iter().count(), 1);
+        assert_eq!(non_sensitive[COOKIE], "x=1; y=2");
+        assert!(!non_sensitive[COOKIE].is_sensitive());
     }
 }

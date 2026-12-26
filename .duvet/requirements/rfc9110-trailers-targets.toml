@@ -101,10 +101,26 @@ cannot contain content or trailers.
 '''
 
 [[spec]]
+target = "references/rfc/rfc9110.txt#section-8.6"
+level = "MUST"
+quote = '''
+A server MUST NOT send a Content-Length header field in any response
+with a status code of 1xx (Informational) or 204 (No Content).
+'''
+
+[[spec]]
 target = "references/rfc/rfc9110.txt#section-15.3.5"
 quote = '''
 A 204 response is terminated by the end of the header section; it
 cannot contain content or trailers.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9110.txt#section-15.3.6"
+level = "MUST"
+quote = '''
+Since the 205 status code implies that no additional content will be
+provided, a server MUST NOT generate content in a 205 response.
 '''
 
 [[spec]]
