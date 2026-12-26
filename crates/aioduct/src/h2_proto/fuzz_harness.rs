@@ -1307,8 +1307,8 @@ enum ExactRecvScope {
 struct ExactRecvTracker {
     scope: ExactRecvScope,
     window: RecvWindow,
-    initial_gap: i64,
-    in_flight: i64,
+    initial_gap: i128,
+    in_flight: i128,
 }
 
 impl ExactRecvTracker {
@@ -1327,8 +1327,8 @@ impl ExactRecvTracker {
     }
 
     fn new(scope: ExactRecvScope, window: RecvWindow) -> Self {
-        let initial_gap = i64::from(window.target()) + i64::from(window.shrink_credit())
-            - i64::from(window.remaining());
+        let initial_gap = i128::from(window.target()) + i128::from(window.shrink_credit())
+            - i128::from(window.remaining());
         Self {
             scope,
             window,
@@ -1339,7 +1339,7 @@ impl ExactRecvTracker {
 
     fn record(&mut self, len: u32) {
         if self.window.record_received(len).is_ok() {
-            self.in_flight += i64::from(len);
+            self.in_flight += i128::from(len);
             if self.scope == ExactRecvScope::Connection {
                 let _ = self.window.flush_if_low();
             }
@@ -1347,9 +1347,9 @@ impl ExactRecvTracker {
     }
 
     fn release(&mut self, bytes: u32) {
-        let bounded = u32::try_from(i64::from(bytes).min(self.in_flight)).unwrap_or(0);
+        let bounded = u32::try_from(i128::from(bytes).min(self.in_flight)).unwrap_or(0);
         if bounded > 0 {
-            self.in_flight -= i64::from(bounded);
+            self.in_flight -= i128::from(bounded);
             if let Some(inc) = self.window.release(bounded) {
                 assert!(inc > 0 && inc <= Http2Config::MAX_FLOW_CONTROL_WINDOW);
             }
@@ -1375,18 +1375,19 @@ impl ExactRecvTracker {
             ExactRecvScope::Connection => "connection",
         };
         assert_eq!(
-            i64::from(self.window.remaining())
+            i128::from(self.window.remaining())
                 + self.in_flight
-                + i64::from(self.window.unreleased())
+                + i128::from(self.window.unreleased())
                 + self.initial_gap,
-            i64::from(self.window.target()) + i64::from(self.window.shrink_credit()),
+            i128::from(self.window.target()) + i128::from(self.window.shrink_credit()),
             "{label} RecvWindow conservation law violated"
         );
         if self.scope == ExactRecvScope::Connection
             && self.window.remaining() < Http2Config::MAX_FLOW_CONTROL_WINDOW
         {
             assert!(
-                self.window.unreleased() == 0 || self.window.unreleased() < self.window.remaining(),
+                self.window.unreleased() == 0
+                    || self.window.unreleased() < u64::from(self.window.remaining()),
                 "connection RecvWindow stalled with unreleased >= remaining"
             );
         }
@@ -2021,7 +2022,8 @@ fn verify_connection_invariants(
     {
         assert!(
             conn.conn_recv_window_unreleased() == 0
-                || conn.conn_recv_window_unreleased() < conn.conn_recv_window_remaining(),
+                || conn.conn_recv_window_unreleased()
+                    < u64::from(conn.conn_recv_window_remaining()),
             "connection RecvWindow stalled with unreleased >= remaining"
         );
     }
