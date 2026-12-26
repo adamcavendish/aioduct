@@ -266,10 +266,10 @@ pub(crate) struct RecvWindow {
     remaining: u32,
     /// Bytes consumed by the local endpoint that have not yet been returned to
     /// the peer via `WINDOW_UPDATE`.
-    unreleased: u32,
+    unreleased: u64,
     /// Excess wire window (`wire_initial > target` or a reduced target) that
     /// must be absorbed from future releases before emitting `WINDOW_UPDATE`.
-    shrink_credit: u32,
+    shrink_credit: u64,
     /// Desired steady-state receive window size.
     target: u32,
 }
@@ -292,7 +292,7 @@ impl RecvWindow {
             scope,
             remaining: wire_initial,
             unreleased: 0,
-            shrink_credit: wire_initial.saturating_sub(target),
+            shrink_credit: wire_initial.saturating_sub(target) as u64,
             target,
         }
     }
@@ -325,13 +325,13 @@ impl RecvWindow {
 
     #[cfg(feature = "__fuzz")]
     #[inline]
-    pub(crate) const fn unreleased(&self) -> u32 {
+    pub(crate) const fn unreleased(&self) -> u64 {
         self.unreleased
     }
 
     #[cfg(feature = "__fuzz")]
     #[inline]
-    pub(crate) const fn shrink_credit(&self) -> u32 {
+    pub(crate) const fn shrink_credit(&self) -> u64 {
         self.shrink_credit
     }
 
@@ -349,6 +349,7 @@ impl RecvWindow {
     /// as padding or data for a closed stream) and return a `WINDOW_UPDATE`
     /// increment when the threshold is reached.
     pub(crate) fn release(&mut self, bytes: u32) -> Option<u32> {
+        let bytes = u64::from(bytes);
         let absorbed = bytes.min(self.shrink_credit);
         self.shrink_credit -= absorbed;
         let effective = bytes - absorbed;
@@ -361,7 +362,7 @@ impl RecvWindow {
     pub(crate) fn set_target(&mut self, new_target: u32) -> Option<u32> {
         let clamped = new_target.min(Http2Config::MAX_FLOW_CONTROL_WINDOW);
         if clamped > self.target {
-            let growth = clamped - self.target;
+            let growth = u64::from(clamped - self.target);
             self.target = clamped;
             let cancel = growth.min(self.shrink_credit);
             self.shrink_credit -= cancel;
@@ -373,7 +374,7 @@ impl RecvWindow {
             return None;
         }
         if clamped < self.target {
-            let shrink = self.target - clamped;
+            let shrink = u64::from(self.target - clamped);
             self.target = clamped;
             let cancel = shrink.min(self.unreleased);
             self.unreleased -= cancel;
@@ -410,12 +411,13 @@ impl RecvWindow {
         self.target = old_target
             .saturating_add(delta)
             .min(Http2Config::MAX_FLOW_CONTROL_WINDOW);
-        let rem_gain = self.remaining - old_remaining;
-        let target_gain = self.target - old_target;
+        let rem_gain = u64::from(self.remaining - old_remaining);
+        let target_gain = u64::from(self.target - old_target);
         if target_gain > rem_gain {
             let excess = target_gain - rem_gain;
             let cancel = excess.min(self.shrink_credit);
             self.shrink_credit -= cancel;
+            self.unreleased = self.unreleased.saturating_add(excess - cancel);
         } else if rem_gain > target_gain {
             let excess = rem_gain - target_gain;
             let cancel = excess.min(self.unreleased);
@@ -436,7 +438,7 @@ impl RecvWindow {
             return None;
         }
         self.remaining = self.remaining.saturating_add(delta);
-        self.unreleased = self.unreleased.saturating_sub(delta);
+        self.unreleased = self.unreleased.saturating_sub(u64::from(delta));
         Some(delta)
     }
 
@@ -444,7 +446,7 @@ impl RecvWindow {
         if self.unreleased == 0 {
             return None;
         }
-        let threshold = (self.target / 2).max(1);
+        let threshold = u64::from((self.target / 2).max(1));
         // For the shared connection window, if slow/paused streams pin `H`
         // unread bytes (`remaining == target - H - unreleased`), flushing when
         // `unreleased >= remaining` replenishes at 50% of the *unpinned*
@@ -452,13 +454,14 @@ impl RecvWindow {
         // while preserving exact `target / 2` batching whenever `H == 0`.
         let should_emit = mode == WindowUpdateMode::Immediate
             || self.unreleased >= threshold
-            || (self.scope == RecvWindowScope::Connection && self.unreleased >= self.remaining);
+            || (self.scope == RecvWindowScope::Connection
+                && self.unreleased >= u64::from(self.remaining));
         if should_emit {
             let max_add = Http2Config::MAX_FLOW_CONTROL_WINDOW.saturating_sub(self.remaining);
-            let inc = self.unreleased.min(max_add);
+            let inc = self.unreleased.min(u64::from(max_add)) as u32;
             if inc > 0 {
                 self.remaining = self.remaining.saturating_add(inc);
-                self.unreleased -= inc;
+                self.unreleased -= u64::from(inc);
                 return Some(inc);
             }
         }
