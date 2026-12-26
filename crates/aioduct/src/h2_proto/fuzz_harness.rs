@@ -4,7 +4,7 @@
 //! Uses virtual `Instant` clocks and in-memory frame buffers with zero OS
 //! sockets, zero wall-clock sleeps, and zero `rustls`/`ring` dependencies.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use bytes::{BufMut, Bytes, BytesMut};
@@ -15,8 +15,9 @@ use crate::h2_h3_field_policy::{FieldDirection, is_forbidden_trailer_field};
 use crate::http2::{Http2Config, Protocol};
 
 use super::client::{
-    ClientConnection, ClientEvent, MAX_CONTINUATION_FRAMES, MAX_NON_PRODUCTIVE_FRAMES,
-    MAX_PENDING_CONTROL_RESPONSES, OpenStreamRejection, PrefaceState, StreamFault,
+    ClientConnection, ClientEvent, FuzzPeerWireEvent, FuzzPeerWireEventKind,
+    MAX_CONTINUATION_FRAMES, MAX_NON_PRODUCTIVE_FRAMES, MAX_PENDING_CONTROL_RESPONSES,
+    OpenStreamRejection, PrefaceState, StreamFault,
 };
 use super::flow_control::{
     BDP_MIN_WINDOW, BdpEstimator, BdpPingAck, MAX_ADAPTIVE_WINDOW, MAX_WINDOW_SIZE, RecvWindow,
@@ -118,6 +119,11 @@ pub enum FuzzDynTableOp {
         name: Vec<u8>,
         /// Value bytes to match.
         value: Vec<u8>,
+    },
+    /// Look up newest entry by `name` only.
+    FindName {
+        /// Name bytes to match.
+        name: Vec<u8>,
     },
     /// Fetch by 0-based dynamic index.
     Get {
@@ -249,6 +255,8 @@ pub struct FuzzRequestHeaderSpec {
     pub http1_version: bool,
     /// Optional exact body size hint.
     pub exact_body_len: Option<u64>,
+    /// Exercise `OutgoingBodyLength::EmptyHeadersOnly` when true.
+    pub empty_headers_only: bool,
     /// Extra request headers (may include hop-by-hop, `TE`, `Connection`, `Content-Length`).
     pub headers: Vec<FuzzHeaderField>,
 }
@@ -426,6 +434,8 @@ pub enum FuzzClientOp {
         fragment: Vec<u8>,
         /// Chunk size (`0` means single chunk).
         chunk_size: u8,
+        /// Repeat count (clamped to `1..=40`) to exercise `MAX_CONTINUATION_FRAMES`.
+        repeat: u8,
     },
     /// Server `DATA` frame.
     ServerData {
@@ -439,6 +449,8 @@ pub enum FuzzClientOp {
         data: Vec<u8>,
         /// Chunk size (`0` means single chunk).
         chunk_size: u8,
+        /// Repeat count (clamped to `1..=270`) to exercise tiny-DATA burst limits.
+        repeat: u16,
     },
     /// Server `WINDOW_UPDATE` frame.
     ServerWindowUpdate {
@@ -446,6 +458,8 @@ pub enum FuzzClientOp {
         stream_id: u32,
         /// Window increment.
         increment: u32,
+        /// Repeat count (clamped to `1..=80`) to exercise flood guards.
+        repeat: u8,
     },
     /// Server `PING` frame.
     ServerPing {
@@ -455,6 +469,8 @@ pub enum FuzzClientOp {
         payload: [u8; 8],
         /// When true and `ack` is true, echo the last outgoing client `PING` payload.
         ack_last_client_ping: bool,
+        /// Repeat count (clamped to `1..=270`) to exercise control-burst & watermark limits.
+        repeat: u16,
     },
     /// Server `RST_STREAM` frame.
     ServerRstStream {
@@ -462,6 +478,8 @@ pub enum FuzzClientOp {
         stream_id: u32,
         /// Error code.
         error_code: u32,
+        /// Repeat count (clamped to `1..=80`) to exercise non-productive limits.
+        repeat: u8,
     },
     /// Server `GOAWAY` frame.
     ServerGoAway {
@@ -680,19 +698,22 @@ pub fn check_hpack_static_and_dynamic_table(initial_max_size: usize, ops: &[Fuzz
                 }
             }
             FuzzDynTableOp::Find { name, value } => {
+                let expected = linear_find(&model, name, value);
                 let got = table.find(name, value);
-                if let Some((idx, exact)) = got {
-                    let Some((entry_name, entry_value)) = table.get(idx) else {
-                        #[allow(clippy::panic)]
-                        {
-                            panic!("DynamicTable::find returned out-of-bounds index {idx}");
-                        }
-                    };
-                    assert_eq!(entry_name.as_ref(), name.as_slice());
-                    if exact {
-                        assert_eq!(entry_value.as_ref(), value.as_slice());
-                    }
-                }
+                assert_eq!(
+                    got, expected,
+                    "DynamicTable::find diverged from FIFO linear scan"
+                );
+            }
+            FuzzDynTableOp::FindName { name } => {
+                let expected = model
+                    .iter()
+                    .position(|(entry_name, _)| entry_name.as_slice() == name.as_slice());
+                let got = table.find_name(name);
+                assert_eq!(
+                    got, expected,
+                    "DynamicTable::find_name diverged from FIFO linear scan"
+                );
             }
             FuzzDynTableOp::Get { index } => {
                 let got = table.get(*index);
@@ -731,6 +752,25 @@ fn model_size(model: &VecDeque<(Vec<u8>, Vec<u8>)>) -> usize {
     model.iter().fold(0usize, |acc, (n, v)| {
         acc.saturating_add(fuzz_entry_size(n.len(), v.len()))
     })
+}
+
+fn linear_find(
+    model: &VecDeque<(Vec<u8>, Vec<u8>)>,
+    name: &[u8],
+    value: &[u8],
+) -> Option<(usize, bool)> {
+    let mut name_match = None;
+    for (idx, (entry_name, entry_value)) in model.iter().enumerate() {
+        if entry_name.as_slice() == name {
+            if entry_value.as_slice() == value {
+                return Some((idx, true));
+            }
+            if name_match.is_none() {
+                name_match = Some(idx);
+            }
+        }
+    }
+    name_match.map(|idx| (idx, false))
 }
 
 // ── Track B implementation ──────────────────────────────────────────────────
@@ -1067,6 +1107,51 @@ pub fn check_settings_invariants(initial: &[(u16, u32)], updates: &[Vec<(u16, u3
     }
 }
 
+struct SeededHpackPair {
+    encoder: Encoder,
+    decoder: Decoder,
+    pre_size: usize,
+    pre_len: usize,
+}
+
+impl SeededHpackPair {
+    fn new() -> Self {
+        let mut encoder = Encoder::default();
+        let mut seed_block = Vec::new();
+        encoder.begin_block(&mut seed_block);
+        encoder.encode_field(
+            b"x-seed",
+            b"seed-val",
+            Indexing::Incremental,
+            &mut seed_block,
+        );
+        let mut decoder = Decoder::default();
+        assert_eq!(decoder.decode(&seed_block, usize::MAX, |_| {}), Ok(()));
+        let pre_size = encoder.table_size();
+        let pre_len = encoder.table_len();
+        Self {
+            encoder,
+            decoder,
+            pre_size,
+            pre_len,
+        }
+    }
+
+    fn assert_unchanged_on_err(&self, block: &[u8], op_name: &str) {
+        assert_eq!(
+            self.encoder.table_size(),
+            self.pre_size,
+            "{op_name} mutated HPACK dynamic table size on error"
+        );
+        assert_eq!(
+            self.encoder.table_len(),
+            self.pre_len,
+            "{op_name} mutated HPACK dynamic table len on error"
+        );
+        assert!(block.is_empty(), "{op_name} wrote partial bytes on error");
+    }
+}
+
 /// Fuzz request/response/trailer header encoding, pseudo-header ordering, and validation.
 pub fn check_headers_invariants(
     req_spec: &FuzzRequestHeaderSpec,
@@ -1076,87 +1161,123 @@ pub fn check_headers_invariants(
     is_connect: bool,
     max_list_size: usize,
 ) {
-    // 1. Outgoing request header encoding -> HPACK decode verification.
+    // 1. Outgoing request header encoding -> HPACK decode & no-mutation-on-error verification.
     if let Some(req) = build_fuzz_request(req_spec) {
-        let mut encoder = Encoder::default();
+        let mut pair = SeededHpackPair::new();
         let mut block = Vec::new();
         let peer_limit =
             (max_list_size != usize::MAX).then(|| u32::try_from(max_list_size).unwrap_or(u32::MAX));
-        if encode_request_headers(
-            &mut encoder,
-            &req,
-            OutgoingBodyLength::from_exact(req_spec.exact_body_len),
-            peer_limit,
-            &mut block,
-        )
-        .is_ok()
-        {
-            let mut decoder = Decoder::default();
-            let mut decoded = Vec::new();
-            let decode_limit = peer_limit.map_or(usize::MAX, |limit| limit as usize);
-            assert_eq!(
-                decoder.decode(&block, decode_limit, |f| decoded.push(f)),
-                Ok(())
-            );
-            let mut saw_regular = false;
-            let mut saw_method = false;
-            let mut saw_scheme = false;
-            let mut saw_path = false;
-            let mut saw_protocol = false;
-            for f in &decoded {
-                if f.name.starts_with(b":") {
-                    assert!(!saw_regular, "encoded pseudo-header after regular header");
-                    match f.name.as_ref() {
-                        b":method" => saw_method = true,
-                        b":scheme" => saw_scheme = true,
-                        b":path" => saw_path = true,
-                        b":protocol" => saw_protocol = true,
-                        _ => {}
+        let body_length = if req_spec.empty_headers_only {
+            OutgoingBodyLength::EmptyHeadersOnly
+        } else {
+            OutgoingBodyLength::from_exact(req_spec.exact_body_len)
+        };
+        match encode_request_headers(&mut pair.encoder, &req, body_length, peer_limit, &mut block) {
+            Ok(expected_len) => {
+                if req_spec.method == FuzzH2Method::Connect {
+                    assert_eq!(
+                        expected_len, None,
+                        "CONNECT must never enforce a Content-Length body limit"
+                    );
+                }
+                let mut decoded = Vec::new();
+                let decode_limit = peer_limit.map_or(usize::MAX, |limit| limit as usize);
+                assert_eq!(
+                    pair.decoder
+                        .decode(&block, decode_limit, |f| decoded.push(f)),
+                    Ok(())
+                );
+                let mut saw_regular = false;
+                let mut saw_method = false;
+                let mut saw_scheme = false;
+                let mut saw_path = false;
+                let mut saw_protocol = false;
+                let mut emitted_content_length_value: Option<Bytes> = None;
+                for f in &decoded {
+                    if f.name.starts_with(b":") {
+                        assert!(!saw_regular, "encoded pseudo-header after regular header");
+                        match f.name.as_ref() {
+                            b":method" => saw_method = true,
+                            b":scheme" => saw_scheme = true,
+                            b":path" => saw_path = true,
+                            b":protocol" => saw_protocol = true,
+                            _ => {}
+                        }
+                    } else {
+                        saw_regular = true;
+                        if f.name.as_ref() == b"content-length" {
+                            emitted_content_length_value = Some(f.value.clone());
+                        }
+                        assert!(
+                            !matches!(
+                                f.name.as_ref(),
+                                b"connection"
+                                    | b"keep-alive"
+                                    | b"proxy-connection"
+                                    | b"transfer-encoding"
+                                    | b"upgrade"
+                                    | b"http2-settings"
+                            ),
+                            "connection-specific header leaked into encoded H2 block"
+                        );
+                        assert!(
+                            !matches!(f.value.first(), Some(b' ' | b'\t'))
+                                && !matches!(f.value.last(), Some(b' ' | b'\t')),
+                            "surrounding OWS leaked into encoded H2 header value"
+                        );
+                        if matches!(f.name.as_ref(), b"authorization" | b"proxy-authorization")
+                            || (f.name.as_ref() == b"cookie" && f.value.len() <= 20)
+                        {
+                            assert!(
+                                f.sensitive,
+                                "sensitive header {:?} must be encoded as NeverIndexed",
+                                String::from_utf8_lossy(&f.name)
+                            );
+                        }
+                    }
+                }
+                assert!(saw_method);
+                if req_spec.empty_headers_only {
+                    assert!(
+                        expected_len.is_none_or(|len| len == 0),
+                        "EmptyHeadersOnly must never accept non-zero Content-Length: {expected_len:?}"
+                    );
+                    if !req.headers().contains_key(CONTENT_LENGTH) {
+                        assert!(
+                            emitted_content_length_value.is_none(),
+                            "EmptyHeadersOnly must not synthesize Content-Length when absent"
+                        );
+                        assert_eq!(expected_len, None);
+                    } else if let Some(val) = &emitted_content_length_value {
+                        assert_eq!(
+                            val.as_ref(),
+                            b"0",
+                            "EmptyHeadersOnly emitted non-zero Content-Length value"
+                        );
+                        assert_eq!(expected_len, Some(0));
+                    }
+                }
+                if req_spec.method == FuzzH2Method::Connect {
+                    assert!(
+                        emitted_content_length_value.is_none(),
+                        "CONNECT must never emit Content-Length on the HTTP/2 wire"
+                    );
+                    if req_spec.protocol.is_some() {
+                        assert!(saw_protocol && saw_scheme && saw_path);
+                    } else {
+                        assert!(!saw_scheme && !saw_path);
                     }
                 } else {
-                    saw_regular = true;
-                    assert!(
-                        !matches!(
-                            f.name.as_ref(),
-                            b"connection"
-                                | b"keep-alive"
-                                | b"proxy-connection"
-                                | b"transfer-encoding"
-                                | b"upgrade"
-                                | b"http2-settings"
-                        ),
-                        "connection-specific header leaked into encoded H2 block"
-                    );
-                    assert!(
-                        !matches!(f.value.first(), Some(b' ' | b'\t'))
-                            && !matches!(f.value.last(), Some(b' ' | b'\t')),
-                        "surrounding OWS leaked into encoded H2 header value"
-                    );
-                    if matches!(f.name.as_ref(), b"authorization" | b"proxy-authorization")
-                        || (f.name.as_ref() == b"cookie" && f.value.len() <= 20)
-                    {
-                        assert!(
-                            f.sensitive,
-                            "sensitive header {:?} must be encoded as NeverIndexed",
-                            String::from_utf8_lossy(&f.name)
-                        );
-                    }
+                    assert!(saw_scheme && saw_path);
                 }
             }
-            assert!(saw_method);
-            if req_spec.method == FuzzH2Method::Connect {
-                if req_spec.protocol.is_some() {
-                    assert!(saw_protocol && saw_scheme && saw_path);
-                } else {
-                    assert!(!saw_scheme && !saw_path);
-                }
-            } else {
-                assert!(saw_scheme && saw_path);
+            Err(_) => {
+                pair.assert_unchanged_on_err(&block, "encode_request_headers");
             }
         }
     }
 
-    // 2. Outgoing request trailer encoding.
+    // 2. Outgoing request trailer encoding & no-mutation-on-error verification.
     let mut trailer_map = HeaderMap::new();
     for f in trailer_fields {
         if let (Ok(name), Ok(mut val)) = (
@@ -1169,24 +1290,30 @@ pub fn check_headers_invariants(
             trailer_map.append(name, val);
         }
     }
-    let mut t_enc = Encoder::default();
+    let mut t_pair = SeededHpackPair::new();
     let mut t_block = Vec::new();
     let peer_limit =
         (max_list_size != usize::MAX).then(|| u32::try_from(max_list_size).unwrap_or(u32::MAX));
-    if encode_request_trailers(&mut t_enc, &trailer_map, peer_limit, &mut t_block).is_ok() {
-        let mut t_dec = Decoder::default();
-        let mut decoded_trailers = Vec::new();
-        let decode_limit = peer_limit.map_or(usize::MAX, |limit| limit as usize);
-        assert_eq!(
-            t_dec.decode(&t_block, decode_limit, |f| decoded_trailers.push(f)),
-            Ok(())
-        );
-        for f in &decoded_trailers {
-            assert!(!f.name.starts_with(b":"));
-            assert!(
-                !matches!(f.value.first(), Some(b' ' | b'\t'))
-                    && !matches!(f.value.last(), Some(b' ' | b'\t'))
+    match encode_request_trailers(&mut t_pair.encoder, &trailer_map, peer_limit, &mut t_block) {
+        Ok(()) => {
+            let mut decoded_trailers = Vec::new();
+            let decode_limit = peer_limit.map_or(usize::MAX, |limit| limit as usize);
+            assert_eq!(
+                t_pair
+                    .decoder
+                    .decode(&t_block, decode_limit, |f| decoded_trailers.push(f)),
+                Ok(())
             );
+            for f in &decoded_trailers {
+                assert!(!f.name.starts_with(b":"));
+                assert!(
+                    !matches!(f.value.first(), Some(b' ' | b'\t'))
+                        && !matches!(f.value.last(), Some(b' ' | b'\t'))
+                );
+            }
+        }
+        Err(_) => {
+            t_pair.assert_unchanged_on_err(&t_block, "encode_request_trailers");
         }
     }
 
@@ -1590,6 +1717,7 @@ pub fn run_h2_client_sequence(config: FuzzClientConfig, ops: &[FuzzClientOp]) {
                     protocol: extended_connect_protocol.clone(),
                     http1_version: false,
                     exact_body_len: *exact_body_len,
+                    empty_headers_only: false,
                     headers: headers.clone(),
                 };
                 if let Some(req) = build_fuzz_request(&spec) {
@@ -1676,6 +1804,7 @@ pub fn run_h2_client_sequence(config: FuzzClientConfig, ops: &[FuzzClientOp]) {
                     (*max_bytes).min(avail)
                 };
                 if take > 0 {
+                    out_scanner.extend_wire_events(conn.drain_fuzz_wire_events());
                     let chunk = conn.outgoing_bytes()[..take].to_vec();
                     if let Some(ping) = out_scanner.feed(&chunk) {
                         last_client_ping = Some(ping);
@@ -1706,7 +1835,7 @@ pub fn run_h2_client_sequence(config: FuzzClientConfig, ops: &[FuzzClientOp]) {
                 if *ack {
                     frame::encode_settings_ack(&mut frame_buf);
                 } else {
-                    let capped: Vec<(u16, u32)> = entries.iter().copied().take(16).collect();
+                    let capped: Vec<(u16, u32)> = entries.iter().copied().take(80).collect();
                     frame::encode_settings(&capped, &mut frame_buf);
                 }
                 feed_chunked(&mut conn, &frame_buf, *chunk_size, now);
@@ -1781,6 +1910,7 @@ pub fn run_h2_client_sequence(config: FuzzClientConfig, ops: &[FuzzClientOp]) {
                 end_headers,
                 fragment,
                 chunk_size,
+                repeat,
             } => {
                 let sid = resolve_server_stream_id(*stream_id, &seen_stream_ids);
                 let capped = &fragment[..fragment.len().min(local.max_frame_size as usize)];
@@ -1793,7 +1923,13 @@ pub fn run_h2_client_sequence(config: FuzzClientConfig, ops: &[FuzzClientOp]) {
                 }
                 .encode(&mut frame_buf);
                 frame_buf.extend_from_slice(capped);
-                feed_chunked(&mut conn, &frame_buf, *chunk_size, now);
+                feed_repeated(
+                    &mut conn,
+                    &frame_buf,
+                    *chunk_size,
+                    usize::from((*repeat).clamp(1, 40)),
+                    now,
+                );
             }
             FuzzClientOp::ServerData {
                 stream_id,
@@ -1801,6 +1937,7 @@ pub fn run_h2_client_sequence(config: FuzzClientConfig, ops: &[FuzzClientOp]) {
                 pad_len,
                 data,
                 chunk_size,
+                repeat,
             } => {
                 let sid = resolve_server_stream_id(*stream_id, &seen_stream_ids);
                 let max_data = (local.max_frame_size as usize).saturating_sub(256);
@@ -1828,12 +1965,19 @@ pub fn run_h2_client_sequence(config: FuzzClientConfig, ops: &[FuzzClientOp]) {
                     }
                     .encode(&mut frame_buf);
                     frame_buf.extend_from_slice(&payload);
-                    feed_chunked(&mut conn, &frame_buf, *chunk_size, now);
+                    feed_repeated(
+                        &mut conn,
+                        &frame_buf,
+                        *chunk_size,
+                        usize::from((*repeat).clamp(1, 270)),
+                        now,
+                    );
                 }
             }
             FuzzClientOp::ServerWindowUpdate {
                 stream_id,
                 increment,
+                repeat,
             } => {
                 let sid = if *stream_id == 0 {
                     0
@@ -1849,12 +1993,19 @@ pub fn run_h2_client_sequence(config: FuzzClientConfig, ops: &[FuzzClientOp]) {
                 }
                 .encode(&mut frame_buf);
                 frame_buf.put_u32(*increment);
-                conn.feed_bytes(&frame_buf, now);
+                feed_repeated(
+                    &mut conn,
+                    &frame_buf,
+                    0,
+                    usize::from((*repeat).clamp(1, 80)),
+                    now,
+                );
             }
             FuzzClientOp::ServerPing {
                 ack,
                 payload,
                 ack_last_client_ping,
+                repeat,
             } => {
                 let opaque = if *ack && *ack_last_client_ping {
                     last_client_ping.unwrap_or(*payload)
@@ -1863,11 +2014,18 @@ pub fn run_h2_client_sequence(config: FuzzClientConfig, ops: &[FuzzClientOp]) {
                 };
                 let mut frame_buf = BytesMut::new();
                 frame::encode_ping(*ack, opaque, &mut frame_buf);
-                conn.feed_bytes(&frame_buf, now);
+                feed_repeated(
+                    &mut conn,
+                    &frame_buf,
+                    0,
+                    usize::from((*repeat).clamp(1, 270)),
+                    now,
+                );
             }
             FuzzClientOp::ServerRstStream {
                 stream_id,
                 error_code,
+                repeat,
             } => {
                 let sid = resolve_server_stream_id(*stream_id, &seen_stream_ids);
                 let mut frame_buf = BytesMut::new();
@@ -1879,7 +2037,13 @@ pub fn run_h2_client_sequence(config: FuzzClientConfig, ops: &[FuzzClientOp]) {
                 }
                 .encode(&mut frame_buf);
                 frame_buf.put_u32(*error_code);
-                conn.feed_bytes(&frame_buf, now);
+                feed_repeated(
+                    &mut conn,
+                    &frame_buf,
+                    0,
+                    usize::from((*repeat).clamp(1, 80)),
+                    now,
+                );
             }
             FuzzClientOp::ServerGoAway {
                 last_stream_id,
@@ -1946,6 +2110,8 @@ pub fn run_h2_client_sequence(config: FuzzClientConfig, ops: &[FuzzClientOp]) {
             }
         }
 
+        out_scanner.extend_wire_events(conn.drain_fuzz_wire_events());
+
         // Drain events and check all protocol/DoS/GOAWAY invariants.
         let _ = drain_and_verify_events(&mut conn, &mut terminal_count, &mut goaway_last_seen);
         verify_connection_invariants(&conn, &local, goaway_last_seen);
@@ -1962,12 +2128,14 @@ pub fn run_h2_client_sequence(config: FuzzClientConfig, ops: &[FuzzClientOp]) {
     assert_eq!(terminal_count, 1);
 
     // Flush any remaining outgoing frames through our wire scanner.
+    out_scanner.extend_wire_events(conn.drain_fuzz_wire_events());
     let remaining = conn.outgoing_bytes().to_vec();
     if !remaining.is_empty() {
         let _ = out_scanner.feed(&remaining);
         conn.advance_outgoing(remaining.len());
     }
     assert!(!conn.has_outgoing_bytes());
+    out_scanner.assert_complete();
 }
 
 fn drain_and_verify_events(
@@ -2015,7 +2183,11 @@ fn verify_connection_invariants(
     local: &LocalSettings,
     goaway_last_seen: Option<u32>,
 ) {
-    assert!(conn.conn_send_window_raw() <= MAX_WINDOW_SIZE);
+    assert!(
+        conn.conn_send_window_raw() >= 0 && conn.conn_send_window_raw() <= MAX_WINDOW_SIZE,
+        "connection send window out of bounds: {}",
+        conn.conn_send_window_raw()
+    );
     assert!(conn.conn_recv_window_remaining() <= Http2Config::MAX_FLOW_CONTROL_WINDOW);
     if !conn.is_terminated()
         && conn.conn_recv_window_remaining() < Http2Config::MAX_FLOW_CONTROL_WINDOW
@@ -2068,6 +2240,21 @@ fn feed_chunked(conn: &mut ClientConnection, bytes: &[u8], chunk_size: u8, now: 
     }
 }
 
+fn feed_repeated(
+    conn: &mut ClientConnection,
+    bytes: &[u8],
+    chunk_size: u8,
+    repeat: usize,
+    now: Instant,
+) {
+    for _ in 0..repeat {
+        feed_chunked(conn, bytes, chunk_size, now);
+        if conn.is_terminated() {
+            break;
+        }
+    }
+}
+
 fn pick_stream_id(seen: &[u32], conn: &ClientConnection, idx: u8) -> Option<u32> {
     let active = conn.active_stream_ids();
     if !active.is_empty() && (idx & 1) == 0 {
@@ -2110,17 +2297,180 @@ fn reason_from_byte(code: u8) -> Reason {
     }
 }
 
+/// Validate RFC 9113 structural and `CONTINUATION`-continuity invariants for
+/// one client-emitted HTTP/2 frame header and payload.
+///
+/// Shared between [`OutgoingFrameScanner`] and `h2_transport::fuzz_harness`.
+pub(crate) fn validate_outgoing_client_frame(
+    header: FrameHeader,
+    payload: &[u8],
+    open_header_stream: &mut Option<u32>,
+) {
+    if let Some(expected_sid) = *open_header_stream {
+        assert_eq!(
+            header.frame_type, TYPE_CONTINUATION,
+            "expected CONTINUATION while header block is open on stream {expected_sid}"
+        );
+        assert_eq!(
+            header.stream_id, expected_sid,
+            "CONTINUATION stream_id {} did not match open header block stream {expected_sid}",
+            header.stream_id
+        );
+        if (header.flags & FLAG_END_HEADERS) != 0 {
+            *open_header_stream = None;
+        }
+        return;
+    }
+
+    assert_ne!(
+        header.frame_type, TYPE_CONTINUATION,
+        "client emitted CONTINUATION without preceding HEADERS"
+    );
+
+    match header.frame_type {
+        TYPE_HEADERS => {
+            assert!(
+                header.stream_id > 0 && header.stream_id % 2 == 1,
+                "client HEADERS used non-odd stream_id {}",
+                header.stream_id
+            );
+            if (header.flags & FLAG_END_HEADERS) == 0 {
+                *open_header_stream = Some(header.stream_id);
+            }
+        }
+        TYPE_DATA => {
+            assert!(
+                header.stream_id > 0 && header.stream_id % 2 == 1,
+                "client DATA used non-odd stream_id {}",
+                header.stream_id
+            );
+        }
+        TYPE_RST_STREAM => {
+            assert!(
+                header.stream_id > 0 && header.stream_id % 2 == 1,
+                "client RST_STREAM used non-odd stream_id {}",
+                header.stream_id
+            );
+            assert_eq!(header.length, 4, "client RST_STREAM length must be 4");
+        }
+        TYPE_SETTINGS => {
+            assert_eq!(header.stream_id, 0, "client SETTINGS must use stream 0");
+            if (header.flags & FLAG_ACK) != 0 {
+                assert_eq!(header.length, 0, "client SETTINGS ACK must be empty");
+            } else {
+                assert_eq!(
+                    header.length % 6,
+                    0,
+                    "client SETTINGS length must be a multiple of 6"
+                );
+            }
+        }
+        TYPE_PING => {
+            assert_eq!(header.stream_id, 0, "client PING must use stream 0");
+            assert_eq!(header.length, 8, "client PING length must be 8");
+        }
+        TYPE_GOAWAY => {
+            assert_eq!(header.stream_id, 0, "client GOAWAY must use stream 0");
+            assert!(header.length >= 8, "client GOAWAY length must be >= 8");
+        }
+        TYPE_WINDOW_UPDATE => {
+            assert_eq!(header.length, 4, "client WINDOW_UPDATE length must be 4");
+            assert!(
+                header.stream_id == 0 || header.stream_id % 2 == 1,
+                "client WINDOW_UPDATE used non-odd stream_id {}",
+                header.stream_id
+            );
+            let raw_inc = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+            let inc = raw_inc & 0x7fff_ffff;
+            assert!(
+                inc > 0 && (raw_inc & 0x8000_0000) == 0,
+                "client emitted invalid WINDOW_UPDATE increment {raw_inc:#x}"
+            );
+        }
+        _ => {}
+    }
+}
+
 struct OutgoingFrameScanner {
     preface_remaining: usize,
+    bytes_consumed: usize,
     buf: BytesMut,
+    peer_max_frame_size: u32,
+    peer_conn_send_window: i64,
+    peer_initial_stream_window: u32,
+    peer_stream_send_windows: BTreeMap<u32, i64>,
+    wire_events: VecDeque<FuzzPeerWireEvent>,
+    peer_hpack: Decoder,
+    open_header_stream: Option<u32>,
+    header_block_buf: Vec<u8>,
+    local_ended_streams: BTreeSet<u32>,
 }
 
 impl OutgoingFrameScanner {
     fn new() -> Self {
         Self {
             preface_remaining: CLIENT_PREFACE.len(),
+            bytes_consumed: 0,
             buf: BytesMut::new(),
+            peer_max_frame_size: Http2Config::MIN_MAX_FRAME_SIZE,
+            peer_conn_send_window: i64::from(DEFAULT_INITIAL_WINDOW_SIZE),
+            peer_initial_stream_window: DEFAULT_INITIAL_WINDOW_SIZE,
+            peer_stream_send_windows: BTreeMap::new(),
+            wire_events: VecDeque::new(),
+            peer_hpack: Decoder::default(),
+            open_header_stream: None,
+            header_block_buf: Vec::new(),
+            local_ended_streams: BTreeSet::new(),
         }
+    }
+
+    fn extend_wire_events(&mut self, events: Vec<FuzzPeerWireEvent>) {
+        self.wire_events.extend(events);
+    }
+
+    fn apply_wire_events(&mut self, frame_offset: usize) {
+        while let Some(&event) = self.wire_events.front() {
+            if event.wire_offset > frame_offset {
+                break;
+            }
+            self.wire_events.pop_front();
+            match event.kind {
+                FuzzPeerWireEventKind::MaxFrameSize(limit) => {
+                    self.peer_max_frame_size = limit;
+                }
+                FuzzPeerWireEventKind::HeaderTableSize(limit) => {
+                    self.peer_hpack.set_max_allowed_table_size(limit);
+                }
+                FuzzPeerWireEventKind::InitialWindowSize(limit) => {
+                    let delta = i64::from(limit) - i64::from(self.peer_initial_stream_window);
+                    self.peer_initial_stream_window = limit;
+                    for window in self.peer_stream_send_windows.values_mut() {
+                        *window += delta;
+                    }
+                }
+                FuzzPeerWireEventKind::ConnWindowUpdate(increment) => {
+                    self.peer_conn_send_window += i64::from(increment);
+                }
+                FuzzPeerWireEventKind::StreamWindowUpdate {
+                    stream_id,
+                    increment,
+                } => {
+                    if let Some(window) = self.peer_stream_send_windows.get_mut(&stream_id) {
+                        *window += i64::from(increment);
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish_header_block(&mut self) {
+        assert_eq!(
+            self.peer_hpack
+                .decode(&self.header_block_buf, usize::MAX, |_| {}),
+            Ok(()),
+            "peer HPACK decoder rejected client-encoded header block"
+        );
+        self.header_block_buf.clear();
     }
 
     fn feed(&mut self, mut bytes: &[u8]) -> Option<[u8; 8]> {
@@ -2133,6 +2483,7 @@ impl OutgoingFrameScanner {
                 "client emitted invalid preface bytes"
             );
             self.preface_remaining -= take;
+            self.bytes_consumed = self.bytes_consumed.saturating_add(take);
             bytes = &bytes[take..];
         }
         self.buf.extend_from_slice(bytes);
@@ -2152,17 +2503,117 @@ impl OutgoingFrameScanner {
             if self.buf.len() < total {
                 break;
             }
+            let frame_start_offset = self.bytes_consumed;
+            self.apply_wire_events(frame_start_offset);
+            assert!(
+                header.length <= self.peer_max_frame_size,
+                "client frame length {} exceeded peer_max_frame_size {}",
+                header.length,
+                self.peer_max_frame_size
+            );
+
             let _ = self.buf.split_to(FRAME_HEADER_LEN);
             let payload = self.buf.split_to(header.length as usize);
-            if header.frame_type == TYPE_PING
-                && (header.flags & FLAG_ACK) == 0
-                && payload.len() == 8
-            {
-                let mut opaque = [0u8; 8];
-                opaque.copy_from_slice(&payload);
-                last_ping = Some(opaque);
+            self.bytes_consumed = self.bytes_consumed.saturating_add(total);
+
+            let was_in_header_block = self.open_header_stream.is_some();
+            validate_outgoing_client_frame(header, &payload, &mut self.open_header_stream);
+
+            if was_in_header_block {
+                self.header_block_buf.extend_from_slice(&payload);
+                if self.open_header_stream.is_none() {
+                    self.finish_header_block();
+                }
+                continue;
+            }
+
+            match header.frame_type {
+                TYPE_HEADERS => {
+                    assert!(
+                        !self.local_ended_streams.contains(&header.stream_id),
+                        "client emitted HEADERS after END_STREAM on stream {}",
+                        header.stream_id
+                    );
+                    if (header.flags & FLAG_END_STREAM) != 0 {
+                        self.peer_stream_send_windows.remove(&header.stream_id);
+                        self.local_ended_streams.insert(header.stream_id);
+                    } else {
+                        self.peer_stream_send_windows
+                            .entry(header.stream_id)
+                            .or_insert_with(|| i64::from(self.peer_initial_stream_window));
+                    }
+                    self.header_block_buf.clear();
+                    self.header_block_buf.extend_from_slice(&payload);
+                    if self.open_header_stream.is_none() {
+                        self.finish_header_block();
+                    }
+                }
+                TYPE_DATA => {
+                    assert!(
+                        !self.local_ended_streams.contains(&header.stream_id),
+                        "client emitted DATA after END_STREAM on stream {}",
+                        header.stream_id
+                    );
+                    if header.length > 0 {
+                        let len = i64::from(header.length);
+                        assert!(
+                            self.peer_conn_send_window >= len,
+                            "client DATA length {len} exceeded peer connection send window {}",
+                            self.peer_conn_send_window
+                        );
+                        self.peer_conn_send_window -= len;
+                        let Some(stream_win) =
+                            self.peer_stream_send_windows.get_mut(&header.stream_id)
+                        else {
+                            #[allow(clippy::panic)]
+                            {
+                                panic!(
+                                    "client emitted DATA for stream {} without an open send window",
+                                    header.stream_id
+                                );
+                            }
+                        };
+                        assert!(
+                            *stream_win >= len,
+                            "client DATA length {len} on stream {} exceeded peer stream send window {}",
+                            header.stream_id,
+                            *stream_win
+                        );
+                        *stream_win -= len;
+                    }
+                    if (header.flags & FLAG_END_STREAM) != 0 {
+                        self.peer_stream_send_windows.remove(&header.stream_id);
+                        self.local_ended_streams.insert(header.stream_id);
+                    }
+                }
+                TYPE_RST_STREAM => {
+                    self.peer_stream_send_windows.remove(&header.stream_id);
+                    self.local_ended_streams.insert(header.stream_id);
+                }
+                TYPE_PING if (header.flags & FLAG_ACK) == 0 => {
+                    let mut opaque = [0u8; 8];
+                    opaque.copy_from_slice(&payload);
+                    last_ping = Some(opaque);
+                }
+                _ => {}
             }
         }
         last_ping
+    }
+
+    fn assert_complete(&self) {
+        assert_eq!(
+            self.preface_remaining, 0,
+            "client failed to emit full connection preface"
+        );
+        assert!(
+            self.open_header_stream.is_none(),
+            "client left an unterminated HEADERS/CONTINUATION block on the wire"
+        );
+        assert!(
+            self.buf.is_empty(),
+            "client left {} trailing partial frame bytes on the wire",
+            self.buf.len()
+        );
     }
 }

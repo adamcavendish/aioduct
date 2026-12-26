@@ -2,6 +2,7 @@ use http::header::{HOST, HeaderMap, HeaderName, HeaderValue};
 use http::uri::{Parts as UriParts, PathAndQuery, Scheme, Uri};
 
 use crate::error::AioductError;
+use crate::h2_h3_field_policy::concatenate_cookie_headers;
 use crate::pool::ProtocolHint;
 
 use super::hop_by_hop::{HeaderProtocol, ResponseHeaderPolicy};
@@ -43,6 +44,14 @@ impl DeferredForwardTrailers {
 }
 
 impl DeferredForwardFraming {
+    #[cfg(test)]
+    pub(crate) const fn for_test_bodyless() -> Self {
+        Self {
+            has_body: false,
+            has_trailer_declaration: false,
+        }
+    }
+
     pub(crate) fn apply(
         self,
         headers: &mut HeaderMap,
@@ -55,6 +64,7 @@ impl DeferredForwardFraming {
             headers.remove(http::header::TRANSFER_ENCODING);
             return Ok(());
         }
+        concatenate_cookie_headers(headers)?;
         apply_http11_request_framing(headers, self.has_body, self.has_trailer_declaration)
     }
 }

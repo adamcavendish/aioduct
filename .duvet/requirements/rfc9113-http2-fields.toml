@@ -126,6 +126,17 @@ HTTP/2 endpoints as malformed (Section 8.1.1).
 '''
 
 [[spec]]
+target = "references/rfc/rfc9113.txt#section-8.2.3"
+level = "MUST"
+quote = '''
+If there are multiple Cookie header fields after
+decompression, these MUST be concatenated into a single octet string
+using the two-octet delimiter of 0x3b, 0x20 (the ASCII string "; ")
+before being passed into a non-HTTP/2 context, such as an HTTP/1.1
+connection, or a generic HTTP server application.
+'''
+
+[[spec]]
 target = "references/rfc/rfc9113.txt#section-8.3.1"
 level = "MUST"
 quote = '''

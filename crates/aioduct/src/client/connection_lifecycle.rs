@@ -173,6 +173,15 @@ pub(super) enum AutomaticHost {
     Synthesized,
 }
 
+// Track whether HTTP/1 deferred-TE finalization synthesized `Connection: TE`
+// so a request recovered before serialization does not carry a forbidden
+// connection-specific header onto a subsequent HTTP/2 or HTTP/3 attempt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum SynthesizedTeConnection {
+    None,
+    StripConnection,
+}
+
 pub(super) enum PooledSendOutcome<B> {
     /// Connection was already known closed/broken synchronously before
     /// enqueueing the request onto the transport; original request is intact.
@@ -340,7 +349,8 @@ impl<B: 'static> HttpEngineCore<B> {
     pub(super) fn finalize_deferred_request_headers<ReqBody>(
         request: &mut http::Request<ReqBody>,
         connection: &PooledConnection<B>,
-    ) -> Result<(), AioductError> {
+    ) -> Result<SynthesizedTeConnection, AioductError> {
+        let mut synthesized_te_connection = SynthesizedTeConnection::None;
         if !request.extensions().is_empty() {
             if let Some(target) = request
                 .extensions()
@@ -382,7 +392,12 @@ impl<B: 'static> HttpEngineCore<B> {
                         ));
                     }
                     if deferred_te == crate::forward::dispatch_plan::DeferredTe::Trailers {
+                        let had_connection =
+                            request.headers().contains_key(http::header::CONNECTION);
                         crate::forward::restore_h1_te_trailers(request.headers_mut());
+                        if !had_connection {
+                            synthesized_te_connection = SynthesizedTeConnection::StripConnection;
+                        }
                     }
                 }
             }
@@ -404,7 +419,7 @@ impl<B: 'static> HttpEngineCore<B> {
             connection.version(),
             request.headers_mut(),
         )?;
-        Ok(())
+        Ok(synthesized_te_connection)
     }
 
     pub(super) fn prepare_request_target_for_connection<ReqBody>(
@@ -632,7 +647,7 @@ impl<B: 'static> HttpEngineCore<B> {
                 .await
                 .map_err(PooledSendOutcome::into_error);
         }
-        Self::finalize_deferred_request_headers(&mut request, conn)?;
+        let _ = Self::finalize_deferred_request_headers(&mut request, conn)?;
         let _ = Self::prepare_request_target_for_connection(&mut request, conn, &url)?;
 
         #[cfg(feature = "tracing")]
@@ -829,7 +844,7 @@ impl<B: 'static> HttpEngineCore<B> {
                 request: Box::new(request),
             });
         }
-        Self::finalize_deferred_request_headers(&mut request, conn)
+        let synthesized_te_connection = Self::finalize_deferred_request_headers(&mut request, conn)
             .map_err(PooledSendOutcome::Failed)?;
         let automatic_host = Self::prepare_request_target_for_connection(&mut request, conn, &url)
             .map_err(PooledSendOutcome::Failed)?;
@@ -883,6 +898,10 @@ impl<B: 'static> HttpEngineCore<B> {
                         match request {
                             Some(mut request) => {
                                 strip_automatic_host(&mut request, &url, automatic_host);
+                                strip_synthesized_te_connection(
+                                    &mut request,
+                                    synthesized_te_connection,
+                                );
                                 Err(PooledSendOutcome::Recovered {
                                     error,
                                     request: Box::new(request),
@@ -974,7 +993,7 @@ impl HttpEngineCore<crate::body::BoxBodySend> {
         write_timeout: Option<std::time::Duration>,
         enable_recovery: bool,
     ) -> Result<Response, PooledSendOutcome<crate::body::BoxBodySend>> {
-        Self::finalize_deferred_request_headers(&mut request, conn)
+        let _ = Self::finalize_deferred_request_headers(&mut request, conn)
             .map_err(PooledSendOutcome::Failed)?;
         let _ = Self::prepare_request_target_for_connection(&mut request, conn, &url)
             .map_err(PooledSendOutcome::Failed)?;
@@ -1129,6 +1148,27 @@ fn strip_automatic_host<B>(
         && request.headers().get_all(http::header::HOST).iter().count() == 1
     {
         request.headers_mut().remove(http::header::HOST);
+    }
+}
+
+fn strip_synthesized_te_connection<B>(
+    request: &mut http::Request<B>,
+    synthesized_te_connection: SynthesizedTeConnection,
+) {
+    if synthesized_te_connection == SynthesizedTeConnection::StripConnection
+        && request
+            .headers()
+            .get(http::header::CONNECTION)
+            .map(http::HeaderValue::as_bytes)
+            == Some(b"TE")
+        && request
+            .headers()
+            .get_all(http::header::CONNECTION)
+            .iter()
+            .count()
+            == 1
+    {
+        request.headers_mut().remove(http::header::CONNECTION);
     }
 }
 

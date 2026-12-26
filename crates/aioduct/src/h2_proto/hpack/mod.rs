@@ -117,6 +117,11 @@ impl Encoder {
         self.table.size()
     }
 
+    #[cfg(feature = "__fuzz")]
+    pub(crate) fn table_len(&self) -> usize {
+        self.table.len()
+    }
+
     /// Update the maximum dynamic table size allowed by the remote peer's
     /// `SETTINGS_HEADER_TABLE_SIZE`.
     ///
@@ -493,6 +498,9 @@ fn encode_integer(value: u32, prefix_bits: u8, prefix_pattern: u8, out: &mut Vec
 }
 
 /// Decode an unsigned integer with an `N`-bit prefix (`1..=8`) per RFC 7541 §5.1.
+//= references/rfc/rfc7541.txt#section-5.1
+//# Integer encodings that exceed implementation limits -- in
+//# value or octet length -- MUST be treated as decoding errors.
 fn decode_integer(input: &mut &[u8], prefix_bits: u8) -> Result<u32, HpackRejection> {
     debug_assert!((1..=8).contains(&prefix_bits));
     let (&first, rest) = input.split_first().ok_or(HpackRejection::UnexpectedEof)?;
@@ -612,6 +620,10 @@ pub(super) mod fuzz_access {
 
         pub(crate) fn find(&self, name: &[u8], value: &[u8]) -> Option<(usize, bool)> {
             self.0.find(name, value)
+        }
+
+        pub(crate) fn find_name(&self, name: &[u8]) -> Option<usize> {
+            self.0.find_name(name)
         }
 
         pub(crate) fn set_max_size(&mut self, max_size: usize) {

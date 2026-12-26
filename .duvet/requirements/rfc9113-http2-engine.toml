@@ -55,6 +55,27 @@ error (Section 5.4.1) of type COMPRESSION_ERROR.
 target = "references/rfc/rfc9113.txt#section-5.1"
 level = "MUST"
 quote = '''
+Receiving any frame other than HEADERS or PRIORITY on a stream in
+this state MUST be treated as a connection error (Section 5.4.1)
+of type PROTOCOL_ERROR.  If this stream is initiated by the
+server, as described in Section 5.1.1, then receiving a HEADERS
+frame MUST also be treated as a connection error (Section 5.4.1)
+of type PROTOCOL_ERROR.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-5.1"
+quote = '''
+In this
+state, a receiver can ignore WINDOW_UPDATE frames, which might
+arrive for a short period after a frame with the END_STREAM flag
+set is sent.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-5.1"
+level = "MUST"
+quote = '''
 half-closed (remote):  A stream that is "half-closed (remote)" is no
       longer being used by the peer to send frames.  In this state, an
       endpoint is no longer obligated to maintain a receiver flow-
@@ -79,6 +100,13 @@ new stream.
 '''
 
 [[spec]]
+target = "references/rfc/rfc9113.txt#section-5.1.2"
+level = "MUST"
+quote = '''
+Endpoints MUST NOT exceed the limit set by their peer.
+'''
+
+[[spec]]
 target = "references/rfc/rfc9113.txt#section-5.4.1"
 level = "MUST"
 quote = '''
@@ -88,6 +116,14 @@ stream that it successfully received from its peer.  The GOAWAY frame
 includes an error code (Section 7) that indicates why the connection
 is terminating.  After sending the GOAWAY frame for an error
 condition, the endpoint MUST close the TCP connection.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-5.4.2"
+level = "MUST"
+quote = '''
+To avoid looping, an endpoint MUST NOT send a RST_STREAM in response
+to a RST_STREAM frame.
 '''
 
 [[spec]]
@@ -294,6 +330,16 @@ connection.
 '''
 
 [[spec]]
+target = "references/rfc/rfc9113.txt#section-6.8"
+level = "SHOULD"
+quote = '''
+A GOAWAY frame might not immediately precede closing of the
+connection; a receiver of a GOAWAY that has no more use for the
+connection SHOULD still send a GOAWAY frame before terminating the
+connection.
+'''
+
+[[spec]]
 target = "references/rfc/rfc9113.txt#section-6.9"
 level = "MUST"
 quote = '''
@@ -310,6 +356,17 @@ A receiver MUST treat the receipt of a WINDOW_UPDATE frame with a
 flow-control window increment of 0 as a stream error (Section 5.4.2)
 of type PROTOCOL_ERROR; errors on the connection flow-control window
 MUST be treated as a connection error (Section 5.4.1).
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-6.9"
+level = "MUST"
+quote = '''
+WINDOW_UPDATE can be sent by a peer that has sent a frame with the
+END_STREAM flag set.  This means that a receiver could receive a
+WINDOW_UPDATE frame on a stream in a "half-closed (remote)" or
+"closed" state.  A receiver MUST NOT treat this as an error (see
+Section 5.1).
 '''
 
 [[spec]]
@@ -345,6 +402,17 @@ streams in the "open" or "half-closed (remote)" state).  When the
 value of SETTINGS_INITIAL_WINDOW_SIZE changes, a receiver MUST adjust
 the size of all stream flow-control windows that it maintains by the
 difference between the new value and the old value.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-6.9.2"
+level = "MUST"
+quote = '''
+A change to SETTINGS_INITIAL_WINDOW_SIZE can cause the available
+space in a flow-control window to become negative.  A sender MUST
+track the negative flow-control window and MUST NOT send new flow-
+controlled frames until it receives WINDOW_UPDATE frames that cause
+the flow-control window to become positive.
 '''
 
 [[spec]]
@@ -439,10 +507,33 @@ PROTOCOL_ERROR.
 target = "references/rfc/rfc9113.txt#section-8.3"
 level = "MUST"
 quote = '''
+Pseudo-header fields are only valid in the context in which they are
+defined.  Pseudo-header fields defined for requests MUST NOT appear
+in responses; pseudo-header fields defined for responses MUST NOT
+appear in requests.  Pseudo-header fields MUST NOT appear in a
+trailer section.  Endpoints MUST treat a request or response that
+contains undefined or invalid pseudo-header fields as malformed
+(Section 8.1.1).
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-8.3"
+level = "MUST"
+quote = '''
 All pseudo-header fields MUST appear in a field block before all
 regular field lines.  Any request or response that contains a pseudo-
 header field that appears in a field block after a regular field line
 MUST be treated as malformed (Section 8.1.1).
+'''
+
+[[spec]]
+target = "references/rfc/rfc9113.txt#section-8.3"
+level = "MUST"
+quote = '''
+The same pseudo-header field name MUST NOT appear more than once in a
+field block.  A field block for an HTTP request or response that
+contains a repeated pseudo-header field name MUST be treated as
+malformed (Section 8.1.1).
 '''
 
 [[spec]]

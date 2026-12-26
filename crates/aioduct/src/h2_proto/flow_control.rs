@@ -222,6 +222,13 @@ impl SendWindow {
     //# difference between the new value and the old value.
     //
     //= references/rfc/rfc9113.txt#section-6.9.2
+    //# A change to SETTINGS_INITIAL_WINDOW_SIZE can cause the available
+    //# space in a flow-control window to become negative.  A sender MUST
+    //# track the negative flow-control window and MUST NOT send new flow-
+    //# controlled frames until it receives WINDOW_UPDATE frames that cause
+    //# the flow-control window to become positive.
+    //
+    //= references/rfc/rfc9113.txt#section-6.9.2
     //# An endpoint MUST treat a change to SETTINGS_INITIAL_WINDOW_SIZE that
     //# causes any flow-control window to exceed the maximum size as a
     //# connection error (Section 5.4.1) of type FLOW_CONTROL_ERROR.

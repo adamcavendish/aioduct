@@ -4,7 +4,9 @@ use http::header::{
 };
 
 use crate::error::AioductError;
-use crate::h2_h3_field_policy::{FieldDirection, H2H3FieldPolicy, has_only_te_trailers};
+use crate::h2_h3_field_policy::{
+    FieldDirection, H2H3FieldPolicy, concatenate_cookie_headers, has_only_te_trailers,
+};
 
 use super::trailer_policy::{TrailerPolicy, connection_options};
 
@@ -581,6 +583,10 @@ pub(crate) fn sanitize_request(
         restore_h1_upgrade_request(headers, values, h2c_settings, preserve_h1_te_trailers);
     } else if preserve_h1_te_trailers {
         restore_h1_te_trailers(headers);
+    }
+
+    if matches!(protocol, HeaderProtocol::Http10 | HeaderProtocol::Http11) {
+        concatenate_cookie_headers(headers)?;
     }
 
     Ok(trailer_policy)

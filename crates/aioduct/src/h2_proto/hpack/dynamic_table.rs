@@ -447,6 +447,11 @@ impl DynamicTable {
     //# first-in, first-out order.  The first and newest entry in a dynamic
     //# table is at the lowest index, and the oldest entry of a dynamic table
     //# is at the highest index.
+    //
+    //= references/rfc/rfc7541.txt#section-2.3.2
+    //# The dynamic table can contain duplicate entries (i.e., entries with
+    //# the same name and same value).  Therefore, duplicate entries MUST NOT
+    //# be treated as an error by a decoder.
     pub(super) fn insert(&mut self, name: Bytes, value: Bytes) {
         let added = entry_size(name.len(), value.len());
         if added > self.max_size {

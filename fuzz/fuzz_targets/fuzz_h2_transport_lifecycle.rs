@@ -154,10 +154,19 @@ fn gen_driver_op(u: &mut Unstructured<'_>) -> FuzzDriverOp {
         18 | 19 => FuzzDriverOp::PeerSendData {
             stream_id: u.int_in_range(0..=8).unwrap_or(0),
             payload: gen_bytes(u, MAX_BYTES_SLICE),
+            fill_len: u.arbitrary::<bool>().unwrap_or(false).then(|| {
+                match u.int_in_range(0..=3).unwrap_or(0) {
+                    0 => 512,
+                    1 => 1_024,
+                    2 => 4_096,
+                    _ => u.int_in_range(0..=4_096).unwrap_or(2_048),
+                }
+            }),
             end_stream: u.arbitrary().unwrap_or(false),
         },
         20 => FuzzDriverOp::PeerSendTrailers {
             stream_id: u.int_in_range(0..=8).unwrap_or(0),
+            forbidden: u.arbitrary().unwrap_or(false),
         },
         21 => FuzzDriverOp::PeerSendRstStream {
             stream_id: u.int_in_range(0..=8).unwrap_or(0),
@@ -170,10 +179,16 @@ fn gen_driver_op(u: &mut Unstructured<'_>) -> FuzzDriverOp {
         23 => FuzzDriverOp::PeerSendPing {
             ack: u.arbitrary().unwrap_or(false),
             payload: u.arbitrary().unwrap_or([0; 8]),
+            ack_last_client_ping: u.arbitrary().unwrap_or(true),
         },
         24 => FuzzDriverOp::PeerSendWindowUpdate {
             stream_id: u.int_in_range(0..=8).unwrap_or(0),
-            increment: u.int_in_range(1..=65_535).unwrap_or(1),
+            increment: match u.int_in_range(0..=4).unwrap_or(1) {
+                0 => 0,
+                1 => 0x7fff_ffff,
+                2 => 1,
+                _ => u.int_in_range(1..=65_535).unwrap_or(1_024),
+            },
         },
         25 => FuzzDriverOp::PeerSendRaw {
             bytes: gen_bytes(u, 64),
@@ -270,6 +285,21 @@ fuzz_target!(|data: &[u8]| {
                 1 => 16_384,
                 _ => u.int_in_range(1..=32_768).unwrap_or(16_384),
             };
+            let initial_stream_window_size = match u.int_in_range(0..=5).unwrap_or(0) {
+                0 => 0,
+                1 => 1_024,
+                2 => 4_096,
+                3 => 16_384,
+                4 => 65_535,
+                _ => u.int_in_range(1_024..=131_072).unwrap_or(8_192),
+            };
+            let initial_connection_window_size = match u.int_in_range(0..=3).unwrap_or(0) {
+                0 => 0,
+                1 => 65_535,
+                2 => 131_072,
+                _ => u.int_in_range(65_535..=262_144).unwrap_or(65_535),
+            };
+            let adaptive_window = u.arbitrary().unwrap_or(true);
             let seed_server_settings = u.arbitrary().unwrap_or(true);
             let attach_metrics = u.arbitrary().unwrap_or(true);
             let count = u.int_in_range(0..=48).unwrap_or(12);
@@ -288,6 +318,9 @@ fuzz_target!(|data: &[u8]| {
                 keep_alive_timeout_ms,
                 keep_alive_while_idle,
                 max_send_buf_size,
+                initial_stream_window_size,
+                initial_connection_window_size,
+                adaptive_window,
                 seed_server_settings,
                 attach_metrics,
                 ops,

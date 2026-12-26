@@ -245,6 +245,10 @@ fn preface_rejections_and_consistent_connect_protocol_downgrade_across_one_or_tw
 
     // SETTINGS_ENABLE_CONNECT_PROTOCOL 1 -> 0 in ONE frame vs TWO frames MUST
     // both produce identical LocalProtocol { reason: ProtocolError }.
+    //= references/rfc/rfc8441.txt#section-3
+    //= type=test
+    //# A sender MUST NOT send a SETTINGS_ENABLE_CONNECT_PROTOCOL parameter
+    //# with the value of 0 after previously sending a value of 1.
     let mut single_frame = ClientConnection::new(LocalSettings::default(), t0);
     single_frame.feed_bytes(
         &server_settings_frame(&[
@@ -550,6 +554,13 @@ fn flow_control_negative_stream_window_and_window_update_overflow() {
     conn.advance_outgoing(conn.outgoing_bytes().len());
 
     // Queued data must pause while stream window is negative.
+    //= references/rfc/rfc9113.txt#section-6.9.2
+    //= type=test
+    //# A change to SETTINGS_INITIAL_WINDOW_SIZE can cause the available
+    //# space in a flow-control window to become negative.  A sender MUST
+    //# track the negative flow-control window and MUST NOT send new flow-
+    //# controlled frames until it receives WINDOW_UPDATE frames that cause
+    //# the flow-control window to become positive.
     conn.send_data(sid, Bytes::from_static(b"blocked"), true);
     assert!(conn.outgoing_bytes().is_empty());
 
@@ -739,6 +750,9 @@ fn protocol_violations_enforce_rfc9113_rules() {
     )));
 
     // 5. MAX_CONCURRENT_STREAMS respected.
+    //= references/rfc/rfc9113.txt#section-5.1.2
+    //= type=test
+    //# Endpoints MUST NOT exceed the limit set by their peer.
     let mut conn = ClientConnection::new(LocalSettings::default(), t0);
     conn.feed_bytes(
         &server_settings_frame(&[(SETTINGS_MAX_CONCURRENT_STREAMS, 1)]),
@@ -1969,6 +1983,15 @@ fn headers_encode_decode_validation_and_hpack_rejection_mapping() {
     ));
 
     // 2. Unexpected pseudo-header `:method`.
+    //= references/rfc/rfc9113.txt#section-8.3
+    //= type=test
+    //# Pseudo-header fields are only valid in the context in which they are
+    //# defined.  Pseudo-header fields defined for requests MUST NOT appear
+    //# in responses; pseudo-header fields defined for responses MUST NOT
+    //# appear in requests.  Pseudo-header fields MUST NOT appear in a
+    //# trailer section.  Endpoints MUST treat a request or response that
+    //# contains undefined or invalid pseudo-header fields as malformed
+    //# (Section 8.1.1).
     let b = encode_raw(&[(b":method", b"GET", Indexing::Without)]);
     assert!(matches!(
         decode_response_headers(&mut Decoder::default(), &b, 16_384, false, false),
@@ -1976,6 +1999,12 @@ fn headers_encode_decode_validation_and_hpack_rejection_mapping() {
     ));
 
     // 3. Duplicate `:status`.
+    //= references/rfc/rfc9113.txt#section-8.3
+    //= type=test
+    //# The same pseudo-header field name MUST NOT appear more than once in a
+    //# field block.  A field block for an HTTP request or response that
+    //# contains a repeated pseudo-header field name MUST be treated as
+    //# malformed (Section 8.1.1).
     let b = encode_raw(&[
         (b":status", b"200", Indexing::Without),
         (b":status", b"200", Indexing::Without),
@@ -2195,6 +2224,10 @@ fn settings_initial_wire_and_peer_settings_edges() {
     assert_eq!(peer.max_concurrent_streams, 50);
     assert_eq!(peer.connect_protocol, PeerConnectProtocolState::Disabled);
 
+    //= references/rfc/rfc8441.txt#section-3
+    //= type=test
+    //# The new parameter name is SETTINGS_ENABLE_CONNECT_PROTOCOL.  The
+    //# value of the parameter MUST be 0 or 1.
     let err = peer
         .apply_remote_settings(&[(SETTINGS_ENABLE_CONNECT_PROTOCOL, 2)])
         .unwrap_err();
@@ -2496,6 +2529,13 @@ fn client_connection_protocol_violations_and_flow_control_paths() {
         } if *stream_id == s5
     )));
     // WINDOW_UPDATE on closed s5 is ignored.
+    //= references/rfc/rfc9113.txt#section-6.9
+    //= type=test
+    //# WINDOW_UPDATE can be sent by a peer that has sent a frame with the
+    //# END_STREAM flag set.  This means that a receiver could receive a
+    //# WINDOW_UPDATE frame on a stream in a "half-closed (remote)" or
+    //# "closed" state.  A receiver MUST NOT treat this as an error (see
+    //# Section 5.1).
     let mut wire = BytesMut::new();
     frame::encode_window_update(s5, 1024, &mut wire);
     conn.feed_bytes(&wire, t0);
@@ -2529,6 +2569,14 @@ fn client_connection_headers_trailers_continuation_and_flood_guards() {
     let h200 = encode_response_block(&[(b":status", b"200")]);
 
     // 1. HEADERS on idle stream -> ProtocolError.
+    //= references/rfc/rfc9113.txt#section-5.1
+    //= type=test
+    //# Receiving any frame other than HEADERS or PRIORITY on a stream in
+    //# this state MUST be treated as a connection error (Section 5.4.1)
+    //# of type PROTOCOL_ERROR.  If this stream is initiated by the
+    //# server, as described in Section 5.1.1, then receiving a HEADERS
+    //# frame MUST also be treated as a connection error (Section 5.4.1)
+    //# of type PROTOCOL_ERROR.
     let mut conn = ClientConnection::new(LocalSettings::default(), t0);
     conn.feed_bytes(&server_settings_frame(&[]), t0);
     let mut wire = BytesMut::new();
@@ -3663,11 +3711,22 @@ fn flood_guards_block_interleaved_bypasses_duplicate_goaway_and_reset_stream_hpa
     let _ = drain_events(&mut conn);
 
     // RST_STREAM on recently_reset evicts cleanly; DATA(END_STREAM=1) evicts cleanly.
+    //= references/rfc/rfc9113.txt#section-5.4.2
+    //= type=test
+    //# To avoid looping, an endpoint MUST NOT send a RST_STREAM in response
+    //# to a RST_STREAM frame.
+    let _ = take_outgoing(&mut conn);
     let mut evict_wire = BytesMut::new();
     frame::encode_rst_stream(s_rst, Reason::Cancel, &mut evict_wire);
     frame::encode_data(s_es, b"ok", true, &mut evict_wire);
     conn.feed_bytes(&evict_wire, t0);
     assert!(!conn.is_terminated());
+    assert!(
+        !parse_wire_frames(&take_outgoing(&mut conn))
+            .iter()
+            .any(|(hdr, _)| hdr.frame_type == frame::TYPE_RST_STREAM),
+        "must never emit RST_STREAM in response to peer RST_STREAM"
+    );
 
     // > 33 tiny 1-byte DATA frames on s_tiny trigger ENHANCE_YOUR_CALM via frame-count cap.
     let mut tiny_wire = BytesMut::new();

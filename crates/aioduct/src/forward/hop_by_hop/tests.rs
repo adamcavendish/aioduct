@@ -1,7 +1,9 @@
-use super::*;
-use http::header::TRAILER;
+use http::header::{COOKIE, TRAILER};
 
+use crate::forward::dispatch_plan::DeferredForwardFraming;
 use crate::h2_h3_field_policy::{FORBIDDEN_REQUEST_TRAILER_FIELDS, FORBIDDEN_TRAILER_FIELDS};
+
+use super::*;
 
 fn strip_hop_by_hop(headers: &mut HeaderMap) {
     let trailer_policy = TrailerPolicy::capture(headers);
@@ -1198,5 +1200,48 @@ fn bodyless_responses_strip_trailer_header_and_block_trailers_on_all_protocols()
                 );
             }
         }
+    }
+}
+
+#[test]
+fn http1_forward_concatenates_split_cookie_headers_while_h2_preserves_them() {
+    let mut h1_headers = HeaderMap::new();
+    h1_headers.append(COOKIE, HeaderValue::from_static("a=1"));
+    let mut sensitive = HeaderValue::from_static("sid=secret");
+    sensitive.set_sensitive(true);
+    h1_headers.append(COOKIE, sensitive);
+    h1_headers.append(COOKIE, HeaderValue::from_static("b=2"));
+
+    sanitize_request(&mut h1_headers, HeaderProtocol::Http11, false, false).unwrap();
+    assert_eq!(h1_headers.get_all(COOKIE).iter().count(), 1);
+    assert_eq!(h1_headers[COOKIE], "a=1; sid=secret; b=2");
+    assert!(h1_headers[COOKIE].is_sensitive());
+
+    let mut h2_headers = HeaderMap::new();
+    h2_headers.append(COOKIE, HeaderValue::from_static("a=1"));
+    h2_headers.append(COOKIE, HeaderValue::from_static("b=2"));
+    sanitize_request(&mut h2_headers, HeaderProtocol::Http2, false, false).unwrap();
+    assert_eq!(h2_headers.get_all(COOKIE).iter().count(), 2);
+
+    // Non-forwarded HTTP/1.x validation leaves direct caller Cookie headers
+    // untouched (e.g., to keep RFC 9421 direct-request signing intact);
+    // negotiated forwards concatenate split Cookie fields inside
+    // `DeferredForwardFraming::apply`.
+    let mut direct_h1 = h2_headers.clone();
+    validate_final_request_headers(http::Version::HTTP_11, &mut direct_h1).unwrap();
+    assert_eq!(direct_h1.get_all(COOKIE).iter().count(), 2);
+
+    let framing = DeferredForwardFraming::for_test_bodyless();
+    let mut negotiated_h2 = h2_headers.clone();
+    framing
+        .apply(&mut negotiated_h2, http::Version::HTTP_2)
+        .unwrap();
+    assert_eq!(negotiated_h2.get_all(COOKIE).iter().count(), 2);
+
+    for version in [http::Version::HTTP_11, http::Version::HTTP_10] {
+        let mut negotiated_h1 = h2_headers.clone();
+        framing.apply(&mut negotiated_h1, version).unwrap();
+        assert_eq!(negotiated_h1.get_all(COOKIE).iter().count(), 1);
+        assert_eq!(negotiated_h1[COOKIE], "a=1; b=2");
     }
 }

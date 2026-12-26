@@ -1152,6 +1152,9 @@ SPECIFICATION: references/rfc/rfc7541.txt
     TEXT[implementation,test]:    first-in, first-out order.  The first and newest entry in a dynamic
     TEXT[implementation,test]:    table is at the lowest index, and the oldest entry of a dynamic table
     TEXT[implementation,test]:    is at the highest index.
+    TEXT[!MUST,implementation,test]:    The dynamic table can contain duplicate entries (i.e., entries with
+    TEXT[!MUST,implementation,test]:    the same name and same value).  Therefore, duplicate entries MUST NOT
+    TEXT[!MUST,implementation,test]:    be treated as an error by a decoder.
 
   SECTION: [Index Address Space](#section-2.3.3)
     TEXT[!MUST,implementation,test]:    Indices strictly greater than the sum of the lengths of both tables
@@ -1192,6 +1195,8 @@ SPECIFICATION: references/rfc/rfc7541.txt
   SECTION: [Integer Representation](#section-5.1)
     TEXT[implementation,test]:    If the integer value is small enough, i.e., strictly less than 2^N-1,
     TEXT[implementation,test]:    it is encoded within the N-bit prefix.
+    TEXT[!MUST,implementation,test]: Integer encodings that exceed implementation limits -- in
+    TEXT[!MUST,implementation,test]:    value or octet length -- MUST be treated as decoding errors.
 
   SECTION: [String Literal Representation](#section-5.2)
     TEXT[implementation,test]:    As the Huffman-encoded data doesn't always end at an octet boundary,
@@ -1685,13 +1690,13 @@ SPECIFICATION: references/rfc/rfc8310.txt
 
 SPECIFICATION: references/rfc/rfc8441.txt
   SECTION: [The SETTINGS_ENABLE_CONNECT_PROTOCOL SETTINGS Parameter](#section-3)
-    TEXT[!MUST,implementation]:    The new parameter name is SETTINGS_ENABLE_CONNECT_PROTOCOL.  The
-    TEXT[!MUST,implementation]:    value of the parameter MUST be 0 or 1.
+    TEXT[!MUST,implementation,test]:    The new parameter name is SETTINGS_ENABLE_CONNECT_PROTOCOL.  The
+    TEXT[!MUST,implementation,test]:    value of the parameter MUST be 0 or 1.
     TEXT[!MAY,implementation,test]:    Upon receipt of SETTINGS_ENABLE_CONNECT_PROTOCOL with a value of 1, a
     TEXT[!MAY,implementation,test]:    client MAY use the Extended CONNECT as defined in this document when
     TEXT[!MAY,implementation,test]:    creating new streams.
-    TEXT[!MUST,implementation]:    A sender MUST NOT send a SETTINGS_ENABLE_CONNECT_PROTOCOL parameter
-    TEXT[!MUST,implementation]:    with the value of 0 after previously sending a value of 1.
+    TEXT[!MUST,implementation,test]:    A sender MUST NOT send a SETTINGS_ENABLE_CONNECT_PROTOCOL parameter
+    TEXT[!MUST,implementation,test]:    with the value of 0 after previously sending a value of 1.
 
   SECTION: [The Extended CONNECT Method](#section-4)
     TEXT[!MAY,implementation,test]:    o  A new pseudo-header field :protocol MAY be included on request
@@ -2034,8 +2039,8 @@ SPECIFICATION: references/rfc/rfc9110.txt
     TEXT[!SHOULD,implementation,test]:    equivalent to "gzip".
 
   SECTION: [Content-Length](#section-8.6)
-    TEXT[implementation,test]:    A server MUST NOT send a Content-Length header field in any response
-    TEXT[implementation,test]:    with a status code of 1xx (Informational) or 204 (No Content).
+    TEXT[!MUST,implementation,test]:    A server MUST NOT send a Content-Length header field in any response
+    TEXT[!MUST,implementation,test]:    with a status code of 1xx (Informational) or 204 (No Content).
 
   SECTION: [Weak versus Strong](#section-8.8.1)
     TEXT[implementation,test]:    strong validator is unique across all versions of all representations
@@ -2241,8 +2246,8 @@ SPECIFICATION: references/rfc/rfc9110.txt
     TEXT[implementation,test]:    cannot contain content or trailers.
 
   SECTION: [205 Reset Content](#section-15.3.6)
-    TEXT[implementation,test]:    Since the 205 status code implies that no additional content will be
-    TEXT[implementation,test]:    provided, a server MUST NOT generate content in a 205 response.
+    TEXT[!MUST,implementation,test]:    Since the 205 status code implies that no additional content will be
+    TEXT[!MUST,implementation,test]:    provided, a server MUST NOT generate content in a 205 response.
 
   SECTION: [206 Partial Content](#section-15.3.7)
     TEXT[!MUST,implementation,test]:    A client MUST inspect a 206 response's Content-Type and Content-Range
@@ -2718,6 +2723,12 @@ SPECIFICATION: references/rfc/rfc9113.txt
     TEXT[!MUST,implementation,test]:    error (Section 5.4.1) of type COMPRESSION_ERROR.
 
   SECTION: [Stream States](#section-5.1)
+    TEXT[!MUST,implementation,test]:       Receiving any frame other than HEADERS or PRIORITY on a stream in
+    TEXT[!MUST,implementation,test]:       this state MUST be treated as a connection error (Section 5.4.1)
+    TEXT[!MUST,implementation,test]:       of type PROTOCOL_ERROR.  If this stream is initiated by the
+    TEXT[!MUST,implementation,test]:       server, as described in Section 5.1.1, then receiving a HEADERS
+    TEXT[!MUST,implementation,test]:       frame MUST also be treated as a connection error (Section 5.4.1)
+    TEXT[!MUST,implementation,test]:       of type PROTOCOL_ERROR.
     TEXT[implementation,test]: In this
     TEXT[implementation,test]:       state, a receiver can ignore WINDOW_UPDATE frames, which might
     TEXT[implementation,test]:       arrive for a short period after a frame with the END_STREAM flag
@@ -2739,6 +2750,9 @@ SPECIFICATION: references/rfc/rfc9113.txt
     TEXT[!MUST,implementation,test]:    messages; the stream identifier of zero cannot be used to establish a
     TEXT[!MUST,implementation,test]:    new stream.
 
+  SECTION: [Stream Concurrency](#section-5.1.2)
+    TEXT[!MUST,implementation,test]:    Endpoints MUST NOT exceed the limit set by their peer.
+
   SECTION: [Connection Error Handling](#section-5.4.1)
     TEXT[!MUST,implementation,test]:    An endpoint that encounters a connection error SHOULD first send a
     TEXT[!MUST,implementation,test]:    GOAWAY frame (Section 6.8) with the stream identifier of the last
@@ -2746,6 +2760,10 @@ SPECIFICATION: references/rfc/rfc9113.txt
     TEXT[!MUST,implementation,test]:    includes an error code (Section 7) that indicates why the connection
     TEXT[!MUST,implementation,test]:    is terminating.  After sending the GOAWAY frame for an error
     TEXT[!MUST,implementation,test]:    condition, the endpoint MUST close the TCP connection.
+
+  SECTION: [Stream Error Handling](#section-5.4.2)
+    TEXT[!MUST,implementation,test]:    To avoid looping, an endpoint MUST NOT send a RST_STREAM in response
+    TEXT[!MUST,implementation,test]:    to a RST_STREAM frame.
 
   SECTION: [DATA](#section-6.1)
     TEXT[!MUST,implementation,test]: If a DATA frame is
@@ -2847,10 +2865,10 @@ SPECIFICATION: references/rfc/rfc9113.txt
     TEXT[!MUST,implementation,test]:    frame can treat the streams as though they had never been created at
     TEXT[!MUST,implementation,test]:    all, thereby allowing those streams to be retried later on a new
     TEXT[!MUST,implementation,test]:    connection.
-    TEXT[implementation,test]:    A GOAWAY frame might not immediately precede closing of the
-    TEXT[implementation,test]:    connection; a receiver of a GOAWAY that has no more use for the
-    TEXT[implementation,test]:    connection SHOULD still send a GOAWAY frame before terminating the
-    TEXT[implementation,test]:    connection.
+    TEXT[!SHOULD,implementation,test]:    A GOAWAY frame might not immediately precede closing of the
+    TEXT[!SHOULD,implementation,test]:    connection; a receiver of a GOAWAY that has no more use for the
+    TEXT[!SHOULD,implementation,test]:    connection SHOULD still send a GOAWAY frame before terminating the
+    TEXT[!SHOULD,implementation,test]:    connection.
     TEXT[!MUST,implementation,test]:    An endpoint MUST treat a GOAWAY frame with a stream identifier other
     TEXT[!MUST,implementation,test]:    than 0x00 as a connection error (Section 5.4.1) of type
     TEXT[!MUST,implementation,test]:    PROTOCOL_ERROR.
@@ -2863,6 +2881,11 @@ SPECIFICATION: references/rfc/rfc9113.txt
     TEXT[!MUST,implementation,test]:    flow-control window increment of 0 as a stream error (Section 5.4.2)
     TEXT[!MUST,implementation,test]:    of type PROTOCOL_ERROR; errors on the connection flow-control window
     TEXT[!MUST,implementation,test]:    MUST be treated as a connection error (Section 5.4.1).
+    TEXT[!MUST,implementation,test]:    WINDOW_UPDATE can be sent by a peer that has sent a frame with the
+    TEXT[!MUST,implementation,test]:    END_STREAM flag set.  This means that a receiver could receive a
+    TEXT[!MUST,implementation,test]:    WINDOW_UPDATE frame on a stream in a "half-closed (remote)" or
+    TEXT[!MUST,implementation,test]:    "closed" state.  A receiver MUST NOT treat this as an error (see
+    TEXT[!MUST,implementation,test]:    Section 5.1).
     TEXT[!MUST,implementation,test]:    A receiver that receives a flow-controlled frame MUST always account
     TEXT[!MUST,implementation,test]:    for its contribution against the connection flow-control window,
     TEXT[!MUST,implementation,test]:    unless the receiver treats this as a connection error
@@ -2889,6 +2912,11 @@ SPECIFICATION: references/rfc/rfc9113.txt
     TEXT[!MUST,implementation,test]:    value of SETTINGS_INITIAL_WINDOW_SIZE changes, a receiver MUST adjust
     TEXT[!MUST,implementation,test]:    the size of all stream flow-control windows that it maintains by the
     TEXT[!MUST,implementation,test]:    difference between the new value and the old value.
+    TEXT[!MUST,implementation,test]:    A change to SETTINGS_INITIAL_WINDOW_SIZE can cause the available
+    TEXT[!MUST,implementation,test]:    space in a flow-control window to become negative.  A sender MUST
+    TEXT[!MUST,implementation,test]:    track the negative flow-control window and MUST NOT send new flow-
+    TEXT[!MUST,implementation,test]:    controlled frames until it receives WINDOW_UPDATE frames that cause
+    TEXT[!MUST,implementation,test]:    the flow-control window to become positive.
     TEXT[!MUST,implementation,test]:    An endpoint MUST treat a change to SETTINGS_INITIAL_WINDOW_SIZE that
     TEXT[!MUST,implementation,test]:    causes any flow-control window to exceed the maximum size as a
     TEXT[!MUST,implementation,test]:    connection error (Section 5.4.1) of type FLOW_CONTROL_ERROR.
@@ -2965,17 +2993,28 @@ SPECIFICATION: references/rfc/rfc9113.txt
     TEXT[!MUST,implementation,test]:    HTTP/2 endpoints as malformed (Section 8.1.1).
 
   SECTION: [Compressing the Cookie Header Field](#section-8.2.3)
-    TEXT[implementation,test]: If there are multiple Cookie header fields after
-    TEXT[implementation,test]:    decompression, these MUST be concatenated into a single octet string
-    TEXT[implementation,test]:    using the two-octet delimiter of 0x3b, 0x20 (the ASCII string "; ")
-    TEXT[implementation,test]:    before being passed into a non-HTTP/2 context, such as an HTTP/1.1
-    TEXT[implementation,test]:    connection, or a generic HTTP server application.
+    TEXT[!MUST,implementation,test]: If there are multiple Cookie header fields after
+    TEXT[!MUST,implementation,test]:    decompression, these MUST be concatenated into a single octet string
+    TEXT[!MUST,implementation,test]:    using the two-octet delimiter of 0x3b, 0x20 (the ASCII string "; ")
+    TEXT[!MUST,implementation,test]:    before being passed into a non-HTTP/2 context, such as an HTTP/1.1
+    TEXT[!MUST,implementation,test]:    connection, or a generic HTTP server application.
 
   SECTION: [HTTP Control Data](#section-8.3)
+    TEXT[!MUST,implementation,test]:    Pseudo-header fields are only valid in the context in which they are
+    TEXT[!MUST,implementation,test]:    defined.  Pseudo-header fields defined for requests MUST NOT appear
+    TEXT[!MUST,implementation,test]:    in responses; pseudo-header fields defined for responses MUST NOT
+    TEXT[!MUST,implementation,test]:    appear in requests.  Pseudo-header fields MUST NOT appear in a
+    TEXT[!MUST,implementation,test]:    trailer section.  Endpoints MUST treat a request or response that
+    TEXT[!MUST,implementation,test]:    contains undefined or invalid pseudo-header fields as malformed
+    TEXT[!MUST,implementation,test]:    (Section 8.1.1).
     TEXT[!MUST,implementation,test]:    All pseudo-header fields MUST appear in a field block before all
     TEXT[!MUST,implementation,test]:    regular field lines.  Any request or response that contains a pseudo-
     TEXT[!MUST,implementation,test]:    header field that appears in a field block after a regular field line
     TEXT[!MUST,implementation,test]:    MUST be treated as malformed (Section 8.1.1).
+    TEXT[!MUST,implementation,test]:    The same pseudo-header field name MUST NOT appear more than once in a
+    TEXT[!MUST,implementation,test]:    field block.  A field block for an HTTP request or response that
+    TEXT[!MUST,implementation,test]:    contains a repeated pseudo-header field name MUST be treated as
+    TEXT[!MUST,implementation,test]:    malformed (Section 8.1.1).
 
   SECTION: [Request Pseudo-Header Fields](#section-8.3.1)
     TEXT[!MUST,implementation,test]:       Clients MUST NOT generate a request with a Host header field that
