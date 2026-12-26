@@ -39,10 +39,13 @@ use crate::runtime::fake::{FakeLocalRuntime, FakeRuntime};
 use crate::runtime::time::SleepUntil;
 use crate::runtime::{RuntimeCompletion, RuntimeLocal, RuntimePoll};
 
-use super::driver::{FixedH2Clock, FnNowH2Clock, H2Clock};
+use super::driver::{FixedH2Clock, FnNowH2Clock, H2Clock, H2Driver, RuntimeH2Clock};
+use super::error::connection_closed_error;
 use super::state::{
-    AdmissionPhase, ControlCommand, DriverExit, H2Control, MetricsAttachOutcome, RecvReleaseSource,
-    RemoteGoAwayInfo, StreamChannel, TerminalErrorUpdate, TunnelFlushState,
+    AdmissionPhase, ControlCommand, DriverExit, H2Control, H2SubmitQueue, MetricsAttachOutcome,
+    RecvReleaseSource, RemoteGoAwayInfo, ResponseCancelOutcome, StreamChannel, StreamSubmitFailure,
+    SubmittedRequest, TerminalErrorUpdate, TunnelFlushState, recv_release_batch_for_windows,
+    response_channel,
 };
 use super::upgrade::H2UpgradeIo;
 use super::{H2SendOutcome, handshake, handshake_with_clock_instance};
@@ -3557,12 +3560,11 @@ fn recv_capacity_releases_batch_and_flush_on_pending_eof_low_window_and_drop() {
             Poll::Ready(Ok(o)) => o,
             other => panic!("expected BDP response, got {other:?}"),
         };
-        for _ in 0..2 {
-            assert!(matches!(
-                Pin::new(&mut bo.body).poll_frame(&mut cx),
-                Poll::Ready(Some(Ok(_)))
-            ));
+        let mut got_initial = 0usize;
+        while let Poll::Ready(Some(Ok(frame))) = Pin::new(&mut bo.body).poll_frame(&mut cx) {
+            got_initial += frame.data_ref().map_or(0, Bytes::len);
         }
+        assert_eq!(got_initial, 32_768);
         rt.run_until_stalled();
         let out_bdp = parse_client_frames(&peer3.take_client_bytes());
         let ping_payload = out_bdp
@@ -3580,12 +3582,11 @@ fn recv_capacity_releases_batch_and_flush_on_pending_eof_low_window_and_drop() {
         }
         peer3.push_bytes(&burst);
         rt.run_until_stalled();
-        for _ in 0..3 {
-            assert!(matches!(
-                Pin::new(&mut bo.body).poll_frame(&mut cx),
-                Poll::Ready(Some(Ok(_)))
-            ));
+        let mut got_burst = 0usize;
+        while let Poll::Ready(Some(Ok(frame))) = Pin::new(&mut bo.body).poll_frame(&mut cx) {
+            got_burst += frame.data_ref().map_or(0, Bytes::len);
         }
+        assert_eq!(got_burst, 3 * 16_384);
         rt.run_until_stalled();
         let _ = peer3.take_client_bytes();
 
@@ -4551,18 +4552,20 @@ fn retire_stream_samples_fresh_clock_for_bdp_probe_rtt() {
         let mut fut = pin!(conn.send_request(req));
         assert!(rt.poll_until_stalled(fut.as_mut()).is_pending());
 
-        // Consume 16 KiB immediately (above `recv_release_batch = 16_383`,
-        // bringing `bytes_since_ping` to 16_384 < 21_845) and leave 8 KiB
-        // buffered in `pending_release` so `retire_stream` crosses the probe
-        // threshold once the upload finishes.
+        // Consume 16 KiB in the first read (above `recv_release_batch = 16_383`,
+        // bringing `bytes_since_ping` to 16_384 < 21_845), then consume a
+        // separate 8 KiB read buffered in `pending_release` so `retire_stream`
+        // crosses the probe threshold once the upload finishes.
         peer.push_bytes(&response_headers_wire(1, StatusCode::OK, &[], false));
         peer.push_bytes(&data_wire(1, &vec![b'a'; 16 * 1024], false));
-        peer.push_bytes(&data_wire(1, &vec![b'b'; 8 * 1024], false));
         let Poll::Ready(Ok(mut opened)) = rt.poll_until_stalled(fut.as_mut()) else {
             panic!("expected early 200 response");
         };
         let mut cx = Context::from_waker(Waker::noop());
         assert!(Pin::new(&mut opened.body).poll_frame(&mut cx).is_ready()); // 16 KiB flushed
+        rt.run_until_stalled();
+        peer.push_bytes(&data_wire(1, &vec![b'b'; 8 * 1024], false));
+        rt.run_until_stalled();
         assert!(Pin::new(&mut opened.body).poll_frame(&mut cx).is_ready()); // 8 KiB buffered in pending_release
         // Close remote side without consuming further data so `channel.is_remote_closed()`
         // is true while 8 KiB remains buffered in `pending_release` (not yet polled to None).
@@ -4644,6 +4647,679 @@ fn retire_stream_samples_fresh_clock_for_bdp_probe_rtt() {
         drop(opened);
         drop(opened2);
         drop(conn);
+        rt.run_until_stalled();
+    });
+}
+
+#[test]
+fn complete_body_fast_path_reaps_deferred_consumed_handles_drop_and_canceled_responder() {
+    FakeRuntime::enter(|rt| {
+        let (io, peer) = mock_duplex();
+        let cfg = Http2Config::default()
+            .initial_stream_window_size(65_535)
+            .initial_connection_window_size(65_535)
+            .adaptive_window(false);
+        let (conn, driver) = handshake::<FakeRuntime, _, Empty<Bytes>>(io, Some(&cfg));
+        FakeRuntime::spawn_send(driver);
+
+        peer.push_bytes(&settings_wire(&[]));
+        rt.run_until_stalled();
+        let _ = peer.take_client_bytes();
+
+        let take_conn_wus = |peer: &MockPeer| -> Vec<u32> {
+            parse_client_frames(&peer.take_client_bytes())
+                .into_iter()
+                .filter_map(|(hdr, payload)| {
+                    (hdr.frame_type == 0x08 && hdr.stream_id == 0 && payload.len() == 4).then(
+                        || u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]),
+                    )
+                })
+                .collect()
+        };
+
+        // 1. Complete single-read response (`HEADERS` + `DATA(END_STREAM)` in one
+        //    push) takes the inline `Complete` path, yields full payload on first
+        //    poll, and accumulates consumed credit in `deferred_conn_consumed`.
+        //    Use 12 KiB (< `recv_release_batch = 16_383`) so it stays deferred
+        //    until reaped on the next driver pass.
+        let req1 = Request::builder()
+            .method(Method::GET)
+            .uri("https://complete-fast.example/1")
+            .version(Version::HTTP_2)
+            .body(Empty::new())
+            .unwrap();
+        let mut fut1 = pin!(conn.send_request(req1));
+        assert!(rt.poll_until_stalled(fut1.as_mut()).is_pending());
+
+        let mut resp1 = response_headers_wire(1, StatusCode::OK, &[], false);
+        resp1.extend_from_slice(&data_wire(1, &vec![b'a'; 12 * 1024], true));
+        peer.push_bytes(&resp1);
+        let Poll::Ready(Ok(mut opened1)) = rt.poll_until_stalled(fut1.as_mut()) else {
+            panic!("expected 200 response for stream 1");
+        };
+        let mut cx = Context::from_waker(Waker::noop());
+        let Poll::Ready(Some(Ok(frame))) = Pin::new(&mut opened1.body).poll_frame(&mut cx) else {
+            panic!("expected inline data frame");
+        };
+        assert_eq!(frame.into_data().unwrap().len(), 12 * 1024);
+        assert!(matches!(
+            Pin::new(&mut opened1.body).poll_frame(&mut cx),
+            Poll::Ready(None)
+        ));
+        assert!(opened1.body.is_end_stream());
+        drop(opened1);
+        assert!(take_conn_wus(&peer).is_empty());
+
+        // 2. Second complete response (12 KiB) is dropped UNREAD -> releases
+        //    `Discarded` connection credit and wakes the driver, which also
+        //    reaps stream 1's deferred 12 KiB (total 24 KiB < 32 KiB threshold).
+        let req2 = Request::builder()
+            .method(Method::GET)
+            .uri("https://complete-fast.example/2")
+            .version(Version::HTTP_2)
+            .body(Empty::new())
+            .unwrap();
+        let mut fut2 = pin!(conn.send_request(req2));
+        assert!(rt.poll_until_stalled(fut2.as_mut()).is_pending());
+        let mut resp2 = response_headers_wire(3, StatusCode::OK, &[], false);
+        resp2.extend_from_slice(&data_wire(3, &vec![b'b'; 12 * 1024], true));
+        peer.push_bytes(&resp2);
+        let Poll::Ready(Ok(opened2)) = rt.poll_until_stalled(fut2.as_mut()) else {
+            panic!("expected 200 response for stream 3");
+        };
+        drop(opened2); // dropped unread!
+        rt.run_until_stalled();
+        assert!(take_conn_wus(&peer).is_empty());
+
+        // 3. Third complete response (16 KiB) drives `remaining` to 24,575
+        //    (`<= unreleased = 24,576`), flushing `WINDOW_UPDATE(0, 24 KiB)`.
+        //    Dropping `PendingH2Response` before polling then drops the late
+        //    unread `H2RecvBody::Complete` inside `ResponseSlot`, releasing
+        //    its 16 KiB as `Discarded` into `unreleased`.
+        let req3 = Request::builder()
+            .method(Method::GET)
+            .uri("https://complete-fast.example/3")
+            .version(Version::HTTP_2)
+            .body(Empty::new())
+            .unwrap();
+        let mut fut3 = Box::pin(conn.send_request(req3));
+        assert!(rt.poll_until_stalled(fut3.as_mut()).is_pending());
+        let mut resp3 = response_headers_wire(5, StatusCode::OK, &[], false);
+        resp3.extend_from_slice(&data_wire(5, &vec![b'c'; 16 * 1024], true));
+        peer.push_bytes(&resp3);
+        rt.run_until_stalled();
+        drop(fut3); // drops late unread H2RecvBody::Complete inside ResponseSlot
+        rt.run_until_stalled();
+        assert_eq!(take_conn_wus(&peer), vec![24 * 1024]);
+
+        // 4. Fourth request is canceled BEFORE the peer's response arrives:
+        //    `RST_STREAM(7, Cancel)` is sent and `recently_reset` reclaims the
+        //    in-flight 16 KiB payload directly into the connection window,
+        //    combining with step 3's 16 KiB to emit `WINDOW_UPDATE(0, 32 KiB)`.
+        let req4 = Request::builder()
+            .method(Method::GET)
+            .uri("https://complete-fast.example/4")
+            .version(Version::HTTP_2)
+            .body(Empty::new())
+            .unwrap();
+        let mut fut4 = Box::pin(conn.send_request(req4));
+        assert!(rt.poll_until_stalled(fut4.as_mut()).is_pending());
+        drop(fut4);
+        let mut resp4 = response_headers_wire(7, StatusCode::OK, &[], false);
+        resp4.extend_from_slice(&data_wire(7, &vec![b'd'; 16 * 1024], true));
+        peer.push_bytes(&resp4);
+        rt.run_until_stalled();
+        assert_eq!(take_conn_wus(&peer), vec![32 * 1024]);
+
+        // 5. Fifth complete response (16 KiB + 16 KiB = 32 KiB coalesced into
+        //    one `Complete` body) consumes the payload and crosses the 50%
+        //    threshold (32,768 >= 32,767), emitting `WINDOW_UPDATE(0, 32 KiB)`
+        //    so 100% of all 88 KiB across all 5 streams is reclaimed.
+        let req5 = Request::builder()
+            .method(Method::GET)
+            .uri("https://complete-fast.example/5")
+            .version(Version::HTTP_2)
+            .body(Empty::new())
+            .unwrap();
+        let mut fut5 = pin!(conn.send_request(req5));
+        assert!(rt.poll_until_stalled(fut5.as_mut()).is_pending());
+        let mut resp5 = response_headers_wire(9, StatusCode::OK, &[], false);
+        resp5.extend_from_slice(&data_wire(9, &vec![b'e'; 16 * 1024], false));
+        resp5.extend_from_slice(&data_wire(9, &vec![b'f'; 16 * 1024], true));
+        peer.push_bytes(&resp5);
+        let Poll::Ready(Ok(mut opened5)) = rt.poll_until_stalled(fut5.as_mut()) else {
+            panic!("expected 200 response for stream 9");
+        };
+        let Poll::Ready(Some(Ok(frame5))) = Pin::new(&mut opened5.body).poll_frame(&mut cx) else {
+            panic!("expected coalesced 32 KiB inline data frame");
+        };
+        assert_eq!(frame5.into_data().unwrap().len(), 32 * 1024);
+        drop(opened5);
+        rt.run_until_stalled();
+        assert_eq!(take_conn_wus(&peer), vec![32 * 1024]);
+
+        drop(conn);
+        rt.run_until_stalled();
+    });
+}
+
+#[test]
+fn response_slot_cancellation_delivery_and_dropped_sender_races() {
+    // 1. Cancel before publish_stream_id or send -> NotOpened, sender sees canceled.
+    let (tx, rx) = response_channel::<Empty<Bytes>>();
+    assert!(!tx.is_canceled());
+    assert_eq!(rx.cancel(), ResponseCancelOutcome::NotOpened);
+    assert!(tx.is_canceled());
+    assert!(
+        tx.send(Err(StreamSubmitFailure::Failed(connection_closed_error())))
+            .is_err()
+    );
+
+    // 2. publish_stream_id then cancel -> CancelStream(stream_id).
+    let (tx, rx) = response_channel::<Empty<Bytes>>();
+    tx.publish_stream_id(7);
+    assert_eq!(rx.cancel(), ResponseCancelOutcome::CancelStream(7));
+    assert!(tx.is_canceled());
+
+    // 3. Delivery error succeeds before cancel -> LateErrorDropped (no redundant reset).
+    let (tx, rx) = response_channel::<Empty<Bytes>>();
+    tx.publish_stream_id(9);
+    assert!(
+        tx.send(Err(StreamSubmitFailure::Failed(connection_closed_error())))
+            .is_ok()
+    );
+    assert_eq!(rx.cancel(), ResponseCancelOutcome::LateErrorDropped);
+
+    // 4. Dropping sender without sending wakes receiver with `Poll::Ready(None)`.
+    let (tx, rx) = response_channel::<Empty<Bytes>>();
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(rx.poll_response(&mut cx).is_pending());
+    drop(tx);
+    assert!(matches!(rx.poll_response(&mut cx), Poll::Ready(None)));
+}
+
+#[test]
+fn canceled_pending_response_resets_active_full_duplex_upload_after_late_complete_response() {
+    struct PendingUploadBody {
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl Drop for PendingUploadBody {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::Release);
+        }
+    }
+
+    impl Body for PendingUploadBody {
+        type Data = Bytes;
+        type Error = Infallible;
+
+        fn poll_frame(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+            Poll::Pending
+        }
+    }
+
+    FakeRuntime::enter(|rt| {
+        let (io, peer) = mock_duplex();
+        let (conn, driver) = handshake::<FakeRuntime, _, PendingUploadBody>(io, None);
+        FakeRuntime::spawn_send(driver);
+
+        peer.push_bytes(&settings_wire(&[]));
+        rt.run_until_stalled();
+        let _ = peer.take_client_bytes();
+
+        // Case 1: Early complete `HEADERS(END_STREAM)` races into `ResponseSlot`
+        // BEFORE `PendingH2Response` is dropped while upload body is still open.
+        let upload1_dropped = Arc::new(AtomicBool::new(false));
+        let req1 = Request::builder()
+            .method(Method::POST)
+            .uri("https://upload-cancel.example/headers-end")
+            .version(Version::HTTP_2)
+            .body(PendingUploadBody {
+                dropped: Arc::clone(&upload1_dropped),
+            })
+            .unwrap();
+        let mut fut1 = Box::pin(conn.send_request(req1));
+        assert!(rt.poll_until_stalled(fut1.as_mut()).is_pending());
+        peer.push_bytes(&response_headers_wire(1, StatusCode::CREATED, &[], true));
+        rt.run_until_stalled(); // response is now sitting inside `ResponseSlot`!
+        drop(fut1); // caller cancels before polling the ready response
+        rt.run_until_stalled();
+
+        assert!(
+            upload1_dropped.load(Ordering::Acquire),
+            "late HEADERS(END_STREAM) cancellation must drop active full-duplex upload body"
+        );
+        let frames1 = parse_client_frames(&peer.take_client_bytes());
+        assert!(
+            frames1.iter().any(|(hdr, payload)| hdr.frame_type == 0x03
+                && hdr.stream_id == 1
+                && payload == &Reason::Cancel.code().to_be_bytes()),
+            "late HEADERS(END_STREAM) cancellation must send RST_STREAM(CANCEL) for open upload (got {frames1:?})"
+        );
+
+        // Case 2: Early `HEADERS + DATA(END_STREAM)` (inline `Complete` body)
+        // races into `ResponseSlot` BEFORE `PendingH2Response` is dropped while
+        // upload body is still open.
+        let upload2_dropped = Arc::new(AtomicBool::new(false));
+        let req2 = Request::builder()
+            .method(Method::POST)
+            .uri("https://upload-cancel.example/complete-end")
+            .version(Version::HTTP_2)
+            .body(PendingUploadBody {
+                dropped: Arc::clone(&upload2_dropped),
+            })
+            .unwrap();
+        let mut fut2 = Box::pin(conn.send_request(req2));
+        assert!(rt.poll_until_stalled(fut2.as_mut()).is_pending());
+        let mut resp2 = response_headers_wire(3, StatusCode::OK, &[], false);
+        resp2.extend_from_slice(&data_wire(3, b"early-complete-body", true));
+        peer.push_bytes(&resp2);
+        rt.run_until_stalled(); // `Complete` body now sitting inside `ResponseSlot`!
+        drop(fut2);
+        rt.run_until_stalled();
+
+        assert!(
+            upload2_dropped.load(Ordering::Acquire),
+            "late Complete-body cancellation must drop active full-duplex upload body"
+        );
+        let frames2 = parse_client_frames(&peer.take_client_bytes());
+        assert!(
+            frames2.iter().any(|(hdr, payload)| hdr.frame_type == 0x03
+                && hdr.stream_id == 3
+                && payload == &Reason::Cancel.code().to_be_bytes()),
+            "late Complete-body cancellation must send RST_STREAM(CANCEL) for open upload (got {frames2:?})"
+        );
+
+        drop(conn);
+        rt.run_until_stalled();
+    });
+}
+
+#[test]
+fn rejected_prepopulated_streaming_and_tunnel_delivery_resets_before_conn_window_reclaim() {
+    FakeRuntime::enter(|rt| {
+        let (io, peer) = mock_duplex();
+        let cfg = Http2Config::default()
+            .initial_stream_window_size(65_535)
+            .initial_connection_window_size(65_535)
+            .adaptive_window(false);
+        let local = LocalSettings::from_config(Some(&cfg));
+        let control = Arc::new(H2Control::new(
+            local.max_send_buf_size,
+            recv_release_batch_for_windows(
+                local.initial_stream_window_size,
+                local.initial_connection_window_size,
+            ),
+        ));
+        let submit_queue = Arc::new(H2SubmitQueue::<Empty<Bytes>>::new());
+        let driver = H2Driver::new_with_clock(
+            RuntimeH2Clock::<FakeRuntime>::default(),
+            local,
+            io,
+            Arc::clone(&control),
+            Arc::clone(&submit_queue),
+        );
+        FakeRuntime::spawn_send(driver);
+
+        peer.push_bytes(&settings_wire(&[]));
+        rt.run_until_stalled();
+        let _ = peer.take_client_bytes();
+
+        // 1. Pre-populated non-END_STREAM `Streaming` response (36 KiB DATA
+        //    arriving alongside `HEADERS` in one read) racing against a
+        //    canceled `ResponseSlot` BEFORE `ResetStream` reaches the driver:
+        //    must emit `RST_STREAM(1, CANCEL)` with ZERO spurious stream
+        //    `WINDOW_UPDATE(1)`, and synchronously reclaim 36 KiB into
+        //    connection `WINDOW_UPDATE(0)`.
+        let (tx1, rx1) = response_channel();
+        let req1 = Request::builder()
+            .method(Method::GET)
+            .uri("https://reclaim.example/stream")
+            .version(Version::HTTP_2)
+            .body(Empty::new())
+            .unwrap();
+        assert!(
+            submit_queue
+                .try_submit(
+                    SubmittedRequest {
+                        request: req1,
+                        responder: tx1,
+                        recover_on_pre_submit: false,
+                    },
+                    &control,
+                )
+                .is_ok()
+        );
+        rt.run_until_stalled();
+        let _ = peer.take_client_bytes();
+
+        // Cancel the ResponseSlot directly without enqueueing `ResetStream` to
+        // reproduce the cross-thread interleaving where `tx.send(Ok(opened))`
+        // fails inside `H2Driver::drain_proto_events` while stream 1 is still
+        // open in `proto.streams`.
+        assert_eq!(rx1.cancel(), ResponseCancelOutcome::CancelStream(1));
+
+        let mut stream_wire = response_headers_wire(1, StatusCode::OK, &[], false);
+        stream_wire.extend_from_slice(&data_wire(1, &vec![b'a'; 16 * 1024], false));
+        stream_wire.extend_from_slice(&data_wire(1, &vec![b'b'; 16 * 1024], false));
+        stream_wire.extend_from_slice(&data_wire(1, &vec![b'c'; 4 * 1024], false));
+        peer.push_bytes(&stream_wire);
+        rt.run_until_stalled();
+
+        let frames1 = parse_client_frames(&peer.take_client_bytes());
+        assert!(
+            frames1.iter().any(|(hdr, payload)| hdr.frame_type == 0x03
+                && hdr.stream_id == 1
+                && payload == &Reason::Cancel.code().to_be_bytes()),
+            "rejected pre-populated streaming delivery must emit RST_STREAM(1, CANCEL) (got {frames1:?})"
+        );
+        assert!(
+            !frames1
+                .iter()
+                .any(|(hdr, _)| hdr.frame_type == 0x08 && hdr.stream_id == 1),
+            "rejected pre-populated streaming delivery must never emit a spurious stream WINDOW_UPDATE(1) (got {frames1:?})"
+        );
+        let conn_wu1: u32 = frames1
+            .iter()
+            .filter(|(hdr, payload)| {
+                hdr.frame_type == 0x08 && hdr.stream_id == 0 && payload.len() == 4
+            })
+            .map(|(_, payload)| {
+                u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]])
+            })
+            .sum();
+        assert_eq!(conn_wu1, 36 * 1024);
+
+        // 2. Pre-populated `2xx CONNECT` tunnel response (36 KiB tunnel DATA
+        //    arriving alongside `200 OK` in one read) racing against a
+        //    canceled `ResponseSlot`: must synchronously reclaim all 36 KiB
+        //    from `H2UpgradeIo` into `WINDOW_UPDATE(0)` after `RST_STREAM(3, CANCEL)`,
+        //    emit zero stream `WINDOW_UPDATE(3)`, and enqueue zero follow-up commands.
+        let (tx2, rx2) = response_channel();
+        let req2 = Request::builder()
+            .method(Method::CONNECT)
+            .uri("tunnel.example:443")
+            .version(Version::HTTP_2)
+            .body(Empty::new())
+            .unwrap();
+        assert!(
+            submit_queue
+                .try_submit(
+                    SubmittedRequest {
+                        request: req2,
+                        responder: tx2,
+                        recover_on_pre_submit: false,
+                    },
+                    &control,
+                )
+                .is_ok()
+        );
+        rt.run_until_stalled();
+        let _ = peer.take_client_bytes();
+
+        assert_eq!(rx2.cancel(), ResponseCancelOutcome::CancelStream(3));
+
+        let mut tunnel_wire = response_headers_wire(3, StatusCode::OK, &[], false);
+        tunnel_wire.extend_from_slice(&data_wire(3, &vec![b'x'; 16 * 1024], false));
+        tunnel_wire.extend_from_slice(&data_wire(3, &vec![b'y'; 16 * 1024], false));
+        tunnel_wire.extend_from_slice(&data_wire(3, &vec![b'z'; 4 * 1024], false));
+        peer.push_bytes(&tunnel_wire);
+        rt.run_until_stalled();
+
+        let frames2 = parse_client_frames(&peer.take_client_bytes());
+        assert!(
+            frames2.iter().any(|(hdr, payload)| hdr.frame_type == 0x03
+                && hdr.stream_id == 3
+                && payload == &Reason::Cancel.code().to_be_bytes()),
+            "rejected pre-populated CONNECT tunnel delivery must emit RST_STREAM(3, CANCEL) (got {frames2:?})"
+        );
+        assert!(
+            !frames2
+                .iter()
+                .any(|(hdr, _)| hdr.frame_type == 0x08 && hdr.stream_id == 3),
+            "rejected pre-populated CONNECT tunnel delivery must never emit a spurious stream WINDOW_UPDATE(3) (got {frames2:?})"
+        );
+        let conn_wu2: u32 = frames2
+            .iter()
+            .filter(|(hdr, payload)| {
+                hdr.frame_type == 0x08 && hdr.stream_id == 0 && payload.len() == 4
+            })
+            .map(|(_, payload)| {
+                u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]])
+            })
+            .sum();
+        assert_eq!(conn_wu2, 36 * 1024);
+
+        // Exercise `FxStreamBuildHasher` byte-slice hashing directly.
+        {
+            use std::hash::{BuildHasher, Hasher};
+            let bh = super::driver::FxStreamBuildHasher::new();
+            let mut h1 = bh.build_hasher();
+            h1.write(b"stream-key");
+            let mut h2 = bh.build_hasher();
+            h2.write(b"stream-key");
+            assert_eq!(h1.finish(), h2.finish());
+        }
+
+        control.request_graceful_shutdown();
+        rt.run_until_stalled();
+    });
+
+    // Separate driver using `PendingBody` (`Body<Data = Bytes>` that stays open
+    // locally) so rejected `HEADERS(END_STREAM)` and rejected `Complete`
+    // (`HEADERS + DATA(END_STREAM)`) deliveries both exercise `!is_local_closed`
+    // reset + `Complete::reclaim_undelivered_bytes`, plus pre-populated
+    // `HEADERS + DATA + TRAILERS` and post-EOF `Streaming::size_hint()`.
+    struct HoldOpenUpload;
+    impl Body for HoldOpenUpload {
+        type Data = Bytes;
+        type Error = std::convert::Infallible;
+        fn poll_frame(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+            Poll::Pending
+        }
+        fn is_end_stream(&self) -> bool {
+            false
+        }
+    }
+
+    FakeRuntime::enter(|rt| {
+        let (io, peer) = mock_duplex();
+        let cfg = Http2Config::default()
+            .initial_stream_window_size(65_535)
+            .initial_connection_window_size(65_535)
+            .adaptive_window(false);
+        let local = LocalSettings::from_config(Some(&cfg));
+        let control = Arc::new(H2Control::new(
+            local.max_send_buf_size,
+            recv_release_batch_for_windows(
+                local.initial_stream_window_size,
+                local.initial_connection_window_size,
+            ),
+        ));
+        let submit_queue: Arc<H2SubmitQueue<HoldOpenUpload>> = Arc::new(H2SubmitQueue::new());
+        let driver = H2Driver::new_with_clock(
+            RuntimeH2Clock::<FakeRuntime>::default(),
+            local,
+            io,
+            Arc::clone(&control),
+            Arc::clone(&submit_queue),
+        );
+        FakeRuntime::spawn_send(driver);
+
+        peer.push_bytes(&settings_wire(&[]));
+        rt.run_until_stalled();
+        let _ = peer.take_client_bytes();
+
+        // 3a. Rejected `HEADERS(END_STREAM)` with open upload -> RST_STREAM(1, CANCEL).
+        let (tx_empty, rx_empty) = response_channel();
+        assert!(
+            submit_queue
+                .try_submit(
+                    SubmittedRequest {
+                        request: Request::builder()
+                            .method(Method::POST)
+                            .uri("https://reclaim.example/empty-end")
+                            .version(Version::HTTP_2)
+                            .body(HoldOpenUpload)
+                            .unwrap(),
+                        responder: tx_empty,
+                        recover_on_pre_submit: false,
+                    },
+                    &control,
+                )
+                .is_ok()
+        );
+        rt.run_until_stalled();
+        let _ = peer.take_client_bytes();
+        assert_eq!(rx_empty.cancel(), ResponseCancelOutcome::CancelStream(1));
+        peer.push_bytes(&response_headers_wire(1, StatusCode::NO_CONTENT, &[], true));
+        rt.run_until_stalled();
+        let frames_empty = parse_client_frames(&peer.take_client_bytes());
+        assert!(
+            frames_empty
+                .iter()
+                .any(|(hdr, payload)| hdr.frame_type == 0x03
+                    && hdr.stream_id == 1
+                    && payload == &Reason::Cancel.code().to_be_bytes())
+        );
+
+        // 3b. Rejected `Complete` (`HEADERS + DATA(END_STREAM)` in one read) with
+        //     open upload -> RST_STREAM(3, CANCEL) + 36 KiB `WINDOW_UPDATE(0)`.
+        let (tx_complete, rx_complete) = response_channel();
+        assert!(
+            submit_queue
+                .try_submit(
+                    SubmittedRequest {
+                        request: Request::builder()
+                            .method(Method::POST)
+                            .uri("https://reclaim.example/complete-end")
+                            .version(Version::HTTP_2)
+                            .body(HoldOpenUpload)
+                            .unwrap(),
+                        responder: tx_complete,
+                        recover_on_pre_submit: false,
+                    },
+                    &control,
+                )
+                .is_ok()
+        );
+        rt.run_until_stalled();
+        let _ = peer.take_client_bytes();
+        assert_eq!(rx_complete.cancel(), ResponseCancelOutcome::CancelStream(3));
+        let mut complete_wire = response_headers_wire(3, StatusCode::OK, &[], false);
+        complete_wire.extend_from_slice(&data_wire(3, &vec![b'q'; 16 * 1024], false));
+        complete_wire.extend_from_slice(&data_wire(3, &vec![b'r'; 16 * 1024], false));
+        complete_wire.extend_from_slice(&data_wire(3, &vec![b's'; 4 * 1024], true));
+        peer.push_bytes(&complete_wire);
+        rt.run_until_stalled();
+        let frames_complete = parse_client_frames(&peer.take_client_bytes());
+        assert!(
+            frames_complete
+                .iter()
+                .any(|(hdr, payload)| hdr.frame_type == 0x03
+                    && hdr.stream_id == 3
+                    && payload == &Reason::Cancel.code().to_be_bytes())
+        );
+        let conn_wu_complete: u32 = frames_complete
+            .iter()
+            .filter(|(hdr, payload)| {
+                hdr.frame_type == 0x08 && hdr.stream_id == 0 && payload.len() == 4
+            })
+            .map(|(_, payload)| {
+                u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]])
+            })
+            .sum();
+        assert_eq!(conn_wu_complete, 36 * 1024);
+
+        // 3c. Pre-populated `HEADERS + DATA + TRAILERS` in one read and
+        //     `Streaming::size_hint()` returning `exact(0)` once ended.
+        let (tx_tr, rx_tr) = response_channel();
+        assert!(
+            submit_queue
+                .try_submit(
+                    SubmittedRequest {
+                        request: Request::builder()
+                            .method(Method::POST)
+                            .uri("https://reclaim.example/prepop-trailers")
+                            .version(Version::HTTP_2)
+                            .body(HoldOpenUpload)
+                            .unwrap(),
+                        responder: tx_tr,
+                        recover_on_pre_submit: false,
+                    },
+                    &control,
+                )
+                .is_ok()
+        );
+        rt.run_until_stalled();
+        let mut tr_wire = response_headers_wire(5, StatusCode::OK, &[], false);
+        tr_wire.extend_from_slice(&data_wire(5, b"prepop", false));
+        {
+            let mut enc = Encoder::default();
+            let mut block = Vec::new();
+            enc.begin_block(&mut block);
+            enc.encode_field(b"x-end", b"1", Indexing::Without, &mut block);
+            let mut out = BytesMut::new();
+            frame::encode_headers_block(5, &block, true, 16_384, &mut out);
+            tr_wire.extend_from_slice(&out);
+        }
+        peer.push_bytes(&tr_wire);
+        rt.run_until_stalled();
+        let mut cx = Context::from_waker(Waker::noop());
+        let Poll::Ready(Some(Ok(mut opened))) = rx_tr.poll_response(&mut cx) else {
+            unreachable!("expected pre-populated streaming response with trailers");
+        };
+        let Poll::Ready(Some(Ok(d))) = Pin::new(&mut opened.body).poll_frame(&mut cx) else {
+            unreachable!("expected pre-populated data frame");
+        };
+        assert_eq!(d.into_data().unwrap().as_ref(), b"prepop");
+        let Poll::Ready(Some(Ok(t))) = Pin::new(&mut opened.body).poll_frame(&mut cx) else {
+            unreachable!("expected pre-populated trailers frame");
+        };
+        assert_eq!(t.into_trailers().unwrap()["x-end"], "1");
+        assert!(opened.body.is_end_stream());
+        assert_eq!(opened.body.size_hint().exact(), Some(0));
+
+        // 3d. Pre-populated `2xx CONNECT` with `DATA(END_STREAM)` in same read
+        //     sets `remote_closed = true` during pre-population.
+        let (tx_ct, rx_ct) = response_channel();
+        assert!(
+            submit_queue
+                .try_submit(
+                    SubmittedRequest {
+                        request: Request::builder()
+                            .method(Method::CONNECT)
+                            .uri("tunnel2.example:443")
+                            .version(Version::HTTP_2)
+                            .body(HoldOpenUpload)
+                            .unwrap(),
+                        responder: tx_ct,
+                        recover_on_pre_submit: false,
+                    },
+                    &control,
+                )
+                .is_ok()
+        );
+        rt.run_until_stalled();
+        let mut ct_wire = response_headers_wire(7, StatusCode::OK, &[], false);
+        ct_wire.extend_from_slice(&data_wire(7, b"fin", true));
+        peer.push_bytes(&ct_wire);
+        rt.run_until_stalled();
+        let Poll::Ready(Some(Ok(opened_ct))) = rx_ct.poll_response(&mut cx) else {
+            unreachable!("expected CONNECT response");
+        };
+        drop(opened_ct);
+
+        // Reset stream 5 (local upload still open) and close gracefully.
+        control.reset_stream(5, Reason::Cancel);
+        control.request_graceful_shutdown();
         rt.run_until_stalled();
     });
 }

@@ -2,7 +2,9 @@
 
 use std::ops::Range;
 
-use bytes::{BufMut, Bytes, BytesMut};
+#[cfg(any(test, feature = "__fuzz"))]
+use bytes::Bytes;
+use bytes::{BufMut, BytesMut};
 
 use crate::http2::Http2Config;
 
@@ -229,6 +231,7 @@ pub(crate) enum BorrowedFrame<'a> {
 }
 
 /// Decoded incoming `DATA` frame payload with owned zero-copy [`Bytes`].
+#[cfg(any(test, feature = "__fuzz"))]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct DecodedDataFrame {
     pub(crate) stream_id: u32,
@@ -311,43 +314,19 @@ fn extract_data_payload_range(
     Ok(0..payload.len())
 }
 
-/// Parse an empty (`header.length == 0`) `DATA` frame header without slicing `in_buf`.
-pub(crate) fn decode_empty_data_header(
-    header: FrameHeader,
-) -> Result<DecodedDataFrame, FrameRejection> {
-    debug_assert_eq!(header.frame_type, TYPE_DATA);
-    debug_assert_eq!(header.length, 0);
-    let _ = extract_data_payload_range(header, &[])?;
-    Ok(DecodedDataFrame {
-        stream_id: header.stream_id,
-        end_stream: (header.flags & FLAG_END_STREAM) != 0,
-        flow_controlled_len: 0,
-        data: Bytes::new(),
-    })
-}
-
-/// Parse a `DATA` frame directly from a borrowed slice, allocating an exact-sized
-/// [`Bytes`] copy of the unpadded payload without promoting an input `BytesMut`.
-pub(crate) fn decode_data_slice(
+/// Validate RFC 9113 §6.1 `DATA` framing/padding and return the unpadded
+/// payload subslice borrowed directly from `payload` without allocating.
+#[inline]
+pub(crate) fn decode_data_payload_slice(
     header: FrameHeader,
     payload: &[u8],
-) -> Result<DecodedDataFrame, FrameRejection> {
+) -> Result<&[u8], FrameRejection> {
     let range = extract_data_payload_range(header, payload)?;
-    let data_slice = &payload[range];
-    let data = if data_slice.is_empty() {
-        Bytes::new()
-    } else {
-        Bytes::copy_from_slice(data_slice)
-    };
-    Ok(DecodedDataFrame {
-        stream_id: header.stream_id,
-        end_stream: (header.flags & FLAG_END_STREAM) != 0,
-        flow_controlled_len: header.length,
-        data,
-    })
+    Ok(&payload[range])
 }
 
 /// Parse a `DATA` frame with an owned payload [`Bytes`] slice.
+#[cfg(any(test, feature = "__fuzz"))]
 pub(crate) fn decode_data_frame(
     header: FrameHeader,
     payload: Bytes,

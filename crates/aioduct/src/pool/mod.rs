@@ -8,12 +8,12 @@ pub(crate) use coalescing::fuzz_harness as coalescing_fuzz_harness;
 pub(crate) use coalescing::{AliasAdmission, AliasResolution, AliasRoute};
 mod h2_exchange;
 mod tcp_wait;
-use h2_exchange::ExchangeBudget;
 #[cfg(any(all(feature = "http3", feature = "rustls"), feature = "__fuzz"))]
 pub(crate) use h2_exchange::H3Lease;
 #[cfg(feature = "__fuzz")]
 pub(crate) use h2_exchange::fuzz_harness as h2_exchange_fuzz_harness;
-pub(crate) use h2_exchange::{H2Body, H2Response};
+use h2_exchange::{ExchangeBudget, H2BudgetHandle};
+pub(crate) use h2_exchange::{H2Body, H2Lease, H2Response, H2TrackedBody};
 pub(crate) use tcp_wait::{TcpAdmission, TcpFailover, TcpReuse};
 
 // TCP dispatch and exclusive H1 handoff share the same physical records.
@@ -1446,15 +1446,18 @@ impl<B: 'static> ConnectionPool<B> {
             .unwrap_or_else(|| unreachable!("registered multiplexed driver"))
             .clone();
         let id = base.physical_id;
-        let h2_control = match &base.conn {
-            HttpConnection::H2(h2) => Some(Arc::clone(h2.control())),
+        let h2_transport = match &base.conn {
+            HttpConnection::H2(h2) => Some(H2BudgetHandle {
+                control: Arc::clone(h2.control()),
+                keep_alive: Some(h2.keep_alive()),
+            }),
             _ => None,
         };
         let (budget, first) = ExchangeBudget::new(
             version,
             inner.now,
             group.clone(),
-            h2_control,
+            h2_transport,
             self.exchange_limit(version),
             base.lifetime_deadline(inner.max_lifetime),
             inner.idle_timeout,

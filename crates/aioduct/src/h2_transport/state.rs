@@ -13,14 +13,14 @@ use std::collections::VecDeque;
 use std::future::{Future, poll_fn};
 use std::pin::pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use event_listener::Event;
-use futures_channel::oneshot;
 use http::HeaderMap;
+use http_body::Frame;
 use parking_lot::Mutex;
 
 use crate::error::AioductError;
@@ -119,8 +119,19 @@ pub(crate) enum RecvReleaseFlush {
     /// Batch in `StreamChannel::pending_release` until `recv_release_batch`,
     /// low connection window, or driver stream retirement triggers a flush.
     Deferred,
-    /// Flush immediately (stream reached EOF, trailers, or error).
+    /// Stream has completely drained (`END_STREAM` with zero remaining buffered
+    /// chunks or trailers); accumulate into lock-free
+    /// `H2Control::deferred_conn_consumed` and wake `H2Driver` only when the
+    /// batch threshold or `conn_window_low` is reached.
+    EndedStream,
+    /// Flush immediately via a `ControlCommand` (e.g. tunnel EOF/error).
     Immediate,
+}
+
+/// Single-lock poll result returned by [`StreamChannel::poll_next_frame_with_eof`].
+pub(crate) struct PolledBodyFrame {
+    pub(crate) poll: Poll<Option<Result<Frame<Bytes>, AioductError>>>,
+    pub(crate) end_stream: bool,
 }
 
 /// One incoming chunk popped from a `CONNECT` tunnel's [`StreamChannel`].
@@ -258,6 +269,11 @@ pub(crate) struct H2Control {
     max_send_buf_size: usize,
     recv_release_batch: AtomicU32,
     conn_window_low: AtomicBool,
+    /// Connection-level consumed receive bytes released by already-ended
+    /// streams that have not yet crossed `recv_release_batch`. Reaped
+    /// lock-free by `H2Driver` on its next poll or low-window Dekker check,
+    /// avoiding per-response mutex locks and spurious driver wakeups.
+    deferred_conn_consumed: AtomicU64,
     state: Mutex<ControlState>,
     admission_changed: Event,
     preface_changed: Event,
@@ -271,6 +287,7 @@ impl H2Control {
             max_send_buf_size: max_send_buf_size.max(1),
             recv_release_batch: AtomicU32::new(recv_release_batch.max(1)),
             conn_window_low: AtomicBool::new(false),
+            deferred_conn_consumed: AtomicU64::new(0),
             state: Mutex::new(ControlState {
                 admission: AdmissionPhase::Open,
                 preface: PrefaceState::Pending,
@@ -289,6 +306,34 @@ impl H2Control {
             connect_protocol_changed: Event::new(),
             driver_finished: Event::new(),
         }
+    }
+
+    /// Record application-consumed bytes from a stream whose remote side has
+    /// already ended (`END_STREAM` drained). Only wakes `H2Driver` once the
+    /// accumulated total reaches `recv_release_batch` or `conn_window_low` is
+    /// set (Dekker-paired with `H2Driver`'s `set_conn_window_low(true)` +
+    /// `take_deferred_conn_consumed`).
+    #[inline]
+    pub(crate) fn record_ended_stream_consumed(&self, bytes: u32) {
+        if bytes == 0 {
+            return;
+        }
+        let total = self
+            .deferred_conn_consumed
+            .fetch_add(u64::from(bytes), Ordering::SeqCst)
+            .saturating_add(u64::from(bytes));
+        if total >= u64::from(self.recv_release_batch()) || self.is_conn_window_low() {
+            self.wake_driver();
+        }
+    }
+
+    /// Driver-side lock-free reap of ended-stream consumed receive credits.
+    #[inline]
+    pub(crate) fn take_deferred_conn_consumed(&self) -> u64 {
+        if self.deferred_conn_consumed.load(Ordering::SeqCst) == 0 {
+            return 0;
+        }
+        self.deferred_conn_consumed.swap(0, Ordering::SeqCst)
     }
 
     #[inline]
@@ -815,6 +860,19 @@ pub(crate) struct H2OpenedResponse {
     pub(crate) upgrade: Option<H2UpgradeIo>,
 }
 
+impl H2OpenedResponse {
+    /// Reclaim unread bytes synchronously from both response body and tunnel
+    /// handle when `H2Driver` fails to deliver this response to a canceled
+    /// caller, preventing `Drop` from pushing redundant control commands.
+    pub(super) fn reclaim_undelivered_bytes(&mut self) -> u32 {
+        let mut unread = self.body.reclaim_undelivered_bytes();
+        if let Some(upgrade) = self.upgrade.as_mut() {
+            unread = unread.saturating_add(upgrade.reclaim_undelivered_bytes());
+        }
+        unread
+    }
+}
+
 impl std::fmt::Debug for H2OpenedResponse {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("H2OpenedResponse")
@@ -844,10 +902,165 @@ pub(crate) enum StreamSubmitFailure<B> {
     Failed(AioductError),
 }
 
+struct ResponseSlotState<B> {
+    result: Option<Result<H2OpenedResponse, StreamSubmitFailure<B>>>,
+    waker: Option<Waker>,
+    disconnected: bool,
+}
+
+/// Outcome returned by [`ResponseReceiver::cancel`] when a waiting caller drops
+/// its pending response future.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ResponseCancelOutcome {
+    /// No wire stream was allocated before cancellation; wake the driver to
+    /// prune any queued submission.
+    NotOpened,
+    /// Wire stream `stream_id` was allocated and may still be active (either no
+    /// response raced in, or a late `Ok(opened)` raced in and was dropped, so
+    /// an active full-duplex upload still requires `RST_STREAM(CANCEL)`).
+    CancelStream(u32),
+    /// A delivery error had already arrived and been dropped, meaning the
+    /// driver already retired or rejected the stream.
+    LateErrorDropped,
+}
+
+/// Unified single-allocation response delivery and cancellation slot pairing
+/// the allocated HTTP/2 `stream_id` with the oneshot response channel while
+/// upholding the `SeqCst` Dekker cancellation barrier between
+/// `PendingH2Response::drop` and `H2Driver::open_submitted_requests`.
+struct ResponseSlot<B> {
+    stream_id: AtomicU32,
+    canceled: AtomicBool,
+    state: Mutex<ResponseSlotState<B>>,
+}
+
+pub(crate) struct ResponseSender<B> {
+    slot: Option<Arc<ResponseSlot<B>>>,
+}
+
+pub(crate) struct ResponseReceiver<B> {
+    slot: Arc<ResponseSlot<B>>,
+}
+
+pub(crate) fn response_channel<B>() -> (ResponseSender<B>, ResponseReceiver<B>) {
+    let slot = Arc::new(ResponseSlot {
+        stream_id: AtomicU32::new(0),
+        canceled: AtomicBool::new(false),
+        state: Mutex::new(ResponseSlotState {
+            result: None,
+            waker: None,
+            disconnected: false,
+        }),
+    });
+    (
+        ResponseSender {
+            slot: Some(Arc::clone(&slot)),
+        },
+        ResponseReceiver { slot },
+    )
+}
+
+impl<B> ResponseSender<B> {
+    #[inline]
+    pub(crate) fn is_canceled(&self) -> bool {
+        self.slot
+            .as_ref()
+            .is_none_or(|slot| slot.canceled.load(Ordering::SeqCst))
+    }
+
+    #[inline]
+    pub(crate) fn publish_stream_id(&self, stream_id: u32) {
+        if let Some(slot) = &self.slot {
+            slot.stream_id.store(stream_id, Ordering::SeqCst);
+        }
+    }
+
+    pub(crate) fn send(
+        mut self,
+        value: Result<H2OpenedResponse, StreamSubmitFailure<B>>,
+    ) -> Result<(), Box<Result<H2OpenedResponse, StreamSubmitFailure<B>>>> {
+        let Some(slot) = self.slot.take() else {
+            return Err(Box::new(value));
+        };
+        let waker = {
+            let mut guard = slot.state.lock();
+            if slot.canceled.load(Ordering::Acquire) {
+                return Err(Box::new(value));
+            }
+            guard.result = Some(value);
+            guard.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+        Ok(())
+    }
+}
+
+impl<B> Drop for ResponseSender<B> {
+    fn drop(&mut self) {
+        if let Some(slot) = self.slot.take() {
+            let waker = {
+                let mut guard = slot.state.lock();
+                guard.disconnected = true;
+                guard.waker.take()
+            };
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        }
+    }
+}
+
+impl<B> ResponseReceiver<B> {
+    pub(crate) fn poll_response(
+        &self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<H2OpenedResponse, StreamSubmitFailure<B>>>> {
+        let mut guard = self.slot.state.lock();
+        if let Some(result) = guard.result.take() {
+            return Poll::Ready(Some(result));
+        }
+        if guard.disconnected {
+            return Poll::Ready(None);
+        }
+        if guard
+            .waker
+            .as_ref()
+            .is_none_or(|existing| !existing.will_wake(cx.waker()))
+        {
+            guard.waker = Some(cx.waker().clone());
+        }
+        Poll::Pending
+    }
+
+    /// Cancel the awaiting caller, drop any response that raced in, and return
+    /// a [`ResponseCancelOutcome`] under the `SeqCst` Dekker barrier paired
+    /// with [`ResponseSender::publish_stream_id`].
+    pub(crate) fn cancel(&self) -> ResponseCancelOutcome {
+        self.slot.canceled.store(true, Ordering::SeqCst);
+        let late_result = {
+            let mut guard = self.slot.state.lock();
+            guard.waker = None;
+            guard.result.take()
+        };
+        let late_was_err = matches!(late_result, Some(Err(_)));
+        drop(late_result);
+        if late_was_err {
+            return ResponseCancelOutcome::LateErrorDropped;
+        }
+        let stream_id = self.slot.stream_id.load(Ordering::SeqCst);
+        if stream_id != 0 {
+            ResponseCancelOutcome::CancelStream(stream_id)
+        } else {
+            ResponseCancelOutcome::NotOpened
+        }
+    }
+}
+
 pub(crate) struct SubmittedRequest<B> {
     pub(crate) request: http::Request<B>,
-    pub(crate) responder: oneshot::Sender<Result<H2OpenedResponse, StreamSubmitFailure<B>>>,
-    pub(crate) stream_id_slot: Arc<AtomicU32>,
+    pub(crate) responder: ResponseSender<B>,
     pub(crate) recover_on_pre_submit: bool,
 }
 
@@ -861,12 +1074,14 @@ struct SubmitQueueInner<B> {
 /// Automatically `Send + Sync` when `B: Send` (`SendMode`) and `!Send` when
 /// `B` is local (`LocalMode`).
 pub(crate) struct H2SubmitQueue<B> {
+    has_pending: AtomicBool,
     inner: Mutex<SubmitQueueInner<B>>,
 }
 
 impl<B> H2SubmitQueue<B> {
     pub(crate) fn new() -> Self {
         Self {
+            has_pending: AtomicBool::new(false),
             inner: Mutex::new(SubmitQueueInner {
                 closed: false,
                 queue: VecDeque::new(),
@@ -892,19 +1107,25 @@ impl<B> H2SubmitQueue<B> {
                 return Err(Box::new((req, control.rejection_error())));
             }
             guard.queue.push_back(req);
+            self.has_pending.store(true, Ordering::Release);
         }
         control.wake_driver();
         Ok(())
     }
 
     pub(crate) fn drain_into(&self, out: &mut VecDeque<SubmittedRequest<B>>) {
+        if !self.has_pending.load(Ordering::Acquire) {
+            return;
+        }
         let mut guard = self.inner.lock();
         out.append(&mut guard.queue);
+        self.has_pending.store(false, Ordering::Relaxed);
     }
 
     pub(crate) fn close_and_drain(&self) -> Vec<SubmittedRequest<B>> {
         let mut guard = self.inner.lock();
         guard.closed = true;
+        self.has_pending.store(false, Ordering::Relaxed);
         guard.queue.drain(..).collect()
     }
 
@@ -925,6 +1146,40 @@ pub(crate) struct StreamChannel {
     state: Mutex<StreamChannelState>,
 }
 
+/// Tunnel write tracking boxed lazily on [`StreamChannelState`] so ordinary
+/// non-`CONNECT` HTTP/2 streams do not pay for 11 unused tunnel fields.
+struct TunnelChannelState {
+    write_seq: u64,
+    taken_seq: u64,
+    queued_bytes: usize,
+    driver_buffered: usize,
+    wire_flushed: bool,
+    write_shutdown: bool,
+    shutdown_flushed: bool,
+    stream_retired: bool,
+    write_error: Option<AioductError>,
+    write_waker: Option<Waker>,
+    flush_waker: Option<Waker>,
+}
+
+impl Default for TunnelChannelState {
+    fn default() -> Self {
+        Self {
+            write_seq: 0,
+            taken_seq: 0,
+            queued_bytes: 0,
+            driver_buffered: 0,
+            wire_flushed: true,
+            write_shutdown: false,
+            shutdown_flushed: false,
+            stream_retired: false,
+            write_error: None,
+            write_waker: None,
+            flush_waker: None,
+        }
+    }
+}
+
 struct StreamChannelState {
     recv_chunks: VecDeque<Bytes>,
     recv_trailers: Option<HeaderMap>,
@@ -932,19 +1187,14 @@ struct StreamChannelState {
     recv_error: Option<AioductError>,
     recv_waker: Option<Waker>,
     recv_open: bool,
+    tunnel: Option<Box<TunnelChannelState>>,
+}
 
-    // Tunnel write tracking (used exclusively by H2UpgradeIo).
-    tunnel_write_seq: u64,
-    tunnel_taken_seq: u64,
-    tunnel_queued_bytes: usize,
-    tunnel_driver_buffered: usize,
-    tunnel_wire_flushed: bool,
-    tunnel_write_shutdown: bool,
-    tunnel_shutdown_flushed: bool,
-    tunnel_stream_retired: bool,
-    tunnel_write_error: Option<AioductError>,
-    tunnel_write_waker: Option<Waker>,
-    tunnel_flush_waker: Option<Waker>,
+impl StreamChannelState {
+    fn tunnel_mut(&mut self) -> &mut TunnelChannelState {
+        self.tunnel
+            .get_or_insert_with(|| Box::new(TunnelChannelState::default()))
+    }
 }
 
 /// Write/flush progress for a `CONNECT` / extended `CONNECT` tunnel stream.
@@ -968,6 +1218,26 @@ impl StreamChannel {
         content_length: Option<u64>,
         end_stream: bool,
     ) -> Self {
+        Self::new_inner(stream_id, control, content_length, end_stream, None)
+    }
+
+    pub(crate) fn new_tunnel(stream_id: u32, control: Arc<H2Control>, end_stream: bool) -> Self {
+        Self::new_inner(
+            stream_id,
+            control,
+            None,
+            end_stream,
+            Some(Box::new(TunnelChannelState::default())),
+        )
+    }
+
+    fn new_inner(
+        stream_id: u32,
+        control: Arc<H2Control>,
+        content_length: Option<u64>,
+        end_stream: bool,
+        tunnel: Option<Box<TunnelChannelState>>,
+    ) -> Self {
         Self {
             stream_id,
             pending_release: AtomicU32::new(0),
@@ -981,19 +1251,31 @@ impl StreamChannel {
                 recv_error: None,
                 recv_waker: None,
                 recv_open: true,
-                tunnel_write_seq: 0,
-                tunnel_taken_seq: 0,
-                tunnel_queued_bytes: 0,
-                tunnel_driver_buffered: 0,
-                tunnel_wire_flushed: true,
-                tunnel_write_shutdown: false,
-                tunnel_shutdown_flushed: false,
-                tunnel_stream_retired: false,
-                tunnel_write_error: None,
-                tunnel_write_waker: None,
-                tunnel_flush_waker: None,
+                tunnel,
             }),
         }
+    }
+
+    /// Reclaim unread bytes pre-populated into a brand-new `StreamChannel`
+    /// whose `H2OpenedResponse` could not be delivered to a canceled caller,
+    /// marking `recv_open = false` so the driver can release receive capacity
+    /// synchronously without queuing a redundant `ControlCommand`.
+    pub(crate) fn reclaim_undelivered_unread_bytes(&self) -> u32 {
+        let mut guard = self.state.lock();
+        guard.recv_open = false;
+        guard.recv_waker = None;
+        guard.recv_trailers = None;
+        let mut unread = 0usize;
+        for chunk in guard.recv_chunks.drain(..) {
+            unread = unread.saturating_add(chunk.len());
+        }
+        u32::try_from(unread).unwrap_or(u32::MAX)
+    }
+
+    #[cfg(debug_assertions)]
+    #[inline]
+    pub(crate) fn pending_release_for_assert(&self) -> u32 {
+        self.pending_release.load(Ordering::SeqCst)
     }
 
     /// Driver-side Dekker reap of any un-flushed application-consumed receive
@@ -1056,16 +1338,24 @@ impl StreamChannel {
     /// `H2Driver`'s `SeqCst` store + `reap_pending_release`).
     #[inline]
     pub(crate) fn record_consumed(&self, bytes: u32, flush: RecvReleaseFlush) {
-        if flush == RecvReleaseFlush::Immediate {
-            let total = self.take_pending_release_local().saturating_add(bytes);
-            if total > 0 {
-                self.control.release_recv_capacity(
-                    self.stream_id,
-                    total,
-                    RecvReleaseSource::Consumed,
-                );
+        match flush {
+            RecvReleaseFlush::EndedStream => {
+                let total = self.take_pending_release_local().saturating_add(bytes);
+                self.control.record_ended_stream_consumed(total);
+                return;
             }
-            return;
+            RecvReleaseFlush::Immediate => {
+                let total = self.take_pending_release_local().saturating_add(bytes);
+                if total > 0 {
+                    self.control.release_recv_capacity(
+                        self.stream_id,
+                        total,
+                        RecvReleaseSource::Consumed,
+                    );
+                }
+                return;
+            }
+            RecvReleaseFlush::Deferred => {}
         }
         if bytes == 0 {
             self.flush_pending_release_if_needed();
@@ -1154,18 +1444,19 @@ impl StreamChannel {
     pub(crate) fn fail(&self, error: AioductError) {
         let (recv_waker, write_waker, flush_waker) = {
             let mut guard = self.state.lock();
-            guard.tunnel_stream_retired = true;
             if guard.recv_error.is_none() {
                 guard.recv_error = Some(error.clone());
             }
-            if guard.tunnel_write_error.is_none() {
-                guard.tunnel_write_error = Some(error);
-            }
-            (
-                guard.recv_waker.take(),
-                guard.tunnel_write_waker.take(),
-                guard.tunnel_flush_waker.take(),
-            )
+            let (write_waker, flush_waker) = if let Some(tunnel) = guard.tunnel.as_deref_mut() {
+                tunnel.stream_retired = true;
+                if tunnel.write_error.is_none() {
+                    tunnel.write_error = Some(error);
+                }
+                (tunnel.write_waker.take(), tunnel.flush_waker.take())
+            } else {
+                (None, None)
+            };
+            (guard.recv_waker.take(), write_waker, flush_waker)
         };
         if let Some(waker) = recv_waker {
             waker.wake();
@@ -1184,14 +1475,12 @@ impl StreamChannel {
     pub(crate) fn fail_tunnel_write(&self, error: AioductError) {
         let (write_waker, flush_waker) = {
             let mut guard = self.state.lock();
-            guard.tunnel_stream_retired = true;
-            if guard.tunnel_write_error.is_none() {
-                guard.tunnel_write_error = Some(error);
+            let tunnel = guard.tunnel_mut();
+            tunnel.stream_retired = true;
+            if tunnel.write_error.is_none() {
+                tunnel.write_error = Some(error);
             }
-            (
-                guard.tunnel_write_waker.take(),
-                guard.tunnel_flush_waker.take(),
-            )
+            (tunnel.write_waker.take(), tunnel.flush_waker.take())
         };
         if let Some(waker) = write_waker {
             waker.wake();
@@ -1201,46 +1490,67 @@ impl StreamChannel {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn poll_next_frame(
         &self,
         cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<http_body::Frame<Bytes>, AioductError>>> {
-        let (result, chunk_len, flush) = {
+    ) -> Poll<Option<Result<Frame<Bytes>, AioductError>>> {
+        self.poll_next_frame_with_eof(cx).poll
+    }
+
+    /// Poll the next body frame and report whether the stream is now completely
+    /// drained (`end_stream == true`) in a single mutex acquisition.
+    pub(crate) fn poll_next_frame_with_eof(&self, cx: &mut Context<'_>) -> PolledBodyFrame {
+        let (poll, chunk_len, flush, end_stream) = {
             let mut guard = self.state.lock();
             if let Some(chunk) = guard.recv_chunks.pop_front() {
                 let len = u32::try_from(chunk.len()).unwrap_or(u32::MAX);
-                let flush = if guard.recv_ended {
-                    RecvReleaseFlush::Immediate
+                let drained = guard.recv_ended
+                    && guard.recv_chunks.is_empty()
+                    && guard.recv_trailers.is_none()
+                    && guard.recv_error.is_none();
+                let flush = if drained {
+                    RecvReleaseFlush::EndedStream
                 } else {
                     RecvReleaseFlush::Deferred
                 };
                 (
-                    Poll::Ready(Some(Ok(http_body::Frame::data(chunk)))),
+                    Poll::Ready(Some(Ok(Frame::data(chunk)))),
                     len,
                     flush,
+                    drained,
                 )
             } else if let Some(trailers) = guard.recv_trailers.take() {
+                let drained = guard.recv_ended && guard.recv_error.is_none();
                 (
-                    Poll::Ready(Some(Ok(http_body::Frame::trailers(trailers)))),
+                    Poll::Ready(Some(Ok(Frame::trailers(trailers)))),
                     0,
-                    RecvReleaseFlush::Immediate,
+                    RecvReleaseFlush::EndedStream,
+                    drained,
                 )
             } else if let Some(error) = guard.recv_error.take() {
                 guard.recv_ended = true;
                 (
                     Poll::Ready(Some(Err(error))),
                     0,
-                    RecvReleaseFlush::Immediate,
+                    RecvReleaseFlush::EndedStream,
+                    true,
                 )
             } else if guard.recv_ended {
-                (Poll::Ready(None), 0, RecvReleaseFlush::Immediate)
+                (Poll::Ready(None), 0, RecvReleaseFlush::EndedStream, true)
             } else {
-                guard.recv_waker = Some(cx.waker().clone());
-                (Poll::Pending, 0, RecvReleaseFlush::Deferred)
+                if guard
+                    .recv_waker
+                    .as_ref()
+                    .is_none_or(|existing| !existing.will_wake(cx.waker()))
+                {
+                    guard.recv_waker = Some(cx.waker().clone());
+                }
+                (Poll::Pending, 0, RecvReleaseFlush::Deferred, false)
             }
         };
         self.record_consumed(chunk_len, flush);
-        result
+        PolledBodyFrame { poll, end_stream }
     }
 
     pub(crate) fn is_recv_end_stream(&self) -> bool {
@@ -1286,13 +1596,15 @@ impl StreamChannel {
         let max_buf = self.control.max_send_buf_size();
         let mut guard = self.state.lock();
         if let Some(error) = guard
-            .tunnel_write_error
-            .as_ref()
+            .tunnel
+            .as_deref()
+            .and_then(|tunnel| tunnel.write_error.as_ref())
             .or(guard.recv_error.as_ref())
         {
             return Poll::Ready(Err(error.clone()));
         }
-        if guard.tunnel_write_shutdown {
+        let tunnel = guard.tunnel_mut();
+        if tunnel.write_shutdown {
             return Poll::Ready(Err(AioductError::HttpProtocol(
                 crate::HttpProtocolError::Io {
                     kind: std::io::ErrorKind::BrokenPipe,
@@ -1301,38 +1613,38 @@ impl StreamChannel {
                 },
             )));
         }
-        let in_flight = guard
-            .tunnel_queued_bytes
-            .saturating_add(guard.tunnel_driver_buffered);
+        let in_flight = tunnel.queued_bytes.saturating_add(tunnel.driver_buffered);
         if in_flight >= max_buf {
-            guard.tunnel_write_waker = Some(cx.waker().clone());
+            tunnel.write_waker = Some(cx.waker().clone());
             return Poll::Pending;
         }
         let avail = (max_buf - in_flight).min(want).min(65_536);
-        guard.tunnel_queued_bytes = guard.tunnel_queued_bytes.saturating_add(avail);
-        guard.tunnel_write_seq = guard.tunnel_write_seq.saturating_add(1);
-        guard.tunnel_wire_flushed = false;
-        let seq = guard.tunnel_write_seq;
+        tunnel.queued_bytes = tunnel.queued_bytes.saturating_add(avail);
+        tunnel.write_seq = tunnel.write_seq.saturating_add(1);
+        tunnel.wire_flushed = false;
+        let seq = tunnel.write_seq;
         Poll::Ready(Ok((avail, seq)))
     }
 
     pub(crate) fn poll_tunnel_flush(&self, cx: &mut Context<'_>) -> Poll<Result<(), AioductError>> {
         let mut guard = self.state.lock();
         if let Some(error) = guard
-            .tunnel_write_error
-            .as_ref()
+            .tunnel
+            .as_deref()
+            .and_then(|tunnel| tunnel.write_error.as_ref())
             .or(guard.recv_error.as_ref())
         {
             return Poll::Ready(Err(error.clone()));
         }
-        if guard.tunnel_taken_seq == guard.tunnel_write_seq
-            && guard.tunnel_queued_bytes == 0
-            && guard.tunnel_driver_buffered == 0
-            && guard.tunnel_wire_flushed
+        let tunnel = guard.tunnel_mut();
+        if tunnel.taken_seq == tunnel.write_seq
+            && tunnel.queued_bytes == 0
+            && tunnel.driver_buffered == 0
+            && tunnel.wire_flushed
         {
             return Poll::Ready(Ok(()));
         }
-        guard.tunnel_flush_waker = Some(cx.waker().clone());
+        tunnel.flush_waker = Some(cx.waker().clone());
         drop(guard);
         self.control.wake_driver();
         Poll::Pending
@@ -1346,25 +1658,27 @@ impl StreamChannel {
         {
             let mut guard = self.state.lock();
             if let Some(error) = guard
-                .tunnel_write_error
-                .as_ref()
+                .tunnel
+                .as_deref()
+                .and_then(|tunnel| tunnel.write_error.as_ref())
                 .or(guard.recv_error.as_ref())
             {
                 return Poll::Ready(Err(error.clone()));
             }
-            if !guard.tunnel_write_shutdown {
-                guard.tunnel_write_shutdown = true;
-                guard.tunnel_write_seq = guard.tunnel_write_seq.saturating_add(1);
-                guard.tunnel_wire_flushed = false;
-                send_end_stream_seq = Some(guard.tunnel_write_seq);
-            } else if guard.tunnel_taken_seq == guard.tunnel_write_seq
-                && guard.tunnel_queued_bytes == 0
-                && guard.tunnel_driver_buffered == 0
-                && guard.tunnel_shutdown_flushed
+            let tunnel = guard.tunnel_mut();
+            if !tunnel.write_shutdown {
+                tunnel.write_shutdown = true;
+                tunnel.write_seq = tunnel.write_seq.saturating_add(1);
+                tunnel.wire_flushed = false;
+                send_end_stream_seq = Some(tunnel.write_seq);
+            } else if tunnel.taken_seq == tunnel.write_seq
+                && tunnel.queued_bytes == 0
+                && tunnel.driver_buffered == 0
+                && tunnel.shutdown_flushed
             {
                 return Poll::Ready(Ok(()));
             }
-            guard.tunnel_flush_waker = Some(cx.waker().clone());
+            tunnel.flush_waker = Some(cx.waker().clone());
         }
         if let Some(seq) = send_end_stream_seq {
             self.control.push_command(ControlCommand::TunnelWrite {
@@ -1388,37 +1702,36 @@ impl StreamChannel {
         let max_buf = self.control.max_send_buf_size();
         let (write_waker, flush_waker) = {
             let mut guard = self.state.lock();
+            let tunnel = guard.tunnel_mut();
             if let Some((seq, len)) = took {
-                if seq > guard.tunnel_taken_seq {
-                    guard.tunnel_taken_seq = seq;
+                if seq > tunnel.taken_seq {
+                    tunnel.taken_seq = seq;
                 }
-                guard.tunnel_queued_bytes = guard.tunnel_queued_bytes.saturating_sub(len);
+                tunnel.queued_bytes = tunnel.queued_bytes.saturating_sub(len);
             }
-            guard.tunnel_driver_buffered = driver_buffered;
-            let caught_up = guard.tunnel_taken_seq == guard.tunnel_write_seq;
+            tunnel.driver_buffered = driver_buffered;
+            let caught_up = tunnel.taken_seq == tunnel.write_seq;
             if caught_up && flush_state == TunnelFlushState::ShutdownFlushed {
-                guard.tunnel_shutdown_flushed = true;
+                tunnel.shutdown_flushed = true;
             }
-            guard.tunnel_wire_flushed = guard.tunnel_shutdown_flushed
+            tunnel.wire_flushed = tunnel.shutdown_flushed
                 || (caught_up && flush_state == TunnelFlushState::WireFlushed);
-            let in_flight = guard
-                .tunnel_queued_bytes
-                .saturating_add(guard.tunnel_driver_buffered);
+            let in_flight = tunnel.queued_bytes.saturating_add(tunnel.driver_buffered);
             let write_waker = if in_flight < max_buf {
-                guard.tunnel_write_waker.take()
+                tunnel.write_waker.take()
             } else {
                 None
             };
             let flush_ready = caught_up
-                && guard.tunnel_queued_bytes == 0
-                && guard.tunnel_driver_buffered == 0
-                && if guard.tunnel_write_shutdown {
-                    guard.tunnel_shutdown_flushed
+                && tunnel.queued_bytes == 0
+                && tunnel.driver_buffered == 0
+                && if tunnel.write_shutdown {
+                    tunnel.shutdown_flushed
                 } else {
-                    guard.tunnel_wire_flushed
+                    tunnel.wire_flushed
                 };
             let flush_waker = if flush_ready {
-                guard.tunnel_flush_waker.take()
+                tunnel.flush_waker.take()
             } else {
                 None
             };
@@ -1461,12 +1774,16 @@ impl StreamChannel {
             (discarded, needs_reset)
         };
         let consumed = self.take_pending_release_local();
-        self.control.close_stream_consumer(
-            self.stream_id,
-            needs_reset.then_some(Reason::Cancel),
-            consumed,
-            discarded,
-        );
+        if !needs_reset && discarded == 0 {
+            self.control.record_ended_stream_consumed(consumed);
+        } else {
+            self.control.close_stream_consumer(
+                self.stream_id,
+                needs_reset.then_some(Reason::Cancel),
+                consumed,
+                discarded,
+            );
+        }
     }
 
     /// Close a tunnel consumer (`H2UpgradeIo::drop`).
@@ -1482,27 +1799,34 @@ impl StreamChannel {
             let mut guard = self.state.lock();
             guard.recv_open = false;
             guard.recv_waker = None;
-            guard.tunnel_write_waker = None;
-            guard.tunnel_flush_waker = None;
             let had_unread_chunks = !guard.recv_chunks.is_empty();
             let mut unread = extra_unread_bytes;
             for chunk in guard.recv_chunks.drain(..) {
                 unread = unread.saturating_add(chunk.len());
             }
             guard.recv_trailers = None;
+            let (tunnel_clean, tunnel_retired, has_write_err) =
+                if let Some(tunnel) = guard.tunnel.as_deref_mut() {
+                    tunnel.write_waker = None;
+                    tunnel.flush_waker = None;
+                    let clean = tunnel.write_error.is_none()
+                        && tunnel.shutdown_flushed
+                        && tunnel.taken_seq == tunnel.write_seq
+                        && tunnel.queued_bytes == 0
+                        && tunnel.driver_buffered == 0;
+                    (clean, tunnel.stream_retired, tunnel.write_error.is_some())
+                } else {
+                    (false, false, false)
+                };
             let both_halves_clean = guard.recv_ended
                 && !had_unread_chunks
                 && extra_unread_bytes == 0
                 && guard.recv_error.is_none()
-                && guard.tunnel_write_error.is_none()
-                && guard.tunnel_shutdown_flushed
-                && guard.tunnel_taken_seq == guard.tunnel_write_seq
-                && guard.tunnel_queued_bytes == 0
-                && guard.tunnel_driver_buffered == 0;
+                && tunnel_clean;
             let needs_reset = !both_halves_clean
-                && !guard.tunnel_stream_retired
+                && !tunnel_retired
                 && guard.recv_error.is_none()
-                && guard.tunnel_write_error.is_none();
+                && !has_write_err;
             let discarded = u32::try_from(unread).unwrap_or(u32::MAX);
             (discarded, needs_reset, both_halves_clean)
         };

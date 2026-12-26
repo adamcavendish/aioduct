@@ -273,11 +273,25 @@ const ENCODE_TABLE: [(u32, u8); NUM_SYMBOLS] = [
     (0x3fffffff, 30),
 ];
 
+/// Compact 256-byte bit-length table derived from `ENCODE_TABLE` for fast
+/// L1-resident `encoded_len` scans.
+const ENCODE_BIT_LENS: [u8; 256] = {
+    let mut lens = [0u8; 256];
+    let mut i = 0;
+    while i < 256 {
+        lens[i] = ENCODE_TABLE[i].1;
+        i += 1;
+    }
+    lens
+};
+
 #[derive(Clone, Copy)]
+#[repr(C, align(4))]
 struct Transition {
     next: u8,
     sym: u8,
     flags: u8,
+    _pad: u8,
 }
 
 impl Transition {
@@ -285,6 +299,7 @@ impl Transition {
         next: 0,
         sym: 0,
         flags: 0,
+        _pad: 0,
     };
 }
 
@@ -387,6 +402,7 @@ const fn build_decode_table() -> [[Transition; 16]; NUM_DFA_STATES] {
                     next: 0,
                     sym: 0,
                     flags: FLAG_FAIL,
+                    _pad: 0,
                 }
             } else {
                 let mut flags = 0u8;
@@ -403,6 +419,7 @@ const fn build_decode_table() -> [[Transition; 16]; NUM_DFA_STATES] {
                     next: node_to_state[cur] as u8,
                     sym: sym_byte,
                     flags,
+                    _pad: 0,
                 }
             };
             nibble += 1;
@@ -428,10 +445,11 @@ pub(super) fn verify_runtime_table_matches_static() {
 }
 
 /// Return the exact Huffman-encoded byte length of `input`.
+#[inline]
 pub(super) fn encoded_len(input: &[u8]) -> usize {
     let mut bits: usize = 0;
     for &byte in input {
-        bits += usize::from(ENCODE_TABLE[usize::from(byte)].1);
+        bits += usize::from(ENCODE_BIT_LENS[usize::from(byte)]);
     }
     bits.div_ceil(8)
 }
@@ -450,12 +468,19 @@ pub(super) fn encode(input: &[u8], out: &mut Vec<u8>) {
     for &byte in input {
         let (code, len) = ENCODE_TABLE[usize::from(byte)];
         let len = u32::from(len);
+        // `bits <= 31` before adding `len <= 30`, so `bits <= 61 < 64` and
+        // flushing 32 bits at a time never overflows `acc`.
         acc = (acc << len) | u64::from(code);
         bits += len;
-        while bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
+        if bits >= 32 {
+            bits -= 32;
+            out.extend_from_slice(&((acc >> bits) as u32).to_be_bytes());
         }
+    }
+
+    while bits >= 8 {
+        bits -= 8;
+        out.push((acc >> bits) as u8);
     }
 
     if bits > 0 {
@@ -473,14 +498,16 @@ pub(super) fn encode(input: &[u8], out: &mut Vec<u8>) {
 //# symbol MUST be treated as a decoding error.  A Huffman-encoded string
 //# literal containing the EOS symbol MUST be treated as a decoding
 //# error.
-/// Huffman-decode `input`, returning decoded bytes or [`HpackRejection::InvalidHuffman`].
-pub(super) fn decode(input: &[u8]) -> Result<Vec<u8>, HpackRejection> {
+/// Huffman-decode `input` into a reusable `out` buffer, returning
+/// [`HpackRejection::InvalidHuffman`] on EOS or invalid padding.
+pub(super) fn decode_into(input: &[u8], out: &mut Vec<u8>) -> Result<(), HpackRejection> {
+    out.clear();
     // Every RFC 7541 Appendix B Huffman code is at least 5 bits long, so
     // `input.len()` octets (`8 * input.len()` bits) can emit at most
-    // `(input.len() * 8) / 5` decoded bytes. Pre-allocating this exact upper
+    // `(input.len() * 8) / 5` decoded bytes. Pre-reserving this exact upper
     // bound guarantees zero reallocations while staying linearly bounded by
     // the wire input length.
-    let mut out = Vec::with_capacity(input.len().saturating_mul(8) / 5);
+    out.reserve(input.len().saturating_mul(8) / 5);
     let mut state: usize = 0;
     let mut accept = true;
 
@@ -508,5 +535,13 @@ pub(super) fn decode(input: &[u8]) -> Result<Vec<u8>, HpackRejection> {
     if !accept {
         return Err(HpackRejection::InvalidHuffman);
     }
+    Ok(())
+}
+
+/// Huffman-decode `input`, returning a freshly allocated `Vec<u8>`.
+#[cfg(any(test, feature = "__fuzz"))]
+pub(super) fn decode(input: &[u8]) -> Result<Vec<u8>, HpackRejection> {
+    let mut out = Vec::new();
+    decode_into(input, &mut out)?;
     Ok(out)
 }

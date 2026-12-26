@@ -26,6 +26,7 @@ pub(crate) struct H2UpgradeIo {
     channel: Arc<StreamChannel>,
     read_buf: Bytes,
     read_buf_remote_ended: bool,
+    reclaimed: bool,
     permit: Option<ActiveStreamPermit>,
 }
 
@@ -35,12 +36,23 @@ impl H2UpgradeIo {
             channel,
             read_buf: Bytes::new(),
             read_buf_remote_ended: false,
+            reclaimed: false,
             permit: None,
         }
     }
 
     pub(crate) fn attach_permit(&mut self, permit: Option<ActiveStreamPermit>) {
         self.permit = permit;
+    }
+
+    /// Reclaim unread bytes synchronously when `H2Driver` fails to deliver an
+    /// `H2OpenedResponse` for a `2xx CONNECT` tunnel to a canceled caller,
+    /// marking `reclaimed = true` so `Drop` skips redundant control commands.
+    pub(super) fn reclaim_undelivered_bytes(&mut self) -> u32 {
+        self.reclaimed = true;
+        let extra = u32::try_from(self.read_buf.len()).unwrap_or(u32::MAX);
+        self.read_buf = Bytes::new();
+        extra.saturating_add(self.channel.reclaim_undelivered_unread_bytes())
     }
 }
 
@@ -161,6 +173,10 @@ impl Write for H2UpgradeIo {
 
 impl Drop for H2UpgradeIo {
     fn drop(&mut self) {
+        if self.reclaimed {
+            drop(self.permit.take());
+            return;
+        }
         let unread = self.read_buf.len();
         self.read_buf = Bytes::new();
         let cleanly_retired = self.channel.close_tunnel_consumer(unread);

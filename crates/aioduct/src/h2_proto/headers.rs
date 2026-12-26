@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::net::IpAddr;
 
+use bytes::Bytes;
 use http::header::{
     AUTHORIZATION, CONNECTION, CONTENT_LENGTH, COOKIE, HOST, HeaderName, HeaderValue,
     PROXY_AUTHORIZATION, TE,
@@ -13,13 +14,13 @@ use http::{HeaderMap, Method, Request, Response, StatusCode, Version};
 use crate::error::AioductError;
 use crate::h2_h3_field_policy::{
     FieldDirection, FieldProtocol, H2H3FieldPolicy, concatenate_cookie_headers,
-    has_only_te_trailers, is_connection_specific_field, is_connection_specific_lowercase_bytes,
-    is_forbidden_trailer_field, is_valid_h2_h3_field_name, is_valid_h2_h3_field_value,
+    has_only_te_trailers, is_connection_specific_lowercase_bytes, is_forbidden_trailer_field,
+    is_valid_h2_h3_field_name, is_valid_h2_h3_field_value,
 };
 use crate::http_field::is_token;
 use crate::http2::Protocol;
 
-use super::hpack::{DecodedField, Decoder, Encoder, HpackRejection, Indexing};
+use super::hpack::{CachedHeader, DecodedHeaderField, Decoder, Encoder, HpackRejection, Indexing};
 
 /// Per-field HPACK / RFC 9113 §6.5.2 header list accounting overhead (octets).
 const HEADER_FIELD_OVERHEAD: usize = 32;
@@ -461,11 +462,11 @@ pub(crate) fn decode_response_headers(
     // Decode directly into `HeaderMap` without allocating an intermediate Vec.
     // On a malformed field, latch the error and keep draining the HPACK block
     // so the connection-wide dynamic table stays synchronized with the peer.
-    if let Err(err) = decoder.decode(block, max_header_list_size, |field| {
+    if let Err(err) = decoder.decode_with_cache(block, max_header_list_size, |field| {
         if malformed.is_some() {
-            return;
+            return None;
         }
-        if let Err(msg) = apply_response_header_field(
+        match apply_response_header_field(
             field,
             &mut status,
             &mut saw_regular,
@@ -473,7 +474,11 @@ pub(crate) fn decode_response_headers(
             &mut cookie_count,
             &mut headers,
         ) {
-            malformed = Some(msg);
+            Ok(cached) => cached,
+            Err(msg) => {
+                malformed = Some(msg);
+                None
+            }
         }
     }) {
         return Err(map_hpack_rejection(err));
@@ -553,20 +558,114 @@ pub(crate) fn decode_response_headers(
     })
 }
 
+enum DecodedValueSource<'a> {
+    Static(&'static [u8]),
+    Dynamic(&'a Bytes),
+    Literal(&'a [u8]),
+}
+
+impl DecodedValueSource<'_> {
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Static(s) => s,
+            Self::Dynamic(b) => b.as_ref(),
+            Self::Literal(s) => s,
+        }
+    }
+
+    #[inline]
+    fn into_header_value(self, sensitive: bool) -> Result<HeaderValue, &'static str> {
+        let mut header_value = match self {
+            Self::Static(s) => HeaderValue::from_maybe_shared(Bytes::from_static(s)),
+            Self::Dynamic(b) => HeaderValue::from_maybe_shared(b.clone()),
+            Self::Literal(s) => HeaderValue::from_bytes(s),
+        }
+        .map_err(|_| "invalid HTTP/2 field value")?;
+        debug_assert!(is_valid_h2_h3_field_value(header_value.as_bytes()));
+        if sensitive {
+            header_value.set_sensitive(true);
+        }
+        Ok(header_value)
+    }
+}
+
+struct UncachedField<'a> {
+    name: &'a [u8],
+    value_src: DecodedValueSource<'a>,
+    sensitive: bool,
+    will_index: bool,
+}
+
+impl<'a> UncachedField<'a> {
+    #[inline]
+    fn from_decoded(field: DecodedHeaderField<'a>) -> Result<Self, &'a CachedHeader> {
+        match field {
+            DecodedHeaderField::Cached(cached) => Err(cached),
+            DecodedHeaderField::Static { name, value } => Ok(Self {
+                name,
+                value_src: DecodedValueSource::Static(value),
+                sensitive: false,
+                will_index: false,
+            }),
+            DecodedHeaderField::DynamicRaw { name, value } => Ok(Self {
+                name,
+                value_src: DecodedValueSource::Dynamic(value),
+                sensitive: false,
+                will_index: false,
+            }),
+            DecodedHeaderField::Literal {
+                name,
+                value,
+                sensitive,
+                will_index,
+            } => Ok(Self {
+                name,
+                value_src: DecodedValueSource::Literal(value),
+                sensitive,
+                will_index,
+            }),
+        }
+    }
+}
+
+#[inline]
+fn cache_entry_if_indexable(
+    will_index: bool,
+    sensitive: bool,
+    name: &HeaderName,
+    value: &HeaderValue,
+) -> Option<CachedHeader> {
+    (will_index && !sensitive).then(|| CachedHeader {
+        name: name.clone(),
+        value: value.clone(),
+    })
+}
+
 fn apply_response_header_field(
-    field: DecodedField,
+    field: DecodedHeaderField<'_>,
     status: &mut Option<StatusCode>,
     saw_regular: &mut bool,
     saw_content_length: &mut bool,
     cookie_count: &mut usize,
     headers: &mut HeaderMap,
-) -> Result<(), &'static str> {
-    let DecodedField {
-        name,
-        value,
-        sensitive,
-    } = field;
-    if name.starts_with(b":") {
+) -> Result<Option<CachedHeader>, &'static str> {
+    let raw = match UncachedField::from_decoded(field) {
+        Ok(raw) => raw,
+        Err(cached) => {
+            *saw_regular = true;
+            if cached.name == CONTENT_LENGTH {
+                *saw_content_length = true;
+            } else if cached.name == COOKIE {
+                *cookie_count += 1;
+            }
+            headers.append(cached.name.clone(), cached.value.clone());
+            return Ok(None);
+        }
+    };
+    let value_bytes = raw.value_src.as_bytes();
+
+    if raw.name.starts_with(b":") {
         //= references/rfc/rfc9113.txt#section-8.3
         //# All pseudo-header fields MUST appear in a field block before all
         //# regular field lines.  Any request or response that contains a
@@ -590,7 +689,7 @@ fn apply_response_header_field(
         //# [HTTP]).  This pseudo-header field MUST be included in all responses,
         //# including interim responses; otherwise, the response is malformed
         //# (Section 8.1.1).
-        if name.as_ref() != b":status" {
+        if raw.name != b":status" {
             return Err("unexpected pseudo-header in HTTP/2 response");
         }
         //= references/rfc/rfc9113.txt#section-8.3
@@ -601,30 +700,31 @@ fn apply_response_header_field(
         if status.is_some() {
             return Err("duplicate :status pseudo-header in HTTP/2 response");
         }
-        if value.len() != 3 || !value.iter().all(u8::is_ascii_digit) {
+        if value_bytes.len() != 3 || !value_bytes.iter().all(u8::is_ascii_digit) {
             return Err("invalid :status pseudo-header value");
         }
-        let parsed = StatusCode::from_bytes(&value).map_err(|_| "invalid :status status code")?;
+        let parsed =
+            StatusCode::from_bytes(value_bytes).map_err(|_| "invalid :status status code")?;
         *status = Some(parsed);
-        return Ok(());
+        return Ok(None);
     }
 
     *saw_regular = true;
-    validate_incoming_field(&name, &value, false)?;
-    let header_name = HeaderName::from_bytes(&name).map_err(|_| "invalid HTTP/2 header name")?;
-    let mut header_value =
-        HeaderValue::from_maybe_shared(value).map_err(|_| "invalid HTTP/2 header value")?;
-    debug_assert!(is_valid_h2_h3_field_value(header_value.as_bytes()));
-    if sensitive {
-        header_value.set_sensitive(true);
-    }
+    validate_incoming_field(raw.name, value_bytes, false)?;
+    let header_name = HeaderName::from_bytes(raw.name).map_err(|_| "invalid HTTP/2 header name")?;
+    let header_value = raw
+        .value_src
+        .into_header_value(raw.sensitive)
+        .map_err(|_| "invalid HTTP/2 header value")?;
     if header_name == CONTENT_LENGTH {
         *saw_content_length = true;
     } else if header_name == COOKIE {
         *cookie_count += 1;
     }
+    let cached =
+        cache_entry_if_indexable(raw.will_index, raw.sensitive, &header_name, &header_value);
     headers.append(header_name, header_value);
-    Ok(())
+    Ok(cached)
 }
 
 /// Decode and strictly validate an incoming HTTP/2 response trailer block.
@@ -635,12 +735,16 @@ pub(crate) fn decode_response_trailers(
 ) -> Result<HeaderMap, HeaderBlockRejection> {
     let mut trailers = HeaderMap::new();
     let mut malformed: Option<Cow<'static, str>> = None;
-    if let Err(err) = decoder.decode(block, max_header_list_size, |field| {
+    if let Err(err) = decoder.decode_with_cache(block, max_header_list_size, |field| {
         if malformed.is_some() {
-            return;
+            return None;
         }
-        if let Err(msg) = apply_response_trailer_field(field, &mut trailers) {
-            malformed = Some(msg);
+        match apply_response_trailer_field(field, &mut trailers) {
+            Ok(cached) => cached,
+            Err(msg) => {
+                malformed = Some(msg);
+                None
+            }
         }
     }) {
         return Err(map_hpack_rejection(err));
@@ -652,40 +756,50 @@ pub(crate) fn decode_response_trailers(
 }
 
 fn apply_response_trailer_field(
-    field: DecodedField,
+    field: DecodedHeaderField<'_>,
     trailers: &mut HeaderMap,
-) -> Result<(), Cow<'static, str>> {
-    let DecodedField {
-        name,
-        value,
-        sensitive,
-    } = field;
+) -> Result<Option<CachedHeader>, Cow<'static, str>> {
+    let raw = match UncachedField::from_decoded(field) {
+        Ok(raw) => raw,
+        Err(cached) => {
+            if is_forbidden_trailer_field(FieldDirection::Response, &cached.name) {
+                return Err(Cow::Owned(format!(
+                    "HTTP/2 response trailers contain forbidden field `{}`",
+                    cached.name
+                )));
+            }
+            trailers.append(cached.name.clone(), cached.value.clone());
+            return Ok(None);
+        }
+    };
+    let value_bytes = raw.value_src.as_bytes();
+
     //= references/rfc/rfc9113.txt#section-8.1
     //# Trailers MUST NOT
     //# include pseudo-header fields (Section 8.3).  An endpoint that
     //# receives pseudo-header fields in trailers MUST treat the request or
     //# response as malformed (Section 8.1.1).
-    if name.starts_with(b":") {
+    if raw.name.starts_with(b":") {
         return Err(Cow::Borrowed(
             "pseudo-header not permitted in HTTP/2 trailers",
         ));
     }
-    validate_incoming_field(&name, &value, true).map_err(Cow::Borrowed)?;
-    let header_name =
-        HeaderName::from_bytes(&name).map_err(|_| Cow::Borrowed("invalid HTTP/2 trailer name"))?;
+    validate_incoming_field(raw.name, value_bytes, true).map_err(Cow::Borrowed)?;
+    let header_name = HeaderName::from_bytes(raw.name)
+        .map_err(|_| Cow::Borrowed("invalid HTTP/2 trailer name"))?;
     if is_forbidden_trailer_field(FieldDirection::Response, &header_name) {
         return Err(Cow::Owned(format!(
             "HTTP/2 response trailers contain forbidden field `{header_name}`"
         )));
     }
-    let mut header_value = HeaderValue::from_maybe_shared(value)
+    let header_value = raw
+        .value_src
+        .into_header_value(raw.sensitive)
         .map_err(|_| Cow::Borrowed("invalid HTTP/2 trailer value"))?;
-    debug_assert!(is_valid_h2_h3_field_value(header_value.as_bytes()));
-    if sensitive {
-        header_value.set_sensitive(true);
-    }
+    let cached =
+        cache_entry_if_indexable(raw.will_index, raw.sensitive, &header_name, &header_value);
     trailers.append(header_name, header_value);
-    Ok(())
+    Ok(cached)
 }
 
 /// Convert a [`DecodedResponseHead`] into an `http::Response<()>`.
@@ -835,6 +949,7 @@ struct OutgoingHeaderFilter<'a> {
 }
 
 impl OutgoingHeaderFilter<'_> {
+    #[inline]
     fn allows(&self, name: &HeaderName) -> bool {
         if self.is_connect && name == CONTENT_LENGTH {
             // RFC 9110 §9.3.6 & §8.6: `CONNECT` requests have no content; a
@@ -846,11 +961,18 @@ impl OutgoingHeaderFilter<'_> {
             return self.emit_te_trailers;
         }
         let name_str = name.as_str();
-        !(is_connection_specific_field(name_str)
-            || self
+        if is_connection_specific_lowercase_bytes(name_str.as_bytes()) {
+            return false;
+        }
+        if !self.nominated_connection_headers.is_empty()
+            && self
                 .nominated_connection_headers
                 .iter()
-                .any(|nominated| name_str.eq_ignore_ascii_case(nominated)))
+                .any(|nominated| name_str.eq_ignore_ascii_case(nominated))
+        {
+            return false;
+        }
+        true
     }
 }
 

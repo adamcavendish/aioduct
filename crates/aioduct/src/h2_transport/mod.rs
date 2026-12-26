@@ -21,11 +21,9 @@ mod tests;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::task::{Context, Poll};
 
 use bytes::Buf;
-use futures_channel::oneshot;
 use http_body::Body;
 use hyper::rt::{Read, Write};
 
@@ -43,7 +41,10 @@ pub(crate) use driver::FnNowH2Clock;
 pub(crate) use driver::{H2Clock, H2Driver, RuntimeH2Clock};
 pub(crate) use error::IntoH2BodyError;
 pub(crate) use state::{H2Control, H2OpenedResponse, MetricsAttachOutcome};
-use state::{H2SubmitQueue, StreamSubmitFailure, SubmittedRequest, recv_release_batch_for_windows};
+use state::{
+    H2SubmitQueue, ResponseCancelOutcome, ResponseReceiver, StreamSubmitFailure, SubmittedRequest,
+    recv_release_batch_for_windows, response_channel,
+};
 pub(crate) use upgrade::H2UpgradeIo;
 
 /// Structured error outcome of submitting a request on an [`H2Connection`].
@@ -118,6 +119,14 @@ impl Drop for SenderGuard {
     }
 }
 
+/// Opaque keep-alive token cloned from [`H2Connection`] so a connection pool
+/// keeps the driver alive across cache eviction while live exchanges (such as
+/// unread response bodies) still hold leases on the connection.
+#[derive(Clone)]
+pub(crate) struct H2KeepAlive {
+    _guard: Arc<SenderGuard>,
+}
+
 /// Cloneable multiplexed HTTP/2 client connection handle.
 pub(crate) struct H2Connection<B> {
     control: Arc<H2Control>,
@@ -146,6 +155,12 @@ impl<B> H2Connection<B> {
 
     pub(crate) fn control(&self) -> &Arc<H2Control> {
         &self.control
+    }
+
+    pub(crate) fn keep_alive(&self) -> H2KeepAlive {
+        H2KeepAlive {
+            _guard: Arc::clone(&self._sender_guard),
+        }
     }
 
     pub(crate) fn wait_connect_protocol(
@@ -182,13 +197,11 @@ impl<B> H2Connection<B> {
     ) -> impl Future<Output = Result<H2OpenedResponse, H2SendOutcome<B>>> + use<B> {
         let control = Arc::clone(&self.control);
         let submit_queue = Arc::clone(&self.submit_queue);
-        let (responder, rx) = oneshot::channel();
-        let stream_id_slot = Arc::new(AtomicU32::new(0));
+        let (responder, rx) = response_channel();
 
         let submitted = SubmittedRequest {
             request,
             responder,
-            stream_id_slot: Arc::clone(&stream_id_slot),
             recover_on_pre_submit,
         };
 
@@ -216,7 +229,6 @@ impl<B> H2Connection<B> {
         PendingH2Response {
             immediate_rejection,
             rx: Some(rx),
-            stream_id_slot,
             control,
             completed: false,
         }
@@ -225,8 +237,7 @@ impl<B> H2Connection<B> {
 
 struct PendingH2Response<B> {
     immediate_rejection: Option<H2SendOutcome<B>>,
-    rx: Option<oneshot::Receiver<Result<H2OpenedResponse, StreamSubmitFailure<B>>>>,
-    stream_id_slot: Arc<AtomicU32>,
+    rx: Option<ResponseReceiver<B>>,
     control: Arc<H2Control>,
     completed: bool,
 }
@@ -242,7 +253,7 @@ impl<B> Future for PendingH2Response<B> {
             this.completed = true;
             return Poll::Ready(Err(err));
         }
-        let Some(rx) = this.rx.as_mut() else {
+        let Some(rx) = this.rx.as_ref() else {
             this.completed = true;
             return Poll::Ready(Err(H2SendOutcome::Failed(
                 this.control
@@ -250,14 +261,14 @@ impl<B> Future for PendingH2Response<B> {
                     .unwrap_or_else(error::connection_closed_error),
             )));
         };
-        match Pin::new(rx).poll(cx) {
+        match rx.poll_response(cx) {
             Poll::Pending => Poll::Pending,
-            Poll::Ready(Ok(Ok(opened))) => {
+            Poll::Ready(Some(Ok(opened))) => {
                 this.completed = true;
                 this.rx = None;
                 Poll::Ready(Ok(opened))
             }
-            Poll::Ready(Ok(Err(failure))) => {
+            Poll::Ready(Some(Err(failure))) => {
                 this.completed = true;
                 this.rx = None;
                 let outcome = match failure {
@@ -274,7 +285,7 @@ impl<B> Future for PendingH2Response<B> {
                 };
                 Poll::Ready(Err(outcome))
             }
-            Poll::Ready(Err(_canceled)) => {
+            Poll::Ready(None) => {
                 this.completed = true;
                 this.rx = None;
                 let err = this
@@ -292,18 +303,22 @@ impl<B> Drop for PendingH2Response<B> {
         if self.completed {
             return;
         }
-        // Drop the oneshot receiver FIRST so `responder.is_canceled()` becomes
-        // visible before we inspect `stream_id_slot` (paired with `SeqCst`
-        // store + `is_canceled()` check in `H2Driver::open_submitted_requests`).
-        // If `Ok(H2OpenedResponse)` had already arrived in the oneshot slot,
-        // dropping `rx` drops its `H2RecvBody`/`H2UpgradeIo`, releasing any
-        // buffered receive credit and cancelling the stream if still open.
-        drop(self.rx.take());
-        let stream_id = self.stream_id_slot.load(Ordering::SeqCst);
-        if stream_id != 0 {
-            self.control.reset_stream(stream_id, Reason::Cancel);
-        } else {
-            self.control.wake_driver();
+        let Some(rx) = self.rx.take() else {
+            return;
+        };
+        // Mark the slot canceled and drop any late `H2OpenedResponse` BEFORE
+        // reading `stream_id` (`SeqCst`, paired with `publish_stream_id` ->
+        // `is_canceled` in `H2Driver::open_submitted_requests`). Even when a
+        // late complete response raced into `ResponseSlot`, an open full-duplex
+        // upload still needs `RST_STREAM(CANCEL)` (a no-op on already-closed streams).
+        match rx.cancel() {
+            ResponseCancelOutcome::CancelStream(stream_id) => {
+                self.control.reset_stream(stream_id, Reason::Cancel);
+            }
+            ResponseCancelOutcome::NotOpened => {
+                self.control.wake_driver();
+            }
+            ResponseCancelOutcome::LateErrorDropped => {}
         }
     }
 }
