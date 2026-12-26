@@ -8,21 +8,19 @@ use http::header::{
 };
 use http::{HeaderMap, Method, StatusCode, Uri};
 
+use crate::clock::EntryClock;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+use crate::clock::capture_runtime_clock;
+#[cfg(any(test, feature = "__fuzz"))]
+use crate::clock::capture_system_clock;
 use crate::core::time::UnixTime;
 
-mod clock;
 #[cfg(feature = "__fuzz")]
 #[doc(hidden)]
 pub(crate) mod fuzz_harness;
 pub(crate) mod headers;
 mod policy;
 mod store;
-
-pub(crate) use clock::EntryClock;
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) use clock::capture_runtime_clock;
-#[cfg(any(test, feature = "__fuzz"))]
-pub(crate) use clock::capture_system_clock;
 
 #[cfg(test)]
 pub(crate) use policy::is_response_cacheable;
@@ -124,6 +122,10 @@ impl Default for CacheConfig {
 /// when a writing clock instance is destroyed or inaccessible, `stale-if-error`
 /// fails closed and lookups revalidate if conditional validators exist or miss
 /// otherwise.
+///
+/// Do **not** use `tokio::time::pause()` when sharing an `HttpCache` across
+/// multiple clients or runtimes; paused Tokio clocks are only supported for
+/// single-client, single-runtime tests.
 pub struct HttpCache {
     store: Arc<dyn CacheStore>,
 }

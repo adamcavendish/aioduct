@@ -53,7 +53,7 @@ fn empty_core() -> HttpEngineCore<()> {
     HttpEngineCore {
         pool: ConnectionPool::new(),
         wall_now: std::time::SystemTime::now,
-        capture_cache_clock: crate::cache::capture_system_clock,
+        capture_clock: crate::clock::capture_system_clock,
         fill_random: crate::entropy::fill_os_random,
         base_url: None,
         address_family: AddressFamily::default(),
@@ -2936,7 +2936,7 @@ fn execute_machine_cache_request_time_and_revalidation_follow_bound_runtime_cloc
         let cache = HttpCache::new();
 
         let mut core = empty_core();
-        core.capture_cache_clock = crate::cache::capture_runtime_clock::<FakeRuntime>;
+        core.capture_clock = crate::clock::capture_runtime_clock::<FakeRuntime>;
         core.cache = Some(cache.clone());
         let uri = "http://origin.example/virtual-cache";
 
@@ -3045,7 +3045,7 @@ fn execute_machine_304_revalidation_uses_runtime_wall_clock_in_send_and_local_mo
 
             let mut core = empty_core();
             core.wall_now = R::system_time;
-            core.capture_cache_clock = crate::cache::capture_runtime_clock::<R>;
+            core.capture_clock = crate::clock::capture_runtime_clock::<R>;
             core.cache = Some(cache);
 
             let input = ExecuteInput::<M> {
@@ -3864,7 +3864,7 @@ fn execute_machine_captures_received_at_across_transport_digest_redirect_and_cac
             let cache = HttpCache::new();
             let mut cache_core = empty_core();
             cache_core.wall_now = R::system_time;
-            cache_core.capture_cache_clock = crate::cache::capture_runtime_clock::<R>;
+            cache_core.capture_clock = crate::clock::capture_runtime_clock::<R>;
             cache_core.cache = Some(cache.clone());
             let mut stale_headers = HeaderMap::new();
             stale_headers.insert(ETAG, HeaderValue::from_static("\"v1\""));
@@ -4270,7 +4270,7 @@ fn execute_machine_destroyed_cache_clock_revalidates_or_misses_without_stale_if_
         enter(Box::new(move |rt| {
             let mut core = empty_core();
             core.wall_now = R::system_time;
-            core.capture_cache_clock = crate::cache::capture_runtime_clock::<R>;
+            core.capture_clock = crate::clock::capture_runtime_clock::<R>;
             core.cache = Some(cache.clone());
 
             let make_input = |uri: &Uri| ExecuteInput::<M> {

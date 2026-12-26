@@ -156,6 +156,9 @@ that clock without implicitly migrating across clients on read:
   `ETag` or `Last-Modified` validators are present (re-anchoring the entry onto
   the reading runtime on a matching `304 Not Modified`), or treats the lookup as
   a cache miss otherwise.
+- Do **not** use `tokio::time::pause()` when sharing an `HttpCache` across
+  multiple clients or runtimes; paused Tokio clocks are only supported for
+  single-client, single-runtime tests.
 
 ## Custom Cache Store
 

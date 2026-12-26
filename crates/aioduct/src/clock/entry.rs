@@ -1,10 +1,17 @@
+//! Per-entry monotonic clock provenance shared across stores (`HttpCache`,
+//! `HstsStore`).
+//!
+//! Each stored entry records the monotonic clock instance that wrote it and
+//! ages on that clock without implicit cross-client migration.
+
+#![forbid(unsafe_code)]
+
 #[cfg(not(target_arch = "wasm32"))]
 use std::any::TypeId;
 use std::time::Instant;
 
-/// Monotonic clock provenance recorded on each [`super::CacheEntry`] and
-/// carried by [`super::CachedResponse`] so entries always age on their writing
-/// clock instance without implicit cross-client migration.
+/// Monotonic clock provenance recorded on each stored entry so entries always
+/// age on their writing clock instance without implicit cross-client migration.
 #[derive(Clone)]
 pub(crate) struct EntryClock(EntryClockKind);
 
@@ -12,14 +19,6 @@ pub(crate) struct EntryClock(EntryClockKind);
 enum EntryClockKind {
     /// Process-global OS monotonic clock (`std::time::Instant::now()`).
     /// Always alive and accessible across threads and runtimes.
-    #[cfg(any(
-        target_arch = "wasm32",
-        feature = "tokio",
-        feature = "smol",
-        feature = "compio",
-        test,
-        feature = "__fuzz"
-    ))]
     SystemMonotonic,
 
     /// A `current_thread` (or future non-multi-thread) Tokio runtime instance
@@ -44,14 +43,6 @@ enum EntryClockKind {
 
 impl EntryClock {
     /// Return the process-global OS monotonic clock provenance.
-    #[cfg(any(
-        target_arch = "wasm32",
-        feature = "tokio",
-        feature = "smol",
-        feature = "compio",
-        test,
-        feature = "__fuzz"
-    ))]
     pub(crate) const fn system_monotonic() -> Self {
         Self(EntryClockKind::SystemMonotonic)
     }
@@ -67,14 +58,6 @@ impl EntryClock {
     /// instance has been destroyed or is inaccessible from this context.
     pub(crate) fn try_now(&self) -> Option<Instant> {
         match &self.0 {
-            #[cfg(any(
-                target_arch = "wasm32",
-                feature = "tokio",
-                feature = "smol",
-                feature = "compio",
-                test,
-                feature = "__fuzz"
-            ))]
             EntryClockKind::SystemMonotonic => Some(Instant::now()),
             #[cfg(all(not(target_arch = "wasm32"), feature = "tokio"))]
             EntryClockKind::TokioInstance(owner_id) => {
@@ -97,23 +80,15 @@ impl EntryClock {
 
 /// Capture the current timestamp and provenance from the process-global OS
 /// monotonic clock.
-#[cfg(any(
-    target_arch = "wasm32",
-    feature = "tokio",
-    feature = "smol",
-    feature = "compio",
-    test,
-    feature = "__fuzz"
-))]
 pub(crate) fn capture_system_clock() -> (Instant, EntryClock) {
     (Instant::now(), EntryClock::system_monotonic())
 }
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "tokio"))]
-fn in_tokio_blocking_client_send(runtime_id: tokio::runtime::Id) -> bool {
+pub(super) fn in_tokio_blocking_client_session(runtime_id: tokio::runtime::Id) -> bool {
     #[cfg(feature = "blocking")]
     {
-        crate::blocking::in_tokio_blocking_send(runtime_id)
+        crate::blocking::in_tokio_blocking_session(runtime_id)
     }
     #[cfg(not(feature = "blocking"))]
     {
@@ -135,7 +110,7 @@ pub(crate) fn capture_runtime_clock<R: crate::runtime::RuntimeCompletion>() -> (
                 if matches!(
                     handle.runtime_flavor(),
                     tokio::runtime::RuntimeFlavor::MultiThread
-                ) || in_tokio_blocking_client_send(handle.id()) =>
+                ) || in_tokio_blocking_client_session(handle.id()) =>
             {
                 // Multi-thread Tokio runtimes cannot pause time, and
                 // `BlockingTokioClient` drives requests on a private, unpaused

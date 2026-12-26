@@ -61,3 +61,17 @@ let wait = limiter.wait_duration(8192);
 ## Shared State
 
 `BandwidthLimiter` uses `Arc` internally, so cloning shares the same token bucket. This means the limit is enforced globally across all concurrent requests on the same client.
+
+Both `BandwidthLimiter` and `RateLimiter` share one continuous OS monotonic
+clock across multi-thread Tokio (`RuntimeFlavor::MultiThread`),
+`BlockingTokioClient`, `smol`, `compio`, and standalone calls
+(`try_consume` / `try_acquire` / `wait_duration`). Calls driven on a
+`current_thread` Tokio runtime (whether paused or unpaused) are scoped to that
+runtime instance: standalone calls made inside that same runtime stay on its
+clock, whereas interleaving with another runtime or external-thread standalone
+calls re-anchors without crediting inter-call elapsed time and can starve
+refills. Use multi-thread Tokio, `BlockingTokioClient`, `smol`, or `compio`
+when concurrently sharing a limiter across runtimes or with external threads,
+and do **not** use `tokio::time::pause()` when sharing a `BandwidthLimiter` or
+`RateLimiter` across multiple clients or runtimes; paused Tokio clocks are only
+supported for single-client, single-runtime tests.

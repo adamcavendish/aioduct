@@ -60,6 +60,24 @@ let store = HstsStore::new();
 let store2 = store.clone(); // shares the same data
 ```
 
+Each stored entry records the monotonic clock instance that wrote it and ages on
+that clock without mutating the store when attached to another client:
+
+- Clients on multi-thread Tokio (`RuntimeFlavor::MultiThread`),
+  `BlockingTokioClient`, `smol` (`SmolClient` / `BlockingSmolClient`), `compio`
+  (`CompioClient` / `BlockingCompioClient`), and standalone
+  `store_from_response` calls share the process-global OS monotonic clock.
+- Entries written on a `current_thread` Tokio runtime (which may pause time via
+  `tokio::time::pause()`) are scoped to that runtime instance. If an entry's
+  writing clock instance is destroyed or inaccessible from another context,
+  `should_upgrade` fails closed per RFC 6797 by continuing to upgrade to HTTPS
+  until overwritten by a newer policy, removed with `max-age=0`, cleared via
+  `clear()`, or evicted under the 1024-entry capacity limit (where entries with
+  inaccessible clocks are evicted before active live-clock entries).
+- Do **not** use `tokio::time::pause()` when sharing an `HstsStore` across
+  multiple clients or runtimes; paused Tokio clocks are only supported for
+  single-client, single-runtime tests.
+
 ## Clearing the Store
 
 ```rust

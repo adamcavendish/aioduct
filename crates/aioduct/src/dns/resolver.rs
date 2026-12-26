@@ -86,6 +86,12 @@ impl DnsResolverState {
 /// `R::now` and `R::sleep_until`. Because `RuntimeCompletion` does not require
 /// a task spawner, the fallback adapter reuses idle TCP, DoT, and DoH
 /// connections sequentially without spawning detached background tasks.
+///
+/// # Paused Tokio Time Limitation
+///
+/// Do **not** use `tokio::time::pause()` when sharing a `DnsResolver` across
+/// multiple clients or runtimes; paused Tokio clocks are only supported for
+/// single-client, single-runtime tests.
 #[derive(Clone)]
 pub struct DnsResolver {
     state: Arc<DnsResolverState>,

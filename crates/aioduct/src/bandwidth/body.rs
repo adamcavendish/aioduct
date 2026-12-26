@@ -69,15 +69,19 @@ where
             };
 
             // Another response can use the same bucket between polls. Only
-            // release bytes granted by this atomic withdrawal.
-            let granted = this.limiter.try_consume_on::<S>(data.len() as u64) as usize;
+            // release bytes granted by this atomic withdrawal, and compute any
+            // remaining batch refill delay under the same lock acquisition so
+            // already-accrued sub-byte time is never overslept.
+            let (granted, wait) = this
+                .limiter
+                .try_consume_or_body_wait_on::<S>(data.len() as u64);
+            let granted = granted as usize;
             if granted == data.len() {
                 return Poll::Ready(Some(Ok(Frame::data(data))));
             }
             // A fast reader can earn a few more bytes on every poll. Also
             // schedule the next refill after a partial grant so it yields.
             let chunk = (granted != 0).then(|| data.split_to(granted));
-            let wait = this.limiter.body_refill_delay(data.len() as u64);
             *this.pending = Some(data);
             this.sleep.set(Some(DeadlineSleep::<S>::new(
                 S::now().checked_add(wait),
@@ -106,7 +110,11 @@ where
     }
 }
 
-#[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
+#[cfg(all(
+    test,
+    not(miri),
+    any(feature = "tokio", feature = "smol", feature = "compio")
+))]
 mod tests {
     use std::pin::pin;
     #[cfg(feature = "tokio")]
@@ -173,6 +181,45 @@ mod tests {
     }
 
     #[cfg(feature = "tokio")]
+    #[tokio::test(start_paused = true)]
+    async fn tokio_paused_bandwidth_body_stays_coherent_with_standalone_wait_and_consume() {
+        use std::time::Duration;
+
+        use crate::runtime::TokioRuntime;
+
+        let limiter = BandwidthLimiter::new(1_000);
+        let start = TokioRuntime::now();
+        let data = Bytes::from(vec![9u8; 2_000]);
+        let inner = Full::new(data.clone()).map_err(|never| match never {});
+        let mut body = pin!(BandwidthBody::<_, TokioRuntime>::new(
+            inner,
+            limiter.clone(),
+        ));
+
+        // First frame drains the 1_000 B burst on this `current_thread` runtime.
+        let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(first.len(), 1_000);
+        assert_eq!(TokioRuntime::now(), start);
+
+        // Standalone inspection inside the same `current_thread` Tokio runtime
+        // must see paused progress accurately and MUST NOT clobber the clock
+        // anchor or cause oversleep when `BandwidthBody` finishes draining.
+        tokio::time::advance(Duration::from_millis(400)).await;
+        assert_eq!(limiter.wait_duration(1_000), Duration::from_millis(600));
+        assert_eq!(limiter.try_consume(100), 100);
+        assert_eq!(limiter.wait_duration(1_000), Duration::from_millis(700));
+
+        let rest = body.as_mut().collect().await.unwrap().to_bytes();
+        assert_eq!(rest, data[1_000..]);
+        // 1_000 B body + 100 B standalone consume = 1_100 B total after burst.
+        let elapsed = TokioRuntime::now().saturating_duration_since(start);
+        assert!(
+            elapsed >= Duration::from_millis(1_100) && elapsed < Duration::from_millis(1_200),
+            "expected ~1.1s total elapsed time without oversleep, got {elapsed:?}"
+        );
+    }
+
+    #[cfg(feature = "tokio")]
     #[test]
     fn shared_bandwidth_limiter_works_across_runtimes_clones_and_separate_paused_tokio_runtimes() {
         use std::time::Duration;
@@ -221,7 +268,7 @@ mod tests {
             );
         });
 
-        // 3. Reused on a second paused Tokio runtime starting earlier than `rt1`.
+        // 3. Reused on a second paused Tokio runtime starting EARLIER than `rt1`.
         let rt2 = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .start_paused(true)
@@ -230,13 +277,37 @@ mod tests {
         rt2.block_on(async {
             let start = TokioRuntime::now();
             let inner = Full::new(Bytes::from(vec![3u8; 1000])).map_err(|never| match never {});
-            let mut body = pin!(BandwidthBody::<_, TokioRuntime>::new(inner, limiter));
+            let mut body = pin!(BandwidthBody::<_, TokioRuntime>::new(
+                inner,
+                limiter.clone(),
+            ));
             let out = body.as_mut().collect().await.unwrap().to_bytes();
             assert_eq!(out.len(), 1000);
             let elapsed = TokioRuntime::now().saturating_duration_since(start);
             assert!(
                 elapsed >= Duration::from_secs(1) && elapsed < Duration::from_secs(2),
                 "expected ~1s on rt2 without 60s stall, got {elapsed:?}"
+            );
+        });
+
+        // 4. Reused on a third paused Tokio runtime advanced AHEAD of `rt2`:
+        //    distinct `tokio::runtime::Id` must not grant phantom cross-runtime credit.
+        let rt3 = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        rt3.block_on(async {
+            tokio::time::advance(Duration::from_secs(300)).await;
+            let start = TokioRuntime::now();
+            let inner = Full::new(Bytes::from(vec![4u8; 1000])).map_err(|never| match never {});
+            let mut body = pin!(BandwidthBody::<_, TokioRuntime>::new(inner, limiter));
+            let out = body.as_mut().collect().await.unwrap().to_bytes();
+            assert_eq!(out.len(), 1000);
+            let elapsed = TokioRuntime::now().saturating_duration_since(start);
+            assert!(
+                elapsed >= Duration::from_secs(1) && elapsed < Duration::from_secs(2),
+                "expected ~1s on rt3 without phantom cross-runtime credit, got {elapsed:?}"
             );
         });
     }
@@ -308,9 +379,8 @@ mod unit_tests {
     #[test]
     fn partial_grants_wait_for_a_batch_and_recheck_shared_credit() {
         FakeRuntime::enter(|rt| {
-            // One FakeClock drives both BandwidthLimiter::refill() (via
-            // clock::monotonic_nanos) and FakeRuntime::sleep(), keeping batch
-            // timing and token math linked.
+            // One FakeClock drives both BandwidthLimiter's `RuntimeClockTracker`
+            // and FakeRuntime::sleep(), keeping batch timing and token math linked.
             let limiter = BandwidthLimiter::new(4096);
             let mut trailers = HeaderMap::new();
             trailers.insert("x-end", "done".parse().unwrap());
@@ -515,7 +585,7 @@ mod unit_tests {
             let body = boxed_body(Bytes::from("hello"));
             let bw = BandwidthLimiter::new(1);
             assert_eq!(bw.try_consume(1), 1);
-            let mut wrapped = Box::pin(BandwidthBody::<_, FakeRuntime>::new(body, bw));
+            let mut wrapped = pin!(BandwidthBody::<_, FakeRuntime>::new(body, bw));
             let mut cx = Context::from_waker(Waker::noop());
 
             let result = wrapped.as_mut().poll_frame(&mut cx);
@@ -587,7 +657,7 @@ mod unit_tests {
         FakeRuntime::enter(|_| {
             let body = boxed_body(Bytes::from("x"));
             let bw = BandwidthLimiter::new(1024);
-            let mut wrapped = Box::pin(BandwidthBody::<_, FakeRuntime>::new(body, bw));
+            let mut wrapped = pin!(BandwidthBody::<_, FakeRuntime>::new(body, bw));
             let mut cx = Context::from_waker(Waker::noop());
 
             let _ = wrapped.as_mut().poll_frame(&mut cx);
@@ -601,10 +671,10 @@ mod unit_tests {
             let body = boxed_body(Bytes::from("hello"));
             let bw = BandwidthLimiter::new(1000);
             assert_eq!(bw.try_consume(1000), 1000);
-            let mut wrapped = Box::pin(BandwidthBody::<_, FakeRuntime>::new(body, bw));
+            let mut wrapped = pin!(BandwidthBody::<_, FakeRuntime>::new(body, bw));
             let mut cx = Context::from_waker(Waker::noop());
 
-            // Bucket is empty; body_refill_delay(5) schedules a 5 ms sleep.
+            // Bucket is empty; `try_consume_or_body_wait_on(5)` schedules a 5 ms sleep.
             assert!(matches!(
                 wrapped.as_mut().poll_frame(&mut cx),
                 Poll::Pending
@@ -665,7 +735,7 @@ mod unit_tests {
             let mut wrapped = Box::pin(BandwidthBody::<_, FakeLocalRuntime>::new(body, bw));
             let mut cx = Context::from_waker(Waker::noop());
 
-            // Bucket is empty; body_refill_delay(7) schedules a 7 ms sleep.
+            // Bucket is empty; `try_consume_or_body_wait_on(7)` schedules a 7 ms sleep.
             assert!(matches!(
                 wrapped.as_mut().poll_frame(&mut cx),
                 Poll::Pending
@@ -692,6 +762,35 @@ mod unit_tests {
                 Poll::Ready(None)
             ));
             assert!(wrapped.is_end_stream());
+            assert_eq!(rt.pending_timers(), 0);
+        });
+    }
+
+    #[test]
+    fn body_sleep_subtracts_accrued_fractional_time_without_oversleeping() {
+        FakeRuntime::enter(|rt| {
+            // At 1 B/s, drain the bucket at t=0, then let 600 ms accrue before
+            // polling a 1-byte body: the body must sleep only 400 ms (until
+            // t=1000 ms), not a full 1000 ms (until t=1600 ms).
+            let bw = BandwidthLimiter::new(1);
+            assert_eq!(bw.try_consume(1), 1);
+            let body = boxed_body(Bytes::from("a"));
+            let mut wrapped = pin!(BandwidthBody::<_, FakeRuntime>::new(body, bw));
+            let mut cx = Context::from_waker(Waker::noop());
+
+            rt.advance(Duration::from_millis(600));
+            assert!(wrapped.as_mut().poll_frame(&mut cx).is_pending());
+
+            rt.advance(Duration::from_millis(399));
+            assert!(wrapped.as_mut().poll_frame(&mut cx).is_pending());
+
+            rt.advance(Duration::from_millis(1));
+            match wrapped.as_mut().poll_frame(&mut cx) {
+                Poll::Ready(Some(Ok(frame))) => {
+                    assert_eq!(frame.into_data().unwrap(), Bytes::from("a"));
+                }
+                other => panic!("expected Ready(Ok(\"a\")) at t=1000ms, got: {other:?}"),
+            }
             assert_eq!(rt.pending_timers(), 0);
         });
     }

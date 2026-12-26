@@ -1313,7 +1313,7 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
                             &cache_hop.request_headers,
                             cache_hop.request_time,
                             self.core.wall_now_unix(),
-                            (self.core.capture_cache_clock)(),
+                            (self.core.capture_clock)(),
                         )
                     } else {
                         cached
@@ -1587,7 +1587,7 @@ pub(crate) mod fuzz_harness {
                 std::time::SystemTime::UNIX_EPOCH
                     + std::time::Duration::from_secs(FUZZ_WALL_SECS as u64)
             },
-            capture_cache_clock: crate::cache::capture_system_clock,
+            capture_clock: crate::clock::capture_system_clock,
             fill_random: fuzz_deterministic_random,
             base_url: None,
             address_family: AddressFamily::default(),
