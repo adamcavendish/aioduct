@@ -7,7 +7,7 @@ use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
 use bytes::{Buf, Bytes};
@@ -16,11 +16,23 @@ use parking_lot::Mutex;
 
 use super::connection::ActiveStreamPermit;
 use super::scheduler::MemberLoad;
-use crate::h2_transport::H2Control;
+use crate::error::AioductError;
 use crate::h2_transport::state::AdmissionPhase;
+use crate::h2_transport::{H2Control, H2KeepAlive};
 use crate::mode::ExecutionMode;
 use crate::response::ResponseBody;
 use crate::runtime::task_group::TaskGroup;
+
+/// Native HTTP/2 transport handles bound to a pooled [`ExchangeBudget`].
+///
+/// Holding `keep_alive` while `live > 0` prevents cache eviction (which drops
+/// the cached `H2Connection` handle) from triggering `AllSendersDropped`
+/// graceful shutdown and releasing the pool's physical slot while an unread
+/// response body or active upgrade still holds a live lease on the connection.
+pub(super) struct H2BudgetHandle {
+    pub(super) control: Arc<H2Control>,
+    pub(super) keep_alive: Option<H2KeepAlive>,
+}
 
 pub(super) struct ExchangeBudget {
     protocol: http::Version,
@@ -45,6 +57,7 @@ struct Counts {
     // Shared with other transports of this member generation. A response
     // can outlive both its sender and the scheduler's physical record.
     member_load: Option<MemberLoad>,
+    h2_keep_alive: Option<H2KeepAlive>,
     charged: usize,
     accepting: bool,
     retire_on_idle: bool,
@@ -71,6 +84,7 @@ enum Release {
 struct ReleaseEffects {
     close: bool,
     notify: bool,
+    keep_alive: Option<H2KeepAlive>,
 }
 
 impl ExchangeBudget {
@@ -82,12 +96,16 @@ impl ExchangeBudget {
         protocol: http::Version,
         now: fn() -> Instant,
         group: TaskGroup,
-        h2_control: Option<Arc<H2Control>>,
+        h2_transport: Option<H2BudgetHandle>,
         limit: NonZeroUsize,
         expires: Option<Instant>,
         idle_timeout: Duration,
         handoff_only: Option<Arc<AtomicU64>>,
     ) -> (Arc<Self>, ActiveStreamPermit) {
+        let (h2_control, h2_keep_alive) = match h2_transport {
+            Some(handle) => (Some(handle.control), handle.keep_alive),
+            None => (None, None),
+        };
         let budget = Arc::new(Self {
             protocol,
             now,
@@ -100,6 +118,7 @@ impl ExchangeBudget {
             state: Mutex::new(Counts {
                 live: 1,
                 member_load: None,
+                h2_keep_alive,
                 charged: 1,
                 accepting: true,
                 retire_on_idle: false,
@@ -286,35 +305,52 @@ impl ExchangeBudget {
     // Called when the transport itself stopped admitting new streams. Removes
     // pool eligibility without cancelling the running H2 driver task.
     pub(super) fn withdraw_transport(&self) {
-        self.state.lock().accepting = false;
+        let keep_alive = {
+            let mut state = self.state.lock();
+            state.accepting = false;
+            (state.live == 0)
+                .then(|| state.h2_keep_alive.take())
+                .flatten()
+        };
+        drop(keep_alive);
     }
 
     pub(super) fn close_if_unused(&self) {
         let self_closing = self.h2_transport_self_closing();
-        let state = self.state.lock();
-        let close = (!self_closing || state.force_retire_on_idle)
-            && state.live == 0
-            && !state.accepting
-            && state.retire_on_idle;
-        drop(state);
+        let (close, keep_alive) = {
+            let mut state = self.state.lock();
+            let close = (!self_closing || state.force_retire_on_idle)
+                && state.live == 0
+                && !state.accepting
+                && state.retire_on_idle;
+            let keep_alive = (state.live == 0 && !state.accepting)
+                .then(|| state.h2_keep_alive.take())
+                .flatten();
+            (close, keep_alive)
+        };
         if close {
             self.group.retire();
         }
+        drop(keep_alive);
     }
 
     /// Force-retire an unused transport during explicit pool teardown even if
     /// the H2 driver is still flushing after `GOAWAY`. If exchanges are still
     /// live when the pool drops, retire once the final exchange releases.
     pub(super) fn force_close_if_unused(&self) {
-        let mut state = self.state.lock();
-        state.accepting = false;
-        state.retire_on_idle = true;
-        state.force_retire_on_idle = true;
-        let close = state.live == 0;
-        drop(state);
+        let (close, keep_alive) = {
+            let mut state = self.state.lock();
+            state.accepting = false;
+            state.retire_on_idle = true;
+            state.force_retire_on_idle = true;
+            let close = state.live == 0;
+            let keep_alive = close.then(|| state.h2_keep_alive.take()).flatten();
+            (close, keep_alive)
+        };
         if close {
             self.group.retire();
         }
+        drop(keep_alive);
     }
 
     fn finish(&self, release: Release) {
@@ -357,13 +393,21 @@ impl ExchangeBudget {
         if retire {
             state.accepting = false;
         }
-        ReleaseEffects { close, notify }
+        let keep_alive = (state.live == 0 && !state.accepting)
+            .then(|| state.h2_keep_alive.take())
+            .flatten();
+        ReleaseEffects {
+            close,
+            notify,
+            keep_alive,
+        }
     }
 
     fn dispatch(&self, effects: ReleaseEffects) {
         if effects.close {
             self.group.retire();
         }
+        drop(effects.keep_alive);
         if effects.notify && !self.changed.swap(true, Ordering::Release) {
             self.waker.wake();
         }
@@ -583,65 +627,123 @@ impl<B: Body<Data = Bytes>> Body for H2Body<B> {
     }
 }
 
-pub struct H2Response<M: ExecutionMode> {
-    inner: Option<(ResponseBody<M>, H2Lease)>,
+/// Shared HTTP/2 response-body lease tracker used both inline inside
+/// `ResponseBody` (`BodyInner::H2`) and by the boxed [`H2Response`] fallback.
+///
+/// Guarantees the inner body always drops before `H2Lease::complete()` runs on
+/// clean EOF or trailers, and abandons the lease on error or early drop.
+pub(crate) struct H2TrackedBody<B: Body<Data = Bytes, Error = AioductError> + Unpin> {
+    body: Option<B>,
+    lease: Option<H2Lease>,
 }
 
-impl<M: ExecutionMode> H2Response<M> {
+impl<B: Body<Data = Bytes, Error = AioductError> + Unpin> H2TrackedBody<B> {
+    pub(crate) fn untracked(body: B) -> Self {
+        Self {
+            body: Some(body),
+            lease: None,
+        }
+    }
+
+    fn tracked(body: B, lease: H2Lease) -> Self {
+        Self {
+            body: Some(body),
+            lease: Some(lease),
+        }
+    }
+
+    pub(crate) fn try_attach_lease(&mut self, lease: H2Lease) -> Result<(), H2Lease> {
+        if self.body.is_some() && self.lease.is_none() {
+            self.lease = Some(lease);
+            Ok(())
+        } else {
+            Err(lease)
+        }
+    }
+
     fn finish(&mut self, complete: bool) {
-        if let Some((body, mut lease)) = self.inner.take() {
-            drop(body);
-            if complete {
-                lease.complete();
-            }
+        let body = self.body.take();
+        let lease = self.lease.take();
+        drop(body);
+        if let Some(mut lease) = lease
+            && complete
+        {
+            lease.complete();
         }
     }
 }
 
-impl<M: ExecutionMode> Drop for H2Response<M> {
+impl<B: Body<Data = Bytes, Error = AioductError> + Unpin> Drop for H2TrackedBody<B> {
     fn drop(&mut self) {
         // END_STREAM with no remaining DATA or trailers may have arrived
         // since the last body poll.
-        if let Some((body, _)) = &self.inner {
+        if self.lease.is_some()
+            && let Some(body) = &self.body
+        {
             self.finish(body.is_end_stream());
         }
     }
 }
 
-impl<M: ExecutionMode> http_body::Body for H2Response<M> {
+impl<B: Body<Data = Bytes, Error = AioductError> + Unpin> Body for H2TrackedBody<B> {
     type Data = Bytes;
-    type Error = crate::AioductError;
+    type Error = AioductError;
 
+    #[inline]
     fn poll_frame(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<http_body::Frame<Bytes>, crate::AioductError>>> {
+    ) -> Poll<Option<Result<Frame<Bytes>, AioductError>>> {
         let this = self.get_mut();
-        let Some((body, _)) = &mut this.inner else {
+        let Some(body) = &mut this.body else {
             return Poll::Ready(None);
         };
-        let frame = std::task::ready!(Pin::new(&mut *body).poll_frame(cx));
-        let complete = match &frame {
-            None => true,
-            Some(Ok(frame)) => frame.is_trailers() || body.is_end_stream(),
-            Some(Err(_)) => false,
-        };
-        if complete || matches!(frame, Some(Err(_))) {
-            this.finish(complete);
+        let frame = ready!(Pin::new(&mut *body).poll_frame(cx));
+        if this.lease.is_some() {
+            let complete = match &frame {
+                None => true,
+                Some(Ok(frame)) => frame.is_trailers() || body.is_end_stream(),
+                Some(Err(_)) => false,
+            };
+            if complete || matches!(frame, Some(Err(_))) {
+                this.finish(complete);
+            }
         }
         Poll::Ready(frame)
     }
 
+    #[inline]
     fn is_end_stream(&self) -> bool {
-        self.inner
-            .as_ref()
-            .is_none_or(|(body, _)| http_body::Body::is_end_stream(body))
+        self.body.as_ref().is_none_or(Body::is_end_stream)
     }
-    fn size_hint(&self) -> http_body::SizeHint {
-        self.inner.as_ref().map_or_else(
-            || http_body::SizeHint::with_exact(0),
-            |(body, _)| http_body::Body::size_hint(body),
-        )
+
+    #[inline]
+    fn size_hint(&self) -> SizeHint {
+        self.body
+            .as_ref()
+            .map_or_else(|| SizeHint::with_exact(0), Body::size_hint)
+    }
+}
+
+pub struct H2Response<M: ExecutionMode>(H2TrackedBody<ResponseBody<M>>);
+
+impl<M: ExecutionMode> Body for H2Response<M> {
+    type Data = Bytes;
+    type Error = AioductError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, AioductError>>> {
+        Pin::new(&mut self.get_mut().0).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.0.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.0.size_hint()
     }
 }
 
@@ -652,9 +754,12 @@ impl H2Lease {
             self.complete();
             ResponseBody::from_boxed(M::empty_body())
         } else {
-            ResponseBody::from_boxed(M::box_h2_response(H2Response {
-                inner: Some((body, self)),
-            }))
+            match body.try_attach_h2_lease(self) {
+                Ok(tracked) => tracked,
+                Err((body, lease)) => ResponseBody::from_boxed(M::box_h2_response(H2Response(
+                    H2TrackedBody::tracked(body, lease),
+                ))),
+            }
         }
     }
 }
@@ -676,7 +781,9 @@ pub(crate) mod fuzz_harness {
     use http::{HeaderMap, HeaderValue, Version};
     use http_body::{Body, Frame, SizeHint};
 
-    use super::{ExchangeBudget, ExchangeUnavailable, H2Body, H2Lease, H3Lease, UploadData};
+    use super::{
+        ExchangeBudget, ExchangeUnavailable, H2Body, H2BudgetHandle, H2Lease, H3Lease, UploadData,
+    };
     use crate::AioductError;
     use crate::mode::SendMode;
     use crate::pool::connection::ActiveStreamPermit;
@@ -1000,7 +1107,10 @@ pub(crate) mod fuzz_harness {
             protocol,
             fuzz_now,
             group.clone(),
-            h2_control.clone(),
+            h2_control.clone().map(|control| H2BudgetHandle {
+                control,
+                keep_alive: None,
+            }),
             limit,
             expires,
             idle_timeout,
@@ -1457,26 +1567,30 @@ mod tests {
     use std::collections::VecDeque;
     use std::io;
     use std::num::NonZeroUsize;
-    use std::pin::Pin;
+    use std::pin::{Pin, pin};
     use std::sync::{Arc, Mutex};
     use std::task::{Context, Poll, Waker};
     use std::time::Duration;
 
     use bytes::{Bytes, BytesMut};
     use http::{Method, Request, Version};
+    use http_body::Body;
     use http_body_util::Empty;
     use hyper::rt::{Read, ReadBufCursor, Write};
     use parking_lot::Mutex as FastMutex;
 
-    use super::ExchangeBudget;
+    use super::{ExchangeBudget, H2Body};
     use crate::error::{AioductError, HttpProtocolError};
     use crate::h2_proto::frame::{self, Reason};
+    use crate::h2_proto::hpack::{Encoder, Indexing};
     use crate::h2_transport::handshake;
+    use crate::mode::SendMode;
     use crate::observer::{
         ConnectionObservation, ConnectionObservationEvent, ConnectionObservationOwner, Interest,
         NoopRequestObservation, Observer, RequestInfo,
     };
-    use crate::pool::connection::ConnectionMetrics;
+    use crate::pool::connection::{ActiveStreamPermit, ConnectionMetrics};
+    use crate::response::ResponseBody;
     use crate::runtime::fake::FakeRuntime;
     use crate::runtime::task_group::TaskGroup;
     use crate::runtime::{RuntimeCompletion, RuntimePoll};
@@ -1673,7 +1787,10 @@ mod tests {
                 Version::HTTP_2,
                 FakeRuntime::now,
                 group.clone(),
-                Some(Arc::clone(conn.control())),
+                Some(super::H2BudgetHandle {
+                    control: Arc::clone(conn.control()),
+                    keep_alive: Some(conn.keep_alive()),
+                }),
                 NonZeroUsize::new(8).unwrap(),
                 None,
                 Duration::from_secs(60),
@@ -1926,7 +2043,10 @@ mod tests {
                 Version::HTTP_2,
                 FakeRuntime::now,
                 group.clone(),
-                Some(Arc::clone(conn.control())),
+                Some(super::H2BudgetHandle {
+                    control: Arc::clone(conn.control()),
+                    keep_alive: Some(conn.keep_alive()),
+                }),
                 NonZeroUsize::new(8).unwrap(),
                 None,
                 Duration::from_secs(60),
@@ -1996,6 +2116,322 @@ mod tests {
             group.close();
             rt.block_on(group.drained());
             drop(conn);
+        });
+    }
+
+    #[test]
+    fn unboxed_tracked_h2_body_tracks_complete_streaming_trailers_and_early_drop() {
+        fn resp_headers_wire(stream_id: u32, end_stream: bool) -> Vec<u8> {
+            let mut enc = Encoder::default();
+            let mut block = Vec::new();
+            enc.begin_block(&mut block);
+            enc.encode_field(b":status", b"200", Indexing::Without, &mut block);
+            let mut out = BytesMut::new();
+            frame::encode_headers_block(stream_id, &block, end_stream, 16_384, &mut out);
+            out.to_vec()
+        }
+
+        fn resp_trailers_wire(stream_id: u32) -> Vec<u8> {
+            let mut enc = Encoder::default();
+            let mut block = Vec::new();
+            enc.begin_block(&mut block);
+            enc.encode_field(b"x-digest", b"sha256=ok", Indexing::Without, &mut block);
+            let mut out = BytesMut::new();
+            frame::encode_headers_block(stream_id, &block, true, 16_384, &mut out);
+            out.to_vec()
+        }
+
+        fn resp_data_wire(stream_id: u32, payload: &[u8], end_stream: bool) -> Vec<u8> {
+            let mut out = BytesMut::new();
+            frame::encode_data(stream_id, payload, end_stream, &mut out);
+            out.to_vec()
+        }
+
+        FakeRuntime::enter(|rt| {
+            let (io, peer) = mock_duplex();
+            let (conn, driver) = handshake::<FakeRuntime, _, H2Body<Empty<Bytes>>>(io, None);
+            let group = TaskGroup::default();
+            let (budget, permit1) = ExchangeBudget::new(
+                Version::HTTP_2,
+                FakeRuntime::now,
+                group.clone(),
+                Some(super::H2BudgetHandle {
+                    control: Arc::clone(conn.control()),
+                    keep_alive: Some(conn.keep_alive()),
+                }),
+                NonZeroUsize::new(8).unwrap(),
+                None,
+                Duration::from_secs(60),
+                None,
+            );
+            FakeRuntime::spawn_send(group.track(driver).unwrap());
+
+            peer.push_bytes(&settings_empty());
+            rt.run_until_stalled();
+
+            let expect_h2_lease = |permit: ActiveStreamPermit| match permit {
+                ActiveStreamPermit::H2(lease) => lease,
+                _ => unreachable!("test uses HTTP/2 budget"),
+            };
+            let poll_ready_ok = |poll: Poll<Result<crate::h2_transport::H2OpenedResponse, _>>| {
+                let Poll::Ready(res) = poll else {
+                    unreachable!("response future must be ready");
+                };
+                res.unwrap()
+            };
+            let poll_ready_frame =
+                |poll: Poll<Option<Result<http_body::Frame<Bytes>, AioductError>>>| {
+                    let Poll::Ready(Some(res)) = poll else {
+                        unreachable!("body frame must be ready");
+                    };
+                    res.unwrap()
+                };
+
+            // 1. Complete single-read response wrapped inline in `ResponseBody::H2`
+            //    releases its H2 lease cleanly on drain without abandoning.
+            let mut lease1 = expect_h2_lease(permit1);
+            let req1 = Request::builder()
+                .method(Method::GET)
+                .uri("https://example.com/complete")
+                .version(Version::HTTP_2)
+                .body(lease1.submit(Empty::new()))
+                .unwrap();
+            let mut fut1 = pin!(conn.send_request(req1));
+            assert!(rt.poll_until_stalled(fut1.as_mut()).is_pending());
+            let mut w1 = resp_headers_wire(1, false);
+            w1.extend_from_slice(&resp_data_wire(1, b"hello", true));
+            peer.push_bytes(&w1);
+            let opened1 = poll_ready_ok(rt.poll_until_stalled(fut1.as_mut()));
+            let body1 = lease1.receive::<SendMode>(ResponseBody::from_h2(opened1.body));
+            // Attempting to attach a second H2 lease to an already-tracked inline
+            // H2 body returns `Err((body, lease))` and falls back to boxed `H2Response`.
+            let extra_lease = expect_h2_lease(budget.reserve(None).ok().unwrap());
+            let Err((body1, extra_lease)) = body1.try_attach_h2_lease(extra_lease) else {
+                unreachable!("second lease attachment must fall back");
+            };
+            let mut boxed_fallback = Box::pin(extra_lease.receive::<SendMode>(body1));
+            assert!(!boxed_fallback.is_end_stream());
+            assert_eq!(boxed_fallback.size_hint().exact(), Some(5));
+            let mut cx = Context::from_waker(Waker::noop());
+            let f1 = poll_ready_frame(boxed_fallback.as_mut().poll_frame(&mut cx));
+            assert_eq!(f1.into_data().unwrap().as_ref(), b"hello");
+            assert!(boxed_fallback.is_end_stream());
+            assert_eq!(boxed_fallback.size_hint().exact(), Some(0));
+            assert!(matches!(
+                boxed_fallback.as_mut().poll_frame(&mut cx),
+                Poll::Ready(None)
+            ));
+            drop(boxed_fallback);
+            assert!(budget.accepting());
+            assert_eq!(budget.state.lock().live, 0);
+
+            // 2. Streaming response with trailers completes cleanly after
+            //    consuming both DATA and trailers.
+            let mut lease2 = expect_h2_lease(budget.reserve(None).ok().unwrap());
+            let req2 = Request::builder()
+                .method(Method::GET)
+                .uri("https://example.com/trailers")
+                .version(Version::HTTP_2)
+                .body(lease2.submit(Empty::new()))
+                .unwrap();
+            let mut fut2 = pin!(conn.send_request(req2));
+            assert!(rt.poll_until_stalled(fut2.as_mut()).is_pending());
+            peer.push_bytes(&resp_headers_wire(3, false));
+            let opened2 = poll_ready_ok(rt.poll_until_stalled(fut2.as_mut()));
+            let mut body2 =
+                Box::pin(lease2.receive::<SendMode>(ResponseBody::from_h2(opened2.body)));
+            peer.push_bytes(&resp_data_wire(3, b"chunk", false));
+            rt.run_until_stalled();
+            let f2 = poll_ready_frame(body2.as_mut().poll_frame(&mut cx));
+            assert_eq!(f2.into_data().unwrap().as_ref(), b"chunk");
+            peer.push_bytes(&resp_trailers_wire(3));
+            rt.run_until_stalled();
+            let t2 = poll_ready_frame(body2.as_mut().poll_frame(&mut cx));
+            assert_eq!(t2.into_trailers().unwrap()["x-digest"], "sha256=ok");
+            assert!(matches!(
+                body2.as_mut().poll_frame(&mut cx),
+                Poll::Ready(None)
+            ));
+            drop(body2);
+            assert!(budget.accepting());
+            assert_eq!(budget.state.lock().live, 0);
+
+            // 3. Dropping an incomplete inline-tracked H2 body marks the
+            //    exchange abandoned.
+            let mut lease3 = expect_h2_lease(budget.reserve(None).ok().unwrap());
+            let req3 = Request::builder()
+                .method(Method::GET)
+                .uri("https://example.com/drop-early")
+                .version(Version::HTTP_2)
+                .body(lease3.submit(Empty::new()))
+                .unwrap();
+            let mut fut3 = pin!(conn.send_request(req3));
+            assert!(rt.poll_until_stalled(fut3.as_mut()).is_pending());
+            peer.push_bytes(&resp_headers_wire(5, false));
+            let opened3 = poll_ready_ok(rt.poll_until_stalled(fut3.as_mut()));
+            let body3 = lease3.receive::<SendMode>(ResponseBody::from_h2(opened3.body));
+            drop(body3); // dropped before EOF!
+            assert!(
+                !budget.accepting(),
+                "dropping incomplete tracked H2 body must abandon the exchange"
+            );
+
+            group.close();
+            rt.block_on(group.drained());
+            drop(conn);
+        });
+    }
+
+    #[test]
+    fn evicted_h2_budget_keeps_driver_alive_until_unread_complete_body_finishes() {
+        fn complete_resp_wire(stream_id: u32, payload: &[u8]) -> Vec<u8> {
+            let mut enc = Encoder::default();
+            let mut block = Vec::new();
+            enc.begin_block(&mut block);
+            enc.encode_field(b":status", b"200", Indexing::Without, &mut block);
+            let mut out = BytesMut::new();
+            frame::encode_headers_block(stream_id, &block, false, 16_384, &mut out);
+            frame::encode_data(stream_id, payload, true, &mut out);
+            out.to_vec()
+        }
+
+        // 1. Cache eviction (`withdraw` + `close_if_unused` + dropping the last
+        //    `H2Connection`) must NOT shut down the H2 driver while an unread
+        //    single-read complete response body still holds its pool lease.
+        FakeRuntime::enter(|rt| {
+            let obs = ClosedRecorder::default();
+            let (io, peer) = mock_duplex();
+            let (conn, mut driver) = handshake::<FakeRuntime, _, H2Body<Empty<Bytes>>>(io, None);
+            driver.set_metrics(make_metrics(&obs));
+            let group = TaskGroup::default();
+            let (budget, permit) = ExchangeBudget::new(
+                Version::HTTP_2,
+                FakeRuntime::now,
+                group.clone(),
+                Some(super::H2BudgetHandle {
+                    control: Arc::clone(conn.control()),
+                    keep_alive: Some(conn.keep_alive()),
+                }),
+                NonZeroUsize::new(2).unwrap(),
+                None,
+                Duration::from_secs(60),
+                None,
+            );
+            FakeRuntime::spawn_send(group.track(driver).unwrap());
+
+            peer.push_bytes(&settings_empty());
+            rt.run_until_stalled();
+
+            let ActiveStreamPermit::H2(mut lease) = permit else {
+                unreachable!("expected H2 permit");
+            };
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri("https://example.com/evict-race")
+                .version(Version::HTTP_2)
+                .body(lease.submit(Empty::new()))
+                .unwrap();
+            let mut fut = pin!(conn.send_request(req));
+            assert!(rt.poll_until_stalled(fut.as_mut()).is_pending());
+
+            peer.push_bytes(&complete_resp_wire(1, b"hello tls"));
+            let Poll::Ready(Ok(opened)) = rt.poll_until_stalled(fut.as_mut()) else {
+                unreachable!("expected complete response");
+            };
+            let mut body = Box::pin(lease.receive::<SendMode>(ResponseBody::from_h2(opened.body)));
+
+            // Simulate `pool.evict(&key)`: withdraw eligibility, dispose cache
+            // entry, and drop the last `H2Connection` handle.
+            budget.withdraw();
+            budget.close_if_unused();
+            drop(conn);
+            rt.run_until_stalled();
+
+            assert!(
+                !group.is_closing(),
+                "evicted H2 connection must stay open while unread response holds its lease"
+            );
+            assert_eq!(
+                rt.pending_tasks(),
+                1,
+                "H2Driver must remain alive until the unread response body finishes"
+            );
+
+            // Draining the response body releases the final lease, retires the
+            // group cleanly, and drops the keep-alive without synthetic `Closed`.
+            let mut cx = Context::from_waker(Waker::noop());
+            let Poll::Ready(Some(Ok(frame))) = body.as_mut().poll_frame(&mut cx) else {
+                unreachable!("expected data frame");
+            };
+            assert_eq!(frame.into_data().unwrap().as_ref(), b"hello tls");
+            drop(body);
+            assert!(group.is_closing());
+            rt.run_until_stalled();
+            rt.block_on(group.drained());
+            assert!(obs.snapshot().is_empty());
+        });
+
+        // 2. Transport-side withdrawal (`withdraw_transport`, e.g. stream-ID
+        //    exhaustion) while a live exchange exists keeps the driver open
+        //    until that exchange finishes, then drops `H2KeepAlive` to exit.
+        FakeRuntime::enter(|rt| {
+            let (io, peer) = mock_duplex();
+            let (conn, driver) = handshake::<FakeRuntime, _, H2Body<Empty<Bytes>>>(io, None);
+            let group = TaskGroup::default();
+            let (budget, permit) = ExchangeBudget::new(
+                Version::HTTP_2,
+                FakeRuntime::now,
+                group.clone(),
+                Some(super::H2BudgetHandle {
+                    control: Arc::clone(conn.control()),
+                    keep_alive: Some(conn.keep_alive()),
+                }),
+                NonZeroUsize::new(2).unwrap(),
+                None,
+                Duration::from_secs(60),
+                None,
+            );
+            FakeRuntime::spawn_send(group.track(driver).unwrap());
+
+            peer.push_bytes(&settings_empty());
+            rt.run_until_stalled();
+
+            let ActiveStreamPermit::H2(mut lease) = permit else {
+                unreachable!("expected H2 permit");
+            };
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri("https://example.com/exhausted")
+                .version(Version::HTTP_2)
+                .body(lease.submit(Empty::new()))
+                .unwrap();
+            let mut fut = pin!(conn.send_request(req));
+            assert!(rt.poll_until_stalled(fut.as_mut()).is_pending());
+            peer.push_bytes(&complete_resp_wire(1, b"done"));
+            let Poll::Ready(Ok(opened)) = rt.poll_until_stalled(fut.as_mut()) else {
+                unreachable!("expected complete response");
+            };
+            let mut body = Box::pin(lease.receive::<SendMode>(ResponseBody::from_h2(opened.body)));
+
+            budget.withdraw_transport();
+            drop(conn);
+            rt.run_until_stalled();
+            assert_eq!(rt.pending_tasks(), 1);
+
+            let mut cx = Context::from_waker(Waker::noop());
+            let Poll::Ready(Some(Ok(frame))) = body.as_mut().poll_frame(&mut cx) else {
+                unreachable!("expected data frame");
+            };
+            assert_eq!(frame.into_data().unwrap().as_ref(), b"done");
+            drop(body);
+            rt.run_until_stalled();
+            assert_eq!(
+                rt.pending_tasks(),
+                0,
+                "dropping final lease after withdraw_transport must release H2KeepAlive so driver exits"
+            );
+            group.close();
+            rt.block_on(group.drained());
         });
     }
 }

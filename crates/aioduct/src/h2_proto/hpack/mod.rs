@@ -8,8 +8,13 @@ mod tests;
 
 use bytes::Bytes;
 
-use self::dynamic_table::{DEFAULT_MAX_TABLE_SIZE, DynamicTable, entry_size};
+pub(crate) use self::dynamic_table::CachedHeader;
+use self::dynamic_table::{DEFAULT_MAX_TABLE_SIZE, DynamicEntryRef, DynamicTable, entry_size};
 use self::static_table::{STATIC_TABLE_LEN, StaticMatch};
+
+/// Capacity threshold above which the decoder's reusable Huffman scratch
+/// buffer is shrunk back down after decoding an unusually large string.
+const HUFFMAN_SCRATCH_SHRINK_THRESHOLD: usize = 16 * 1024;
 
 /// Maximum number of continuation bytes allowed after the prefix octet in an
 /// RFC 7541 §5.1 integer encoding (caps decoded integers within `u32`).
@@ -62,11 +67,40 @@ pub(crate) enum Indexing {
 }
 
 /// A single decoded header field emitted by [`Decoder::decode`].
+#[cfg(any(test, feature = "__fuzz"))]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct DecodedField {
     pub(crate) name: Bytes,
     pub(crate) value: Bytes,
     pub(crate) sensitive: bool,
+}
+
+/// Borrowed/cached view of a decoded HPACK field passed to
+/// [`Decoder::decode_with_cache`] so response header/trailer decoding avoids
+/// redundant `Bytes` clones and re-validation on steady-state dynamic hits.
+pub(crate) enum DecodedHeaderField<'a> {
+    /// Indexed hit in the decoder's dynamic table carrying a previously
+    /// validated RFC 9113 regular `(HeaderName, HeaderValue)` pair.
+    Cached(&'a CachedHeader),
+    /// Indexed hit in the static table (zero-allocation `'static` slices).
+    Static {
+        name: &'static [u8],
+        value: &'static [u8],
+    },
+    /// Indexed hit in the dynamic table stored in raw `Bytes` form (e.g.
+    /// pseudo-header or previously rejected field).
+    DynamicRaw { name: &'a [u8], value: &'a Bytes },
+    /// Literal field whose name and value are borrowed from the input slice or
+    /// the decoder's reusable scratch buffers (zero upfront `Bytes` allocation).
+    Literal {
+        name: &'a [u8],
+        value: &'a [u8],
+        sensitive: bool,
+        /// `true` when this field is about to be inserted into the dynamic
+        /// table and the caller may return `Some(CachedHeader)` to cache the
+        /// validated `(HeaderName, HeaderValue)` pair.
+        will_index: bool,
+    },
 }
 
 /// RFC 7541 HPACK header block encoder.
@@ -189,24 +223,30 @@ impl Encoder {
         }
 
         // Check static table first (shorter indices, zero dynamic table cost).
-        let static_match = static_table::find(name, value);
-        if let Some(StaticMatch::Exact(index)) = static_match {
-            encode_integer(index as u32, 7, 0x80, out);
-            return;
-        }
-
-        // Check dynamic table for exact match or name match.
-        let dyn_match = self.table.find(name, value);
-        if let Some((dyn_idx, true)) = dyn_match {
-            let index = STATIC_TABLE_LEN + 1 + dyn_idx;
-            encode_integer(index as u32, 7, 0x80, out);
-            return;
-        }
-
-        let name_index = match (static_match, dyn_match) {
-            (Some(StaticMatch::NameOnly(idx)), _) => Some(idx),
-            (_, Some((dyn_idx, false))) => Some(STATIC_TABLE_LEN + 1 + dyn_idx),
-            _ => None,
+        let (name_index, static_name_idx) = match static_table::find(name, value) {
+            Some(StaticMatch::Exact(index)) => {
+                encode_integer(index as u32, 7, 0x80, out);
+                return;
+            }
+            Some(StaticMatch::NameOnly(idx)) => {
+                // Static table already gave a shorter name index; only probe
+                // the dynamic table for an exact `(name, value)` match.
+                if let Some(dyn_idx) = self.table.find_exact(name, value) {
+                    let index = STATIC_TABLE_LEN + 1 + dyn_idx;
+                    encode_integer(index as u32, 7, 0x80, out);
+                    return;
+                }
+                (Some(idx), Some(idx))
+            }
+            None => match self.table.find(name, value) {
+                Some((dyn_idx, true)) => {
+                    let index = STATIC_TABLE_LEN + 1 + dyn_idx;
+                    encode_integer(index as u32, 7, 0x80, out);
+                    return;
+                }
+                Some((dyn_idx, false)) => (Some(STATIC_TABLE_LEN + 1 + dyn_idx), None),
+                None => (None, None),
+            },
         };
 
         // Avoid evicting the entire table for an entry that cannot fit anyway.
@@ -215,13 +255,10 @@ impl Encoder {
 
         if can_index {
             self.encode_literal(name_index, name, value, 6, 0x40, out);
-            let stored_name = match static_match {
-                Some(StaticMatch::NameOnly(idx)) => static_table::get(idx).map_or_else(
-                    || Bytes::copy_from_slice(name),
-                    |(n, _)| Bytes::from_static(n),
-                ),
-                _ => Bytes::copy_from_slice(name),
-            };
+            let stored_name = static_name_idx.and_then(static_table::get).map_or_else(
+                || Bytes::copy_from_slice(name),
+                |(n, _)| Bytes::from_static(n),
+            );
             self.table
                 .insert(stored_name, Bytes::copy_from_slice(value));
         } else {
@@ -280,6 +317,11 @@ pub(crate) struct Decoder {
     /// Upper bound on dynamic table size updates advertised via local
     /// `SETTINGS_HEADER_TABLE_SIZE`.
     max_allowed_table_size: usize,
+    /// Reusable scratch buffer for Huffman-decoded literal values.
+    huffman_scratch: Vec<u8>,
+    /// Reusable scratch buffer for Huffman-decoded or dynamic-table-referenced
+    /// literal names.
+    name_scratch: Vec<u8>,
 }
 
 impl Default for Decoder {
@@ -293,6 +335,8 @@ impl Decoder {
         Self {
             table: DynamicTable::new(max_table_size),
             max_allowed_table_size: max_table_size,
+            huffman_scratch: Vec::new(),
+            name_scratch: Vec::new(),
         }
     }
 
@@ -321,6 +365,16 @@ impl Decoder {
         }
     }
 
+    /// Decode a complete HPACK header block fragment, discarding emitted fields
+    /// while keeping the connection-wide dynamic table synchronized.
+    pub(crate) fn decode_discard(
+        &mut self,
+        input: &[u8],
+        max_header_list_size: usize,
+    ) -> Result<(), HpackRejection> {
+        self.decode_with_cache(input, max_header_list_size, |_| None)
+    }
+
     /// Decode a complete HPACK header block fragment, invoking `on_field` for
     /// each decoded field while enforcing `max_header_list_size`.
     ///
@@ -329,11 +383,60 @@ impl Decoder {
     /// synchronized with the peer and then returns
     /// `Err(HpackRejection::HeaderListTooLarge)` (unless a wire-level HPACK
     /// compression error occurs, which takes precedence).
+    #[cfg(any(test, feature = "__fuzz"))]
     pub(crate) fn decode(
+        &mut self,
+        input: &[u8],
+        max_header_list_size: usize,
+        mut on_field: impl FnMut(DecodedField),
+    ) -> Result<(), HpackRejection> {
+        self.decode_with_cache(input, max_header_list_size, |field| {
+            match field {
+                DecodedHeaderField::Cached(cached) => {
+                    on_field(DecodedField {
+                        name: Bytes::copy_from_slice(cached.name.as_str().as_bytes()),
+                        value: Bytes::copy_from_slice(cached.value.as_bytes()),
+                        sensitive: false,
+                    });
+                }
+                DecodedHeaderField::Static { name, value } => {
+                    on_field(DecodedField {
+                        name: Bytes::from_static(name),
+                        value: Bytes::from_static(value),
+                        sensitive: false,
+                    });
+                }
+                DecodedHeaderField::DynamicRaw { name, value } => {
+                    on_field(DecodedField {
+                        name: Bytes::copy_from_slice(name),
+                        value: value.clone(),
+                        sensitive: false,
+                    });
+                }
+                DecodedHeaderField::Literal {
+                    name,
+                    value,
+                    sensitive,
+                    ..
+                } => {
+                    on_field(DecodedField {
+                        name: Bytes::copy_from_slice(name),
+                        value: Bytes::copy_from_slice(value),
+                        sensitive,
+                    });
+                }
+            }
+            None
+        })
+    }
+
+    /// Decode a complete HPACK header block fragment with optional decoder-side
+    /// validated header caching for dynamic-table entries.
+    pub(crate) fn decode_with_cache(
         &mut self,
         mut input: &[u8],
         max_header_list_size: usize,
-        mut on_field: impl FnMut(DecodedField),
+        mut on_field: impl FnMut(DecodedHeaderField<'_>) -> Option<CachedHeader>,
     ) -> Result<(), HpackRejection> {
         let mut saw_header = false;
         let mut table_updates: usize = 0;
@@ -346,16 +449,53 @@ impl Decoder {
                 // 6.1. Indexed Header Field Representation (1xxxxxxx)
                 saw_header = true;
                 let index = decode_integer(&mut input, 7)? as usize;
-                let (name, value) = self.lookup(index)?;
-                list_size = list_size.saturating_add(entry_size(name.len(), value.len()));
-                if list_size > max_header_list_size {
-                    list_size_exceeded = true;
-                } else if !list_size_exceeded {
-                    on_field(DecodedField {
-                        name,
-                        value,
-                        sensitive: false,
-                    });
+                //= references/rfc/rfc7541.txt#section-6.1
+                //# The index value of 0 is not used.  It MUST be treated as a decoding
+                //# error if found in an indexed header field representation.
+                if index == 0 {
+                    return Err(HpackRejection::InvalidIndex);
+                }
+                if let Some((name, value)) = static_table::get(index) {
+                    list_size = list_size.saturating_add(entry_size(name.len(), value.len()));
+                    if list_size > max_header_list_size {
+                        list_size_exceeded = true;
+                    } else if !list_size_exceeded {
+                        let _ = on_field(DecodedHeaderField::Static { name, value });
+                    }
+                } else {
+                    //= references/rfc/rfc7541.txt#section-2.3.3
+                    //# Indices strictly greater than the sum of the lengths of both tables
+                    //# MUST be treated as a decoding error.
+                    let dyn_idx = index - STATIC_TABLE_LEN - 1;
+                    let entry = self
+                        .table
+                        .get_ref(dyn_idx)
+                        .ok_or(HpackRejection::InvalidIndex)?;
+                    match entry {
+                        DynamicEntryRef::Cached(cached) => {
+                            list_size = list_size.saturating_add(entry_size(
+                                cached.name.as_str().len(),
+                                cached.value.len(),
+                            ));
+                            if list_size > max_header_list_size {
+                                list_size_exceeded = true;
+                            } else if !list_size_exceeded {
+                                let _ = on_field(DecodedHeaderField::Cached(cached));
+                            }
+                        }
+                        DynamicEntryRef::Raw { name, value } => {
+                            list_size =
+                                list_size.saturating_add(entry_size(name.len(), value.len()));
+                            if list_size > max_header_list_size {
+                                list_size_exceeded = true;
+                            } else if !list_size_exceeded {
+                                let _ = on_field(DecodedHeaderField::DynamicRaw {
+                                    name: name.as_ref(),
+                                    value,
+                                });
+                            }
+                        }
+                    }
                 }
             } else if (first & 0x40) != 0 {
                 // 6.2.1. Literal Header Field with Incremental Indexing (01xxxxxx)
@@ -365,22 +505,49 @@ impl Decoder {
                 //# inserting it as a new entry into the dynamic table.
                 saw_header = true;
                 let name_index = decode_integer(&mut input, 6)? as usize;
-                let name = if name_index == 0 {
-                    decode_string(&mut input)?
+                let static_name_hit: Option<&'static [u8]>;
+                let name_bytes: &[u8] = if name_index == 0 {
+                    static_name_hit = None;
+                    decode_string_slice(&mut input, &mut self.name_scratch)?
+                } else if let Some((static_name, _)) = static_table::get(name_index) {
+                    static_name_hit = Some(static_name);
+                    static_name
                 } else {
-                    self.lookup_name(name_index)?
+                    static_name_hit = None;
+                    let dyn_idx = name_index - STATIC_TABLE_LEN - 1;
+                    let found = self
+                        .table
+                        .get_name_bytes(dyn_idx)
+                        .ok_or(HpackRejection::InvalidIndex)?;
+                    self.name_scratch.clear();
+                    self.name_scratch.extend_from_slice(found);
+                    self.name_scratch.as_slice()
                 };
-                let value = decode_string(&mut input)?;
-                list_size = list_size.saturating_add(entry_size(name.len(), value.len()));
-                self.table.insert(name.clone(), value.clone());
+                let value_bytes = decode_string_slice(&mut input, &mut self.huffman_scratch)?;
+                list_size =
+                    list_size.saturating_add(entry_size(name_bytes.len(), value_bytes.len()));
                 if list_size > max_header_list_size {
                     list_size_exceeded = true;
-                } else if !list_size_exceeded {
-                    on_field(DecodedField {
-                        name,
-                        value,
+                }
+                let cached = if !list_size_exceeded {
+                    on_field(DecodedHeaderField::Literal {
+                        name: name_bytes,
+                        value: value_bytes,
                         sensitive: false,
-                    });
+                        will_index: true,
+                    })
+                } else {
+                    None
+                };
+                if let Some(cached) = cached {
+                    self.table.insert_cached(cached);
+                } else {
+                    let raw_name = match static_name_hit {
+                        Some(static_name) => Bytes::from_static(static_name),
+                        None => Bytes::copy_from_slice(name_bytes),
+                    };
+                    self.table
+                        .insert(raw_name, Bytes::copy_from_slice(value_bytes));
                 }
             } else if (first & 0x20) != 0 {
                 // 6.3. Dynamic Table Size Update (001xxxxx)
@@ -414,66 +581,43 @@ impl Decoder {
                 saw_header = true;
                 let sensitive = (first & 0x10) != 0;
                 let name_index = decode_integer(&mut input, 4)? as usize;
-                let name = if name_index == 0 {
-                    decode_string(&mut input)?
+                let name_bytes: &[u8] = if name_index == 0 {
+                    decode_string_slice(&mut input, &mut self.name_scratch)?
+                } else if let Some((static_name, _)) = static_table::get(name_index) {
+                    static_name
                 } else {
-                    self.lookup_name(name_index)?
+                    let dyn_idx = name_index - STATIC_TABLE_LEN - 1;
+                    self.table
+                        .get_name_bytes(dyn_idx)
+                        .ok_or(HpackRejection::InvalidIndex)?
                 };
-                let value = decode_string(&mut input)?;
-                list_size = list_size.saturating_add(entry_size(name.len(), value.len()));
+                let value_bytes = decode_string_slice(&mut input, &mut self.huffman_scratch)?;
+                list_size =
+                    list_size.saturating_add(entry_size(name_bytes.len(), value_bytes.len()));
                 if list_size > max_header_list_size {
                     list_size_exceeded = true;
                 } else if !list_size_exceeded {
-                    on_field(DecodedField {
-                        name,
-                        value,
+                    let _ = on_field(DecodedHeaderField::Literal {
+                        name: name_bytes,
+                        value: value_bytes,
                         sensitive,
+                        will_index: false,
                     });
                 }
             }
+        }
+
+        if self.huffman_scratch.capacity() > HUFFMAN_SCRATCH_SHRINK_THRESHOLD {
+            self.huffman_scratch = Vec::new();
+        }
+        if self.name_scratch.capacity() > HUFFMAN_SCRATCH_SHRINK_THRESHOLD {
+            self.name_scratch = Vec::new();
         }
 
         if list_size_exceeded {
             return Err(HpackRejection::HeaderListTooLarge);
         }
         Ok(())
-    }
-
-    //= references/rfc/rfc7541.txt#section-2.3.3
-    //# Indices strictly greater than the sum of the lengths of both tables
-    //# MUST be treated as a decoding error.
-    //
-    //= references/rfc/rfc7541.txt#section-6.1
-    //# The index value of 0 is not used.  It MUST be treated as a decoding
-    //# error if found in an indexed header field representation.
-    fn lookup(&self, index: usize) -> Result<(Bytes, Bytes), HpackRejection> {
-        if index == 0 {
-            return Err(HpackRejection::InvalidIndex);
-        }
-        if let Some((name, value)) = static_table::get(index) {
-            return Ok((Bytes::from_static(name), Bytes::from_static(value)));
-        }
-        let dyn_idx = index - STATIC_TABLE_LEN - 1;
-        let (name, value) = self
-            .table
-            .get(dyn_idx)
-            .ok_or(HpackRejection::InvalidIndex)?;
-        Ok((name.clone(), value.clone()))
-    }
-
-    fn lookup_name(&self, index: usize) -> Result<Bytes, HpackRejection> {
-        if index == 0 {
-            return Err(HpackRejection::InvalidIndex);
-        }
-        if let Some((name, _)) = static_table::get(index) {
-            return Ok(Bytes::from_static(name));
-        }
-        let dyn_idx = index - STATIC_TABLE_LEN - 1;
-        let (name, _) = self
-            .table
-            .get(dyn_idx)
-            .ok_or(HpackRejection::InvalidIndex)?;
-        Ok(name.clone())
     }
 }
 
@@ -636,8 +780,12 @@ pub(super) mod fuzz_access {
     }
 }
 
-/// Decode an RFC 7541 §5.2 string literal (raw or Huffman-encoded).
-fn decode_string(input: &mut &[u8]) -> Result<Bytes, HpackRejection> {
+/// Decode an RFC 7541 §5.2 string literal into a borrowed slice (zero
+/// allocation for raw strings; reuses `scratch` for Huffman-encoded strings).
+fn decode_string_slice<'a, 'b: 'a>(
+    input: &mut &'b [u8],
+    scratch: &'a mut Vec<u8>,
+) -> Result<&'a [u8], HpackRejection> {
     let &first = input.first().ok_or(HpackRejection::UnexpectedEof)?;
     let is_huffman = (first & 0x80) != 0;
     let len = decode_integer(input, 7)? as usize;
@@ -647,9 +795,17 @@ fn decode_string(input: &mut &[u8]) -> Result<Bytes, HpackRejection> {
     let (raw, rest) = input.split_at(len);
     *input = rest;
     if is_huffman {
-        let decoded = huffman::decode(raw)?;
-        Ok(Bytes::from(decoded))
+        huffman::decode_into(raw, scratch)?;
+        Ok(scratch.as_slice())
     } else {
-        Ok(Bytes::copy_from_slice(raw))
+        Ok(raw)
     }
+}
+
+/// Decode an RFC 7541 §5.2 string literal (raw or Huffman-encoded).
+#[cfg(feature = "__fuzz")]
+fn decode_string(input: &mut &[u8]) -> Result<Bytes, HpackRejection> {
+    let mut scratch = Vec::new();
+    let slice = decode_string_slice(input, &mut scratch)?;
+    Ok(Bytes::copy_from_slice(slice))
 }

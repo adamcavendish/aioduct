@@ -317,6 +317,11 @@ impl BenchH2Proto {
         .encode(&mut self.wire_in);
         self.wire_in.extend_from_slice(body);
 
+        if let Some(next) = self.now.checked_add(Duration::from_millis(50)) {
+            self.now = next;
+        } else {
+            *self = Self::new();
+        }
         self.conn.feed_bytes(&self.wire_in, self.now);
         let mut received = 0usize;
         while let Some(ev) = self.conn.poll_event() {

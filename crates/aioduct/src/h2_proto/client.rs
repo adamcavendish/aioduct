@@ -17,9 +17,9 @@ use super::flow_control::{
     WindowUpdateGuard, WindowUpdateVerdict,
 };
 use super::frame::{
-    self, BorrowedFrame, CLIENT_PREFACE, FLAG_ACK, FLAG_END_STREAM, FRAME_HEADER_LEN, FrameHeader,
-    FrameRejection, MAX_STREAM_ID, Reason, SETTING_ENTRY_LEN, TYPE_CONTINUATION, TYPE_DATA,
-    TYPE_SETTINGS,
+    self, BorrowedFrame, CLIENT_PREFACE, FLAG_ACK, FLAG_END_STREAM, FLAG_PADDED, FRAME_HEADER_LEN,
+    FrameHeader, FrameRejection, MAX_STREAM_ID, Reason, SETTING_ENTRY_LEN, TYPE_CONTINUATION,
+    TYPE_DATA, TYPE_SETTINGS,
 };
 use super::headers::{
     HeaderBlockRejection, OutgoingBodyLength, build_response_head, decode_response_headers,
@@ -257,6 +257,12 @@ struct PendingHeaders {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DataAccountingOutcome {
+    SuppressedOrFailed,
+    Deliver { fully_closed: bool },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum StreamRecvState {
     AwaitingHeaders,
     ReceivingBody,
@@ -294,6 +300,25 @@ impl StreamEntry {
     fn is_unprocessed(&self) -> bool {
         self.recv_state == StreamRecvState::AwaitingHeaders && self.interim_responses == 0
     }
+}
+
+#[derive(Clone, Copy, Default)]
+struct DataRunPreview {
+    frames: usize,
+    payload_bytes: usize,
+}
+
+#[derive(Clone, Copy)]
+struct CoalescedDataRun {
+    consumed: usize,
+    ended: bool,
+}
+
+#[inline]
+fn parse_frame_header(bytes: &[u8]) -> FrameHeader {
+    let mut raw = [0u8; FRAME_HEADER_LEN];
+    raw.copy_from_slice(&bytes[..FRAME_HEADER_LEN]);
+    FrameHeader::parse(&raw)
 }
 
 /// Fixed-interval integer token bucket bounding peer-triggered control frames
@@ -893,23 +918,34 @@ impl ClientConnection {
     /// True if `stream_id` has room for another request body chunk without
     /// buffering ahead of a zero peer flow-control window or a saturated wire
     /// output buffer.
+    #[cfg(test)]
     pub(crate) fn can_queue_data(&self, stream_id: u32) -> bool {
+        self.send_queue_headroom(stream_id) > 0
+    }
+
+    /// Remaining request-body bytes `stream_id` may queue in a single driver
+    /// pass before hitting peer flow control, `max_send_buf_size`, or the
+    /// wire output high-water mark (`0` means blocked; `>= 1` accepts at least
+    /// one chunk when `send_buffered == 0`, matching `can_queue_data`).
+    pub(crate) fn send_queue_headroom(&self, stream_id: u32) -> usize {
         let high_water = self.out_buf_data_high_water();
-        self.streams.get(&stream_id).is_some_and(|s| {
+        self.streams.get(&stream_id).map_or(0, |s| {
             if s.local_end_queued || s.local_closed {
-                return false;
+                return 0;
             }
-            if self.out_buf.len() >= high_water && s.send_buffered > 0 {
-                return false;
+            if self.out_buf.len() >= high_water {
+                return usize::from(s.send_buffered == 0);
             }
-            if s.send_buffered == 0 {
-                return true;
-            }
-            let window = s
+            let cap = s
                 .send_window
                 .available()
-                .min(self.conn_send_window.available());
-            s.send_buffered < window.min(self.local.max_send_buf_size)
+                .min(self.conn_send_window.available())
+                .min(self.local.max_send_buf_size);
+            if s.send_buffered == 0 {
+                cap.max(1)
+            } else {
+                cap.saturating_sub(s.send_buffered)
+            }
         })
     }
 
@@ -986,6 +1022,32 @@ impl ClientConnection {
     /// Pop the next protocol event emitted by the state machine.
     pub(crate) fn poll_event(&mut self) -> Option<ClientEvent> {
         self.events.pop_front()
+    }
+
+    /// Inspect the next pending protocol event without removing it.
+    #[inline]
+    pub(crate) fn peek_event(&self) -> Option<&ClientEvent> {
+        self.events.front()
+    }
+
+    /// Pop the next queued event if it is a complete `ResponseData { end_stream: true }`
+    /// matching `stream_id`, enabling the transport's single-read inline body fast path.
+    pub(crate) fn take_complete_response_data(&mut self, stream_id: u32) -> Option<Bytes> {
+        let matches = matches!(
+            self.events.front(),
+            Some(ClientEvent::ResponseData {
+                stream_id: next_id,
+                end_stream: true,
+                ..
+            }) if *next_id == stream_id
+        );
+        if !matches {
+            return None;
+        }
+        match self.events.pop_front() {
+            Some(ClientEvent::ResponseData { data, .. }) => Some(data),
+            _ => None,
+        }
     }
 
     /// Earliest timer deadline needed by keep-alive PING logic.
@@ -1326,49 +1388,130 @@ impl ClientConnection {
     }
 
     /// Feed raw bytes read from the transport at `now` into the protocol engine.
-    pub(crate) fn feed_bytes(&mut self, bytes: &[u8], now: Instant) {
+    pub(crate) fn feed_bytes(&mut self, mut bytes: &[u8], now: Instant) {
         if self.terminal.is_some() || bytes.is_empty() {
             return;
         }
         self.keep_alive.record_read(now);
-        if self.in_buf.is_empty() {
-            // Fast path: parse complete frames directly from the caller's read
-            // slice without copying into `in_buf` or promoting `in_buf` to
-            // shared Arc storage. Buffer only a trailing partial frame (if any).
-            let mut cursor = bytes;
-            while self.terminal.is_none() && cursor.len() >= FRAME_HEADER_LEN {
-                let mut raw_header = [0u8; FRAME_HEADER_LEN];
-                raw_header.copy_from_slice(&cursor[..FRAME_HEADER_LEN]);
-                let header = FrameHeader::parse(&raw_header);
-                if !self.validate_incoming_header(header, now) {
-                    break;
+        // When `in_buf` holds a trailing partial frame from a previous read,
+        // complete ONLY that single split frame rather than copying the entire
+        // incoming 68 KiB read into `in_buf` (avoids a full extra copy across
+        // multi-read downloads while keeping `in_buf` small and uniquely owned).
+        if !self.in_buf.is_empty() {
+            let mut in_buf = mem::take(&mut self.in_buf);
+            if in_buf.len() < FRAME_HEADER_LEN {
+                let take = (FRAME_HEADER_LEN - in_buf.len()).min(bytes.len());
+                in_buf.extend_from_slice(&bytes[..take]);
+                bytes = &bytes[take..];
+                if in_buf.len() < FRAME_HEADER_LEN {
+                    self.in_buf = in_buf;
+                    return;
                 }
-                let total_len = FRAME_HEADER_LEN + header.length as usize;
-                if cursor.len() < total_len {
-                    break;
-                }
-                let payload = &cursor[FRAME_HEADER_LEN..total_len];
-                let rejection = if header.frame_type == TYPE_DATA {
-                    self.dispatch_decoded_data(frame::decode_data_slice(header, payload), now)
-                } else {
-                    self.dispatch_borrowed_frame(header, payload, now)
-                };
-                cursor = &cursor[total_len..];
-                if let Some(rejection) = rejection
-                    && !self.handle_frame_rejection(rejection, now)
+            }
+            let header = parse_frame_header(&in_buf);
+            if !self.validate_incoming_header(header, now) {
+                self.in_buf = in_buf;
+                self.flush_outgoing_data();
+                self.maybe_finish_graceful_shutdown();
+                return;
+            }
+            let total_len = FRAME_HEADER_LEN + header.length as usize;
+            let need = total_len.saturating_sub(in_buf.len());
+            if bytes.len() < need {
+                in_buf.extend_from_slice(bytes);
+                self.in_buf = in_buf;
+                return;
+            }
+
+            let part2 = &bytes[..need];
+            bytes = &bytes[need..];
+
+            if header.frame_type == TYPE_DATA
+                && (header.flags & FLAG_PADDED) == 0
+                && header.stream_id != 0
+            {
+                // Unpadded split `DATA` frame: assemble directly from
+                // `&in_buf[9..]` + `part2` (plus any immediately following
+                // same-stream `DATA` frames in `bytes`) into a single
+                // `BytesMut`, avoiding copying `part2` into `in_buf` first.
+                let end_stream = (header.flags & FLAG_END_STREAM) != 0;
+                let stream_id = header.stream_id;
+                let part1 = &in_buf[FRAME_HEADER_LEN..];
+                let payload_len = header.length as usize;
+                let preview = if !end_stream
+                    && bytes.len() >= FRAME_HEADER_LEN
+                    && bytes[3] == TYPE_DATA
+                    && self.streams.contains_key(&stream_id)
                 {
-                    break;
+                    self.peek_same_stream_data_run(bytes, stream_id)
+                } else {
+                    DataRunPreview::default()
+                };
+                if let DataAccountingOutcome::Deliver { fully_closed } = self.account_incoming_data(
+                    stream_id,
+                    end_stream,
+                    header.length,
+                    payload_len,
+                    now,
+                ) {
+                    if preview.frames > 0 {
+                        let mut coalesced =
+                            BytesMut::with_capacity(payload_len + preview.payload_bytes);
+                        coalesced.extend_from_slice(part1);
+                        coalesced.extend_from_slice(part2);
+                        let run = self.consume_coalesced_data_run(
+                            bytes,
+                            stream_id,
+                            preview.frames,
+                            &mut coalesced,
+                            now,
+                        );
+                        bytes = &bytes[run.consumed..];
+                        if !run.ended && !coalesced.is_empty() {
+                            self.events.push_back(ClientEvent::ResponseData {
+                                stream_id,
+                                data: coalesced.freeze(),
+                                end_stream: false,
+                            });
+                        }
+                    } else {
+                        let data = if payload_len == 0 {
+                            Bytes::new()
+                        } else {
+                            let mut buf = BytesMut::with_capacity(payload_len);
+                            buf.extend_from_slice(part1);
+                            buf.extend_from_slice(part2);
+                            buf.freeze()
+                        };
+                        self.emit_data_event(stream_id, data, end_stream, fully_closed);
+                    }
                 }
+                in_buf.clear();
+            } else {
+                in_buf.extend_from_slice(part2);
+                let _ = self.process_borrowed_slice(&in_buf, now);
+                in_buf.clear();
             }
-            if !cursor.is_empty() && self.terminal.is_none() {
-                self.in_buf.extend_from_slice(cursor);
+
+            if in_buf.capacity() > IDLE_BUF_SHRINK_THRESHOLD {
+                in_buf = BytesMut::with_capacity(IDLE_BUF_RESET_CAPACITY);
             }
-            self.flush_outgoing_data();
-            self.maybe_finish_graceful_shutdown();
-            return;
+            self.in_buf = in_buf;
+            if self.terminal.is_some() || bytes.is_empty() {
+                self.flush_outgoing_data();
+                self.maybe_finish_graceful_shutdown();
+                return;
+            }
         }
-        self.in_buf.extend_from_slice(bytes);
-        self.process_incoming(now);
+
+        // `self.in_buf` is now guaranteed empty: parse all remaining complete
+        // frames directly from `bytes` and buffer only a trailing partial frame.
+        let consumed = self.process_borrowed_slice(bytes, now);
+        if consumed < bytes.len() && self.terminal.is_none() {
+            self.in_buf.extend_from_slice(&bytes[consumed..]);
+        }
+        self.flush_outgoing_data();
+        self.maybe_finish_graceful_shutdown();
     }
 
     /// Notify the protocol engine that the peer closed its write side (EOF) at `now`.
@@ -1511,26 +1654,6 @@ impl ClientConnection {
         }
     }
 
-    fn dispatch_decoded_data(
-        &mut self,
-        decoded: Result<frame::DecodedDataFrame, FrameRejection>,
-        now: Instant,
-    ) -> Option<FrameRejection> {
-        match decoded {
-            Ok(data_frame) => {
-                self.handle_data(
-                    data_frame.stream_id,
-                    data_frame.end_stream,
-                    data_frame.flow_controlled_len,
-                    data_frame.data,
-                    now,
-                );
-                None
-            }
-            Err(err) => Some(err),
-        }
-    }
-
     fn dispatch_borrowed_frame(
         &mut self,
         header: FrameHeader,
@@ -1546,66 +1669,220 @@ impl ClientConnection {
         }
     }
 
-    fn process_incoming(&mut self, now: Instant) {
-        // Move `in_buf` out locally for the parse loop so non-`DATA` frames can
-        // borrow `&in_buf[..]` directly across `&mut self` handlers with zero
-        // `split_to` / `KIND_ARC` promotion. Every loop exit uses `break` so
-        // `self.in_buf` is unconditionally restored below.
-        let mut in_buf = mem::take(&mut self.in_buf);
-        loop {
-            if self.terminal.is_some() || in_buf.len() < FRAME_HEADER_LEN {
+    fn emit_data_event(
+        &mut self,
+        stream_id: u32,
+        data: Bytes,
+        end_stream: bool,
+        fully_closed: bool,
+    ) {
+        self.events.push_back(ClientEvent::ResponseData {
+            stream_id,
+            data,
+            end_stream,
+        });
+        if end_stream {
+            self.events
+                .push_back(ClientEvent::StreamEnded { stream_id });
+        }
+        if fully_closed {
+            self.streams.remove(&stream_id);
+            self.on_stream_removed();
+        }
+    }
+
+    /// Count how many unpadded payload bytes exist across a contiguous run of
+    /// complete `TYPE_DATA` frames for `target_stream_id` starting at `cursor`,
+    /// stopping after `END_STREAM` or at any non-matching/oversized/malformed frame.
+    fn peek_same_stream_data_run(&self, cursor: &[u8], target_stream_id: u32) -> DataRunPreview {
+        let mut rest = cursor;
+        let mut frames = 0usize;
+        let mut payload_bytes = 0usize;
+        while rest.len() >= FRAME_HEADER_LEN {
+            let h = parse_frame_header(rest);
+            if h.frame_type != TYPE_DATA
+                || h.stream_id != target_stream_id
+                || h.length > self.local.max_frame_size
+            {
                 break;
             }
-            let mut raw_header = [0u8; FRAME_HEADER_LEN];
-            raw_header.copy_from_slice(&in_buf[..FRAME_HEADER_LEN]);
-            let header = FrameHeader::parse(&raw_header);
+            let total_len = FRAME_HEADER_LEN + h.length as usize;
+            if rest.len() < total_len {
+                break;
+            }
+            let payload = &rest[FRAME_HEADER_LEN..total_len];
+            let Ok(data_slice) = frame::decode_data_payload_slice(h, payload) else {
+                break;
+            };
+            frames += 1;
+            payload_bytes = payload_bytes.saturating_add(data_slice.len());
+            rest = &rest[total_len..];
+            if (h.flags & FLAG_END_STREAM) != 0 {
+                break;
+            }
+        }
+        DataRunPreview {
+            frames,
+            payload_bytes,
+        }
+    }
+
+    /// Consume `run_frames` contiguous same-stream `DATA` frames from `bytes`
+    /// into `coalesced`, running every per-frame RFC check identically.
+    ///
+    /// Precondition: `peek_same_stream_data_run` already verified that each of
+    /// the `run_frames` frames is a complete `TYPE_DATA` frame for `stream_id`
+    /// within `self.local.max_frame_size` whose padding decodes cleanly.
+    fn consume_coalesced_data_run(
+        &mut self,
+        bytes: &[u8],
+        stream_id: u32,
+        run_frames: usize,
+        coalesced: &mut BytesMut,
+        now: Instant,
+    ) -> CoalescedDataRun {
+        let mut cursor = bytes;
+        let mut ended = false;
+        for _ in 0..run_frames {
+            let h = parse_frame_header(cursor);
+            debug_assert_eq!(h.frame_type, TYPE_DATA);
+            debug_assert_eq!(h.stream_id, stream_id);
+            debug_assert!(h.length <= self.local.max_frame_size);
+            let frame_len = FRAME_HEADER_LEN + h.length as usize;
+            let payload = &cursor[FRAME_HEADER_LEN..frame_len];
+            cursor = &cursor[frame_len..];
+            let Ok(data_slice) = frame::decode_data_payload_slice(h, payload) else {
+                break;
+            };
+            let end_stream = (h.flags & FLAG_END_STREAM) != 0;
+            let events_before = self.events.len();
+            match self.account_incoming_data(stream_id, end_stream, h.length, data_slice.len(), now)
+            {
+                DataAccountingOutcome::Deliver { fully_closed } => {
+                    coalesced.extend_from_slice(data_slice);
+                    if end_stream {
+                        ended = true;
+                        self.emit_data_event(
+                            stream_id,
+                            coalesced.split().freeze(),
+                            true,
+                            fully_closed,
+                        );
+                        break;
+                    }
+                }
+                DataAccountingOutcome::SuppressedOrFailed => {
+                    if self.events.len() > events_before && !coalesced.is_empty() {
+                        self.events.insert(
+                            events_before,
+                            ClientEvent::ResponseData {
+                                stream_id,
+                                data: coalesced.split().freeze(),
+                                end_stream: false,
+                            },
+                        );
+                    }
+                    if self.terminal.is_some() || !self.streams.contains_key(&stream_id) {
+                        break;
+                    }
+                }
+            }
+        }
+        CoalescedDataRun {
+            consumed: bytes.len() - cursor.len(),
+            ended,
+        }
+    }
+
+    /// Parse complete frames directly from a borrowed wire slice, coalescing
+    /// contiguous same-stream `DATA` bursts into a single exact-sized `Bytes`
+    /// allocation while running every per-frame RFC check identically.
+    ///
+    /// Returns the number of bytes consumed from `bytes`.
+    fn process_borrowed_slice(&mut self, bytes: &[u8], now: Instant) -> usize {
+        let mut cursor = bytes;
+        while self.terminal.is_none() && cursor.len() >= FRAME_HEADER_LEN {
+            let header = parse_frame_header(cursor);
             if !self.validate_incoming_header(header, now) {
                 break;
             }
-
-            let payload_len = header.length as usize;
-            let total_len = FRAME_HEADER_LEN + payload_len;
-            if in_buf.len() < total_len {
+            let total_len = FRAME_HEADER_LEN + header.length as usize;
+            if cursor.len() < total_len {
                 break;
             }
 
-            let rejection = if header.frame_type == TYPE_DATA {
-                let decoded = if payload_len == 0 {
-                    if in_buf.len() == FRAME_HEADER_LEN {
-                        in_buf.clear();
-                    } else {
-                        in_buf.advance(FRAME_HEADER_LEN);
+            if header.frame_type == TYPE_DATA {
+                // Fast check for a multi-frame contiguous same-stream `DATA`
+                // burst (e.g. 64 KiB / 1 MiB downloads) without extra work on
+                // single-frame responses (`get_small`, `post_4k`).
+                let may_coalesce = (header.flags & FLAG_END_STREAM) == 0
+                    && header.stream_id != 0
+                    && cursor.len() >= total_len + FRAME_HEADER_LEN
+                    && cursor[total_len + 3] == TYPE_DATA
+                    && self.streams.contains_key(&header.stream_id);
+                if may_coalesce {
+                    let preview = self.peek_same_stream_data_run(cursor, header.stream_id);
+                    if preview.frames >= 2 && preview.payload_bytes > 0 {
+                        let stream_id = header.stream_id;
+                        let mut coalesced = BytesMut::with_capacity(preview.payload_bytes);
+                        let run = self.consume_coalesced_data_run(
+                            cursor,
+                            stream_id,
+                            preview.frames,
+                            &mut coalesced,
+                            now,
+                        );
+                        cursor = &cursor[run.consumed..];
+                        if !run.ended && !coalesced.is_empty() {
+                            self.events.push_back(ClientEvent::ResponseData {
+                                stream_id,
+                                data: coalesced.freeze(),
+                                end_stream: false,
+                            });
+                        }
+                        continue;
                     }
-                    frame::decode_empty_data_header(header)
-                } else {
-                    in_buf.advance(FRAME_HEADER_LEN);
-                    let payload = in_buf.split_to(payload_len).freeze();
-                    frame::decode_data_frame(header, payload)
-                };
-                self.dispatch_decoded_data(decoded, now)
-            } else {
-                let rej =
-                    self.dispatch_borrowed_frame(header, &in_buf[FRAME_HEADER_LEN..total_len], now);
-                if in_buf.len() == total_len {
-                    in_buf.clear();
-                } else {
-                    in_buf.advance(total_len);
                 }
-                rej
-            };
 
+                let payload = &cursor[FRAME_HEADER_LEN..total_len];
+                cursor = &cursor[total_len..];
+                let data_slice = match frame::decode_data_payload_slice(header, payload) {
+                    Ok(slice) => slice,
+                    Err(rej) => {
+                        if !self.handle_frame_rejection(rej, now) {
+                            break;
+                        }
+                        continue;
+                    }
+                };
+                let end_stream = (header.flags & FLAG_END_STREAM) != 0;
+                if let DataAccountingOutcome::Deliver { fully_closed } = self.account_incoming_data(
+                    header.stream_id,
+                    end_stream,
+                    header.length,
+                    data_slice.len(),
+                    now,
+                ) {
+                    let data = if data_slice.is_empty() {
+                        Bytes::new()
+                    } else {
+                        Bytes::copy_from_slice(data_slice)
+                    };
+                    self.emit_data_event(header.stream_id, data, end_stream, fully_closed);
+                }
+                continue;
+            }
+
+            let payload = &cursor[FRAME_HEADER_LEN..total_len];
+            let rejection = self.dispatch_borrowed_frame(header, payload, now);
+            cursor = &cursor[total_len..];
             if let Some(rejection) = rejection
                 && !self.handle_frame_rejection(rejection, now)
             {
                 break;
             }
         }
-        if in_buf.is_empty() && in_buf.capacity() > IDLE_BUF_SHRINK_THRESHOLD {
-            in_buf = BytesMut::with_capacity(IDLE_BUF_RESET_CAPACITY);
-        }
-        self.in_buf = in_buf;
-        self.flush_outgoing_data();
-        self.maybe_finish_graceful_shutdown();
+        bytes.len() - cursor.len()
     }
 
     fn handle_borrowed_frame(&mut self, frame: BorrowedFrame<'_>, now: Instant) {
@@ -1812,14 +2089,14 @@ impl ClientConnection {
         }
     }
 
-    fn handle_data(
+    fn account_incoming_data(
         &mut self,
         stream_id: u32,
         end_stream: bool,
         flow_controlled_len: u32,
-        data: Bytes,
+        payload_len: usize,
         now: Instant,
-    ) {
+    ) -> DataAccountingOutcome {
         // RFC 9113 §6.9.1: connection flow control applies to EVERY DATA frame,
         // even for closed or locally-reset streams.
         //= references/rfc/rfc9113.txt#section-6.9
@@ -1838,7 +2115,7 @@ impl ClientConnection {
                 reason: Reason::FlowControlError,
                 message: "peer exceeded connection receive flow-control window",
             });
-            return;
+            return DataAccountingOutcome::SuppressedOrFailed;
         }
 
         enum StreamDataOutcome {
@@ -1857,8 +2134,8 @@ impl ClientConnection {
         // Single `BTreeMap` lookup for the active-stream fast path: check
         // idle/closed/recently-reset only on miss, and perform validation,
         // state transition, and padding accounting under one mutable borrow.
-        let padding_bytes = flow_controlled_len.saturating_sub(data.len() as u32);
-        let is_empty_non_end = data.is_empty() && !end_stream;
+        let padding_bytes = flow_controlled_len.saturating_sub(payload_len as u32);
+        let is_empty_non_end = payload_len == 0 && !end_stream;
 
         let stream_outcome = if let Some(stream) = self.streams.get_mut(&stream_id) {
             let stream_window_unconstrained =
@@ -1886,7 +2163,7 @@ impl ClientConnection {
                     reason: Reason::FlowControlError,
                     message: "peer exceeded stream receive flow-control window",
                 }
-            } else if stream.is_head && !data.is_empty() {
+            } else if stream.is_head && payload_len != 0 {
                 StreamDataOutcome::Reset {
                     reason: Reason::ProtocolError,
                     message: "non-empty DATA frame received on HEAD response",
@@ -1900,15 +2177,16 @@ impl ClientConnection {
                             | StatusCode::NOT_MODIFIED
                     )
                 )
-                && !data.is_empty()
+                && payload_len != 0
             {
                 StreamDataOutcome::Reset {
                     reason: Reason::ProtocolError,
                     message: "non-empty DATA frame received on 204/205/304 response",
                 }
             } else {
-                stream.received_body_bytes =
-                    stream.received_body_bytes.saturating_add(data.len() as u64);
+                stream.received_body_bytes = stream
+                    .received_body_bytes
+                    .saturating_add(payload_len as u64);
                 let cl_err = if let Some(expected) = stream.expected_content_length {
                     //= references/rfc/rfc9113.txt#section-8.1.1
                     //# A request or response is also malformed
@@ -1966,7 +2244,7 @@ impl ClientConnection {
                         if is_empty_non_end
                             && !self.charge_non_productive_frame("peer flooded empty DATA frames")
                         {
-                            return;
+                            return DataAccountingOutcome::SuppressedOrFailed;
                         }
                         // Release connection window only when the connection
                         // survives, avoiding a spurious WINDOW_UPDATE(0) ahead
@@ -1989,7 +2267,7 @@ impl ClientConnection {
                     }
                 }
             }
-            return;
+            return DataAccountingOutcome::SuppressedOrFailed;
         };
 
         let (fully_closed, is_tunnel, window_unconstrained) = match stream_outcome {
@@ -2006,16 +2284,16 @@ impl ClientConnection {
                 {
                     frame::encode_window_update(0, inc, &mut self.out_buf);
                 }
-                return;
+                return DataAccountingOutcome::SuppressedOrFailed;
             }
             StreamDataOutcome::EmptyContinue => {
                 if !self.charge_non_productive_frame("peer flooded empty DATA frames") {
-                    return;
+                    return DataAccountingOutcome::SuppressedOrFailed;
                 }
                 if padding_bytes > 0 {
                     self.release_discarded_recv_capacity(stream_id, padding_bytes);
                 }
-                return;
+                return DataAccountingOutcome::SuppressedOrFailed;
             }
             StreamDataOutcome::Deliver {
                 fully_closed,
@@ -2026,16 +2304,16 @@ impl ClientConnection {
 
         if !is_tunnel
             && !end_stream
-            && !data.is_empty()
-            && data.len() < TINY_DATA_PAYLOAD_THRESHOLD
+            && payload_len != 0
+            && payload_len < TINY_DATA_PAYLOAD_THRESHOLD
             && window_unconstrained
             && !self.tiny_data_budget.consume(now)
         {
             if !self.charge_non_productive_frame("peer flooded tiny DATA frames") {
-                return;
+                return DataAccountingOutcome::SuppressedOrFailed;
             }
         } else {
-            self.credit_productive_bytes(data.len());
+            self.credit_productive_bytes(payload_len);
             if end_stream {
                 self.credit_productive_work(1);
             }
@@ -2047,19 +2325,7 @@ impl ClientConnection {
             frame::encode_window_update(0, inc, &mut self.out_buf);
         }
 
-        self.events.push_back(ClientEvent::ResponseData {
-            stream_id,
-            data,
-            end_stream,
-        });
-        if end_stream {
-            self.events
-                .push_back(ClientEvent::StreamEnded { stream_id });
-        }
-        if fully_closed {
-            self.streams.remove(&stream_id);
-            self.on_stream_removed();
-        }
+        DataAccountingOutcome::Deliver { fully_closed }
     }
 
     fn handle_headers(
@@ -2164,7 +2430,7 @@ impl ClientConnection {
         // Even for a recently locally-reset stream, we MUST still decode the
         // HPACK block to keep the connection-wide dynamic table in sync.
         if !self.streams.contains_key(&stream_id) {
-            match self.hpack_decoder.decode(block, max_list, |_| {}) {
+            match self.hpack_decoder.decode_discard(block, max_list) {
                 Ok(()) | Err(HpackRejection::HeaderListTooLarge) => {}
                 Err(_) => {
                     self.fail_connection(ConnectionFault::LocalProtocol {
@@ -2212,7 +2478,7 @@ impl ClientConnection {
         match recv_state {
             StreamRecvState::Closed => {
                 // Keep HPACK synchronized first, then reject half-closed (remote).
-                if let Err(err) = self.hpack_decoder.decode(block, max_list, |_| {})
+                if let Err(err) = self.hpack_decoder.decode_discard(block, max_list)
                     && err != HpackRejection::HeaderListTooLarge
                 {
                     self.fail_connection(ConnectionFault::LocalProtocol {
@@ -2376,7 +2642,7 @@ impl ClientConnection {
                 //# and MUST be treated as a stream error (Section 5.4.2) if received.
                 // Keep connection-wide HPACK dynamic table synchronized first
                 // without allocating a discarded HeaderMap.
-                if let Err(err) = self.hpack_decoder.decode(block, max_list, |_| {})
+                if let Err(err) = self.hpack_decoder.decode_discard(block, max_list)
                     && err != HpackRejection::HeaderListTooLarge
                 {
                     self.fail_connection(ConnectionFault::LocalProtocol {

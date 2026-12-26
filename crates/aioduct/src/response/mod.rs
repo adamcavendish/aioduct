@@ -21,7 +21,9 @@ use http_body_util::BodyExt;
 use crate::body::{BodyEnd, BodyObserver, ObservationHandle};
 use crate::content_range::ContentRange;
 use crate::error::AioductError;
+use crate::h2_transport::H2RecvBody;
 use crate::mode::{ExecutionMode, SendMode};
+use crate::pool::{H2Lease, H2TrackedBody};
 
 struct BufferedBody {
     data: Option<Bytes>,
@@ -116,7 +118,7 @@ pin_project_lite::pin_project! {
         },
         H2 {
             #[pin]
-            body: crate::h2_transport::H2RecvBody,
+            body: H2TrackedBody<H2RecvBody>,
         },
         Boxed {
             #[pin]
@@ -141,11 +143,27 @@ impl<M: ExecutionMode> ResponseBody<M> {
         }
     }
 
-    pub(crate) fn from_h2(body: crate::h2_transport::H2RecvBody) -> Self {
+    pub(crate) fn from_h2(body: H2RecvBody) -> Self {
         Self {
-            inner: BodyInner::H2 { body },
+            inner: BodyInner::H2 {
+                body: H2TrackedBody::untracked(body),
+            },
             owner: None,
         }
+    }
+
+    /// Attach a pooled [`H2Lease`] directly to an unboxed HTTP/2 response body
+    /// without heap-allocating `H2Response`.
+    pub(crate) fn try_attach_h2_lease(mut self, lease: H2Lease) -> Result<Self, (Self, H2Lease)> {
+        if self.owner.is_none()
+            && let BodyInner::H2 { body } = &mut self.inner
+        {
+            return match body.try_attach_lease(lease) {
+                Ok(()) => Ok(self),
+                Err(lease) => Err((self, lease)),
+            };
+        }
+        Err((self, lease))
     }
 
     pub(crate) fn from_boxed(body: M::BoxBody) -> Self {

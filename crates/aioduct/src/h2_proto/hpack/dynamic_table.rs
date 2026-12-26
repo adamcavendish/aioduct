@@ -4,6 +4,16 @@
 use std::collections::VecDeque;
 
 use bytes::Bytes;
+use http::header::{HeaderName, HeaderValue};
+
+/// Pre-validated regular HTTP/2 header field cached on decoder dynamic-table
+/// entries so steady-state indexed lookups skip redundant byte validation,
+/// `HeaderName::from_bytes`, and `HeaderValue::from_maybe_shared` scans.
+#[derive(Clone, Debug)]
+pub(crate) struct CachedHeader {
+    pub(crate) name: HeaderName,
+    pub(crate) value: HeaderValue,
+}
 
 /// Per-entry overhead mandated by RFC 7541 §4.1 (32 octets).
 pub(super) const ENTRY_OVERHEAD: usize = 32;
@@ -21,19 +31,47 @@ const INITIAL_HASH_SLOTS: usize = 64;
 const FX_K: u64 = 0x517c_c1b7_2722_0a95;
 
 #[derive(Clone, Debug)]
-struct DynamicEntry {
-    name: Bytes,
-    value: Bytes,
+enum DynamicEntry {
+    /// Raw `(name, value)` pair used by the HPACK encoder and by decoder
+    /// entries that are pseudo-headers, malformed, or skipped past header-list
+    /// limits.
+    Raw { name: Bytes, value: Bytes },
+    /// Pre-validated regular HTTP/2 header stored directly as
+    /// `(HeaderName, HeaderValue)` in the decoder's dynamic table so both
+    /// literal insertion and indexed lookups avoid duplicate `Bytes` clones.
+    Cached(CachedHeader),
 }
 
 impl DynamicEntry {
+    #[inline]
+    fn name_bytes(&self) -> &[u8] {
+        match self {
+            Self::Raw { name, .. } => name.as_ref(),
+            Self::Cached(cached) => cached.name.as_str().as_bytes(),
+        }
+    }
+
+    #[inline]
+    fn value_bytes(&self) -> &[u8] {
+        match self {
+            Self::Raw { value, .. } => value.as_ref(),
+            Self::Cached(cached) => cached.value.as_bytes(),
+        }
+    }
+
     //= references/rfc/rfc7541.txt#section-4.1
     //# The size of an entry is the sum of its name's length in octets (as
     //# defined in Section 5.2), its value's length in octets, and 32.
     #[inline]
     fn size(&self) -> usize {
-        entry_size(self.name.len(), self.value.len())
+        entry_size(self.name_bytes().len(), self.value_bytes().len())
     }
+}
+
+/// Borrowed view of a single decoder dynamic-table entry.
+pub(super) enum DynamicEntryRef<'a> {
+    Raw { name: &'a Bytes, value: &'a Bytes },
+    Cached(&'a CachedHeader),
 }
 
 #[inline]
@@ -241,8 +279,8 @@ impl EncoderIndex {
         for offset in (0..live).rev() {
             let entry = &entries[offset];
             let seq = self.next_seq - 1 - (offset as u64);
-            let name_hash = fx_hash_bytes(&entry.name);
-            let pair_hash = fx_hash_pair(name_hash, &entry.value);
+            let name_hash = fx_hash_bytes(entry.name_bytes());
+            let pair_hash = fx_hash_pair(name_hash, entry.value_bytes());
             let prev_pair = self.pairs.insert_head(pair_hash, seq, oldest_live_seq);
             let prev_name = self.names.insert_head(name_hash, seq, oldest_live_seq);
             self.links[offset] = EntryLinks {
@@ -268,14 +306,51 @@ impl EncoderIndex {
         }
 
         let entry = &entries[0];
-        let name_hash = fx_hash_bytes(&entry.name);
-        let pair_hash = fx_hash_pair(name_hash, &entry.value);
+        let name_hash = fx_hash_bytes(entry.name_bytes());
+        let pair_hash = fx_hash_pair(name_hash, entry.value_bytes());
         let prev_pair = self.pairs.insert_head(pair_hash, seq, oldest_live_seq);
         let prev_name = self.names.insert_head(name_hash, seq, oldest_live_seq);
         self.links.push_front(EntryLinks {
             prev_pair,
             prev_name,
         });
+    }
+
+    #[inline]
+    fn find_pair_with_hash(
+        &self,
+        entries: &VecDeque<DynamicEntry>,
+        oldest_live_seq: u64,
+        name_hash: u64,
+        name: &[u8],
+        value: &[u8],
+    ) -> Option<usize> {
+        let pair_hash = fx_hash_pair(name_hash, value);
+        let mut seq = self.pairs.lookup_head(pair_hash, oldest_live_seq);
+        while seq != NO_SEQ && seq >= oldest_live_seq {
+            let idx = (self.next_seq - 1 - seq) as usize;
+            let entry = &entries[idx];
+            if entry.name_bytes() == name && entry.value_bytes() == value {
+                return Some(idx);
+            }
+            seq = self.links[idx].prev_pair;
+        }
+        None
+    }
+
+    fn find_exact(
+        &self,
+        entries: &VecDeque<DynamicEntry>,
+        name: &[u8],
+        value: &[u8],
+    ) -> Option<usize> {
+        let live = entries.len();
+        if live == 0 {
+            return None;
+        }
+        let oldest_live_seq = self.next_seq - (live as u64);
+        let name_hash = fx_hash_bytes(name);
+        self.find_pair_with_hash(entries, oldest_live_seq, name_hash, name, value)
     }
 
     fn find(
@@ -290,22 +365,16 @@ impl EncoderIndex {
         }
         let oldest_live_seq = self.next_seq - (live as u64);
         let name_hash = fx_hash_bytes(name);
-        let pair_hash = fx_hash_pair(name_hash, value);
-
-        let mut seq = self.pairs.lookup_head(pair_hash, oldest_live_seq);
-        while seq != NO_SEQ && seq >= oldest_live_seq {
-            let idx = (self.next_seq - 1 - seq) as usize;
-            let entry = &entries[idx];
-            if entry.name.as_ref() == name && entry.value.as_ref() == value {
-                return Some((idx, true));
-            }
-            seq = self.links[idx].prev_pair;
+        if let Some(idx) =
+            self.find_pair_with_hash(entries, oldest_live_seq, name_hash, name, value)
+        {
+            return Some((idx, true));
         }
 
         let mut seq = self.names.lookup_head(name_hash, oldest_live_seq);
         while seq != NO_SEQ && seq >= oldest_live_seq {
             let idx = (self.next_seq - 1 - seq) as usize;
-            if entries[idx].name.as_ref() == name {
+            if entries[idx].name_bytes() == name {
                 return Some((idx, false));
             }
             seq = self.links[idx].prev_name;
@@ -324,7 +393,7 @@ impl EncoderIndex {
         let mut seq = self.names.lookup_head(name_hash, oldest_live_seq);
         while seq != NO_SEQ && seq >= oldest_live_seq {
             let idx = (self.next_seq - 1 - seq) as usize;
-            if entries[idx].name.as_ref() == name {
+            if entries[idx].name_bytes() == name {
                 return Some(idx);
             }
             seq = self.links[idx].prev_name;
@@ -378,12 +447,50 @@ impl DynamicTable {
         self.max_size
     }
 
-    /// Look up a 0-based dynamic entry (`0` = HPACK index 62, most recent).
+    /// Look up a 0-based raw dynamic entry (`0` = HPACK index 62, most recent).
+    /// Returns `None` for decoder-cached entries; use [`Self::get_ref`] when
+    /// inspecting decoder tables that store [`CachedHeader`] entries.
+    #[cfg(any(test, feature = "__fuzz"))]
     #[inline]
     pub(super) fn get(&self, dynamic_index: usize) -> Option<(&Bytes, &Bytes)> {
         self.entries
             .get(dynamic_index)
-            .map(|entry| (&entry.name, &entry.value))
+            .and_then(|entry| match entry {
+                DynamicEntry::Raw { name, value } => Some((name, value)),
+                DynamicEntry::Cached(_) => None,
+            })
+    }
+
+    /// Look up a 0-based dynamic entry's field name slice.
+    #[inline]
+    pub(super) fn get_name_bytes(&self, dynamic_index: usize) -> Option<&[u8]> {
+        self.entries
+            .get(dynamic_index)
+            .map(DynamicEntry::name_bytes)
+    }
+
+    /// Look up a 0-based dynamic entry along with any cached validated header.
+    #[inline]
+    pub(super) fn get_ref(&self, dynamic_index: usize) -> Option<DynamicEntryRef<'_>> {
+        self.entries.get(dynamic_index).map(|entry| match entry {
+            DynamicEntry::Raw { name, value } => DynamicEntryRef::Raw { name, value },
+            DynamicEntry::Cached(cached) => DynamicEntryRef::Cached(cached),
+        })
+    }
+
+    /// Search the dynamic table for an exact `(name, value)` match only,
+    /// skipping the name-only probe when the static table already supplied a
+    /// name index.
+    pub(super) fn find_exact(&self, name: &[u8], value: &[u8]) -> Option<usize> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        if let Some(index) = &self.index {
+            return index.find_exact(&self.entries, name, value);
+        }
+        self.entries
+            .iter()
+            .position(|entry| entry.name_bytes() == name && entry.value_bytes() == value)
     }
 
     /// Search the dynamic table for an exact `(name, value)` match or first name match.
@@ -397,8 +504,8 @@ impl DynamicTable {
         }
         let mut name_match = None;
         for (idx, entry) in self.entries.iter().enumerate() {
-            if entry.name.as_ref() == name {
-                if entry.value.as_ref() == value {
+            if entry.name_bytes() == name {
+                if entry.value_bytes() == value {
                     return Some((idx, true));
                 }
                 if name_match.is_none() {
@@ -419,7 +526,7 @@ impl DynamicTable {
         }
         self.entries
             .iter()
-            .position(|entry| entry.name.as_ref() == name)
+            .position(|entry| entry.name_bytes() == name)
     }
 
     //= references/rfc/rfc7541.txt#section-4.3
@@ -453,7 +560,15 @@ impl DynamicTable {
     //# the same name and same value).  Therefore, duplicate entries MUST NOT
     //# be treated as an error by a decoder.
     pub(super) fn insert(&mut self, name: Bytes, value: Bytes) {
-        let added = entry_size(name.len(), value.len());
+        self.insert_entry(DynamicEntry::Raw { name, value });
+    }
+
+    pub(super) fn insert_cached(&mut self, cached: CachedHeader) {
+        self.insert_entry(DynamicEntry::Cached(cached));
+    }
+
+    fn insert_entry(&mut self, entry: DynamicEntry) {
+        let added = entry.size();
         if added > self.max_size {
             self.entries.clear();
             self.size = 0;
@@ -463,7 +578,7 @@ impl DynamicTable {
             return;
         }
         self.evict_to_fit(added);
-        self.entries.push_front(DynamicEntry { name, value });
+        self.entries.push_front(entry);
         self.size += added;
         if let Some(index) = &mut self.index {
             index.on_insert(&self.entries);

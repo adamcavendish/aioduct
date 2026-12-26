@@ -6981,3 +6981,333 @@ fn recently_reset_skips_end_stream_violations_and_keeps_closed_state_after_late_
         }
     )));
 }
+
+#[test]
+fn contiguous_data_coalescing_empty_and_split_in_buf_preserves_events_and_errors() {
+    let t0 = Instant::now();
+    let get = Request::builder()
+        .method(Method::GET)
+        .uri("https://example.com/coalesce")
+        .version(Version::HTTP_2)
+        .body(())
+        .unwrap();
+
+    // 1. Empty `in_buf` coalescing: unpadded + padded + empty non-end + final
+    //    `END_STREAM` DATA frames coalesce into a single `ResponseData` event
+    //    while still releasing padding bytes on the receive window.
+    let mut conn = ClientConnection::new(LocalSettings::default(), t0);
+    conn.feed_bytes(&server_settings_frame(&[]), t0);
+    let s1 = conn.open_stream(&get, true, Some(0)).unwrap();
+    let _ = drain_events(&mut conn);
+
+    let mut wire = BytesMut::new();
+    let h200 = encode_response_block(&[(b":status", b"200"), (b"content-length", b"10")]);
+    frame::encode_headers_block(s1, &h200, false, 16_384, &mut wire);
+    frame::encode_data(s1, b"abcd", false, &mut wire);
+    // Padded DATA frame: pad_len=3, payload="efg", 3 zero pad bytes -> 7 flow-controlled bytes.
+    wire.extend_from_slice(&[0, 0, 7, 0x00, 0x08, 0, 0, 0, s1 as u8, 3]);
+    wire.extend_from_slice(b"efg");
+    wire.extend_from_slice(&[0, 0, 0]);
+    frame::encode_data(s1, b"", false, &mut wire);
+    frame::encode_data(s1, b"hij", true, &mut wire);
+
+    conn.feed_bytes(&wire, t0);
+    let events = drain_events(&mut conn);
+    let data_events: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            ClientEvent::ResponseData {
+                stream_id,
+                data,
+                end_stream,
+            } => Some((*stream_id, data.clone(), *end_stream)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        data_events,
+        vec![(s1, Bytes::from_static(b"abcdefghij"), true)]
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, ClientEvent::StreamEnded { stream_id } if *stream_id == s1))
+    );
+
+    // 2. Non-empty `in_buf` split-frame coalescing: split both the frame header
+    //    and payload across reads, followed by adjacent same-stream DATA and a
+    //    trailing empty `DATA(END_STREAM)` frame in the second read.
+    let s2 = conn.open_stream(&get, true, Some(0)).unwrap();
+    let _ = drain_events(&mut conn);
+    let mut head_wire = BytesMut::new();
+    frame::encode_headers_block(s2, &h200, false, 16_384, &mut head_wire);
+    conn.feed_bytes(&head_wire, t0);
+    let _ = drain_events(&mut conn);
+
+    let mut burst = BytesMut::new();
+    frame::encode_data(s2, b"1234", false, &mut burst);
+    frame::encode_data(s2, b"5678", false, &mut burst);
+    frame::encode_data(s2, b"90", false, &mut burst);
+    frame::encode_data(s2, b"", true, &mut burst);
+
+    // Split mid-header (5 bytes), then mid-payload (6 more bytes -> 2 bytes of "1234"),
+    // then deliver the rest of the burst in one read.
+    conn.feed_bytes(&burst[..5], t0);
+    conn.feed_bytes(&burst[5..11], t0);
+    assert!(drain_events(&mut conn).is_empty());
+    conn.feed_bytes(&burst[11..], t0);
+    let split_events = drain_events(&mut conn);
+    let split_data: Vec<_> = split_events
+        .iter()
+        .filter_map(|e| match e {
+            ClientEvent::ResponseData {
+                stream_id,
+                data,
+                end_stream,
+            } => Some((*stream_id, data.clone(), *end_stream)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        split_data,
+        vec![(s2, Bytes::from_static(b"1234567890"), true)]
+    );
+
+    // 3. Mid-burst `Content-Length` overflow must emit the preceding valid
+    //    coalesced bytes BEFORE `StreamFailed(ProtocolError)`.
+    let s3 = conn.open_stream(&get, true, Some(0)).unwrap();
+    let _ = drain_events(&mut conn);
+    let mut bad_burst = BytesMut::new();
+    let h_cl5 = encode_response_block(&[(b":status", b"200"), (b"content-length", b"5")]);
+    frame::encode_headers_block(s3, &h_cl5, false, 16_384, &mut bad_burst);
+    frame::encode_data(s3, b"123", false, &mut bad_burst);
+    frame::encode_data(s3, b"456", false, &mut bad_burst); // exceeds Content-Length 5
+    conn.feed_bytes(&bad_burst, t0);
+
+    let err_events = drain_events(&mut conn);
+    let data_pos = err_events
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                ClientEvent::ResponseData {
+                    stream_id,
+                    data,
+                    end_stream: false
+                } if *stream_id == s3 && data.as_ref() == b"123"
+            )
+        })
+        .expect("preceding valid DATA bytes must be delivered before error");
+    let fail_pos = err_events
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                ClientEvent::StreamFailed {
+                    stream_id,
+                    fault: StreamFault::Protocol {
+                        reason: Reason::ProtocolError,
+                        ..
+                    }
+                } if *stream_id == s3
+            )
+        })
+        .expect("Content-Length overflow must emit StreamFailed");
+    assert!(
+        data_pos < fail_pos,
+        "valid coalesced DATA must precede mid-burst StreamFailed"
+    );
+    assert!(!conn.is_terminated());
+
+    // 4. Mid-burst invalid padding inside a coalesced run must emit preceding
+    //    valid bytes before connection `PROTOCOL_ERROR`.
+    let s4 = conn.open_stream(&get, true, Some(0)).unwrap();
+    let _ = drain_events(&mut conn);
+    let mut bad_pad = BytesMut::new();
+    let h_open = encode_response_block(&[(b":status", b"200")]);
+    frame::encode_headers_block(s4, &h_open, false, 16_384, &mut bad_pad);
+    frame::encode_data(s4, b"ok", false, &mut bad_pad);
+    // Padded DATA frame with pad_len=5 >= payload_len=2 -> PROTOCOL_ERROR.
+    bad_pad.extend_from_slice(&[0, 0, 2, 0x00, 0x08, 0, 0, 0, s4 as u8, 5, 0]);
+    conn.feed_bytes(&bad_pad, t0);
+
+    let pad_events = drain_events(&mut conn);
+    let pad_data_pos = pad_events
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                ClientEvent::ResponseData {
+                    stream_id,
+                    data,
+                    end_stream: false
+                } if *stream_id == s4 && data.as_ref() == b"ok"
+            )
+        })
+        .expect("preceding valid DATA must be emitted before padding error");
+    let pad_term_pos = pad_events
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                ClientEvent::ConnectionTerminated {
+                    fault: Some(ConnectionFault::LocalProtocol {
+                        reason: Reason::ProtocolError,
+                        ..
+                    })
+                }
+            )
+        })
+        .expect("invalid padding must terminate connection with PROTOCOL_ERROR");
+    assert!(pad_data_pos < pad_term_pos);
+
+    // 5. Split frame header across multiple tiny reads (< 9 bytes), split single
+    //    unpadded DATA (non-empty and empty END_STREAM), `take_complete_response_data`
+    //    returning `None` before trailers, large (> 16 KiB) split frame shrinking
+    //    `in_buf`, and split oversized header failing `validate_incoming_header`.
+    let ls = LocalSettings {
+        max_frame_size: 32 * 1024,
+        ..Default::default()
+    };
+    let mut conn2 = ClientConnection::new(ls, t0);
+    conn2.feed_bytes(&server_settings_frame(&[]), t0);
+    let _ = drain_events(&mut conn2);
+
+    let s_tr = conn2.open_stream(&get, true, Some(0)).unwrap();
+    let mut tr_wire = BytesMut::new();
+    let h_ok = encode_response_block(&[(b":status", b"200")]);
+    let t_ok = encode_response_block(&[(b"x-t", b"1")]);
+    frame::encode_headers_block(s_tr, &h_ok, false, 32 * 1024, &mut tr_wire);
+    frame::encode_headers_block(s_tr, &t_ok, true, 32 * 1024, &mut tr_wire);
+    conn2.feed_bytes(&tr_wire, t0);
+    assert!(matches!(
+        conn2.poll_event(),
+        Some(ClientEvent::ResponseHeaders {
+            stream_id,
+            end_stream: false,
+            ..
+        }) if stream_id == s_tr
+    ));
+    assert!(
+        conn2.take_complete_response_data(s_tr).is_none(),
+        "HEADERS followed by trailers must not match take_complete_response_data"
+    );
+    let _ = drain_events(&mut conn2);
+
+    // Single split unpadded DATA (non-empty), followed by single split empty
+    // DATA(END_STREAM) with a 2-part header split (< 9 bytes across two feeds).
+    let s_split = conn2.open_stream(&get, true, Some(0)).unwrap();
+    let mut h_split = BytesMut::new();
+    frame::encode_headers_block(s_split, &h_ok, false, 32 * 1024, &mut h_split);
+    conn2.feed_bytes(&h_split, t0);
+    let _ = drain_events(&mut conn2);
+
+    let mut single_data = BytesMut::new();
+    frame::encode_data(s_split, b"solo-split", false, &mut single_data);
+    conn2.feed_bytes(&single_data[..3], t0);
+    conn2.feed_bytes(&single_data[3..6], t0); // still < 9 bytes in `in_buf`
+    conn2.feed_bytes(&single_data[6..12], t0); // partial payload
+    conn2.feed_bytes(&single_data[12..], t0); // completes single split DATA
+    let ev_solo = drain_events(&mut conn2);
+    assert!(ev_solo.iter().any(|e| matches!(
+        e,
+        ClientEvent::ResponseData {
+            stream_id,
+            data,
+            end_stream: false
+        } if *stream_id == s_split && data.as_ref() == b"solo-split"
+    )));
+
+    // Large (> 16 KiB) split HEADERS/DATA frame exercises `in_buf` shrink path,
+    // followed by a split empty DATA(END_STREAM) frame.
+    let mut big_frame = BytesMut::new();
+    let big_payload = vec![b'z'; 20 * 1024];
+    frame::encode_data(s_split, &big_payload, false, &mut big_frame);
+    // Feed in 3 chunks so `in_buf` grows past `IDLE_BUF_SHRINK_THRESHOLD` (16 KiB).
+    conn2.feed_bytes(&big_frame[..17 * 1024], t0);
+    conn2.feed_bytes(&big_frame[17 * 1024..], t0);
+    let _ = drain_events(&mut conn2);
+
+    let mut empty_end = BytesMut::new();
+    frame::encode_data(s_split, b"", true, &mut empty_end);
+    conn2.feed_bytes(&empty_end[..4], t0);
+    conn2.feed_bytes(&empty_end[4..], t0);
+    let ev_end = drain_events(&mut conn2);
+    assert!(ev_end.iter().any(|e| matches!(
+        e,
+        ClientEvent::ResponseData {
+            stream_id,
+            data,
+            end_stream: true
+        } if *stream_id == s_split && data.is_empty()
+    )));
+
+    // Split oversized frame header (length 40_000 > max_frame_size 32_768)
+    // fails `validate_incoming_header` on the second header chunk.
+    let mut bad_hdr = BytesMut::new();
+    FrameHeader {
+        length: 40_000,
+        frame_type: TYPE_DATA,
+        flags: 0,
+        stream_id: 1,
+    }
+    .encode(&mut bad_hdr);
+    conn2.feed_bytes(&bad_hdr[..4], t0);
+    conn2.feed_bytes(&bad_hdr[4..], t0);
+    assert!(conn2.is_terminated());
+}
+
+#[test]
+fn send_queue_headroom_matches_can_queue_data_contract() {
+    let t0 = Instant::now();
+    let mut conn = ClientConnection::new(LocalSettings::default(), t0);
+    conn.feed_bytes(&server_settings_frame(&[]), t0);
+    let post = Request::builder()
+        .method(Method::POST)
+        .uri("https://example.com/upload")
+        .version(Version::HTTP_2)
+        .body(())
+        .unwrap();
+    let sid = conn.open_stream(&post, false, None).unwrap();
+    let _ = take_outgoing(&mut conn);
+
+    // Unknown stream -> 0 headroom, false can_queue_data.
+    assert_eq!(conn.send_queue_headroom(999), 0);
+    assert!(!conn.can_queue_data(999));
+
+    // Fresh open stream has full buffer headroom.
+    let initial = conn.send_queue_headroom(sid);
+    assert!(initial > 0);
+    assert!(conn.can_queue_data(sid));
+
+    // Queue half the available headroom without flushing -> remaining headroom
+    // drops by exact queued size while `can_queue_data` stays true.
+    let half = initial / 2;
+    conn.queue_data(sid, Bytes::from(vec![b'b'; half]), false)
+        .unwrap();
+    assert_eq!(conn.send_queue_headroom(sid), initial - half);
+    assert!(conn.can_queue_data(sid));
+
+    // Queue up to cap -> headroom reaches 0 and `can_queue_data` becomes false.
+    conn.queue_data(sid, Bytes::from(vec![b'c'; initial - half]), false)
+        .unwrap();
+    assert_eq!(conn.send_queue_headroom(sid), 0);
+    assert!(!conn.can_queue_data(sid));
+
+    // Flush the full initial 65,535-byte send window -> window is now 0, so
+    // `send_queue_headroom` allows at most 1 chunk when `send_buffered == 0`
+    // (matching `can_queue_data == true`) and drops to 0 once 1 chunk is queued.
+    conn.flush_queued_data();
+    let _ = take_outgoing(&mut conn);
+    assert_eq!(conn.send_queue_headroom(sid), 1);
+    assert!(conn.can_queue_data(sid));
+    conn.queue_data(sid, Bytes::from_static(b"x"), false)
+        .unwrap();
+    assert_eq!(conn.send_queue_headroom(sid), 0);
+    assert!(!conn.can_queue_data(sid));
+
+    // Local END_STREAM drops headroom to 0 even after send window reopens.
+    let s2 = conn.open_stream(&post, true, Some(0)).unwrap();
+    assert_eq!(conn.send_queue_headroom(s2), 0);
+    assert!(!conn.can_queue_data(s2));
+}

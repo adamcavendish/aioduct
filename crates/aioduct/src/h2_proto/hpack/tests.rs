@@ -1,5 +1,9 @@
 use bytes::Bytes;
 
+use crate::h2_proto::headers::{
+    HeaderBlockRejection, decode_response_headers, decode_response_trailers,
+};
+
 use super::dynamic_table::DynamicTable;
 use super::huffman;
 use super::static_table::{self, STATIC_TABLE_LEN, StaticMatch};
@@ -590,10 +594,14 @@ fn static_table_and_hpack_edge_branches() {
     assert_eq!(fields[2].name.as_ref(), b"x-dyn-name");
     assert_eq!(fields[2].value.as_ref(), b"secret");
 
-    // Decoder::set_max_allowed_table_size shrinks dynamic table cleanly.
+    // Decoder::set_max_allowed_table_size shrinks dynamic table cleanly and
+    // evicts entries so referencing an evicted dynamic name index fails.
     dec.set_max_allowed_table_size(64);
     assert!(dec.table.size() <= 64);
-    assert_eq!(dec.lookup_name(0), Err(HpackRejection::InvalidIndex));
+    assert_eq!(
+        decode_all(&mut dec, &[0x7f, 0x00, 0x01, b'v']),
+        Err(HpackRejection::InvalidIndex)
+    );
 
     // TooManyTableSizeUpdates (> 32 consecutive size updates).
     let updates = vec![0x20u8; 33];
@@ -807,4 +815,264 @@ fn decoder_accepts_duplicate_dynamic_table_entries() {
         ]
     );
     assert_eq!(dec.table.len(), 2);
+}
+
+#[test]
+fn huffman_batch_encode_bit_boundaries_and_scratch_reuse_shrink() {
+    // Exercise 32-bit batch flush boundaries across 30-bit symbols (0x0a, 0x0d,
+    // 0x16, 0xff) mixed with short 5..8-bit ASCII symbols, verifying exact
+    // length parity with `encoded_len` and lossless round-trip via `decode_into`.
+    let mut patterns: Vec<Vec<u8>> = vec![
+        vec![0xff],
+        vec![0xff, 0xff],
+        vec![0xff, 0xff, 0xff, 0xff],
+        vec![b'a', 0xff, b'0', 0x0a, b'e', 0xfe, 0x00, 0x1f],
+        (0u8..=255).collect(),
+        (0u8..=255).rev().collect(),
+    ];
+    // Prefix 0..7 five-bit `'0'` symbols before a 30-bit symbol to hit every
+    // possible accumulator bit offset (0..31) right across the 32-bit flush.
+    for prefix_len in 0..8 {
+        let mut p = vec![b'0'; prefix_len];
+        p.extend_from_slice(&[0xff, 0x0a, b'a', 0xfe, b'e']);
+        patterns.push(p);
+    }
+
+    let mut scratch = Vec::new();
+    for pat in &patterns {
+        let mut encoded = Vec::new();
+        huffman::encode(pat, &mut encoded);
+        assert_eq!(encoded.len(), huffman::encoded_len(pat));
+        huffman::decode_into(&encoded, &mut scratch).expect("valid huffman");
+        assert_eq!(scratch.as_slice(), pat.as_slice());
+    }
+
+    // Decoding a >16 KiB Huffman string grows `Decoder`'s reusable scratch
+    // buffer and then shrinks it back on block completion.
+    let large_val = vec![b'a'; 20 * 1024];
+    let mut enc = Encoder::new(4096);
+    let mut wire = Vec::new();
+    enc.begin_block(&mut wire);
+    enc.encode_field(b"x-big", &large_val, Indexing::Without, &mut wire);
+    let mut dec = Decoder::new(4096);
+    let decoded = decode_all(&mut dec, &wire).expect("large huffman block");
+    assert_eq!(decoded.len(), 1);
+    assert_eq!(decoded[0].value.as_ref(), large_val.as_slice());
+    assert_eq!(
+        dec.huffman_scratch.capacity(),
+        0,
+        "oversized Huffman scratch must shrink back after block decode"
+    );
+}
+
+#[test]
+fn dynamic_table_find_exact_and_decoder_cache_sync_on_malformed_and_trailers() {
+    // `DynamicTable::find_exact` distinguishes exact value match from name-only entry.
+    let mut tbl = DynamicTable::new_indexed(4096);
+    tbl.insert(
+        Bytes::from_static(b"content-type"),
+        Bytes::from_static(b"application/json"),
+    );
+    tbl.insert(
+        Bytes::from_static(b"x-custom"),
+        Bytes::from_static(b"alpha"),
+    );
+    assert_eq!(
+        tbl.find_exact(b"content-type", b"application/json"),
+        Some(1)
+    );
+    assert_eq!(tbl.find_exact(b"content-type", b"text/plain"), None);
+    assert_eq!(tbl.find_exact(b"x-custom", b"alpha"), Some(0));
+    assert_eq!(tbl.find_exact(b"x-custom", b"beta"), None);
+
+    // Also exercise empty `find_exact`, unindexed decoder table linear scan, and
+    // pair-chain collision probing in an indexed table.
+    let mut empty_tbl = DynamicTable::new(4096);
+    assert_eq!(empty_tbl.find_exact(b"content-type", b"text/plain"), None);
+    empty_tbl.insert(Bytes::from_static(b"x-k"), Bytes::from_static(b"v1"));
+    assert_eq!(empty_tbl.find_exact(b"x-k", b"v1"), Some(0));
+    assert_eq!(empty_tbl.find_exact(b"x-k", b"v2"), None);
+
+    let mut indexed_tbl = DynamicTable::new_indexed(64 * 1024);
+    for i in 0..40u32 {
+        indexed_tbl.insert(
+            Bytes::from(format!("x-h-{i}")),
+            Bytes::from(format!("val-{i}")),
+        );
+    }
+    for i in 0..40u32 {
+        assert!(
+            indexed_tbl
+                .find_exact(format!("x-h-{i}").as_bytes(), format!("val-{i}").as_bytes())
+                .is_some()
+        );
+    }
+
+    // Populate decoder cache with valid response headers (including static-indexed
+    // `accept-encoding: gzip, deflate`, `content-type`, `content-length`, `cookie`,
+    // and allowed trailer `x-trace`), plus an uncached `:status: 201` and a
+    // malformed header whose dynamic entry MUST stay synchronized.
+    let mut enc = Encoder::new(4096);
+    let mut dec = Decoder::new(4096);
+
+    let mut block1 = Vec::new();
+    enc.begin_block(&mut block1);
+    enc.encode_field(b":status", b"201", Indexing::Incremental, &mut block1);
+    enc.encode_field(
+        b"accept-encoding",
+        b"gzip, deflate",
+        Indexing::Without,
+        &mut block1,
+    );
+    enc.encode_field(
+        b"content-type",
+        b"application/json",
+        Indexing::Incremental,
+        &mut block1,
+    );
+    enc.encode_field(b"content-length", b"5", Indexing::Incremental, &mut block1);
+    enc.encode_field(
+        b"cookie",
+        b"sid=abcdef0123456789012",
+        Indexing::Incremental,
+        &mut block1,
+    );
+    enc.encode_field(b"x-trace", b"req-1", Indexing::Incremental, &mut block1);
+
+    let head1 = decode_response_headers(&mut dec, &block1, 8192, false, false)
+        .expect("initial response headers must decode");
+    assert_eq!(head1.status.as_u16(), 201);
+    assert_eq!(head1.headers["accept-encoding"], "gzip, deflate");
+    assert_eq!(head1.headers["content-type"], "application/json");
+    assert_eq!(head1.headers["content-length"], "5");
+    assert_eq!(head1.headers["cookie"], "sid=abcdef0123456789012");
+    assert_eq!(head1.headers["x-trace"], "req-1");
+    assert_eq!(
+        dec.table.get(0),
+        None,
+        "cached dynamic entry returns None from raw DynamicTable::get"
+    );
+
+    // Re-sending the exact same fields hits `DecodedHeaderField::Cached` for
+    // `content-type`, `content-length`, `cookie`, and `x-trace`, and
+    // `DecodedHeaderField::DynamicRaw` for `:status`.
+    let mut block2 = Vec::new();
+    enc.begin_block(&mut block2);
+    enc.encode_field(b":status", b"201", Indexing::Incremental, &mut block2);
+    enc.encode_field(
+        b"content-type",
+        b"application/json",
+        Indexing::Incremental,
+        &mut block2,
+    );
+    enc.encode_field(b"content-length", b"5", Indexing::Incremental, &mut block2);
+    enc.encode_field(
+        b"cookie",
+        b"sid=abcdef0123456789012",
+        Indexing::Incremental,
+        &mut block2,
+    );
+    enc.encode_field(b"x-trace", b"req-1", Indexing::Incremental, &mut block2);
+    let head2 = decode_response_headers(&mut dec, &block2, 8192, false, false)
+        .expect("cached dynamic response headers must decode identically");
+    assert_eq!(head2.status.as_u16(), 201);
+    assert_eq!(head2.headers["content-type"], "application/json");
+    assert_eq!(head2.headers["content-length"], "5");
+    assert_eq!(head2.headers["cookie"], "sid=abcdef0123456789012");
+    assert_eq!(head2.headers["x-trace"], "req-1");
+
+    // Raw `Decoder::decode` hitting `DynamicEntry::Cached` emits `DecodedField`.
+    let mut raw_fields = Vec::new();
+    dec.decode(&block2, 8192, |f| raw_fields.push(f)).unwrap();
+    assert!(
+        raw_fields
+            .iter()
+            .any(|f| f.name.as_ref() == b"x-trace" && f.value.as_ref() == b"req-1")
+    );
+
+    // Referencing cached `x-trace` inside trailers succeeds cleanly, while
+    // referencing cached `content-type` or an invalid trailer name fails.
+    let mut ok_trailer_block = Vec::new();
+    enc.begin_block(&mut ok_trailer_block);
+    enc.encode_field(
+        b"x-trace",
+        b"req-1",
+        Indexing::Incremental,
+        &mut ok_trailer_block,
+    );
+    let trailers = decode_response_trailers(&mut dec, &ok_trailer_block, 8192)
+        .expect("cached allowed trailer must decode cleanly");
+    assert_eq!(trailers["x-trace"], "req-1");
+
+    let mut bad_trailer_block = Vec::new();
+    enc.begin_block(&mut bad_trailer_block);
+    enc.encode_field(
+        b"content-type",
+        b"application/json",
+        Indexing::Incremental,
+        &mut bad_trailer_block,
+    );
+    assert!(matches!(
+        decode_response_trailers(&mut dec, &bad_trailer_block, 8192),
+        Err(HeaderBlockRejection::Malformed(_))
+    ));
+
+    let mut bad_trailer_name = Vec::new();
+    enc.begin_block(&mut bad_trailer_name);
+    enc.encode_field(
+        b"bad trailer",
+        b"v",
+        Indexing::Without,
+        &mut bad_trailer_name,
+    );
+    assert!(matches!(
+        decode_response_trailers(&mut dec, &bad_trailer_name, 8192),
+        Err(HeaderBlockRejection::Malformed(_))
+    ));
+
+    // A malformed literal incremental header (leading OWS in value) still
+    // inserts into the dynamic table so subsequent blocks stay synchronized.
+    let mut malformed_block = Vec::new();
+    enc.begin_block(&mut malformed_block);
+    enc.encode_field(b":status", b"200", Indexing::Without, &mut malformed_block);
+    enc.encode_field(
+        b"x-bad-ows",
+        b" leading",
+        Indexing::Incremental,
+        &mut malformed_block,
+    );
+    assert!(matches!(
+        decode_response_headers(&mut dec, &malformed_block, 8192, false, false),
+        Err(HeaderBlockRejection::Malformed(_))
+    ));
+
+    // Subsequent block referencing `x-bad-ows` by dynamic name index with a clean
+    // value must decode cleanly without HPACK desync.
+    let mut synced_block = Vec::new();
+    enc.begin_block(&mut synced_block);
+    enc.encode_field(b":status", b"200", Indexing::Without, &mut synced_block);
+    enc.encode_field(b"x-bad-ows", b"clean", Indexing::Without, &mut synced_block);
+    let synced = decode_response_headers(&mut dec, &synced_block, 8192, false, false)
+        .expect("dynamic table must remain synchronized after malformed literal");
+    assert_eq!(synced.headers["x-bad-ows"], "clean");
+
+    // Incremental literal exceeding `max_header_list_size` and huge Huffman
+    // literal header name (> 16 KiB) shrinking `name_scratch`.
+    let huge_name = vec![b'a'; 20 * 1024];
+    let mut huge_name_block = Vec::new();
+    enc.begin_block(&mut huge_name_block);
+    enc.encode_field(
+        &huge_name,
+        b"v",
+        Indexing::Incremental,
+        &mut huge_name_block,
+    );
+    assert!(matches!(
+        dec.decode(&huge_name_block, 128, |_| {}),
+        Err(HpackRejection::HeaderListTooLarge)
+    ));
+    assert!(
+        dec.name_scratch.capacity() <= super::HUFFMAN_SCRATCH_SHRINK_THRESHOLD,
+        "oversized name_scratch must shrink after decoding"
+    );
 }

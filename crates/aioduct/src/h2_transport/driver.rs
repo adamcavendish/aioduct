@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
+use std::hash::{BuildHasher, Hasher};
 use std::io;
 use std::marker::PhantomData;
 use std::mem;
@@ -13,10 +14,10 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use bytes::{Buf, Bytes};
-use futures_channel::oneshot;
 use http_body::Body;
 use hyper::rt::{Read, ReadBuf, Write};
 
+use crate::entropy::non_crypto_random_bytes;
 use crate::error::{AioductError, HttpProtocolError};
 use crate::h2_proto::client::{
     ClientConnection, ClientEvent, ConnectionFault, OpenStreamRejection, PrefaceState, StreamFault,
@@ -34,10 +35,58 @@ use super::error::{
 };
 use super::state::{
     ControlCommand, DriverExit, H2Control, H2OpenedResponse, H2SubmitQueue, RecvReleaseSource,
-    RemoteGoAwayInfo, StreamChannel, StreamSubmitFailure, SubmittedRequest, TerminalErrorUpdate,
-    TunnelFlushState, recv_release_batch_for_windows,
+    RemoteGoAwayInfo, ResponseSender, StreamChannel, StreamSubmitFailure, SubmittedRequest,
+    TerminalErrorUpdate, TunnelFlushState, recv_release_batch_for_windows,
 };
 use super::upgrade::H2UpgradeIo;
+
+/// Per-connection seeded non-cryptographic FxHash `BuildHasher` for
+/// `H2Driver::streams`, whose keys are locally-allocated sequential odd HTTP/2
+/// stream IDs (`1, 3, 5…`). Mixing high bits into low bits avoids odd-only
+/// bucket bias while per-connection seeding prevents deterministic collision
+/// pinning by a slow peer.
+#[derive(Clone, Copy)]
+pub(super) struct FxStreamBuildHasher {
+    seed: u64,
+}
+
+impl FxStreamBuildHasher {
+    pub(super) fn new() -> Self {
+        Self {
+            seed: u64::from_ne_bytes(non_crypto_random_bytes::<8>()),
+        }
+    }
+}
+
+pub(super) struct FxStreamHasher(u64);
+
+impl Hasher for FxStreamHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0 ^ (self.0 >> 32)
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+impl BuildHasher for FxStreamBuildHasher {
+    type Hasher = FxStreamHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FxStreamHasher(self.seed)
+    }
+}
 
 /// Maximum consecutive internal passes inside one `H2Driver::poll` invocation
 /// before cooperatively re-waking the executor so sibling tasks are never starved.
@@ -52,8 +101,10 @@ const MAX_UPLOAD_FRAMES_PER_PASS: usize = 64;
 /// so a body yielding empty chunks cannot spin an executor.
 const MAX_EMPTY_UPLOAD_FRAMES_PER_PASS: usize = 16;
 
-/// Size of the per-connection reusable socket read scratch buffer (32 KiB).
-const DRIVER_READ_BUF_LEN: usize = 32 * 1024;
+/// Size of the per-connection reusable socket read scratch buffer (68 KiB:
+/// accommodates four full 16 KiB `DATA` frames plus response `HEADERS` and
+/// frame headers in a single `poll_read` without splitting frames into `in_buf`).
+const DRIVER_READ_BUF_LEN: usize = 68 * 1024;
 
 /// Maximum consecutive ready socket reads drained per driver pass before
 /// flushing control responses (`WINDOW_UPDATE`, `PING ACK`) and yielding.
@@ -307,10 +358,11 @@ impl RecvCapacityBatch {
 }
 
 struct ActiveStream<B: Body> {
-    responder: Option<oneshot::Sender<Result<H2OpenedResponse, StreamSubmitFailure<B>>>>,
+    responder: Option<ResponseSender<B>>,
     channel: Option<Arc<StreamChannel>>,
     upload: Option<ActiveUpload<B>>,
     tunnel: Option<TunnelWriteState>,
+    remote_closed: bool,
 }
 
 /// Single-task HTTP/2 connection driver owning the Sans-IO protocol machine and
@@ -328,7 +380,7 @@ where
     control: Arc<H2Control>,
     submit_queue: Arc<H2SubmitQueue<B>>,
     pending_open: VecDeque<SubmittedRequest<B>>,
-    streams: HashMap<u32, ActiveStream<B>>,
+    streams: HashMap<u32, ActiveStream<B>, FxStreamBuildHasher>,
     read_buf: Box<[u8; DRIVER_READ_BUF_LEN]>,
     cmd_scratch: Vec<ControlCommand>,
     upload_ids_scratch: Vec<u32>,
@@ -384,7 +436,7 @@ where
             control,
             submit_queue,
             pending_open: VecDeque::new(),
-            streams: HashMap::new(),
+            streams: HashMap::with_hasher(FxStreamBuildHasher::new()),
             read_buf: Box::new([0u8; DRIVER_READ_BUF_LEN]),
             cmd_scratch: Vec::with_capacity(16),
             upload_ids_scratch: Vec::with_capacity(8),
@@ -565,15 +617,32 @@ where
         Some(stream)
     }
 
+    /// Reap connection-level consumed credits released by already-ended
+    /// streams without waking the driver on every short response.
+    fn reap_deferred_conn_consumed(&mut self, now: &mut Option<Instant>) -> bool {
+        let mut total = self.control.take_deferred_conn_consumed();
+        if total == 0 {
+            return false;
+        }
+        let ts = *now.get_or_insert_with(|| self.clock.now());
+        while total > 0 {
+            let chunk = total.min(u64::from(u32::MAX)) as u32;
+            self.proto.finish_recv_capacity_batch(chunk, chunk, ts);
+            total -= u64::from(chunk);
+        }
+        true
+    }
+
     /// Reap un-flushed application-consumed receive credits directly from
     /// active stream channels after `H2Driver` published `conn_window_low = true`
     /// (`SeqCst`) so sleeping consumers can never strand credit.
     fn reap_low_window_pending_releases(&mut self) {
+        let mut now: Option<Instant> = None;
+        let _ = self.reap_deferred_conn_consumed(&mut now);
         if self.streams.is_empty() {
             return;
         }
         let mut batch = RecvCapacityBatch::default();
-        let mut now: Option<Instant> = None;
         for (&stream_id, stream) in &self.streams {
             if let Some(ch) = &stream.channel {
                 let bytes = ch.reap_pending_release();
@@ -705,7 +774,6 @@ where
             let SubmittedRequest {
                 request,
                 responder,
-                stream_id_slot,
                 recover_on_pre_submit,
             } = submitted;
             let (parts, body) = request.into_parts();
@@ -714,10 +782,10 @@ where
             match self.proto.open_stream(&head, end_stream, exact_body_len) {
                 Ok(stream_id) => {
                     // Publish stream_id BEFORE checking responder cancellation
-                    // (paired with `drop(rx)` -> `load(SeqCst)` in
+                    // (paired with `ResponseReceiver::cancel` in
                     // `PendingH2Response::drop`) so a concurrent drop can never
                     // leave an uncancelled stream on the wire.
-                    stream_id_slot.store(stream_id, std::sync::atomic::Ordering::SeqCst);
+                    responder.publish_stream_id(stream_id);
                     if responder.is_canceled() {
                         self.proto
                             .reset_stream(stream_id, Reason::Cancel, self.clock.now());
@@ -735,6 +803,7 @@ where
                                 channel: None,
                                 upload,
                                 tunnel: None,
+                                remote_closed: false,
                             },
                         );
                     }
@@ -756,7 +825,6 @@ where
                     self.pending_open.push_front(SubmittedRequest {
                         request: http::Request::from_parts(parts, body),
                         responder,
-                        stream_id_slot,
                         recover_on_pre_submit,
                     });
                     // Prune any cancelled requests queued behind the front entry
@@ -827,12 +895,8 @@ where
             return false;
         }
         stream.upload = None;
-        let remove_stream = stream.responder.is_none()
-            && stream.tunnel.is_none()
-            && stream
-                .channel
-                .as_ref()
-                .is_some_and(|ch| ch.is_remote_closed());
+        let remove_stream =
+            stream.responder.is_none() && stream.tunnel.is_none() && stream.remote_closed;
         if remove_stream {
             let _ = self.retire_stream(stream_id);
         }
@@ -874,115 +938,104 @@ where
                 progressed = true;
                 continue;
             }
-            if self.streams.get(&stream_id).is_none_or(|s| {
-                s.upload
-                    .as_ref()
-                    .is_none_or(|u| u.body_done || u.body.is_none())
-            }) {
+            let headroom = self.proto.send_queue_headroom(stream_id);
+            if headroom == 0 {
                 continue;
             }
+            let byte_cap = if multiple_uploads {
+                headroom.min(per_stream_byte_cap)
+            } else {
+                headroom
+            };
 
+            let mut upload_error: Option<AioductError> = None;
             let mut frames_polled = 0usize;
             let mut empty_frames = 0usize;
             let mut queued_bytes = 0usize;
-            while frames_polled < MAX_UPLOAD_FRAMES_PER_PASS
-                && empty_frames < MAX_EMPTY_UPLOAD_FRAMES_PER_PASS
-                && (!multiple_uploads || queued_bytes < per_stream_byte_cap)
-                && self.proto.can_queue_data(stream_id)
+
+            // Borrow the active stream once across the entire chunk batch so
+            // multi-chunk uploads avoid repeated `HashMap` / `BTreeMap` lookups.
+            if let Some(stream) = self.streams.get_mut(&stream_id)
+                && let Some(upload) = stream.upload.as_mut()
+                && !upload.body_done
             {
-                let poll_result = {
-                    let Some(stream) = self.streams.get_mut(&stream_id) else {
-                        break;
-                    };
-                    let Some(upload) = stream.upload.as_mut() else {
-                        break;
-                    };
+                while frames_polled < MAX_UPLOAD_FRAMES_PER_PASS
+                    && empty_frames < MAX_EMPTY_UPLOAD_FRAMES_PER_PASS
+                    && queued_bytes < byte_cap
+                {
                     let Some(body) = upload.body.as_mut() else {
                         break;
                     };
-                    match Pin::new(&mut *body).poll_frame(cx) {
+                    let (item, body_done_after) = match Pin::new(&mut *body).poll_frame(cx) {
                         Poll::Pending => break,
-                        Poll::Ready(item) => {
-                            let body_done_after = body.is_end_stream();
-                            (item, body_done_after)
-                        }
-                    }
-                };
+                        Poll::Ready(item) => (item, body.is_end_stream()),
+                    };
 
-                frames_polled += 1;
-                progressed = true;
-                match poll_result.0 {
-                    Some(Ok(frame)) => match frame.into_data() {
-                        Ok(mut data) => {
-                            let len = data.remaining();
-                            let bytes = if len > 0 {
-                                data.copy_to_bytes(len)
-                            } else {
-                                empty_frames += 1;
-                                Bytes::new()
-                            };
-                            let end_stream = poll_result.1;
-                            if !bytes.is_empty() || end_stream {
-                                let chunk_len = bytes.len();
-                                if let Err(err) =
-                                    self.proto.queue_data(stream_id, bytes, end_stream)
-                                {
-                                    self.fail_stream_from_upload_error(stream_id, err);
-                                    break;
+                    frames_polled += 1;
+                    progressed = true;
+                    match item {
+                        Some(Ok(frame)) => match frame.into_data() {
+                            Ok(mut data) => {
+                                let len = data.remaining();
+                                let bytes = if len > 0 {
+                                    data.copy_to_bytes(len)
+                                } else {
+                                    empty_frames += 1;
+                                    Bytes::new()
+                                };
+                                let end_stream = body_done_after;
+                                if !bytes.is_empty() || end_stream {
+                                    let chunk_len = bytes.len();
+                                    if let Err(err) =
+                                        self.proto.queue_data(stream_id, bytes, end_stream)
+                                    {
+                                        upload_error = Some(err);
+                                        break;
+                                    }
+                                    queued_bytes = queued_bytes.saturating_add(chunk_len);
+                                    any_queued = true;
                                 }
-                                queued_bytes = queued_bytes.saturating_add(chunk_len);
-                                any_queued = true;
-                            }
-                            if let Some(stream) = self.streams.get_mut(&stream_id)
-                                && let Some(upload) = stream.upload.as_mut()
-                            {
                                 upload.retained_data = Some(data);
                                 if end_stream {
                                     upload.finish_body();
-                                }
-                            }
-                            if end_stream {
-                                any_ended = true;
-                                break;
-                            }
-                        }
-                        Err(frame) => {
-                            if let Ok(trailers) = frame.into_trailers() {
-                                if let Some(stream) = self.streams.get_mut(&stream_id)
-                                    && let Some(upload) = stream.upload.as_mut()
-                                {
-                                    upload.finish_body();
-                                }
-                                if let Err(err) = self.proto.queue_trailers(stream_id, trailers) {
-                                    self.fail_stream_from_upload_error(stream_id, err);
-                                } else {
-                                    any_queued = true;
                                     any_ended = true;
+                                    break;
                                 }
-                                break;
                             }
-                        }
-                    },
-                    None => {
-                        if let Some(stream) = self.streams.get_mut(&stream_id)
-                            && let Some(upload) = stream.upload.as_mut()
-                        {
+                            Err(frame) => {
+                                if let Ok(trailers) = frame.into_trailers() {
+                                    upload.finish_body();
+                                    if let Err(err) = self.proto.queue_trailers(stream_id, trailers)
+                                    {
+                                        upload_error = Some(err);
+                                    } else {
+                                        any_queued = true;
+                                        any_ended = true;
+                                    }
+                                    break;
+                                }
+                            }
+                        },
+                        None => {
                             upload.finish_body();
+                            if let Err(err) = self.proto.queue_data(stream_id, Bytes::new(), true) {
+                                upload_error = Some(err);
+                            } else {
+                                any_queued = true;
+                                any_ended = true;
+                            }
+                            break;
                         }
-                        if let Err(err) = self.proto.queue_data(stream_id, Bytes::new(), true) {
-                            self.fail_stream_from_upload_error(stream_id, err);
-                        } else {
-                            any_queued = true;
-                            any_ended = true;
+                        Some(Err(err)) => {
+                            upload_error = Some(isolate_upload_error(err));
+                            break;
                         }
-                        break;
-                    }
-                    Some(Err(err)) => {
-                        let isolated = isolate_upload_error(err);
-                        self.fail_stream_from_upload_error(stream_id, isolated);
-                        break;
                     }
                 }
+            }
+
+            if let Some(err) = upload_error {
+                self.fail_stream_from_upload_error(stream_id, err);
             }
         }
         if any_queued {
@@ -1223,42 +1276,166 @@ where
                     end_stream,
                     is_tunnel,
                 } => {
-                    let channel = Arc::new(StreamChannel::new(
-                        stream_id,
-                        Arc::clone(&self.control),
-                        content_length,
-                        end_stream,
-                    ));
-                    let opened = if is_tunnel {
-                        H2OpenedResponse {
+                    if !is_tunnel && end_stream {
+                        let opened = H2OpenedResponse {
                             response,
                             body: H2RecvBody::empty(),
-                            upgrade: Some(H2UpgradeIo::new(Arc::clone(&channel))),
-                        }
-                    } else {
-                        H2OpenedResponse {
-                            response,
-                            body: H2RecvBody::new(Arc::clone(&channel)),
                             upgrade: None,
+                        };
+                        let delivered = self.streams.get_mut(&stream_id).is_some_and(|stream| {
+                            stream.remote_closed = true;
+                            stream
+                                .responder
+                                .take()
+                                .is_some_and(|tx| tx.send(Ok(opened)).is_ok())
+                        });
+                        if !delivered {
+                            if !self.proto.is_local_closed(stream_id) {
+                                self.proto.reset_stream(
+                                    stream_id,
+                                    Reason::Cancel,
+                                    self.clock.now(),
+                                );
+                            }
+                            let _ = self.retire_stream(stream_id);
                         }
-                    };
-                    let delivered = if let Some(stream) = self.streams.get_mut(&stream_id) {
-                        stream.channel = Some(channel);
-                        stream.tunnel = is_tunnel.then(TunnelWriteState::default);
-                        if is_tunnel {
-                            self.has_tunnels = true;
+                    } else if !is_tunnel
+                        && let Some(data) = self.proto.take_complete_response_data(stream_id)
+                    {
+                        // Inline single-chunk fast path: `HEADERS` and complete
+                        // `DATA(END_STREAM)` arrived together in one read, so
+                        // skip allocating `Arc<StreamChannel>` and deliver the
+                        // complete `Bytes` directly without cross-thread lock
+                        // contention.
+                        let opened = H2OpenedResponse {
+                            response,
+                            body: H2RecvBody::complete(stream_id, Arc::clone(&self.control), data),
+                            upgrade: None,
+                        };
+                        let delivery = match self.streams.get_mut(&stream_id).and_then(|stream| {
+                            stream.remote_closed = true;
+                            stream.responder.take()
+                        }) {
+                            Some(tx) => tx.send(Ok(opened)),
+                            None => Err(Box::new(Ok(opened))),
+                        };
+                        if let Err(mut rejected) = delivery
+                            && let Ok(opened) = rejected.as_mut()
+                        {
+                            if !self.proto.is_local_closed(stream_id) {
+                                self.proto.reset_stream(
+                                    stream_id,
+                                    Reason::Cancel,
+                                    self.clock.now(),
+                                );
+                            }
+                            let unread = opened.reclaim_undelivered_bytes();
+                            if unread > 0 {
+                                self.proto
+                                    .release_discarded_recv_capacity(stream_id, unread);
+                            }
+                            let _ = self.retire_stream(stream_id);
                         }
-                        stream
-                            .responder
-                            .take()
-                            .is_some_and(|tx| tx.send(Ok(opened)).is_ok())
                     } else {
-                        false
-                    };
-                    if !delivered {
-                        self.proto
-                            .reset_stream(stream_id, Reason::Cancel, self.clock.now());
-                        let _ = self.retire_stream(stream_id);
+                        let channel = if is_tunnel {
+                            Arc::new(StreamChannel::new_tunnel(
+                                stream_id,
+                                Arc::clone(&self.control),
+                                end_stream,
+                            ))
+                        } else {
+                            Arc::new(StreamChannel::new(
+                                stream_id,
+                                Arc::clone(&self.control),
+                                content_length,
+                                end_stream,
+                            ))
+                        };
+                        let mut remote_closed = end_stream;
+                        // Pre-populate any immediately queued `DATA`/`Trailers`
+                        // frames for this stream BEFORE waking the caller so
+                        // the caller reads them on its first poll with zero
+                        // `StreamChannel` lock race or spurious `Pending`.
+                        while let Some(next) = self.proto.peek_event() {
+                            match next {
+                                ClientEvent::ResponseData {
+                                    stream_id: next_id, ..
+                                } if *next_id == stream_id => {
+                                    if let Some(ClientEvent::ResponseData {
+                                        data,
+                                        end_stream: data_end,
+                                        ..
+                                    }) = self.proto.poll_event()
+                                    {
+                                        if data_end {
+                                            remote_closed = true;
+                                        }
+                                        let _ = channel.push_data(data, data_end);
+                                    }
+                                }
+                                ClientEvent::ResponseTrailers {
+                                    stream_id: next_id, ..
+                                } if *next_id == stream_id => {
+                                    if let Some(ClientEvent::ResponseTrailers {
+                                        trailers, ..
+                                    }) = self.proto.poll_event()
+                                    {
+                                        remote_closed = true;
+                                        channel.push_trailers(trailers);
+                                    }
+                                }
+                                _ => break,
+                            }
+                        }
+                        let opened = if is_tunnel {
+                            H2OpenedResponse {
+                                response,
+                                body: H2RecvBody::empty(),
+                                upgrade: Some(H2UpgradeIo::new(Arc::clone(&channel))),
+                            }
+                        } else {
+                            H2OpenedResponse {
+                                response,
+                                body: H2RecvBody::streaming(Arc::clone(&channel)),
+                                upgrade: None,
+                            }
+                        };
+                        let delivery = if let Some(stream) = self.streams.get_mut(&stream_id) {
+                            stream.channel = Some(channel);
+                            stream.tunnel = is_tunnel.then(TunnelWriteState::default);
+                            stream.remote_closed = remote_closed;
+                            match stream.responder.take() {
+                                Some(tx) => tx.send(Ok(opened)),
+                                None => Err(Box::new(Ok(opened))),
+                            }
+                        } else {
+                            Err(Box::new(Ok(opened)))
+                        };
+                        match delivery {
+                            Ok(()) => {
+                                if is_tunnel {
+                                    self.has_tunnels = true;
+                                }
+                            }
+                            Err(mut rejected) => {
+                                // Reset BEFORE releasing discarded receive capacity so
+                                // removing `stream_id` from `proto.streams` prevents any
+                                // spurious stream `WINDOW_UPDATE` ahead of `RST_STREAM`.
+                                self.proto.reset_stream(
+                                    stream_id,
+                                    Reason::Cancel,
+                                    self.clock.now(),
+                                );
+                                if let Ok(opened) = rejected.as_mut() {
+                                    let unread = opened.reclaim_undelivered_bytes();
+                                    if unread > 0 {
+                                        self.proto
+                                            .release_discarded_recv_capacity(stream_id, unread);
+                                    }
+                                }
+                                let _ = self.retire_stream(stream_id);
+                            }
+                        }
                     }
                 }
                 ClientEvent::ResponseData {
@@ -1267,11 +1444,17 @@ where
                     end_stream,
                 } => {
                     let len = u32::try_from(data.len()).unwrap_or(u32::MAX);
-                    let accepted = self
-                        .streams
-                        .get(&stream_id)
-                        .and_then(|s| s.channel.as_ref())
-                        .is_some_and(|ch| ch.push_data(data, end_stream));
+                    let accepted = if let Some(stream) = self.streams.get_mut(&stream_id) {
+                        if end_stream {
+                            stream.remote_closed = true;
+                        }
+                        stream
+                            .channel
+                            .as_ref()
+                            .is_some_and(|ch| ch.push_data(data, end_stream))
+                    } else {
+                        false
+                    };
                     if !accepted && len > 0 {
                         self.proto.release_discarded_recv_capacity(stream_id, len);
                     }
@@ -1280,12 +1463,11 @@ where
                     stream_id,
                     trailers,
                 } => {
-                    if let Some(ch) = self
-                        .streams
-                        .get(&stream_id)
-                        .and_then(|s| s.channel.as_ref())
-                    {
-                        ch.push_trailers(trailers);
+                    if let Some(stream) = self.streams.get_mut(&stream_id) {
+                        stream.remote_closed = true;
+                        if let Some(ch) = &stream.channel {
+                            ch.push_trailers(trailers);
+                        }
                     }
                 }
                 ClientEvent::UploadAborted { stream_id } => {
@@ -1298,10 +1480,13 @@ where
                 }
                 ClientEvent::StreamEnded { stream_id } => {
                     let mut is_tunnel = false;
-                    if let Some(stream) = self.streams.get(&stream_id) {
+                    if let Some(stream) = self.streams.get_mut(&stream_id) {
                         is_tunnel = stream.tunnel.is_some();
-                        if let Some(ch) = &stream.channel {
-                            ch.mark_recv_ended();
+                        if !stream.remote_closed {
+                            stream.remote_closed = true;
+                            if let Some(ch) = &stream.channel {
+                                ch.mark_recv_ended();
+                            }
                         }
                     }
                     // Defer tunnel flush/retirement sync to `sync_all_tunnels`
@@ -1559,6 +1744,11 @@ where
             // `process_commands` unconditionally registers `cx.waker()` under
             // the same `H2Control` mutex lock before draining commands.
             progressed |= this.process_commands(cx);
+            let mut deferred_now = None;
+            if this.reap_deferred_conn_consumed(&mut deferred_now) {
+                this.sync_recv_window_hints();
+                progressed = true;
+            }
             progressed |= this.open_submitted_requests();
             progressed |= this.maybe_begin_local_graceful_shutdown();
             progressed |= this.poll_uploads(cx);
