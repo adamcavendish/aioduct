@@ -730,7 +730,7 @@ impl ClientConnection {
     }
 
     #[cfg(feature = "__fuzz")]
-    pub(crate) fn conn_recv_window_unreleased(&self) -> u32 {
+    pub(crate) fn conn_recv_window_unreleased(&self) -> u64 {
         self.conn_recv_window.unreleased()
     }
 
