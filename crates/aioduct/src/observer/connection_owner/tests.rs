@@ -102,7 +102,7 @@ fn terminal_waits_for_all_64_admitted_callbacks_without_blocking_close() {
             std::thread::spawn(move || {
                 owner.emit(&ConnectionObservationEvent::PhaseStarted {
                     phase: ConnectionEstablishmentPhase::Dns,
-                    at: Instant::now(),
+                    at: owner.now(),
                 })
             })
         })
@@ -119,7 +119,7 @@ fn terminal_waits_for_all_64_admitted_callbacks_without_blocking_close() {
     // New events are rejected after terminal notification.
     owner.emit(&ConnectionObservationEvent::PhaseStarted {
         phase: ConnectionEstablishmentPhase::Dns,
-        at: Instant::now(),
+        at: owner.now(),
     });
 }
 
@@ -159,7 +159,7 @@ fn close_reentry_defers_terminal_until_the_current_callback_returns() {
     owner.emit(&ConnectionObservationEvent::Established {
         connection: ConnectionAssociation::allocate(),
         version: http::Version::HTTP_2,
-        at: Instant::now(),
+        at: owner.now(),
     });
     assert_eq!(
         *receiver.facts.lock().unwrap(),

@@ -117,8 +117,9 @@ impl<'a, R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> RequestBuilder<
         let mut observation = if self.observation_disabled {
             None
         } else {
-            RequestObservationHandle::new(
+            RequestObservationHandle::new_with_precision(
                 &*client.observer,
+                client.timing_precision,
                 RequestInfo {
                     method: &self.method,
                     initial_uri: &self.uri,

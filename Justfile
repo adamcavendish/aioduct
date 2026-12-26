@@ -221,12 +221,11 @@ coverage-lcov:
 
 # Run Miri on unsafe code paths, deterministic runtime/clock primitives, and DNS Sans-IO/FFI helpers
 miri:
-    cargo +nightly miri test -p aioduct --features tokio,json,precise-timing --lib -- \
+    cargo +nightly miri test -p aioduct --features tokio,json --lib -- \
         core::entropy::tests core::time::tests entropy::tests \
         h2_proto::hpack::tests h2_proto::tests h2_transport::tests runtime::read_buf::tests \
-        runtime::fake::tests runtime::time::tests \
-        clock::tests::virtual_clock_hook clock::tests::runtime_clock_tracker \
-        observer::transport::tests observer::continuation::tests \
+        runtime::fake::tests runtime::time::tests clock::tests \
+        observer::tests observer::transport::tests observer::continuation::tests \
         dns::addr_select::tests dns::wire::tests dns::cache::tests dns::hosts::tests dns::doh_response::tests \
         dns::system_conf::macos_resolver::tests dns::system_conf::nsswitch::tests \
         dns::system_conf::resolv_conf::tests dns::system_conf::windows_parse::tests \

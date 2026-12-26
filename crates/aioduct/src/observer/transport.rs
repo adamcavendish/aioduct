@@ -6,7 +6,7 @@ use std::{
     task::{Context, Poll},
 };
 
-use super::{ConnectionObservationOwner, Instant, Interest};
+use super::{ConnectionObservationOwner, Interest};
 use crate::AioductError;
 
 // Only the HTTP/1 driver and its I/O wrapper hold this observation state.
@@ -53,8 +53,8 @@ impl Drop for State {
         };
         match self.phase {
             Phase::Handshaking => {}
-            Phase::Established => receiver.detached_at(Instant::now()),
-            Phase::DriverFinished => receiver.closed_at(self.driver_error.take(), Instant::now()),
+            Phase::Established => receiver.detached(),
+            Phase::DriverFinished => receiver.closed(self.driver_error.take()),
         }
     }
 }
@@ -144,16 +144,25 @@ mod tests {
     use crate::AioductError;
     use crate::observer::{
         ConnectionObservation, ConnectionObservationEvent, NoopRequestObservation, Observer,
-        RequestInfo,
+        RequestInfo, TimingPrecision,
     };
 
-    #[derive(Clone, Default)]
-    struct TestConnObserver(Arc<Mutex<Vec<&'static str>>>);
+    type RecordedEvents = Arc<Mutex<Vec<(&'static str, TimingPrecision)>>>;
+
+    #[derive(Clone)]
+    struct TestConnObserver {
+        precision: TimingPrecision,
+        events: RecordedEvents,
+    }
 
     impl Observer for TestConnObserver {
         type Context = ();
         type Observation = NoopRequestObservation;
         type ConnectionObservation = Self;
+
+        fn timing_precision(&self) -> TimingPrecision {
+            self.precision
+        }
 
         fn begin(&self, _: RequestInfo<'_>, _: Option<()>) -> (Interest, Self::Observation) {
             (Interest::EMPTY, NoopRequestObservation)
@@ -166,19 +175,22 @@ mod tests {
 
     impl ConnectionObservation for TestConnObserver {
         fn on_connection(&self, event: &ConnectionObservationEvent<'_>) {
-            let label = match event {
-                ConnectionObservationEvent::Closed { error: None, .. } => "closed",
-                ConnectionObservationEvent::Closed { error: Some(_), .. } => "closed-err",
-                ConnectionObservationEvent::Detached { .. } => "detached",
+            let (label, at) = match *event {
+                ConnectionObservationEvent::Closed { error: None, at } => ("closed", at),
+                ConnectionObservationEvent::Closed { error: Some(_), at } => ("closed-err", at),
+                ConnectionObservationEvent::Detached { at } => ("detached", at),
                 _ => return,
             };
-            self.0.lock().unwrap().push(label);
+            self.events.lock().unwrap().push((label, at.precision()));
         }
     }
 
-    fn new_transport() -> (TransportObservation, Arc<Mutex<Vec<&'static str>>>) {
-        let observer = TestConnObserver::default();
-        let events = observer.0.clone();
+    fn new_transport(precision: TimingPrecision) -> (TransportObservation, RecordedEvents) {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let observer = TestConnObserver {
+            precision,
+            events: Arc::clone(&events),
+        };
         let owner = ConnectionObservationOwner::new(&observer).expect("lifecycle observation");
         let transport = TransportObservation::new(&owner).expect("transport observation");
         (transport, events)
@@ -186,48 +198,54 @@ mod tests {
 
     #[test]
     fn clean_shutdown_and_upgrade_report_close_after_both_owners_finish() {
-        for io_first in [true, false] {
-            let (driver, events) = new_transport();
-            driver.established();
-            let mut io = Some(ObservedIo::new((), driver.clone()));
-            if io_first {
-                drop(io.take());
-            }
-            assert!(events.lock().unwrap().is_empty());
-            driver.driver_ended(None);
-            drop(driver);
-            if io.is_some() {
+        for precision in [TimingPrecision::Coarse, TimingPrecision::Precise] {
+            for io_first in [true, false] {
+                let (driver, events) = new_transport(precision);
+                driver.established();
+                let mut io = Some(ObservedIo::new((), driver.clone()));
+                if io_first {
+                    drop(io.take());
+                }
                 assert!(events.lock().unwrap().is_empty());
+                driver.driver_ended(None);
+                drop(driver);
+                if io.is_some() {
+                    assert!(events.lock().unwrap().is_empty());
+                }
+                drop(io);
+                assert_eq!(*events.lock().unwrap(), [("closed", precision)]);
             }
-            drop(io);
-            assert_eq!(*events.lock().unwrap(), ["closed"]);
         }
     }
 
     #[test]
     fn cancellation_only_detaches_an_established_connection() {
-        let (unestablished, events) = new_transport();
-        drop(unestablished);
-        assert!(events.lock().unwrap().is_empty());
+        for precision in [TimingPrecision::Coarse, TimingPrecision::Precise] {
+            let (unestablished, events) = new_transport(precision);
+            drop(unestablished);
+            assert!(events.lock().unwrap().is_empty());
 
-        let (established, events) = new_transport();
-        established.established();
-        drop(established);
-        assert_eq!(*events.lock().unwrap(), ["detached"]);
+            let (established, events) = new_transport(precision);
+            established.established();
+            drop(established);
+            assert_eq!(*events.lock().unwrap(), [("detached", precision)]);
+        }
     }
 
     #[test]
     fn driver_error_waits_for_the_managed_io_owner() {
-        let (driver, events) = new_transport();
-        driver.established();
-        let io = ObservedIo::new((), driver.clone());
-        driver.driver_ended(Some(AioductError::Io(crate::error::IoError::new(
-            std::io::ErrorKind::ConnectionReset,
-            "driver failed",
-        ))));
-        drop(driver);
-        assert!(events.lock().unwrap().is_empty());
-        drop(io);
-        assert_eq!(*events.lock().unwrap(), ["closed-err"]);
+        for precision in [TimingPrecision::Coarse, TimingPrecision::Precise] {
+            let (driver, events) = new_transport(precision);
+            driver.established();
+            let io = ObservedIo::new((), driver.clone());
+            driver.driver_ended(Some(AioductError::Io(crate::error::IoError::new(
+                std::io::ErrorKind::ConnectionReset,
+                "driver failed",
+            ))));
+            drop(driver);
+            assert!(events.lock().unwrap().is_empty());
+            drop(io);
+            assert_eq!(*events.lock().unwrap(), [("closed-err", precision)]);
+        }
     }
 }

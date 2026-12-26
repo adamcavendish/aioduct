@@ -67,7 +67,7 @@ impl Observer for CliObserver {
                 | Interest::ATTEMPT
                 | Interest::CONNECTION_ACQUISITION,
             CliObservation {
-                inner: Some((tx.clone(), Instant::now())),
+                inner: Some((tx.clone(), self.timing_precision().now())),
             },
         )
     }
@@ -101,7 +101,7 @@ impl RequestObservation for CliObservation {
         if let Some((tx, started_at)) = &self.inner {
             let _ = tx.send(CliEvent::ResponseHeaders {
                 response: event.response,
-                elapsed: event.at.duration_since(*started_at).into(),
+                elapsed: event.at.duration_since(*started_at),
             });
         }
     }
@@ -111,7 +111,7 @@ impl RequestObservation for CliObservation {
             let _ = tx.send(CliEvent::Finished {
                 reason: format!("{:?}", event.reason),
                 failed: matches!(event.reason, RequestFinishReason::Failed { .. }),
-                elapsed: event.at.duration_since(*started_at).into(),
+                elapsed: event.at.duration_since(*started_at),
                 original_data_bytes: event.original_data_bytes,
             });
         }

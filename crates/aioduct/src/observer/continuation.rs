@@ -8,7 +8,7 @@ use super::{
     AttemptEvent, ConnectionAcquisitionEvent, ConnectionAssociation, ConnectionObservationEvent,
     ConnectionObservationOwner, DialAssociation, Instant, Interest, Observer, RequestFinish,
     RequestFinishReason, RequestInfo, RequestObservation, RequestStart, ResponseDisposition,
-    ResponseHeaders, ResponseInfo, RetryReason, original_data,
+    ResponseHeaders, ResponseInfo, RetryReason, TimingPrecision, original_data,
 };
 use crate::body::{BodyEnd, BodyObserver, ObservationHandle};
 use crate::error::AioductError;
@@ -73,6 +73,7 @@ impl RequestAttemptCounter {
 struct ObservationInner {
     observation: Box<dyn RequestObservation>,
     interest: Interest,
+    precision: TimingPrecision,
     response: Mutex<Option<ResponseInfo>>,
     attempt_count: Option<RequestAttemptCounter>,
     original_data: Mutex<Option<Arc<AtomicU64>>>,
@@ -140,7 +141,7 @@ impl AcquisitionPhaseScope<'_> {
                 .emit_acquisition(&ConnectionAcquisitionEvent::PhaseCompleted {
                     attempt: self.attempt,
                     phase: self.phase,
-                    at: Instant::now(),
+                    at: self.observer.now(),
                 });
         }
     }
@@ -160,7 +161,7 @@ impl AcquisitionPhaseScope<'_> {
                     attempt: self.attempt,
                     phase: self.phase,
                     error,
-                    at: Instant::now(),
+                    at: self.observer.now(),
                 });
         }
     }
@@ -174,7 +175,7 @@ impl Drop for AcquisitionPhaseScope<'_> {
                 .emit_acquisition(&ConnectionAcquisitionEvent::Cancelled {
                     attempt: self.attempt,
                     phase: self.phase,
-                    at: Instant::now(),
+                    at: self.observer.now(),
                 });
         }
     }
@@ -199,7 +200,7 @@ impl RateLimitAdmission<'_> {
         self.observer.emit_attempt(&AttemptEvent::RateLimit {
             attempt: self.attempt,
             state: super::RateLimitState::Admitted,
-            at: Instant::now(),
+            at: self.observer.now(),
         });
     }
 }
@@ -211,7 +212,7 @@ impl Drop for RateLimitAdmission<'_> {
             self.observer.emit_attempt(&AttemptEvent::RateLimit {
                 attempt: self.attempt,
                 state: super::RateLimitState::Cancelled,
-                at: Instant::now(),
+                at: self.observer.now(),
             });
         }
     }
@@ -224,7 +225,7 @@ impl AttemptBackoff<'_> {
             attempt: self.attempt,
             delay: self.delay,
             state: super::BackoffState::Completed,
-            at: Instant::now(),
+            at: self.observer.now(),
         });
     }
 }
@@ -237,7 +238,7 @@ impl Drop for AttemptBackoff<'_> {
                 attempt: self.attempt,
                 delay: self.delay,
                 state: super::BackoffState::Cancelled,
-                at: Instant::now(),
+                at: self.observer.now(),
             });
         }
     }
@@ -256,7 +257,7 @@ impl AttemptCleanup<'_> {
             attempt: self.attempt,
             state,
             bytes,
-            at: Instant::now(),
+            at: self.observer.now(),
         });
     }
 
@@ -276,13 +277,18 @@ impl Drop for AttemptCleanup<'_> {
                 attempt: self.attempt,
                 state: super::CleanupState::Stopped,
                 bytes: None,
-                at: Instant::now(),
+                at: self.observer.now(),
             });
         }
     }
 }
 
 impl AttemptObserver {
+    #[inline]
+    fn now(&self) -> Instant {
+        self.0.now()
+    }
+
     fn emit_attempt(&self, event: &AttemptEvent<'_>) {
         self.0.on_attempt(event);
     }
@@ -301,13 +307,18 @@ impl AttemptObserver {
         {
             static NEXT_DIAL: AtomicU64 = AtomicU64::new(1);
             let dial = DialAssociation(NEXT_DIAL.fetch_add(1, Ordering::Relaxed));
-            let at = Instant::now();
+            let at = self.now();
             self.emit_acquisition(&ConnectionAcquisitionEvent::DialLinked {
                 attempt: self.current_attempt(),
                 dial,
                 at,
             });
-            owner.emit(&ConnectionObservationEvent::DialLinked { dial, at });
+            let owner_at = if self.0.precision == owner.precision() {
+                at
+            } else {
+                owner.now()
+            };
+            owner.emit(&ConnectionObservationEvent::DialLinked { dial, at: owner_at });
         }
     }
 
@@ -327,7 +338,7 @@ impl AttemptObserver {
         self.emit_attempt(&AttemptEvent::RateLimit {
             attempt,
             state: super::RateLimitState::Started,
-            at: Instant::now(),
+            at: self.now(),
         });
         Some(RateLimitAdmission {
             observer: self,
@@ -361,7 +372,7 @@ impl AttemptObserver {
             attempt,
             delay,
             state: super::BackoffState::Started,
-            at: Instant::now(),
+            at: self.now(),
         });
         Some(AttemptBackoff {
             observer: self,
@@ -377,7 +388,7 @@ impl AttemptObserver {
         }
         self.emit_attempt(&AttemptEvent::CleanupStarted {
             attempt,
-            at: Instant::now(),
+            at: self.now(),
         });
         Some(AttemptCleanup {
             observer: self,
@@ -402,7 +413,7 @@ impl AttemptObserver {
             attempt,
             method,
             uri,
-            at: Instant::now(),
+            at: self.now(),
         });
     }
 
@@ -419,7 +430,7 @@ impl AttemptObserver {
             attempt,
             disposition,
             response,
-            at: Instant::now(),
+            at: self.now(),
         });
     }
 
@@ -431,7 +442,7 @@ impl AttemptObserver {
             attempt,
             next_attempt,
             reason,
-            at: Instant::now(),
+            at: self.now(),
         });
     }
 
@@ -445,7 +456,7 @@ impl AttemptObserver {
         self.0.on_attempt(&AttemptEvent::Failed {
             attempt,
             error,
-            at: Instant::now(),
+            at: self.now(),
         });
     }
 
@@ -456,7 +467,7 @@ impl AttemptObserver {
                 .on_request_body(&super::RequestBodyEvent::Ended {
                     attempt,
                     bytes: Some(bytes),
-                    at: Instant::now(),
+                    at: self.now(),
                 });
         }
     }
@@ -468,7 +479,7 @@ impl AttemptObserver {
                 .on_request_body(&super::RequestBodyEvent::Failed {
                     attempt,
                     error,
-                    at: Instant::now(),
+                    at: self.now(),
                 });
         }
     }
@@ -490,7 +501,7 @@ impl AttemptObserver {
                 &ConnectionAcquisitionEvent::PhaseStarted {
                     attempt: self.current_attempt(),
                     phase,
-                    at: Instant::now(),
+                    at: self.now(),
                 },
             );
         }
@@ -503,7 +514,7 @@ impl AttemptObserver {
                 .on_connection_acquisition(&ConnectionAcquisitionEvent::PoolLookup {
                     attempt: self.current_attempt(),
                     result,
-                    at: Instant::now(),
+                    at: self.now(),
                 });
         }
     }
@@ -514,7 +525,7 @@ impl AttemptObserver {
                 &ConnectionAcquisitionEvent::PhaseCompleted {
                     attempt: self.current_attempt(),
                     phase,
-                    at: Instant::now(),
+                    at: self.now(),
                 },
             );
         }
@@ -553,7 +564,7 @@ impl AttemptObserver {
                     version,
                     endpoint,
                     reused,
-                    at: Instant::now(),
+                    at: self.now(),
                 },
             );
         }
@@ -561,6 +572,11 @@ impl AttemptObserver {
 }
 
 impl ObservationInner {
+    #[inline]
+    fn now(&self) -> Instant {
+        self.precision.now()
+    }
+
     fn on_attempt(&self, event: &AttemptEvent<'_>) {
         if self.interest.contains(Interest::ATTEMPT) {
             self.observation.on_attempt(event);
@@ -600,7 +616,7 @@ impl ObservationInner {
                 .as_ref()
                 .map_or(0, RequestAttemptCounter::value),
             original_data_bytes,
-            at: Instant::now(),
+            at: self.now(),
         });
     }
 
@@ -619,7 +635,7 @@ impl ObservationInner {
         if self.interest.contains(Interest::RESPONSE_HEADERS) {
             self.observation.on_response_headers(&ResponseHeaders {
                 response,
-                at: Instant::now(),
+                at: self.now(),
             });
         }
     }
@@ -644,6 +660,10 @@ impl BodyObserver for ObservationInner {
         self.interest
     }
 
+    fn timing_precision(&self) -> TimingPrecision {
+        self.precision
+    }
+
     fn on_response_sse(&self, event: super::ResponseSseEvent<'_>) {
         self.observation.on_response_sse(event);
     }
@@ -654,47 +674,59 @@ impl BodyObserver for ObservationInner {
         if !self.has_response() || !self.claim_finish() {
             return;
         }
-        let event = match end {
+        let emit_body = self.interest.contains(Interest::RESPONSE_BODY);
+        let finish_reason = match end {
             crate::body::BodyEnd::Complete => {
-                super::ResponseBodyEvent::Ended { at: Instant::now() }
+                if emit_body {
+                    self.on_response_body(&super::ResponseBodyEvent::Ended { at: self.now() });
+                }
+                RequestFinishReason::Ended
             }
             crate::body::BodyEnd::Abandoned => {
-                super::ResponseBodyEvent::Abandoned { at: Instant::now() }
+                if emit_body {
+                    self.on_response_body(&super::ResponseBodyEvent::Abandoned { at: self.now() });
+                }
+                RequestFinishReason::ConsumerAbandoned
             }
             crate::body::BodyEnd::HandedOff => {
-                super::ResponseBodyEvent::HandedOff { at: Instant::now() }
+                if emit_body {
+                    self.on_response_body(&super::ResponseBodyEvent::HandedOff { at: self.now() });
+                }
+                RequestFinishReason::HandedOff
             }
             crate::body::BodyEnd::Error => return,
         };
-        self.on_response_body(&event);
-        match end {
-            crate::body::BodyEnd::Complete => self.emit_finish(RequestFinishReason::Ended),
-            crate::body::BodyEnd::Abandoned => {
-                self.emit_finish(RequestFinishReason::ConsumerAbandoned)
-            }
-            crate::body::BodyEnd::HandedOff => self.emit_finish(RequestFinishReason::HandedOff),
-            crate::body::BodyEnd::Error => {
-                unreachable!("body errors must be delivered with their original Error")
-            }
-        }
+        self.emit_finish(finish_reason);
     }
 
     fn on_body_error(&self, error: &AioductError) {
         if !self.has_response() || !self.claim_finish() {
             return;
         }
-        let event = super::ResponseBodyEvent::Failed {
-            error,
-            at: Instant::now(),
-        };
-        self.on_response_body(&event);
+        if self.interest.contains(Interest::RESPONSE_BODY) {
+            let event = super::ResponseBodyEvent::Failed {
+                error,
+                at: self.now(),
+            };
+            self.on_response_body(&event);
+        }
         self.emit_finish(RequestFinishReason::Failed { error });
     }
 }
 
 impl RequestObservationHandle {
+    #[cfg(any(test, feature = "__fuzz"))]
     pub(crate) fn new<O: Observer>(
         observer: &O,
+        request: RequestInfo<'_>,
+        context: Option<O::Context>,
+    ) -> Option<Self> {
+        Self::new_with_precision(observer, observer.timing_precision(), request, context)
+    }
+
+    pub(crate) fn new_with_precision<O: Observer>(
+        observer: &O,
+        precision: TimingPrecision,
         request: RequestInfo<'_>,
         context: Option<O::Context>,
     ) -> Option<Self> {
@@ -706,6 +738,7 @@ impl RequestObservationHandle {
         let inner = Arc::new(ObservationInner {
             observation: Box::new(observation),
             interest,
+            precision,
             response: Mutex::new(None),
             attempt_count: interest
                 .intersects(
@@ -725,7 +758,7 @@ impl RequestObservationHandle {
             inner.observation.on_request_start(&RequestStart {
                 method: request.method,
                 initial_uri: request.initial_uri,
-                at: Instant::now(),
+                at: inner.now(),
             });
         }
         let owner = interest
@@ -1007,5 +1040,178 @@ mod tests {
     #[test]
     fn local_body_error_borrows_original_source_and_finishes_once() {
         assert_body_error_borrows_original_source_and_finishes_once::<crate::mode::LocalMode>();
+    }
+
+    #[test]
+    fn precise_timing_precision_propagates_across_request_connection_and_link_dial() {
+        use super::super::{
+            ConnectionObservation, ConnectionObservationEvent, ConnectionObservationOwner,
+            TimingPrecision,
+        };
+        use crate::body::BodyObserver;
+
+        #[derive(Clone, Default)]
+        struct PrecisionRecorder {
+            req_precisions: Arc<std::sync::Mutex<Vec<TimingPrecision>>>,
+            conn_precisions: Arc<std::sync::Mutex<Vec<TimingPrecision>>>,
+        }
+
+        impl Observer for PrecisionRecorder {
+            type Context = ();
+            type Observation = Self;
+            type ConnectionObservation = Self;
+
+            fn timing_precision(&self) -> TimingPrecision {
+                TimingPrecision::Precise
+            }
+
+            fn begin(&self, _: RequestInfo<'_>, _: Option<()>) -> (Interest, Self) {
+                (
+                    Interest::REQUEST_START
+                        | Interest::RESPONSE_HEADERS
+                        | Interest::ATTEMPT
+                        | Interest::CONNECTION_ACQUISITION
+                        | Interest::REQUEST_FINISH
+                        | Interest::RESPONSE_CHANNEL_HANDOFF,
+                    self.clone(),
+                )
+            }
+
+            fn begin_connection(&self) -> (Interest, Self) {
+                (
+                    Interest::CONNECTION_ESTABLISHMENT | Interest::CONNECTION_LIFECYCLE,
+                    self.clone(),
+                )
+            }
+        }
+
+        impl RequestObservation for PrecisionRecorder {
+            fn on_request_start(&self, event: &RequestStart<'_>) {
+                self.req_precisions
+                    .lock()
+                    .unwrap()
+                    .push(event.at.precision());
+            }
+            fn on_response_headers(&self, event: &ResponseHeaders) {
+                self.req_precisions
+                    .lock()
+                    .unwrap()
+                    .push(event.at.precision());
+            }
+            fn on_attempt(&self, event: &AttemptEvent<'_>) {
+                let at = match *event {
+                    AttemptEvent::Started { at, .. }
+                    | AttemptEvent::RateLimit { at, .. }
+                    | AttemptEvent::ResponseDisposition { at, .. }
+                    | AttemptEvent::Failed { at, .. }
+                    | AttemptEvent::RetryScheduled { at, .. }
+                    | AttemptEvent::Backoff { at, .. }
+                    | AttemptEvent::CleanupStarted { at, .. }
+                    | AttemptEvent::Cleanup { at, .. } => at,
+                };
+                self.req_precisions.lock().unwrap().push(at.precision());
+            }
+            fn on_connection_acquisition(&self, event: &ConnectionAcquisitionEvent<'_>) {
+                let at = match *event {
+                    ConnectionAcquisitionEvent::PoolLookup { at, .. }
+                    | ConnectionAcquisitionEvent::PhaseStarted { at, .. }
+                    | ConnectionAcquisitionEvent::PhaseCompleted { at, .. }
+                    | ConnectionAcquisitionEvent::Failed { at, .. }
+                    | ConnectionAcquisitionEvent::Cancelled { at, .. }
+                    | ConnectionAcquisitionEvent::DialLinked { at, .. }
+                    | ConnectionAcquisitionEvent::ConnectionAcquired { at, .. } => at,
+                    ConnectionAcquisitionEvent::PhaseSkipped { .. } => return,
+                };
+                self.req_precisions.lock().unwrap().push(at.precision());
+            }
+            fn on_request_finish(&self, event: &RequestFinish<'_>) {
+                self.req_precisions
+                    .lock()
+                    .unwrap()
+                    .push(event.at.precision());
+            }
+        }
+
+        impl ConnectionObservation for PrecisionRecorder {
+            fn on_connection(&self, event: &ConnectionObservationEvent<'_>) {
+                let at = match *event {
+                    ConnectionObservationEvent::DialLinked { at, .. }
+                    | ConnectionObservationEvent::PhaseStarted { at, .. }
+                    | ConnectionObservationEvent::PhaseCompleted { at, .. }
+                    | ConnectionObservationEvent::ConnectAttemptStarted { at, .. }
+                    | ConnectionObservationEvent::ConnectAttemptSucceeded { at, .. }
+                    | ConnectionObservationEvent::ConnectAttemptFailed { at, .. }
+                    | ConnectionObservationEvent::ConnectAttemptCancelled { at, .. }
+                    | ConnectionObservationEvent::ConnectAttemptSelected { at, .. }
+                    | ConnectionObservationEvent::Established { at, .. }
+                    | ConnectionObservationEvent::EstablishmentFailed { at, .. }
+                    | ConnectionObservationEvent::EstablishmentCancelled { at }
+                    | ConnectionObservationEvent::PoolEligibilityChanged { at, .. }
+                    | ConnectionObservationEvent::Closed { at, .. }
+                    | ConnectionObservationEvent::Detached { at } => at,
+                };
+                self.conn_precisions.lock().unwrap().push(at.precision());
+            }
+        }
+
+        let recorder = PrecisionRecorder::default();
+        let method = http::Method::GET;
+        let uri = "http://localhost/".parse().unwrap();
+        let handle = RequestObservationHandle::new_with_precision(
+            &recorder,
+            TimingPrecision::Precise,
+            RequestInfo {
+                method: &method,
+                initial_uri: &uri,
+            },
+            None,
+        )
+        .unwrap();
+        let response_observer = handle.response_observer();
+        let body_observer: &dyn BodyObserver = response_observer.0.as_ref();
+        assert_eq!(body_observer.timing_precision(), TimingPrecision::Precise);
+
+        let attempt = handle.attempt_observer().unwrap();
+        let conn_precise =
+            ConnectionObservationOwner::new_with_precision(&recorder, TimingPrecision::Precise)
+                .unwrap();
+        attempt.link_dial(&conn_precise);
+        conn_precise.emit_established(
+            super::super::ConnectionAssociation::allocate(),
+            http::Version::HTTP_11,
+        );
+        conn_precise.closed(None);
+
+        // Even if a connection owner was created with a different precision,
+        // `link_dial` emits each side's event using that side's own precision.
+        let conn_coarse_recorder = PrecisionRecorder::default();
+        let conn_coarse = ConnectionObservationOwner::new_with_precision(
+            &conn_coarse_recorder,
+            TimingPrecision::Coarse,
+        )
+        .unwrap();
+        attempt.link_dial(&conn_coarse);
+        conn_coarse.detached();
+
+        handle.observe_headers(ResponseInfo {
+            status: http::StatusCode::OK,
+            version: Some(http::Version::HTTP_11),
+            source: super::super::ResponseSource::Transport,
+        });
+        drop(handle);
+
+        let req_p = recorder.req_precisions.lock().unwrap();
+        assert!(
+            req_p.len() >= 5,
+            "expected multiple request events, got {}",
+            req_p.len()
+        );
+        assert!(req_p.iter().all(|&p| p == TimingPrecision::Precise));
+
+        let conn_p = recorder.conn_precisions.lock().unwrap();
+        assert_eq!(*conn_p, vec![TimingPrecision::Precise; 3]);
+
+        let coarse_p = conn_coarse_recorder.conn_precisions.lock().unwrap();
+        assert_eq!(*coarse_p, vec![TimingPrecision::Coarse; 2]);
     }
 }

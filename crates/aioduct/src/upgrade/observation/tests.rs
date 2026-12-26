@@ -778,3 +778,65 @@ fn response_upgrade_cancellation_and_failure_ordering_in_both_modes() {
         );
     }
 }
+
+#[test]
+fn handoff_events_preserve_body_observer_timing_precision() {
+    use crate::observer::TimingPrecision;
+
+    #[derive(Clone)]
+    struct PrecisionRecorder {
+        precision: TimingPrecision,
+        seen: Arc<Mutex<Vec<TimingPrecision>>>,
+    }
+
+    impl BodyObserver for PrecisionRecorder {
+        fn on_body_end(&self, _: crate::body::BodyEnd) {}
+
+        fn sse_interest(&self) -> Interest {
+            Interest::RESPONSE_CHANNEL_HANDOFF
+        }
+
+        fn timing_precision(&self) -> TimingPrecision {
+            self.precision
+        }
+
+        fn on_response_channel_handoff(&self, event: &ResponseChannelHandoffEvent<'_>) {
+            let at = match *event {
+                ResponseChannelHandoffEvent::ChannelHandoffStarted { at, .. }
+                | ResponseChannelHandoffEvent::ResponseChannelHandoff { at, .. }
+                | ResponseChannelHandoffEvent::ChannelHandoffFailed { at, .. }
+                | ResponseChannelHandoffEvent::ChannelHandoffCancelled { at, .. } => at,
+            };
+            self.seen.lock().unwrap().push(at.precision());
+        }
+    }
+
+    for precision in [TimingPrecision::Coarse, TimingPrecision::Precise] {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let receiver: Arc<dyn BodyObserver> = Arc::new(PrecisionRecorder {
+            precision,
+            seen: Arc::clone(&seen),
+        });
+        let metadata = || HandoffMetadata {
+            mode: ChannelHandoffMode::Http1Upgrade,
+            protocol: None,
+            status: http::StatusCode::SWITCHING_PROTOCOLS,
+            connection: Some(ConnectionAssociation::allocate()),
+        };
+
+        // Start + Cancelled (drop)
+        let handoff = Handoff::start(Arc::clone(&receiver), metadata());
+        drop(handoff);
+
+        // Start + Failed
+        let mut handoff = Handoff::start(Arc::clone(&receiver), metadata());
+        handoff.failed(&AioductError::Timeout);
+        drop(handoff);
+
+        // Start + Succeeded
+        let handoff = Handoff::start(Arc::clone(&receiver), metadata());
+        let _ = handoff.succeeded();
+
+        assert_eq!(*seen.lock().unwrap(), vec![precision; 6]);
+    }
+}

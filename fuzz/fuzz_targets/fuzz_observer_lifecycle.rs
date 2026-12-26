@@ -11,14 +11,18 @@ use libfuzzer_sys::fuzz_target;
 const MAX_INPUT_LEN: usize = 8192;
 
 fn gen_interest_bits(u: &mut Unstructured<'_>) -> u32 {
-    match u.int_in_range(0..=5).unwrap_or(0) {
+    let mut bits = match u.int_in_range(0..=5).unwrap_or(0) {
         0 => 0,
         1 => (1 << 15) - 1,
         2 => (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4),
         3 => (1 << 7) | (1 << 11) | (1 << 12),
         4 => (1 << 13) | (1 << 14),
         _ => u.arbitrary::<u32>().unwrap_or(0) & ((1 << 15) - 1),
+    };
+    if u.arbitrary().unwrap_or(false) {
+        bits |= 1 << 31;
     }
+    bits
 }
 
 fn gen_short_string(u: &mut Unstructured<'_>, max_len: usize) -> String {

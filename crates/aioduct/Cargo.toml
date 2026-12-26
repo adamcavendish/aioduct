@@ -14,7 +14,6 @@ autotests = false
 
 [features]
 default = []
-precise-timing = []
 json = ["dep:serde", "dep:serde_json", "dep:serde_urlencoded"]
 charset = ["dep:encoding_rs"]
 rustls = ["dep:rustls", "dep:webpki-roots", "dep:rustls-pemfile", "dep:x509-parser"]
@@ -30,7 +29,7 @@ blocking = []
 tokio = ["dep:blocking", "dep:scoped-tls", "dep:socket2", "dep:tokio", "quinn?/runtime-tokio"]
 smol = ["dep:blocking", "dep:scoped-tls", "dep:socket2", "dep:smol", "dep:futures-io", "quinn?/runtime-smol"]
 compio = ["dep:blocking", "dep:scoped-tls", "dep:socket2", "dep:compio-runtime", "dep:compio-driver", "dep:compio-net", "dep:compio-io", "dep:compio-buf", "dep:futures-io"]
-http3 = ["dep:h3", "dep:scoped-tls", "dep:socket2", "dep:quinn", "dep:libc", "dep:lru"]
+http3 = ["dep:h3", "dep:scoped-tls", "dep:socket2", "dep:quinn", "dep:lru"]
 gzip = ["dep:flate2"]
 brotli = ["dep:brotli"]
 zstd = ["dep:zstd"]
@@ -55,7 +54,6 @@ __fuzz = []
 base64.workspace = true
 brotli = { workspace = true, features = ["std"], optional = true }
 bytes.workspace = true
-coarsetime.workspace = true
 compio-driver = { workspace = true, features = ["polling"], optional = true }
 compio-io = { workspace = true, features = ["compat"], optional = true }
 compio-net = { workspace = true, optional = true }
@@ -111,7 +109,7 @@ wasmtime-wasi-http = { workspace = true, features = ["p2"], optional = true }
 
 [target.'cfg(all(unix, not(target_arch = "wasm32")))'.dependencies]
 compio-buf = { workspace = true, optional = true }
-libc = { workspace = true, optional = true }
+libc.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 system-configuration.workspace = true
@@ -123,6 +121,7 @@ windows-sys = { workspace = true, features = [
     "Win32_NetworkManagement_Ndis",
     "Win32_Networking_WinSock",
     "Win32_System_Registry",
+    "Win32_System_SystemInformation",
 ] }
 
 [dev-dependencies]

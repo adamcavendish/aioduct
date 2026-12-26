@@ -58,6 +58,10 @@ pub(crate) trait BodyObserver: Send + Sync + 'static {
         crate::observer::Interest::EMPTY
     }
 
+    fn timing_precision(&self) -> crate::observer::TimingPrecision {
+        crate::observer::TimingPrecision::Coarse
+    }
+
     fn on_response_sse(&self, _event: crate::observer::ResponseSseEvent<'_>) {}
 
     fn on_response_channel_handoff(

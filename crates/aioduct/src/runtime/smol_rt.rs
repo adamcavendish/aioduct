@@ -43,13 +43,13 @@ impl RuntimeCompletion for SmolRuntime {
 
     fn sleep(duration: Duration) -> Self::Sleep {
         SmolSleep {
-            inner: async_io::Timer::after(duration),
+            inner: super::time::SegmentedAsyncIoSleep::after(duration),
         }
     }
 
     fn sleep_until(deadline: Instant) -> Self::Sleep {
         SmolSleep {
-            inner: async_io::Timer::at(deadline),
+            inner: super::time::SegmentedAsyncIoSleep::until(deadline),
         }
     }
 
@@ -297,22 +297,17 @@ impl Resolve for DefaultResolver {
 
 // -- SmolSleep --
 
-pin_project! {
-    /// Smol-backed sleep future.
-    pub struct SmolSleep {
-        #[pin]
-        inner: async_io::Timer,
-    }
+/// Smol-backed sleep future using bounded segments so far-future and
+/// `Duration::MAX` waits never hit OS `kevent`/`epoll`/`IOCP` timeout ceilings.
+pub struct SmolSleep {
+    inner: super::time::SegmentedAsyncIoSleep,
 }
 
 impl Future for SmolSleep {
     type Output = ();
 
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        match self.project().inner.poll(cx) {
-            Poll::Ready(_instant) => Poll::Ready(()),
-            Poll::Pending => Poll::Pending,
-        }
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.inner.poll_sleep(cx)
     }
 }
 
@@ -712,12 +707,36 @@ mod tests {
 
     #[test]
     fn smol_sleep_new_completes() {
+        use std::pin::pin;
+        use std::task::{Context, Waker};
+
+        use crate::runtime::RuntimeCompletion;
+        use crate::runtime::fake::FakeClock;
+
         smol::block_on(async {
-            let timer = async_io::Timer::after(Duration::from_millis(5));
-            let sleep = SmolSleep { inner: timer };
+            let sleep = SmolRuntime::sleep(Duration::from_millis(5));
             let start = std::time::Instant::now();
             sleep.await;
             assert!(start.elapsed() >= Duration::from_millis(5));
+
+            // Far-future (`> i32::MAX` s on macOS / 32-bit Linux) and
+            // `Duration::MAX` / near-`Instant::MAX` waits must poll Pending
+            // cleanly without triggering `async-io` EINVAL reactor spin or panic.
+            let mut cx = Context::from_waker(Waker::noop());
+            let mut max_rel = pin!(SmolRuntime::sleep(Duration::MAX));
+            assert!(max_rel.as_mut().poll(&mut cx).is_pending());
+
+            if let Some(hundred_years) =
+                std::time::Instant::now().checked_add(Duration::from_secs(3_000_000_000))
+            {
+                let mut far_abs = pin!(SmolRuntime::sleep_until(hundred_years));
+                assert!(far_abs.as_mut().poll(&mut cx).is_pending());
+            }
+
+            let clock = FakeClock::new();
+            clock.advance(Duration::MAX);
+            let mut max_abs = pin!(SmolRuntime::sleep_until(clock.now()));
+            assert!(max_abs.as_mut().poll(&mut cx).is_pending());
         });
     }
 }

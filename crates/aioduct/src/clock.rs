@@ -1,37 +1,20 @@
-//! Fast monotonic clock for internal timing measurements.
+//! Internal monotonic clock primitives for observation and standalone limiters.
 //!
-//! # Why not `std::time::Instant`?
+//! Two monotonic precisions coexist in `aioduct` rather than being toggled by a
+//! compile-time feature flag:
 //!
-//! `std::time::Instant::now()` issues a syscall on every invocation (~25 ns on
-//! Linux, ~60 ns on macOS). Internal timing and explicitly selected
-//! observation milestones use the clock below. Unsubscribed observation
-//! categories do not read a clock.
-//!
-//! # Default: `coarsetime::Instant`
-//!
-//! `coarsetime::Instant::now()` reads the OS coarse monotonic clock (such as
-//! `CLOCK_MONOTONIC_COARSE` on Linux) and updates `coarsetime`'s internal
-//! cached timestamp on every call without spawning a background thread.
-//! `coarsetime::Instant::recent()` is never used here because it only returns
-//! the cached timestamp and stalls indefinitely unless an external
-//! `coarsetime::Updater` thread is running. Trade-off: coarse OS clock
-//! readings trade sub-millisecond precision (typically ~1–4 ms resolution on
-//! Linux) for lower read overhead, which is acceptable for observation
-//! milestones and standalone limiter timestamps.
-//!
-//! # `precise-timing` feature
-//!
-//! Enable this feature to switch observation timestamps and standalone
-//! limiter timestamps to `std::time::Instant` when sub-millisecond accuracy
-//! matters more than coarse-clock overhead (e.g., local benchmarking).
-//! Protocol deadlines and timers always use `RuntimeCompletion::now` rather
-//! than this coarse clock.
-//!
-//! # API
-//!
-//! This module exposes a single `Instant` wrapper whose `elapsed()` and
-//! `duration_since()` always return `std::time::Duration`, so callers don't
-//! need to handle `coarsetime::Duration` conversion.
+//! - **Precise monotonic timing** (`std::time::Instant` / `RuntimeCompletion::now`):
+//!   always used for protocol deadlines, timers, caches, HSTS, pools, DNS,
+//!   HTTP/2, HTTP/3, and standalone token-bucket limiters ([`monotonic_nanos`]),
+//!   as well as observers opting into
+//!   [`TimingPrecision::Precise`](crate::observer::TimingPrecision::Precise).
+//! - **Coarse monotonic timing** ([`CoarseInstant`]): low-overhead OS coarse
+//!   monotonic timestamps (`CLOCK_MONOTONIC_COARSE` on Linux/Android,
+//!   `clock_gettime_nsec_np(CLOCK_UPTIME_RAW_APPROX)` on Apple platforms,
+//!   `CLOCK_MONOTONIC_FAST` on FreeBSD/DragonFly, `GetTickCount64` on Windows,
+//!   native `wasi:clocks/monotonic-clock` on WASI-P2, and a strictly monotonic
+//!   `std::time::Instant` epoch fallback on Miri and all other targets). Used
+//!   by default for [`Observer`](crate::observer::Observer) timestamps.
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::any::TypeId;
@@ -80,10 +63,9 @@ impl RuntimeClockTracker {
         let now = R::now();
         match guard.as_mut() {
             Some(state) if state.clock_id == clock_id && now >= state.last_instant => {
-                let delta = now
-                    .saturating_duration_since(state.last_instant)
-                    .as_nanos()
-                    .min(u64::MAX as u128) as u64;
+                let delta =
+                    u64::try_from(now.saturating_duration_since(state.last_instant).as_nanos())
+                        .unwrap_or(u64::MAX);
                 state.last_instant = now;
                 state.virtual_ns = state.virtual_ns.saturating_add(delta).max(last_refill_ns);
                 state.virtual_ns
@@ -102,132 +84,278 @@ impl RuntimeClockTracker {
     }
 }
 
-/// Returns a monotonic nanosecond count suitable for standalone token-bucket timing.
-///
-/// Uses `coarsetime::Instant::now()` (the OS coarse monotonic clock) by
-/// default, or `std::time::Instant::now()` when `precise-timing` is enabled.
+/// Returns a precise monotonic nanosecond count anchored to an internal process
+/// epoch, saturating at `u64::MAX` (~584.5 years).
 #[inline]
 pub(crate) fn monotonic_nanos() -> u64 {
-    #[cfg(not(test))]
-    {
-        static EPOCH: OnceLock<Instant> = OnceLock::new();
-        EPOCH.get_or_init(Instant::now).elapsed().as_nanos() as u64
-    }
     #[cfg(test)]
-    {
-        if let Some(nanos) = test_hook::current_nanos() {
-            return nanos;
-        }
-        static EPOCH: OnceLock<RealInstant> = OnceLock::new();
-        EPOCH.get_or_init(RealInstant::now).elapsed().as_nanos() as u64
+    if let Some(nanos) = test_hook::current_nanos() {
+        return nanos;
     }
+    fallback_instant_nanos()
 }
 
-#[cfg(not(feature = "precise-timing"))]
-type Inner = coarsetime::Instant;
-#[cfg(feature = "precise-timing")]
-type Inner = std::time::Instant;
+/// Returns a precise `std::time::Instant`, honoring the active test clock hook
+/// when running inside `FakeRuntime::enter` / `FakeLocalRuntime::enter`.
+#[inline]
+pub(crate) fn precise_now() -> std::time::Instant {
+    #[cfg(test)]
+    if let Some(instant) = test_hook::current_instant() {
+        return instant;
+    }
+    std::time::Instant::now()
+}
+
+#[inline]
+fn fallback_instant_nanos() -> u64 {
+    static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+    u64::try_from(
+        EPOCH
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_nanos(),
+    )
+    .unwrap_or(u64::MAX)
+}
+
+#[cfg(any(
+    test,
+    all(
+        not(miri),
+        any(
+            target_os = "linux",
+            target_os = "android",
+            target_vendor = "apple",
+            target_os = "freebsd",
+            target_os = "dragonfly",
+        )
+    )
+))]
+#[inline]
+fn timespec_parts_to_nanos<S, N>(tv_sec: S, tv_nsec: N) -> Option<u64>
+where
+    u64: TryFrom<S> + TryFrom<N>,
+{
+    let secs = u64::try_from(tv_sec).ok()?;
+    let nsecs = u64::try_from(tv_nsec).ok()?;
+    if nsecs >= 1_000_000_000 {
+        return None;
+    }
+    // Saturate rather than falling back to a different epoch if uptime ever
+    // exceeds 584.5 years.
+    Some(secs.saturating_mul(1_000_000_000).saturating_add(nsecs))
+}
+
+#[cfg(all(
+    not(miri),
+    any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+    )
+))]
+#[inline]
+fn timespec_to_nanos(tp: libc::timespec) -> Option<u64> {
+    timespec_parts_to_nanos(tp.tv_sec, tp.tv_nsec)
+}
+
+#[cfg(all(
+    not(miri),
+    any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+    )
+))]
+#[inline]
+fn clock_gettime_nanos(clock_id: libc::clockid_t) -> Option<u64> {
+    let mut tp = std::mem::MaybeUninit::<libc::timespec>::uninit();
+    // SAFETY: `tp.as_mut_ptr()` points to valid writable storage for one
+    // `libc::timespec`, and we only read `tp.assume_init()` when
+    // `clock_gettime` returns `0`.
+    let rc = unsafe { libc::clock_gettime(clock_id, tp.as_mut_ptr()) };
+    if rc != 0 {
+        return None;
+    }
+    // SAFETY: `clock_gettime` returned `0`, so `tp` is fully initialized.
+    let tp = unsafe { tp.assume_init() };
+    timespec_to_nanos(tp)
+}
+
+#[cfg(all(not(miri), any(target_os = "linux", target_os = "android")))]
+#[inline]
+fn coarse_os_nanos() -> u64 {
+    clock_gettime_nanos(libc::CLOCK_MONOTONIC_COARSE)
+        .or_else(|| clock_gettime_nanos(libc::CLOCK_MONOTONIC))
+        .unwrap_or_else(fallback_instant_nanos)
+}
+
+#[cfg(all(not(miri), target_vendor = "apple"))]
+#[inline]
+fn coarse_os_nanos() -> u64 {
+    // `libSystem` exports `clock_gettime_nsec_np` on macOS 10.12+, iOS 10+,
+    // tvOS 10+, watchOS 3+, and visionOS 1+. `libc` does not declare it.
+    unsafe extern "C" {
+        fn clock_gettime_nsec_np(clock_id: libc::clockid_t) -> u64;
+    }
+    // `CLOCK_UPTIME_RAW_APPROX` is a commpage fast-path read that pauses during
+    // system sleep, matching Apple `std::time::Instant` and Linux
+    // `CLOCK_MONOTONIC_COARSE`. A return value of `0` signals an error.
+    // SAFETY: `CLOCK_UPTIME_RAW_APPROX` is a valid Apple `clockid_t`, and
+    // `clock_gettime_nsec_np` has no pointer arguments or aliasing preconditions.
+    let nsec = unsafe { clock_gettime_nsec_np(libc::CLOCK_UPTIME_RAW_APPROX) };
+    if nsec != 0 {
+        return nsec;
+    }
+    clock_gettime_nanos(libc::CLOCK_UPTIME_RAW_APPROX)
+        .or_else(|| clock_gettime_nanos(libc::CLOCK_UPTIME_RAW))
+        .unwrap_or_else(fallback_instant_nanos)
+}
+
+#[cfg(all(not(miri), any(target_os = "freebsd", target_os = "dragonfly")))]
+#[inline]
+fn coarse_os_nanos() -> u64 {
+    clock_gettime_nanos(libc::CLOCK_MONOTONIC_FAST)
+        .or_else(|| clock_gettime_nanos(libc::CLOCK_MONOTONIC))
+        .unwrap_or_else(fallback_instant_nanos)
+}
+
+#[cfg(all(not(miri), windows))]
+#[inline]
+fn coarse_os_nanos() -> u64 {
+    // SAFETY: `GetTickCount64` takes no arguments and reads kernel-maintained
+    // monotonic uptime milliseconds from user-space `KUSER_SHARED_DATA`.
+    let ms = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
+    ms.saturating_mul(1_000_000)
+}
+
+#[cfg(all(
+    not(miri),
+    target_arch = "wasm32",
+    target_os = "wasi",
+    feature = "wasi-p2"
+))]
+#[inline]
+fn coarse_os_nanos() -> u64 {
+    wasi::clocks::monotonic_clock::now()
+}
+
+#[cfg(any(
+    miri,
+    not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        windows,
+        all(target_arch = "wasm32", target_os = "wasi", feature = "wasi-p2"),
+    ))
+))]
+#[inline]
+fn coarse_os_nanos() -> u64 {
+    fallback_instant_nanos()
+}
+
+/// Internal coarse monotonic instant backed directly by `u64` nanoseconds.
+#[cfg(not(test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct CoarseInstant(u64);
 
 #[cfg(not(test))]
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Instant(Inner);
-
-#[cfg(not(test))]
-impl Instant {
+impl CoarseInstant {
     #[inline]
     pub(crate) fn now() -> Self {
-        Self(Inner::now())
+        Self(coarse_os_nanos())
     }
 
     #[inline]
-    pub(crate) fn elapsed(&self) -> Duration {
-        #[cfg(not(feature = "precise-timing"))]
-        {
-            self.0.elapsed().into()
-        }
-        #[cfg(feature = "precise-timing")]
-        {
-            self.0.elapsed()
-        }
+    pub(crate) fn checked_duration_since(self, earlier: Self) -> Option<Duration> {
+        self.0.checked_sub(earlier.0).map(Duration::from_nanos)
+    }
+
+    #[inline]
+    pub(crate) fn saturating_duration_since(self, earlier: Self) -> Duration {
+        Duration::from_nanos(self.0.saturating_sub(earlier.0))
+    }
+
+    #[inline]
+    pub(crate) fn elapsed(self) -> Duration {
+        Self::now().saturating_duration_since(self)
     }
 }
 
 #[cfg(test)]
-#[derive(Clone, Copy, Debug)]
-struct RealInstant(Inner);
-
-#[cfg(test)]
-impl RealInstant {
-    #[inline]
-    fn now() -> Self {
-        Self(Inner::now())
-    }
-
-    #[inline]
-    fn elapsed(&self) -> Duration {
-        #[cfg(not(feature = "precise-timing"))]
-        {
-            self.0.elapsed().into()
-        }
-        #[cfg(feature = "precise-timing")]
-        {
-            self.0.elapsed()
-        }
-    }
-
-    #[inline]
-    fn duration_since(&self, earlier: Self) -> Duration {
-        #[cfg(not(feature = "precise-timing"))]
-        {
-            self.0.duration_since(earlier.0).into()
-        }
-        #[cfg(feature = "precise-timing")]
-        {
-            self.0.duration_since(earlier.0)
-        }
-    }
-}
-
-#[cfg(test)]
-#[derive(Clone, Copy, Debug)]
-enum TestInstant {
-    Real(RealInstant),
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum CoarseRepr {
+    Real(u64),
     Virtual(u64),
 }
 
+/// Internal coarse monotonic instant backed by `u64` nanoseconds, tagging
+/// real vs virtual-hook samples under `#[cfg(test)]` so unrelated epochs never
+/// alias.
 #[cfg(test)]
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Instant(TestInstant);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct CoarseInstant(CoarseRepr);
 
 #[cfg(test)]
-impl Instant {
+impl PartialOrd for CoarseInstant {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        match (self.0, other.0) {
+            (CoarseRepr::Real(a), CoarseRepr::Real(b))
+            | (CoarseRepr::Virtual(a), CoarseRepr::Virtual(b)) => Some(a.cmp(&b)),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+impl CoarseInstant {
     #[inline]
     pub(crate) fn now() -> Self {
         match test_hook::current_nanos() {
-            Some(nanos) => Self(TestInstant::Virtual(nanos)),
-            None => Self(TestInstant::Real(RealInstant::now())),
+            Some(nanos) => Self(CoarseRepr::Virtual(nanos)),
+            None => Self(CoarseRepr::Real(coarse_os_nanos())),
         }
     }
 
     #[inline]
-    pub(crate) fn elapsed(&self) -> Duration {
-        match self.0 {
-            TestInstant::Real(inner) => inner.elapsed(),
-            TestInstant::Virtual(start) => {
-                let now = test_hook::current_nanos().unwrap_or(start);
-                Duration::from_nanos(now.saturating_sub(start))
-            }
-        }
-    }
-
-    #[inline]
-    pub(crate) fn duration_since(&self, earlier: Instant) -> Duration {
+    pub(crate) fn checked_duration_since(self, earlier: Self) -> Option<Duration> {
         match (self.0, earlier.0) {
-            (TestInstant::Real(later), TestInstant::Real(earlier)) => later.duration_since(earlier),
-            (TestInstant::Virtual(later), TestInstant::Virtual(earlier)) => {
+            (CoarseRepr::Real(later), CoarseRepr::Real(earlier))
+            | (CoarseRepr::Virtual(later), CoarseRepr::Virtual(earlier)) => {
+                later.checked_sub(earlier).map(Duration::from_nanos)
+            }
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn saturating_duration_since(self, earlier: Self) -> Duration {
+        match (self.0, earlier.0) {
+            (CoarseRepr::Real(later), CoarseRepr::Real(earlier))
+            | (CoarseRepr::Virtual(later), CoarseRepr::Virtual(earlier)) => {
                 Duration::from_nanos(later.saturating_sub(earlier))
             }
             _ => Duration::ZERO,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn elapsed(self) -> Duration {
+        match self.0 {
+            CoarseRepr::Real(start) => {
+                Duration::from_nanos(coarse_os_nanos().saturating_sub(start))
+            }
+            CoarseRepr::Virtual(start) => {
+                let now = test_hook::current_nanos().unwrap_or(start);
+                Duration::from_nanos(now.saturating_sub(start))
+            }
         }
     }
 }
@@ -238,34 +366,58 @@ mod test_hook {
     use std::sync::Arc;
 
     type NanosReader = Arc<dyn Fn() -> u64 + Send + Sync>;
+    type InstantReader = Arc<dyn Fn() -> std::time::Instant + Send + Sync>;
+
+    struct Hook {
+        nanos: NanosReader,
+        instant: Option<InstantReader>,
+    }
 
     thread_local! {
-        static OVERRIDE: RefCell<Option<NanosReader>> = const { RefCell::new(None) };
+        static OVERRIDE: RefCell<Option<Hook>> = const { RefCell::new(None) };
     }
 
     /// RAII guard restoring the previous thread-local test clock override.
     pub(crate) struct TestClockGuard {
-        previous: Option<NanosReader>,
+        previous: Option<Hook>,
     }
 
     impl Drop for TestClockGuard {
         fn drop(&mut self) {
-            let _ = OVERRIDE.try_with(|slot| {
-                *slot.borrow_mut() = self.previous.take();
-            });
+            // Move the displaced hook out before releasing the `RefCell`
+            // borrow so any captured `Drop` impl can re-entrantly query or
+            // modify the test clock without a `BorrowMutError`.
+            let displaced = OVERRIDE
+                .try_with(|slot| std::mem::replace(&mut *slot.borrow_mut(), self.previous.take()))
+                .ok()
+                .flatten();
+            drop(displaced);
         }
     }
 
-    pub(crate) fn install(reader: NanosReader) -> TestClockGuard {
-        let previous = OVERRIDE.with(|slot| slot.borrow_mut().replace(reader));
+    pub(crate) fn install(nanos: NanosReader, instant: Option<InstantReader>) -> TestClockGuard {
+        let previous = OVERRIDE.with(|slot| slot.borrow_mut().replace(Hook { nanos, instant }));
         TestClockGuard { previous }
     }
 
     pub(crate) fn current_nanos() -> Option<u64> {
-        OVERRIDE
-            .try_with(|slot| slot.borrow().as_ref().map(|reader| reader()))
+        let reader = OVERRIDE
+            .try_with(|slot| slot.borrow().as_ref().map(|hook| Arc::clone(&hook.nanos)))
             .ok()
-            .flatten()
+            .flatten()?;
+        Some(reader())
+    }
+
+    pub(crate) fn current_instant() -> Option<std::time::Instant> {
+        let reader = OVERRIDE
+            .try_with(|slot| {
+                slot.borrow()
+                    .as_ref()
+                    .and_then(|hook| hook.instant.as_ref().map(Arc::clone))
+            })
+            .ok()
+            .flatten()?;
+        Some(reader())
     }
 }
 
@@ -276,7 +428,15 @@ pub(crate) use test_hook::TestClockGuard;
 pub(crate) fn install_test_clock(
     reader: std::sync::Arc<dyn Fn() -> u64 + Send + Sync>,
 ) -> TestClockGuard {
-    test_hook::install(reader)
+    test_hook::install(reader, None)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn install_test_clock_with_instant(
+    nanos: std::sync::Arc<dyn Fn() -> u64 + Send + Sync>,
+    instant: std::sync::Arc<dyn Fn() -> std::time::Instant + Send + Sync>,
+) -> TestClockGuard {
+    test_hook::install(nanos, Some(instant))
 }
 
 #[cfg(all(test, target_arch = "wasm32"))]
@@ -310,57 +470,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn elapsed_returns_non_zero_after_spin_wait() {
-        let start = Instant::now();
-        // Spin for a bit to ensure some time passes
+    fn coarse_instant_basic_monotonic_properties() {
+        let earlier = CoarseInstant::now();
+        let iters = if cfg!(miri) { 10 } else { 10_000 };
         let mut sum = 0u64;
-        for i in 0..100_000 {
-            sum = sum.wrapping_add(i);
-        }
-        // Prevent optimization
-        std::hint::black_box(sum);
-        let elapsed = start.elapsed();
-        // With coarsetime (default), resolution is ~1ms so elapsed may be zero
-        // for very short spins. We just verify it doesn't panic and returns a Duration.
-        assert!(elapsed.as_nanos() < u128::MAX);
-    }
-
-    #[test]
-    fn duration_since_earlier_is_non_negative() {
-        let earlier = Instant::now();
-        // Spin briefly
-        let mut sum = 0u64;
-        for i in 0..100_000 {
+        for i in 0..iters {
             sum = sum.wrapping_add(i);
         }
         std::hint::black_box(sum);
-        let later = Instant::now();
-        let dur = later.duration_since(earlier);
-        // duration_since(earlier) where later >= earlier should be >= 0
-        assert!(dur.as_nanos() < u128::MAX);
-    }
+        let later = CoarseInstant::now();
 
-    #[test]
-    fn duration_since_self_is_zero() {
-        let t = Instant::now();
-        let dur = t.duration_since(t);
-        assert_eq!(dur, Duration::ZERO);
-    }
-
-    #[test]
-    fn instant_is_copy_and_clone() {
-        let t = Instant::now();
-        let t2 = t;
-        let t3 = t;
-        // Both copies should produce the same duration_since result
-        assert_eq!(t2.duration_since(t3), Duration::ZERO);
-    }
-
-    #[test]
-    fn instant_debug_format_is_non_empty() {
-        let t = Instant::now();
-        let debug = format!("{:?}", t);
-        assert!(!debug.is_empty());
+        assert_eq!(earlier.saturating_duration_since(earlier), Duration::ZERO);
+        assert_eq!(
+            earlier.checked_duration_since(earlier),
+            Some(Duration::ZERO)
+        );
+        assert!(later >= earlier);
+        let diff = later
+            .checked_duration_since(earlier)
+            .expect("monotonic coarse clock");
+        assert!(earlier.elapsed() >= diff);
+        assert!(!format!("{earlier:?}").is_empty());
     }
 
     #[test]
@@ -372,26 +502,95 @@ mod tests {
     }
 
     #[test]
-    fn virtual_clock_hook_overrides_and_restores_instant_and_monotonic_nanos() {
+    fn virtual_clock_hook_overrides_and_restores_coarse_and_monotonic_nanos() {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicU64, Ordering};
 
-        let real_before = Instant::now();
+        let real_before = CoarseInstant::now();
         let now_ns = Arc::new(AtomicU64::new(1_000_000));
         let reader = Arc::clone(&now_ns);
         {
             let _guard = install_test_clock(Arc::new(move || reader.load(Ordering::Acquire)));
             assert_eq!(monotonic_nanos(), 1_000_000);
-            let v1 = Instant::now();
+            let v1 = CoarseInstant::now();
             now_ns.store(3_500_000, Ordering::Release);
-            let v2 = Instant::now();
+            let v2 = CoarseInstant::now();
             assert_eq!(v1.elapsed(), Duration::from_nanos(2_500_000));
-            assert_eq!(v2.duration_since(v1), Duration::from_nanos(2_500_000));
-            assert_eq!(v2.duration_since(real_before), Duration::ZERO);
+            assert_eq!(
+                v2.checked_duration_since(v1),
+                Some(Duration::from_nanos(2_500_000))
+            );
+            assert_eq!(v1.checked_duration_since(v2), None);
+            assert_eq!(v2.checked_duration_since(real_before), None);
+            assert_eq!(v2.saturating_duration_since(real_before), Duration::ZERO);
+            assert_eq!(v2.partial_cmp(&real_before), None);
         }
         // Restored to real clock after guard drops.
-        let real_after = Instant::now();
-        assert!(real_after.duration_since(real_before).as_nanos() < u128::MAX);
+        let real_after = CoarseInstant::now();
+        assert!(real_after.checked_duration_since(real_before).is_some());
+    }
+
+    #[test]
+    fn virtual_clock_hook_allows_reentrant_callback_and_drop_without_borrow_panic() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct ReentrantDrop(Arc<AtomicBool>);
+        impl Drop for ReentrantDrop {
+            fn drop(&mut self) {
+                // Re-entering `monotonic_nanos` during displaced-hook drop
+                // must not hit a `RefCell` `BorrowMutError`.
+                let _ = monotonic_nanos();
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let token = ReentrantDrop(Arc::clone(&dropped));
+        {
+            let _guard = install_test_clock(Arc::new(move || {
+                let _keep = &token;
+                // Re-entering `install_test_clock` inside the reader closure
+                // must not hit a `RefCell` `BorrowError`.
+                let _nested = install_test_clock(Arc::new(|| 777));
+                assert_eq!(monotonic_nanos(), 777);
+                42
+            }));
+            assert_eq!(monotonic_nanos(), 42);
+        }
+        assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn timespec_parts_to_nanos_validates_bounds_and_saturates_overflow() {
+        assert_eq!(
+            timespec_parts_to_nanos(12i64, 345_678_901i64),
+            Some(12_345_678_901)
+        );
+        assert_eq!(timespec_parts_to_nanos(0i32, 0i32), Some(0));
+        assert_eq!(timespec_parts_to_nanos(-1i64, 0i64), None);
+        assert_eq!(timespec_parts_to_nanos(1i64, -1i64), None);
+        assert_eq!(timespec_parts_to_nanos(1i64, 1_000_000_000i64), None);
+
+        // Exact boundary just before saturation vs saturation at `u64::MAX`.
+        let max_whole_secs = (u64::MAX / 1_000_000_000) as i64;
+        let max_rem_nanos = (u64::MAX % 1_000_000_000) as i64;
+        assert_eq!(
+            timespec_parts_to_nanos(max_whole_secs, max_rem_nanos - 1),
+            Some(u64::MAX - 1)
+        );
+        assert_eq!(
+            timespec_parts_to_nanos(max_whole_secs, max_rem_nanos),
+            Some(u64::MAX)
+        );
+        assert_eq!(
+            timespec_parts_to_nanos(max_whole_secs, 999_999_999i64),
+            Some(u64::MAX)
+        );
+        assert_eq!(
+            timespec_parts_to_nanos(i64::MAX, 999_999_999i64),
+            Some(u64::MAX)
+        );
     }
 
     #[cfg(not(target_arch = "wasm32"))]
