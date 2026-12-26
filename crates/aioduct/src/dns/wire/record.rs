@@ -1,6 +1,7 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use super::name::Name;
+use super::svcb::SvcbRecord;
 
 /// Maximum valid DNS TTL value (`2^31 - 1`, RFC 2181 §8).
 pub(crate) const MAX_TTL: u32 = 0x7FFF_FFFF;
@@ -67,7 +68,13 @@ impl RecordType {
             47 => Self::Nsec,
             48 => Self::Dnskey,
             50 => Self::Nsec3,
+            //= references/rfc/rfc9460.txt#section-14.1
+            //# Type:  SVCB
+            //# Value:  64
             64 => Self::Svcb,
+            //= references/rfc/rfc9460.txt#section-14.2
+            //# Type:  HTTPS
+            //# Value:  65
             65 => Self::Https,
             255 => Self::Any,
             other => Self::Unknown(other),
@@ -233,13 +240,18 @@ impl OptRecord {
     }
 }
 
-/// Parsed resource record data payload (RFC 1035, RFC 3596, RFC 3597).
+/// Parsed resource record data payload (RFC 1035, RFC 3596, RFC 3597,
+/// RFC 9460).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Rdata {
     A(Ipv4Addr),
     Aaaa(Ipv6Addr),
     Cname(Name),
     Soa(SoaRecord),
+    /// General-purpose Service Binding RR (`TYPE64`, RFC 9460 §2).
+    Svcb(SvcbRecord),
+    /// HTTP-specific SVCB-compatible RR (`TYPE65`, RFC 9460 §9).
+    Https(SvcbRecord),
     /// Uninterpreted opaque RDATA preserving exact wire bytes (RFC 3597 §3).
     Unknown {
         rtype: RecordType,
@@ -254,7 +266,18 @@ impl Rdata {
             Self::Aaaa(_) => RecordType::Aaaa,
             Self::Cname(_) => RecordType::Cname,
             Self::Soa(_) => RecordType::Soa,
+            Self::Svcb(_) => RecordType::Svcb,
+            Self::Https(_) => RecordType::Https,
             Self::Unknown { rtype, .. } => *rtype,
+        }
+    }
+
+    /// Borrow the underlying [`SvcbRecord`] when this payload is `SVCB` or
+    /// `HTTPS`.
+    pub(crate) const fn as_svcb(&self) -> Option<&SvcbRecord> {
+        match self {
+            Self::Svcb(svcb) | Self::Https(svcb) => Some(svcb),
+            _ => None,
         }
     }
 }

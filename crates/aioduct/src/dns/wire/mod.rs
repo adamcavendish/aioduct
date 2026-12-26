@@ -14,6 +14,7 @@ mod header;
 mod message;
 mod name;
 mod record;
+mod svcb;
 mod validate;
 
 #[cfg(test)]
@@ -39,5 +40,7 @@ pub(crate) use record::{
     DnsClass, EdnsOption, MAX_TTL, OptRecord, Question, Rdata, Record, RecordType, SoaRecord,
     WireMode, effective_ttl,
 };
+#[cfg_attr(not(test), allow(unused_imports))]
+pub(crate) use svcb::{INVALID_SVC_PARAM_KEY, SvcParam, SvcParamKey, SvcbRecord};
 #[cfg_attr(not(test), allow(unused_imports))]
 pub(crate) use validate::{negative_ttl, validate_response_matches_query};

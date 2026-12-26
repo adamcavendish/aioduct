@@ -1,0 +1,244 @@
+# Curated RFC 9460 (SVCB / HTTPS), RFC 9461 (dohpath), RFC 9848 (ech), and
+# RFC 3597 (case preservation for uncompressed RDATA names) DNS wire codec
+# requirements tracked by Duvet.
+# References point directly to vendored canonical RFC texts in references/rfc/.
+
+[[spec]]
+target = "references/rfc/rfc3597.txt#section-3"
+level = "MUST"
+quote = '''
+In particular, the character case of domain names that
+are not subject to compression MUST be preserved.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9460.txt#section-2.1"
+quote = '''
+The SVCB record is defined specifically within the Internet ("IN")
+Class ([RFC1035], Section 3.2.4).
+'''
+
+[[spec]]
+target = "references/rfc/rfc9460.txt#section-2.2"
+quote = '''
+*  the uncompressed, fully qualified TargetName, represented as a
+   sequence of length-prefixed labels per Section 3.1 of [RFC1035].
+'''
+
+[[spec]]
+target = "references/rfc/rfc9460.txt#section-2.2"
+level = "MUST"
+quote = '''
+SvcParamKeys SHALL appear in increasing numeric order.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9460.txt#section-2.2"
+level = "MUST"
+quote = '''
+Clients MUST consider an RR malformed if:
+
+*  the end of the RDATA occurs within a SvcParam.
+
+*  SvcParamKeys are not in strictly increasing numeric order.
+
+*  the SvcParamValue for a SvcParamKey does not have the expected
+   format.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9460.txt#section-2.4.1"
+quote = '''
+When SvcPriority is 0, the SVCB record is in AliasMode
+(Section 2.4.2).  Otherwise, it is in ServiceMode (Section 2.4.3).
+'''
+
+[[spec]]
+target = "references/rfc/rfc9460.txt#section-2.4.2"
+level = "MUST"
+quote = '''
+In AliasMode, recipients MUST ignore any SvcParams that are present.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9460.txt#section-2.4.3"
+level = "MUST"
+quote = '''
+Unless specified otherwise by the protocol mapping, clients
+MUST ignore any SvcParam that they do not recognize.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9460.txt#section-2.4.3"
+level = "MUST"
+quote = '''
+Clients MUST reject any RR
+whose recognized SvcParams are not self-consistent and MAY reject the
+entire RRset.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9460.txt#section-2.5.2"
+level = "MUST"
+quote = '''
+For ServiceMode SVCB RRs, if TargetName has the value ".", then the
+owner name of this record MUST be used as the effective TargetName.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9460.txt#section-6"
+quote = '''
+An RR type is called "SVCB-compatible" if it permits an
+implementation that is identical to SVCB in its:
+
+*  RDATA presentation format
+
+*  RDATA wire format
+
+*  IANA registry used for SvcParamKeys
+
+*  Authoritative server Additional section processing
+
+*  Recursive resolution process
+
+*  Relevant Class (i.e., Internet ("IN") [RFC1035])
+'''
+
+[[spec]]
+target = "references/rfc/rfc9460.txt#section-7.1.1"
+level = "MUST"
+quote = '''
+The wire-format value for "alpn" consists of at least one alpn-id
+prefixed by its length as a single octet, and these length-value
+pairs are concatenated to form the SvcParamValue.  These pairs MUST
+exactly fill the SvcParamValue; otherwise, the SvcParamValue is
+malformed.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9460.txt#section-7.1.1"
+level = "MUST"
+quote = '''
+For "no-default-alpn", the presentation and wire-format values MUST
+be empty.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9460.txt#section-7.1.1"
+level = "MUST"
+quote = '''
+When "no-default-alpn" is specified in an RR, "alpn" must
+also be specified in order for the RR to be "self-consistent"
+(Section 2.4.3).
+'''
+
+[[spec]]
+target = "references/rfc/rfc9460.txt#section-7.2"
+quote = '''
+The wire format of the SvcParamValue is the corresponding 2-octet
+numeric value in network byte order.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9460.txt#section-7.3"
+quote = '''
+The wire format for each parameter is a sequence of IP addresses in
+network byte order (for the respective address family).
+'''
+
+[[spec]]
+target = "references/rfc/rfc9460.txt#section-7.3"
+quote = '''
+An empty
+list of addresses is invalid.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9460.txt#section-8"
+quote = '''
+The SvcParamKey "mandatory" is used to indicate
+any mandatory keys for this RR, in addition to any automatically
+mandatory keys that are present.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9460.txt#section-8"
+level = "MUST"
+quote = '''
+For self-consistency
+(Section 2.4.3), listed keys MUST also appear in the SvcParams.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9460.txt#section-8"
+level = "MUST"
+quote = '''
+In wire format, the keys are represented by their numeric values in
+network byte order, concatenated in strictly increasing numeric
+order.
+
+This SvcParamKey is always automatically mandatory and MUST NOT
+appear in its own value-list.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9460.txt#section-14.1"
+quote = '''
+Type:  SVCB
+Value:  64
+'''
+
+[[spec]]
+target = "references/rfc/rfc9460.txt#section-14.2"
+quote = '''
+Type:  HTTPS
+Value:  65
+'''
+
+[[spec]]
+target = "references/rfc/rfc9460.txt#section-14.3.2"
+quote = '''
+|   65535   | N/A             | Reserved       |RFC 9460 |IETF      |
+|           |                 | ("Invalid      |         |          |
+|           |                 | key")          |         |          |
+'''
+
+[[spec]]
+target = "references/rfc/rfc9461.txt#section-5"
+level = "MUST"
+quote = '''
+"dohpath" is a single-valued SvcParamKey whose value (in both
+presentation format and wire format) MUST be a URI Template in
+relative form ([RFC6570], Section 1.1) encoded in UTF-8 [RFC3629].
+'''
+
+[[spec]]
+target = "references/rfc/rfc9461.txt#section-5"
+level = "MUST"
+quote = '''
+The URI Template MUST contain a "dns" variable, and MUST be chosen
+such that the result after DoH URI Template expansion (Section 6 of
+[RFC8484]) is always a valid and functional ":path" value ([RFC9113],
+Section 8.3.1).
+'''
+
+[[spec]]
+target = "references/rfc/rfc9461.txt#section-9"
+quote = '''
+|  7   |dohpath| DNS-over-HTTPS |RFC 9461 | IETF       | RFC 9461  |
+|      |       | path template  |         |            |           |
+'''
+
+[[spec]]
+target = "references/rfc/rfc9848.txt#section-3"
+quote = '''
+In wire format, the value of the parameter is an ECHConfigList
+(Section 4 of [ECH]), including the redundant length prefix.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9848.txt#section-9"
+quote = '''
+| 5      | ech  | TLS Encrypted      | IETF       | RFC 9848  |
+|        |      | ClientHello Config |            |           |
+'''

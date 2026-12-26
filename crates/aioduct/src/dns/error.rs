@@ -55,6 +55,20 @@ pub enum DnsRdataLengthExpectation {
         /// Byte length declared in the option's `OPTION-LENGTH` field.
         expected: usize,
     },
+    /// SVCB or HTTPS RDATA ended before `SvcPriority` and uncompressed
+    /// `TargetName` completed (RFC 9460 §2.2).
+    SvcbHeader,
+    /// SVCB or HTTPS RDATA ended before a 4-byte `SvcParam` key/length header
+    /// completed (RFC 9460 §2.2).
+    SvcbParamHeader,
+    /// SVCB or HTTPS RDATA ended before a `SvcParamValue` payload completed
+    /// (RFC 9460 §2.2).
+    SvcbParamValue {
+        /// Numeric `SvcParamKey` whose value was truncated.
+        key: u16,
+        /// Byte length declared in the parameter's length field.
+        expected: usize,
+    },
 }
 
 impl fmt::Display for DnsRdataLengthExpectation {
@@ -68,6 +82,11 @@ impl fmt::Display for DnsRdataLengthExpectation {
             Self::OptTlvHeader => f.write_str("4-byte OPT TLV header"),
             Self::OptTlvPayload { expected } => {
                 write!(f, "complete {expected}-byte OPT TLV option payload")
+            }
+            Self::SvcbHeader => f.write_str("2-byte SvcPriority + uncompressed TargetName"),
+            Self::SvcbParamHeader => f.write_str("4-byte SvcParam key/length header"),
+            Self::SvcbParamValue { key, expected } => {
+                write!(f, "complete {expected}-byte SvcParam key{key} value")
             }
         }
     }
@@ -135,6 +154,12 @@ pub enum DnsWireKind {
     CompressionDepthExceeded {
         /// Maximum permitted pointer hops.
         max_hops: usize,
+    },
+    /// Embedded RDATA domain name used a compression pointer where the record
+    /// type requires an uncompressed name (RFC 3597 §4, RFC 9460 §2.2).
+    CompressedNameNotAllowed {
+        /// Byte offset of the forbidden compression pointer within the packet.
+        offset: usize,
     },
     /// Non-truncated DNS message had unparsed trailing octets.
     TrailingBytes {
@@ -221,6 +246,41 @@ pub enum DnsWireKind {
     /// Outbound TCP DNS frame payload was empty (RFC 1035 §4.2.2 / RFC 7766
     /// require a non-zero length prefix).
     InvalidTcpFrameLength,
+    /// SVCB or HTTPS `SvcParamKey`s were repeated or not in strictly increasing
+    /// numeric order (RFC 9460 §2.2).
+    SvcbParamKeysNotAscending {
+        /// Numeric `SvcParamKey` of the preceding parameter.
+        previous: u16,
+        /// Numeric `SvcParamKey` of the out-of-order or duplicate parameter.
+        current: u16,
+    },
+    /// SVCB or HTTPS parameter used reserved invalid key `65535`
+    /// (RFC 9460 §14.3.2).
+    InvalidSvcbParamKey {
+        /// Offending reserved `SvcParamKey` code point.
+        key: u16,
+    },
+    /// Outbound SVCB or HTTPS record placed a registered key into the opaque
+    /// unknown-parameter representation instead of its typed variant.
+    SvcbKnownKeyAsUnknown {
+        /// Registered `SvcParamKey` code point passed as `Unknown`.
+        key: u16,
+    },
+    /// SVCB or HTTPS `SvcParamValue` violated its key-specific wire format
+    /// (RFC 9460 §§2.2, 7, 8, RFC 9461 §5, RFC 9848 §3).
+    InvalidSvcbParamValue {
+        /// Numeric `SvcParamKey` whose value was malformed.
+        key: u16,
+    },
+    /// ServiceMode SVCB or HTTPS record listed a `mandatory` key that did not
+    /// appear in its `SvcParams` (RFC 9460 §§2.4.3, 8).
+    SvcbMissingMandatoryParam {
+        /// Missing mandatory `SvcParamKey` code point.
+        key: u16,
+    },
+    /// ServiceMode SVCB or HTTPS record included `no-default-alpn` without an
+    /// `alpn` parameter (RFC 9460 §§2.4.3, 7.1.1).
+    SvcbNoDefaultAlpnWithoutAlpn,
 }
 
 impl fmt::Display for DnsWireKind {
@@ -264,6 +324,12 @@ impl fmt::Display for DnsWireKind {
             }
             Self::CompressionDepthExceeded { max_hops } => {
                 write!(f, "DNS compression pointer chain exceeded {max_hops} hops")
+            }
+            Self::CompressedNameNotAllowed { offset } => {
+                write!(
+                    f,
+                    "DNS compression pointer at offset {offset} is not permitted in this RDATA field"
+                )
             }
             Self::TrailingBytes { remaining } => {
                 write!(f, "DNS message contains {remaining} trailing byte(s)")
@@ -328,6 +394,29 @@ impl fmt::Display for DnsWireKind {
             }
             Self::InvalidTcpFrameLength => {
                 f.write_str("DNS TCP frame length must be at least 1 byte")
+            }
+            Self::SvcbParamKeysNotAscending { previous, current } => write!(
+                f,
+                "SVCB/HTTPS SvcParamKeys must be strictly increasing: key{current} followed key{previous}"
+            ),
+            Self::InvalidSvcbParamKey { key } => {
+                write!(f, "invalid SVCB/HTTPS SvcParamKey {key}")
+            }
+            Self::SvcbKnownKeyAsUnknown { key } => write!(
+                f,
+                "registered SVCB/HTTPS SvcParamKey {key} must not be encoded as Unknown"
+            ),
+            Self::InvalidSvcbParamValue { key } => {
+                write!(f, "invalid SVCB/HTTPS SvcParamValue for key{key}")
+            }
+            Self::SvcbMissingMandatoryParam { key } => {
+                write!(
+                    f,
+                    "ServiceMode SVCB/HTTPS record is missing mandatory key{key}"
+                )
+            }
+            Self::SvcbNoDefaultAlpnWithoutAlpn => {
+                f.write_str("ServiceMode SVCB/HTTPS record sets no-default-alpn without alpn")
             }
         }
     }
@@ -918,6 +1007,20 @@ mod tests {
             DnsRdataLengthExpectation::OptTlvHeader,
             DnsRdataLengthExpectation::OptTlvPayload { expected: 8 },
             DnsRdataLengthExpectation::OptTlvPayload { expected: 12 },
+            DnsRdataLengthExpectation::SvcbHeader,
+            DnsRdataLengthExpectation::SvcbParamHeader,
+            DnsRdataLengthExpectation::SvcbParamValue {
+                key: 1,
+                expected: 4,
+            },
+            DnsRdataLengthExpectation::SvcbParamValue {
+                key: 1,
+                expected: 8,
+            },
+            DnsRdataLengthExpectation::SvcbParamValue {
+                key: 3,
+                expected: 2,
+            },
         ]);
 
         assert_pairwise_distinct_clone_and_display(&[
@@ -949,6 +1052,8 @@ mod tests {
                 target: 20,
             },
             DnsWireKind::CompressionDepthExceeded { max_hops: 16 },
+            DnsWireKind::CompressedNameNotAllowed { offset: 24 },
+            DnsWireKind::CompressedNameNotAllowed { offset: 37 },
             DnsWireKind::TrailingBytes { remaining: 3 },
             DnsWireKind::InvalidRdataLength {
                 rtype: 1,
@@ -991,6 +1096,22 @@ mod tests {
                 count: 70_000,
             },
             DnsWireKind::InvalidTcpFrameLength,
+            DnsWireKind::SvcbParamKeysNotAscending {
+                previous: 3,
+                current: 1,
+            },
+            DnsWireKind::SvcbParamKeysNotAscending {
+                previous: 3,
+                current: 3,
+            },
+            DnsWireKind::InvalidSvcbParamKey { key: 65_535 },
+            DnsWireKind::SvcbKnownKeyAsUnknown { key: 3 },
+            DnsWireKind::SvcbKnownKeyAsUnknown { key: 7 },
+            DnsWireKind::InvalidSvcbParamValue { key: 1 },
+            DnsWireKind::InvalidSvcbParamValue { key: 7 },
+            DnsWireKind::SvcbMissingMandatoryParam { key: 4 },
+            DnsWireKind::SvcbMissingMandatoryParam { key: 6 },
+            DnsWireKind::SvcbNoDefaultAlpnWithoutAlpn,
         ]);
 
         assert_pairwise_distinct_clone_and_display(&[

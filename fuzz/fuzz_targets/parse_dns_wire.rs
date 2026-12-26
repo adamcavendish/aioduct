@@ -4,7 +4,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 
 use aioduct::__fuzz::dns_wire::{
     StructuredWireInput, check_name_from_ascii, check_raw_packet, check_structured_roundtrip,
-    check_tcp_framing,
+    check_svcb_rdata, check_tcp_framing,
 };
 use arbitrary::Unstructured;
 use libfuzzer_sys::fuzz_target;
@@ -21,6 +21,12 @@ fuzz_target!(|data: &[u8]| {
     assert!(
         raw_res.is_ok(),
         "raw DNS wire invariant failed: {raw_res:?}"
+    );
+
+    let svcb_res = check_svcb_rdata(data);
+    assert!(
+        svcb_res.is_ok(),
+        "raw SVCB/HTTPS RDATA invariant failed: {svcb_res:?}"
     );
 
     let tcp_res = check_tcp_framing(data);
@@ -74,6 +80,16 @@ fn build_structured_input(u: &mut Unstructured<'_>) -> arbitrary::Result<Structu
     let ipv4_bytes: [u8; 4] = u.arbitrary()?;
     let ipv6_bytes: [u8; 16] = u.arbitrary()?;
 
+    let svcb_priority = match u.int_in_range(0u8..=3)? {
+        0 => 0,
+        1 => 1,
+        2 => u16::MAX,
+        _ => u.arbitrary()?,
+    };
+    let svcb_alpn_len = u.int_in_range(0usize..=32)?;
+    let mut svcb_alpn_extra = vec![0u8; svcb_alpn_len];
+    u.fill_buffer(&mut svcb_alpn_extra)?;
+
     Ok(StructuredWireInput {
         id: u.arbitrary()?,
         multicast: u.arbitrary()?,
@@ -103,6 +119,14 @@ fn build_structured_input(u: &mut Unstructured<'_>) -> arbitrary::Result<Structu
         dnssec_ok: u.arbitrary()?,
         edns_opt_code: u.arbitrary()?,
         edns_opt_data,
+        svcb_priority,
+        svcb_use_https: u.arbitrary()?,
+        svcb_root_target: u.arbitrary()?,
+        svcb_param_mask: u.arbitrary()?,
+        svcb_port: u.arbitrary()?,
+        svcb_unknown_key: u.arbitrary()?,
+        svcb_dohpath_variant: u.arbitrary()?,
+        svcb_alpn_extra,
     })
 }
 
