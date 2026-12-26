@@ -95,6 +95,7 @@ impl<B> std::fmt::Debug for H2SendOutcome<B> {
     }
 }
 
+#[cfg(any(test, feature = "__fuzz", feature = "doh"))]
 impl<B> H2SendOutcome<B> {
     pub(crate) fn into_error(self) -> AioductError {
         match self {

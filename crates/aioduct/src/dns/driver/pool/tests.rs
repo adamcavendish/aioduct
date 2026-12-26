@@ -3710,6 +3710,36 @@ fn doh_h2_eviction_drains_immediately_bounds_stalled_goaway_and_enforces_in_flig
             (RetryDisposition::Retryable, H2ConnAction::Evict)
         );
 
+        // Remote REFUSED_STREAM is retryable only when `proven_unprocessed` is
+        // true (before any 1xx interim response headers); post-1xx resets stay Terminal.
+        let refused = AioductError::HttpProtocol(HttpProtocolError::Http2Reset {
+            origin: crate::error::PeerOrigin::Remote,
+            reason_code: HttpProtocolError::H2_REFUSED_STREAM,
+            message: "refused stream".to_owned(),
+        });
+        let disp_unprocessed = classify_h2_error(
+            &refused,
+            true,
+            H2ConnState::Open,
+            ConnReuse::Fresh,
+            DohRequestPhase::BeforeHeaders,
+        );
+        let disp_after_1xx = classify_h2_error(
+            &refused,
+            false,
+            H2ConnState::Open,
+            ConnReuse::Fresh,
+            DohRequestPhase::BeforeHeaders,
+        );
+        assert_eq!(
+            (disp_unprocessed.retry, disp_unprocessed.conn),
+            (RetryDisposition::Retryable, H2ConnAction::Keep)
+        );
+        assert_eq!(
+            (disp_after_1xx.retry, disp_after_1xx.conn),
+            (RetryDisposition::Terminal, H2ConnAction::Keep)
+        );
+
         // Short non-zero idle timeout (< 2s) still enables active-stream keep-alive PINGs.
         let short_ka = crate::dns::driver::doh_http::doh_h2_pool_local_settings(
             65_535,
