@@ -4780,6 +4780,52 @@ fn idle_stream_data_priority_and_bdp_recv_window_edges() {
 }
 
 #[test]
+fn recv_window_preserves_conservation_past_u32_shrink_credit_and_target_gain_excess() {
+    let max_win = Http2Config::MAX_FLOW_CONTROL_WINDOW;
+
+    // 1. Repeated record_received + grow_from_local_settings can accumulate
+    //    shrink_credit beyond u32::MAX without saturating or dropping debt.
+    let mut rw = RecvWindow::new_stream(max_win, max_win);
+    let mut in_flight: u64 = 0;
+    for _ in 0..3 {
+        rw.record_received(max_win).unwrap();
+        in_flight += u64::from(max_win);
+        rw.grow_from_local_settings(max_win);
+        assert_eq!(rw.remaining(), max_win);
+        assert_eq!(rw.target(), max_win);
+    }
+    let expected_credit = 3 * u64::from(max_win);
+    assert!(expected_credit > u64::from(u32::MAX));
+    // Releasing all but one chunk absorbs shrink_credit with zero WINDOW_UPDATE.
+    for _ in 0..3 {
+        assert_eq!(rw.release(max_win), None);
+        in_flight -= u64::from(max_win);
+    }
+    assert_eq!(in_flight, 0);
+    assert_eq!(rw.remaining(), max_win);
+    // Next receive/release cycle operates cleanly with no leftover shrink_credit.
+    rw.record_received(100_000).unwrap();
+    assert_eq!(rw.release(100_000), None);
+
+    // 2. When target_gain > rem_gain and shrink_credit < excess, the remainder
+    //    is carried into unreleased instead of being dropped.
+    let mut rw2 = RecvWindow::new_stream(max_win - 10, max_win - 100);
+    assert_eq!(rw2.release(90), None);
+    rw2.grow_from_local_settings(50);
+    // old_remaining = max_win - 10 -> max_win (rem_gain = 10)
+    // old_target = max_win - 100 -> max_win - 50 (target_gain = 50)
+    // excess = 40 absorbed into initial shrink_credit (90 - 90 = 0), so 40
+    // must be preserved in unreleased.
+    assert_eq!(rw2.remaining(), max_win);
+    assert_eq!(rw2.target(), max_win - 50);
+    // Keep 100 bytes in flight so `max_add` covers the carried 40 bytes.
+    rw2.record_received(max_win).unwrap();
+    let inc = rw2.release(max_win - 100).expect("must emit WINDOW_UPDATE");
+    assert_eq!(inc, max_win - 60);
+    assert_eq!(rw2.remaining(), max_win - 60);
+}
+
+#[test]
 fn query_path_is_not_indexed_and_preserves_dynamic_table() {
     let mut enc = Encoder::new(512);
     let mut dec = Decoder::new(512);
